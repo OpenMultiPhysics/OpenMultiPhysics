@@ -5,8 +5,7 @@
 //! systems (10⁵–10⁶ DOFs): [`DirectSolver`] is the single place to swap them in (factor → setup of the
 //! preconditioner, `solve` → preconditioned CG for SPD systems, GMRES / BiCGStab otherwise).
 
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
+use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{Mat, MatMut, Side};
 
@@ -103,8 +102,8 @@ pub struct DirectSolver {
 
 enum DirectSolverInner {
     Empty,
-    Llt { factor: Llt<usize, f64>, sym: SymbolicLlt<usize>, csc: SparseColMat<usize, f64> },
-    Lu { factor: Lu<usize, f64>, sym: SymbolicLu<usize>, csc: SparseColMat<usize, f64> },
+    Llt { factor: Llt<f64>, sym: SymbolicLlt, csc: SparseColMat<usize, f64> },
+    Lu { factor: Lu<f64>, sym: SymbolicLu, csc: SparseColMat<usize, f64> },
     Native { factor: NativeSparseFactor, col_ptr: Vec<i64>, row_idx: Vec<i32>, val_buf: Vec<f64>, lower_only: bool },
 }
 
@@ -362,8 +361,8 @@ impl DirectSolver {
     pub fn solve_mat(&self, b: &Mat<f64>) -> Mat<f64> {
         match &self.inner {
             DirectSolverInner::Empty => b.clone(),
-            DirectSolverInner::Llt { factor, .. } => Solve::solve(factor, b),
-            DirectSolverInner::Lu { factor, .. } => Solve::solve(factor, b),
+            DirectSolverInner::Llt { factor, .. } => factor.solve(b),
+            DirectSolverInner::Lu { factor, .. } => factor.solve(b),
             DirectSolverInner::Native { factor, .. } => {
                 factor.solve_mat(b).unwrap_or_else(|_| Mat::<f64>::from_fn(b.nrows(), b.ncols(), |_, _| f64::NAN))
             }

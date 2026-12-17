@@ -11,6 +11,7 @@ use crate::comp_def::{Cat, CompDef, Dim, Domain, ParamDef, Side, interface, loca
 use crate::issue::Issue;
 use crate::model::Project;
 use crate::params::P;
+use std::sync::{Arc, atomic::AtomicU64};
 
 /// Component kinds of this module.
 pub const KINDS: &[&str] = &["bearing_rolling", "bearing_journal"];
@@ -65,6 +66,12 @@ crate::define_params! {
             .help("Viscosity at ambient pressure for the Hamrock–Dowson (balls) / Pan–Hamrock (rollers) minimum film thickness of the most loaded inner-race contact. 0: no film output."),
         alpha_pv: num("Pressure-viscosity coefficient", "Lubrication", "1/Pa", 2e-8)
             .help("Barus pressure-viscosity coefficient α [1/Pa] of the lubricant used in the Hamrock–Dowson / Pan–Hamrock EHL film thickness calculation (typical 1.5e-8–2.5e-8 1/Pa for mineral oils)."),
+        mu_friction: num("Rolling friction coefficient μ_f", "Thermal", "-", 0.0)
+            .help("Effective load-dependent rolling friction coefficient μ_f [-] (0: frictionless spin; typical 0.001–0.0025 for ball/roller bearings). When > 0, applies resistive spin torque T_f = μ_f·(F_r + F_a)·d_m/2 + M_0(η, n) and exports friction power loss to a wired heat interface."),
+        visc_beta: num("Viscosity temperature exponent β", "Thermal", "K", 0.0)
+            .help("Arrhenius oil viscosity-temperature exponent β [K] in η(T) = η₀·exp(β·(1/T − 1/T_ref)) when the heat interface is wired (0: constant viscosity; typical 2500–4500 K for mineral oils)."),
+        visc_t_ref: num("Viscosity reference temperature", "Thermal", "K", 313.15)
+            .help("Reference temperature T_ref [K] at which eta0 applies (default 313.15 K = 40 °C)."),
     }
 }
 
@@ -76,7 +83,7 @@ crate::define_params! {
             .help("Axial length L [m] of the cylindrical bearing film (> 0; short-bearing theory is valid for L/D ≲ 0.5, choose Finite length for larger L/D)."),
         clearance: num("Radial clearance", "Main", "m", 50e-6),
         mu: num("Lubricant dynamic viscosity", "Main", "Pa·s", 0.02)
-            .help("Dynamic viscosity μ [Pa·s] (> 0) of the incompressible isoviscous lubricant film at operating temperature."),
+            .help("Dynamic viscosity μ [Pa·s] (> 0) of the incompressible lubricant film at visc_t_ref."),
         film: choice("Film model", "Main", FILM_MODELS, FILM_MODELS[0])
             .help("Short bearing: Ocvirk's closed-form pressure (L/D ≤ 0.5), Gümbel π-film cavitation, fast. Finite length: Reynolds equation on a grid with the Reynolds cavitation condition (any L/D, slower)."),
         n_theta: int("Grid points around", "Main", 72)
@@ -92,6 +99,10 @@ crate::define_params! {
         k_tilt: num("Tilt stiffness", "Support", "N·m/rad", 0.0)
             .help("Moment support against tilting (0: free; a shaft in two journal bearings needs none)."),
         friction: boolean("Viscous friction torque", "Support", true),
+        visc_beta: num("Viscosity temperature exponent β", "Thermal", "K", 0.0)
+            .help("Arrhenius oil viscosity-temperature exponent β [K] in μ(T) = μ₀·exp(β·(1/T − 1/T_ref)) when the heat interface is wired (0: constant viscosity; typical 2500–4500 K for mineral oils)."),
+        visc_t_ref: num("Viscosity reference temperature", "Thermal", "K", 313.15)
+            .help("Reference temperature T_ref [K] at which mu applies (default 313.15 K = 40 °C)."),
     }
 }
 
@@ -137,6 +148,7 @@ pub fn defs() -> Vec<CompDef> {
             interfaces: vec![
                 interface("A", Domain::Mech, false, Side::Left),
                 interface("B", Domain::Mech, false, Side::Right),
+                interface("heat", Domain::Heat, false, Side::Bottom),
             ],
             params: rolling_params(),
         },
@@ -148,10 +160,11 @@ pub fn defs() -> Vec<CompDef> {
             also: &[],
             icon: "◯",
             chrono: "ChLoadBodyBody (force law in Rust)",
-            description: "Plain hydrodynamic journal bearing between a journal (A) and its bushing (B): oil-film force of the Reynolds equation for the moving journal (Ocvirk short bearing with π-film, or a finite-length finite-difference solution), so that the film stiffness and damping, the attitude angle and oil whirl follow from the motion. Outputs eccentricity ratio, attitude angle, minimum film thickness, Sommerfeld number, friction torque and power loss. Radial loads only: add the axial / tilt support stiffness or other supports.",
+            description: "Plain hydrodynamic journal bearing between a journal (A) and its bushing (B): oil-film force of the Reynolds equation for the moving journal (Ocvirk short bearing with π-film, or a finite-length finite-difference solution), so that the film stiffness and damping, the attitude angle and oil whirl follow from the motion. Wire the optional 'heat' interface to export viscous friction power loss and feed oil temperature back into viscosity μ(T). Outputs eccentricity ratio, attitude angle, minimum film thickness, Sommerfeld number, friction torque and power loss. Radial loads only: add the axial / tilt support stiffness or other supports.",
             interfaces: vec![
                 interface("A", Domain::Mech, false, Side::Left),
                 interface("B", Domain::Mech, false, Side::Right),
+                interface("heat", Domain::Heat, false, Side::Bottom),
             ],
             params: journal_params(),
         },
@@ -160,6 +173,27 @@ pub fn defs() -> Vec<CompDef> {
 
 /// The force law of a bearing component from its attributes.
 pub fn law_from_params(kind: &str, p: &P) -> Result<Box<dyn BodyLaw>, String> {
+    law_from_params_with_temp(kind, p, None)
+}
+
+/// The force law of a bearing component with an optional shared live temperature atomic [K]
+/// driven by a coupled thermal network on the bearing's `heat` interface.
+pub fn law_from_params_with_temp(
+    kind: &str,
+    p: &P,
+    temp_k: Option<Arc<AtomicU64>>,
+) -> Result<Box<dyn BodyLaw>, String> {
+    law_from_params_with_couplings(kind, p, temp_k, None)
+}
+
+/// The force law of a bearing component with optional shared live temperature [K] and radial
+/// wear-clearance increment [m] atomics driven by coupled thermal and life/wear monitors.
+pub fn law_from_params_with_couplings(
+    kind: &str,
+    p: &P,
+    temp_k: Option<Arc<AtomicU64>>,
+    wear_clearance: Option<Arc<AtomicU64>>,
+) -> Result<Box<dyn BodyLaw>, String> {
     let name = &p.comp.name;
     match kind {
         "bearing_rolling" => {
@@ -185,6 +219,11 @@ pub fn law_from_params(kind: &str, p: &P) -> Result<Box<dyn BodyLaw>, String> {
             b.cage = rp.cage;
             b.eta0 = rp.eta0.max(0.0);
             b.alpha_pv = rp.alpha_pv.max(0.0);
+            b.mu_friction = rp.mu_friction.max(0.0);
+            b.visc_beta = rp.visc_beta;
+            b.t_ref = rp.visc_t_ref.max(1.0);
+            b.temp_k = temp_k;
+            b.wear_clearance = wear_clearance;
             Ok(Box::new(b))
         }
         "bearing_journal" => {
@@ -199,6 +238,10 @@ pub fn law_from_params(kind: &str, p: &P) -> Result<Box<dyn BodyLaw>, String> {
             b.k_axial = jp.k_axial.max(0.0);
             b.k_tilt = jp.k_tilt.max(0.0);
             b.friction = jp.friction;
+            b.visc_beta = jp.visc_beta;
+            b.t_ref = jp.visc_t_ref.max(1.0);
+            b.temp_k = temp_k;
+            b.wear_clearance = wear_clearance;
             Ok(Box::new(b))
         }
         _ => Err(format!("{name}: '{kind}' is not a bearing")),

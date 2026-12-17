@@ -26,7 +26,7 @@
 //!   in vibroimpact*. ASME J. Appl. Mech. 42(2), 440–445.
 
 use super::sdf::{
-    HydroSdf, MeshBlock, SurfaceQuadMesh, add3, box_dist2, clip_tri_halfspace, cross3, dot3, eval_threaded_screw_grad,
+    HydroSdf, MeshBlock, SurfaceQuadMesh, add3, box_dist2, cross3, dot3, eval_threaded_screw_grad,
     norm3, qconj, qmul, qnorm, qrot, scale3, screw_profile_params, sub3, wrap_period,
 };
 use rayon::prelude::*;
@@ -300,12 +300,68 @@ fn process_leaf_sdf(a_s: [f64; 3], b_s: [f64; 3], c_s: [f64; 3], ctx: &PassCtx<'
     }
 }
 
+/// Clips a boundary-straddling leaf triangle against `sdf == 0`, refining each mixed-sign edge
+/// crossing via 10 bisection iterations against `sdf.eval` while keeping negative endpoints exact.
+#[inline]
+fn clip_tri_sdf_bisect(pts: [[f64; 3]; 3], phis: [f64; 3], sdf: &HydroSdf) -> ([[[f64; 3]; 3]; 2], usize) {
+    let mut neg = [0usize; 3];
+    let mut pos = [0usize; 3];
+    let mut n_neg = 0usize;
+    let mut n_pos = 0usize;
+    for i in 0..3 {
+        if phis[i] < 0.0 {
+            neg[n_neg] = i;
+            n_neg += 1;
+        } else {
+            pos[n_pos] = i;
+            n_pos += 1;
+        }
+    }
+    if n_neg == 3 {
+        return ([pts, [[0.0; 3]; 3]], 1);
+    }
+    if n_neg == 0 {
+        return ([[[0.0; 3]; 3]; 2], 0);
+    }
+    let bisect_edge = |i_neg: usize, i_pos: usize| -> [f64; 3] {
+        if phis[i_pos] <= 0.0 {
+            return pts[i_pos];
+        }
+        let p0 = pts[i_neg];
+        let d = sub3(pts[i_pos], p0);
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if sdf.eval(add3(p0, scale3(d, mid))) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        add3(p0, scale3(d, 0.5 * (lo + hi)))
+    };
+    if n_neg == 1 {
+        let i0 = neg[0];
+        let i1 = (i0 + 1) % 3;
+        let i2 = (i0 + 2) % 3;
+        ([[pts[i0], bisect_edge(i0, i1), bisect_edge(i0, i2)], [[0.0; 3]; 3]], 1)
+    } else {
+        let i0 = pos[0];
+        let i1 = (i0 + 1) % 3;
+        let i2 = (i0 + 2) % 3;
+        let p1 = bisect_edge(i1, i0);
+        let p2 = bisect_edge(i2, i0);
+        ([[pts[i1], pts[i2], p2], [pts[i1], p2, p1]], 2)
+    }
+}
+
 #[inline]
 fn eval_leaf_with_phis(v_s: [[f64; 3]; 3], phis: [f64; 3], phi_c: f64, r_tri: f64, ctx: &PassCtx<'_>, acc: &mut Accum) {
     if phis[0] < 0.0 && phis[1] < 0.0 && phis[2] < 0.0 {
         process_leaf_sdf(v_s[0], v_s[1], v_s[2], ctx, acc);
     } else if phis[0] < 0.0 || phis[1] < 0.0 || phis[2] < 0.0 {
-        let (sub_tris, n_sub) = clip_tri_halfspace(v_s, phis);
+        let (sub_tris, n_sub) = clip_tri_sdf_bisect(v_s, phis, ctx.sdf);
         for &st in &sub_tris[..n_sub] {
             process_leaf_sdf(st[0], st[1], st[2], ctx, acc);
         }
@@ -382,7 +438,7 @@ fn recurse_tri_known(
         if pa < 0.0 && pb < 0.0 && pc < 0.0 {
             process_leaf_sdf(a_s, b_s, c_s, ctx, acc);
         } else if pa < 0.0 || pb < 0.0 || pc < 0.0 {
-            let (sub_tris, n_sub) = clip_tri_halfspace([a_s, b_s, c_s], [pa, pb, pc]);
+            let (sub_tris, n_sub) = clip_tri_sdf_bisect([a_s, b_s, c_s], [pa, pb, pc], ctx.sdf);
             for &st in &sub_tris[..n_sub] {
                 process_leaf_sdf(st[0], st[1], st[2], ctx, acc);
             }

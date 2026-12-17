@@ -22,11 +22,9 @@
 use crate::fe::{ElemShape, Mesh};
 use crate::mag::MU0;
 use crate::mag::biotsavart::BiotSavartField;
+use crate::mag::linalg::SparseRealCache;
 use crate::mag::materials::MagMaterial;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Mat, Side};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -657,141 +655,274 @@ fn compute_two_potential_jump(
     Ok((psi, max_loop_res))
 }
 
-/// Solve 3D nonlinear magnetostatic scalar potential problem on `Tet4` or `Tet10` mesh.
-pub fn solve_scalar_3d(
-    mesh: &Mesh,
-    materials: &[MagMaterial],
-    cfg: &ScalarSolveConfig<'_>,
-) -> Result<ScalarResult, String> {
-    let is_tet10 = match mesh.shape {
-        ElemShape::Tet4 => false,
-        ElemShape::Tet10 => true,
-        other => {
-            return Err(format!("fem3d_scalar supports Tet4 and Tet10 meshes, got {other:?}"));
-        }
-    };
-    if mesh.elems.is_empty() || mesh.nodes.is_empty() {
-        return Err("empty mesh passed to solve_scalar_3d".into());
+#[inline]
+fn mix_scalar_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27)
+}
+
+struct ScalarLinearBasis {
+    phi_pm: Vec<f64>,
+    phi_unit: Vec<Vec<f64>>,
+}
+
+struct ScalarWindingCache {
+    prep_key: u64,
+    unit_sources: Vec<Option<BiotSavartField>>,
+    /// Per-winding `H_s` at each element's Gauss points for unit current (`I_w = 1 A`).
+    hs_unit: Vec<Vec<Vec<[f64; 3]>>>,
+    /// Per-winding two-potential interface jump maps and element tables (when `TwoPotential` is
+    /// active and every individual unit winding satisfies loop-closure).
+    psi_valid: bool,
+    psi_unit_map: Vec<HashMap<usize, f64>>,
+    psi_unit_elem: Vec<Vec<Vec<f64>>>,
+    loop_res_unit: Vec<f64>,
+    /// Pre-solved linear unit-current superposition potentials (`phi_pm` + one `phi_unit[w]` per
+    /// winding) for $O(N)$ evaluation on subsequent steps when all materials are linear.
+    linear_basis: Option<ScalarLinearBasis>,
+}
+
+/// Reusable per-domain cache for repeated 3D scalar-potential magnetostatic solves across steps:
+/// caches `Tet4`/`Tet10` element shape gradients & volumes, Gauss coordinates, free-DOF mapping,
+/// CSC pattern, symbolic/numeric Cholesky/LU factor, warm-start potential, per-winding unit
+/// Biot–Savart fields, and (for linear iron) unit-current superposition potentials.
+#[derive(Default)]
+pub struct ScalarStaticCache {
+    prep_key: u64,
+    is_tet10: bool,
+    n_nodes: usize,
+    n_elems: usize,
+    n_en: usize,
+    total_qps: usize,
+    need_hs: bool,
+    elems_cache: Vec<ElemCache>,
+    is_total_elem: Vec<bool>,
+    q_pts_coords: Vec<[f64; 3]>,
+    free_map: Vec<Option<usize>>,
+    dir_val: Vec<f64>,
+    n_free: usize,
+    all_linear: bool,
+    has_pm_or_nonzero_dir: bool,
+    sparse_cache: SparseRealCache,
+    last_phi: Vec<f64>,
+    winding_cache: Option<ScalarWindingCache>,
+}
+
+impl ScalarStaticCache {
+    pub fn invalidate(&mut self) {
+        self.prep_key = 0;
+        self.elems_cache.clear();
+        self.is_total_elem.clear();
+        self.q_pts_coords.clear();
+        self.free_map.clear();
+        self.dir_val.clear();
+        self.n_free = 0;
+        self.all_linear = false;
+        self.has_pm_or_nonzero_dir = false;
+        self.sparse_cache.invalidate();
+        self.last_phi.clear();
+        self.winding_cache = None;
     }
-    if materials.is_empty() {
-        return Err("materials slice must not be empty".into());
-    }
 
-    let n_nodes = mesh.nodes.len();
-    let n_elems = mesh.elems.len();
-    let n_en = if is_tet10 { 10 } else { 4 };
-    let n_qp = if is_tet10 { 14 } else { 4 };
-
-    // 1. Precompute element shapes, gradients, volumes, and material specs.
-    let mut elems_cache = Vec::with_capacity(n_elems);
-    let mut is_total_elem = vec![false; n_elems];
-    let mut total_qps = 0usize;
-    let mut q_pts_coords: Vec<[f64; 3]> = Vec::new();
-    let mut need_hs = false;
-
-    for ei in 0..n_elems {
-        let e = &mesh.elems[ei];
-        if e.len() < n_en {
-            return Err(format!("element {ei} has {} nodes, expected {n_en}", e.len()));
-        }
-        let reg = mesh.elem_region_of(ei);
-        let spec = cfg.regions.get(reg as usize).or_else(|| cfg.regions.first()).copied().unwrap_or_default();
-        if spec.material_idx >= materials.len() {
-            return Err(format!(
-                "region {reg} references material index {} out of {}",
-                spec.material_idx,
-                materials.len()
-            ));
-        }
-        let mat = &materials[spec.material_idx];
-        let use_total = match cfg.formulation {
-            ScalarFormulation::TotalPhiM => true,
-            ScalarFormulation::ReducedPhiR => false,
-            ScalarFormulation::TwoPotential => spec.use_total_potential,
+    fn compute_prep_key(mesh: &Mesh, materials: &[MagMaterial], cfg: &ScalarSolveConfig<'_>) -> u64 {
+        let mut h = mix_scalar_u64(mesh.nodes.len() as u64, mesh.elems.len() as u64);
+        h = mix_scalar_u64(h, mesh.nodes.as_ptr() as usize as u64);
+        h = mix_scalar_u64(h, mesh.elems.as_ptr() as usize as u64);
+        let ftag = match cfg.formulation {
+            ScalarFormulation::TotalPhiM => 0u64,
+            ScalarFormulation::ReducedPhiR => 1u64,
+            ScalarFormulation::TwoPotential => 2u64,
         };
-        is_total_elem[ei] = use_total;
-        if !use_total {
-            need_hs = true;
-        }
-
-        let enodes: Vec<usize> = e[..n_en].iter().map(|&k| k as usize).collect();
-        let mut centroid = [0.0; 3];
-        for &ni in &enodes[..4] {
-            centroid = add3(centroid, mesh.nodes[ni]);
-        }
-        centroid = scale3(centroid, 0.25);
-
-        let br_vec = if let Some(pm) = &mat.pm {
-            let br_mag = pm.br(spec.temp_c);
-            let raw_dir = if let Some(f) = cfg.pm_dir_fn { f(reg, centroid) } else { spec.pm_dir };
-            scale3(unit_or_zero3(raw_dir), br_mag)
-        } else {
-            [0.0; 3]
-        };
-
-        let mut q_g = Vec::with_capacity(n_qp);
-        let mut q_dv = Vec::with_capacity(n_qp);
-        let mut vol = 0.0;
-
-        if !is_tet10 {
-            let xe: [[f64; 3]; 4] = std::array::from_fn(|k| mesh.nodes[enodes[k]]);
-            let (g4, v) = tet4_grad_vol(xe)?;
-            vol = v;
-            for (&lam, &w) in QUAD4_PTS.iter().zip(QUAD4_WTS.iter()) {
-                let mut xq = [0.0; 3];
-                for k in 0..4 {
-                    xq = add3(xq, scale3(xe[k], lam[k]));
-                }
-                q_g.push(g4.to_vec());
-                q_dv.push(w * v);
-                if !use_total {
-                    q_pts_coords.push(xq);
-                }
-            }
-        } else {
-            let xe: [[f64; 3]; 10] = std::array::from_fn(|k| mesh.nodes[enodes[k]]);
-            for (&lam, &w) in QUAD14_PTS.iter().zip(QUAD14_WTS.iter()) {
-                let (_n10, g10, xq, det_j) = tet10_physical(&xe, lam)?;
-                let dv = (w / 6.0) * det_j;
-                vol += dv;
-                q_g.push(g10.to_vec());
-                q_dv.push(dv);
-                if !use_total {
-                    q_pts_coords.push(xq);
-                }
+        h = mix_scalar_u64(h, ftag);
+        h = mix_scalar_u64(h, cfg.ground_unpinned_components as u64);
+        h = mix_scalar_u64(h, cfg.two_potential_loop_tol.to_bits());
+        h = mix_scalar_u64(h, cfg.regions.len() as u64);
+        for spec in cfg.regions {
+            h = mix_scalar_u64(h, spec.material_idx as u64);
+            h = mix_scalar_u64(h, spec.temp_c.to_bits());
+            h = mix_scalar_u64(h, spec.use_total_potential as u64);
+            for v in spec.pm_dir {
+                h = mix_scalar_u64(h, v.to_bits());
             }
         }
-        total_qps += n_qp;
-        elems_cache.push(ElemCache {
-            nodes: enodes,
-            n_pts: n_qp,
-            q_g,
-            q_dv,
-            vol,
-            mat_idx: spec.material_idx,
-            br_vec,
-            use_total,
-        });
+        h = mix_scalar_u64(h, materials.len() as u64);
+        for mat in materials {
+            h = mix_scalar_u64(h, mat.bh.is_linear() as u64);
+            h = mix_scalar_u64(h, mat.bh.eval_mu_dmu(0.0).0.to_bits());
+            h = mix_scalar_u64(h, mat.k_stack.to_bits());
+            h = mix_scalar_u64(h, mat.pm.is_some() as u64);
+        }
+        h = mix_scalar_u64(h, cfg.dirichlet.len() as u64);
+        for bc in cfg.dirichlet {
+            h = mix_scalar_u64(h, bc.node as u64);
+            h = mix_scalar_u64(h, bc.value.to_bits());
+        }
+        h
     }
 
-    // 2. Evaluate H_s at all reduced-potential Gauss points.
-    let mut hs_per_elem: Vec<Vec<[f64; 3]>> = Vec::with_capacity(n_elems);
-    if let Some(hs_ovr) = cfg.hs_gauss_override {
-        if hs_ovr.len() != total_qps {
-            return Err(format!(
-                "hs_gauss_override length {} does not match total quadrature points {total_qps}",
-                hs_ovr.len()
-            ));
+    fn ensure_prepared(
+        &mut self,
+        mesh: &Mesh,
+        materials: &[MagMaterial],
+        cfg: &ScalarSolveConfig<'_>,
+    ) -> Result<u64, String> {
+        let is_tet10 = match mesh.shape {
+            ElemShape::Tet4 => false,
+            ElemShape::Tet10 => true,
+            other => {
+                return Err(format!("fem3d_scalar supports Tet4 and Tet10 meshes, got {other:?}"));
+            }
+        };
+        if mesh.elems.is_empty() || mesh.nodes.is_empty() {
+            return Err("empty mesh passed to solve_scalar_3d".into());
         }
-        let mut cursor = 0usize;
-        for ec in &elems_cache {
-            hs_per_elem.push(hs_ovr[cursor..cursor + ec.n_pts].to_vec());
-            cursor += ec.n_pts;
+        if materials.is_empty() {
+            return Err("materials slice must not be empty".into());
         }
-    } else if need_hs && let Some(src) = cfg.source {
-        let hs_flat = src.eval_batch(&q_pts_coords);
+
+        let key = Self::compute_prep_key(mesh, materials, cfg);
+        let n_nodes = mesh.nodes.len();
+        let n_elems = mesh.elems.len();
+        if cfg.pm_dir_fn.is_none()
+            && self.prep_key == key
+            && self.n_nodes == n_nodes
+            && self.n_elems == n_elems
+            && !self.elems_cache.is_empty()
+        {
+            return Ok(key);
+        }
+
+        let n_en = if is_tet10 { 10 } else { 4 };
+        let n_qp = if is_tet10 { 14 } else { 4 };
+        let mut elems_cache = Vec::with_capacity(n_elems);
+        let mut is_total_elem = vec![false; n_elems];
+        let mut total_qps = 0usize;
+        let mut q_pts_coords: Vec<[f64; 3]> = Vec::new();
+        let mut need_hs = false;
+
+        for ei in 0..n_elems {
+            let e = &mesh.elems[ei];
+            if e.len() < n_en {
+                return Err(format!("element {ei} has {} nodes, expected {n_en}", e.len()));
+            }
+            let reg = mesh.elem_region_of(ei);
+            let spec = cfg.regions.get(reg as usize).or_else(|| cfg.regions.first()).copied().unwrap_or_default();
+            if spec.material_idx >= materials.len() {
+                return Err(format!(
+                    "region {reg} references material index {} out of {}",
+                    spec.material_idx,
+                    materials.len()
+                ));
+            }
+            let mat = &materials[spec.material_idx];
+            let use_total = match cfg.formulation {
+                ScalarFormulation::TotalPhiM => true,
+                ScalarFormulation::ReducedPhiR => false,
+                ScalarFormulation::TwoPotential => spec.use_total_potential,
+            };
+            is_total_elem[ei] = use_total;
+            if !use_total {
+                need_hs = true;
+            }
+
+            let enodes: Vec<usize> = e[..n_en].iter().map(|&k| k as usize).collect();
+            let mut centroid = [0.0; 3];
+            for &ni in &enodes[..4] {
+                centroid = add3(centroid, mesh.nodes[ni]);
+            }
+            centroid = scale3(centroid, 0.25);
+
+            let br_vec = if let Some(pm) = &mat.pm {
+                let br_mag = pm.br(spec.temp_c);
+                let raw_dir = if let Some(f) = cfg.pm_dir_fn { f(reg, centroid) } else { spec.pm_dir };
+                scale3(unit_or_zero3(raw_dir), br_mag)
+            } else {
+                [0.0; 3]
+            };
+
+            let mut q_g = Vec::with_capacity(n_qp);
+            let mut q_dv = Vec::with_capacity(n_qp);
+            let mut vol = 0.0;
+
+            if !is_tet10 {
+                let xe: [[f64; 3]; 4] = std::array::from_fn(|k| mesh.nodes[enodes[k]]);
+                let (g4, v) = tet4_grad_vol(xe)?;
+                vol = v;
+                for (&lam, &w) in QUAD4_PTS.iter().zip(QUAD4_WTS.iter()) {
+                    let mut xq = [0.0; 3];
+                    for k in 0..4 {
+                        xq = add3(xq, scale3(xe[k], lam[k]));
+                    }
+                    q_g.push(g4.to_vec());
+                    q_dv.push(w * v);
+                    if !use_total {
+                        q_pts_coords.push(xq);
+                    }
+                }
+            } else {
+                let xe: [[f64; 3]; 10] = std::array::from_fn(|k| mesh.nodes[enodes[k]]);
+                for (&lam, &w) in QUAD14_PTS.iter().zip(QUAD14_WTS.iter()) {
+                    let (_n10, g10, xq, det_j) = tet10_physical(&xe, lam)?;
+                    let dv = (w / 6.0) * det_j;
+                    vol += dv;
+                    q_g.push(g10.to_vec());
+                    q_dv.push(dv);
+                    if !use_total {
+                        q_pts_coords.push(xq);
+                    }
+                }
+            }
+            total_qps += n_qp;
+            elems_cache.push(ElemCache {
+                nodes: enodes,
+                n_pts: n_qp,
+                q_g,
+                q_dv,
+                vol,
+                mat_idx: spec.material_idx,
+                br_vec,
+                use_total,
+            });
+        }
+
+        let (free_map, _is_dir, dir_val, n_free) =
+            build_free_map(n_nodes, &mesh.elems, cfg.dirichlet, cfg.ground_unpinned_components)?;
+        let all_linear = elems_cache.iter().all(|ec| materials[ec.mat_idx].bh.is_linear());
+        let has_pm = elems_cache.iter().any(|ec| dot3(ec.br_vec, ec.br_vec) > 0.0);
+        let has_dir = dir_val.iter().any(|&v| v != 0.0);
+
+        self.prep_key = key;
+        self.is_tet10 = is_tet10;
+        self.n_nodes = n_nodes;
+        self.n_elems = n_elems;
+        self.n_en = n_en;
+        self.total_qps = total_qps;
+        self.need_hs = need_hs;
+        self.elems_cache = elems_cache;
+        self.is_total_elem = is_total_elem;
+        self.q_pts_coords = q_pts_coords;
+        self.free_map = free_map;
+        self.dir_val = dir_val;
+        self.n_free = n_free;
+        self.all_linear = all_linear;
+        self.has_pm_or_nonzero_dir = has_pm || has_dir;
+        self.sparse_cache.invalidate();
+        self.last_phi.clear();
+        self.winding_cache = None;
+        Ok(key)
+    }
+}
+
+fn eval_hs_for_source(
+    elems_cache: &[ElemCache],
+    q_pts_coords: &[[f64; 3]],
+    need_hs: bool,
+    src: Option<&BiotSavartField>,
+) -> Vec<Vec<[f64; 3]>> {
+    let mut hs_per_elem: Vec<Vec<[f64; 3]>> = Vec::with_capacity(elems_cache.len());
+    if need_hs && let Some(s) = src {
+        let hs_flat = s.eval_batch(q_pts_coords);
         let mut cursor = 0usize;
-        for ec in &elems_cache {
+        for ec in elems_cache {
             if ec.use_total {
                 hs_per_elem.push(vec![[0.0; 3]; ec.n_pts]);
             } else {
@@ -800,18 +931,15 @@ pub fn solve_scalar_3d(
             }
         }
     } else {
-        for ec in &elems_cache {
+        for ec in elems_cache {
             hs_per_elem.push(vec![[0.0; 3]; ec.n_pts]);
         }
     }
+    hs_per_elem
+}
 
-    // 3. Two-potential interface jump psi (if active).
-    let (psi_map, loop_res) = if cfg.formulation == ScalarFormulation::TwoPotential {
-        compute_two_potential_jump(mesh, &is_total_elem, cfg.source, is_tet10, cfg.two_potential_loop_tol)?
-    } else {
-        (HashMap::new(), 0.0)
-    };
-    let elem_psi: Vec<Vec<f64>> = elems_cache
+fn build_elem_psi_table(elems_cache: &[ElemCache], psi_map: &HashMap<usize, f64>) -> Vec<Vec<f64>> {
+    elems_cache
         .iter()
         .map(|ec| {
             if ec.use_total && !psi_map.is_empty() {
@@ -820,261 +948,23 @@ pub fn solve_scalar_3d(
                 vec![0.0; ec.nodes.len()]
             }
         })
-        .collect();
+        .collect()
+}
 
-    // 4. Free DOF mapping, Dirichlet imposition, and Neumann loads.
-    let (free_map, _is_dir, dir_val, n_free) =
-        build_free_map(n_nodes, &mesh.elems, cfg.dirichlet, cfg.ground_unpinned_components)?;
-    let neumann_load = assemble_neumann_loads(mesh, cfg.neumann, is_tet10)?;
-    let mut phi = dir_val;
-
-    // 5. Residual + co-energy functional + optional tangent evaluation helper.
-    let assemble =
-        |phi_cur: &[f64], with_tangent: bool| -> Result<(Vec<f64>, f64, Option<SparseColMat<usize, f64>>), String> {
-            let mut r_free = vec![0.0; n_free];
-            for (i, fi) in free_map.iter().enumerate() {
-                if let Some(d) = *fi {
-                    r_free[d] += neumann_load[i];
-                }
-            }
-            // Compute element residuals, co-energy, and local tangents in parallel when large.
-            struct ElemOut {
-                re: Vec<f64>,
-                ke: Vec<f64>,
-                pi_e: f64,
-            }
-            let eval_elem = |ei: usize| -> ElemOut {
-                let ec = &elems_cache[ei];
-                let mat = &materials[ec.mat_idx];
-                let m = ec.nodes.len();
-                let mut pe = vec![0.0; m];
-                for (a, &ni) in ec.nodes.iter().enumerate() {
-                    pe[a] = phi_cur[ni] - elem_psi[ei][a];
-                }
-                let mut re = vec![0.0; m];
-                let mut ke = if with_tangent { vec![0.0; m * m] } else { Vec::new() };
-                let mut pi_e = 0.0;
-                for qp in 0..ec.n_pts {
-                    let g = &ec.q_g[qp];
-                    let dv = ec.q_dv[qp];
-                    let mut grad_p = [0.0; 3];
-                    for a in 0..m {
-                        for d in 0..3 {
-                            grad_p[d] += pe[a] * g[a][d];
-                        }
-                    }
-                    let hs = hs_per_elem[ei][qp];
-                    let h_vec = sub3(hs, grad_p);
-                    let h2 = dot3(h_vec, h_vec);
-                    let (mu, dmu, _, co) = eval_mat_mu(mat, h2);
-                    pi_e += dv * (co + dot3(ec.br_vec, h_vec));
-                    // Residual: int [ mu * (grad_phi - H_s) - B_r ] . grad N_a dV
-                    let flux = sub3(scale3(h_vec, -mu), ec.br_vec);
-                    for a in 0..m {
-                        re[a] += dv * dot3(flux, g[a]);
-                    }
-                    if with_tangent {
-                        // D_T = mu * I + 2 * dmu * H H^T
-                        let d_b_dh = mu + 2.0 * h2 * dmu;
-                        let dmu_eff = if d_b_dh < 0.1 * MU0 { (0.1 * MU0 - mu) / (2.0 * h2.max(1e-30)) } else { dmu };
-                        let dt = [
-                            [
-                                mu + 2.0 * dmu_eff * h_vec[0] * h_vec[0],
-                                2.0 * dmu_eff * h_vec[0] * h_vec[1],
-                                2.0 * dmu_eff * h_vec[0] * h_vec[2],
-                            ],
-                            [
-                                2.0 * dmu_eff * h_vec[1] * h_vec[0],
-                                mu + 2.0 * dmu_eff * h_vec[1] * h_vec[1],
-                                2.0 * dmu_eff * h_vec[1] * h_vec[2],
-                            ],
-                            [
-                                2.0 * dmu_eff * h_vec[2] * h_vec[0],
-                                2.0 * dmu_eff * h_vec[2] * h_vec[1],
-                                mu + 2.0 * dmu_eff * h_vec[2] * h_vec[2],
-                            ],
-                        ];
-                        for a in 0..m {
-                            let ga = g[a];
-                            let dga = [
-                                dt[0][0] * ga[0] + dt[0][1] * ga[1] + dt[0][2] * ga[2],
-                                dt[1][0] * ga[0] + dt[1][1] * ga[1] + dt[1][2] * ga[2],
-                                dt[2][0] * ga[0] + dt[2][1] * ga[1] + dt[2][2] * ga[2],
-                            ];
-                            for b in a..m {
-                                let val = dv * dot3(dga, g[b]);
-                                ke[a * m + b] += val;
-                                if a != b {
-                                    ke[b * m + a] += val;
-                                }
-                            }
-                        }
-                    }
-                }
-                ElemOut { re, ke, pi_e }
-            };
-
-            let outs: Vec<ElemOut> = if n_elems >= 256 {
-                crate::run::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_elem).collect())
-            } else {
-                (0..n_elems).map(eval_elem).collect()
-            };
-
-            let mut pi_val = 0.0;
-            for (i, fi) in free_map.iter().enumerate() {
-                if fi.is_some() {
-                    pi_val += neumann_load[i] * phi_cur[i];
-                }
-            }
-            let mut trips = if with_tangent { Vec::with_capacity(n_elems * n_en * n_en) } else { Vec::new() };
-            for (ei, out) in outs.iter().enumerate() {
-                pi_val += out.pi_e;
-                let ec = &elems_cache[ei];
-                let m = ec.nodes.len();
-                for (a, &ni) in ec.nodes.iter().enumerate() {
-                    if let Some(di) = free_map[ni] {
-                        r_free[di] += out.re[a];
-                        if with_tangent {
-                            for (b, &nj) in ec.nodes.iter().enumerate() {
-                                if let Some(dj) = free_map[nj] {
-                                    trips.push(Triplet::new(di, dj, out.ke[a * m + b]));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let k_mat = if with_tangent && n_free > 0 {
-                Some(
-                    SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &trips)
-                        .map_err(|e| format!("3D scalar tangent sparse assembly failed: {e:?}"))?,
-                )
-            } else {
-                None
-            };
-            Ok((r_free, pi_val, k_mat))
-        };
-
-    // 6. Newton–Raphson loop with cached symbolic factorization + Armijo line search.
-    let mut sym_llt: Option<SymbolicLlt<usize>> = None;
-    let mut sym_lu: Option<SymbolicLu<usize>> = None;
-    let mut r0_norm = 0.0;
-    let mut final_res_norm = 0.0;
-    let mut iters_done = 0usize;
-
-    if n_free > 0 {
-        for it in 0..cfg.max_newton_iters.max(1) {
-            let (r_free, pi_cur, k_opt) = assemble(&phi, true)?;
-            let r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if it == 0 {
-                r0_norm = r_norm.max(1e-30);
-            }
-            final_res_norm = r_norm;
-            if r_norm <= cfg.rel_tol * r0_norm + cfg.abs_tol {
-                iters_done = it;
-                break;
-            }
-            let k_mat = k_opt.unwrap();
-            let rhs = Mat::<f64>::from_fn(n_free, 1, |i, _| -r_free[i]);
-
-            // Solve K_T * delta = -r via sparse LL^T (with cached symbolic pattern), falling back to LU.
-            let sol_mat = if n_free >= AMG_MIN_FREE {
-                // Large meshes: CG + smoothed-aggregation AMG on the (symmetric) tangent K_T.
-                let a = crate::pde::CsrMatrix::<f64>::from_faer(&k_mat);
-                let b: Vec<f64> = r_free.iter().map(|v| -v).collect();
-                let mut x = vec![0.0; n_free];
-                let ls = crate::pde::LinearSolverConfig::default().with_tolerance(1e-10, 500);
-                let st = crate::pde::linsolve::solve(&a, &b, &mut x, &ls)?;
-                if !st.converged {
-                    return Err(format!("scalar potential CG+AMG: {:?} after {} iterations", st.reason, st.iterations));
-                }
-                Mat::<f64>::from_fn(n_free, 1, |i, _| x[i])
-            } else {
-                if sym_llt.is_none() {
-                    if let Ok(s) = SymbolicLlt::try_new(k_mat.symbolic(), Side::Lower) {
-                        sym_llt = Some(s);
-                    }
-                }
-                if let Some(s) = &sym_llt {
-                    match Llt::try_new_with_symbolic(s.clone(), k_mat.as_ref(), Side::Lower) {
-                        Ok(llt) => Solve::solve(&llt, &rhs),
-                        Err(_) => {
-                            if sym_lu.is_none() {
-                                sym_lu = Some(
-                                    SymbolicLu::try_new(k_mat.symbolic())
-                                        .map_err(|e| format!("scalar symbolic LU failed: {e:?}"))?,
-                                );
-                            }
-                            let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().clone(), k_mat.as_ref())
-                                .map_err(|e| format!("scalar LU failed: {e:?}"))?;
-                            Solve::solve(&lu, &rhs)
-                        }
-                    }
-                } else {
-                    if sym_lu.is_none() {
-                        sym_lu = Some(
-                            SymbolicLu::try_new(k_mat.symbolic())
-                                .map_err(|e| format!("scalar symbolic LU failed: {e:?}"))?,
-                        );
-                    }
-                    let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().clone(), k_mat.as_ref())
-                        .map_err(|e| format!("scalar LU failed: {e:?}"))?;
-                    Solve::solve(&lu, &rhs)
-                }
-            };
-
-            let mut dphi_full = vec![0.0; n_nodes];
-            let mut slope = 0.0;
-            let mut dnorm2 = 0.0;
-            for (ni, fi) in free_map.iter().enumerate() {
-                if let Some(d) = *fi {
-                    let v = sol_mat[(d, 0)];
-                    dphi_full[ni] = v;
-                    slope += r_free[d] * v;
-                    dnorm2 += v * v;
-                }
-            }
-            let phi_norm = phi.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let dnorm = dnorm2.sqrt();
-
-            // Armijo backtracking on co-energy functional Pi(phi).
-            // Guard against float noise plateau when already within 1e-13 of stationary value.
-            let mut alpha = 1.0;
-            let mut phi_next = phi.clone();
-            let near_plateau = slope.abs() <= 1e-13 * (pi_cur.abs() + 1e-30);
-            if !near_plateau {
-                for _ in 0..16 {
-                    for i in 0..n_nodes {
-                        phi_next[i] = phi[i] + alpha * dphi_full[i];
-                    }
-                    let (r_t, pi_t, _) = assemble(&phi_next, false)?;
-                    let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    if pi_t <= pi_cur + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
-                        break;
-                    }
-                    alpha *= 0.5;
-                }
-            } else {
-                for i in 0..n_nodes {
-                    phi_next[i] = phi[i] + dphi_full[i];
-                }
-            }
-            phi = phi_next;
-            iters_done = it + 1;
-
-            if dnorm <= cfg.rel_tol * (phi_norm + 1e-15) {
-                let (r_check, _, _) = assemble(&phi, false)?;
-                final_res_norm = r_check.iter().map(|v| v * v).sum::<f64>().sqrt();
-                break;
-            }
-            if it + 1 == cfg.max_newton_iters {
-                let (r_check, _, _) = assemble(&phi, false)?;
-                final_res_norm = r_check.iter().map(|v| v * v).sum::<f64>().sqrt();
-            }
-        }
-    }
-
-    // 7. Recover element & nodal H, B, energy, and co-energy.
+#[allow(clippy::too_many_arguments)]
+fn postprocess_scalar_3d(
+    elems_cache: &[ElemCache],
+    materials: &[MagMaterial],
+    n_nodes: usize,
+    phi: Vec<f64>,
+    hs_per_elem: &[Vec<[f64; 3]>],
+    elem_psi: &[Vec<f64>],
+    psi_map: HashMap<usize, f64>,
+    iters_done: usize,
+    final_res_norm: f64,
+    loop_res: f64,
+) -> ScalarResult {
+    let n_elems = elems_cache.len();
     let mut elem_h = Vec::with_capacity(n_elems);
     let mut elem_b = Vec::with_capacity(n_elems);
     let mut node_h_acc = vec![[0.0; 3]; n_nodes];
@@ -1136,7 +1026,7 @@ pub fn solve_scalar_3d(
     let mut interface_psi: Vec<(u32, f64)> = psi_map.into_iter().map(|(k, v)| (k as u32, v)).collect();
     interface_psi.sort_unstable_by_key(|a| a.0);
 
-    Ok(ScalarResult {
+    ScalarResult {
         phi,
         interface_psi,
         elem_h,
@@ -1149,7 +1039,677 @@ pub fn solve_scalar_3d(
         newton_iters: iters_done,
         residual_norm: final_res_norm,
         interface_loop_residual: loop_res,
-    })
+    }
+}
+
+/// Core cached Newton/linear solve using prepared element caches and sparse factorization cache.
+#[allow(clippy::too_many_arguments)]
+fn solve_scalar_3d_core(
+    prep_key: u64,
+    elems_cache: &[ElemCache],
+    materials: &[MagMaterial],
+    free_map: &[Option<usize>],
+    dir_val: &[f64],
+    n_nodes: usize,
+    n_en: usize,
+    n_free: usize,
+    all_linear: bool,
+    hs_per_elem: &[Vec<[f64; 3]>],
+    elem_psi: &[Vec<f64>],
+    neumann_load: &[f64],
+    cfg: &ScalarSolveConfig<'_>,
+    sparse_cache: &mut SparseRealCache,
+    last_phi: &mut Vec<f64>,
+    use_warm_start: bool,
+    include_br: bool,
+) -> Result<(Vec<f64>, usize, f64), String> {
+    let n_elems = elems_cache.len();
+    let mut phi = dir_val.to_vec();
+    let mut warm_started = false;
+    if use_warm_start && !all_linear && last_phi.len() == n_nodes {
+        phi.copy_from_slice(last_phi);
+        for (i, fi) in free_map.iter().enumerate() {
+            if fi.is_none() {
+                phi[i] = dir_val[i];
+            }
+        }
+        warm_started = true;
+    }
+
+    let assemble = |phi_cur: &[f64], with_tangent: bool| -> (Vec<f64>, f64, Vec<(usize, usize, f64)>) {
+        let mut r_free = vec![0.0; n_free];
+        for (i, fi) in free_map.iter().enumerate() {
+            if let Some(d) = *fi {
+                r_free[d] += neumann_load[i];
+            }
+        }
+        struct ElemOut {
+            re: Vec<f64>,
+            ke: Vec<f64>,
+            pi_e: f64,
+        }
+        let eval_elem = |ei: usize| -> ElemOut {
+            let ec = &elems_cache[ei];
+            let mat = &materials[ec.mat_idx];
+            let br_vec = if include_br { ec.br_vec } else { [0.0; 3] };
+            let m = ec.nodes.len();
+            let mut pe = vec![0.0; m];
+            for (a, &ni) in ec.nodes.iter().enumerate() {
+                pe[a] = phi_cur[ni] - elem_psi[ei][a];
+            }
+            let mut re = vec![0.0; m];
+            let mut ke = if with_tangent { vec![0.0; m * m] } else { Vec::new() };
+            let mut pi_e = 0.0;
+            for qp in 0..ec.n_pts {
+                let g = &ec.q_g[qp];
+                let dv = ec.q_dv[qp];
+                let mut grad_p = [0.0; 3];
+                for a in 0..m {
+                    for d in 0..3 {
+                        grad_p[d] += pe[a] * g[a][d];
+                    }
+                }
+                let hs = hs_per_elem[ei][qp];
+                let h_vec = sub3(hs, grad_p);
+                let h2 = dot3(h_vec, h_vec);
+                let (mu, dmu, _, co) = eval_mat_mu(mat, h2);
+                pi_e += dv * (co + dot3(br_vec, h_vec));
+                let flux = sub3(scale3(h_vec, -mu), br_vec);
+                for a in 0..m {
+                    re[a] += dv * dot3(flux, g[a]);
+                }
+                if with_tangent {
+                    let d_b_dh = mu + 2.0 * h2 * dmu;
+                    let dmu_eff = if d_b_dh < 0.1 * MU0 { (0.1 * MU0 - mu) / (2.0 * h2.max(1e-30)) } else { dmu };
+                    let dt = [
+                        [
+                            mu + 2.0 * dmu_eff * h_vec[0] * h_vec[0],
+                            2.0 * dmu_eff * h_vec[0] * h_vec[1],
+                            2.0 * dmu_eff * h_vec[0] * h_vec[2],
+                        ],
+                        [
+                            2.0 * dmu_eff * h_vec[1] * h_vec[0],
+                            mu + 2.0 * dmu_eff * h_vec[1] * h_vec[1],
+                            2.0 * dmu_eff * h_vec[1] * h_vec[2],
+                        ],
+                        [
+                            2.0 * dmu_eff * h_vec[2] * h_vec[0],
+                            2.0 * dmu_eff * h_vec[2] * h_vec[1],
+                            mu + 2.0 * dmu_eff * h_vec[2] * h_vec[2],
+                        ],
+                    ];
+                    for a in 0..m {
+                        let ga = g[a];
+                        let dga = [
+                            dt[0][0] * ga[0] + dt[0][1] * ga[1] + dt[0][2] * ga[2],
+                            dt[1][0] * ga[0] + dt[1][1] * ga[1] + dt[1][2] * ga[2],
+                            dt[2][0] * ga[0] + dt[2][1] * ga[1] + dt[2][2] * ga[2],
+                        ];
+                        for b in a..m {
+                            let val = dv * dot3(dga, g[b]);
+                            ke[a * m + b] += val;
+                            if a != b {
+                                ke[b * m + a] += val;
+                            }
+                        }
+                    }
+                }
+            }
+            ElemOut { re, ke, pi_e }
+        };
+
+        let outs: Vec<ElemOut> = if n_elems >= 256 {
+            crate::run::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_elem).collect())
+        } else {
+            (0..n_elems).map(eval_elem).collect()
+        };
+
+        let mut pi_val = 0.0;
+        for (i, fi) in free_map.iter().enumerate() {
+            if fi.is_some() {
+                pi_val += neumann_load[i] * phi_cur[i];
+            }
+        }
+        let mut trips = if with_tangent { Vec::with_capacity(n_elems * n_en * n_en) } else { Vec::new() };
+        for (ei, out) in outs.iter().enumerate() {
+            pi_val += out.pi_e;
+            let ec = &elems_cache[ei];
+            let m = ec.nodes.len();
+            for (a, &ni) in ec.nodes.iter().enumerate() {
+                if let Some(di) = free_map[ni] {
+                    r_free[di] += out.re[a];
+                    if with_tangent {
+                        for (b, &nj) in ec.nodes.iter().enumerate() {
+                            if let Some(dj) = free_map[nj] {
+                                trips.push((di, dj, out.ke[a * m + b]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (r_free, pi_val, trips)
+    };
+
+    let mut r0_norm = 0.0;
+    let mut final_res_norm = 0.0;
+    let mut iters_done = 0usize;
+
+    if n_free > 0 {
+        // Linear direct-solver fast path: factor once, reuse numeric factor for O(nnz(L)) backsolve.
+        if all_linear && n_free < AMG_MIN_FREE {
+            let (r_free, _, _) = assemble(&phi, false);
+            let r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+            r0_norm = r_norm.max(1e-30);
+            if r_norm <= cfg.rel_tol * r0_norm + cfg.abs_tol {
+                final_res_norm = r_norm;
+                return Ok((phi, 0, final_res_norm));
+            }
+            let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
+            let sol = if let Some(s) = sparse_cache.solve_cached_numeric_only(n_free, prep_key, prep_key, &neg_r) {
+                s
+            } else {
+                let (_, _, trips) = assemble(&phi, true);
+                sparse_cache.solve_and_cache(n_free, prep_key, &trips, &neg_r, true, prep_key)?
+            };
+            for (ni, fi) in free_map.iter().enumerate() {
+                if let Some(d) = *fi {
+                    phi[ni] += sol[d];
+                }
+            }
+            let (r_check, _, _) = assemble(&phi, false);
+            final_res_norm = r_check.iter().map(|v| v * v).sum::<f64>().sqrt();
+            iters_done = 1;
+            return Ok((phi, iters_done, final_res_norm));
+        }
+
+        // General / nonlinear Newton-Raphson with lazy tangent on it == 0, post-line-search
+        // residual reuse, and chord-Newton factor reuse when contraction stays rapid (< 0.3).
+        let (mut r_free, mut pi_cur, _) = assemble(&phi, false);
+        let mut r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+        r0_norm = r_norm.max(1e-30);
+        final_res_norm = r_norm;
+        let mut chord_ok = warm_started;
+        let mut chord_streak = 0usize;
+
+        for it in 0..cfg.max_newton_iters.max(1) {
+            let tol = cfg.rel_tol * r0_norm + cfg.abs_tol;
+            if r_norm <= tol {
+                iters_done = it;
+                break;
+            }
+            let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
+
+            // Attempt modified (chord) Newton step with cached numeric factor when allowed.
+            let mut accepted_chord = false;
+            if n_free < AMG_MIN_FREE
+                && chord_ok
+                && chord_streak < 8
+                && let Some(sol) = sparse_cache.solve_cached_numeric_only(n_free, prep_key, prep_key, &neg_r)
+            {
+                let mut slope = 0.0;
+                let mut dnorm2 = 0.0;
+                let mut phi_try = phi.clone();
+                for (ni, fi) in free_map.iter().enumerate() {
+                    if let Some(d) = *fi {
+                        let v = sol[d];
+                        phi_try[ni] += v;
+                        slope += r_free[d] * v;
+                        dnorm2 += v * v;
+                    }
+                }
+                if slope < 0.0 {
+                    let (r_t, pi_t, _) = assemble(&phi_try, false);
+                    let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if r_t_norm <= 0.3 * r_norm || r_t_norm <= tol {
+                        let phi_norm = phi.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        phi = phi_try;
+                        r_free = r_t;
+                        pi_cur = pi_t;
+                        r_norm = r_t_norm;
+                        final_res_norm = r_t_norm;
+                        iters_done = it + 1;
+                        chord_streak += 1;
+                        accepted_chord = true;
+                        if dnorm2.sqrt() <= cfg.rel_tol * (phi_norm + 1e-15) || r_norm <= tol {
+                            break;
+                        }
+                    }
+                }
+            }
+            if accepted_chord {
+                continue;
+            }
+
+            // Full tangent assembly + solve.
+            let (_, _, trips) = assemble(&phi, true);
+            let sol_vec = if n_free >= AMG_MIN_FREE {
+                let t_faer: Vec<Triplet<usize, usize, f64>> =
+                    trips.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect();
+                let k_mat = SparseColMat::<usize, f64>::try_new_from_triplets(n_free, n_free, &t_faer)
+                    .map_err(|e| format!("3D scalar tangent sparse assembly failed: {e:?}"))?;
+                let a = crate::pde::CsrMatrix::<f64>::from_faer(&k_mat);
+                let mut x = vec![0.0; n_free];
+                let ls = crate::pde::LinearSolverConfig::default().with_tolerance(1e-10, 500);
+                let st = crate::pde::linsolve::solve(&a, &neg_r, &mut x, &ls)?;
+                if !st.converged {
+                    return Err(format!("scalar potential CG+AMG: {:?} after {} iterations", st.reason, st.iterations));
+                }
+                x
+            } else {
+                sparse_cache.solve_and_cache(n_free, prep_key, &trips, &neg_r, true, prep_key)?
+            };
+
+            let mut dphi_full = vec![0.0; n_nodes];
+            let mut slope = 0.0;
+            let mut dnorm2 = 0.0;
+            for (ni, fi) in free_map.iter().enumerate() {
+                if let Some(d) = *fi {
+                    let v = sol_vec[d];
+                    dphi_full[ni] = v;
+                    slope += r_free[d] * v;
+                    dnorm2 += v * v;
+                }
+            }
+            let phi_norm = phi.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let dnorm = dnorm2.sqrt();
+
+            // Armijo backtracking on co-energy functional Pi(phi).
+            let mut alpha = 1.0;
+            let mut phi_next = phi.clone();
+            let mut next_r = Vec::new();
+            let mut next_pi = pi_cur;
+            let mut next_r_norm = r_norm;
+            let mut have_next_r = false;
+            let near_plateau = slope.abs() <= 1e-13 * (pi_cur.abs() + 1e-30);
+            if !near_plateau {
+                for _ in 0..16 {
+                    for i in 0..n_nodes {
+                        phi_next[i] = phi[i] + alpha * dphi_full[i];
+                    }
+                    let (r_t, pi_t, _) = assemble(&phi_next, false);
+                    let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    next_r = r_t;
+                    next_pi = pi_t;
+                    next_r_norm = r_t_norm;
+                    have_next_r = true;
+                    if pi_t <= pi_cur + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+            } else {
+                for i in 0..n_nodes {
+                    phi_next[i] = phi[i] + dphi_full[i];
+                }
+            }
+            let prev_r_norm = r_norm;
+            phi = phi_next;
+            iters_done = it + 1;
+            if have_next_r {
+                r_free = next_r;
+                pi_cur = next_pi;
+                r_norm = next_r_norm;
+            } else {
+                let (r_t, pi_t, _) = assemble(&phi, false);
+                r_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                r_free = r_t;
+                pi_cur = pi_t;
+            }
+            final_res_norm = r_norm;
+            chord_streak = 0;
+            chord_ok = n_free < AMG_MIN_FREE && alpha == 1.0 && r_norm <= 0.3 * prev_r_norm;
+
+            if dnorm <= cfg.rel_tol * (phi_norm + 1e-15) {
+                break;
+            }
+        }
+    }
+
+    if use_warm_start && !all_linear {
+        *last_phi = phi.clone();
+    }
+    Ok((phi, iters_done, final_res_norm))
+}
+
+/// Solve 3D nonlinear magnetostatic scalar potential problem on `Tet4` or `Tet10` mesh.
+pub fn solve_scalar_3d(
+    mesh: &Mesh,
+    materials: &[MagMaterial],
+    cfg: &ScalarSolveConfig<'_>,
+) -> Result<ScalarResult, String> {
+    let mut cache = ScalarStaticCache::default();
+    solve_scalar_3d_cached(mesh, materials, cfg, &mut cache)
+}
+
+/// Cached 3D magnetostatic scalar-potential solve reusing element operators, free-DOF map,
+/// CSC pattern, symbolic/numeric Cholesky/LU factorization, and warm-start potential across steps.
+pub fn solve_scalar_3d_cached(
+    mesh: &Mesh,
+    materials: &[MagMaterial],
+    cfg: &ScalarSolveConfig<'_>,
+    cache: &mut ScalarStaticCache,
+) -> Result<ScalarResult, String> {
+    let prep_key = cache.ensure_prepared(mesh, materials, cfg)?;
+
+    let hs_per_elem = if let Some(hs_ovr) = cfg.hs_gauss_override {
+        if hs_ovr.len() != cache.total_qps {
+            return Err(format!(
+                "hs_gauss_override length {} does not match total quadrature points {}",
+                hs_ovr.len(),
+                cache.total_qps
+            ));
+        }
+        let mut hs = Vec::with_capacity(cache.n_elems);
+        let mut cursor = 0usize;
+        for ec in &cache.elems_cache {
+            hs.push(hs_ovr[cursor..cursor + ec.n_pts].to_vec());
+            cursor += ec.n_pts;
+        }
+        hs
+    } else {
+        eval_hs_for_source(&cache.elems_cache, &cache.q_pts_coords, cache.need_hs, cfg.source)
+    };
+
+    let (psi_map, loop_res) = if cfg.formulation == ScalarFormulation::TwoPotential {
+        compute_two_potential_jump(mesh, &cache.is_total_elem, cfg.source, cache.is_tet10, cfg.two_potential_loop_tol)?
+    } else {
+        (HashMap::new(), 0.0)
+    };
+    let elem_psi = build_elem_psi_table(&cache.elems_cache, &psi_map);
+    let neumann_load = assemble_neumann_loads(mesh, cfg.neumann, cache.is_tet10)?;
+
+    let (phi, iters_done, final_res_norm) = solve_scalar_3d_core(
+        prep_key,
+        &cache.elems_cache,
+        materials,
+        &cache.free_map,
+        &cache.dir_val,
+        cache.n_nodes,
+        cache.n_en,
+        cache.n_free,
+        cache.all_linear,
+        &hs_per_elem,
+        &elem_psi,
+        &neumann_load,
+        cfg,
+        &mut cache.sparse_cache,
+        &mut cache.last_phi,
+        true,
+        true,
+    )?;
+
+    Ok(postprocess_scalar_3d(
+        &cache.elems_cache,
+        materials,
+        cache.n_nodes,
+        phi,
+        &hs_per_elem,
+        &elem_psi,
+        psi_map,
+        iters_done,
+        final_res_norm,
+        loop_res,
+    ))
+}
+
+/// Cached 3D magnetostatic scalar-potential solve parameterized by per-winding unit-current
+/// Biot–Savart fields (`I_w = 1 A`) and instantaneous winding currents `winding_currents` [A].
+///
+/// * Evaluates each winding's unit Biot–Savart field (`H_{s,w}`) and two-potential interface jump
+///   (`psi_w`) once and combines them linearly in $O(N)$ on subsequent steps.
+/// * When all materials are linear (`all_linear`, `n_free < AMG_MIN_FREE`, `neumann.is_empty()`),
+///   pre-solves one unit-current basis potential $\phi_w$ per winding (plus $\phi_{\text{PM}}$)
+///   using the cached factorization and evaluates subsequent steps by $O(N)$ linear superposition
+///   $\phi = \phi_{\text{PM}} + \sum_w I_w \phi_w$.
+pub fn solve_scalar_3d_with_windings_cached(
+    mesh: &Mesh,
+    materials: &[MagMaterial],
+    cfg: &ScalarSolveConfig<'_>,
+    unit_sources: &[Option<BiotSavartField>],
+    winding_currents: &[f64],
+    cache: &mut ScalarStaticCache,
+) -> Result<ScalarResult, String> {
+    if unit_sources.len() != winding_currents.len() || cfg.hs_gauss_override.is_some() {
+        return solve_scalar_3d_cached(mesh, materials, cfg, cache);
+    }
+    let prep_key = cache.ensure_prepared(mesh, materials, cfg)?;
+
+    let rebuild_wc = cache
+        .winding_cache
+        .as_ref()
+        .is_none_or(|wc| wc.prep_key != prep_key || wc.unit_sources.as_slice() != unit_sources);
+
+    if rebuild_wc {
+        let nw = unit_sources.len();
+        let mut hs_unit = Vec::with_capacity(nw);
+        let mut psi_unit_map = Vec::with_capacity(nw);
+        let mut psi_unit_elem = Vec::with_capacity(nw);
+        let mut loop_res_unit = Vec::with_capacity(nw);
+        let mut psi_valid = true;
+
+        for src_opt in unit_sources {
+            hs_unit.push(eval_hs_for_source(&cache.elems_cache, &cache.q_pts_coords, cache.need_hs, src_opt.as_ref()));
+            if cfg.formulation == ScalarFormulation::TwoPotential {
+                match compute_two_potential_jump(
+                    mesh,
+                    &cache.is_total_elem,
+                    src_opt.as_ref(),
+                    cache.is_tet10,
+                    cfg.two_potential_loop_tol,
+                ) {
+                    Ok((pmap, lres)) => {
+                        let pe = build_elem_psi_table(&cache.elems_cache, &pmap);
+                        psi_unit_map.push(pmap);
+                        psi_unit_elem.push(pe);
+                        loop_res_unit.push(lres);
+                    }
+                    Err(_) => {
+                        psi_valid = false;
+                        psi_unit_map.push(HashMap::new());
+                        psi_unit_elem.push(Vec::new());
+                        loop_res_unit.push(0.0);
+                    }
+                }
+            } else {
+                psi_unit_map.push(HashMap::new());
+                psi_unit_elem.push(build_elem_psi_table(&cache.elems_cache, &HashMap::new()));
+                loop_res_unit.push(0.0);
+            }
+        }
+
+        let linear_basis = if cache.all_linear
+            && cache.n_free < AMG_MIN_FREE
+            && cfg.neumann.is_empty()
+            && (cfg.formulation != ScalarFormulation::TwoPotential || psi_valid)
+        {
+            let zero_neu = vec![0.0; cache.n_nodes];
+            let zero_hs: Vec<Vec<[f64; 3]>> = cache.elems_cache.iter().map(|ec| vec![[0.0; 3]; ec.n_pts]).collect();
+            let zero_psi: Vec<Vec<f64>> = cache.elems_cache.iter().map(|ec| vec![0.0; ec.nodes.len()]).collect();
+            let zero_dir = vec![0.0; cache.n_nodes];
+            let mut dummy_last = Vec::new();
+
+            let phi_pm = if cache.has_pm_or_nonzero_dir {
+                solve_scalar_3d_core(
+                    prep_key,
+                    &cache.elems_cache,
+                    materials,
+                    &cache.free_map,
+                    &cache.dir_val,
+                    cache.n_nodes,
+                    cache.n_en,
+                    cache.n_free,
+                    true,
+                    &zero_hs,
+                    &zero_psi,
+                    &zero_neu,
+                    cfg,
+                    &mut cache.sparse_cache,
+                    &mut dummy_last,
+                    false,
+                    true,
+                )?
+                .0
+            } else {
+                vec![0.0; cache.n_nodes]
+            };
+
+            let mut phi_unit = Vec::with_capacity(nw);
+            for w in 0..nw {
+                if unit_sources[w].is_some() {
+                    let (pw, _, _) = solve_scalar_3d_core(
+                        prep_key,
+                        &cache.elems_cache,
+                        materials,
+                        &cache.free_map,
+                        &zero_dir,
+                        cache.n_nodes,
+                        cache.n_en,
+                        cache.n_free,
+                        true,
+                        &hs_unit[w],
+                        &psi_unit_elem[w],
+                        &zero_neu,
+                        cfg,
+                        &mut cache.sparse_cache,
+                        &mut dummy_last,
+                        false,
+                        false,
+                    )?;
+                    phi_unit.push(pw);
+                } else {
+                    phi_unit.push(vec![0.0; cache.n_nodes]);
+                }
+            }
+            Some(ScalarLinearBasis { phi_pm, phi_unit })
+        } else {
+            None
+        };
+
+        cache.winding_cache = Some(ScalarWindingCache {
+            prep_key,
+            unit_sources: unit_sources.to_vec(),
+            hs_unit,
+            psi_valid,
+            psi_unit_map,
+            psi_unit_elem,
+            loop_res_unit,
+            linear_basis,
+        });
+    }
+
+    let wc = cache.winding_cache.as_ref().unwrap();
+    // Combine per-winding unit H_s linearly in O(N_qp).
+    let mut hs_per_elem: Vec<Vec<[f64; 3]>> = cache.elems_cache.iter().map(|ec| vec![[0.0; 3]; ec.n_pts]).collect();
+    for (w, &cur) in winding_currents.iter().enumerate() {
+        if cur == 0.0 || wc.unit_sources[w].is_none() {
+            continue;
+        }
+        let hsw = &wc.hs_unit[w];
+        for (ei, dst_e) in hs_per_elem.iter_mut().enumerate() {
+            let src_e = &hsw[ei];
+            for qp in 0..dst_e.len() {
+                dst_e[qp][0] += cur * src_e[qp][0];
+                dst_e[qp][1] += cur * src_e[qp][1];
+                dst_e[qp][2] += cur * src_e[qp][2];
+            }
+        }
+    }
+
+    // Combine two-potential interface jump psi linearly (or fall back to combined source).
+    let (psi_map, elem_psi, loop_res) = if cfg.formulation == ScalarFormulation::TwoPotential {
+        if wc.psi_valid {
+            let mut pmap: HashMap<usize, f64> = HashMap::new();
+            let mut lres = 0.0f64;
+            for (w, &cur) in winding_currents.iter().enumerate() {
+                if cur == 0.0 || wc.unit_sources[w].is_none() {
+                    continue;
+                }
+                for (&node, &val) in &wc.psi_unit_map[w] {
+                    *pmap.entry(node).or_insert(0.0) += cur * val;
+                }
+                lres += cur.abs() * wc.loop_res_unit[w];
+            }
+            let pe = build_elem_psi_table(&cache.elems_cache, &pmap);
+            (pmap, pe, lres)
+        } else {
+            let (pmap, lres) = compute_two_potential_jump(
+                mesh,
+                &cache.is_total_elem,
+                cfg.source,
+                cache.is_tet10,
+                cfg.two_potential_loop_tol,
+            )?;
+            let pe = build_elem_psi_table(&cache.elems_cache, &pmap);
+            (pmap, pe, lres)
+        }
+    } else {
+        let pe = build_elem_psi_table(&cache.elems_cache, &HashMap::new());
+        (HashMap::new(), pe, 0.0)
+    };
+
+    // O(N) linear superposition path (zero linear solves).
+    if cfg.neumann.is_empty()
+        && let Some(basis) = wc.linear_basis.as_ref()
+    {
+        let mut phi = basis.phi_pm.clone();
+        for (w, &cur) in winding_currents.iter().enumerate() {
+            if cur == 0.0 {
+                continue;
+            }
+            let pw = &basis.phi_unit[w];
+            for i in 0..phi.len() {
+                phi[i] += cur * pw[i];
+            }
+        }
+        return Ok(postprocess_scalar_3d(
+            &cache.elems_cache,
+            materials,
+            cache.n_nodes,
+            phi,
+            &hs_per_elem,
+            &elem_psi,
+            psi_map,
+            1,
+            0.0,
+            loop_res,
+        ));
+    }
+
+    // Nonlinear (or Neumann-loaded) cached path reusing cached H_s, element caches, and sparse factor.
+    let neumann_load = assemble_neumann_loads(mesh, cfg.neumann, cache.is_tet10)?;
+    let (phi, iters_done, final_res_norm) = solve_scalar_3d_core(
+        prep_key,
+        &cache.elems_cache,
+        materials,
+        &cache.free_map,
+        &cache.dir_val,
+        cache.n_nodes,
+        cache.n_en,
+        cache.n_free,
+        cache.all_linear,
+        &hs_per_elem,
+        &elem_psi,
+        &neumann_load,
+        cfg,
+        &mut cache.sparse_cache,
+        &mut cache.last_phi,
+        true,
+        true,
+    )?;
+
+    Ok(postprocess_scalar_3d(
+        &cache.elems_cache,
+        materials,
+        cache.n_nodes,
+        phi,
+        &hs_per_elem,
+        &elem_psi,
+        psi_map,
+        iters_done,
+        final_res_norm,
+        loop_res,
+    ))
 }
 
 /// Maxwell Stress Tensor traction $\mathbf{T}_M(\mathbf{B}) \cdot \mathbf{n} = \nu_0((\mathbf{B}\cdot\mathbf{n})\mathbf{B} - \frac{1}{2}|\mathbf{B}|^2 \mathbf{n})$.

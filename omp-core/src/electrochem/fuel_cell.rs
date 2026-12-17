@@ -11,12 +11,12 @@
 use super::{FARADAY, R_GAS};
 
 const P_REF: f64 = 101_325.0;
-const M_H2: f64 = 2.015_88e-3;
-const M_O2: f64 = 31.9988e-3;
-const M_H2O: f64 = 18.015_28e-3;
+pub const M_H2: f64 = 2.015_88e-3;
+pub const M_O2: f64 = 31.9988e-3;
+pub const M_H2O: f64 = 18.015_28e-3;
 /// Higher heating value (HHV) and lower heating value (LHV) of H2 [J/kg].
-const HHV_H2_J_KG: f64 = 141.86e6;
-const LHV_H2_J_KG: f64 = 119.96e6;
+pub const HHV_H2_J_KG: f64 = 141.86e6;
+pub const LHV_H2_J_KG: f64 = 119.96e6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FuelCellTech {
@@ -357,6 +357,84 @@ impl FuelCellSolver {
     /// Sweeps a polarization curve over `j_points` [A/m²].
     pub fn polarization_curve(&self, j_points: &[f64]) -> Vec<FuelCellPointResult> {
         j_points.iter().map(|&j| self.evaluate(j)).collect()
+    }
+
+    /// True when the stack operates as a water electrolyzer (electrical load producing H2/O2).
+    #[inline]
+    pub fn is_electrolyzer(&self) -> bool {
+        self.cfg.tech == FuelCellTech::Pemwe
+    }
+
+    /// Updates live stack temperature [K] from a wired thermal network node.
+    #[inline]
+    pub fn set_temp_k(&mut self, t_k: f64) {
+        self.cfg.temp_k = t_k.clamp(250.0, 1500.0);
+    }
+
+    /// Updates live anode gas total pressure [Pa] and H2 mole fraction [-].
+    #[inline]
+    pub fn set_anode_gas(&mut self, p_pa: f64, y_h2: f64) {
+        self.cfg.p_anode_pa = p_pa.max(100.0);
+        self.cfg.y_h2 = y_h2.clamp(1e-4, 1.0);
+    }
+
+    /// Updates live cathode gas total pressure [Pa] and O2 mole fraction [-].
+    #[inline]
+    pub fn set_cathode_gas(&mut self, p_pa: f64, y_o2: f64) {
+        self.cfg.p_cathode_pa = p_pa.max(100.0);
+        self.cfg.y_o2 = y_o2.clamp(1e-4, 1.0);
+    }
+
+    /// Thermoneutral cell voltage $E_{\text{th}}$ [V] consistent with HHV (PEMFC/PEMWE) or LHV (SOFC).
+    #[inline]
+    pub fn thermoneutral_voltage(&self) -> f64 {
+        match self.cfg.tech {
+            FuelCellTech::Pemfc | FuelCellTech::Pemwe => M_H2 * HHV_H2_J_KG / (2.0 * FARADAY),
+            FuelCellTech::Sofc => M_H2 * LHV_H2_J_KG / (2.0 * FARADAY),
+        }
+    }
+
+    /// Exact linearized MNA Thévenin equivalent `(r_tan [Ω], e_th [V], point)` at branch current
+    /// `i_b` [A] (flowing INTO the positive terminal `elec`, so fuel-cell discharge current is `-i_b`).
+    ///
+    /// Satisfies `v_p - v_n - r_tan * i_b = e_th` identically at `i_b`, with exact tangent slope
+    /// $R_{\text{tan}} = |\partial V_{\text{stack}} / \partial I| > 0$ for Newton-Raphson MNA convergence.
+    pub fn thevenin_at(&self, i_b: f64) -> (f64, f64, FuelCellPointResult) {
+        let area = self.cfg.active_area_m2.max(1e-9);
+        let j_cap = (self.cfg.j_lim_a_m2 * 0.995 - self.cfg.j_leak_a_m2).max(1.0);
+        if self.is_electrolyzer() {
+            // Electrolyzer absorbs current i_b >= 0; V_stack increases with i_b.
+            let i_in = i_b.max(0.0);
+            let j = (i_in / area).min(j_cap);
+            let pt = self.evaluate(j);
+            let dj = (j * 1e-4).max(0.5).min(0.25 * (j_cap - j).max(0.5));
+            let jp = (j + dj).min(j_cap);
+            let jm = (j - dj).max(0.0);
+            let dv_dj = if jp > jm {
+                (self.evaluate(jp).stack_voltage_v - self.evaluate(jm).stack_voltage_v) / (jp - jm)
+            } else {
+                1e-4
+            };
+            let r_tan = (dv_dj / area).max(1e-5);
+            let e_th = pt.stack_voltage_v - r_tan * (j * area);
+            (r_tan, e_th, pt)
+        } else {
+            // Fuel cell delivers discharge current I = -i_b >= 0; V_stack decreases with I.
+            let i_dis = (-i_b).max(0.0);
+            let j = (i_dis / area).min(j_cap);
+            let pt = self.evaluate(j);
+            let dj = (j * 1e-4).max(0.5).min(0.25 * (j_cap - j).max(0.5));
+            let jp = (j + dj).min(j_cap);
+            let jm = (j - dj).max(0.0);
+            let dv_dj = if jp > jm {
+                (self.evaluate(jm).stack_voltage_v - self.evaluate(jp).stack_voltage_v) / (jp - jm)
+            } else {
+                1e-4
+            };
+            let r_tan = (dv_dj / area).max(1e-5);
+            let e_th = pt.stack_voltage_v + r_tan * (j * area);
+            (r_tan, e_th, pt)
+        }
     }
 }
 

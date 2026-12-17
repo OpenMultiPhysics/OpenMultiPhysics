@@ -55,6 +55,8 @@ mod params {
             p: num("Pressure", "Main", "Pa", 1000.0),
             fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
             flip: boolean("Reverse direction", "Main", false),
+            source_channel: text("Pressure channel (optional)", "Main", ""),
+            p_ref: num("Reference pressure p_ref", "Main", "Pa", 0.0),
         }
     }
 
@@ -114,6 +116,76 @@ mod params {
             sigma: num("Conductivity", "Main", "S/m", 0.0),
         }
     }
+}
+
+/// Runtime link driving a `pressure` load from another component's result channel
+/// (`source_channel`, e.g. `"Enclosure | pressure"` [Pa]): sets the Chrono load function `fid`
+/// to the gauge pressure $\Delta p(t) = p_{\text{channel}}(t) - p_{\text{ref}}$ [Pa] each step.
+#[derive(Clone, Debug)]
+pub struct PressureChannelLink {
+    pub comp: String,
+    pub channel_spec: String,
+    pub p_ref: f64,
+    pub fid: i32,
+    pub ch_idx: Option<usize>,
+}
+
+/// Evaluates all channel-driven pressure loads (`pressure` with `source_channel` set) and pushes
+/// the live gauge pressure $\Delta p = p_{\text{channel}} - p_{\text{ref}}$ [Pa] into each
+/// load's Chrono function handle before Chrono steps.
+pub(crate) fn update_pressure_links(b: &mut super::Built) -> Result<(), String> {
+    if b.pressure_links.is_empty() {
+        return Ok(());
+    }
+    for link in &mut b.pressure_links {
+        if link.ch_idx.is_none() {
+            let (c, n) = link
+                .channel_spec
+                .split_once('|')
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: source_channel '{}' must be formatted as 'Component | channel'",
+                        link.comp, link.channel_spec
+                    )
+                })?;
+            let found = b
+                .channels
+                .iter()
+                .position(|ch| ch.comp == c && ch.name == n)
+                .or_else(|| {
+                    let cands: Vec<usize> = b
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ch)| ch.comp == c && ch.name.contains(n))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if cands.len() == 1 { Some(cands[0]) } else { None }
+                })
+                .ok_or_else(|| {
+                    format!("{}: source_channel '{}' not found among model channels", link.comp, link.channel_spec)
+                })?;
+            link.ch_idx = Some(found);
+        }
+    }
+    let mut updates: Vec<(i32, f64)> = Vec::with_capacity(b.pressure_links.len());
+    {
+        let super::Built { sim, channels, domains, pressure_links, .. } = b;
+        let mut cache = domains.eval_cache(Default::default());
+        for link in pressure_links.iter() {
+            if let Some(ci) = link.ch_idx {
+                let p_val = super::eval_probe(sim, &mut cache, &channels[ci].probe);
+                if p_val.is_finite() {
+                    updates.push((link.fid, p_val - link.p_ref));
+                }
+            }
+        }
+    }
+    for (fid, dp) in updates {
+        b.sim.function_set_const(fid, dp);
+    }
+    Ok(())
 }
 
 pub(super) fn boundary_condition(
@@ -472,20 +544,35 @@ pub(super) fn boundary_condition(
                 return Err(format!("{} has no boundary faces / shell elements to load", s.label));
             }
             let pp = params::PressureParams::try_read(p)?;
-            let fid = cx.func_live(
-                p.project,
-                comp.id,
-                name,
-                kind,
-                "fn",
-                "Pressure scale",
-                "-",
-                0.0,
-                2.0,
-                false,
-                &pp.fn_spec,
-            )?;
-            let pr = pp.p * if pp.flip { -1.0 } else { 1.0 };
+            let src_ch = pp.source_channel.trim().to_string();
+            let (fid, pr) = if !src_ch.is_empty() {
+                // Channel-driven pressure: unit consistent nodal forces scaled by live gauge
+                // pressure Δp(t) = p_channel(t) − p_ref [Pa] pushed into `fid` every step.
+                let fid = cx.sim.function(0, &[0.0])?;
+                cx.pressure_links.push(PressureChannelLink {
+                    comp: name.to_string(),
+                    channel_spec: src_ch,
+                    p_ref: pp.p_ref,
+                    fid,
+                    ch_idx: None,
+                });
+                (fid, if pp.flip { -1.0 } else { 1.0 })
+            } else {
+                let fid = cx.func_live(
+                    p.project,
+                    comp.id,
+                    name,
+                    kind,
+                    "fn",
+                    "Pressure scale",
+                    "-",
+                    0.0,
+                    2.0,
+                    false,
+                    &pp.fn_spec,
+                )?;
+                (fid, pp.p * if pp.flip { -1.0 } else { 1.0 })
+            };
             let pos_map: HashMap<i32, [f64; 3]> = s.nodes.iter().copied().zip(s.pos.iter().copied()).collect();
             let mut total = [0.0; 3];
             let mut acc: HashMap<i32, [f64; 3]> = HashMap::new();

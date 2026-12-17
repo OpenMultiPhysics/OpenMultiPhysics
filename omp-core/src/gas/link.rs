@@ -6,7 +6,10 @@ use super::acoustic::{self, AcElem, AcNet, Medium, Mic, TermKind};
 use super::chem::{CHEM_DUCT, Chem, ChemKind};
 use super::defs::{COMP_MODES, MECHS, TERMS, is_gas};
 use super::engine::EngineTarget;
-use super::net::{Comb, Cyl, CylValveDef, End, FlowKind, Friction, Kin, MicRt, NodeRef, Runtime, Shaft, Side, Track};
+use super::net::{
+    Comb, Cyl, CylValveDef, End, FlowKind, Friction, Kin, LiveCatalyst, LiveFuelCellGas, MicRt, NodeRef, Runtime,
+    Shaft, Side, Track,
+};
 use super::params as gp;
 use super::rotary::{PortDef, RotaryChamber, RotaryGeom, RotaryRotor};
 use super::thermo::{self, Mech};
@@ -113,7 +116,16 @@ impl GasNets {
     /// Groups of wired interfaces of one domain (gas flow, or the control signals of the engine parts).
     fn of(project: &Project, domain: Domain) -> GasNets {
         let mut keys: Vec<(u32, String)> = vec![];
-        for c in project.components.iter().filter(|c| is_gas(&c.kind) || c.kind == crate::cfd::defs::INLET) {
+        for c in project
+            .components
+            .iter()
+            .filter(|c| {
+                is_gas(&c.kind)
+                    || c.kind == crate::cfd::defs::INLET
+                    || c.kind == "th_reaction"
+                    || crate::electrochem::comps::is_live_gas_echem(project, c)
+            })
+        {
             for pt in library::interfaces_of(c) {
                 if pt.domain == domain {
                     keys.push((c.id, pt.name.clone()));
@@ -215,6 +227,26 @@ pub struct GasRt {
     pub nozzles: Vec<super::nozzle::NozzleRt>,
     /// rocket nozzles with the 2D axisymmetric or 3D finite-volume model
     pub fv: Vec<super::nozzle_fv::FvRt>,
+    /// Decomposition gas vent injectors wired from `th_reaction`: `(th_reaction comp_id, flow_idx)`.
+    vent_links: Vec<(u32, usize)>,
+    /// Live Faraday gas ports wired from `echem_fuel_cell`: `(fc_comp_id, flow_idx, is_anode)`.
+    fc_gas_links: Vec<(u32, usize, bool)>,
+    /// Multi-substep macro-step accumulation state when `gas_dt < macro_dt`.
+    macro_sub: MacroSubState,
+    /// `true` when gas state has advanced since `net.out` (and nozzle outputs) were last populated.
+    outputs_dirty: bool,
+}
+
+/// Tracks an in-progress multi-substep gas macro step (`gas_dt < macro_dt`) across repeated
+/// [`Built::gas_step`] invocations within one outer co-simulation step.
+#[derive(Default)]
+struct MacroSubState {
+    active: bool,
+    t0: f64,
+    sub_idx: usize,
+    n_sub: usize,
+    nz_thrust_int: Vec<f64>,
+    fv_loads_int: Vec<[f64; 6]>,
 }
 
 /// Builds the gas network; None without gas components.
@@ -226,12 +258,20 @@ pub(crate) fn build(
     mech_interfaces: &HashMap<(u32, String), FrameRef>,
     thermal: &mut Option<crate::thermal_net::Runtime>,
 ) -> Result<Option<GasRt>, String> {
-    // a hot-gas inlet of a CFD domain takes part when its gas interface is wired (a reservoir of the network)
+    // a hot-gas inlet of a CFD domain or a venting `th_reaction` takes part when its gas interface is wired
+    let rx_gas_wired = |id: u32| {
+        project.connections.iter().any(|x| {
+            (x.a.comp == id && x.a.interface == "gas") || (x.b.comp == id && x.b.interface == "gas")
+        })
+    };
     let comps: Vec<&crate::model::Component> = project
         .components
         .iter()
         .filter(|c| {
-            is_gas(&c.kind) || (c.kind == crate::cfd::defs::INLET && crate::cfd::defs::inlet_gas_wired(project, c.id))
+            is_gas(&c.kind)
+                || (c.kind == crate::cfd::defs::INLET && crate::cfd::defs::inlet_gas_wired(project, c.id))
+                || (c.kind == "th_reaction" && rx_gas_wired(c.id))
+                || crate::electrochem::comps::is_live_gas_echem(project, c)
         })
         .collect();
     if comps.iter().all(|c| c.kind == "gas_setup") {
@@ -315,6 +355,25 @@ pub(crate) fn build(
                         mark(&yf, &mut active);
                     }
                 }
+                "th_reaction" => {
+                    if let Ok(yf) = full_mech.y_of_x(&p.text("vent_species")) {
+                        mark(&yf, &mut active);
+                    }
+                }
+                crate::electrochem::comps::CATALYST_BRICK => {
+                    for sp in ["CO", "CO2", "O2", "N2", "NO", "NO2", "NH3", "H2O"] {
+                        if let Some(k) = full_mech.index(sp) {
+                            active[k] = true;
+                        }
+                    }
+                }
+                crate::electrochem::comps::FUEL_CELL => {
+                    for sp in ["H2", "O2", "H2O", "N2"] {
+                        if let Some(k) = full_mech.index(sp) {
+                            active[k] = true;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -387,6 +446,7 @@ pub(crate) fn build(
     let y_air = mech.y_of_x(&ox).map_err(|e| format!("Gas Setup oxidizer: {e}"))?;
     let mut member: HashMap<(u32, String), Member> = HashMap::new();
     let mut terms: HashMap<usize, String> = HashMap::new();
+    let mut cfd_inlet_vols: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let fixed = |v: f64| FnSpec::Const { v };
 
     let mut nozzles: Vec<super::nozzle::NozzleRt> = vec![];
@@ -405,6 +465,7 @@ pub(crate) fn build(
                 // pressure and temperature to those of the fluid at the opening and injects what flows into it
                 let (pf, tf) = (fixed(su.p_amb), fixed(su.t_amb));
                 let vi = rt.add_vol(&name, "", 1.0, su.p_amb, su.t_amb, y_air.clone(), Some((pf, tf)));
+                cfd_inlet_vols.insert(vi);
                 member.insert((c.id, "gas".into()), Member::Vol(vi));
             }
             "gas_ambient" => {
@@ -671,6 +732,21 @@ pub(crate) fn build(
             "gas_injector" | "gas_source" => {
                 member.insert((c.id, "node".into()), Member::Flow);
             }
+            "th_reaction" => {
+                member.insert((c.id, "gas".into()), Member::Flow);
+            }
+            crate::electrochem::comps::CATALYST_BRICK => {
+                member.insert((c.id, "gas".into()), Member::Flow);
+                member.insert((c.id, "gas_out".into()), Member::Flow);
+            }
+            crate::electrochem::comps::FUEL_CELL => {
+                if crate::electrochem::comps::iface_wired(project, c.id, "gas") {
+                    member.insert((c.id, "gas".into()), Member::Flow);
+                }
+                if crate::electrochem::comps::iface_wired(project, c.id, "cathode") {
+                    member.insert((c.id, "cathode".into()), Member::Flow);
+                }
+            }
             "gas_throttle" => {
                 for interface in ["a", "b"] {
                     member.insert((c.id, interface.into()), Member::Flow);
@@ -729,8 +805,27 @@ pub(crate) fn build(
                 roles.iter().map(|r| lbl(r.0)).collect::<Vec<_>>().join(", ")
             ));
         } else if let Some(&v) = vols.first() {
-            for (p, e) in &ends {
-                rt.pipes[*p].ends[*e] = End::Vol(v);
+            if cfd_inlet_vols.contains(&v) {
+                // A CFD Gas Inlet is a one-way mass source into the lattice (the lattice solver
+                // has no volumetric mass sink). Couple attached pipe ends through a one-way check
+                // valve (Benson characteristic BC) so reverse flow when p_pipe < p_cfd closes
+                // cleanly with zero mass and enthalpy transfer instead of creating phantom gas.
+                for &(p, e) in &ends {
+                    let a_end = rt.pipes[p].af[if e == 0 { 0 } else { rt.pipes[p].n }];
+                    rt.pipes[p].ends[e] = End::Flow;
+                    let fi = rt.add_flow(
+                        &format!("{} check", rt.vols[v].comp),
+                        NodeRef::End(p, e),
+                        Some(NodeRef::Vol(v)),
+                        1.0,
+                        FlowKind::Valve { area: a_end, f: fixed(1.0), cam: None, check: true },
+                    );
+                    rt.flows[fi].report = false;
+                }
+            } else {
+                for (p, e) in &ends {
+                    rt.pipes[*p].ends[*e] = End::Vol(v);
+                }
             }
             Some(NodeRef::Vol(v))
         } else if ends.is_empty() {
@@ -845,6 +940,8 @@ pub(crate) fn build(
     // ---------------------------------------------------------------- pass 2: flow elements, cylinders, mics
     let mut sources = vec![];
     let mut mic_defs = vec![];
+    let mut vent_links: Vec<(u32, usize)> = vec![];
+    let mut fc_gas_links: Vec<(u32, usize, bool)> = vec![];
     for c in &comps {
         let p = P { comp: c, project, case };
         let name = c.name.clone();
@@ -1060,6 +1157,143 @@ pub(crate) fn build(
                     rt.fuel_y = Some(y.clone());
                 }
                 rt.add_flow(&name, a, None, 1.0, FlowKind::Injector { flow: ip.flow, y, h, total: 0.0 });
+            }
+            "th_reaction" => {
+                let vent_yield = p.num("vent_gas_yield").unwrap_or(0.0);
+                if vent_yield > 0.0 {
+                    let a = node(&mut rt, c.id, "gas", &mut amb);
+                    let y = mech.y_of_x(&p.text("vent_species")).map_err(ctx)?;
+                    let h = mech.mix(&y).h(su.t_amb);
+                    let fi = rt.add_flow(
+                        &format!("{name} vent"),
+                        a,
+                        None,
+                        1.0,
+                        FlowKind::Injector { flow: FnSpec::Const { v: 0.0 }, y, h, total: 0.0 },
+                    );
+                    rt.flows[fi].report = false;
+                    vent_links.push((c.id, fi));
+                }
+            }
+            crate::electrochem::comps::CATALYST_BRICK => {
+                let spec = crate::electrochem::comps::build_live_catalyst_spec(&p).map_err(ctx)?;
+                let a = node(&mut rt, c.id, "gas", &mut amb);
+                let b = node(&mut rt, c.id, "gas_out", &mut amb);
+                let doc = spec.has_doc.then(|| {
+                    crate::electrochem::aftertreatment::CatalystBrick::new(
+                        spec.geom.clone(),
+                        crate::electrochem::aftertreatment::CatalystKind::Doc(Default::default()),
+                        spec.n_cells,
+                        spec.t_init_k,
+                    )
+                });
+                let scr = spec.has_scr.then(|| {
+                    crate::electrochem::aftertreatment::CatalystBrick::new(
+                        spec.geom.clone(),
+                        crate::electrochem::aftertreatment::CatalystKind::Scr(Default::default()),
+                        spec.n_cells,
+                        spec.t_init_k,
+                    )
+                });
+                let dpf = spec
+                    .dpf
+                    .map(|(dcfg, soot)| crate::electrochem::aftertreatment::WallFlowDpf::new(dcfg, soot, spec.t_init_k));
+                let a_open = (spec.geom.frontal_area_m2 * spec.geom.void_fraction).max(1e-6);
+                let y_init: Vec<f64> = match a {
+                    NodeRef::Vol(vi) => rt.vols[vi].y.clone(),
+                    NodeRef::End(pi, e) => {
+                        let cell = if e == 0 { 0 } else { rt.pipes[pi].n - 1 };
+                        rt.pipes[pi].y[cell * mech.n()..(cell + 1) * mech.n()].to_vec()
+                    }
+                };
+                let h_init = mech.mix(&y_init).h(spec.t_init_k);
+                let cat = LiveCatalyst {
+                    doc,
+                    scr,
+                    dpf,
+                    i_co: mech.index("CO"),
+                    i_co2: mech.index("CO2"),
+                    i_o2: mech.index("O2"),
+                    i_no: mech.index("NO"),
+                    i_no2: mech.index("NO2"),
+                    i_nh3: mech.index("NH3"),
+                    i_h2o: mech.index("H2O"),
+                    i_n2: mech.index("N2"),
+                    default_y_co: spec.default_y_co,
+                    default_y_no: spec.default_y_no,
+                    default_y_no2: spec.default_y_no2,
+                    default_y_nh3: spec.default_y_nh3,
+                    a_open,
+                    y_out: y_init,
+                    h_out: h_init,
+                    t_out: spec.t_init_k,
+                    t_solid: spec.t_init_k,
+                    dp_pa: 0.0,
+                    conv_co: 0.0,
+                    conv_nox: 0.0,
+                    y_co_out_ppm: spec.default_y_co * 1e6,
+                    exotherm_w: 0.0,
+                    q_mean: 0.0,
+                    ha_mean: 0.0,
+                    q_int: 0.0,
+                    ha_int: 0.0,
+                    m_tot_kg: 0.0,
+                    exotherm_j: 0.0,
+                    wall_heat_in_j: 0.0,
+                };
+                rt.add_flow(&name, a, Some(b), 1.0, FlowKind::Catalyst(Box::new(cat)));
+            }
+            crate::electrochem::comps::FUEL_CELL => {
+                let cfg = crate::electrochem::comps::build_live_fuel_cell_config(&p).map_err(ctx)?;
+                let is_we = cfg.tech == crate::electrochem::fuel_cell::FuelCellTech::Pemwe;
+                if crate::electrochem::comps::iface_wired(project, c.id, "gas") {
+                    let a = node(&mut rt, c.id, "gas", &mut amb);
+                    let fi = rt.add_flow(
+                        &format!("{name} anode"),
+                        a,
+                        None,
+                        1.0,
+                        FlowKind::FuelCellGas(LiveFuelCellGas {
+                            comp_id: c.id,
+                            is_anode: true,
+                            is_electrolyzer: is_we,
+                            mdot_h2: 0.0,
+                            mdot_o2: 0.0,
+                            mdot_h2o: 0.0,
+                            t_stack: cfg.temp_k,
+                            i_h2: mech.index("H2"),
+                            i_o2: mech.index("O2"),
+                            i_h2o: mech.index("H2O"),
+                            total_h2: 0.0,
+                        }),
+                    );
+                    rt.flows[fi].report = false;
+                    fc_gas_links.push((c.id, fi, true));
+                }
+                if crate::electrochem::comps::iface_wired(project, c.id, "cathode") {
+                    let b = node(&mut rt, c.id, "cathode", &mut amb);
+                    let fi = rt.add_flow(
+                        &format!("{name} cathode"),
+                        b,
+                        None,
+                        1.0,
+                        FlowKind::FuelCellGas(LiveFuelCellGas {
+                            comp_id: c.id,
+                            is_anode: false,
+                            is_electrolyzer: is_we,
+                            mdot_h2: 0.0,
+                            mdot_o2: 0.0,
+                            mdot_h2o: 0.0,
+                            t_stack: cfg.temp_k,
+                            i_h2: mech.index("H2"),
+                            i_o2: mech.index("O2"),
+                            i_h2o: mech.index("H2O"),
+                            total_h2: 0.0,
+                        }),
+                    );
+                    rt.flows[fi].report = false;
+                    fc_gas_links.push((c.id, fi, false));
+                }
             }
             "gas_source" => {
                 let sp = gp::GasSourceParams::try_read(&p)?;
@@ -1588,6 +1822,106 @@ pub(crate) fn build(
             _ => {}
         }
     }
+    // Enforce strictly one-way flow into every CFD Gas Inlet boundary reservoir (`cfd_inlet`).
+    // Because the LBM `SOURCE` operator only injects mass (m >= 0) and cannot extract mass from
+    // the lattice, allowing reverse flow out of a fixed-pressure CFD inlet reservoir into the gas
+    // network when p_net < p_cfd would inject uncompensated mass and enthalpy from nothing.
+    // Closing the opening for reverse flow guarantees exact conservation across flow reversals:
+    //   mdot_gas_to_cfd = mdot_cfd_in >= 0,   hdot_gas_to_cfd = hdot_cfd_in.
+    if !cfd_inlet_vols.is_empty() {
+        let n_flows = rt.flows.len();
+        for fi in 0..n_flows {
+            let (a, b) = (rt.flows[fi].a, rt.flows[fi].b);
+            let a_inlet = matches!(a, NodeRef::Vol(v) if cfd_inlet_vols.contains(&v));
+            let b_inlet = matches!(b, Some(NodeRef::Vol(v)) if cfd_inlet_vols.contains(&v));
+            if !a_inlet && !b_inlet {
+                continue;
+            }
+            if !rt.flows[fi].report && b_inlet && matches!(rt.flows[fi].kind, FlowKind::Valve { check: true, .. }) {
+                continue;
+            }
+            let target_vi = match (a, b) {
+                (_, Some(NodeRef::Vol(v))) if b_inlet => v,
+                (NodeRef::Vol(v), _) => v,
+                _ => continue,
+            };
+            enum InletFix {
+                None,
+                OrificeToValve { area: f64, open: FnSpec, swap: Option<NodeRef> },
+                ValveCheck { swap: Option<NodeRef>, block: bool },
+                Isolate,
+            }
+            let fix = match &rt.flows[fi].kind {
+                FlowKind::Orifice { area, open } => InletFix::OrificeToValve {
+                    area: *area,
+                    open: open.clone(),
+                    swap: if a_inlet && !b_inlet { b } else { None },
+                },
+                FlowKind::Valve { check, .. } => {
+                    if b_inlet && !a_inlet {
+                        InletFix::ValveCheck { swap: None, block: false }
+                    } else if a_inlet && !b_inlet {
+                        if *check {
+                            InletFix::ValveCheck { swap: None, block: true }
+                        } else {
+                            InletFix::ValveCheck { swap: b, block: false }
+                        }
+                    } else {
+                        InletFix::None
+                    }
+                }
+                FlowKind::Nozzle { .. } if b_inlet && !a_inlet => InletFix::None,
+                FlowKind::Injector { .. } | FlowKind::Source { .. } | FlowKind::FuelCellGas(_) => InletFix::None,
+                FlowKind::Catalyst(_) if b_inlet && !a_inlet => InletFix::None,
+                _ => InletFix::Isolate,
+            };
+            match fix {
+                InletFix::None => {}
+                InletFix::OrificeToValve { area, open, swap } => {
+                    if let Some(other) = swap {
+                        rt.flows[fi].a = other;
+                        rt.flows[fi].b = Some(NodeRef::Vol(target_vi));
+                    }
+                    rt.flows[fi].kind = FlowKind::Valve { area, f: open, cam: None, check: true };
+                }
+                InletFix::ValveCheck { swap, block } => {
+                    if let Some(other) = swap {
+                        rt.flows[fi].a = other;
+                        rt.flows[fi].b = Some(NodeRef::Vol(target_vi));
+                    }
+                    if let FlowKind::Valve { f, cam, check, .. } = &mut rt.flows[fi].kind {
+                        if block {
+                            *f = fixed(0.0);
+                            *cam = None;
+                        } else {
+                            *check = true;
+                        }
+                    }
+                }
+                InletFix::Isolate => {
+                    let v_in = &rt.vols[target_vi];
+                    let (p0, t0, y0, nm) = (v_in.p, v_in.t, v_in.y.clone(), v_in.comp.clone());
+                    let vj = rt.add_vol(&format!("{nm} check junction"), "", 1e-5, p0, t0, y0, None);
+                    rt.vols[vj].junction = true;
+                    rt.vols[vj].report = false;
+                    if b_inlet {
+                        rt.flows[fi].b = Some(NodeRef::Vol(vj));
+                    }
+                    if a_inlet {
+                        rt.flows[fi].a = NodeRef::Vol(vj);
+                    }
+                    let chk = rt.add_flow(
+                        &format!("{nm} check"),
+                        NodeRef::Vol(vj),
+                        Some(NodeRef::Vol(target_vi)),
+                        1.0,
+                        FlowKind::Valve { area: 1e-3, f: fixed(1.0), cam: None, check: true },
+                    );
+                    rt.flows[chk].report = false;
+                }
+            }
+        }
+    }
     // liquid injectors (hyd_injector) spraying into a cylinder: a fuel flow whose rate the hydraulics sets every step
     // (the signal nets of the gas network hold gas components only, so the wire is looked up in the connections)
     for c in project.components.iter().filter(|c| c.kind == "hyd_injector") {
@@ -1787,7 +2121,12 @@ pub(crate) fn build(
     let pure = project
         .components
         .iter()
-        .all(|c| is_gas(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::thermal_net::is_thermal(&c.kind));
+        .all(|c| {
+            is_gas(&c.kind)
+                || crate::circuit::is_circuit(&c.kind)
+                || crate::thermal_net::is_thermal(&c.kind)
+                || crate::electrochem::comps::is_live_echem(project, c)
+        });
     if pure {
         // keeps the Chrono clock running for a model without mechanical parts (the circuit and the
         // thermal network add none when gas components are present)
@@ -1799,15 +2138,28 @@ pub(crate) fn build(
         for c in &comps {
             if !matches!(
                 c.kind.as_str(),
-                "gas_volume" | "gas_combustor" | "gas_pipe" | "gas_cylinder" | "gas_rotary_rotor"
+                "gas_volume"
+                    | "gas_combustor"
+                    | "gas_pipe"
+                    | "gas_cylinder"
+                    | "gas_rotary_rotor"
+                    | super::nozzle::KIND
+                    | crate::electrochem::comps::CATALYST_BRICK
             ) {
                 continue;
             }
-            let Some(i) = th.ext_attach(c.id, "heat").map_err(|e| format!("{}: {e}", c.name))? else { continue };
+            let h_iface = if c.kind == crate::electrochem::comps::CATALYST_BRICK { "thermal" } else { "heat" };
+            let Some(i) = th.ext_attach(c.id, h_iface).map_err(|e| format!("{}: {e}", c.name))? else { continue };
             let target = match c.kind.as_str() {
                 "gas_pipe" => rt.pipes.iter().position(|x| x.comp == c.name).map(HeatOf::Pipe),
+                super::nozzle::KIND => nozzles.iter().find(|n| n.comp == c.name).map(|n| HeatOf::Pipe(n.pipe)),
                 "gas_cylinder" => rt.cyls.iter().position(|x| x.comp == c.name).map(HeatOf::Cyl),
                 "gas_rotary_rotor" => rt.rotors.iter().position(|x| x.comp == c.name).map(HeatOf::Rotary),
+                crate::electrochem::comps::CATALYST_BRICK => rt
+                    .flows
+                    .iter()
+                    .position(|f| f.comp == c.name && matches!(f.kind, FlowKind::Catalyst(_)))
+                    .map(HeatOf::Catalyst),
                 _ => rt
                     .vols
                     .iter()
@@ -1828,8 +2180,9 @@ pub(crate) fn build(
                 }
                 HeatOf::Pipe(pi) if rt.pipes[pi].t_wall.is_none() => {
                     rt.pipes[pi].t_wall = Some(293.15);
+                    let model = if rt.pipes[pi].bartz.is_some() { "Bartz (1957)" } else { "Dittus–Boelter" };
                     cx.log.push(format!(
-                        "{}: the heat interface is wired: Dittus–Boelter wall heat transfer to its thermal node",
+                        "{}: the heat interface is wired: {model} wall heat transfer to its thermal node",
                         c.name
                     ));
                 }
@@ -1841,21 +2194,35 @@ pub(crate) fn build(
                 }
                 _ => {}
             }
-            heat.push(HeatLink { target, ext: i, debt: 0.0, q_gas: 0.0, dt: 0.0 });
+            heat.push(HeatLink {
+                target,
+                ext: i,
+                debt: 0.0,
+                q_gas: 0.0,
+                dt: 0.0,
+                th_e_prev: 0.0,
+                th_t_prev: 0.0,
+                acc_q: 0.0,
+                acc_ha: 0.0,
+                acc_dt: 0.0,
+            });
         }
     }
     rt.pure = pure;
     rt.make_labels();
+    if let Some(th) = thermal.as_ref() {
+        set_wall_temps(&mut rt, &heat, th);
+    }
     for nz in nozzles.iter_mut() {
+        if rt.pipes[nz.pipe].t_wall.is_some() {
+            nz.wall_heat_active = true;
+        }
         nz.update(&rt);
         nz.labels(&rt.mech, &mut rt.labels);
     }
     for f in fvs.iter_mut() {
         f.update(&rt);
         f.labels(&rt.mech, &mut rt.labels);
-    }
-    if let Some(th) = thermal.as_ref() {
-        set_wall_temps(&mut rt, &heat, th);
     }
     rt.init_outputs()?;
     rt.outputs();
@@ -1898,7 +2265,22 @@ pub(crate) fn build(
             }
         }
     }
-    Ok(Some(GasRt { net: rt, terms, sources, mic_defs, mic_vol, pure, layout, heat, nozzles, fv: fvs }))
+    Ok(Some(GasRt {
+        net: rt,
+        terms,
+        sources,
+        mic_defs,
+        mic_vol,
+        pure,
+        layout,
+        heat,
+        nozzles,
+        fv: fvs,
+        vent_links,
+        fc_gas_links,
+        macro_sub: MacroSubState::default(),
+        outputs_dirty: false,
+    }))
 }
 
 /// Gas element whose wall exchanges heat with a thermal network node.
@@ -1908,6 +2290,7 @@ enum HeatOf {
     Pipe(usize),
     Cyl(usize),
     Rotary(usize),
+    Catalyst(usize),
 }
 
 /// Heat interface of a gas wall: target, external coupling of the thermal network, the energy the node still
@@ -1921,6 +2304,15 @@ struct HeatLink {
     q_gas: f64,
     /// length of the step of `q_gas`
     dt: f64,
+    /// Cumulative thermal energy [J] and elapsed thermal time [s] at the previous settlement,
+    /// guarding against double-settlement across gas sub-steps or skipped thermal super-steps.
+    th_e_prev: f64,
+    th_t_prev: f64,
+    /// Wall heat energy [J], conductance-time [J/K], and duration [s] accumulated across gas
+    /// macro steps while waiting for a super-stepping thermal network (`thermal_dt > macro_dt`).
+    acc_q: f64,
+    acc_ha: f64,
+    acc_dt: f64,
 }
 
 impl Cyl {
@@ -1961,10 +2353,17 @@ impl Cyl {
             h_coef: 0.0,
             q_wall: 0.0,
             cyc_work: 0.0,
+            cyc_work_gross: 0.0,
+            cyc_work_pump: 0.0,
             cyc_fuel: 0.0,
             cyc_pmax: (0.0, 0.0),
             cyc_q: 0.0,
+            cyc_ca10: None,
             cyc_ca50: None,
+            cyc_ca90: None,
+            cyc_q_trace: Vec::new(),
+            cyc_dp_dtheta_max: 0.0,
+            cyc_p_prev: None,
             last: None,
             cycles: 0,
             lift: [0.0; 2],
@@ -1990,6 +2389,36 @@ fn set_wall_temps(rt: &mut Runtime, heat: &[HeatLink], th: &crate::thermal_net::
             HeatOf::Pipe(pi) => rt.pipes[pi].t_wall = Some(tw),
             HeatOf::Cyl(ci) => rt.cyls[ci].ht.1 = tw,
             HeatOf::Rotary(ri) => rt.rotors[ri].ht.1 = tw,
+            HeatOf::Catalyst(fi) => {
+                if let FlowKind::Catalyst(cat) = &mut rt.flows[fi].kind {
+                    cat.set_wall_temp_k(tw);
+                }
+            }
+        }
+    }
+}
+
+fn settle_thermal_debt(heat: &mut [HeatLink], th: &crate::thermal_net::Runtime) {
+    // Reconcile the energy the thermal network actually removed from each coupled wall node since
+    // the last settlement against the wall heat energy the gas received. Guarded on `dt_th > 0`
+    // so intermediate gas sub-steps or skipped thermal super-steps never double-settle stale heat.
+    for h in heat.iter_mut() {
+        let (e_cum, t_cum, dt_last_macro) = th.ext_energy(h.ext);
+        let dt_th = t_cum - h.th_t_prev;
+        if h.dt > 0.0 && dt_th > 1e-15 {
+            if (dt_th - h.dt).abs() <= 1e-9 * h.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * h.dt {
+                // Single-rate aligned fast path: bit-identical to `(h.q_gas - th.ext_heat(h.ext)) * h.dt`.
+                h.debt += (h.q_gas - th.ext_heat(h.ext)) * h.dt;
+            } else {
+                h.debt += h.q_gas * h.dt - (e_cum - h.th_e_prev);
+            }
+            h.q_gas = 0.0;
+            h.dt = 0.0;
+            h.th_e_prev = e_cum;
+            h.th_t_prev = t_cum;
+        } else if h.dt == 0.0 {
+            h.th_e_prev = e_cum;
+            h.th_t_prev = t_cum;
         }
     }
 }
@@ -2002,53 +2431,206 @@ impl GasRt {
         set_wall_temps(&mut self.net, &self.heat, th);
     }
 
-    /// Heat flows of the last step to the thermal nodes: implicit in the node temperature (conductance of
-    /// the step), exact at the wall temperature the gas saw, plus what the node still owes the gas.
-    fn wall_heat(&mut self, th: &mut crate::thermal_net::Runtime, dt: f64) {
+    /// Heat flows of the last step (or accumulated multi-rate window) to the thermal nodes: implicit
+    /// in the node temperature (mean conductance `h·A` [W/K]), exact at the wall temperature the
+    /// gas saw (`T_ref = T_w - q_bar / ha_bar`), plus settlement of any running energy debt
+    /// `debt / dt_tot` [W].
+    ///
+    /// When `publish == true` and no earlier un-published accumulation is pending (`acc_dt == 0`),
+    /// executes the exact single-rate path (bit-identical for `n_substeps == 1`).
+    fn wall_heat_publish(&mut self, th: &mut crate::thermal_net::Runtime, dt: f64, publish: bool) {
         let rt = &self.net;
         for h in self.heat.iter_mut() {
-            let (q, ha) = match h.target {
-                HeatOf::Vol(vi) => (rt.vols[vi].q_mean, rt.vols[vi].ha_mean),
-                HeatOf::Cyl(ci) => (rt.vols[rt.cyls[ci].vol].q_mean, rt.vols[rt.cyls[ci].vol].ha_mean),
+            let (q, ha, q_int, ha_int) = match h.target {
+                HeatOf::Vol(vi) => {
+                    let v = &rt.vols[vi];
+                    (v.q_mean, v.ha_mean, v.q_int, v.ha_int)
+                }
+                HeatOf::Cyl(ci) => {
+                    let v = &rt.vols[rt.cyls[ci].vol];
+                    (v.q_mean, v.ha_mean, v.q_int, v.ha_int)
+                }
                 HeatOf::Rotary(ri) => {
                     let r = &rt.rotors[ri];
                     (
                         r.vols.iter().map(|&vi| rt.vols[vi].q_mean).sum(),
                         r.vols.iter().map(|&vi| rt.vols[vi].ha_mean).sum(),
+                        r.vols.iter().map(|&vi| rt.vols[vi].q_int).sum(),
+                        r.vols.iter().map(|&vi| rt.vols[vi].ha_int).sum(),
                     )
                 }
-                HeatOf::Pipe(pi) => (rt.pipes[pi].q_mean, rt.pipes[pi].ha_mean),
+                HeatOf::Pipe(pi) => {
+                    let p = &rt.pipes[pi];
+                    (p.q_mean, p.ha_mean, p.q_int, p.ha_int)
+                }
+                HeatOf::Catalyst(fi) => {
+                    if let FlowKind::Catalyst(cat) = &rt.flows[fi].kind {
+                        (cat.q_mean, cat.ha_mean, cat.q_int, cat.ha_int)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    }
+                }
             };
-            h.q_gas = q;
-            h.dt = dt;
-            let tw = th.ext_temp(h.ext);
-            // the energy the node still owes the gas is settled in this step; the debt is a running total: what
-            // the node pays here is part of its exchange of this step, so the next update books it against the debt
-            let extra = h.debt / dt;
-            if ha > 1e-12 {
-                th.ext_set(h.ext, ha, tw - q / ha, extra);
+            if publish && h.acc_dt == 0.0 {
+                h.q_gas = q;
+                h.dt = dt;
+                let tw = th.ext_temp(h.ext);
+                // The energy the node still owes the gas is settled in this step; the debt is a
+                // running total: what the node pays here is part of its exchange of this step, so
+                // the next update books it against the debt.
+                let extra = h.debt / dt;
+                if ha > 1e-12 {
+                    th.ext_set(h.ext, ha, tw - q / ha, extra);
+                } else {
+                    th.ext_set(h.ext, 0.0, tw, q + extra);
+                }
             } else {
-                th.ext_set(h.ext, 0.0, tw, q + extra);
+                h.acc_q += q_int;
+                h.acc_ha += ha_int;
+                h.acc_dt += dt;
+                if publish && h.acc_dt > 0.0 {
+                    let dt_tot = h.acc_dt;
+                    let q_bar = h.acc_q / dt_tot;
+                    let ha_bar = h.acc_ha / dt_tot;
+                    h.q_gas = q_bar;
+                    h.dt = dt_tot;
+                    h.acc_q = 0.0;
+                    h.acc_ha = 0.0;
+                    h.acc_dt = 0.0;
+                    let tw = th.ext_temp(h.ext);
+                    let extra = h.debt / dt_tot;
+                    if ha_bar > 1e-12 {
+                        th.ext_set(h.ext, ha_bar, tw - q_bar / ha_bar, extra);
+                    } else {
+                        th.ext_set(h.ext, 0.0, tw, q_bar + extra);
+                    }
+                }
             }
         }
+    }
+
+    /// Returns `true` when at least one gas element has a wall-heat link to the thermal network.
+    pub(crate) fn has_thermal_coupling(&self) -> bool {
+        !self.heat.is_empty()
+    }
+
+    /// Updates decomposition gas vent injectors wired from `th_reaction` components:
+    /// each `(comp_id, mdot [kg/s], t_vent [K])` sets the injector mass flow and gas enthalpy.
+    pub fn set_reaction_vents(&mut self, vents: &[(u32, f64, f64)]) {
+        for &(cid, mdot, t_vent) in vents {
+            for &(vcid, fi) in &self.vent_links {
+                if vcid == cid
+                    && let Some(fl) = self.net.flows.get_mut(fi)
+                    && let FlowKind::Injector { flow, y, h, .. } = &mut fl.kind
+                {
+                    *flow = FnSpec::Const { v: mdot.max(0.0) };
+                    *h = self.net.mech.mix(y).h(t_vent.max(1.0));
+                }
+            }
+        }
+    }
+
+    /// True when at least one live `echem_fuel_cell` is wired to this gas network.
+    #[inline]
+    pub fn has_fuel_cell_links(&self) -> bool {
+        !self.fc_gas_links.is_empty()
+    }
+
+    /// Pushes macro-step Faraday species flow rates from `echem_fuel_cell` circuit elements into
+    /// their wired gas network nodes: `(comp_id, mdot_h2, mdot_o2, mdot_h2o, temp_k, is_electrolyzer)`.
+    pub fn set_fuel_cell_flows(&mut self, flows: &[(u32, f64, f64, f64, f64, bool)]) {
+        for &(cid, mh2, mo2, mh2o, tk, is_we) in flows {
+            for &(fcid, fi, _) in &self.fc_gas_links {
+                if fcid == cid
+                    && let Some(fl) = self.net.flows.get_mut(fi)
+                    && let FlowKind::FuelCellGas(fc) = &mut fl.kind
+                {
+                    fc.mdot_h2 = mh2.max(0.0);
+                    fc.mdot_o2 = mo2.max(0.0);
+                    fc.mdot_h2o = mh2o.max(0.0);
+                    fc.t_stack = tk.max(200.0);
+                    fc.is_electrolyzer = is_we;
+                }
+            }
+        }
+    }
+
+    /// Reads live anode `(p_pa, y_h2)` and cathode `(p_pa, y_o2)` gas states for each wired
+    /// `echem_fuel_cell`, returning `(comp_id, anode_state, cathode_state)` for Nernst feedback.
+    pub fn fuel_cell_states(&self) -> Vec<(u32, Option<(f64, f64)>, Option<(f64, f64)>)> {
+        let mut by_comp: HashMap<u32, (Option<(f64, f64)>, Option<(f64, f64)>)> = HashMap::new();
+        for &(cid, fi, is_anode) in &self.fc_gas_links {
+            let Some(fl) = self.net.flows.get(fi) else { continue };
+            let (p_pa, y_sp) = match fl.a {
+                NodeRef::Vol(vi) => {
+                    let v = &self.net.vols[vi];
+                    let x = self.net.mech.y_to_x(&v.y);
+                    let idx = if is_anode { self.net.mech.index("H2") } else { self.net.mech.index("O2") };
+                    let y = idx.and_then(|k| x.get(k).copied()).unwrap_or(1.0).clamp(1e-4, 1.0);
+                    (v.p.max(100.0), y)
+                }
+                NodeRef::End(pi, e) => {
+                    let p = &self.net.pipes[pi];
+                    let cell = if e == 0 { 0 } else { p.n - 1 };
+                    let ns = self.net.mech.n();
+                    let y_slice = &p.y[cell * ns..(cell + 1) * ns];
+                    let x = self.net.mech.y_to_x(y_slice);
+                    let idx = if is_anode { self.net.mech.index("H2") } else { self.net.mech.index("O2") };
+                    let y = idx.and_then(|k| x.get(k).copied()).unwrap_or(1.0).clamp(1e-4, 1.0);
+                    (p.prim[cell].p.max(100.0), y)
+                }
+            };
+            let entry = by_comp.entry(cid).or_insert((None, None));
+            if is_anode {
+                entry.0 = Some((p_pa, y_sp));
+            } else {
+                entry.1 = Some((p_pa, y_sp));
+            }
+        }
+        by_comp.into_iter().map(|(cid, (a, c))| (cid, a, c)).collect()
+    }
+
+    /// Marks deferred output state after an off-thread `net.advance_ex(_, compute_outputs)` call.
+    pub(crate) fn set_outputs_dirty(&mut self, dirty: bool) {
+        self.outputs_dirty = dirty;
+    }
+
+    /// Recomputes gas network and nozzle channel output buffers if deferred on non-output steps.
+    pub fn flush_outputs(&mut self) {
+        if !self.outputs_dirty {
+            return;
+        }
+        self.net.outputs();
+        for nz in self.nozzles.iter_mut() {
+            nz.outputs(&mut self.net.out);
+        }
+        for f in self.fv.iter_mut() {
+            f.outputs(&mut self.net.out);
+        }
+        self.outputs_dirty = false;
     }
 
     pub fn step(
         &mut self,
         sim: &mut crate::chrono::Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        dt: f64,
+    ) -> Result<(), String> {
+        self.step_with_publish_ex(sim, thermal, dt, true, true)
+    }
+
+    fn step_with_publish_ex(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
         mut thermal: Option<&mut crate::thermal_net::Runtime>,
         dt: f64,
+        publish_thermal: bool,
+        need_outputs: bool,
     ) -> Result<(), String> {
         if let Some(th) = thermal.as_deref_mut()
             && !self.heat.is_empty()
         {
-            // what the thermal network took from the node in the step it just finished, against the
-            // heat the gas received in that step; then the wall temperatures of this one
-            for h in self.heat.iter_mut() {
-                h.debt += (h.q_gas - th.ext_heat(h.ext)) * h.dt;
-                h.q_gas = 0.0;
-                h.dt = 0.0;
-            }
+            settle_thermal_debt(&mut self.heat, th);
             self.wall_temps(th);
         }
         let rt = &mut self.net;
@@ -2097,18 +2679,22 @@ impl GasRt {
         for f in self.fv.iter_mut() {
             f.advance(rt, dt)?;
         }
-        rt.advance(dt)?;
+        rt.advance_ex(dt, need_outputs)?;
         // rocket nozzles: thrust and performance of the step, thrust on the mount body
         for nz in self.nozzles.iter_mut() {
             nz.update(rt);
-            nz.outputs(&mut rt.out);
+            if need_outputs {
+                nz.outputs(&mut rt.out);
+            }
             if let Some((_, fid)) = nz.body {
                 sim.function_set_const(fid, nz.thrust);
             }
         }
         for f in self.fv.iter_mut() {
             f.update(rt);
-            f.outputs(&mut rt.out);
+            if need_outputs {
+                f.outputs(&mut rt.out);
+            }
             if let Some((_, fid)) = f.body {
                 let l = f.mount_loads();
                 for k in 0..6 {
@@ -2137,9 +2723,118 @@ impl GasRt {
         if let Some(th) = thermal
             && !self.heat.is_empty()
         {
-            self.wall_heat(th, dt);
+            self.wall_heat_publish(th, dt, publish_thermal);
         }
+        self.outputs_dirty = !need_outputs;
         Ok(())
+    }
+
+    /// Multi-rate gas sub-step (`gas_dt < macro_dt`): gathers Chrono kinematics and settles thermal
+    /// debt once on the first sub-step of `[t_macro, t_macro + macro_dt]`, accumulates shaft torque,
+    /// piston force, nozzle thrust/mount loads, and wall heat/conductance integrals across all
+    /// `n_sub` sub-steps, and applies the macro-step means (`integral / sum_dt`) to Chrono and the
+    /// thermal network once on the final sub-step.
+    #[allow(clippy::too_many_arguments)]
+    fn step_macro_substep_ex(
+        &mut self,
+        sim: &mut crate::chrono::Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        t_macro: f64,
+        macro_dt: f64,
+        dt_sub: f64,
+        n_sub: usize,
+        publish_thermal: bool,
+        need_outputs: bool,
+    ) -> Result<(), String> {
+        let new_macro = !self.macro_sub.active
+            || (t_macro - self.macro_sub.t0).abs() > 1e-12 * macro_dt.max(1.0)
+            || self.macro_sub.n_sub != n_sub;
+        if new_macro {
+            self.macro_sub.active = true;
+            self.macro_sub.t0 = t_macro;
+            self.macro_sub.sub_idx = 0;
+            self.macro_sub.n_sub = n_sub;
+            self.macro_sub.nz_thrust_int.clear();
+            self.macro_sub.nz_thrust_int.resize(self.nozzles.len(), 0.0);
+            self.macro_sub.fv_loads_int.clear();
+            self.macro_sub.fv_loads_int.resize(self.fv.len(), [0.0; 6]);
+        }
+        let is_first = self.macro_sub.sub_idx == 0;
+        let next_idx = self.macro_sub.sub_idx + 1;
+        let is_last = next_idx >= self.macro_sub.n_sub;
+        self.macro_sub.sub_idx = next_idx;
+        if is_last {
+            self.macro_sub.active = false;
+        }
+
+        let res = (|| -> Result<(), String> {
+            if is_first {
+                if let Some(th) = thermal.as_deref_mut()
+                    && !self.heat.is_empty()
+                {
+                    settle_thermal_debt(&mut self.heat, th);
+                    self.wall_temps(th);
+                }
+                self.net.gather_sim_kinematics(sim);
+                self.net.begin_macro_step();
+            }
+
+            for f in self.fv.iter_mut() {
+                f.advance(&mut self.net, dt_sub)?;
+            }
+            self.net.advance_macro_substep(dt_sub)?;
+
+            for (i, nz) in self.nozzles.iter_mut().enumerate() {
+                nz.update(&self.net);
+                self.macro_sub.nz_thrust_int[i] += nz.thrust * dt_sub;
+            }
+            for (i, f) in self.fv.iter_mut().enumerate() {
+                f.update(&self.net);
+                let l = f.mount_loads();
+                for k in 0..6 {
+                    self.macro_sub.fv_loads_int[i][k] += l[k] * dt_sub;
+                }
+            }
+
+            if is_last {
+                let dt_tot = self.net.finish_macro_step(need_outputs);
+                let denom = dt_tot.max(1e-300);
+                for (i, nz) in self.nozzles.iter_mut().enumerate() {
+                    if need_outputs {
+                        nz.outputs(&mut self.net.out);
+                    }
+                    if let Some((_, fid)) = nz.body {
+                        sim.function_set_const(fid, self.macro_sub.nz_thrust_int[i] / denom);
+                    }
+                }
+                for (i, f) in self.fv.iter_mut().enumerate() {
+                    if need_outputs {
+                        f.outputs(&mut self.net.out);
+                    }
+                    if let Some((_, fid)) = f.body {
+                        for k in 0..6 {
+                            sim.function_set_const(fid[k], self.macro_sub.fv_loads_int[i][k] / denom);
+                        }
+                    }
+                }
+                self.net.scatter_sim_loads(sim, denom);
+                if let Some(th) = thermal
+                    && !self.heat.is_empty()
+                {
+                    self.wall_heat_publish(th, dt_tot, publish_thermal);
+                }
+                self.outputs_dirty = !need_outputs;
+            } else {
+                self.outputs_dirty = true;
+            }
+            Ok(())
+        })();
+
+        if res.is_err() {
+            self.macro_sub.active = false;
+            self.net.cancel_macro_step();
+        }
+        res
     }
 }
 
@@ -2150,19 +2845,42 @@ impl GasRt {
             f.record(t);
         }
     }
+
+    /// Emits spatial gas-pipe pressure curves (final and peak-pressure axial profiles).
+    pub fn curves(&self, out: &mut Vec<crate::result::Curve>) {
+        self.net.curves(out);
+    }
 }
 
 impl Built {
     /// Advances the valvetrain (its valve lifts drive the cylinder valves) and the gas network over a study step (before
-    /// the thermal network and the Chrono step).
-    pub(crate) fn gas_step(&mut self, dt: f64) -> Result<(), String> {
+    /// the thermal network and the Chrono step). When `gas_dt < macro_dt`, accumulates gas mechanical loads and wall
+    /// heat across all sub-steps of the macro step before applying macro-averaged loads to Chrono and thermal.
+    /// Defers gas/nozzle channel output formatting when `need_outputs == false` while still advancing state,
+    /// mechanical loads, thermal heat, and cycle integrators on every step.
+    pub(crate) fn gas_step_ex(&mut self, dt_sub: f64, need_outputs: bool) -> Result<(), String> {
+        let macro_dt = self.mr.last_dt;
+        let t_macro = self.sim.time() + self.mr.mech_acc;
+        let is_sub = macro_dt > 0.0 && dt_sub < macro_dt * (1.0 - 1e-9);
+        let thermal_will_run = if macro_dt > 0.0 {
+            self.domains.has(crate::domain_runtime::DomainId::Thermal)
+                && crate::cosim::MultiRateSchedule::will_run(macro_dt, self.substeps.thermal_dt, self.mr.thermal_acc)
+        } else {
+            true
+        };
         if let Some(mut v) = self.domains.take_typed::<crate::valvetrain::link::VtRt>() {
-            let r = v.step(&mut self.sim, dt, self.domains.get_mut_typed::<GasRt>());
+            let r = v.step(&mut self.sim, dt_sub, self.domains.get_mut_typed::<GasRt>());
             self.domains.put_typed(v);
             r?;
         }
         if let Some(mut g) = self.domains.take_typed::<GasRt>() {
-            let r = g.step(&mut self.sim, self.domains.get_mut_typed::<crate::thermal_net::Runtime>(), dt);
+            let th = self.domains.get_mut_typed::<crate::thermal_net::Runtime>();
+            let r = if !is_sub {
+                g.step_with_publish_ex(&mut self.sim, th, dt_sub, thermal_will_run, need_outputs)
+            } else {
+                let n_sub = (macro_dt / dt_sub).round().max(1.0) as usize;
+                g.step_macro_substep_ex(&mut self.sim, th, t_macro, macro_dt, dt_sub, n_sub, thermal_will_run, need_outputs)
+            };
             self.domains.put_typed(g);
             r?;
         }
@@ -2321,7 +3039,8 @@ pub fn run_freq(
                 continue;
             }
             FlowKind::Throttle(th) => th.area() * f.cd,
-            FlowKind::Injector { .. } | FlowKind::FuelInj(_) => continue,
+            FlowKind::Catalyst(cat) => cat.a_open,
+            FlowKind::Injector { .. } | FlowKind::FuelInj(_) | FlowKind::FuelCellGas(_) => continue,
         };
         if area <= 0.0 {
             continue;

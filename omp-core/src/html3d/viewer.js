@@ -194,7 +194,7 @@ function srgbToLinear(c) {
 }
 
 function evalColormapSrgb(name, t, out = [0, 0, 0]) {
-  const stops = COLORMAP_STOPS[name] || COLORMAP_STOPS.default;
+  const stops = COLORMAP_STOPS[name] || COLORMAP_STOPS.viridis;
   const u = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
   const x = u * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(x));
@@ -216,7 +216,7 @@ function evalColormapLinear(name, t, out = [0, 0, 0]) {
 }
 
 function colormapCssGradient(name) {
-  const stops = COLORMAP_STOPS[name] || COLORMAP_STOPS.default;
+  const stops = COLORMAP_STOPS[name] || COLORMAP_STOPS.viridis;
   const parts = [];
   for (let i = 0; i < stops.length; i++) {
     const pct = ((i / (stops.length - 1)) * 100).toFixed(1);
@@ -957,7 +957,7 @@ function downloadBlob(blob, filename) {
 async function startThreeViewer(THREE, OrbitControls, RoomEnvironment, config, manifest, bin, dom) {
   const state = {
     theme: (config && config.defaultTheme) === 'light' ? 'light' : 'dark',
-    colormap: (config && config.colormap) || 'default',
+    colormap: (config && config.colormap) || 'viridis',
     wireframe: false,
     showAxes: false,
     showJointAxes: true,
@@ -1066,7 +1066,7 @@ async function startThreeViewer(THREE, OrbitControls, RoomEnvironment, config, m
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
   const scene = new THREE.Scene();
-  const getThemeBgColor = () => new THREE.Color(state.theme === 'light' ? 0xe9eef5 : 0x141821);
+  const getThemeBgColor = () => new THREE.Color(state.theme === 'light' ? 0xe5e5e5 : 0x1b1b1b);
   scene.background = getThemeBgColor();
 
   // PMREM studio environment for Three.js PBR raster
@@ -4606,11 +4606,11 @@ async function startThreeViewer(THREE, OrbitControls, RoomEnvironment, config, m
       sec,
       'Colormap',
       [
-        ['default', 'Default (OMP)'],
-        ['viridis', 'Viridis'],
+        ['viridis', 'Viridis (Default)'],
         ['turbo', 'Turbo'],
         ['diverging', 'Diverging (RdBu)'],
         ['phase', 'Phase (Cyclic)'],
+        ['default', 'Classic (Rainbow)'],
       ],
       state.colormap,
       (v) => {
@@ -5783,7 +5783,7 @@ function startOfflineWebGl2Fallback(config, manifest, bin, dom, errMsg) {
       const vi = tris[i];
       posArr[i * 3] = p[vi * 3]; posArr[i * 3 + 1] = p[vi * 3 + 1]; posArr[i * 3 + 2] = p[vi * 3 + 2];
       if (sc && vi < sc.length) {
-        evalColormapSrgb((config && config.colormap) || 'default', (sc[vi] - lo) * inv, rgb);
+        evalColormapSrgb((config && config.colormap) || 'viridis', (sc[vi] - lo) * inv, rgb);
         colArr[i * 3] = rgb[0]; colArr[i * 3 + 1] = rgb[1]; colArr[i * 3 + 2] = rgb[2];
       } else {
         colArr[i * 3] = 0.65; colArr[i * 3 + 1] = 0.74; colArr[i * 3 + 2] = 0.85;
@@ -5863,7 +5863,7 @@ function startOfflineWebGl2Fallback(config, manifest, bin, dom, errMsg) {
     }
     gl.viewport(0, 0, w, h);
     gl.enable(gl.DEPTH_TEST);
-    gl.clearColor(0.08, 0.10, 0.13, 1);
+    gl.clearColor(0.106, 0.106, 0.106, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const ex = cx + dist * Math.cos(pitch) * Math.cos(yaw);

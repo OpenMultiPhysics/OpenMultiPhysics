@@ -1082,9 +1082,14 @@ struct BodyLink {
 }
 
 struct EmitterLink {
+    comp_id: u32,
     em_idx: usize,
     speed_fn: FnSpec,
     temp_fn: FnSpec,
+    liquid: bool,
+    area_phys: f64,
+    p_amb: f64,
+    probe_pos_s: [f64; 3],
 }
 
 struct ProbeLink {
@@ -1094,6 +1099,89 @@ struct ProbeLink {
     pos_solver: [f64; 3],
     radius_scale: f64,
     ch_start: usize,
+}
+
+/// Default cap on stored 3D SPH volume frames per domain (overridable via `OMP_SPH_MAX_VOL_FRAMES`).
+const DEFAULT_SPH_MAX_VOL_FRAMES: usize = 60;
+/// Default byte budget for stored 3D SPH volume frames per domain (256 MiB) so coarse or fine
+/// voxel grids (e.g. 160^3 at ~45 MB/frame) cannot exhaust RAM during long transient runs.
+const DEFAULT_SPH_VOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Environment variable overriding the per-domain SPH 3D volume frame cap (`0` = unlimited).
+const SPH_MAX_VOL_FRAMES_ENV: &str = "OMP_SPH_MAX_VOL_FRAMES";
+
+fn sph_vol_grid_dims(dim3: bool, size: [f64; 3], vol_cells: usize) -> [usize; 3] {
+    if !dim3 {
+        return [0, 0, 0];
+    }
+    let max_s = size[0].max(size[1]).max(size[2]).max(1e-9);
+    let vc = vol_cells as f64;
+    [
+        ((vc * size[0] / max_s).round() as usize).clamp(8, 192),
+        ((vc * size[1] / max_s).round() as usize).clamp(8, 192),
+        ((vc * size[2] / max_s).round() as usize).clamp(8, 192),
+    ]
+}
+
+fn approx_sph_vol_bytes(n: [usize; 3], thermal: bool) -> usize {
+    let vlen = n[0].saturating_mul(n[1]).saturating_mul(n[2]);
+    // Quantized QFields: ux, uy, uz, p, phi (5 * u16) + optional temp (u16) + solid (u8).
+    let bytes_per_voxel = if thermal { 13 } else { 11 };
+    vlen.saturating_mul(bytes_per_voxel)
+}
+
+fn effective_sph_vol_cap_with(n: [usize; 3], thermal: bool, env_override: Option<usize>) -> Option<usize> {
+    if n[0] == 0 || n[1] == 0 || n[2] == 0 {
+        return None;
+    }
+    if let Some(v) = env_override {
+        return if v == 0 { None } else { Some(v) };
+    }
+    let frame_bytes = approx_sph_vol_bytes(n, thermal).max(1);
+    let by_bytes = (DEFAULT_SPH_VOL_BUDGET_BYTES / frame_bytes).max(2);
+    Some(DEFAULT_SPH_MAX_VOL_FRAMES.min(by_bytes))
+}
+
+fn effective_sph_vol_cap(n: [usize; 3], thermal: bool) -> Option<usize> {
+    let env_override = std::env::var(SPH_MAX_VOL_FRAMES_ENV).ok().and_then(|s| s.trim().parse::<usize>().ok());
+    effective_sph_vol_cap_with(n, thermal, env_override)
+}
+
+/// Decimates stored 3D SPH volume payloads across `frames` by stripping `vol` from odd-indexed
+/// volume-bearing frames until at most `max_vol_frames` remain, preserving the first and last
+/// volume keyframes while leaving 2D slice planes and particle frames intact.
+fn decimate_sph_vol_frames(frames: &mut [FieldFrame], max_vol_frames: usize) -> usize {
+    let mut vol_idx: Vec<usize> = frames.iter().enumerate().filter_map(|(i, f)| f.vol.is_some().then_some(i)).collect();
+    if vol_idx.len() <= max_vol_frames {
+        return vol_idx.len();
+    }
+    if max_vol_frames == 0 {
+        for idx in vol_idx {
+            frames[idx].vol = None;
+        }
+        return 0;
+    }
+    if max_vol_frames == 1 {
+        let last = *vol_idx.last().unwrap();
+        for &idx in &vol_idx {
+            if idx != last {
+                frames[idx].vol = None;
+            }
+        }
+        return 1;
+    }
+    while vol_idx.len() > max_vol_frames {
+        let last_pos = vol_idx.len() - 1;
+        let mut kept = Vec::with_capacity(vol_idx.len().div_ceil(2) + 1);
+        for (pos, &idx) in vol_idx.iter().enumerate() {
+            if pos % 2 == 0 || pos == last_pos {
+                kept.push(idx);
+            } else {
+                frames[idx].vol = None;
+            }
+        }
+        vol_idx = kept;
+    }
+    vol_idx.len()
 }
 
 struct SphDom {
@@ -1108,6 +1196,10 @@ struct SphDom {
     depth_n: f64,
     frame_px: usize,
     vol_cells: usize,
+    vol_frame_cap: Option<usize>,
+    vol_stride: usize,
+    vol_seq: usize,
+    vol_stored: usize,
     particle_stride: usize,
     viz_max_particles: usize,
     solver: SphSolver,
@@ -1128,6 +1220,19 @@ pub struct SphRt {
 }
 
 impl SphRt {
+    /// Returns `(gpu_active, cumulative_gpu_busy_secs)` across all SPH domains.
+    pub fn gpu_telemetry(&self) -> (bool, f64) {
+        let mut active = false;
+        let mut busy = 0.0;
+        for d in &self.domains {
+            if d.solver.gpu_dispatches > 0 {
+                active = true;
+                busy += d.solver.gpu_busy_secs;
+            }
+        }
+        (active, busy)
+    }
+
     pub fn build(
         cx: &mut Ctx,
         project: &Project,
@@ -1298,6 +1403,7 @@ impl SphRt {
                 geom: PreparedLiquidGeom,
             }
             struct PreparedEmitter {
+                comp_id: u32,
                 comp: String,
                 pos_s: [f64; 3],
                 dir: [f64; 3],
@@ -1315,6 +1421,8 @@ impl SphRt {
                 t_start: f64,
                 t_end: f64,
                 max_particles: usize,
+                liquid: bool,
+                p_amb: f64,
             }
 
             let mut prepared_liquids = Vec::new();
@@ -1407,7 +1515,9 @@ impl SphRt {
                     (if dim3 { sa.max(sb) } else { sa }, sa, sb, 0.0)
                 };
                 let dx_e = resolve_region_dx(&e_detail, dx_dom, dim3, span, e_across, e_explicit_dx);
+                let liquid = crate::sph::defs::inlet_liquid_wired(project, ec.id);
                 prepared_emitters.push(PreparedEmitter {
+                    comp_id: ec.id,
                     comp: ec.name.clone(),
                     pos_s,
                     dir,
@@ -1425,6 +1535,8 @@ impl SphRt {
                     t_start: eparams.t_start,
                     t_end: eparams.t_end,
                     max_particles: (eparams.max_particles as usize).max(1),
+                    liquid,
+                    p_amb: eparams.p_amb.max(1.0),
                 });
             }
 
@@ -1762,6 +1874,20 @@ impl SphRt {
                 } else {
                     EmitterShape::Rect { size_a: pe.raw_a.max(dx_e), size_b: pe.raw_b.max(dx_e) }
                 };
+                let eff_area_s = if pe.is_circle {
+                    let r = pe.raw_r.max(0.5 * dx_e);
+                    if dim3 { std::f64::consts::PI * r * r } else { 2.0 * r }
+                } else {
+                    let sa = pe.raw_a.max(dx_e);
+                    let sb = pe.raw_b.max(dx_e);
+                    if dim3 { sa * sb } else { sa }
+                };
+                let area_phys = if dim3 { eff_area_s } else { eff_area_s * depth_n };
+                let probe_pos_s = [
+                    pe.pos_s[0] + dx_e * pe.dir[0],
+                    pe.pos_s[1] + dx_e * pe.dir[1],
+                    if dim3 { pe.pos_s[2] + dx_e * pe.dir[2] } else { 0.0 },
+                ];
                 let em_idx = solver.emitters.len();
                 solver.emitters.push(SphEmitter {
                     comp: pe.comp,
@@ -1774,7 +1900,7 @@ impl SphRt {
                     mass: mass_e,
                     packing: pe.packing,
                     layer_spacing: pe.layer_spacing,
-                    speed: pe.speed_fn.eval(0.0).max(0.0),
+                    speed: if pe.liquid { 0.0 } else { pe.speed_fn.eval(0.0).max(0.0) },
                     temp: if thermal_on { pe.temp_fn.eval(0.0).max(1.0) } else { t0 },
                     t_start: pe.t_start,
                     t_end: pe.t_end,
@@ -1783,7 +1909,16 @@ impl SphRt {
                     phase: dx_e * pe.layer_spacing,
                     layer_count: 0,
                 });
-                emitter_links.push(EmitterLink { em_idx, speed_fn: pe.speed_fn, temp_fn: pe.temp_fn });
+                emitter_links.push(EmitterLink {
+                    comp_id: pe.comp_id,
+                    em_idx,
+                    speed_fn: pe.speed_fn,
+                    temp_fn: pe.temp_fn,
+                    liquid: pe.liquid,
+                    area_phys,
+                    p_amb: pe.p_amb,
+                    probe_pos_s,
+                });
             }
 
             // 3) Build coupled rigid bodies (static bodies before moving bodies so n_static_b stays contiguous)
@@ -2225,6 +2360,22 @@ impl SphRt {
                 rt.out.push(solver.kinetic_energy() * if dim3 { 1.0 } else { depth_n });
                 cx.ch(&dcomp.name, "kinetic energy", "J", Probe::Sph(idx));
             }
+            {
+                let idx = rt.out.len();
+                rt.out.push(solver.density_error());
+                cx.ch(&dcomp.name, "density error", "-", Probe::Sph(idx));
+            }
+            {
+                let idx = rt.out.len();
+                rt.out.push(solver.drained_mass * if dim3 { 1.0 } else { depth_n });
+                cx.ch(&dcomp.name, "drained mass", "kg", Probe::Sph(idx));
+            }
+            let init_com = world_from_solver(solver.center_of_mass(), dim3, axes, plane_world);
+            for (k, ax) in ["x", "y", "z"].iter().enumerate() {
+                let idx = rt.out.len();
+                rt.out.push(init_com[k]);
+                cx.ch(&dcomp.name, &format!("center of mass {ax}"), "m", Probe::Sph(idx));
+            }
 
             let extent = [size[axes[0]], size[axes[1]]];
             let cells = [
@@ -2274,6 +2425,8 @@ impl SphRt {
                 }],
             };
 
+            let vol_n = sph_vol_grid_dims(dim3, size, vol_cells);
+            let vol_frame_cap = effective_sph_vol_cap(vol_n, thermal_on);
             let dom = SphDom {
                 comp: dcomp.name.clone(),
                 dim3,
@@ -2286,6 +2439,10 @@ impl SphRt {
                 depth_n,
                 frame_px,
                 vol_cells,
+                vol_frame_cap,
+                vol_stride: 1,
+                vol_seq: 0,
+                vol_stored: 0,
                 particle_stride,
                 viz_max_particles,
                 solver,
@@ -2304,9 +2461,26 @@ impl SphRt {
         Ok(Some(rt))
     }
 
+    /// Whether any SPH domain has an inlet wired on its `liquid` hydraulic network interface.
+    pub fn has_liquid_inlets(&self) -> bool {
+        self.domains.iter().any(|d| d.emitter_links.iter().any(|el| el.liquid))
+    }
+
     /// Gather phase of an SPH macro step: snapshots Chrono body kinematics and thermal wall temperatures
     /// at `t0` and updates emitter targets without mutating `sim` or `thermal`. Returns `want_field`.
     pub(crate) fn prepare_step(&mut self, sim: &mut Sim, thermal: Option<&ThermalRt>, t0: f64, dt: f64) -> bool {
+        self.prepare_step_with_hyd(sim, thermal, None, t0, dt)
+    }
+
+    /// Gather phase with optional hydraulic network coupling feeding `sph_inlet.liquid`.
+    pub(crate) fn prepare_step_with_hyd(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&ThermalRt>,
+        hyd: Option<&crate::hyd::link::HydRt>,
+        t0: f64,
+        dt: f64,
+    ) -> bool {
         let field = std::mem::take(&mut self.want_field);
         let t_mid = t0 + 0.5 * dt;
 
@@ -2339,10 +2513,20 @@ impl SphRt {
             }
 
             // Update emitter inflow velocities & temperatures
+            let rho0 = d.solver.p.rho0.max(1e-12);
             for el in &d.emitter_links {
                 if let Some(em) = d.solver.emitters.get_mut(el.em_idx) {
-                    em.speed = el.speed_fn.eval(t_mid).max(0.0);
-                    em.temp = if d.thermal { el.temp_fn.eval(t_mid).max(1.0) } else { d.solver.p.t0 };
+                    if el.liquid
+                        && let Some(h) = hyd
+                        && let Some((mdot_hyd, _q_vol, t_flow, _rho_hyd, _cp_hyd)) = h.liquid_inlet_flow(el.comp_id)
+                    {
+                        let mdot = mdot_hyd.max(0.0);
+                        em.speed = (mdot / (rho0 * el.area_phys.max(1e-12))).max(0.0);
+                        em.temp = if d.thermal { t_flow.max(1.0) } else { d.solver.p.t0 };
+                    } else {
+                        em.speed = el.speed_fn.eval(t_mid).max(0.0);
+                        em.temp = if d.thermal { el.temp_fn.eval(t_mid).max(1.0) } else { d.solver.p.t0 };
+                    }
                 }
             }
         }
@@ -2364,7 +2548,19 @@ impl SphRt {
     pub(crate) fn finish_step(
         &mut self,
         sim: &mut Sim,
+        thermal: Option<&mut ThermalRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) {
+        self.finish_step_with_hyd(sim, thermal, None, t0, dt, field);
+    }
+
+    pub(crate) fn finish_step_with_hyd(
+        &mut self,
+        sim: &mut Sim,
         mut thermal: Option<&mut ThermalRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
         t0: f64,
         dt: f64,
         field: bool,
@@ -2512,19 +2708,49 @@ impl SphRt {
             self.out[d0 + 2] = d.solver.pos.len() as f64;
             self.out[d0 + 3] = d.solver.max_speed;
             self.out[d0 + 4] = d.solver.kinetic_energy() * scale_d;
+            self.out[d0 + 5] = d.solver.density_error();
+            self.out[d0 + 6] = d.solver.drained_mass * scale_d;
+            let com_w = world_from_solver(d.solver.center_of_mass(), d.dim3, d.axes, d.plane_world);
+            self.out[d0 + 7] = com_w[0];
+            self.out[d0 + 8] = com_w[1];
+            self.out[d0 + 9] = com_w[2];
+
+            // Push sampled local back-pressures at nozzle exits to connected hydraulic boundary nodes
+            if let Some(h) = hyd.as_deref_mut() {
+                for el in &d.emitter_links {
+                    if !el.liquid {
+                        continue;
+                    }
+                    let sample = d.solver.sample_probe_scaled(el.probe_pos_s, 1.5);
+                    let p_gauge = if sample.phi > 0.15 { sample.pressure } else { 0.0 };
+                    let p_back = (el.p_amb + p_gauge).max(1.0);
+                    h.set_liquid_inlet_back_pressure(el.comp_id, p_back);
+                }
+            }
 
             if field {
                 let poses = collect_body_poses(d);
                 let fr = build_field_frame(d, t0 + dt, poses);
-                d.viz.frames.push(fr);
+                push_sph_frame(d, fr);
             }
         }
     }
 
     pub fn step(&mut self, sim: &mut Sim, thermal: Option<&mut ThermalRt>, t0: f64, dt: f64) -> Result<(), String> {
-        let field = self.prepare_step(sim, thermal.as_deref(), t0, dt);
+        self.step_with_hyd(sim, thermal, None, t0, dt)
+    }
+
+    pub(crate) fn step_with_hyd(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut ThermalRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
+        let field = self.prepare_step_with_hyd(sim, thermal.as_deref(), hyd.as_deref(), t0, dt);
         self.solve_step(dt);
-        self.finish_step(sim, thermal, t0, dt, field);
+        self.finish_step_with_hyd(sim, thermal, hyd, t0, dt, field);
         Ok(())
     }
 
@@ -2540,7 +2766,7 @@ impl SphRt {
                 })
                 .collect();
             let fr = build_field_frame(d, t, poses);
-            d.viz.frames.push(fr);
+            push_sph_frame(d, fr);
         }
     }
 
@@ -2568,7 +2794,29 @@ impl SphRt {
         if self.domains.is_empty() {
             return None;
         }
-        let domains = self.domains.iter_mut().map(|d| std::mem::take(&mut d.viz)).collect();
+        let domains = self
+            .domains
+            .iter_mut()
+            .map(|d| {
+                // Ensure the final frame carries a 3D volume snapshot even when stride decimation skipped it.
+                if d.dim3
+                    && d.vol_frame_cap != Some(0)
+                    && d.viz.frames.last().is_some_and(|f| f.vol.is_none())
+                {
+                    let vol = splat_sph_vol_frame(d);
+                    if let Some(last) = d.viz.frames.last_mut() {
+                        last.vol = Some(Box::new(vol));
+                        d.vol_stored += 1;
+                    }
+                    if let Some(cap) = d.vol_frame_cap
+                        && d.vol_stored > cap
+                    {
+                        d.vol_stored = decimate_sph_vol_frames(&mut d.viz.frames, cap);
+                    }
+                }
+                std::mem::take(&mut d.viz)
+            })
+            .collect();
         Some(CfdViz { domains })
     }
 
@@ -2609,10 +2857,20 @@ impl SphRt {
 }
 
 impl crate::assemble::Built {
-    /// Advances SPH fluid domains over a study step and exchanges FSI forces/torques and thermal heat flows.
+    /// Advances SPH fluid domains over a study step and exchanges FSI forces/torques, heat flows, and hydraulic inlets.
     pub(crate) fn sph_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
         if let Some(mut s) = self.domains.take_typed::<SphRt>() {
-            let r = s.step(&mut self.sim, self.domains.get_mut_typed::<crate::thermal_net::Runtime>(), t0, dt);
+            let mut h = self.domains.take_typed::<crate::hyd::link::HydRt>();
+            let r = s.step_with_hyd(
+                &mut self.sim,
+                self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
+                h.as_deref_mut(),
+                t0,
+                dt,
+            );
+            if let Some(h) = h {
+                self.domains.put_typed(h);
+            }
             self.domains.put_typed(s);
             r?;
         }
@@ -2629,6 +2887,44 @@ fn collect_body_poses(d: &SphDom) -> Vec<[f32; 7]> {
             [p[0] as f32, p[1] as f32, p[2] as f32, q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
         })
         .collect()
+}
+
+fn splat_sph_vol_frame(d: &SphDom) -> VolFrame {
+    let n = sph_vol_grid_dims(d.dim3, d.size, d.vol_cells);
+    let vlen = n[0] * n[1] * n[2];
+    let mut ux = vec![0.0f32; vlen];
+    let mut uy = vec![0.0f32; vlen];
+    let mut uz = vec![0.0f32; vlen];
+    let mut vp = vec![0.0f32; vlen];
+    let mut vt = if d.thermal { vec![0.0f32; vlen] } else { Vec::new() };
+    let mut vsol = vec![0u8; vlen];
+    let mut vphi = vec![0.0f32; vlen];
+    let hi = [d.lo[0] + d.size[0], d.lo[1] + d.size[1], d.lo[2] + d.size[2]];
+    d.solver.splat_volume(n, d.lo, hi, d.thermal, &mut ux, &mut uy, &mut uz, &mut vp, &mut vt, &mut vsol, &mut vphi);
+    VolFrame {
+        n,
+        ux: QField::new(&ux),
+        uy: QField::new(&uy),
+        uz: QField::new(&uz),
+        p: QField::new(&vp),
+        temp: if d.thermal { QField::new(&vt) } else { QField::default() },
+        solid: vsol,
+        extra: vec![QField::new(&vphi)],
+    }
+}
+
+fn push_sph_frame(d: &mut SphDom, fr: FieldFrame) {
+    let has_vol = fr.vol.is_some();
+    d.viz.frames.push(fr);
+    if has_vol {
+        d.vol_stored += 1;
+        if let Some(cap) = d.vol_frame_cap
+            && d.vol_stored > cap
+        {
+            d.vol_stored = decimate_sph_vol_frames(&mut d.viz.frames, cap);
+            d.vol_stride = d.vol_stride.saturating_mul(2).max(2);
+        }
+    }
 }
 
 fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame {
@@ -2667,38 +2963,10 @@ fn build_field_frame(d: &mut SphDom, t: f64, poses: Vec<[f32; 7]>) -> FieldFrame
         &mut phi,
     );
 
-    let vol = if d.dim3 {
-        let max_s = d.size[0].max(d.size[1]).max(d.size[2]).max(1e-9);
-        let vc = d.vol_cells as f64;
-        let n = [
-            ((vc * d.size[0] / max_s).round() as usize).clamp(8, 192),
-            ((vc * d.size[1] / max_s).round() as usize).clamp(8, 192),
-            ((vc * d.size[2] / max_s).round() as usize).clamp(8, 192),
-        ];
-        let vlen = n[0] * n[1] * n[2];
-        let mut ux = vec![0.0f32; vlen];
-        let mut uy = vec![0.0f32; vlen];
-        let mut uz = vec![0.0f32; vlen];
-        let mut vp = vec![0.0f32; vlen];
-        let mut vt = if d.thermal { vec![0.0f32; vlen] } else { Vec::new() };
-        let mut vsol = vec![0u8; vlen];
-        let mut vphi = vec![0.0f32; vlen];
-        let hi = [d.lo[0] + d.size[0], d.lo[1] + d.size[1], d.lo[2] + d.size[2]];
-        d.solver
-            .splat_volume(n, d.lo, hi, d.thermal, &mut ux, &mut uy, &mut uz, &mut vp, &mut vt, &mut vsol, &mut vphi);
-        Some(Box::new(VolFrame {
-            n,
-            ux: QField::new(&ux),
-            uy: QField::new(&uy),
-            uz: QField::new(&uz),
-            p: QField::new(&vp),
-            temp: if d.thermal { QField::new(&vt) } else { QField::default() },
-            solid: vsol,
-            extra: vec![QField::new(&vphi)],
-        }))
-    } else {
-        None
-    };
+    let seq = d.vol_seq;
+    d.vol_seq += 1;
+    let want_vol = d.dim3 && (d.vol_stride <= 1 || seq % d.vol_stride == 0);
+    let vol = if want_vol { Some(Box::new(splat_sph_vol_frame(d))) } else { None };
 
     // Refresh per-particle splash/surface indicator on demand right before frame export.
     d.solver.refresh_splash();
@@ -3070,6 +3338,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         );
                     }
                 }
+                if pv.num("p_amb").unwrap_or(101_325.0) <= 0.0 {
+                    err(out, c.id, format!("{}: ambient pressure p_amb must be positive", c.name));
+                }
             }
             "sph_probe" => {
                 if !wired(c.id, "domain") {
@@ -3222,5 +3493,30 @@ mod tests {
         issues.clear();
         validate(&p, &mut issues);
         assert!(!issues.iter().any(|i| i.error), "unexpected errors: {issues:?}");
+    }
+
+    #[test]
+    fn sph_vol_cap_bounds_large_volumes_and_decimates_preserving_endpoints() {
+        // 160^3 volume (~45 MB/frame) must be capped tightly under the 256 MiB default budget.
+        let cap_160 = effective_sph_vol_cap_with([160, 160, 160], false, None).unwrap();
+        assert!(cap_160 >= 2 && cap_160 <= 6, "unexpected 160^3 cap: {cap_160}");
+        assert!(cap_160 * approx_sph_vol_bytes([160, 160, 160], false) <= DEFAULT_SPH_VOL_BUDGET_BYTES);
+        // Coarse volume hits the default 60-frame cap; explicit 0 disables the cap.
+        assert_eq!(effective_sph_vol_cap_with([16, 16, 16], false, None), Some(DEFAULT_SPH_MAX_VOL_FRAMES));
+        assert_eq!(effective_sph_vol_cap_with([160, 160, 160], false, Some(0)), None);
+        assert_eq!(effective_sph_vol_cap_with([160, 160, 160], false, Some(12)), Some(12));
+
+        let mut frames: Vec<FieldFrame> = (0..25)
+            .map(|i| FieldFrame {
+                t: i as f64,
+                vol: Some(Box::new(VolFrame { n: [2, 2, 2], ..Default::default() })),
+                ..Default::default()
+            })
+            .collect();
+        let kept = decimate_sph_vol_frames(&mut frames, 8);
+        assert!(kept <= 8 && kept >= 2, "kept={kept}");
+        assert!(frames.first().unwrap().vol.is_some(), "first keyframe must be retained");
+        assert!(frames.last().unwrap().vol.is_some(), "last keyframe must be retained");
+        assert_eq!(frames.iter().filter(|f| f.vol.is_some()).count(), kept);
     }
 }

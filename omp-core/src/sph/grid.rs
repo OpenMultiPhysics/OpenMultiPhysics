@@ -36,8 +36,8 @@ pub struct SpatialGrid {
 
 const KEY_BOUND: i32 = 1_048_575;
 const KEY_BIAS: i32 = 1_048_576;
-const PAR_BUILD_MIN_3D: usize = 256;
-const PAR_BUILD_MIN_2D: usize = 2048;
+const PAR_BUILD_MIN_3D: usize = 2500;
+const PAR_BUILD_MIN_2D: usize = 4096;
 const PAR_CELL_CHUNK: usize = 1024;
 
 impl SpatialGrid {
@@ -76,12 +76,18 @@ impl SpatialGrid {
 
     /// Rebuild the spatial index over `pos` using cell width `cell_size` (typically `R = 2h`).
     pub fn build(&mut self, pos: &[[f64; 3]], cell_size: f64, dim3: bool) {
+        self.build_with_threads(pos, cell_size, dim3, crate::exec::thread_budget());
+    }
+
+    /// Rebuild the spatial index, honoring an explicit CPU thread cap (`max_threads <= 1` skips
+    /// Rayon completely so small SPH steps incur zero thread-pool wakeup or barrier overhead).
+    pub fn build_with_threads(&mut self, pos: &[[f64; 3]], cell_size: f64, dim3: bool, max_threads: usize) {
         let par_min = if dim3 { PAR_BUILD_MIN_3D } else { PAR_BUILD_MIN_2D };
-        if pos.len() < par_min {
+        if max_threads <= 1 || pos.len() < par_min {
             self.build_serial(pos, cell_size, dim3);
             return;
         }
-        self.build_parallel(pos, cell_size, dim3);
+        self.build_parallel(pos, cell_size, dim3, max_threads);
     }
 
     fn build_serial(&mut self, pos: &[[f64; 3]], cell_size: f64, dim3: bool) {
@@ -220,7 +226,7 @@ impl SpatialGrid {
         }
     }
 
-    fn build_parallel(&mut self, pos: &[[f64; 3]], cell_size: f64, dim3: bool) {
+    fn build_parallel(&mut self, pos: &[[f64; 3]], cell_size: f64, dim3: bool, max_threads: usize) {
         self.dim3 = dim3;
         let cell_size = cell_size.max(1e-12);
         self.cell_size = cell_size;
@@ -241,7 +247,7 @@ impl SpatialGrid {
         self.part_bucket.resize(n, 0);
         self.sorted_id.resize(n, 0);
 
-        let n_threads = rayon::current_num_threads().max(1);
+        let n_threads = rayon::current_num_threads().min(max_threads).max(1);
         let cell_chunk = (n / (n_threads * 2)).clamp(64, PAR_CELL_CHUNK);
         let (c_min, c_max, all_finite) = self
             .part_cell

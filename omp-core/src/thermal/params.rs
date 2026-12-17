@@ -57,6 +57,12 @@ define_params! {
             .help("Reaction order exponent n [-] in dX/dt = k(T) * (1 - X)^n (1.0 = first-order decay)."),
         x0: num("Initial conversion X₀", "Initial state", "-", 0.0)
             .help("Initial reacted fraction X_0 in [0, 1] at t = 0 (0 = unreacted, 1 = fully reacted)."),
+        vent_gas_yield: num("Vent gas yield (total mass)", "Venting", "kg", 0.0)
+            .help("Total mass of decomposition gas Y_vent [kg] vented as conversion goes from 0 to 1 (ṁ_vent = Y_vent · dX/dt). Wire the 'gas' interface to a Gas Volume to inject the vented gas; 0 disables venting."),
+        vent_species: text("Vent gas composition (mole)", "Venting", "CO2:1")
+            .help("Mole-fraction composition of vented gas (e.g. 'CO2:0.5, H2:0.3, CO:0.2') used when the 'gas' interface is wired to a gas network."),
+        vent_temp_offset: num("Vent temperature offset", "Venting", "K", 0.0)
+            .help("Optional temperature offset ΔT_vent [K] added to node temperature for vented gas enthalpy: T_vent = max(T_node + ΔT_vent, 200 K)."),
     }
 }
 

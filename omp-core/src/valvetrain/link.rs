@@ -34,10 +34,13 @@ struct Drive {
     angle: f64,
 }
 
-/// A valve whose lift drives the flow area of an engine cylinder valve.
+/// A valve whose lift drives the flow area of an engine cylinder valve, and whose valve head
+/// receives the cylinder-to-port gas pressure load `(p_cyl − p_port) · A_head` from the gas network.
 struct GasLift {
     valve: usize,
     slot: usize,
+    cyl_vol: usize,
+    port: Option<crate::gas::net::NodeRef>,
 }
 
 /// Valvetrains of a model (all `vt_*` components together form one dynamic model).
@@ -1036,6 +1039,9 @@ pub(crate) fn build(
             0.0,
         ));
         let mut v = ValveRt::new(&c.name, node, seat);
+        let d_head = positive(&p, "diameter").map_err(&e)? * 1e-3;
+        v.head_area = 0.25 * PI * d_head * d_head;
+        v.gas_pressure_load = p.boolean("gas_pressure_load");
         let gf = p.func("gas_force");
         if gf != (FnSpec::Const { v: 0.0 }) {
             v.gas_force = Some(gf);
@@ -1090,6 +1096,7 @@ pub(crate) fn build(
         }
     }
     let B {
+        wires,
         rt,
         drives,
         couples,
@@ -1170,6 +1177,9 @@ pub(crate) fn build(
                     ch(name, "closing force", "N", Ch::ValveClose(vi));
                 }
                 ch(name, "spring force", "N", Ch::ValveSpring(vi));
+                if !wires.all(c.id, "lift").is_empty() {
+                    ch(name, "gas pressure load", "N", Ch::ValveGasLoad(vi));
+                }
             }
         }
     }
@@ -1315,10 +1325,109 @@ impl VtRt {
                     x: self.rt.valves[vi].track.clone(),
                 });
                 gas.net.cyls[ci].ext[which] = Some(slot);
-                self.gas.push(GasLift { valve: vi, slot });
+                let cyl_vol = gas.net.cyls[ci].vol;
+                let port = gas.net.flows.iter().find_map(|f| match f.kind {
+                    crate::gas::net::FlowKind::CylValve { cyl, which: w } if cyl == ci && w == which => f.b,
+                    _ => None,
+                });
+                self.gas.push(GasLift { valve: vi, slot, cyl_vol, port });
+            }
+        }
+        self.apply_gas_pressure_loads(Some(gas));
+        self.rt.outputs();
+        if let Ok(mut b) = self.buf.lock() {
+            *b = self.rt.out.clone();
+        }
+        Ok(())
+    }
+
+    /// Updates each coupled poppet valve's gas pressure force from the last gas-network state.
+    ///
+    /// Governing equation (inward-opening poppet valve, lift `x >= 0` into cylinder):
+    /// ```text
+    /// A_head       = (π/4) · d_head²                  [m²]
+    /// F_gas_close  = (p_cylinder − p_port) · A_head   [N]  (opposes opening)
+    /// F_gas_open   = −F_gas_close                     [N]  (added to valve node along +x)
+    /// ```
+    /// When `valve.gas_pressure_load == false` (explicit off switch), `F_gas_open = 0`.
+    fn apply_gas_pressure_loads(&mut self, gas: Option<&crate::gas::link::GasRt>) {
+        for v in &mut self.rt.valves {
+            v.gas_pressure_force = 0.0;
+        }
+        let Some(g) = gas else { return };
+        for l in &self.gas {
+            let v = &mut self.rt.valves[l.valve];
+            if !v.gas_pressure_load {
+                continue;
+            }
+            let p_cyl = g.net.vols[l.cyl_vol].p;
+            let p_port = match l.port {
+                Some(crate::gas::net::NodeRef::Vol(vi)) => g.net.vols[vi].p,
+                Some(crate::gas::net::NodeRef::End(pi, e)) => {
+                    let pp = &g.net.pipes[pi];
+                    pp.prim[if e == 0 { 0 } else { pp.n - 1 }].p
+                }
+                None => p_cyl,
+            };
+            let f_close = (p_cyl - p_port) * v.head_area;
+            if f_close.is_finite() {
+                v.gas_pressure_force -= f_close;
+            }
+        }
+    }
+
+    /// Gathers Chrono shaft kinematics into the valvetrain runtime before an off-thread Wave-A solve.
+    pub(crate) fn prepare_wave_a(&mut self, sim: &mut Sim, dt: f64) {
+        if !(dt > 0.0) {
+            return;
+        }
+        self.feed(sim, dt);
+    }
+
+    /// Advances the valvetrain physics off-thread (without touching Chrono) and hands the updated
+    /// valve lift tracks to `gas` when present.
+    pub(crate) fn solve_wave_a(
+        &mut self,
+        dt: f64,
+        gas: Option<&mut crate::gas::link::GasRt>,
+    ) -> Result<(), String> {
+        if !(dt > 0.0) {
+            return Ok(());
+        }
+        let t0 = self.rt.t;
+        self.apply_gas_pressure_loads(gas.as_deref());
+        self.rt.advance(dt)?;
+        for (i, d) in self.drives.iter_mut().enumerate() {
+            if d.sid.is_none() {
+                let s = &self.rt.shafts[i];
+                d.angle = s.th0 + s.w0 * dt + 0.5 * s.a0 * dt * dt;
+            }
+        }
+        if let Ok(mut b) = self.buf.lock() {
+            *b = self.rt.out.clone();
+        }
+        if let Some(g) = gas {
+            for l in &self.gas {
+                g.net.lifts[l.slot] = crate::gas::net::LiftTrack { t0, dt, x: self.rt.valves[l.valve].track.clone() };
             }
         }
         Ok(())
+    }
+
+    /// Scatters camshaft reaction torques onto Chrono shafts after [`Self::solve_wave_a`].
+    pub(crate) fn scatter_wave_a(&mut self, sim: &mut Sim, dt: f64) {
+        if !(dt > 0.0) {
+            return;
+        }
+        let mut tq = vec![0.0; self.couples.len()];
+        for (i, d) in self.drives.iter().enumerate() {
+            if let Some(k) = d.couple {
+                tq[k] += d.ratio * self.rt.shafts[i].t_int / dt;
+            }
+        }
+        for (k, (_, item)) in self.couples.iter().enumerate() {
+            sim.shaft_torque_set(*item, tq[k]);
+        }
     }
 
     /// Advances the valvetrain over a study step with the shaft states of the step start, loads the Chrono shafts with the
@@ -1332,32 +1441,9 @@ impl VtRt {
         if !(dt > 0.0) {
             return Ok(());
         }
-        self.feed(sim, dt);
-        let t0 = self.rt.t;
-        self.rt.advance(dt)?;
-        for (i, d) in self.drives.iter_mut().enumerate() {
-            if d.sid.is_none() {
-                let s = &self.rt.shafts[i];
-                d.angle = s.th0 + s.w0 * dt + 0.5 * s.a0 * dt * dt;
-            }
-        }
-        let mut tq = vec![0.0; self.couples.len()];
-        for (i, d) in self.drives.iter().enumerate() {
-            if let Some(k) = d.couple {
-                tq[k] += d.ratio * self.rt.shafts[i].t_int / dt;
-            }
-        }
-        for (k, (_, item)) in self.couples.iter().enumerate() {
-            sim.shaft_torque_set(*item, tq[k]);
-        }
-        if let Ok(mut b) = self.buf.lock() {
-            *b = self.rt.out.clone();
-        }
-        if let Some(g) = gas {
-            for l in &self.gas {
-                g.net.lifts[l.slot] = crate::gas::net::LiftTrack { t0, dt, x: self.rt.valves[l.valve].track.clone() };
-            }
-        }
+        self.prepare_wave_a(sim, dt);
+        self.solve_wave_a(dt, gas)?;
+        self.scatter_wave_a(sim, dt);
         Ok(())
     }
 

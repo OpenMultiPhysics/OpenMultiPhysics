@@ -8,13 +8,17 @@ use crate::fe::Mesh;
 use crate::mag::biotsavart::{BiotSavartField, BiotSavartSource, CircularLoop, CoaxialSolenoid, RectCoilLoop};
 use crate::mag::fem2d::{Fem2dSolution, TransientExcitation};
 use crate::mag::fem3d_edge::{
-    EdgeStaticConfig, EdgeTransientStepConfig, edge_unit_load_dots, force_mst_edge, force_virtual_work_edge,
-    lorentz_force_and_torque, solve_edge_static,
+    EdgeStaticCache, EdgeStaticConfig, EdgeTransientStepConfig, edge_unit_load_vector, edge_unit_load_dots,
+    force_mst_edge, force_virtual_work_edge, lorentz_force_and_torque, solve_edge_static_cached,
+    solve_edge_static_with_windings_cached,
 };
-use crate::mag::fem3d_scalar::{ScalarSolveConfig, force_mst_scalar, force_virtual_work_scalar, solve_scalar_3d};
+use crate::mag::fem3d_scalar::{
+    ScalarSolveConfig, ScalarStaticCache, force_mst_scalar, force_virtual_work_scalar,
+    solve_scalar_3d_with_windings_cached,
+};
 use crate::mag::force::{
-    EmLoad, arkkio_torque_2d, inductance_matrix_2d, inductance_matrix_axi, mst_circle_2d, nodal_forces_2d,
-    nodal_forces_3d, nodal_forces_axi, virtual_work_2d, virtual_work_axi_fz,
+    EmLoad, arkkio_torque_2d, has_air_interface_3d, inductance_matrix_2d, inductance_matrix_axi, mst_circle_2d,
+    nodal_forces_2d, nodal_forces_3d, nodal_forces_axi, virtual_work_2d, virtual_work_axi_fz,
 };
 use crate::mag::reluctance::{MagBranch, TransientMmfExcitation};
 use crate::mag::sliding::SlidingGeometry;
@@ -35,6 +39,11 @@ impl MagRuntime {
                         let dx = [b[0] - pos0[0], b[1] - pos0[1], b[2] - pos0[2]];
                         dot3(dx, g.axis)
                     }
+                    MotionTarget::FePart { set } if !set.nodes.is_empty() => {
+                        let (disp, _, _, _, _) =
+                            super::morph::read_fe_set_kinematics(sim, set, &[], [0.0; 3], g.axis, false, g.last_disp);
+                        disp
+                    }
                     _ => continue,
                 };
                 let stator_disp = match &g.reaction {
@@ -44,6 +53,11 @@ impl MagRuntime {
                         let dx = [b[0] - pos0[0], b[1] - pos0[1], b[2] - pos0[2]];
                         dot3(dx, g.axis)
                     }
+                    MotionTarget::FePart { set } if !set.nodes.is_empty() => {
+                        let (disp, _, _, _, _) =
+                            super::morph::read_fe_set_kinematics(sim, set, &[], [0.0; 3], g.axis, false, 0.0);
+                        disp
+                    }
                     _ => 0.0,
                 };
                 g.last_disp = mover_disp - stator_disp;
@@ -51,9 +65,10 @@ impl MagRuntime {
         }
     }
 
-    /// Reads displacement & velocity for every FE `mag_motion_link` from Chrono and updates
-    /// sliding-band shifts (respecting the sign of `axis` and matching each band to its link).
-    pub(super) fn sync_fe_motion(&mut self, sim: &mut crate::chrono::Sim) {
+    /// Reads displacement & velocity for every FE `mag_motion_link` from Chrono, morphs FE-coupled
+    /// magnetic domain meshes smoothly without element inversion, and updates sliding-band shifts
+    /// (respecting the sign of `axis` and matching each band to its link).
+    pub(super) fn sync_fe_motion(&mut self, sim: &mut crate::chrono::Sim) -> Result<(), String> {
         for dom in &mut self.domains {
             for mot in &mut dom.motions {
                 if let Some((sid, _, th0)) = mot.target_shaft {
@@ -102,7 +117,195 @@ impl MagRuntime {
                         mot.last_vel = vel;
                     }
                 }
+                if let Some(set) = &mot.target_fe {
+                    let (disp, vel, disp_nodes, quats, _) = super::morph::read_fe_set_kinematics(
+                        sim,
+                        set,
+                        &mot.fe_q0,
+                        mot.origin,
+                        mot.axis,
+                        mot.rotational,
+                        mot.last_disp,
+                    );
+                    mot.fe_last_disp = disp_nodes;
+                    mot.fe_last_q = quats;
+                    if mot.target_shaft.is_none() && mot.target_body.is_none() {
+                        mot.last_disp = disp;
+                        mot.last_vel = vel;
+                    }
+                }
             }
+
+            if !dom.morph_caches.is_empty() {
+                let mut any_clamped = false;
+                match &mut dom.solver {
+                    DomainSolver::Planar { model, .. } => {
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                for (i, p) in pts.iter().enumerate() {
+                                    model.nodes[i] = [p[0], p[1]];
+                                    model.mesh.nodes[i][0] = p[0];
+                                    model.mesh.nodes[i][1] = p[1];
+                                }
+                                model.prepare()?;
+                            }
+                        }
+                    }
+                    DomainSolver::Axi { model, .. } => {
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                for (i, p) in pts.iter().enumerate() {
+                                    let r = p[0].max(0.0);
+                                    model.nodes[i] = [r, p[1]];
+                                    model.mesh.nodes[i][0] = r;
+                                    model.mesh.nodes[i][1] = p[1];
+                                }
+                                model.prepare()?;
+                            }
+                        }
+                    }
+                    DomainSolver::PlanarSliding { model, .. } => {
+                        let mut changed = false;
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() && !mot.on_rotor {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                changed = true;
+                                for (i, p) in pts.iter().enumerate() {
+                                    model.stator.nodes[i] = [p[0], p[1]];
+                                    model.stator.mesh.nodes[i][0] = p[0];
+                                    model.stator.mesh.nodes[i][1] = p[1];
+                                }
+                            }
+                        }
+                        if let Some(cache) = dom.morph_caches.get_mut(1) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() && mot.on_rotor {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                changed = true;
+                                for (i, p) in pts.iter().enumerate() {
+                                    model.rotor.nodes[i] = [p[0], p[1]];
+                                    model.rotor.mesh.nodes[i][0] = p[0];
+                                    model.rotor.mesh.nodes[i][1] = p[1];
+                                }
+                            }
+                        }
+                        if changed {
+                            model.prepare()?;
+                        }
+                    }
+                    DomainSolver::PlanarMultiSliding { model, .. } => {
+                        let mut changed = false;
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() && mot.band_idx.is_none() {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                changed = true;
+                                for (i, p) in pts.iter().enumerate() {
+                                    model.stator.nodes[i] = [p[0], p[1]];
+                                    model.stator.mesh.nodes[i][0] = p[0];
+                                    model.stator.mesh.nodes[i][1] = p[1];
+                                }
+                            }
+                        }
+                        for (k, mv) in model.movers.iter_mut().enumerate() {
+                            if let Some(cache) = dom.morph_caches.get_mut(1 + k) {
+                                let mut presc = Vec::new();
+                                for mot in &dom.motions {
+                                    if mot.target_fe.is_some() && mot.band_idx == Some(k) {
+                                        presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                    }
+                                }
+                                if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                    any_clamped |= clamped;
+                                    changed = true;
+                                    for (i, p) in pts.iter().enumerate() {
+                                        mv.nodes[i] = [p[0], p[1]];
+                                        mv.mesh.nodes[i][0] = p[0];
+                                        mv.mesh.nodes[i][1] = p[1];
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            model.prepare()?;
+                        }
+                    }
+                    DomainSolver::Scalar3D { mesh, static_cache, .. } => {
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                mesh.nodes = pts;
+                                static_cache.invalidate();
+                            }
+                        }
+                    }
+                    DomainSolver::Edge3D { mesh, edge_mesh, static_cache, transient, .. } => {
+                        if let Some(cache) = dom.morph_caches.get_mut(0) {
+                            let mut presc = Vec::new();
+                            for mot in &dom.motions {
+                                if mot.target_fe.is_some() {
+                                    presc.extend(super::morph::motion_node_displacements(mot, cache.base_nodes()));
+                                }
+                            }
+                            if let Some((pts, clamped)) = cache.compute_morphed_nodes(&presc)? {
+                                any_clamped |= clamped;
+                                mesh.nodes = pts;
+                                *static_cache = EdgeStaticCache::default();
+                                transient.invalidate();
+                                for w in &mut dom.windings {
+                                    if let Some(js) = &w.edge_js_unit {
+                                        w.edge_f_unit = edge_unit_load_vector(mesh, edge_mesh, js).ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if any_clamped && !dom.morph_clamped_noted {
+                    dom.morph_clamped_noted = true;
+                    dom.notes.push(format!(
+                        "{}: FE-coupled air-gap morphing clamped displacement at the minimum Jacobian threshold (5% of initial element size) to prevent element inversion",
+                        dom.comp_name
+                    ));
+                }
+            }
+
             match &mut dom.solver {
                 DomainSolver::PlanarSliding { model, shift, sliding_motion_idx, .. } => {
                     if let Some(mot) = dom.motions.get(*sliding_motion_idx) {
@@ -121,6 +324,7 @@ impl MagRuntime {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     pub(super) fn branch_disps_for(isl: &Island0D) -> Vec<f64> {
@@ -301,7 +505,7 @@ impl MagRuntime {
     /// Static solve reading current body/shaft poses from Chrono before solving and pushing loads back.
     pub fn solve_static_with_sim(&mut self, t: f64, sim: &mut crate::chrono::Sim) -> Result<(), String> {
         self.sync_0d_motion(sim);
-        self.sync_fe_motion(sim);
+        self.sync_fe_motion(sim)?;
         self.solve_static(t)?;
         self.push_forces_to_chrono(sim)?;
         self.collect_channels();
@@ -311,7 +515,7 @@ impl MagRuntime {
     /// Coupled static solve with electrical `Circuit` DC operating point currents.
     pub fn solve_static_with_circuit(&mut self, circuit: &Circuit, sim: &mut crate::chrono::Sim) -> Result<(), String> {
         self.sync_0d_motion(sim);
-        self.sync_fe_motion(sim);
+        self.sync_fe_motion(sim)?;
         for isl in &mut self.islands {
             let disps = Self::branch_disps_for(isl);
             let mut currents = Vec::with_capacity(isl.mmfs.len());
@@ -520,62 +724,89 @@ impl MagRuntime {
                 }
                 *last_sol = sol;
             }
-            DomainSolver::Scalar3D { mesh, materials, region_specs, dirichlet, formulation, last_sol, .. } => {
+            DomainSolver::Scalar3D {
+                mesh,
+                materials,
+                region_specs,
+                dirichlet,
+                formulation,
+                static_cache,
+                last_sol,
+                ..
+            } => {
                 let mut bs = BiotSavartField::new();
+                let mut unit_sources: Vec<Option<BiotSavartField>> = Vec::with_capacity(dom.windings.len());
+                let mut cur_slice: Vec<f64> = Vec::with_capacity(dom.windings.len());
                 for (wi, w) in dom.windings.iter().enumerate() {
                     let cur = w_cur.get(wi).copied().unwrap_or(0.0);
+                    cur_slice.push(cur);
+                    let mut ubs = BiotSavartField::new();
                     match w.coil_shape.as_str() {
                         "Circular loop" => {
+                            let ax = unit3(w.axis);
+                            let rad = w.radius.max(1e-6);
                             bs.push(BiotSavartSource::Loop(CircularLoop {
                                 center: w.center,
-                                axis: unit3(w.axis),
-                                radius: w.radius.max(1e-6),
+                                axis: ax,
+                                radius: rad,
                                 current: cur * w.turns * w.polarity,
+                                core_radius: 1e-4,
+                            }));
+                            ubs.push(BiotSavartSource::Loop(CircularLoop {
+                                center: w.center,
+                                axis: ax,
+                                radius: rad,
+                                current: w.turns * w.polarity,
                                 core_radius: 1e-4,
                             }));
                         }
                         "Coaxial solenoid" => {
-                            if let Ok(sol) = CoaxialSolenoid::thick(
-                                w.center,
-                                unit3(w.axis),
-                                w.radius.max(1e-6),
-                                w.r_outer.max(w.radius),
-                                w.coil_len.max(1e-6),
-                                w.turns,
-                                cur * w.polarity,
-                                2,
-                                8,
-                            ) {
+                            let ax = unit3(w.axis);
+                            let r_in = w.radius.max(1e-6);
+                            let r_out = w.r_outer.max(w.radius);
+                            let clen = w.coil_len.max(1e-6);
+                            if let Ok(sol) =
+                                CoaxialSolenoid::thick(w.center, ax, r_in, r_out, clen, w.turns, cur * w.polarity, 2, 8)
+                            {
                                 bs.push(BiotSavartSource::Solenoid(sol));
+                            }
+                            if let Ok(usol) =
+                                CoaxialSolenoid::thick(w.center, ax, r_in, r_out, clen, w.turns, w.polarity, 2, 8)
+                            {
+                                ubs.push(BiotSavartSource::Solenoid(usol));
                             }
                         }
                         "Rect loop" => {
                             let ax = unit3(w.axis);
                             let hint = if ax[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-                            if let Ok(rl) = RectCoilLoop::new(
-                                w.center,
-                                ax,
-                                hint,
-                                2.0 * w.radius.max(1e-5),
-                                2.0 * w.r_outer.max(1e-5),
-                                w.coil_len.max(1e-4),
-                                w.coil_len.max(1e-4),
-                                cur * w.turns * w.polarity,
-                                2,
-                                2,
-                            ) {
+                            let su = 2.0 * w.radius.max(1e-5);
+                            let sv = 2.0 * w.r_outer.max(1e-5);
+                            let cw = w.coil_len.max(1e-4);
+                            if let Ok(rl) =
+                                RectCoilLoop::new(w.center, ax, hint, su, sv, cw, cw, cur * w.turns * w.polarity, 2, 2)
+                            {
                                 bs.push(BiotSavartSource::RectLoop(rl));
+                            }
+                            if let Ok(url) =
+                                RectCoilLoop::new(w.center, ax, hint, su, sv, cw, cw, w.turns * w.polarity, 2, 2)
+                            {
+                                ubs.push(BiotSavartSource::RectLoop(url));
                             }
                         }
                         _ => {}
                     }
+                    unit_sources.push((!ubs.is_empty()).then_some(ubs));
                 }
                 let mut cfg = ScalarSolveConfig::new(*formulation, region_specs);
                 cfg.dirichlet = dirichlet;
+                if let Some(tol) = dom.rt_newton_tol {
+                    cfg.rel_tol = tol;
+                }
                 if !bs.is_empty() {
                     cfg.source = Some(&bs);
                 }
-                let magnets_clone = dom.magnets.clone();
+                let need_pm_cb = dom.magnets.iter().any(|m| m.dir_mode != "Uniform");
+                let magnets_clone = if need_pm_cb { dom.magnets.clone() } else { Vec::new() };
                 let pm_cb = |reg: u32, cen: [f64; 3]| -> [f64; 3] {
                     if let Some(m) = magnets_clone.iter().find(|m| m.region_ids.contains(&reg)) {
                         compute_pm_dir_3d(&m.dir_mode, m.dir, m.pole_pairs, m.origin, cen)
@@ -583,12 +814,19 @@ impl MagRuntime {
                         [0.0, 0.0, 1.0]
                     }
                 };
-                if !magnets_clone.is_empty() {
+                if need_pm_cb {
                     cfg.pm_dir_fn = Some(&pm_cb);
                 }
-                *last_sol = solve_scalar_3d(mesh, materials, &cfg)?;
+                *last_sol = solve_scalar_3d_with_windings_cached(
+                    mesh,
+                    materials,
+                    &cfg,
+                    &unit_sources,
+                    &cur_slice,
+                    static_cache,
+                )?;
                 for (wi, w) in dom.windings.iter_mut().enumerate() {
-                    w.solve_i = w_cur.get(wi).copied().unwrap_or(0.0);
+                    w.solve_i = cur_slice[wi];
                 }
             }
             DomainSolver::Edge3D {
@@ -599,6 +837,7 @@ impl MagRuntime {
                 gauge,
                 ams_cg,
                 dirichlet_a,
+                static_cache,
                 last_b,
                 last_h,
                 last_je,
@@ -609,8 +848,10 @@ impl MagRuntime {
                 ..
             } => {
                 let mut elem_js = vec![[0.0; 3]; mesh.elems.len()];
+                let mut cur_slice: Vec<f64> = Vec::with_capacity(dom.windings.len());
                 for (wi, w) in dom.windings.iter().enumerate() {
                     let cur = w_cur.get(wi).copied().unwrap_or(0.0);
+                    cur_slice.push(cur);
                     if let Some(unit_js) = &w.edge_js_unit {
                         for (ei, j) in unit_js.iter().enumerate() {
                             elem_js[ei][0] += j[0] * cur;
@@ -623,12 +864,29 @@ impl MagRuntime {
                 cfg.gauge = *gauge;
                 cfg.ams_cg = *ams_cg;
                 cfg.dirichlet_a = dirichlet_a;
-                cfg.elem_js = Some(&elem_js);
-                let res = solve_edge_static(mesh, edge_mesh, materials, &cfg)?;
+                if let Some(tol) = dom.rt_newton_tol {
+                    cfg.rel_tol = tol;
+                }
                 let all_have_f = dom.windings.iter().all(|w| w.edge_js_unit.is_none() || w.edge_f_unit.is_some());
+                let res = if all_have_f {
+                    let unit_f_refs: Vec<Option<&[f64]>> =
+                        dom.windings.iter().map(|w| w.edge_f_unit.as_deref()).collect();
+                    solve_edge_static_with_windings_cached(
+                        mesh,
+                        edge_mesh,
+                        materials,
+                        &cfg,
+                        &unit_f_refs,
+                        &cur_slice,
+                        static_cache,
+                    )?
+                } else {
+                    cfg.elem_js = Some(&elem_js);
+                    solve_edge_static_cached(mesh, edge_mesh, materials, &cfg, static_cache)?
+                };
                 if all_have_f {
                     for (wi, w) in dom.windings.iter_mut().enumerate() {
-                        w.solve_i = w_cur.get(wi).copied().unwrap_or(0.0);
+                        w.solve_i = cur_slice[wi];
                         w.edge_psi = w
                             .edge_f_unit
                             .as_ref()
@@ -639,7 +897,7 @@ impl MagRuntime {
                         dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
                     let psi = edge_unit_load_dots(mesh, edge_mesh, materials, region_specs, &unit_js, &res.a_edge)?;
                     for (wi, w) in dom.windings.iter_mut().enumerate() {
-                        w.solve_i = w_cur.get(wi).copied().unwrap_or(0.0);
+                        w.solve_i = cur_slice[wi];
                         w.edge_psi = psi[wi];
                     }
                 }
@@ -815,16 +1073,19 @@ impl MagRuntime {
                     EmLoad { force: f, torque: t }
                 }
                 DomainSolver::Edge3D { mesh, last_b, last_je, .. } => {
-                    let (f_mst, t_mst) = if mot.virtual_work {
-                        force_virtual_work_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                    // Surrounding air-shell MST/virtual-work integral already encloses all volume
+                    // currents (source + induced) inside `mot.region_ids`; only fall back to
+                    // volumetric Lorentz J x B when no air interface bounds `mot.region_ids`.
+                    let (f, t) = if has_air_interface_3d(mesh, &mot.region_ids, &mot.air_region_ids) {
+                        if mot.virtual_work {
+                            force_virtual_work_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                        } else {
+                            force_mst_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                        }
                     } else {
-                        force_mst_edge(mesh, last_b, &mot.region_ids, &mot.air_region_ids, mot.origin)
+                        lorentz_force_and_torque(mesh, last_je, last_b, &mot.region_ids, mot.origin)
                     };
-                    let (f_lor, t_lor) = lorentz_force_and_torque(mesh, last_je, last_b, &mot.region_ids, mot.origin);
-                    EmLoad {
-                        force: [f_mst[0] + f_lor[0], f_mst[1] + f_lor[1], f_mst[2] + f_lor[2]],
-                        torque: [t_mst[0] + t_lor[0], t_mst[1] + t_lor[1], t_mst[2] + t_lor[2]],
-                    }
+                    EmLoad { force: f, torque: t }
                 }
             };
             computed.push(load);
@@ -847,8 +1108,8 @@ impl MagRuntime {
         self.sync_0d_motion(sim);
         let cf = Coef::be(dt.max(1e-12));
 
-        // 1. Sync FE motion link displacements & velocities from Chrono
-        self.sync_fe_motion(sim);
+        // 1. Sync FE motion link displacements & velocities from Chrono and morph FE-coupled meshes
+        self.sync_fe_motion(sim)?;
 
         {
             let Self { islands, domains, heat_hooks, circuit_ports, .. } = self;
@@ -998,6 +1259,9 @@ impl MagRuntime {
                             cfg.gauge = *gauge;
                             cfg.ams_cg = *ams_cg;
                             cfg.dirichlet_a = dirichlet_a;
+                            if let Some(tol) = dom.rt_newton_tol {
+                                cfg.rel_tol = tol;
+                            }
                             if all_have_f {
                                 f_j_buf.resize(edge_mesh.n_edges(), 0.0);
                                 for (wi, w) in dom.windings.iter().enumerate() {
@@ -1189,6 +1453,26 @@ impl MagRuntime {
                             sim.function_set_const(fns[3 + k], 0.0);
                         }
                     }
+                    MotionTarget::FePart { set } if !set.nodes.is_empty() => {
+                        for &nid in &set.nodes {
+                            fe_forces.entry(nid).or_insert([0.0; 3]);
+                        }
+                        let inv_n = 1.0 / (set.pos.len().max(1) as f64);
+                        let mut cen = [0.0; 3];
+                        for p in &set.pos {
+                            cen[0] += p[0] * inv_n;
+                            cen[1] += p[1] * inv_n;
+                            cen[2] += p[2] * inv_n;
+                        }
+                        let w_act = EmLoad {
+                            force: [g.last_force * g.axis[0], g.last_force * g.axis[1], g.last_force * g.axis[2]],
+                            torque: [0.0; 3],
+                        };
+                        let (f_struct, _) = wrench::distribute_wrench_to_nodes(w_act, cen, &set.pos);
+                        for (&nid, &fv) in set.nodes.iter().zip(&f_struct) {
+                            add_vec(&mut fe_forces, nid, fv);
+                        }
+                    }
                     _ => {}
                 }
                 match &g.reaction {
@@ -1293,8 +1577,17 @@ impl MagRuntime {
                         }
                     };
                     if let Some((fm, src_pos)) = nodal_src {
+                        let pos_cur: Vec<[f64; 3]> = if mot.fe_last_disp.len() == set.pos.len() {
+                            set.pos
+                                .iter()
+                                .zip(&mot.fe_last_disp)
+                                .map(|(p, u)| [p[0] + u[0], p[1] + u[1], p[2] + u[2]])
+                                .collect()
+                        } else {
+                            set.pos.clone()
+                        };
                         let (f_struct, resid_t) =
-                            wrench::map_nodal_conservative(&fm, &src_pos, &mot.fe_node_map, &set.pos);
+                            wrench::map_nodal_conservative(&fm, &src_pos, &mot.fe_node_map, &pos_cur);
                         for (&nid, &fv) in set.nodes.iter().zip(&f_struct) {
                             add_vec(&mut fe_forces, nid, fv);
                         }
@@ -1304,6 +1597,35 @@ impl MagRuntime {
                             for &nid in &set.nodes {
                                 add_vec(&mut fe_torques, nid, tv);
                             }
+                        }
+                    }
+                } else if !mot.map_fe_loads
+                    && mot.target_body.is_none()
+                    && mot.target_shaft.is_none()
+                    && let Some(set) = &mot.target_fe
+                    && !set.nodes.is_empty()
+                {
+                    for &nid in &set.nodes {
+                        fe_forces.entry(nid).or_insert([0.0; 3]);
+                    }
+                    let pos_cur: Vec<[f64; 3]> = if mot.fe_last_disp.len() == set.pos.len() {
+                        set.pos
+                            .iter()
+                            .zip(&mot.fe_last_disp)
+                            .map(|(p, u)| [p[0] + u[0], p[1] + u[1], p[2] + u[2]])
+                            .collect()
+                    } else {
+                        set.pos.clone()
+                    };
+                    let (f_struct, resid_t) = wrench::distribute_wrench_to_nodes(load, mot.origin, &pos_cur);
+                    for (&nid, &fv) in set.nodes.iter().zip(&f_struct) {
+                        add_vec(&mut fe_forces, nid, fv);
+                    }
+                    if norm3(resid_t) > 1e-12 {
+                        let share = 1.0 / (set.nodes.len() as f64);
+                        let tv = [resid_t[0] * share, resid_t[1] * share, resid_t[2] * share];
+                        for &nid in &set.nodes {
+                            add_vec(&mut fe_torques, nid, tv);
                         }
                     }
                 }

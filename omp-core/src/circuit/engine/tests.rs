@@ -8,7 +8,7 @@ fn rc(opts: Options, h: f64, t_end: f64) -> (f64, Circuit) {
     let elems = vec![
         Elem::new("V", "", Kind::V(src)),
         Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
-        Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }),
+        Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None }),
     ];
     let mut c = Circuit::new(3, elems, vec![], vec![], opts).unwrap();
     c.init().unwrap();
@@ -92,7 +92,7 @@ fn rc_adaptive_error_control() {
     let elems = vec![
         Elem::new("V", "", Kind::V(src)),
         Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
-        Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }),
+        Elem::new("C", "", Kind::C { a: 2, b: 0, c: 1e-6, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None }),
     ];
     let mut c = Circuit::new(3, elems, vec![], vec![], o).unwrap();
     c.init().unwrap();
@@ -139,9 +139,12 @@ fn snapshot_restore_preserves_dynamic_state_for_heap_elements() {
         ocv: FnSpec::Table { pts: vec![[0.0, 3.0], [1.0, 4.2]] },
         ns: 3.0,
         q: 3600.0,
+        q_nom: 3600.0,
         soc: 0.8,
         r0: 0.05,
         r0_ref: 0.05,
+        temp_r_factor: 1.0,
+        aging_r_scale: 1.0,
         rc: vec![BattRc { r: 0.02, r_ref: 0.02, c: 200.0, v: 0.05 }],
         dudt: 0.0,
         i: 0.0,

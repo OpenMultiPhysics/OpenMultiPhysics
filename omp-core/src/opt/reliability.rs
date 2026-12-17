@@ -59,7 +59,7 @@ use crate::opt::engine::uncertain_overrides;
 use crate::opt::kpi::eval_constraint_margin;
 use crate::opt::mc::reliability_stats;
 use crate::opt::schema::{CmpOp, CorrelationSpec, McSetup, ReliabilityMethod, ReliabilitySettings, UncertainVar};
-use crate::run::{EvalMode, EvalRequest, STOPPED, run_eval_batch_map};
+use crate::run::{EvalMode, EvalOptions, EvalRequest, STOPPED, run_eval_batch_map_with_options};
 use faer::{Mat, Side};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -1460,6 +1460,10 @@ pub fn run_reliability_with_setup(
     }
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(settings.max_wall_s.clamp(1.0, 3600.0));
     let vars = &setup.vars;
+    let eval_opts = EvalOptions {
+        selected_channels: None,
+        compute_cad_kpis: crate::opt::kpi::expressions_need_cad_kpis(&[con.expr.as_str()]),
+    };
     let ls = LimitState::from_batch(|xs: &[Vec<f64>]| {
         if cancel.load(Ordering::Relaxed) {
             return Err(STOPPED.to_string());
@@ -1473,7 +1477,8 @@ pub fn run_reliability_with_setup(
                 mode: EvalMode::KpiOnly,
             })
             .collect();
-        let out: Vec<Result<f64, String>> = run_eval_batch_map(project, &reqs, cancel, None, |_, req, out| {
+        let out: Vec<Result<f64, String>> =
+            run_eval_batch_map_with_options(project, &reqs, &eval_opts, cancel, None, |_, req, out| {
             if let Some(e) = &out.result.error {
                 return Err(e.clone());
             }

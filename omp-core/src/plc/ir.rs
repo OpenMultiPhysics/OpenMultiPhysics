@@ -398,6 +398,9 @@ pub struct ScanTrace {
     pub counter_cv: BTreeMap<String, i64>,
     /// Snapshot of all bound I/O tag values after output commit.
     pub io_snapshot: BTreeMap<String, PlcValue>,
+    /// Snapshot of all named user/program variables (excluding internal `__*` temporaries).
+    #[serde(default)]
+    pub var_snapshot: BTreeMap<String, PlcValue>,
 }
 
 /// Stateful cyclic-scan PLC execution engine.
@@ -606,6 +609,13 @@ impl PlcRuntime {
             io_snapshot.insert(b.tag.clone(), val);
         }
 
+        let mut var_snapshot = BTreeMap::new();
+        for (name, &val) in &self.vars {
+            if !name.starts_with("__") {
+                var_snapshot.insert(name.clone(), val);
+            }
+        }
+
         let trace = ScanTrace {
             scan_count: self.scan_count,
             t_s,
@@ -621,6 +631,7 @@ impl PlcRuntime {
             timer_et_s,
             counter_cv,
             io_snapshot,
+            var_snapshot,
         };
         self.last_trace = trace.clone();
         trace

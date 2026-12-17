@@ -28,6 +28,8 @@ impl Circuit {
                 e.kind,
                 Kind::Diode { .. }
                     | Kind::Pv(_)
+                    | Kind::P2dCell(_)
+                    | Kind::FuelCell(_)
                     | Kind::Mosfet(_)
                     | Kind::Bjt(_)
                     | Kind::Shockley(_)
@@ -47,11 +49,20 @@ impl Circuit {
                     h.init(t_amb);
                     *r = *r0 * h.factor();
                 }
+                Kind::C { heat: Some(h), .. } => {
+                    h.init(t_amb);
+                }
                 Kind::Ind(l) => {
                     if let Some(h) = &mut l.heat {
                         h.init(t_amb);
-                        l.r[0] = l.r0[0] * h.factor();
+                        let f = h.factor();
+                        for w in 0..l.nw {
+                            l.r[w] = l.r0[w] * f;
+                        }
                     }
+                }
+                Kind::ConvHeat(ch) => {
+                    ch.heat.init(t_amb);
                 }
                 Kind::Pmsm(m) => {
                     if let Some(h) = &mut m.heat {
@@ -270,6 +281,7 @@ impl Circuit {
             hold_by_reader: false,
             meter_restart: true,
             collect_dirty: false,
+            recorded_nets: vec![],
         };
         // channel labels from a dummy emission
         let mut labels = vec![];
@@ -358,6 +370,24 @@ impl Circuit {
             k.next_t = 0.0;
         }
         Ok(c)
+    }
+
+    /// Registers named circuit nets `(node, name)` to be recorded as standard channels
+    /// `Net <name> | voltage [V]` during [`Circuit::collect`]. Replaces any previously
+    /// registered nets.
+    pub fn set_recorded_nets(&mut self, nets: Vec<(Node, String)>) {
+        let prev = self.recorded_nets.len();
+        if prev > 0 && self.labels.len() >= prev {
+            let base = self.labels.len() - prev;
+            self.labels.truncate(base);
+            self.out.truncate(base);
+        }
+        for (_, name) in &nets {
+            self.labels.push((format!("Net {name}"), "voltage".to_string(), "V".to_string()));
+            self.out.push(0.0);
+        }
+        self.recorded_nets = nets;
+        self.collect_dirty = true;
     }
 
     pub(super) fn volt(x: &[f64], n: Node) -> f64 {
@@ -540,6 +570,18 @@ impl Circuit {
                                 c.v0 = v;
                                 c.i_op = i;
                                 c.g_op = g;
+                            }
+                            Kind::P2dCell(c) => {
+                                let ib = xk.get(b).copied().unwrap_or(0.0);
+                                if c.update_newton(ib) {
+                                    any_limited = true;
+                                }
+                            }
+                            Kind::FuelCell(fc) => {
+                                let ib = xk.get(b).copied().unwrap_or(0.0);
+                                if fc.update_newton(ib) {
+                                    any_limited = true;
+                                }
                             }
                             Kind::Mosfet(m) => {
                                 let v = [
@@ -968,8 +1010,8 @@ impl Circuit {
     /// Duty ratios of legs driven by a time function or mirrored from another leg.
     pub(super) fn refresh_duties(&mut self, t: f64) {
         for l in self.legs.iter_mut() {
-            if let Some(f) = &l.duty_fn {
-                l.duty = f.eval(t);
+            if let Some(d) = l.eval_open_duty(t) {
+                l.duty = d;
             }
             // phase-shift operation: the carrier phase follows the shift function [deg of the switching period]
             if let Some(f) = &l.phase_fn {
@@ -1012,8 +1054,8 @@ impl Circuit {
     /// Duty ratio of leg `k` at time `t` (time function, mirror of another leg, or the held controller output).
     pub(super) fn leg_duty(&self, k: usize, t: f64) -> f64 {
         let l = &self.legs[k];
-        if let Some(f) = &l.duty_fn {
-            f.eval(t)
+        if let Some(d) = l.eval_open_duty(t) {
+            d
         } else if let Some(m) = l.mirror {
             1.0 - self.leg_duty(m, t)
         } else {
@@ -1145,6 +1187,15 @@ impl Circuit {
                     }
                     *duty = l.duty;
                 }
+                Kind::PiezoPort(mp) => {
+                    // `v_bar` is a zero-order-hold mechanical velocity held across the macro step; a change is a step
+                    // in `i_em = n · v_bar`, so refresh capacitor derivatives at `t0+` instead of letting TR-BDF2
+                    // Stage 1 integrate a ramp from the previous macro step's velocity.
+                    if (mp.v_bar - mp.v_bar_prev).abs() > 1e-12 {
+                        held = true;
+                        mp.v_bar_prev = mp.v_bar;
+                    }
+                }
                 Kind::V(s) | Kind::I(s) => {
                     if s.wave.has_edges() {
                         let tv = if locate { t0 + 1e-6 * h } else { t1 };
@@ -1269,7 +1320,70 @@ impl Circuit {
                 _ => {}
             }
         }
+        // Update averaged-converter switching-loss DC-bus conductances from current leg currents and V_dc.
+        let nn = self.n_nodes;
+        for ei in 0..self.elems.len() {
+            let info = if let Kind::ConvHeat(ch) = &self.elems[ei].kind
+                && !ch.avg_idx.is_empty()
+                && ch.e_sw > 0.0
+                && ch.fsw > 0.0
+            {
+                let v_dc = (Self::volt(&self.x, ch.dcp) - Self::volt(&self.x, ch.dcn)).abs();
+                if v_dc > 1.0 {
+                    let mut p_sw = 0.0;
+                    for &ai in &ch.avg_idx {
+                        let br_a = self.elems[ai].br;
+                        let i_abs = self.x.get(nn - 1 + br_a).copied().unwrap_or(0.0).abs();
+                        let scale = if ch.i_ref > 0.0 && ch.v_ref > 0.0 {
+                            (i_abs / ch.i_ref) * (v_dc / ch.v_ref)
+                        } else {
+                            1.0
+                        };
+                        p_sw += ch.fsw * ch.e_sw * scale;
+                    }
+                    Some((p_sw / (v_dc * v_dc)).min(1.0 / R_MIN))
+                } else {
+                    Some(0.0)
+                }
+            } else {
+                None
+            };
+            if let Some(g) = info
+                && let Kind::ConvHeat(ch) = &mut self.elems[ei].kind
+            {
+                ch.g_loss = g;
+            }
+        }
         Ok(())
+    }
+
+    /// Propagates converter thermal-hub temperatures (`Kind::ConvHeat`) into bridge switches (`t_case`)
+    /// and averaged legs (`r_on(T)`).
+    pub fn sync_conv_temps(&mut self) {
+        for ei in 0..self.elems.len() {
+            let (t_c, sw_list, avg_list, r_on_t) = match &self.elems[ei].kind {
+                Kind::ConvHeat(ch) => {
+                    let r_t = ch.r_on0 * (1.0 + ch.tc_r * (ch.heat.t - 25.0)).max(0.05);
+                    (ch.heat.t, ch.sw_idx.clone(), ch.avg_idx.clone(), r_t)
+                }
+                _ => continue,
+            };
+            for si in sw_list {
+                if let Kind::Sw(s) = &mut self.elems[si].kind {
+                    s.t_case = t_c;
+                    if s.ext_case && (s.spec.thermal.r_jc <= 0.0 || (self.t == 0.0 && s.foster == [0.0; 3])) {
+                        s.tj = t_c;
+                        s.tj_max = s.tj_max.max(t_c);
+                        s.refresh_params();
+                    }
+                }
+            }
+            for ai in avg_list {
+                if let Kind::AvgLeg { r_on, .. } = &mut self.elems[ai].kind {
+                    *r_on = r_on_t;
+                }
+            }
+        }
     }
 
     /// One solved and committed stage of length `h` from `t0` (sources evaluated at `t_src`).
@@ -1283,6 +1397,7 @@ impl Circuit {
         frozen: bool,
     ) -> Result<(bool, bool), String> {
         self.t = t0;
+        self.sync_conv_temps();
         self.prepare_stage(t0, h, t_src, cf)?;
         let (flipped, converged) = self.solve_step_core(Mode::Tran { h, cf }, t0 + h, frozen)?;
         if !converged && self.opts.step_halving {
@@ -1356,12 +1471,15 @@ impl Circuit {
         for e in self.elems.iter_mut() {
             let br = e.br;
             match &mut e.kind {
-                Kind::C { a, b, c, v0, i0, .. } => {
+                Kind::C { a, b, c, esr, v0, i0, .. } => {
                     let v = Self::volt(x, *a) - Self::volt(x, *b);
-                    if (v - *v0).abs() > 0.05 * (1.0 + v.abs().max(v0.abs())) {
+                    let gc = *c * cf.a0;
+                    let i_new = gc * (v - *v0) / (1.0 + gc * *esr);
+                    let vc = v - *esr * i_new;
+                    if (vc - *v0).abs() > 0.05 * (1.0 + vc.abs().max(v0.abs())) {
                         impulsive = true;
                     }
-                    *i0 = *c * cf.a0 * (v - *v0);
+                    *i0 = i_new;
                 }
                 Kind::Ind(l) => {
                     for w in 0..l.nw {

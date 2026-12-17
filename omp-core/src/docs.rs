@@ -88,6 +88,12 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         }
         ("engine", "throttle") => "Throttle in [0, 1] versus time; scales the engine torque curve.",
         ("pressure", "p") => "Pressure on the faces (Pa); positive pushes against the face normal.",
+        ("pressure", "source_channel") => {
+            "Optional result channel ('Component | channel', e.g. 'Enclosure | pressure' [Pa]) driving the live pressure load Δp(t) = p_channel(t) − p_ref in Transient studies."
+        }
+        ("pressure", "p_ref") => {
+            "Reference pressure p_ref [Pa] subtracted from 'source_channel' to form the net gauge pressure Δp = p_channel − p_ref."
+        }
         ("heat_flux_bc", "q") => "Heat flux into the face (W/m²).",
         ("heat_source", "q") => "Volumetric heat generation (W/m³).",
         ("space_charge", "rho") => {
@@ -104,6 +110,9 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         }
         ("voltage_bc", "V") => {
             "Potential V(t) (V) imposed on the electrode surface. Ignored when the 'pin' interface is wired to a circuit: the electrode then takes the voltage of that circuit node."
+        }
+        ("fe_solid", "electro_force") => {
+            "When enabled on an electrostatics part, computes Maxwell surface traction ½εE² on electrode boundaries, applies loads to structures wired to electrode 'mech' interfaces, morphs the dielectric mesh via ALE Laplace smoothing, and emits live capacitance and electrostatic force channels."
         }
         ("elastic_gear" | "gear_3d", "ra") => "Primitive (pitch) radius of gear A; the ratio is rb/ra.",
         ("elastic_gear" | "gear_3d", "rb") => "Primitive (pitch) radius of gear B.",
@@ -147,6 +156,15 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         }
         ("particle_cloud", "cfd_two_way") => {
             "Deposits the equal-and-opposite particle drag reaction (−F_d) back onto the CFD lattice via volume forces (two-way CFD–DEM momentum coupling)."
+        }
+        ("tsda" | "rsda", "c_temp_tc") => {
+            "Exponential damping temperature coefficient α_c [1/K] in c(T) = c₀·exp(α_c·(T − T_ref)); 0 disables temperature dependence."
+        }
+        ("gear" | "gearbox" | "planetary", "eta") => {
+            "Meshing efficiency η in (0, 1] (1.0 = ideal lossless gear). When η < 1, mesh loss P_loss = (1 − η)·|P_mesh| adds drag torque and feeds heat into the optional 'heat' interface."
+        }
+        ("clutch" | "brake" | "joint_brake", "fade_tc") => {
+            "Linear thermal fade coefficient α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables thermal fade."
         }
         ("planetary", "t0") => {
             "Ordinary (Willis) ratio t0 = −z_ring / z_sun of the planetary gear set: ω_ring − ω_carrier = t0·(ω_sun − ω_carrier)."
@@ -422,7 +440,7 @@ fn notes(kind: &str) -> &'static str {
         "force" => "A force or moment versus time on a body, or distributed over an FE node set.",
         "pressure" => "Pressure on the faces of an FE connection area (shells and solids).",
         "voltage_bc" => {
-            "Electrode on a connection area of an electrostatics part (FE Solid, Scalar field: electrostatics): the potential is $V(t)$, or the voltage of a circuit node when the 'pin' interface is wired, and the part then acts on the circuit as its capacitance (and conductance) matrix. Channels: potential, charge Q, current into the part, capacitances to the other electrodes.\n\n## Caveats\n- Only the meshed volume carries field: without the surrounding air in the mesh there is no fringing field, and the capacitance is that of the meshed dielectric alone\n- The largest field |E| max does not converge at sharp electrode edges and corners (the exact field is singular there); use the mean field, the charge or the capacitance, which do converge"
+            "Electrode on a connection area of an electrostatics part (FE Solid, Scalar field: electrostatics): the potential is $V(t)$, or the voltage of a circuit node when the 'pin' interface is wired, and the part then acts on the circuit as its capacitance (and conductance) matrix. Wire the optional 'mech' interface to a rigid body or structural FE part and enable 'electro_force' on the electrostatics solid to transfer Maxwell surface traction $\\frac{1}{2}\\varepsilon E^2$ and update the dielectric gap mesh via ALE Laplace smoothing. Channels: potential, charge Q, current into the part, capacitances to the other electrodes, and (with 'electro_force') electrostatic force x/y/z/|F| and live capacitance.\n\n## Caveats\n- Only the meshed volume carries field: without the surrounding air in the mesh there is no fringing field, and the capacitance is that of the meshed dielectric alone\n- The largest field |E| max does not converge at sharp electrode edges and corners (the exact field is singular there); use the mean field, the charge or the capacitance, which do converge"
         }
         "space_charge" => {
             "Injected free charge $\\rho(t)$ in a volume connection area of an electrostatics part (a region of the part, not only its surface). Channels: applied and effective densities and the total charge. In conducting elements the charge relaxes with the time $\\tau = \\epsilon/\\sigma$."
@@ -523,7 +541,70 @@ fn with_interface_notes(d: &CompDef, notes: &str) -> String {
             "Heat interface: wired to a node of the thermal network (a Thermal Mass for the liner / head, a coolant node), the wall temperature is the node's and the wall heat flows into it; open, the 'Wall temperature (heat interface open)' attribute applies.",
         );
     }
+    if let Some(import_note) = import_only_interface_note(d.kind) {
+        add(import_note);
+    }
     s
+}
+
+/// Accurate interface-import documentation for standalone study components whose wires import
+/// geometry, material, or boundary values once before running standalone (no live step-by-step
+/// co-simulation exchange across those wires).
+fn import_only_interface_note(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "echem_dac_sorbent" => {
+            "Standalone parameter import (no live co-simulation): 'gas' reads ambient air pressure and temperature, and 'thermal' reads desorption heat-source/sink temperature once before running the standalone TSA cycle."
+        }
+        "mhd_blanket_duct" => {
+            "Standalone parameter import (no live co-simulation): 'duct' reads duct geometry and wall material properties, 'magnetic' reads transverse magnetic field B0, 'thermal' reads wall heat-flux or temperature BCs, and 'fluid' reads inlet velocity/fluid settings once before running the standalone MHD duct solver."
+        }
+        "th_point_kinetics" => {
+            "Standalone parameter import (no live co-simulation): 'thermal' reads heat-sink temperature and conductance, 'fluid' reads coolant domain parameters, and 'liquid' reads loop pipe geometry once before running the standalone point-kinetics / thermosyphon solver."
+        }
+        "soft_pneumatic_actuator" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads elastomer dimensions, modulus, and wired pressure loads, and 'gas' reads supply pressure and temperature once before running the standalone pneumatic-cavity solver."
+        }
+        "soft_nitinol_stent" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads stent/vessel geometry and material properties, 'thermal' reads body/ambient temperature, and 'fluid' reads surrounding flow parameters once before running the standalone SMA stent solver."
+        }
+        "am_lpbf" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads build-part geometry, material properties, and supports, and 'thermal' reads build-plate temperature once before running the standalone LPBF inherent-strain solver."
+        }
+        "am_quench" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads shaft geometry and material properties, 'magnetic' reads induction coil/field parameters, and 'thermal' reads spray-quench convection/temperature BCs once before running the standalone induction-quench solver."
+        }
+        "rf_waveguide_2d" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads waveguide/dielectric geometry and electromagnetic material properties (eps_r, mu_r, sigma), 'port' reads excitation settings, and 'domain' supplies waveguide settings to 'topopt_wave' once before running standalone."
+        }
+        "pde_field_2d" => {
+            "Standalone parameter import (no live co-simulation): 'part', 'thermal', 'elec', and 'acoustic' read 2D domain geometry, material coefficients, and boundary values once before running the standalone 2D finite-element PDE solver."
+        }
+        "fvm_flow_2d" => {
+            "Standalone parameter import (no live co-simulation): 'fluid' reads 2D domain geometry, fluid properties, and inlet conditions from wired CFD components, and 'thermal' reads wall heat-flux or temperature BCs once before running the standalone 2D FVM solver."
+        }
+        "fvm_twofluid_2d" => {
+            "Standalone parameter import (no live co-simulation): 'fluid' reads 2D domain geometry and fluid properties, and 'thermal' reads heated-wall heat-flux or temperature BCs once before running the standalone two-fluid FVM solver."
+        }
+        "solid_elastic_2d"
+        | "solid_contact_2d"
+        | "solid_crack_2d"
+        | "solid_cohesive_2d"
+        | "solid_rve"
+        | "solid_drape"
+        | "solid_cure" => {
+            "Standalone parameter import (no live co-simulation): 'part' reads geometry, material properties, supports, and loads from wired FE parts, and 'thermal' reads thermal boundary temperatures/fluxes once before running the standalone solid-mechanics toolkit."
+        }
+        "topopt_simp_2d"
+        | "topopt_solid_adv"
+        | "topopt_solid_3d"
+        | "topopt_implicit_housing"
+        | "topopt_fluid_cht"
+        | "topopt_ipm_motor"
+        | "topopt_wave" => {
+            "Standalone parameter import (no live co-simulation): wired interfaces read design-domain geometry, material properties, boundary conditions, and loads from connected parts/domains once before executing the standalone topology optimization."
+        }
+        _ => return None,
+    })
 }
 
 /// Structured reference page of a component.
@@ -543,6 +624,7 @@ pub struct CompDoc {
 }
 
 pub fn component_doc(d: &CompDef) -> CompDoc {
+    let import_only = crate::validate::is_import_only_component(d.kind);
     let interfaces = d
         .interfaces
         .iter()
@@ -552,7 +634,9 @@ pub fn component_doc(d: &CompDef) -> CompDoc {
                 format!(
                     "{} · {}",
                     p.domain.name(),
-                    if p.owner {
+                    if import_only {
+                        "import-only (reads parameters, geometry, or boundary values once before running standalone)"
+                    } else if p.owner {
                         "owner (a body, shaft, node set or vehicle the connectors act on)"
                     } else {
                         "connector (acts on the owner it is wired to)"
@@ -886,7 +970,7 @@ pub fn manual() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "Valvetrains (cams, followers, springs, hydraulic and camless actuation)",
-            "Components named [[vt_cam|Cam]], [[vt_tappet|Tappet / Follower]], [[vt_pushrod|Pushrod]], [[vt_rocker|Rocker Arm]], [[vt_desmo|Desmodromic Closing Arm]], [[vt_hydraulic|Hydraulic Lost-Motion Link]], [[vt_valve|Poppet Valve]], [[vt_spring|Valve Spring]] and [[vt_actuator|Camless Valve Actuator]] (kinds vt_*) build the valvetrain of an engine as a lumped-parameter dynamic model. Valvetrain interfaces (tan) carry the motion chain.\n\n## Chains\n- Spring-closed valve (overhead cam, direct acting): Cam 'follower' → Tappet 'in' / 'out' → Valve 'in'; Valve Spring 'valve' → Valve 'spring' (several springs act in parallel). Finger follower: Cam → Rocker Arm → Valve. Overhead valve: Cam → Tappet → Pushrod → Rocker Arm → Valve. One cam may feed several chains, and a rocker or tappet several valves (bridges, siamesed ports).\n- Desmodromic valve: a second Cam (the closing cam) → Desmodromic Closing Arm → Valve 'close'. The closing arm acts on the valve in the closing direction through a collar with a clearance, so the lift is bounded from above by r·(arm position) + clearance; the profile of the closing cam is that bound (e.g. the opening lift plus the clearance, divided by the ratio of the arm). Springs are optional.\n- Hydraulic lost motion (variable valve actuation): … → Hydraulic Lost-Motion Link → Valve (or → Rocker). A solenoid spill valve closes the oil chamber between two cam angles: only inside that window does the valve follow the cam; early opening of the spill valve closes the valve early, the check valve refills the chamber.\n- Camless: Camless Valve Actuator 'valve' → Valve 'actuator' with the valve spring closing it; the supply and drain spool valves switch at crank angles.\n\n## Dynamics of the chain\n\nEach part moves along its own coordinate $x$ (positive in the opening direction of the valve). Masses obey\n\n$$ m\\,\\frac{d^2 x}{dt^2} = \\sum F $$ {#eq:vt_mass}\n\nand a unilateral link carries\n\n$$ F = k\\,\\delta + c\\,\\dot{\\delta} \\ge 0, \\quad \\delta = x_{source} - x_{part} - x_{lash} $$ {#eq:vt_link}\n\nso the part leaves the cam when the spring cannot follow it: float, bounce and loss of contact appear in the results.\n\n- A rocker of ratio $r = l_{out}/l_{in}$ turns motion $x$ into $r\\,x$ and forces $F$ into $F/r$ (virtual work); its inertia $J$ acts as the reduced mass $J/l_{in}^2$.\n- The cam is a prescribed lift $h(\\varphi)$ over the cam angle $\\varphi$, tabulated with its derivatives: the cam load on the camshaft is the generalized force $-F\\,dh/d\\varphi$, applied as a torque on the Chrono shaft wired to the cam ('ratio' cam revolutions per shaft revolution), or the camshaft turns at a speed function.\n- The work of the valve forces over a revolution closes the power balance of the shaft.\n\n## Cam profiles\n\nPolynomial 3-4-5 and 4-5-6-7 (zero jerk), polydyne, cycloidal and harmonic flanks with a quintic clearance ramp (lift, nose, flank angles, ramp height and duration), or a measured lift table / data file with a periodic spline and optional smoothing. The results list the profile lift, velocity, acceleration and jerk (Curves tab), the smallest radius of curvature and the undercut check for the follower (flat, crowned or roller), the pressure angle, and the Hertz line-contact stress of the contact force. The kinematic float speed (cam rpm at which the spring can no longer hold the rigid train on the cam, $\\omega^2 = F_{spring}/(m_{eff}\\,|x″|)$) is reported as a metric: the compliance of pushrods and rockers lowers the real float speed.\n\n## Results\n\nChannels of every part (lift, velocity, acceleration, contact forces, clearance, lash adjuster extension, pushrod compression and buckling load ratio, oil chamber pressures, actuator pressure and force), the valve lift against the kinematic lift, the seating velocity, the bounce count and the cam separation (float), the spring force, the camshaft load torque; run metrics for the same, and curves of the valve lift and forces over the cam angle. The valvetrain sub-steps inside every Run Setup step (the contact stiffnesses make natural frequencies of 10⁴…10⁵ rad/s: sub-step 0.1/ω_max and at most 0.04° of cam rotation, symplectic Euler). Use the Transient study ([[manual:Studies and solvers]]).\n\n## Engine coupling\n\nWire the 'lift' interface of a [[vt_valve|Poppet Valve]] to the 'intake_valve' or 'exhaust_valve' interface of an [[gas_cylinder|Engine Cylinder]] ([[manual:Gas dynamics, combustion and engines (Cantera)]]): the simulated lift then sets the valve flow area, and a Chrono shaft wired to both the cylinder crank and the cam (ratio 0.5 for a four-stroke) shares one angle. Set the valve timing attributes of the cylinder to the opening and closing angles of the simulated lift for the compression reference.\n\n## Examples\n\n- [[example:vt_ohv_pushrod]]\n- [[example:vt_desmodromic]]\n- [[example:vt_hydraulic_vva]]\n- [[example:vt_engine_cylinder]]",
+            "Components named [[vt_cam|Cam]], [[vt_tappet|Tappet / Follower]], [[vt_pushrod|Pushrod]], [[vt_rocker|Rocker Arm]], [[vt_desmo|Desmodromic Closing Arm]], [[vt_hydraulic|Hydraulic Lost-Motion Link]], [[vt_valve|Poppet Valve]], [[vt_spring|Valve Spring]] and [[vt_actuator|Camless Valve Actuator]] (kinds vt_*) build the valvetrain of an engine as a lumped-parameter dynamic model. Valvetrain interfaces (tan) carry the motion chain.\n\n## Chains\n- Spring-closed valve (overhead cam, direct acting): Cam 'follower' → Tappet 'in' / 'out' → Valve 'in'; Valve Spring 'valve' → Valve 'spring' (several springs act in parallel). Finger follower: Cam → Rocker Arm → Valve. Overhead valve: Cam → Tappet → Pushrod → Rocker Arm → Valve. One cam may feed several chains, and a rocker or tappet several valves (bridges, siamesed ports).\n- Desmodromic valve: a second Cam (the closing cam) → Desmodromic Closing Arm → Valve 'close'. The closing arm acts on the valve in the closing direction through a collar with a clearance, so the lift is bounded from above by r·(arm position) + clearance; the profile of the closing cam is that bound (e.g. the opening lift plus the clearance, divided by the ratio of the arm). Springs are optional.\n- Hydraulic lost motion (variable valve actuation): … → Hydraulic Lost-Motion Link → Valve (or → Rocker). A solenoid spill valve closes the oil chamber between two cam angles: only inside that window does the valve follow the cam; early opening of the spill valve closes the valve early, the check valve refills the chamber.\n- Camless: Camless Valve Actuator 'valve' → Valve 'actuator' with the valve spring closing it; the supply and drain spool valves switch at crank angles.\n\n## Dynamics of the chain\n\nEach part moves along its own coordinate $x$ (positive in the opening direction of the valve). Masses obey\n\n$$ m\\,\\frac{d^2 x}{dt^2} = \\sum F $$ {#eq:vt_mass}\n\nand a unilateral link carries\n\n$$ F = k\\,\\delta + c\\,\\dot{\\delta} \\ge 0, \\quad \\delta = x_{source} - x_{part} - x_{lash} $$ {#eq:vt_link}\n\nso the part leaves the cam when the spring cannot follow it: float, bounce and loss of contact appear in the results.\n\n- A rocker of ratio $r = l_{out}/l_{in}$ turns motion $x$ into $r\\,x$ and forces $F$ into $F/r$ (virtual work); its inertia $J$ acts as the reduced mass $J/l_{in}^2$.\n- The cam is a prescribed lift $h(\\varphi)$ over the cam angle $\\varphi$, tabulated with its derivatives: the cam load on the camshaft is the generalized force $-F\\,dh/d\\varphi$, applied as a torque on the Chrono shaft wired to the cam ('ratio' cam revolutions per shaft revolution), or the camshaft turns at a speed function.\n- The work of the valve forces over a revolution closes the power balance of the shaft.\n\n## Cam profiles\n\nPolynomial 3-4-5 and 4-5-6-7 (zero jerk), polydyne, cycloidal and harmonic flanks with a quintic clearance ramp (lift, nose, flank angles, ramp height and duration), or a measured lift table / data file with a periodic spline and optional smoothing. The results list the profile lift, velocity, acceleration and jerk (Curves tab), the smallest radius of curvature and the undercut check for the follower (flat, crowned or roller), the pressure angle, and the Hertz line-contact stress of the contact force. The kinematic float speed (cam rpm at which the spring can no longer hold the rigid train on the cam, $\\omega^2 = F_{spring}/(m_{eff}\\,|x″|)$) is reported as a metric: the compliance of pushrods and rockers lowers the real float speed.\n\n## Results\n\nChannels of every part (lift, velocity, acceleration, contact forces, clearance, lash adjuster extension, pushrod compression and buckling load ratio, oil chamber pressures, actuator pressure and force), the valve lift against the kinematic lift, the seating velocity, the bounce count and the cam separation (float), the spring force, the camshaft load torque; run metrics for the same, and curves of the valve lift and forces over the cam angle. The valvetrain sub-steps inside every Run Setup step (the contact stiffnesses make natural frequencies of 10⁴…10⁵ rad/s: sub-step 0.1/ω_max and at most 0.04° of cam rotation, symplectic Euler). Use the Transient study ([[manual:Studies and solvers]]).\n\n## Engine coupling\n\nWire the 'lift' interface of a [[vt_valve|Poppet Valve]] to the 'intake_valve' or 'exhaust_valve' interface of an [[gas_cylinder|Engine Cylinder]] ([[manual:Gas dynamics, combustion and engines (Cantera)]]): the simulated lift then sets the valve flow area, the cylinder-to-port gas pressure difference loads the valve head with $F_{\\text{close}} = (p_{\\text{cyl}} - p_{\\text{port}})\\,A_{\\text{head}}$ (opposing opening, added to any prescribed `gas_force` function; disable via `gas_pressure_load`), and a Chrono shaft wired to both the cylinder crank and the cam (ratio 0.5 for a four-stroke) shares one angle. Set the valve timing attributes of the cylinder to the opening and closing angles of the simulated lift for the compression reference.\n\n## Examples\n\n- [[example:vt_ohv_pushrod]]\n- [[example:vt_desmodromic]]\n- [[example:vt_hydraulic_vva]]\n- [[example:vt_engine_cylinder]]",
         ),
         (
             "CFD (lattice Boltzmann, omp-lbm)",
@@ -993,5 +1077,29 @@ mod tests {
         assert!(param_help("tsda", "k").contains("Linear spring stiffness"));
         assert!(param_help("torsion_spring", "k").contains("Torsional stiffness"));
         assert!(param_help("hydro_added_mass", "m").contains("Added mass coefficients"));
+    }
+
+    #[test]
+    fn import_only_component_docs_state_parameter_import() {
+        let dac = library::def("echem_dac_sorbent").expect("echem_dac_sorbent def");
+        let doc = component_doc(dac);
+        assert!(doc.summary.contains("import"), "summary = {}", doc.summary);
+        assert!(doc.notes.contains("Standalone parameter import"), "notes = {}", doc.notes);
+        assert!(
+            doc.interfaces.iter().all(|(_, desc)| desc.contains("import-only")),
+            "interfaces = {:?}",
+            doc.interfaces
+        );
+
+        for kind in ["echem_p2d_cell", "chem_reactor"] {
+            let def = library::def(kind).expect(kind);
+            let cdoc = component_doc(def);
+            assert!(!cdoc.notes.contains("Standalone parameter import"), "{kind} notes = {}", cdoc.notes);
+            assert!(
+                cdoc.interfaces.iter().all(|(_, desc)| !desc.contains("import-only")),
+                "{kind} interfaces = {:?}",
+                cdoc.interfaces
+            );
+        }
     }
 }

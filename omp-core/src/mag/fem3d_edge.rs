@@ -22,18 +22,19 @@
 //! $V$ [V], $\mathbf{B}$ [T], $\mathbf{H}$ [A/m], $\mathbf{J}$ [A/m²], $\sigma$ [S/m], power [W],
 //! energy [J], force [N], torque [N·m].
 
+use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
 use crate::fe::{ElemShape, Mesh};
-use crate::mag::MU0;
 use crate::mag::fem3d_scalar::{mst_traction, tet4_grad_vol};
 use crate::mag::gauge::{EdgeMesh, SpanningTreeGauge, TET_EDGES, build_spanning_tree, build_spanning_tree_av};
 use crate::mag::materials::MagMaterial;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
-use faer::sparse::{SparseColMat, Triplet};
+use crate::mag::{MU0, sweep_worker_count};
+use crate::pde::accel::{self, NativeSparseFactor, SparseKind};
+use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, Triplet};
 use faer::{MatMut, Side};
 use num_complex::Complex64;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -69,6 +70,24 @@ fn norm3(a: [f64; 3]) -> f64 {
 fn unit_or_zero3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
     if n > 1e-30 { scale3(a, 1.0 / n) } else { [0.0; 3] }
+}
+
+fn mesh_domain_diag(mesh: &Mesh) -> f64 {
+    if mesh.nodes.is_empty() {
+        return 1.0;
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &mesh.nodes {
+        for d in 0..3 {
+            lo[d] = lo[d].min(p[d]);
+            hi[d] = hi[d].max(p[d]);
+        }
+    }
+    let dx = hi[0] - lo[0];
+    let dy = hi[1] - lo[1];
+    let dz = hi[2] - lo[2];
+    (dx * dx + dy * dy + dz * dz).sqrt().max(1e-12)
 }
 
 /// 4-point symmetric Hammer/Keast quadrature on a tetrahedron for distributed $\mathbf{J}_s(\mathbf{x})$.
@@ -428,8 +447,8 @@ fn scatter_faer_triplets<T: Copy + std::ops::AddAssign>(
 }
 
 enum EdgeCachedFactor {
-    Llt(Llt<usize, f64>),
-    Lu(Lu<usize, f64>),
+    Llt(Llt<f64>),
+    Lu(Lu<f64>),
 }
 
 impl EdgeCachedFactor {
@@ -443,18 +462,77 @@ impl EdgeCachedFactor {
     }
 }
 
-/// Reusable CSC value buffer, symbolic Cholesky / LU cache, and optional cached numeric factor
-/// for real 3D edge FEM solves.
+struct EdgeNativeCached {
+    factor: NativeSparseFactor,
+    csc_to_native: Vec<usize>,
+    vals: Vec<f64>,
+}
+
+enum EdgeActiveNumeric {
+    None,
+    Native,
+    Faer(EdgeCachedFactor),
+}
+
+impl Default for EdgeActiveNumeric {
+    fn default() -> Self {
+        EdgeActiveNumeric::None
+    }
+}
+
+fn build_edge_native_from_csc(csc: &SparseColMat<usize, f64>, kind: SparseKind) -> Result<EdgeNativeCached, String> {
+    let n = csc.nrows();
+    let lower_only = matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt);
+    let symbolic = csc.symbolic();
+    let row_src = symbolic.row_idx();
+    let val_src = csc.val();
+    let total_src = val_src.len();
+
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    col_ptr.push(0i64);
+    let mut row_idx = Vec::with_capacity(if lower_only { total_src / 2 + n } else { total_src });
+    let mut vals = Vec::with_capacity(if lower_only { total_src / 2 + n } else { total_src });
+    let mut csc_to_native = vec![usize::MAX; total_src];
+
+    for j in 0..n {
+        let range = symbolic.col_range(j);
+        let mut prev_r: i32 = -1;
+        for k in range {
+            let r = row_src[k];
+            if lower_only && r < j {
+                continue;
+            }
+            let r_i32 = r as i32;
+            if r_i32 <= prev_r {
+                return Err("edge native sparse factor: CSC column rows not strictly increasing".into());
+            }
+            prev_r = r_i32;
+            csc_to_native[k] = vals.len();
+            row_idx.push(r_i32);
+            vals.push(val_src[k]);
+        }
+        col_ptr.push(vals.len() as i64);
+    }
+    if vals.is_empty() {
+        return Err("edge native sparse factor: empty CSC matrix".into());
+    }
+    let factor = NativeSparseFactor::factor_from_csc_validated(n, &col_ptr, &row_idx, &vals, kind)?;
+    Ok(EdgeNativeCached { factor, csc_to_native, vals })
+}
+
+/// Reusable CSC value buffer, symbolic Cholesky / LU cache, persistent native Accelerate / MKL
+/// handle, and optional cached numeric factor for real 3D edge FEM solves.
 #[derive(Default)]
 struct EdgeRealSparseCache {
     n: usize,
     csc: Option<SparseColMat<usize, f64>>,
     slot_map: Vec<usize>,
     slot_coords: Vec<(usize, usize)>,
-    sym_llt: Option<SymbolicLlt<usize>>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    sym_llt: Option<SymbolicLlt>,
+    sym_lu: Option<SymbolicLu>,
     num_key: Option<u64>,
-    num_factor: Option<EdgeCachedFactor>,
+    native: Option<EdgeNativeCached>,
+    active: EdgeActiveNumeric,
 }
 
 impl EdgeRealSparseCache {
@@ -466,7 +544,12 @@ impl EdgeRealSparseCache {
         self.sym_llt = None;
         self.sym_lu = None;
         self.num_key = None;
-        self.num_factor = None;
+        self.native = None;
+        self.active = EdgeActiveNumeric::None;
+    }
+
+    fn has_numeric(&self, n: usize, key: u64) -> bool {
+        self.n == n && self.num_key == Some(key) && !matches!(self.active, EdgeActiveNumeric::None)
     }
 
     fn solve_cached_numeric_only(&self, n: usize, key: u64, rhs: &[f64]) -> Option<Vec<f64>> {
@@ -476,30 +559,48 @@ impl EdgeRealSparseCache {
         if self.n != n || self.num_key != Some(key) {
             return None;
         }
-        let fac = self.num_factor.as_ref()?;
-        let mut out = rhs.to_vec();
-        fac.solve_in_place_vec(&mut out, n);
-        Some(out)
+        match &self.active {
+            EdgeActiveNumeric::None => None,
+            EdgeActiveNumeric::Native => self.native.as_ref()?.factor.solve(rhs).ok(),
+            EdgeActiveNumeric::Faer(fac) => {
+                let mut out = rhs.to_vec();
+                fac.solve_in_place_vec(&mut out, n);
+                Some(out)
+            }
+        }
     }
 }
 
-/// Reusable CSC value buffer and symbolic LU cache for repeated time-harmonic 3D edge FEM solves
+struct EdgeHarmonicPrepared {
+    key: u64,
+    n_nodes: usize,
+    n_edges: usize,
+    n_tot: usize,
+    n_a_free: usize,
+    caches: Vec<EdgeElemCache>,
+    v_fixed_val: Vec<Complex64>,
+    v_free_map: Vec<Option<usize>>,
+    a_dir: Vec<Complex64>,
+    a_free_map: Vec<Option<usize>>,
+    rhs_dir_0: Vec<Complex64>,
+    rhs_dir_1: Vec<Complex64>,
+    sym_csc: Option<SymbolicSparseColMat<usize>>,
+    k_real: Vec<f64>,
+    m_imag: Vec<f64>,
+    sym_lu: Option<Arc<faer::sparse::linalg::lu::SymbolicLu<usize>>>,
+}
+
+/// Reusable element operators, gauge tree, invariant CSC pattern, affine `(K_real, M_imag)`
+/// value vectors, and symbolic LU cache for repeated time-harmonic 3D edge FEM solves
 /// (e.g. frequency sweeps on a fixed mesh topology).
 #[derive(Default)]
 pub struct EdgeHarmonicCache {
-    n: usize,
-    csc: Option<SparseColMat<usize, Complex64>>,
-    slot_map: Vec<usize>,
-    slot_coords: Vec<(usize, usize)>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    prep: Option<EdgeHarmonicPrepared>,
 }
 
 impl EdgeHarmonicCache {
     pub fn invalidate(&mut self) {
-        self.csc = None;
-        self.slot_map.clear();
-        self.slot_coords.clear();
-        self.sym_lu = None;
+        self.prep = None;
     }
 }
 
@@ -514,7 +615,7 @@ fn solve_real_spd_or_lu_cached(
         return Ok(Vec::new());
     }
     cache.num_key = None;
-    cache.num_factor = None;
+    cache.active = EdgeActiveNumeric::None;
     let mut reused = false;
     if cache.n == n
         && let Some(csc) = cache.csc.as_mut()
@@ -526,22 +627,62 @@ fn solve_real_spd_or_lu_cached(
         let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, trips)
             .map_err(|e| format!("3D edge sparse assembly failed: {e:?}"))?;
         let (slot_map, slot_coords) = build_triplet_slot_map(&mat, trips);
-        cache.sym_llt = SymbolicLlt::try_new(mat.symbolic(), Side::Lower).ok();
+        cache.sym_llt = None;
         cache.sym_lu = None;
+        cache.native = None;
         cache.n = n;
         cache.csc = Some(mat);
         cache.slot_map = slot_map;
         cache.slot_coords = slot_coords;
     }
     let mat = cache.csc.as_ref().unwrap();
+
+    if accel::should_use_native_sparse(n) {
+        let mut refactored = false;
+        if let Some(nat) = cache.native.as_mut() {
+            let src_vals = mat.val();
+            if nat.csc_to_native.len() == src_vals.len() {
+                for (k, &v) in src_vals.iter().enumerate() {
+                    let dst = nat.csc_to_native[k];
+                    if dst != usize::MAX {
+                        nat.vals[dst] = v;
+                    }
+                }
+                if nat.factor.refactor(&nat.vals).is_ok() {
+                    refactored = true;
+                }
+            }
+        }
+        if !refactored {
+            cache.native = None;
+            for kind in [SparseKind::Cholesky, SparseKind::Ldlt, SparseKind::Lu] {
+                if let Ok(nat) = build_edge_native_from_csc(mat, kind) {
+                    cache.native = Some(nat);
+                    refactored = true;
+                    break;
+                }
+            }
+        }
+        if refactored && let Some(nat) = cache.native.as_ref() {
+            if let Ok(out) = nat.factor.solve(rhs) {
+                cache.active = EdgeActiveNumeric::Native;
+                cache.num_key = cache_key;
+                return Ok(out);
+            }
+        }
+    }
+
     let mut out = rhs.to_vec();
+    if cache.sym_llt.is_none() {
+        cache.sym_llt = SymbolicLlt::try_new(mat.symbolic(), Side::Lower).ok();
+    }
     if let Some(s) = cache.sym_llt.as_ref()
         && let Ok(llt) = Llt::try_new_with_symbolic(s.clone(), mat.as_ref(), Side::Lower)
     {
         llt.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
         if let Some(k) = cache_key {
             cache.num_key = Some(k);
-            cache.num_factor = Some(EdgeCachedFactor::Llt(llt));
+            cache.active = EdgeActiveNumeric::Faer(EdgeCachedFactor::Llt(llt));
         }
         return Ok(out);
     }
@@ -554,7 +695,7 @@ fn solve_real_spd_or_lu_cached(
     lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
     if let Some(k) = cache_key {
         cache.num_key = Some(k);
-        cache.num_factor = Some(EdgeCachedFactor::Lu(lu));
+        cache.active = EdgeActiveNumeric::Faer(EdgeCachedFactor::Lu(lu));
     }
     Ok(out)
 }
@@ -580,6 +721,9 @@ pub struct EdgeStaticConfig<'a> {
     pub neumann_h: &'a [EdgeNeumannFace],
     /// Precomputed element source current densities $\mathbf{J}_s$ [A/m²] (e.g. from `gauge::solve_solenoidal_coil_*`).
     pub elem_js: Option<&'a [[f64; 3]]>,
+    /// Optional precomputed edge load vector $\mathbf{f}_J$ (length `n_edges`), skipping element
+    /// integration of `elem_js` when provided.
+    pub precomputed_f_j: Option<&'a [f64]>,
     /// Optional spatial $\mathbf{J}_s(reg, x)$ callback integrated via 4-pt Gauss quadrature (ignored if `elem_js` is provided).
     pub js_fn: Option<&'a dyn Fn(u32, [f64; 3]) -> [f64; 3]>,
     pub pm_dir_fn: Option<&'a dyn Fn(u32, [f64; 3]) -> [f64; 3]>,
@@ -600,6 +744,7 @@ impl<'a> EdgeStaticConfig<'a> {
             dirichlet_a: &[],
             neumann_h: &[],
             elem_js: None,
+            precomputed_f_j: None,
             js_fn: None,
             pm_dir_fn: None,
             max_newton_iters: 30,
@@ -607,6 +752,119 @@ impl<'a> EdgeStaticConfig<'a> {
             abs_tol: 1e-12,
             ams_cg: false,
         }
+    }
+}
+
+struct EdgeLinearBasis {
+    key: u64,
+    a_pm: Vec<f64>,
+    elem_b_pm: Vec<[f64; 3]>,
+    a_unit: Vec<Vec<f64>>,
+    elem_b_unit: Vec<Vec<[f64; 3]>>,
+}
+
+/// Reusable per-domain cache for repeated 3D magnetostatic $H(\text{curl})$ solves across steps:
+/// caches `Tet4` element operators, spanning-tree gauge map, CSC pattern, symbolic/numeric
+/// Cholesky/LU factor, warm-start potential, and (for linear materials) unit-current basis fields
+/// for $O(N)$ linear superposition.
+#[derive(Default)]
+pub struct EdgeStaticCache {
+    prep_key: u64,
+    elem_caches: Vec<EdgeElemCache>,
+    free_map: Vec<Option<usize>>,
+    a_dir: Vec<f64>,
+    n_free: usize,
+    all_linear: bool,
+    has_pm_or_nonzero_dir: bool,
+    sparse_cache: EdgeRealSparseCache,
+    last_a_edge: Vec<f64>,
+    last_r0_norm: f64,
+    linear_basis: Option<EdgeLinearBasis>,
+}
+
+impl EdgeStaticCache {
+    pub fn invalidate(&mut self) {
+        self.prep_key = 0;
+        self.elem_caches.clear();
+        self.free_map.clear();
+        self.a_dir.clear();
+        self.n_free = 0;
+        self.all_linear = false;
+        self.has_pm_or_nonzero_dir = false;
+        self.sparse_cache.invalidate();
+        self.last_a_edge.clear();
+        self.last_r0_norm = 0.0;
+        self.linear_basis = None;
+    }
+
+    fn compute_prep_key(
+        mesh: &Mesh,
+        edge_mesh: &EdgeMesh,
+        materials: &[MagMaterial],
+        cfg: &EdgeStaticConfig<'_>,
+    ) -> u64 {
+        let mut h = mix_edge_u64(mesh.nodes.len() as u64, mesh.elems.len() as u64);
+        h = mix_edge_u64(h, edge_mesh.n_edges() as u64);
+        h = mix_edge_u64(h, mesh.nodes.as_ptr() as usize as u64);
+        h = mix_edge_u64(h, edge_mesh.edges.as_ptr() as usize as u64);
+        let (gtag, eps) = match cfg.gauge {
+            EdgeGauge::TreeCotree => (0u64, 0.0f64),
+            EdgeGauge::Regularized { eps_rel } => (1u64, eps_rel.max(0.0)),
+            EdgeGauge::TreeCotreePlusReg { eps_rel } => (2u64, eps_rel.max(0.0)),
+        };
+        h = mix_edge_u64(h, gtag);
+        h = mix_edge_u64(h, eps.to_bits());
+        h = mix_edge_u64(h, cfg.regions.len() as u64);
+        for spec in cfg.regions {
+            h = mix_edge_u64(h, spec.material_idx as u64);
+            h = mix_edge_u64(h, spec.temp_c.to_bits());
+            for v in spec.pm_dir {
+                h = mix_edge_u64(h, v.to_bits());
+            }
+        }
+        h = mix_edge_u64(h, materials.len() as u64);
+        for mat in materials {
+            h = mix_edge_u64(h, mat.bh.is_linear() as u64);
+            h = mix_edge_u64(h, mat.bh.eval_nu_dnu(0.0).0.to_bits());
+            h = mix_edge_u64(h, mat.k_stack.to_bits());
+            h = mix_edge_u64(h, mat.pm.is_some() as u64);
+        }
+        h = mix_edge_u64(h, cfg.dirichlet_a.len() as u64);
+        for bc in cfg.dirichlet_a {
+            h = mix_edge_u64(h, bc.edge as u64);
+            h = mix_edge_u64(h, bc.value.to_bits());
+        }
+        h
+    }
+
+    fn ensure_prepared(
+        &mut self,
+        mesh: &Mesh,
+        edge_mesh: &EdgeMesh,
+        materials: &[MagMaterial],
+        cfg: &EdgeStaticConfig<'_>,
+    ) -> Result<u64, String> {
+        let key = Self::compute_prep_key(mesh, edge_mesh, materials, cfg);
+        if self.prep_key == key && !self.elem_caches.is_empty() && self.free_map.len() == edge_mesh.n_edges() {
+            return Ok(key);
+        }
+        let elem_caches = build_elem_caches(mesh, edge_mesh, materials, cfg.regions, cfg.pm_dir_fn)?;
+        let (free_map, a_dir, n_free, _tree) = edge_free_map_static(edge_mesh, cfg.gauge, cfg.dirichlet_a)?;
+        let all_linear = elem_caches.iter().all(|ec| materials[ec.mat_idx].bh.is_linear());
+        let has_pm = elem_caches.iter().any(|ec| dot3(ec.br_vec, ec.br_vec) > 0.0);
+        let has_dir = a_dir.iter().any(|&v| v != 0.0);
+        self.prep_key = key;
+        self.elem_caches = elem_caches;
+        self.free_map = free_map;
+        self.a_dir = a_dir;
+        self.n_free = n_free;
+        self.all_linear = all_linear;
+        self.has_pm_or_nonzero_dir = has_pm || has_dir;
+        self.sparse_cache.invalidate();
+        self.last_a_edge.clear();
+        self.last_r0_norm = 0.0;
+        self.linear_basis = None;
+        Ok(key)
     }
 }
 
@@ -736,17 +994,59 @@ pub fn solve_edge_static(
     materials: &[MagMaterial],
     cfg: &EdgeStaticConfig<'_>,
 ) -> Result<EdgeStaticResult, String> {
-    let caches = build_elem_caches(mesh, edge_mesh, materials, cfg.regions, cfg.pm_dir_fn)?;
-    let n_elems = caches.len();
+    let mut cache = EdgeStaticCache::default();
+    solve_edge_static_cached(mesh, edge_mesh, materials, cfg, &mut cache)
+}
+
+/// Solve 3D nonlinear magnetostatic $H(\text{curl})$ problem on `Tet4`, reusing element matrices,
+/// spanning-tree gauge, CSC pattern, symbolic/numeric factor, and warm-start potential stored in `cache`.
+pub fn solve_edge_static_cached(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    cfg: &EdgeStaticConfig<'_>,
+    cache: &mut EdgeStaticCache,
+) -> Result<EdgeStaticResult, String> {
+    let prep_key = cache.ensure_prepared(mesh, edge_mesh, materials, cfg)?;
     let n_edges = edge_mesh.n_edges();
     let eps_reg = match cfg.gauge {
         EdgeGauge::TreeCotree => 0.0,
         EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
     };
-    let (free_map, mut a_edge, n_free, _tree) = edge_free_map_static(edge_mesh, cfg.gauge, cfg.dirichlet_a)?;
-    let (f_j, f_neu) = assemble_static_edge_rhs(mesh, &caches, n_edges, cfg.elem_js, cfg.js_fn, cfg.neumann_h)?;
+    let caches = &cache.elem_caches;
+    let free_map = &cache.free_map;
+    let n_free = cache.n_free;
+    let all_linear = cache.all_linear;
+    let n_elems = caches.len();
 
-    let nu0 = 1.0 / MU0;
+    let (f_j_owned, f_neu) = if let Some(pf) = cfg.precomputed_f_j {
+        if pf.len() != n_edges {
+            return Err(format!("precomputed_f_j length {} does not match n_edges {n_edges}", pf.len()));
+        }
+        let (_, fn_v) = if cfg.neumann_h.is_empty() {
+            (Vec::new(), vec![0.0; n_edges])
+        } else {
+            assemble_static_edge_rhs(mesh, caches, n_edges, None, None, cfg.neumann_h)?
+        };
+        (None, fn_v)
+    } else {
+        let (fj, fn_v) = assemble_static_edge_rhs(mesh, caches, n_edges, cfg.elem_js, cfg.js_fn, cfg.neumann_h)?;
+        (Some(fj), fn_v)
+    };
+    let f_j: &[f64] = cfg.precomputed_f_j.unwrap_or_else(|| f_j_owned.as_deref().unwrap());
+
+    // Warm-start free DOFs from previous solve while enforcing exact current Dirichlet/tree values.
+    let mut a_edge = cache.a_dir.clone();
+    if cache.last_a_edge.len() == n_edges {
+        for (ei, fm) in free_map.iter().enumerate() {
+            if fm.is_some() {
+                a_edge[ei] = cache.last_a_edge[ei];
+            }
+        }
+    }
+
+    let l_dom = mesh_domain_diag(mesh);
+    let l_dom2 = l_dom * l_dom;
     let assemble = |a_cur: &[f64], with_tangent: bool| -> (Vec<f64>, f64, Vec<Triplet<usize, usize, f64>>) {
         let eval_e = |ei: usize| -> ([f64; 6], [f64; 36], f64) {
             let ec = &caches[ei];
@@ -762,7 +1062,7 @@ pub fn solve_edge_static(
             let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
 
             let mut re = [0.0; 6];
-            let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
+            let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
             let mut reg_quad = 0.0;
             for m in 0..6 {
                 let mut reg_m = 0.0;
@@ -779,7 +1079,7 @@ pub fn solve_edge_static(
             let mut ke = [0.0; 36];
             if with_tangent {
                 let dh_db = nu + 2.0 * b2 * dnu;
-                let dnu_eff = if dh_db < 0.05 * nu0 { (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
+                let dnu_eff = if dh_db < 0.05 * nu { (0.05 * nu - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
                 let d_nu = [
                     [nu + 2.0 * dnu_eff * b[0] * b[0], 2.0 * dnu_eff * b[0] * b[1], 2.0 * dnu_eff * b[0] * b[2]],
                     [2.0 * dnu_eff * b[1] * b[0], nu + 2.0 * dnu_eff * b[1] * b[1], 2.0 * dnu_eff * b[1] * b[2]],
@@ -802,8 +1102,8 @@ pub fn solve_edge_static(
             (re, ke, obj_e)
         };
 
-        let outs: Vec<([f64; 6], [f64; 36], f64)> = if n_elems >= 256 {
-            (0..n_elems).into_par_iter().map(eval_e).collect()
+        let outs: Vec<([f64; 6], [f64; 36], f64)> = if n_elems >= 256 && crate::exec::thread_budget() > 1 {
+            crate::exec::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_e).collect())
         } else {
             (0..n_elems).map(eval_e).collect()
         };
@@ -837,32 +1137,83 @@ pub fn solve_edge_static(
         (r_free, obj, trips)
     };
 
-    let mut sparse_cache = EdgeRealSparseCache::default();
+    let f_rhs_norm: f64 = free_map
+        .iter()
+        .enumerate()
+        .filter_map(|(ei, fm)| fm.map(|_| (f_j[ei] + f_neu[ei]).powi(2)))
+        .sum::<f64>()
+        .sqrt();
+    let prev_r0_norm = cache.last_r0_norm;
+    let sparse_cache = &mut cache.sparse_cache;
     let mut r0_norm = 0.0;
     let mut final_res_norm = 0.0;
     let mut iters_done = 0usize;
     let mut use_ams = cfg.ams_cg && matches!(cfg.gauge, EdgeGauge::Regularized { .. });
     let mut linear_note: Option<String> = None;
-    // Linear materials: the first Newton step solves the problem, a second one would only chase round-off.
-    let all_linear = caches.iter().all(|ec| materials[ec.mat_idx].bh.is_linear());
 
     if n_free > 0 {
+        let mut cached_res: Option<(Vec<f64>, f64)> = None;
+        let mut chord_streak = 0usize;
         for it in 0..cfg.max_newton_iters.max(1) {
-            let (r_free, obj0, trips) = assemble(&a_edge, true);
-            let r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+            // Lazy tangent: evaluate residual-only first (or reuse post-line-search residual).
+            let (r_cur, obj_cur) = match cached_res.take() {
+                Some(pair) => pair,
+                None => {
+                    let (r, o, _) = assemble(&a_edge, false);
+                    (r, o)
+                }
+            };
+            let r_norm = r_cur.iter().map(|v| v * v).sum::<f64>().sqrt();
             if it == 0 {
-                r0_norm = r_norm.max(1e-30);
+                r0_norm = r_norm.max(f_rhs_norm).max(prev_r0_norm).max(1e-30);
             }
             final_res_norm = r_norm;
-            if r_norm <= cfg.rel_tol * r0_norm + cfg.abs_tol {
+            let res_target = cfg.rel_tol * r0_norm + cfg.abs_tol;
+            if r_norm <= res_target {
                 iters_done = it;
                 break;
             }
+
+            // Chord / modified Newton: reuse cached Cholesky/LU factor across iterations and steps
+            // while contraction remains rapid (< 0.3) or for linear problems (1 backsolve).
+            if !use_ams && chord_streak < 8 && sparse_cache.has_numeric(n_free, prep_key) {
+                let neg_r: Vec<f64> = r_cur.iter().map(|v| -v).collect();
+                if let Some(da_free) = sparse_cache.solve_cached_numeric_only(n_free, prep_key, &neg_r) {
+                    let mut a_try = a_edge.clone();
+                    let mut dnorm2 = 0.0;
+                    for (ei, fm) in free_map.iter().enumerate() {
+                        if let Some(d) = *fm {
+                            let v = da_free[d];
+                            a_try[ei] += v;
+                            dnorm2 += v * v;
+                        }
+                    }
+                    let (r_t, obj_t, _) = assemble(&a_try, false);
+                    let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if r_t_norm <= 0.3 * r_norm || r_t_norm <= res_target || (all_linear && r_t_norm <= res_target.max(1e-8 * r0_norm)) {
+                        let a_norm = a_edge.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        let dnorm = dnorm2.sqrt();
+                        a_edge = a_try;
+                        iters_done = it + 1;
+                        final_res_norm = r_t_norm;
+                        chord_streak += 1;
+                        if r_t_norm <= res_target
+                            || dnorm <= cfg.rel_tol * (a_norm + 1e-15)
+                            || (all_linear && r_t_norm <= res_target.max(1e-8 * r0_norm))
+                        {
+                            break;
+                        }
+                        cached_res = Some((r_t, obj_t));
+                        continue;
+                    }
+                }
+            }
+
+            let (r_free, obj0, trips) = assemble(&a_edge, true);
+            let _ = obj_cur;
             let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
-            // Newton target for the residual of the step, the CG tolerance is a tenth of it
-            let res_target = cfg.rel_tol * r0_norm + cfg.abs_tol;
             let ams = if use_ams {
-                Some(ams_solve(mesh, edge_mesh, &free_map, n_free, &trips, &neg_r, res_target))
+                Some(ams_solve(mesh, edge_mesh, free_map, n_free, &trips, &neg_r, res_target))
             } else {
                 None
             };
@@ -873,9 +1224,9 @@ pub fn solve_edge_static(
                     use_ams = false;
                     linear_note =
                         Some(format!("CG + AMS failed ({e}); the edge system is solved by the direct solver instead"));
-                    solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?
+                    solve_real_spd_or_lu_cached(n_free, &trips, &neg_r, sparse_cache, Some(prep_key))?
                 }
-                None => solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?,
+                None => solve_real_spd_or_lu_cached(n_free, &trips, &neg_r, sparse_cache, Some(prep_key))?,
             };
 
             let mut da_full = vec![0.0; n_edges];
@@ -894,6 +1245,7 @@ pub fn solve_edge_static(
 
             let mut alpha = 1.0;
             let mut a_next = a_edge.clone();
+            let mut accepted_state: Option<(Vec<f64>, f64)> = None;
             let near_plateau = slope.abs() <= 1e-13 * (obj0.abs() + 1e-30);
             if !near_plateau {
                 for _ in 0..16 {
@@ -903,6 +1255,7 @@ pub fn solve_edge_static(
                     let (r_t, obj_t, _) = assemble(&a_next, false);
                     let r_t_norm = r_t.iter().map(|v| v * v).sum::<f64>().sqrt();
                     if obj_t <= obj0 + 1e-4 * alpha * slope || (alpha == 1.0 && r_t_norm <= 0.5 * r_norm) {
+                        accepted_state = Some((r_t, obj_t));
                         break;
                     }
                     alpha *= 0.5;
@@ -914,27 +1267,38 @@ pub fn solve_edge_static(
             }
             a_edge = a_next;
             iters_done = it + 1;
+            chord_streak = 0;
 
-            if dnorm <= cfg.rel_tol * (a_norm + 1e-15) {
-                let (r_chk, _, _) = assemble(&a_edge, false);
-                final_res_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
-                break;
-            }
-            if all_linear && alpha == 1.0 {
-                // The linear solve met the step tolerance; the residual of the new state is the linear-solver residual.
+            let step_res_guard = (cfg.rel_tol * 1e2).min(1e-3) * r0_norm;
+            if let Some((ref r_chk, _)) = accepted_state {
+                let r_chk_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
+                final_res_norm = r_chk_norm;
+                if r_chk_norm <= res_target
+                    || (dnorm <= cfg.rel_tol * (a_norm + 1e-15) && r_chk_norm <= step_res_guard)
+                    || (all_linear && alpha == 1.0 && r_chk_norm <= res_target.max(1e-8 * r0_norm))
+                {
+                    break;
+                }
+            } else if dnorm <= cfg.rel_tol * (a_norm + 1e-15) || (all_linear && alpha == 1.0) {
                 let (r_chk, _, _) = assemble(&a_edge, false);
                 let r_chk_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if r_chk_norm <= res_target.max(1e-8 * r0_norm) {
-                    final_res_norm = r_chk_norm;
+                final_res_norm = r_chk_norm;
+                if (dnorm <= cfg.rel_tol * (a_norm + 1e-15) && r_chk_norm <= step_res_guard)
+                    || r_chk_norm <= res_target.max(1e-8 * r0_norm)
+                {
                     break;
                 }
             }
-            if it + 1 == cfg.max_newton_iters {
+            cached_res = accepted_state;
+            if it + 1 == cfg.max_newton_iters && cached_res.is_none() {
                 let (r_chk, _, _) = assemble(&a_edge, false);
                 final_res_norm = r_chk.iter().map(|v| v * v).sum::<f64>().sqrt();
             }
         }
     }
+
+    cache.last_a_edge = a_edge.clone();
+    cache.last_r0_norm = r0_norm;
 
     let mut elem_b = Vec::with_capacity(n_elems);
     let mut elem_h = Vec::with_capacity(n_elems);
@@ -942,7 +1306,7 @@ pub fn solve_edge_static(
     let mut coenergy = 0.0;
     let mut max_b = 0.0f64;
 
-    for ec in &caches {
+    for ec in caches {
         let mat = &materials[ec.mat_idx];
         let mut b = [0.0; 3];
         for m in 0..6 {
@@ -962,7 +1326,7 @@ pub fn solve_edge_static(
 
     let node_b = recover_node_b_tet4(mesh, &elem_b);
     Ok(EdgeStaticResult {
-        a_edge: a_edge.to_vec(),
+        a_edge,
         elem_b,
         elem_h,
         node_b,
@@ -974,6 +1338,207 @@ pub fn solve_edge_static(
         n_dofs: n_free,
         linear_note,
     })
+}
+
+/// Solves a 3D magnetostatic `H(curl)` domain driven by `winding_currents` with precomputed
+/// unit-current load vectors `winding_f_units`, reusing `cache` across steps.
+///
+/// For purely linear materials (`all_linear`), pre-solves one unit-current basis field `A_w` per
+/// winding (plus the zero-current permanent-magnet / Dirichlet baseline `A_pm`) once using a single
+/// sparse factorization, then superposes `A = A_pm + sum_w I_w * A_w` in $O(N)$ on subsequent steps.
+pub fn solve_edge_static_with_windings_cached(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    cfg: &EdgeStaticConfig<'_>,
+    winding_f_units: &[Option<&[f64]>],
+    winding_currents: &[f64],
+    cache: &mut EdgeStaticCache,
+) -> Result<EdgeStaticResult, String> {
+    let prep_key = cache.ensure_prepared(mesh, edge_mesh, materials, cfg)?;
+    let n_edges = edge_mesh.n_edges();
+    let n_elems = cache.elem_caches.len();
+    let n_free = cache.n_free;
+    let can_superpose = cache.all_linear
+        && !cfg.ams_cg
+        && cfg.neumann_h.is_empty()
+        && cfg.js_fn.is_none()
+        && n_free > 0
+        && winding_f_units.len() == winding_currents.len()
+        && winding_f_units.iter().all(|opt| opt.is_none_or(|s| s.len() == n_edges));
+
+    if can_superpose {
+        let mut basis_key = mix_edge_u64(prep_key, winding_f_units.len() as u64);
+        for (wi, fu_opt) in winding_f_units.iter().enumerate() {
+            basis_key = mix_edge_u64(basis_key, (wi as u64) << 1 | fu_opt.is_some() as u64);
+            if let Some(fu) = fu_opt {
+                basis_key = mix_edge_u64(basis_key, fu.as_ptr() as usize as u64);
+            }
+        }
+
+        if cache.linear_basis.as_ref().is_none_or(|b| b.key != basis_key) {
+            let eps_reg = match cfg.gauge {
+                EdgeGauge::TreeCotree => 0.0,
+                EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
+            };
+            let l_dom = mesh_domain_diag(mesh);
+            let l_dom2 = l_dom * l_dom;
+            let caches = &cache.elem_caches;
+            let free_map = &cache.free_map;
+
+            // Assemble linear curl-curl (+ regularization) stiffness once and zero-current PM/Dirichlet RHS.
+            let mut trips = Vec::with_capacity(n_elems * 36);
+            let mut rhs_pm = vec![0.0; n_free];
+            for ec in caches {
+                let (nu_lin, _, _) = eval_mat_nu(&materials[ec.mat_idx], 0.0);
+                let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+                let has_br = dot3(ec.br_vec, ec.br_vec) > 0.0;
+                for m in 0..6 {
+                    let em = ec.edges[m];
+                    let dm_opt = free_map[em];
+                    if let Some(dm) = dm_opt {
+                        if has_br {
+                            rhs_pm[dm] += ec.vol * ec.nu_rec * dot3(ec.br_vec, ec.curls[m]);
+                        }
+                        for n in 0..6 {
+                            let en = ec.edges[n];
+                            let k_mn = nu_lin * ec.vol * dot3(ec.curls[m], ec.curls[n]) + reg_coef * ec.mass[m][n];
+                            if let Some(dn) = free_map[en] {
+                                trips.push(Triplet::new(dm, dn, k_mn));
+                            } else if cache.a_dir[en] != 0.0 {
+                                rhs_pm[dm] -= k_mn * cache.a_dir[en];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Factor once and compute zero-current baseline `a_pm`.
+            let a_pm_free =
+                solve_real_spd_or_lu_cached(n_free, &trips, &rhs_pm, &mut cache.sparse_cache, Some(prep_key))?;
+            let mut a_pm = cache.a_dir.clone();
+            if cache.has_pm_or_nonzero_dir {
+                for (ei, fm) in free_map.iter().enumerate() {
+                    if let Some(d) = *fm {
+                        a_pm[ei] = a_pm_free[d];
+                    }
+                }
+            }
+            let compute_elem_b = |a_vec: &[f64]| -> Vec<[f64; 3]> {
+                let mut eb = Vec::with_capacity(n_elems);
+                for ec in caches {
+                    let mut b = [0.0; 3];
+                    for m in 0..6 {
+                        b = add3(b, scale3(ec.curls[m], a_vec[ec.edges[m]]));
+                    }
+                    eb.push(b);
+                }
+                eb
+            };
+            let elem_b_pm = if cache.has_pm_or_nonzero_dir { compute_elem_b(&a_pm) } else { vec![[0.0; 3]; n_elems] };
+
+            let mut a_unit = Vec::with_capacity(winding_f_units.len());
+            let mut elem_b_unit = Vec::with_capacity(winding_f_units.len());
+            for fu_opt in winding_f_units {
+                if let Some(fu) = fu_opt {
+                    let mut rhs_w = vec![0.0; n_free];
+                    for (ei, fm) in free_map.iter().enumerate() {
+                        if let Some(d) = *fm {
+                            rhs_w[d] = fu[ei];
+                        }
+                    }
+                    let a_w_free = cache
+                        .sparse_cache
+                        .solve_cached_numeric_only(n_free, prep_key, &rhs_w)
+                        .ok_or_else(|| "3D edge linear basis backsolve missing cached factor".to_string())?;
+                    let mut a_w = vec![0.0; n_edges];
+                    for (ei, fm) in free_map.iter().enumerate() {
+                        if let Some(d) = *fm {
+                            a_w[ei] = a_w_free[d];
+                        }
+                    }
+                    elem_b_unit.push(compute_elem_b(&a_w));
+                    a_unit.push(a_w);
+                } else {
+                    a_unit.push(Vec::new());
+                    elem_b_unit.push(Vec::new());
+                }
+            }
+            cache.linear_basis = Some(EdgeLinearBasis { key: basis_key, a_pm, elem_b_pm, a_unit, elem_b_unit });
+        }
+
+        let basis = cache.linear_basis.as_ref().unwrap();
+        let mut a_edge = basis.a_pm.clone();
+        let mut elem_b = basis.elem_b_pm.clone();
+        for (w, &cur) in winding_currents.iter().enumerate() {
+            if cur == 0.0 || basis.a_unit[w].is_empty() {
+                continue;
+            }
+            for (dst, &aw) in a_edge.iter_mut().zip(&basis.a_unit[w]) {
+                *dst += cur * aw;
+            }
+            for (dst, &bw) in elem_b.iter_mut().zip(&basis.elem_b_unit[w]) {
+                dst[0] += cur * bw[0];
+                dst[1] += cur * bw[1];
+                dst[2] += cur * bw[2];
+            }
+        }
+
+        let caches = &cache.elem_caches;
+        let mut elem_h = Vec::with_capacity(n_elems);
+        let mut energy = 0.0;
+        let mut coenergy = 0.0;
+        let mut max_b = 0.0f64;
+        for (ei, ec) in caches.iter().enumerate() {
+            let mat = &materials[ec.mat_idx];
+            let b = elem_b[ei];
+            let b2 = dot3(b, b);
+            let (nu, _, w_bh) = eval_mat_nu(mat, b2);
+            let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
+            let w_e = if mat.pm.is_some() { mat.bh.energy_density(norm3(sub3(b, ec.br_vec))) } else { w_bh };
+            let co_e = mat.bh.coenergy_density(norm3(h)) + dot3(ec.br_vec, h);
+            energy += ec.vol * w_e;
+            coenergy += ec.vol * co_e;
+            max_b = max_b.max(norm3(b));
+            elem_h.push(h);
+        }
+        cache.last_a_edge = a_edge.clone();
+        let node_b = recover_node_b_tet4(mesh, &elem_b);
+        return Ok(EdgeStaticResult {
+            a_edge,
+            elem_b,
+            elem_h,
+            node_b,
+            energy,
+            coenergy,
+            max_b,
+            newton_iters: 1,
+            residual_norm: 0.0,
+            n_dofs: n_free,
+            linear_note: None,
+        });
+    }
+
+    // Nonlinear iron (or AMS/Neumann): combine precomputed unit load vectors when all windings provide them.
+    if cfg.precomputed_f_j.is_none()
+        && winding_f_units.len() == winding_currents.len()
+        && winding_f_units.iter().all(|opt| opt.is_some_and(|s| s.len() == n_edges))
+    {
+        let mut f_j = vec![0.0; n_edges];
+        for (w, &cur) in winding_currents.iter().enumerate() {
+            if cur != 0.0
+                && let Some(fu) = winding_f_units[w]
+            {
+                for (dst, &fv) in f_j.iter_mut().zip(fu) {
+                    *dst += cur * fv;
+                }
+            }
+        }
+        let cfg_with_fj = EdgeStaticConfig { precomputed_f_j: Some(&f_j), elem_js: None, ..*cfg };
+        return solve_edge_static_cached(mesh, edge_mesh, materials, &cfg_with_fj, cache);
+    }
+
+    solve_edge_static_cached(mesh, edge_mesh, materials, cfg, cache)
 }
 
 /// Precomputes the static edge-element Galerkin load vector $\mathbf{f}_k$ [m²·A/A = m²] for
@@ -1250,64 +1815,214 @@ pub fn solve_edge_harmonic(
     solve_edge_harmonic_cached(mesh, edge_mesh, materials, cfg, &mut cache)
 }
 
-/// Solve linear time-harmonic 3D MQS ($\mathbf{A}$–$V$) system reusing cached CSC pattern and
-/// [`SymbolicLu`] across repeated frequency-sweep calls on fixed mesh topology.
-pub fn solve_edge_harmonic_cached(
+fn compute_harmonic_prep_key(
     mesh: &Mesh,
     edge_mesh: &EdgeMesh,
     materials: &[MagMaterial],
     cfg: &EdgeHarmonicConfig<'_>,
-    harmonic_cache: &mut EdgeHarmonicCache,
-) -> Result<EdgeHarmonicResult, String> {
-    if !(cfg.freq_hz > 0.0) {
-        return Err(format!(
-            "solve_edge_harmonic requires positive frequency (got {} Hz); use solve_edge_static for DC",
-            cfg.freq_hz
-        ));
-    }
-    let omega = 2.0 * std::f64::consts::PI * cfg.freq_hz;
-    let jw = Complex64::new(0.0, omega);
-    let caches = build_elem_caches(mesh, edge_mesh, materials, cfg.regions, cfg.pm_dir_fn)?;
-    let n_nodes = mesh.nodes.len();
-    let n_edges = edge_mesh.n_edges();
-    let n_elems = caches.len();
-
-    let (_is_cond_node, is_v_fixed_cond, v_fixed_val, v_free_map, n_v_free) =
-        prepare_conductor_voltage_map(n_nodes, &caches, cfg.dirichlet_v, cfg.ground_unpinned_conductors)?;
-
-    let mut is_dir_a = vec![false; n_edges];
-    let mut a_dir = vec![Complex64::new(0.0, 0.0); n_edges];
-    for bc in cfg.dirichlet_a {
-        if bc.edge >= n_edges {
-            return Err(format!("Dirichlet edge {} out of bounds", bc.edge));
-        }
-        is_dir_a[bc.edge] = true;
-        a_dir[bc.edge] = bc.value;
-    }
-
-    let eps_reg = match cfg.gauge {
-        EdgeGauge::TreeCotree => 0.0,
-        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
+) -> u64 {
+    let mut h = mix_edge_u64(mesh.nodes.len() as u64, mesh.elems.len() as u64);
+    h = mix_edge_u64(h, edge_mesh.n_edges() as u64);
+    h = mix_edge_u64(h, mesh.nodes.as_ptr() as usize as u64);
+    h = mix_edge_u64(h, edge_mesh.edges.as_ptr() as usize as u64);
+    h = mix_edge_u64(h, cfg.ground_unpinned_conductors as u64);
+    let (gtag, eps) = match cfg.gauge {
+        EdgeGauge::TreeCotree => (0u64, 0.0f64),
+        EdgeGauge::Regularized { eps_rel } => (1u64, eps_rel.max(0.0)),
+        EdgeGauge::TreeCotreePlusReg { eps_rel } => (2u64, eps_rel.max(0.0)),
     };
-    let (a_free_map, n_a_free) = match cfg.gauge {
-        EdgeGauge::TreeCotree | EdgeGauge::TreeCotreePlusReg { .. } => {
-            let st = build_spanning_tree_av(edge_mesh, &is_dir_a, &is_v_fixed_cond);
-            (st.cotree_dof, st.n_cotree_dofs)
+    h = mix_edge_u64(h, gtag);
+    h = mix_edge_u64(h, eps.to_bits());
+    h = mix_edge_u64(h, cfg.regions.len() as u64);
+    for spec in cfg.regions {
+        h = mix_edge_u64(h, spec.material_idx as u64);
+        h = mix_edge_u64(h, spec.temp_c.to_bits());
+        for v in spec.pm_dir {
+            h = mix_edge_u64(h, v.to_bits());
         }
-        EdgeGauge::Regularized { .. } => {
-            let mut m = vec![None; n_edges];
-            let mut k = 0usize;
-            for ei in 0..n_edges {
-                if !is_dir_a[ei] {
-                    m[ei] = Some(k);
-                    k += 1;
+    }
+    h = mix_edge_u64(h, materials.len() as u64);
+    for mat in materials {
+        h = mix_edge_u64(h, mat.bh.eval_nu_dnu(0.0).0.to_bits());
+        h = mix_edge_u64(h, mat.sigma_at(20.0).to_bits());
+        h = mix_edge_u64(h, mat.k_stack.to_bits());
+        h = mix_edge_u64(h, mat.pm.is_some() as u64);
+    }
+    h = mix_edge_u64(h, cfg.dirichlet_a.len() as u64);
+    for bc in cfg.dirichlet_a {
+        h = mix_edge_u64(h, bc.edge as u64);
+        h = mix_edge_u64(h, bc.value.re.to_bits());
+        h = mix_edge_u64(h, bc.value.im.to_bits());
+    }
+    h = mix_edge_u64(h, cfg.dirichlet_v.len() as u64);
+    for bc in cfg.dirichlet_v {
+        h = mix_edge_u64(h, bc.node as u64);
+        h = mix_edge_u64(h, bc.value.re.to_bits());
+        h = mix_edge_u64(h, bc.value.im.to_bits());
+    }
+    h
+}
+
+impl EdgeHarmonicPrepared {
+    fn build(
+        mesh: &Mesh,
+        edge_mesh: &EdgeMesh,
+        materials: &[MagMaterial],
+        cfg: &EdgeHarmonicConfig<'_>,
+        key: u64,
+    ) -> Result<Self, String> {
+        let caches = build_elem_caches(mesh, edge_mesh, materials, cfg.regions, cfg.pm_dir_fn)?;
+        let n_nodes = mesh.nodes.len();
+        let n_edges = edge_mesh.n_edges();
+        let n_elems = caches.len();
+
+        let (_is_cond_node, is_v_fixed_cond, v_fixed_val, v_free_map, n_v_free) =
+            prepare_conductor_voltage_map(n_nodes, &caches, cfg.dirichlet_v, cfg.ground_unpinned_conductors)?;
+
+        let mut is_dir_a = vec![false; n_edges];
+        let mut a_dir = vec![Complex64::new(0.0, 0.0); n_edges];
+        for bc in cfg.dirichlet_a {
+            if bc.edge >= n_edges {
+                return Err(format!("Dirichlet edge {} out of bounds", bc.edge));
+            }
+            is_dir_a[bc.edge] = true;
+            a_dir[bc.edge] = bc.value;
+        }
+
+        let eps_reg = match cfg.gauge {
+            EdgeGauge::TreeCotree => 0.0,
+            EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
+        };
+        let (a_free_map, n_a_free) = match cfg.gauge {
+            EdgeGauge::TreeCotree | EdgeGauge::TreeCotreePlusReg { .. } => {
+                let st = build_spanning_tree_av(edge_mesh, &is_dir_a, &is_v_fixed_cond);
+                (st.cotree_dof, st.n_cotree_dofs)
+            }
+            EdgeGauge::Regularized { .. } => {
+                let mut m = vec![None; n_edges];
+                let mut k = 0usize;
+                for ei in 0..n_edges {
+                    if !is_dir_a[ei] {
+                        m[ei] = Some(k);
+                        k += 1;
+                    }
+                }
+                (m, k)
+            }
+        };
+
+        let n_tot = n_a_free + n_v_free;
+        let l_dom = mesh_domain_diag(mesh);
+        let l_dom2 = l_dom * l_dom;
+        let mut trips = Vec::with_capacity(n_elems * 80);
+        let mut rhs_dir_0 = vec![Complex64::new(0.0, 0.0); n_tot];
+        let mut rhs_dir_1 = vec![Complex64::new(0.0, 0.0); n_tot];
+
+        // Matrix is affine in omega: A(omega) = K_real + j * omega * M_imag.
+        // Assembling K_real + j * M_imag (at omega = 1) builds the exact combined CSC pattern
+        // and both affine coefficient vectors in a single pass.
+        for ec in &caches {
+            let mat = &materials[ec.mat_idx];
+            let (nu_lin, _, _) = eval_mat_nu(mat, 0.0);
+            let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+            let sig = ec.sigma;
+            for m in 0..6 {
+                let em = ec.edges[m];
+                let am_opt = a_free_map[em];
+                for n in 0..6 {
+                    let en = ec.edges[n];
+                    let k_re = nu_lin * ec.vol * dot3(ec.curls[m], ec.curls[n]) + reg_coef * ec.mass[m][n];
+                    let m_im = sig * ec.mass[m][n];
+                    if let Some(am) = am_opt {
+                        if let Some(an) = a_free_map[en] {
+                            trips.push(Triplet::new(am, an, Complex64::new(k_re, m_im)));
+                        } else if is_dir_a[en] {
+                            rhs_dir_0[am] -= a_dir[en] * k_re;
+                            rhs_dir_1[am] -= Complex64::new(0.0, m_im) * a_dir[en];
+                        }
+                    }
+                }
+                if sig > 0.0 {
+                    for k in 0..4 {
+                        let nk = ec.nodes[k];
+                        let cav_im = sig * ec.c_av[m][k];
+                        if let Some(am) = am_opt {
+                            if let Some(vk) = v_free_map[nk] {
+                                let c = Complex64::new(0.0, cav_im);
+                                trips.push(Triplet::new(am, n_a_free + vk, c));
+                                trips.push(Triplet::new(n_a_free + vk, am, c));
+                            } else if is_v_fixed_cond[nk] {
+                                // (j*omega*sig*c_av) * (v_fixed / (j*omega)) = sig*c_av * v_fixed
+                                rhs_dir_0[am] -= v_fixed_val[nk] * cav_im;
+                            }
+                        } else if is_dir_a[em]
+                            && let Some(vk) = v_free_map[nk]
+                        {
+                            rhs_dir_1[n_a_free + vk] -= Complex64::new(0.0, cav_im) * a_dir[em];
+                        }
+                    }
                 }
             }
-            (m, k)
+            if sig > 0.0 {
+                for k in 0..4 {
+                    let nk = ec.nodes[k];
+                    if let Some(vk) = v_free_map[nk] {
+                        for l in 0..4 {
+                            let nl = ec.nodes[l];
+                            let kvv_im = sig * ec.k_vv[k][l];
+                            if let Some(vl) = v_free_map[nl] {
+                                trips.push(Triplet::new(n_a_free + vk, n_a_free + vl, Complex64::new(0.0, kvv_im)));
+                            } else if is_v_fixed_cond[nl] {
+                                // (j*omega*sig*k_vv) * (v_fixed / (j*omega)) = sig*k_vv * v_fixed
+                                rhs_dir_0[n_a_free + vk] -= v_fixed_val[nl] * kvv_im;
+                            }
+                        }
+                    }
+                }
+            }
         }
-    };
 
-    // Build source RHS on all edges.
+        let (sym_csc, k_real, m_imag, sym_lu) = if n_tot > 0 {
+            let mat_unit = SparseColMat::<usize, Complex64>::try_new_from_triplets(n_tot, n_tot, &trips)
+                .map_err(|e| format!("harmonic sparse assembly failed: {e:?}"))?;
+            let (sym_csc, unit_vals) = mat_unit.into_parts();
+            let sym_lu = faer::sparse::linalg::lu::factorize_symbolic_lu(sym_csc.as_ref(), Default::default())
+                .map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
+            let k_real: Vec<f64> = unit_vals.iter().map(|c| c.re).collect();
+            let m_imag: Vec<f64> = unit_vals.iter().map(|c| c.im).collect();
+            (Some(sym_csc), k_real, m_imag, Some(Arc::new(sym_lu)))
+        } else {
+            (None, Vec::new(), Vec::new(), None)
+        };
+
+        Ok(Self {
+            key,
+            n_nodes,
+            n_edges,
+            n_tot,
+            n_a_free,
+            caches,
+            v_fixed_val,
+            v_free_map,
+            a_dir,
+            a_free_map,
+            rhs_dir_0,
+            rhs_dir_1,
+            sym_csc,
+            k_real,
+            m_imag,
+            sym_lu,
+        })
+    }
+}
+
+fn build_harmonic_f_edge(
+    mesh: &Mesh,
+    caches: &[EdgeElemCache],
+    n_edges: usize,
+    cfg: &EdgeHarmonicConfig<'_>,
+) -> Result<Vec<Complex64>, String> {
+    let n_elems = caches.len();
     let mut f_edge = vec![Complex64::new(0.0, 0.0); n_edges];
     if let Some(js_c) = cfg.elem_js {
         if js_c.len() != n_elems {
@@ -1352,112 +2067,71 @@ pub fn solve_edge_harmonic_cached(
             f_edge[ec.edges[m]] += dot_val * area;
         }
     }
+    Ok(f_edge)
+}
 
-    // Scale V = j * omega * U so matrix is complex symmetric with uniform [1/H] scaling.
-    let u_fixed: Vec<Complex64> = v_fixed_val.iter().map(|v| *v / jw).collect();
-    let n_tot = n_a_free + n_v_free;
-    let nu0 = 1.0 / MU0;
-
-    let mut trips = Vec::with_capacity(n_elems * 80);
-    let mut rhs = vec![Complex64::new(0.0, 0.0); n_tot];
-    for ei in 0..n_edges {
-        if let Some(da) = a_free_map[ei] {
-            rhs[da] += f_edge[ei];
-        }
+#[allow(clippy::too_many_arguments)]
+fn solve_edge_harmonic_with_prep(
+    prep: &EdgeHarmonicPrepared,
+    materials: &[MagMaterial],
+    f_edge: &[Complex64],
+    freq_hz: f64,
+    par: faer::Par,
+    numeric: &mut faer::sparse::linalg::lu::NumericLu<usize, Complex64>,
+    fac_buf: &mut faer::dyn_stack::MemBuffer,
+    sol_buf: &mut faer::dyn_stack::MemBuffer,
+    vals: &mut [Complex64],
+    rhs: &mut [Complex64],
+) -> Result<EdgeHarmonicResult, String> {
+    if !(freq_hz > 0.0) {
+        return Err(format!(
+            "solve_edge_harmonic requires positive frequency (got {} Hz); use solve_edge_static for DC",
+            freq_hz
+        ));
     }
+    let omega = 2.0 * std::f64::consts::PI * freq_hz;
+    let jw = Complex64::new(0.0, omega);
+    let n_tot = prep.n_tot;
+    let n_a_free = prep.n_a_free;
 
-    for ec in &caches {
-        let mat = &materials[ec.mat_idx];
-        let (nu_lin, _, _) = eval_mat_nu(mat, 0.0);
-        let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
-        let sig = ec.sigma;
-        for m in 0..6 {
-            let em = ec.edges[m];
-            let am_opt = a_free_map[em];
-            for n in 0..6 {
-                let en = ec.edges[n];
-                let kaa = Complex64::new(
-                    nu_lin * ec.vol * dot3(ec.curls[m], ec.curls[n]) + reg_coef * ec.mass[m][n],
-                    omega * sig * ec.mass[m][n],
-                );
-                if let Some(am) = am_opt {
-                    if let Some(an) = a_free_map[en] {
-                        trips.push(Triplet::new(am, an, kaa));
-                    } else if is_dir_a[en] {
-                        rhs[am] -= kaa * a_dir[en];
-                    }
-                }
-            }
-            if sig > 0.0 {
-                for k in 0..4 {
-                    let nk = ec.nodes[k];
-                    let cav = jw * sig * ec.c_av[m][k];
-                    if let Some(am) = am_opt {
-                        if let Some(vk) = v_free_map[nk] {
-                            trips.push(Triplet::new(am, n_a_free + vk, cav));
-                            trips.push(Triplet::new(n_a_free + vk, am, cav));
-                        } else if is_v_fixed_cond[nk] {
-                            rhs[am] -= cav * u_fixed[nk];
-                        }
-                    } else if is_dir_a[em]
-                        && let Some(vk) = v_free_map[nk]
-                    {
-                        rhs[n_a_free + vk] -= cav * a_dir[em];
-                    }
-                }
-            }
-        }
-        if sig > 0.0 {
-            for k in 0..4 {
-                let nk = ec.nodes[k];
-                if let Some(vk) = v_free_map[nk] {
-                    for l in 0..4 {
-                        let nl = ec.nodes[l];
-                        let kvv = jw * sig * ec.k_vv[k][l];
-                        if let Some(vl) = v_free_map[nl] {
-                            trips.push(Triplet::new(n_a_free + vk, n_a_free + vl, kvv));
-                        } else if is_v_fixed_cond[nl] {
-                            rhs[n_a_free + vk] -= kvv * u_fixed[nl];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut a_edge = a_dir;
-    let mut v_node = v_fixed_val;
+    let mut a_edge = prep.a_dir.clone();
+    let mut v_node = prep.v_fixed_val.clone();
     if n_tot > 0 {
-        let zero = Complex64::new(0.0, 0.0);
-        let mut reused = false;
-        if harmonic_cache.n == n_tot
-            && let Some(csc) = harmonic_cache.csc.as_mut()
-            && scatter_faer_triplets(csc, zero, &harmonic_cache.slot_map, &harmonic_cache.slot_coords, &trips)
-        {
-            reused = true;
+        for i in 0..n_tot {
+            rhs[i] = prep.rhs_dir_0[i] + prep.rhs_dir_1[i] * omega;
         }
-        if !reused {
-            let mat_sp = SparseColMat::<usize, Complex64>::try_new_from_triplets(n_tot, n_tot, &trips)
-                .map_err(|e| format!("harmonic sparse assembly failed: {e:?}"))?;
-            let sym =
-                SymbolicLu::try_new(mat_sp.symbolic()).map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
-            let (slot_map, slot_coords) = build_triplet_slot_map(&mat_sp, &trips);
-            harmonic_cache.n = n_tot;
-            harmonic_cache.csc = Some(mat_sp);
-            harmonic_cache.slot_map = slot_map;
-            harmonic_cache.slot_coords = slot_coords;
-            harmonic_cache.sym_lu = Some(sym);
+        for (ei, fm) in prep.a_free_map.iter().enumerate() {
+            if let Some(da) = *fm {
+                rhs[da] += f_edge[ei];
+            }
         }
-        let mat_sp = harmonic_cache.csc.as_ref().unwrap();
-        let sym = harmonic_cache.sym_lu.as_ref().unwrap().clone();
-        let lu = Lu::try_new_with_symbolic(sym, mat_sp.as_ref()).map_err(|e| format!("harmonic LU failed: {e:?}"))?;
-        lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut rhs, n_tot, 1));
-        for (ei, fm) in a_free_map.iter().enumerate() {
+        for ((v, &kr), &mi) in vals.iter_mut().zip(prep.k_real.iter()).zip(prep.m_imag.iter()) {
+            *v = Complex64::new(kr, omega * mi);
+        }
+        let sym_csc = prep.sym_csc.as_ref().unwrap();
+        let sym_lu = prep.sym_lu.as_ref().unwrap();
+        let mat_ref = SparseColMatRef::new(sym_csc.as_ref(), vals);
+        sym_lu
+            .factorize_numeric_lu::<Complex64>(
+                numeric,
+                mat_ref,
+                par,
+                faer::dyn_stack::MemStack::new(fac_buf),
+                Default::default(),
+            )
+            .map_err(|e| format!("harmonic LU failed: {e:?}"))?;
+        faer::sparse::linalg::lu::LuRef::new_unchecked(sym_lu, numeric).solve_in_place_with_conj(
+            faer::Conj::No,
+            MatMut::from_column_major_slice_mut(rhs, n_tot, 1),
+            par,
+            faer::dyn_stack::MemStack::new(sol_buf),
+        );
+        for (ei, fm) in prep.a_free_map.iter().enumerate() {
             if let Some(da) = *fm {
                 a_edge[ei] = rhs[da];
             }
         }
-        for (ni, fm) in v_free_map.iter().enumerate() {
+        for (ni, fm) in prep.v_free_map.iter().enumerate() {
             if let Some(dv) = *fm {
                 v_node[ni] = jw * rhs[n_a_free + dv];
             }
@@ -1465,6 +2139,7 @@ pub fn solve_edge_harmonic_cached(
     }
 
     // Recover B, H, J_e, eddy loss, and time-averaged stored energy.
+    let n_elems = prep.caches.len();
     let mut elem_b = Vec::with_capacity(n_elems);
     let mut elem_h = Vec::with_capacity(n_elems);
     let mut elem_je = Vec::with_capacity(n_elems);
@@ -1473,7 +2148,7 @@ pub fn solve_edge_harmonic_cached(
     let mut stored_energy_avg = 0.0;
     let mut max_b = 0.0f64;
 
-    for ec in &caches {
+    for ec in &prep.caches {
         let (nu_lin, _, _) = eval_mat_nu(&materials[ec.mat_idx], 0.0);
         let mut b = [Complex64::new(0.0, 0.0); 3];
         let mut a_cen = [Complex64::new(0.0, 0.0); 3];
@@ -1543,6 +2218,172 @@ pub fn solve_edge_harmonic_cached(
         stored_energy_avg,
         max_b,
         n_dofs: n_tot,
+    })
+}
+
+/// Solve linear time-harmonic 3D MQS ($\mathbf{A}$–$V$) system reusing cached element operators,
+/// gauge tree, invariant CSC pattern, affine `(K_real, M_imag)` arrays, and [`SymbolicLu`] across
+/// repeated frequency-sweep calls on fixed mesh topology.
+pub fn solve_edge_harmonic_cached(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    cfg: &EdgeHarmonicConfig<'_>,
+    harmonic_cache: &mut EdgeHarmonicCache,
+) -> Result<EdgeHarmonicResult, String> {
+    if !(cfg.freq_hz > 0.0) {
+        return Err(format!(
+            "solve_edge_harmonic requires positive frequency (got {} Hz); use solve_edge_static for DC",
+            cfg.freq_hz
+        ));
+    }
+    let key = compute_harmonic_prep_key(mesh, edge_mesh, materials, cfg);
+    let n_nodes = mesh.nodes.len();
+    let n_edges = edge_mesh.n_edges();
+    let reuse = cfg.pm_dir_fn.is_none()
+        && harmonic_cache
+            .prep
+            .as_ref()
+            .is_some_and(|p| p.key == key && p.n_nodes == n_nodes && p.n_edges == n_edges);
+    if !reuse {
+        harmonic_cache.prep = Some(EdgeHarmonicPrepared::build(mesh, edge_mesh, materials, cfg, key)?);
+    }
+    let prep = harmonic_cache.prep.as_ref().unwrap();
+    let f_edge = build_harmonic_f_edge(mesh, &prep.caches, n_edges, cfg)?;
+
+    let par = if prep.n_tot > 0 {
+        crate::exec::faer_par_for(prep.n_tot, prep.k_real.len())
+    } else {
+        faer::Par::Seq
+    };
+    let mut numeric = faer::sparse::linalg::lu::NumericLu::new();
+    let (mut fac_buf, mut sol_buf) = if let Some(sym_lu) = prep.sym_lu.as_ref() {
+        let fac_req = sym_lu.factorize_numeric_lu_scratch::<Complex64>(par, Default::default());
+        let sol_req = sym_lu.solve_in_place_scratch::<Complex64>(1, par);
+        (
+            faer::dyn_stack::MemBuffer::try_new(fac_req)
+                .map_err(|_| "harmonic LU scratch allocation failed".to_string())?,
+            faer::dyn_stack::MemBuffer::try_new(sol_req)
+                .map_err(|_| "harmonic solve scratch allocation failed".to_string())?,
+        )
+    } else {
+        (
+            faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+            faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+        )
+    };
+    let mut vals = vec![Complex64::new(0.0, 0.0); prep.k_real.len()];
+    let mut rhs = vec![Complex64::new(0.0, 0.0); prep.n_tot];
+    solve_edge_harmonic_with_prep(
+        prep,
+        materials,
+        &f_edge,
+        cfg.freq_hz,
+        par,
+        &mut numeric,
+        &mut fac_buf,
+        &mut sol_buf,
+        &mut vals,
+        &mut rhs,
+    )
+}
+
+/// Solve a time-harmonic 3D MQS frequency sweep over `freqs_hz` with constant source excitation,
+/// building element operators, spanning-tree gauge, CSC pattern, affine `(K_real, M_imag)` arrays,
+/// and symbolic LU ordering once, then sweeping frequencies across bounded Rayon workers using
+/// `Par::Seq` inside each worker (deterministic frequency order).
+pub fn solve_edge_harmonic_sweep(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    base_cfg: &EdgeHarmonicConfig<'_>,
+    freqs_hz: &[f64],
+) -> Result<Vec<EdgeHarmonicResult>, String> {
+    if freqs_hz.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = compute_harmonic_prep_key(mesh, edge_mesh, materials, base_cfg);
+    let prep = EdgeHarmonicPrepared::build(mesh, edge_mesh, materials, base_cfg, key)?;
+    let f_edge = build_harmonic_f_edge(mesh, &prep.caches, edge_mesh.n_edges(), base_cfg)?;
+
+    let make_worker_bufs = || -> Result<
+        (
+            faer::sparse::linalg::lu::NumericLu<usize, Complex64>,
+            faer::dyn_stack::MemBuffer,
+            faer::dyn_stack::MemBuffer,
+            Vec<Complex64>,
+            Vec<Complex64>,
+        ),
+        String,
+    > {
+        let (fac_buf, sol_buf) = if let Some(sym_lu) = prep.sym_lu.as_ref() {
+            let fac_req = sym_lu.factorize_numeric_lu_scratch::<Complex64>(faer::Par::Seq, Default::default());
+            let sol_req = sym_lu.solve_in_place_scratch::<Complex64>(1, faer::Par::Seq);
+            (
+                faer::dyn_stack::MemBuffer::try_new(fac_req)
+                    .map_err(|_| "harmonic sweep LU scratch allocation failed".to_string())?,
+                faer::dyn_stack::MemBuffer::try_new(sol_req)
+                    .map_err(|_| "harmonic sweep solve scratch allocation failed".to_string())?,
+            )
+        } else {
+            (
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+            )
+        };
+        Ok((
+            faer::sparse::linalg::lu::NumericLu::new(),
+            fac_buf,
+            sol_buf,
+            vec![Complex64::new(0.0, 0.0); prep.k_real.len()],
+            vec![Complex64::new(0.0, 0.0); prep.n_tot],
+        ))
+    };
+
+    let nnz = prep.k_real.len();
+    let est_worker_bytes = (nnz.saturating_mul(256) + prep.n_tot.saturating_mul(256)).max(64 * 1024);
+    let n_workers = sweep_worker_count(freqs_hz.len(), est_worker_bytes);
+    if n_workers <= 1 {
+        let (mut numeric, mut fac_buf, mut sol_buf, mut vals, mut rhs) = make_worker_bufs()?;
+        let mut out = Vec::with_capacity(freqs_hz.len());
+        for &f in freqs_hz {
+            out.push(solve_edge_harmonic_with_prep(
+                &prep,
+                materials,
+                &f_edge,
+                f,
+                faer::Par::Seq,
+                &mut numeric,
+                &mut fac_buf,
+                &mut sol_buf,
+                &mut vals,
+                &mut rhs,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    crate::exec::run_with_threads(n_workers, || {
+        freqs_hz
+            .par_iter()
+            .map_init(make_worker_bufs, |bufs_res, &f| {
+                let (numeric, fac_buf, sol_buf, vals, rhs) = bufs_res.as_mut().map_err(|e| e.clone())?;
+                crate::exec::with_thread_budget(Some(1), || {
+                    solve_edge_harmonic_with_prep(
+                        &prep,
+                        materials,
+                        &f_edge,
+                        f,
+                        faer::Par::Seq,
+                        numeric,
+                        fac_buf,
+                        sol_buf,
+                        vals,
+                        rhs,
+                    )
+                })
+            })
+            .collect()
     })
 }
 
@@ -1912,7 +2753,8 @@ impl EdgeTransientSolver {
         let n_a_free = prep.n_a_free;
         let n_v_free = prep.n_v_free;
         let n_tot = n_a_free + n_v_free;
-        let nu0 = 1.0 / MU0;
+        let l_dom = mesh_domain_diag(mesh);
+        let l_dom2 = l_dom * l_dom;
         let eps_reg = match cfg.gauge {
             EdgeGauge::TreeCotree => 0.0,
             EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
@@ -2028,7 +2870,7 @@ impl EdgeTransientSolver {
                         continue;
                     }
                     let nu = prep.elem_nu_lin[ei];
-                    let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
+                    let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
                     let mut b_dir = [0.0; 3];
                     for m in 0..6 {
                         b_dir = add3(b_dir, scale3(ec.curls[m], ad[m]));
@@ -2104,7 +2946,7 @@ impl EdgeTransientSolver {
                 for (ei, ec) in caches.iter().enumerate() {
                     let nu = prep.elem_nu_lin[ei];
                     let sig = ec.sigma;
-                    let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
+                    let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
                     let m_coef = reg_coef + sig * inv_dt;
                     for m in 0..6 {
                         let Some(am) = prep.a_free_map[ec.edges[m]] else {
@@ -2182,7 +3024,7 @@ impl EdgeTransientSolver {
                         let b2 = dot3(b, b);
                         let (nu, dnu, w_bh) = eval_mat_nu(mat, b2);
                         let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
-                        let reg_coef = if eps_reg > 0.0 { eps_reg * nu0 / (ec.h_e * ec.h_e) } else { 0.0 };
+                        let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
 
                         obj += ec.vol * (w_bh - ec.nu_rec * dot3(ec.br_vec, b));
 
@@ -2232,7 +3074,7 @@ impl EdgeTransientSolver {
                         if with_tangent {
                             let dh_db = nu + 2.0 * b2 * dnu;
                             let dnu_eff =
-                                if dh_db < 0.05 * nu0 { (0.05 * nu0 - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
+                                if dh_db < 0.05 * nu { (0.05 * nu - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
                             let d_nu = [
                                 [
                                     nu + 2.0 * dnu_eff * b[0] * b[0],

@@ -1286,7 +1286,12 @@ fn sphere_patch(r: f64, z_center: f64, theta_start: f64, theta_end: f64, n_lat: 
             let v10 = pt(t1, p0);
             let v11 = pt(t1, p1);
             let v01 = pt(t0, p1);
-            for (a, b, c) in [(v00, v10, v11), (v00, v11, v01)] {
+            let tris = if (i + j) % 2 == 0 {
+                [(v00, v10, v11), (v00, v11, v01)]
+            } else {
+                [(v00, v10, v01), (v10, v11, v01)]
+            };
+            for (a, b, c) in tris {
                 if let Some(tri) = PanelTri::from_vertices(a, b, c) {
                     if tri.area > 1e-12 * r * r {
                         let hint = [tri.center[0], tri.center[1], tri.center[2] - z_center];
@@ -1321,7 +1326,12 @@ fn append_vertical_cylinder(
             let p01 = [cx + r * t0.cos(), cy + r * t0.sin(), zb];
             let th_mid = 0.5 * (t0 + t1);
             let hint = [th_mid.cos(), th_mid.sin(), 0.0];
-            for (a, b, c) in [(p00, p10, p11), (p00, p11, p01)] {
+            let tris = if (iz + it) % 2 == 0 {
+                [(p00, p10, p11), (p00, p11, p01)]
+            } else {
+                [(p00, p10, p01), (p10, p11, p01)]
+            };
+            for (a, b, c) in tris {
                 if let Some(tri) = PanelTri::from_vertices(a, b, c) {
                     out.push(tri.oriented_like(hint));
                 }

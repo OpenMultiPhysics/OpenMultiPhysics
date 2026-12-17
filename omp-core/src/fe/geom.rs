@@ -161,6 +161,12 @@ fn box_dist2(lo: V3, hi: V3, p: V3) -> f64 {
 }
 
 impl Bvh {
+    /// Approximate heap footprint [bytes] of the BVH nodes and triangle index ordering.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<BvhNode>()
+            + self.order.capacity() * std::mem::size_of::<u32>()
+    }
+
     /// Hierarchy of the triangles `ids` of a surface.
     pub(crate) fn build(verts: &[V3], tris: &[[u32; 3]], ids: Vec<u32>, diag: f64) -> Bvh {
         if ids.is_empty() {
@@ -702,6 +708,20 @@ pub fn closest_on_tri(p: V3, a: V3, b: V3, c: V3) -> V3 {
     add(a, add(scale(ab, vb * denom), scale(ac, vc * denom)))
 }
 
+impl TriSurface {
+    /// Approximate heap footprint [bytes] of this imported triangle surface and its BVH.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<TriSurface>()
+            + self.verts.capacity() * std::mem::size_of::<V3>()
+            + self.tris.capacity() * std::mem::size_of::<[u32; 3]>()
+            + self.face_of.capacity() * std::mem::size_of::<u32>()
+            + self.patches.capacity() * std::mem::size_of::<PatchInfo>()
+            + self.tri_n.capacity() * std::mem::size_of::<V3>()
+            + self.bvh.approx_bytes()
+            + self.fit.get().map_or(0, |v| v.capacity() * std::mem::size_of::<PatchFit>())
+    }
+}
+
 /// Loaded surface meshes with their surface patches, cached by (path, scale, offset, crease angle).
 /// `crease` (deg) cuts STL / OBJ surfaces into patches (see [`patch`](super::patch)); CAD files have
 /// their B-rep faces and ignore it.
@@ -709,7 +729,11 @@ pub fn load_surface(path: &str, sc: f64, offset: V3, crease: f64) -> Result<Arc<
     static CACHE: OnceLock<KeyedOnce<Arc<TriSurface>>> = OnceLock::new();
     let crease = if super::io::is_cad(path) { 0.0 } else { crease };
     let key = format!("{path}|{sc}|{offset:?}|{crease}");
-    CACHE.get_or_init(|| KeyedOnce::new(32)).try_get(&key, || {
+    CACHE
+        .get_or_init(|| {
+            KeyedOnce::with_byte_budget(32, super::mesh_cache_byte_budget(), |s: &Arc<TriSurface>| s.approx_bytes())
+        })
+        .try_get(&key, || {
         let r = super::io::read_surface_patches(path, crease)?;
         let v: Vec<V3> = r.verts.into_iter().map(|p| add(scale(p, sc), offset)).collect();
         let patches = super::patch::describe(&v, &r.tris, &r.patch_of, &r.origin);

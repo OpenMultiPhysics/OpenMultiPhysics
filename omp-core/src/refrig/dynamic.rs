@@ -138,6 +138,22 @@ struct Props {
     ql: f64,
 }
 
+impl Props {
+    fn zero() -> Self {
+        Self {
+            st: State { p: 0.0, h: 0.0, t: 0.0, v: 1.0, s: 0.0, x: 0.0, tsat: 0.0, tsat_l: 0.0, sub: false },
+            m: 0.0,
+            e: 0.0,
+            h_out: 0.0,
+            rho_out: 0.0,
+            ts: 0.0,
+            q: 0.0,
+            k: 0.0,
+            ql: 0.0,
+        }
+    }
+}
+
 /// Flow of a link, positive from its volume to the next one.
 #[derive(Clone, Copy, Debug, Default)]
 struct Flow {
@@ -146,11 +162,6 @@ struct Flow {
     h_from: f64,
     h_to: f64,
 }
-
-/// Properties, flows, residuals and residual norm at a set of unknowns.
-type Eval = (Vec<Props>, Vec<Flow>, Vec<[f64; NU]>, f64);
-/// A line search trial: unknowns, their evaluation and the sum of squared residuals.
-type Trial = (Vec<[f64; NU]>, Eval, f64);
 
 /// Inputs held over a sub-step.
 #[derive(Clone, Copy, Debug)]
@@ -170,20 +181,93 @@ struct CompNow {
     eta_is: f64,
 }
 
-pub struct Dynamic {
+/// Immutable topology and parameters of a dynamic refrigerant loop, split out of [`Dynamic`] so
+/// solver loops can borrow `&self.model` and `&mut self.scratch` simultaneously without cloning.
+struct DynModel {
     spec: DynSpec,
     nodes: Vec<Node>,
     /// link through the expansion device (from this volume to the next)
     valve_link: usize,
     /// elevation of the expansion device [m]
     z_valve: f64,
-    /// unknowns of every volume
-    y: Vec<[f64; NU]>,
     /// conductance of every internal heat exchanger [W/K]
     ihx_g: Vec<f64>,
     /// design mass flow [kg/s] and flow area of the expansion device [m²]
     mdot_ref: f64,
     area_ref: f64,
+}
+
+/// Preallocated scratch buffers persisted on [`Dynamic`] to eliminate per-substep and per-Newton
+/// heap allocations.
+struct DynScratch {
+    jac: Band,
+    rhs: Vec<f64>,
+    step: Vec<[f64; NU]>,
+    old: Vec<Props>,
+    y: Vec<[f64; NU]>,
+    pr: Vec<Props>,
+    fl: Vec<Flow>,
+    r: Vec<[f64; NU]>,
+    y_try: Vec<[f64; NU]>,
+    pr_try: Vec<Props>,
+    fl_try: Vec<Flow>,
+    r_try: Vec<[f64; NU]>,
+    y_best: Vec<[f64; NU]>,
+    pr_best: Vec<Props>,
+    fl_best: Vec<Flow>,
+    r_best: Vec<[f64; NU]>,
+    q_acc: Vec<f64>,
+    ql_acc: Vec<f64>,
+    qi_acc: Vec<f64>,
+    pass: Vec<f64>,
+}
+
+impl DynScratch {
+    fn new(nodes: &[Node], nhx: usize, nihx: usize) -> Self {
+        let n = nodes.len();
+        let pos = |i: usize| if i <= (n - 1) / 2 { 2 * i } else { 2 * (n - 1 - i) + 1 };
+        let kb = {
+            let mut span = 2;
+            for (i, nd) in nodes.iter().enumerate() {
+                for j in [(i + n - 1) % n, (i + 1) % n].into_iter().chain(nd.pair) {
+                    span = span.max(pos(i).abs_diff(pos(j)));
+                }
+            }
+            NU * span + NU - 1
+        };
+        Self {
+            jac: Band::new(NU * n, kb),
+            rhs: vec![0.0; NU * n],
+            step: vec![[0.0; NU]; n],
+            old: vec![Props::zero(); n],
+            y: vec![[0.0; NU]; n],
+            pr: vec![Props::zero(); n],
+            fl: vec![Flow::default(); n],
+            r: vec![[0.0; NU]; n],
+            y_try: vec![[0.0; NU]; n],
+            pr_try: vec![Props::zero(); n],
+            fl_try: vec![Flow::default(); n],
+            r_try: vec![[0.0; NU]; n],
+            y_best: vec![[0.0; NU]; n],
+            pr_best: vec![Props::zero(); n],
+            fl_best: vec![Flow::default(); n],
+            r_best: vec![[0.0; NU]; n],
+            q_acc: vec![0.0; nhx],
+            ql_acc: vec![0.0; nhx],
+            qi_acc: vec![0.0; nihx],
+            pass: vec![1.0; nhx],
+        }
+    }
+}
+
+pub struct Dynamic {
+    model: DynModel,
+    /// unknowns of every volume
+    y: Vec<[f64; NU]>,
+    /// converged thermodynamic properties carried across steps/substeps as warm-start base state
+    cached_props: Vec<Props>,
+    /// preallocated Newton, Jacobian, line-search, and accumulator scratch buffers
+    scratch: DynScratch,
     /// controller state: opening (fraction of the design area), its integral part, the sensed value
     u: f64,
     u_i: f64,
@@ -218,13 +302,19 @@ impl Band {
         Band { n, kb, a: vec![0.0; n * (3 * kb + 1)] }
     }
 
+    #[inline]
+    fn zero(&mut self) {
+        self.a.fill(0.0);
+    }
+
+    #[inline]
     fn at(&mut self, i: usize, j: usize) -> &mut f64 {
         let w = 3 * self.kb + 1;
         &mut self.a[i * w + j + self.kb - i]
     }
 
-    /// Gaussian elimination with partial pivoting; None when singular.
-    fn solve(mut self, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    /// Gaussian elimination with partial pivoting in place on `b`; `false` when singular.
+    fn solve_in_place(&mut self, b: &mut [f64]) -> bool {
         let (n, kb) = (self.n, self.kb);
         for k in 0..n {
             let last_row = (k + kb).min(n - 1);
@@ -238,7 +328,7 @@ impl Band {
                 }
             }
             if best.is_nan() || best < 1e-300 {
-                return None;
+                return false;
             }
             if piv != k {
                 for j in k..=last_col {
@@ -263,12 +353,13 @@ impl Band {
         }
         for i in (0..n).rev() {
             let mut s = b[i];
-            for (j, bj) in b.iter().enumerate().take((i + 2 * kb).min(n - 1) + 1).skip(i + 1) {
-                s -= *self.at(i, j) * bj;
+            let end = (i + 2 * kb).min(n - 1);
+            for j in (i + 1)..=end {
+                s -= *self.at(i, j) * b[j];
             }
             b[i] = s / *self.at(i, i);
         }
-        Some(b)
+        true
     }
 }
 
@@ -570,7 +661,7 @@ impl Dynamic {
             let s = rest_state(&f, t0, charge, v_hx, v_other);
             init.iter_mut().for_each(|x| *x = s);
         }
-        let y = init
+        let y: Vec<[f64; 3]> = init
             .iter()
             .zip(&nodes)
             .map(|((p, h), n)| {
@@ -597,22 +688,22 @@ impl Dynamic {
             })?,
             _ => 0.0,
         };
+        let scratch = DynScratch::new(&nodes, lp.hxs.len(), lp.ihx.len());
+        let model = DynModel { spec, nodes, valve_link, z_valve, ihx_g, mdot_ref, area_ref };
+        let cached_props: Vec<Props> = (0..model.nodes.len()).map(|i| model.props(lp, i, &y[i])).collect();
+        let charge_init: f64 = cached_props.iter().map(|p| p.m).sum();
         let mut d = Dynamic {
-            spec,
-            nodes,
-            valve_link,
-            z_valve,
+            model,
             y,
-            ihx_g,
-            mdot_ref,
-            area_ref,
+            cached_props,
+            scratch,
             u,
             u_i: 1.0,
             sensed,
             h_cur: spec.h_max,
             was_running: spec.start_running,
             floored: false,
-            charge,
+            charge: charge_init,
             valve_mdot: 0.0,
             opening: u,
             eev_pos,
@@ -622,24 +713,487 @@ impl Dynamic {
         if lp.valve.eev.is_some() {
             d.opening = d.eev_pos;
         }
-        // the charge held by the initial state
-        d.charge = (0..d.nodes.len()).map(|i| d.props(lp, i, &d.y[i]).m).sum();
         Ok(d)
     }
 
     /// Number of control volumes.
     pub fn volumes(&self) -> usize {
-        self.nodes.len()
+        self.model.nodes.len()
     }
 
     /// Flow area of the expansion device at the current opening [m²].
     fn area(&self, lp: &Loop) -> f64 {
         match lp.valve.mode {
             VMode::Orifice(a) => a,
-            _ => (self.area_ref * self.u).max(self.spec.bleed),
+            _ => (self.model.area_ref * self.u).max(self.model.spec.bleed),
         }
     }
 
+    /// Refreshes only the secondary heat-exchange terms `(q, k, ql)` of `cached_props` when
+    /// external boundary inputs (`t_sec`, `fan_now`, `ua`, `moist`) may have changed, reusing the
+    /// converged thermodynamic `State`, mass, and internal energy from the prior step.
+    fn refresh_hx_heat(&mut self, lp: &Loop) {
+        for (i, n) in self.model.nodes.iter().enumerate() {
+            if let Kind::Hx(j, _) = n.kind {
+                let hx = &lp.hxs[j];
+                let p = &mut self.cached_props[i];
+                let (q, k, ql) = hx_heat(hx, &p.st, p.ts);
+                p.q = q;
+                p.k = k;
+                p.ql = ql;
+            }
+        }
+    }
+
+    /// One backward Euler step of length `h` from the current state: updates `self.y` and
+    /// `self.cached_props` on convergence and returns the Newton iteration count, or `None` when
+    /// it does not converge (leaving `self.y` and `self.cached_props` unchanged).
+    fn newton(&mut self, lp: &Loop, inp: &Inputs, h: f64) -> Option<usize> {
+        let model = &self.model;
+        let sc = &mut self.scratch;
+        let n = model.nodes.len();
+        let f = &lp.fluid;
+
+        // Reuse converged thermodynamic properties from the end of the prior step/substep for
+        // both `old` and the initial evaluation at `y == self.y` (zero initial EOS lookups!).
+        sc.old.copy_from_slice(&self.cached_props);
+        sc.y.copy_from_slice(&self.y);
+        sc.pr.copy_from_slice(&sc.old);
+        for i in 0..n {
+            sc.fl[i] = model.link(lp, i, &sc.pr, inp);
+        }
+        let mut nr = 0.0_f64;
+        for i in 0..n {
+            let ri = model.residual(lp, i, &sc.pr, &sc.fl, &sc.old, h);
+            sc.r[i] = ri;
+            for v in ri {
+                nr = if v.is_finite() { nr.max(v.abs()) } else { f64::INFINITY };
+            }
+        }
+
+        // position of a volume in the matrix: both ends of the ring alternately
+        let pos = |i: usize| if i <= (n - 1) / 2 { 2 * i } else { 2 * (n - 1 - i) + 1 };
+        let merit = |r: &[[f64; NU]]| r.iter().flatten().map(|v| v * v).sum::<f64>();
+
+        for it in 0..18 {
+            if nr < 1e-7 {
+                std::mem::swap(&mut self.y, &mut sc.y);
+                std::mem::swap(&mut self.cached_props, &mut sc.pr);
+                return Some(it);
+            }
+            sc.jac.zero();
+            for j in 0..n {
+                let (jm, jp) = ((j + n - 1) % n, (j + 1) % n);
+                let mut rows = [0usize; 4];
+                let mut n_rows = 0usize;
+                for cand in [jm, j, jp].into_iter().chain(model.nodes[j].pair) {
+                    if !rows[..n_rows].contains(&cand) {
+                        rows[n_rows] = cand;
+                        n_rows += 1;
+                    }
+                }
+                for c in 0..NU {
+                    // the perturbation in pressure stays far below the pressure differences of the links
+                    let d = FD[c];
+                    let mut yj = sc.y[j];
+                    yj[c] += d;
+                    let (keep, km, kj) = (sc.pr[j], sc.fl[jm], sc.fl[j]);
+                    sc.pr[j] = model.props(lp, j, &yj);
+                    sc.fl[jm] = model.link(lp, jm, &sc.pr, inp);
+                    sc.fl[j] = model.link(lp, j, &sc.pr, inp);
+                    for &i in &rows[..n_rows] {
+                        let rn = model.residual(lp, i, &sc.pr, &sc.fl, &sc.old, h);
+                        for q in 0..NU {
+                            *sc.jac.at(NU * pos(i) + q, NU * pos(j) + c) = (rn[q] - sc.r[i][q]) / d;
+                        }
+                    }
+                    (sc.pr[j], sc.fl[jm], sc.fl[j]) = (keep, km, kj);
+                }
+            }
+            for i in 0..n {
+                for q in 0..NU {
+                    sc.rhs[NU * pos(i) + q] = -sc.r[i][q];
+                }
+            }
+            if !sc.jac.solve_in_place(&mut sc.rhs) || sc.rhs.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            // step limits per unknown: 15 % in pressure, 40 kJ/kg in enthalpy, 20 K
+            for i in 0..n {
+                let k = NU * pos(i);
+                sc.step[i] = [
+                    sc.rhs[k].clamp(-0.15, 0.15),
+                    sc.rhs[k + 1].clamp(-0.4, 0.4),
+                    sc.rhs[k + 2].clamp(-0.2, 0.2),
+                ];
+            }
+            // backtracking on the sum of squared residuals; the best trial when none decreases it
+            let cur_merit = merit(&sc.r);
+            let mut lam = 1.0;
+            let mut have_best = false;
+            let mut best_merit = f64::INFINITY;
+            let mut best_nr = f64::INFINITY;
+            for _ in 0..5 {
+                for i in 0..n {
+                    let mut v = [0.0; NU];
+                    for q in 0..NU {
+                        v[q] = sc.y[i][q] + lam * sc.step[i][q];
+                    }
+                    DynModel::clamp(f, &mut v);
+                    DynModel::stop_at_saturation(f, &sc.y[i], &mut v);
+                    sc.y_try[i] = v;
+                }
+                let try_nr = model.eval_into(
+                    lp,
+                    &sc.y_try,
+                    &sc.old,
+                    inp,
+                    h,
+                    &mut sc.pr_try,
+                    &mut sc.fl_try,
+                    &mut sc.r_try,
+                );
+                let m = if try_nr.is_finite() { merit(&sc.r_try) } else { f64::INFINITY };
+                let enough = m < cur_merit;
+                if enough || !have_best || m < best_merit {
+                    std::mem::swap(&mut sc.y_best, &mut sc.y_try);
+                    std::mem::swap(&mut sc.pr_best, &mut sc.pr_try);
+                    std::mem::swap(&mut sc.fl_best, &mut sc.fl_try);
+                    std::mem::swap(&mut sc.r_best, &mut sc.r_try);
+                    best_merit = m;
+                    best_nr = try_nr;
+                    have_best = true;
+                }
+                if enough {
+                    break;
+                }
+                lam *= 0.5;
+            }
+            if !have_best {
+                return None;
+            }
+            let moved = sc
+                .y_best
+                .iter()
+                .zip(&sc.y)
+                .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs()))
+                .fold(0.0, f64::max);
+            std::mem::swap(&mut sc.y, &mut sc.y_best);
+            std::mem::swap(&mut sc.pr, &mut sc.pr_best);
+            std::mem::swap(&mut sc.fl, &mut sc.fl_best);
+            std::mem::swap(&mut sc.r, &mut sc.r_best);
+            nr = best_nr;
+            if moved < 1e-9 && nr < 1e-4 {
+                std::mem::swap(&mut self.y, &mut sc.y);
+                std::mem::swap(&mut self.cached_props, &mut sc.pr);
+                return Some(it + 1);
+            }
+        }
+        if nr < 1e-5 {
+            std::mem::swap(&mut self.y, &mut sc.y);
+            std::mem::swap(&mut self.cached_props, &mut sc.pr);
+            Some(18)
+        } else {
+            None
+        }
+    }
+
+    /// Valve controller over a step of length `h`. An electronic expansion valve follows the commanded
+    /// flow area (controller output, or the stroke fraction of an external command) with its stepper:
+    /// limited speed and whole steps.
+    fn control(&mut self, lp: &Loop, h: f64) {
+        let Some(ev) = lp.valve.eev.as_ref() else {
+            return self.control_law(lp, h);
+        };
+        let running = lp.comp.n > 1.0;
+        let target = if let Some(cmd) = self.ext {
+            cmd.clamp(0.0, 1.0)
+        } else {
+            self.control_law(lp, h);
+            if running { ev.stroke(self.u * self.model.area_ref / ev.cda_max).clamp(ev.pos_min, 1.0) } else { 0.0 }
+        };
+        self.eev_pos = ev.advance(self.eev_pos, target, h);
+        let x = ev.quantize(self.eev_pos);
+        self.u = ev.area(x) / self.model.area_ref;
+        self.opening = x;
+    }
+
+    /// Control law of the controlled valves over a step of length `h` (sets the opening `u`).
+    fn control_law(&mut self, lp: &Loop, h: f64) {
+        let running = lp.comp.n > 1.0;
+        let starting = running && !self.was_running;
+        self.was_running = running;
+        let lag = |tau: f64| if tau > 0.0 { (-h / tau).exp() } else { 0.0 };
+        // opening commanded from outside: the valve actuator follows it
+        if let Some(cmd) = self.ext {
+            self.u = cmd + (self.u - cmd) * lag(2.0);
+            self.opening = self.u;
+            return;
+        }
+        // error that opens the valve when positive
+        let err = match lp.valve.mode {
+            VMode::Orifice(_) => {
+                self.opening = 1.0;
+                return;
+            }
+            VMode::Txv(set) => {
+                let Some(bulb) = lp.bulb else { return };
+                let Some(i) = self.model.nodes.iter().position(|n| n.kind == Kind::Hx(bulb, lp.hxs[bulb].nseg - 1))
+                else {
+                    return;
+                };
+                let sh = superheat(&lp.fluid, self.y[i][0].exp(), self.y[i][1] * HS);
+                self.sensed = sh + (self.sensed - sh) * lag(self.model.spec.tau);
+                self.sensed - set
+            }
+            VMode::HighP(_) => (self.y[0][0].exp() - lp.valve.p_set) / lp.valve.p_set,
+        };
+        if running {
+            let (lo, hi) = (0.1, 5.0);
+            if starting {
+                // a restart begins near the design opening, whatever the controller did before the stop
+                self.u_i = self.u_i.clamp(0.7, 1.5);
+                self.u = self.u_i;
+            }
+            let free = self.u_i + self.model.spec.kp * err;
+            // anti-windup: no integration further into a saturated opening
+            if !(free <= lo && err < 0.0 || free >= hi && err > 0.0) {
+                self.u_i =
+                    (self.u_i + self.model.spec.kp * err * h / self.model.spec.ti.max(1e-3)).clamp(0.2, hi);
+            }
+            let target = (self.u_i + self.model.spec.kp * err).clamp(lo, hi);
+            // the valve moves with the time constant of its actuator
+            self.u = target + (self.u - target) * lag(2.0);
+        } else {
+            self.u *= lag(5.0);
+            if self.u < 1e-3 {
+                self.u = 0.0;
+            }
+        }
+        self.opening = self.u;
+    }
+
+    /// Advances the loop by `dt` at the inputs held in `lp` and writes the results into it: states at
+    /// the end of the step, heat flows, power and torque averaged over it.
+    pub fn advance(&mut self, lp: &mut Loop, dt: f64) -> Result<(), String> {
+        self.refresh_hx_heat(lp);
+        self.scratch.q_acc.fill(0.0);
+        self.scratch.ql_acc.fill(0.0);
+        self.scratch.qi_acc.fill(0.0);
+        let (mut power, mut done) = (0.0, 0.0);
+        while done < dt * (1.0 - 1e-9) {
+            let h = self.h_cur.min(self.model.spec.h_max).min(dt - done);
+            let inp = Inputs { area: self.area(lp) };
+            let Some(it) = self.newton(lp, &inp, h) else {
+                self.h_cur = 0.5 * h;
+                if self.h_cur < 1e-7 {
+                    return Err(format!(
+                        "{}: the dynamic refrigerant loop did not converge (time step below 1e-7 s); check the volumes, pressure drops and flow areas",
+                        lp.comp.comp
+                    ));
+                }
+                continue;
+            };
+            let pr = &self.cached_props;
+            for (i, n) in self.model.nodes.iter().enumerate() {
+                match n.kind {
+                    Kind::Hx(j, _) => {
+                        self.scratch.q_acc[j] += pr[i].q * h;
+                        self.scratch.ql_acc[j] += pr[i].ql * h;
+                    }
+                    Kind::IhxCold(k, _) => self.scratch.qi_acc[k] += self.model.heat(i, pr) * h,
+                    _ => {}
+                }
+            }
+            power += self.model.compressor(lp, pr).1.power * h;
+            let suction = pr[pr.len() - 1].st.p;
+            self.floored |= lp.comp.n > 1.0 && suction < 1.15 * lp.fluid.p_min;
+            done += h;
+            self.substeps += 1;
+            if it <= 4 {
+                self.h_cur = (self.h_cur.max(h) * 1.6).min(self.model.spec.h_max);
+            } else if it <= 8 {
+                self.h_cur = (self.h_cur.max(h) * 1.15).min(self.model.spec.h_max);
+            }
+            self.control(lp, h);
+        }
+        let dt = dt.max(1e-300);
+        self.publish_cached(lp);
+        for ((hx, &q), &ql) in lp.hxs.iter_mut().zip(&self.scratch.q_acc).zip(&self.scratch.ql_acc) {
+            hx.q = q / dt;
+            hx.q_lat = ql / dt;
+        }
+        for (ix, &q) in lp.ihx.iter_mut().zip(&self.scratch.qi_acc) {
+            ix.q = q / dt;
+        }
+        lp.comp.p_shaft = power / dt;
+        let w = lp.comp.n * std::f64::consts::TAU / 60.0;
+        lp.comp.torque = if lp.comp.n > 1.0 { lp.comp.p_shaft / w } else { 0.0 };
+        Ok(())
+    }
+
+    /// Writes the current state into the loop (states, flows and heat flows of this instant).
+    pub fn publish(&mut self, lp: &mut Loop) {
+        self.refresh_hx_heat(lp);
+        self.publish_cached(lp);
+    }
+
+    fn publish_cached(&mut self, lp: &mut Loop) {
+        let f = lp.fluid.clone();
+        let n = self.model.nodes.len();
+        let inp = Inputs { area: self.area(lp) };
+        let pr = &self.cached_props;
+        for i in 0..n {
+            self.scratch.fl[i] = self.model.link(lp, i, pr, &inp);
+        }
+        let fl = &self.scratch.fl;
+        let now = self.model.compressor(lp, pr).1;
+        let running = lp.comp.n > 1.0;
+        // discharge pressure at the elevation of the compressor
+        let p_dis = pr[0].st.p + self.model.heads(n - 1, pr).1;
+        lp.p_high = pr[0].st.p;
+        lp.p_low = now.p_s;
+        lp.comp.mdot = now.mdot;
+        lp.comp.eta_v_now = now.eta_v;
+        lp.comp.eta_is_now = now.eta_is;
+        lp.comp.p_shaft = now.power;
+        lp.comp.torque = if running { now.power / (lp.comp.n * std::f64::consts::TAU / 60.0) } else { 0.0 };
+        lp.comp.suc = running.then(|| f.state(now.p_s, now.h_s));
+        lp.comp.dis = running.then(|| f.state(p_dis, now.h_d));
+        lp.comp_path = if running {
+            let s = f.state(now.p_s, now.h_s).s;
+            (0..=8)
+                .map(|i| {
+                    let p = (now.p_s.ln() + (p_dis.ln() - now.p_s.ln()) * i as f64 / 8.0).exp();
+                    (p, now.h_s + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / now.eta_is.max(0.05))
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let mut hx_total = 0.0;
+        for hx in lp.hxs.iter_mut() {
+            hx.mass = 0.0;
+            hx.q = 0.0;
+            hx.q_lat = 0.0;
+            hx.g = 0.0;
+            hx.path.clear();
+        }
+        for ix in lp.ihx.iter_mut() {
+            ix.q = 0.0;
+        }
+        // fraction of a temperature change of the secondary at the inlet that reaches its outlet (stream
+        // through the cells in series: each cell passes 1 − k/C of it)
+        self.scratch.pass.fill(1.0);
+        for (i, node) in self.model.nodes.iter().enumerate() {
+            let p = &pr[i];
+            match node.kind {
+                Kind::Hx(j, k) => {
+                    let hx = &mut lp.hxs[j];
+                    if let Sec::Stream { c, .. } = hx.sec
+                        && c * hx.fan_now > 1e-9
+                    {
+                        self.scratch.pass[j] *= (1.0 - p.k / (c * hx.fan_now)).clamp(0.0, 1.0);
+                    }
+                    if k == 0 {
+                        let up = fl[(i + n - 1) % n];
+                        hx.h_in = up.h_to;
+                        hx.path.push((p.st.p, up.h_to));
+                    }
+                    hx.path.push((p.st.p, p.st.h));
+                    hx.mass += p.m;
+                    hx.q += p.q;
+                    hx.q_lat += p.ql;
+                    hx.g += p.k;
+                    hx_total += p.m;
+                    if k + 1 == hx.nseg {
+                        hx.h_out = p.st.h;
+                        hx.out = Some(p.st);
+                    }
+                }
+                Kind::Receiver(k) => lp.receivers[k].1 = Some(p.st),
+                Kind::Accum(k) => lp.accums[k].1 = Some(p.st),
+                Kind::IhxCold(k, _) => lp.ihx[k].q += self.model.heat(i, pr),
+                Kind::IhxHot(..) => {}
+            }
+        }
+        for (hx, &pass) in lp.hxs.iter_mut().zip(&self.scratch.pass) {
+            match hx.sec {
+                Sec::Stream { c, arr } => {
+                    let c = c * hx.fan_now;
+                    hx.g = if c <= 1e-9 {
+                        0.0
+                    } else if arr == Arr::Cross {
+                        hx.g
+                    } else {
+                        c * (1.0 - pass)
+                    };
+                    hx.t_sec_out = if c > 1e-9 { hx.t_sec - (hx.q - hx.q_lat) / c } else { hx.t_sec };
+                }
+                Sec::Wall => hx.t_sec_out = hx.t_sec,
+            }
+        }
+        lp.charge = hx_total;
+        self.charge = pr.iter().map(|p| p.m).sum();
+        let v = self.model.valve_link;
+        self.valve_mdot = fl[v].mdot;
+        lp.valve.inlet = Some(f.state(pr[v].st.p, pr[v].h_out));
+        lp.valve.outlet = Some(f.state(pr[v + 1].st.p, fl[v].h_to));
+        lp.valve.cda = inp.area;
+    }
+
+    /// Inlet and outlet pressure of heat exchanger `j` [Pa] (the inlet is that of its first cell).
+    pub fn hx_pressures(&self, _lp: &Loop, j: usize) -> (f64, f64) {
+        let n = self.model.nodes.len();
+        let first = self.model.nodes.iter().position(|x| matches!(x.kind, Kind::Hx(i, 0) if i == j));
+        let Some(a) = first else { return (0.0, 0.0) };
+        let cells = self.model.nodes.iter().filter(|x| matches!(x.kind, Kind::Hx(i, _) if i == j)).count();
+        let b = a + cells - 1;
+        // the outlet is behind the resistance of the last cell: the pressure of the next volume
+        // (before the valve or the compressor: that of the last cell)
+        let out = if b == self.model.valve_link || b + 1 >= n { b } else { b + 1 };
+        // without the static head of the pipe to the next volume
+        let head = if out != b { self.model.heads(b, &self.cached_props).0 } else { 0.0 };
+        (self.y[a][0].exp(), self.y[out][0].exp() - head)
+    }
+
+    /// Pressure difference across the expansion device [Pa].
+    pub fn valve_dp(&self, _lp: &Loop) -> f64 {
+        let v = self.model.valve_link;
+        let (ha, hb) = self.model.heads(v, &self.cached_props);
+        (self.y[v][0].exp() + ha) - (self.y[v + 1][0].exp() + hb)
+    }
+
+    /// Liquid volume fraction and refrigerant mass of a receiver (`accum` false) or accumulator.
+    pub fn vessel(&self, lp: &Loop, accum: bool, k: usize) -> (f64, f64) {
+        let want = if accum { Kind::Accum(k) } else { Kind::Receiver(k) };
+        let Some(i) = self.model.nodes.iter().position(|x| x.kind == want) else { return (0.0, 0.0) };
+        let p = &self.cached_props[i];
+        let level = if p.st.two_phase() {
+            let sat = lp.fluid.sat(p.st.p);
+            (1.0 - p.st.x * sat.vv / p.st.v).clamp(0.0, 1.0)
+        } else if p.st.x <= 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        (level, p.m)
+    }
+
+    /// p–h path of the present state in flow order.
+    pub fn diagram(&self, lp: &Loop) -> Vec<(f64, f64)> {
+        let mut d = lp.comp_path.clone();
+        for y in &self.y {
+            d.push((y[0].exp(), y[1] * HS));
+        }
+        if let Some(first) = lp.comp_path.first() {
+            d.push(*first);
+        }
+        d
+    }
+}
+
+impl DynModel {
     /// Properties, storage and heat of volume `i` at the unknowns `y` (the heat of an internal heat
     /// exchanger cell is added by [`Self::heat`]).
     fn props(&self, lp: &Loop, i: usize, y: &[f64; NU]) -> Props {
@@ -829,414 +1383,34 @@ impl Dynamic {
         }
     }
 
-    fn eval(&self, lp: &Loop, y: &[[f64; NU]], old: &[Props], inp: &Inputs, h: f64) -> Eval {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_into(
+        &self,
+        lp: &Loop,
+        y: &[[f64; NU]],
+        old: &[Props],
+        inp: &Inputs,
+        h: f64,
+        pr: &mut [Props],
+        fl: &mut [Flow],
+        r: &mut [[f64; NU]],
+    ) -> f64 {
         let n = self.nodes.len();
-        let pr: Vec<Props> = (0..n).map(|i| self.props(lp, i, &y[i])).collect();
-        let fl: Vec<Flow> = (0..n).map(|i| self.link(lp, i, &pr, inp)).collect();
-        let r: Vec<[f64; NU]> = (0..n).map(|i| self.residual(lp, i, &pr, &fl, old, h)).collect();
-        let norm = r.iter().flatten().fold(0.0f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { f64::INFINITY });
-        (pr, fl, r, norm)
-    }
-
-    /// One backward Euler step of length `h` from the current state: the new unknowns and the number
-    /// of Newton iterations, None when it does not converge.
-    fn newton(&self, lp: &Loop, inp: &Inputs, h: f64) -> Option<(Vec<[f64; NU]>, usize)> {
-        let n = self.nodes.len();
-        let f = lp.fluid.clone();
-        let old: Vec<Props> = (0..n).map(|i| self.props(lp, i, &self.y[i])).collect();
-        let mut y = self.y.clone();
-        let (mut pr, mut fl, mut r, mut nr) = self.eval(lp, &y, &old, inp, h);
-        // position of a volume in the matrix: both ends of the ring alternately
-        let pos = |i: usize| if i <= (n - 1) / 2 { 2 * i } else { 2 * (n - 1 - i) + 1 };
-        // half bandwidth: the ring neighbors of a volume, and the counter-flow partner cell of an
-        // internal heat exchanger (its heat flow depends on the partner's temperature), which can be
-        // far away in the numbering
-        let kb = {
-            let mut span = 2;
-            for (i, nd) in self.nodes.iter().enumerate() {
-                for j in [(i + n - 1) % n, (i + 1) % n].into_iter().chain(nd.pair) {
-                    span = span.max(pos(i).abs_diff(pos(j)));
-                }
-            }
-            NU * span + NU - 1
-        };
-        let merit = |r: &[[f64; NU]]| r.iter().flatten().map(|v| v * v).sum::<f64>();
-        for it in 0..18 {
-            if nr < 1e-7 {
-                return Some((y, it));
-            }
-            let mut jac = Band::new(NU * n, kb);
-            for j in 0..n {
-                let (jm, jp) = ((j + n - 1) % n, (j + 1) % n);
-                let mut rows = vec![jm, j, jp];
-                // the heat flow of the partner cell of an internal heat exchanger depends on this volume
-                rows.extend(self.nodes[j].pair);
-                rows.sort_unstable();
-                rows.dedup();
-                for c in 0..NU {
-                    // the perturbation in pressure stays far below the pressure differences of the links
-                    let d = FD[c];
-                    let mut yj = y[j];
-                    yj[c] += d;
-                    let (keep, km, kj) = (pr[j], fl[jm], fl[j]);
-                    pr[j] = self.props(lp, j, &yj);
-                    fl[jm] = self.link(lp, jm, &pr, inp);
-                    fl[j] = self.link(lp, j, &pr, inp);
-                    for &i in &rows {
-                        let rn = self.residual(lp, i, &pr, &fl, &old, h);
-                        for q in 0..NU {
-                            *jac.at(NU * pos(i) + q, NU * pos(j) + c) = (rn[q] - r[i][q]) / d;
-                        }
-                    }
-                    (pr[j], fl[jm], fl[j]) = (keep, km, kj);
-                }
-            }
-            let mut rhs = vec![0.0; NU * n];
-            for i in 0..n {
-                for q in 0..NU {
-                    rhs[NU * pos(i) + q] = -r[i][q];
-                }
-            }
-            let dx = jac.solve(rhs)?;
-            if dx.iter().any(|v| !v.is_finite()) {
-                return None;
-            }
-            // step limits per unknown: 15 % in pressure, 40 kJ/kg in enthalpy, 20 K
-            let step: Vec<[f64; NU]> = (0..n)
-                .map(|i| {
-                    let k = NU * pos(i);
-                    [dx[k].clamp(-0.15, 0.15), dx[k + 1].clamp(-0.4, 0.4), dx[k + 2].clamp(-0.2, 0.2)]
-                })
-                .collect();
-            // backtracking on the sum of squared residuals; the best trial when none decreases it
-            let mut lam = 1.0;
-            let mut best: Option<Trial> = None;
-            for _ in 0..5 {
-                let yn: Vec<[f64; NU]> = (0..n)
-                    .map(|i| {
-                        let mut v = [0.0; NU];
-                        for q in 0..NU {
-                            v[q] = y[i][q] + lam * step[i][q];
-                        }
-                        Self::clamp(&f, &mut v);
-                        Self::stop_at_saturation(&f, &y[i], &mut v);
-                        v
-                    })
-                    .collect();
-                let e = self.eval(lp, &yn, &old, inp, h);
-                let m = if e.3.is_finite() { merit(&e.2) } else { f64::INFINITY };
-                let enough = m < merit(&r);
-                if enough || best.as_ref().is_none_or(|b| m < b.2) {
-                    best = Some((yn, e, m));
-                }
-                if enough {
-                    break;
-                }
-                lam *= 0.5;
-            }
-            let (yn, e, _) = best?;
-            let moved =
-                yn.iter().zip(&y).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0, f64::max);
-            y = yn;
-            (pr, fl, r, nr) = e;
-            if moved < 1e-9 && nr < 1e-4 {
-                return Some((y, it + 1));
+        for i in 0..n {
+            pr[i] = self.props(lp, i, &y[i]);
+        }
+        for i in 0..n {
+            fl[i] = self.link(lp, i, pr, inp);
+        }
+        let mut norm = 0.0_f64;
+        for i in 0..n {
+            let ri = self.residual(lp, i, pr, fl, old, h);
+            r[i] = ri;
+            for v in ri {
+                norm = if v.is_finite() { norm.max(v.abs()) } else { f64::INFINITY };
             }
         }
-        (nr < 1e-5).then_some((y, 18))
-    }
-
-    /// Valve controller over a step of length `h`. An electronic expansion valve follows the commanded
-    /// flow area (controller output, or the stroke fraction of an external command) with its stepper:
-    /// limited speed and whole steps.
-    fn control(&mut self, lp: &Loop, h: f64) {
-        let Some(ev) = lp.valve.eev.as_ref() else {
-            return self.control_law(lp, h);
-        };
-        let running = lp.comp.n > 1.0;
-        let target = if let Some(cmd) = self.ext {
-            cmd.clamp(0.0, 1.0)
-        } else {
-            self.control_law(lp, h);
-            if running { ev.stroke(self.u * self.area_ref / ev.cda_max).clamp(ev.pos_min, 1.0) } else { 0.0 }
-        };
-        self.eev_pos = ev.advance(self.eev_pos, target, h);
-        let x = ev.quantize(self.eev_pos);
-        self.u = ev.area(x) / self.area_ref;
-        self.opening = x;
-    }
-
-    /// Control law of the controlled valves over a step of length `h` (sets the opening `u`).
-    fn control_law(&mut self, lp: &Loop, h: f64) {
-        let running = lp.comp.n > 1.0;
-        let starting = running && !self.was_running;
-        self.was_running = running;
-        let lag = |tau: f64| if tau > 0.0 { (-h / tau).exp() } else { 0.0 };
-        // opening commanded from outside: the valve actuator follows it
-        if let Some(cmd) = self.ext {
-            self.u = cmd + (self.u - cmd) * lag(2.0);
-            self.opening = self.u;
-            return;
-        }
-        // error that opens the valve when positive
-        let err = match lp.valve.mode {
-            VMode::Orifice(_) => {
-                self.opening = 1.0;
-                return;
-            }
-            VMode::Txv(set) => {
-                let Some(bulb) = lp.bulb else { return };
-                let Some(i) = self.nodes.iter().position(|n| n.kind == Kind::Hx(bulb, lp.hxs[bulb].nseg - 1)) else {
-                    return;
-                };
-                let sh = superheat(&lp.fluid, self.y[i][0].exp(), self.y[i][1] * HS);
-                self.sensed = sh + (self.sensed - sh) * lag(self.spec.tau);
-                self.sensed - set
-            }
-            VMode::HighP(_) => (self.y[0][0].exp() - lp.valve.p_set) / lp.valve.p_set,
-        };
-        if running {
-            let (lo, hi) = (0.1, 5.0);
-            if starting {
-                // a restart begins near the design opening, whatever the controller did before the stop
-                self.u_i = self.u_i.clamp(0.7, 1.5);
-                self.u = self.u_i;
-            }
-            let free = self.u_i + self.spec.kp * err;
-            // anti-windup: no integration further into a saturated opening
-            if !(free <= lo && err < 0.0 || free >= hi && err > 0.0) {
-                self.u_i = (self.u_i + self.spec.kp * err * h / self.spec.ti.max(1e-3)).clamp(0.2, hi);
-            }
-            let target = (self.u_i + self.spec.kp * err).clamp(lo, hi);
-            // the valve moves with the time constant of its actuator
-            self.u = target + (self.u - target) * lag(2.0);
-        } else {
-            self.u *= lag(5.0);
-            if self.u < 1e-3 {
-                self.u = 0.0;
-            }
-        }
-        self.opening = self.u;
-    }
-
-    /// Advances the loop by `dt` at the inputs held in `lp` and writes the results into it: states at
-    /// the end of the step, heat flows, power and torque averaged over it.
-    pub fn advance(&mut self, lp: &mut Loop, dt: f64) -> Result<(), String> {
-        let nhx = lp.hxs.len();
-        let mut q = vec![0.0; nhx];
-        let mut ql = vec![0.0; nhx];
-        let mut qi = vec![0.0; lp.ihx.len()];
-        let (mut power, mut done) = (0.0, 0.0);
-        while done < dt * (1.0 - 1e-9) {
-            let h = self.h_cur.min(self.spec.h_max).min(dt - done);
-            let inp = Inputs { area: self.area(lp) };
-            let Some((y, it)) = self.newton(lp, &inp, h) else {
-                self.h_cur = 0.5 * h;
-                if self.h_cur < 1e-7 {
-                    return Err(format!(
-                        "{}: the dynamic refrigerant loop did not converge (time step below 1e-7 s); check the volumes, pressure drops and flow areas",
-                        lp.comp.comp
-                    ));
-                }
-                continue;
-            };
-            self.y = y;
-            let pr: Vec<Props> = (0..self.nodes.len()).map(|i| self.props(lp, i, &self.y[i])).collect();
-            for (i, n) in self.nodes.iter().enumerate() {
-                match n.kind {
-                    Kind::Hx(j, _) => {
-                        q[j] += pr[i].q * h;
-                        ql[j] += pr[i].ql * h;
-                    }
-                    Kind::IhxCold(k, _) => qi[k] += self.heat(i, &pr) * h,
-                    _ => {}
-                }
-            }
-            power += self.compressor(lp, &pr).1.power * h;
-            let suction = pr[pr.len() - 1].st.p;
-            self.floored |= lp.comp.n > 1.0 && suction < 1.15 * lp.fluid.p_min;
-            done += h;
-            self.substeps += 1;
-            if it <= 4 {
-                self.h_cur = (self.h_cur.max(h) * 1.6).min(self.spec.h_max);
-            } else if it <= 8 {
-                self.h_cur = (self.h_cur.max(h) * 1.15).min(self.spec.h_max);
-            }
-            self.control(lp, h);
-        }
-        let dt = dt.max(1e-300);
-        self.publish(lp);
-        for ((hx, q), ql) in lp.hxs.iter_mut().zip(&q).zip(&ql) {
-            hx.q = q / dt;
-            hx.q_lat = ql / dt;
-        }
-        for (ix, q) in lp.ihx.iter_mut().zip(&qi) {
-            ix.q = q / dt;
-        }
-        lp.comp.p_shaft = power / dt;
-        let w = lp.comp.n * std::f64::consts::TAU / 60.0;
-        lp.comp.torque = if lp.comp.n > 1.0 { lp.comp.p_shaft / w } else { 0.0 };
-        Ok(())
-    }
-
-    /// Writes the current state into the loop (states, flows and heat flows of this instant).
-    pub fn publish(&mut self, lp: &mut Loop) {
-        let f = lp.fluid.clone();
-        let n = self.nodes.len();
-        let pr: Vec<Props> = (0..n).map(|i| self.props(lp, i, &self.y[i])).collect();
-        let inp = Inputs { area: self.area(lp) };
-        let fl: Vec<Flow> = (0..n).map(|i| self.link(lp, i, &pr, &inp)).collect();
-        let now = self.compressor(lp, &pr).1;
-        let running = lp.comp.n > 1.0;
-        // discharge pressure at the elevation of the compressor
-        let p_dis = pr[0].st.p + self.heads(n - 1, &pr).1;
-        lp.p_high = pr[0].st.p;
-        lp.p_low = now.p_s;
-        lp.comp.mdot = now.mdot;
-        lp.comp.eta_v_now = now.eta_v;
-        lp.comp.eta_is_now = now.eta_is;
-        lp.comp.p_shaft = now.power;
-        lp.comp.torque = if running { now.power / (lp.comp.n * std::f64::consts::TAU / 60.0) } else { 0.0 };
-        lp.comp.suc = running.then(|| f.state(now.p_s, now.h_s));
-        lp.comp.dis = running.then(|| f.state(p_dis, now.h_d));
-        lp.comp_path = if running {
-            let s = f.state(now.p_s, now.h_s).s;
-            (0..=8)
-                .map(|i| {
-                    let p = (now.p_s.ln() + (p_dis.ln() - now.p_s.ln()) * i as f64 / 8.0).exp();
-                    (p, now.h_s + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / now.eta_is.max(0.05))
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let mut hx_total = 0.0;
-        for hx in lp.hxs.iter_mut() {
-            hx.mass = 0.0;
-            hx.q = 0.0;
-            hx.q_lat = 0.0;
-            hx.g = 0.0;
-            hx.path.clear();
-        }
-        for ix in lp.ihx.iter_mut() {
-            ix.q = 0.0;
-        }
-        // fraction of a temperature change of the secondary at the inlet that reaches its outlet (stream
-        // through the cells in series: each cell passes 1 − k/C of it)
-        let mut pass = vec![1.0; lp.hxs.len()];
-        for (i, node) in self.nodes.iter().enumerate() {
-            let p = &pr[i];
-            match node.kind {
-                Kind::Hx(j, k) => {
-                    let hx = &mut lp.hxs[j];
-                    if let Sec::Stream { c, .. } = hx.sec
-                        && c * hx.fan_now > 1e-9
-                    {
-                        pass[j] *= (1.0 - p.k / (c * hx.fan_now)).clamp(0.0, 1.0);
-                    }
-                    if k == 0 {
-                        let up = fl[(i + n - 1) % n];
-                        hx.h_in = up.h_to;
-                        hx.path.push((p.st.p, up.h_to));
-                    }
-                    hx.path.push((p.st.p, p.st.h));
-                    hx.mass += p.m;
-                    hx.q += p.q;
-                    hx.q_lat += p.ql;
-                    hx.g += p.k;
-                    hx_total += p.m;
-                    if k + 1 == hx.nseg {
-                        hx.h_out = p.st.h;
-                        hx.out = Some(p.st);
-                    }
-                }
-                Kind::Receiver(k) => lp.receivers[k].1 = Some(p.st),
-                Kind::Accum(k) => lp.accums[k].1 = Some(p.st),
-                Kind::IhxCold(k, _) => lp.ihx[k].q += self.heat(i, &pr),
-                Kind::IhxHot(..) => {}
-            }
-        }
-        for (hx, pass) in lp.hxs.iter_mut().zip(pass) {
-            // dQ/dT of the secondary at the inlet and outlet temperature of the secondary side as a whole. The
-            // conductances of the cells already are effectiveness-based (k = C·(1 − e^(−UA/C))): across a
-            // stream in series the inlet change decays by the product of the cells' (1 − k/C), with the
-            // stream split between the cells (cross flow) every cell sees it in full and the conductances add.
-            match hx.sec {
-                Sec::Stream { c, arr } => {
-                    let c = c * hx.fan_now;
-                    hx.g = if c <= 1e-9 {
-                        0.0
-                    } else if arr == Arr::Cross {
-                        hx.g
-                    } else {
-                        c * (1.0 - pass)
-                    };
-                    hx.t_sec_out = if c > 1e-9 { hx.t_sec - (hx.q - hx.q_lat) / c } else { hx.t_sec };
-                }
-                Sec::Wall => hx.t_sec_out = hx.t_sec,
-            }
-        }
-        lp.charge = hx_total;
-        self.charge = pr.iter().map(|p| p.m).sum();
-        let v = self.valve_link;
-        self.valve_mdot = fl[v].mdot;
-        lp.valve.inlet = Some(f.state(pr[v].st.p, pr[v].h_out));
-        lp.valve.outlet = Some(f.state(pr[v + 1].st.p, fl[v].h_to));
-        lp.valve.cda = inp.area;
-    }
-
-    /// Inlet and outlet pressure of heat exchanger `j` [Pa] (the inlet is that of its first cell).
-    pub fn hx_pressures(&self, lp: &Loop, j: usize) -> (f64, f64) {
-        let n = self.nodes.len();
-        let first = self.nodes.iter().position(|x| matches!(x.kind, Kind::Hx(i, 0) if i == j));
-        let Some(a) = first else { return (0.0, 0.0) };
-        let cells = self.nodes.iter().filter(|x| matches!(x.kind, Kind::Hx(i, _) if i == j)).count();
-        let b = a + cells - 1;
-        // the outlet is behind the resistance of the last cell: the pressure of the next volume
-        // (before the valve or the compressor: that of the last cell)
-        let out = if b == self.valve_link || b + 1 >= n { b } else { b + 1 };
-        // without the static head of the pipe to the next volume
-        let head = if out != b { self.heads(b, &self.all_props(lp)).0 } else { 0.0 };
-        (self.y[a][0].exp(), self.y[out][0].exp() - head)
-    }
-
-    fn all_props(&self, lp: &Loop) -> Vec<Props> {
-        (0..self.nodes.len()).map(|i| self.props(lp, i, &self.y[i])).collect()
-    }
-
-    /// Pressure difference across the expansion device [Pa].
-    pub fn valve_dp(&self, lp: &Loop) -> f64 {
-        let v = self.valve_link;
-        let (ha, hb) = self.heads(v, &self.all_props(lp));
-        (self.y[v][0].exp() + ha) - (self.y[v + 1][0].exp() + hb)
-    }
-
-    /// Liquid volume fraction and refrigerant mass of a receiver (`accum` false) or accumulator.
-    pub fn vessel(&self, lp: &Loop, accum: bool, k: usize) -> (f64, f64) {
-        let want = if accum { Kind::Accum(k) } else { Kind::Receiver(k) };
-        let Some(i) = self.nodes.iter().position(|x| x.kind == want) else { return (0.0, 0.0) };
-        let p = self.props(lp, i, &self.y[i]);
-        let level = if p.st.two_phase() {
-            let sat = lp.fluid.sat(p.st.p);
-            (1.0 - p.st.x * sat.vv / p.st.v).clamp(0.0, 1.0)
-        } else if p.st.x <= 0.0 {
-            1.0
-        } else {
-            0.0
-        };
-        (level, p.m)
-    }
-
-    /// p–h path of the present state in flow order.
-    pub fn diagram(&self, lp: &Loop) -> Vec<(f64, f64)> {
-        let mut d = lp.comp_path.clone();
-        for y in &self.y {
-            d.push((y[0].exp(), y[1] * HS));
-        }
-        if let Some(first) = lp.comp_path.first() {
-            d.push(*first);
-        }
-        d
+        norm
     }
 }
 

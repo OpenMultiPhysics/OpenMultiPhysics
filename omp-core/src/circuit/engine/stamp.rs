@@ -131,6 +131,9 @@ pub(super) fn build_stamp_plan(
                             pat.entries.push((b + w, b + j));
                         }
                     }
+                    if l.r_core > 0.0 {
+                        pat.push_cond(l.p[0], l.n[0]);
+                    }
                 }
                 Kind::V(s) => push_inc(&mut pat, s.p, s.n, b),
                 Kind::Ammeter(m) => push_inc(&mut pat, m.p, m.n, b),
@@ -140,6 +143,14 @@ pub(super) fn build_stamp_plan(
                 }
                 Kind::Batt(bt) => {
                     push_inc(&mut pat, bt.p, bt.n, b);
+                    pat.entries.push((b, b));
+                }
+                Kind::P2dCell(c) => {
+                    push_inc(&mut pat, c.p, c.n, b);
+                    pat.entries.push((b, b));
+                }
+                Kind::FuelCell(fc) => {
+                    push_inc(&mut pat, fc.p, fc.n, b);
                     pat.entries.push((b, b));
                 }
                 Kind::Tec(m) => {
@@ -190,6 +201,7 @@ pub(super) fn build_stamp_plan(
                     pat.push_opt(Some(b), rw(*out));
                     pat.push_opt(Some(b), rw(*dcp));
                     pat.push_opt(Some(b), rw(*dcn));
+                    pat.push_opt(Some(b), Some(b));
                 }
                 Kind::Pmsm(m) => {
                     for k in 0..3 {
@@ -234,7 +246,12 @@ pub(super) fn build_stamp_plan(
                 Kind::Adc(a) => a.stamp(&mut pat, Some(cf_pat)),
                 Kind::Dac(d) => d.stamp(&mut pat, false),
                 Kind::LossSum { dcp, dcn, .. } => pat.push_cond(*dcp, *dcn),
-                Kind::I(_) | Kind::Voltmeter(_) | Kind::Zprobe { .. } => {}
+                Kind::ConvHeat(ch) => {
+                    if !ch.avg_idx.is_empty() {
+                        pat.push_cond(ch.dcp, ch.dcn);
+                    }
+                }
+                Kind::I(_) | Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::PiezoPort(_) => {}
             }
         }
         match CircuitMatrix::from_pattern(n_unk, sparse_threshold, &pat.entries) {
@@ -274,11 +291,20 @@ pub(super) fn build_stamp_plan(
                 for w in 0..l.nw {
                     add_inc(&mut mat, l.p[w], l.n[w], b + w);
                 }
+                if l.r_core > 0.0 {
+                    let g = 1.0 / l.r_core;
+                    add_opt(&mut mat, rw(l.p[0]), rw(l.p[0]), g);
+                    add_opt(&mut mat, rw(l.n[0]), rw(l.n[0]), g);
+                    add_opt(&mut mat, rw(l.p[0]), rw(l.n[0]), -g);
+                    add_opt(&mut mat, rw(l.n[0]), rw(l.p[0]), -g);
+                }
             }
             Kind::V(s) => add_inc(&mut mat, s.p, s.n, b),
             Kind::Ammeter(m) => add_inc(&mut mat, m.p, m.n, b),
             Kind::Dcm(m) => add_inc(&mut mat, m.p, m.n, b),
             Kind::Batt(bt) => add_inc(&mut mat, bt.p, bt.n, b),
+            Kind::P2dCell(c) => add_inc(&mut mat, c.p, c.n, b),
+            Kind::FuelCell(fc) => add_inc(&mut mat, fc.p, fc.n, b),
             Kind::Tec(m) => add_inc(&mut mat, m.p, m.n, b),
             Kind::MagPort { p, n, .. } => add_inc(&mut mat, *p, *n, b),
             Kind::SatInd(s) => add_inc(&mut mat, s.p, s.n, b),
@@ -358,8 +384,16 @@ pub(super) fn build_stamp_plan(
                 | Kind::Xfmr { .. }
                 | Kind::Ammeter(_)
                 | Kind::Voltmeter(_)
-                | Kind::Zprobe { .. } => ElemSlots::StaticOnly,
+                | Kind::Zprobe { .. }
+                | Kind::PiezoPort(_) => ElemSlots::StaticOnly,
                 Kind::LossSum { dcp, dcn, .. } => ElemSlots::Cond(cond_slots(&mat, *dcp, *dcn)),
+                Kind::ConvHeat(ch) => {
+                    if !ch.avg_idx.is_empty() {
+                        ElemSlots::Cond(cond_slots(&mat, ch.dcp, ch.dcn))
+                    } else {
+                        ElemSlots::StaticOnly
+                    }
+                }
                 Kind::R { a, b: q, .. } | Kind::C { a, b: q, .. } => ElemSlots::Cond(cond_slots(&mat, *a, *q)),
                 Kind::Diode { a, k, .. } => ElemSlots::Cond(cond_slots(&mat, *a, *k)),
                 Kind::Sw(s) => ElemSlots::Cond(cond_slots(&mat, s.d, s.s)),
@@ -367,6 +401,8 @@ pub(super) fn build_stamp_plan(
                 Kind::Shockley(s) => ElemSlots::Cond(cond_slots(&mat, s.a, s.k)),
                 Kind::Dcm(_)
                 | Kind::Batt(_)
+                | Kind::P2dCell(_)
+                | Kind::FuelCell(_)
                 | Kind::Tec(_)
                 | Kind::MagPort { .. }
                 | Kind::SatInd(_)
@@ -387,6 +423,7 @@ pub(super) fn build_stamp_plan(
                     slot_opt(&mat, Some(b), rw(*out)),
                     slot_opt(&mat, Some(b), rw(*dcp)),
                     slot_opt(&mat, Some(b), rw(*dcn)),
+                    mat.find_slot(b, b).unwrap_or(usize::MAX),
                 ]),
                 Kind::Pmsm(m) => {
                     let mut sl = [[usize::MAX; 3]; 3];
@@ -501,14 +538,23 @@ pub(super) fn stamp_elem_fast(
                 inj_z(z, s.p, val);
                 inj_z(z, s.n, -val);
             }
+            Kind::PiezoPort(mp) => {
+                if matches!(mode, Mode::Tran { .. }) {
+                    let i_em = mp.ratio * mp.v_bar;
+                    inj_z(z, mp.p, -i_em);
+                    inj_z(z, mp.n, i_em);
+                }
+            }
             _ => {}
         },
         ElemSlots::Cond(sl) => match &e.kind {
             Kind::R { r, .. } => add_cond_slots(vals, sl, 1.0 / r.max(R_MIN)),
-            Kind::C { a, b: q, c, v0, vm, i0, .. } => {
+            Kind::C { a, b: q, c, esr, v0, vm, i0, .. } => {
                 if let Mode::Tran { cf, .. } = mode {
-                    add_cond_slots(vals, sl, cf.a0 * c);
-                    let k = c * (cf.a1 * v0 + cf.a2 * vm) + cf.b1 * i0;
+                    let gc = cf.a0 * c;
+                    let denom = 1.0 + gc * esr;
+                    add_cond_slots(vals, sl, gc / denom);
+                    let k = (c * (cf.a1 * v0 + cf.a2 * vm) + cf.b1 * i0) / denom;
                     inj_z(z, *a, -k);
                     inj_z(z, *q, k);
                 }
@@ -567,6 +613,11 @@ pub(super) fn stamp_elem_fast(
                     add_cond_slots(vals, sl, *g_sw);
                 }
             }
+            Kind::ConvHeat(ch) => {
+                if matches!(mode, Mode::Tran { .. }) && ch.g_loss > 0.0 {
+                    add_cond_slots(vals, sl, ch.g_loss);
+                }
+            }
             _ => {}
         },
         ElemSlots::BranchDiag(slot) => match &e.kind {
@@ -590,6 +641,20 @@ pub(super) fn stamp_elem_fast(
                     Mode::Dc => None,
                     Mode::Tran { h, .. } => Some(h),
                 });
+                if slot != usize::MAX {
+                    vals[slot] -= r.max(R_MIN);
+                }
+                z[b] += emf;
+            }
+            Kind::P2dCell(c) => {
+                let (r, emf) = c.thevenin();
+                if slot != usize::MAX {
+                    vals[slot] -= r.max(R_MIN);
+                }
+                z[b] += emf;
+            }
+            Kind::FuelCell(fc) => {
+                let (r, emf) = fc.thevenin();
                 if slot != usize::MAX {
                     vals[slot] -= r.max(R_MIN);
                 }
@@ -653,7 +718,7 @@ pub(super) fn stamp_elem_fast(
             }
         }
         ElemSlots::AvgLeg(sl) => {
-            if let Kind::AvgLeg { duty, .. } = &e.kind {
+            if let Kind::AvgLeg { duty, r_on, .. } = &e.kind {
                 let d1 = 1.0 - *duty;
                 if sl[0] != usize::MAX {
                     vals[sl[0]] -= *duty;
@@ -672,6 +737,9 @@ pub(super) fn stamp_elem_fast(
                 }
                 if sl[5] != usize::MAX {
                     vals[sl[5]] -= d1;
+                }
+                if *r_on > 0.0 && sl[6] != usize::MAX {
+                    vals[sl[6]] -= *r_on;
                 }
             }
         }
@@ -740,17 +808,21 @@ pub(super) fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize, x
     let vol = |nd: Node| if nd == 0 { 0.0 } else { x.get(nd - 1).copied().unwrap_or(0.0) };
     match &e.kind {
         Kind::R { a, b: q, r, .. } => st.cond(*a, *q, 1.0 / r.max(R_MIN)),
-        Kind::C { a, b: q, c, v0, vm, i0, .. } => {
+        Kind::C { a, b: q, c, esr, v0, vm, i0, .. } => {
             if let Mode::Tran { cf, .. } = mode {
-                // i = c (a0 v + a1 v0 + a2 vm) + b1 i0 = g v + k: the constant part k flows out of a
-                let g = cf.a0 * c;
-                st.cond(*a, *q, g);
-                let k = c * (cf.a1 * v0 + cf.a2 * vm) + cf.b1 * i0;
+                // Series C + ESR: i = (g_c·v + i_hist) / (1 + g_c·ESR)
+                let gc = cf.a0 * c;
+                let denom = 1.0 + gc * esr;
+                st.cond(*a, *q, gc / denom);
+                let k = (c * (cf.a1 * v0 + cf.a2 * vm) + cf.b1 * i0) / denom;
                 st.inj(*a, -k);
                 st.inj(*q, k);
             }
         }
         Kind::Ind(l) => {
+            if l.r_core > 0.0 {
+                st.cond(l.p[0], l.n[0], 1.0 / l.r_core);
+            }
             for w in 0..l.nw {
                 let row = b + w;
                 st.m(rw(l.p[w]), Some(row), 1.0);
@@ -864,13 +936,16 @@ pub(super) fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize, x
                 }
             }
         }
-        Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
+        Kind::AvgLeg { dcp, dcn, out, duty, r_on, .. } => {
             st.m(rw(*dcp), Some(b), -duty);
             st.m(rw(*dcn), Some(b), -(1.0 - duty));
             st.m(rw(*out), Some(b), 1.0);
             st.m(Some(b), rw(*out), 1.0);
             st.m(Some(b), rw(*dcp), -duty);
             st.m(Some(b), rw(*dcn), -(1.0 - duty));
+            if *r_on > 0.0 {
+                st.m(Some(b), Some(b), -r_on);
+            }
         }
         Kind::Dcm(m) => {
             st.m(rw(m.p), Some(b), 1.0);
@@ -904,6 +979,24 @@ pub(super) fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize, x
             st.m(rw(bt.n), Some(b), -1.0);
             st.m(Some(b), rw(bt.p), 1.0);
             st.m(Some(b), rw(bt.n), -1.0);
+            st.m(Some(b), Some(b), -r.max(R_MIN));
+            st.rhs(b, emf);
+        }
+        Kind::P2dCell(c) => {
+            let (r, emf) = c.thevenin();
+            st.m(rw(c.p), Some(b), 1.0);
+            st.m(rw(c.n), Some(b), -1.0);
+            st.m(Some(b), rw(c.p), 1.0);
+            st.m(Some(b), rw(c.n), -1.0);
+            st.m(Some(b), Some(b), -r.max(R_MIN));
+            st.rhs(b, emf);
+        }
+        Kind::FuelCell(fc) => {
+            let (r, emf) = fc.thevenin();
+            st.m(rw(fc.p), Some(b), 1.0);
+            st.m(rw(fc.n), Some(b), -1.0);
+            st.m(Some(b), rw(fc.p), 1.0);
+            st.m(Some(b), rw(fc.n), -1.0);
             st.m(Some(b), Some(b), -r.max(R_MIN));
             st.rhs(b, emf);
         }
@@ -988,6 +1081,18 @@ pub(super) fn stamp_elem(e: &Elem, st: &mut St, mode: Mode, t: f64, nn: usize, x
                 st.cond(*dcp, *dcn, *g_sw);
             }
         }
+        Kind::ConvHeat(ch) => {
+            if matches!(mode, Mode::Tran { .. }) && ch.g_loss > 0.0 {
+                st.cond(ch.dcp, ch.dcn, ch.g_loss);
+            }
+        }
+        Kind::PiezoPort(mp) => {
+            if matches!(mode, Mode::Tran { .. }) {
+                let i_em = mp.ratio * mp.v_bar;
+                st.inj(mp.p, -i_em);
+                st.inj(mp.n, i_em);
+            }
+        }
         Kind::Voltmeter(_) | Kind::Zprobe { .. } => {}
     }
 }
@@ -1027,28 +1132,45 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
                 }
             }
         }
-        Kind::C { a, b, c, i, .. } => {
+        Kind::C { a, b, c, esr, i, heat, .. } => {
             let v = vol(*a) - vol(*b);
             if crate::circuit::piezo::emit(&e.tag, *c, v, *i, f) {
                 return;
             }
+            let vc = v - *esr * *i;
             f("voltage", "V", v);
             f("current", "A", *i);
-            f("energy", "J", 0.5 * c * v * v);
+            f("energy", "J", 0.5 * c * vc * vc);
+            if *esr > 0.0 {
+                f("ESR loss", "W", *esr * *i * *i);
+            }
+            if let Some(h) = heat {
+                f("temperature", "°C", h.t);
+                f("heat energy", "J", h.e);
+            }
         }
         Kind::Ind(l) => {
             f("current", "A", cur(0));
-            f("voltage", "V", vol(l.p[0]) - vol(l.n[0]));
+            let v1 = vol(l.p[0]) - vol(l.n[0]);
+            f("voltage", "V", v1);
             if l.nw > 1 {
                 f("current 2", "A", cur(1));
                 f("voltage 2", "V", vol(l.p[1]) - vol(l.n[1]));
             }
             let (i1, i2) = (cur(0), if l.nw > 1 { cur(1) } else { 0.0 });
             f("energy", "J", 0.5 * (l.l[0][0] * i1 * i1 + 2.0 * l.l[0][1] * i1 * i2 + l.l[1][1] * i2 * i2));
+            let p_core = if l.r_core > 0.0 { v1 * v1 / l.r_core } else { 0.0 };
+            if l.r_core > 0.0 {
+                f("core loss", "W", p_core);
+            }
             if let Some(h) = &l.heat {
                 f("winding resistance", "Ω", l.r[0]);
                 f("winding temperature", "°C", h.t);
-                f("winding loss", "W", h.p);
+                let p_cu = l.r[0] * i1 * i1 + if l.nw > 1 { l.r[1] * i2 * i2 } else { 0.0 };
+                f("winding loss", "W", p_cu);
+                if l.r_core > 0.0 {
+                    f("total loss", "W", h.p);
+                }
             }
         }
         Kind::V(s) => {
@@ -1144,7 +1266,10 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
                 f("winding temperature", "°C", h.t);
                 f("winding resistance", "Ω", m.rs);
             }
-            f("phase voltage a", "V", m.vabc[0] - (m.vabc[0] + m.vabc[1] + m.vabc[2]) / 3.0);
+            let v_star = (m.vabc[0] + m.vabc[1] + m.vabc[2]) / 3.0;
+            f("phase voltage a", "V", m.vabc[0] - v_star);
+            f("phase voltage b", "V", m.vabc[1] - v_star);
+            f("phase voltage c", "V", m.vabc[2] - v_star);
         }
         Kind::Im(m) => {
             f("speed", "rad/s", m.mech.omega);
@@ -1185,6 +1310,48 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
                 f("series resistance R0", "Ω", b.r0);
             }
         }
+        Kind::P2dCell(c) => {
+            f("voltage", "V", c.v);
+            f("cell voltage", "V", c.v_cell);
+            f("current", "A", c.i);
+            f("current density", "A/m^2", c.i / c.area.max(1e-9));
+            f("power", "W", c.v * c.i);
+            f("state of charge", "%", 100.0 * c.soc);
+            f("SOC", "-", c.soc);
+            f("open-circuit voltage", "V", c.ocv);
+            f("overpotential", "V", c.ocv - c.v_cell);
+            f("internal impedance", "Ω", c.r_eff);
+            f("heat generation", "W/m^2", c.p_heat / c.area.max(1e-9));
+            f("total heat", "W", c.p_heat);
+            f("irreversible heat", "W", c.p_heat_irrev);
+            f("reversible heat", "W", c.p_heat_rev);
+            f("cell temperature", "K", c.temp_k);
+            f("charge transferred", "Ah", c.ah);
+            f("electrical energy", "J", c.e_elec_j);
+            f("thermal energy", "J", c.e_heat_j);
+            f("chemical energy", "J", c.e_chem_j);
+        }
+        Kind::FuelCell(fc) => {
+            f("stack voltage", "V", fc.v);
+            f("cell voltage", "V", fc.v_cell);
+            f("current", "A", fc.i);
+            f("current density", "A/m^2", fc.i / fc.solver.cfg.active_area_m2.max(1e-9));
+            f("stack power", "W", fc.p_elec);
+            f("Nernst voltage", "V", fc.e_nernst);
+            f("anode pressure", "Pa", fc.solver.cfg.p_anode_pa);
+            f("cathode pressure", "Pa", fc.solver.cfg.p_cathode_pa);
+            f("H2 flow", "kg/s", fc.mdot_h2);
+            f("O2 flow", "kg/s", fc.mdot_o2);
+            f("H2O flow", "kg/s", fc.mdot_h2o);
+            f("H2 consumed", "kg", fc.m_h2_tot_kg);
+            f("heat generation", "W", fc.p_heat);
+            f("stack temperature", "K", fc.solver.cfg.temp_k);
+            f("stack efficiency", "-", fc.eff_stack);
+            f("electrical energy", "J", fc.e_elec_j);
+            f("thermal energy", "J", fc.e_heat_j);
+            f("fuel HHV energy", "J", fc.e_fuel_hhv_j);
+            f("fuel LHV energy", "J", fc.e_fuel_lhv_j);
+        }
         Kind::Pv(c) => {
             f("voltage", "V", c.v);
             f("current", "A", c.i);
@@ -1224,6 +1391,9 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("electrical power", "W", m.p_el);
             f("electrical energy", "J", m.e_el);
             f("mechanical power", "W", m.te * m.mech.omega);
+            if m.rad_m > 0.0 {
+                f("radiated power", "W", m.p_rad);
+            }
             f("copper loss", "W", m.p_cu);
             if let Some(h) = &m.heat {
                 f("coil temperature", "°C", h.t);
@@ -1443,6 +1613,19 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("voltage", "V", v);
             f("current", "A", i);
             f("power", "W", v * i);
+        }
+        Kind::ConvHeat(ch) => {
+            f("conduction loss", "W", ch.p_cond);
+            f("switching loss", "W", ch.p_sw);
+            f("total loss", "W", ch.p_cond + ch.p_sw);
+            f("temperature", "°C", ch.heat.t);
+        }
+        Kind::PiezoPort(mp) => {
+            let v_el = vol(mp.p) - vol(mp.n);
+            f("stroke", "µm", mp.x * 1e6);
+            f("velocity", "mm/s", mp.v * 1e3);
+            f("elastic force", "N", mp.k * mp.x);
+            f("piezo force", "N", mp.total_force(v_el));
         }
     }
 }

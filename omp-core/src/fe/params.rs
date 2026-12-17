@@ -340,6 +340,15 @@ crate::define_params! {
         sigma: num("Conductivity", "Material", "S/m", 0.0)
             .when("physics", &["Scalar field: electrostatics (Tetra 4_P)"])
             .help("electrical conductivity of a leaky dielectric: free charge relaxes with τ = ε/σ (0: perfect insulator); regions with another ε or σ: Dielectric Region"),
+        sigma_tc: num("Conductivity temp. coeff. α_T", "Material", "1/K", 0.0)
+            .when("physics", &["Scalar field: electrostatics (Tetra 4_P)"])
+            .help("Linear temperature coefficient of resistivity α_T [1/K] in σ(T) = σ_0 / (1 + α_T·(T − T_ref)); 0 keeps conductivity constant (typical metals ≈ +0.0039 1/K for Cu, +0.0043 1/K for Al)."),
+        t_ref: num("Reference temperature T_ref", "Material", "K", 293.15)
+            .when("physics", &["Scalar field: electrostatics (Tetra 4_P)"])
+            .help("Reference temperature T_ref [K] at which the nominal electrical conductivity σ_0 is specified."),
+        electro_force: boolean("Electrostatic force / deformation coupling", "Material", false)
+            .when("physics", &["Scalar field: electrostatics (Tetra 4_P)"])
+            .help("Compute Maxwell electrostatic surface traction ½εE² on electrodes, transfer forces onto bodies or structural FE parts wired to electrode 'mech' interfaces, and deform the dielectric mesh via harmonic ALE smoothing with live capacitance updates."),
         t0("T0"): num("Initial temperature", "Initial state", "K", 293.0)
             .when("physics", PH_THERMAL),
         gravity: boolean("Self weight (automatic gravity)", "Material", true)

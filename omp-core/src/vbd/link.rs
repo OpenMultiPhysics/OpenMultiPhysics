@@ -151,6 +151,8 @@ struct StepProtoReply {
     stats: Option<VbdStepStats>,
     #[serde(default)]
     wrenches: Vec<[f64; 6]>,
+    #[serde(default)]
+    gpu_busy_secs: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -199,19 +201,26 @@ impl VbdHelper {
         Ok(helper)
     }
 
-    fn request_line<T: Serialize>(&mut self, msg: &T) -> Result<&str, String> {
+    fn send_req<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
         serde_json::to_writer(&mut self.stdin, msg).map_err(|e| format!("omp-vbd serialize error: {e}"))?;
         self.stdin
             .write_all(b"\n")
             .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("omp-vbd write error: {e}"))?;
+            .map_err(|e| format!("omp-vbd write error: {e}"))
+    }
 
+    fn recv_line(&mut self) -> Result<&str, String> {
         self.line_buf.clear();
         let n = self.stdout.read_line(&mut self.line_buf).map_err(|e| format!("omp-vbd read error: {e}"))?;
         if n == 0 {
             return Err("omp-vbd exited unexpectedly".into());
         }
         Ok(self.line_buf.trim())
+    }
+
+    fn request_line<T: Serialize>(&mut self, msg: &T) -> Result<&str, String> {
+        self.send_req(msg)?;
+        self.recv_line()
     }
 
     fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, VbdStepStats), String> {
@@ -226,21 +235,19 @@ impl VbdHelper {
         Ok((dev_name, stats))
     }
 
-    fn step(
-        &mut self,
-        id: usize,
-        dt: f64,
-        gravity: [f64; 3],
-        colliders: &[Collider],
-    ) -> Result<(VbdStepStats, Vec<[f64; 6]>), String> {
-        let line = self.request_line(&StepReq { cmd: "step", id, dt, gravity, colliders, want_positions: false })?;
+    fn send_step(&mut self, id: usize, dt: f64, gravity: [f64; 3], colliders: &[Collider]) -> Result<(), String> {
+        self.send_req(&StepReq { cmd: "step", id, dt, gravity, colliders, want_positions: false })
+    }
+
+    fn recv_step(&mut self) -> Result<(VbdStepStats, Vec<[f64; 6]>, Option<f64>), String> {
+        let line = self.recv_line()?;
         let reply: StepProtoReply =
             serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd step failed".into()));
         }
         let stats = reply.stats.ok_or_else(|| "omp-vbd step reply missing stats".to_string())?;
-        Ok((stats, reply.wrenches))
+        Ok((stats, reply.wrenches, reply.gpu_busy_secs))
     }
 
     fn get_positions(&mut self, id: usize) -> Result<Vec<[f32; 4]>, String> {
@@ -308,8 +315,16 @@ struct VbdInstance {
     coupled: Vec<CoupledBody>,
     last_stats: VbdStepStats,
     last_rigid_f: [f64; 3],
+    last_rigid_t: [f64; 3],
     last_positions: Vec<[f32; 4]>,
     backend: InstanceBackend,
+    gpu_busy_secs: Option<f64>,
+    /// Attached `ThermalNet` external exchange index (`None` when `heat` interface is unwired).
+    heat_ext: Option<usize>,
+    /// Linear thermal stiffness coefficient α_T [1/K] (0 = temperature-independent).
+    temp_tc: f64,
+    /// Most recently sampled thermal-node temperature [K] (293.15 K when unwired).
+    temp_k: f64,
 }
 
 /// Co-simulation runtime bridging `vbd_body` instances and Chrono rigid bodies.
@@ -652,6 +667,7 @@ pub(crate) fn build(
     project: &Project,
     case: usize,
     targets: &HashMap<(u32, String), Target>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
 ) -> Result<Option<VbdRt>, String> {
     let comps: Vec<&Component> = project.components.iter().filter(|c| c.kind == VBD_BODY).collect();
     if comps.is_empty() {
@@ -736,10 +752,22 @@ pub(crate) fn build(
             coupled.push(CoupledBody { bid, body_idx: 0, kind: ckind, dims: cdims, offset: coff, friction: cfric });
         }
 
-        let try_gpu = match backend_choice {
-            VbdBackendChoice::Gpu => true,
-            VbdBackendChoice::Auto => total_nv >= GPU_MIN_VERTICES,
-            VbdBackendChoice::Cpu => false,
+        let heat_ext = if let Some(th) = thermal.as_mut() { th.ext_attach(comp.id, "heat")? } else { None };
+        let temp_tc = vp.temp_tc;
+        let temp_k = if let (Some(th), Some(ei)) = (thermal.as_ref(), heat_ext) { th.ext_temp(ei) } else { 293.15 };
+        let init_scale = (1.0 + temp_tc * (temp_k - 293.15)).clamp(0.05, 10.0);
+
+        // When the optional `heat` interface is wired, use the in-process Rayon CPU VBD solver so
+        // Rayleigh damping and contact friction dissipation [W] and temperature-dependent stiffness
+        // scaling close deterministically with the lumped thermal network.
+        let try_gpu = if heat_ext.is_some() {
+            false
+        } else {
+            match backend_choice {
+                VbdBackendChoice::Gpu => true,
+                VbdBackendChoice::Auto => total_nv >= GPU_MIN_VERTICES,
+                VbdBackendChoice::Cpu => false,
+            }
         };
         let mut init_gpu_res: Option<(usize, String, VbdStepStats)> = None;
         if try_gpu {
@@ -781,14 +809,18 @@ pub(crate) fn build(
             ));
             (InstanceBackend::GpuHelper { proto_id: pid }, stats)
         } else {
-            let cpu = CpuVbdSolver::from_config(&spec).map_err(|e| format!("{}: {e}", comp.name))?;
+            let mut cpu = CpuVbdSolver::from_config(&spec).map_err(|e| format!("{}: {e}", comp.name))?;
+            cpu.set_stiffness_scale(init_scale);
             let stats = cpu.stats();
-            if backend_choice == VbdBackendChoice::Cpu
+            if heat_ext.is_some()
+                || backend_choice == VbdBackendChoice::Cpu
                 || (backend_choice == VbdBackendChoice::Auto && total_nv < GPU_MIN_VERTICES)
             {
                 cx.log.push(format!(
-                    "{}: running VBD on in-process CPU Rayon ({} vertices).",
-                    comp.name, stats.vertex_count
+                    "{}: running VBD on in-process CPU Rayon ({} vertices{}).",
+                    comp.name,
+                    stats.vertex_count,
+                    if heat_ext.is_some() { ", thermal coupled" } else { "" }
                 ));
             }
             (InstanceBackend::CpuLocal(Box::new(cpu)), stats)
@@ -801,6 +833,16 @@ pub(crate) fn build(
 
         let base = out.len();
         out.resize(base + CHANNELS.len(), 0.0);
+        out[base] = last_stats.vertex_count as f64;
+        out[base + 1] = last_stats.kinetic_energy;
+        out[base + 2] = last_stats.elastic_energy;
+        out[base + 3] = last_stats.com[0];
+        out[base + 4] = last_stats.com[1];
+        out[base + 5] = last_stats.com[2];
+        out[base + 6] = last_stats.max_disp;
+        out[base + 10] = last_stats.min_det_f;
+        out[base + 14] = last_stats.dissipation_power;
+        out[base + 15] = temp_k;
         for (ci, (cname, cunit)) in CHANNELS.iter().enumerate() {
             cx.ch(&comp.name, cname, cunit, Probe::Vt(Arc::clone(&buf), base + ci));
         }
@@ -819,8 +861,13 @@ pub(crate) fn build(
             coupled,
             last_stats,
             last_rigid_f: [0.0; 3],
+            last_rigid_t: [0.0; 3],
             last_positions: init_positions,
             backend,
+            gpu_busy_secs: None,
+            heat_ext,
+            temp_tc,
+            temp_k,
         });
     }
 
@@ -860,6 +907,31 @@ impl VbdRt {
     /// Returns the base index in `Snapshot::mp` where VBD meshes begin.
     pub fn mp_base(&self) -> usize {
         self.mp_base
+    }
+
+    /// Returns `(gpu_active, reported_gpu_busy_secs)` across all VBD instances.
+    /// When any GPU helper instance runs without reporting per-step GPU timing telemetry,
+    /// returns `(true, None)` so callers can report `active (timing not reported)`.
+    pub fn gpu_telemetry(&self) -> (bool, Option<f64>) {
+        let mut any_gpu = false;
+        let mut all_timed = true;
+        let mut total = 0.0;
+        for inst in &self.instances {
+            if matches!(inst.backend, InstanceBackend::GpuHelper { .. }) {
+                any_gpu = true;
+                match inst.gpu_busy_secs {
+                    Some(s) => total += s,
+                    None => all_timed = false,
+                }
+            }
+        }
+        if !any_gpu {
+            (false, None)
+        } else if all_timed {
+            (true, Some(total))
+        } else {
+            (true, None)
+        }
     }
 
     /// Returns the number of VBD deformable body meshes managed by this runtime.
@@ -920,69 +992,223 @@ impl VbdRt {
         }
         snaps
     }
+}
 
-    /// Steps VBD bodies by `dt` (skipping kinematics at `dt == 0.0`) and pushes exact
-    /// opposite contact + friction reaction wrenches onto coupled Chrono rigid bodies.
-    pub fn pre_step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
+/// In-flight VBD pre-step whose GPU helper requests have been dispatched and whose replies and
+/// rigid-body reaction wrenches will be collected by [`VbdRt::finish_pre_step`].
+pub(crate) struct VbdPendingStep {
+    dt: f64,
+    gpu_dispatched: usize,
+}
+
+fn fill_colliders(kins: &[[f64; 16]], coupled: &[CoupledBody], out: &mut Vec<Collider>) {
+    out.clear();
+    for cb in coupled {
+        let s = kins[cb.body_idx];
+        let quat = [s[3], s[4], s[5], s[6]];
+        let angvel = [s[10], s[11], s[12]];
+        let r_off_w = qrot(quat, cb.offset);
+        out.push(Collider {
+            id: cb.bid,
+            kind: cb.kind,
+            pos: vadd([s[0], s[1], s[2]], r_off_w),
+            quat,
+            vel: vadd([s[7], s[8], s[9]], vcross(angvel, r_off_w)),
+            angvel,
+            dims: cb.dims,
+            friction: cb.friction,
+        });
+    }
+}
+
+impl VbdRt {
+    /// Returns `true` when at least one VBD deformable body has its optional `heat` interface wired.
+    pub fn has_thermal_coupling(&self) -> bool {
+        self.instances.iter().any(|inst| inst.heat_ext.is_some())
+    }
+
+    /// Reads current lumped thermal node temperatures into all thermally-coupled VBD bodies
+    /// and updates temperature-dependent elastic stiffnesses (`temp_tc`).
+    pub fn sync_thermal_before(&mut self, thermal: &crate::thermal_net::Runtime) {
+        for inst in &mut self.instances {
+            let Some(ei) = inst.heat_ext else { continue };
+            let t_k = thermal.ext_temp(ei);
+            inst.temp_k = t_k;
+            if let InstanceBackend::CpuLocal(cpu) = &mut inst.backend {
+                let scale = (1.0 + inst.temp_tc * (t_k - 293.15)).clamp(0.05, 10.0);
+                cpu.set_stiffness_scale(scale);
+            }
+        }
+    }
+
+    /// Exports each thermally-coupled VBD body's step-averaged dissipation power [W] into its
+    /// wired thermal node (`ext_set(ei, 0.0, T_k, -P_diss)` where negative `q` enters the node).
+    pub fn push_heat_to_thermal(&self, thermal: &mut crate::thermal_net::Runtime) {
+        for inst in &self.instances {
+            let Some(ei) = inst.heat_ext else { continue };
+            let p_w = if inst.last_stats.dissipation_power.is_finite() {
+                inst.last_stats.dissipation_power.max(0.0)
+            } else {
+                0.0
+            };
+            thermal.ext_set(ei, 0.0, inst.temp_k, -p_w);
+        }
+    }
+
+    /// Returns `(total_diss_w, pairs[(ext_idx, diss_w)])` across all thermally-coupled VBD bodies.
+    pub fn thermal_heat_summary(&self) -> (f64, Vec<(usize, f64)>) {
+        let mut tot = 0.0;
+        let mut pairs = Vec::new();
+        for inst in &self.instances {
+            if let Some(ei) = inst.heat_ext {
+                let p_w = if inst.last_stats.dissipation_power.is_finite() {
+                    inst.last_stats.dissipation_power.max(0.0)
+                } else {
+                    0.0
+                };
+                tot += p_w;
+                pairs.push((ei, p_w));
+            }
+        }
+        (tot, pairs)
+    }
+
+    /// Returns `true` when at least one VBD instance is backed by an out-of-process GPU helper
+    /// whose step can overlap with CPU domain work.
+    pub(crate) fn has_gpu_helper(&self) -> bool {
+        !self.has_thermal_coupling()
+            && self.helper.is_some()
+            && self.instances.iter().any(|inst| matches!(inst.backend, InstanceBackend::GpuHelper { .. }))
+    }
+
+    /// Snapshots coupled Chrono body kinematics and dispatches non-blocking step requests for all
+    /// GPU-helper VBD instances. Call [`Self::finish_pre_step`] (or [`Self::cancel_pre_step`] on
+    /// error) to collect replies and apply contact/friction reaction wrenches.
+    pub(crate) fn begin_pre_step(&mut self, sim: &mut Sim, dt: f64) -> Result<VbdPendingStep, String> {
         for (slot, &bid) in self.kins.iter_mut().zip(&self.body_ids) {
             *slot = sim.body_get(bid);
         }
         self.accum.fill(([0.0; 3], [0.0; 3]));
 
+        let mut gpu_dispatched = 0usize;
+        let mut send_err: Option<String> = None;
+        if dt > 0.0 && dt.is_finite() {
+            for inst in &self.instances {
+                if let InstanceBackend::GpuHelper { proto_id } = inst.backend {
+                    fill_colliders(&self.kins, &inst.coupled, &mut self.colliders_buf);
+                    let helper = match self.helper.as_mut() {
+                        Some(h) => h,
+                        None => {
+                            send_err = Some(format!("{}: omp-vbd helper missing", inst.name));
+                            break;
+                        }
+                    };
+                    if let Err(e) = helper.send_step(proto_id, dt, self.gravity, &self.colliders_buf) {
+                        send_err = Some(format!("{}: {e}", inst.name));
+                        break;
+                    }
+                    gpu_dispatched += 1;
+                }
+            }
+        }
+        if let Some(msg) = send_err {
+            self.cancel_pre_step(VbdPendingStep { dt, gpu_dispatched });
+            return Err(msg);
+        }
+        Ok(VbdPendingStep { dt, gpu_dispatched })
+    }
+
+    /// Collects replies from all dispatched GPU-helper VBD instances, advances any CPU-local
+    /// instances, and pushes exact opposite contact + friction reaction wrenches onto coupled
+    /// Chrono rigid bodies in deterministic instance order.
+    pub(crate) fn finish_pre_step(&mut self, sim: &mut Sim, pending: VbdPendingStep) -> Result<(), String> {
+        let VbdPendingStep { dt, mut gpu_dispatched } = pending;
+        let mut first_err: Option<String> = None;
+
         for inst in &mut self.instances {
             if dt > 0.0 && dt.is_finite() {
-                self.colliders_buf.clear();
-                for cb in &inst.coupled {
-                    let s = self.kins[cb.body_idx];
-                    let quat = [s[3], s[4], s[5], s[6]];
-                    let angvel = [s[10], s[11], s[12]];
-                    let r_off_w = qrot(quat, cb.offset);
-                    self.colliders_buf.push(Collider {
-                        id: cb.bid,
-                        kind: cb.kind,
-                        pos: vadd([s[0], s[1], s[2]], r_off_w),
-                        quat,
-                        vel: vadd([s[7], s[8], s[9]], vcross(angvel, r_off_w)),
-                        angvel,
-                        dims: cb.dims,
-                        friction: cb.friction,
-                    });
-                }
-
-                let (stats, wrenches) = match &mut inst.backend {
-                    InstanceBackend::GpuHelper { proto_id } => {
-                        let helper =
-                            self.helper.as_mut().ok_or_else(|| format!("{}: omp-vbd helper missing", inst.name))?;
-                        helper
-                            .step(*proto_id, dt, self.gravity, &self.colliders_buf)
-                            .map_err(|e| format!("{}: {e}", inst.name))?
+                let stepped = match &mut inst.backend {
+                    InstanceBackend::GpuHelper { .. } => {
+                        if gpu_dispatched > 0 {
+                            gpu_dispatched -= 1;
+                            match self.helper.as_mut() {
+                                Some(helper) => match helper.recv_step() {
+                                    Ok((st, wr, gpu_s)) => {
+                                        if let Some(secs) = gpu_s
+                                            && secs.is_finite()
+                                            && secs >= 0.0
+                                        {
+                                            inst.gpu_busy_secs = Some(inst.gpu_busy_secs.unwrap_or(0.0) + secs);
+                                        }
+                                        Some((st, wr))
+                                    }
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(format!("{}: {e}", inst.name));
+                                        }
+                                        None
+                                    }
+                                },
+                                None => {
+                                    if first_err.is_none() {
+                                        first_err = Some(format!("{}: omp-vbd helper missing", inst.name));
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
                     }
-                    InstanceBackend::CpuLocal(cpu) => cpu
-                        .step(dt, self.gravity, &self.colliders_buf, Some(inst.substeps), Some(inst.iterations))
-                        .map_err(|e| format!("{}: {e}", inst.name))?,
+                    InstanceBackend::CpuLocal(cpu) => {
+                        if first_err.is_some() {
+                            None
+                        } else {
+                            fill_colliders(&self.kins, &inst.coupled, &mut self.colliders_buf);
+                            match cpu.step(
+                                dt,
+                                self.gravity,
+                                &self.colliders_buf,
+                                Some(inst.substeps),
+                                Some(inst.iterations),
+                            ) {
+                                Ok(res) => Some(res),
+                                Err(e) => {
+                                    first_err = Some(format!("{}: {e}", inst.name));
+                                    None
+                                }
+                            }
+                        }
+                    }
                 };
 
-                let mut f_sum = [0.0; 3];
-                for (cb, w) in inst.coupled.iter().zip(wrenches.iter()) {
-                    let f_w = [w[0], w[1], w[2]];
-                    f_sum[0] += f_w[0];
-                    f_sum[1] += f_w[1];
-                    f_sum[2] += f_w[2];
-                    let (fa, ta) = &mut self.accum[cb.body_idx];
-                    let s = self.kins[cb.body_idx];
-                    let r_off_w = qrot([s[3], s[4], s[5], s[6]], cb.offset);
-                    let t_shift = vcross(r_off_w, f_w);
-                    fa[0] += f_w[0];
-                    fa[1] += f_w[1];
-                    fa[2] += f_w[2];
-                    ta[0] += w[3] + t_shift[0];
-                    ta[1] += w[4] + t_shift[1];
-                    ta[2] += w[5] + t_shift[2];
+                if first_err.is_some() {
+                    continue;
                 }
-                inst.last_stats = stats;
-                inst.last_rigid_f = f_sum;
+                if let Some((stats, wrenches)) = stepped {
+                    let mut f_sum = [0.0; 3];
+                    let mut t_sum = [0.0; 3];
+                    for (cb, w) in inst.coupled.iter().zip(wrenches.iter()) {
+                        let f_w = [w[0], w[1], w[2]];
+                        let (fa, ta) = &mut self.accum[cb.body_idx];
+                        let s = self.kins[cb.body_idx];
+                        let r_off_w = qrot([s[3], s[4], s[5], s[6]], cb.offset);
+                        let t_shift = vcross(r_off_w, f_w);
+                        let t_w = [w[3] + t_shift[0], w[4] + t_shift[1], w[5] + t_shift[2]];
+                        for k in 0..3 {
+                            f_sum[k] += f_w[k];
+                            t_sum[k] += t_w[k];
+                            fa[k] += f_w[k];
+                            ta[k] += t_w[k];
+                        }
+                    }
+                    inst.last_stats = stats;
+                    inst.last_rigid_f = f_sum;
+                    inst.last_rigid_t = t_sum;
+                }
             } else {
                 inst.last_rigid_f = [0.0; 3];
+                inst.last_rigid_t = [0.0; 3];
             }
 
             let o = &mut self.out[inst.base..inst.base + CHANNELS.len()];
@@ -996,6 +1222,19 @@ impl VbdRt {
             o[7] = inst.last_rigid_f[0];
             o[8] = inst.last_rigid_f[1];
             o[9] = inst.last_rigid_f[2];
+            o[10] = inst.last_stats.min_det_f;
+            o[11] = inst.last_rigid_t[0];
+            o[12] = inst.last_rigid_t[1];
+            o[13] = inst.last_rigid_t[2];
+            o[14] = inst.last_stats.dissipation_power;
+            o[15] = inst.temp_k;
+        }
+
+        if let Some(err) = first_err {
+            if gpu_dispatched > 0 {
+                self.cancel_pre_step(VbdPendingStep { dt, gpu_dispatched });
+            }
+            return Err(err);
         }
 
         for (bidx, fns_opt) in self.body_loads.iter().enumerate() {
@@ -1017,8 +1256,57 @@ impl VbdRt {
         Ok(())
     }
 
+    /// Drains replies from all dispatched GPU-helper VBD instances without applying wrenches,
+    /// keeping the helper FIFO pipe synchronized when the enclosing step aborts early.
+    pub(crate) fn cancel_pre_step(&mut self, pending: VbdPendingStep) {
+        if let Some(helper) = self.helper.as_mut() {
+            for _ in 0..pending.gpu_dispatched {
+                if helper.recv_step().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Steps VBD bodies by `dt` (skipping kinematics at `dt == 0.0`) and pushes exact
+    /// opposite contact + friction reaction wrenches onto coupled Chrono rigid bodies.
+    pub fn pre_step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
+        let pending = self.begin_pre_step(sim, dt)?;
+        self.finish_pre_step(sim, pending)
+    }
+
     /// Post-step hook after Chrono finishes advancing by `dt`.
     pub fn post_step(&mut self, _sim: &mut Sim) -> Result<(), String> {
         Ok(())
+    }
+}
+
+impl crate::assemble::Built {
+    /// Reads current lumped thermal node temperatures into all thermally-coupled VBD bodies
+    /// before VBD + Chrono step.
+    pub(crate) fn sync_vbd_thermal_before(&mut self) {
+        let Some(mut vbd) = self.domains.take_typed::<VbdRt>() else {
+            return;
+        };
+        if vbd.has_thermal_coupling()
+            && let Some(th) = self.domains.get_typed::<crate::thermal_net::Runtime>()
+        {
+            vbd.sync_thermal_before(th);
+        }
+        self.domains.put_typed(vbd);
+    }
+
+    /// Pushes VBD Rayleigh-damping and frictional contact dissipation power [W] into wired
+    /// thermal nodes after VBD + Chrono step.
+    pub(crate) fn push_vbd_heat_to_thermal(&mut self) {
+        let Some(vbd) = self.domains.take_typed::<VbdRt>() else {
+            return;
+        };
+        if vbd.has_thermal_coupling()
+            && let Some(th) = self.domains.get_mut_typed::<crate::thermal_net::Runtime>()
+        {
+            vbd.push_heat_to_thermal(th);
+        }
+        self.domains.put_typed(vbd);
     }
 }

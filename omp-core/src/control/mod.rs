@@ -104,6 +104,7 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("mag_mmf", "mmf", "0D magnetics imposed MMF [A·turns]"),
     ("mag_winding", "i_src", "FE winding current [A] (when p/n open)"),
     ("spatial_tendon", "payout", "active winch reel-in payout [m] (positive shortens rest length)"),
+    ("wind_rotor", "pitch", "blade collective pitch angle [deg]"),
 ];
 
 pub const ACTIONS: &[&str] =
@@ -169,6 +170,8 @@ enum Tgt {
     Magnetic,
     /// active winch payout of a spatial_tendon
     Tendon,
+    /// aerodynamic actuator input (e.g. wind_rotor blade collective pitch)
+    Aero,
     None,
 }
 
@@ -220,6 +223,10 @@ struct Pid {
     warned: bool,
     /// settable functions of the channels: setpoint, measurement, error, output, integral, enabled
     fns: [i32; 6],
+    /// last actuator command written to `tgt` (`None` before first write or after reset)
+    last_applied: Option<f64>,
+    /// last values written to `fns` (`None` before first write or after reset)
+    last_fn_vals: [Option<f64>; 6],
 }
 
 impl Pid {
@@ -237,6 +244,8 @@ impl Pid {
         self.on = true;
         self.t_sw = 0.0;
         self.warned = false;
+        self.last_applied = None;
+        self.last_fn_vals = [None; 6];
     }
 }
 
@@ -435,6 +444,10 @@ pub struct CtlRt {
     signal_t_prev: Option<f64>,
     /// Pre-parsed `(tgt, fid, comp, key)` aligned 1-to-1 with `signal_graph.actuator_targets_slice()`.
     signal_targets: Vec<(Tgt, i32, String, String)>,
+    /// Last applied actuator command per `signal_targets` entry (`None` before first write or after reset).
+    signal_last_applied: Vec<Option<f64>>,
+    /// Last channel value written to each `signal_fns` entry (`None` before first write or after reset).
+    signal_last_fn_vals: Vec<Option<f64>>,
     /// Pre-resolved channel indices aligned 1-to-1 with `signal_graph.sensor_specs_slice()`.
     signal_sensor_ch: Vec<Option<usize>>,
     signal_sensors_resolved: bool,
@@ -451,6 +464,8 @@ pub struct CtlRt {
     fired_transitions: u64,
     /// Pure-Rust IEC 61131-3 PLC instances (`ctl_plc`).
     pub plcs: Option<crate::plc::PlcSystemRt>,
+    /// Live aging feedback monitors (`ctl_life_*` with `aging_feedback = true`).
+    pub aging_fb: crate::life::aging::AgingFeedbackRt,
 }
 
 fn drive_target(b: &mut Built, tgt: Tgt, fid: i32, comp: &str, key: &str, u: f64) -> bool {
@@ -465,6 +480,7 @@ fn drive_target(b: &mut Built, tgt: Tgt, fid: i32, comp: &str, key: &str, u: f64
         Tgt::Gas => b.gas_mut().is_some_and(|g| g.net.set_input(comp, key, u)),
         Tgt::Magnetic => b.mag_mut().is_some_and(|m| m.set_input(comp, key, u)),
         Tgt::Tendon => b.tendon_mut().is_some_and(|td| td.set_input(comp, key, u)),
+        Tgt::Aero => b.aero_mut().is_some_and(|a| a.set_input(comp, key, u)),
         Tgt::Chrono => {
             if fid >= 0 {
                 b.sim.function_set_const(fid, u);
@@ -485,6 +501,8 @@ impl CtlRt {
             sg.reset_state();
         }
         self.signal_t_prev = None;
+        self.signal_last_applied.fill(None);
+        self.signal_last_fn_vals.fill(None);
         self.signal_writes_buf.clear();
         self.signal_frame_buf.clear();
         for mon in &mut self.fsm_monitors {
@@ -494,6 +512,7 @@ impl CtlRt {
         if let Some(plcs) = &mut self.plcs {
             plcs.reset_state();
         }
+        self.aging_fb.reset_state();
     }
 
     /// Returns true when every block in the control runtime supports fast in-place reset.
@@ -676,6 +695,7 @@ fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
         "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,
         "mag_mmf" | "mag_winding" => Tgt::Magnetic,
         "spatial_tendon" => Tgt::Tendon,
+        crate::aero::KIND => Tgt::Aero,
         "motor_rot" | "motor_lin" | "motor_speed" | "torque_source" | "applied_torque" => Tgt::Chrono,
         k if crate::hyd::is_hyd(k) => Tgt::Hyd,
         _ => Tgt::Source,
@@ -780,11 +800,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
             t_sw: 0.0,
             warned: false,
             fns,
+            last_applied: None,
+            last_fn_vals: [None; 6],
         });
     }
     let signal_graph = crate::control_blocks::build_signal_graph(project, case)?;
     let plcs = crate::plc::PlcSystemRt::build(cx, project, case)?;
-    if pids.is_empty() && signal_graph.is_none() && plcs.is_none() {
+    let aging_fb = crate::life::aging::AgingFeedbackRt::build(cx, project, case)?;
+    if pids.is_empty() && signal_graph.is_none() && plcs.is_none() && aging_fb.is_empty() {
         return Ok(None);
     }
     let mut signal_fns = Vec::new();
@@ -947,6 +970,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
     breakpoints.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
     let signal_frame_buf = Vec::with_capacity(signal_fns.len());
+    let signal_last_applied = vec![None; signal_targets.len()];
+    let signal_last_fn_vals = vec![None; signal_fns.len()];
     Ok(Some(CtlRt {
         pids,
         saved_sp: std::collections::HashMap::new(),
@@ -954,6 +979,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         signal_fns,
         signal_t_prev: None,
         signal_targets,
+        signal_last_applied,
+        signal_last_fn_vals,
         signal_sensor_ch,
         signal_sensors_resolved: false,
         signal_sensor_vals,
@@ -964,6 +991,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize) -> Result<Opti
         fsm_monitors,
         fired_transitions: 0,
         plcs,
+        aging_fb,
     }))
 }
 
@@ -1082,6 +1110,25 @@ pub fn sample(b: &mut Built, t: f64) -> Result<(), String> {
 }
 
 impl CtlRt {
+    /// Returns `true` when any controller (PID, signal graph, or PLC) will read plant channel
+    /// outputs if invoked at simulation time `t`.
+    pub fn will_sample_at(&self, t: f64) -> bool {
+        if self.signal_graph.is_some() || self.plcs.is_some() || !self.aging_fb.is_empty() {
+            return true;
+        }
+        self.pids.iter().any(|c| {
+            if c.meas.trim().is_empty() {
+                return false;
+            }
+            let tol = if c.ts > 0.0 {
+                (1e-9 * t.abs().max(c.ts)).min(1e-6 * c.ts)
+            } else {
+                1e-9 * t.abs().max(1e-3)
+            };
+            t + tol >= c.next
+        })
+    }
+
     /// Samples the controllers due at `t` and imposes their outputs on the driven inputs.
     pub fn step(&mut self, b: &mut Built, t: f64) -> Result<(), String> {
         for c in self.pids.iter_mut() {
@@ -1181,20 +1228,31 @@ impl CtlRt {
                         } else {
                             t
                         };
-                        // drive Chrono functions immediately; defer other domain writes until `cache` releases its borrows
-                        match c.tgt {
-                            Tgt::None => {}
-                            Tgt::Chrono => {
-                                if c.fid >= 0 {
-                                    sim.function_set_const(c.fid, u);
+                        // drive Chrono functions immediately when changed; defer other domain writes until `cache` releases its borrows
+                        let drive_changed = c.last_applied.is_none_or(|prev| prev.to_bits() != u.to_bits());
+                        if drive_changed {
+                            match c.tgt {
+                                Tgt::None => {
+                                    c.last_applied = Some(u);
                                 }
+                                Tgt::Chrono => {
+                                    if c.fid >= 0 {
+                                        sim.function_set_const(c.fid, u);
+                                        cache.invalidate_func(c.fid);
+                                    }
+                                    c.last_applied = Some(u);
+                                }
+                                _ => pending_drives.push((pid_idx, u)),
                             }
-                            _ => pending_drives.push((pid_idx, u)),
                         }
                     }
                     let vals = [c.r, c.y, c.e, c.u, c.integ, if c.cut && !c.on { 0.0 } else { 1.0 }];
-                    for (k, f) in c.fns.iter().enumerate() {
-                        sim.function_set_const(*f, vals[k]);
+                    for (k, (&f, &val)) in c.fns.iter().zip(vals.iter()).enumerate() {
+                        if c.last_fn_vals[k].is_none_or(|prev| prev.to_bits() != val.to_bits()) {
+                            sim.function_set_const(f, val);
+                            cache.invalidate_func(f);
+                            c.last_fn_vals[k] = Some(val);
+                        }
                     }
                 }
             }
@@ -1216,6 +1274,7 @@ impl CtlRt {
                         c.comp, c.target
                     ));
                 }
+                self.pids[pid_idx].last_applied = Some(u);
             }
         }
         if let Some(sg) = self.signal_graph.as_mut() {
@@ -1248,9 +1307,22 @@ impl CtlRt {
             if !fmu_errors.is_empty() {
                 return Err(fmu_errors.join("; "));
             }
+            if self.signal_last_applied.len() != self.signal_targets.len() {
+                self.signal_last_applied.resize(self.signal_targets.len(), None);
+            }
             for &(target_idx, u) in &self.signal_writes_buf {
                 if let Some((tgt, fid, comp, key)) = self.signal_targets.get(target_idx) {
-                    let _ = drive_target(b, *tgt, *fid, comp, key, u);
+                    let changed = self
+                        .signal_last_applied
+                        .get(target_idx)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|prev| prev.to_bits() != u.to_bits());
+                    if changed && drive_target(b, *tgt, *fid, comp, key, u)
+                        && let Some(slot) = self.signal_last_applied.get_mut(target_idx)
+                    {
+                        *slot = Some(u);
+                    }
                 }
             }
             sg.record_frame_into(&mut self.signal_frame_buf);
@@ -1289,13 +1361,25 @@ impl CtlRt {
                 mon.prev_margin = mon.last_margin;
                 mon.last_margin = mon.signed_margin();
             }
-            for (f, &val) in self.signal_fns.iter().zip(self.signal_frame_buf.iter()) {
-                b.sim.function_set_const(*f, val);
+            if self.signal_last_fn_vals.len() != self.signal_fns.len() {
+                self.signal_last_fn_vals.resize(self.signal_fns.len(), None);
+            }
+            for ((&f, &val), last) in self
+                .signal_fns
+                .iter()
+                .zip(self.signal_frame_buf.iter())
+                .zip(self.signal_last_fn_vals.iter_mut())
+            {
+                if last.is_none_or(|prev| prev.to_bits() != val.to_bits()) {
+                    b.sim.function_set_const(f, val);
+                    *last = Some(val);
+                }
             }
         }
         if let Some(plcs) = self.plcs.as_mut() {
             plcs.step(b, t)?;
         }
+        self.aging_fb.step(b, t)?;
         Ok(())
     }
 }
@@ -1450,6 +1534,8 @@ mod tests {
             t_sw: 0.12,
             warned: true,
             fns: [1, 2, 3, 4, 5, 6],
+            last_applied: Some(3.1),
+            last_fn_vals: [Some(1.0), Some(0.8), Some(0.2), Some(3.1), Some(4.5), Some(0.0)],
         }
     }
 
@@ -1481,6 +1567,8 @@ mod tests {
             signal_fns: Vec::new(),
             signal_t_prev: Some(2.6),
             signal_targets: Vec::new(),
+            signal_last_applied: vec![Some(1.5)],
+            signal_last_fn_vals: vec![Some(1.0), Some(2.0)],
             signal_sensor_ch: vec![Some(1)],
             signal_sensors_resolved: true,
             signal_sensor_vals: vec![Some(42.0)],
@@ -1491,6 +1579,7 @@ mod tests {
             fsm_monitors: vec![fsm],
             fired_transitions: 7,
             plcs: None,
+            aging_fb: Default::default(),
         };
         assert!(rt.can_reset_in_place());
         rt.reset_state();
@@ -1502,6 +1591,8 @@ mod tests {
         assert_eq!(p.dyf, 0.0);
         assert!(p.on);
         assert!(!p.warned);
+        assert_eq!(p.last_applied, None);
+        assert_eq!(p.last_fn_vals, [None; 6]);
         assert_eq!(p.ch, Some(3), "resolved channel index preserved across reset");
         let m = &rt.fsm_monitors[0];
         assert_eq!(m.active, 1);
@@ -1510,6 +1601,8 @@ mod tests {
         assert_eq!(m.last_u, [0.0; 3]);
         assert_eq!(m.last_margin, None);
         assert_eq!(rt.signal_t_prev, None);
+        assert_eq!(rt.signal_last_applied, vec![None]);
+        assert_eq!(rt.signal_last_fn_vals, vec![None, None]);
         assert_eq!(rt.fired_transitions, 0);
         assert!(rt.signal_writes_buf.is_empty());
         assert!(rt.signal_frame_buf.is_empty());

@@ -125,19 +125,31 @@ fn more_chrono() -> Vec<CompDef> {
     use Side::*;
     let pts_help = "Points the curve passes through, absolute coordinates 'x y z; x y z; …' (a cubic B-spline). The curve is attached to part B.";
     vec![
-        joint(
-            "joint_brake",
-            "Joint Brake",
-            "⊜",
-            "ChLinkLockBrake",
-            "Revolute joint with a friction brake. The braking torque Tmax·command(t) opposes the relative rotation, and a sticking coefficient above 1 locks the joint at rest.",
-            true,
-            vec![
-                num("tmax", "Max. braking torque", "Main", "N·m", 100.0),
-                func("modulation", "Brake command", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
-                num("stick", "Sticking coefficient", "Main", "-", 1.0).help("ratio of static to dynamic braking torque"),
-            ],
-        ),
+        {
+            let mut d = joint(
+                "joint_brake",
+                "Joint Brake",
+                "⊜",
+                "ChLinkLockBrake",
+                "Revolute joint with a friction brake. The braking torque Tmax·command(t) opposes the relative rotation, and a sticking coefficient above 1 locks the joint at rest.",
+                true,
+                vec![
+                    num("tmax", "Max. braking torque", "Main", "N·m", 100.0),
+                    func("modulation", "Brake command", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
+                    num("stick", "Sticking coefficient", "Main", "-", 1.0)
+                        .help("ratio of static to dynamic braking torque"),
+                    num("fade_tc", "Thermal fade coefficient", "Thermal", "1/K", 0.0).help(
+                        "Linear thermal fade slope α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables fade.",
+                    ),
+                    num("fade_t_ref", "Fade reference temperature", "Thermal", "K", 293.15)
+                        .help("Reference temperature T_ref [K] at which nominal braking torque applies."),
+                    num("fade_min", "Minimum fade torque factor", "Thermal", "-", 0.2)
+                        .help("Lower clamp on the thermal fade factor μ(T)/μ₀ (0 to 1)."),
+                ],
+            );
+            d.interfaces.push(interface("heat", Heat, false, Bottom));
+            d
+        },
         joint(
             "clearance_joint",
             "Revolute Joint with Clearance",
@@ -542,11 +554,16 @@ fn build_library() -> Vec<CompDef> {
             icon: "⚙",
             chrono: "ChShaftsGear",
             description: "Ideal gear: ω_out = ratio · ω_in. Use a negative ratio for an external gear pair.",
-            interfaces: shaft2("in", "out"),
+            interfaces: vec![
+                interface("in", Shaft, false, Left),
+                interface("out", Shaft, false, Right),
+                interface("heat", Heat, false, Bottom),
+            ],
             params: vec![
                 num("ratio", "Transmission ratio", "Main", "-", -0.5).help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5"),
                 int("teeth_in", "Teeth input", "Main", 0).help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
                 int("teeth_out", "Teeth output", "Main", 0).help("number of teeth of the output gear (see Teeth input)"),
+                num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gear. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
             ],
         },
         CompDef {
@@ -558,7 +575,12 @@ fn build_library() -> Vec<CompDef> {
             icon: "G",
             chrono: "ChShaftsGearbox / ChShaftsGearboxAngled",
             description: "Gear pair whose reaction torque acts on a 3D housing body. The shafts are parallel or angled (bevel).",
-            interfaces: vec![interface("in", Shaft, false, Left), interface("out", Shaft, false, Right), interface("housing", Mech, false, Bottom)],
+            interfaces: vec![
+                interface("in", Shaft, false, Left),
+                interface("out", Shaft, false, Right),
+                interface("housing", Mech, false, Bottom),
+                interface("heat", Heat, false, Top),
+            ],
             params: vec![
                 choice("type", "Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
                 num("ratio", "Transmission ratio", "Main", "-", 0.5).help("speed ratio ω_out / ω_in; negative when the output turns against the input (external gear pair)"),
@@ -567,6 +589,7 @@ fn build_library() -> Vec<CompDef> {
                 vec3("dir", "Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0]).when("type", &["Parallel shafts"]),
                 vec3("dir1", "Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]).when("type", &["Angled (bevel)"]).help("Direction vector [-] of the input shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
                 vec3("dir2", "Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]).when("type", &["Angled (bevel)"]).help("Direction vector [-] of the output shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
+                num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gearbox. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
             ],
         },
         CompDef {
@@ -578,10 +601,17 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊜",
             chrono: "ChShaftsClutch",
             description: "Friction clutch with a torque limit and a time-dependent engagement (modulation from 0 to 1).",
-            interfaces: shaft2("A", "B"),
+            interfaces: vec![
+                interface("A", Shaft, false, Left),
+                interface("B", Shaft, false, Right),
+                interface("heat", Heat, false, Bottom),
+            ],
             params: vec![
                 num("tmax", "Max. transmitted torque", "Main", "N·m", 200.0),
                 func("modulation", "Engagement", "Main", fx, fy, FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.0, y1: 1.0 }).help("0 = open, 1 = fully engaged"),
+                num("fade_tc", "Thermal fade coefficient", "Thermal", "1/K", 0.0).help("Linear thermal fade slope α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables fade."),
+                num("fade_t_ref", "Fade reference temperature", "Thermal", "K", 293.15).help("Reference temperature T_ref [K] at which nominal clutch torque applies."),
+                num("fade_min", "Minimum fade torque factor", "Thermal", "-", 0.2).help("Lower clamp on the thermal fade factor μ(T)/μ₀ (0 to 1)."),
             ],
         },
         CompDef {
@@ -609,10 +639,13 @@ fn build_library() -> Vec<CompDef> {
             icon: "⊝",
             chrono: "ChShaftsClutch (to ground)",
             description: "Friction brake acting between the shaft and the ground.",
-            interfaces: vec![interface("shaft", Shaft, false, Left)],
+            interfaces: vec![interface("shaft", Shaft, false, Left), interface("heat", Heat, false, Bottom)],
             params: vec![
                 num("tmax", "Max. braking torque", "Main", "N·m", 100.0),
                 func("modulation", "Brake command", "Main", fx, fy, FnSpec::Step { t0: 1.0, y0: 0.0, t1: 1.2, y1: 1.0 }).help("0 to 1"),
+                num("fade_tc", "Thermal fade coefficient", "Thermal", "1/K", 0.0).help("Linear thermal fade slope α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables fade."),
+                num("fade_t_ref", "Fade reference temperature", "Thermal", "K", 293.15).help("Reference temperature T_ref [K] at which nominal braking torque applies."),
+                num("fade_min", "Minimum fade torque factor", "Thermal", "-", 0.2).help("Lower clamp on the thermal fade factor μ(T)/μ₀ (0 to 1)."),
             ],
         },
         CompDef {
@@ -688,11 +721,17 @@ fn build_library() -> Vec<CompDef> {
             icon: "☉",
             chrono: "ChShaftsPlanetary",
             description: "Planetary gear set obeying Willis' formula. The ordinary ratio t0 = ω_sun/ω_ring with the carrier held equals −Z_ring/Z_sun.",
-            interfaces: vec![interface("carrier", Shaft, false, Left), interface("ring", Shaft, false, Right), interface("sun", Shaft, false, Bottom)],
+            interfaces: vec![
+                interface("carrier", Shaft, false, Left),
+                interface("ring", Shaft, false, Right),
+                interface("sun", Shaft, false, Bottom),
+                interface("heat", Heat, false, Top),
+            ],
             params: vec![
                 num("t0", "Ordinary ratio", "Main", "-", -2.5).help("Willis ordinary speed ratio t0 = ω_sun / ω_ring with the carrier held (ω_sun = (1 − t0)·ω_carrier + t0·ω_ring; −Z_ring / Z_sun for a standard internal-ring epicyclic set, must not equal 1; overridden when both tooth counts are nonzero)"),
                 int("teeth_sun", "Teeth sun", "Main", 0).help("number of teeth of the sun gear; give both counts (0 = not given: t0 is used as entered); then t0 = −z_ring / z_sun"),
                 int("teeth_ring", "Teeth ring", "Main", 0).help("number of teeth of the ring gear (see Teeth sun)"),
+                num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Carrier-frame rolling mesh efficiency η in (0, 1]; 1.0 = ideal lossless planetary set. When η < 1, internal mesh drag acts between sun and carrier and feeds loss power into the optional 'heat' interface."),
             ],
         },
         CompDef {
@@ -704,10 +743,18 @@ fn build_library() -> Vec<CompDef> {
             icon: "TC",
             chrono: "ChShaftsTorqueConverter",
             description: "Hydrodynamic torque converter with capacity-factor and torque-ratio curves versus speed ratio.",
-            interfaces: vec![interface("impeller", Shaft, false, Left), interface("turbine", Shaft, false, Right), interface("stator", Shaft, false, Bottom)],
+            interfaces: vec![
+                interface("impeller", Shaft, false, Left),
+                interface("turbine", Shaft, false, Right),
+                interface("stator", Shaft, false, Bottom),
+                interface("heat", Heat, false, Top),
+            ],
             params: vec![
                 func("capacity", "Capacity factor K(SR)", "Main", "speed ratio", "rad/s/√(N·m)", FnSpec::Table { pts: vec![[0.0, 15.0], [0.25, 15.0], [0.5, 15.5], [0.75, 17.0], [0.9, 26.0], [1.0, 1000.0]] }),
                 func("torque_ratio", "Torque ratio TR(SR)", "Main", "speed ratio", "-", FnSpec::Table { pts: vec![[0.0, 2.0], [0.25, 1.8], [0.5, 1.5], [0.75, 1.15], [1.0, 1.0]] }),
+                num("visc_drag", "Viscous churning drag", "Thermal", "N·m·s/rad", 0.0).help("Optional oil-churning viscous drag coefficient c_visc [N·m·s/rad] between impeller and turbine (0 = disabled)."),
+                num("visc_beta", "Oil viscosity exponent β", "Thermal", "K", 0.0).help("Arrhenius oil viscosity exponent β [K] in μ(T)/μ_ref = exp(β·(1/T − 1/T_ref)); 0 = constant viscosity."),
+                num("visc_t_ref", "Oil reference temperature", "Thermal", "K", 353.15).help("Reference oil temperature T_ref [K] for viscous churning drag."),
             ],
         },
         CompDef {
@@ -972,7 +1019,11 @@ fn build_library() -> Vec<CompDef> {
             icon: "⌇",
             chrono: "ChLinkTSDA",
             description: "Translational spring-damper-actuator between two points (linear or nonlinear force law).",
-            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
+            interfaces: vec![
+                interface("A", Mech, false, Left),
+                interface("B", Mech, false, Right),
+                interface("heat", Heat, false, Bottom),
+            ],
             params: {
                 let mut p = two_point([0.0, 0.0, -0.5]);
                 p.extend(vec![
@@ -982,6 +1033,8 @@ fn build_library() -> Vec<CompDef> {
                     func("f_defl", "Spring force F(deflection)", "Main", "deflection [m]", "N", FnSpec::Table { pts: vec![[-0.1, -200.0], [0.0, 0.0], [0.1, 100.0]] }).when("law", &["Nonlinear table"]),
                     num("l0", "Rest length (<0: initial)", "Main", "m", -1.0),
                     func("force", "Actuator force", "Main", fx, "N", FnSpec::Const { v: 0.0 }).help("positive pushes A and B apart. The 'force' output channel uses the same sign: a stretched spring reports a negative force"),
+                    num("c_temp_tc", "Damping temperature coefficient", "Thermal", "1/K", 0.0).help("Exponential damping temperature coefficient α_c [1/K] in c(T) = c₀·exp(α_c·(T − T_ref)); 0 = constant damping."),
+                    num("c_t_ref", "Damping reference temperature", "Thermal", "K", 293.15).help("Reference temperature T_ref [K] at which nominal damping c₀ applies."),
                 ]);
                 p
             },
@@ -995,7 +1048,11 @@ fn build_library() -> Vec<CompDef> {
             icon: "@",
             chrono: "ChLinkRSDA",
             description: "Rotational spring-damper-actuator about an axis (combine with a revolute joint).",
-            interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
+            interfaces: vec![
+                interface("A", Mech, false, Left),
+                interface("B", Mech, false, Right),
+                interface("heat", Heat, false, Bottom),
+            ],
             params: {
                 let mut p = location_params(true, [0.0, 0.0, 1.0]);
                 p.extend(vec![
@@ -1003,6 +1060,8 @@ fn build_library() -> Vec<CompDef> {
                     num("c", "Damping", "Main", "N·m·s/rad", 1.0),
                     num("angle0", "Rest angle", "Main", "rad", 0.0).help("relative to the initial configuration; the 'angle' output is the deflection from this rest angle"),
                     func("torque", "Actuator torque", "Main", fx, "N·m", FnSpec::Const { v: 0.0 }),
+                    num("c_temp_tc", "Damping temperature coefficient", "Thermal", "1/K", 0.0).help("Exponential damping temperature coefficient α_c [1/K] in c(T) = c₀·exp(α_c·(T − T_ref)); 0 = constant damping."),
+                    num("c_t_ref", "Damping reference temperature", "Thermal", "K", 293.15).help("Reference temperature T_ref [K] at which nominal damping c₀ applies."),
                 ]);
                 p
             },
@@ -1219,6 +1278,8 @@ fn build_library() -> Vec<CompDef> {
                 func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("@study", TIME_STUDIES),
                 phase_param(),
                 boolean("flip", "Reverse direction", "Main", false),
+                text("source_channel", "Pressure channel (optional)", "Main", "").help("Optional result channel ('Component | channel', e.g. 'Enclosure | pressure' [Pa]) driving the live pressure load Δp(t) = p_channel(t) − p_ref in Transient studies; leave empty to use 'p · fn(t)'."),
+                num("p_ref", "Reference pressure p_ref", "Main", "Pa", 0.0).help("Reference/ambient pressure p_ref [Pa] subtracted from 'source_channel' to form the net gauge pressure load Δp = p_channel − p_ref."),
             ],
         },
         CompDef {
@@ -1289,8 +1350,12 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "V",
             chrono: "fixed ChNodeFEAxyzP (ChContinuumElectrostatics / ChContinuumConductiveDielectric)",
-            description: "Electrode on a connection area of an electrostatics part: imposed potential V(t), or the voltage of a circuit node when its 'pin' is wired (the part then acts in the circuit as the capacitance and leakage network between its electrodes; potential reference = circuit ground). Outputs charge, current and capacitances.",
-            interfaces: vec![interface("surface", Mech, false, Right), interface("pin", Electric, false, Left)],
+            description: "Electrode on a connection area of an electrostatics part: imposed potential V(t), or the voltage of a circuit node when its 'pin' is wired (the part then acts in the circuit as the capacitance and leakage network between its electrodes; potential reference = circuit ground). Wire the optional 'mech' interface to a rigid body or structural FE part (with 'electro_force' enabled on the electrostatics solid) to transfer Maxwell surface traction ½εE² and deform the gap mesh. Outputs charge, current, electrostatic force, and capacitances.",
+            interfaces: vec![
+                interface("surface", Mech, false, Right),
+                interface("pin", Electric, false, Left),
+                interface("mech", Mech, false, Top),
+            ],
             params: vec![func("V", "Potential", "Main", fx, "V", FnSpec::Const { v: 100.0 }).help("ignored when the pin is wired to a circuit")],
         },
         CompDef {
@@ -1383,7 +1448,100 @@ fn build_library() -> Vec<CompDef> {
     for domain in crate::domain_registry::all_domains() {
         v.extend((domain.defs)());
     }
+    apply_import_only_descriptions(&mut v);
     v
+}
+
+/// Normalizes descriptions of standalone import-only analysis components so every entry clearly
+/// states which geometry, material, or boundary values are imported once from wired companions
+/// before running standalone (no live step-by-step co-simulation across those wires).
+fn apply_import_only_descriptions(defs: &mut [CompDef]) {
+    for d in defs {
+        if let Some(desc) = import_only_description(d.kind) {
+            d.description = desc;
+        }
+    }
+}
+
+fn import_only_description(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "echem_dac_sorbent" => {
+            "Thermal-Swing Adsorption (TSA) Direct Air Capture packed-bed column study using Langmuir or Toth CO2 isotherms and Linear Driving Force (LDF) kinetics. Simulates an adsorption + thermal desorption cycle to compute CO2 loading, bed temperature, outlet breakthrough ppm, specific thermal energy (GJ/tCO2), and discrete mass balance closure. Runs standalone; optionally wire 'gas' and 'thermal' to import ambient air state and desorption temperature values once before running."
+        }
+        "mhd_blanket_duct" => {
+            "Liquid-metal (Pb-17Li, NaK-78) or molten-salt (FLiBe) rectangular MHD blanket duct conjugate heat transfer study. Computes Hartmann, Stuart, and magnetic Reynolds numbers, Hunt/Shercliff MHD pressure drop, pumping power, axial bulk and wall temperature profiles T_bulk(x) and T_wall(x), 1D Hartmann velocity profile, and optional 2D (u, b_x) cross-section field. Runs standalone; optionally wire 'duct', 'magnetic', 'thermal', and 'fluid' to import duct dimensions/materials, magnetic field B0, wall heat flux/temperature, and inlet velocity once before running."
+        }
+        "th_point_kinetics" => {
+            "General-purpose textbook 6-group delayed-neutron point kinetics (Keepin U-235, L-stable ROS2) with Doppler/coolant reactivity feedback coupled to a passive single-phase natural-circulation thermosyphon loop (Way–Wigner decay heat, Todreas–Kazimi Boussinesq momentum/energy balance). Outputs normalized power, coolant temperature, and natural circulation mass flow rate. Runs standalone; optionally wire 'thermal', 'fluid', or 'liquid' to import heat-sink temperature/conductance, flow domain parameters, or loop pipe dimensions once before running."
+        }
+        "soft_pneumatic_actuator" => {
+            "Coupled compressible pneumatic cavity and hyperelastic elastomeric bending actuator (PneuNet / fiber-reinforced soft finger). Solves simultaneous ideal-gas state P_abs * V(kappa) = m * R * T and follower-pressure Neo-Hookean bending equilibrium during either quasi-static pressure sweeps or transient orifice charging. Runs standalone; optionally wire 'part' and 'gas' to import elastomer geometry/modulus, pressure loads, and gas supply pressure/temperature once before running."
+        }
+        "soft_nitinol_stent" => {
+            "Self-expanding superelastic Nitinol (NiTi) vascular stent radial crimping and deployment study. Integrates 1D Brinson / Auricchio SMA return-mapping across V-crown hinge fibers to compute Radial Resistive Force (RRF during crimping), Chronic Outward Force (COF during deployment), radial contact pressure, martensite transformation fraction, and uniaxial superelastic hysteresis dissipation. Runs standalone; optionally wire 'part', 'thermal', and 'fluid' to import stent/vessel geometry, body/ambient temperature, and fluid parameters once before running."
+        }
+        "am_lpbf" => {
+            "Layer-by-layer LPBF inherent-strain FEM with sacrificial support release, per-layer recoater-blade collision diagnostic, and iterative geometric pre-distortion compensation. Runs standalone; optionally wire 'part' and 'thermal' to import build-part geometry, material properties, supports, and build-plate temperature once before running."
+        }
+        "am_quench" => {
+            "Coupled induction heating across the Curie temperature transition and spray-quench transformation solver predicting hardened case depth, martensite fraction, and HRC hardness. Runs standalone; optionally wire 'part', 'magnetic', and 'thermal' to import shaft geometry/material, induction field parameters, and spray-quench convection/temperature values once before running."
+        }
+        "rf_waveguide_2d" => {
+            "2D frequency-domain electromagnetic rectangular waveguide solver with UPML absorbing terminations and discrete TF/SF wave ports. Sweeps f_start..f_stop across an empty guide or centered dielectric slab (eps_r, mu_r, sigma) to compute |S11| (dB), |S21| (dB), passivity |S11|^2 + |S21|^2, cutoff frequency, and the 2D complex field distribution. Runs standalone; optionally wire 'part' or 'port' to import geometry, EM material properties, or excitation values once before running, or wire 'domain' to supply waveguide parameters to 'topopt_wave'."
+        }
+        "pde_field_2d" => {
+            "Scalar field on a 2D domain from the coefficient-form PDE d_a ∂u/∂t − ∇·(c∇u) + β·∇u + a u = f: steady heat conduction and electrostatic potentials (Static), Helmholtz room/cavity modes and diffusion decay rates (Modal), transient diffusion (Transient, BDF2), acoustic frequency response (Frequency). Rectangle, annulus or a bound 2D geometry; P1/P2 triangles (continuous or SIPG DG in Static). Runs standalone; optionally wire 'part', 'thermal', 'elec', or 'acoustic' to import geometry, material coefficients, and boundary values once before running."
+        }
+        "fvm_flow_2d" => {
+            "Incompressible Navier-Stokes on a 2D unstructured finite-volume mesh: steady (Static study, SIMPLEC/SIMPLE) or time-accurate (Transient study, PISO), laminar or turbulent (k-ω SST, GEKO, SSG/LRR-ω Reynolds stresses; optional γ transition and DDES-shielded hybrid RANS-LES) with automatic wall treatment, optional energy equation with Boussinesq buoyancy and discrete-ordinates radiation. Runs standalone; optionally wire 'fluid' and 'thermal' to import 2D domain geometry, fluid/inlet parameters, and wall thermal boundary values once before running."
+        }
+        "fvm_twofluid_2d" => {
+            "Eulerian two-fluid model of a liquid and a dispersed phase on a finite-volume mesh: phase volume fractions, one momentum equation per phase coupled by Schiller-Naumann drag, shared pressure (partial elimination of drag, Rhie-Chow phase fluxes), bubble column or heated tube with subcooled RPI wall boiling and Ranz-Marshall condensation. Runs standalone; optionally wire 'fluid' and 'thermal' to import domain geometry, fluid properties, and heated-wall boundary values once before running."
+        }
+        "solid_elastic_2d" => {
+            "Plane stress/strain elasticity with Q4/Q8 elements: plate with a central hole in tension (Static) with optional submodel, or one sector of a ring with cyclic symmetry (Modal). Checks against Heywood's K_t and thin-ring theory. Runs standalone; optionally wire 'part' and 'thermal' to import geometry, material properties, supports/loads, and thermal boundary values once before running."
+        }
+        "solid_contact_2d" => {
+            "Mortar segment-to-segment contact of two plane bodies on non-matching meshes: frictionless, Coulomb friction, or tied, solved by primal-dual active set with frictional heating μ·p·v and thermal contact conductance (constant or Cooper–Mikic–Yovanovich). Runs standalone; optionally wire 'part' and 'thermal' to import part geometry/materials and thermal boundary values once before running."
+        }
+        "solid_crack_2d" => {
+            "Stress intensity factors K_I, K_II and J integral of a center or edge crack in a plate under tension, from the domain J integral and interaction integral on a quarter-point spider mesh (checked against Tada handbook). Runs standalone; optionally wire 'part' and 'thermal' to import part geometry/material, supports/loads, and thermal boundary values once before running."
+        }
+        "solid_cohesive_2d" => {
+            "Delamination of a double cantilever beam (mode I) or end-notched flexure specimen (mode II) with bilinear mixed-mode cohesive elements between orthotropic arms under displacement or dissipation-based arc-length control. Runs standalone; optionally wire 'part' and 'thermal' to import laminate geometry/material, supports/loads, and thermal boundary values once before running."
+        }
+        "solid_rve" => {
+            "Effective stiffness C (6×6) and conductivity k (3×3) of a two-phase composite from a periodic voxel RVE (fibers, spheres, layers) or Mori–Tanaka orientation averaging, with rule-of-mixtures, Halpin–Tsai, Hashin–Shtrikman, and Backus references. Runs standalone; optionally wire 'part' and 'thermal' to import composite material and thermal boundary values once before running."
+        }
+        "solid_drape" => {
+            "Kinematic fishnet draping of a woven ply over a hemisphere or half cylinder: shear angle, fiber directions, ply thickness change, and element ABD matrices (checked against Chebyshev-net sphere and zero-shear cylinder). Runs standalone; optionally wire 'part' and 'thermal' to import mold/laminate geometry and thermal parameters once before running."
+        }
+        "solid_cure" => {
+            "Degree of cure of a thermoset resin over an isothermal, ramp-and-hold, or adiabatic cure cycle from the Kamal–Sourour autocatalytic model with diffusion control, DiBenedetto glass transition, CHILE resin modulus, and chemical shrinkage strain. Runs standalone; optionally wire 'part' and 'thermal' to import composite part properties and oven/autoclave temperature boundary values once before running."
+        }
+        "topopt_simp_2d" => {
+            "2D continuum compliance topology optimization (SIMP) on structured Q4 elements with cone/Helmholtz filtering, smoothed Heaviside β-continuation, OC/MMA updaters, and 3D extruded solid output. Runs standalone; wire 'part' to an FE Solid or FE Shell part (with wired supports and loads) to import design-domain geometry, material (E, ν), cutouts, supports, and load values once before optimization."
+        }
+        "topopt_solid_adv" => {
+            "2D unstructured Tri3 continuum topology optimization driven by generalized MMA with exact discrete adjoints for qp-relaxed KS stress constraints, Langelaar 45-deg AM overhang filtering, robust compliant force inversion, RAMP modal eigenfrequency maximization, and conductive heat spreading. Runs standalone; wire 'part' to import design-domain geometry, material properties, supports, and loads once before optimization."
+        }
+        "topopt_solid_3d" => {
+            "3D continuum Hex8 SIMP structural topology optimization with automatic SA-AMG-PCG / sparse Cholesky elasticity, 3D Langelaar 45-deg AM overhang filtering, casting draw-direction filtering, member-thickness capping, enclosed-void powder-drain constraints, and optional linearized buckling check. Runs standalone; wire 'part' to import 3D FE geometry, material properties, supports, and loads once before optimization."
+        }
+        "topopt_implicit_housing" => {
+            "3D lights-out implicit assembly and spatially graded TPMS lattice topology optimization with 3D DFM/DfAM gating, conforming Tet4 elasticity, and optional modal frequency constraints. Runs standalone; wire 'part' to import FE solid geometry, material properties, supports, and loads once before optimization."
+        }
+        "topopt_fluid_cht" => {
+            "2D planar or 3D volumetric Darcy–Brinkman fluid flow and Conjugate Heat Transfer (CHT) topology optimization on a staggered MAC grid with exact coupled discrete adjoints (Mode C MMA/GCMMA continuum and Mode A implicit MMV capsules). Runs standalone; wire 'fluid' and optionally 'heat' to import flow-domain geometry, fluid properties, and heat-source values once before optimization."
+        }
+        "topopt_ipm_motor" => {
+            "Multi-objective IPM traction motor rotor topology optimization minimizing magnet mass and maximizing WLTC Class 3b efficiency subject to DFM bridge rules, overspeed centrifugal cyclic stress, torque envelope, and hot demagnetization limits. Runs standalone; wire 'machine' (and optionally 'shaft') to import 2D magnetic domain geometry, winding/material parameters, and shaft operating values once before optimization."
+        }
+        "topopt_wave" => {
+            "2D electromagnetic RF/photonics and acoustic wave inverse design using complex Helmholtz FEM with UPML terminations, exact Wirtinger adjoint sensitivities, density filtering, and Heaviside continuation. Runs standalone; wire 'waveguide' and/or 'acoustic' to import domain geometry, frequency, and material parameters once before optimization."
+        }
+        _ => return None,
+    })
 }
 
 fn limit_params(unit: &'static str) -> Vec<ParamDef> {
@@ -1461,6 +1619,12 @@ pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
                 v.push(interface(&a.name, Domain::Mech, true, sides[i % 4]));
             }
         }
+    }
+    if c.kind == "fe_solid"
+        && matches!(c.params.get("physics"), Some(Value::Choice(s) | Value::Text(s)) if s.contains("electro"))
+        && !v.iter().any(|x| x.name == "electro")
+    {
+        v.push(interface("electro", Domain::Fluid, false, Side::Top));
     }
     v
 }
@@ -1590,8 +1754,15 @@ impl CompDef {
                 _ => vec![Physics::Electric, Physics::Thermal],
             };
         }
+        if crate::aero::is_aero(k) {
+            return vec![Physics::Fluids, Physics::Mechanics];
+        }
         if crate::sph::is_sph(k) {
-            return vec![Physics::Cfd, Physics::Thermal];
+            return if k == "sph_inlet" {
+                vec![Physics::Cfd, Physics::Fluids, Physics::Thermal]
+            } else {
+                vec![Physics::Cfd, Physics::Thermal]
+            };
         }
         if crate::cfd::is_cfd(k) {
             let mut v = vec![Physics::Cfd];
@@ -1652,7 +1823,7 @@ impl CompDef {
             if self.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft)) {
                 v.push(Physics::Mechanics);
             }
-            if matches!(k, "gas_cylinder" | "gas_rotary_rotor" | "gas_combustor" | "gas_duct") {
+            if matches!(k, "gas_cylinder" | "gas_rotary_rotor" | "gas_combustor" | "gas_duct" | "gas_rocket_nozzle") {
                 v.push(Physics::Thermal);
             }
             if matches!(k, "gas_cylinder" | "gas_rotary_rotor" | "gas_combustor" | "gas_duct" | "gas_setup") {

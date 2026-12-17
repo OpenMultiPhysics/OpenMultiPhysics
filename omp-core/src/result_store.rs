@@ -36,10 +36,14 @@ use std::sync::{Arc, Mutex, RwLock};
 // Constants & Configuration Helpers
 // ===========================================================================
 
-/// Environment variable overriding the automatic RAM-to-HDF5 spill threshold (in MiB).
+/// Environment variable overriding the automatic RAM-to-HDF5 spill threshold (in MiB; `0` = disabled).
 pub const SPILL_THRESHOLD_ENV: &str = "OMP_RESULT_SPILL_MB";
-/// Default spill threshold (128 MiB) below which results remain zero-copy in RAM.
-pub const DEFAULT_SPILL_THRESHOLD_MB: u64 = 128;
+/// Minimum automatic RAM-to-HDF5 spill threshold (512 MiB).
+pub const MIN_AUTO_SPILL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum automatic RAM-to-HDF5 spill threshold (2 GiB).
+pub const MAX_AUTO_SPILL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default spill threshold floor in MiB.
+pub const DEFAULT_SPILL_THRESHOLD_MB: u64 = 512;
 
 /// Environment variable overriding the [`FileBackedStore`] decoded-frame LRU cache budget (MiB).
 pub const CACHE_BUDGET_ENV: &str = "OMP_RESULT_CACHE_MB";
@@ -51,6 +55,12 @@ pub const RESULT_STORE_FORMAT_VERSION: u32 = 1;
 
 const SNAPSHOT_BIN_MAGIC: &[u8; 4] = b"OMPS";
 const SNAPSHOT_BIN_VERSION: u32 = 1;
+const FLOW_FRAME_BIN_MAGIC: &[u8; 4] = b"OMPF";
+const FLOW_FRAME_BIN_VERSION: u32 = 1;
+const MAG_FRAME_BIN_MAGIC: &[u8; 4] = b"OMPM";
+const MAG_FRAME_BIN_VERSION: u32 = 2;
+const MAG3D_FRAME_BIN_MAGIC: &[u8; 4] = b"OMP3";
+const MAG3D_FRAME_BIN_VERSION: u32 = 1;
 const DEFAULT_CHANNEL_CHUNK_ELEMS: usize = 65_536;
 const DEFAULT_FRAME_BLOB_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_STREAM_DEFLATE_LEVEL: u32 = 1;
@@ -59,13 +69,30 @@ const SOIL_KEYFRAME_STRIDE: usize = 64;
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the configured spill threshold in bytes (from `OMP_RESULT_SPILL_MB`, default 128 MiB).
+/// Computes the automatic RAM-adaptive spill threshold from host free RAM:
+/// `min(2 GiB, max(512 MiB, 25% of available_ram_bytes))`.
+pub fn auto_spill_threshold_bytes_for(available_ram_bytes: u64) -> u64 {
+    (available_ram_bytes / 4).clamp(MIN_AUTO_SPILL_BYTES, MAX_AUTO_SPILL_BYTES)
+}
+
+/// Returns the effective RAM-to-HDF5 spill threshold in bytes, or `None` when explicitly disabled
+/// via `OMP_RESULT_SPILL_MB=0`.
+///
+/// * `OMP_RESULT_SPILL_MB=0` — disables automatic spilling (`None`).
+/// * `OMP_RESULT_SPILL_MB=N` (`N > 0`) — fixed `N` MiB threshold.
+/// * Unset — automatic RAM-adaptive threshold `min(2 GiB, max(512 MiB, 25% of available free RAM))`.
+pub fn effective_spill_threshold_bytes() -> Option<u64> {
+    if let Ok(raw) = std::env::var(SPILL_THRESHOLD_ENV)
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+    }
+    Some(auto_spill_threshold_bytes_for(crate::preflight::available_ram_bytes()))
+}
+
+/// Returns the configured spill threshold in bytes (`u64::MAX` when disabled via `OMP_RESULT_SPILL_MB=0`).
 pub fn spill_threshold_bytes() -> u64 {
-    let mb = std::env::var(SPILL_THRESHOLD_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SPILL_THRESHOLD_MB);
-    mb.saturating_mul(1024 * 1024)
+    effective_spill_threshold_bytes().unwrap_or(u64::MAX)
 }
 
 /// Returns the configured LRU cache byte budget (from `OMP_RESULT_CACHE_MB`, default 64 MiB).
@@ -919,6 +946,11 @@ pub trait ResultStore: Send + Sync + fmt::Debug {
     /// Fetches raw binary bytes for domain temporal frame `(section_id, domain_idx, idx)`.
     fn domain_frame_bytes(&self, section_id: &str, domain_idx: usize, idx: usize) -> Result<Arc<[u8]>, String>;
 
+    /// Lists all `(section_id, domain_idx)` keys that have stored domain temporal frames.
+    fn domain_frame_keys(&self) -> Vec<(String, usize)> {
+        Vec::new()
+    }
+
     /// Returns the backing `.ompr` HDF5 file path when disk-backed, or `None` when in RAM.
     fn backing_path(&self) -> Option<&Path> {
         None
@@ -944,6 +976,12 @@ pub trait ResultSink: Send {
 // Compact Little-Endian Binary Snapshot & Soil Codec
 // ===========================================================================
 
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -955,6 +993,34 @@ fn put_f32(out: &mut Vec<u8>, v: f32) {
 }
 fn put_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_opt_f64(out: &mut Vec<u8>, v: Option<f64>) {
+    match v {
+        Some(x) => {
+            put_u8(out, 1);
+            put_f64(out, x);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn put_f32_vec(out: &mut Vec<u8>, xs: &[f32], label: &str) -> Result<(), String> {
+    put_len(out, xs.len(), label)?;
+    for &v in xs {
+        put_f32(out, v);
+    }
+    Ok(())
+}
+
+fn put_qfield(out: &mut Vec<u8>, qf: &crate::cfd::viz::QField, label: &str) -> Result<(), String> {
+    put_f32(out, qf.lo);
+    put_f32(out, qf.hi);
+    put_len(out, qf.q.len(), label)?;
+    for &v in &qf.q {
+        put_u16(out, v);
+    }
+    Ok(())
 }
 
 fn put_len(out: &mut Vec<u8>, n: usize, label: &str) -> Result<(), String> {
@@ -999,7 +1065,7 @@ fn encode_soil_tiles_into(out: &mut Vec<u8>, soil: &[Vec<TerrainTile>]) -> Resul
     Ok(())
 }
 
-fn encode_snapshot(snap: &Snapshot) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_snapshot(snap: &Snapshot) -> Result<Vec<u8>, String> {
     let cap = (StoreStats::approx_snapshot_bytes(snap) as usize).saturating_add(64);
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(SNAPSHOT_BIN_MAGIC);
@@ -1062,6 +1128,9 @@ impl<'a> BinCursor<'a> {
         Ok(s)
     }
 
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
     fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -1073,6 +1142,24 @@ impl<'a> BinCursor<'a> {
     }
     fn f64(&mut self) -> Result<f64, String> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn opt_f64(&mut self) -> Result<Option<f64>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.f64()?)),
+            other => Err(format!("invalid optional f64 tag {other}")),
+        }
+    }
+    fn u16_vec(&mut self) -> Result<Vec<u16>, String> {
+        let n = self.u32()? as usize;
+        let bytes = self.take(n.checked_mul(2).ok_or("u16 vec overflow")?)?;
+        Ok(bytes.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+    fn qfield(&mut self) -> Result<crate::cfd::viz::QField, String> {
+        let lo = self.f32()?;
+        let hi = self.f32()?;
+        let q = self.u16_vec()?;
+        Ok(crate::cfd::viz::QField { lo, hi, q })
     }
 
     fn f32_vec(&mut self) -> Result<Vec<f32>, String> {
@@ -1124,7 +1211,7 @@ fn decode_soil_tiles(cur: &mut BinCursor<'_>) -> Result<Vec<Vec<TerrainTile>>, S
     Ok(soil)
 }
 
-fn decode_snapshot(raw: &[u8]) -> Result<Snapshot, String> {
+pub(crate) fn decode_snapshot(raw: &[u8]) -> Result<Snapshot, String> {
     let mut cur = BinCursor::new(raw);
     if cur.take(4)? != SNAPSHOT_BIN_MAGIC {
         return Err("invalid binary snapshot magic".into());
@@ -1159,6 +1246,196 @@ fn decode_snapshot(raw: &[u8]) -> Result<Snapshot, String> {
     let plastic = cur.f32_parts()?;
     let scalars = cur.f64_vec()?;
     Ok(Snapshot { t, bodies, nodes, mp, field, stress, arrows, contacts, particles, soil, efield, plastic, scalars })
+}
+
+/// Estimates the in-memory payload size of one [`crate::gas::viz::FlowFrame`] in bytes.
+pub(crate) fn approx_flow_frame_bytes(ff: &crate::gas::viz::FlowFrame) -> u64 {
+    let mut bytes = std::mem::size_of::<crate::gas::viz::FlowFrame>();
+    for p in &ff.pipes {
+        bytes += std::mem::size_of::<Vec<f32>>() + p.len() * 4;
+    }
+    for p in &ff.pipe_x {
+        bytes += std::mem::size_of::<Vec<f32>>() + p.len() * 4;
+    }
+    bytes += ff.vols.len() * std::mem::size_of::<[f32; 5]>();
+    for v in &ff.vol_x {
+        bytes += std::mem::size_of::<Vec<f32>>() + v.len() * 4;
+    }
+    bytes += ff.flows.len() * std::mem::size_of::<[f32; 3]>();
+    bytes += ff.cyls.len() * std::mem::size_of::<[f32; 7]>();
+    bytes += ff.rotors.len() * std::mem::size_of::<[f32; 10]>();
+    bytes += ff.shafts.len() * 4;
+    bytes += ff.mics.len() * 4;
+    for e in &ff.ecus {
+        bytes += std::mem::size_of::<Vec<f32>>() + e.len() * 4;
+    }
+    bytes += ff.sparks.len() * std::mem::size_of::<[f32; 4]>();
+    bytes as u64
+}
+
+pub(crate) fn encode_flow_frame(ff: &crate::gas::viz::FlowFrame) -> Result<Vec<u8>, String> {
+    let cap = (approx_flow_frame_bytes(ff) as usize).saturating_add(64);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(FLOW_FRAME_BIN_MAGIC);
+    put_u32(&mut out, FLOW_FRAME_BIN_VERSION);
+    put_f64(&mut out, ff.t);
+    put_f32_parts(&mut out, &ff.pipes, "flow pipes")?;
+    put_f32_parts(&mut out, &ff.pipe_x, "flow pipe_x")?;
+    put_f32_arrays(&mut out, &ff.vols, "flow vols")?;
+    put_f32_parts(&mut out, &ff.vol_x, "flow vol_x")?;
+    put_f32_arrays(&mut out, &ff.flows, "flow flows")?;
+    put_f32_arrays(&mut out, &ff.cyls, "flow cyls")?;
+    put_f32_arrays(&mut out, &ff.rotors, "flow rotors")?;
+    put_f32_vec(&mut out, &ff.shafts, "flow shafts")?;
+    put_f32_vec(&mut out, &ff.mics, "flow mics")?;
+    put_f32_parts(&mut out, &ff.ecus, "flow ecus")?;
+    put_f32_arrays(&mut out, &ff.sparks, "flow sparks")?;
+    Ok(out)
+}
+
+pub(crate) fn decode_flow_frame(raw: &[u8]) -> Result<crate::gas::viz::FlowFrame, String> {
+    let mut cur = BinCursor::new(raw);
+    if cur.take(4)? != FLOW_FRAME_BIN_MAGIC {
+        return Err("invalid binary flow frame magic".into());
+    }
+    let ver = cur.u32()?;
+    if ver != FLOW_FRAME_BIN_VERSION {
+        return Err(format!("unsupported binary flow frame version {ver}"));
+    }
+    Ok(crate::gas::viz::FlowFrame {
+        t: cur.f64()?,
+        pipes: cur.f32_parts()?,
+        pipe_x: cur.f32_parts()?,
+        vols: cur.f32_arrays::<5>()?,
+        vol_x: cur.f32_parts()?,
+        flows: cur.f32_arrays::<3>()?,
+        cyls: cur.f32_arrays::<7>()?,
+        rotors: cur.f32_arrays::<10>()?,
+        shafts: cur.f32_vec()?,
+        mics: cur.f32_vec()?,
+        ecus: cur.f32_parts()?,
+        sparks: cur.f32_arrays::<4>()?,
+    })
+}
+
+pub(crate) fn encode_mag_frame(mf: &crate::mag::viz::MagFrame) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(64 + (mf.potential.len() + mf.bx.len() * 8) * 4);
+    out.extend_from_slice(MAG_FRAME_BIN_MAGIC);
+    put_u32(&mut out, MAG_FRAME_BIN_VERSION);
+    put_f64(&mut out, mf.t);
+    put_opt_f64(&mut out, mf.freq);
+    put_f32_vec(&mut out, &mf.potential, "mag potential")?;
+    put_f32_vec(&mut out, &mf.potential_im, "mag potential_im")?;
+    put_f32_vec(&mut out, &mf.bx, "mag bx")?;
+    put_f32_vec(&mut out, &mf.by, "mag by")?;
+    put_f32_vec(&mut out, &mf.bx_im, "mag bx_im")?;
+    put_f32_vec(&mut out, &mf.by_im, "mag by_im")?;
+    put_f32_vec(&mut out, &mf.b_mag, "mag b_mag")?;
+    put_f32_vec(&mut out, &mf.hx, "mag hx")?;
+    put_f32_vec(&mut out, &mf.hy, "mag hy")?;
+    put_f32_vec(&mut out, &mf.hx_im, "mag hx_im")?;
+    put_f32_vec(&mut out, &mf.hy_im, "mag hy_im")?;
+    put_f32_vec(&mut out, &mf.j_mag, "mag j_mag")?;
+    put_f32_vec(&mut out, &mf.loss_density, "mag loss_density")?;
+    put_f32_vec(&mut out, &mf.energy_density, "mag energy_density")?;
+    put_f64(&mut out, mf.rotor_angle);
+    put_f64(&mut out, mf.translation);
+    put_f32_vec(&mut out, &mf.j_signed, "mag j_signed")?;
+    put_f32_vec(&mut out, &mf.j_signed_im, "mag j_signed_im")?;
+    put_f32_vec(&mut out, &mf.demag_margin_pct, "mag demag_margin_pct")?;
+    Ok(out)
+}
+
+pub(crate) fn decode_mag_frame(raw: &[u8]) -> Result<crate::mag::viz::MagFrame, String> {
+    let mut cur = BinCursor::new(raw);
+    if cur.take(4)? != MAG_FRAME_BIN_MAGIC {
+        return Err("invalid binary mag frame magic".into());
+    }
+    let ver = cur.u32()?;
+    if ver != 1 && ver != MAG_FRAME_BIN_VERSION {
+        return Err(format!("unsupported binary mag frame version {ver}"));
+    }
+    let mut mf = crate::mag::viz::MagFrame {
+        t: cur.f64()?,
+        freq: cur.opt_f64()?,
+        potential: cur.f32_vec()?,
+        potential_im: cur.f32_vec()?,
+        bx: cur.f32_vec()?,
+        by: cur.f32_vec()?,
+        bx_im: cur.f32_vec()?,
+        by_im: cur.f32_vec()?,
+        b_mag: cur.f32_vec()?,
+        hx: cur.f32_vec()?,
+        hy: cur.f32_vec()?,
+        hx_im: cur.f32_vec()?,
+        hy_im: cur.f32_vec()?,
+        j_mag: cur.f32_vec()?,
+        loss_density: cur.f32_vec()?,
+        energy_density: cur.f32_vec()?,
+        rotor_angle: cur.f64()?,
+        translation: cur.f64()?,
+        ..Default::default()
+    };
+    if ver >= 2 {
+        mf.j_signed = cur.f32_vec()?;
+        mf.j_signed_im = cur.f32_vec()?;
+        mf.demag_margin_pct = cur.f32_vec()?;
+    }
+    Ok(mf)
+}
+
+pub(crate) fn encode_mag3d_frame(mf: &crate::mag::viz::Mag3dFrame) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(128 + mf.bx.q.len() * 16);
+    out.extend_from_slice(MAG3D_FRAME_BIN_MAGIC);
+    put_u32(&mut out, MAG3D_FRAME_BIN_VERSION);
+    put_f64(&mut out, mf.t);
+    put_opt_f64(&mut out, mf.freq);
+    put_qfield(&mut out, &mf.phi, "mag3d phi")?;
+    put_qfield(&mut out, &mf.bx, "mag3d bx")?;
+    put_qfield(&mut out, &mf.by, "mag3d by")?;
+    put_qfield(&mut out, &mf.bz, "mag3d bz")?;
+    put_qfield(&mut out, &mf.bx_im, "mag3d bx_im")?;
+    put_qfield(&mut out, &mf.by_im, "mag3d by_im")?;
+    put_qfield(&mut out, &mf.bz_im, "mag3d bz_im")?;
+    put_qfield(&mut out, &mf.b_mag, "mag3d b_mag")?;
+    put_qfield(&mut out, &mf.hx, "mag3d hx")?;
+    put_qfield(&mut out, &mf.hy, "mag3d hy")?;
+    put_qfield(&mut out, &mf.hz, "mag3d hz")?;
+    put_qfield(&mut out, &mf.h_mag, "mag3d h_mag")?;
+    put_qfield(&mut out, &mf.energy_density, "mag3d energy_density")?;
+    put_qfield(&mut out, &mf.j_mag, "mag3d j_mag")?;
+    put_qfield(&mut out, &mf.loss_density, "mag3d loss_density")?;
+    Ok(out)
+}
+
+pub(crate) fn decode_mag3d_frame(raw: &[u8]) -> Result<crate::mag::viz::Mag3dFrame, String> {
+    let mut cur = BinCursor::new(raw);
+    if cur.take(4)? != MAG3D_FRAME_BIN_MAGIC {
+        return Err("invalid binary mag3d frame magic".into());
+    }
+    let ver = cur.u32()?;
+    if ver != MAG3D_FRAME_BIN_VERSION {
+        return Err(format!("unsupported binary mag3d frame version {ver}"));
+    }
+    Ok(crate::mag::viz::Mag3dFrame {
+        t: cur.f64()?,
+        freq: cur.opt_f64()?,
+        phi: cur.qfield()?,
+        bx: cur.qfield()?,
+        by: cur.qfield()?,
+        bz: cur.qfield()?,
+        bx_im: cur.qfield()?,
+        by_im: cur.qfield()?,
+        bz_im: cur.qfield()?,
+        b_mag: cur.qfield()?,
+        hx: cur.qfield()?,
+        hy: cur.qfield()?,
+        hz: cur.qfield()?,
+        h_mag: cur.qfield()?,
+        energy_density: cur.qfield()?,
+        j_mag: cur.qfield()?,
+        loss_density: cur.qfield()?,
+    })
 }
 
 // ===========================================================================
@@ -1249,9 +1526,25 @@ impl InMemoryStore {
 
     /// Appends one 3D [`Snapshot`] and increments `generation`.
     pub fn push_frame(&mut self, snap: Snapshot) {
+        self.push_frame_arc(Arc::new(snap));
+    }
+
+    /// Appends a shared `Arc<Snapshot>` without cloning and increments `generation`.
+    pub fn push_frame_arc(&mut self, snap: Arc<Snapshot>) {
         self.stats.record_frame(&snap);
-        self.frames.push(Arc::new(snap));
+        self.frames.push(snap);
         self.key = self.key.next_generation();
+    }
+
+    /// Consumes this in-memory store into owned `(time, channels, frames)` without copying frames
+    /// when their `Arc` references are uniquely held.
+    pub fn into_parts(self) -> (Vec<f64>, Vec<Vec<f64>>, Vec<Snapshot>) {
+        let frames = self
+            .frames
+            .into_iter()
+            .map(|a| Arc::try_unwrap(a).unwrap_or_else(|shared| (*shared).clone()))
+            .collect();
+        (self.time, self.channels, frames)
     }
 
     /// Appends one opaque binary temporal frame for `(section_id, domain_idx)`.
@@ -1409,6 +1702,10 @@ impl ResultStore for InMemoryStore {
         frames.get(idx).map(Arc::clone).ok_or_else(|| {
             format!("domain frame index {idx} out of bounds for '{section_id}[{domain_idx}]' (len {})", frames.len())
         })
+    }
+
+    fn domain_frame_keys(&self) -> Vec<(String, usize)> {
+        self.domain_frames.keys().cloned().collect()
     }
 }
 
@@ -2039,6 +2336,10 @@ impl ResultStore for FileBackedStore {
         Ok(Arc::from(bytes.into_boxed_slice()))
     }
 
+    fn domain_frame_keys(&self) -> Vec<(String, usize)> {
+        self.domain_indices.keys().cloned().collect()
+    }
+
     fn backing_path(&self) -> Option<&Path> {
         Some(&self.path)
     }
@@ -2192,6 +2493,224 @@ pub fn write_store_into_hdf5<W: Write + Seek>(
     if let Some(s) = soil_kf_stream {
         s.finish(w)?;
     }
+    let mut domain_descs = Vec::new();
+    for (seq, (section_id, domain_idx)) in store.domain_frame_keys().into_iter().enumerate() {
+        let n_df = store.domain_frame_len(&section_id, domain_idx);
+        if n_df == 0 {
+            continue;
+        }
+        let ds_key = format!("dom_{seq:04}");
+        w.ensure_group(&format!("{pfx}/domain_frames/{ds_key}"))?;
+        let mut ds_blob = ResizableChunkStream::new(
+            &format!("{pfx}/domain_frames/{ds_key}/blob"),
+            DType::U8,
+            &[],
+            Some(DEFAULT_FRAME_BLOB_CHUNK_BYTES),
+            DEFAULT_STREAM_DEFLATE_LEVEL,
+            vec![],
+        )?;
+        let mut offs = Vec::with_capacity(n_df + 1);
+        offs.push(0u64);
+        let mut pos = 0u64;
+        for fi in 0..n_df {
+            let bytes = store.domain_frame_bytes(&section_id, domain_idx, fi)?;
+            ds_blob.push_rows(w, &bytes)?;
+            pos += bytes.len() as u64;
+            offs.push(pos);
+        }
+        ds_blob.finish(w)?;
+        let off_bytes: Vec<u8> = offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        w.write_dataset_auto(
+            &format!("{pfx}/domain_frames/{ds_key}/offsets"),
+            DType::U64,
+            &[offs.len() as u64],
+            &off_bytes,
+            &[],
+        )?;
+        domain_descs.push(DomainFrameDesc { section_id, domain_idx, ds_key, n_frames: n_df });
+    }
+    w.write_dataset_auto(
+        &format!("{pfx}/format_version"),
+        DType::U32,
+        &[],
+        &RESULT_STORE_FORMAT_VERSION.to_le_bytes(),
+        &[],
+    )?;
+    let meta = StoreMeta {
+        format_version: RESULT_STORE_FORMAT_VERSION,
+        stats,
+        n_channels,
+        domain_frames: domain_descs,
+        soil_keyframes,
+    };
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|e| format!("serialize store meta: {e}"))?;
+    w.write_dataset_auto(&format!("{pfx}/meta_json"), DType::U8, &[meta_bytes.len() as u64], &meta_bytes, &[])
+}
+
+/// Streams a [`crate::run::CaseResult`]'s 3D snapshots (either from an attached [`ResultStore`] or
+/// directly from in-memory `CaseResult::frames` without cloning) into HDF5 group `prefix`,
+/// hard-linking already-written `time` and `channels` datasets to avoid duplication.
+///
+/// Marks the group attribute `paged = 1` when `r` was already backed by a [`ResultStore`], or
+/// `paged = 0` for in-memory results (allowing [`crate::io::hdf5::load_ompr_hdf5_paged`] to
+/// materialize small results into `CaseResult::frames` while keeping large/spilled archives paged).
+pub(crate) fn write_case_store_into_hdf5<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    prefix: &str,
+    r: &crate::run::CaseResult,
+    linked_time_addr: Option<u64>,
+    linked_channel_addrs: &HashMap<usize, u64>,
+) -> Result<(), String> {
+    let pfx = prefix.trim_end_matches('/');
+    if let Some(store) = &r.store
+        && r.frames.is_empty()
+    {
+        write_store_into_hdf5(w, pfx, store.as_ref(), linked_time_addr, linked_channel_addrs)?;
+        w.set_group_attr(pfx, "paged", AttrValue::U32(1))?;
+        return Ok(());
+    }
+    if r.frames.is_empty() {
+        return Ok(());
+    }
+
+    w.ensure_group(pfx)?;
+    w.ensure_group(&format!("{pfx}/channels"))?;
+    w.ensure_group(&format!("{pfx}/frames"))?;
+    w.set_group_attr(pfx, "paged", AttrValue::U32(0))?;
+
+    let n_samples = r.time.len();
+    let n_channels = r.data.len();
+    let chunk = DEFAULT_CHANNEL_CHUNK_ELEMS;
+
+    if let Some(addr) = linked_time_addr {
+        w.link_dataset(&format!("{pfx}/time"), addr)?;
+    } else {
+        let mut ts = ResizableChunkStream::new(
+            &format!("{pfx}/time"),
+            DType::F64,
+            &[],
+            Some(chunk),
+            DEFAULT_STREAM_DEFLATE_LEVEL,
+            vec![],
+        )?;
+        for start in (0..n_samples).step_by(chunk) {
+            let end = (start + chunk).min(n_samples);
+            let bytes: Vec<u8> = r.time[start..end].iter().flat_map(|v| v.to_le_bytes()).collect();
+            ts.push_rows(w, &bytes)?;
+        }
+        ts.finish(w)?;
+    }
+    for k in 0..n_channels {
+        let cpath = format!("{pfx}/channels/c{k:04}");
+        if let Some(&addr) = linked_channel_addrs.get(&k) {
+            w.link_dataset(&cpath, addr)?;
+        } else {
+            let mut cs = ResizableChunkStream::new(
+                &cpath,
+                DType::F64,
+                &[],
+                Some(chunk),
+                DEFAULT_STREAM_DEFLATE_LEVEL,
+                vec![("index".into(), AttrValue::U64(k as u64))],
+            )?;
+            let col = &r.data[k];
+            for start in (0..col.len()).step_by(chunk) {
+                let end = (start + chunk).min(col.len());
+                let bytes: Vec<u8> = col[start..end].iter().flat_map(|v| v.to_le_bytes()).collect();
+                cs.push_rows(w, &bytes)?;
+            }
+            cs.finish(w)?;
+        }
+    }
+
+    let mut stats = StoreStats {
+        n_samples,
+        n_channels,
+        t_min: r.time.iter().copied().filter(|v| v.is_finite()).fold(f64::INFINITY, f64::min),
+        t_max: r.time.iter().copied().filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max),
+        estimated_ram_bytes: ((n_samples.saturating_mul(1 + n_channels)) * std::mem::size_of::<f64>()) as u64,
+        ..Default::default()
+    };
+    if !stats.t_min.is_finite() {
+        stats.t_min = 0.0;
+    }
+    if !stats.t_max.is_finite() {
+        stats.t_max = 0.0;
+    }
+    stats.channel_stats = r
+        .data
+        .iter()
+        .map(|col| {
+            let mut cs = ChannelSummary::default();
+            for &v in col {
+                cs.push(v);
+            }
+            cs
+        })
+        .collect();
+
+    let n_frames = r.frames.len();
+    let mut ft = ResizableChunkStream::new(
+        &format!("{pfx}/frames/t"),
+        DType::F64,
+        &[],
+        Some(4096),
+        DEFAULT_STREAM_DEFLATE_LEVEL,
+        vec![],
+    )?;
+    let mut fb = ResizableChunkStream::new(
+        &format!("{pfx}/frames/blob"),
+        DType::U8,
+        &[],
+        Some(DEFAULT_FRAME_BLOB_CHUNK_BYTES),
+        DEFAULT_STREAM_DEFLATE_LEVEL,
+        vec![],
+    )?;
+    let mut frame_offsets = Vec::with_capacity(n_frames + 1);
+    frame_offsets.push(0u64);
+    let mut blob_pos = 0u64;
+    let mut soil_acc = SoilAccum::default();
+    let mut soil_kf_stream: Option<ResizableChunkStream> = None;
+    let mut soil_kf_pos = 0u64;
+    let mut soil_keyframes = Vec::new();
+
+    for (fi, snap) in r.frames.iter().enumerate() {
+        stats.record_frame(snap);
+        let enc = encode_snapshot(snap)?;
+        ft.push_rows(w, &snap.t.to_le_bytes())?;
+        fb.push_rows(w, &enc)?;
+        blob_pos += enc.len() as u64;
+        frame_offsets.push(blob_pos);
+        if stats.has_soil {
+            soil_acc.apply(&snap.soil);
+            if soil_keyframes.is_empty() || fi.is_multiple_of(SOIL_KEYFRAME_STRIDE) {
+                let s = match soil_kf_stream.as_mut() {
+                    Some(s) => s,
+                    None => soil_kf_stream.insert(ResizableChunkStream::new(
+                        &format!("{pfx}/frames/soil_kf_blob"),
+                        DType::U8,
+                        &[],
+                        Some(DEFAULT_FRAME_BLOB_CHUNK_BYTES),
+                        DEFAULT_STREAM_DEFLATE_LEVEL,
+                        vec![],
+                    )?),
+                };
+                let mut kf_bytes = Vec::new();
+                encode_soil_tiles_into(&mut kf_bytes, &soil_acc.snapshot_tiles())?;
+                let start = soil_kf_pos;
+                s.push_rows(w, &kf_bytes)?;
+                soil_kf_pos += kf_bytes.len() as u64;
+                soil_keyframes.push(SoilKeyframeEntry { frame_idx: fi, byte_start: start, byte_end: soil_kf_pos });
+            }
+        }
+    }
+    ft.finish(w)?;
+    fb.finish(w)?;
+    let off_bytes: Vec<u8> = frame_offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+    w.write_dataset_auto(&format!("{pfx}/frames/offsets"), DType::U64, &[frame_offsets.len() as u64], &off_bytes, &[])?;
+    if let Some(s) = soil_kf_stream {
+        s.finish(w)?;
+    }
     w.write_dataset_auto(
         &format!("{pfx}/format_version"),
         DType::U32,
@@ -2208,6 +2727,47 @@ pub fn write_store_into_hdf5<W: Write + Seek>(
     };
     let meta_bytes = serde_json::to_vec(&meta).map_err(|e| format!("serialize store meta: {e}"))?;
     w.write_dataset_auto(&format!("{pfx}/meta_json"), DType::U8, &[meta_bytes.len() as u64], &meta_bytes, &[])
+}
+
+/// Reads the [`StoreStats`] header of an embedded HDF5 result store without loading frame payloads.
+pub(crate) fn read_store_stats<S: Hdf5Source>(
+    reader: &Hdf5RandomAccessReader<S>,
+    prefix: &str,
+) -> Result<StoreStats, String> {
+    let pfx = prefix.trim_end_matches('/');
+    let meta_bytes = reader.read_u8_vec(&format!("{pfx}/meta_json"))?;
+    let meta: StoreMeta = serde_json::from_slice(&meta_bytes).map_err(|e| format!("parse {pfx}/meta_json: {e}"))?;
+    Ok(meta.stats)
+}
+
+/// Decodes all binary snapshots from an embedded HDF5 result store at `prefix`.
+pub(crate) fn read_frames_from_store_hdf5<S: Hdf5Source>(
+    reader: &Hdf5RandomAccessReader<S>,
+    prefix: &str,
+) -> Result<Vec<Snapshot>, String> {
+    let pfx = prefix.trim_end_matches('/');
+    let off_path = format!("{pfx}/frames/offsets");
+    let blob_path = format!("{pfx}/frames/blob");
+    if !reader.exists(&off_path) || !reader.exists(&blob_path) {
+        return Ok(Vec::new());
+    }
+    let offsets = reader.read_u64_vec(&off_path)?;
+    let n_frames = offsets.len().saturating_sub(1);
+    if n_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let blob_idx = reader.index_dataset(&blob_path)?;
+    let mut frames = Vec::with_capacity(n_frames);
+    for fi in 0..n_frames {
+        let start = usize::try_from(offsets[fi]).map_err(|_| "frame offset overflow")?;
+        let end = usize::try_from(offsets[fi + 1]).map_err(|_| "frame offset overflow")?;
+        if start > end {
+            return Err(format!("corrupted frame offset table at frame {fi}"));
+        }
+        let raw = reader.read_u8_slice(&blob_idx, start..end)?;
+        frames.push(decode_snapshot(&raw)?);
+    }
+    Ok(frames)
 }
 
 macro_rules! delegate_any_store {
@@ -2262,9 +2822,20 @@ impl ResultStore for AnyResultStore {
     fn domain_frame_bytes(&self, section_id: &str, domain_idx: usize, idx: usize) -> Result<Arc<[u8]>, String> {
         delegate_any_store!(self, domain_frame_bytes, section_id, domain_idx, idx)
     }
+    fn domain_frame_keys(&self) -> Vec<(String, usize)> {
+        delegate_any_store!(self, domain_frame_keys)
+    }
     fn backing_path(&self) -> Option<&Path> {
         delegate_any_store!(self, backing_path)
     }
+}
+
+/// Output of [`SpillingResultSink::finalize_for_case`]: either zero-copy in-memory vectors
+/// (when the run stayed within the RAM budget) or a temporary chunked HDF5 [`FileBackedStore`]
+/// (when the sink streamed to disk mid-run).
+pub enum FinalizedSink {
+    InMemory { time: Vec<f64>, channels: Vec<Vec<f64>>, frames: Vec<Snapshot> },
+    Spilled(Arc<dyn ResultStore>),
 }
 
 enum SinkMode {
@@ -2277,6 +2848,7 @@ enum SinkMode {
 pub struct SpillingResultSink {
     mode: SinkMode,
     spill_threshold_bytes: u64,
+    external_ram_bytes: u64,
     cache_budget_bytes: usize,
     spill_dir: Option<PathBuf>,
     target_path: Option<PathBuf>,
@@ -2284,7 +2856,7 @@ pub struct SpillingResultSink {
 }
 
 impl SpillingResultSink {
-    /// Creates a sink using `OMP_RESULT_SPILL_MB` and `OMP_RESULT_CACHE_MB` defaults.
+    /// Creates a sink using `OMP_RESULT_SPILL_MB` (or automatic RAM-adaptive default) and `OMP_RESULT_CACHE_MB`.
     pub fn new(n_channels: usize) -> Self {
         Self::with_config(n_channels, spill_threshold_bytes(), cache_budget_bytes(), None)
     }
@@ -2299,6 +2871,7 @@ impl SpillingResultSink {
         Self {
             mode: SinkMode::InMemory(InMemoryStore::new(n_channels)),
             spill_threshold_bytes,
+            external_ram_bytes: 0,
             cache_budget_bytes,
             spill_dir,
             target_path: None,
@@ -2318,11 +2891,56 @@ impl SpillingResultSink {
         matches!(self.mode, SinkMode::Spilled(_))
     }
 
+    /// Configured RAM threshold in bytes (`u64::MAX` when spilling is disabled).
+    pub fn threshold_bytes(&self) -> u64 {
+        self.spill_threshold_bytes
+    }
+
+    /// Number of scalar time samples pushed so far.
+    pub fn sample_count(&self) -> usize {
+        match &self.mode {
+            SinkMode::InMemory(mem) => mem.stats.n_samples,
+            SinkMode::Spilled(writer) => writer.stats.n_samples,
+        }
+    }
+
+    /// Number of 3D snapshots pushed so far.
+    pub fn frame_count(&self) -> usize {
+        match &self.mode {
+            SinkMode::InMemory(mem) => mem.stats.n_frames,
+            SinkMode::Spilled(writer) => writer.stats.n_frames,
+        }
+    }
+
+    /// Accounts for memory accumulated in companion domain buffers (e.g. `flow_frames`, CFD/SPH,
+    /// magnetics frames) and triggers spilling if total live footprint exceeds the threshold.
+    pub fn add_external_bytes(&mut self, bytes: u64) -> Result<(), String> {
+        self.external_ram_bytes = self.external_ram_bytes.saturating_add(bytes);
+        self.maybe_spill()
+    }
+
+    /// Appends a shared `Arc<Snapshot>` without cloning when in-memory, spilling mid-stream if
+    /// the configured RAM budget is exceeded.
+    pub fn push_frame_arc(&mut self, snap: Arc<Snapshot>) -> Result<(), String> {
+        match &mut self.mode {
+            SinkMode::InMemory(mem) => {
+                mem.push_frame_arc(snap);
+                self.maybe_spill()?;
+            }
+            SinkMode::Spilled(writer) => writer.push_frame(&snap)?,
+        }
+        Ok(())
+    }
+
     fn maybe_spill(&mut self) -> Result<(), String> {
+        if self.spill_threshold_bytes == u64::MAX {
+            return Ok(());
+        }
         let SinkMode::InMemory(mem) = &self.mode else {
             return Ok(());
         };
-        if mem.stats.estimated_ram_bytes <= self.spill_threshold_bytes {
+        let total_est = mem.stats.estimated_ram_bytes.saturating_add(self.external_ram_bytes);
+        if total_est <= self.spill_threshold_bytes {
             return Ok(());
         }
         let spill_path = self.target_path.clone().unwrap_or_else(|| next_temp_spill_path(self.spill_dir.as_deref()));
@@ -2360,6 +2978,21 @@ impl SpillingResultSink {
             SinkMode::Spilled(writer) => {
                 let store = writer.finish_and_open(self.cache_budget_bytes, self.remove_on_drop)?;
                 Ok(AnyResultStore::FileBacked(store))
+            }
+        }
+    }
+
+    /// Finalizes the sink for [`crate::run::CaseResult`]: moves in-memory arrays zero-copy when
+    /// unspilled, or returns the opened temp [`FileBackedStore`] when spilled mid-run.
+    pub fn finalize_for_case(self) -> Result<FinalizedSink, String> {
+        match self.mode {
+            SinkMode::InMemory(mem) => {
+                let (time, channels, frames) = mem.into_parts();
+                Ok(FinalizedSink::InMemory { time, channels, frames })
+            }
+            SinkMode::Spilled(writer) => {
+                let store = writer.finish_and_open(self.cache_budget_bytes, self.remove_on_drop)?;
+                Ok(FinalizedSink::Spilled(Arc::new(store)))
             }
         }
     }
@@ -2699,18 +3332,24 @@ impl crate::run::CaseResult {
     }
 
     /// Spills in-memory `time`, `data`, and `frames` to a temporary chunked HDF5 [`FileBackedStore`]
-    /// when `OMP_RESULT_SPILL_MB` is explicitly set and the estimated footprint exceeds the threshold.
+    /// when the estimated footprint exceeds [`effective_spill_threshold_bytes`] (enabled by default
+    /// at `min(2 GiB, max(512 MiB, 25% of free RAM))`, overridable or disabled via `OMP_RESULT_SPILL_MB`).
     pub fn maybe_spill_from_env(&mut self) -> Result<bool, String> {
-        if self.store.is_some() || std::env::var(SPILL_THRESHOLD_ENV).is_err() {
+        if self.store.is_some() {
             return Ok(false);
         }
-        let threshold = spill_threshold_bytes();
+        let Some(threshold) = effective_spill_threshold_bytes() else {
+            return Ok(false);
+        };
         let mut approx = (self.time.len() * std::mem::size_of::<f64>()) as u64;
         for ch in &self.data {
             approx = approx.saturating_add((ch.len() * std::mem::size_of::<f64>()) as u64);
         }
         for snap in &self.frames {
             approx = approx.saturating_add(StoreStats::approx_snapshot_bytes(snap));
+        }
+        for ff in &self.flow_frames {
+            approx = approx.saturating_add(approx_flow_frame_bytes(ff));
         }
         if approx <= threshold {
             return Ok(false);
@@ -3094,5 +3733,95 @@ mod tests {
         let got_aero = lazy_secs.get::<DummyAeroSection>().unwrap().unwrap();
         assert_eq!(*got_aero, expected_aero);
         assert!(lazy_secs.is_loaded(DummyAeroSection::SECTION_KEY));
+    }
+
+    #[test]
+    fn auto_spill_threshold_clamps_to_512m_to_2g_range() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(auto_spill_threshold_bytes_for(512 * MIB), 512 * MIB);
+        assert_eq!(auto_spill_threshold_bytes_for(2 * GIB), 512 * MIB);
+        assert_eq!(auto_spill_threshold_bytes_for(4 * GIB), 1 * GIB);
+        assert_eq!(auto_spill_threshold_bytes_for(6 * GIB), 1536 * MIB);
+        assert_eq!(auto_spill_threshold_bytes_for(8 * GIB), 2 * GIB);
+        assert_eq!(auto_spill_threshold_bytes_for(64 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn binary_domain_frame_codecs_roundtrip_bit_exact() {
+        let ff = crate::gas::viz::FlowFrame {
+            t: 0.125,
+            pipes: vec![vec![1e5, 300.0, 12.5, 1.18, 347.0]],
+            pipe_x: vec![vec![0.79, 0.21]],
+            vols: vec![[1.2e5, 350.0, 1.2, 1.0, 500.0]],
+            vol_x: vec![vec![0.75, 0.25]],
+            flows: vec![[0.05, 0.8, 1.1]],
+            cyls: vec![[1.0, 0.02, 0.008, 0.0, 0.5, 1e4, 180.0]],
+            rotors: vec![[0.5; 10]],
+            shafts: vec![3.14],
+            mics: vec![-0.02],
+            ecus: vec![vec![2500.0, f32::NAN, 14.7]],
+            sparks: vec![[15.0, 2.0, 0.01, 1.0]],
+        };
+        let ff_dec = decode_flow_frame(&encode_flow_frame(&ff).unwrap()).unwrap();
+        assert_eq!(ff_dec.t.to_bits(), ff.t.to_bits());
+        assert_eq!(ff_dec.pipes, ff.pipes);
+        assert_eq!(ff_dec.vols, ff.vols);
+        assert_eq!(ff_dec.rotors, ff.rotors);
+        assert!(ff_dec.ecus[0][1].is_nan());
+        assert_eq!(ff_dec.ecus[0][0], 2500.0);
+        assert_eq!(ff_dec.sparks, ff.sparks);
+
+        let mf = crate::mag::viz::MagFrame {
+            t: 0.02,
+            freq: Some(50.0),
+            potential: vec![0.1, -0.2],
+            potential_im: vec![0.05, 0.01],
+            bx: vec![1.2, 0.8],
+            by: vec![-0.4, 0.3],
+            bx_im: vec![0.01, 0.02],
+            by_im: vec![-0.01, 0.03],
+            b_mag: vec![1.26, 0.85],
+            hx: vec![1000.0, 500.0],
+            hy: vec![-200.0, 150.0],
+            hx_im: vec![10.0, 5.0],
+            hy_im: vec![-2.0, 1.0],
+            j_mag: vec![1e6, 2e6],
+            j_signed: vec![1e6, -2e6],
+            j_signed_im: vec![0.1e6, -0.2e6],
+            loss_density: vec![500.0, 800.0],
+            energy_density: vec![600.0, 200.0],
+            demag_margin_pct: vec![100.0, 42.5],
+            rotor_angle: 0.785,
+            translation: 0.005,
+        };
+        let mf_dec = decode_mag_frame(&encode_mag_frame(&mf).unwrap()).unwrap();
+        assert_eq!(mf_dec.t.to_bits(), mf.t.to_bits());
+        assert_eq!(mf_dec.freq, mf.freq);
+        assert_eq!(mf_dec.bx, mf.bx);
+        assert_eq!(mf_dec.j_signed, mf.j_signed);
+        assert_eq!(mf_dec.j_signed_im, mf.j_signed_im);
+        assert_eq!(mf_dec.energy_density, mf.energy_density);
+        assert_eq!(mf_dec.demag_margin_pct, mf.demag_margin_pct);
+        assert_eq!(mf_dec.rotor_angle.to_bits(), mf.rotor_angle.to_bits());
+        assert_eq!(mf_dec.translation.to_bits(), mf.translation.to_bits());
+
+        let m3 = crate::mag::viz::Mag3dFrame::from_slices(
+            0.05,
+            None,
+            &[0.1, 0.2],
+            &[0.5, 1.0],
+            &[0.0, -0.5],
+            &[0.2, 0.3],
+            &[1e4, 2e4],
+            &[10.0, 20.0],
+        )
+        .with_h_and_energy(&[400.0, 800.0], &[0.0, -400.0], &[160.0, 240.0], &[]);
+        let m3_dec = decode_mag3d_frame(&encode_mag3d_frame(&m3).unwrap()).unwrap();
+        assert_eq!(m3_dec.t.to_bits(), m3.t.to_bits());
+        assert_eq!(m3_dec.bx.lo, m3.bx.lo);
+        assert_eq!(m3_dec.bx.hi, m3.bx.hi);
+        assert_eq!(m3_dec.bx.q, m3.bx.q);
+        assert_eq!(m3_dec.energy_density.q, m3.energy_density.q);
     }
 }

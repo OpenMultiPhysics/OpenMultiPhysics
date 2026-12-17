@@ -33,15 +33,19 @@
 //!    [`crate::psychoacoustics::sharpness`], [`crate::psychoacoustics::roughness`], and
 //!    [`crate::psychoacoustics::analyze_tonality`].
 
-use super::involute::MeshCycleResult;
+use super::involute::{InvoluteGearPair, MeshCycleResult, MicroGeometry, solve_mesh_cycle};
 use crate::acoustics1d::special::piston_impedance;
+use crate::model::{Component, Project};
+use crate::params::P;
 use crate::psychoacoustics::{
     FieldType, LoudnessResult, OrderTrackingResult, TonalityResult, Weighting, analyze_tonality, order_tracking,
     pa_to_db_spl, roughness, sharpness, weighting_db, zwicker_loudness,
 };
+use crate::result::{Curve, CurveDomain};
+use crate::run::CaseResult;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// One structural vibration mode of the electric-drive / gearbox housing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -319,4 +323,554 @@ pub fn compute_edrive_nvh_campbell(
         roughness_asper,
         tonality,
     })
+}
+
+/// Optional user overrides for gear NVH evaluation from a project or standalone parameters.
+#[derive(Clone, Debug, Default)]
+pub struct GearNvhOverrides {
+    pub z1: Option<u32>,
+    pub z2: Option<u32>,
+    pub module_n_m: Option<f64>,
+    pub pressure_angle_deg: Option<f64>,
+    pub helix_angle_deg: Option<f64>,
+    pub face_width_m: Option<f64>,
+    pub pinion_rpm: Option<f64>,
+    pub torque_nm: Option<f64>,
+    pub rpm_start: Option<f64>,
+    pub rpm_end: Option<f64>,
+    pub micro: Option<MicroGeometry>,
+    pub housing: Option<EdriveHousingAcousticModel>,
+}
+
+/// Static transmission error, mesh stiffness ripple, GMF harmonics, and radiated whine summary
+/// for one gear mesh stage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GearNvhPairSummary {
+    pub comp: String,
+    pub kind: String,
+    pub z1: u32,
+    pub z2: u32,
+    pub module_n_m: f64,
+    pub pressure_angle_deg: f64,
+    pub helix_angle_deg: f64,
+    pub face_width_m: f64,
+    pub pinion_rpm: f64,
+    pub torque_nm: f64,
+    pub contact_ratio_alpha: f64,
+    pub contact_ratio_beta: f64,
+    pub contact_ratio_total: f64,
+    pub mean_stiffness_n_per_m: f64,
+    pub stiffness_ripple_pct: f64,
+    pub c_gamma_n_per_m2: f64,
+    pub mean_ste_m: f64,
+    pub ppte_m: f64,
+    pub k_h_beta: f64,
+    pub gmf_1x_hz: f64,
+    pub gmf_2x_hz: f64,
+    pub gmf_3x_hz: f64,
+    pub ste_harmonics_m: Vec<f64>,
+    pub mesh_force_harmonics_n: Vec<f64>,
+    pub whine_spl_dba_1x: f64,
+    pub whine_spl_dba_2x: f64,
+    pub whine_spl_dba_3x: f64,
+    pub overall_whine_spl_dba: f64,
+    pub campbell_peak_spl_dba: f64,
+    pub campbell_peak_rpm: f64,
+    pub rpm_axis: Vec<f64>,
+    pub overall_spl_dba_curve: Vec<f64>,
+    pub order_1x_spl_dba: Vec<f64>,
+    pub order_2x_spl_dba: Vec<f64>,
+    pub order_3x_spl_dba: Vec<f64>,
+    pub phase_frac: Vec<f64>,
+    pub ste_m: Vec<f64>,
+    pub stiffness_n_per_m: Vec<f64>,
+}
+
+/// Aggregated gear NVH evaluation across all detected gear stages of a simulation case.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GearNvhCaseReport {
+    pub pairs: Vec<GearNvhPairSummary>,
+}
+
+/// Evaluates loaded STE, mesh stiffness ripple, GMF 1x/2x/3x dynamic excitation forces, and
+/// housing-radiated whine SPL + analytical Campbell speed sweep for a single [`InvoluteGearPair`].
+pub fn evaluate_gear_nvh_pair(
+    pair: &InvoluteGearPair,
+    comp: &str,
+    kind: &str,
+    pinion_rpm: f64,
+    torque_nm: f64,
+    housing: &EdriveHousingAcousticModel,
+    rpm_range: Option<(f64, f64)>,
+) -> Result<GearNvhPairSummary, String> {
+    let rpm = pinion_rpm.abs().max(1.0);
+    let torque = torque_nm.abs().max(1e-3);
+    let mesh = solve_mesh_cycle(pair, torque, 64, 21)?;
+
+    let k_min = mesh.stiffness_n_per_m.iter().copied().fold(f64::INFINITY, f64::min);
+    let k_max = mesh.stiffness_n_per_m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let stiffness_ripple_pct =
+        if mesh.mean_stiffness_n_per_m > 0.0 { 100.0 * (k_max - k_min).max(0.0) / mesh.mean_stiffness_n_per_m } else { 0.0 };
+
+    let exc = gear_mesh_order_excitations(&mesh, pair.z1, 3);
+    let gmf_1x_hz = pair.z1 as f64 * rpm / 60.0;
+    let gmf_2x_hz = 2.0 * gmf_1x_hz;
+    let gmf_3x_hz = 3.0 * gmf_1x_hz;
+
+    let mut whine_h = [-120.0_f64; 3];
+    let mut p_sq_a_sum = 0.0_f64;
+    for (idx, e) in exc.iter().enumerate().take(3) {
+        let f = e.order * rpm / 60.0;
+        let (_, p_rms, spl_a) = housing.radiate_tone(f, e.force_amplitude_n);
+        whine_h[idx] = spl_a;
+        let p_a = p_rms * 10.0_f64.powf(weighting_db(f, Weighting::A) / 20.0);
+        p_sq_a_sum += p_a * p_a;
+    }
+    let overall_whine_spl_dba = pa_to_db_spl(p_sq_a_sum.sqrt());
+
+    let (r_lo, r_hi) = match rpm_range {
+        Some((a, b)) if a >= 0.0 && b > a => (a, b),
+        _ => ((0.25 * rpm).max(100.0), (2.0 * rpm).max(rpm + 500.0)),
+    };
+    let n_rpm = 41usize;
+    let mut rpm_axis = Vec::with_capacity(n_rpm);
+    let mut overall_spl_dba_curve = Vec::with_capacity(n_rpm);
+    let mut order_1x_spl_dba = Vec::with_capacity(n_rpm);
+    let mut order_2x_spl_dba = Vec::with_capacity(n_rpm);
+    let mut order_3x_spl_dba = Vec::with_capacity(n_rpm);
+    let mut campbell_peak_spl_dba = -120.0_f64;
+    let mut campbell_peak_rpm = r_lo;
+
+    for ir in 0..n_rpm {
+        let r = r_lo + (r_hi - r_lo) * (ir as f64) / ((n_rpm - 1) as f64);
+        rpm_axis.push(r);
+        let mut p2 = 0.0;
+        let mut spls = [-120.0_f64; 3];
+        for (io, e) in exc.iter().enumerate().take(3) {
+            let f = e.order * r / 60.0;
+            let (_, p_rms, spl_a) = housing.radiate_tone(f, e.force_amplitude_n);
+            spls[io] = spl_a;
+            let p_a = p_rms * 10.0_f64.powf(weighting_db(f, Weighting::A) / 20.0);
+            p2 += p_a * p_a;
+        }
+        let tot = pa_to_db_spl(p2.sqrt());
+        order_1x_spl_dba.push(spls[0]);
+        order_2x_spl_dba.push(spls[1]);
+        order_3x_spl_dba.push(spls[2]);
+        overall_spl_dba_curve.push(tot);
+        if tot > campbell_peak_spl_dba {
+            campbell_peak_spl_dba = tot;
+            campbell_peak_rpm = r;
+        }
+    }
+
+    let mesh_force_harmonics_n: Vec<f64> = exc.iter().map(|e| e.force_amplitude_n).collect();
+
+    Ok(GearNvhPairSummary {
+        comp: comp.to_string(),
+        kind: kind.to_string(),
+        z1: pair.z1,
+        z2: pair.z2,
+        module_n_m: pair.module_n_m,
+        pressure_angle_deg: pair.pressure_angle_n_rad.to_degrees(),
+        helix_angle_deg: pair.helix_angle_rad.to_degrees(),
+        face_width_m: pair.face_width_m,
+        pinion_rpm: rpm,
+        torque_nm: torque,
+        contact_ratio_alpha: mesh.geom.eps_alpha,
+        contact_ratio_beta: mesh.geom.eps_beta,
+        contact_ratio_total: mesh.geom.eps_gamma,
+        mean_stiffness_n_per_m: mesh.mean_stiffness_n_per_m,
+        stiffness_ripple_pct,
+        c_gamma_n_per_m2: mesh.c_gamma_n_per_m2,
+        mean_ste_m: mesh.mean_ste_m,
+        ppte_m: mesh.ppte_m,
+        k_h_beta: mesh.k_h_beta,
+        gmf_1x_hz,
+        gmf_2x_hz,
+        gmf_3x_hz,
+        ste_harmonics_m: mesh.ste_harmonics_m.iter().take(3).copied().collect(),
+        mesh_force_harmonics_n,
+        whine_spl_dba_1x: whine_h[0],
+        whine_spl_dba_2x: whine_h[1],
+        whine_spl_dba_3x: whine_h[2],
+        overall_whine_spl_dba,
+        campbell_peak_spl_dba,
+        campbell_peak_rpm,
+        rpm_axis,
+        overall_spl_dba_curve,
+        order_1x_spl_dba,
+        order_2x_spl_dba,
+        order_3x_spl_dba,
+        phase_frac: mesh.phase_frac,
+        ste_m: mesh.ste_m,
+        stiffness_n_per_m: mesh.stiffness_n_per_m,
+    })
+}
+
+fn is_gear_component_kind(kind: &str) -> bool {
+    matches!(kind, "gear" | "gearbox" | "elastic_gear" | "gear_3d" | "planetary")
+}
+
+fn channel_steady_magnitude(res: &CaseResult, ch_idx: usize) -> Option<f64> {
+    let vals = res.channel_cow(ch_idx);
+    if vals.is_empty() {
+        return None;
+    }
+    let start = vals.len() / 2;
+    let slice = &vals[start..];
+    let mut sum = 0.0;
+    let mut cnt = 0usize;
+    let mut peak = 0.0_f64;
+    for &v in slice {
+        if v.is_finite() {
+            let a = v.abs();
+            sum += a;
+            peak = peak.max(a);
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    let mean = sum / cnt as f64;
+    Some(if mean > 1e-9 { mean } else { peak })
+}
+
+fn extract_speed_and_torque(project: &Project, comp: &Component, res: &CaseResult) -> (f64, f64) {
+    // Collect names of the gear component itself and any directly connected components (shafts/motors/loads).
+    let mut neighbor_names: Vec<String> = vec![comp.name.to_ascii_lowercase()];
+    for conn in &project.connections {
+        let other_id = if conn.a.comp == comp.id {
+            Some(conn.b.comp)
+        } else if conn.b.comp == comp.id {
+            Some(conn.a.comp)
+        } else {
+            None
+        };
+        if let Some(oid) = other_id
+            && let Some(other) = project.components.iter().find(|c| c.id == oid)
+        {
+            neighbor_names.push(other.name.to_ascii_lowercase());
+        }
+    }
+
+    let mut speed_rpm: Option<f64> = None;
+    let mut torque_nm: Option<f64> = None;
+
+    for pass in 0..2 {
+        for (idx, ch) in res.channels.iter().enumerate() {
+            let cl = ch.comp.to_ascii_lowercase();
+            let nl = ch.name.to_ascii_lowercase();
+            let related = pass == 1 || neighbor_names.iter().any(|n| cl == *n || cl.contains(n));
+            if !related {
+                continue;
+            }
+            if speed_rpm.is_none()
+                && (ch.unit == "rad/s" || ch.unit.eq_ignore_ascii_case("rpm") || nl.contains("speed") || nl.contains("omega"))
+                && let Some(val) = channel_steady_magnitude(res, idx)
+                && val > 1e-6
+            {
+                let rpm = if ch.unit.eq_ignore_ascii_case("rpm") { val } else { val * 60.0 / TAU };
+                if rpm.is_finite() && rpm > 1.0 {
+                    speed_rpm = Some(rpm);
+                }
+            }
+            if torque_nm.is_none()
+                && (ch.unit.contains("N·m") || ch.unit.eq_ignore_ascii_case("nm") || nl.contains("torque"))
+                && let Some(val) = channel_steady_magnitude(res, idx)
+                && val > 1e-6
+            {
+                torque_nm = Some(val);
+            }
+        }
+    }
+
+    (speed_rpm.unwrap_or(1500.0), torque_nm.unwrap_or(100.0))
+}
+
+fn infer_gear_pair_for_component(
+    project: &Project,
+    comp: &Component,
+    res: &CaseResult,
+    overrides: &GearNvhOverrides,
+) -> (InvoluteGearPair, f64, f64) {
+    let p = P { comp, project, case: res.case };
+    let nl = comp.name.to_ascii_lowercase();
+    let default_helix = if nl.contains("helical") || nl.contains("edrive") || nl.contains("ev") { 15.0 } else { 0.0 };
+
+    let (z1_def, z2_def, mod_def, alpha_def, beta_def, width_def) = match comp.kind.as_str() {
+        "gear" | "gearbox" => {
+            let zi = p.int("teeth_in").unwrap_or(0);
+            let zo = p.int("teeth_out").unwrap_or(0);
+            let ratio = p.num("ratio").unwrap_or(-0.5).abs().clamp(0.08, 12.0);
+            let (z1, z2) = if zi >= 6 && zo >= 6 {
+                (zi as u32, zo as u32)
+            } else {
+                let z1 = 20u32;
+                let z2 = ((z1 as f64) / ratio).round().clamp(12.0, 200.0) as u32;
+                (z1, z2)
+            };
+            (z1, z2, 0.003, 20.0, default_helix, 0.025)
+        }
+        "elastic_gear" | "gear_3d" => {
+            let ra = p.num("ra").unwrap_or(0.05).abs().max(0.005);
+            let rb = p.num("rb").unwrap_or(0.10).abs().max(0.005);
+            let ta = p.int("teeth_a").unwrap_or(0);
+            let tb = p.int("teeth_b").unwrap_or(0);
+            let alpha = if comp.kind == "gear_3d" { p.num("alpha").unwrap_or(20.0) } else { 20.0 };
+            let beta = if comp.kind == "gear_3d" { p.num("beta").unwrap_or(0.0) } else { default_helix };
+            let (z1, z2) = if ta >= 6 && tb >= 6 {
+                (ta as u32, tb as u32)
+            } else {
+                let z1 = 20u32;
+                let z2 = ((z1 as f64) * rb / ra).round().clamp(12.0, 200.0) as u32;
+                (z1, z2)
+            };
+            let mn = (2.0 * ra * beta.to_radians().cos() / (z1 as f64)).clamp(0.0005, 0.05);
+            let width = (10.0 * mn).clamp(0.010, 0.12);
+            (z1, z2, mn, alpha, beta, width)
+        }
+        "planetary" => {
+            let zs_in = p.int("teeth_sun").unwrap_or(0);
+            let zr_in = p.int("teeth_ring").unwrap_or(0);
+            let t0 = p.num("t0").unwrap_or(-2.5).abs().clamp(1.5, 8.0);
+            let (z_sun, z_ring) = if zs_in >= 6 && zr_in >= 18 && zr_in > zs_in + 6 {
+                (zs_in as u32, zr_in as u32)
+            } else {
+                let zs = 24u32;
+                let zr = ((zs as f64) * t0).round().clamp(40.0, 180.0) as u32;
+                (zs, zr)
+            };
+            let z_planet = ((z_ring.saturating_sub(z_sun)) / 2).max(12);
+            (z_sun, z_planet, 0.0025, 20.0, default_helix, 0.022)
+        }
+        _ => (20, 40, 0.003, 20.0, 0.0, 0.025),
+    };
+
+    let z1 = overrides.z1.unwrap_or(z1_def).max(6);
+    let z2 = overrides.z2.unwrap_or(z2_def).max(6);
+    let module_n_m = overrides.module_n_m.unwrap_or(mod_def).clamp(0.0003, 0.1);
+    let alpha_deg = overrides.pressure_angle_deg.unwrap_or(alpha_def).clamp(10.0, 35.0);
+    let helix_deg = overrides.helix_angle_deg.unwrap_or(beta_def).clamp(-45.0, 45.0);
+    let face_width_m = overrides.face_width_m.unwrap_or(width_def).max(0.002);
+
+    let mut pair = InvoluteGearPair::helical(z1, z2, module_n_m, helix_deg, face_width_m);
+    pair.pressure_angle_n_rad = alpha_deg.to_radians();
+    if let Some(micro) = overrides.micro {
+        pair.micro = micro;
+    }
+
+    let (rpm_case, torque_case) = extract_speed_and_torque(project, comp, res);
+    let rpm = overrides.pinion_rpm.unwrap_or(rpm_case);
+    let torque = overrides.torque_nm.unwrap_or(torque_case);
+    (pair, rpm, torque)
+}
+
+/// Extracts gear pair parameters, operating speed, and transmitted torque from `gear` / `gearbox` /
+/// `elastic_gear` / `gear_3d` / `planetary` components in `project` + `res` and evaluates STE,
+/// mesh stiffness ripple, GMF 1x/2x/3x harmonics, and housing-radiated whine order metrics.
+pub fn evaluate_gear_nvh_from_case(
+    project: &Project,
+    res: &CaseResult,
+    comp_filter: Option<&str>,
+    overrides: &GearNvhOverrides,
+) -> Result<GearNvhCaseReport, String> {
+    let q = comp_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let housing = overrides.housing.clone().unwrap_or_default();
+    let rpm_range = match (overrides.rpm_start, overrides.rpm_end) {
+        (Some(a), Some(b)) if a >= 0.0 && b > a => Some((a, b)),
+        _ => None,
+    };
+
+    let mut pairs = Vec::new();
+    for comp in &project.components {
+        if !is_gear_component_kind(&comp.kind) {
+            continue;
+        }
+        if let Some(ref f) = q
+            && !comp.name.to_ascii_lowercase().contains(f)
+        {
+            continue;
+        }
+        let (pair, rpm, torque) = infer_gear_pair_for_component(project, comp, res, overrides);
+        let summary = evaluate_gear_nvh_pair(&pair, &comp.name, &comp.kind, rpm, torque, &housing, rpm_range)?;
+        pairs.push(summary);
+    }
+
+    if pairs.is_empty() {
+        return Err(match comp_filter {
+            Some(name) => format!("no gear component matching '{name}' found in project"),
+            None => "no gear, gearbox, elastic_gear, gear_3d, or planetary components found in project".into(),
+        });
+    }
+    Ok(GearNvhCaseReport { pairs })
+}
+
+fn push_gear_metric(res: &mut CaseResult, comp: &str, name: &str, value: f64, unit: &str) {
+    if !value.is_finite() {
+        return;
+    }
+    if let Some(existing) = res.metrics.iter_mut().find(|m| m.0 == comp && m.1 == name) {
+        existing.2 = value;
+        existing.3 = unit.to_string();
+    } else {
+        res.metrics.push((comp.to_string(), name.to_string(), value, unit.to_string()));
+    }
+}
+
+/// Appends gear NVH metrics and STE / stiffness / Campbell whine curves into `res`.
+pub fn append_gear_nvh_to_case(res: &mut CaseResult, report: &GearNvhCaseReport) {
+    for p in &report.pairs {
+        let comp = &p.comp;
+        push_gear_metric(res, comp, "gear NVH PPTE", p.ppte_m, "m");
+        push_gear_metric(res, comp, "gear NVH mean mesh stiffness", p.mean_stiffness_n_per_m, "N/m");
+        push_gear_metric(res, comp, "gear NVH stiffness ripple", p.stiffness_ripple_pct, "%");
+        push_gear_metric(res, comp, "gear NVH face load factor K_Hbeta", p.k_h_beta, "-");
+        push_gear_metric(res, comp, "gear NVH GMF 1x", p.gmf_1x_hz, "Hz");
+        push_gear_metric(res, comp, "gear NVH whine SPL 1x", p.whine_spl_dba_1x, "dB(A)");
+        push_gear_metric(res, comp, "gear NVH whine SPL overall", p.overall_whine_spl_dba, "dB(A)");
+        push_gear_metric(res, comp, "gear NVH Campbell peak SPL", p.campbell_peak_spl_dba, "dB(A)");
+        push_gear_metric(res, comp, "gear NVH Campbell peak speed", p.campbell_peak_rpm, "rpm");
+
+        let push_curve = |res: &mut CaseResult, name: &str, x_name: &str, x_unit: &str, unit: &str, x: Vec<f64>, y: Vec<f64>| {
+            if x.is_empty() || x.len() != y.len() {
+                return;
+            }
+            res.curves.retain(|c| !(c.comp == *comp && c.name == name));
+            res.curves.push(Curve {
+                comp: comp.clone(),
+                name: name.to_string(),
+                x_name: x_name.into(),
+                x_unit: x_unit.into(),
+                unit: unit.into(),
+                x,
+                y,
+                log_x: false,
+                log_y: false,
+                domain: CurveDomain::Other,
+            });
+        };
+
+        push_curve(res, "Gear NVH STE (1 mesh cycle)", "Mesh phase", "-", "m", p.phase_frac.clone(), p.ste_m.clone());
+        push_curve(
+            res,
+            "Gear NVH mesh stiffness",
+            "Mesh phase",
+            "-",
+            "N/m",
+            p.phase_frac.clone(),
+            p.stiffness_n_per_m.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell whine SPL",
+            "Pinion speed",
+            "rpm",
+            "dB(A)",
+            p.rpm_axis.clone(),
+            p.overall_spl_dba_curve.clone(),
+        );
+    }
+}
+
+/// Automatically evaluates gear NVH after a drivetrain/gearbox run whenever `project` contains
+/// gear components (`gear`, `gearbox`, `elastic_gear`, `gear_3d`, `planetary`), appending STE,
+/// mesh stiffness ripple, GMF harmonics, and Campbell whine curves to `res`.
+pub fn run_gear_nvh_post_analysis(project: &Project, res: &mut CaseResult) -> Option<GearNvhCaseReport> {
+    if res.error.is_some() || !project.components.iter().any(|c| is_gear_component_kind(&c.kind)) {
+        return None;
+    }
+    let report = evaluate_gear_nvh_from_case(project, res, None, &GearNvhOverrides::default()).ok()?;
+    append_gear_nvh_to_case(res, &report);
+    Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Component, Project, Value};
+    use crate::result::ChannelMeta;
+    use crate::run::empty_result;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn spur_vs_helical_nvh_mesh_ripple_and_gmf_harmonics() {
+        let spur = InvoluteGearPair::spur(20, 60, 0.003, 0.028);
+        let helical = InvoluteGearPair::helical(20, 60, 0.003, 20.0, 0.028);
+        let housing = EdriveHousingAcousticModel::default();
+
+        let s_res = evaluate_gear_nvh_pair(&spur, "SpurStage", "gear", 3000.0, 150.0, &housing, Some((1000.0, 6000.0)))
+            .expect("spur NVH");
+        let h_res =
+            evaluate_gear_nvh_pair(&helical, "HelicalStage", "gear", 3000.0, 150.0, &housing, Some((1000.0, 6000.0)))
+                .expect("helical NVH");
+
+        // Exact gear-mesh frequency f_GMF = z1 * rpm / 60 = 20 * 3000 / 60 = 1000 Hz
+        assert!((s_res.gmf_1x_hz - 1000.0).abs() < 1e-9);
+        assert!((s_res.gmf_2x_hz - 2000.0).abs() < 1e-9);
+        assert!((s_res.gmf_3x_hz - 3000.0).abs() < 1e-9);
+
+        // Helical overlap reduces mesh stiffness ripple and peak-to-peak transmission error
+        assert!(h_res.contact_ratio_beta > 0.5 && h_res.contact_ratio_total > s_res.contact_ratio_total);
+        assert!(
+            h_res.ppte_m < s_res.ppte_m && h_res.stiffness_ripple_pct < s_res.stiffness_ripple_pct,
+            "expected helical PPTE ({:.3e}) and ripple ({:.1}%) < spur ({:.3e}, {:.1}%)",
+            h_res.ppte_m,
+            h_res.stiffness_ripple_pct,
+            s_res.ppte_m,
+            s_res.stiffness_ripple_pct
+        );
+        assert!(s_res.campbell_peak_spl_dba.is_finite() && s_res.campbell_peak_spl_dba > 20.0);
+    }
+
+    #[test]
+    fn post_run_gear_nvh_extracts_gearbox_and_appends_metrics() {
+        let mut proj = Project::default();
+        let mut params = BTreeMap::new();
+        params.insert("teeth_in".into(), Value::Int(24));
+        params.insert("teeth_out".into(), Value::Int(72));
+        params.insert("ratio".into(), Value::Num(-1.0 / 3.0));
+        proj.components.push(Component {
+            id: 1,
+            kind: "gearbox".into(),
+            name: "MainReducer".into(),
+            pos: [0.0, 0.0],
+            params,
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: BTreeMap::new(),
+            cad_link: None,
+        });
+
+        let mut res = empty_result(&proj, 0);
+        res.time = vec![0.0, 0.5, 1.0];
+        res.channels = vec![
+            ChannelMeta { comp: "MainReducer".into(), name: "input speed".into(), unit: "rad/s".into() },
+            ChannelMeta { comp: "MainReducer".into(), name: "input torque".into(), unit: "N·m".into() },
+        ];
+        // 2400 rpm = 80 * pi rad/s -> GMF 1x = 24 * 2400 / 60 = 960 Hz
+        let omega = 2400.0 * TAU / 60.0;
+        res.data = vec![vec![omega, omega, omega], vec![120.0, 120.0, 120.0]];
+
+        let rep = run_gear_nvh_post_analysis(&proj, &mut res).expect("gear NVH post-run report");
+        assert_eq!(rep.pairs.len(), 1);
+        let p = &rep.pairs[0];
+        assert_eq!((p.z1, p.z2), (24, 72));
+        assert!((p.pinion_rpm - 2400.0).abs() < 1e-6);
+        assert!((p.torque_nm - 120.0).abs() < 1e-6);
+        assert!((p.gmf_1x_hz - 960.0).abs() < 1e-6);
+        assert!(res.metrics.iter().any(|m| m.0 == "MainReducer" && m.1 == "gear NVH PPTE"));
+        assert!(res.metrics.iter().any(|m| m.0 == "MainReducer" && m.1 == "gear NVH whine SPL overall"));
+        assert!(res.curves.iter().any(|c| c.comp == "MainReducer" && c.name == "Gear NVH Campbell whine SPL"));
+    }
 }

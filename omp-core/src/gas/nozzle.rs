@@ -124,6 +124,10 @@ pub fn def() -> CompDef {
         int("n_steady", "Stations", "Steady analysis", 200).when("steady", &["true"]).help("Number of axial stations along the contour evaluated in the end-of-run steady quasi-1D analysis."),
         int("n_kin", "Finite-rate steps", "Steady analysis", 200).when("steady", &["true"]).help("Strang-split steps of the finite-rate march, clustered towards the throat."),
         num("m_freeze", "Finite-rate start (frozen Mach number)", "Steady analysis", "-", 1.1).when("steady", &["true"]).help("The flow is in equilibrium up to the station where its frozen Mach number reaches this value (chemistry is fast in the dense throat region; the finite-rate equations are singular at the frozen sonic point), then the reactions follow the mechanism's kinetics."),
+        choice("wall_heat", "Bartz wall heat transfer", "Thermal", &["Adiabatic", "Bartz (1957)"], "Adiabatic").when("model", ONLY_Q1D).help("Convective gas-side film coefficient h_g(x) from the Bartz (1957) rocket nozzle correlation against recovery temperature T_aw(x). Wiring 'heat' to a thermal node or cooling jacket enables Bartz heat exchange automatically."),
+        num("t_wall", "Wall temperature (heat interface open)", "Thermal", "K", 600.0).when("model", ONLY_Q1D).when("wall_heat", &["Bartz (1957)"]).help("Uniform wall temperature T_w [K] used when Bartz heat transfer is enabled and 'heat' is unwired."),
+        num("pr0", "Chamber gas Prandtl number Pr_0", "Thermal", "-", 0.72).when("model", ONLY_Q1D).help("Turbulent gas-side Prandtl number Pr_0 used in Bartz h_g(x) and turbulent recovery factor r = Pr_0^(1/3)."),
+        num("r_curv_ratio", "Throat curvature ratio r_c / r_t", "Thermal", "-", 1.5).when("model", ONLY_Q1D).help("Axial radius of curvature of the throat contour divided by throat radius r_t (standard Rao nozzle upstream throat arc: 1.5)."),
     ]);
     CompDef {
         kind: KIND,
@@ -133,11 +137,12 @@ pub fn def() -> CompDef {
         also: &[Dim::D0],
         icon: "⊲",
         chrono: "Gas network: rocket nozzle on an axisymmetric wall contour: quasi-1D finite-volume pipe (HLLC; Cantera equilibrium and kinetics) or 2D axisymmetric / 3D finite-volume reacting Euler solver (HLLC / HLLE, least-squares reconstruction, SSP-RK2; equilibrium table, native kinetics), steady frozen / shifting-equilibrium / finite-rate analysis",
-        description: "Converging–diverging rocket nozzle with an axisymmetric wall contour r(x): a built-in Rao bell or cone, or the profile 'wall' of a 2D geometry (lines, arcs, curves). Wire 'in' to the combustion chamber (Combustor or Volume: its gas is the stagnation state) and 'out' to an Ambient (back pressure). Transient compressible flow with frozen, shifting-equilibrium or finite-rate chemistry, quasi-1D (axial profiles in the Flow view) or 2D axisymmetric / 3D finite volumes (cell fields of p, T, ρ, velocity, Mach number and species per frame; divergence loss, oblique and internal shocks; in 3D a side load from a circumferentially varying back pressure): start-up, the starting shock in the divergent section, choked throat, thrust ṁ·u_e + (p_e − p_b)·A_e, Isp, c*, C_F, exit Mach number. With 'mount' wired to a body the thrust pushes it along the thrust direction; the 2D / 3D models apply force and moment in the body frame (they follow a gimballed body). The multi-dimensional models are inviscid: no boundary layer, separation or turbulence. At the end of the run a steady analysis compares frozen, shifting-equilibrium and finite-rate flow, locates a normal shock (Rankine–Hugoniot) and checks the ideal-rocket equations.",
+        description: "Converging–diverging rocket nozzle with an axisymmetric wall contour r(x): a built-in Rao bell or cone, or the profile 'wall' of a 2D geometry (lines, arcs, curves). Wire 'in' to the combustion chamber (Combustor or Volume: its gas is the stagnation state) and 'out' to an Ambient (back pressure). Transient compressible flow with frozen, shifting-equilibrium or finite-rate chemistry, quasi-1D (axial profiles in the Flow view) or 2D axisymmetric / 3D finite volumes (cell fields of p, T, ρ, velocity, Mach number and species per frame; divergence loss, oblique and internal shocks; in 3D a side load from a circumferentially varying back pressure): start-up, the starting shock in the divergent section, choked throat, thrust ṁ·u_e + (p_e − p_b)·A_e, Isp, c*, C_F, exit Mach number. With 'mount' wired to a body the thrust pushes it along the thrust direction; the 2D / 3D models apply force and moment in the body frame (they follow a gimballed body). Wire optional 'heat' to a thermal mass or hydraulic coolant pipe jacket for Bartz (1957) regenerative wall heat transfer.",
         interfaces: vec![
             interface("in", Domain::Gas, false, Side::Left),
             interface("out", Domain::Gas, false, Side::Right),
             interface("mount", Domain::Mech, false, Side::Top),
+            interface("heat", Domain::Heat, false, Side::Bottom),
         ],
         params,
     }
@@ -1427,6 +1432,68 @@ const NAMES: &[(&str, &str)] = &[
     ("shock area ratio", "-"),
 ];
 
+const THERMAL_NAMES: &[(&str, &str)] = &[
+    ("wall heat flow", "W"),
+    ("Bartz throat film coefficient", "W/(m²·K)"),
+    ("wall temperature", "K"),
+];
+
+/// Closed-form Bartz (1957) rocket nozzle convective heat-transfer correlation on the finite-volume grid.
+///
+/// For each axial cell $i$ with frustum surface area $\Delta A_{w,i}$ and area ratio $A_i/A_t$,
+/// $$h_g(x_i) = \left[\frac{0.026}{D_t^{0.2}}\left(\frac{\mu_0^{0.2} c_{p,0}}{\Pr_0^{0.6}}\right)
+///   \left(\frac{p_c}{c^*}\right)^{0.8}\left(\frac{D_t}{r_c}\right)^{0.1}\right]
+///   \left(\frac{A_t}{A_i}\right)^{0.9}\sigma_B(x_i),$$
+/// $$\sigma_B(x_i) = \left[\frac{1}{2}\frac{T_w}{T_0}\left(1 + \frac{\gamma - 1}{2}M_i^2\right) + \frac{1}{2}\right]^{-0.68}
+///   \left[1 + \frac{\gamma - 1}{2}M_i^2\right]^{-0.12},\qquad
+///   T_{aw,i} = T_{s,i}\left(1 + \Pr_0^{1/3}\frac{\gamma - 1}{2}M_i^2\right).$$
+#[derive(Clone, Debug)]
+pub struct BartzSpec {
+    pub d_t: f64,
+    pub r_c: f64,
+    pub at: f64,
+    pub pr0: f64,
+    /// Lateral frustum wall surface area $\Delta A_{w,i}$ [m²] per cell.
+    pub da_wall: Vec<f64>,
+    /// Cell cross-sectional area $A_i$ [m²].
+    pub ac: Vec<f64>,
+}
+
+impl BartzSpec {
+    /// Evaluates gas-side film coefficient $h_g$ [W/(m²·K)] and adiabatic recovery temperature
+    /// $T_{aw}$ [K] in cell `cell` from stagnation `(pc, t0, c_star, mu0, cp0, gamma)` and local `(ts, mach)`.
+    #[inline]
+    pub fn eval_cell(
+        &self,
+        cell: usize,
+        pc: f64,
+        t0: f64,
+        c_star: f64,
+        mu0: f64,
+        cp0: f64,
+        gamma: f64,
+        ts: f64,
+        mach: f64,
+        tw: f64,
+    ) -> (f64, f64) {
+        let a_i = self.ac.get(cell).copied().unwrap_or(self.at).max(self.at);
+        let ar = (a_i / self.at).max(1.0);
+        let m2 = 0.5 * (gamma - 1.0).max(0.05) * mach * mach;
+        let fac = 1.0 + m2;
+        let t_ratio = (tw / t0.max(1.0)).clamp(0.05, 5.0);
+        let sigma = (0.5 * t_ratio * fac + 0.5).powf(-0.68) * fac.powf(-0.12);
+        let g_flux = (pc / c_star.max(1.0)).max(1e-6);
+        let base = (0.026 / self.d_t.max(1e-6).powf(0.2))
+            * (mu0.max(1e-8).powf(0.2) * cp0.max(100.0) / self.pr0.max(0.1).powf(0.6))
+            * g_flux.powf(0.8)
+            * (self.d_t.max(1e-6) / self.r_c.max(0.25 * self.d_t)).powf(0.1);
+        let h_g = base * (1.0 / ar).powf(0.9) * sigma;
+        let r_rec = self.pr0.clamp(0.1, 2.0).cbrt();
+        let t_aw = ts.max(1.0) * (1.0 + r_rec * m2);
+        (h_g, t_aw)
+    }
+}
+
 /// A rocket nozzle of the gas network: its pipe, contour, outputs and the steady analysis settings.
 pub struct NozzleRt {
     pub comp: String,
@@ -1441,6 +1508,8 @@ pub struct NozzleRt {
     pub steady: bool,
     pub kinetic: bool,
     pub opts: Opts,
+    pub bartz: BartzSpec,
+    pub wall_heat_active: bool,
     eq: Option<Eq>,
     species: Vec<usize>,
     out: Vec<f64>,
@@ -1469,6 +1538,26 @@ pub fn build(rt: &mut Runtime, p: &P, oxidizer: &str, log: &mut Vec<String>) -> 
     let (xt, r_t) = wall.throat();
     let at = PI * r_t * r_t;
     let ae = wall.exit_area();
+    let pr0 = p.num("pr0").unwrap_or(0.72).clamp(0.1, 2.0);
+    let r_curv_ratio = p.num("r_curv_ratio").unwrap_or(1.5).max(0.25);
+    let dx = wall.len() / (n as f64);
+    let x0 = wall.x0();
+    let mut da_wall = Vec::with_capacity(n);
+    let mut ac_wall = Vec::with_capacity(n);
+    for i in 0..n {
+        let rl = wall.r_at(x0 + i as f64 * dx);
+        let rr = wall.r_at(x0 + (i + 1) as f64 * dx);
+        let rc_mid = wall.r_at(x0 + (i as f64 + 0.5) * dx);
+        da_wall.push(PI * (rl + rr) * dx.hypot(rr - rl));
+        ac_wall.push(PI * rc_mid * rc_mid);
+    }
+    let bartz = BartzSpec { d_t: 2.0 * r_t, r_c: r_curv_ratio * r_t, at, pr0, da_wall, ac: ac_wall };
+    pp.bartz = Some(std::sync::Arc::new(bartz.clone()));
+    let wall_heat_choice = p.choice("wall_heat");
+    let wall_heat_on = wall_heat_choice == "Bartz (1957)";
+    if wall_heat_on {
+        pp.t_wall = Some(p.num("t_wall").unwrap_or(600.0));
+    }
     let steady = p.boolean("steady");
     let eq = if steady {
         match Eq::new(&rt.mech) {
@@ -1511,9 +1600,11 @@ pub fn build(rt: &mut Runtime, p: &P, oxidizer: &str, log: &mut Vec<String>) -> 
         steady,
         kinetic: p.boolean("kinetic"),
         opts,
+        bartz,
+        wall_heat_active: wall_heat_on,
         eq,
         species: rt.report_species.clone(),
-        out: vec![0.0; NAMES.len() + rt.report_species.len()],
+        out: vec![0.0; NAMES.len() + if wall_heat_on { THERMAL_NAMES.len() } else { 0 } + rt.report_species.len()],
         thrust: 0.0,
     })
 }
@@ -1561,6 +1652,11 @@ impl NozzleRt {
     pub fn labels(&self, mech: &Mech, out: &mut Vec<(String, String, String)>) {
         for (n, u) in NAMES {
             out.push((self.comp.clone(), n.to_string(), u.to_string()));
+        }
+        if self.wall_heat_active {
+            for (n, u) in THERMAL_NAMES {
+                out.push((self.comp.clone(), n.to_string(), u.to_string()));
+            }
         }
         for k in &self.species {
             out.push((self.comp.clone(), format!("exit X {}", mech.species[*k].name), "-".into()));
@@ -1636,6 +1732,25 @@ impl NozzleRt {
             shock.0,
             shock.1,
         ];
+        if self.wall_heat_active {
+            let q0 = &p.prim[0];
+            let t0_st = q0.t + 0.5 * q0.u * q0.u / q0.cp.max(1.0);
+            let p0_st = q0.p * (t0_st / q0.t.max(1.0)).powf(q0.gamma / (q0.gamma - 1.0).max(0.05));
+            let r_gas = q0.cp * (q0.gamma - 1.0) / q0.gamma.max(1.01);
+            let g = q0.gamma.max(1.05);
+            let cs_st = (g * r_gas * t0_st.max(1.0)).sqrt()
+                / (g * (2.0 / (g + 1.0)).powf(0.5 * (g + 1.0) / (g - 1.0)));
+            let mu0 = super::thermo::viscosity(t0_st);
+            let tw_cur = p.t_wall.unwrap_or(0.0);
+            let (hg_throat, _) = if p.t_wall.is_some() {
+                self.bartz.eval_cell(it, p0_st, t0_st, cs_st, mu0, q0.cp, g, qt.t, qt.u / qt.c, tw_cur)
+            } else {
+                (0.0, qt.t)
+            };
+            o.push(-p.q_mean);
+            o.push(hg_throat);
+            o.push(tw_cur);
+        }
         for k in &self.species {
             o.push(rt.x_frac(&p.y[(n - 1) * rt.ns..n * rt.ns], *k));
         }
@@ -1751,6 +1866,34 @@ impl NozzleRt {
             curves.push(curve(&comp, "pressure", "Pa", &s.x[..], s.st.iter().map(|q| q.p).collect(), true));
             curves.push(curve(&comp, "temperature", "K", &s.x[..], s.st.iter().map(|q| q.t).collect(), false));
             curves.push(curve(&comp, "velocity", "m/s", &s.x[..], s.st.iter().map(|q| q.u).collect(), false));
+            if self.wall_heat_active || rt.pipes[self.pipe].t_wall.is_some() {
+                let tw = rt.pipes[self.pipe].t_wall.unwrap_or(600.0);
+                let mu0 = super::thermo::viscosity(ch.t0);
+                let cp0 = mix.cp(ch.t0);
+                let g0 = mix.gamma(ch.t0);
+                let mut q_total_bartz = 0.0;
+                let mut hg_curve = Vec::with_capacity(s.x.len());
+                let mut qw_curve = Vec::with_capacity(s.x.len());
+                let nx_s = s.x.len();
+                for k in 0..nx_s {
+                    let xl = if k == 0 { s.x[0] } else { 0.5 * (s.x[k - 1] + s.x[k]) };
+                    let xr = if k + 1 == nx_s { s.x[nx_s - 1] } else { 0.5 * (s.x[k] + s.x[k + 1]) };
+                    let dxs = (xr - xl).abs();
+                    let rl = self.wall.r_at(xl);
+                    let rr = self.wall.r_at(xr);
+                    let da = PI * (rl + rr) * dxs.hypot(rr - rl);
+                    let mut tmp_bartz = self.bartz.clone();
+                    tmp_bartz.ac = vec![self.wall.area(s.x[k])];
+                    let (hg, taw) = tmp_bartz.eval_cell(0, ch.p0, ch.t0, s.cstar, mu0, cp0, g0, s.st[k].t, s.mach[k], tw);
+                    let qw = hg * (taw - tw);
+                    q_total_bartz += qw * da;
+                    hg_curve.push(hg);
+                    qw_curve.push(qw);
+                }
+                curves.push(curve(&comp, "Bartz film coefficient h_g", "W/(m²·K)", &s.x[..], hg_curve, false));
+                curves.push(curve(&comp, "wall heat flux", "W/m²", &s.x[..], qw_curve, false));
+                metrics.push((comp.clone(), "Bartz total wall heat load".into(), q_total_bartz, "W".into()));
+            }
             for (k, n) in &sp {
                 let xk: Vec<f64> =
                     s.st.iter()
@@ -1883,7 +2026,36 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             _ => MODEL_Q1D.to_string(),
         };
         if model == MODEL_Q1D {
+            if wired(c.id, "heat") || pp.choice("wall_heat") == "Bartz (1957)" {
+                if !(pp.num("t_wall").unwrap_or(600.0) > 0.0) {
+                    out.push(Issue {
+                        error: true,
+                        comp: id,
+                        conn: None,
+                        msg: "the nozzle wall temperature T_wall must be positive [K]".into(),
+                    });
+                }
+                if !(pp.num("pr0").unwrap_or(0.72) > 0.0) {
+                    out.push(Issue {
+                        error: true,
+                        comp: id,
+                        conn: None,
+                        msg: "chamber gas Prandtl number Pr_0 must be positive".into(),
+                    });
+                }
+                if !(pp.num("r_curv_ratio").unwrap_or(1.5) > 0.0) {
+                    out.push(Issue {
+                        error: true,
+                        comp: id,
+                        conn: None,
+                        msg: "throat curvature ratio r_c / r_t must be positive".into(),
+                    });
+                }
+            }
             continue;
+        }
+        if wired(c.id, "heat") {
+            warn("Bartz wall heat transfer via 'heat' is implemented for Quasi-1D nozzle models only".into());
         }
         let mut err = |m: String| out.push(Issue { error: true, comp: id, conn: None, msg: m });
         if wired(c.id, "in")

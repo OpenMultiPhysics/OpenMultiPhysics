@@ -79,26 +79,26 @@ pub fn vardy_brown_w(tau: f64, re: f64) -> f64 {
 /// least squares on the relative error. Returns (m_k, n_k).
 pub fn fit_exponentials(kernel: &dyn Fn(f64) -> f64, tau_min: f64, terms: usize) -> Vec<(f64, f64)> {
     let terms = terms.max(3);
-    let (n_lo, n_hi) = (1.0_f64, (6.0 / tau_min.max(1e-12)).max(200.0));
-    let ratio = (n_hi / n_lo).powf(1.0 / (terms as f64 - 1.0));
-    let ns: Vec<f64> = (0..terms).map(|i| n_lo * ratio.powi(i as i32)).collect();
     let t0 = 0.5 * tau_min.max(1e-12);
     // up to where the kernel has decayed by five decades (at most τ = 20)
-    let w_ref = kernel(0.05_f64.max(t0));
-    let mut t1 = (4.0 * t0).max(0.05);
+    let w_ref = kernel(4.0 * t0);
+    let mut t1 = 4.0 * t0;
     while t1 < 20.0 && kernel(t1) > 1e-5 * w_ref {
         t1 *= 1.25;
     }
+    let (n_lo, n_hi) = ((0.5 / t1).max(1.0), (6.0 / tau_min.max(1e-12)).max(200.0));
+    let ratio = (n_hi / n_lo).powf(1.0 / (terms as f64 - 1.0));
+    let ns: Vec<f64> = (0..terms).map(|i| n_lo * ratio.powi(i as i32)).collect();
     let ng = 120usize;
     let taus: Vec<f64> = (0..ng).map(|j| t0 * (t1 / t0).powf(j as f64 / (ng as f64 - 1.0))).collect();
     // relative error, with a floor so that the far tail (a few thousandths of the kernel) is not over-weighted
-    let floor = 5e-3 * kernel(0.01_f64.max(t0));
-    let w: Vec<f64> = taus.iter().map(|t| kernel(*t).max(floor).max(1e-30)).collect();
-    // B[j][k] = exp(−n_k·τ_j)/W_j, target 1
+    let floor = 5e-3 * kernel((20.0 * t0).min(0.01).max(t0));
+    let k_val: Vec<f64> = taus.iter().map(|t| kernel(*t)).collect();
+    let w: Vec<f64> = k_val.iter().map(|&k| k.max(floor).max(1e-30)).collect();
     let b: Vec<Vec<f64>> = (0..ng).map(|j| ns.iter().map(|n| (-n * taus[j]).exp() / w[j]).collect()).collect();
     let mut m = vec![0.0_f64; terms];
     let col2: Vec<f64> = (0..terms).map(|k| b.iter().map(|r| r[k] * r[k]).sum::<f64>().max(1e-300)).collect();
-    let mut resid: Vec<f64> = vec![1.0; ng];
+    let mut resid: Vec<f64> = k_val.iter().zip(&w).map(|(&k, &wj)| k / wj).collect();
     for _ in 0..4000 {
         let mut change = 0.0_f64;
         for k in 0..terms {

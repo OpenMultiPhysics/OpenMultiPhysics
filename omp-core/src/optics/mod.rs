@@ -6,6 +6,7 @@
 
 pub mod fe_bridge;
 pub mod mtf;
+pub mod post_run;
 pub mod raytrace;
 pub mod zernike;
 
@@ -15,6 +16,11 @@ pub use fe_bridge::{
 };
 pub use mtf::{
     AthermalizationResult, MtfCurve, MtfOptions, MtfResult, athermalize_defocus, compute_mtf, diffraction_limited_mtf,
+};
+pub use post_run::{
+    append_stop_report_to_case, default_cassegrain_telescope_prescription, default_lidar_objective_prescription,
+    detect_stop_optics_target, parse_optical_material, parse_optical_system_json, run_stop_post_analysis,
+    sample_mtf_at_cpmm,
 };
 pub use raytrace::{
     FeSagGrid, OpticalMaterial, OpticalSurface, OpticalSystem, PupilSample, PupilTraceResult, Ray, RayTraceRecord,

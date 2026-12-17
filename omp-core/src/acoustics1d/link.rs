@@ -260,7 +260,8 @@ fn run_chain(
         crate::model::fmt_num(freqs[0]),
         crate::model::fmt_num(*freqs.last().unwrap_or(&freqs[0]))
     ));
-    let (mut tl, mut il, mut nr, mut zin) = (vec![], vec![], vec![], vec![]);
+    let (mut tl, mut il, mut nr, mut zin, mut zin_re, mut zin_im, mut zin_phase) =
+        (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     for f in &freqs {
         if cancel.load(Ordering::Relaxed) {
             return Err(STOPPED.to_string());
@@ -270,6 +271,9 @@ fn run_chain(
         il.push(r.il);
         nr.push(r.nr);
         zin.push(r.z_in.norm());
+        zin_re.push(r.z_in.re);
+        zin_im.push(r.z_in.im);
+        zin_phase.push(r.z_in.arg().to_degrees());
     }
     let mut push = |what: &str, unit: &str, y: Vec<f64>, log_y: bool| {
         res.curves.push(Curve {
@@ -289,6 +293,9 @@ fn run_chain(
     push("insertion loss", "dB", il.clone(), false);
     push("noise reduction", "dB", nr, false);
     push("input impedance", "Pa·s/m³", zin, true);
+    push("input impedance Re(Z)", "Pa·s/m³", zin_re, false);
+    push("input impedance Im(Z)", "Pa·s/m³", zin_im, false);
+    push("input impedance phase", "deg", zin_phase, false);
     let n = tl.len().max(1) as f64;
     let (i_max, tl_max) =
         tl.iter().copied().enumerate().fold((0, f64::NEG_INFINITY), |a, (i, v)| if v > a.1 { (i, v) } else { a });
@@ -510,15 +517,19 @@ pub struct FluidLoadCfg {
 impl FluidLoadCfg {
     pub fn from_component(q: &P) -> Result<FluidLoadCfg, String> {
         let rp = RaylRadiatorParams::try_read(q)?;
-        let (f0, f1) = (rp.f_min.max(1e-3), rp.f_max);
-        let n = (rp.n_freq.max(1) as usize).min(400);
-        let log = rp.spacing == "Logarithmic";
-        let freqs = (0..n)
-            .map(|i| {
-                let s = if n == 1 { 0.0 } else { i as f64 / (n - 1) as f64 };
-                if log { f0 * (f1 / f0).powf(s) } else { f0 + (f1 - f0) * s }
-            })
-            .collect();
+        let freqs = if q.project.study.kind == StudyKind::Frequency {
+            crate::wbm_link::analysis_freqs(q.project, q.case, q.comp.id)
+        } else {
+            let (f0, f1) = (rp.f_min.max(1e-3), rp.f_max);
+            let n = (rp.n_freq.max(1) as usize).min(400);
+            let log = rp.spacing == "Logarithmic";
+            (0..n)
+                .map(|i| {
+                    let s = if n == 1 { 0.0 } else { i as f64 / (n - 1) as f64 };
+                    if log { f0 * (f1 / f0).powf(s) } else { f0 + (f1 - f0) * s }
+                })
+                .collect()
+        };
         Ok(FluidLoadCfg {
             name: q.comp.name.clone(),
             dir: rp.dir,
@@ -923,12 +934,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 );
             }
             if fluid_loading(c) {
-                if p.study.kind != StudyKind::Modal {
-                    err(out, Some(c.id), "with fluid loading the radiator runs on the in-vacuo modes of the part: choose the Modal study (its frequency range is set on the radiator)".into());
+                if !matches!(p.study.kind, StudyKind::Modal | StudyKind::Frequency) {
+                    err(out, Some(c.id), "with fluid loading the radiator runs on the in-vacuo modes of the part: choose the Modal or Steady State study".into());
                 }
-                let lo = q.num("f_min").unwrap_or(0.0);
-                if !(lo > 0.0 && q.num("f_max").unwrap_or(0.0) > lo) {
-                    err(out, Some(c.id), "the frequency range must be positive and increasing".into());
+                if p.study.kind == StudyKind::Modal {
+                    let lo = q.num("f_min").unwrap_or(0.0);
+                    if !(lo > 0.0 && q.num("f_max").unwrap_or(0.0) > lo) {
+                        err(out, Some(c.id), "the frequency range must be positive and increasing".into());
+                    }
                 }
                 if !(q.num("eta").unwrap_or(0.0) >= 0.0) {
                     err(out, Some(c.id), "the structural loss factor must not be negative".into());

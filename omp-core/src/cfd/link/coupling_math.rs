@@ -40,25 +40,96 @@ pub(super) struct DomainAsyncEligibility {
     pub(super) has_reactions: bool,
     pub(super) has_inlets: bool,
     pub(super) has_gas_inlets: bool,
+    pub(super) has_live_coupling: bool,
+    pub(super) has_two_way_particles: bool,
     pub(super) has_flex: bool,
     pub(super) has_ext_thermal: bool,
     pub(super) max_applied_r0: f64,
 }
 
 impl DomainAsyncEligibility {
+    /// Returns `None` when this domain is eligible for staggered async CPU-Chrono / GPU-LBM
+    /// overlap, or `Some(reason)` explaining why it must stay synchronous.
+    ///
+    /// Wired lumped thermal-network walls (`has_ext_thermal`) are safely supported when the caller
+    /// passes `thermal: Some(...)` to [`CfdRt::begin_async_step_with_thermal`], which applies an
+    /// explicit 1-step zero-order wall-temperature hold and reconciles exact `heat_pending` flux
+    /// debt. Strongly coupled FSI, flexible FE parts, gas-network inlets, and high added-mass
+    /// bodies (`max_applied_r0 >= 0.8`) remain synchronous.
+    #[inline]
+    pub(super) fn rejection_reason(self, _allow_ext_thermal: bool) -> Option<&'static str> {
+        let _ = (
+            self.free_surface,
+            self.thermal,
+            self.passive,
+            self.has_species,
+            self.has_reactions,
+            self.has_inlets,
+            self.has_ext_thermal,
+        );
+        if self.has_gas_inlets {
+            Some("has gas-network-coupled inlets (requires synchronous GasRt exchange)")
+        } else if self.has_live_coupling {
+            Some("has live liquid/MHD/DEP network coupling (requires synchronous Wave-A exchange)")
+        } else if self.has_two_way_particles {
+            Some("has two-way particle-cloud coupling (requires synchronous drag exchange)")
+        } else if self.has_flex {
+            Some("has flexible FE coupling (requires synchronous nodal FSI exchange)")
+        } else if !(self.max_applied_r0 < 0.8) {
+            Some("added-mass feedback ratio r0 >= 0.8 (requires synchronous coupling for stability)")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(super) fn eligible(self, allow_ext_thermal: bool) -> bool {
-        let _ = (self.free_surface, self.thermal, self.passive, self.has_species, self.has_reactions, self.has_inlets);
-        !self.has_gas_inlets
-            && !self.has_flex
-            && (allow_ext_thermal || !self.has_ext_thermal)
-            && self.max_applied_r0 < 0.8
+        self.rejection_reason(allow_ext_thermal).is_none()
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn cfd_can_pipeline_async_rt(strong: bool, domains: &[DomainAsyncEligibility], rt_fast_mode: bool) -> bool {
     !domains.is_empty() && !strong && domains.iter().all(|d| d.eligible(rt_fast_mode))
+}
+
+/// Formats a single-line human-readable diagnostic explaining why staggered async CFD pipelining
+/// is eligible (`Ok(msg)`) or blocked (`Err(msg)`).
+pub(super) fn cfd_async_pipeline_diagnostic(
+    strong: bool,
+    domains: &[(&str, DomainAsyncEligibility)],
+    rt_fast_mode: bool,
+    shared_gpu_domains: bool,
+) -> Result<String, String> {
+    if domains.is_empty() {
+        return Err("async CFD disabled: model has no CFD domains".to_string());
+    }
+    if strong {
+        return Err(
+            "async CFD disabled: strong fluid-structure coupling (fsi_iter > 1) requires synchronous sub-iterations"
+                .to_string(),
+        );
+    }
+    for &(name, elig) in domains {
+        if let Some(reason) = elig.rejection_reason(rt_fast_mode) {
+            return Err(format!("async CFD disabled: domain '{name}' {reason}"));
+        }
+    }
+    let any_ext_th = domains.iter().any(|(_, d)| d.has_ext_thermal);
+    let mut notes = Vec::new();
+    if any_ext_th {
+        notes.push("wired thermal-network 1-step hold with heat_pending conservation");
+    }
+    if shared_gpu_domains {
+        notes.push("multi-domain shared GPU serialized via per-device permit");
+    }
+    if rt_fast_mode {
+        notes.push("RT fast mode");
+    }
+    let suffix = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
+    Ok(format!("async CFD eligible across {} domain(s){suffix}", domains.len()))
 }
 
 /// Archimedes buoyancy force `F_b = −ρ V_disp g` [N] and world-frame center of buoyancy
@@ -627,6 +698,275 @@ fn cfd_can_pipeline_async(strong: bool, domains: &[DomainAsyncEligibility]) -> b
     cfd_can_pipeline_async_rt(strong, domains, false)
 }
 
+/// Online Welford accumulator for running time-averaged mean velocity `<u>` and RMS fluctuation
+/// speed `u_rms = sqrt(mean(|u - <u>|^2))` over `n` cells (`f32` per component, zero allocation
+/// until opted in via `cfd_domain.record_stats`).
+#[derive(Clone, Default)]
+pub(super) struct FlowStatsAccum {
+    pub(super) count: u64,
+    pub(super) mean_x: Vec<f32>,
+    pub(super) mean_y: Vec<f32>,
+    pub(super) mean_z: Vec<f32>,
+    pub(super) m2: Vec<f32>,
+}
+
+impl FlowStatsAccum {
+    /// Updates running Welford mean and variance with instantaneous `(ux, uy, uz)` (`uz` may be
+    /// empty in 2D) and returns `(u_mean_mag, u_rms, domain_mean_u_rms)` masked by `solid` (`> 127`).
+    pub(super) fn update(
+        &mut self,
+        ux: &[f32],
+        uy: &[f32],
+        uz: &[f32],
+        solid: &[u8],
+    ) -> (Vec<f32>, Vec<f32>, f64) {
+        let n = ux.len().min(uy.len());
+        if self.mean_x.len() != n {
+            self.count = 0;
+            self.mean_x.assign_zero_or_resize(n);
+            self.mean_y.assign_zero_or_resize(n);
+            self.mean_z.assign_zero_or_resize(n);
+            self.m2.assign_zero_or_resize(n);
+        }
+        self.count += 1;
+        let inv_n = 1.0 / (self.count as f64);
+        let has_z = uz.len() >= n;
+        let mut u_mean = vec![0.0_f32; n];
+        let mut u_rms = vec![0.0_f32; n];
+        let mut rms_sum = 0.0_f64;
+        let mut fluid_cnt = 0usize;
+        for i in 0..n {
+            if solid.get(i).copied().unwrap_or(0) > 127 {
+                continue;
+            }
+            let vx = ux[i] as f64;
+            let vy = uy[i] as f64;
+            let vz = if has_z { uz[i] as f64 } else { 0.0 };
+            let dx = vx - self.mean_x[i] as f64;
+            let dy = vy - self.mean_y[i] as f64;
+            let dz = vz - self.mean_z[i] as f64;
+            let mx = self.mean_x[i] as f64 + dx * inv_n;
+            let my = self.mean_y[i] as f64 + dy * inv_n;
+            let mz = self.mean_z[i] as f64 + dz * inv_n;
+            self.mean_x[i] = mx as f32;
+            self.mean_y[i] = my as f32;
+            self.mean_z[i] = mz as f32;
+            let dx2 = vx - mx;
+            let dy2 = vy - my;
+            let dz2 = vz - mz;
+            let m2 = (self.m2[i] as f64 + dx * dx2 + dy * dy2 + dz * dz2).max(0.0);
+            self.m2[i] = m2 as f32;
+            u_mean[i] = (mx * mx + my * my + mz * mz).sqrt() as f32;
+            let rms = if self.count > 1 { (m2 * inv_n).sqrt() } else { 0.0 };
+            u_rms[i] = rms as f32;
+            rms_sum += rms;
+            fluid_cnt += 1;
+        }
+        let mean_rms = if fluid_cnt > 0 { rms_sum / (fluid_cnt as f64) } else { 0.0 };
+        (u_mean, u_rms, mean_rms)
+    }
+}
+
+trait VecZeroExt {
+    fn assign_zero_or_resize(&mut self, n: usize);
+}
+impl VecZeroExt for Vec<f32> {
+    fn assign_zero_or_resize(&mut self, n: usize) {
+        self.clear();
+        self.resize(n, 0.0);
+    }
+}
+
+/// Evaluates effective kinematic viscosity `ν_eff = ν_mol(γ̇) + ν_sgs` [m²/s] from local
+/// strain-rate magnitude `|S| = sqrt(2 S_ij S_ij)` [1/s]:
+/// - Newtonian: `ν_mol = nu_base`; Carreau–Yasuda: `ν_∞ + (ν_0 − ν_∞) [1 + (λ |S|)^a]^((n−1)/a)`.
+/// - 3D LES Smagorinsky–Lilly (`C_s = 0.1`, filter width `Δ`): `ν_sgs = (C_s Δ)^2 |S|`.
+#[inline]
+fn eval_nu_eff_local(
+    s_mag: f64,
+    nu_base: f64,
+    les_delta: f64,
+    rheo_cy: bool,
+    rheo: (f64, f64, f64, f64, f64),
+) -> f64 {
+    let nu_mol = if rheo_cy {
+        let (nu0, nu_inf, lam, n_pow, a_exp) = rheo;
+        let a_safe = a_exp.max(1e-12);
+        let ld = lam * s_mag;
+        let term = if ld > 1e-18 { ld.powf(a_safe) } else { 0.0 };
+        nu_inf + (nu0 - nu_inf) * (1.0 + term).powf((n_pow - 1.0) / a_safe)
+    } else {
+        nu_base
+    };
+    let nu_sgs = if les_delta > 0.0 {
+        const CS: f64 = 0.1;
+        (CS * les_delta).powi(2) * s_mag
+    } else {
+        0.0
+    };
+    nu_mol + nu_sgs
+}
+
+/// Computes 2D in-plane vorticity magnitude `|ω_z| = |∂u_b/∂a − ∂u_a/∂b|` [1/s] and effective
+/// viscosity `ν_eff` [m²/s] on a `w × h` slice grid with spacing `(da, db)` [m].
+pub(super) fn compute_vort_and_nu_2d(
+    ua: &[f32],
+    ub: &[f32],
+    solid: &[u8],
+    w: usize,
+    h: usize,
+    da: f64,
+    db: f64,
+    nu_base: f64,
+    les_delta: f64,
+    rheo_cy: bool,
+    rheo: (f64, f64, f64, f64, f64),
+) -> (Vec<f32>, Vec<f32>, f64, f64) {
+    let n = w * h;
+    let mut vort = vec![0.0_f32; n];
+    let mut nu_eff = vec![nu_base as f32; n];
+    let (mut max_vort, mut max_nu) = (0.0_f64, nu_base);
+    if w < 2 || h < 2 || da <= 0.0 || db <= 0.0 {
+        return (vort, nu_eff, max_vort, max_nu);
+    }
+    for j in 0..h {
+        let jm = j.saturating_sub(1);
+        let jp = (j + 1).min(h - 1);
+        let span_b = ((jp - jm) as f64) * db;
+        for i in 0..w {
+            let idx = j * w + i;
+            if solid.get(idx).copied().unwrap_or(0) > 127 {
+                nu_eff[idx] = 0.0;
+                continue;
+            }
+            let im = i.saturating_sub(1);
+            let ip = (i + 1).min(w - 1);
+            let span_a = ((ip - im) as f64) * da;
+            let dua_da = (ua[j * w + ip] as f64 - ua[j * w + im] as f64) / span_a;
+            let dub_da = (ub[j * w + ip] as f64 - ub[j * w + im] as f64) / span_a;
+            let dua_db = (ua[jp * w + i] as f64 - ua[jm * w + i] as f64) / span_b;
+            let dub_db = (ub[jp * w + i] as f64 - ub[jm * w + i] as f64) / span_b;
+            let om = (dub_da - dua_db).abs();
+            vort[idx] = om as f32;
+            max_vort = max_vort.max(om);
+            let s_ab = 0.5 * (dua_db + dub_da);
+            let s_mag = (2.0 * (dua_da * dua_da + dub_db * dub_db + 2.0 * s_ab * s_ab)).sqrt();
+            let nu_val = eval_nu_eff_local(s_mag, nu_base, les_delta, rheo_cy, rheo);
+            nu_eff[idx] = nu_val as f32;
+            max_nu = max_nu.max(nu_val);
+        }
+    }
+    (vort, nu_eff, max_vort, max_nu)
+}
+
+/// Computes 3D vorticity magnitude `|ω| = |∇ × u|` [1/s] and effective viscosity `ν_eff` [m²/s]
+/// on an `nx × ny × nz` block volume `(ux, uy, uz)` with spacing `bs = [dx, dy, dz]` [m].
+pub(super) fn compute_vort_and_nu_3d(
+    ux: &[f32],
+    uy: &[f32],
+    uz: &[f32],
+    solid: &[u8],
+    n: [usize; 3],
+    bs: [f64; 3],
+    nu_base: f64,
+    les_delta: f64,
+    rheo_cy: bool,
+    rheo: (f64, f64, f64, f64, f64),
+) -> (Vec<f32>, Vec<f32>, f64, f64) {
+    let [nx, ny, nz] = n;
+    let nv = nx * ny * nz;
+    let mut vort = vec![0.0_f32; nv];
+    let mut nu_eff = vec![nu_base as f32; nv];
+    let (mut max_vort, mut max_nu) = (0.0_f64, nu_base);
+    if nx < 2 || ny < 2 || nz < 2 || bs[0] <= 0.0 || bs[1] <= 0.0 || bs[2] <= 0.0 {
+        return (vort, nu_eff, max_vort, max_nu);
+    }
+    let at = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    for k in 0..nz {
+        let km = k.saturating_sub(1);
+        let kp = (k + 1).min(nz - 1);
+        let dz = ((kp - km) as f64) * bs[2];
+        for j in 0..ny {
+            let jm = j.saturating_sub(1);
+            let jp = (j + 1).min(ny - 1);
+            let dy = ((jp - jm) as f64) * bs[1];
+            for i in 0..nx {
+                let idx = at(i, j, k);
+                if solid.get(idx).copied().unwrap_or(0) > 127 {
+                    nu_eff[idx] = 0.0;
+                    continue;
+                }
+                let im = i.saturating_sub(1);
+                let ip = (i + 1).min(nx - 1);
+                let dx = ((ip - im) as f64) * bs[0];
+                let (xm, xp) = (at(im, j, k), at(ip, j, k));
+                let (ym, yp) = (at(i, jm, k), at(i, jp, k));
+                let (zm, zp) = (at(i, j, km), at(i, j, kp));
+                let dux_dx = (ux[xp] as f64 - ux[xm] as f64) / dx;
+                let duy_dx = (uy[xp] as f64 - uy[xm] as f64) / dx;
+                let duz_dx = (uz[xp] as f64 - uz[xm] as f64) / dx;
+                let dux_dy = (ux[yp] as f64 - ux[ym] as f64) / dy;
+                let duy_dy = (uy[yp] as f64 - uy[ym] as f64) / dy;
+                let duz_dy = (uz[yp] as f64 - uz[ym] as f64) / dy;
+                let dux_dz = (ux[zp] as f64 - ux[zm] as f64) / dz;
+                let duy_dz = (uy[zp] as f64 - uy[zm] as f64) / dz;
+                let duz_dz = (uz[zp] as f64 - uz[zm] as f64) / dz;
+                let ox = duz_dy - duy_dz;
+                let oy = dux_dz - duz_dx;
+                let oz = duy_dx - dux_dy;
+                let om = (ox * ox + oy * oy + oz * oz).sqrt();
+                vort[idx] = om as f32;
+                max_vort = max_vort.max(om);
+                let sxy = 0.5 * (dux_dy + duy_dx);
+                let sxz = 0.5 * (dux_dz + duz_dx);
+                let syz = 0.5 * (duy_dz + duz_dy);
+                let s_mag = (2.0
+                    * (dux_dx * dux_dx
+                        + duy_dy * duy_dy
+                        + duz_dz * duz_dz
+                        + 2.0 * (sxy * sxy + sxz * sxz + syz * syz)))
+                .sqrt();
+                let nu_val = eval_nu_eff_local(s_mag, nu_base, les_delta, rheo_cy, rheo);
+                nu_eff[idx] = nu_val as f32;
+                max_nu = max_nu.max(nu_val);
+            }
+        }
+    }
+    (vort, nu_eff, max_vort, max_nu)
+}
+
+/// Stabilizes explicit sloshing wall-reaction coupling (`FWALL`) applied onto a followed rigid body
+/// against added-mass instability via Causin–Gerbeau–Nobile (2005) under-relaxation when the fluid
+/// mass exceeds `0.4 × body_mass`: `ω_f = clamp(1.2 / (1 + m_fluid / m_body), 0.15, 1.0)`.
+pub(super) fn stabilize_follow_wall_wrench(
+    fw: V3,
+    tw: V3,
+    has_app: &mut bool,
+    f_app: &mut V3,
+    tq_app: &mut V3,
+    m_fluid: f64,
+    follow_mass: f64,
+) -> (V3, V3) {
+    let mu_a = if follow_mass > 1e-12 && m_fluid.is_finite() && m_fluid > 0.0 {
+        m_fluid / follow_mass
+    } else {
+        0.0
+    };
+    let omega_f = if mu_a > 0.4 { (1.2 / (1.0 + mu_a)).clamp(0.15, 1.0) } else { 1.0 };
+    let (f_stab, t_stab) = if !*has_app || omega_f >= 1.0 {
+        *has_app = true;
+        (fw, tw)
+    } else {
+        (
+            add(scale(fw, omega_f), scale(*f_app, 1.0 - omega_f)),
+            add(scale(tw, omega_f), scale(*tq_app, 1.0 - omega_f)),
+        )
+    };
+    *f_app = f_stab;
+    *tq_app = t_stab;
+    (f_stab, t_stab)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,8 +1012,16 @@ mod tests {
             &[DomainAsyncEligibility { has_inlets: true, has_gas_inlets: true, ..base }]
         ));
 
-        // External thermal-network coupled walls (`heat_ext`) must stay synchronous (require &mut thermal_net::Runtime)
+        // Two-way particle-cloud coupling must stay synchronous for exact drag momentum conservation
         assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { has_two_way_particles: true, ..base }]
+        ));
+
+        // External thermal-network coupled walls (`heat_ext`) are safely eligible via explicit
+        // 1-step wall-temperature hold and exact `heat_pending` flux conservation when `thermal`
+        // is supplied to `begin_async_step_with_thermal`.
+        assert!(cfd_can_pipeline_async(
             false,
             &[DomainAsyncEligibility { thermal: true, has_ext_thermal: true, ..base }]
         ));
@@ -690,6 +1038,45 @@ mod tests {
                 DomainAsyncEligibility { has_inlets: true, has_gas_inlets: true, ..base },
             ]
         ));
+
+        // Diagnostic messages clearly state engagement/rejection reasons.
+        let ok_msg = cfd_async_pipeline_diagnostic(
+            false,
+            &[("cfd_a", DomainAsyncEligibility { thermal: true, has_ext_thermal: true, ..base }), ("cfd_b", base)],
+            false,
+            true,
+        )
+        .expect("should be eligible");
+        assert!(ok_msg.contains("async CFD eligible"));
+        assert!(ok_msg.contains("wired thermal-network"));
+        assert!(ok_msg.contains("shared GPU"));
+
+        let err_strong = cfd_async_pipeline_diagnostic(true, &[("cfd_a", base)], false, false).unwrap_err();
+        assert!(err_strong.contains("strong fluid-structure coupling"));
+        let err_flex = cfd_async_pipeline_diagnostic(
+            false,
+            &[("wing", DomainAsyncEligibility { has_flex: true, ..base })],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_flex.contains("wing") && err_flex.contains("flexible FE"));
+        let err_r0 = cfd_async_pipeline_diagnostic(
+            false,
+            &[("buoy", DomainAsyncEligibility { max_applied_r0: 0.9, ..base })],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_r0.contains("buoy") && err_r0.contains("r0 >= 0.8"));
+        let err_part = cfd_async_pipeline_diagnostic(
+            false,
+            &[("bed", DomainAsyncEligibility { has_two_way_particles: true, ..base })],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_part.contains("bed") && err_part.contains("two-way particle-cloud"));
     }
 
     #[test]
@@ -714,11 +1101,11 @@ mod tests {
         assert_eq!(effective_batch_max_for(None, true, 4), 6);
         assert_eq!(effective_batch_max_for(Some(3), true, 1), 3);
 
-        // 3. Relaxed async pipeline: heat_ext is rejected when rt_fast == false and allowed
-        //    only when rt_fast == true (while strong, flex, gas inlets, and r0 >= 0.8 stay blocked).
+        // 3. Async pipeline with wired thermal network (`heat_ext`) is eligible in both regular
+        //    and RT fast mode (while strong, flex, gas inlets, and r0 >= 0.8 stay blocked).
         let ext_th =
             DomainAsyncEligibility { thermal: true, has_ext_thermal: true, max_applied_r0: 0.25, ..Default::default() };
-        assert!(!cfd_can_pipeline_async_rt(false, &[ext_th], false));
+        assert!(cfd_can_pipeline_async_rt(false, &[ext_th], false));
         assert!(cfd_can_pipeline_async_rt(false, &[ext_th], true));
         assert!(!cfd_can_pipeline_async_rt(true, &[ext_th], true));
         assert!(!cfd_can_pipeline_async_rt(false, &[DomainAsyncEligibility { has_flex: true, ..ext_th }], true));
@@ -1290,5 +1677,62 @@ mod interface_arithmetic_tests {
         let (p_abs2, t_fb2) = gas_inlet_boundary_state(101_325.0, 250.0, 412.5, t0d, false);
         close(p_abs2, 101_575.0, 1e-12, "positive gauge pressure");
         close(t_fb2, t0d, 1e-12, "isothermal domain feeds back T0");
+    }
+
+    #[test]
+    fn flow_stats_vorticity_and_effective_viscosity() {
+        // Solid-body rotation in 3D: u = (-Omega * y, Omega * x, 0) => |omega| = 2 * Omega
+        let (nx, ny, nz) = (5, 5, 5);
+        let bs = [0.1, 0.1, 0.1];
+        let omega = 3.0_f64;
+        let nv = nx * ny * nz;
+        let mut ux = vec![0.0_f32; nv];
+        let mut uy = vec![0.0_f32; nv];
+        let uz = vec![0.0_f32; nv];
+        let solid = vec![0_u8; nv];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let idx = (k * ny + j) * nx + i;
+                    let x = i as f64 * bs[0];
+                    let y = j as f64 * bs[1];
+                    ux[idx] = (-omega * y) as f32;
+                    uy[idx] = (omega * x) as f32;
+                }
+            }
+        }
+        let (vort, nu_eff, max_vort, _max_nu) =
+            compute_vort_and_nu_3d(&ux, &uy, &uz, &solid, [nx, ny, nz], bs, 1.5e-5, 0.1, false, (1.5e-5, 1.5e-5, 0.0, 1.0, 2.0));
+        let center = (2 * ny + 2) * nx + 2;
+        close(vort[center] as f64, 2.0 * omega, 1e-4, "3D solid-body rotation |omega| = 2*Omega");
+        close(max_vort, 2.0 * omega, 1e-4, "max vorticity matches 2*Omega");
+        // Pure solid-body rotation has zero strain rate => nu_eff == nu_mol
+        close(nu_eff[center] as f64, 1.5e-5, 1e-6, "zero strain rate gives laminar viscosity");
+
+        // Welford mean and RMS over alternating +-1 m/s velocity
+        let mut acc = FlowStatsAccum::default();
+        let _ = acc.update(&[1.0, 3.0], &[0.0, 0.0], &[], &[0, 0]);
+        let (mean, rms, dom_rms) = acc.update(&[3.0, 1.0], &[0.0, 0.0], &[], &[0, 0]);
+        close(mean[0] as f64, 2.0, 1e-6, "mean speed = 2 m/s");
+        close(rms[0] as f64, 1.0, 1e-6, "RMS fluctuation = 1 m/s");
+        close(dom_rms, 1.0, 1e-6, "domain mean RMS = 1 m/s");
+    }
+
+    #[test]
+    fn follow_wall_wrench_added_mass_stabilization() {
+        let mut has = false;
+        let mut f_app = [0.0; 3];
+        let mut tq_app = [0.0; 3];
+        // Light fluid (mu_a <= 0.4) passes through unmodified
+        let (f0, _) = stabilize_follow_wall_wrench([10.0, 0.0, 0.0], [0.0; 3], &mut has, &mut f_app, &mut tq_app, 0.1, 1.0);
+        assert_eq!(f0, [10.0, 0.0, 0.0]);
+        let (f1, _) = stabilize_follow_wall_wrench([20.0, 0.0, 0.0], [0.0; 3], &mut has, &mut f_app, &mut tq_app, 0.1, 1.0);
+        assert_eq!(f1, [20.0, 0.0, 0.0]);
+        // Heavy fluid (m_f = 1.866, m_b = 0.5 => mu_a = 3.732) under-relaxes smoothly after step 1
+        has = false;
+        let (fs0, _) = stabilize_follow_wall_wrench([1.0, 0.0, 0.0], [0.0; 3], &mut has, &mut f_app, &mut tq_app, 1.866, 0.5);
+        assert_eq!(fs0, [1.0, 0.0, 0.0]);
+        let (fs1, _) = stabilize_follow_wall_wrench([-3.0, 0.0, 0.0], [0.0; 3], &mut has, &mut f_app, &mut tq_app, 1.866, 0.5);
+        assert!(fs1[0] > -3.0 && fs1[0] < 1.0);
     }
 }

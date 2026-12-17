@@ -371,6 +371,8 @@ pub struct MhdBlanketResult {
     pub x_m: Vec<f64>,
     pub t_bulk_k: Vec<f64>,
     pub t_wall_k: Vec<f64>,
+    /// Exit-face bulk fluid temperature at `x = L` [K].
+    pub t_outlet_k: f64,
     pub dp_total_pa: f64,
     pub pumping_power_w: f64,
     pub heat_removed_w: f64,
@@ -434,6 +436,7 @@ impl MhdBlanketDuct {
             x_m,
             t_bulk_k,
             t_wall_k,
+            t_outlet_k: t_b,
             dp_total_pa: dp_total,
             pumping_power_w: dp_total * q_vol,
             heat_removed_w: heat_removed,

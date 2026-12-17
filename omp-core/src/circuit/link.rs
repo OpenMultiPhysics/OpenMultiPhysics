@@ -14,7 +14,7 @@ use super::machines::{Dcm, Im, Mech, Pmsm};
 use super::params::{
     ElAfeCtrlParams, ElBatteryParams, ElCapacitorParams, ElCccsParams, ElCcvsParams, ElCoupledInductorsParams,
     ElDabCtrlParams, ElDcCtrlParams, ElFocParams, ElISourceParams, ElIdealTransformerParams, ElInductorParams,
-    ElPeltierParams, ElPvParams, ElPwmParams, ElResistorParams, ElSwitchParams, ElThermostatParams,
+    ElPeltierParams, ElPiezoParams, ElPvParams, ElPwmParams, ElResistorParams, ElSwitchParams, ElThermostatParams,
     ElTransformerParams, ElVSourceParams, ElVccsParams, ElVcvsParams, ElVhzParams,
 };
 use super::semi::{
@@ -137,10 +137,45 @@ pub struct MotorLink {
     pub damp: f64,
 }
 
+/// One mechanical end of a mechanically coupled `el_piezo` stack (`mech_a` or `mech_b`).
+#[derive(Clone, Debug)]
+pub enum PiezoMechEnd {
+    /// Translational shaft attached to a rigid body (via `ChShaftBodyTranslation`) or the ground shaft.
+    /// `body` stores the rigid-body id (when not ground) so step 0 reads the body's true initial velocity
+    /// before Chrono enforces the shaft–body constraint on the first dynamics step.
+    Shaft { sid: i32, body: Option<i32> },
+    /// Elastic FEA face node ids (axial displacement/velocity averaged along `axis`; force distributed equally).
+    FeNodes(Vec<i32>),
+}
+
+/// Two-way 3D mechanical coupling of one `el_piezo` stack to Chrono bodies / ground / FE faces.
+#[derive(Clone, Debug)]
+pub struct PiezoMechLink {
+    /// Index of the [`Kind::PiezoPort`] element in `circuit.elems`.
+    pub elem: usize,
+    /// Unit axial direction of the stack in world coordinates (positive pushes `mech_b` away from `mech_a`).
+    pub axis: [f64; 3],
+    pub end_a: PiezoMechEnd,
+    pub end_b: PiezoMechEnd,
+    /// Initial relative axial position `x_B(0) − x_A(0)` [m] subtracted so stroke starts at 0.
+    pub x0: f64,
+    /// Cumulative displacement `Σ v̄_k·dt` [m] already transferred into the circuit as charge `n·x_sent`,
+    /// closing the discrete charge conservation law `q = C₀·V + n·x` with zero DC drift.
+    pub x_sent: f64,
+    /// When both ends are shafts, Chrono `ChShaftsAppliedTorque` (`type = 12`) between `end_b` and `end_a`
+    /// applying `F_em = n·V_avg − k·h` (elastic `k` and damping `c` sit implicitly in `ChShaftsTorsionSpringDamper`).
+    pub item: Option<i32>,
+    /// Optional single-end shaft actuators used when one end is an FE face and the other is a rigid body.
+    pub item_a: Option<i32>,
+    pub item_b: Option<i32>,
+}
+
 /// The circuit of a model with its Chrono coupling.
 pub struct Runtime {
     pub circuit: Circuit,
     pub links: Vec<MotorLink>,
+    /// Two-way 3D mechanical couplings for `el_piezo` components with `mech_a` or `mech_b` wired.
+    pub piezo_mech: Vec<PiezoMechLink>,
     /// impedance probes: (component, node p, node n)
     pub zprobes: Vec<(String, usize, usize)>,
     /// no Chrono components besides the circuit (a dummy shaft keeps the Chrono clock running)
@@ -167,6 +202,9 @@ pub struct Runtime {
     pub(crate) prev_thermostat_margin: Option<f64>,
     pub(crate) last_thermostat_margin: Option<f64>,
     pub(crate) last_thermostat_dt: f64,
+    /// Live electrochemistry (`echem_p2d_cell`, `echem_fuel_cell`) thermal-network attachments:
+    /// `(comp_id, circuit_elem_idx, thermal_ext_idx)`.
+    pub(crate) echem_thermal: Vec<(u32, usize, usize)>,
 }
 
 impl Runtime {
@@ -181,6 +219,113 @@ impl Runtime {
     #[inline]
     pub fn flush_outputs(&mut self) {
         self.circuit.ensure_collected();
+    }
+
+    /// Reads 3D mechanical positions/velocities of all coupled `el_piezo` stacks from Chrono,
+    /// computes the charge-conserving step-averaged extension rate `v̄ = (x_pred − x_sent) / dt`
+    /// (with `x_pred = x + v·dt + ½·a·dt²`), and loads `i_em = n·v̄` into each [`Kind::PiezoPort`]
+    /// before the circuit advances over `[t0, t0 + dt]`.
+    pub fn prepare_piezo_mech(&mut self, sim: &mut crate::chrono::Sim, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        for pl in &mut self.piezo_mech {
+            let axis = pl.axis;
+            let read_end = |sim: &mut crate::chrono::Sim, end: &PiezoMechEnd| -> (f64, f64, f64) {
+                match end {
+                    PiezoMechEnd::Shaft { sid, body } => {
+                        if let Some(bid) = *body {
+                            // Read the attached rigid body's true position, velocity, and acceleration along the
+                            // stack axis directly. `ChShaftBodyTranslation` is a velocity-only constraint whose
+                            // auxiliary shaft starts at `speed0 = 0`, so HHT's first step leaves a permanent
+                            // `-(1 − β/γ)·v₀·dt` offset in `shaft.pos` and a startup impulse in `shaft.acc`.
+                            let b = sim.body_get(bid);
+                            let aw = crate::assemble::qrot([b[3], b[4], b[5], b[6]], axis);
+                            let p = b[0] * aw[0] + b[1] * aw[1] + b[2] * aw[2];
+                            let v = b[7] * aw[0] + b[8] * aw[1] + b[9] * aw[2];
+                            let a = b[13] * aw[0] + b[14] * aw[1] + b[15] * aw[2];
+                            (p, v, a)
+                        } else {
+                            let s = sim.shaft_get(*sid);
+                            (s[0], s[1], s[2])
+                        }
+                    }
+                    PiezoMechEnd::FeNodes(nodes) => {
+                        let states = sim.nodes_state(nodes);
+                        if states.is_empty() {
+                            return (0.0, 0.0, 0.0);
+                        }
+                        let inv = 1.0 / states.len() as f64;
+                        let mut x = 0.0;
+                        let mut v = 0.0;
+                        for st in &states {
+                            x += st[0] * axis[0] + st[1] * axis[1] + st[2] * axis[2];
+                            v += st[3] * axis[0] + st[4] * axis[1] + st[5] * axis[2];
+                        }
+                        (x * inv, v * inv, 0.0)
+                    }
+                }
+            };
+            let (xa, va, aa) = read_end(sim, &pl.end_a);
+            let (xb, vb, ab) = read_end(sim, &pl.end_b);
+            let x = (xb - xa) - pl.x0;
+            let v = vb - va;
+            let a = ab - aa;
+            let x_pred = x + v * dt + 0.5 * a * dt * dt;
+            let v_bar = (x_pred - pl.x_sent) / dt;
+            pl.x_sent = x_pred;
+            if let Some(Elem { kind: Kind::PiezoPort(mp), .. }) = self.circuit.elems.get_mut(pl.elem) {
+                mp.x = x;
+                mp.v = v;
+                mp.v_bar = v_bar;
+                mp.v_int = 0.0;
+            }
+        }
+    }
+
+    /// Pushes step-averaged piezoelectric axial forces from all coupled `el_piezo` stacks back
+    /// into Chrono rigid-body translational shafts and/or FE face nodes after the circuit advances.
+    pub fn scatter_piezo_mech(&mut self, sim: &mut crate::chrono::Sim, dt: f64) {
+        for pl in &self.piezo_mech {
+            let Some(Elem { kind: Kind::PiezoPort(mp), .. }) = self.circuit.elems.get(pl.elem) else {
+                continue;
+            };
+            let v_avg = if dt > 0.0 { mp.v_int / dt } else { mp.v_prev };
+            if let Some(item) = pl.item {
+                // Both ends are rigid-body / ground shafts: k and c are implicit in Chrono's shaft spring-damper,
+                // so only the electromechanical + hysteresis force F_em = n·V_avg − k·h is applied here.
+                sim.shaft_torque_set(item, mp.em_force(v_avg));
+            } else {
+                // At least one end is an FE face: apply total axial force F_act = n·V_avg − k·(x + h) − c·v.
+                let f_tot = mp.total_force(v_avg);
+                match &pl.end_a {
+                    PiezoMechEnd::FeNodes(nodes) if !nodes.is_empty() => {
+                        let f_each = -f_tot / nodes.len() as f64;
+                        let vecs = vec![[f_each * pl.axis[0], f_each * pl.axis[1], f_each * pl.axis[2]]; nodes.len()];
+                        let _ = sim.nodes_ext_force(nodes, &vecs);
+                    }
+                    PiezoMechEnd::Shaft { .. } => {
+                        if let Some(ia) = pl.item_a {
+                            sim.shaft_torque_set(ia, -f_tot);
+                        }
+                    }
+                    _ => {}
+                }
+                match &pl.end_b {
+                    PiezoMechEnd::FeNodes(nodes) if !nodes.is_empty() => {
+                        let f_each = f_tot / nodes.len() as f64;
+                        let vecs = vec![[f_each * pl.axis[0], f_each * pl.axis[1], f_each * pl.axis[2]]; nodes.len()];
+                        let _ = sim.nodes_ext_force(nodes, &vecs);
+                    }
+                    PiezoMechEnd::Shaft { .. } => {
+                        if let Some(ib) = pl.item_b {
+                            sim.shaft_torque_set(ib, f_tot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -615,6 +760,122 @@ impl Runtime {
             }
         }
     }
+    /// Updates battery pack aging scales (`cap_scale` in `[0.1, 1.0]`, `r_scale` in `[1.0, 20.0]`)
+    /// for all `el_battery` elements whose component name matches `comp` (case-insensitive).
+    pub fn set_battery_aging(&mut self, comp: &str, cap_scale: f64, r_scale: f64) -> bool {
+        let mut hit = false;
+        for e in self.circuit.elems.iter_mut() {
+            if e.comp.eq_ignore_ascii_case(comp)
+                && let Kind::Batt(b) = &mut e.kind
+            {
+                b.set_aging(cap_scale, r_scale);
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Attaches live `echem_p2d_cell` and `echem_fuel_cell` components whose `'thermal'` interface
+    /// is wired to the lumped thermal network, syncing initial node temperatures and DC op heat.
+    pub(crate) fn attach_echem_thermal(&mut self, th: &mut crate::thermal_net::Runtime) -> Result<(), String> {
+        self.echem_thermal.clear();
+        for idx in 0..self.circuit.elems.len() {
+            let cid_opt = match &self.circuit.elems[idx].kind {
+                Kind::P2dCell(c) if c.ext_thermal => Some(c.comp_id),
+                Kind::FuelCell(fc) if fc.ext_thermal => Some(fc.comp_id),
+                _ => None,
+            };
+            let Some(cid) = cid_opt else { continue };
+            let Some(ei) = th.ext_attach(cid, "thermal")? else { continue };
+            let t0 = th.ext_temp(ei);
+            let p_heat = match &mut self.circuit.elems[idx].kind {
+                Kind::P2dCell(c) => {
+                    if t0.is_finite() && t0 > 150.0 {
+                        c.set_temp_k(t0);
+                    }
+                    c.p_heat
+                }
+                Kind::FuelCell(fc) => {
+                    if t0.is_finite() && t0 > 150.0 {
+                        fc.set_temp_k(t0);
+                    }
+                    fc.p_heat
+                }
+                _ => 0.0,
+            };
+            // Thermal ext_set convention: heat leaving node = g*(T - t_f) + q; negative q injects heat into node.
+            th.ext_set(ei, 0.0, t0, -p_heat);
+            self.echem_thermal.push((cid, idx, ei));
+        }
+        Ok(())
+    }
+
+    /// True when at least one live electrochemical cell/stack is coupled to the thermal network.
+    #[inline]
+    pub(crate) fn has_echem_thermal(&self) -> bool {
+        !self.echem_thermal.is_empty()
+    }
+
+    /// Drains macro-step electrochemical heat generation [W] into wired thermal network nodes.
+    pub(crate) fn push_echem_heat(&mut self, th: &mut crate::thermal_net::Runtime) {
+        for &(_, idx, ei) in &self.echem_thermal {
+            let p_w = match &mut self.circuit.elems[idx].kind {
+                Kind::P2dCell(c) => c.take_macro_heat_w(),
+                Kind::FuelCell(fc) => fc.take_macro_heat_w(),
+                _ => 0.0,
+            };
+            let tw = th.ext_temp(ei);
+            th.ext_set(ei, 0.0, tw, -p_w);
+        }
+    }
+
+    /// Pulls updated thermal node temperatures [K] back into live P2D cells and fuel cell stacks.
+    pub(crate) fn pull_echem_temp(&mut self, th: &crate::thermal_net::Runtime) {
+        for &(_, idx, ei) in &self.echem_thermal {
+            let tw = th.ext_temp(ei);
+            if !tw.is_finite() || tw <= 150.0 {
+                continue;
+            }
+            match &mut self.circuit.elems[idx].kind {
+                Kind::P2dCell(c) => c.set_temp_k(tw),
+                Kind::FuelCell(fc) => fc.set_temp_k(tw),
+                _ => {}
+            }
+        }
+    }
+
+    /// True when any live `echem_fuel_cell` in the circuit is coupled to a live gas network.
+    pub(crate) fn has_live_fuel_cell_gas(&self) -> bool {
+        self.circuit.elems.iter().any(|e| matches!(&e.kind, Kind::FuelCell(fc) if fc.ext_gas))
+    }
+
+    /// Drains macro-step Faraday species mass flow rates from every gas-coupled `echem_fuel_cell`:
+    /// `(comp_id, mdot_h2 [kg/s], mdot_o2 [kg/s], mdot_h2o [kg/s], temp_k [K], is_electrolyzer)`.
+    pub(crate) fn take_echem_fc_gas_flows(&mut self) -> Vec<(u32, f64, f64, f64, f64, bool)> {
+        let mut out = Vec::new();
+        for e in &mut self.circuit.elems {
+            if let Kind::FuelCell(fc) = &mut e.kind
+                && fc.ext_gas
+            {
+                let (mh2, mo2, mh2o, tk, is_we) = fc.take_macro_gas_flows();
+                out.push((fc.comp_id, mh2, mo2, mh2o, tk, is_we));
+            }
+        }
+        out
+    }
+
+    /// Pushes live gas partial pressures & mole fractions from the gas network back into `echem_fuel_cell`.
+    pub(crate) fn set_echem_fc_gas_states(&mut self, states: &[(u32, Option<(f64, f64)>, Option<(f64, f64)>)]) {
+        for &(cid, anode, cathode) in states {
+            for e in &mut self.circuit.elems {
+                if let Kind::FuelCell(fc) = &mut e.kind
+                    && fc.comp_id == cid
+                {
+                    fc.set_gas_state(anode, cathode);
+                }
+            }
+        }
+    }
 }
 
 /// Whether the heat interface of a component is wired to a thermal network or an FE part.
@@ -815,7 +1076,12 @@ impl Nets {
         for c in project
             .components
             .iter()
-            .filter(|c| super::is_circuit(&c.kind) || c.kind == "voltage_bc" || crate::mag::is_magnetic(&c.kind))
+            .filter(|c| {
+                super::is_circuit(&c.kind)
+                    || c.kind == "voltage_bc"
+                    || crate::mag::is_magnetic(&c.kind)
+                    || crate::electrochem::comps::is_live_circuit_echem(project, c)
+            })
         {
             for pt in library::interfaces_of(c) {
                 if matches!(pt.domain, Domain::Electric | Domain::Signal) {
@@ -886,6 +1152,35 @@ impl Nets {
             Some(s) => self.sig_members[*s].iter().filter(|m| !(m.0 == comp && m.1 == interface)).cloned().collect(),
             None => vec![],
         }
+    }
+
+    /// Deterministic human-readable name for every electrical node `0..self.n_nodes`:
+    /// node 0 is `"GND"`, and each non-ground net `k` is named `"N{k} ({comp}.{pin})"` using the
+    /// lexicographically first attached component pin (or `"N{k}"` if unattached).
+    pub fn node_names(&self, project: &Project) -> Vec<String> {
+        let mut pins_of: Vec<Vec<(String, String)>> = vec![Vec::new(); self.n_nodes];
+        for ((cid, pin), &nd) in &self.node {
+            if nd > 0 && nd < self.n_nodes {
+                if let Some(c) = project.comp(*cid) {
+                    pins_of[nd].push((c.name.clone(), pin.clone()));
+                }
+            }
+        }
+        let mut names = Vec::with_capacity(self.n_nodes);
+        for (nd, list) in pins_of.iter_mut().enumerate() {
+            if nd == 0 {
+                names.push("GND".to_string());
+                continue;
+            }
+            list.sort();
+            list.dedup();
+            if let Some((comp, pin)) = list.first() {
+                names.push(format!("N{nd} ({comp}.{pin})"));
+            } else {
+                names.push(format!("N{nd}"));
+            }
+        }
+        names
     }
 }
 
@@ -1079,6 +1374,7 @@ fn is_pure(project: &Project) -> bool {
             || crate::hyd::is_hyd(&c.kind)
             || crate::control::is_control(&c.kind)
             || crate::mag::is_magnetic(&c.kind)
+            || crate::electrochem::comps::is_live_circuit_echem(project, c)
     })
 }
 
@@ -1101,8 +1397,11 @@ pub(crate) fn build(
     case: usize,
     shaft_interfaces: &HashMap<(u32, String), i32>,
 ) -> Result<Option<Runtime>, String> {
-    let comps: Vec<&crate::model::Component> =
-        project.components.iter().filter(|c| super::is_circuit(&c.kind)).collect();
+    let comps: Vec<&crate::model::Component> = project
+        .components
+        .iter()
+        .filter(|c| super::is_circuit(&c.kind) || crate::electrochem::comps::is_live_circuit_echem(project, c))
+        .collect();
     if comps.is_empty() {
         return Ok(None);
     }
@@ -1136,6 +1435,7 @@ pub(crate) fn build(
     let mut conv: HashMap<u32, ConvInfo> = HashMap::new();
     let mut motor: HashMap<u32, usize> = HashMap::new();
     let mut links_wanted: Vec<(usize, u32)> = vec![];
+    let mut piezo_mech_wanted: Vec<(usize, u32, super::piezo::Params, [f64; 3])> = vec![];
     let mut zprobes = vec![];
     let mut extra_nodes = 0usize;
     let mut piezo_hyst: Vec<super::piezo::Hyst> = vec![];
@@ -1180,9 +1480,23 @@ pub(crate) fn build(
                         }
                         rc.push(super::cells::Rc { r: r * ns / np, r_ref: r * ns / np, c: c_val * np / ns, v: 0.0 });
                     }
-                    let mut b = super::cells::Batt { p: n("p"), n: n("n"), ocv: bp.ocv, ns, q: bp.capacity * np * 3600.0, soc: bp.soc0 / 100.0, r0: bp.r0 * ns / np, r0_ref: bp.r0 * ns / np, rc, dudt: bp.dudt * 1e-3, i: 0.0, v: 0.0, p_heat: 0.0, e_heat: 0.0, ah: 0.0, e_out: 0.0, heat: heat_of_params(&p)? };
+                    let q_nom = bp.capacity * np * 3600.0;
+                    let mut b = super::cells::Batt { p: n("p"), n: n("n"), ocv: bp.ocv, ns, q: q_nom, q_nom, soc: bp.soc0 / 100.0, r0: bp.r0 * ns / np, r0_ref: bp.r0 * ns / np, temp_r_factor: 1.0, aging_r_scale: 1.0, rc, dudt: bp.dudt * 1e-3, i: 0.0, v: 0.0, p_heat: 0.0, e_heat: 0.0, ah: 0.0, e_out: 0.0, heat: heat_of_params(&p)? };
                     b.v = b.ocv_pack();
                     push!(c, "", Kind::Batt(b));
+                }
+                crate::electrochem::comps::P2D_CELL => {
+                    let (params, is_spme) = crate::electrochem::comps::build_live_p2d_params(&p)?;
+                    let cell = super::cells::LiveP2dCell::new(c.id, n("elec"), n("n"), params, is_spme);
+                    push!(c, "", Kind::P2dCell(Box::new(cell)));
+                }
+                crate::electrochem::comps::FUEL_CELL => {
+                    let cfg = crate::electrochem::comps::build_live_fuel_cell_config(&p)?;
+                    let ext_th = crate::electrochem::comps::iface_wired(project, c.id, "thermal");
+                    let ext_gas = crate::electrochem::comps::iface_wired(project, c.id, "gas")
+                        || crate::electrochem::comps::iface_wired(project, c.id, "cathode");
+                    let fc = super::cells::LiveFuelCell::new(c.id, n("elec"), n("n"), cfg, ext_th, ext_gas);
+                    push!(c, "", Kind::FuelCell(Box::new(fc)));
                 }
                 "el_peltier" => {
                     let tp = ElPeltierParams::try_read(&p)?;
@@ -1237,16 +1551,31 @@ pub(crate) fn build(
                 }
                 "el_capacitor" => {
                     let cp = ElCapacitorParams::try_read(&p)?;
-                    push!(c, "", Kind::C { a: n("p"), b: n("n"), c: cp.c, ic: cp.ic, v0: cp.ic, vm: cp.ic, i0: 0.0, i: 0.0 });
+                    let esr = cp.esr.max(0.0);
+                    let heat = if heat_wired(project, c.id) {
+                        let mut h = Heat::new(0.0, 1.0, 0.0, 25.0, 0.0);
+                        h.ext = true;
+                        Some(h)
+                    } else {
+                        None
+                    };
+                    push!(c, "", Kind::C { a: n("p"), b: n("n"), c: cp.c, esr, ic: cp.ic, v0: cp.ic, vm: cp.ic, i0: 0.0, i: 0.0, heat });
                 }
                 "el_inductor" => {
                     let ip = ElInductorParams::try_read(&p)?;
-                    push!(c, "", Kind::Ind(Ind { p: [n("p"), 0], n: [n("n"), 0], nw: 1, l: [[ip.l, 0.0], [0.0, 0.0]], r: [ip.r, 0.0], ic: [ip.ic, 0.0], i0: [ip.ic, 0.0], im: [ip.ic, 0.0], vl0: [0.0; 2], r0: [ip.r, 0.0], heat: heat_of_params(&p)? }));
+                    push!(c, "", Kind::Ind(Ind { p: [n("p"), 0], n: [n("n"), 0], nw: 1, l: [[ip.l, 0.0], [0.0, 0.0]], r: [ip.r, 0.0], ic: [ip.ic, 0.0], i0: [ip.ic, 0.0], im: [ip.ic, 0.0], vl0: [0.0; 2], r0: [ip.r, 0.0], r_core: 0.0, heat: heat_of_params(&p)? }));
                 }
                 "el_coupled_inductors" => {
                     let cp = ElCoupledInductorsParams::try_read(&p)?;
                     let m = cp.k * (cp.l1 * cp.l2).sqrt();
-                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[cp.l1, m], [m, cp.l2]], r: [cp.r1, cp.r2], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [cp.r1, cp.r2], heat: None }));
+                    let heat = if heat_wired(project, c.id) {
+                        let mut h = Heat::new(0.0, 1.0, cp.alpha_r, cp.t_ref, 0.0);
+                        h.ext = true;
+                        Some(h)
+                    } else {
+                        None
+                    };
+                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[cp.l1, m], [m, cp.l2]], r: [cp.r1, cp.r2], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [cp.r1, cp.r2], r_core: cp.r_core.max(0.0), heat }));
                 }
                 "el_transformer" => {
                     let tp = ElTransformerParams::try_read(&p)?;
@@ -1257,18 +1586,37 @@ pub(crate) fn build(
                     // a negative turns ratio reverses the polarity of the secondary: the mutual inductance changes sign
                     let pol = if tp.ratio < 0.0 { -1.0 } else { 1.0 };
                     let m = pol * tp.k * (tp.l1 * l2).sqrt();
-                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[tp.l1, m], [m, l2]], r: [tp.r1, tp.r2], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [tp.r1, tp.r2], heat: None }));
+                    let heat = if heat_wired(project, c.id) {
+                        let mut h = Heat::new(0.0, 1.0, tp.alpha_r, tp.t_ref, 0.0);
+                        h.ext = true;
+                        Some(h)
+                    } else {
+                        None
+                    };
+                    push!(c, "", Kind::Ind(Ind { p: [n("p1"), n("p2")], n: [n("n1"), n("n2")], nw: 2, l: [[tp.l1, m], [m, l2]], r: [tp.r1, tp.r2], ic: [0.0; 2], i0: [0.0; 2], im: [0.0; 2], vl0: [0.0; 2], r0: [tp.r1, tp.r2], r_core: tp.r_core.max(0.0), heat }));
                 }
                 "el_ideal_transformer" => {
                     let tp = ElIdealTransformerParams::try_read(&p)?;
                     push!(c, "", Kind::Xfmr { p1: n("p1"), n1: n("n1"), p2: n("p2"), n2: n("n2"), ratio: tp.ratio });
                 }
                 "el_piezo" => {
-                    // equivalent circuit: clamped capacitance, transformer, mechanical loop on internal nodes
                     let par = super::piezo::Params::read(&p).map_err(|e| format!("{name}: {e}"))?;
-                    let (els, used) = super::piezo::elements(&c.name, &par, p.func("f_ext"), n("p"), n("n"), nets.n_nodes + extra_nodes);
-                    elems.extend(els);
-                    extra_nodes += used;
+                    let ep = ElPiezoParams::try_read(&p)?;
+                    let mech_wired = project.connections.iter().any(|x| {
+                        (x.a.comp == c.id && matches!(x.a.interface.as_str(), "mech_a" | "mech_b"))
+                            || (x.b.comp == c.id && matches!(x.b.interface.as_str(), "mech_a" | "mech_b"))
+                    });
+                    if mech_wired {
+                        let els = super::piezo::mech_elements(&c.name, &par, n("p"), n("n"));
+                        elems.extend(els);
+                        let mp_idx = elems.len() - 1;
+                        piezo_mech_wanted.push((mp_idx, c.id, par, ep.axis));
+                    } else {
+                        // equivalent circuit: clamped capacitance, transformer, mechanical loop on internal nodes
+                        let (els, used) = super::piezo::elements(&c.name, &par, p.func("f_ext"), n("p"), n("n"), nets.n_nodes + extra_nodes);
+                        elems.extend(els);
+                        extra_nodes += used;
+                    }
                     piezo_hyst.extend(super::piezo::Hyst::new(&c.name, &par));
                 }
                 "el_vsource" => {
@@ -1367,8 +1715,12 @@ pub(crate) fn build(
                         _ => (vec![n("a"), n("b"), n("c")], vec!["leg A", "leg B", "leg C"]),
                     };
                     let (dcp, dcn) = (n("dcp"), n("dcn"));
+                    let hw = heat_wired(project, c.id);
+                    let avg_loss = averaged && p.boolean("avg_loss");
+                    let avg_r_on0 = if avg_loss { p.num("avg_r_on")?.max(0.0) } else { 0.0 };
                     let mut leg_ids = vec![];
                     let mut sw_idx = vec![];
+                    let mut avg_idx = vec![];
                     let mut leg_elems: Vec<[usize; 2]> = vec![];
                     // open-loop duty ratios
                     let controlled = !nets.partners(c.id, "cmd").is_empty();
@@ -1394,7 +1746,14 @@ pub(crate) fn build(
                             }
                             "el_inverter3" if !controlled => {
                                 let (m, f) = (p.num("m")?, p.num("f_out")?);
-                                leg.duty_fn = Some(FnSpec::Sine { amp: 0.5 * m, freq: f, phase: -(k as f64) * std::f64::consts::TAU / 3.0, offset: 0.5 });
+                                let modulation = Modulation::from_name(&p.choice("modulation"));
+                                leg.duty_fn = Some(FnSpec::Sine {
+                                    amp: 0.5 * m,
+                                    freq: f,
+                                    phase: -(k as f64) * std::f64::consts::TAU / 3.0,
+                                    offset: 0.5,
+                                });
+                                leg.inv3_mod = Some((modulation, k as u8));
                             }
                             _ => {}
                         }
@@ -1402,11 +1761,16 @@ pub(crate) fn build(
                         let li = legs.len() - 1;
                         leg_ids.push(li);
                         if averaged {
-                            let ai = push!(c, tag, Kind::AvgLeg { dcp, dcn, out: *out, leg: li, duty: 0.5 });
+                            let ai = push!(c, tag, Kind::AvgLeg { dcp, dcn, out: *out, leg: li, duty: 0.5, r_on: avg_r_on0 });
+                            avg_idx.push(ai);
                             leg_elems.push([ai, usize::MAX]);
                         } else {
-                            let hi = push!(c, &format!("{tag} high-side"), Kind::Sw(Sw::new(dcp, *out, Gate::Driven(2 * li), spec, t_amb)));
-                            let lo = push!(c, &format!("{tag} low-side"), Kind::Sw(Sw::new(*out, dcn, Gate::Driven(2 * li + 1), spec, t_amb)));
+                            let mut sw_hi = Sw::new(dcp, *out, Gate::Driven(2 * li), spec, t_amb);
+                            let mut sw_lo = Sw::new(*out, dcn, Gate::Driven(2 * li + 1), spec, t_amb);
+                            sw_hi.ext_case = hw;
+                            sw_lo.ext_case = hw;
+                            let hi = push!(c, &format!("{tag} high-side"), Kind::Sw(sw_hi));
+                            let lo = push!(c, &format!("{tag} low-side"), Kind::Sw(sw_lo));
                             elems[hi].detail = false;
                             elems[lo].detail = false;
                             sw_idx.push(hi);
@@ -1419,7 +1783,7 @@ pub(crate) fn build(
                             c,
                             "total",
                             Kind::LossSum {
-                                idx: sw_idx,
+                                idx: sw_idx.clone(),
                                 dcp,
                                 dcn,
                                 tau_sw: 1.0 / fsw,
@@ -1428,6 +1792,67 @@ pub(crate) fn build(
                                 g_sw: 0.0,
                                 p_sw_prev: 0.0,
                             }
+                        );
+                    }
+                    if !averaged && hw {
+                        let mut h = Heat::new(0.0, 1.0, 0.0, 25.0, 0.0);
+                        h.ext = true;
+                        let ci = push!(
+                            c,
+                            "",
+                            Kind::ConvHeat(eng::ConvHeatState {
+                                sw_idx,
+                                avg_idx: vec![],
+                                dcp,
+                                dcn,
+                                fsw,
+                                r_on0: 0.0,
+                                tc_r: 0.0,
+                                e_sw: 0.0,
+                                i_ref: 0.0,
+                                v_ref: 0.0,
+                                g_loss: 0.0,
+                                p_cond: 0.0,
+                                p_sw: 0.0,
+                                e_cond: 0.0,
+                                e_sw_acc: 0.0,
+                                p_cond_prev: 0.0,
+                                p_sw_prev: 0.0,
+                                heat: h,
+                            })
+                        );
+                        elems[ci].emit = false;
+                    } else if avg_loss {
+                        let mut h = Heat::new(0.0, 1.0, 0.0, 25.0, 0.0);
+                        // Keep temperature fixed at ambient unless driven by a wired thermal node
+                        h.ext = true;
+                        let tc_r = p.num("avg_tc_r")?;
+                        let e_sw = p.num("avg_e_sw")?.max(0.0) * 1e-3;
+                        let i_ref = p.num("avg_i_ref")?.max(0.0);
+                        let v_ref = p.num("avg_v_ref")?.max(0.0);
+                        push!(
+                            c,
+                            "",
+                            Kind::ConvHeat(eng::ConvHeatState {
+                                sw_idx: vec![],
+                                avg_idx,
+                                dcp,
+                                dcn,
+                                fsw,
+                                r_on0: avg_r_on0,
+                                tc_r,
+                                e_sw,
+                                i_ref,
+                                v_ref,
+                                g_loss: 0.0,
+                                p_cond: 0.0,
+                                p_sw: 0.0,
+                                e_cond: 0.0,
+                                e_sw_acc: 0.0,
+                                p_cond_prev: 0.0,
+                                p_sw_prev: 0.0,
+                                heat: h,
+                            })
                         );
                     }
                     conv.insert(c.id, ConvInfo { legs: leg_ids, dcp, dcn, fsw, vdc_nom: p.num("vdc_nom").unwrap_or(48.0), modulation: if c.kind == "el_inverter3" { Modulation::from_name(&p.choice("modulation")) } else { Modulation::Svpwm }, taken: false, leg_elems });
@@ -1487,10 +1912,23 @@ pub(crate) fn build(
                             mech.theta = p.num("x0")?;
                             let curve = p.boolean("bl_curve").then(|| p.func("bl_table"));
                             let bl0 = curve.as_ref().map(|f| f.eval(mech.theta)).unwrap_or(p.num("bl")?);
+                            let piston_r = p.num("piston_radius").unwrap_or(0.0);
+                            if piston_r < 0.0 {
+                                return Err("the baffled piston radius must not be negative".into());
+                            }
+                            let rho_air = p.num("rho_air").unwrap_or(1.204);
+                            let c_air = p.num("c_air").unwrap_or(343.0);
+                            if piston_r > 0.0 && (rho_air <= 0.0 || c_air <= 0.0) {
+                                return Err("the air density and sound speed must be positive when baffled piston radius > 0".into());
+                            }
                             let mut d = Dcm::new(n("p"), n("n"), re, le, bl0, mech);
                             d.linear = true;
                             d.bl_fn = curve;
                             d.sd = p.num("sd")?.max(0.0);
+                            d.piston_r = piston_r;
+                            d.rho_air = rho_air;
+                            d.c_air = c_air;
+                            d.init_baffled_piston();
                             Kind::Dcm(d)
                         }
                         _ => {
@@ -1656,31 +2094,30 @@ pub(crate) fn build(
                     } else {
                         let preset = p.choice("preset");
                         if preset != "Custom" {
-                            BjtParams::preset(&preset)
-                                .or_else(|| {
-                                    devices::bjt_preset(&preset, is_pnp).map(|spec| BjtParams {
-                                        is_pnp,
-                                        is0: spec.is,
-                                        bf: spec.bf,
-                                        br: spec.br,
-                                        nf: spec.nf,
-                                        nr: spec.nr,
-                                        vaf: spec.vaf,
-                                        var: spec.var,
-                                        ikf: spec.ikf,
-                                        rb: spec.rb,
-                                        rc: spec.rc,
-                                        re: spec.re,
-                                        cje: spec.cje,
-                                        cjc: spec.cjc,
-                                        tf: spec.tf,
-                                        tr: spec.tr,
-                                        eg: spec.eg,
-                                        xti: spec.xti,
-                                        xtb: spec.xtb,
-                                        ..BjtParams::small_signal_npn()
-                                    })
+                            devices::bjt_preset(&preset, is_pnp)
+                                .map(|spec| BjtParams {
+                                    is_pnp,
+                                    is0: spec.is,
+                                    bf: spec.bf,
+                                    br: spec.br,
+                                    nf: spec.nf,
+                                    nr: spec.nr,
+                                    vaf: spec.vaf,
+                                    var: spec.var,
+                                    ikf: spec.ikf,
+                                    rb: spec.rb,
+                                    rc: spec.rc,
+                                    re: spec.re,
+                                    cje: spec.cje,
+                                    cjc: spec.cjc,
+                                    tf: spec.tf,
+                                    tr: spec.tr,
+                                    eg: spec.eg,
+                                    xti: spec.xti,
+                                    xtb: spec.xtb,
+                                    ..BjtParams::small_signal_npn()
                                 })
+                                .or_else(|| BjtParams::preset(&preset))
                                 .ok_or_else(|| format!("unknown BJT preset '{preset}'"))?
                         } else {
                             BjtParams {
@@ -2107,6 +2544,7 @@ pub(crate) fn build(
         ci.taken = true;
         for l in &ci.legs {
             legs[*l].duty_fn = None;
+            legs[*l].inv3_mod = None;
             legs[*l].mirror = None;
             legs[*l].duty = 0.5;
         }
@@ -2226,6 +2664,7 @@ pub(crate) fn build(
             let ap = ElAfeCtrlParams::try_read(&p)?;
             for l in &ci.legs {
                 legs[*l].duty_fn = None;
+                legs[*l].inv3_mod = None;
                 legs[*l].mirror = None;
                 legs[*l].duty = 0.5;
             }
@@ -2315,7 +2754,7 @@ pub(crate) fn build(
         // keeps the Chrono clock running for a model without mechanical parts
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
-    let gs = if links_wanted.is_empty() { 0 } else { cx.ground_shaft()? };
+    let gs = if links_wanted.is_empty() && piezo_mech_wanted.is_empty() { 0 } else { cx.ground_shaft()? };
     // the electromagnetic damping is also given to Chrono implicitly (a damper on the shaft) in a transient run with a
     // solver that takes damper Jacobians; the iterative rigid-system solvers apply spring-damper torques explicitly
     let implicit = project.study.kind == crate::model::StudyKind::Transient
@@ -2375,6 +2814,79 @@ pub(crate) fn build(
             cx.sim.shaft_couple_add(0, sid, rs, -1, &[0.0, damp, 0.0], -1, -1)?;
         }
         links.push(MotorLink { elem: ei, shaft: sid, item, housing, theta0, damp });
+    }
+    let mut piezo_mech: Vec<PiezoMechLink> = vec![];
+    for (ei, cid, par, raw_axis) in piezo_mech_wanted {
+        let len = (raw_axis[0] * raw_axis[0] + raw_axis[1] * raw_axis[1] + raw_axis[2] * raw_axis[2]).sqrt();
+        if len < 1e-12 {
+            return Err(format!(
+                "{}: the piezo mechanical axis must not be zero",
+                project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")
+            ));
+        }
+        let axis = raw_axis.map(|v| v / len);
+        let mut resolve_end = |iface: &str| -> Result<(PiezoMechEnd, f64), String> {
+            if let Some(nodes) = cx.fe_face_interfaces.get(&(cid, iface.to_string()))
+                && !nodes.is_empty()
+            {
+                let states = cx.sim.nodes_state(nodes);
+                let inv = 1.0 / states.len().max(1) as f64;
+                let x_mean: f64 =
+                    states.iter().map(|st| st[0] * axis[0] + st[1] * axis[1] + st[2] * axis[2]).sum::<f64>() * inv;
+                return Ok((PiezoMechEnd::FeNodes(nodes.clone()), x_mean));
+            }
+            let body = cx.housing_body(cid, iface);
+            let sid = cx
+                .reaction_shaft_translation(cid, iface, axis)
+                .map_err(|e| format!("{}: {e}", project.comp(cid).map(|c| c.name.as_str()).unwrap_or("")))?;
+            let x_init = if let Some(bid) = body {
+                let b = cx.sim.body_get(bid);
+                let aw = crate::assemble::qrot([b[3], b[4], b[5], b[6]], axis);
+                b[0] * aw[0] + b[1] * aw[1] + b[2] * aw[2]
+            } else {
+                cx.sim.shaft_get(sid)[0]
+            };
+            Ok((PiezoMechEnd::Shaft { sid, body }, x_init))
+        };
+        let (end_a, xa0) = resolve_end("mech_a")?;
+        let (end_b, xb0) = resolve_end("mech_b")?;
+        let x0 = xb0 - xa0;
+        let (item, item_a, item_b) = match (&end_a, &end_b) {
+            (PiezoMechEnd::Shaft { sid: sa, .. }, PiezoMechEnd::Shaft { sid: sb, .. }) => {
+                // Implicit stack spring k and damping c between translational shafts sb and sa.
+                let shaft_x0 = cx.sim.shaft_get(*sb)[0] - cx.sim.shaft_get(*sa)[0];
+                cx.sim.shaft_couple_add(0, *sb, *sa, -1, &[par.k, par.c, shaft_x0], -1, -1)?;
+                // Electromechanical + hysteresis force actuator F_em = n·V_avg − k·h pushing sb along +axis, sa along −axis.
+                let it = cx.sim.shaft_couple_add(12, *sb, *sa, -1, &[], -1, -1)?;
+                (Some(it), None, None)
+            }
+            _ => {
+                let ia = match &end_a {
+                    PiezoMechEnd::Shaft { sid: sa, .. } if *sa != gs => {
+                        Some(cx.sim.shaft_couple_add(12, *sa, gs, -1, &[], -1, -1)?)
+                    }
+                    _ => None,
+                };
+                let ib = match &end_b {
+                    PiezoMechEnd::Shaft { sid: sb, .. } if *sb != gs => {
+                        Some(cx.sim.shaft_couple_add(12, *sb, gs, -1, &[], -1, -1)?)
+                    }
+                    _ => None,
+                };
+                (None, ia, ib)
+            }
+        };
+        piezo_mech.push(PiezoMechLink {
+            elem: ei,
+            axis,
+            end_a,
+            end_b,
+            x0,
+            x_sent: 0.0,
+            item,
+            item_a,
+            item_b,
+        });
     }
 
     // electrostatics parts wired to the circuit: their electrodes form a multi-port seen from the circuit. Between
@@ -2437,7 +2949,7 @@ pub(crate) fn build(
                 if c > 1e-12 * cmax {
                     elems.push(Elem {
                         emit: false,
-                        ..Elem::new(&post.name, "", Kind::C { a, b, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 })
+                        ..Elem::new(&post.name, "", Kind::C { a, b, c, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None })
                     });
                 }
                 if g > 1e-12 * gmax && g > 0.0 {
@@ -2496,7 +3008,7 @@ pub(crate) fn build(
                     ..Elem::new(
                         &post.name,
                         "",
-                        Kind::C { a: top, b: bottom, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 },
+                        Kind::C { a: top, b: bottom, c, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None },
                     )
                 });
             } else {
@@ -2512,7 +3024,7 @@ pub(crate) fn build(
                     ..Elem::new(
                         &post.name,
                         "",
-                        Kind::C { a: y, b: bottom, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 },
+                        Kind::C { a: y, b: bottom, c, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None },
                     )
                 });
             }
@@ -2613,6 +3125,16 @@ pub(crate) fn build(
         });
     }
     let mut circuit = Circuit::new(nets.n_nodes + extra_nodes, elems, legs, ctrls, opts)?;
+    let record_nets = cs.record_net_voltages
+        || comps
+            .iter()
+            .any(|c| c.kind == "el_ground" && matches!(c.params.get("record_net_voltages"), Some(Value::Bool(true))));
+    if record_nets && nets.n_nodes > 1 {
+        let names = nets.node_names(project);
+        let net_list: Vec<(usize, String)> =
+            (1..nets.n_nodes).map(|nd| (nd, names[nd].clone())).collect();
+        circuit.set_recorded_nets(net_list);
+    }
     for (k, g) in port_gmin {
         if k > 0 && k < circuit.gmin.len() {
             circuit.gmin[k] = circuit.gmin[k].min(g);
@@ -2649,6 +3171,7 @@ pub(crate) fn build(
     Ok(Some(Runtime {
         circuit,
         links,
+        piezo_mech,
         zprobes,
         pure,
         electrodes: el_links,
@@ -2665,6 +3188,7 @@ pub(crate) fn build(
         prev_thermostat_margin: None,
         last_thermostat_margin: None,
         last_thermostat_dt: 0.0,
+        echem_thermal: Vec::new(),
     }))
 }
 
@@ -2853,7 +3377,11 @@ pub fn run_ac(
 
 /// Rules of the circuit components: ground, floating pins, source loops, controller wiring.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
-    let comps: Vec<&crate::model::Component> = p.components.iter().filter(|c| super::is_circuit(&c.kind)).collect();
+    let comps: Vec<&crate::model::Component> = p
+        .components
+        .iter()
+        .filter(|c| super::is_circuit(&c.kind) || crate::electrochem::comps::is_live_circuit_echem(p, c))
+        .collect();
     if comps.is_empty() {
         return;
     }
@@ -3103,13 +3631,27 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "el_resistor" if pos("r") => {
                 warn(out, id, "the resistance is zero or negative (a tiny minimum resistance is used)".into())
             }
-            "el_capacitor" if pos("c") => err(out, id, "the capacitance must be positive".into()),
+            "el_capacitor" => {
+                if pos("c") {
+                    err(out, id, "the capacitance must be positive".into());
+                }
+                if let Some(Value::Num(esr)) = c.params.get("esr")
+                    && *esr < 0.0
+                {
+                    err(out, id, "the ESR must not be negative".into());
+                }
+            }
             "el_inductor" if pos("l") => err(out, id, "the inductance must be positive".into()),
             "el_coupled_inductors" | "el_transformer" => {
                 if let Some(Value::Num(k)) = c.params.get("k")
                     && (*k >= 1.0 || *k < 0.0)
                 {
                     err(out, id, "the coupling factor must be in [0, 1)".into());
+                }
+                if let Some(Value::Num(rc)) = c.params.get("r_core")
+                    && *rc < 0.0
+                {
+                    err(out, id, "the core loss resistance must not be negative".into());
                 }
             }
             "el_solenoid" if matches!(c.params.get("mag_mode"), Some(Value::Choice(m)) if m == "2D LUT") => {
@@ -3643,6 +4185,12 @@ fn param_checks(p: &Project, comps: &[&crate::model::Component], out: &mut Vec<I
             "el_voice_coil" => {
                 if nonpos("re") {
                     msgs.push("the coil resistance must be positive".into());
+                }
+                if num("piston_radius").is_some_and(|v| v < 0.0) {
+                    msgs.push("the baffled piston radius must not be negative".into());
+                }
+                if num("piston_radius").is_some_and(|v| v > 0.0) && (nonpos("rho_air") || nonpos("c_air")) {
+                    msgs.push("the air density and sound speed must be positive when baffled piston radius > 0".into());
                 }
             }
             "el_dab_ctrl" => {

@@ -89,13 +89,17 @@ pub const VEHICLE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Chassis", "velocity y", "m/s"),
     ("Chassis", "velocity z", "m/s"),
     ("Chassis", "speed", "m/s"),
+    // Cardan ZYX angles of the chassis (X forward, Y left, Z up) in radians (retained for
+    // backward compatibility; canonical degree channels `roll (deg)`, `pitch (deg)`, `yaw (deg)`
+    // matching rigid-body angles are emitted in `DERIVED_CHANNELS`).
     ("Chassis", "yaw", "rad"),
-    // Cardan ZYX angles of the chassis (X forward, Y left, Z up): roll about the forward axis, pitch about the left axis
     ("Chassis", "roll", "rad"),
     ("Chassis", "pitch", "rad"),
     ("Engine", "engine speed", "rad/s"),
     ("Engine", "engine torque", "N·m"),
     ("Transmission", "gear", "-"),
+    // Compatibility aliases mirroring the connected `vehicle_driver` component's canonical
+    // `throttle`, `steering`, and `braking` channels (retained for Vehicle view and `vehicle_metrics`).
     ("Driver", "throttle input", "-"),
     ("Driver", "steering input", "-"),
     ("Driver", "braking input", "-"),
@@ -114,13 +118,26 @@ pub const VEHICLE_CHANNELS: &[(&str, &str, &str)] = &[
     ("Transmission", "torque converter input torque", "N·m"),
     ("Transmission", "torque converter output torque", "N·m"),
     ("Transmission", "torque converter output speed", "rad/s"),
+    // Direct chassis kinematics from Chrono (ChChassis::GetYawRate, GetPointAcceleration(VNULL))
+    ("Chassis", "yaw rate", "rad/s"),
+    ("Chassis", "longitudinal acceleration", "m/s²"),
+    ("Chassis", "lateral acceleration", "m/s²"),
+    ("Chassis", "vertical acceleration", "m/s²"),
+    // Wheeled-vehicle dynamic load transfer and per-axle friction utilization
+    ("Chassis", "longitudinal load transfer", "N"),
+    ("Chassis", "lateral load transfer", "N"),
+    ("Wheels & tires", "front axle friction utilization", "-"),
+    ("Wheels & tires", "rear axle friction utilization", "-"),
 ];
 /// Index of the first sprocket channel; the track channels (sprockets, shoe tension) end before `DRAG_CHANNEL`.
 const SPROCKET_BASE: usize = 18;
-/// Index of the chassis drag channel (only for vehicles with aerodynamic drag), of the roll rate that follows, and of the first
-/// torque converter channel (only for transmissions with a converter).
+/// Index of the chassis drag channel (only for vehicles with aerodynamic drag), of the roll rate that follows, of the first
+/// torque converter channel (only for transmissions with a converter), of direct chassis kinematics, and of wheeled-only
+/// load-transfer / axle-utilization channels.
 const DRAG_CHANNEL: usize = 24;
 const CONVERTER_BASE: usize = 27;
+const DIRECT_KIN_BASE: usize = 31;
+const LOAD_TRANSFER_BASE: usize = 35;
 
 /// Output channels of every wheel: (subsystem, name, unit), in the order of the `omp_vehicle_get` output.
 /// The channel of a wheel is named "<wheel label> <name>".
@@ -142,13 +159,23 @@ pub const WHEEL_CHANNELS: &[(&str, &str, &str)] = &[
     ("Driveline", "drive torque", "N·m"),
     ("Wheels & tires", "camber angle", "rad"),
     ("Wheels & tires", "tire deflection", "m"),
+    ("Wheels & tires", "friction utilization", "-"),
+];
+
+/// Canonical `vehicle_driver` channel names paired with their legacy vehicle-side alias names
+/// under the vehicle's `"Driver"` subsystem group (both read the same underlying Chrono driver
+/// outputs; retained for one-release backward compatibility with `vehicle_metrics` and Vehicle view).
+pub const DRIVER_CANONICAL_CHANNELS: &[(&str, &str)] = &[
+    ("throttle", "throttle input"),
+    ("steering", "steering input"),
+    ("braking", "braking input"),
 ];
 
 /// Quantities derived from the vehicle channels after the run (see [`derived`]): (subsystem, name, unit).
 pub const DERIVED_CHANNELS: &[(&str, &str, &str)] = &[
-    ("Chassis", "longitudinal acceleration", "m/s²"),
-    ("Chassis", "lateral acceleration", "m/s²"),
-    ("Chassis", "yaw rate", "rad/s"),
+    ("Chassis", "roll (deg)", "deg"),
+    ("Chassis", "pitch (deg)", "deg"),
+    ("Chassis", "yaw (deg)", "deg"),
     ("Chassis", "sideslip angle", "rad"),
     ("Chassis", "distance travelled", "m"),
     ("Engine", "engine power", "W"),
@@ -538,7 +565,11 @@ fn aero_params() -> Vec<ParamDef> {
 }
 
 fn veh_interfaces() -> Vec<InterfaceDef> {
-    vec![interface("chassis", Domain::Mech, true, Side::Top), interface("systems", Domain::Vehicle, true, Side::Bottom)]
+    vec![
+        interface("chassis", Domain::Mech, true, Side::Top),
+        interface("systems", Domain::Vehicle, true, Side::Bottom),
+        interface("shaft", Domain::Shaft, false, Side::Right),
+    ]
 }
 
 pub fn defs() -> Vec<CompDef> {
@@ -565,6 +596,9 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("vehicle_wheeled" | "vehicle_tracked", "model") => {
             "Predefined Chrono::Vehicle model, assembled from its subsystem templates."
         }
+        ("vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom", "shaft_ratio") => {
+            "Coupling ratio r = ω_driveshaft / ω_shaft when the optional 'shaft' interface is wired to an external OMP shaft (1.0 = direct driveline input shaft)."
+        }
         ("vehicle_terrain", "n") => "Bekker–Wong sinkage exponent n: p = (Kc/b + Kφ)·zⁿ.",
         _ => return None,
     })
@@ -589,6 +623,8 @@ fn defs_main() -> Vec<CompDef> {
         choice("drive", "Driveline", "Subsystems", DRIVES, "AWD"),
         choice("brake", "Brakes", "Subsystems", BRAKES, "Simple"),
         choice("steering", "Steering", "Subsystems", STEERINGS, "Pitman arm"),
+        num("shaft_ratio", "External shaft ratio (ω_driveshaft / ω_shaft)", "Subsystems", "-", 1.0)
+            .help("Speed ratio r = ω_driveshaft / ω_shaft when the optional 'shaft' interface is wired to an external OMP shaft (replaces the built-in engine and transmission)."),
     ];
     wheeled.extend(init_params());
     wheeled.extend(aero_params());
@@ -597,6 +633,8 @@ fn defs_main() -> Vec<CompDef> {
         file("engine_file", "Engine JSON", "Specification", "engine", &["json"]),
         file("trans_file", "Transmission JSON", "Specification", "transmission", &["json"]),
         file("tire_file", "Tire JSON", "Specification", "tire", &["json"]),
+        num("shaft_ratio", "External shaft ratio (ω_driveshaft / ω_shaft)", "Subsystems", "-", 1.0)
+            .help("Speed ratio r = ω_driveshaft / ω_shaft when the optional 'shaft' interface is wired to an external OMP shaft (replaces the built-in engine and transmission)."),
     ];
     json.extend(init_params());
     json.extend(aero_params());
@@ -613,6 +651,8 @@ fn defs_main() -> Vec<CompDef> {
             "Braked differential steering",
         ),
         choice("brake", "Brakes", "Subsystems", BRAKES, "Simple"),
+        num("shaft_ratio", "External shaft ratio (ω_driveshaft / ω_shaft)", "Subsystems", "-", 1.0)
+            .help("Speed ratio r = ω_driveshaft / ω_shaft when the optional 'shaft' interface is wired to an external OMP shaft (replaces the built-in engine and transmission)."),
     ];
     tracked.extend(init_params());
     tracked.extend(aero_params());
@@ -656,6 +696,8 @@ fn defs_main() -> Vec<CompDef> {
                     num("wheelbase", "Wheelbase", "Main", "m", 3.378),
                     num("turn_radius", "Minimum turning radius", "Main", "m", 7.62),
                     num("max_steer", "Maximum steering angle", "Main", "deg", 30.23),
+                    num("shaft_ratio", "External shaft ratio (ω_driveshaft / ω_shaft)", "Subsystems", "-", 1.0)
+                        .help("Speed ratio r = ω_driveshaft / ω_shaft when the optional 'shaft' interface is wired to an external OMP shaft (replaces the built-in engine and transmission)."),
                 ];
                 p.extend(init_params());
                 p.extend(aero_params());
@@ -716,13 +758,22 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
     let init = [pos[0], pos[1], pos[2], init_p.init_yaw, init_p.init_speed];
     // supports come from components wired to the chassis interface, never from attributes
     let fixed = 0.0;
+    let shaft_wired = p.project.connections.iter().any(|c| {
+        (c.a.comp == comp.id && c.a.interface == "shaft") || (c.b.comp == comp.id && c.b.interface == "shaft")
+    });
     let v = match comp.kind.as_str() {
         "vehicle_wheeled" => {
             let model = idx(WHEELED_MODELS, &p.choice("model")) as i32;
+            let (eng_opt, tr_opt) = if shaft_wired {
+                // Lightweight placeholder powertrain (zero extra shafts) replaced by `attach_external_shafts`
+                (2.0, 1.0)
+            } else {
+                (idx(ENGINES, &p.choice("engine")), idx(TRANSMISSIONS, &p.choice("transmission")))
+            };
             let opts = [
                 idx(TIRES, &p.choice("tire")),
-                idx(ENGINES, &p.choice("engine")),
-                idx(TRANSMISSIONS, &p.choice("transmission")),
+                eng_opt,
+                tr_opt,
                 idx(DRIVES, &p.choice("drive")),
                 idx(BRAKES, &p.choice("brake")),
                 idx(STEERINGS, &p.choice("steering")),
@@ -774,10 +825,15 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
             {
                 cx.log.push(format!("{name}: warning: with the Shafts engine / transmission the Marder (about 33 t, torque converter) hardly moves (engine at about 38 rad/s, 0.5 m/s after 3 s); use the Simple map engine with the Automatic (simple map) transmission"));
             }
+            let (eng_opt, tr_opt) = if shaft_wired {
+                (2.0, 1.0)
+            } else {
+                (idx(ENGINES, &p.choice("engine")), idx(TRANSMISSIONS, &p.choice("transmission")))
+            };
             let opts = [
                 if p.choice("shoe") == "Double pin" { 1.0 } else { 0.0 },
-                idx(ENGINES, &p.choice("engine")),
-                idx(TRANSMISSIONS, &p.choice("transmission")),
+                eng_opt,
+                tr_opt,
                 // the Marder model has only the simple driveline (Chrono leaves its braked differential steering unimplemented)
                 if p.choice("driveline") == "Simple" || p.choice("model") == "Marder" { 1.0 } else { 0.0 },
                 idx(BRAKES, &p.choice("brake")),
@@ -866,11 +922,12 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
         }
         cx.sim.vehicle_set_aero(v, cd, area, rho)?;
     }
-    let converter = cx.sim.vehicle_has_converter(v);
+    let converter = !shaft_wired && cx.sim.vehicle_has_converter(v);
     for (k, (_, n, u)) in VEHICLE_CHANNELS.iter().enumerate() {
         let skip = (k >= SPROCKET_BASE && k < DRAG_CHANNEL && !tracked)
             || (k == DRAG_CHANNEL && cd <= 0.0)
-            || (k >= CONVERTER_BASE && !converter);
+            || (k >= CONVERTER_BASE && k < DIRECT_KIN_BASE && !converter)
+            || (k >= LOAD_TRANSFER_BASE && tracked);
         if skip {
             continue;
         }
@@ -1102,7 +1159,9 @@ pub(crate) fn connect(cx: &mut Ctx, kind: &str, p: &P, v: i32, with_terrain: &mu
             {
                 lv.has_driver = true;
             }
-            // the driver's commands as the vehicle receives them
+            // Canonical driver command channels on the `vehicle_driver` component
+            // (mirrored on the vehicle's "Driver" subsystem as `throttle input` / `steering input` /
+            // `braking input` for backward compatibility; see `DRIVER_CANONICAL_CHANNELS`).
             let name = p.comp.name.clone();
             for (k, label) in [(13, "throttle"), (14, "steering"), (15, "braking")] {
                 cx.add_channel(&name, label, "-", Probe::Vehicle(v, k));
@@ -1165,6 +1224,49 @@ pub fn path_lengths(project: &crate::model::Project, comp: &Component) -> Option
         _ => run,
     };
     Some((given, path_need(&p)))
+}
+
+/// Couples external OMP shafts wired to any vehicle's optional `shaft` interface to that
+/// vehicle's driveline via [`crate::chrono::Sim::vehicle_attach_shaft`].
+///
+/// Governing equations (lossless `ChShaftsGearbox` adapter):
+/// * Speed relation: $\omega_{\text{driveshaft}} = r \, \omega_{\text{shaft}}$ [rad/s]
+/// * Torque balance: $\tau_{\text{driveshaft}} = \tau_{\text{reaction,2}}$,
+///   $\tau_{\text{reaction,shaft}} = -r \, \tau_{\text{driveshaft}}$ [N·m]
+/// * Power conservation: $P_{\text{shaft}} = \tau_{\text{shaft}} \omega_{\text{shaft}} = \tau_{\text{driveshaft}} \omega_{\text{driveshaft}}$ [W]
+pub(crate) fn attach_external_shafts(
+    cx: &mut Ctx,
+    project: &crate::model::Project,
+    case: usize,
+    refs: &std::collections::HashMap<(u32, String), crate::assemble::Ref>,
+    targets: &std::collections::HashMap<(u32, String), Target>,
+) -> Result<(), String> {
+    for comp in project.components.iter().filter(|c| is_vehicle(&c.kind)) {
+        let shaft_wired = project.connections.iter().any(|c| {
+            (c.a.comp == comp.id && c.a.interface == "shaft") || (c.b.comp == comp.id && c.b.interface == "shaft")
+        });
+        if !shaft_wired {
+            continue;
+        }
+        let Some(crate::assemble::Ref::Shaft(sid)) = refs.get(&(comp.id, "shaft".to_string())) else {
+            continue;
+        };
+        let Some(Target::Vehicle(vid)) = targets.get(&(comp.id, "systems".to_string())) else {
+            continue;
+        };
+        let p = P { comp, project, case };
+        let ratio = p.num("shaft_ratio").unwrap_or(1.0);
+        if !ratio.is_finite() || ratio.abs() <= 1e-12 {
+            return Err(format!("{}: external shaft ratio must be non-zero", comp.name));
+        }
+        cx.sim.vehicle_attach_shaft(*vid, *sid, ratio)?;
+        cx.log.push(format!(
+            "{}: external shaft coupled to vehicle driveline (ratio ω_driveshaft / ω_shaft = {})",
+            comp.name,
+            crate::model::fmt_num(ratio)
+        ));
+    }
+    Ok(())
 }
 
 /// Vehicles without a terrain component get flat rigid ground (with a log message).
@@ -1362,8 +1464,10 @@ fn derivative(t: &[f64], y: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Derived channels of every vehicle of the results (see [`DERIVED_CHANNELS`]): accelerations in the
-/// heading frame, yaw rate, sideslip angle, distance travelled and engine power.
+/// Derived channels of every vehicle of the results (see [`DERIVED_CHANNELS`]): sideslip angle,
+/// distance travelled, and engine power. Longitudinal/lateral acceleration and yaw rate are
+/// recorded directly from Chrono's chassis kinematics (`VEHICLE_CHANNELS`); finite-difference
+/// fallbacks are appended only if those direct channels are absent (legacy results).
 pub fn derived(res: &mut crate::run::CaseResult) {
     let n = res.time.len();
     if n < 2 {
@@ -1377,9 +1481,6 @@ pub fn derived(res: &mut crate::run::CaseResult) {
             (ch("position x").unwrap_or_else(|| vec![0.0; n]), ch("position y").unwrap_or_else(|| vec![0.0; n]));
         let t = &res.time;
         let psi = unwrap_angle(&yaw);
-        let (ax, ay, r) = (derivative(t, &vx), derivative(t, &vy), derivative(t, &psi));
-        let along: Vec<f64> = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
-        let alat: Vec<f64> = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
         let beta: Vec<f64> = (0..n)
             .map(|i| {
                 let (u, w) =
@@ -1391,19 +1492,56 @@ pub fn derived(res: &mut crate::run::CaseResult) {
         for i in 1..n {
             dist[i] = dist[i - 1] + (px[i] - px[i - 1]).hypot(py[i] - py[i - 1]);
         }
-        let mut out = vec![along, alat, r, beta, dist];
-        if let (Some(w), Some(m)) = (ch("engine speed"), ch("engine torque")) {
-            out.push(w.iter().zip(&m).map(|(w, m)| w * m).collect());
+        let mut derived_out: Vec<(&str, &str, Vec<f64>)> = vec![
+            ("sideslip angle", "rad", beta),
+            ("distance travelled", "m", dist),
+        ];
+        // Canonical chassis Euler angles in degrees matching rigid-body angle conventions
+        // (existing `roll`, `pitch`, `yaw` in radians are preserved for backward compatibility).
+        if let Some(roll) = ch("roll")
+            && ch("roll (deg)").is_none()
+        {
+            derived_out.push(("roll (deg)", "deg", roll.into_iter().map(f64::to_degrees).collect()));
         }
-        for ((_, cn, u), d) in DERIVED_CHANNELS.iter().zip(out) {
+        if let Some(pitch) = ch("pitch")
+            && ch("pitch (deg)").is_none()
+        {
+            derived_out.push(("pitch (deg)", "deg", pitch.into_iter().map(f64::to_degrees).collect()));
+        }
+        if ch("yaw (deg)").is_none() {
+            derived_out.push(("yaw (deg)", "deg", yaw.iter().copied().map(f64::to_degrees).collect()));
+        }
+        if let (Some(w), Some(m)) = (ch("engine speed"), ch("engine torque")) {
+            derived_out.push(("engine power", "W", w.iter().zip(&m).map(|(w, m)| w * m).collect()));
+        }
+        // Fallback for legacy results that did not record direct chassis kinematics
+        let need_along = ch("longitudinal acceleration").is_none();
+        let need_alat = ch("lateral acceleration").is_none();
+        let need_r = ch("yaw rate").is_none();
+        if need_along || need_alat || need_r {
+            let (ax, ay, r) = (derivative(t, &vx), derivative(t, &vy), derivative(t, &psi));
+            if need_along {
+                let along = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
+                derived_out.push(("longitudinal acceleration", "m/s²", along));
+            }
+            if need_alat {
+                let alat = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
+                derived_out.push(("lateral acceleration", "m/s²", alat));
+            }
+            if need_r {
+                derived_out.push(("yaw rate", "rad/s", r));
+            }
+        }
+        for (cn, u, d) in derived_out {
             res.channels.push(ChannelMeta { comp: veh.name.clone(), name: cn.to_string(), unit: u.to_string() });
             res.data.push(d);
         }
     }
 }
 
-/// Vehicle performance analysis (component `vehicle_metrics`): derived channels in the vehicle
-/// frame and summary metrics, computed from the vehicle's output channels after the run.
+/// Vehicle performance analysis (component `vehicle_metrics`): summary metrics and vehicle-frame
+/// kinematics channels, preferring the direct Chrono chassis kinematics channels and falling back
+/// to central-difference differentiation only when absent.
 pub fn metrics(project: &crate::model::Project, case: usize, res: &mut crate::run::CaseResult) {
     for m in project.components.iter().filter(|c| c.kind == "vehicle_metrics") {
         let Some(veh) = project.connections.iter().find_map(|c| {
@@ -1438,11 +1576,22 @@ pub fn metrics(project: &crate::model::Project, case: usize, res: &mut crate::ru
         if n < 3 {
             continue;
         }
-        // unwrap the heading, differentiate (central differences)
-        let psi = unwrap_angle(&yaw);
-        let (ax, ay, az, r) = (derivative(&t, &vx), derivative(&t, &vy), derivative(&t, &vz), derivative(&t, &psi));
-        let along: Vec<f64> = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
-        let alat: Vec<f64> = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
+        // Prefer direct Chrono chassis kinematics; fall back to central differences only if absent.
+        let direct_along = ch("longitudinal acceleration").filter(|v| v.len() >= n);
+        let direct_alat = ch("lateral acceleration").filter(|v| v.len() >= n);
+        let direct_az = ch("vertical acceleration").filter(|v| v.len() >= n);
+        let direct_r = ch("yaw rate").filter(|v| v.len() >= n);
+        let (along, alat, az, r) =
+            if let (Some(al), Some(at), Some(av), Some(yr)) = (direct_along, direct_alat, direct_az, direct_r) {
+                (al, at, av, yr)
+            } else {
+                let psi = unwrap_angle(&yaw);
+                let (ax, ay, az_fd, r_fd) =
+                    (derivative(&t, &vx), derivative(&t, &vy), derivative(&t, &vz), derivative(&t, &psi));
+                let along_fd: Vec<f64> = (0..n).map(|i| ax[i] * psi[i].cos() + ay[i] * psi[i].sin()).collect();
+                let alat_fd: Vec<f64> = (0..n).map(|i| -ax[i] * psi[i].sin() + ay[i] * psi[i].cos()).collect();
+                (along_fd, alat_fd, az_fd, r_fd)
+            };
         let name = m.name.clone();
         for (cn, u, d) in [
             ("longitudinal acceleration", "m/s²", along.clone()),

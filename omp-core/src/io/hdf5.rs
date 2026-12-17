@@ -26,8 +26,10 @@
 //!      and optional `opt_json` / `mc_json`).
 
 use crate::export::{
-    ExportFormat, ExportSummary, VtkGrid, VtkOptions, VtkSource, build_vtk_grid_for, resolve_vtk_source,
-    sanitize_vtk_name, vtk_frame_count,
+    ExportFormat, ExportSummary, VtkDomainEntry, VtkExtendedOptions, VtkExtendedSource, VtkGrid, VtkOptions,
+    build_vtk_grid_ext, build_vtk_grid_for_entry, collect_skipped_vtk_warnings, enumerate_vtk_domains,
+    resolve_vtk_source_ext, sanitize_vtk_name, vtk_entry_has_deforming_points, vtk_frame_count_ext,
+    vtk_source_has_deforming_points,
 };
 use crate::model::Project;
 use crate::opt::schema::{MonteCarloResult, OptimizationResult};
@@ -3295,6 +3297,7 @@ struct VtkhdfStats {
     n_frames: usize,
     n_field_arrays: usize,
     note: String,
+    warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -3303,20 +3306,22 @@ struct SharedFieldLinks {
     channel_addrs: HashMap<usize, u64>,
 }
 
-fn write_vtkhdf_field_data<W: Write + Seek>(
+fn write_vtkhdf_field_data_at<W: Write + Seek>(
     w: &mut Hdf5Writer<W>,
+    root: &str,
     res: &CaseResult,
     include_curves_spectra: bool,
     shared: Option<&SharedFieldLinks>,
 ) -> Result<usize, String> {
-    w.ensure_group("/VTKHDF/FieldData")?;
+    let fd_root = format!("{root}/FieldData");
+    w.ensure_group(&fd_root)?;
     let mut used = HashSet::new();
     let mut count = 0usize;
 
     let n_samples = res.sample_count();
     if n_samples > 0 {
         let tname = unique_child_name("time", &mut used);
-        let dst = format!("/VTKHDF/FieldData/{tname}");
+        let dst = format!("{fd_root}/{tname}");
         if let Some(addr) = shared.and_then(|s| s.time_addr) {
             w.link_dataset(&dst, addr)?;
         } else {
@@ -3338,7 +3343,7 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
             continue;
         }
         let dname = unique_child_name(&format!("{}_{}", ch.comp, ch.name), &mut used);
-        let dst = format!("/VTKHDF/FieldData/{dname}");
+        let dst = format!("{fd_root}/{dname}");
         if let Some(&addr) = shared.and_then(|s| s.channel_addrs.get(&k)) {
             w.link_dataset(&dst, addr)?;
         } else {
@@ -3361,7 +3366,7 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
     for (comp, name, val, unit) in &res.metrics {
         let dname = unique_child_name(&format!("metric_{comp}_{name}"), &mut used);
         w.write_dataset_auto(
-            &format!("/VTKHDF/FieldData/{dname}"),
+            &format!("{fd_root}/{dname}"),
             DType::F64,
             &[1],
             &val.to_le_bytes(),
@@ -3382,14 +3387,14 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
             let xname = unique_child_name(&format!("curve_{}_{}_{}", cv.comp, cv.name, cv.x_name), &mut used);
             let yname = unique_child_name(&format!("curve_{}_{}", cv.comp, cv.name), &mut used);
             w.write_dataset_auto(
-                &format!("/VTKHDF/FieldData/{xname}"),
+                &format!("{fd_root}/{xname}"),
                 DType::F64,
                 &[cv.x.len() as u64],
                 &f64_le_bytes(&cv.x),
                 &[("comp", AttrValue::Str(cv.comp.clone())), ("unit", AttrValue::Str(cv.x_unit.clone()))],
             )?;
             w.write_dataset_auto(
-                &format!("/VTKHDF/FieldData/{yname}"),
+                &format!("{fd_root}/{yname}"),
                 DType::F64,
                 &[cv.y.len() as u64],
                 &f64_le_bytes(&cv.y),
@@ -3404,14 +3409,14 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
             let fname = unique_child_name(&format!("spectrum_{}_{}_freq_Hz", sp.comp, sp.name), &mut used);
             let yname = unique_child_name(&format!("spectrum_{}_{}", sp.comp, sp.name), &mut used);
             w.write_dataset_auto(
-                &format!("/VTKHDF/FieldData/{fname}"),
+                &format!("{fd_root}/{fname}"),
                 DType::F64,
                 &[sp.freq.len() as u64],
                 &f64_le_bytes(&sp.freq),
                 &[("unit", AttrValue::Str("Hz".into()))],
             )?;
             w.write_dataset_auto(
-                &format!("/VTKHDF/FieldData/{yname}"),
+                &format!("{fd_root}/{yname}"),
                 DType::F64,
                 &[sp.data.len() as u64],
                 &f64_le_bytes(&sp.data),
@@ -3423,128 +3428,331 @@ fn write_vtkhdf_field_data<W: Write + Seek>(
     Ok(count)
 }
 
-fn write_empty_vtkhdf_grid<W: Write + Seek>(w: &mut Hdf5Writer<W>) -> Result<(), String> {
-    w.ensure_group("/VTKHDF/PointData")?;
-    w.ensure_group("/VTKHDF/CellData")?;
-    w.write_dataset_auto("/VTKHDF/NumberOfPoints", DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/NumberOfCells", DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/NumberOfConnectivityIds", DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/Points", DType::F32, &[0, 3], &[], &[])?;
-    w.write_dataset_auto("/VTKHDF/Connectivity", DType::I64, &[0], &[], &[])?;
-    w.write_dataset_auto("/VTKHDF/Offsets", DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/Types", DType::U8, &[0], &[], &[])?;
+fn write_empty_vtkhdf_grid_at<W: Write + Seek>(w: &mut Hdf5Writer<W>, root: &str) -> Result<(), String> {
+    w.ensure_group(&format!("{root}/PointData"))?;
+    w.ensure_group(&format!("{root}/CellData"))?;
+    w.write_dataset_auto(&format!("{root}/NumberOfPoints"), DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
+    w.write_dataset_auto(&format!("{root}/NumberOfCells"), DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
+    w.write_dataset_auto(&format!("{root}/NumberOfConnectivityIds"), DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
+    w.write_dataset_auto(&format!("{root}/Points"), DType::F32, &[0, 3], &[], &[])?;
+    w.write_dataset_auto(&format!("{root}/Connectivity"), DType::I64, &[0], &[], &[])?;
+    w.write_dataset_auto(&format!("{root}/Offsets"), DType::I64, &[1], &0i64.to_le_bytes(), &[])?;
+    w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[0], &[], &[])?;
     Ok(())
 }
 
-fn write_vtkhdf_group<W: Write + Seek>(
+/// Writes a multi-frame VTKHDF 2.1 UnstructuredGrid whose point/cell count may vary across steps
+/// (e.g., SPH or CFD particle clouds with emitters / outlets).
+fn write_variable_steps_vtkhdf_at<W: Write + Seek>(
     w: &mut Hdf5Writer<W>,
-    res_opt: Option<&CaseResult>,
-    opts: &VtkOptions,
-    max_spatial_tuples: Option<usize>,
-    include_curves_spectra: bool,
-    shared: Option<&SharedFieldLinks>,
+    root: &str,
+    grids: &[(VtkGrid, f64)],
+    n_field_arrays: usize,
+    warnings: Vec<String>,
 ) -> Result<VtkhdfStats, String> {
-    w.ensure_group("/VTKHDF")?;
-    w.set_group_attr("/VTKHDF", "Version", AttrValue::I64Array(vec![2, 1]))?;
-    w.set_group_attr("/VTKHDF", "Type", AttrValue::Str("UnstructuredGrid".into()))?;
+    let n_steps = grids.len();
+    let mut n_pts_per_step: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut n_cells_per_step: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut n_conn_per_step: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut step_values: Vec<f64> = Vec::with_capacity(n_steps);
+    let mut pt_offs: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut cell_offs: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut conn_offs: Vec<i64> = Vec::with_capacity(n_steps);
+    let mut part_offs: Vec<i64> = Vec::with_capacity(n_steps);
 
-    let Some(res) = res_opt else {
-        write_empty_vtkhdf_grid(w)?;
-        w.ensure_group("/VTKHDF/FieldData")?;
-        return Ok(VtkhdfStats {
-            n_points: 0,
-            n_cells: 0,
-            n_frames: 0,
-            n_field_arrays: 0,
-            note: "empty VTKHDF UnstructuredGrid".into(),
-        });
-    };
+    let mut all_pts: Vec<[f32; 3]> = Vec::new();
+    let mut all_conn: Vec<i64> = Vec::new();
+    let mut all_offsets: Vec<i64> = Vec::new();
+    let mut all_types: Vec<u8> = Vec::new();
 
-    let n_field_arrays = write_vtkhdf_field_data(w, res, include_curves_spectra, shared)?;
+    for (si, (g, t)) in grids.iter().enumerate() {
+        let np = g.points.len();
+        let nc = g.types.len();
+        let ncon = g.connectivity.len();
+        pt_offs.push(all_pts.len() as i64);
+        cell_offs.push(all_types.len() as i64);
+        conn_offs.push(all_conn.len() as i64);
+        part_offs.push(si as i64);
+        n_pts_per_step.push(np as i64);
+        n_cells_per_step.push(nc as i64);
+        n_conn_per_step.push(ncon as i64);
+        step_values.push(*t);
 
-    let Ok(src) = resolve_vtk_source(res, opts) else {
-        write_empty_vtkhdf_grid(w)?;
-        return Ok(VtkhdfStats {
-            n_points: 0,
-            n_cells: 0,
-            n_frames: 0,
-            n_field_arrays,
-            note: format!("VTKHDF UnstructuredGrid (0 pts, 0 cells, {n_field_arrays} FieldData array(s))"),
-        });
-    };
+        all_pts.extend_from_slice(&g.points);
+        all_conn.extend(g.connectivity.iter().map(|&v| v as i64));
+        all_offsets.push(0i64);
+        all_offsets.extend(g.offsets.iter().map(|&v| v as i64));
+        all_types.extend_from_slice(&g.types);
+    }
 
-    let total_frames = vtk_frame_count(res, src, &opts.domain);
-    let mut frame_indices: Vec<usize> = if let Some(f) = opts.frame {
-        vec![f.min(total_frames.saturating_sub(1))]
-    } else if total_frames <= 1 {
-        vec![0]
-    } else {
-        (0..total_frames).collect()
-    };
+    let total_pts = all_pts.len();
+    let total_cells = all_types.len();
+    let total_conn = all_conn.len();
 
-    let (g0, t0, note0) = build_vtk_grid_for(res, src, Some(frame_indices[0]), &opts.domain)?;
+    w.write_dataset_auto(
+        &format!("{root}/NumberOfPoints"),
+        DType::I64,
+        &[n_steps as u64],
+        &i64_le_bytes(&n_pts_per_step),
+        &[],
+    )?;
+    w.write_dataset_auto(
+        &format!("{root}/NumberOfCells"),
+        DType::I64,
+        &[n_steps as u64],
+        &i64_le_bytes(&n_cells_per_step),
+        &[],
+    )?;
+    w.write_dataset_auto(
+        &format!("{root}/NumberOfConnectivityIds"),
+        DType::I64,
+        &[n_steps as u64],
+        &i64_le_bytes(&n_conn_per_step),
+        &[],
+    )?;
+    w.write_dataset_auto(
+        &format!("{root}/Points"),
+        DType::F32,
+        &[total_pts as u64, 3],
+        &points_f32_le_bytes(&all_pts),
+        &[],
+    )?;
+    w.write_dataset_auto(
+        &format!("{root}/Connectivity"),
+        DType::I64,
+        &[total_conn as u64],
+        &i64_le_bytes(&all_conn),
+        &[],
+    )?;
+    w.write_dataset_auto(
+        &format!("{root}/Offsets"),
+        DType::I64,
+        &[all_offsets.len() as u64],
+        &i64_le_bytes(&all_offsets),
+        &[],
+    )?;
+    w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[total_cells as u64], &all_types, &[])?;
+
+    w.ensure_group(&format!("{root}/PointData"))?;
+    w.ensure_group(&format!("{root}/CellData"))?;
+
+    let g0 = &grids[0].0;
+    let mut pt_names: Vec<String> = Vec::new();
+    for a0 in &g0.point_f32 {
+        let nc = a0.n_comp;
+        let mut combined: Vec<f32> = Vec::with_capacity(total_pts * nc);
+        for (g, _) in grids {
+            let np = g.points.len();
+            if let Some(arr) = g.point_f32.iter().find(|a| a.name == a0.name && a.data.len() == np * nc) {
+                combined.extend_from_slice(&arr.data);
+            } else {
+                combined.resize(combined.len() + np * nc, 0.0);
+            }
+        }
+        let dims = if nc > 1 { vec![total_pts as u64, nc as u64] } else { vec![total_pts as u64] };
+        w.write_dataset_auto(&format!("{root}/PointData/{}", a0.name), DType::F32, &dims, &f32_le_bytes(&combined), &[])?;
+        pt_names.push(a0.name.clone());
+    }
+    for a0 in &g0.point_i32 {
+        let nc = a0.n_comp;
+        let mut combined: Vec<i32> = Vec::with_capacity(total_pts * nc);
+        for (g, _) in grids {
+            let np = g.points.len();
+            if let Some(arr) = g.point_i32.iter().find(|a| a.name == a0.name && a.data.len() == np * nc) {
+                combined.extend_from_slice(&arr.data);
+            } else {
+                combined.resize(combined.len() + np * nc, 0);
+            }
+        }
+        let dims = if nc > 1 { vec![total_pts as u64, nc as u64] } else { vec![total_pts as u64] };
+        w.write_dataset_auto(&format!("{root}/PointData/{}", a0.name), DType::I32, &dims, &i32_le_bytes(&combined), &[])?;
+        pt_names.push(a0.name.clone());
+    }
+
+    let steps_root = format!("{root}/Steps");
+    w.ensure_group(&steps_root)?;
+    w.set_group_attr(&steps_root, "NSteps", AttrValue::I64(n_steps as i64))?;
+    let ones: Vec<i64> = vec![1; n_steps];
+    w.write_dataset_auto(&format!("{steps_root}/Values"), DType::F64, &[n_steps as u64], &f64_le_bytes(&step_values), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/NumberOfParts"), DType::I64, &[n_steps as u64], &i64_le_bytes(&ones), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/PartOffsets"), DType::I64, &[n_steps as u64], &i64_le_bytes(&part_offs), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/PointOffsets"), DType::I64, &[n_steps as u64], &i64_le_bytes(&pt_offs), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/CellOffsets"), DType::I64, &[n_steps as u64], &i64_le_bytes(&cell_offs), &[])?;
+    w.write_dataset_auto(
+        &format!("{steps_root}/ConnectivityIdOffsets"),
+        DType::I64,
+        &[n_steps as u64],
+        &i64_le_bytes(&conn_offs),
+        &[],
+    )?;
+    if !pt_names.is_empty() {
+        w.ensure_group(&format!("{steps_root}/PointDataOffsets"))?;
+        let raw = i64_le_bytes(&pt_offs);
+        for name in pt_names {
+            w.write_dataset_auto(&format!("{steps_root}/PointDataOffsets/{name}"), DType::I64, &[n_steps as u64], &raw, &[])?;
+        }
+    }
+
+    Ok(VtkhdfStats {
+        n_points: total_pts,
+        n_cells: total_cells,
+        n_frames: n_steps,
+        n_field_arrays,
+        note: format!("VTKHDF 2.1 UnstructuredGrid ({total_pts} total pts across {n_steps} variable step(s))"),
+        warnings,
+    })
+}
+
+fn write_vtkhdf_grids_at<W, F>(
+    w: &mut Hdf5Writer<W>,
+    root: &str,
+    frame_indices: &[usize],
+    deforming_pts: bool,
+    allow_variable_topology: bool,
+    n_field_arrays: usize,
+    warnings: Vec<String>,
+    build_frame: F,
+) -> Result<VtkhdfStats, String>
+where
+    W: Write + Seek,
+    F: Fn(usize) -> Result<(VtkGrid, f64, String), String>,
+{
+    let (g0, t0, note0) = build_frame(frame_indices[0])?;
     let n_pts = g0.points.len();
     let n_cells = g0.types.len();
     let n_conn = g0.connectivity.len();
     if n_pts == 0 || n_cells == 0 {
-        write_empty_vtkhdf_grid(w)?;
+        write_empty_vtkhdf_grid_at(w, root)?;
         return Ok(VtkhdfStats {
             n_points: 0,
             n_cells: 0,
             n_frames: 0,
             n_field_arrays,
             note: format!("VTKHDF UnstructuredGrid (0 pts, 0 cells, {n_field_arrays} FieldData array(s))"),
+            warnings,
         });
     }
 
-    if let Some(budget) = max_spatial_tuples
-        && frame_indices.len() > 1
-    {
-        let per_step = (n_pts + n_cells).max(1);
-        let max_steps = (budget / per_step).clamp(2, 64);
-        if frame_indices.len() > max_steps {
-            let last = total_frames - 1;
-            frame_indices = (0..max_steps).map(|k| k * last / (max_steps - 1)).collect();
-            frame_indices.dedup();
-        }
-    }
-
-    // Topology is invariant across frames for all OMP sources; Offsets includes leading 0 (len = n_cells + 1).
-    let conn_i64: Vec<i64> = g0.connectivity.iter().map(|&v| v as i64).collect();
-    let mut offsets_i64 = Vec::with_capacity(n_cells + 1);
-    offsets_i64.push(0i64);
-    offsets_i64.extend(g0.offsets.iter().map(|&v| v as i64));
-
-    w.write_dataset_auto("/VTKHDF/NumberOfPoints", DType::I64, &[1], &(n_pts as i64).to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/NumberOfCells", DType::I64, &[1], &(n_cells as i64).to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/NumberOfConnectivityIds", DType::I64, &[1], &(n_conn as i64).to_le_bytes(), &[])?;
-    w.write_dataset_auto("/VTKHDF/Connectivity", DType::I64, &[n_conn as u64], &i64_le_bytes(&conn_i64), &[])?;
-    w.write_dataset_auto("/VTKHDF/Offsets", DType::I64, &[(n_cells + 1) as u64], &i64_le_bytes(&offsets_i64), &[])?;
-    w.write_dataset_auto("/VTKHDF/Types", DType::U8, &[n_cells as u64], &g0.types, &[])?;
-
-    w.ensure_group("/VTKHDF/PointData")?;
-    w.ensure_group("/VTKHDF/CellData")?;
-
     if frame_indices.len() <= 1 {
-        write_static_vtkhdf_arrays(w, &g0)?;
+        let conn_i64: Vec<i64> = g0.connectivity.iter().map(|&v| v as i64).collect();
+        let mut offsets_i64 = Vec::with_capacity(n_cells + 1);
+        offsets_i64.push(0i64);
+        offsets_i64.extend(g0.offsets.iter().map(|&v| v as i64));
+        w.write_dataset_auto(&format!("{root}/NumberOfPoints"), DType::I64, &[1], &(n_pts as i64).to_le_bytes(), &[])?;
+        w.write_dataset_auto(&format!("{root}/NumberOfCells"), DType::I64, &[1], &(n_cells as i64).to_le_bytes(), &[])?;
+        w.write_dataset_auto(
+            &format!("{root}/NumberOfConnectivityIds"),
+            DType::I64,
+            &[1],
+            &(n_conn as i64).to_le_bytes(),
+            &[],
+        )?;
+        w.write_dataset_auto(&format!("{root}/Connectivity"), DType::I64, &[n_conn as u64], &i64_le_bytes(&conn_i64), &[])?;
+        w.write_dataset_auto(
+            &format!("{root}/Offsets"),
+            DType::I64,
+            &[(n_cells + 1) as u64],
+            &i64_le_bytes(&offsets_i64),
+            &[],
+        )?;
+        w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[n_cells as u64], &g0.types, &[])?;
+        w.ensure_group(&format!("{root}/PointData"))?;
+        w.ensure_group(&format!("{root}/CellData"))?;
+        write_static_vtkhdf_arrays_at(w, root, &g0)?;
         return Ok(VtkhdfStats {
             n_points: n_pts,
             n_cells,
             n_frames: 1,
             n_field_arrays,
             note: format!("VTKHDF UnstructuredGrid ({note0})"),
+            warnings,
         });
     }
 
-    // Multi-frame temporal VTKHDF 2.1 with streaming chunked arrays + /VTKHDF/Steps.
-    let n_steps = frame_indices.len();
-    let deforming_pts = src == VtkSource::Fe;
-    if !deforming_pts {
-        w.write_dataset_auto("/VTKHDF/Points", DType::F32, &[n_pts as u64, 3], &points_f32_le_bytes(&g0.points), &[])?;
+    if allow_variable_topology {
+        let mut all_grids: Vec<(VtkGrid, f64)> = Vec::with_capacity(frame_indices.len());
+        all_grids.push((g0, t0));
+        let mut varies = false;
+        for &fi in &frame_indices[1..] {
+            if let Ok((gk, tk, _)) = build_frame(fi)
+                && !gk.points.is_empty()
+                && !gk.types.is_empty()
+            {
+                if gk.points.len() != n_pts || gk.types.len() != n_cells {
+                    varies = true;
+                }
+                all_grids.push((gk, tk));
+            }
+        }
+        if varies {
+            return write_variable_steps_vtkhdf_at(w, root, &all_grids, n_field_arrays, warnings);
+        }
+        // All frames had identical counts; fall through using cached grids
+        let g0_ref = &all_grids[0].0;
+        let conn_i64: Vec<i64> = g0_ref.connectivity.iter().map(|&v| v as i64).collect();
+        let mut offsets_i64 = Vec::with_capacity(n_cells + 1);
+        offsets_i64.push(0i64);
+        offsets_i64.extend(g0_ref.offsets.iter().map(|&v| v as i64));
+        w.write_dataset_auto(&format!("{root}/NumberOfPoints"), DType::I64, &[1], &(n_pts as i64).to_le_bytes(), &[])?;
+        w.write_dataset_auto(&format!("{root}/NumberOfCells"), DType::I64, &[1], &(n_cells as i64).to_le_bytes(), &[])?;
+        w.write_dataset_auto(
+            &format!("{root}/NumberOfConnectivityIds"),
+            DType::I64,
+            &[1],
+            &(n_conn as i64).to_le_bytes(),
+            &[],
+        )?;
+        w.write_dataset_auto(&format!("{root}/Connectivity"), DType::I64, &[n_conn as u64], &i64_le_bytes(&conn_i64), &[])?;
+        w.write_dataset_auto(
+            &format!("{root}/Offsets"),
+            DType::I64,
+            &[(n_cells + 1) as u64],
+            &i64_le_bytes(&offsets_i64),
+            &[],
+        )?;
+        w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[n_cells as u64], &g0_ref.types, &[])?;
+        w.ensure_group(&format!("{root}/PointData"))?;
+        w.ensure_group(&format!("{root}/CellData"))?;
+        return write_fixed_topology_steps_at(w, root, &all_grids, deforming_pts, n_field_arrays, warnings);
     }
 
+    let conn_i64: Vec<i64> = g0.connectivity.iter().map(|&v| v as i64).collect();
+    let mut offsets_i64 = Vec::with_capacity(n_cells + 1);
+    offsets_i64.push(0i64);
+    offsets_i64.extend(g0.offsets.iter().map(|&v| v as i64));
+    w.write_dataset_auto(&format!("{root}/NumberOfPoints"), DType::I64, &[1], &(n_pts as i64).to_le_bytes(), &[])?;
+    w.write_dataset_auto(&format!("{root}/NumberOfCells"), DType::I64, &[1], &(n_cells as i64).to_le_bytes(), &[])?;
+    w.write_dataset_auto(
+        &format!("{root}/NumberOfConnectivityIds"),
+        DType::I64,
+        &[1],
+        &(n_conn as i64).to_le_bytes(),
+        &[],
+    )?;
+    w.write_dataset_auto(&format!("{root}/Connectivity"), DType::I64, &[n_conn as u64], &i64_le_bytes(&conn_i64), &[])?;
+    w.write_dataset_auto(
+        &format!("{root}/Offsets"),
+        DType::I64,
+        &[(n_cells + 1) as u64],
+        &i64_le_bytes(&offsets_i64),
+        &[],
+    )?;
+    w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[n_cells as u64], &g0.types, &[])?;
+    w.ensure_group(&format!("{root}/PointData"))?;
+    w.ensure_group(&format!("{root}/CellData"))?;
+
+    let n_steps = frame_indices.len();
+    if !deforming_pts {
+        w.write_dataset_auto(
+            &format!("{root}/Points"),
+            DType::F32,
+            &[n_pts as u64, 3],
+            &points_f32_le_bytes(&g0.points),
+            &[],
+        )?;
+    }
     let mut pts_stream = if deforming_pts {
-        Some(ChunkedRowStream::new("/VTKHDF/Points", DType::F32, vec![(n_steps * n_pts) as u64, 3], vec![])?)
+        Some(ChunkedRowStream::new(&format!("{root}/Points"), DType::F32, vec![(n_steps * n_pts) as u64, 3], vec![])?)
     } else {
         None
     };
@@ -3556,7 +3764,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
         .iter()
         .filter(|a| a.data.len() == n_pts * a.n_comp)
         .map(|a| {
-            let p = format!("/VTKHDF/PointData/{}", a.name);
+            let p = format!("{root}/PointData/{}", a.name);
             Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::F32, make_dims(n_steps * n_pts, a.n_comp), vec![])?))
         })
         .collect::<Result<_, String>>()?;
@@ -3565,7 +3773,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
         .iter()
         .filter(|a| a.data.len() == n_pts * a.n_comp)
         .map(|a| {
-            let p = format!("/VTKHDF/PointData/{}", a.name);
+            let p = format!("{root}/PointData/{}", a.name);
             Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::I32, make_dims(n_steps * n_pts, a.n_comp), vec![])?))
         })
         .collect::<Result<_, String>>()?;
@@ -3574,7 +3782,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
         .iter()
         .filter(|a| a.data.len() == n_cells * a.n_comp)
         .map(|a| {
-            let p = format!("/VTKHDF/CellData/{}", a.name);
+            let p = format!("{root}/CellData/{}", a.name);
             Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::F32, make_dims(n_steps * n_cells, a.n_comp), vec![])?))
         })
         .collect::<Result<_, String>>()?;
@@ -3583,7 +3791,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
         .iter()
         .filter(|a| a.data.len() == n_cells * a.n_comp)
         .map(|a| {
-            let p = format!("/VTKHDF/CellData/{}", a.name);
+            let p = format!("{root}/CellData/{}", a.name);
             Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::I32, make_dims(n_steps * n_cells, a.n_comp), vec![])?))
         })
         .collect::<Result<_, String>>()?;
@@ -3635,7 +3843,7 @@ fn write_vtkhdf_group<W: Write + Seek>(
     step_values.push(t0);
     push_frame(w, &g0)?;
     for &fi in &frame_indices[1..] {
-        let (gk, tk, _) = build_vtk_grid_for(res, src, Some(fi), &opts.domain)?;
+        let (gk, tk, _) = build_frame(fi)?;
         step_values.push(tk);
         push_frame(w, &gk)?;
     }
@@ -3663,27 +3871,142 @@ fn write_vtkhdf_group<W: Write + Seek>(
         st.finish(w)?;
     }
 
-    // Write /VTKHDF/Steps metadata.
-    w.ensure_group("/VTKHDF/Steps")?;
-    w.set_group_attr("/VTKHDF/Steps", "NSteps", AttrValue::I64(n_steps as i64))?;
+    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &cell_names)?;
+    Ok(VtkhdfStats {
+        n_points: n_pts,
+        n_cells,
+        n_frames: n_steps,
+        n_field_arrays,
+        note: format!("VTKHDF 2.1 UnstructuredGrid ({n_pts} pts, {n_cells} cells, {n_steps} step(s))"),
+        warnings,
+    })
+}
+
+fn write_fixed_topology_steps_at<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    root: &str,
+    grids: &[(VtkGrid, f64)],
+    deforming_pts: bool,
+    n_field_arrays: usize,
+    warnings: Vec<String>,
+) -> Result<VtkhdfStats, String> {
+    let g0 = &grids[0].0;
+    let n_steps = grids.len();
+    let n_pts = g0.points.len();
+    let n_cells = g0.types.len();
+    if !deforming_pts {
+        w.write_dataset_auto(
+            &format!("{root}/Points"),
+            DType::F32,
+            &[n_pts as u64, 3],
+            &points_f32_le_bytes(&g0.points),
+            &[],
+        )?;
+    }
+    let mut pts_stream = if deforming_pts {
+        Some(ChunkedRowStream::new(&format!("{root}/Points"), DType::F32, vec![(n_steps * n_pts) as u64, 3], vec![])?)
+    } else {
+        None
+    };
+    let make_dims =
+        |rows: usize, nc: usize| -> Vec<u64> { if nc > 1 { vec![rows as u64, nc as u64] } else { vec![rows as u64] } };
+    let mut pt_f32_streams: Vec<(String, ChunkedRowStream)> = g0
+        .point_f32
+        .iter()
+        .filter(|a| a.data.len() == n_pts * a.n_comp)
+        .map(|a| {
+            let p = format!("{root}/PointData/{}", a.name);
+            Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::F32, make_dims(n_steps * n_pts, a.n_comp), vec![])?))
+        })
+        .collect::<Result<_, String>>()?;
+    let mut pt_i32_streams: Vec<(String, ChunkedRowStream)> = g0
+        .point_i32
+        .iter()
+        .filter(|a| a.data.len() == n_pts * a.n_comp)
+        .map(|a| {
+            let p = format!("{root}/PointData/{}", a.name);
+            Ok((a.name.clone(), ChunkedRowStream::new(&p, DType::I32, make_dims(n_steps * n_pts, a.n_comp), vec![])?))
+        })
+        .collect::<Result<_, String>>()?;
+
+    let mut step_values = Vec::with_capacity(n_steps);
+    for (grid, tk) in grids {
+        step_values.push(*tk);
+        if let Some(ps) = pts_stream.as_mut() {
+            ps.push_bytes(w, &points_f32_le_bytes(&grid.points))?;
+        }
+        for (name, st) in pt_f32_streams.iter_mut() {
+            let expect = st.row_bytes * n_pts;
+            if let Some(arr) = grid.point_f32.iter().find(|a| a.name == *name && a.data.len() * 4 == expect) {
+                st.push_bytes(w, &f32_le_bytes(&arr.data))?;
+            } else {
+                st.push_bytes(w, &vec![0u8; expect])?;
+            }
+        }
+        for (name, st) in pt_i32_streams.iter_mut() {
+            let expect = st.row_bytes * n_pts;
+            if let Some(arr) = grid.point_i32.iter().find(|a| a.name == *name && a.data.len() * 4 == expect) {
+                st.push_bytes(w, &i32_le_bytes(&arr.data))?;
+            } else {
+                st.push_bytes(w, &vec![0u8; expect])?;
+            }
+        }
+    }
+    if let Some(ps) = pts_stream {
+        ps.finish(w)?;
+    }
+    let pt_names: Vec<String> =
+        pt_f32_streams.iter().map(|(n, _)| n.clone()).chain(pt_i32_streams.iter().map(|(n, _)| n.clone())).collect();
+    for (_, st) in pt_f32_streams {
+        st.finish(w)?;
+    }
+    for (_, st) in pt_i32_streams {
+        st.finish(w)?;
+    }
+    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &[])?;
+    Ok(VtkhdfStats {
+        n_points: n_pts,
+        n_cells,
+        n_frames: n_steps,
+        n_field_arrays,
+        note: format!("VTKHDF 2.1 UnstructuredGrid ({n_pts} pts, {n_cells} cells, {n_steps} step(s))"),
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_steps_metadata_at<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    root: &str,
+    step_values: &[f64],
+    n_pts: usize,
+    n_cells: usize,
+    deforming_pts: bool,
+    pt_names: &[String],
+    cell_names: &[String],
+) -> Result<(), String> {
+    let n_steps = step_values.len();
+    let steps_root = format!("{root}/Steps");
+    w.ensure_group(&steps_root)?;
+    w.set_group_attr(&steps_root, "NSteps", AttrValue::I64(n_steps as i64))?;
     let zeros: Vec<i64> = vec![0; n_steps];
     let ones: Vec<i64> = vec![1; n_steps];
     let pt_offs: Vec<i64> = (0..n_steps).map(|s| (s * n_pts) as i64).collect();
     let cell_offs: Vec<i64> = (0..n_steps).map(|s| (s * n_cells) as i64).collect();
 
-    w.write_dataset_auto("/VTKHDF/Steps/Values", DType::F64, &[n_steps as u64], &f64_le_bytes(&step_values), &[])?;
-    w.write_dataset_auto("/VTKHDF/Steps/NumberOfParts", DType::I64, &[n_steps as u64], &i64_le_bytes(&ones), &[])?;
-    w.write_dataset_auto("/VTKHDF/Steps/PartOffsets", DType::I64, &[n_steps as u64], &i64_le_bytes(&zeros), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/Values"), DType::F64, &[n_steps as u64], &f64_le_bytes(step_values), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/NumberOfParts"), DType::I64, &[n_steps as u64], &i64_le_bytes(&ones), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/PartOffsets"), DType::I64, &[n_steps as u64], &i64_le_bytes(&zeros), &[])?;
     w.write_dataset_auto(
-        "/VTKHDF/Steps/PointOffsets",
+        &format!("{steps_root}/PointOffsets"),
         DType::I64,
         &[n_steps as u64],
         &i64_le_bytes(if deforming_pts { &pt_offs } else { &zeros }),
         &[],
     )?;
-    w.write_dataset_auto("/VTKHDF/Steps/CellOffsets", DType::I64, &[n_steps as u64], &i64_le_bytes(&zeros), &[])?;
+    w.write_dataset_auto(&format!("{steps_root}/CellOffsets"), DType::I64, &[n_steps as u64], &i64_le_bytes(&zeros), &[])?;
     w.write_dataset_auto(
-        "/VTKHDF/Steps/ConnectivityIdOffsets",
+        &format!("{steps_root}/ConnectivityIdOffsets"),
         DType::I64,
         &[n_steps as u64],
         &i64_le_bytes(&zeros),
@@ -3691,11 +4014,11 @@ fn write_vtkhdf_group<W: Write + Seek>(
     )?;
 
     if !pt_names.is_empty() {
-        w.ensure_group("/VTKHDF/Steps/PointDataOffsets")?;
+        w.ensure_group(&format!("{steps_root}/PointDataOffsets"))?;
         let raw = i64_le_bytes(&pt_offs);
         for name in pt_names {
             w.write_dataset_auto(
-                &format!("/VTKHDF/Steps/PointDataOffsets/{name}"),
+                &format!("{steps_root}/PointDataOffsets/{name}"),
                 DType::I64,
                 &[n_steps as u64],
                 &raw,
@@ -3704,11 +4027,11 @@ fn write_vtkhdf_group<W: Write + Seek>(
         }
     }
     if !cell_names.is_empty() {
-        w.ensure_group("/VTKHDF/Steps/CellDataOffsets")?;
+        w.ensure_group(&format!("{steps_root}/CellDataOffsets"))?;
         let raw = i64_le_bytes(&cell_offs);
         for name in cell_names {
             w.write_dataset_auto(
-                &format!("/VTKHDF/Steps/CellDataOffsets/{name}"),
+                &format!("{steps_root}/CellDataOffsets/{name}"),
                 DType::I64,
                 &[n_steps as u64],
                 &raw,
@@ -3716,27 +4039,141 @@ fn write_vtkhdf_group<W: Write + Seek>(
             )?;
         }
     }
+    Ok(())
+}
 
-    Ok(VtkhdfStats {
-        n_points: n_pts,
-        n_cells,
-        n_frames: n_steps,
-        n_field_arrays,
-        note: format!("VTKHDF 2.1 UnstructuredGrid ({n_pts} pts, {n_cells} cells, {n_steps} step(s))"),
+fn write_vtkhdf_group_at<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    root: &str,
+    res_opt: Option<&CaseResult>,
+    opts: &VtkExtendedOptions,
+    max_spatial_tuples: Option<usize>,
+    include_curves_spectra: bool,
+    shared: Option<&SharedFieldLinks>,
+) -> Result<VtkhdfStats, String> {
+    w.ensure_group(root)?;
+    w.set_group_attr(root, "Version", AttrValue::I64Array(vec![2, 1]))?;
+    w.set_group_attr(root, "Type", AttrValue::Str("UnstructuredGrid".into()))?;
+
+    let Some(res) = res_opt else {
+        write_empty_vtkhdf_grid_at(w, root)?;
+        w.ensure_group(&format!("{root}/FieldData"))?;
+        return Ok(VtkhdfStats {
+            n_points: 0,
+            n_cells: 0,
+            n_frames: 0,
+            n_field_arrays: 0,
+            note: "empty VTKHDF UnstructuredGrid".into(),
+            warnings: vec![],
+        });
+    };
+
+    let n_field_arrays = write_vtkhdf_field_data_at(w, root, res, include_curves_spectra, shared)?;
+
+    let Ok(src) = resolve_vtk_source_ext(res, opts) else {
+        write_empty_vtkhdf_grid_at(w, root)?;
+        return Ok(VtkhdfStats {
+            n_points: 0,
+            n_cells: 0,
+            n_frames: 0,
+            n_field_arrays,
+            note: format!("VTKHDF UnstructuredGrid (0 pts, 0 cells, {n_field_arrays} FieldData array(s))"),
+            warnings: vec![],
+        });
+    };
+
+    let warnings = collect_skipped_vtk_warnings(res, src, &opts.vtk.domain);
+    let total_frames = vtk_frame_count_ext(res, src, &opts.vtk.domain, opts.mode_index);
+    let mut frame_indices: Vec<usize> = if let Some(f) = opts.vtk.frame {
+        vec![f.min(total_frames.saturating_sub(1))]
+    } else if total_frames <= 1 {
+        vec![0]
+    } else {
+        (0..total_frames).collect()
+    };
+
+    if let Some(budget) = max_spatial_tuples
+        && frame_indices.len() > 1
+        && let Ok((g0, _, _)) = build_vtk_grid_ext(res, src, Some(frame_indices[0]), &opts.vtk.domain, opts.mode_index)
+    {
+        let per_step = (g0.points.len() + g0.types.len()).max(1);
+        let max_steps = (budget / per_step).clamp(2, 64);
+        if frame_indices.len() > max_steps {
+            let last = total_frames - 1;
+            frame_indices = (0..max_steps).map(|k| k * last / (max_steps - 1)).collect();
+            frame_indices.dedup();
+        }
+    }
+
+    let deforming_pts = vtk_source_has_deforming_points(res, src, &opts.vtk.domain);
+    let allow_var = src == VtkExtendedSource::Particles;
+    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, n_field_arrays, warnings, |fi| {
+        build_vtk_grid_ext(res, src, Some(fi), &opts.vtk.domain, opts.mode_index)
     })
 }
 
-fn write_static_vtkhdf_arrays<W: Write + Seek>(w: &mut Hdf5Writer<W>, grid: &VtkGrid) -> Result<(), String> {
+fn write_vtkhdf_entry_at<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    root: &str,
+    res: &CaseResult,
+    entry: &VtkDomainEntry,
+    opts: &VtkOptions,
+    include_field_data: bool,
+) -> Result<VtkhdfStats, String> {
+    w.ensure_group(root)?;
+    w.set_group_attr(root, "Version", AttrValue::I64Array(vec![2, 1]))?;
+    w.set_group_attr(root, "Type", AttrValue::Str("UnstructuredGrid".into()))?;
+    let n_field_arrays = if include_field_data {
+        write_vtkhdf_field_data_at(w, root, res, true, None)?
+    } else {
+        w.ensure_group(&format!("{root}/FieldData"))?;
+        0
+    };
+    let total_frames = entry.n_frames;
+    let frame_indices: Vec<usize> = if let Some(f) = opts.frame {
+        vec![f.min(total_frames.saturating_sub(1))]
+    } else if total_frames <= 1 {
+        vec![0]
+    } else {
+        (0..total_frames).collect()
+    };
+    let deforming_pts = vtk_entry_has_deforming_points(res, entry);
+    let allow_var = entry.source == VtkExtendedSource::Particles;
+    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, n_field_arrays, vec![], |fi| {
+        build_vtk_grid_for_entry(res, entry, Some(fi), &opts.domain, None)
+    })
+}
+
+fn write_vtkhdf_group<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    res_opt: Option<&CaseResult>,
+    opts: &VtkOptions,
+    max_spatial_tuples: Option<usize>,
+    include_curves_spectra: bool,
+    shared: Option<&SharedFieldLinks>,
+) -> Result<VtkhdfStats, String> {
+    write_vtkhdf_group_at(
+        w,
+        "/VTKHDF",
+        res_opt,
+        &VtkExtendedOptions::from_vtk(opts.clone()),
+        max_spatial_tuples,
+        include_curves_spectra,
+        shared,
+    )
+}
+
+fn write_static_vtkhdf_arrays_at<W: Write + Seek>(w: &mut Hdf5Writer<W>, root: &str, grid: &VtkGrid) -> Result<(), String> {
     let n_pts = grid.points.len();
     let n_cells = grid.types.len();
-    w.write_dataset_auto("/VTKHDF/Points", DType::F32, &[n_pts as u64, 3], &points_f32_le_bytes(&grid.points), &[])?;
+    w.write_dataset_auto(&format!("{root}/Points"), DType::F32, &[n_pts as u64, 3], &points_f32_le_bytes(&grid.points), &[])?;
     for arr in &grid.point_f32 {
         if arr.data.len() != n_pts * arr.n_comp {
             continue;
         }
         let dims = if arr.n_comp > 1 { vec![n_pts as u64, arr.n_comp as u64] } else { vec![n_pts as u64] };
         w.write_dataset_auto(
-            &format!("/VTKHDF/PointData/{}", arr.name),
+            &format!("{root}/PointData/{}", arr.name),
             DType::F32,
             &dims,
             &f32_le_bytes(&arr.data),
@@ -3749,7 +4186,7 @@ fn write_static_vtkhdf_arrays<W: Write + Seek>(w: &mut Hdf5Writer<W>, grid: &Vtk
         }
         let dims = if arr.n_comp > 1 { vec![n_pts as u64, arr.n_comp as u64] } else { vec![n_pts as u64] };
         w.write_dataset_auto(
-            &format!("/VTKHDF/PointData/{}", arr.name),
+            &format!("{root}/PointData/{}", arr.name),
             DType::I32,
             &dims,
             &i32_le_bytes(&arr.data),
@@ -3762,7 +4199,7 @@ fn write_static_vtkhdf_arrays<W: Write + Seek>(w: &mut Hdf5Writer<W>, grid: &Vtk
         }
         let dims = if arr.n_comp > 1 { vec![n_cells as u64, arr.n_comp as u64] } else { vec![n_cells as u64] };
         w.write_dataset_auto(
-            &format!("/VTKHDF/CellData/{}", arr.name),
+            &format!("{root}/CellData/{}", arr.name),
             DType::F32,
             &dims,
             &f32_le_bytes(&arr.data),
@@ -3775,7 +4212,7 @@ fn write_static_vtkhdf_arrays<W: Write + Seek>(w: &mut Hdf5Writer<W>, grid: &Vtk
         }
         let dims = if arr.n_comp > 1 { vec![n_cells as u64, arr.n_comp as u64] } else { vec![n_cells as u64] };
         w.write_dataset_auto(
-            &format!("/VTKHDF/CellData/{}", arr.name),
+            &format!("{root}/CellData/{}", arr.name),
             DType::I32,
             &dims,
             &i32_le_bytes(&arr.data),
@@ -3832,10 +4269,30 @@ where
 // ===========================================================================
 
 /// Exports a [`CaseResult`] directly to a ParaView-compatible compressed VTKHDF 2.1 file (`.vtkhdf`, `.h5`, `.hdf5`).
+///
+/// For 3D solid FE parts with [`crate::result::FeVolumeCells`], writes true 3D volume cells
+/// (`VTK_TETRA = 10`, `VTK_HEXAHEDRON = 12`, `VTK_WEDGE = 13`, `VTK_PYRAMID = 14`,
+/// `VTK_QUADRATIC_TETRA = 24`, `VTK_QUADRATIC_HEXAHEDRON = 25`) under `/VTKHDF/Types`,
+/// `/VTKHDF/Connectivity`, and `/VTKHDF/Offsets`, together with per-cell stress tensors, principal
+/// stresses, Tresca intensity, von Mises stress, plastic strain, and temperature CellData, plus
+/// nodal displacement and temperature PointData. Falls back cleanly to surface triangles / lines
+/// when `fe_volumes` is empty.
 pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
-    let has_spatial = resolve_vtk_source(result, opts).is_ok();
-    let has_field_data = !result.time.is_empty()
-        || result.data.iter().any(|d| !d.is_empty())
+    export_vtkhdf_ext(path, result, &VtkExtendedOptions::from_vtk(opts.clone()))
+}
+
+/// Exports a [`CaseResult`] to a ParaView-compatible compressed VTKHDF 2.1 file using
+/// [`VtkExtendedOptions`] (supporting `mode_index`, `Particles`, `Nozzle`, and `Harmonics`) and
+/// reporting any skipped spatial domains in [`ExportSummary::warnings`].
+pub fn export_vtkhdf_ext(
+    path: &Path,
+    result: &CaseResult,
+    opts: &VtkExtendedOptions,
+) -> Result<ExportSummary, String> {
+    let has_spatial = resolve_vtk_source_ext(result, opts).is_ok();
+    let n_samples = result.sample_count();
+    let has_field_data = n_samples > 0
+        || (0..result.channels.len()).any(|k| result.channel_len(k) > 0)
         || !result.metrics.is_empty()
         || !result.curves.is_empty()
         || !result.spectra.is_empty();
@@ -3847,7 +4304,7 @@ pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Res
 
     let mut stats_out: Option<VtkhdfStats> = None;
     let bytes = write_atomic_hdf5(path, |mut w| {
-        let stats = write_vtkhdf_group(&mut w, Some(result), opts, None, true, None)?;
+        let stats = write_vtkhdf_group_at(&mut w, "/VTKHDF", Some(result), opts, None, true, None)?;
         stats_out = Some(stats);
         w.finish()
     })? as usize;
@@ -3855,10 +4312,15 @@ pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Res
     let stats = stats_out.ok_or_else(|| "internal error: VTKHDF writer did not produce stats".to_string())?;
     let records = if stats.n_cells > 0 {
         stats.n_cells
-    } else if !result.time.is_empty() {
-        result.time.len()
+    } else if n_samples > 0 {
+        n_samples
     } else {
         stats.n_field_arrays
+    };
+    let warn_suffix = if stats.warnings.is_empty() {
+        String::new()
+    } else {
+        format!("; warning: {} skipped source/domain(s)", stats.warnings.len())
     };
 
     Ok(ExportSummary {
@@ -3866,9 +4328,351 @@ pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Res
         format: ExportFormat::VtkHdf,
         bytes,
         records,
-        note: stats.note,
+        note: format!("{}{warn_suffix}", stats.note),
         extra_files: vec![],
+        warnings: stats.warnings,
     })
+}
+
+/// Exports ALL cases into one compressed VTKHDF 2.1 archive:
+/// * Case 0 is written at `/VTKHDF` for immediate single-case ParaView compatibility.
+/// * When `results.len() > 1`, every case `r` is also written under `/omp_cases/case_<id>/VTKHDF`
+///   with `case` and `case_name` group attributes so no parametric sweep cases are silently dropped.
+pub fn export_vtkhdf_cases(path: &Path, results: &[CaseResult], opts: &VtkOptions) -> Result<ExportSummary, String> {
+    if results.is_empty() {
+        return Err("no simulation results available to export as VTKHDF".into());
+    }
+    if results.len() == 1 {
+        return export_vtkhdf(path, &results[0], opts);
+    }
+    let ext = VtkExtendedOptions::from_vtk(opts.clone());
+    let mut total_records = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    let bytes = write_atomic_hdf5(path, |mut w| {
+        let st0 = write_vtkhdf_group_at(&mut w, "/VTKHDF", Some(&results[0]), &ext, None, true, None)?;
+        total_records += st0.n_cells.max(st0.n_field_arrays);
+        w.ensure_group("/omp_cases")?;
+        w.set_group_attr("/omp_cases", "num_cases", AttrValue::U64(results.len() as u64))?;
+        for r in results {
+            let croot = format!("/omp_cases/case_{}", r.case);
+            w.ensure_group(&croot)?;
+            w.set_group_attr(&croot, "case", AttrValue::U64(r.case as u64))?;
+            w.set_group_attr(&croot, "case_name", AttrValue::Str(r.case_name.clone()))?;
+            let st = write_vtkhdf_group_at(&mut w, &format!("{croot}/VTKHDF"), Some(r), &ext, None, true, None)?;
+            for warn in st.warnings {
+                warnings.push(format!("case {} ('{}'): {warn}", r.case, r.case_name));
+            }
+            if r.case != results[0].case {
+                total_records += st.n_cells.max(st.n_field_arrays);
+            }
+        }
+        w.finish()
+    })? as usize;
+
+    let warn_suffix = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("; warning: {} skipped source/domain(s)", warnings.len())
+    };
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::VtkHdf,
+        bytes,
+        records: total_records,
+        note: format!("VTKHDF 2.1 multi-case archive ({} cases; case 0 at /VTKHDF, all at /omp_cases/case_N/VTKHDF){warn_suffix}", results.len()),
+        extra_files: vec![],
+        warnings,
+    })
+}
+
+/// Exports ALL spatial domains of `result` into a single compressed VTKHDF 2.1 archive:
+/// domain 0 at `/VTKHDF` (with `FieldData`) and every additional domain under `/omp_domains/<tag>/VTKHDF`.
+pub fn export_vtkhdf_all_domains(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
+    let entries = enumerate_vtk_domains(result, &opts.domain);
+    if entries.is_empty() {
+        return export_vtkhdf(path, result, opts);
+    }
+    let mut total_cells = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    let bytes = write_atomic_hdf5(path, |mut w| {
+        let st0 = write_vtkhdf_entry_at(&mut w, "/VTKHDF", result, &entries[0], opts, true)?;
+        total_cells += st0.n_cells;
+        if entries.len() > 1 {
+            w.ensure_group("/omp_domains")?;
+            w.set_group_attr("/omp_domains", "num_domains", AttrValue::U64(entries.len() as u64))?;
+            for entry in &entries[1..] {
+                let droot = format!("/omp_domains/{}", entry.tag);
+                w.ensure_group(&droot)?;
+                w.set_group_attr(&droot, "label", AttrValue::Str(entry.label.clone()))?;
+                w.set_group_attr(&droot, "source", AttrValue::Str(entry.source.name().into()))?;
+                match write_vtkhdf_entry_at(&mut w, &format!("{droot}/VTKHDF"), result, entry, opts, false) {
+                    Ok(st) => total_cells += st.n_cells,
+                    Err(e) => warnings.push(format!("skipped '{}': {e}", entry.label)),
+                }
+            }
+        }
+        w.finish()
+    })? as usize;
+
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::VtkHdf,
+        bytes,
+        records: total_cells,
+        note: format!("VTKHDF 2.1 all-domains archive ({} domain(s), {total_cells} total cells)", entries.len()),
+        extra_files: vec![],
+        warnings,
+    })
+}
+
+const BIN_FRAME_CHUNK_BYTES: usize = 256 * 1024;
+const BIN_FRAME_DEFLATE_LEVEL: u32 = 1;
+
+fn write_bin_frame_stream<W: Write + Seek, T, F>(
+    w: &mut Hdf5Writer<W>,
+    group: &str,
+    items: &[T],
+    encode: F,
+) -> Result<(), String>
+where
+    F: Fn(&T) -> Result<Vec<u8>, String>,
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    w.ensure_group(group)?;
+    let mut blob = ResizableChunkStream::new(
+        &format!("{group}/blob"),
+        DType::U8,
+        &[],
+        Some(BIN_FRAME_CHUNK_BYTES),
+        BIN_FRAME_DEFLATE_LEVEL,
+        vec![],
+    )?;
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    offsets.push(0u64);
+    let mut pos = 0u64;
+    for item in items {
+        let enc = encode(item)?;
+        blob.push_rows(w, &enc)?;
+        pos += enc.len() as u64;
+        offsets.push(pos);
+    }
+    blob.finish(w)?;
+    let off_bytes: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+    w.write_dataset_auto(&format!("{group}/offsets"), DType::U64, &[offsets.len() as u64], &off_bytes, &[])
+}
+
+fn read_bin_frame_stream<S: Hdf5Source, T, F>(
+    reader: &Hdf5RandomAccessReader<S>,
+    group: &str,
+    decode: F,
+) -> Result<Vec<T>, String>
+where
+    F: Fn(&[u8]) -> Result<T, String>,
+{
+    let off_path = format!("{group}/offsets");
+    let blob_path = format!("{group}/blob");
+    if !reader.exists(&off_path) || !reader.exists(&blob_path) {
+        return Ok(Vec::new());
+    }
+    let offsets = reader.read_u64_vec(&off_path)?;
+    let n = offsets.len().saturating_sub(1);
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let blob_idx = reader.index_dataset(&blob_path)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let start = usize::try_from(offsets[i]).map_err(|_| "binary frame offset overflow")?;
+        let end = usize::try_from(offsets[i + 1]).map_err(|_| "binary frame offset overflow")?;
+        if start > end {
+            return Err(format!("corrupted binary frame offsets in '{group}' at {i}"));
+        }
+        let raw = reader.read_u8_slice(&blob_idx, start..end)?;
+        out.push(decode(&raw)?);
+    }
+    Ok(out)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SensorFrameBinMeta {
+    t: f64,
+    width: u32,
+    height: u32,
+    offset: u64,
+    len: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SensorCaptureBinMeta {
+    comp: String,
+    kind: String,
+    variant: String,
+    frames: Vec<SensorFrameBinMeta>,
+}
+
+fn write_sensor_raw_hdf5<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    base: &str,
+    captures: &[crate::sensors::SensorRawCapture],
+) -> Result<(), String> {
+    if captures.is_empty() {
+        return Ok(());
+    }
+    w.ensure_group(base)?;
+    for (ci, cap) in captures.iter().enumerate() {
+        let sdir = format!("{base}/s{ci:04}");
+        w.ensure_group(&sdir)?;
+        let (variant, frames_meta) = match &cap.data {
+            crate::sensors::SensorRawData::CameraRgba(frames) => {
+                let mut stream = ResizableChunkStream::new(
+                    &format!("{sdir}/data"),
+                    DType::U8,
+                    &[],
+                    Some(BIN_FRAME_CHUNK_BYTES),
+                    BIN_FRAME_DEFLATE_LEVEL,
+                    vec![],
+                )?;
+                let mut metas = Vec::with_capacity(frames.len());
+                let mut off = 0u64;
+                for f in frames {
+                    stream.push_rows(w, &f.rgba)?;
+                    let len = f.rgba.len() as u64;
+                    metas.push(SensorFrameBinMeta { t: f.t, width: f.width, height: f.height, offset: off, len });
+                    off += len;
+                }
+                stream.finish(w)?;
+                ("rgba".to_string(), metas)
+            }
+            crate::sensors::SensorRawData::CameraDepth(frames) => {
+                let mut stream = ResizableChunkStream::new(
+                    &format!("{sdir}/data"),
+                    DType::F32,
+                    &[],
+                    Some(BIN_FRAME_CHUNK_BYTES / 4),
+                    BIN_FRAME_DEFLATE_LEVEL,
+                    vec![],
+                )?;
+                let mut metas = Vec::with_capacity(frames.len());
+                let mut off = 0u64;
+                for f in frames {
+                    stream.push_rows(w, &f32_le_bytes(&f.depth))?;
+                    let len = f.depth.len() as u64;
+                    metas.push(SensorFrameBinMeta { t: f.t, width: f.width, height: f.height, offset: off, len });
+                    off += len;
+                }
+                stream.finish(w)?;
+                ("depth".to_string(), metas)
+            }
+            crate::sensors::SensorRawData::Lidar(scans) => {
+                let mut stream = ResizableChunkStream::new(
+                    &format!("{sdir}/data"),
+                    DType::F32,
+                    &[],
+                    Some(BIN_FRAME_CHUNK_BYTES / 4),
+                    BIN_FRAME_DEFLATE_LEVEL,
+                    vec![],
+                )?;
+                let mut metas = Vec::with_capacity(scans.len());
+                let mut off = 0u64;
+                for s in scans {
+                    let mut raw = Vec::with_capacity(s.points.len() * 16);
+                    for p in &s.points {
+                        for v in p {
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    stream.push_rows(w, &raw)?;
+                    let len = (s.points.len() * 4) as u64;
+                    metas.push(SensorFrameBinMeta { t: s.t, width: 0, height: 0, offset: off, len });
+                    off += len;
+                }
+                stream.finish(w)?;
+                ("lidar".to_string(), metas)
+            }
+        };
+        let meta = SensorCaptureBinMeta { comp: cap.comp.clone(), kind: cap.kind.clone(), variant, frames: frames_meta };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(|e| format!("serialize sensor_raw meta: {e}"))?;
+        w.write_dataset_auto(&format!("{sdir}/meta_json"), DType::U8, &[meta_bytes.len() as u64], &meta_bytes, &[])?;
+    }
+    Ok(())
+}
+
+fn read_sensor_raw_hdf5<S: Hdf5Source>(
+    reader: &Hdf5RandomAccessReader<S>,
+    base: &str,
+) -> Result<Vec<crate::sensors::SensorRawCapture>, String> {
+    if !reader.exists(base) {
+        return Ok(Vec::new());
+    }
+    let mut names = reader.list_group(base)?;
+    names.sort_by_key(|n| n.strip_prefix('s').and_then(|s| s.parse::<usize>().ok()).unwrap_or(usize::MAX));
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let sdir = format!("{base}/{name}");
+        let meta_bytes = reader.read_u8_vec(&format!("{sdir}/meta_json"))?;
+        let meta: SensorCaptureBinMeta =
+            serde_json::from_slice(&meta_bytes).map_err(|e| format!("parse {sdir}/meta_json: {e}"))?;
+        let data_path = format!("{sdir}/data");
+        let data = match meta.variant.as_str() {
+            "rgba" => {
+                let idx = if reader.exists(&data_path) { Some(reader.index_dataset(&data_path)?) } else { None };
+                let mut frames = Vec::with_capacity(meta.frames.len());
+                for fm in meta.frames {
+                    let s = usize::try_from(fm.offset).map_err(|_| "sensor rgba offset overflow")?;
+                    let e = s.checked_add(usize::try_from(fm.len).map_err(|_| "sensor rgba len overflow")?)
+                        .ok_or("sensor rgba end overflow")?;
+                    let rgba = match &idx {
+                        Some(di) if e > s => reader.read_u8_slice(di, s..e)?,
+                        _ => Vec::new(),
+                    };
+                    frames.push(crate::sensors::CameraRgbaFrame { t: fm.t, width: fm.width, height: fm.height, rgba });
+                }
+                crate::sensors::SensorRawData::CameraRgba(frames)
+            }
+            "depth" => {
+                let idx = if reader.exists(&data_path) { Some(reader.index_dataset(&data_path)?) } else { None };
+                let mut frames = Vec::with_capacity(meta.frames.len());
+                for fm in meta.frames {
+                    let s = usize::try_from(fm.offset).map_err(|_| "sensor depth offset overflow")?;
+                    let e = s.checked_add(usize::try_from(fm.len).map_err(|_| "sensor depth len overflow")?)
+                        .ok_or("sensor depth end overflow")?;
+                    let depth = match &idx {
+                        Some(di) if e > s => reader.read_f32_slice(di, s..e)?,
+                        _ => Vec::new(),
+                    };
+                    frames.push(crate::sensors::CameraDepthFrame {
+                        t: fm.t,
+                        width: fm.width,
+                        height: fm.height,
+                        depth,
+                    });
+                }
+                crate::sensors::SensorRawData::CameraDepth(frames)
+            }
+            "lidar" => {
+                let idx = if reader.exists(&data_path) { Some(reader.index_dataset(&data_path)?) } else { None };
+                let mut scans = Vec::with_capacity(meta.frames.len());
+                for fm in meta.frames {
+                    let s = usize::try_from(fm.offset).map_err(|_| "sensor lidar offset overflow")?;
+                    let e = s.checked_add(usize::try_from(fm.len).map_err(|_| "sensor lidar len overflow")?)
+                        .ok_or("sensor lidar end overflow")?;
+                    let flat = match &idx {
+                        Some(di) if e > s => reader.read_f32_slice(di, s..e)?,
+                        _ => Vec::new(),
+                    };
+                    let points: Vec<[f32; 4]> =
+                        flat.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                    scans.push(crate::sensors::LidarPointCloud { t: fm.t, points });
+                }
+                crate::sensors::SensorRawData::Lidar(scans)
+            }
+            other => return Err(format!("unsupported sensor_raw variant '{other}' in '{sdir}'")),
+        };
+        out.push(crate::sensors::SensorRawCapture { comp: meta.comp, kind: meta.kind, data });
+    }
+    Ok(out)
 }
 
 /// Writes an OpenMultiPhysics `.ompr` / `.vtkhdf` compressed HDF5 archive containing BOTH:
@@ -3954,16 +4758,57 @@ pub fn save_ompr_hdf5(
                     }
                 }
             }
-            if let Some(store) = &r.store
-                && r.frames.is_empty()
-            {
-                crate::result_store::write_store_into_hdf5(
+            if r.store.is_some() || !r.frames.is_empty() {
+                crate::result_store::write_case_store_into_hdf5(
                     &mut w,
                     &format!("{cdir}/store"),
-                    store.as_ref(),
+                    r,
                     case_time_addr,
                     &case_ch_addrs,
                 )?;
+            }
+            if !r.flow_frames.is_empty() {
+                write_bin_frame_stream(
+                    &mut w,
+                    &format!("{cdir}/flow_frames"),
+                    &r.flow_frames,
+                    crate::result_store::encode_flow_frame,
+                )?;
+            }
+            if !r.sensor_raw.is_empty() {
+                write_sensor_raw_hdf5(&mut w, &format!("{cdir}/sensor_raw"), &r.sensor_raw)?;
+            }
+            if let Some(mv) = &r.mag
+                && mv.domains.iter().any(|d| !d.frames.is_empty())
+            {
+                let mdir = format!("{cdir}/mag_frames");
+                w.ensure_group(&mdir)?;
+                for (di, d) in mv.domains.iter().enumerate() {
+                    if !d.frames.is_empty() {
+                        write_bin_frame_stream(
+                            &mut w,
+                            &format!("{mdir}/d{di:04}"),
+                            &d.frames,
+                            crate::result_store::encode_mag_frame,
+                        )?;
+                    }
+                }
+            }
+            if let Some(mv3) = &r.mag_3d
+                && mv3.domains.iter().any(|d| !d.frames.is_empty())
+            {
+                let m3dir = format!("{cdir}/mag3d_frames");
+                w.ensure_group(&m3dir)?;
+                for (di, d) in mv3.domains.iter().enumerate() {
+                    if !d.frames.is_empty() {
+                        write_bin_frame_stream(
+                            &mut w,
+                            &format!("{m3dir}/d{di:04}"),
+                            &d.frames,
+                            crate::result_store::encode_mag3d_frame,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -4044,19 +4889,72 @@ fn load_ompr_from_ra<S: Hdf5Source>(
             let cdir = format!("/omp/cases/{cname}");
             let mut cr: CaseResult = serde_json::from_slice(&reader.read_u8_vec(&format!("{cdir}/meta_json"))?)
                 .map_err(|e| format!("parse {cdir}/meta_json: {e}"))?;
-            let store_pfx = format!("{cdir}/store");
-            if let Some(p) = file_path
-                && reader.exists(&format!("{store_pfx}/meta_json"))
+            // Reconstruct binary-stored heavy domain payloads when present (legacy JSON payloads stay intact).
+            if reader.exists(&format!("{cdir}/flow_frames/offsets")) {
+                cr.flow_frames = read_bin_frame_stream(
+                    reader,
+                    &format!("{cdir}/flow_frames"),
+                    crate::result_store::decode_flow_frame,
+                )?;
+            }
+            if reader.exists(&format!("{cdir}/sensor_raw")) {
+                cr.sensor_raw = read_sensor_raw_hdf5(reader, &format!("{cdir}/sensor_raw"))?;
+            }
+            let mag_dir = format!("{cdir}/mag_frames");
+            if reader.exists(&mag_dir)
+                && let Some(mv) = cr.mag.as_mut()
             {
-                let store = Arc::new(crate::result_store::FileBackedStore::open_at_prefix(
-                    p,
-                    &store_pfx,
-                    crate::result_store::cache_budget_bytes(),
-                    false,
-                )?);
-                cr.attach_store(store);
-                results.push(cr);
-                continue;
+                for dname in reader.list_group(&mag_dir)? {
+                    if let Some(di) = dname.strip_prefix('d').and_then(|s| s.parse::<usize>().ok())
+                        && let Some(dom) = mv.domains.get_mut(di)
+                    {
+                        dom.frames = read_bin_frame_stream(
+                            reader,
+                            &format!("{mag_dir}/{dname}"),
+                            crate::result_store::decode_mag_frame,
+                        )?;
+                    }
+                }
+            }
+            let mag3d_dir = format!("{cdir}/mag3d_frames");
+            if reader.exists(&mag3d_dir)
+                && let Some(mv3) = cr.mag_3d.as_mut()
+            {
+                for dname in reader.list_group(&mag3d_dir)? {
+                    if let Some(di) = dname.strip_prefix('d').and_then(|s| s.parse::<usize>().ok())
+                        && let Some(dom) = mv3.domains.get_mut(di)
+                    {
+                        dom.frames = read_bin_frame_stream(
+                            reader,
+                            &format!("{mag3d_dir}/{dname}"),
+                            crate::result_store::decode_mag3d_frame,
+                        )?;
+                    }
+                }
+            }
+            let store_pfx = format!("{cdir}/store");
+            let has_store = reader.exists(&format!("{store_pfx}/meta_json"));
+            if has_store {
+                let paged_attr = reader
+                    .read_attrs(&store_pfx)
+                    .ok()
+                    .and_then(|attrs| attrs.get("paged").and_then(|v| v.as_u64()));
+                let store_stats = crate::result_store::read_store_stats(reader, &store_pfx)?;
+                let spill_limit = crate::result_store::effective_spill_threshold_bytes();
+                let stay_paged = file_path.is_some()
+                    && (paged_attr != Some(0)
+                        || spill_limit.is_some_and(|lim| store_stats.estimated_ram_bytes > lim));
+                if stay_paged && let Some(p) = file_path {
+                    let store = Arc::new(crate::result_store::FileBackedStore::open_at_prefix(
+                        p,
+                        &store_pfx,
+                        crate::result_store::cache_budget_bytes(),
+                        false,
+                    )?);
+                    cr.attach_store(store);
+                    results.push(cr);
+                    continue;
+                }
             }
             if reader.exists(&format!("{cdir}/time")) {
                 cr.time = reader.read_f64_vec(&format!("{cdir}/time"))?;
@@ -4087,6 +4985,9 @@ fn load_ompr_from_ra<S: Hdf5Source>(
                         cr.data[idx] = vals;
                     }
                 }
+            }
+            if has_store && cr.frames.is_empty() {
+                cr.frames = crate::result_store::read_frames_from_store_hdf5(reader, &store_pfx)?;
             }
             cr.bump_store_generation();
             results.push(cr);
@@ -4196,6 +5097,9 @@ mod tests {
             store: None,
             store_key: crate::result_store::StoreKey::fresh(),
             sections: Default::default(),
+            fe_volumes: vec![],
+            stress_tensors: vec![],
+            fatigue_maps: vec![],
         }
     }
 
@@ -4326,6 +5230,98 @@ mod tests {
     }
 
     #[test]
+    fn vtkhdf_solid_fe_volume_cells_static_and_multiframe() {
+        let mut res = sample_spatial_case_result(3, 10);
+        let node_ids: Arc<Vec<i32>> = Arc::new((0..12).collect());
+        res.visuals = vec![Visual::Mesh {
+            comp: 10,
+            src: NodeSrc::Global,
+            nodes: node_ids.clone(),
+            tris: Arc::new(vec![[0, 1, 2]]),
+            tri_elem: Arc::new(vec![0]),
+            lines: Arc::new(vec![]),
+            color: [170, 170, 200],
+            name: "Block".into(),
+            stress: Some(0),
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        }];
+        res.fe_volumes = vec![crate::result::FeVolumeCells {
+            comp: 10,
+            name: "Block".into(),
+            src: NodeSrc::Global,
+            nodes: node_ids,
+            conn: Arc::new(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            offsets: Arc::new(vec![4, 12]),
+            vtk_types: Arc::new(vec![10, 12]),
+            elem_ids: Arc::new(vec![0, 1]),
+        }];
+        res.frames.clear();
+        res.stress_tensors.clear();
+        for fi in 0..3 {
+            let dz = fi as f32 * 0.005;
+            let nodes = vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0 + dz],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [3.0, 0.0, 1.0],
+                [3.0, 1.0, 1.0],
+                [2.0, 1.0, 1.0 + dz],
+            ];
+            let s = 10.0e6 * (fi as f32 + 1.0);
+            res.frames.push(Snapshot {
+                t: fi as f64 * 0.1,
+                nodes,
+                stress: vec![vec![s, 2.0 * s]],
+                ..Default::default()
+            });
+            res.stress_tensors.push(crate::result::StressTensorFrame {
+                part: "Block".into(),
+                t: fi as f64 * 0.1,
+                tensors: vec![[s, 0.0, 0.0, 0.0, 0.0, 0.0], [2.0 * s, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                shell_resultants: vec![],
+                max_vm: 2.0 * s as f64,
+                max_elem: 1,
+                max_pos: [2.5, 0.5, 0.5],
+            });
+        }
+
+        // Single-frame (static) export
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p_static = std::env::temp_dir().join(format!("omp_test_vtkhdf_vol_s_{}_{seq}.vtkhdf", std::process::id()));
+        let opts_static = VtkOptions { frame: Some(2), ..Default::default() };
+        export_vtkhdf(&p_static, &res, &opts_static).unwrap();
+        let raw_s = std::fs::read(&p_static).unwrap();
+        let _ = std::fs::remove_file(&p_static);
+        let rs = Hdf5Reader::open(&raw_s).unwrap();
+        assert_eq!(rs.read_u8_vec("/VTKHDF/Types").unwrap(), vec![10, 12]);
+        assert_eq!(rs.read_i64_vec("/VTKHDF/Offsets").unwrap(), vec![0, 4, 12]);
+        assert_eq!(rs.read_i64_vec("/VTKHDF/Connectivity").unwrap(), (0..12i64).collect::<Vec<_>>());
+        assert_eq!(rs.read_f32_vec("/VTKHDF/CellData/stress_tensor_Pa").unwrap().len(), 12);
+        assert_eq!(rs.read_f32_vec("/VTKHDF/CellData/sigma_1").unwrap(), vec![30.0e6, 60.0e6]);
+
+        // Multi-frame temporal export -> /VTKHDF/Steps/CellDataOffsets/stress_tensor_Pa
+        let seq2 = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p_multi = std::env::temp_dir().join(format!("omp_test_vtkhdf_vol_m_{}_{seq2}.vtkhdf", std::process::id()));
+        export_vtkhdf(&p_multi, &res, &VtkOptions::default()).unwrap();
+        let raw_m = std::fs::read(&p_multi).unwrap();
+        let _ = std::fs::remove_file(&p_multi);
+        let rm = Hdf5Reader::open(&raw_m).unwrap();
+        assert_eq!(rm.read_u8_vec("/VTKHDF/Types").unwrap(), vec![10, 12]);
+        assert_eq!(rm.read_i64_vec("/VTKHDF/Offsets").unwrap(), vec![0, 4, 12]);
+        assert_eq!(rm.read_i64_vec("/VTKHDF/Steps/CellDataOffsets/stress_tensor_Pa").unwrap(), vec![0, 2, 4]);
+        assert_eq!(rm.read_f32_vec("/VTKHDF/CellData/stress_tensor_Pa").unwrap().len(), 3 * 2 * 6);
+        assert_eq!(rm.read_f32_vec("/VTKHDF/CellData/tresca").unwrap().len(), 3 * 2);
+    }
+
+    #[test]
     fn ompr_hdf5_roundtrip_and_smaller_than_gzip_json() {
         let mut proj = Project::default();
         proj.name = "HDF5 Roundtrip Test".into();
@@ -4367,6 +5363,193 @@ mod tests {
             hdf5_bytes.len(),
             gz_bytes.len()
         );
+    }
+
+    #[test]
+    fn ompr_binary_frames_and_legacy_json_fallback_roundtrip() {
+        let mut proj = Project::default();
+        proj.name = "Binary Frame Roundtrip".into();
+        let mut r0 = sample_spatial_case_result(6, 120);
+        r0.frames[2].bodies = vec![[1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0]];
+        r0.frames[2].contacts = vec![[0.1, 0.2, 0.3, 10.0, 20.0, 30.0]];
+        r0.frames[2].scalars = vec![42.5, f64::NAN];
+        r0.flow_frames = vec![crate::gas::viz::FlowFrame {
+            t: 0.01,
+            pipes: vec![vec![101_325.0, 300.0, 5.0, 1.18, 347.0]],
+            pipe_x: vec![vec![0.79, 0.21]],
+            vols: vec![[1.1e5, 310.0, 1.2, 0.0, 0.0]],
+            vol_x: vec![vec![0.79, 0.21]],
+            flows: vec![[0.02, 1.0, 0.5]],
+            cyls: vec![],
+            rotors: vec![],
+            shafts: vec![1.25],
+            mics: vec![0.01],
+            ecus: vec![vec![1500.0, f32::NAN]],
+            sparks: vec![],
+        }];
+        r0.sensor_raw = vec![
+            crate::sensors::SensorRawCapture {
+                comp: "Cam1".into(),
+                kind: "sens_camera".into(),
+                data: crate::sensors::SensorRawData::CameraRgba(vec![crate::sensors::CameraRgbaFrame {
+                    t: 0.01,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255, 0, 128, 255, 10, 20, 30, 255],
+                }]),
+            },
+            crate::sensors::SensorRawCapture {
+                comp: "Lidar1".into(),
+                kind: "sens_lidar".into(),
+                data: crate::sensors::SensorRawData::Lidar(vec![crate::sensors::LidarPointCloud {
+                    t: 0.02,
+                    points: vec![[1.0, 2.0, 3.0, 0.75], [-0.5, 0.0, 4.0, 0.5]],
+                }]),
+            },
+        ];
+        r0.mag = Some(crate::mag::viz::MagViz {
+            domains: vec![crate::mag::viz::MagDomainViz {
+                comp: "Mag2D".into(),
+                nodes: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                tris: vec![[0, 1, 2]],
+                elem_region: vec![0],
+                region_names: vec!["Air".into()],
+                frames: vec![crate::mag::viz::MagFrame {
+                    t: 0.01,
+                    potential: vec![0.1, 0.2, 0.3],
+                    bx: vec![0.5],
+                    by: vec![-0.25],
+                    hx: vec![400.0],
+                    hy: vec![-200.0],
+                    j_mag: vec![1e5],
+                    loss_density: vec![10.0],
+                    energy_density: vec![125.0],
+                    rotor_angle: 0.2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        r0.mag_3d = Some(crate::mag::viz::Mag3dViz {
+            domains: vec![crate::mag::viz::Mag3dDomainViz {
+                comp: "Mag3D".into(),
+                verts: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                tets: vec![[0, 1, 2, 3]],
+                elem_region: vec![0],
+                region_names: vec!["Air".into()],
+                frames: vec![crate::mag::viz::Mag3dFrame::from_slices(
+                    0.01,
+                    None,
+                    &[0.1, 0.2, 0.3, 0.4],
+                    &[0.8],
+                    &[0.1],
+                    &[-0.2],
+                    &[0.0],
+                    &[0.0],
+                )],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("omp_test_bin_ompr_{}_{seq}.ompr", std::process::id()));
+        save_ompr_hdf5(&path, &proj, std::slice::from_ref(&r0), None, None).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+
+        // 1. Verify heavy arrays were stripped out of meta_json and written to binary HDF5 datasets.
+        let rd = Hdf5Reader::open(&raw).unwrap();
+        let meta_val: serde_json::Value =
+            serde_json::from_slice(&rd.read_u8_vec("/omp/cases/case_0/meta_json").unwrap()).unwrap();
+        assert_eq!(meta_val["frames"].as_array().map(Vec::len), Some(0));
+        assert!(meta_val.get("flow_frames").and_then(|v| v.as_array()).is_none_or(Vec::is_empty));
+        assert!(meta_val.get("sensor_raw").and_then(|v| v.as_array()).is_none_or(Vec::is_empty));
+        assert_eq!(meta_val["mag"]["domains"][0]["frames"].as_array().map(Vec::len), Some(0));
+        assert_eq!(meta_val["mag_3d"]["domains"][0]["frames"].as_array().map(Vec::len), Some(0));
+        assert!(rd.exists("/omp/cases/case_0/store/frames/blob"));
+        assert!(rd.exists("/omp/cases/case_0/flow_frames/blob"));
+        assert!(rd.exists("/omp/cases/case_0/sensor_raw/s0000/data"));
+        assert!(rd.exists("/omp/cases/case_0/mag_frames/d0000/blob"));
+        assert!(rd.exists("/omp/cases/case_0/mag3d_frames/d0000/blob"));
+
+        // 2. Round-trip via both in-memory load_ompr_hdf5 and file-based load_ompr_hdf5_paged.
+        for (_, loaded_cases, _, _) in [load_ompr_hdf5(&raw).unwrap(), load_ompr_hdf5_paged(&path).unwrap()] {
+            assert_eq!(loaded_cases.len(), 1);
+            let lr = &loaded_cases[0];
+            assert_eq!(lr.time, r0.time);
+            assert_eq!(lr.data[0], r0.data[0]);
+            assert!(lr.data[1][0].is_nan());
+            assert_eq!(&lr.data[1][1..], &r0.data[1][1..]);
+            assert_eq!(lr.metrics, r0.metrics);
+            assert_eq!(lr.frames.len(), r0.frames.len());
+            assert_eq!(lr.frames[2].nodes, r0.frames[2].nodes);
+            assert_eq!(lr.frames[2].stress, r0.frames[2].stress);
+            assert_eq!(lr.frames[2].bodies, r0.frames[2].bodies);
+            assert_eq!(lr.frames[2].contacts, r0.frames[2].contacts);
+            assert!(lr.frames[2].scalars[1].is_nan());
+            assert_eq!(lr.flow_frames.len(), 1);
+            assert_eq!(lr.flow_frames[0].pipes, r0.flow_frames[0].pipes);
+            assert!(lr.flow_frames[0].ecus[0][1].is_nan());
+            assert_eq!(lr.sensor_raw.len(), 2);
+            match &lr.sensor_raw[0].data {
+                crate::sensors::SensorRawData::CameraRgba(fs) => {
+                    assert_eq!(fs[0].rgba, vec![255, 0, 128, 255, 10, 20, 30, 255]);
+                }
+                _ => panic!("expected CameraRgba"),
+            }
+            match &lr.sensor_raw[1].data {
+                crate::sensors::SensorRawData::Lidar(ls) => {
+                    assert_eq!(ls[0].points, vec![[1.0, 2.0, 3.0, 0.75], [-0.5, 0.0, 4.0, 0.5]]);
+                }
+                _ => panic!("expected Lidar"),
+            }
+            assert_eq!(lr.mag.as_ref().unwrap().domains[0].frames.len(), 1);
+            assert_eq!(lr.mag.as_ref().unwrap().domains[0].frames[0].bx, vec![0.5]);
+            assert_eq!(lr.mag_3d.as_ref().unwrap().domains[0].frames.len(), 1);
+            assert_eq!(lr.mag_3d.as_ref().unwrap().domains[0].frames[0].bx.q, r0.mag_3d.as_ref().unwrap().domains[0].frames[0].bx.q);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        // 3. Legacy JSON-frames fallback: .ompr file with frames embedded inside meta_json and no /store group.
+        // (JSON cannot represent NaN inside plain Vec<f64>/Vec<f32>, so sanitize NaNs in the synthetic legacy copy.)
+        let mut legacy_case = r0.clone();
+        legacy_case.time.clear();
+        legacy_case.data.clear();
+        legacy_case.frames[2].scalars = vec![42.5, 0.0];
+        legacy_case.flow_frames[0].ecus = vec![vec![1500.0, 0.0]];
+        let legacy_meta = serde_json::to_vec(&legacy_case).unwrap();
+        let proj_json = serde_json::to_vec(&proj).unwrap();
+        let mut lw = Hdf5Writer::new_in_memory().unwrap();
+        lw.ensure_group("/omp/cases/case_0/channels").unwrap();
+        lw.write_dataset_auto("/omp/format_version", DType::U32, &[], &OMPR_HDF5_FORMAT_VERSION.to_le_bytes(), &[]).unwrap();
+        lw.write_dataset_auto("/omp/num_cases", DType::U32, &[], &1u32.to_le_bytes(), &[]).unwrap();
+        lw.write_dataset_auto("/omp/project_json", DType::U8, &[proj_json.len() as u64], &proj_json, &[]).unwrap();
+        lw.write_dataset_auto("/omp/cases/case_0/time", DType::F64, &[r0.time.len() as u64], &f64_le_bytes(&r0.time), &[]).unwrap();
+        lw.write_dataset_auto("/omp/cases/case_0/meta_json", DType::U8, &[legacy_meta.len() as u64], &legacy_meta, &[]).unwrap();
+        for (k, col) in r0.data.iter().enumerate() {
+            lw.write_dataset_auto(
+                &format!("/omp/cases/case_0/channels/c{k:04}"),
+                DType::F64,
+                &[col.len() as u64],
+                &f64_le_bytes(col),
+                &[("index", AttrValue::U64(k as u64))],
+            )
+            .unwrap();
+        }
+        let legacy_bytes = lw.finish_bytes().unwrap();
+        let (lp, lres, _, _) = load_ompr_hdf5(&legacy_bytes).unwrap();
+        assert_eq!(lp, proj);
+        assert_eq!(lres.len(), 1);
+        assert_eq!(lres[0].time, r0.time);
+        assert_eq!(lres[0].data[0], r0.data[0]);
+        assert_eq!(lres[0].metrics, r0.metrics);
+        assert_eq!(lres[0].frames.len(), r0.frames.len());
+        assert_eq!(lres[0].frames[2].nodes, r0.frames[2].nodes);
+        assert_eq!(lres[0].flow_frames.len(), 1);
+        assert_eq!(lres[0].sensor_raw.len(), 2);
+        assert_eq!(lres[0].mag.as_ref().unwrap().domains[0].frames.len(), 1);
+        assert_eq!(lres[0].mag_3d.as_ref().unwrap().domains[0].frames.len(), 1);
     }
 
     #[test]
@@ -4555,5 +5738,110 @@ mod tests {
         assert_eq!(ra.read_f32_slice(&idx_p, 15..20).unwrap(), expected_pts[15 * 3..20 * 3]);
         assert_eq!(ra.read_f64_vec("/stream/empty").unwrap(), Vec::<f64>::new());
         assert_eq!(ra.read_u64_vec("/stream/small").unwrap(), vec![7, 11, 13]);
+    }
+
+    #[test]
+    fn vtkhdf_multi_case_and_all_domains_export() {
+        let mut r0 = sample_spatial_case_result(2, 10);
+        r0.case = 0;
+        r0.case_name = "Base".into();
+        let mut r1 = sample_spatial_case_result(2, 10);
+        r1.case = 1;
+        r1.case_name = "Hot".into();
+
+        // Multi-case VTKHDF: /VTKHDF for case 0 + /omp_cases/case_0/VTKHDF & case_1/VTKHDF
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p_mc = std::env::temp_dir().join(format!("omp_test_vtkhdf_mc_{}_{seq}.vtkhdf", std::process::id()));
+        let sum = export_vtkhdf_cases(&p_mc, &[r0.clone(), r1], &VtkOptions::default()).unwrap();
+        assert!(sum.bytes > 0);
+        let raw = std::fs::read(&p_mc).unwrap();
+        let _ = std::fs::remove_file(&p_mc);
+        let rd = Hdf5Reader::open(&raw).unwrap();
+        assert!(rd.exists("/VTKHDF/Points"));
+        assert!(rd.exists("/omp_cases/case_0/VTKHDF/Points"));
+        assert!(rd.exists("/omp_cases/case_1/VTKHDF/Points"));
+        let c1_attrs = rd.read_attrs("/omp_cases/case_1").unwrap();
+        assert_eq!(c1_attrs.get("case_name").and_then(|v| v.as_str()), Some("Hot"));
+
+        // Rotating 2D magnetics + H_im_Am + multi-domain all-domains export
+        r0.mag = Some(crate::mag::viz::MagViz {
+            domains: vec![crate::mag::viz::MagDomainViz {
+                comp: "Motor (rotor)".into(),
+                nodes: vec![[1.0, 0.0], [2.0, 0.0], [1.0, 1.0]],
+                tris: vec![[0, 1, 2]],
+                elem_region: vec![0],
+                region_names: vec!["Rotor".into()],
+                frames: vec![
+                    crate::mag::viz::MagFrame {
+                        t: 0.0,
+                        potential: vec![0.1, 0.2, 0.3],
+                        bx: vec![1.0],
+                        by: vec![0.0],
+                        hx: vec![100.0],
+                        hy: vec![0.0],
+                        hx_im: vec![10.0],
+                        hy_im: vec![20.0],
+                        rotor_angle: 0.0,
+                        ..Default::default()
+                    },
+                    crate::mag::viz::MagFrame {
+                        t: 0.01,
+                        potential: vec![0.1, 0.2, 0.3],
+                        bx: vec![1.0],
+                        by: vec![0.0],
+                        hx: vec![100.0],
+                        hy: vec![0.0],
+                        hx_im: vec![10.0],
+                        hy_im: vec![20.0],
+                        rotor_angle: std::f64::consts::FRAC_PI_2,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let seq2 = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p_all = std::env::temp_dir().join(format!("omp_test_vtkhdf_all_{}_{seq2}.vtkhdf", std::process::id()));
+        let sum_all = export_vtkhdf_all_domains(&p_all, &r0, &VtkOptions::default()).unwrap();
+        assert!(sum_all.bytes > 0);
+        let raw_all = std::fs::read(&p_all).unwrap();
+        let _ = std::fs::remove_file(&p_all);
+        let rd_all = Hdf5Reader::open(&raw_all).unwrap();
+        assert!(rd_all.exists("/VTKHDF/Points"));
+        assert!(rd_all.exists("/omp_domains/mag2d_Motor_rotor/VTKHDF/CellData/H_im_Am"));
+        assert_eq!(
+            rd_all.read_i64_vec("/omp_domains/mag2d_Motor_rotor/VTKHDF/Steps/PointOffsets").unwrap(),
+            vec![0, 3]
+        );
+    }
+
+    #[test]
+    fn vtkhdf_variable_count_particles_nozzle_and_harmonics() {
+        let mut res = sample_spatial_case_result(0, 5);
+        res.visuals.clear();
+        res.frames = vec![
+            Snapshot { t: 0.0, particles: vec![vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], ..Default::default() },
+            Snapshot {
+                t: 0.1,
+                particles: vec![vec![[0.1, 0.0, 0.0], [1.1, 0.0, 0.0], [2.0, 0.0, 0.0]]],
+                ..Default::default()
+            },
+        ];
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p_pt = std::env::temp_dir().join(format!("omp_test_vtkhdf_pts_{}_{seq}.vtkhdf", std::process::id()));
+        let opts = VtkExtendedOptions {
+            vtk: VtkOptions::default(),
+            source_ext: Some(VtkExtendedSource::Particles),
+            mode_index: None,
+        };
+        export_vtkhdf_ext(&p_pt, &res, &opts).unwrap();
+        let raw = std::fs::read(&p_pt).unwrap();
+        let _ = std::fs::remove_file(&p_pt);
+        let rd = Hdf5Reader::open(&raw).unwrap();
+        assert_eq!(rd.read_i64_vec("/VTKHDF/NumberOfPoints").unwrap(), vec![2, 3]);
+        assert_eq!(rd.read_i64_vec("/VTKHDF/Steps/PointOffsets").unwrap(), vec![0, 2]);
+        assert_eq!(rd.read_u8_vec("/VTKHDF/Types").unwrap(), vec![1, 1, 1, 1, 1]);
     }
 }

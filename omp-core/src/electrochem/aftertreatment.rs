@@ -220,6 +220,9 @@ pub struct CatalystStepResult {
     pub mean_nh3_coverage: f64,
     pub pressure_drop_pa: f64,
     pub exotherm_w: f64,
+    /// Net heat rate entering the monolith solid from its outer wall / thermal node [W]
+    /// (negative when the hot monolith rejects heat to a cooler thermal node).
+    pub wall_heat_in_w: f64,
 }
 
 /// 1D monolith `CatalystBrick` plug-flow/washcoat solver (DOC or NH3-SCR).
@@ -285,8 +288,12 @@ impl CatalystBrick {
         let mut y_no2_up = inlet.y_no2;
         let mut y_nh3_up = inlet.y_nh3;
         let mut y_o2_up = inlet.y_o2;
+        let mut y_co2_up = inlet.y_co2;
+        let mut y_h2o_up = inlet.y_h2o;
         let mut t_g_up = inlet.temp_k;
         let mut exotherm_w = 0.0;
+        let mut wall_heat_in_w = 0.0;
+        let flowing = inlet.mass_flow_kg_s > 1e-10;
 
         // Enthalpies of reaction [J/mol]
         const DH_CO: f64 = 283_000.0;
@@ -298,9 +305,9 @@ impl CatalystBrick {
             let c_tot = inlet.pressure_pa.max(1e3) / (R_GAS * ts);
             let residence = dz / u_int.max(1e-4);
 
-            // External film resistance coupled in series with kinetic rate
-            let q_rxn_vol;
-            match &self.kind {
+            let mut q_rxn_vol = 0.0;
+            if flowing {
+                match &self.kind {
                 CatalystKind::Doc(kin) => {
                     // Solve steady-state plug-flow cell step implicitly with sub-stepped scalar/3D Newton
                     let mut yc = y_co_up;
@@ -378,6 +385,8 @@ impl CatalystBrick {
                     self.y_no2[i] = yno2;
                     self.y_nh3[i] = y_nh3_up;
                     self.y_o2[i] = yo;
+                    y_co2_up += (y_co_up - yc).max(0.0) + 3.0 * (y_hc_up - yh).max(0.0);
+                    y_h2o_up += 3.0 * (y_hc_up - yh).max(0.0);
                 }
                 CatalystKind::Scr(kin) => {
                     let th = self.theta_nh3[i].clamp(0.0, 1.0);
@@ -422,16 +431,22 @@ impl CatalystBrick {
                     self.y_o2[i] = (y_o2_up - 0.25 * d_no).max(0.0);
 
                     q_rxn_vol = DH_SCR * (d_no + d_no2) * c_tot / residence.max(1e-6);
+                    y_h2o_up += 1.5 * (d_no + d_no2).max(0.0);
+                }
                 }
             }
             exotherm_w += q_rxn_vol * v_cell;
 
             // Gas-to-solid heat exchange & solid transient energy balance
-            let mdot_cp = inlet.mass_flow_kg_s * cp_g;
-            let ha_vol = self.geom.gsa_m2_m3 * h_conv;
-            let ntu = ha_vol * v_cell / mdot_cp.max(1e-6);
-            let tg_out = ts + (t_g_up - ts) * (-ntu).exp();
-            let q_gas_to_solid = mdot_cp * (t_g_up - tg_out) / v_cell;
+            let (tg_out, q_gas_to_solid) = if flowing {
+                let mdot_cp = inlet.mass_flow_kg_s * cp_g;
+                let ha_vol = self.geom.gsa_m2_m3 * h_conv;
+                let ntu = ha_vol * v_cell / mdot_cp.max(1e-6);
+                let tg = ts + (t_g_up - ts) * (-ntu).exp();
+                (tg, mdot_cp * (t_g_up - tg) / v_cell)
+            } else {
+                (ts, 0.0)
+            };
 
             // Implicit update of solid temperature (including axial conduction to neighbors)
             let cap_s = self.geom.bulk_density_kg_m3 * self.geom.solid_cp_j_kg_k / dt.max(1e-6);
@@ -448,6 +463,7 @@ impl CatalystBrick {
             }
             self.t_solid[i] = rhs / diag;
             self.t_gas[i] = tg_out;
+            wall_heat_in_w += self.geom.ua_per_vol_w_m3_k * v_cell * (self.geom.t_ambient_k - self.t_solid[i]);
 
             t_g_up = tg_out;
             y_co_up = self.y_co[i];
@@ -469,6 +485,8 @@ impl CatalystBrick {
             y_no2: y_no2_up,
             y_nh3: y_nh3_up,
             y_o2: y_o2_up,
+            y_h2o: y_h2o_up,
+            y_co2: y_co2_up,
             ..inlet
         };
 
@@ -483,7 +501,40 @@ impl CatalystBrick {
             mean_nh3_coverage: self.theta_nh3.iter().sum::<f64>() / n as f64,
             pressure_drop_pa,
             exotherm_w,
+            wall_heat_in_w,
         }
+    }
+
+    /// Updates outer shell / wall sink temperature $T_{\text{wall}}$ [K] from a wired thermal node.
+    #[inline]
+    pub fn set_wall_temp_k(&mut self, t_wall_k: f64) {
+        self.geom.t_ambient_k = t_wall_k.clamp(150.0, 2500.0);
+    }
+
+    /// Mean solid monolith substrate temperature $\bar{T}_s$ [K].
+    #[inline]
+    pub fn mean_solid_temp_k(&self) -> f64 {
+        self.t_solid.iter().sum::<f64>() / self.n_cells.max(1) as f64
+    }
+
+    /// Total monolith solid heat capacity $C_s = (1-\varepsilon)\rho_s c_{p,s} V_{\text{tot}}$ [J/K].
+    #[inline]
+    pub fn solid_heat_capacity_j_k(&self) -> f64 {
+        self.geom.bulk_density_kg_m3 * self.geom.solid_cp_j_kg_k * self.geom.length_m * self.geom.frontal_area_m2
+    }
+
+    /// Total outer-wall thermal conductance $U A_{\text{wall}}$ [W/K].
+    #[inline]
+    pub fn total_wall_conductance_w_k(&self) -> f64 {
+        self.geom.ua_per_vol_w_m3_k * self.geom.length_m * self.geom.frontal_area_m2
+    }
+
+    /// Linear Hagen–Poiseuille hydraulic resistance $R_{\text{hyd}} = \Delta p / \dot{m}$ [Pa·s/kg].
+    #[inline]
+    pub fn hydraulic_resistance_pa_s_kg(&self, rho_g: f64, mu_g: f64) -> f64 {
+        let dh = self.geom.hydraulic_diam_m.max(1e-5);
+        let a_open = (self.geom.frontal_area_m2 * self.geom.void_fraction).max(1e-6);
+        28.45 * mu_g * self.geom.length_m / (rho_g.max(0.05) * a_open * dh * dh)
     }
 }
 
@@ -579,6 +630,18 @@ impl WallFlowDpf {
     pub fn cake_thickness(&self) -> f64 {
         let a_filt = self.filtration_area().max(1e-6);
         self.soot_mass_kg / (self.cfg.soot_cake_density_kg_m3.max(1.0) * a_filt)
+    }
+
+    /// Linear Darcy wall + soot-cake + channel hydraulic resistance $\Delta p / \dot{m}$ [Pa·s/kg].
+    pub fn hydraulic_resistance_pa_s_kg(&self, rho_g: f64, mu_g: f64) -> f64 {
+        let rho = rho_g.max(0.05);
+        let a_filt = self.filtration_area().max(1e-6);
+        let w_cake = self.cake_thickness();
+        let r_wall = mu_g * self.cfg.wall_thickness_m / (rho * a_filt * self.cfg.wall_permeability_m2.max(1e-18));
+        let r_cake = mu_g * w_cake / (rho * a_filt * self.cfg.soot_cake_permeability_m2.max(1e-18));
+        let a_open = (self.cfg.open_fraction * self.cfg.frontal_area_m2).max(1e-6);
+        let r_ch = 28.45 * mu_g * self.cfg.length_m / (3.0 * rho * a_open * self.cfg.channel_width_m.powi(2));
+        r_wall + r_cake + r_ch
     }
 
     /// Advances the DPF by `dt` seconds.

@@ -18,6 +18,10 @@
 //! | `{{plot: A.x; B.y}}` | line plot of channels over time (SVG in HTML, PNG file for Markdown) | `title`, `xlabel`, `ylabel`, `x=Comp.channel`, `width`, `height`, `file` |
 //! | `{{table: A.x; B.y}}` | channel values at times | `times=0,10,20` or `n=8`, `fmt` |
 //! | `{{channels}}` / `{{metrics}}` | summary tables of all channels (min / max / final) / metrics | `filter=a,b` (or `quantities=a,b`) |
+//! | `{{spectra}}` | Bode magnitude / phase & PSD summary table and plots from `CaseResult::spectra` | `filter`, `title`, `width`, `height`, `case` |
+//! | `{{curves}}` | x–y curve summary table and plots (p-h, pipe profiles, directivity, electrolyte) | `filter`, `title`, `width`, `height`, `case` |
+//! | `{{modes}}` | natural frequencies, damping ratios, effective modal masses and fractions table | `fmt`, `case` |
+//! | `{{audit}}` | post-run physics verification summary table and V&V disclaimer banner | `case` |
 //! | `{{# comment}}` | removed | |
 //!
 //! `\{{` writes a literal `{{`. Options are `key=value` pairs separated by blanks after a `|` (values with blanks in
@@ -347,10 +351,11 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     "description" => Ok(self.ctx.project.map(|p| p.description.clone()).unwrap_or_default()),
                     "case" => Ok(res.map(|r| r.case_name.clone()).unwrap_or_default()),
                     "kind" => Ok(res.map(|r| format!("{:?}", r.kind)).unwrap_or_default()),
-                    "t_end" => {
-                        Ok(res.and_then(|r| r.time.last().copied()).map(|t| format_value(t, ".4g")).unwrap_or_default())
-                    }
-                    "samples" => Ok(res.map(|r| r.time.len().to_string()).unwrap_or_default()),
+                    "t_end" => Ok(res
+                        .and_then(|r| r.sample_count().checked_sub(1).and_then(|i| r.time_at(i)))
+                        .map(|t| format_value(t, ".4g"))
+                        .unwrap_or_default()),
+                    "samples" => Ok(res.map(|r| r.sample_count().to_string()).unwrap_or_default()),
                     "version" => Ok(crate::VERSION.to_string()),
                     other => Err(format!("unknown info '{other}'")),
                 }
@@ -366,7 +371,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     if !matches_quantity_filter(&filters, &c.comp, &c.name) {
                         continue;
                     }
-                    let d = &res.data[k];
+                    let d = res.channel_cow(k);
                     let fin: Vec<f64> = d.iter().cloned().filter(|v| v.is_finite()).collect();
                     if fin.is_empty() {
                         continue;
@@ -397,6 +402,10 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 }
                 Ok(s)
             }
+            "spectra" => self.resolve_spectra(p),
+            "curves" => self.resolve_curves(p),
+            "modes" => self.resolve_modes(p),
+            "audit" => self.resolve_audit(p),
             other => Err(format!("unknown pointer kind '{other}'")),
         }
     }
@@ -478,7 +487,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
             x_vals = v.to_vec();
             x_label = format!("{} [{}]", meta.name, meta.unit);
         } else {
-            x_vals = res.time.clone();
+            x_vals = res.time_cow().into_owned();
             x_label = "time [s]".to_string();
         }
         let mut series = Vec::new();
@@ -510,14 +519,15 @@ impl<'a, 'b> Renderer<'a, 'b> {
     fn resolve_table(&mut self, p: &Pointer) -> Result<String, String> {
         let res = self.pick(&p.opts)?;
         let names = Self::series_list(&p.body);
-        if names.is_empty() || res.time.is_empty() {
+        let time = res.time_cow();
+        if names.is_empty() || time.is_empty() {
             return Err("table without channels or samples".into());
         }
         let times: Vec<f64> = if let Some(t) = p.opts.get("times") {
             t.split(',').filter_map(|s| s.trim().parse::<f64>().ok()).collect()
         } else {
             let n: usize = p.opts.get("n").and_then(|s| s.parse().ok()).unwrap_or(6).max(2);
-            let (t0, t1) = (res.time[0], res.time[res.time.len() - 1]);
+            let (t0, t1) = (time[0], time[time.len() - 1]);
             (0..n).map(|k| t0 + (t1 - t0) * k as f64 / (n - 1) as f64).collect()
         };
         let fmt = p.opts.get("fmt").map(|s| s.as_str()).unwrap_or(".4g").to_string();
@@ -528,7 +538,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
             let (_, meta, v) = resolve_channel(res, q)?;
             head.push_str(&format!(" {}.{} [{}] |", meta.comp, meta.name, meta.unit));
             sep.push_str("---|");
-            cols.push(crate::daq::resample_linear(&res.time, v, &times));
+            cols.push(crate::daq::resample_linear(&time, &v, &times));
         }
         let mut s = format!("{head}\n{sep}\n");
         for (i, t) in times.iter().enumerate() {
@@ -538,6 +548,327 @@ impl<'a, 'b> Renderer<'a, 'b> {
             }
             s.push('\n');
         }
+        Ok(s)
+    }
+
+    fn body_or_opt_filters(&self, p: &Pointer) -> Vec<String> {
+        let mut filters = pointer_filters(&p.opts, &self.opts.quantities);
+        if !p.body.trim().is_empty() {
+            let extra: Vec<String> =
+                p.body.split([',', ';']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if !extra.is_empty() {
+                filters = extra;
+            }
+        }
+        filters
+    }
+
+    fn emit_plot_artifact(
+        &mut self,
+        file_opt: Option<&str>,
+        title: String,
+        xlabel: String,
+        ylabel: String,
+        series: Vec<PlotSeries>,
+        opts: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        self.plot_no += 1;
+        let name = file_opt.map(str::to_string).unwrap_or_else(|| format!("plot_{}", self.plot_no));
+        let spec = PlotSpec {
+            title,
+            xlabel,
+            ylabel,
+            series,
+            width: opts.get("width").and_then(|s| s.parse().ok()).unwrap_or(720),
+            height: opts.get("height").and_then(|s| s.parse().ok()).unwrap_or(400),
+        };
+        let svg = render_plot_svg(&spec);
+        let png = render_plot_png(&spec)?;
+        self.out.plots.push(PlotArtifact { name: name.clone(), svg, png });
+        let alt = if spec.title.is_empty() { name.clone() } else { spec.title.clone() };
+        Ok(format!("![{alt}]({name}.png)"))
+    }
+
+    fn resolve_spectra(&mut self, p: &Pointer) -> Result<String, String> {
+        let res = self.pick(&p.opts)?;
+        let filters = self.body_or_opt_filters(p);
+        let fmt = p.opts.get("fmt").map(|s| s.as_str()).unwrap_or(".4g");
+        let matched: Vec<&crate::wbm_link::Spectrum> = res
+            .spectra
+            .iter()
+            .filter(|sp| !sp.freq.is_empty() && !sp.data.is_empty() && matches_quantity_filter(&filters, &sp.comp, &sp.name))
+            .collect();
+        if matched.is_empty() {
+            return Ok("*(no matching spectra recorded)*\n".into());
+        }
+
+        let mut out = String::from(
+            "| Spectrum | Unit | Points | f_min [Hz] | f_max [Hz] | Peak f [Hz] | Peak Value |\n|---|---|---|---|---|---|---|\n",
+        );
+        let mut mag_series: Vec<PlotSeries> = Vec::new();
+        let mut phase_series: Vec<PlotSeries> = Vec::new();
+        let mut mag_unit = String::new();
+        let mut phase_unit = String::new();
+
+        for sp in &matched {
+            let n = sp.freq.len().min(sp.data.len());
+            let f0 = sp.freq[0];
+            let f1 = sp.freq[n - 1];
+            let (pk_f, pk_v) = sp.freq[..n]
+                .iter()
+                .zip(&sp.data[..n])
+                .filter(|(_, y)| y.is_finite())
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(&f, &v)| (f, v))
+                .unwrap_or((f0, f64::NAN));
+            out.push_str(&format!(
+                "| {}.{} | {} | {n} | {} | {} | {} | {} |\n",
+                sp.comp,
+                sp.name,
+                sp.unit,
+                format_value(f0, fmt),
+                format_value(f1, fmt),
+                format_value(pk_f, fmt),
+                format_value(pk_v, fmt),
+            ));
+
+            let is_phase = sp.name.to_ascii_lowercase().contains("phase")
+                || matches!(sp.unit.trim().to_ascii_lowercase().as_str(), "deg" | "°" | "rad");
+            let ser = PlotSeries {
+                label: format!("{}.{}", sp.comp, sp.name),
+                x: sp.freq[..n].to_vec(),
+                y: sp.data[..n].to_vec(),
+            };
+            if is_phase {
+                if phase_unit.is_empty() {
+                    phase_unit = sp.unit.clone();
+                }
+                phase_series.push(ser);
+            } else {
+                if mag_unit.is_empty() {
+                    mag_unit = sp.unit.clone();
+                }
+                mag_series.push(ser);
+            }
+        }
+
+        let base_title = p.opts.get("title").cloned().unwrap_or_default();
+        if !mag_series.is_empty() {
+            let title = if base_title.is_empty() {
+                if phase_series.is_empty() { "Spectra / PSD".into() } else { "Bode Magnitude / Spectra".into() }
+            } else if phase_series.is_empty() {
+                base_title.clone()
+            } else {
+                format!("{base_title} (Magnitude)")
+            };
+            let img = self.emit_plot_artifact(
+                p.opts.get("file").map(String::as_str),
+                title,
+                "frequency [Hz]".into(),
+                if mag_unit.is_empty() { "magnitude".into() } else { mag_unit },
+                mag_series,
+                &p.opts,
+            )?;
+            out.push('\n');
+            out.push_str(&img);
+            out.push('\n');
+        }
+        if !phase_series.is_empty() {
+            let title = if base_title.is_empty() {
+                "Bode Phase".into()
+            } else {
+                format!("{base_title} (Phase)")
+            };
+            let phase_file = p.opts.get("file").map(|f| format!("{f}_phase"));
+            let img = self.emit_plot_artifact(
+                phase_file.as_deref(),
+                title,
+                "frequency [Hz]".into(),
+                if phase_unit.is_empty() { "phase [deg]".into() } else { phase_unit },
+                phase_series,
+                &p.opts,
+            )?;
+            out.push('\n');
+            out.push_str(&img);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    fn resolve_curves(&mut self, p: &Pointer) -> Result<String, String> {
+        let res = self.pick(&p.opts)?;
+        let filters = self.body_or_opt_filters(p);
+        let fmt = p.opts.get("fmt").map(|s| s.as_str()).unwrap_or(".4g");
+        let matched: Vec<&crate::result::Curve> = res
+            .curves
+            .iter()
+            .filter(|cv| !cv.x.is_empty() && !cv.y.is_empty() && matches_quantity_filter(&filters, &cv.comp, &cv.name))
+            .collect();
+        if matched.is_empty() {
+            return Ok("*(no matching curves recorded)*\n".into());
+        }
+
+        let mut out = String::from(
+            "| Curve | X Axis | Points | X Range | Y Min | Y Max |\n|---|---|---|---|---|---|\n",
+        );
+        // Group curves sharing identical (x_name, x_unit, y_unit) onto one combined figure.
+        let mut group_order: Vec<(String, String, String)> = Vec::new();
+        let mut groups: BTreeMap<(String, String, String), Vec<PlotSeries>> = BTreeMap::new();
+
+        for cv in &matched {
+            let n = cv.x.len().min(cv.y.len());
+            let (mut xlo, mut xhi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut ylo, mut yhi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (&xv, &yv) in cv.x[..n].iter().zip(&cv.y[..n]) {
+                if xv.is_finite() {
+                    xlo = xlo.min(xv);
+                    xhi = xhi.max(xv);
+                }
+                if yv.is_finite() {
+                    ylo = ylo.min(yv);
+                    yhi = yhi.max(yv);
+                }
+            }
+            let x_lbl = if cv.x_unit.is_empty() {
+                cv.x_name.clone()
+            } else {
+                format!("{} [{}]", cv.x_name, cv.x_unit)
+            };
+            let y_lbl = if cv.unit.is_empty() { cv.name.clone() } else { format!("{} [{}]", cv.name, cv.unit) };
+            out.push_str(&format!(
+                "| {}.{} | {} | {n} | {} .. {} | {} | {} |\n",
+                cv.comp,
+                y_lbl,
+                x_lbl,
+                format_value(xlo, fmt),
+                format_value(xhi, fmt),
+                format_value(ylo, fmt),
+                format_value(yhi, fmt),
+            ));
+            let key = (cv.x_name.clone(), cv.x_unit.clone(), cv.unit.clone());
+            if !groups.contains_key(&key) {
+                group_order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(PlotSeries {
+                label: format!("{}.{}", cv.comp, cv.name),
+                x: cv.x[..n].to_vec(),
+                y: cv.y[..n].to_vec(),
+            });
+        }
+
+        let user_title = p.opts.get("title").cloned().unwrap_or_default();
+        for (gi, key) in group_order.into_iter().enumerate() {
+            let Some(series) = groups.remove(&key) else { continue };
+            let (x_name, x_unit, y_unit) = key;
+            let xlabel = if x_unit.is_empty() { x_name.clone() } else { format!("{x_name} [{x_unit}]") };
+            let ylabel = if y_unit.is_empty() { "value".into() } else { y_unit.clone() };
+            let title = if !user_title.is_empty() && gi == 0 {
+                user_title.clone()
+            } else if series.len() == 1 {
+                format!("{} vs {}", series[0].label, x_name)
+            } else {
+                format!("Curves vs {x_name}")
+            };
+            let file_opt = if gi == 0 { p.opts.get("file").cloned() } else { p.opts.get("file").map(|f| format!("{f}_{}", gi + 1)) };
+            let img = self.emit_plot_artifact(file_opt.as_deref(), title, xlabel, ylabel, series, &p.opts)?;
+            out.push('\n');
+            out.push_str(&img);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    fn resolve_modes(&mut self, p: &Pointer) -> Result<String, String> {
+        let res = self.pick(&p.opts)?;
+        if res.modes.is_empty() {
+            return Ok("*(no modal or buckling modes recorded)*\n".into());
+        }
+        let fmt = p.opts.get("fmt").map(|s| s.as_str()).unwrap_or(".4g");
+        if res.kind == crate::model::StudyKind::Buckling {
+            let mut s = String::from("| Mode | Load Factor λ |\n|---|---|\n");
+            for (i, m) in res.modes.iter().enumerate() {
+                s.push_str(&format!("| {} | {} |\n", i + 1, format_value(m.freq, fmt)));
+            }
+            return Ok(s);
+        }
+
+        let mut tot = [0.0f64; 3];
+        for m in &res.modes {
+            for a in 0..3 {
+                if m.eff_mass[a].is_finite() && m.eff_mass[a] > 0.0 {
+                    tot[a] += m.eff_mass[a];
+                }
+            }
+        }
+        let frac = |v: f64, sum: f64| if sum > 1e-15 && v.is_finite() { 100.0 * v / sum } else { 0.0 };
+
+        let mut s = String::from(
+            "| Mode | Frequency [Hz] | Damping ζ | M_eff,x [kg] | f_x [%] | M_eff,y [kg] | f_y [%] | M_eff,z [kg] | f_z [%] |\n|---|---|---|---|---|---|---|---|---|\n",
+        );
+        for (i, m) in res.modes.iter().enumerate() {
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                i + 1,
+                format_value(m.freq, fmt),
+                format_value(m.damping, fmt),
+                format_value(m.eff_mass[0], fmt),
+                format_value(frac(m.eff_mass[0], tot[0]), ".2f"),
+                format_value(m.eff_mass[1], fmt),
+                format_value(frac(m.eff_mass[1], tot[1]), ".2f"),
+                format_value(m.eff_mass[2], fmt),
+                format_value(frac(m.eff_mass[2], tot[2]), ".2f"),
+            ));
+        }
+        s.push_str(&format!(
+            "| **Total** | — | — | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |\n",
+            format_value(tot[0], fmt),
+            if tot[0] > 1e-15 { "100.00" } else { "0.00" },
+            format_value(tot[1], fmt),
+            if tot[1] > 1e-15 { "100.00" } else { "0.00" },
+            format_value(tot[2], fmt),
+            if tot[2] > 1e-15 { "100.00" } else { "0.00" },
+        ));
+        Ok(s)
+    }
+
+    fn resolve_audit(&mut self, p: &Pointer) -> Result<String, String> {
+        let res = self.pick(&p.opts)?;
+        let computed;
+        let audit = if let Some(a) = res.audit.as_ref() {
+            Some(a)
+        } else if let Some(proj) = self.ctx.project {
+            computed = crate::audit::audit_case(proj, res);
+            Some(&computed)
+        } else {
+            None
+        };
+
+        let mut s = String::new();
+        if let Some(a) = audit {
+            let outcome_lbl = |st: crate::audit::AuditStatus| match st {
+                crate::audit::AuditStatus::Pass => "Meets criterion",
+                crate::audit::AuditStatus::Warn => "Warning",
+                crate::audit::AuditStatus::Fail => "Exceeds criterion",
+            };
+            s.push_str(&format!("**Physics verification summary:** {} ({})\n\n", outcome_lbl(a.status), a.summary));
+            if !a.checks.is_empty() {
+                s.push_str("| Category | Check | Outcome | Residual | Detail |\n|---|---|---|---|---|\n");
+                for c in &a.checks {
+                    let res_str = c.residual.map(|v| format_value(v, ".3e")).unwrap_or_else(|| "—".into());
+                    s.push_str(&format!(
+                        "| {} | {} | {} | {} | {} |\n",
+                        c.category,
+                        c.name,
+                        outcome_lbl(c.status),
+                        res_str,
+                        c.detail.replace('|', "/")
+                    ));
+                }
+            }
+        } else {
+            s.push_str("*(no post-run physics audit attached to this result)*\n");
+        }
+        s.push_str(&format!("\n> **V&V Disclaimer:** {}\n", crate::attest::DISCLAIMER));
         Ok(s)
     }
 
@@ -708,6 +1039,14 @@ pub fn markdown_to_html(md: &str, plots: &[PlotArtifact]) -> String {
                 body.push_str("</tr>\n");
             }
             body.push_str("</table>\n");
+        } else if t.starts_with("> ") {
+            flush(&mut para, &mut body);
+            let mut bq = Vec::new();
+            while i < lines.len() && lines[i].trim_start().starts_with("> ") {
+                bq.push(lines[i].trim_start()[2..].trim().to_string());
+                i += 1;
+            }
+            body.push_str(&format!("<blockquote>{}</blockquote>\n", inline(&bq.join(" "))));
         } else if t.starts_with("- ") || t.starts_with("* ") {
             flush(&mut para, &mut body);
             body.push_str("<ul>\n");
@@ -1044,4 +1383,104 @@ pub fn render_plot_png(spec: &PlotSpec) -> Result<Vec<u8>, String> {
         .write_image(&cv.px, w as u32, h as u32, ExtendedColorType::Rgb8)
         .map_err(|e| format!("cannot encode the plot: {e}"))?;
     Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{AuditCheck, AuditStatus, PhysicsAudit};
+    use crate::model::{Project, StudyKind};
+    use crate::result::{Curve, CurveDomain, Mode};
+    use crate::wbm_link::Spectrum;
+
+    #[test]
+    fn report_renders_spectra_curves_modes_and_audit_blocks() {
+        let mut proj = Project::default();
+        proj.name = "Multiphysics Demo".into();
+        let mut res = crate::run::empty_result(&proj, 0);
+        res.case_name = "Nominal".into();
+        res.kind = StudyKind::Modal;
+        res.spectra = vec![
+            Spectrum {
+                comp: "Amp".into(),
+                name: "gain amplitude".into(),
+                unit: "dB".into(),
+                freq: vec![10.0, 100.0, 1000.0],
+                data: vec![0.0, -3.0, -20.0],
+            },
+            Spectrum {
+                comp: "Amp".into(),
+                name: "gain phase".into(),
+                unit: "deg".into(),
+                freq: vec![10.0, 100.0, 1000.0],
+                data: vec![-5.0, -45.0, -84.0],
+            },
+        ];
+        res.curves = vec![Curve {
+            comp: "Pipe1".into(),
+            name: "pressure".into(),
+            x_name: "x".into(),
+            x_unit: "m".into(),
+            unit: "Pa".into(),
+            x: vec![0.0, 0.5, 1.0],
+            y: vec![120_000.0, 110_000.0, 101_325.0],
+            log_x: false,
+            log_y: false,
+            domain: CurveDomain::Nozzle,
+        }];
+        res.modes = vec![
+            Mode { freq: 12.5, damping: 0.01, eff_mass: [2.0, 0.5, 0.0], frames: vec![] },
+            Mode { freq: 48.0, damping: 0.02, eff_mass: [0.5, 1.5, 0.0], frames: vec![] },
+        ];
+        res.audit = Some(PhysicsAudit {
+            status: AuditStatus::Pass,
+            checks: vec![AuditCheck {
+                category: "Numerical".into(),
+                name: "Finite samples".into(),
+                status: AuditStatus::Pass,
+                detail: "all samples finite".into(),
+                residual: Some(0.0),
+            }],
+            summary: "PASS (1 checks)".into(),
+        });
+
+        let tpl = "\
+# {{info: name}}
+
+## Spectra
+{{spectra | title=\"Bode Response\"}}
+
+## Curves
+{{curves}}
+
+## Modes
+{{modes}}
+
+## Verification Audit
+{{audit}}
+";
+        let ctx = ReportContext { project: Some(&proj), result: Some(&res), ..Default::default() };
+        let rep = render_report_opts(tpl, &ctx, true).expect("report should render cleanly in strict mode");
+        assert!(rep.warnings.is_empty(), "unexpected warnings: {:?}", rep.warnings);
+        // Spectra produced both magnitude and phase plots + summary table
+        assert!(rep.markdown.contains("Amp.gain amplitude"));
+        assert!(rep.markdown.contains("Amp.gain phase"));
+        // Curves table + plot
+        assert!(rep.markdown.contains("Pipe1.pressure [Pa]"));
+        assert_eq!(rep.plots.len(), 3, "expected Bode mag, Bode phase, and curve plots");
+        assert!(rep.plots.iter().all(|p| p.svg.contains("<svg") && p.png.starts_with(b"\x89PNG\r\n\x1a\n")));
+        // Modes table includes effective mass and fractions (80% and 20% in x)
+        assert!(rep.markdown.contains("M_eff,x [kg]"));
+        assert!(rep.markdown.contains("80.00"));
+        assert!(rep.markdown.contains("20.00"));
+        assert!(rep.markdown.contains("**Total**"));
+        // Audit table + V&V disclaimer banner
+        assert!(rep.markdown.contains("Finite samples"));
+        assert!(rep.markdown.contains("V&V Disclaimer:"));
+        assert!(rep.markdown.contains(crate::attest::DISCLAIMER));
+        // HTML output contains rendered tables, inline SVGs, and blockquote disclaimer
+        assert!(rep.html.contains("<table>"));
+        assert!(rep.html.contains("<svg "));
+        assert!(rep.html.contains("<blockquote>"));
+    }
 }

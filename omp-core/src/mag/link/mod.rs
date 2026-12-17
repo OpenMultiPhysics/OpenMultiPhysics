@@ -21,6 +21,7 @@
 
 mod build;
 mod lut_bake;
+mod morph;
 mod step;
 mod summary;
 mod validate;
@@ -36,8 +37,8 @@ pub use validate::validate;
 
 use super::axi::{AxiModel, AxiSolution};
 use super::fem2d::{Fem2dModel, Fem2dSolution};
-use super::fem3d_edge::{EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeTransientSolver};
-use super::fem3d_scalar::{ScalarDirichletBc, ScalarFormulation, ScalarRegionSpec, ScalarResult};
+use super::fem3d_edge::{EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeStaticCache, EdgeTransientSolver};
+use super::fem3d_scalar::{ScalarDirichletBc, ScalarFormulation, ScalarRegionSpec, ScalarResult, ScalarStaticCache};
 use super::force::EmLoad;
 use super::gauge::EdgeMesh;
 use super::materials::{MagMaterial, PmSpec};
@@ -731,6 +732,14 @@ struct FeMotionMeta {
     target_fe: Option<Arc<NodeSet>>,
     /// Precomputed mapping from magnetic node indices to structural FE target indices & weights.
     fe_node_map: Vec<(usize, Vec<(usize, f64)>)>,
+    /// Precomputed displacement interpolation map from structural FE target nodes to magnetic nodes.
+    deform_node_map: Vec<(usize, Vec<(usize, f64)>)>,
+    /// Initial orientation quaternions `[w, x, y, z]` of rotational structural FE target nodes.
+    fe_q0: Vec<[f64; 4]>,
+    /// Latest live structural nodal displacements `[m]` for `target_fe`.
+    fe_last_disp: Vec<[f64; 3]>,
+    /// Latest live structural nodal orientation quaternions for `target_fe`.
+    fe_last_q: Vec<[f64; 4]>,
     last_load: EmLoad,
     last_disp: f64,
     last_vel: f64,
@@ -790,6 +799,7 @@ enum DomainSolver {
         region_specs: Vec<ScalarRegionSpec>,
         dirichlet: Vec<ScalarDirichletBc>,
         formulation: ScalarFormulation,
+        static_cache: ScalarStaticCache,
         last_sol: ScalarResult,
         frames: Vec<Mag3dFrame>,
     },
@@ -802,6 +812,7 @@ enum DomainSolver {
         /// static Newton steps by CG + AMS (Regularized gauge only)
         ams_cg: bool,
         dirichlet_a: Vec<EdgeDirichletBc>,
+        static_cache: EdgeStaticCache,
         transient: EdgeTransientSolver,
         last_b: Vec<[f64; 3]>,
         last_h: Vec<[f64; 3]>,
@@ -823,6 +834,7 @@ struct FeDomain {
     formulation: String,
     #[allow(dead_code)]
     harmonic_freq_hz: f64,
+    rt_newton_tol: Option<f64>,
     region_names: Vec<String>,
     region_kinds: Vec<MagRegionKind>,
     #[allow(dead_code)]
@@ -836,6 +848,8 @@ struct FeDomain {
     last_core_loss_w: f64,
     last_inductance: Vec<Vec<f64>>,
     out_base: usize,
+    morph_caches: Vec<morph::MeshMorphCache>,
+    morph_clamped_noted: bool,
     /// messages for the run log (drained by `MagRuntime::take_notes`)
     notes: Vec<String>,
     /// the CG + AMS fallback has been reported once
@@ -857,4 +871,32 @@ pub struct MagRuntime {
     /// Model-map schematic layout for 0D magnetic reluctance networks.
     layout: Option<MagNetLayout>,
     last_t: f64,
+}
+
+impl MagRuntime {
+    /// Samples magnetic flux density $\mathbf{B}(x, y, z)$ [T] at world position `pos` from the
+    /// FE magnetics domain identified by `comp_id` (returns `None` if no matching FE domain exists).
+    pub fn sample_b_at(&self, comp_id: u32, pos: [f64; 3]) -> Option<[f64; 3]> {
+        let dom = self.domains.iter().find(|d| d.comp_id == comp_id)?;
+        let pr = FeProbeMeta {
+            comp_name: String::new(),
+            pos,
+            component: String::new(),
+            radius: 0.0,
+            out_base: 0,
+        };
+        let (b, _, _, _) = summary::sample_domain_probe(&dom.solver, &pr);
+        Some(b)
+    }
+
+    /// True when any magnetic link is coupled to a deformable structural FE part (`fe_part`).
+    pub fn has_fe_deformation(&self) -> bool {
+        self.domains.iter().any(|d| d.motions.iter().any(|m| m.target_fe.is_some()))
+            || self.islands.iter().any(|isl| {
+                isl.gaps.iter().any(|g| {
+                    matches!(g.target, MotionTarget::FePart { .. })
+                        || matches!(g.reaction, MotionTarget::FePart { .. })
+                })
+            })
+    }
 }

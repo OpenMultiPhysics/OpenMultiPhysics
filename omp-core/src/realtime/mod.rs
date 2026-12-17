@@ -217,6 +217,8 @@ pub enum RtCmd {
     SetSnapshotMask(SnapshotMask),
     /// Restricts per-frame channel probe evaluation to the listed channel indices while recording is off.
     SetWatchedChannels(Vec<usize>),
+    /// Clears any watched-channel filter so subsequent 60 Hz frames evaluate all model channels.
+    ClearWatchedChannels,
     /// Enables or disables the real-time fast solver profile (default `true` on real-time start).
     SetFastProfile(bool),
     /// Enables or disables strictly real-time lock-free asynchronous slow-domain background workers (`omp-rt-slow`).
@@ -243,6 +245,16 @@ impl RealtimeHandle {
     /// Takes the latest produced frame from the mailbox, if a new one arrived since the last call.
     pub fn take_latest_frame(&self) -> Option<Box<RtFrame>> {
         self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Limits 60 Hz live channel sampling to `Some(indices)` (displayed/subscribed channels),
+    /// or passes `None` to revert to sampling all channels.
+    pub fn set_watched_channels(&self, channels: Option<Vec<usize>>) {
+        let cmd = match channels {
+            Some(indices) => RtCmd::SetWatchedChannels(indices),
+            None => RtCmd::ClearWatchedChannels,
+        };
+        let _ = self.cmd.send(cmd);
     }
 }
 
@@ -1422,11 +1434,50 @@ fn sync_async_slow_worker(
     }
 }
 
+/// Final spin-wait window [µs] used by [`pace_wait`] after OS sleep for sub-millisecond pacing accuracy.
+const RT_SPIN_WINDOW: Duration = Duration::from_micros(200);
+/// Minimum sleep duration [µs] worth invoking `std::thread::sleep` before entering the brief spin window.
+const RT_MIN_SLEEP: Duration = Duration::from_micros(50);
+
+/// Hybrid wall-clock pacing wait for real-time stepping.
+///
+/// Sleeps via the OS down to ~200 µs before the target deadline (avoiding 100% single-core spin-wait
+/// on models with `dt <= 1.5 ms`), then uses a short `std::hint::spin_loop()` with periodic
+/// `std::thread::yield_now()` only for the final ~200 µs while polling `cancel`.
+fn pace_wait(rem: Duration, cancel: &AtomicBool) {
+    if rem > RT_SPIN_WINDOW + RT_MIN_SLEEP {
+        std::thread::sleep(rem - RT_SPIN_WINDOW);
+    } else if rem > Duration::ZERO {
+        let deadline = Instant::now() + rem;
+        let mut spins = 0u32;
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins & 0x3f == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 fn rt_record_sample(
     b: &mut Built,
     async_slow: Option<&mut crate::realtime_async::AsyncSlowCoordinator>,
     selected: Option<&[usize]>,
 ) -> Vec<f64> {
+    if let Some(indices) = selected
+        && indices.is_empty()
+    {
+        if let Some(c) = b.circuit_mut() {
+            c.circuit.reset_holds();
+        }
+        return vec![0.0; b.channels.len()];
+    }
+    b.flush_deferred_outputs();
     if let Some(coord) = async_slow {
         let (cfd_out, sph_out, conv) = coord.latest_outputs();
         b.record_sample_with_slow_overrides(selected, cfd_out, sph_out, Some(conv))
@@ -1684,9 +1735,14 @@ fn realtime_worker(
                     snap_mask = mask;
                 }
                 Ok(RtCmd::SetWatchedChannels(mut channels)) => {
+                    let n_ch = b.channels.len();
+                    channels.retain(|&idx| idx < n_ch);
                     channels.sort_unstable();
                     channels.dedup();
                     watched_channels = Some(channels);
+                }
+                Ok(RtCmd::ClearWatchedChannels) => {
+                    watched_channels = None;
                 }
                 Ok(RtCmd::SetFastProfile(enabled)) => {
                     if enabled != fast_profile {
@@ -1930,12 +1986,7 @@ fn realtime_worker(
                 m.clear_viz_frames();
             }
             let _ = crate::control::sample(&mut b, 0.0);
-            b.flush_deferred_outputs();
-            let sample = if recording {
-                crate::run::record_sample(&mut b)
-            } else {
-                crate::run::record_sample_selected(&mut b, watched_channels.as_deref())
-            };
+            let sample = rt_record_sample(&mut b, None, if recording { None } else { watched_channels.as_deref() });
             let snap = crate::run::snapshot_masked(&mut b, 0.0, if recording { SnapshotMask::ALL } else { snap_mask });
             let vehicles = read_vehicle_telemetry(&mut b, &mut vstates, 0.0);
             rec = RecBuffer::new(b.channels.len());
@@ -2004,7 +2055,6 @@ fn realtime_worker(
             ema_rtf = 0.0;
             if !pause_frame_sent {
                 pause_frame_sent = true;
-                b.flush_deferred_outputs();
                 let sample = rt_record_sample(&mut b, async_slow.as_mut(), watched_channels.as_deref());
                 let snap = crate::run::snapshot_masked(&mut b, sim_time, snap_mask);
                 let vehicles = read_vehicle_telemetry(&mut b, &mut vstates, sim_time);
@@ -2125,7 +2175,6 @@ fn realtime_worker(
             };
 
             if frame_steps_done > 0 {
-                b.flush_deferred_outputs();
                 let do_rec = recording && last_rec_wall.is_none_or(|t| t.elapsed() >= REC_MIN_INTERVAL);
                 let sample = rt_record_sample(
                     &mut b,
@@ -2181,16 +2230,12 @@ fn realtime_worker(
             }
             last_emit = Instant::now();
         } else if sim_accum < dt {
-            // Ahead of real-time: sleep short of the next step/frame deadline, then yield for the final <= 1 ms
-            // to eliminate OS timer slack (macOS/Windows sleep granularity).
+            // Ahead of real-time: sleep short of the next step/frame deadline, then briefly spin only
+            // for the final ~200 µs so idle CPU stays low even when dt <= 1.5 ms.
             let step_wait = Duration::from_secs_f64(((dt - sim_accum) / target_speed.max(1e-12)).clamp(0.0, 0.02));
             let emit_wait = frame_deadline.saturating_duration_since(Instant::now());
             let rem = step_wait.min(emit_wait);
-            if rem > Duration::from_micros(1_500) {
-                std::thread::sleep(rem - Duration::from_millis(1));
-            } else if rem > Duration::ZERO {
-                std::thread::yield_now();
-            }
+            pace_wait(rem, &cancel);
         }
     }
 }
@@ -2266,5 +2311,31 @@ mod tests {
         ] {
             assert!(is_controllable_kind(kind), "expected {kind} to be classified as controllable");
         }
+    }
+
+    #[test]
+    fn pace_wait_respects_zero_cancel_and_hybrid_sleep() {
+        let cancel = AtomicBool::new(false);
+
+        let t0 = Instant::now();
+        pace_wait(Duration::ZERO, &cancel);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Short sub-250 us wait completes cleanly via brief spin.
+        let t1 = Instant::now();
+        pace_wait(Duration::from_micros(120), &cancel);
+        let dt1 = t1.elapsed();
+        assert!(dt1 >= Duration::from_micros(100), "short spin returned too early: {dt1:?}");
+
+        // Cancelled spin exits immediately.
+        let cancelled = AtomicBool::new(true);
+        let t2 = Instant::now();
+        pace_wait(Duration::from_micros(200), &cancelled);
+        assert!(t2.elapsed() < Duration::from_millis(50));
+
+        // 1 ms wait uses OS sleep branch (rem > 250 us) rather than busy-spinning for the whole 1 ms.
+        let t3 = Instant::now();
+        pace_wait(Duration::from_millis(1), &cancel);
+        assert!(t3.elapsed() >= Duration::from_micros(500));
     }
 }

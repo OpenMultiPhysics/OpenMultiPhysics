@@ -13,8 +13,10 @@ use crate::fe::{ElemShape, Mesh, MeshParams};
 use crate::library;
 use crate::mag::axi::{AxiModel, AxiSolution, BcAxi, RegionPropAxi, WindingAxi};
 use crate::mag::fem2d::{Bc2D, Fem2dModel, Fem2dSolution, RegionProp2D, Winding2D};
-use crate::mag::fem3d_edge::{EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeTransientSolver, edge_unit_load_vector};
-use crate::mag::fem3d_scalar::{ScalarDirichletBc, ScalarFormulation, ScalarRegionSpec, ScalarResult};
+use crate::mag::fem3d_edge::{
+    EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeStaticCache, EdgeTransientSolver, edge_unit_load_vector,
+};
+use crate::mag::fem3d_scalar::{ScalarDirichletBc, ScalarFormulation, ScalarRegionSpec, ScalarResult, ScalarStaticCache};
 use crate::mag::force::EmLoad;
 use crate::mag::gauge::{EdgeMesh, solve_solenoidal_coil_cut, solve_solenoidal_coil_terminals};
 use crate::mag::is_magnetic;
@@ -969,6 +971,10 @@ pub fn build(
                         let item = cx.sim.shaft_couple_add(12, sid, gs, -1, &[], -1, -1)?;
                         let theta0 = cx.sim.shaft_get(sid)[0];
                         target = MotionTarget::Shaft { sid, item, theta0 };
+                    } else if let Some(set) =
+                        set_interfaces.get(&(c.id, "mech".into())).filter(|s| !s.nodes.is_empty()).cloned()
+                    {
+                        target = MotionTarget::FePart { set };
                     } else if let Some(FrameRef::Body(bid)) = mech_interfaces.get(&(c.id, "mech".into())).copied() {
                         let s = cx.sim.body_get(bid);
                         let pos0 = [s[0], s[1], s[2]];
@@ -1220,6 +1226,7 @@ pub fn build(
             size,
             formulation,
             harmonic_freq_hz,
+            dom_rt_tol,
             dom_depth,
             dom_air_bc,
             dom_solver_3d,
@@ -1227,7 +1234,18 @@ pub fn build(
             dom_edge_linear_3d,
         ) = if is_3d {
             let d3 = MagDomain3dParams::try_read(&p)?;
-            (d3.elem, d3.size.max(1e-5), d3.formulation, d3.freq, 0.05, d3.air_bc, d3.solver, d3.gauge, d3.edge_linear)
+            (
+                d3.elem,
+                d3.size.max(1e-5),
+                d3.formulation,
+                d3.freq,
+                d3.rt_newton_tol,
+                0.05,
+                d3.air_bc,
+                d3.solver,
+                d3.gauge,
+                d3.edge_linear,
+            )
         } else if is_axi {
             let da = MagDomainAxiParams::try_read(&p)?;
             (
@@ -1235,6 +1253,7 @@ pub fn build(
                 da.size.max(1e-5),
                 da.formulation,
                 da.freq,
+                da.rt_newton_tol,
                 0.05,
                 da.air_bc,
                 String::new(),
@@ -1248,12 +1267,18 @@ pub fn build(
                 d2.size.max(1e-5),
                 d2.formulation,
                 d2.freq,
+                d2.rt_newton_tol,
                 d2.depth,
                 d2.air_bc,
                 String::new(),
                 String::new(),
                 String::new(),
             )
+        };
+        let rt_newton_tol = if dom_rt_tol > 0.0 && (dom_rt_tol - 1e-11).abs() > 1e-15 {
+            Some(dom_rt_tol.clamp(1e-13, 1e-2))
+        } else {
+            None
         };
         let shape = if is_3d {
             if elem_choice == "Tet10" { ElemShape::Tet10 } else { ElemShape::Tet4 }
@@ -1417,7 +1442,10 @@ pub fn build(
                     .get(&(c.id, "shaft".into()))
                     .copied()
                     .filter(|_| iface_wired(project, c.id, "shaft"));
-                let fe = set_interfaces.get(&(c.id, "fe_part".into())).map(|s| s.nodes.clone());
+                let fe = set_interfaces
+                    .get(&(c.id, "fe_part".into()))
+                    .or_else(|| if b.is_none() { set_interfaces.get(&(c.id, "body".into())) } else { None })
+                    .map(|s| s.nodes.clone());
                 (c.id, b, sh, fe)
             })
             .collect();
@@ -1510,7 +1538,13 @@ pub fn build(
                 }
                 None => None,
             };
-            let target_fe = set_interfaces.get(&(ch.id, "fe_part".into())).cloned();
+            let target_fe = set_interfaces.get(&(ch.id, "fe_part".into())).cloned().or_else(|| {
+                if target_body.is_none() {
+                    set_interfaces.get(&(ch.id, "body".into())).cloned()
+                } else {
+                    None
+                }
+            });
             let reaction_fe = match set_interfaces.get(&(ch.id, "stator_body".into())).cloned() {
                 Some(set) if target_fe.as_ref().is_some_and(|t| t.nodes == set.nodes) => {
                     motion_notes.push(format!(
@@ -1555,6 +1589,28 @@ pub fn build(
             } else {
                 Vec::new()
             };
+            let deform_node_map = if let Some(set) = &target_fe
+                && !set.nodes.is_empty()
+            {
+                super::morph::build_deform_node_map(&mesh, &rids, set, is_3d)
+            } else {
+                Vec::new()
+            };
+            let (fe_q0, fe_last_disp, fe_last_q) = if let Some(set) = &target_fe
+                && !set.nodes.is_empty()
+            {
+                let n_fe = set.nodes.len();
+                let mut q0 = vec![[1.0, 0.0, 0.0, 0.0]; n_fe];
+                if set.mp.is_none() && set.rot {
+                    let st = cx.sim.nodes_state(&set.nodes);
+                    for (k, row) in st.iter().enumerate() {
+                        q0[k] = [row[6], row[7], row[8], row[9]];
+                    }
+                }
+                (q0.clone(), vec![[0.0; 3]; n_fe], q0)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
             let out_base = out.len();
             for (lbl, unit) in [
@@ -1595,6 +1651,10 @@ pub fn build(
                 reaction_node,
                 target_fe,
                 fe_node_map,
+                deform_node_map,
+                fe_q0,
+                fe_last_disp,
+                fe_last_q,
                 last_load: EmLoad::default(),
                 last_disp: 0.0,
                 last_vel: 0.0,
@@ -1714,6 +1774,7 @@ pub fn build(
                 w.winding_idx = axi.add_winding(wa);
                 let _ = wi;
             }
+            axi.set_rt_newton_tol(rt_newton_tol);
             axi.prepare()?;
             DomainSolver::Axi { model: axi, last_sol: AxiSolution::default(), frames: Vec::new() }
         } else if !is_3d {
@@ -1744,14 +1805,19 @@ pub fn build(
                     let on_rotor = mi == sliding_motion_idx || mot.region_ids.iter().any(|rid| r_set_map.contains(rid));
                     mot.on_rotor = on_rotor;
                     mot.band_idx = on_rotor.then_some(0);
-                    if mot.fe_node_map.is_empty() {
-                        continue;
-                    }
                     let nmap = if on_rotor { &r_map } else { &s_map };
-                    mot.fe_node_map = std::mem::take(&mut mot.fe_node_map)
-                        .into_iter()
-                        .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
-                        .collect();
+                    if !mot.fe_node_map.is_empty() {
+                        mot.fe_node_map = std::mem::take(&mut mot.fe_node_map)
+                            .into_iter()
+                            .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
+                            .collect();
+                    }
+                    if !mot.deform_node_map.is_empty() {
+                        mot.deform_node_map = std::mem::take(&mut mot.deform_node_map)
+                            .into_iter()
+                            .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
+                            .collect();
+                    }
                 }
                 let mut stator = Fem2dModel::new(stator_mesh, depth)?;
                 let mut rotor = Fem2dModel::new(rotor_mesh, depth)?;
@@ -1843,6 +1909,7 @@ pub fn build(
                     }
                 };
                 let mut sm = SlidingModel2D::new(stator, rotor, SlidingInterface { geom, stator_edges, rotor_edges });
+                sm.set_rt_newton_tol(rt_newton_tol);
                 sm.prepare()?;
                 let s_reg_names: Vec<String> = region_names.clone();
                 let s_reg_kinds: Vec<MagRegionKind> = region_kinds.clone();
@@ -1882,17 +1949,19 @@ pub fn build(
                         .or_else(|| band_sets.iter().position(|bs| mot.region_ids.iter().any(|rid| bs.contains(rid))));
                     mot.on_rotor = b_idx.is_some();
                     mot.band_idx = b_idx;
-                    if mot.fe_node_map.is_empty() {
-                        continue;
+                    let nmap = b_idx.map(|i| &mover_maps[i]).unwrap_or(&s_map);
+                    if !mot.fe_node_map.is_empty() {
+                        mot.fe_node_map = std::mem::take(&mut mot.fe_node_map)
+                            .into_iter()
+                            .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
+                            .collect();
                     }
-                    let nmap = match b_idx {
-                        Some(k) => &mover_maps[k],
-                        None => &s_map,
-                    };
-                    mot.fe_node_map = std::mem::take(&mut mot.fe_node_map)
-                        .into_iter()
-                        .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
-                        .collect();
+                    if !mot.deform_node_map.is_empty() {
+                        mot.deform_node_map = std::mem::take(&mut mot.deform_node_map)
+                            .into_iter()
+                            .filter_map(|(old_idx, targets)| nmap.get(&(old_idx as u32)).map(|&ni| (ni as usize, targets)))
+                            .collect();
+                    }
                 }
 
                 let mut stator = Fem2dModel::new(stator_mesh, depth)?;
@@ -2002,6 +2071,7 @@ pub fn build(
                     });
                 }
                 let mut msm = MultiSlidingModel2D::new(stator, movers, interfaces);
+                msm.set_rt_newton_tol(rt_newton_tol);
                 msm.prepare()?;
                 DomainSolver::PlanarMultiSliding {
                     model: msm,
@@ -2069,6 +2139,7 @@ pub fn build(
                     };
                     w.winding_idx = fem.add_winding(w2);
                 }
+                fem.set_rt_newton_tol(rt_newton_tol);
                 fem.prepare()?;
                 DomainSolver::Planar { model: fem, last_sol: Fem2dSolution::default(), frames: Vec::new() }
             }
@@ -2111,6 +2182,7 @@ pub fn build(
                     region_specs,
                     dirichlet,
                     formulation: formulation_3d,
+                    static_cache: ScalarStaticCache::default(),
                     last_sol: ScalarResult {
                         phi: vec![],
                         interface_psi: vec![],
@@ -2152,7 +2224,7 @@ pub fn build(
                 }
                 let gauge = match dom_gauge_3d.as_str() {
                     "Regularized" => EdgeGauge::Regularized { eps_rel: 1e-6 },
-                    "Tree-cotree + reg" => EdgeGauge::TreeCotreePlusReg { eps_rel: 1e-6 },
+                    "Tree-cotree + reg" => EdgeGauge::TreeCotreePlusReg { eps_rel: 1e-8 },
                     _ => EdgeGauge::TreeCotree,
                 };
                 let ams_cg = matches!(gauge, EdgeGauge::Regularized { .. }) && dom_edge_linear_3d == "CG + AMS";
@@ -2199,6 +2271,7 @@ pub fn build(
                     gauge,
                     ams_cg,
                     dirichlet_a,
+                    static_cache: EdgeStaticCache::default(),
                     transient,
                     last_b: vec![],
                     last_h: vec![],
@@ -2223,12 +2296,133 @@ pub fn build(
             }
         }
 
+        let morph_caches = if motions.iter().any(|m| m.target_fe.is_some()) {
+            let fe_moving_regs: HashSet<u32> = motions
+                .iter()
+                .filter(|m| m.target_fe.is_some())
+                .flat_map(|m| m.region_ids.iter().copied())
+                .collect();
+            let edge_nodes = |edges: &[[u32; 3]]| -> Vec<usize> {
+                let mut v = Vec::new();
+                for e in edges {
+                    v.push(e[0] as usize);
+                    v.push(e[1] as usize);
+                    if e[2] != u32::MAX {
+                        v.push(e[2] as usize);
+                    }
+                }
+                v
+            };
+            match &solver {
+                DomainSolver::Planar { model, .. } => {
+                    let extra: Vec<usize> = outer_boundary_nodes(&model.mesh).into_iter().map(|n| n as usize).collect();
+                    vec![super::morph::MeshMorphCache::build_2d(
+                        &model.nodes,
+                        &model.mesh,
+                        &model.elems,
+                        model.is_tri6,
+                        &region_kinds,
+                        &fe_moving_regs,
+                        &extra,
+                    )]
+                }
+                DomainSolver::Axi { model, .. } => {
+                    let mut extra: Vec<usize> =
+                        outer_boundary_nodes(&model.mesh).into_iter().map(|n| n as usize).collect();
+                    extra.extend(model.axis_nodes.iter().copied());
+                    vec![super::morph::MeshMorphCache::build_2d(
+                        &model.nodes,
+                        &model.mesh,
+                        &model.elems,
+                        model.is_tri6,
+                        &region_kinds,
+                        &fe_moving_regs,
+                        &extra,
+                    )]
+                }
+                DomainSolver::PlanarSliding { model, .. } => {
+                    let mut s_pin: Vec<usize> =
+                        outer_boundary_nodes(&model.stator.mesh).into_iter().map(|n| n as usize).collect();
+                    s_pin.extend(edge_nodes(&model.interface.stator_edges));
+                    let mut r_pin: Vec<usize> =
+                        outer_boundary_nodes(&model.rotor.mesh).into_iter().map(|n| n as usize).collect();
+                    r_pin.extend(edge_nodes(&model.interface.rotor_edges));
+                    vec![
+                        super::morph::MeshMorphCache::build_2d(
+                            &model.stator.nodes,
+                            &model.stator.mesh,
+                            &model.stator.elems,
+                            model.stator.is_tri6,
+                            &region_kinds,
+                            &fe_moving_regs,
+                            &s_pin,
+                        ),
+                        super::morph::MeshMorphCache::build_2d(
+                            &model.rotor.nodes,
+                            &model.rotor.mesh,
+                            &model.rotor.elems,
+                            model.rotor.is_tri6,
+                            &region_kinds,
+                            &fe_moving_regs,
+                            &r_pin,
+                        ),
+                    ]
+                }
+                DomainSolver::PlanarMultiSliding { model, .. } => {
+                    let mut caches = Vec::with_capacity(1 + model.movers.len());
+                    let mut s_pin: Vec<usize> =
+                        outer_boundary_nodes(&model.stator.mesh).into_iter().map(|n| n as usize).collect();
+                    for iface in &model.interfaces {
+                        s_pin.extend(edge_nodes(&iface.stator_edges));
+                    }
+                    caches.push(super::morph::MeshMorphCache::build_2d(
+                        &model.stator.nodes,
+                        &model.stator.mesh,
+                        &model.stator.elems,
+                        model.stator.is_tri6,
+                        &region_kinds,
+                        &fe_moving_regs,
+                        &s_pin,
+                    ));
+                    for (k, mv) in model.movers.iter().enumerate() {
+                        let mut m_pin: Vec<usize> =
+                            outer_boundary_nodes(&mv.mesh).into_iter().map(|n| n as usize).collect();
+                        if let Some(iface) = model.interfaces.get(k) {
+                            m_pin.extend(edge_nodes(&iface.rotor_edges));
+                        }
+                        caches.push(super::morph::MeshMorphCache::build_2d(
+                            &mv.nodes,
+                            &mv.mesh,
+                            &mv.elems,
+                            mv.is_tri6,
+                            &region_kinds,
+                            &fe_moving_regs,
+                            &m_pin,
+                        ));
+                    }
+                    caches
+                }
+                DomainSolver::Scalar3D { mesh, .. } | DomainSolver::Edge3D { mesh, .. } => {
+                    let extra: Vec<usize> = outer_boundary_nodes(mesh).into_iter().map(|n| n as usize).collect();
+                    vec![super::morph::MeshMorphCache::build_3d(
+                        mesh,
+                        &region_kinds,
+                        &fe_moving_regs,
+                        &extra,
+                    )]
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         domains.push(FeDomain {
             comp_id: dom_comp.id,
             comp_name: dom_comp.name.clone(),
             kind: dom_comp.kind.clone(),
             formulation,
             harmonic_freq_hz,
+            rt_newton_tol,
             region_names,
             region_kinds,
             region_id_by_name,
@@ -2241,6 +2435,8 @@ pub fn build(
             last_core_loss_w: 0.0,
             last_inductance: vec![],
             out_base: dom_out_base,
+            morph_caches,
+            morph_clamped_noted: false,
             notes: build_notes,
             ams_fallback_noted: false,
         });
@@ -2278,7 +2474,7 @@ pub fn build(
         rt.solve_static_with_circuit(&circ_rt.circuit, &mut cx.sim)?;
     } else {
         rt.sync_0d_motion(&mut cx.sim);
-        rt.sync_fe_motion(&mut cx.sim);
+        rt.sync_fe_motion(&mut cx.sim)?;
         rt.solve_static(0.0)?;
         rt.push_forces_to_chrono(&mut cx.sim)?;
         rt.collect_channels();

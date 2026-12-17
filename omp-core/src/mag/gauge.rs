@@ -10,10 +10,9 @@
 //! All quantities are in SI units: coordinates [m], conductivity $\sigma_c$ [S/m], potential
 //! $\phi_c$ [V], current $I$ [A], current density $\mathbf{J}_s$ [A/m²].
 
+use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
 use crate::fe::{ElemShape, Mesh};
 use crate::mag::fem3d_scalar::tet4_grad_vol;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{MatMut, Side};
 use std::collections::{HashMap, VecDeque};
@@ -366,8 +365,8 @@ pub struct CoilLaplaceCache {
     csc: Option<SparseColMat<usize, f64>>,
     slot_map: Vec<usize>,
     slot_coords: Vec<(usize, usize)>,
-    sym_llt: Option<SymbolicLlt<usize>>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    sym_llt: Option<SymbolicLlt>,
+    sym_lu: Option<SymbolicLu>,
 }
 
 impl CoilLaplaceCache {

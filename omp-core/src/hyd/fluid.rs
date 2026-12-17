@@ -129,8 +129,17 @@ impl LiquidModel for Water {
         tait_rho(r0, self.bulk(t, P_ATM), 6.0, p)
     }
     fn cp(&self, t: f64) -> f64 {
+        // Saturated liquid water isobaric heat capacity [J/(kg·K)] from 0 to 150 °C in 10 °C steps
+        // (IAPWS-95 / Wagner & Pruss 2002); avoids the >70 °C blow-up of low-T quartic fits.
+        const CP_TABLE: [f64; 16] = [
+            4217.6, 4192.1, 4181.8, 4178.4, 4178.5, 4180.6, 4184.3, 4189.5, 4196.3, 4205.0, 4215.9, 4228.7, 4244.4,
+            4262.9, 4284.7, 4310.2,
+        ];
         let c = (t - 273.15).clamp(0.0, 150.0);
-        4217.4 - 3.720283 * c + 0.1412855 * c * c - 2.654387e-3 * c.powi(3) + 2.093236e-5 * c.powi(4)
+        let s = c / 10.0;
+        let i = (s.floor() as usize).min(CP_TABLE.len() - 2);
+        let frac = s - i as f64;
+        CP_TABLE[i] * (1.0 - frac) + CP_TABLE[i + 1] * frac
     }
     fn k(&self, t: f64) -> f64 {
         let c = (t - 273.15).clamp(0.0, 150.0);

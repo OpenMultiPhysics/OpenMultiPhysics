@@ -682,6 +682,84 @@ enum RegionFacetFilter {
 }
 
 impl Mesh {
+    /// Number of mesh nodes.
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of finite elements in the mesh.
+    #[inline]
+    pub fn elem_count(&self) -> usize {
+        self.elems.len()
+    }
+
+    /// Borrowed node-index slice of element `idx` (panics if `idx >= self.elem_count()`).
+    #[inline]
+    pub fn elem_nodes(&self, idx: usize) -> &[u32] {
+        &self.elems[idx]
+    }
+
+    /// Checked borrowed node-index slice of element `idx`.
+    #[inline]
+    pub fn get_elem_nodes(&self, idx: usize) -> Option<&[u32]> {
+        self.elems.get(idx).map(Vec::as_slice)
+    }
+
+    /// Exact-size iterator over element node-index slices without exposing `Vec<Vec<u32>>`.
+    #[inline]
+    pub fn elem_nodes_iter(&self) -> impl ExactSizeIterator<Item = &[u32]> + '_ {
+        self.elems.iter().map(Vec::as_slice)
+    }
+
+    /// Number of boundary facets.
+    #[inline]
+    pub fn bface_count(&self) -> usize {
+        self.bfaces.len()
+    }
+
+    /// Borrowed node-index slice of boundary facet `idx`.
+    #[inline]
+    pub fn bface_nodes(&self, idx: usize) -> &[u32] {
+        &self.bfaces[idx].nodes
+    }
+
+    /// Packs element connectivity into a flat CSR `(offsets, indices)` view (`offsets.len() == elem_count() + 1`).
+    pub fn elems_csr(&self) -> (Vec<usize>, Vec<u32>) {
+        let total: usize = self.elems.iter().map(Vec::len).sum();
+        let mut offsets = Vec::with_capacity(self.elems.len() + 1);
+        let mut indices = Vec::with_capacity(total);
+        offsets.push(0);
+        for e in &self.elems {
+            indices.extend_from_slice(e);
+            offsets.push(indices.len());
+        }
+        (offsets, indices)
+    }
+
+    /// Approximate heap byte footprint of this mesh (used by the byte-budgeted mesh cache).
+    pub fn approx_bytes(&self) -> usize {
+        let elems_inner: usize = self.elems.iter().map(|e| e.capacity() * std::mem::size_of::<u32>()).sum();
+        let bfaces_inner: usize = self.bfaces.iter().map(|b| b.nodes.capacity() * std::mem::size_of::<u32>()).sum();
+        let warnings_inner: usize = self.warnings.iter().map(String::capacity).sum();
+        std::mem::size_of::<Mesh>()
+            + self.nodes.capacity() * std::mem::size_of::<V3>()
+            + self.elems.capacity() * std::mem::size_of::<Vec<u32>>()
+            + elems_inner
+            + self.bfaces.capacity() * std::mem::size_of::<BFace>()
+            + bfaces_inner
+            + self.boundary.capacity() * std::mem::size_of::<bool>()
+            + self.normals.capacity() * std::mem::size_of::<V3>()
+            + self.tris.capacity() * std::mem::size_of::<[u32; 3]>()
+            + self.lines.capacity() * std::mem::size_of::<[u32; 2]>()
+            + self.warnings.capacity() * std::mem::size_of::<String>()
+            + warnings_inner
+            + self.face_patch.capacity() * std::mem::size_of::<u32>()
+            + self.cad_face.capacity() * std::mem::size_of::<Option<CadFaceId>>()
+            + self.elem_region.capacity() * std::mem::size_of::<u32>()
+            + self.cache.approx_bytes()
+    }
+
     /// Removes unreferenced nodes and renumbers.
     pub fn compact(&mut self) {
         let mut used = vec![u32::MAX; self.nodes.len()];
@@ -1514,9 +1592,23 @@ pub fn mesh_warnings(part: &FePart) -> Vec<String> {
     last_warnings().lock().unwrap().get(&geometry_key(part)).cloned().unwrap_or_default()
 }
 
+/// Environment variable overriding the FE mesh / imported-surface cache byte budget (in MiB; `0` = unlimited).
+pub const MESH_CACHE_MB_ENV: &str = "OMP_MESH_CACHE_MB";
+/// Default byte budget for the FE mesh cache (256 MiB).
+pub const DEFAULT_MESH_CACHE_MB: usize = 256;
+const MAX_LAST_WARNINGS_ENTRIES: usize = 256;
+
+pub(crate) fn mesh_cache_byte_budget() -> usize {
+    let mb = std::env::var(MESH_CACHE_MB_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MESH_CACHE_MB);
+    mb.saturating_mul(1024 * 1024)
+}
+
 fn mesh_cache() -> &'static cache::KeyedOnce<Arc<Mesh>> {
     static CACHE: OnceLock<cache::KeyedOnce<Arc<Mesh>>> = OnceLock::new();
-    CACHE.get_or_init(|| cache::KeyedOnce::new(64))
+    CACHE.get_or_init(|| cache::KeyedOnce::with_byte_budget(64, mesh_cache_byte_budget(), |m: &Arc<Mesh>| m.approx_bytes()))
 }
 
 fn fe_import_stamps(features: &[Feature]) -> Vec<(String, u64, u64, u32)> {
@@ -1673,7 +1765,13 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Arc<Mesh>, String> {
             }
             select::tag_cad_faces(&mut m, part);
             let m = Arc::new(m);
-            last_warnings().lock().unwrap().insert(geometry_key(part), m.warnings.clone());
+            {
+                let mut w = last_warnings().lock().unwrap_or_else(|e| e.into_inner());
+                if w.len() >= MAX_LAST_WARNINGS_ENTRIES {
+                    w.clear();
+                }
+                w.insert(geometry_key(part), m.warnings.clone());
+            }
             Ok(m)
         });
         match r {
@@ -1711,5 +1809,33 @@ fn brush(pts: &[V3], radius: f64) -> impl Fn(V3) -> bool + '_ {
                 })
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_accessors_csr_and_approx_bytes() {
+        let m = Mesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            elems: vec![vec![0, 1, 2, 3], vec![1, 2, 3, 0]],
+            bfaces: vec![BFace { elem: 0, face: 0, nodes: vec![0, 1, 2] }],
+            ..Default::default()
+        };
+        assert_eq!(m.node_count(), 4);
+        assert_eq!(m.elem_count(), 2);
+        assert_eq!(m.elem_nodes(0), &[0, 1, 2, 3]);
+        assert_eq!(m.get_elem_nodes(1), Some(&[1, 2, 3, 0][..]));
+        assert_eq!(m.get_elem_nodes(2), None);
+        let collected: Vec<&[u32]> = m.elem_nodes_iter().collect();
+        assert_eq!(collected, vec![&[0, 1, 2, 3][..], &[1, 2, 3, 0][..]]);
+        assert_eq!(m.bface_count(), 1);
+        assert_eq!(m.bface_nodes(0), &[0, 1, 2]);
+        let (offsets, indices) = m.elems_csr();
+        assert_eq!(offsets, vec![0, 4, 8]);
+        assert_eq!(indices, vec![0, 1, 2, 3, 1, 2, 3, 0]);
+        assert!(m.approx_bytes() >= 4 * std::mem::size_of::<V3>() + 8 * std::mem::size_of::<u32>());
     }
 }

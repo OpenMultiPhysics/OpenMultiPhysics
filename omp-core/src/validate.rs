@@ -3,10 +3,11 @@
 //! and again before every run (errors block the run).
 
 use crate::library::{self, Cat, Domain};
-use crate::model::{InterfaceRef, Project, StudyKind, Value};
-use std::collections::{HashMap, HashSet};
+use crate::model::{Connection, InterfaceRef, Project, StudyKind, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use crate::issue::Issue;
+pub use crate::mpm::{named_body_links, unmatched_body_link_warnings};
 
 impl Issue {
     pub fn text(&self, p: &Project) -> String {
@@ -2466,6 +2467,12 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
         }
+        if matches!(c.kind.as_str(), "gear" | "gearbox" | "planetary")
+            && let Some(eta) = num(c, "eta")
+            && !(eta > 0.0 && eta <= 1.0 && eta.is_finite())
+        {
+            err(&mut out, id, format!("mesh efficiency η ({eta}) must lie in (0, 1]"));
+        }
         // ------------------------------------------------ boundary conditions
         if def.cat == Cat::Boundary && !mech_conn.is_empty() {
             let interface = &mech_conn[0].name;
@@ -2513,6 +2520,25 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
                         if !has(&|o| matches!(o, Owner::Set { electro: true, .. })) {
                             err(&mut out, id, "needs an electrostatics part (Scalar field: electrostatics)".into());
+                        }
+                        if c.kind == "voltage_bc" && n.connected(c.id, "mech") {
+                            let ef_enabled = p.connections.iter().any(|cn| {
+                                let peer = if cn.a.comp == c.id && cn.a.interface == "surface" {
+                                    Some(cn.b.comp)
+                                } else if cn.b.comp == c.id && cn.b.interface == "surface" {
+                                    Some(cn.a.comp)
+                                } else {
+                                    None
+                                };
+                                peer.and_then(|pid| p.comp(pid)).is_some_and(|fc| flag(fc, "electro_force"))
+                            });
+                            if !ef_enabled {
+                                warn(
+                                    &mut out,
+                                    id,
+                                    "electrode 'mech' interface is wired, but 'electro_force' is disabled on the electrostatics solid; enable 'electro_force' to activate Maxwell traction and mesh morphing".into(),
+                                );
+                            }
                         }
                     }
                     "fixed_support" | "force" | "prescribed_motion" => {
@@ -3729,7 +3755,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             }
         }
     }
-    if matches!(st.kind, StudyKind::Modal | StudyKind::Buckling) && st.n_modes == 0 {
+    if matches!(st.kind, StudyKind::Modal | StudyKind::Buckling | StudyKind::RandomVibration) && st.n_modes == 0 {
         err(&mut out, None, "Run Setup: number of modes must be ≥ 1".into());
     }
     // arc-length continuation follows the mechanical equilibrium path only
@@ -3935,6 +3961,14 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     {
                         warn(&mut out, id, "ply plasticity (yield=) acts only in Reissner and BST shells".into());
                     }
+                    warn(
+                        &mut out,
+                        id,
+                        format!(
+                            "composite layup ({} plies, h = {h:.4e} m): the 3D shell von Mises contour shows homogeneous section-equivalent stress (n/t ± 6m/t²), which does not represent individual ply stresses; use Classical Lamination Theory ply stress and failure index recovery (clt_laminate)",
+                            pl.len()
+                        ),
+                    );
                 }
             }
         }
@@ -4093,7 +4127,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         if !has_electrode {
             err(&mut out, Some(c.id), "an electrostatics part needs at least one Electrode (Electric Potential) on a connection area: the potential is otherwise undetermined".into());
         }
-        if matches!(st.kind, StudyKind::Modal | StudyKind::Frequency) {
+        if matches!(st.kind, StudyKind::Modal | StudyKind::Frequency | StudyKind::RandomVibration) {
             warn(
                 &mut out,
                 Some(c.id),
@@ -4161,6 +4195,120 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 ),
                 k if crate::vehicle::is_vehicle(k) => Some(
                     "vehicles (tires, terrain contact, drivers) are not linearized in the frequency-domain study: switch to a Transient study to simulate vehicle dynamics",
+                ),
+                _ => None,
+            };
+            if let Some(m) = msg {
+                warn(&mut out, Some(c.id), m.into());
+            }
+        }
+    }
+    if st.kind == StudyKind::RandomVibration {
+        let has_mech = !p.components.is_empty()
+            && p.components
+                .iter()
+                .any(|c| library::interfaces_of(c).iter().any(|x| matches!(x.domain, Domain::Mech | Domain::Shaft)));
+        if !has_mech {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): requires a mechanical or structural model (Rigid Body, FE Part, Shell, Beam, or Shaft)".into(),
+            );
+        }
+        if !st.psd_f_min.is_finite() || !st.psd_f_max.is_finite() || st.psd_f_min <= 0.0 || st.psd_f_max < st.psd_f_min
+        {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): frequency bounds must satisfy 0 < psd_f_min ≤ psd_f_max".into(),
+            );
+        }
+        if st.psd_n_freqs < 1 {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): baseline grid count psd_n_freqs must be ≥ 1".into(),
+            );
+        } else if st.psd_f_max > st.psd_f_min && st.psd_n_freqs < 10 {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Random Vibration (PSD): baseline frequency count psd_n_freqs = {} across {}–{} Hz is coarse (resonant peaks are refined automatically, but wider broadband coverage benefits from ≥ 50 points)",
+                    st.psd_n_freqs,
+                    crate::model::fmt_num(st.psd_f_min),
+                    crate::model::fmt_num(st.psd_f_max)
+                ),
+            );
+        }
+        if !st.psd_damping.is_finite() {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): modal damping ratio psd_damping must be finite".into(),
+            );
+        } else if st.psd_damping <= 0.0 && !st.damped_modal {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): modal damping ratio psd_damping must be positive (> 0), or enable damped modal extraction with structural damping".into(),
+            );
+        } else if st.psd_damping >= 1.0 {
+            warn(
+                &mut out,
+                None,
+                format!(
+                    "Random Vibration (PSD): modal damping ratio ζ = {} ≥ 1 is overdamped (typical structural damping is 0.005–0.05)",
+                    crate::model::fmt_num(st.psd_damping)
+                ),
+            );
+        }
+        let axis_norm =
+            (st.psd_axis[0] * st.psd_axis[0] + st.psd_axis[1] * st.psd_axis[1] + st.psd_axis[2] * st.psd_axis[2])
+                .sqrt();
+        if !axis_norm.is_finite() || axis_norm <= 0.0 {
+            err(
+                &mut out,
+                None,
+                "Random Vibration (PSD): excitation axis vector psd_axis must be finite and non-zero".into(),
+            );
+        }
+        match crate::psd::PsdCurve::new(&st.psd_points) {
+            Err(e) => err(&mut out, None, format!("Random Vibration (PSD): {e}")),
+            Ok(curve) => {
+                let pts = curve.points();
+                if pts.len() > 1
+                    && st.psd_f_min.is_finite()
+                    && st.psd_f_max.is_finite()
+                    && (st.psd_f_min < pts[0][0] || st.psd_f_max > pts[pts.len() - 1][0])
+                {
+                    warn(
+                        &mut out,
+                        None,
+                        format!(
+                            "Random Vibration (PSD): frequency bounds {}–{} Hz extend outside input PSD breakpoints {}–{} Hz (held flat outside the table span)",
+                            crate::model::fmt_num(st.psd_f_min),
+                            crate::model::fmt_num(st.psd_f_max),
+                            crate::model::fmt_num(pts[0][0]),
+                            crate::model::fmt_num(pts[pts.len() - 1][0])
+                        ),
+                    );
+                }
+            }
+        }
+        for c in &p.components {
+            let msg = match c.kind.as_str() {
+                "prescribed_motion" | "motor_rot" | "motor_lin" | "motor_speed" | "motor_angle" => Some(
+                    "imposed motions are held at their initial state in Random Vibration (PSD): modal base excitation applies to unconstrained modes",
+                ),
+                "floor" | "heightfield" | "conveyor" | "particle_cloud" | "granular" => Some(
+                    "contact is not included in linear modal Random Vibration (PSD): switch to a Transient study for contact dynamics",
+                ),
+                "peri_solid" => Some(
+                    "peridynamic matter is not included in modal Random Vibration (PSD): use an FE Solid Part",
+                ),
+                k if crate::vehicle::is_vehicle(k) => Some(
+                    "vehicles (tires, terrain contact, drivers) are not linearized in Random Vibration (PSD)",
                 ),
                 _ => None,
             };
@@ -4640,6 +4788,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         push_filtered(&mut out, tmp, dedicated_standalone);
     }
     crate::domain_registry::validate_all(p, &mut out);
+    out.extend(crate::mpm::unmatched_body_link_warnings(p));
     {
         let mut tmp = Vec::new();
         crate::mag::link::validate(p, &mut tmp);
@@ -4666,6 +4815,29 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 warn(&mut out, Some(id), m);
             }
         }
+    }
+    let disc_groups = disconnected_physics_group_details(p);
+    if !disc_groups.is_empty() {
+        let summaries: Vec<String> = disc_groups
+            .iter()
+            .map(|(doms, names)| {
+                let preview = if names.len() <= 4 {
+                    names.join(", ")
+                } else {
+                    format!("{}, … (+{})", names[..4].join(", "), names.len() - 4)
+                };
+                format!("[{}: {}]", doms.join("+"), preview)
+            })
+            .collect();
+        warn(
+            &mut out,
+            None,
+            format!(
+                "disconnected physics groups ({} separate subsystems with distinct domains): {}. Wire or link them if they should couple, or ignore for side-by-side benchmarks.",
+                disc_groups.len(),
+                summaries.join("; ")
+            ),
+        );
     }
     out
 }
@@ -4837,6 +5009,14 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
                     {
                         return Err(format!(
                             "{}: convection and radiation need a multiphysics thermal part (not Tetra 4_P)",
+                            c.name
+                        ));
+                    }
+                }
+                "voltage_bc" if idef.name == "mech" => {
+                    if has(|o| matches!(o, Owner::Set { mech: false, .. })) {
+                        return Err(format!(
+                            "{}: interface 'mech' requires a mechanical body, node, or structural FE part",
                             c.name
                         ));
                     }
@@ -5706,9 +5886,13 @@ pub mod analysis_map {
     }
 
     /// Whether `comp_id` is connected (directly or transitively through parts/BCs/buses) to any
-    /// component `c` (`c.id != comp_id`) matching `pred`.
-    pub fn is_wired_to_analysis_matching(p: &Project, comp_id: u32, pred: fn(&str) -> bool) -> bool {
-        if !p.components.iter().any(|c| pred(&c.kind)) {
+    /// component `c` (`c.id != comp_id`) satisfying `pred(p, c)`.
+    pub fn is_wired_to_analysis_matching_ctx(
+        p: &Project,
+        comp_id: u32,
+        pred: impl Fn(&Project, &crate::model::Component) -> bool,
+    ) -> bool {
+        if !p.components.iter().any(|c| pred(p, c)) {
             return false;
         }
         let mut visited: HashSet<u32> = HashSet::new();
@@ -5716,7 +5900,7 @@ pub mod analysis_map {
         visited.insert(comp_id);
         queue.push_back(comp_id);
         while let Some(cur) = queue.pop_front() {
-            if cur != comp_id && p.comp(cur).is_some_and(|c| pred(&c.kind)) {
+            if cur != comp_id && p.comp(cur).is_some_and(|c| pred(p, c)) {
                 return true;
             }
             for con in &p.connections {
@@ -5737,15 +5921,27 @@ pub mod analysis_map {
         false
     }
 
-    /// Whether `comp_id` is wired to any dedicated analysis component in `p`.
-    pub fn is_wired_to_dedicated_analysis(p: &Project, comp_id: u32) -> bool {
-        is_wired_to_analysis_matching(p, comp_id, is_dedicated_analysis_comp)
+    /// Whether `comp_id` is connected (directly or transitively through parts/BCs/buses) to any
+    /// component `c` (`c.id != comp_id`) matching `pred`.
+    pub fn is_wired_to_analysis_matching(p: &Project, comp_id: u32, pred: fn(&str) -> bool) -> bool {
+        is_wired_to_analysis_matching_ctx(p, comp_id, |_, c| pred(&c.kind))
     }
 
-    /// Whether `comp_id` is wired to a self-contained AM/welding analysis component
-    /// (`weld_process`, `am_lpbf`, `am_quench`).
+    /// Whether `comp_id` is wired to any standalone (non-live) dedicated analysis component in `p`.
+    pub fn is_wired_to_dedicated_analysis(p: &Project, comp_id: u32) -> bool {
+        is_wired_to_analysis_matching_ctx(p, comp_id, |proj, c| {
+            is_dedicated_analysis_comp(&c.kind)
+                && !crate::electrochem::comps::is_live_echem(proj, c)
+                && !crate::am::is_live_weld_fe(proj, c)
+        })
+    }
+
+    /// Whether `comp_id` is wired to a standalone AM/welding analysis component (`am_lpbf`, `am_quench`,
+    /// or non-live `weld_process`).
     pub fn is_wired_to_am_analysis(p: &Project, comp_id: u32) -> bool {
-        is_wired_to_analysis_matching(p, comp_id, is_am_analysis_comp)
+        is_wired_to_analysis_matching_ctx(p, comp_id, |proj, c| {
+            is_am_analysis_comp(&c.kind) && !crate::am::is_live_weld_fe(proj, c)
+        })
     }
 
     /// Whether `comp_id` is wired to either a dedicated analysis component or a TopOpt component.
@@ -6114,6 +6310,533 @@ pub mod analysis_map {
     }
 }
 
+// =========================================================================
+// Import-only standalone component & wire classification
+// =========================================================================
+
+/// Canonical standalone family tag for components that read parameters, geometry, materials,
+/// or boundary values from wired model-map companions once before executing standalone
+/// (no live step-by-step co-simulation exchange across those wires).
+///
+/// Explicitly excludes `chem_*` (for example `chem_reactor`, whose `heat` interface performs
+/// live thermal exchange with the lumped thermal network) and `heat_source_moving` (which is a
+/// live thermal FE boundary load when wired to a Chrono FE part).
+fn import_only_family(kind: &str) -> Option<&'static str> {
+    if kind == crate::electrochem::comps::DAC_SORBENT {
+        Some("echem")
+    } else if matches!(kind, crate::am::AM_LPBF | crate::am::AM_QUENCH) {
+        Some("am")
+    } else if crate::mhd::comps::is_mhd(kind) {
+        Some("mhd")
+    } else if crate::soft::cavity_link::is_soft(kind) {
+        Some("soft")
+    } else if crate::pde::solid::model::is_solid(kind) {
+        Some("solid")
+    } else if crate::pde::field2d::is_pde(kind) {
+        Some("pde")
+    } else if crate::pde::fvm::model::is_fvm(kind) {
+        Some("fvm")
+    } else if crate::pde::fvm::twofluid_model::is_twofluid(kind) {
+        Some("twofluid")
+    } else if kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D {
+        Some("rf_waveguide")
+    } else if crate::topopt::map_extract::is_any_topopt_comp(kind) {
+        Some("topopt")
+    } else {
+        None
+    }
+}
+
+fn import_only_family_in_project(p: &Project, c: &crate::model::Component) -> Option<&'static str> {
+    if let Some(f) = import_only_family(&c.kind) {
+        return Some(f);
+    }
+    if crate::electrochem::comps::is_echem(&c.kind) && !crate::electrochem::comps::is_live_echem(p, c) {
+        return Some("echem");
+    }
+    if c.kind == crate::am::WELD_PROCESS && !crate::am::is_live_weld_fe(p, c) {
+        return Some("am");
+    }
+    None
+}
+
+/// Returns `true` when `kind` is a standalone study component that imports geometry, material,
+/// or boundary parameter values from wired model-map companions once before running standalone
+/// (`echem_dac_sorbent`, `am_lpbf`, `am_quench`, `mhd_blanket_duct`, `th_point_kinetics`,
+/// `soft_*`, `solid_*`, `pde_field_2d`, `fvm_*`, `rf_waveguide_2d`, `topopt_*`).
+///
+/// Explicitly returns `false` for live-coupled components (`chem_*`, `echem_p2d_cell`,
+/// `echem_fuel_cell`, `echem_catalyst_brick`, `weld_process`, `heat_source_moving`).
+pub fn is_import_only_component(kind: &str) -> bool {
+    import_only_family(kind).is_some()
+}
+
+/// Returns `true` when `con` links an import-only standalone component to an external domain or
+/// parameter source rather than an internal sibling of the same standalone family.
+pub fn is_import_only_connection(p: &Project, con: &Connection) -> bool {
+    let (Some(ca), Some(cb)) = (p.comp(con.a.comp), p.comp(con.b.comp)) else {
+        return false;
+    };
+    match (import_only_family_in_project(p, ca), import_only_family_in_project(p, cb)) {
+        (Some(fa), Some(fb)) => fa != fb,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
+// =========================================================================
+// Disconnected physics-group detection
+// =========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum GroupDomain {
+    Mechanics,
+    Electric,
+    Magnetic,
+    Thermal,
+    Gas,
+    Hydraulics,
+    Refrigeration,
+    Cfd,
+    Acoustics,
+    Chemistry,
+    Standalone,
+}
+
+impl GroupDomain {
+    fn label(self) -> &'static str {
+        match self {
+            GroupDomain::Mechanics => "Mechanics",
+            GroupDomain::Electric => "Electric",
+            GroupDomain::Magnetic => "Magnetic",
+            GroupDomain::Thermal => "Thermal",
+            GroupDomain::Gas => "Gas",
+            GroupDomain::Hydraulics => "Hydraulics",
+            GroupDomain::Refrigeration => "Refrigeration",
+            GroupDomain::Cfd => "CFD",
+            GroupDomain::Acoustics => "Acoustics",
+            GroupDomain::Chemistry => "Chemistry",
+            GroupDomain::Standalone => "Standalone",
+        }
+    }
+}
+
+fn is_ground_ref_kind(kind: &str) -> bool {
+    matches!(kind, "ground" | "shaft_ground" | "el_ground" | "th_ground")
+}
+
+fn is_chrono_contact_participant(c: &crate::model::Component) -> bool {
+    match c.kind.as_str() {
+        "body" => flag(c, "collide"),
+        "fe_solid" | "fe_shell" | "fe_line" => {
+            if flag(c, "collide") {
+                return true;
+            }
+            let ct_raw = choice(c, "contact");
+            let ct = ct_raw.trim();
+            !ct.is_empty() && !ct.eq_ignore_ascii_case("none") && !ct.eq_ignore_ascii_case("off")
+        }
+        "particle_cloud" | "granular" | "peri_solid" => true,
+        k if crate::vehicle::is_vehicle(k) && !matches!(k, "vehicle_terrain" | "vehicle_driver" | "vehicle_metrics") => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_ignored_physics_group_comp(
+    p: &Project,
+    c: &crate::model::Component,
+    referenced_by_other: &HashSet<u32>,
+) -> bool {
+    let k = c.kind.as_str();
+    if is_ground_ref_kind(k) {
+        return true;
+    }
+    // Non-physics setup blocks, fixtures, environments, probes, recorders, control/signal blocks, and perception sensors.
+    if matches!(
+        k,
+        "floor"
+            | "heightfield"
+            | "conveyor"
+            | "vehicle_terrain"
+            | "vehicle_driver"
+            | "vehicle_metrics"
+            | "gas_setup"
+            | "hyd_setup"
+            | "hyd_settings"
+            | "el_setup"
+            | "energy_probe"
+            | "point_probe"
+            | "relative_probe"
+            | "beam_stress"
+            | "trajectory"
+            | "cfd_probe"
+            | "sph_probe"
+            | "gas_mic"
+            | "ac_mic"
+            | "el_voltmeter"
+            | "el_ammeter"
+            | "el_wattmeter"
+            | "el_probe"
+    ) {
+        return true;
+    }
+    if k.starts_with("ctl_") || k.starts_with("sens_") || k.starts_with("sensor_") {
+        return true;
+    }
+    // Purely visual / stationary reference body: non-colliding rigid body that is either fixed
+    // with no active connections or welded directly to ground with no other couplings.
+    if k == "body" && !flag(c, "collide") && !referenced_by_other.contains(&c.id) {
+        let mut any_wire = false;
+        let mut only_ground = true;
+        for con in &p.connections {
+            let oid = if con.a.comp == c.id {
+                con.b.comp
+            } else if con.b.comp == c.id {
+                con.a.comp
+            } else {
+                continue;
+            };
+            any_wire = true;
+            if let Some(o) = p.comp(oid)
+                && !is_ground_ref_kind(&o.kind)
+            {
+                only_ground = false;
+                break;
+            }
+        }
+        if (flag(c, "fixed") && !any_wire) || (any_wire && only_ground) {
+            return true;
+        }
+    }
+    false
+}
+
+fn component_group_domains(c: &crate::model::Component) -> Vec<GroupDomain> {
+    let k = c.kind.as_str();
+    if is_import_only_component(k) {
+        return vec![GroupDomain::Standalone];
+    }
+    match k {
+        crate::electrochem::comps::P2D_CELL => {
+            return vec![GroupDomain::Chemistry, GroupDomain::Electric, GroupDomain::Thermal];
+        }
+        crate::electrochem::comps::FUEL_CELL => {
+            return vec![GroupDomain::Chemistry, GroupDomain::Electric, GroupDomain::Gas, GroupDomain::Thermal];
+        }
+        crate::electrochem::comps::CATALYST_BRICK => {
+            return vec![GroupDomain::Chemistry, GroupDomain::Gas, GroupDomain::Thermal];
+        }
+        crate::am::WELD_PROCESS => {
+            return vec![GroupDomain::Mechanics, GroupDomain::Thermal];
+        }
+        _ => {}
+    }
+    if k.starts_with("chem_") {
+        return vec![GroupDomain::Chemistry];
+    }
+    if k.starts_with("ac_")
+        || k.starts_with("wbm_")
+        || k.starts_with("duct_")
+        || matches!(k, "rayl_radiator" | "vibroacoustic_cavity")
+    {
+        return vec![GroupDomain::Acoustics];
+    }
+    if k.starts_with("cfd_") || k.starts_with("sph_") || k.starts_with("mpm_") {
+        return vec![GroupDomain::Cfd];
+    }
+    if k.starts_with("gas_") {
+        return vec![GroupDomain::Gas];
+    }
+    if k.starts_with("hyd_") {
+        return vec![GroupDomain::Hydraulics];
+    }
+    if k.starts_with("ref_") {
+        return vec![GroupDomain::Refrigeration];
+    }
+    if k.starts_with("mag_") {
+        return vec![GroupDomain::Magnetic];
+    }
+    if k.starts_with("th_")
+        || matches!(
+            k,
+            "temperature_bc"
+                | "heat_flux_bc"
+                | "convection_bc"
+                | "radiation_bc"
+                | "heat_source"
+                | "heat_source_moving"
+                | "rom_thermal"
+        )
+    {
+        return vec![GroupDomain::Thermal];
+    }
+    if k.starts_with("el_")
+        || matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region")
+    {
+        return vec![GroupDomain::Electric];
+    }
+    if k == "fe_solid" {
+        let ph = choice(c, "physics");
+        if ph == "Thermo-elastic (multiphysics)" {
+            return vec![GroupDomain::Mechanics, GroupDomain::Thermal];
+        }
+        if ph == "Thermal (multiphysics)" || (ph.starts_with("Scalar") && !ph.contains("electro")) {
+            return vec![GroupDomain::Thermal];
+        }
+        if ph.starts_with("Scalar") && ph.contains("electro") {
+            return vec![GroupDomain::Electric];
+        }
+        return vec![GroupDomain::Mechanics];
+    }
+    vec![GroupDomain::Mechanics]
+}
+
+fn is_named_ref_key(key: &str) -> bool {
+    matches!(
+        key,
+        "follow"
+            | "body"
+            | "bodies"
+            | "part"
+            | "fe_part"
+            | "same_as"
+            | "target"
+            | "meas"
+            | "coupled_bodies"
+            | "body_a"
+            | "body_b"
+            | "master"
+            | "slave"
+            | "counterpart"
+            | "ref_probe"
+            | "lut_comp"
+            | "source_channel"
+    ) || key.ends_with("_ch")
+        || key.ends_with("_meas")
+        || key.ends_with("_target")
+        || key.ends_with("_comp")
+        || key.ends_with("_body")
+        || key.ends_with("_bodies")
+        || key.ends_with("_part")
+}
+
+fn resolve_ref_tokens(raw: &str, self_id: u32, name_to_id: &HashMap<&str, u32>, out: &mut Vec<u32>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(&tid) = name_to_id.get(trimmed)
+        && tid != self_id
+    {
+        out.push(tid);
+        return;
+    }
+    for item in trimmed.split([';', ',']) {
+        let piece = item.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let head = piece
+            .split_once('|')
+            .or_else(|| piece.split_once(" / "))
+            .map(|(lhs, _)| lhs.trim())
+            .unwrap_or(piece);
+        if let Some(&tid) = name_to_id.get(head)
+            && tid != self_id
+        {
+            out.push(tid);
+        }
+    }
+}
+
+fn extract_json_field_refs(
+    raw: &str,
+    field: &str,
+    self_id: u32,
+    name_to_id: &HashMap<&str, u32>,
+    out: &mut Vec<u32>,
+) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    fn walk(
+        v: &serde_json::Value,
+        field: &str,
+        self_id: u32,
+        name_to_id: &HashMap<&str, u32>,
+        out: &mut Vec<u32>,
+    ) {
+        match v {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk(item, field, self_id, name_to_id, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(s)) = map.get(field) {
+                    resolve_ref_tokens(s, self_id, name_to_id, out);
+                }
+                for val in map.values() {
+                    walk(val, field, self_id, name_to_id, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&val, field, self_id, name_to_id, out);
+}
+
+fn extract_named_refs(c: &crate::model::Component, name_to_id: &HashMap<&str, u32>, out: &mut Vec<u32>) {
+    for (k, v) in &c.params {
+        let Value::Text(raw) = v else { continue };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if is_named_ref_key(k) {
+            resolve_ref_tokens(raw, c.id, name_to_id, out);
+        } else if c.kind == "ctl_plc" && k == "io_map" {
+            extract_json_field_refs(raw, "target_component", c.id, name_to_id, out);
+        } else if c.kind == "spatial_tendon" && k == "path_json" {
+            extract_json_field_refs(raw, "body", c.id, name_to_id, out);
+        }
+    }
+}
+
+fn disconnected_physics_group_details(p: &Project) -> Vec<(Vec<&'static str>, Vec<String>)> {
+    if p.components.len() < 2 {
+        return Vec::new();
+    }
+    let idx_by_id: HashMap<u32, usize> = p.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    let name_to_id: HashMap<&str, u32> = p
+        .components
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| (c.name.trim(), c.id))
+        .collect();
+
+    let mut parent: Vec<usize> = (0..p.components.len()).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let next = parent[x];
+            parent[x] = parent[next];
+            x = next;
+        }
+        x
+    }
+    let mut uf_union = |a_id: u32, b_id: u32| {
+        let (Some(&ia), Some(&ib)) = (idx_by_id.get(&a_id), idx_by_id.get(&b_id)) else {
+            return;
+        };
+        if is_ground_ref_kind(&p.components[ia].kind) || is_ground_ref_kind(&p.components[ib].kind) {
+            return;
+        }
+        let ra = uf_find(&mut parent, ia);
+        let rb = uf_find(&mut parent, ib);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    };
+
+    // (a) Explicit wires (skipping pure ground references so unrelated subsystems cannot merge through ground)
+    for con in &p.connections {
+        uf_union(con.a.comp, con.b.comp);
+    }
+
+    // (b) & (c) Named component/body references and control/channel signal paths
+    let mut referenced_by_other: HashSet<u32> = HashSet::new();
+    let mut refs: Vec<u32> = Vec::new();
+    let mut bus_tags: HashMap<String, Vec<u32>> = HashMap::new();
+    for c in &p.components {
+        refs.clear();
+        extract_named_refs(c, &name_to_id, &mut refs);
+        for &target_id in &refs {
+            referenced_by_other.insert(target_id);
+            uf_union(c.id, target_id);
+        }
+        if matches!(c.kind.as_str(), "ctl_goto" | "ctl_from")
+            && let Some(Value::Text(tag)) = c.params.get("tag")
+        {
+            let t = tag.trim();
+            if !t.is_empty() {
+                bus_tags.entry(t.to_string()).or_default().push(c.id);
+            }
+        }
+    }
+    for ids in bus_tags.values() {
+        for w in ids.windows(2) {
+            uf_union(w[0], w[1]);
+        }
+    }
+
+    // (d) Shared Chrono 3D contact world (contact-enabled bodies, FE parts, particles, and vehicles)
+    let contact_ids: Vec<u32> =
+        p.components.iter().filter(|c| is_chrono_contact_participant(c)).map(|c| c.id).collect();
+    for w in contact_ids.windows(2) {
+        uf_union(w[0], w[1]);
+    }
+
+    // Partition non-ignored physics components by connected component root
+    // Track whether a group is purely static ground-mounted visual scenery (only non-colliding `body` + `fixed` joints,
+    // with no component referenced by another subsystem).
+    let mut by_root: BTreeMap<usize, (BTreeSet<GroupDomain>, Vec<String>, bool)> = BTreeMap::new();
+    for (i, c) in p.components.iter().enumerate() {
+        if is_ignored_physics_group_comp(p, c, &referenced_by_other) {
+            continue;
+        }
+        let r = uf_find(&mut parent, i);
+        let entry = by_root.entry(r).or_insert_with(|| (BTreeSet::new(), Vec::new(), true));
+        for d in component_group_domains(c) {
+            entry.0.insert(d);
+        }
+        entry.1.push(c.name.clone());
+        let is_static_mount_piece =
+            matches!(c.kind.as_str(), "body" | "fixed" | "fixed_joint" | "weld" | "fixed_support")
+                && !flag(c, "collide")
+                && !referenced_by_other.contains(&c.id);
+        if !is_static_mount_piece {
+            entry.2 = false;
+        }
+    }
+
+    by_root.retain(|_, (_, _, static_scenery)| !*static_scenery);
+
+    if by_root.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<(BTreeSet<GroupDomain>, Vec<String>)> =
+        by_root.into_values().map(|(d, n, _)| (d, n)).collect();
+    let first_doms = &groups[0].0;
+    let has_distinct_domains = groups.iter().skip(1).any(|(d, _)| d != first_doms);
+    if !has_distinct_domains {
+        return Vec::new();
+    }
+
+    for (_, names) in &mut groups {
+        names.sort();
+    }
+    groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    groups
+        .into_iter()
+        .map(|(doms, names)| (doms.into_iter().map(GroupDomain::label).collect(), names))
+        .collect()
+}
+
+/// Partitions active physics components in `p` into connected components via explicit wires,
+/// named body/component references, control signal paths, and Chrono 3D contact.
+///
+/// Returns `Vec::new()` when all physics components belong to a single connected group or when
+/// multiple disconnected groups share identical physics-domain sets (such as side-by-side
+/// benchmarks). Otherwise returns one sorted component-name list per disconnected physics group.
+pub fn disconnected_physics_groups(p: &Project) -> Vec<Vec<String>> {
+    if let Ok(Some(flat)) = crate::subassembly::flatten_for_run(p) {
+        return disconnected_physics_group_details(&flat).into_iter().map(|(_, names)| names).collect();
+    }
+    disconnected_physics_group_details(p).into_iter().map(|(_, names)| names).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6157,5 +6880,147 @@ mod tests {
         // Boundary condition on ground-only rejected, on body accepted
         assert!(check_connection(&p, &iref(supp, "to"), &iref(gnd, "frame")).is_err());
         assert!(check_connection(&p, &iref(supp, "to"), &iref(b2, "frame")).is_ok());
+    }
+
+    #[test]
+    fn laminated_shell_emits_homogeneous_stress_warning() {
+        let mut p = Project::default();
+        let sh = p.add("fe_shell", [0.0, 0.0]);
+        if let Some(c) = p.comp_mut(sh) {
+            c.params.insert("layup".into(), Value::Text("[0/90]s carbon_epoxy 0.25 mm".into()));
+        }
+        let issues = validate(&p);
+        assert!(
+            issues.iter().any(|i| {
+                !i.error
+                    && i.comp == Some(sh)
+                    && i.msg.contains("homogeneous section-equivalent stress")
+                    && i.msg.contains("clt_laminate")
+            }),
+            "expected homogeneous shell stress warning for laminated shell; issues = {issues:?}"
+        );
+    }
+
+    #[test]
+    fn random_vibration_validation_rules() {
+        let mut p = Project::default();
+        p.add("body", [0.0, 0.0]);
+        p.study.kind = StudyKind::RandomVibration;
+        // Missing PSD breakpoints and zero damping should produce validation errors.
+        p.study.psd_points.clear();
+        p.study.psd_damping = 0.0;
+        let bad = validate(&p);
+        assert!(bad.iter().any(|i| i.error && i.msg.contains("psd_damping")), "issues = {bad:?}");
+        assert!(bad.iter().any(|i| i.error && i.msg.contains("PSD")), "issues = {bad:?}");
+
+        // Valid PSD configuration clears PSD-specific errors.
+        p.study.psd_damping = 0.02;
+        p.study.psd_points = vec![[20.0, 0.04], [2000.0, 0.04]];
+        p.study.psd_f_min = 20.0;
+        p.study.psd_f_max = 2000.0;
+        let ok = validate(&p);
+        assert!(
+            !ok.iter().any(|i| i.error && i.msg.contains("Random Vibration")),
+            "unexpected RV errors: {ok:?}"
+        );
+    }
+
+    #[test]
+    fn import_only_component_and_connection_classification() {
+        for kind in [
+            "echem_dac_sorbent",
+            "am_lpbf",
+            "am_quench",
+            "mhd_blanket_duct",
+            "th_point_kinetics",
+            "soft_pneumatic_actuator",
+            "soft_nitinol_stent",
+            "solid_elastic_2d",
+            "pde_field_2d",
+            "fvm_flow_2d",
+            "fvm_twofluid_2d",
+            "rf_waveguide_2d",
+            "topopt_simp_2d",
+            "topopt_solid_adv",
+        ] {
+            assert!(is_import_only_component(kind), "{kind} should be import-only");
+        }
+        for kind in [
+            "echem_p2d_cell",
+            "echem_fuel_cell",
+            "echem_catalyst_brick",
+            "weld_process",
+            "chem_reactor",
+            "heat_source_moving",
+            "el_resistor",
+            "th_mass",
+            "body",
+            "cfd_domain",
+        ] {
+            assert!(!is_import_only_component(kind), "{kind} must NOT be import-only");
+        }
+
+        let mut p = Project::default();
+        let fc = p.add("echem_fuel_cell", [0.0, 0.0]);
+        let p2d = p.add("echem_p2d_cell", [100.0, 0.0]);
+        let vdc = p.add("el_vsource", [200.0, 0.0]);
+        let chem = p.add("chem_reactor", [0.0, 100.0]);
+        let th = p.add("th_mass", [100.0, 100.0]);
+
+        let mk_con = |a: u32, ai: &str, b: u32, bi: &str| Connection {
+            a: InterfaceRef { comp: a, interface: ai.into() },
+            b: InterfaceRef { comp: b, interface: bi.into() },
+            pts: vec![],
+            ends: None,
+            auto_sides: false,
+            free_segs: vec![],
+        };
+        let c_ext = mk_con(fc, "elec", vdc, "p");
+        let c_sib = mk_con(fc, "elec", p2d, "elec");
+        let c_chem = mk_con(chem, "heat", th, "node");
+        assert!(is_import_only_connection(&p, &c_ext));
+        assert!(!is_import_only_connection(&p, &c_sib));
+        assert!(!is_import_only_connection(&p, &c_chem));
+    }
+
+    #[test]
+    fn disconnected_physics_groups_detects_open_coupling_and_allows_side_by_side() {
+        // 1. Disconnected electric circuit + thermal mass -> detected and emits 1 warning.
+        let mut p = Project::default();
+        let v = p.add("el_vsource", [0.0, 0.0]);
+        let r = p.add("el_resistor", [100.0, 0.0]);
+        let g = p.add("el_ground", [0.0, 100.0]);
+        let m = p.add("th_mass", [300.0, 0.0]);
+        p.connect((v, "p"), (r, "p"));
+        p.connect((v, "n"), (g, "p"));
+        p.connect((r, "n"), (g, "p"));
+        let groups = disconnected_physics_groups(&p);
+        assert_eq!(groups.len(), 2, "expected 2 disconnected groups, got {groups:?}");
+        let issues = validate(&p);
+        let warn_count = issues.iter().filter(|i| !i.error && i.msg.contains("disconnected physics groups")).count();
+        assert_eq!(warn_count, 1, "expected 1 disconnected-groups warning, issues = {issues:?}");
+
+        // 2. Wiring thermal interface closes the coupling -> 0 disconnected groups.
+        p.connect((r, "heat"), (m, "node"));
+        assert!(disconnected_physics_groups(&p).is_empty());
+
+        // 3. Side-by-side identical-domain benchmark (two separate mechanical bodies) -> allowed.
+        let mut p2 = Project::default();
+        p2.add("body", [0.0, 0.0]);
+        p2.add("body", [200.0, 0.0]);
+        assert!(disconnected_physics_groups(&p2).is_empty());
+
+        // 4. Control signal path links distinct physics domains (thermal mass -> ctl_sensor -> ctl_actuator -> electric source).
+        let mut p3 = Project::default();
+        let v3 = p3.add("el_vsource", [0.0, 0.0]);
+        let m3 = p3.add("th_mass", [300.0, 0.0]);
+        let s3 = p3.add("ctl_sensor", [100.0, 100.0]);
+        let a3 = p3.add("ctl_actuator", [200.0, 100.0]);
+        let m3_name = p3.comp(m3).unwrap().name.clone();
+        let v3_name = p3.comp(v3).unwrap().name.clone();
+        p3.comp_mut(s3).unwrap().params.insert("meas".into(), Value::Text(format!("{m3_name} | temperature")));
+        p3.comp_mut(a3).unwrap().params.insert("target".into(), Value::Text(format!("{v3_name} | dc")));
+        p3.connect((s3, "out"), (a3, "in"));
+        assert!(disconnected_physics_groups(&p3).is_empty());
     }
 }

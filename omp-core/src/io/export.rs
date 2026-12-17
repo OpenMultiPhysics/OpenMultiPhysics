@@ -51,6 +51,7 @@ use crate::wbm_link::{FieldResult, Spectrum};
 use num_complex::Complex64;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 // --------------------------------------------------------------------------- common types
@@ -129,6 +130,8 @@ pub struct ExportSummary {
     pub records: usize,
     pub note: String,
     pub extra_files: Vec<PathBuf>,
+    /// Non-fatal warnings (for example, additional spatial domains skipped by single-domain VTU/VTKHDF export).
+    pub warnings: Vec<String>,
 }
 
 /// Picks a single [`CaseResult`] by `case` id (defaulting to the first available case).
@@ -145,13 +148,49 @@ pub fn select_case<'a>(results: &'a [CaseResult], case: Option<usize>) -> Result
     }
 }
 
-fn write_text_file(path: &Path, text: &str) -> Result<usize, String> {
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+struct CountingWriter<W> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W: std::io::Write> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
     }
+    Ok(())
+}
+
+fn open_buffered_writer(path: &Path) -> Result<CountingWriter<std::io::BufWriter<std::fs::File>>, String> {
+    ensure_parent_dir(path)?;
+    let file = std::fs::File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(CountingWriter::new(std::io::BufWriter::with_capacity(STREAM_BUF_CAPACITY, file)))
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<usize, String> {
+    ensure_parent_dir(path)?;
     std::fs::write(path, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(text.len())
 }
@@ -172,6 +211,11 @@ pub struct CsvOptions {
     pub include_curves: bool,
     /// Include frequency spectra (AC sweeps, WBM acoustics, FRFs).
     pub include_spectra: bool,
+    /// Include named circuit net voltage tables from `CaseResult::circ` (`# circuit net voltages`).
+    pub include_circuit_nets: bool,
+    /// Include 1D gas pipe spatial pressure / temperature / velocity / Mach profiles from
+    /// `CaseResult::flow` and `CaseResult::flow_frames` (`# pipe profile: ...`).
+    pub include_pipe_profiles: bool,
     /// Include leading `# ...` metadata comments matching the GUI CSV convention.
     pub include_header_comments: bool,
 }
@@ -184,6 +228,8 @@ impl Default for CsvOptions {
             include_modes: true,
             include_curves: true,
             include_spectra: true,
+            include_circuit_nets: false,
+            include_pipe_profiles: false,
             include_header_comments: true,
         }
     }
@@ -212,36 +258,274 @@ fn matches_channel_filters(filters: &Option<Vec<String>>, comp: &str, name: &str
     })
 }
 
-/// Renders one or all [`CaseResult`] entries to a UTF-8 RFC-4180 CSV string in SI units.
-///
-/// Matches the GUI CSV conventions (`app/results.rs`):
-/// * `# case: <name>` section per case
-/// * Time-series / static table with `time [s]` (or `step` for static studies) and
-///   `<comp>: <channel> [<unit>]` columns
-/// * Optional `# metrics`, `# modes`, `# curve: ...`, and `# spectrum: ...` blocks
-pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &CsvOptions) -> Result<String, String> {
+fn select_csv_cases<'a>(results: &'a [CaseResult], case: Option<usize>) -> Result<Vec<&'a CaseResult>, String> {
     if results.is_empty() {
         return Err("no simulation results to export".into());
     }
-    let selected: Vec<&CaseResult> = match case {
-        None => results.iter().collect(),
+    match case {
+        None => Ok(results.iter().collect()),
         Some(idx) => {
             let v: Vec<&CaseResult> = results.iter().filter(|r| r.case == idx).collect();
             if v.is_empty() {
                 let avail = results.iter().map(|r| r.case.to_string()).collect::<Vec<_>>().join(", ");
                 return Err(format!("no results for case {idx} (available cases: {avail})"));
             }
-            v
+            Ok(v)
         }
-    };
+    }
+}
 
-    let mut out = String::new();
+/// Builds human-readable circuit net labels `(node_index, label)` for non-ground nets (`1..n_nodes`)
+/// from a [`crate::circuit::viz::CircuitLayout`].
+fn circuit_net_labels(layout: &crate::circuit::viz::CircuitLayout, n_v: usize) -> Vec<(usize, String)> {
+    let n_nodes = layout.n_nodes.max(n_v);
+    let mut pins_by_node: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for comp in &layout.comps {
+        for pin in &comp.pins {
+            if pin.node > 0 {
+                pins_by_node.entry(pin.node as usize).or_default().push(format!("{}.{}", comp.name, pin.name));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for node in 1..n_nodes {
+        let label = match pins_by_node.get_mut(&node) {
+            Some(list) if !list.is_empty() => {
+                list.sort();
+                list.dedup();
+                let shown: Vec<&str> = list.iter().take(3).map(String::as_str).collect();
+                let extra = list.len().saturating_sub(3);
+                if extra > 0 {
+                    format!("net_{node} ({} +{extra})", shown.join(" / "))
+                } else {
+                    format!("net_{node} ({})", shown.join(" / "))
+                }
+            }
+            _ => format!("net_{node}"),
+        };
+        out.push((node, label));
+    }
+    out
+}
+
+fn has_circuit_nets(r: &CaseResult, filters: &Option<Vec<String>>) -> bool {
+    let Some(circ) = &r.circ else { return false };
+    let n_v = circ
+        .frames
+        .first()
+        .map(|f| f.v.len())
+        .or_else(|| circ.ac.first().map(|f| f.v.len()))
+        .unwrap_or(0);
+    if (circ.frames.is_empty() && circ.ac.is_empty()) || n_v <= 1 {
+        return false;
+    }
+    circuit_net_labels(&circ.layout, n_v)
+        .iter()
+        .any(|(_, lbl)| matches_channel_filters(filters, "circuit", lbl))
+}
+
+fn has_pipe_profiles(r: &CaseResult, filters: &Option<Vec<String>>) -> bool {
+    let Some(flow) = &r.flow else { return false };
+    if flow.pipes.is_empty() || r.flow_frames.is_empty() {
+        return false;
+    }
+    flow.pipes.iter().any(|p| p.n > 0 && matches_channel_filters(filters, &p.comp, "pipe profile"))
+}
+
+fn write_circuit_nets_section<W: std::io::Write>(
+    w: &mut W,
+    r: &CaseResult,
+    filters: &Option<Vec<String>>,
+    include_comments: bool,
+    map_io: &impl Fn(std::io::Error) -> String,
+) -> Result<usize, String> {
+    let Some(circ) = &r.circ else { return Ok(0) };
+    let mut rows = 0usize;
+
+    if !circ.frames.is_empty() {
+        let n_v = circ.frames.iter().map(|f| f.v.len()).max().unwrap_or(0);
+        let nets: Vec<(usize, String)> = circuit_net_labels(&circ.layout, n_v)
+            .into_iter()
+            .filter(|(_, lbl)| matches_channel_filters(filters, "circuit", lbl))
+            .collect();
+        if !nets.is_empty() {
+            if include_comments {
+                w.write_all(b"# circuit net voltages\n").map_err(map_io)?;
+            }
+            w.write_all(b"time [s]").map_err(map_io)?;
+            for (_, lbl) in &nets {
+                write!(w, ",{}", csv_cell(&fmt_unit_hdr(lbl, "V"))).map_err(map_io)?;
+            }
+            w.write_all(b"\n").map_err(map_io)?;
+            rows += 1;
+            for fr in &circ.frames {
+                write!(w, "{}", fr.t).map_err(map_io)?;
+                for (node, _) in &nets {
+                    let v = fr.v.get(*node).copied().unwrap_or(f32::NAN);
+                    write!(w, ",{v}").map_err(map_io)?;
+                }
+                w.write_all(b"\n").map_err(map_io)?;
+                rows += 1;
+            }
+            w.write_all(b"\n").map_err(map_io)?;
+        }
+    }
+
+    if !circ.ac.is_empty() {
+        let n_v = circ.ac.iter().map(|f| f.v.len()).max().unwrap_or(0);
+        let nets: Vec<(usize, String)> = circuit_net_labels(&circ.layout, n_v)
+            .into_iter()
+            .filter(|(_, lbl)| matches_channel_filters(filters, "circuit", lbl))
+            .collect();
+        if !nets.is_empty() {
+            if include_comments {
+                w.write_all(b"# circuit net AC voltages\n").map_err(map_io)?;
+            }
+            w.write_all(b"frequency [Hz]").map_err(map_io)?;
+            for (_, lbl) in &nets {
+                write!(
+                    w,
+                    ",{},{},{},{}",
+                    csv_cell(&format!("{lbl} Re [V]")),
+                    csv_cell(&format!("{lbl} Im [V]")),
+                    csv_cell(&format!("{lbl} |V| [V]")),
+                    csv_cell(&format!("{lbl} phase [deg]")),
+                )
+                .map_err(map_io)?;
+            }
+            w.write_all(b"\n").map_err(map_io)?;
+            rows += 1;
+            for fr in &circ.ac {
+                write!(w, "{}", fr.f).map_err(map_io)?;
+                for (node, _) in &nets {
+                    let [re, im] = fr.v.get(*node).copied().unwrap_or([f32::NAN, f32::NAN]);
+                    let mag = (re as f64).hypot(im as f64);
+                    let ph = (im as f64).atan2(re as f64).to_degrees();
+                    write!(w, ",{re},{im},{mag},{ph}").map_err(map_io)?;
+                }
+                w.write_all(b"\n").map_err(map_io)?;
+                rows += 1;
+            }
+            w.write_all(b"\n").map_err(map_io)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn write_pipe_profiles_section<W: std::io::Write>(
+    w: &mut W,
+    r: &CaseResult,
+    frame_opt: Option<usize>,
+    filters: &Option<Vec<String>>,
+    include_comments: bool,
+    map_io: &impl Fn(std::io::Error) -> String,
+) -> Result<usize, String> {
+    let Some(flow) = &r.flow else { return Ok(0) };
+    if flow.pipes.is_empty() || r.flow_frames.is_empty() {
+        return Ok(0);
+    }
+    let fi = frame_opt.unwrap_or(r.flow_frames.len() - 1).min(r.flow_frames.len() - 1);
+    let fr = &r.flow_frames[fi];
+    let stride = crate::gas::viz::CELL_STRIDE;
+    let n_sp = flow.species.len();
+    let mut rows = 0usize;
+
+    for (pi, pipe) in flow.pipes.iter().enumerate() {
+        if pipe.n == 0 || !matches_channel_filters(filters, &pipe.comp, "pipe profile") {
+            continue;
+        }
+        let Some(cells) = fr.pipes.get(pi) else { continue };
+        let n_cells = (cells.len() / stride).min(pipe.n);
+        if n_cells == 0 {
+            continue;
+        }
+        let sp_buf = fr.pipe_x.get(pi);
+        let has_species = n_sp > 0 && sp_buf.is_some_and(|v| v.len() >= n_cells * n_sp);
+        if include_comments {
+            writeln!(w, "# pipe profile: {} (t = {} s, frame {}/{})", pipe.comp, fr.t, fi, r.flow_frames.len())
+                .map_err(map_io)?;
+        }
+        w.write_all(b"x [m],pressure [Pa],temperature [K],velocity [m/s],density [kg/m^3],speed_of_sound [m/s],Mach [-]")
+            .map_err(map_io)?;
+        if has_species {
+            for sp in &flow.species {
+                write!(w, ",{}", csv_cell(&format!("X_{sp} [-]"))).map_err(map_io)?;
+            }
+        }
+        w.write_all(b"\n").map_err(map_io)?;
+        rows += 1;
+
+        let stations = pipe.outline.as_ref().map(|o| o.stations.as_slice()).unwrap_or(&[]);
+        for ci in 0..n_cells {
+            let x = if stations.len() == pipe.n + 1 {
+                0.5 * (stations[ci] as f64 + stations[ci + 1] as f64)
+            } else {
+                (ci as f64 + 0.5) * pipe.len / (pipe.n as f64)
+            };
+            let base = ci * stride;
+            let p = cells[base];
+            let temp = cells[base + 1];
+            let vel = cells[base + 2];
+            let rho = cells[base + 3];
+            let a = cells[base + 4];
+            let mach = if (a as f64).is_finite() && (a as f64) > 1e-12 { (vel as f64).abs() / (a as f64) } else { 0.0 };
+            write!(w, "{x},{p},{temp},{vel},{rho},{a},{mach}").map_err(map_io)?;
+            if has_species && let Some(sbuf) = sp_buf {
+                for si in 0..n_sp {
+                    write!(w, ",{}", sbuf[ci * n_sp + si]).map_err(map_io)?;
+                }
+            }
+            w.write_all(b"\n").map_err(map_io)?;
+            rows += 1;
+        }
+        w.write_all(b"\n").map_err(map_io)?;
+    }
+    Ok(rows)
+}
+
+fn has_csv_content(selected: &[&CaseResult], opts: &CsvOptions) -> bool {
+    selected.iter().any(|r| {
+        let has_time = r.sample_count() > 0
+            && r.channels
+                .iter()
+                .enumerate()
+                .any(|(i, ch)| r.channel_len(i) > 0 && matches_channel_filters(&opts.channels, &ch.comp, &ch.name));
+        let has_metrics = opts.include_metrics
+            && r.metrics
+                .iter()
+                .any(|(comp, name, _, _)| matches_channel_filters(&opts.channels, comp, name));
+        let has_modes = opts.include_modes && !r.modes.is_empty();
+        let has_curves = opts.include_curves
+            && r.curves
+                .iter()
+                .any(|cv| !cv.x.is_empty() && matches_channel_filters(&opts.channels, &cv.comp, &cv.name));
+        let has_spectra = opts.include_spectra
+            && r.spectra
+                .iter()
+                .any(|sp| !sp.freq.is_empty() && matches_channel_filters(&opts.channels, &sp.comp, &sp.name));
+        let has_circ = opts.include_circuit_nets && has_circuit_nets(r, &opts.channels);
+        let has_pipes = opts.include_pipe_profiles && has_pipe_profiles(r, &opts.channels);
+        has_time || has_metrics || has_modes || has_curves || has_spectra || has_circ || has_pipes
+    })
+}
+
+/// Streams CSV output directly into `w` in fixed-size sample chunks without materializing the full
+/// file in memory. Returns the number of non-empty, non-comment CSV rows written.
+fn write_csv<W: std::io::Write>(
+    w: &mut W,
+    selected: &[&CaseResult],
+    opts: &CsvOptions,
+    err_ctx: &str,
+) -> Result<usize, String> {
+    let map_io = |e: std::io::Error| format!("cannot write {err_ctx}: {e}");
     if opts.include_header_comments {
-        out.push_str("# OpenMultiPhysics CSV export (SI units; unit of every column in its header)\n");
+        w.write_all(b"# OpenMultiPhysics CSV export (SI units; unit of every column in its header)\n")
+            .map_err(&map_io)?;
     }
 
     let mut wrote_any = false;
-    for r in selected {
+    let mut rows = 0usize;
+    for &r in selected {
         // 1. Time-series / static channels
         let ch_idx: Vec<usize> = r
             .channels
@@ -253,39 +537,41 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
         let n_samples = r.sample_count();
         let has_time_table = n_samples > 0 && !ch_idx.is_empty();
         if opts.include_header_comments {
-            let _ = writeln!(out, "# case: {}", r.case_name);
+            writeln!(w, "# case: {}", r.case_name).map_err(&map_io)?;
             // When no time-series table immediately follows `# case:`, separate the case header
             // from the first named section (`# metrics`, `# modes`, `# curve:`, `# spectrum:`)
             // with a blank line so each named section forms its own CSV block.
             if !has_time_table {
-                out.push('\n');
+                w.write_all(b"\n").map_err(&map_io)?;
             }
         }
         if has_time_table {
             let is_static = r.kind == StudyKind::Static;
             let x_hdr = if is_static { "step" } else { "time [s]" };
-            out.push_str(&csv_cell(x_hdr));
+            w.write_all(csv_cell(x_hdr).as_bytes()).map_err(&map_io)?;
             for &k in &ch_idx {
                 let ch = &r.channels[k];
                 let hdr = fmt_unit_hdr(&format!("{}: {}", ch.comp, ch.name), &ch.unit);
-                let _ = write!(out, ",{}", csv_cell(&hdr));
+                write!(w, ",{}", csv_cell(&hdr)).map_err(&map_io)?;
             }
-            out.push('\n');
+            w.write_all(b"\n").map_err(&map_io)?;
+            rows += 1;
             const CHUNK: usize = 4096;
             for start in (0..n_samples).step_by(CHUNK) {
                 let end = (start + CHUNK).min(n_samples);
                 let ts = r.time_slice(start..end);
                 let cols: Vec<Vec<f64>> = ch_idx.iter().map(|&k| r.channel_slice(k, start..end)).collect();
                 for (i, &t) in ts.iter().enumerate() {
-                    let _ = write!(out, "{t}");
+                    write!(w, "{t}").map_err(&map_io)?;
                     for col in &cols {
                         let v = col.get(i).copied().unwrap_or(f64::NAN);
-                        let _ = write!(out, ",{v}");
+                        write!(w, ",{v}").map_err(&map_io)?;
                     }
-                    out.push('\n');
+                    w.write_all(b"\n").map_err(&map_io)?;
+                    rows += 1;
                 }
             }
-            out.push('\n');
+            w.write_all(b"\n").map_err(&map_io)?;
             wrote_any = true;
         }
 
@@ -298,13 +584,18 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
                 .collect();
             if !ms.is_empty() {
                 if opts.include_header_comments {
-                    out.push_str("# metrics\n");
+                    w.write_all(b"# metrics\n").map_err(&map_io)?;
                 }
-                out.push_str("component,metric,value,unit\n");
+                w.write_all(b"component,metric,value,unit\n").map_err(&map_io)?;
+                rows += 1;
                 for (comp, name, val, unit) in ms {
-                    let _ = writeln!(out, "{},{},{},{}", csv_cell(comp), csv_cell(name), val, csv_cell(unit));
+                    let c_cell = csv_cell(comp);
+                    if !c_cell.starts_with('#') {
+                        rows += 1;
+                    }
+                    writeln!(w, "{},{},{},{}", c_cell, csv_cell(name), val, csv_cell(unit)).map_err(&map_io)?;
                 }
-                out.push('\n');
+                w.write_all(b"\n").map_err(&map_io)?;
                 wrote_any = true;
             }
         }
@@ -313,18 +604,22 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
         if opts.include_modes && !r.modes.is_empty() {
             let buck = r.kind == StudyKind::Buckling;
             if opts.include_header_comments {
-                out.push_str(if buck { "# buckling modes\n" } else { "# modes\n" });
+                w.write_all(if buck { b"# buckling modes\n" } else { b"# modes\n" }).map_err(&map_io)?;
             }
             if buck {
-                out.push_str("mode,load factor λ\n");
+                w.write_all("mode,load factor λ\n".as_bytes()).map_err(&map_io)?;
+                rows += 1;
                 for (mi, m) in r.modes.iter().enumerate() {
-                    let _ = writeln!(out, "{},{}", mi + 1, m.freq);
+                    writeln!(w, "{},{}", mi + 1, m.freq).map_err(&map_io)?;
+                    rows += 1;
                 }
             } else {
-                out.push_str("mode,frequency [Hz],damping,eff_mass_x [kg],eff_mass_y [kg],eff_mass_z [kg]\n");
+                w.write_all(b"mode,frequency [Hz],damping,eff_mass_x [kg],eff_mass_y [kg],eff_mass_z [kg]\n")
+                    .map_err(&map_io)?;
+                rows += 1;
                 for (mi, m) in r.modes.iter().enumerate() {
-                    let _ = writeln!(
-                        out,
+                    writeln!(
+                        w,
                         "{},{},{},{},{},{}",
                         mi + 1,
                         m.freq,
@@ -332,10 +627,12 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
                         m.eff_mass[0],
                         m.eff_mass[1],
                         m.eff_mass[2]
-                    );
+                    )
+                    .map_err(&map_io)?;
+                    rows += 1;
                 }
             }
-            out.push('\n');
+            w.write_all(b"\n").map_err(&map_io)?;
             wrote_any = true;
         }
 
@@ -347,24 +644,26 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
                 .filter(|cv| !cv.x.is_empty() && matches_channel_filters(&opts.channels, &cv.comp, &cv.name))
             {
                 if opts.include_header_comments {
-                    let _ = writeln!(
-                        out,
+                    writeln!(
+                        w,
                         "# curve: {}: {} over {}",
                         cv.comp,
                         fmt_unit_hdr(&cv.name, &cv.unit),
                         fmt_unit_hdr(&cv.x_name, &cv.x_unit),
-                    );
+                    )
+                    .map_err(&map_io)?;
                 }
-                let _ = writeln!(
-                    out,
-                    "{},{}",
-                    csv_cell(&fmt_unit_hdr(&cv.x_name, &cv.x_unit)),
-                    csv_cell(&fmt_unit_hdr(&cv.name, &cv.unit)),
-                );
+                let x_hdr = csv_cell(&fmt_unit_hdr(&cv.x_name, &cv.x_unit));
+                let y_hdr = csv_cell(&fmt_unit_hdr(&cv.name, &cv.unit));
+                if !x_hdr.starts_with('#') {
+                    rows += 1;
+                }
+                writeln!(w, "{x_hdr},{y_hdr}").map_err(&map_io)?;
                 for (&x, &y) in cv.x.iter().zip(&cv.y) {
-                    let _ = writeln!(out, "{x},{y}");
+                    writeln!(w, "{x},{y}").map_err(&map_io)?;
+                    rows += 1;
                 }
-                out.push('\n');
+                w.write_all(b"\n").map_err(&map_io)?;
                 wrote_any = true;
             }
         }
@@ -377,38 +676,155 @@ pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &
                 .filter(|sp| !sp.freq.is_empty() && matches_channel_filters(&opts.channels, &sp.comp, &sp.name))
             {
                 if opts.include_header_comments {
-                    let _ = writeln!(out, "# spectrum: {}: {}", sp.comp, fmt_unit_hdr(&sp.name, &sp.unit));
+                    writeln!(w, "# spectrum: {}: {}", sp.comp, fmt_unit_hdr(&sp.name, &sp.unit)).map_err(&map_io)?;
                 }
-                let _ = writeln!(out, "frequency [Hz],{}", csv_cell(&fmt_unit_hdr(&sp.name, &sp.unit)),);
+                writeln!(w, "frequency [Hz],{}", csv_cell(&fmt_unit_hdr(&sp.name, &sp.unit))).map_err(&map_io)?;
+                rows += 1;
                 for (&f, &v) in sp.freq.iter().zip(&sp.data) {
-                    let _ = writeln!(out, "{f},{v}");
+                    writeln!(w, "{f},{v}").map_err(&map_io)?;
+                    rows += 1;
                 }
-                out.push('\n');
+                w.write_all(b"\n").map_err(&map_io)?;
+                wrote_any = true;
+            }
+        }
+
+        // 6. Named circuit net voltages (from CaseResult::circ)
+        if opts.include_circuit_nets {
+            let n = write_circuit_nets_section(w, r, &opts.channels, opts.include_header_comments, &map_io)?;
+            if n > 0 {
+                rows += n;
+                wrote_any = true;
+            }
+        }
+
+        // 7. Gas pipe spatial pressure / temperature / velocity / Mach profiles (from CaseResult::flow_frames)
+        if opts.include_pipe_profiles {
+            let n = write_pipe_profiles_section(w, r, None, &opts.channels, opts.include_header_comments, &map_io)?;
+            if n > 0 {
+                rows += n;
                 wrote_any = true;
             }
         }
     }
 
     if !wrote_any {
-        return Err("no matching channels, metrics, modes, curves, or spectra found to export as CSV".into());
+        return Err("no matching channels, metrics, modes, curves, spectra, circuit nets, or pipe profiles found to export as CSV".into());
     }
-    Ok(out)
+    Ok(rows)
 }
 
-/// Writes simulation results to a CSV file at `path`.
+/// Companion CSV writer exporting named circuit net voltages (`CaseResult::circ`) to a UTF-8 CSV string.
+pub fn export_circuit_nets_csv_to_string(results: &[CaseResult], case: Option<usize>) -> Result<String, String> {
+    let selected = select_csv_cases(results, case)?;
+    let mut buf = Vec::new();
+    let map_io = |e: std::io::Error| format!("cannot write circuit net CSV buffer: {e}");
+    buf.write_all(b"# OpenMultiPhysics Circuit Net Voltages CSV export (SI units)\n").map_err(&map_io)?;
+    let mut rows = 0usize;
+    for &r in &selected {
+        writeln!(buf, "# case: {}", r.case_name).map_err(&map_io)?;
+        rows += write_circuit_nets_section(&mut buf, r, &None, true, &map_io)?;
+    }
+    if rows == 0 {
+        return Err("no circuit net voltage frames (CaseResult::circ) found to export as CSV".into());
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in circuit net CSV export: {e}"))
+}
+
+/// Writes named circuit net voltages (`CaseResult::circ`) directly to a CSV file at `path`.
+pub fn export_circuit_nets_csv(
+    path: &Path,
+    results: &[CaseResult],
+    case: Option<usize>,
+) -> Result<ExportSummary, String> {
+    let text = export_circuit_nets_csv_to_string(results, case)?;
+    let rows = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+    let bytes = write_text_file(path, &text)?;
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::Csv,
+        bytes,
+        records: rows,
+        note: format!("circuit net voltages CSV ({rows} rows)"),
+        extra_files: vec![],
+        warnings: vec![],
+    })
+}
+
+/// Companion CSV writer exporting 1D gas pipe spatial pressure / temperature / velocity / Mach
+/// profiles (`CaseResult::flow` + `CaseResult::flow_frames`) to a UTF-8 CSV string.
+pub fn export_pipe_profiles_csv_to_string(
+    results: &[CaseResult],
+    case: Option<usize>,
+    frame: Option<usize>,
+) -> Result<String, String> {
+    let selected = select_csv_cases(results, case)?;
+    let mut buf = Vec::new();
+    let map_io = |e: std::io::Error| format!("cannot write pipe profile CSV buffer: {e}");
+    buf.write_all(b"# OpenMultiPhysics Gas Pipe Spatial Profiles CSV export (SI units)\n").map_err(&map_io)?;
+    let mut rows = 0usize;
+    for &r in &selected {
+        writeln!(buf, "# case: {}", r.case_name).map_err(&map_io)?;
+        rows += write_pipe_profiles_section(&mut buf, r, frame, &None, true, &map_io)?;
+    }
+    if rows == 0 {
+        return Err("no gas pipe spatial frames (CaseResult::flow_frames) found to export as CSV".into());
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in pipe profile CSV export: {e}"))
+}
+
+/// Writes 1D gas pipe spatial pressure / temperature / velocity / Mach profiles to a CSV file at `path`.
+pub fn export_pipe_profiles_csv(
+    path: &Path,
+    results: &[CaseResult],
+    case: Option<usize>,
+    frame: Option<usize>,
+) -> Result<ExportSummary, String> {
+    let text = export_pipe_profiles_csv_to_string(results, case, frame)?;
+    let rows = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+    let bytes = write_text_file(path, &text)?;
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::Csv,
+        bytes,
+        records: rows,
+        note: format!("gas pipe spatial profiles CSV ({rows} rows)"),
+        extra_files: vec![],
+        warnings: vec![],
+    })
+}
+
+/// Renders one or all [`CaseResult`] entries to a UTF-8 RFC-4180 CSV string in SI units.
+///
+/// Matches the GUI CSV conventions (`app/results.rs`):
+/// * `# case: <name>` section per case
+/// * Time-series / static table with `time [s]` (or `step` for static studies) and
+///   `<comp>: <channel> [<unit>]` columns
+/// * Optional `# metrics`, `# modes`, `# curve: ...`, and `# spectrum: ...` blocks
+pub fn export_csv_to_string(results: &[CaseResult], case: Option<usize>, opts: &CsvOptions) -> Result<String, String> {
+    let selected = select_csv_cases(results, case)?;
+    let mut buf = Vec::new();
+    write_csv(&mut buf, &selected, opts, "CSV buffer")?;
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in CSV export: {e}"))
+}
+
+/// Writes simulation results directly to a CSV file at `path` using a chunked buffered writer.
 pub fn export_csv(
     path: &Path,
     results: &[CaseResult],
     case: Option<usize>,
     opts: &CsvOptions,
 ) -> Result<ExportSummary, String> {
-    let text = export_csv_to_string(results, case, opts)?;
-    let rows = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
-    let bytes = write_text_file(path, &text)?;
-    let n_cases = match case {
-        Some(_) => 1,
-        None => results.len(),
-    };
+    let selected = select_csv_cases(results, case)?;
+    if !has_csv_content(&selected, opts) {
+        return Err("no matching channels, metrics, modes, curves, or spectra found to export as CSV".into());
+    }
+    let ctx = path.display().to_string();
+    let mut w = open_buffered_writer(path)?;
+    let rows = write_csv(&mut w, &selected, opts, &ctx)?;
+    w.flush().map_err(|e| format!("cannot flush {}: {e}", path.display()))?;
+    let bytes = w.bytes;
+    let n_cases = selected.len();
     Ok(ExportSummary {
         path: path.to_path_buf(),
         format: ExportFormat::Csv,
@@ -416,6 +832,7 @@ pub fn export_csv(
         records: rows,
         note: format!("{n_cases} case(s), {rows} CSV rows"),
         extra_files: vec![],
+        warnings: vec![],
     })
 }
 
@@ -453,6 +870,94 @@ impl VtkSource {
             "pde" | "pde_field" | "pde2d" | "pde_field_2d" => Some(Self::Pde),
             _ => None,
         }
+    }
+}
+
+/// Extended spatial field source selector covering all OpenMultiPhysics spatial result payloads,
+/// including particles, multi-dimensional rocket nozzle fields, and complex frequency-response shapes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VtkExtendedSource {
+    /// Automatically pick the richest available spatial field
+    /// (`Fe` -> `Mag3d` -> `Mag2d` -> `Cfd` -> `Field` -> `Pde` -> `Nozzle` -> `Harmonics` -> `Particles`).
+    #[default]
+    Auto,
+    Fe,
+    Mag3d,
+    Mag2d,
+    Cfd,
+    Field,
+    Pde,
+    /// Lagrangian particles (`Snapshot::particles`, SPH fluid particles, passive CFD particles) as `VTK_VERTEX`.
+    Particles,
+    /// Multi-dimensional 2D axisymmetric / 3D finite-volume rocket nozzle fields (`CaseResult::nozzle_fields`).
+    Nozzle,
+    /// Frequency-response complex displacement / temperature / stress shapes (`CaseResult::harmonics`).
+    Harmonics,
+}
+
+impl From<VtkSource> for VtkExtendedSource {
+    fn from(s: VtkSource) -> Self {
+        match s {
+            VtkSource::Auto => Self::Auto,
+            VtkSource::Fe => Self::Fe,
+            VtkSource::Mag3d => Self::Mag3d,
+            VtkSource::Mag2d => Self::Mag2d,
+            VtkSource::Cfd => Self::Cfd,
+            VtkSource::Field => Self::Field,
+            VtkSource::Pde => Self::Pde,
+        }
+    }
+}
+
+impl VtkExtendedSource {
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(base) = VtkSource::parse(s) {
+            return Some(base.into());
+        }
+        match s.trim().to_ascii_lowercase().as_str() {
+            "particles" | "particle" | "sph" | "points" | "cloud" => Some(Self::Particles),
+            "nozzle" | "nozzle_fv" | "nozzle_fields" => Some(Self::Nozzle),
+            "harmonics" | "harmonic" | "frf" | "freq_response" => Some(Self::Harmonics),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fe => "fe",
+            Self::Mag3d => "mag3d",
+            Self::Mag2d => "mag2d",
+            Self::Cfd => "cfd",
+            Self::Field => "field",
+            Self::Pde => "pde",
+            Self::Particles => "particles",
+            Self::Nozzle => "nozzle",
+            Self::Harmonics => "harmonics",
+        }
+    }
+}
+
+/// Extended options for [`export_vtk_ext`], [`export_vtu_ext_to_string`], and [`export_vtkhdf_ext`],
+/// adding explicit `mode_index` selection and extended sources (`Particles`, `Nozzle`, `Harmonics`)
+/// while keeping [`VtkOptions`] source-compatible for all existing callers.
+#[derive(Clone, Debug, Default)]
+pub struct VtkExtendedOptions {
+    pub vtk: VtkOptions,
+    /// Optional extended source override (takes precedence over `vtk.source` when `Some`).
+    pub source_ext: Option<VtkExtendedSource>,
+    /// Optional 0-based modal shape index (`0..res.modes.len()`) when exporting modal FE shapes.
+    /// `None` preserves default behavior (transient/static frames if present, otherwise mode `0`).
+    pub mode_index: Option<usize>,
+}
+
+impl VtkExtendedOptions {
+    pub fn from_vtk(vtk: VtkOptions) -> Self {
+        Self { vtk, source_ext: None, mode_index: None }
+    }
+
+    pub fn effective_source(&self) -> VtkExtendedSource {
+        self.source_ext.unwrap_or_else(|| VtkExtendedSource::from(self.vtk.source))
     }
 }
 
@@ -495,11 +1000,90 @@ pub(crate) struct VtkGrid {
     pub(crate) cell_i32: Vec<VtkArrayI32>,
 }
 
+const VTK_VERTEX: u8 = 1;
 const VTK_LINE: u8 = 3;
 const VTK_TRIANGLE: u8 = 5;
 const VTK_QUAD: u8 = 9;
 const VTK_TETRA: u8 = 10;
 const VTK_HEXAHEDRON: u8 = 12;
+const VTK_WEDGE: u8 = 13;
+const VTK_PYRAMID: u8 = 14;
+const VTK_QUADRATIC_TETRA: u8 = 24;
+const VTK_QUADRATIC_HEXAHEDRON: u8 = 25;
+
+fn vtk_cell_node_count(vtk_type: u8) -> Option<usize> {
+    match vtk_type {
+        VTK_VERTEX => Some(1),
+        VTK_LINE => Some(2),
+        VTK_TRIANGLE => Some(3),
+        VTK_QUAD | VTK_TETRA => Some(4),
+        VTK_PYRAMID => Some(5),
+        VTK_WEDGE => Some(6),
+        VTK_HEXAHEDRON => Some(8),
+        VTK_QUADRATIC_TETRA => Some(10),
+        VTK_QUADRATIC_HEXAHEDRON => Some(20),
+        _ => None,
+    }
+}
+
+/// 3D solid FE volume-cell view resolved for one part during VTU / VTKHDF export.
+///
+/// Wraps [`crate::result::FeVolumeCells`] with VTK-ordered 3D cell connectivity (`VTK_TETRA = 10`,
+/// `VTK_HEXAHEDRON = 12`, `VTK_WEDGE = 13`, `VTK_PYRAMID = 14`, `VTK_QUADRATIC_TETRA = 24`,
+/// `VTK_QUADRATIC_HEXAHEDRON = 25`) and solver element-ID mapping (`elem_ids`), supporting both
+/// VTU cumulative end-offsets (`offsets.len() == cell_count()`) and CSR offsets
+/// (`offsets.len() == cell_count() + 1` with leading `0`).
+#[derive(Clone, Debug)]
+pub struct VtkVolumeMesh {
+    pub comp: u32,
+    pub name: String,
+    pub src: NodeSrc,
+    pub nodes: std::sync::Arc<Vec<i32>>,
+    pub conn: std::sync::Arc<Vec<u32>>,
+    pub offsets: std::sync::Arc<Vec<u32>>,
+    pub vtk_types: std::sync::Arc<Vec<u8>>,
+    pub elem_ids: std::sync::Arc<Vec<u32>>,
+}
+
+impl VtkVolumeMesh {
+    /// Creates a [`VtkVolumeMesh`] from a [`crate::result::FeVolumeCells`] record (cheap `Arc` clones).
+    pub fn from_fe_volume(vol: &crate::result::FeVolumeCells) -> Self {
+        Self {
+            comp: vol.comp,
+            name: vol.name.clone(),
+            src: vol.src,
+            nodes: vol.nodes.clone(),
+            conn: vol.conn.clone(),
+            offsets: vol.offsets.clone(),
+            vtk_types: vol.vtk_types.clone(),
+            elem_ids: vol.elem_ids.clone(),
+        }
+    }
+
+    /// Number of volume cells in this part.
+    #[inline]
+    pub fn cell_count(&self) -> usize {
+        self.vtk_types.len()
+    }
+
+    /// Local node-index slice of volume cell `ci`, handling both VTU end-offsets and CSR offsets.
+    #[inline]
+    pub fn cell_conn(&self, ci: usize) -> Option<&[u32]> {
+        let n_cells = self.vtk_types.len();
+        if ci >= n_cells {
+            return None;
+        }
+        let (s, e) = if self.offsets.len() == n_cells + 1 {
+            (self.offsets[ci] as usize, self.offsets[ci + 1] as usize)
+        } else if self.offsets.len() == n_cells {
+            let s = if ci == 0 { 0 } else { self.offsets[ci - 1] as usize };
+            (s, self.offsets[ci] as usize)
+        } else {
+            return None;
+        };
+        (s < e && e <= self.conn.len()).then(|| &self.conn[s..e])
+    }
+}
 
 pub(crate) fn sanitize_vtk_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -523,87 +1107,117 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-fn write_f32_ascii(out: &mut String, data: &[f32], per_line: usize) {
+fn write_f32_ascii<W: std::io::Write>(out: &mut W, data: &[f32], per_line: usize) -> std::io::Result<()> {
     let per_line = per_line.max(1);
     for (i, &v) in data.iter().enumerate() {
         if i % per_line == 0 {
-            out.push_str("          ");
+            out.write_all(b"          ")?;
         } else {
-            out.push(' ');
+            out.write_all(b" ")?;
         }
         if v.is_finite() {
-            let _ = write!(out, "{v:.7e}");
+            write!(out, "{v:.7e}")?;
         } else {
-            out.push_str("nan");
+            out.write_all(b"nan")?;
         }
         if (i + 1) % per_line == 0 || i + 1 == data.len() {
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
     }
+    Ok(())
 }
 
-fn write_i32_ascii(out: &mut String, data: &[i32], per_line: usize) {
+fn write_points_f32_ascii<W: std::io::Write>(out: &mut W, points: &[[f32; 3]], per_line: usize) -> std::io::Result<()> {
+    let per_line = per_line.max(1);
+    let total = points.len() * 3;
+    for (pi, p) in points.iter().enumerate() {
+        for (c, &v) in p.iter().enumerate() {
+            let i = pi * 3 + c;
+            if i % per_line == 0 {
+                out.write_all(b"          ")?;
+            } else {
+                out.write_all(b" ")?;
+            }
+            if v.is_finite() {
+                write!(out, "{v:.7e}")?;
+            } else {
+                out.write_all(b"nan")?;
+            }
+            if (i + 1) % per_line == 0 || i + 1 == total {
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_i32_ascii<W: std::io::Write>(out: &mut W, data: &[i32], per_line: usize) -> std::io::Result<()> {
     let per_line = per_line.max(1);
     for (i, &v) in data.iter().enumerate() {
         if i % per_line == 0 {
-            out.push_str("          ");
+            out.write_all(b"          ")?;
         } else {
-            out.push(' ');
+            out.write_all(b" ")?;
         }
-        let _ = write!(out, "{v}");
+        write!(out, "{v}")?;
         if (i + 1) % per_line == 0 || i + 1 == data.len() {
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
     }
+    Ok(())
 }
 
-fn write_u8_ascii(out: &mut String, data: &[u8], per_line: usize) {
+fn write_u8_ascii<W: std::io::Write>(out: &mut W, data: &[u8], per_line: usize) -> std::io::Result<()> {
     let per_line = per_line.max(1);
     for (i, &v) in data.iter().enumerate() {
         if i % per_line == 0 {
-            out.push_str("          ");
+            out.write_all(b"          ")?;
         } else {
-            out.push(' ');
+            out.write_all(b" ")?;
         }
-        let _ = write!(out, "{v}");
+        write!(out, "{v}")?;
         if (i + 1) % per_line == 0 || i + 1 == data.len() {
-            out.push('\n');
+            out.write_all(b"\n")?;
         }
     }
+    Ok(())
 }
 
 impl VtkGrid {
-    fn to_vtu_xml(&self) -> Result<String, String> {
+    fn write_vtu_xml<W: std::io::Write>(&self, out: &mut W, err_ctx: &str) -> Result<(), String> {
         let n_pts = self.points.len();
         let n_cells = self.types.len();
         if n_pts == 0 || n_cells == 0 {
             return Err("VTK grid is empty (0 points or 0 cells)".into());
         }
-        let mut out = String::with_capacity(n_pts * 36 + n_cells * 24 + 1024);
-        out.push_str("<?xml version=\"1.0\"?>\n");
-        out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
-        out.push_str("  <UnstructuredGrid>\n");
-        let _ = writeln!(out, "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">");
+        let map_io = |e: std::io::Error| format!("cannot write {err_ctx}: {e}");
+        out.write_all(b"<?xml version=\"1.0\"?>\n").map_err(&map_io)?;
+        out.write_all(b"<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n")
+            .map_err(&map_io)?;
+        out.write_all(b"  <UnstructuredGrid>\n").map_err(&map_io)?;
+        writeln!(out, "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">").map_err(&map_io)?;
 
         // PointData
         if !self.point_f32.is_empty() || !self.point_i32.is_empty() {
-            out.push_str("      <PointData>\n");
+            out.write_all(b"      <PointData>\n").map_err(&map_io)?;
             for arr in &self.point_f32 {
                 if arr.data.len() != n_pts * arr.n_comp {
                     continue;
                 }
                 let name = xml_escape(&arr.name);
                 if arr.n_comp > 1 {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "        <DataArray type=\"Float32\" Name=\"{name}\" NumberOfComponents=\"{}\" format=\"ascii\">",
                         arr.n_comp
-                    );
+                    )
+                    .map_err(&map_io)?;
                 } else {
-                    let _ = writeln!(out, "        <DataArray type=\"Float32\" Name=\"{name}\" format=\"ascii\">");
+                    writeln!(out, "        <DataArray type=\"Float32\" Name=\"{name}\" format=\"ascii\">")
+                        .map_err(&map_io)?;
                 }
-                write_f32_ascii(&mut out, &arr.data, if arr.n_comp == 3 { 6 } else { 8 });
-                out.push_str("        </DataArray>\n");
+                write_f32_ascii(out, &arr.data, if arr.n_comp == 3 || arr.n_comp == 6 { 6 } else { 8 }).map_err(&map_io)?;
+                out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
             }
             for arr in &self.point_i32 {
                 if arr.data.len() != n_pts * arr.n_comp {
@@ -611,39 +1225,43 @@ impl VtkGrid {
                 }
                 let name = xml_escape(&arr.name);
                 if arr.n_comp > 1 {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "        <DataArray type=\"Int32\" Name=\"{name}\" NumberOfComponents=\"{}\" format=\"ascii\">",
                         arr.n_comp
-                    );
+                    )
+                    .map_err(&map_io)?;
                 } else {
-                    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"{name}\" format=\"ascii\">");
+                    writeln!(out, "        <DataArray type=\"Int32\" Name=\"{name}\" format=\"ascii\">")
+                        .map_err(&map_io)?;
                 }
-                write_i32_ascii(&mut out, &arr.data, 12);
-                out.push_str("        </DataArray>\n");
+                write_i32_ascii(out, &arr.data, 12).map_err(&map_io)?;
+                out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
             }
-            out.push_str("      </PointData>\n");
+            out.write_all(b"      </PointData>\n").map_err(&map_io)?;
         }
 
         // CellData
         if !self.cell_f32.is_empty() || !self.cell_i32.is_empty() {
-            out.push_str("      <CellData>\n");
+            out.write_all(b"      <CellData>\n").map_err(&map_io)?;
             for arr in &self.cell_f32 {
                 if arr.data.len() != n_cells * arr.n_comp {
                     continue;
                 }
                 let name = xml_escape(&arr.name);
                 if arr.n_comp > 1 {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "        <DataArray type=\"Float32\" Name=\"{name}\" NumberOfComponents=\"{}\" format=\"ascii\">",
                         arr.n_comp
-                    );
+                    )
+                    .map_err(&map_io)?;
                 } else {
-                    let _ = writeln!(out, "        <DataArray type=\"Float32\" Name=\"{name}\" format=\"ascii\">");
+                    writeln!(out, "        <DataArray type=\"Float32\" Name=\"{name}\" format=\"ascii\">")
+                        .map_err(&map_io)?;
                 }
-                write_f32_ascii(&mut out, &arr.data, if arr.n_comp == 3 { 6 } else { 8 });
-                out.push_str("        </DataArray>\n");
+                write_f32_ascii(out, &arr.data, if arr.n_comp == 3 || arr.n_comp == 6 { 6 } else { 8 }).map_err(&map_io)?;
+                out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
             }
             for arr in &self.cell_i32 {
                 if arr.data.len() != n_cells * arr.n_comp {
@@ -651,45 +1269,67 @@ impl VtkGrid {
                 }
                 let name = xml_escape(&arr.name);
                 if arr.n_comp > 1 {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "        <DataArray type=\"Int32\" Name=\"{name}\" NumberOfComponents=\"{}\" format=\"ascii\">",
                         arr.n_comp
-                    );
+                    )
+                    .map_err(&map_io)?;
                 } else {
-                    let _ = writeln!(out, "        <DataArray type=\"Int32\" Name=\"{name}\" format=\"ascii\">");
+                    writeln!(out, "        <DataArray type=\"Int32\" Name=\"{name}\" format=\"ascii\">")
+                        .map_err(&map_io)?;
                 }
-                write_i32_ascii(&mut out, &arr.data, 12);
-                out.push_str("        </DataArray>\n");
+                write_i32_ascii(out, &arr.data, 12).map_err(&map_io)?;
+                out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
             }
-            out.push_str("      </CellData>\n");
+            out.write_all(b"      </CellData>\n").map_err(&map_io)?;
         }
 
-        // Points
-        out.push_str("      <Points>\n");
-        out.push_str("        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n");
-        let flat_pts: Vec<f32> = self.points.iter().flat_map(|p| *p).collect();
-        write_f32_ascii(&mut out, &flat_pts, 6);
-        out.push_str("        </DataArray>\n");
-        out.push_str("      </Points>\n");
+        // Points (streamed directly without flattening into a temporary Vec<f32>)
+        out.write_all(b"      <Points>\n").map_err(&map_io)?;
+        out.write_all(b"        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+            .map_err(&map_io)?;
+        write_points_f32_ascii(out, &self.points, 6).map_err(&map_io)?;
+        out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
+        out.write_all(b"      </Points>\n").map_err(&map_io)?;
 
         // Cells
-        out.push_str("      <Cells>\n");
-        out.push_str("        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n");
-        write_i32_ascii(&mut out, &self.connectivity, 12);
-        out.push_str("        </DataArray>\n");
-        out.push_str("        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n");
-        write_i32_ascii(&mut out, &self.offsets, 12);
-        out.push_str("        </DataArray>\n");
-        out.push_str("        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n");
-        write_u8_ascii(&mut out, &self.types, 16);
-        out.push_str("        </DataArray>\n");
-        out.push_str("      </Cells>\n");
+        out.write_all(b"      <Cells>\n").map_err(&map_io)?;
+        out.write_all(b"        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+            .map_err(&map_io)?;
+        write_i32_ascii(out, &self.connectivity, 12).map_err(&map_io)?;
+        out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
+        out.write_all(b"        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n")
+            .map_err(&map_io)?;
+        write_i32_ascii(out, &self.offsets, 12).map_err(&map_io)?;
+        out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
+        out.write_all(b"        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n")
+            .map_err(&map_io)?;
+        write_u8_ascii(out, &self.types, 16).map_err(&map_io)?;
+        out.write_all(b"        </DataArray>\n").map_err(&map_io)?;
+        out.write_all(b"      </Cells>\n").map_err(&map_io)?;
 
-        out.push_str("    </Piece>\n");
-        out.push_str("  </UnstructuredGrid>\n");
-        out.push_str("</VTKFile>\n");
-        Ok(out)
+        out.write_all(b"    </Piece>\n").map_err(&map_io)?;
+        out.write_all(b"  </UnstructuredGrid>\n").map_err(&map_io)?;
+        out.write_all(b"</VTKFile>\n").map_err(&map_io)?;
+        Ok(())
+    }
+
+    fn write_vtu_file(&self, path: &Path) -> Result<usize, String> {
+        if self.points.is_empty() || self.types.is_empty() {
+            return Err("VTK grid is empty (0 points or 0 cells)".into());
+        }
+        let ctx = path.display().to_string();
+        let mut w = open_buffered_writer(path)?;
+        self.write_vtu_xml(&mut w, &ctx)?;
+        w.flush().map_err(|e| format!("cannot flush {}: {e}", path.display()))?;
+        Ok(w.bytes)
+    }
+
+    fn to_vtu_xml(&self) -> Result<String, String> {
+        let mut buf = Vec::with_capacity(self.points.len() * 36 + self.types.len() * 24 + 1024);
+        self.write_vtu_xml(&mut buf, "VTU buffer")?;
+        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in VTU export: {e}"))
     }
 }
 
@@ -709,27 +1349,94 @@ fn fe_node_pos(snap: &Snapshot, src: NodeSrc, nodes: &[i32], local: usize) -> [f
     }
 }
 
-fn fe_frame_count(res: &CaseResult) -> usize {
-    let n = res.frame_count();
-    if n > 0 { n } else { res.modes.first().map_or(0, |m| m.frames.len()) }
+fn fe_frame_count_mode(res: &CaseResult, mode_index: Option<usize>) -> usize {
+    if let Some(mi) = mode_index {
+        res.modes.get(mi).map_or(0, |m| m.frames.len())
+    } else {
+        let n = res.frame_count();
+        if n > 0 { n } else { res.modes.first().map_or(0, |m| m.frames.len()) }
+    }
 }
 
-fn fe_frame_at(res: &CaseResult, idx: usize) -> Option<crate::result_store::FrameRef<'_>> {
-    if res.frame_count() > 0 {
+fn fe_frame_at_mode(
+    res: &CaseResult,
+    idx: usize,
+    mode_index: Option<usize>,
+) -> Option<crate::result_store::FrameRef<'_>> {
+    if let Some(mi) = mode_index {
+        res.modes.get(mi).and_then(|m| m.frames.get(idx)).map(crate::result_store::FrameRef::Borrowed)
+    } else if res.frame_count() > 0 {
         res.frame_at(idx)
     } else {
         res.modes.first().and_then(|m| m.frames.get(idx)).map(crate::result_store::FrameRef::Borrowed)
     }
 }
 
-fn has_fe_meshes(res: &CaseResult, domain: &Option<String>) -> bool {
-    fe_frame_count(res) > 0
-        && res.visuals.iter().any(|v| match v {
-            Visual::Mesh { nodes, tris, lines, name, .. } => {
-                !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty()) && domain_matches(domain, name)
+fn fe_frame_count(res: &CaseResult) -> usize {
+    fe_frame_count_mode(res, None)
+}
+
+fn find_stress_tensor_frame<'a>(
+    res: &'a CaseResult,
+    part_name: &str,
+    t: f64,
+) -> Option<&'a crate::result::StressTensorFrame> {
+    res.stress_tensors
+        .iter()
+        .filter(|f| f.part == part_name && !f.tensors.is_empty())
+        .min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs()))
+}
+
+fn find_matching_fe_volume(
+    volumes: &[crate::result::FeVolumeCells],
+    used: &[bool],
+    comp: u32,
+    name: &str,
+) -> Option<usize> {
+    let valid = |i: usize, fv: &crate::result::FeVolumeCells| {
+        !used[i] && !fv.nodes.is_empty() && !fv.vtk_types.is_empty()
+    };
+    volumes
+        .iter()
+        .enumerate()
+        .find(|&(i, fv)| valid(i, fv) && fv.comp == comp && fv.name == name)
+        .or_else(|| {
+            if comp != 0 {
+                volumes.iter().enumerate().find(|&(i, fv)| valid(i, fv) && fv.comp == comp)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if !name.is_empty() {
+                volumes.iter().enumerate().find(|&(i, fv)| valid(i, fv) && fv.name == name)
+            } else {
+                None
+            }
+        })
+        .map(|(i, _)| i)
+}
+
+fn has_fe_meshes_mode(res: &CaseResult, domain: &Option<String>, mode_index: Option<usize>) -> bool {
+    fe_frame_count_mode(res, mode_index) > 0
+        && (res.visuals.iter().any(|v| match v {
+            Visual::Mesh { comp, nodes, tris, lines, name, .. } => {
+                let has_vol = res.fe_volumes.iter().any(|fv| {
+                    !fv.nodes.is_empty()
+                        && !fv.vtk_types.is_empty()
+                        && ((fv.comp == *comp && *comp != 0) || (!name.is_empty() && fv.name == *name))
+                });
+                !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty() || has_vol) && domain_matches(domain, name)
             }
             _ => false,
-        })
+        }) || res
+            .fe_volumes
+            .iter()
+            .any(|fv| !fv.nodes.is_empty() && !fv.vtk_types.is_empty() && domain_matches(domain, &fv.name)))
+}
+
+fn has_fe_meshes(res: &CaseResult, domain: &Option<String>) -> bool {
+    has_fe_meshes_mode(res, domain, None)
 }
 
 fn build_fe_vtk(
@@ -737,43 +1444,104 @@ fn build_fe_vtk(
     frame_opt: Option<usize>,
     domain: &Option<String>,
 ) -> Result<(VtkGrid, f64, String), String> {
-    let n_frames = fe_frame_count(res);
+    build_fe_vtk_mode(res, frame_opt, domain, None)
+}
+
+fn build_fe_vtk_mode(
+    res: &CaseResult,
+    frame_opt: Option<usize>,
+    domain: &Option<String>,
+    mode_index: Option<usize>,
+) -> Result<(VtkGrid, f64, String), String> {
+    if let Some(mi) = mode_index
+        && mi >= res.modes.len()
+    {
+        return Err(format!("requested mode_index {mi} out of range (case has {} mode(s))", res.modes.len()));
+    }
+    let n_frames = fe_frame_count_mode(res, mode_index);
     if n_frames == 0 {
-        return Err("no FE frames stored in this case result".into());
+        return Err(match mode_index {
+            Some(mi) => format!("mode {mi} contains no stored FE shape frames"),
+            None => "no FE frames stored in this case result".into(),
+        });
     }
     let fi = frame_opt.unwrap_or(n_frames - 1).min(n_frames - 1);
-    let snap_ref = fe_frame_at(res, fi).ok_or_else(|| format!("FE frame {fi} unavailable"))?;
-    let ref_snap_ref = fe_frame_at(res, 0).ok_or_else(|| "FE reference frame 0 unavailable".to_string())?;
+    let snap_ref = fe_frame_at_mode(res, fi, mode_index).ok_or_else(|| format!("FE frame {fi} unavailable"))?;
+    let ref_snap_ref =
+        fe_frame_at_mode(res, 0, mode_index).ok_or_else(|| "FE reference frame 0 unavailable".to_string())?;
+    let last_snap_ref =
+        (n_frames > 1 && fi != n_frames - 1).then(|| fe_frame_at_mode(res, n_frames - 1, mode_index)).flatten();
     let snap: &Snapshot = &snap_ref;
     let ref_snap: &Snapshot = &ref_snap_ref;
+    let last_snap: Option<&Snapshot> = last_snap_ref.as_deref();
 
     struct MeshPart<'a> {
+        name: &'a str,
         src: NodeSrc,
         nodes: &'a [i32],
         tris: &'a [[u32; 3]],
         tri_elem: &'a [u32],
         lines: &'a [[u32; 2]],
+        volume: Option<VtkVolumeMesh>,
         stress: Option<usize>,
         scalar: bool,
         efield: Option<usize>,
+        tensor_frame: Option<&'a crate::result::StressTensorFrame>,
     }
 
+    let mut used_vols = vec![false; res.fe_volumes.len()];
     let mut parts: Vec<MeshPart<'_>> = vec![];
     for v in &res.visuals {
-        if let Visual::Mesh { src, nodes, tris, tri_elem, lines, name, stress, scalar, efield, .. } = v
-            && !nodes.is_empty()
-            && (!tris.is_empty() || !lines.is_empty())
+        if let Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, name, stress, scalar, efield, .. } = v
             && domain_matches(domain, name)
         {
+            if let Some(vi) = find_matching_fe_volume(&res.fe_volumes, &used_vols, *comp, name) {
+                used_vols[vi] = true;
+                let fv = &res.fe_volumes[vi];
+                parts.push(MeshPart {
+                    name: name.as_str(),
+                    src: fv.src,
+                    nodes: fv.nodes.as_slice(),
+                    tris: tris.as_slice(),
+                    tri_elem: tri_elem.as_slice(),
+                    lines: lines.as_slice(),
+                    volume: Some(VtkVolumeMesh::from_fe_volume(fv)),
+                    stress: *stress,
+                    scalar: *scalar,
+                    efield: *efield,
+                    tensor_frame: find_stress_tensor_frame(res, name, snap.t),
+                });
+            } else if !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty()) {
+                parts.push(MeshPart {
+                    name: name.as_str(),
+                    src: *src,
+                    nodes: nodes.as_slice(),
+                    tris: tris.as_slice(),
+                    tri_elem: tri_elem.as_slice(),
+                    lines: lines.as_slice(),
+                    volume: None,
+                    stress: *stress,
+                    scalar: *scalar,
+                    efield: *efield,
+                    tensor_frame: find_stress_tensor_frame(res, name, snap.t),
+                });
+            }
+        }
+    }
+    for (vi, fv) in res.fe_volumes.iter().enumerate() {
+        if !used_vols[vi] && !fv.nodes.is_empty() && !fv.vtk_types.is_empty() && domain_matches(domain, &fv.name) {
             parts.push(MeshPart {
-                src: *src,
-                nodes: nodes.as_slice(),
-                tris: tris.as_slice(),
-                tri_elem: tri_elem.as_slice(),
-                lines: lines.as_slice(),
-                stress: *stress,
-                scalar: *scalar,
-                efield: *efield,
+                name: fv.name.as_str(),
+                src: fv.src,
+                nodes: fv.nodes.as_slice(),
+                tris: &[],
+                tri_elem: &[],
+                lines: &[],
+                volume: Some(VtkVolumeMesh::from_fe_volume(fv)),
+                stress: None,
+                scalar: false,
+                efield: None,
+                tensor_frame: find_stress_tensor_frame(res, &fv.name, snap.t),
             });
         }
     }
@@ -781,23 +1549,47 @@ fn build_fe_vtk(
         return Err("no matching FE mesh visuals in this case result".into());
     }
 
-    let has_temp =
-        parts.iter().any(|p| matches!(p.src, NodeSrc::Mp(m) if snap.mp.get(m).is_some_and(|v| !v.is_empty())));
-    let has_scalar = !snap.field.is_empty() && parts.iter().any(|p| matches!(p.src, NodeSrc::Global) && p.scalar);
-    let has_stress = parts.iter().any(|p| p.stress.and_then(|si| snap.stress.get(si)).is_some_and(|v| !v.is_empty()));
-    let has_efield = parts.iter().any(|p| p.efield.and_then(|ei| snap.efield.get(ei)).is_some_and(|v| !v.is_empty()));
-    let has_plastic = parts.iter().any(|p| p.stress.and_then(|si| snap.plastic.get(si)).is_some_and(|v| !v.is_empty()));
+    let probe_snaps = [Some(snap), Some(ref_snap), last_snap];
+    let has_temp = parts.iter().any(|p| {
+        matches!(p.src, NodeSrc::Mp(m) if probe_snaps.iter().flatten().any(|s| s.mp.get(m).is_some_and(|v| !v.is_empty())))
+    });
+    let has_scalar = probe_snaps.iter().flatten().any(|s| !s.field.is_empty())
+        && parts.iter().any(|p| matches!(p.src, NodeSrc::Global) && p.scalar);
+    let has_stress_tensors = parts.iter().any(|p| p.tensor_frame.is_some());
+    let has_stress = has_stress_tensors
+        || parts.iter().any(|p| {
+            p.stress.is_some_and(|si| probe_snaps.iter().flatten().any(|s| s.stress.get(si).is_some_and(|v| !v.is_empty())))
+        });
+    let has_efield = parts.iter().any(|p| {
+        p.efield.is_some_and(|ei| probe_snaps.iter().flatten().any(|s| s.efield.get(ei).is_some_and(|v| !v.is_empty())))
+    });
+    let has_plastic = parts.iter().any(|p| {
+        p.stress.is_some_and(|si| probe_snaps.iter().flatten().any(|s| s.plastic.get(si).is_some_and(|v| !v.is_empty())))
+    });
 
     let mut grid = VtkGrid::default();
     let mut disp_vec: Vec<f32> = vec![];
     let mut disp_mag: Vec<f32> = vec![];
     let mut temp_vals: Vec<f32> = vec![];
+    let mut cell_temp_vals: Vec<f32> = vec![];
     let mut scalar_vals: Vec<f32> = vec![];
     let mut stress_vals: Vec<f32> = vec![];
+    let mut stress_tensor_vals: Vec<f32> = vec![];
+    let mut stress_xx: Vec<f32> = vec![];
+    let mut stress_yy: Vec<f32> = vec![];
+    let mut stress_zz: Vec<f32> = vec![];
+    let mut stress_xy: Vec<f32> = vec![];
+    let mut stress_yz: Vec<f32> = vec![];
+    let mut stress_xz: Vec<f32> = vec![];
+    let mut sigma_1: Vec<f32> = vec![];
+    let mut sigma_2: Vec<f32> = vec![];
+    let mut sigma_3: Vec<f32> = vec![];
+    let mut tresca: Vec<f32> = vec![];
     let mut efield_vals: Vec<f32> = vec![];
     let mut plastic_vals: Vec<f32> = vec![];
     let mut part_ids: Vec<i32> = vec![];
     let mut offset: i32 = 0;
+    let mut volume_cells: usize = 0;
 
     for (pi, part) in parts.iter().enumerate() {
         let base_pt = grid.points.len() as i32;
@@ -829,9 +1621,85 @@ fn build_fe_vtk(
 
         let part_stress = part.stress.and_then(|si| snap.stress.get(si));
         let part_efield = part.efield.and_then(|ei| snap.efield.get(ei));
+        let part_plastic = part.stress.and_then(|si| snap.plastic.get(si));
         let n_local = part.nodes.len() as u32;
 
-        if !part.tris.is_empty() {
+        let mut push_cell_data = |elem_idx: Option<usize>, cell_nodes: &[u32]| {
+            part_ids.push(pi as i32);
+            if has_temp {
+                let (mut sum, mut cnt) = (0.0f64, 0usize);
+                for &ln in cell_nodes {
+                    if let Some(&tv) = temp_vals.get(base_pt as usize + ln as usize)
+                        && tv.is_finite()
+                    {
+                        sum += tv as f64;
+                        cnt += 1;
+                    }
+                }
+                cell_temp_vals.push(if cnt > 0 { (sum / cnt as f64) as f32 } else { f32::NAN });
+            }
+            if has_stress {
+                let vm = elem_idx
+                    .and_then(|ei| {
+                        part_stress.and_then(|s| s.get(ei).copied()).or_else(|| {
+                            part.tensor_frame
+                                .and_then(|tf| tf.tensors.get(ei))
+                                .map(|t| crate::post::von_mises_stress(t.map(f64::from)) as f32)
+                        })
+                    })
+                    .unwrap_or(0.0);
+                stress_vals.push(vm);
+            }
+            if has_stress_tensors {
+                let t = elem_idx
+                    .and_then(|ei| part.tensor_frame.and_then(|tf| tf.tensors.get(ei).copied()))
+                    .unwrap_or([0.0; 6]);
+                stress_tensor_vals.extend_from_slice(&t);
+                stress_xx.push(t[0]);
+                stress_yy.push(t[1]);
+                stress_zz.push(t[2]);
+                stress_xy.push(t[3]);
+                stress_yz.push(t[4]);
+                stress_xz.push(t[5]);
+                let [s1, s2, s3] = crate::post::principal_stresses(t.map(f64::from));
+                sigma_1.push(s1 as f32);
+                sigma_2.push(s2 as f32);
+                sigma_3.push(s3 as f32);
+                tresca.push((s1 - s3) as f32);
+            }
+            if has_efield {
+                efield_vals.push(elem_idx.and_then(|ei| part_efield.and_then(|e| e.get(ei).copied())).unwrap_or(0.0));
+            }
+            if has_plastic {
+                plastic_vals.push(elem_idx.and_then(|ei| part_plastic.and_then(|e| e.get(ei).copied())).unwrap_or(0.0));
+            }
+        };
+
+        if let Some(vol) = &part.volume {
+            for ci in 0..vol.cell_count() {
+                let vtk_ty = vol.vtk_types[ci];
+                let Some(cell_nodes) = vol.cell_conn(ci) else {
+                    continue;
+                };
+                if let Some(expected) = vtk_cell_node_count(vtk_ty)
+                    && cell_nodes.len() != expected
+                {
+                    continue;
+                }
+                if cell_nodes.iter().any(|&ln| ln >= n_local) {
+                    continue;
+                }
+                for &ln in cell_nodes {
+                    grid.connectivity.push(base_pt + ln as i32);
+                }
+                offset += cell_nodes.len() as i32;
+                grid.offsets.push(offset);
+                grid.types.push(vtk_ty);
+                volume_cells += 1;
+                let ei = vol.elem_ids.get(ci).copied().unwrap_or(ci as u32) as usize;
+                push_cell_data(Some(ei), cell_nodes);
+            }
+        } else if !part.tris.is_empty() {
             for (ti, tri) in part.tris.iter().enumerate() {
                 if tri[0] >= n_local || tri[1] >= n_local || tri[2] >= n_local {
                     continue;
@@ -842,19 +1710,8 @@ fn build_fe_vtk(
                 offset += 3;
                 grid.offsets.push(offset);
                 grid.types.push(VTK_TRIANGLE);
-                part_ids.push(pi as i32);
                 let ei = part.tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
-                if has_stress {
-                    stress_vals.push(part_stress.and_then(|s| s.get(ei).copied()).unwrap_or(0.0));
-                }
-                if has_efield {
-                    efield_vals.push(part_efield.and_then(|e| e.get(ei).copied()).unwrap_or(0.0));
-                }
-                if has_plastic {
-                    plastic_vals.push(
-                        part.stress.and_then(|si| snap.plastic.get(si)).and_then(|e| e.get(ei).copied()).unwrap_or(0.0),
-                    );
-                }
+                push_cell_data(Some(ei), &tri[..]);
             }
         } else {
             for seg in part.lines {
@@ -866,16 +1723,7 @@ fn build_fe_vtk(
                 offset += 2;
                 grid.offsets.push(offset);
                 grid.types.push(VTK_LINE);
-                part_ids.push(pi as i32);
-                if has_stress {
-                    stress_vals.push(0.0);
-                }
-                if has_efield {
-                    efield_vals.push(0.0);
-                }
-                if has_plastic {
-                    plastic_vals.push(0.0);
-                }
+                push_cell_data(None, &seg[..]);
             }
         }
     }
@@ -884,6 +1732,7 @@ fn build_fe_vtk(
     grid.point_f32.push(VtkArrayF32 { name: "displacement_mag".into(), n_comp: 1, data: disp_mag });
     if has_temp {
         grid.point_f32.push(VtkArrayF32 { name: "temperature".into(), n_comp: 1, data: temp_vals });
+        grid.cell_f32.push(VtkArrayF32 { name: "temperature".into(), n_comp: 1, data: cell_temp_vals });
     }
     if has_scalar {
         let sname =
@@ -893,6 +1742,19 @@ fn build_fe_vtk(
     if has_stress {
         grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_Pa".into(), n_comp: 1, data: stress_vals });
     }
+    if has_stress_tensors {
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_tensor_Pa".into(), n_comp: 6, data: stress_tensor_vals });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_xx".into(), n_comp: 1, data: stress_xx });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_yy".into(), n_comp: 1, data: stress_yy });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_zz".into(), n_comp: 1, data: stress_zz });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_xy".into(), n_comp: 1, data: stress_xy });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_yz".into(), n_comp: 1, data: stress_yz });
+        grid.cell_f32.push(VtkArrayF32 { name: "stress_xz".into(), n_comp: 1, data: stress_xz });
+        grid.cell_f32.push(VtkArrayF32 { name: "sigma_1".into(), n_comp: 1, data: sigma_1 });
+        grid.cell_f32.push(VtkArrayF32 { name: "sigma_2".into(), n_comp: 1, data: sigma_2 });
+        grid.cell_f32.push(VtkArrayF32 { name: "sigma_3".into(), n_comp: 1, data: sigma_3 });
+        grid.cell_f32.push(VtkArrayF32 { name: "tresca".into(), n_comp: 1, data: tresca });
+    }
     if has_plastic {
         grid.cell_f32.push(VtkArrayF32 { name: "equivalent_plastic_strain".into(), n_comp: 1, data: plastic_vals });
     }
@@ -901,8 +1763,13 @@ fn build_fe_vtk(
     }
     grid.cell_i32.push(VtkArrayI32 { name: "part_id".into(), n_comp: 1, data: part_ids });
 
+    let kind_label = if volume_cells > 0 && volume_cells == grid.types.len() {
+        "FE volume mesh"
+    } else {
+        "FE mesh"
+    };
     let note = format!(
-        "FE mesh ({} part(s), {} pts, {} cells, frame {}/{}, t = {} s)",
+        "{kind_label} ({} part(s), {} pts, {} cells, frame {}/{}, t = {} s)",
         parts.len(),
         grid.points.len(),
         grid.types.len(),
@@ -1012,6 +1879,71 @@ fn build_mag3d_vtk(dom: &Mag3dDomainViz, frame_opt: Option<usize>) -> Result<(Vt
     Ok((grid, coord, note))
 }
 
+fn mag2d_is_moving_elem(dom: &MagDomainViz, ei: usize) -> bool {
+    if dom.comp.ends_with(" (rotor)") {
+        return true;
+    }
+    let rid = dom.elem_region.get(ei).copied().unwrap_or(0) as usize;
+    dom.region_names.get(rid).is_some_and(|n| {
+        let ln = n.to_ascii_lowercase();
+        ln.contains("rotor") || ln.contains("mover") || ln.contains("plunger") || ln.contains("armature")
+    })
+}
+
+pub(crate) fn mag2d_domain_has_motion(dom: &MagDomainViz) -> bool {
+    dom.frames.iter().any(|f| f.rotor_angle.abs() > 1e-12 || f.translation.abs() > 1e-12)
+}
+
+fn mag2d_motion_dir(dom: &MagDomainViz) -> [f64; 2] {
+    let mx = dom.motion_axis[0];
+    let my = dom.motion_axis[1];
+    let len = mx.hypot(my);
+    if len > 1e-9 && len.is_finite() {
+        [mx / len, my / len]
+    } else if dom.axisymmetric {
+        [0.0, 1.0]
+    } else {
+        [1.0, 0.0]
+    }
+}
+
+/// Right-handed orthonormal basis `(u, v, w)` with `w` aligned to `axis`
+/// (exact identity `([1,0,0], [0,1,0], [0,0,1])` when `axis == [0, 0, 1]`).
+fn mag2d_ortho_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let norm_or = |a: [f64; 3], fb: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        if l > 1e-12 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else { fb }
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let w = norm_or(axis, [0.0, 0.0, 1.0]);
+    if w[0].abs() < 0.9 {
+        let v = norm_or(cross(w, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        let u = cross(v, w);
+        (u, v, w)
+    } else {
+        let u = norm_or(cross([0.0, 1.0, 0.0], w), [0.0, 0.0, -1.0]);
+        let v = cross(w, u);
+        (u, v, w)
+    }
+}
+
+/// Builds a VTK unstructured triangle grid for one 2D planar or 2D axisymmetric magnetic domain frame.
+///
+/// # Rotating / translating mesh transform (SI units)
+/// For planar domains (`!axisymmetric`), moving rotor / mover nodes $(x, y)$ [m] undergo rigid
+/// rotation by $\theta = \text{rotor\_angle}$ [rad] followed by translation $s = \text{translation}$ [m]
+/// along unit in-plane direction $\hat{\mathbf{m}}$:
+/// $$x' = x\cos\theta - y\sin\theta + s\,m_x, \qquad y' = x\sin\theta + y\cos\theta + s\,m_y$$
+/// and project into 3D world space via the domain origin $\mathbf{o}$ and orthonormal basis $(\mathbf{u}, \mathbf{v}, \mathbf{w})$
+/// ($\mathbf{w} \parallel \text{axis}$):
+/// $$\mathbf{p}_{3\text{D}} = \mathbf{o} + x'\mathbf{u} + y'\mathbf{v}$$
+/// Element field vectors ($\mathbf{B}$, $\mathbf{B}_{\text{im}}$, $\mathbf{H}$, $\mathbf{H}_{\text{im}}$)
+/// on moving triangles are rotated by the same angle $\theta$ and projected onto $(\mathbf{u}, \mathbf{v})$.
+/// When a single domain mixes stationary and moving elements sharing boundary nodes, shared nodes
+/// are duplicated deterministically across all frames so rotor rotation never distorts stationary
+/// air-gap / stator elements while preserving constant point count for temporal VTKHDF steps.
 fn build_mag2d_vtk(dom: &MagDomainViz, frame_opt: Option<usize>) -> Result<(VtkGrid, f64, String), String> {
     if dom.frames.is_empty() {
         return Err(format!("2D magnetic domain '{}' has no frames", dom.comp));
@@ -1019,33 +1951,144 @@ fn build_mag2d_vtk(dom: &MagDomainViz, frame_opt: Option<usize>) -> Result<(VtkG
     let fi = frame_opt.unwrap_or(dom.frames.len() - 1).min(dom.frames.len() - 1);
     let fr: &MagFrame = &dom.frames[fi];
 
-    let mut grid = VtkGrid { points: dom.nodes.iter().map(|p| [p[0], p[1], 0.0]).collect(), ..Default::default() };
+    let n_orig_pts = dom.nodes.len();
+    let n_cells = dom.tris.len();
+    let any_motion = mag2d_domain_has_motion(dom);
+    let moving_elem: Vec<bool> = (0..n_cells).map(|ei| mag2d_is_moving_elem(dom, ei)).collect();
+
+    // Determine whether any node is shared between stationary and moving elements.
+    let mut touched_stat = vec![false; n_orig_pts];
+    let mut touched_mov = vec![false; n_orig_pts];
+    for (ei, tri) in dom.tris.iter().enumerate() {
+        for &v in tri {
+            let vi = v as usize;
+            if vi < n_orig_pts {
+                if moving_elem[ei] {
+                    touched_mov[vi] = true;
+                } else {
+                    touched_stat[vi] = true;
+                }
+            }
+        }
+    }
+
+    // Map (orig_node, is_moving) -> output point index.
+    // Pure rotor sub-domains (touched_stat all false) and pure stationary domains keep exact 1:1 indexing.
+    let mut mov_dup_idx: Vec<Option<usize>> = vec![None; n_orig_pts];
+    let mut out_src_node: Vec<(usize, bool)> = Vec::with_capacity(n_orig_pts);
+    for vi in 0..n_orig_pts {
+        let is_pure_mov = touched_mov[vi] && !touched_stat[vi];
+        out_src_node.push((vi, is_pure_mov));
+    }
+    if any_motion {
+        for vi in 0..n_orig_pts {
+            if touched_mov[vi] && touched_stat[vi] {
+                let dup = out_src_node.len();
+                out_src_node.push((vi, true));
+                mov_dup_idx[vi] = Some(dup);
+            }
+        }
+    }
+
+    let (u, v, w) = mag2d_ortho_basis(dom.axis);
+    let origin = dom.origin;
+    let mdir = mag2d_motion_dir(dom);
+    let ang = fr.rotor_angle;
+    let tr = fr.translation;
+    let (sn, cs) = ang.sin_cos();
+    let non_default_frame = dom.origin != [0.0, 0.0, 0.0] || dom.axis != [0.0, 0.0, 1.0];
+
+    let map_pt = |p: [f32; 2], moving: bool| -> [f32; 3] {
+        let (x0, y0) = (p[0] as f64, p[1] as f64);
+        if dom.axisymmetric {
+            let (r, z) = if moving && tr.abs() > 1e-12 {
+                (x0 + tr * mdir[0], y0 + tr * mdir[1])
+            } else {
+                (x0, y0)
+            };
+            if non_default_frame {
+                [
+                    (origin[0] + r * u[0] + z * w[0]) as f32,
+                    (origin[1] + r * u[1] + z * w[1]) as f32,
+                    (origin[2] + r * u[2] + z * w[2]) as f32,
+                ]
+            } else {
+                [r as f32, z as f32, 0.0]
+            }
+        } else {
+            let (x2, y2) = if moving && (ang.abs() > 1e-12 || tr.abs() > 1e-12) {
+                let (rx, ry) = if ang.abs() > 1e-12 { (x0 * cs - y0 * sn, x0 * sn + y0 * cs) } else { (x0, y0) };
+                (rx + tr * mdir[0], ry + tr * mdir[1])
+            } else {
+                (x0, y0)
+            };
+            [
+                (origin[0] + x2 * u[0] + y2 * v[0]) as f32,
+                (origin[1] + x2 * u[1] + y2 * v[1]) as f32,
+                (origin[2] + x2 * u[2] + y2 * v[2]) as f32,
+            ]
+        }
+    };
+
+    let map_vec = |vx0: f32, vy0: f32, moving: bool| -> [f32; 3] {
+        let (x0, y0) = (vx0 as f64, vy0 as f64);
+        if dom.axisymmetric {
+            if non_default_frame {
+                [
+                    (x0 * u[0] + y0 * w[0]) as f32,
+                    (x0 * u[1] + y0 * w[1]) as f32,
+                    (x0 * u[2] + y0 * w[2]) as f32,
+                ]
+            } else {
+                [vx0, vy0, 0.0]
+            }
+        } else {
+            let (vx, vy) = if moving && ang.abs() > 1e-12 {
+                (x0 * cs - y0 * sn, x0 * sn + y0 * cs)
+            } else {
+                (x0, y0)
+            };
+            [
+                (vx * u[0] + vy * v[0]) as f32,
+                (vx * u[1] + vy * v[1]) as f32,
+                (vx * u[2] + vy * v[2]) as f32,
+            ]
+        }
+    };
+
+    let mut grid = VtkGrid {
+        points: out_src_node.iter().map(|&(vi, mov)| map_pt(dom.nodes[vi], mov)).collect(),
+        ..Default::default()
+    };
     let mut offset = 0i32;
-    for tri in &dom.tris {
-        grid.connectivity.push(tri[0] as i32);
-        grid.connectivity.push(tri[1] as i32);
-        grid.connectivity.push(tri[2] as i32);
+    for (ei, tri) in dom.tris.iter().enumerate() {
+        let mov = moving_elem[ei];
+        for &raw_v in tri {
+            let vi = raw_v as usize;
+            let mapped = if mov { mov_dup_idx.get(vi).copied().flatten().unwrap_or(vi) } else { vi };
+            grid.connectivity.push(mapped as i32);
+        }
         offset += 3;
         grid.offsets.push(offset);
         grid.types.push(VTK_TRIANGLE);
     }
     let n_pts = grid.points.len();
-    let n_cells = grid.types.len();
 
     let pot_name = if dom.axisymmetric { "flux_potential_rAphi" } else { "vector_potential_Az" };
-    if fr.potential.len() == n_pts {
-        grid.point_f32.push(VtkArrayF32 { name: pot_name.into(), n_comp: 1, data: fr.potential.clone() });
+    if fr.potential.len() == n_orig_pts {
+        let data: Vec<f32> = out_src_node.iter().map(|&(vi, _)| fr.potential[vi]).collect();
+        grid.point_f32.push(VtkArrayF32 { name: pot_name.into(), n_comp: 1, data });
     }
-    if fr.potential_im.len() == n_pts {
-        grid.point_f32.push(VtkArrayF32 { name: format!("{pot_name}_im"), n_comp: 1, data: fr.potential_im.clone() });
+    if fr.potential_im.len() == n_orig_pts {
+        let data: Vec<f32> = out_src_node.iter().map(|&(vi, _)| fr.potential_im[vi]).collect();
+        grid.point_f32.push(VtkArrayF32 { name: format!("{pot_name}_im"), n_comp: 1, data });
     }
     if fr.bx.len() == n_cells && fr.by.len() == n_cells {
         let mut bvec = Vec::with_capacity(n_cells * 3);
         let mut bmag = Vec::with_capacity(n_cells);
         for i in 0..n_cells {
-            bvec.push(fr.bx[i]);
-            bvec.push(fr.by[i]);
-            bvec.push(0.0);
+            let mv = map_vec(fr.bx[i], fr.by[i], moving_elem[i]);
+            bvec.extend_from_slice(&mv);
             bmag.push(fr.bx[i].hypot(fr.by[i]));
         }
         grid.cell_f32.push(VtkArrayF32 { name: "B_T".into(), n_comp: 3, data: bvec });
@@ -1055,20 +2098,36 @@ fn build_mag2d_vtk(dom: &MagDomainViz, frame_opt: Option<usize>) -> Result<(VtkG
     if fr.bx_im.len() == n_cells && fr.by_im.len() == n_cells {
         let mut bvec = Vec::with_capacity(n_cells * 3);
         for i in 0..n_cells {
-            bvec.push(fr.bx_im[i]);
-            bvec.push(fr.by_im[i]);
-            bvec.push(0.0);
+            let mv = map_vec(fr.bx_im[i], fr.by_im[i], moving_elem[i]);
+            bvec.extend_from_slice(&mv);
         }
         grid.cell_f32.push(VtkArrayF32 { name: "B_im_T".into(), n_comp: 3, data: bvec });
     }
+    let has_h_im = fr.hx_im.len() == n_cells && fr.hy_im.len() == n_cells;
     if fr.hx.len() == n_cells && fr.hy.len() == n_cells {
         let mut hvec = Vec::with_capacity(n_cells * 3);
+        let mut hmag = Vec::with_capacity(n_cells);
         for i in 0..n_cells {
-            hvec.push(fr.hx[i]);
-            hvec.push(fr.hy[i]);
-            hvec.push(0.0);
+            let mv = map_vec(fr.hx[i], fr.hy[i], moving_elem[i]);
+            hvec.extend_from_slice(&mv);
+            let m = if has_h_im {
+                (fr.hx[i] * fr.hx[i] + fr.hx_im[i] * fr.hx_im[i] + fr.hy[i] * fr.hy[i] + fr.hy_im[i] * fr.hy_im[i])
+                    .sqrt()
+            } else {
+                fr.hx[i].hypot(fr.hy[i])
+            };
+            hmag.push(m);
         }
         grid.cell_f32.push(VtkArrayF32 { name: "H_Am".into(), n_comp: 3, data: hvec });
+        grid.cell_f32.push(VtkArrayF32 { name: "H_mag_Am".into(), n_comp: 1, data: hmag });
+    }
+    if has_h_im {
+        let mut hvec = Vec::with_capacity(n_cells * 3);
+        for i in 0..n_cells {
+            let mv = map_vec(fr.hx_im[i], fr.hy_im[i], moving_elem[i]);
+            hvec.extend_from_slice(&mv);
+        }
+        grid.cell_f32.push(VtkArrayF32 { name: "H_im_Am".into(), n_comp: 3, data: hvec });
     }
     if fr.j_mag.len() == n_cells {
         grid.cell_f32.push(VtkArrayF32 { name: "J_mag_Am2".into(), n_comp: 1, data: fr.j_mag.clone() });
@@ -1412,70 +2471,775 @@ fn build_field_result_vtk(fld: &FieldResult, freq_opt: Option<usize>) -> Result<
     Ok((grid, freq, note))
 }
 
-pub(crate) fn resolve_vtk_source(res: &CaseResult, opts: &VtkOptions) -> Result<VtkSource, String> {
-    if opts.source != VtkSource::Auto {
-        return Ok(opts.source);
+// --------------------------------------------------------------------------- H8: Particles, Nozzle, Harmonics VTK builders
+
+fn has_cfd_particles(res: &CaseResult, domain: &Option<String>) -> bool {
+    res.cfd.as_ref().is_some_and(|c| {
+        c.domains.iter().any(|d| {
+            d.frames.iter().any(|fr| !fr.particles.is_empty())
+                && (domain_matches(domain, &d.comp)
+                    || d.part_sets.iter().any(|ps| domain_matches(domain, &ps.comp)))
+        })
+    })
+}
+
+fn has_snapshot_particles(res: &CaseResult, domain: &Option<String>) -> bool {
+    let n = res.frame_count();
+    if n == 0 {
+        return false;
     }
-    if has_fe_meshes(res, &opts.domain) {
-        return Ok(VtkSource::Fe);
+    let has_vis = res.visuals.iter().any(|v| match v {
+        Visual::Particles { name, .. } => domain_matches(domain, name),
+        _ => false,
+    });
+    if !has_vis && domain.is_some() {
+        return false;
+    }
+    let check_frame = |fi: usize| {
+        res.frame_at(fi).is_some_and(|s| s.particles.iter().any(|cloud| !cloud.is_empty()))
+    };
+    check_frame(n - 1) || (n > 1 && check_frame(0))
+}
+
+fn has_particles(res: &CaseResult, domain: &Option<String>) -> bool {
+    has_cfd_particles(res, domain) || has_snapshot_particles(res, domain)
+}
+
+fn particles_frame_count(res: &CaseResult, domain: &Option<String>) -> usize {
+    if let Some(cfd) = &res.cfd {
+        if let Some(d) = cfd.domains.iter().find(|d| {
+            d.frames.iter().any(|fr| !fr.particles.is_empty())
+                && (domain_matches(domain, &d.comp) || d.part_sets.iter().any(|ps| domain_matches(domain, &ps.comp)))
+        }) {
+            return d.frames.len();
+        }
+    }
+    if has_snapshot_particles(res, domain) { res.frame_count() } else { 0 }
+}
+
+/// Builds a `VTK_VERTEX` (cell type 1) unstructured grid for Lagrangian particles from either
+/// CFD/SPH `DomainViz::frames[fi].particles` or Chrono `Snapshot::particles`.
+fn build_particles_vtk(
+    res: &CaseResult,
+    frame_opt: Option<usize>,
+    domain: &Option<String>,
+) -> Result<(VtkGrid, f64, String), String> {
+    // 1. Prefer CFD/SPH particle sets (which carry velocity, pressure, temperature, radius, splash).
+    if let Some(cfd) = &res.cfd
+        && let Some(dom) = cfd.domains.iter().find(|d| {
+            d.frames.iter().any(|fr| !fr.particles.is_empty())
+                && (domain_matches(domain, &d.comp) || d.part_sets.iter().any(|ps| domain_matches(domain, &ps.comp)))
+        })
+    {
+        let n_frames = dom.frames.len();
+        let fi = frame_opt.unwrap_or(n_frames - 1).min(n_frames - 1);
+        let fr = &dom.frames[fi];
+        let mut grid = VtkGrid::default();
+        let mut vel_all: Vec<f32> = Vec::new();
+        let mut spd_all: Vec<f32> = Vec::new();
+        let mut temp_all: Vec<f32> = Vec::new();
+        let mut pres_all: Vec<f32> = Vec::new();
+        let mut splash_all: Vec<f32> = Vec::new();
+        let mut radius_all: Vec<f32> = Vec::new();
+        let mut set_id_all: Vec<i32> = Vec::new();
+
+        let has_vel = fr.particles.iter().any(|pf| pf.vel.len() == pf.pos.len() && !pf.pos.is_empty());
+        let has_temp = fr.particles.iter().any(|pf| pf.temp.len() == pf.pos.len() && !pf.pos.is_empty());
+        let has_pres = fr.particles.iter().any(|pf| pf.pressure.len() == pf.pos.len() && !pf.pos.is_empty());
+        let has_splash = fr.particles.iter().any(|pf| pf.splash.len() == pf.pos.len() && !pf.pos.is_empty());
+
+        for pf in &fr.particles {
+            let ps_meta = dom.part_sets.iter().find(|ps| ps.id == pf.set_id);
+            if !domain_matches(domain, &dom.comp) && !ps_meta.is_some_and(|ps| domain_matches(domain, &ps.comp)) {
+                continue;
+            }
+            let rad = if pf.eff_dx > 0.0 {
+                0.5 * pf.eff_dx
+            } else {
+                ps_meta.map(|ps| 0.5 * ps.diameter as f32).unwrap_or(0.0)
+            };
+            for (i, &p) in pf.pos.iter().enumerate() {
+                let idx = grid.points.len() as i32;
+                grid.points.push(p);
+                grid.connectivity.push(idx);
+                grid.offsets.push(idx + 1);
+                grid.types.push(VTK_VERTEX);
+                set_id_all.push(pf.set_id as i32);
+                radius_all.push(rad);
+                if has_vel {
+                    let v = pf.vel.get(i).copied().unwrap_or([0.0; 3]);
+                    vel_all.extend_from_slice(&v);
+                    spd_all.push((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                }
+                if has_temp {
+                    temp_all.push(pf.temp.get(i).copied().unwrap_or(f32::NAN));
+                }
+                if has_pres {
+                    pres_all.push(pf.pressure.get(i).copied().unwrap_or(f32::NAN));
+                }
+                if has_splash {
+                    splash_all.push(pf.splash.get(i).copied().unwrap_or(0.0));
+                }
+            }
+        }
+        if grid.points.is_empty() {
+            return Err(format!("CFD/SPH domain '{}' frame {fi} contains 0 active particles", dom.comp));
+        }
+        if has_vel {
+            grid.point_f32.push(VtkArrayF32 { name: "velocity_ms".into(), n_comp: 3, data: vel_all });
+            grid.point_f32.push(VtkArrayF32 { name: "speed_ms".into(), n_comp: 1, data: spd_all });
+        }
+        if has_temp {
+            grid.point_f32.push(VtkArrayF32 { name: "temperature_K".into(), n_comp: 1, data: temp_all });
+        }
+        if has_pres {
+            grid.point_f32.push(VtkArrayF32 { name: "pressure_Pa".into(), n_comp: 1, data: pres_all });
+        }
+        if has_splash {
+            grid.point_f32.push(VtkArrayF32 { name: "splash".into(), n_comp: 1, data: splash_all });
+        }
+        grid.point_f32.push(VtkArrayF32 { name: "radius_m".into(), n_comp: 1, data: radius_all });
+        grid.point_i32.push(VtkArrayI32 { name: "set_id".into(), n_comp: 1, data: set_id_all });
+
+        let note = format!(
+            "particles '{}' ({} pts, frame {}/{}, t = {} s)",
+            dom.comp,
+            grid.points.len(),
+            fi,
+            n_frames,
+            crate::model::fmt_num(fr.t)
+        );
+        return Ok((grid, fr.t, note));
+    }
+
+    // 2. Fallback: Chrono Snapshot::particles clouds.
+    let n_frames = res.frame_count();
+    if n_frames == 0 {
+        return Err("no particle frames stored in this case result".into());
+    }
+    let fi = frame_opt.unwrap_or(n_frames - 1).min(n_frames - 1);
+    let snap = res.frame_at(fi).ok_or_else(|| format!("frame {fi} unavailable"))?;
+    let prev_snap = (fi > 0).then(|| res.frame_at(fi - 1)).flatten();
+
+    let mut cloud_meta: HashMap<usize, (String, f32)> = HashMap::new();
+    for v in &res.visuals {
+        if let Visual::Particles { cloud, radius, name, .. } = v {
+            cloud_meta.insert(*cloud, (name.clone(), *radius as f32));
+        }
+    }
+
+    let mut grid = VtkGrid::default();
+    let mut vel_all: Vec<f32> = Vec::new();
+    let mut spd_all: Vec<f32> = Vec::new();
+    let mut radius_all: Vec<f32> = Vec::new();
+    let mut cloud_id_all: Vec<i32> = Vec::new();
+    let dt = prev_snap.as_deref().map(|p| snap.t - p.t).filter(|&d| d.is_finite() && d > 1e-12);
+
+    for (ci, pts) in snap.particles.iter().enumerate() {
+        let cname = cloud_meta.get(&ci).map(|(n, _)| n.as_str()).unwrap_or("particles");
+        if !domain_matches(domain, cname) {
+            continue;
+        }
+        let rad = cloud_meta.get(&ci).map(|(_, r)| *r).unwrap_or(0.0);
+        let prev_pts = prev_snap.as_deref().and_then(|ps| ps.particles.get(ci)).filter(|pp| pp.len() == pts.len());
+        for (i, &p) in pts.iter().enumerate() {
+            let idx = grid.points.len() as i32;
+            grid.points.push(p);
+            grid.connectivity.push(idx);
+            grid.offsets.push(idx + 1);
+            grid.types.push(VTK_VERTEX);
+            radius_all.push(rad);
+            cloud_id_all.push(ci as i32);
+            let v = if let (Some(dt_s), Some(pp)) = (dt, prev_pts) {
+                let p0 = pp[i];
+                let inv = (1.0 / dt_s) as f32;
+                [(p[0] - p0[0]) * inv, (p[1] - p0[1]) * inv, (p[2] - p0[2]) * inv]
+            } else {
+                [0.0; 3]
+            };
+            vel_all.extend_from_slice(&v);
+            spd_all.push((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+        }
+    }
+    if grid.points.is_empty() {
+        return Err(format!("snapshot frame {fi} contains 0 matching particles"));
+    }
+    grid.point_f32.push(VtkArrayF32 { name: "velocity_ms".into(), n_comp: 3, data: vel_all });
+    grid.point_f32.push(VtkArrayF32 { name: "speed_ms".into(), n_comp: 1, data: spd_all });
+    grid.point_f32.push(VtkArrayF32 { name: "radius_m".into(), n_comp: 1, data: radius_all });
+    grid.point_i32.push(VtkArrayI32 { name: "cloud_id".into(), n_comp: 1, data: cloud_id_all });
+
+    let note = format!(
+        "particles ({} pts, frame {}/{}, t = {} s)",
+        grid.points.len(),
+        fi,
+        n_frames,
+        crate::model::fmt_num(snap.t)
+    );
+    Ok((grid, snap.t, note))
+}
+
+fn nozzle_usable(nf: &crate::gas::nozzle_fv::FieldViz) -> bool {
+    let ni_tot = nf.ni + nf.ni_ext;
+    let nj_tot = nf.nj + nf.nj_ext;
+    nf.ni > 0
+        && nf.nj > 0
+        && !nf.frames.is_empty()
+        && !nf.fields.is_empty()
+        && nf.x.len() >= ni_tot + 1
+        && nf.r_wall.len() >= ni_tot + 1
+        && nf.eta.len() >= nj_tot + 1
+        && nf.nth.len() >= nj_tot
+}
+
+/// Builds a VTK unstructured grid (`VTK_QUAD` for 2D axisymmetric, `VTK_HEXAHEDRON` / `VTK_WEDGE`
+/// for 3D) from a finite-volume rocket nozzle [`crate::gas::nozzle_fv::FieldViz`].
+fn build_nozzle_vtk(
+    nf: &crate::gas::nozzle_fv::FieldViz,
+    frame_opt: Option<usize>,
+) -> Result<(VtkGrid, f64, String), String> {
+    if !nozzle_usable(nf) {
+        return Err(format!("nozzle field '{}' has incomplete grid or no frames", nf.comp));
+    }
+    let fi = frame_opt.unwrap_or(nf.frames.len() - 1).min(nf.frames.len() - 1);
+    let fr = &nf.frames[fi];
+
+    let norm3 = |a: [f64; 3], fb: [f64; 3]| -> [f64; 3] {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        if l > 1e-12 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else { fb }
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+
+    let ax = norm3([nf.axis[0] as f64, nf.axis[1] as f64, nf.axis[2] as f64], [1.0, 0.0, 0.0]);
+    let ref_raw = [nf.ref_dir[0] as f64, nf.ref_dir[1] as f64, nf.ref_dir[2] as f64];
+    let d_ar = dot3(ref_raw, ax);
+    let ey_cand = [ref_raw[0] - d_ar * ax[0], ref_raw[1] - d_ar * ax[1], ref_raw[2] - d_ar * ax[2]];
+    let ey_fb = if ax[1].abs() < 0.9 {
+        norm3(cross3([0.0, 1.0, 0.0], ax), [0.0, 1.0, 0.0])
+    } else {
+        norm3(cross3([0.0, 0.0, 1.0], ax), [0.0, 0.0, 1.0])
+    };
+    let ey = norm3(ey_cand, ey_fb);
+    let ez = norm3(cross3(ax, ey), [0.0, 0.0, 1.0]);
+    let tp = [nf.throat_pos[0] as f64, nf.throat_pos[1] as f64, nf.throat_pos[2] as f64];
+
+    let pt_cyl = |i: usize, r: f64, theta: f64| -> [f32; 3] {
+        let s = (nf.x[i] - nf.x_throat) as f64;
+        let (st, ct) = theta.sin_cos();
+        let ry = r * ct;
+        let rz = r * st;
+        [
+            (tp[0] + s * ax[0] + ry * ey[0] + rz * ez[0]) as f32,
+            (tp[1] + s * ax[1] + ry * ey[1] + rz * ez[1]) as f32,
+            (tp[2] + s * ax[2] + ry * ey[2] + rz * ez[2]) as f32,
+        ]
+    };
+
+    let ni_tot = nf.ni + nf.ni_ext;
+    let nj_tot = nf.nj + nf.nj_ext;
+    let mut grid = VtkGrid::default();
+    let mut offset = 0i32;
+
+    if !nf.dim3 {
+        // 2D axisymmetric meridional quad mesh (i in 0..=ni_tot, j in 0..=nj_tot)
+        let stride_j = nj_tot + 1;
+        grid.points.reserve((ni_tot + 1) * stride_j);
+        for i in 0..=ni_tot {
+            for j in 0..=nj_tot {
+                let r = (nf.eta[j] * nf.r_wall[i]) as f64;
+                grid.points.push(pt_cyl(i, r, 0.0));
+            }
+        }
+        let pid = |i: usize, j: usize| -> i32 { (i * stride_j + j) as i32 };
+        for i in 0..ni_tot {
+            let nj_slab = if i < nf.ni { nf.nj } else { nj_tot };
+            for j in 0..nj_slab {
+                let n_k = nf.nth[j].max(1);
+                for _k in 0..n_k {
+                    grid.connectivity.extend_from_slice(&[
+                        pid(i, j),
+                        pid(i + 1, j),
+                        pid(i + 1, j + 1),
+                        pid(i, j + 1),
+                    ]);
+                    offset += 4;
+                    grid.offsets.push(offset);
+                    grid.types.push(VTK_QUAD);
+                }
+            }
+        }
+    } else {
+        // 3D nozzle mesh: VTK_WEDGE along the axis (eta[j] == 0) and VTK_HEXAHEDRON for radial shells.
+        let mut add_pt = |p: [f32; 3]| -> i32 {
+            let id = grid.points.len() as i32;
+            grid.points.push(p);
+            id
+        };
+        for i in 0..ni_tot {
+            let nj_slab = if i < nf.ni { nf.nj } else { nj_tot };
+            for j in 0..nj_slab {
+                let n_k = nf.nth[j].max(1);
+                let r0_in = (nf.eta[j] * nf.r_wall[i]) as f64;
+                let r1_in = (nf.eta[j] * nf.r_wall[i + 1]) as f64;
+                let r0_out = (nf.eta[j + 1] * nf.r_wall[i]) as f64;
+                let r1_out = (nf.eta[j + 1] * nf.r_wall[i + 1]) as f64;
+                let on_axis = r0_in.abs() < 1e-12 && r1_in.abs() < 1e-12;
+                for k in 0..n_k {
+                    let th0 = std::f64::consts::TAU * (k as f64) / (n_k as f64);
+                    let th1 = std::f64::consts::TAU * ((k + 1) as f64) / (n_k as f64);
+                    if on_axis {
+                        // VTK_WEDGE (6 nodes): triangle at i (axis, out@th0, out@th1), triangle at i+1
+                        let a0 = add_pt(pt_cyl(i, 0.0, 0.0));
+                        let b0 = add_pt(pt_cyl(i, r0_out, th0));
+                        let c0 = add_pt(pt_cyl(i, r0_out, th1));
+                        let a1 = add_pt(pt_cyl(i + 1, 0.0, 0.0));
+                        let b1 = add_pt(pt_cyl(i + 1, r1_out, th0));
+                        let c1 = add_pt(pt_cyl(i + 1, r1_out, th1));
+                        grid.connectivity.extend_from_slice(&[a0, b0, c0, a1, b1, c1]);
+                        offset += 6;
+                        grid.offsets.push(offset);
+                        grid.types.push(VTK_WEDGE);
+                    } else {
+                        let p0 = add_pt(pt_cyl(i, r0_in, th0));
+                        let p1 = add_pt(pt_cyl(i + 1, r1_in, th0));
+                        let p2 = add_pt(pt_cyl(i + 1, r1_out, th0));
+                        let p3 = add_pt(pt_cyl(i, r0_out, th0));
+                        let p4 = add_pt(pt_cyl(i, r0_in, th1));
+                        let p5 = add_pt(pt_cyl(i + 1, r1_in, th1));
+                        let p6 = add_pt(pt_cyl(i + 1, r1_out, th1));
+                        let p7 = add_pt(pt_cyl(i, r0_out, th1));
+                        grid.connectivity.extend_from_slice(&[p0, p1, p2, p3, p4, p5, p6, p7]);
+                        offset += 8;
+                        grid.offsets.push(offset);
+                        grid.types.push(VTK_HEXAHEDRON);
+                    }
+                }
+            }
+        }
+    }
+
+    let n_cells = grid.types.len();
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut vx_opt: Option<Vec<f32>> = None;
+    let mut vy_opt: Option<Vec<f32>> = None;
+    let mut vz_opt: Option<Vec<f32>> = None;
+
+    for (k, meta) in nf.fields.iter().enumerate() {
+        let Some(qf) = fr.v.get(k) else { continue };
+        let vals = qf.decode();
+        if vals.len() != n_cells {
+            continue;
+        }
+        let lname = meta.name.to_ascii_lowercase();
+        if lname.contains("axial velocity") || lname == "ux" {
+            vx_opt = Some(vals.clone());
+        } else if lname.contains("velocity y") || lname == "uy" || lname.contains("radial velocity") {
+            vy_opt = Some(vals.clone());
+        } else if lname.contains("velocity z") || lname == "uz" {
+            vz_opt = Some(vals.clone());
+        }
+        let mut fname = sanitize_vtk_name(&meta.name);
+        if !used_names.insert(fname.clone()) {
+            fname = format!("{fname}_{k}");
+            used_names.insert(fname.clone());
+        }
+        grid.cell_f32.push(VtkArrayF32 { name: fname, n_comp: 1, data: vals });
+    }
+
+    if let Some(vx) = vx_opt {
+        let mut vel = Vec::with_capacity(n_cells * 3);
+        let mut spd = Vec::with_capacity(n_cells);
+        for i in 0..n_cells {
+            let ux = vx[i] as f64;
+            let uy = vy_opt.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0.0) as f64;
+            let uz = vz_opt.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0.0) as f64;
+            let wv = [
+                (ux * ax[0] + uy * ey[0] + uz * ez[0]) as f32,
+                (ux * ax[1] + uy * ey[1] + uz * ez[1]) as f32,
+                (ux * ax[2] + uy * ey[2] + uz * ez[2]) as f32,
+            ];
+            vel.extend_from_slice(&wv);
+            spd.push((ux * ux + uy * uy + uz * uz).sqrt() as f32);
+        }
+        grid.cell_f32.push(VtkArrayF32 { name: "velocity_ms".into(), n_comp: 3, data: vel });
+        grid.cell_f32.push(VtkArrayF32 { name: "speed_ms".into(), n_comp: 1, data: spd });
+    }
+
+    let dim_lbl = if nf.dim3 { "3D" } else { "2D axisymmetric" };
+    let note = format!(
+        "{dim_lbl} nozzle '{}' ({} pts, {} cells, frame {}/{}, t = {} s)",
+        nf.comp,
+        grid.points.len(),
+        n_cells,
+        fi,
+        nf.frames.len(),
+        crate::model::fmt_num(fr.t)
+    );
+    Ok((grid, fr.t, note))
+}
+
+fn has_harmonics(res: &CaseResult, domain: &Option<String>) -> bool {
+    !res.harmonics.is_empty()
+        && res.frame_count() > 0
+        && (res.visuals.iter().any(|v| match v {
+            Visual::Mesh { comp, nodes, tris, lines, name, .. } => {
+                let has_vol = res.fe_volumes.iter().any(|fv| {
+                    !fv.nodes.is_empty()
+                        && !fv.vtk_types.is_empty()
+                        && ((fv.comp == *comp && *comp != 0) || (!name.is_empty() && fv.name == *name))
+                });
+                !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty() || has_vol) && domain_matches(domain, name)
+            }
+            _ => false,
+        }) || res
+            .fe_volumes
+            .iter()
+            .any(|fv| !fv.nodes.is_empty() && !fv.vtk_types.is_empty() && domain_matches(domain, &fv.name)))
+}
+
+/// Builds a VTK unstructured grid for one frequency step of [`CaseResult::harmonics`] on the
+/// reference FE mesh, exporting complex displacement vectors (`displacement_re`, `displacement_im`,
+/// `displacement_amp`, `displacement_mag`, `displacement_phase_deg`), complex temperature / scalar
+/// field, and complex elemental von Mises stress when present.
+fn build_harmonics_vtk(
+    res: &CaseResult,
+    freq_opt: Option<usize>,
+    domain: &Option<String>,
+) -> Result<(VtkGrid, f64, String), String> {
+    if res.harmonics.is_empty() {
+        return Err("no frequency-response harmonic shapes stored in this case result".into());
+    }
+    let fi = freq_opt.unwrap_or(0).min(res.harmonics.len() - 1);
+    let h = &res.harmonics[fi];
+    let ref_snap_ref = res.frame_at(0).ok_or_else(|| "reference frame 0 unavailable for harmonics export".to_string())?;
+    let ref_snap: &Snapshot = &ref_snap_ref;
+
+    struct HarmPart<'a> {
+        src: NodeSrc,
+        nodes: &'a [i32],
+        tris: &'a [[u32; 3]],
+        tri_elem: &'a [u32],
+        lines: &'a [[u32; 2]],
+        volume: Option<VtkVolumeMesh>,
+        stress: Option<usize>,
+        scalar: bool,
+    }
+
+    let mut used_vols = vec![false; res.fe_volumes.len()];
+    let mut parts: Vec<HarmPart<'_>> = Vec::new();
+    for v in &res.visuals {
+        if let Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, name, stress, scalar, .. } = v
+            && domain_matches(domain, name)
+        {
+            if let Some(vi) = find_matching_fe_volume(&res.fe_volumes, &used_vols, *comp, name) {
+                used_vols[vi] = true;
+                let fv = &res.fe_volumes[vi];
+                parts.push(HarmPart {
+                    src: fv.src,
+                    nodes: fv.nodes.as_slice(),
+                    tris: tris.as_slice(),
+                    tri_elem: tri_elem.as_slice(),
+                    lines: lines.as_slice(),
+                    volume: Some(VtkVolumeMesh::from_fe_volume(fv)),
+                    stress: *stress,
+                    scalar: *scalar,
+                });
+            } else if !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty()) {
+                parts.push(HarmPart {
+                    src: *src,
+                    nodes: nodes.as_slice(),
+                    tris: tris.as_slice(),
+                    tri_elem: tri_elem.as_slice(),
+                    lines: lines.as_slice(),
+                    volume: None,
+                    stress: *stress,
+                    scalar: *scalar,
+                });
+            }
+        }
+    }
+    for (vi, fv) in res.fe_volumes.iter().enumerate() {
+        if !used_vols[vi] && !fv.nodes.is_empty() && !fv.vtk_types.is_empty() && domain_matches(domain, &fv.name) {
+            parts.push(HarmPart {
+                src: fv.src,
+                nodes: fv.nodes.as_slice(),
+                tris: &[],
+                tri_elem: &[],
+                lines: &[],
+                volume: Some(VtkVolumeMesh::from_fe_volume(fv)),
+                stress: None,
+                scalar: false,
+            });
+        }
+    }
+    if parts.is_empty() {
+        return Err("no matching FE mesh visuals for harmonic shape export".into());
+    }
+
+    let has_temp = parts.iter().any(|p| matches!(p.src, NodeSrc::Mp(m) if h.mp.get(m).is_some_and(|v| !v.is_empty())));
+    let has_scalar = !h.field.is_empty() && parts.iter().any(|p| matches!(p.src, NodeSrc::Global) && p.scalar);
+    let has_stress = parts.iter().any(|p| p.stress.is_some_and(|si| h.stress.get(si).is_some_and(|v| !v.is_empty())));
+
+    let mut grid = VtkGrid::default();
+    let mut disp_re: Vec<f32> = Vec::new();
+    let mut disp_im: Vec<f32> = Vec::new();
+    let mut disp_amp: Vec<f32> = Vec::new();
+    let mut disp_mag: Vec<f32> = Vec::new();
+    let mut disp_phase: Vec<f32> = Vec::new();
+    let mut temp_re: Vec<f32> = Vec::new();
+    let mut temp_im: Vec<f32> = Vec::new();
+    let mut temp_amp: Vec<f32> = Vec::new();
+    let mut temp_phase: Vec<f32> = Vec::new();
+    let mut sc_re: Vec<f32> = Vec::new();
+    let mut sc_im: Vec<f32> = Vec::new();
+    let mut sc_amp: Vec<f32> = Vec::new();
+    let mut sc_phase: Vec<f32> = Vec::new();
+    let mut st_re: Vec<f32> = Vec::new();
+    let mut st_im: Vec<f32> = Vec::new();
+    let mut st_amp: Vec<f32> = Vec::new();
+    let mut st_phase: Vec<f32> = Vec::new();
+    let mut part_ids: Vec<i32> = Vec::new();
+    let mut offset = 0i32;
+
+    for (pi, part) in parts.iter().enumerate() {
+        let base_pt = grid.points.len() as i32;
+        for local in 0..part.nodes.len() {
+            let p0 = fe_node_pos(ref_snap, part.src, part.nodes, local);
+            grid.points.push(p0);
+            let id = part.nodes[local].max(0) as usize;
+            let c_disp: [[f32; 2]; 3] = match part.src {
+                NodeSrc::Global => h.nodes.get(id).copied().unwrap_or([[0.0; 2]; 3]),
+                NodeSrc::Mp(m) => h
+                    .mp
+                    .get(m)
+                    .and_then(|v| v.get(id))
+                    .map(|q| [q[0], q[1], q[2]])
+                    .unwrap_or([[0.0; 2]; 3]),
+            };
+            let mut m2 = 0.0f32;
+            for c in 0..3 {
+                let (re, im) = (c_disp[c][0], c_disp[c][1]);
+                let a = re.hypot(im);
+                disp_re.push(re);
+                disp_im.push(im);
+                disp_amp.push(a);
+                disp_phase.push(im.atan2(re).to_degrees());
+                m2 += re * re + im * im;
+            }
+            disp_mag.push(m2.sqrt());
+
+            if has_temp {
+                let [tr, ti] = match part.src {
+                    NodeSrc::Mp(m) => h.mp.get(m).and_then(|v| v.get(id)).map(|q| q[3]).unwrap_or([0.0, 0.0]),
+                    NodeSrc::Global => [f32::NAN, f32::NAN],
+                };
+                temp_re.push(tr);
+                temp_im.push(ti);
+                temp_amp.push(tr.hypot(ti));
+                temp_phase.push(ti.atan2(tr).to_degrees());
+            }
+            if has_scalar {
+                let [sr, si] = if matches!(part.src, NodeSrc::Global) && part.scalar {
+                    h.field.get(id).copied().unwrap_or([0.0, 0.0])
+                } else {
+                    [f32::NAN, f32::NAN]
+                };
+                sc_re.push(sr);
+                sc_im.push(si);
+                sc_amp.push(sr.hypot(si));
+                sc_phase.push(si.atan2(sr).to_degrees());
+            }
+        }
+
+        let part_stress = part.stress.and_then(|si| h.stress.get(si));
+        let n_local = part.nodes.len() as u32;
+        let mut push_cell = |elem_idx: Option<usize>| {
+            part_ids.push(pi as i32);
+            if has_stress {
+                let [sr, si] = elem_idx.and_then(|ei| part_stress.and_then(|s| s.get(ei).copied())).unwrap_or([0.0, 0.0]);
+                st_re.push(sr);
+                st_im.push(si);
+                st_amp.push(sr.hypot(si));
+                st_phase.push(si.atan2(sr).to_degrees());
+            }
+        };
+
+        if let Some(vol) = &part.volume {
+            for ci in 0..vol.cell_count() {
+                let vtk_ty = vol.vtk_types[ci];
+                let Some(cell_nodes) = vol.cell_conn(ci) else { continue };
+                if let Some(exp) = vtk_cell_node_count(vtk_ty)
+                    && cell_nodes.len() != exp
+                {
+                    continue;
+                }
+                if cell_nodes.iter().any(|&ln| ln >= n_local) {
+                    continue;
+                }
+                for &ln in cell_nodes {
+                    grid.connectivity.push(base_pt + ln as i32);
+                }
+                offset += cell_nodes.len() as i32;
+                grid.offsets.push(offset);
+                grid.types.push(vtk_ty);
+                let ei = vol.elem_ids.get(ci).copied().unwrap_or(ci as u32) as usize;
+                push_cell(Some(ei));
+            }
+        } else if !part.tris.is_empty() {
+            for (ti, tri) in part.tris.iter().enumerate() {
+                if tri[0] >= n_local || tri[1] >= n_local || tri[2] >= n_local {
+                    continue;
+                }
+                grid.connectivity.extend_from_slice(&[
+                    base_pt + tri[0] as i32,
+                    base_pt + tri[1] as i32,
+                    base_pt + tri[2] as i32,
+                ]);
+                offset += 3;
+                grid.offsets.push(offset);
+                grid.types.push(VTK_TRIANGLE);
+                let ei = part.tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
+                push_cell(Some(ei));
+            }
+        } else {
+            for seg in part.lines {
+                if seg[0] >= n_local || seg[1] >= n_local {
+                    continue;
+                }
+                grid.connectivity.extend_from_slice(&[base_pt + seg[0] as i32, base_pt + seg[1] as i32]);
+                offset += 2;
+                grid.offsets.push(offset);
+                grid.types.push(VTK_LINE);
+                push_cell(None);
+            }
+        }
+    }
+
+    grid.point_f32.push(VtkArrayF32 { name: "displacement_re".into(), n_comp: 3, data: disp_re });
+    grid.point_f32.push(VtkArrayF32 { name: "displacement_im".into(), n_comp: 3, data: disp_im });
+    grid.point_f32.push(VtkArrayF32 { name: "displacement_amp".into(), n_comp: 3, data: disp_amp });
+    grid.point_f32.push(VtkArrayF32 { name: "displacement_mag".into(), n_comp: 1, data: disp_mag });
+    grid.point_f32.push(VtkArrayF32 { name: "displacement_phase_deg".into(), n_comp: 3, data: disp_phase });
+    if has_temp {
+        grid.point_f32.push(VtkArrayF32 { name: "temperature_re".into(), n_comp: 1, data: temp_re });
+        grid.point_f32.push(VtkArrayF32 { name: "temperature_im".into(), n_comp: 1, data: temp_im });
+        grid.point_f32.push(VtkArrayF32 { name: "temperature_amp".into(), n_comp: 1, data: temp_amp });
+        grid.point_f32.push(VtkArrayF32 { name: "temperature_phase_deg".into(), n_comp: 1, data: temp_phase });
+    }
+    if has_scalar {
+        let base = if res.field_name.trim().is_empty() { "scalar_field".into() } else { sanitize_vtk_name(&res.field_name) };
+        grid.point_f32.push(VtkArrayF32 { name: format!("{base}_re"), n_comp: 1, data: sc_re });
+        grid.point_f32.push(VtkArrayF32 { name: format!("{base}_im"), n_comp: 1, data: sc_im });
+        grid.point_f32.push(VtkArrayF32 { name: format!("{base}_amp"), n_comp: 1, data: sc_amp });
+        grid.point_f32.push(VtkArrayF32 { name: format!("{base}_phase_deg"), n_comp: 1, data: sc_phase });
+    }
+    if has_stress {
+        grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_re_Pa".into(), n_comp: 1, data: st_re });
+        grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_im_Pa".into(), n_comp: 1, data: st_im });
+        grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_amp_Pa".into(), n_comp: 1, data: st_amp });
+        grid.cell_f32.push(VtkArrayF32 { name: "von_mises_stress_phase_deg".into(), n_comp: 1, data: st_phase });
+    }
+    grid.cell_i32.push(VtkArrayI32 { name: "part_id".into(), n_comp: 1, data: part_ids });
+
+    let note = format!(
+        "harmonic response ({} pts, {} cells, freq {}/{}, f = {} Hz)",
+        grid.points.len(),
+        grid.types.len(),
+        fi,
+        res.harmonics.len(),
+        crate::model::fmt_num(h.freq)
+    );
+    Ok((grid, h.freq, note))
+}
+
+pub(crate) fn resolve_vtk_source_ext(
+    res: &CaseResult,
+    opts: &VtkExtendedOptions,
+) -> Result<VtkExtendedSource, String> {
+    let req = opts.effective_source();
+    if req != VtkExtendedSource::Auto {
+        return Ok(req);
+    }
+    if opts.mode_index.is_some() {
+        return Ok(VtkExtendedSource::Fe);
+    }
+    if has_fe_meshes_mode(res, &opts.vtk.domain, opts.mode_index) {
+        return Ok(VtkExtendedSource::Fe);
     }
     if res
         .mag_3d
         .as_ref()
-        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.domain, &d.comp)))
+        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.vtk.domain, &d.comp)))
     {
-        return Ok(VtkSource::Mag3d);
+        return Ok(VtkExtendedSource::Mag3d);
     }
     if res
         .mag
         .as_ref()
-        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.domain, &d.comp)))
+        .is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.vtk.domain, &d.comp)))
     {
-        return Ok(VtkSource::Mag2d);
+        return Ok(VtkExtendedSource::Mag2d);
     }
     if res
         .cfd
         .as_ref()
-        .is_some_and(|c| c.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.domain, &d.comp)))
+        .is_some_and(|c| c.domains.iter().any(|d| !d.frames.is_empty() && domain_matches(&opts.vtk.domain, &d.comp)))
     {
-        return Ok(VtkSource::Cfd);
+        return Ok(VtkExtendedSource::Cfd);
     }
     if res.fields.iter().any(|f| {
         !f.values.is_empty()
             && !f.tris.is_empty()
-            && (domain_matches(&opts.domain, &f.comp) || domain_matches(&opts.domain, &f.name))
+            && (domain_matches(&opts.vtk.domain, &f.comp) || domain_matches(&opts.vtk.domain, &f.name))
     }) {
-        return Ok(VtkSource::Field);
+        return Ok(VtkExtendedSource::Field);
     }
-    if res.pde_fields.iter().any(|f| pde_usable(f) && domain_matches(&opts.domain, &f.comp)) {
-        return Ok(VtkSource::Pde);
+    if res.pde_fields.iter().any(|f| pde_usable(f) && domain_matches(&opts.vtk.domain, &f.comp)) {
+        return Ok(VtkExtendedSource::Pde);
     }
-    Err("this case result contains no spatial FE, magnetics, CFD, PDE, or 3D acoustic/harmonic fields to export as VTK"
+    if res.nozzle_fields.iter().any(|f| nozzle_usable(f) && domain_matches(&opts.vtk.domain, &f.comp)) {
+        return Ok(VtkExtendedSource::Nozzle);
+    }
+    if has_harmonics(res, &opts.vtk.domain) {
+        return Ok(VtkExtendedSource::Harmonics);
+    }
+    if has_particles(res, &opts.vtk.domain) {
+        return Ok(VtkExtendedSource::Particles);
+    }
+    Err("this case result contains no spatial FE, magnetics, CFD, PDE, nozzle, harmonic, particle, or 3D acoustic fields to export as VTK"
         .into())
 }
 
-pub(crate) fn vtk_frame_count(res: &CaseResult, src: VtkSource, domain: &Option<String>) -> usize {
+pub(crate) fn vtk_frame_count_ext(
+    res: &CaseResult,
+    src: VtkExtendedSource,
+    domain: &Option<String>,
+    mode_index: Option<usize>,
+) -> usize {
     match src {
-        VtkSource::Fe => fe_frame_count(res),
-        VtkSource::Mag3d => res
+        VtkExtendedSource::Fe => fe_frame_count_mode(res, mode_index),
+        VtkExtendedSource::Mag3d => res
             .mag_3d
             .as_ref()
             .and_then(|m| m.domains.iter().find(|d| !d.frames.is_empty() && domain_matches(domain, &d.comp)))
             .map(|d| d.frames.len())
             .unwrap_or(0),
-        VtkSource::Mag2d => res
+        VtkExtendedSource::Mag2d => res
             .mag
             .as_ref()
             .and_then(|m| m.domains.iter().find(|d| !d.frames.is_empty() && domain_matches(domain, &d.comp)))
             .map(|d| d.frames.len())
             .unwrap_or(0),
-        VtkSource::Cfd => res
+        VtkExtendedSource::Cfd => res
             .cfd
             .as_ref()
             .and_then(|c| c.domains.iter().find(|d| !d.frames.is_empty() && domain_matches(domain, &d.comp)))
             .map(|d| d.frames.len())
             .unwrap_or(0),
-        VtkSource::Field => res
+        VtkExtendedSource::Field => res
             .fields
             .iter()
             .find(|f| {
@@ -1485,25 +3249,36 @@ pub(crate) fn vtk_frame_count(res: &CaseResult, src: VtkSource, domain: &Option<
             })
             .map(|f| f.values.len())
             .unwrap_or(0),
-        VtkSource::Pde => res
+        VtkExtendedSource::Pde => res
             .pde_fields
             .iter()
             .find(|f| pde_usable(f) && domain_matches(domain, &f.comp))
             .map(|f| f.frames.len())
             .unwrap_or(0),
-        VtkSource::Auto => 0,
+        VtkExtendedSource::Particles => particles_frame_count(res, domain),
+        VtkExtendedSource::Nozzle => res
+            .nozzle_fields
+            .iter()
+            .find(|f| nozzle_usable(f) && domain_matches(domain, &f.comp))
+            .map(|f| f.frames.len())
+            .unwrap_or(0),
+        VtkExtendedSource::Harmonics => {
+            if has_harmonics(res, domain) { res.harmonics.len() } else { 0 }
+        }
+        VtkExtendedSource::Auto => 0,
     }
 }
 
-pub(crate) fn build_vtk_grid_for(
+pub(crate) fn build_vtk_grid_ext(
     res: &CaseResult,
-    src: VtkSource,
+    src: VtkExtendedSource,
     frame: Option<usize>,
     domain: &Option<String>,
+    mode_index: Option<usize>,
 ) -> Result<(VtkGrid, f64, String), String> {
     match src {
-        VtkSource::Fe => build_fe_vtk(res, frame, domain),
-        VtkSource::Mag3d => {
+        VtkExtendedSource::Fe => build_fe_vtk_mode(res, frame, domain, mode_index),
+        VtkExtendedSource::Mag3d => {
             let dom = res
                 .mag_3d
                 .as_ref()
@@ -1511,7 +3286,7 @@ pub(crate) fn build_vtk_grid_for(
                 .ok_or_else(|| "no matching 3D magnetic domain in this case result".to_string())?;
             build_mag3d_vtk(dom, frame)
         }
-        VtkSource::Mag2d => {
+        VtkExtendedSource::Mag2d => {
             let dom = res
                 .mag
                 .as_ref()
@@ -1519,7 +3294,7 @@ pub(crate) fn build_vtk_grid_for(
                 .ok_or_else(|| "no matching 2D / axisymmetric magnetic domain in this case result".to_string())?;
             build_mag2d_vtk(dom, frame)
         }
-        VtkSource::Cfd => {
+        VtkExtendedSource::Cfd => {
             let dom = res
                 .cfd
                 .as_ref()
@@ -1527,7 +3302,7 @@ pub(crate) fn build_vtk_grid_for(
                 .ok_or_else(|| "no matching CFD domain in this case result".to_string())?;
             build_cfd_vtk(dom, frame)
         }
-        VtkSource::Field => {
+        VtkExtendedSource::Field => {
             let fld = res
                 .fields
                 .iter()
@@ -1539,7 +3314,7 @@ pub(crate) fn build_vtk_grid_for(
                 .ok_or_else(|| "no matching 3D complex field in this case result".to_string())?;
             build_field_result_vtk(fld, frame)
         }
-        VtkSource::Pde => {
+        VtkExtendedSource::Pde => {
             let fld = res
                 .pde_fields
                 .iter()
@@ -1547,15 +3322,412 @@ pub(crate) fn build_vtk_grid_for(
                 .ok_or_else(|| "no matching 2D PDE field in this case result".to_string())?;
             build_pde_vtk(fld, frame)
         }
-        VtkSource::Auto => unreachable!(),
+        VtkExtendedSource::Particles => build_particles_vtk(res, frame, domain),
+        VtkExtendedSource::Nozzle => {
+            let nf = res
+                .nozzle_fields
+                .iter()
+                .find(|f| nozzle_usable(f) && domain_matches(domain, &f.comp))
+                .ok_or_else(|| "no matching multi-dimensional nozzle field in this case result".to_string())?;
+            build_nozzle_vtk(nf, frame)
+        }
+        VtkExtendedSource::Harmonics => build_harmonics_vtk(res, frame, domain),
+        VtkExtendedSource::Auto => unreachable!(),
+    }
+}
+
+/// Returns explicit warning strings for any spatial sources or sibling domains inside `res` that
+/// were NOT exported by a single-domain export of `chosen_src`.
+pub(crate) fn collect_skipped_vtk_warnings(
+    res: &CaseResult,
+    chosen_src: VtkExtendedSource,
+    domain_filter: &Option<String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mag3d_doms: Vec<&str> = res
+        .mag_3d
+        .as_ref()
+        .map(|m| {
+            m.domains
+                .iter()
+                .filter(|d| !d.frames.is_empty() && domain_matches(domain_filter, &d.comp))
+                .map(|d| d.comp.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mag2d_doms: Vec<&str> = res
+        .mag
+        .as_ref()
+        .map(|m| {
+            m.domains
+                .iter()
+                .filter(|d| !d.frames.is_empty() && domain_matches(domain_filter, &d.comp))
+                .map(|d| d.comp.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cfd_doms: Vec<&str> = res
+        .cfd
+        .as_ref()
+        .map(|c| {
+            c.domains
+                .iter()
+                .filter(|d| !d.frames.is_empty() && domain_matches(domain_filter, &d.comp))
+                .map(|d| d.comp.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let field_doms: Vec<String> = res
+        .fields
+        .iter()
+        .filter(|f| {
+            !f.values.is_empty()
+                && !f.tris.is_empty()
+                && (domain_matches(domain_filter, &f.comp) || domain_matches(domain_filter, &f.name))
+        })
+        .map(|f| format!("{}: {}", f.comp, f.name))
+        .collect();
+    let pde_doms: Vec<&str> = res
+        .pde_fields
+        .iter()
+        .filter(|f| pde_usable(f) && domain_matches(domain_filter, &f.comp))
+        .map(|f| f.comp.as_str())
+        .collect();
+    let nozzle_doms: Vec<&str> = res
+        .nozzle_fields
+        .iter()
+        .filter(|f| nozzle_usable(f) && domain_matches(domain_filter, &f.comp))
+        .map(|f| f.comp.as_str())
+        .collect();
+
+    if chosen_src != VtkExtendedSource::Fe && has_fe_meshes(res, domain_filter) {
+        warnings.push("skipped spatial source 'fe' (use export_vtk_all_domains or --source fe)".into());
+    }
+    if chosen_src != VtkExtendedSource::Mag3d && !mag3d_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'mag3d' ({} domain(s): {}; use export_vtk_all_domains or --source mag3d)",
+            mag3d_doms.len(),
+            mag3d_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Mag3d && mag3d_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional mag3d domain(s): {} (use export_vtk_all_domains or --domain)",
+            mag3d_doms.len() - 1,
+            mag3d_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Mag2d && !mag2d_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'mag2d' ({} domain(s): {}; use export_vtk_all_domains or --source mag2d)",
+            mag2d_doms.len(),
+            mag2d_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Mag2d && mag2d_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional mag2d domain(s): {} (use export_vtk_all_domains or --domain)",
+            mag2d_doms.len() - 1,
+            mag2d_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Cfd && !cfd_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'cfd' ({} domain(s): {}; use export_vtk_all_domains or --source cfd)",
+            cfd_doms.len(),
+            cfd_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Cfd && cfd_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional cfd domain(s): {} (use export_vtk_all_domains or --domain)",
+            cfd_doms.len() - 1,
+            cfd_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Field && !field_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'field' ({} field(s): {}; use export_vtk_all_domains or --source field)",
+            field_doms.len(),
+            field_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Field && field_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional 3D field(s): {} (use export_vtk_all_domains or --domain)",
+            field_doms.len() - 1,
+            field_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Pde && !pde_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'pde' ({} domain(s): {}; use export_vtk_all_domains or --source pde)",
+            pde_doms.len(),
+            pde_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Pde && pde_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional pde domain(s): {} (use export_vtk_all_domains or --domain)",
+            pde_doms.len() - 1,
+            pde_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Nozzle && !nozzle_doms.is_empty() {
+        warnings.push(format!(
+            "skipped spatial source 'nozzle' ({} domain(s): {}; use export_vtk_all_domains or --source nozzle)",
+            nozzle_doms.len(),
+            nozzle_doms.join(", ")
+        ));
+    } else if chosen_src == VtkExtendedSource::Nozzle && nozzle_doms.len() > 1 {
+        warnings.push(format!(
+            "skipped {} additional nozzle domain(s): {} (use export_vtk_all_domains or --domain)",
+            nozzle_doms.len() - 1,
+            nozzle_doms[1..].join(", ")
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Harmonics && has_harmonics(res, domain_filter) {
+        warnings.push(format!(
+            "skipped spatial source 'harmonics' ({} frequency step(s); use export_vtk_all_domains or --source harmonics)",
+            res.harmonics.len()
+        ));
+    }
+    if chosen_src != VtkExtendedSource::Particles && has_particles(res, domain_filter) {
+        warnings.push("skipped spatial source 'particles' (use export_vtk_all_domains or --source particles)".into());
+    }
+    warnings
+}
+
+/// Descriptor for one discrete exportable spatial domain inside a [`CaseResult`], used by
+/// [`export_vtk_all_domains`] and [`crate::hdf5::export_vtkhdf_all_domains`].
+#[derive(Clone, Debug)]
+pub(crate) struct VtkDomainEntry {
+    pub(crate) source: VtkExtendedSource,
+    pub(crate) index: usize,
+    pub(crate) label: String,
+    pub(crate) tag: String,
+    pub(crate) n_frames: usize,
+}
+
+pub(crate) fn enumerate_vtk_domains(res: &CaseResult, domain_filter: &Option<String>) -> Vec<VtkDomainEntry> {
+    let mut out = Vec::new();
+    let mut used_tags: HashSet<String> = HashSet::new();
+    let mut alloc_tag = |raw: &str| -> String {
+        let base = sanitize_vtk_name(raw);
+        if used_tags.insert(base.clone()) {
+            return base;
+        }
+        let mut k = 2usize;
+        loop {
+            let cand = format!("{base}_{k}");
+            if used_tags.insert(cand.clone()) {
+                return cand;
+            }
+            k += 1;
+        }
+    };
+
+    if has_fe_meshes(res, domain_filter) {
+        out.push(VtkDomainEntry {
+            source: VtkExtendedSource::Fe,
+            index: 0,
+            label: "FE mesh".into(),
+            tag: alloc_tag("fe"),
+            n_frames: fe_frame_count(res),
+        });
+    }
+    if let Some(m3) = &res.mag_3d {
+        for (i, d) in m3.domains.iter().enumerate() {
+            if !d.frames.is_empty() && domain_matches(domain_filter, &d.comp) {
+                out.push(VtkDomainEntry {
+                    source: VtkExtendedSource::Mag3d,
+                    index: i,
+                    label: format!("Mag3D: {}", d.comp),
+                    tag: alloc_tag(&format!("mag3d_{}", d.comp)),
+                    n_frames: d.frames.len(),
+                });
+            }
+        }
+    }
+    if let Some(m2) = &res.mag {
+        for (i, d) in m2.domains.iter().enumerate() {
+            if !d.frames.is_empty() && domain_matches(domain_filter, &d.comp) {
+                out.push(VtkDomainEntry {
+                    source: VtkExtendedSource::Mag2d,
+                    index: i,
+                    label: format!("Mag2D: {}", d.comp),
+                    tag: alloc_tag(&format!("mag2d_{}", d.comp)),
+                    n_frames: d.frames.len(),
+                });
+            }
+        }
+    }
+    if let Some(cfd) = &res.cfd {
+        for (i, d) in cfd.domains.iter().enumerate() {
+            if !d.frames.is_empty() && domain_matches(domain_filter, &d.comp) {
+                out.push(VtkDomainEntry {
+                    source: VtkExtendedSource::Cfd,
+                    index: i,
+                    label: format!("CFD: {}", d.comp),
+                    tag: alloc_tag(&format!("cfd_{}", d.comp)),
+                    n_frames: d.frames.len(),
+                });
+            }
+        }
+    }
+    for (i, f) in res.fields.iter().enumerate() {
+        if !f.values.is_empty()
+            && !f.tris.is_empty()
+            && (domain_matches(domain_filter, &f.comp) || domain_matches(domain_filter, &f.name))
+        {
+            out.push(VtkDomainEntry {
+                source: VtkExtendedSource::Field,
+                index: i,
+                label: format!("Field: {}: {}", f.comp, f.name),
+                tag: alloc_tag(&format!("field_{}_{}", f.comp, f.name)),
+                n_frames: f.values.len(),
+            });
+        }
+    }
+    for (i, f) in res.pde_fields.iter().enumerate() {
+        if pde_usable(f) && domain_matches(domain_filter, &f.comp) {
+            out.push(VtkDomainEntry {
+                source: VtkExtendedSource::Pde,
+                index: i,
+                label: format!("PDE: {}", f.comp),
+                tag: alloc_tag(&format!("pde_{}", f.comp)),
+                n_frames: f.frames.len(),
+            });
+        }
+    }
+    for (i, nf) in res.nozzle_fields.iter().enumerate() {
+        if nozzle_usable(nf) && domain_matches(domain_filter, &nf.comp) {
+            out.push(VtkDomainEntry {
+                source: VtkExtendedSource::Nozzle,
+                index: i,
+                label: format!("Nozzle: {}", nf.comp),
+                tag: alloc_tag(&format!("nozzle_{}", nf.comp)),
+                n_frames: nf.frames.len(),
+            });
+        }
+    }
+    if has_harmonics(res, domain_filter) {
+        out.push(VtkDomainEntry {
+            source: VtkExtendedSource::Harmonics,
+            index: 0,
+            label: "Harmonics".into(),
+            tag: alloc_tag("harmonics"),
+            n_frames: res.harmonics.len(),
+        });
+    }
+    if has_particles(res, domain_filter) {
+        out.push(VtkDomainEntry {
+            source: VtkExtendedSource::Particles,
+            index: 0,
+            label: "Particles".into(),
+            tag: alloc_tag("particles"),
+            n_frames: particles_frame_count(res, domain_filter),
+        });
+    }
+    out
+}
+
+pub(crate) fn build_vtk_grid_for_entry(
+    res: &CaseResult,
+    entry: &VtkDomainEntry,
+    frame: Option<usize>,
+    domain_filter: &Option<String>,
+    mode_index: Option<usize>,
+) -> Result<(VtkGrid, f64, String), String> {
+    match entry.source {
+        VtkExtendedSource::Fe => build_fe_vtk_mode(res, frame, domain_filter, mode_index),
+        VtkExtendedSource::Mag3d => {
+            let dom = res
+                .mag_3d
+                .as_ref()
+                .and_then(|m| m.domains.get(entry.index))
+                .ok_or_else(|| format!("Mag3d domain #{} missing", entry.index))?;
+            build_mag3d_vtk(dom, frame)
+        }
+        VtkExtendedSource::Mag2d => {
+            let dom = res
+                .mag
+                .as_ref()
+                .and_then(|m| m.domains.get(entry.index))
+                .ok_or_else(|| format!("Mag2d domain #{} missing", entry.index))?;
+            build_mag2d_vtk(dom, frame)
+        }
+        VtkExtendedSource::Cfd => {
+            let dom = res
+                .cfd
+                .as_ref()
+                .and_then(|c| c.domains.get(entry.index))
+                .ok_or_else(|| format!("CFD domain #{} missing", entry.index))?;
+            build_cfd_vtk(dom, frame)
+        }
+        VtkExtendedSource::Field => {
+            let fld = res.fields.get(entry.index).ok_or_else(|| format!("Field #{} missing", entry.index))?;
+            build_field_result_vtk(fld, frame)
+        }
+        VtkExtendedSource::Pde => {
+            let fld = res.pde_fields.get(entry.index).ok_or_else(|| format!("PDE field #{} missing", entry.index))?;
+            build_pde_vtk(fld, frame)
+        }
+        VtkExtendedSource::Nozzle => {
+            let nf = res.nozzle_fields.get(entry.index).ok_or_else(|| format!("Nozzle #{} missing", entry.index))?;
+            build_nozzle_vtk(nf, frame)
+        }
+        VtkExtendedSource::Harmonics => build_harmonics_vtk(res, frame, domain_filter),
+        VtkExtendedSource::Particles => build_particles_vtk(res, frame, domain_filter),
+        VtkExtendedSource::Auto => unreachable!(),
+    }
+}
+
+/// Returns `true` when `entry` has time-varying point coordinates across frames (deforming FE,
+/// rotating/translating 2D magnetics, or moving particles).
+pub(crate) fn vtk_entry_has_deforming_points(res: &CaseResult, entry: &VtkDomainEntry) -> bool {
+    match entry.source {
+        VtkExtendedSource::Fe | VtkExtendedSource::Particles => true,
+        VtkExtendedSource::Mag2d => res
+            .mag
+            .as_ref()
+            .and_then(|m| m.domains.get(entry.index))
+            .is_some_and(mag2d_domain_has_motion),
+        _ => false,
+    }
+}
+
+pub(crate) fn vtk_source_has_deforming_points(
+    res: &CaseResult,
+    src: VtkExtendedSource,
+    domain: &Option<String>,
+) -> bool {
+    match src {
+        VtkExtendedSource::Fe | VtkExtendedSource::Particles => true,
+        VtkExtendedSource::Mag2d => res
+            .mag
+            .as_ref()
+            .and_then(|m| m.domains.iter().find(|d| !d.frames.is_empty() && domain_matches(domain, &d.comp)))
+            .is_some_and(mag2d_domain_has_motion),
+        _ => false,
     }
 }
 
 /// Renders one frame of a [`CaseResult`]'s spatial fields to a VTK XML UnstructuredGrid (`.vtu`)
 /// string, returning `(xml, description)`.
 pub fn export_vtu_to_string(result: &CaseResult, opts: &VtkOptions) -> Result<(String, String), String> {
-    let src = resolve_vtk_source(result, opts)?;
-    let (grid, _, note) = build_vtk_grid_for(result, src, opts.frame, &opts.domain)?;
+    export_vtu_ext_to_string(result, &VtkExtendedOptions::from_vtk(opts.clone()))
+}
+
+/// Renders one frame of a modal FE shape (`mode_index`, defaulting to `0`) to a `.vtu` XML string.
+pub fn export_vtu_mode_to_string(
+    result: &CaseResult,
+    opts: &VtkOptions,
+    mode_index: Option<usize>,
+) -> Result<(String, String), String> {
+    export_vtu_ext_to_string(result, &VtkExtendedOptions { vtk: opts.clone(), source_ext: None, mode_index })
+}
+
+/// Renders one frame using [`VtkExtendedOptions`] (supporting `mode_index`, `Particles`, `Nozzle`,
+/// and `Harmonics`) to a `.vtu` XML string.
+pub fn export_vtu_ext_to_string(result: &CaseResult, opts: &VtkExtendedOptions) -> Result<(String, String), String> {
+    let src = resolve_vtk_source_ext(result, opts)?;
+    let (grid, _, note) = build_vtk_grid_ext(result, src, opts.vtk.frame, &opts.vtk.domain, opts.mode_index)?;
     let xml = grid.to_vtu_xml()?;
     Ok((xml, note))
 }
@@ -1564,11 +3736,35 @@ pub fn export_vtu_to_string(result: &CaseResult, opts: &VtkOptions) -> Result<(S
 ///
 /// When `opts.all_frames` is `true` and multiple frames exist, writes `<stem>_0000.vtu`,
 /// `<stem>_0001.vtu`, ... alongside a ParaView `.pvd` collection file at `<stem>.pvd` (or `path`
-/// if `path` ends with `.pvd`).
+/// if `path` ends with `.pvd`). Any additional spatial sources or domains in `result` that were
+/// not included in the single-domain export are explicitly reported in [`ExportSummary::warnings`].
 pub fn export_vtk(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
-    let src = resolve_vtk_source(result, opts)?;
-    let n_frames = vtk_frame_count(result, src, &opts.domain);
-    if opts.all_frames && n_frames > 1 {
+    export_vtk_ext(path, result, &VtkExtendedOptions::from_vtk(opts.clone()))
+}
+
+/// Writes a specific modal shape (`mode_index`, defaulting to `0`) to a `.vtu` (or `.pvd` series).
+pub fn export_vtk_mode(
+    path: &Path,
+    result: &CaseResult,
+    opts: &VtkOptions,
+    mode_index: Option<usize>,
+) -> Result<ExportSummary, String> {
+    export_vtk_ext(path, result, &VtkExtendedOptions { vtk: opts.clone(), source_ext: None, mode_index })
+}
+
+/// Writes spatial fields using [`VtkExtendedOptions`] (supporting `mode_index`, `Particles`,
+/// `Nozzle`, and `Harmonics`) to `.vtu` (or `.pvd` series), populating [`ExportSummary::warnings`]
+/// if additional domains or sources exist in `result`.
+pub fn export_vtk_ext(path: &Path, result: &CaseResult, opts: &VtkExtendedOptions) -> Result<ExportSummary, String> {
+    let src = resolve_vtk_source_ext(result, opts)?;
+    let warnings = collect_skipped_vtk_warnings(result, src, &opts.vtk.domain);
+    let warn_suffix = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("; warning: {} skipped source/domain(s)", warnings.len())
+    };
+    let n_frames = vtk_frame_count_ext(result, src, &opts.vtk.domain, opts.mode_index);
+    if opts.vtk.all_frames && n_frames > 1 {
         let dir = path.parent().unwrap_or_else(|| Path::new(""));
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("field");
         let pvd_path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pvd")) {
@@ -1576,51 +3772,266 @@ pub fn export_vtk(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result
         } else {
             dir.join(format!("{stem}.pvd"))
         };
-        let mut pvd = String::new();
-        pvd.push_str("<?xml version=\"1.0\"?>\n");
-        pvd.push_str("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
-        pvd.push_str("  <Collection>\n");
         let mut total_bytes = 0usize;
         let mut extra_files = Vec::with_capacity(n_frames);
+        let mut pvd_w = open_buffered_writer(&pvd_path)?;
+        let pvd_err = |e: std::io::Error| format!("cannot write {}: {e}", pvd_path.display());
+        pvd_w.write_all(b"<?xml version=\"1.0\"?>\n").map_err(&pvd_err)?;
+        pvd_w
+            .write_all(b"<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n")
+            .map_err(&pvd_err)?;
+        pvd_w.write_all(b"  <Collection>\n").map_err(&pvd_err)?;
         for fi in 0..n_frames {
-            let (grid, coord, _) = build_vtk_grid_for(result, src, Some(fi), &opts.domain)?;
-            let xml = grid.to_vtu_xml()?;
+            let (grid, coord, _) = build_vtk_grid_ext(result, src, Some(fi), &opts.vtk.domain, opts.mode_index)?;
             let fname = format!("{stem}_{fi:04}.vtu");
             let fpath = dir.join(&fname);
-            total_bytes += write_text_file(&fpath, &xml)?;
+            total_bytes += grid.write_vtu_file(&fpath)?;
             extra_files.push(fpath);
-            let _ = writeln!(pvd, "    <DataSet timestep=\"{coord:.9e}\" part=\"0\" file=\"{}\"/>", xml_escape(&fname));
+            writeln!(pvd_w, "    <DataSet timestep=\"{coord:.9e}\" part=\"0\" file=\"{}\"/>", xml_escape(&fname))
+                .map_err(&pvd_err)?;
         }
-        pvd.push_str("  </Collection>\n");
-        pvd.push_str("</VTKFile>\n");
-        total_bytes += write_text_file(&pvd_path, &pvd)?;
+        pvd_w.write_all(b"  </Collection>\n").map_err(&pvd_err)?;
+        pvd_w.write_all(b"</VTKFile>\n").map_err(&pvd_err)?;
+        pvd_w.flush().map_err(&pvd_err)?;
+        total_bytes += pvd_w.bytes;
         return Ok(ExportSummary {
             path: pvd_path,
             format: ExportFormat::Vtu,
             bytes: total_bytes,
             records: n_frames,
-            note: format!("ParaView collection ({n_frames} .vtu frames)"),
+            note: format!("ParaView collection ({n_frames} .vtu frames){warn_suffix}"),
             extra_files,
+            warnings,
         });
     }
 
-    let (grid, _, note) = build_vtk_grid_for(result, src, opts.frame, &opts.domain)?;
+    let (grid, _, note) = build_vtk_grid_ext(result, src, opts.vtk.frame, &opts.vtk.domain, opts.mode_index)?;
     let n_cells = grid.types.len();
-    let xml = grid.to_vtu_xml()?;
-    let bytes = write_text_file(path, &xml)?;
+    let bytes = grid.write_vtu_file(path)?;
     Ok(ExportSummary {
         path: path.to_path_buf(),
         format: ExportFormat::Vtu,
         bytes,
         records: n_cells,
-        note,
+        note: format!("{note}{warn_suffix}"),
         extra_files: vec![],
+        warnings,
+    })
+}
+
+/// Exports ALL spatial domains across every physics source inside `result` (FE, 3D/2D magnetics,
+/// CFD, 3D harmonic fields, 2D PDE fields, nozzles, frequency-response shapes, and particles),
+/// writing one `.vtu` file per domain (or per frame when `opts.all_frames` is `true`) alongside a
+/// ParaView MultiBlock (`.vtm`) or Collection (`.pvd`) manifest so nothing is silently omitted.
+pub fn export_vtk_all_domains(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
+    let entries = enumerate_vtk_domains(result, &opts.domain);
+    if entries.is_empty() {
+        return Err("this case result contains no spatial domains to export as VTK".into());
+    }
+
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let want_pvd = opts.all_frames || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pvd"));
+    let manifest_path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtm") || e.eq_ignore_ascii_case("pvd")) {
+        path.to_path_buf()
+    } else if want_pvd {
+        dir.join(format!("{stem}.pvd"))
+    } else {
+        dir.join(format!("{stem}.vtm"))
+    };
+
+    let mut total_bytes = 0usize;
+    let mut total_cells = 0usize;
+    let mut extra_files: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if want_pvd {
+        let mut pvd_w = open_buffered_writer(&manifest_path)?;
+        let pvd_err = |e: std::io::Error| format!("cannot write {}: {e}", manifest_path.display());
+        pvd_w.write_all(b"<?xml version=\"1.0\"?>\n").map_err(&pvd_err)?;
+        pvd_w
+            .write_all(b"<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n")
+            .map_err(&pvd_err)?;
+        pvd_w.write_all(b"  <Collection>\n").map_err(&pvd_err)?;
+        for (part_idx, entry) in entries.iter().enumerate() {
+            let frames: Vec<usize> = if opts.all_frames && entry.n_frames > 1 {
+                (0..entry.n_frames).collect()
+            } else {
+                vec![opts.frame.unwrap_or(entry.n_frames.saturating_sub(1)).min(entry.n_frames.saturating_sub(1))]
+            };
+            for &fi in &frames {
+                match build_vtk_grid_for_entry(result, entry, Some(fi), &opts.domain, None) {
+                    Ok((grid, coord, _)) => {
+                        let fname = if frames.len() > 1 {
+                            format!("{stem}_{}_{fi:04}.vtu", entry.tag)
+                        } else {
+                            format!("{stem}_{}.vtu", entry.tag)
+                        };
+                        let fpath = dir.join(&fname);
+                        total_cells += grid.types.len();
+                        total_bytes += grid.write_vtu_file(&fpath)?;
+                        extra_files.push(fpath);
+                        writeln!(
+                            pvd_w,
+                            "    <DataSet timestep=\"{coord:.9e}\" group=\"{}\" part=\"{part_idx}\" file=\"{}\"/>",
+                            xml_escape(&entry.label),
+                            xml_escape(&fname)
+                        )
+                        .map_err(&pvd_err)?;
+                    }
+                    Err(e) => warnings.push(format!("skipped '{}' frame {fi}: {e}", entry.label)),
+                }
+            }
+        }
+        pvd_w.write_all(b"  </Collection>\n").map_err(&pvd_err)?;
+        pvd_w.write_all(b"</VTKFile>\n").map_err(&pvd_err)?;
+        pvd_w.flush().map_err(&pvd_err)?;
+        total_bytes += pvd_w.bytes;
+    } else {
+        let mut vtm_w = open_buffered_writer(&manifest_path)?;
+        let vtm_err = |e: std::io::Error| format!("cannot write {}: {e}", manifest_path.display());
+        vtm_w.write_all(b"<?xml version=\"1.0\"?>\n").map_err(&vtm_err)?;
+        vtm_w
+            .write_all(b"<VTKFile type=\"vtkMultiBlockDataSet\" version=\"1.0\" byte_order=\"LittleEndian\">\n")
+            .map_err(&vtm_err)?;
+        vtm_w.write_all(b"  <vtkMultiBlockDataSet>\n").map_err(&vtm_err)?;
+        for (block_idx, entry) in entries.iter().enumerate() {
+            match build_vtk_grid_for_entry(result, entry, opts.frame, &opts.domain, None) {
+                Ok((grid, _, _)) => {
+                    let fname = format!("{stem}_{}.vtu", entry.tag);
+                    let fpath = dir.join(&fname);
+                    total_cells += grid.types.len();
+                    total_bytes += grid.write_vtu_file(&fpath)?;
+                    extra_files.push(fpath);
+                    writeln!(
+                        vtm_w,
+                        "    <DataSet index=\"{block_idx}\" name=\"{}\" file=\"{}\"/>",
+                        xml_escape(&entry.label),
+                        xml_escape(&fname)
+                    )
+                    .map_err(&vtm_err)?;
+                }
+                Err(e) => warnings.push(format!("skipped '{}': {e}", entry.label)),
+            }
+        }
+        vtm_w.write_all(b"  </vtkMultiBlockDataSet>\n").map_err(&vtm_err)?;
+        vtm_w.write_all(b"</VTKFile>\n").map_err(&vtm_err)?;
+        vtm_w.flush().map_err(&vtm_err)?;
+        total_bytes += vtm_w.bytes;
+    }
+
+    if extra_files.is_empty() {
+        return Err(format!("all {} spatial domain(s) failed to export: {}", entries.len(), warnings.join("; ")));
+    }
+
+    Ok(ExportSummary {
+        path: manifest_path,
+        format: ExportFormat::Vtu,
+        bytes: total_bytes,
+        records: total_cells,
+        note: format!("all-domains ParaView export ({} domain(s), {} .vtu file(s))", entries.len(), extra_files.len()),
+        extra_files,
+        warnings,
+    })
+}
+
+/// Multi-case VTK exporter writing one `.vtu` per case (or all domains per case) with a ParaView
+/// `.vtm` MultiBlock manifest, recording explicit warnings if any sources/domains are skipped.
+pub fn export_vtk_multi(path: &Path, results: &[CaseResult], opts: &VtkOptions) -> Result<ExportSummary, String> {
+    if results.is_empty() {
+        return Err("no simulation results available for multi-case VTK export".into());
+    }
+    if results.len() == 1 {
+        return export_vtk(path, &results[0], opts);
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cases");
+    let vtm_path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtm")) {
+        path.to_path_buf()
+    } else {
+        dir.join(format!("{stem}.vtm"))
+    };
+
+    let ext_opts = VtkExtendedOptions::from_vtk(opts.clone());
+    let mut total_bytes = 0usize;
+    let mut total_cells = 0usize;
+    let mut extra_files = Vec::new();
+    let mut warnings = Vec::new();
+
+    let mut vtm_w = open_buffered_writer(&vtm_path)?;
+    let vtm_err = |e: std::io::Error| format!("cannot write {}: {e}", vtm_path.display());
+    vtm_w.write_all(b"<?xml version=\"1.0\"?>\n").map_err(&vtm_err)?;
+    vtm_w
+        .write_all(b"<VTKFile type=\"vtkMultiBlockDataSet\" version=\"1.0\" byte_order=\"LittleEndian\">\n")
+        .map_err(&vtm_err)?;
+    vtm_w.write_all(b"  <vtkMultiBlockDataSet>\n").map_err(&vtm_err)?;
+
+    for (ci, res) in results.iter().enumerate() {
+        let src = match resolve_vtk_source_ext(res, &ext_opts) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("case {} ('{}'): skipped ({e})", res.case, res.case_name));
+                continue;
+            }
+        };
+        for w in collect_skipped_vtk_warnings(res, src, &opts.domain) {
+            warnings.push(format!("case {} ('{}'): {w}", res.case, res.case_name));
+        }
+        let (grid, _, _) = build_vtk_grid_ext(res, src, opts.frame, &opts.domain, None)?;
+        let fname = format!("{stem}_case_{}.vtu", res.case);
+        let fpath = dir.join(&fname);
+        total_cells += grid.types.len();
+        total_bytes += grid.write_vtu_file(&fpath)?;
+        extra_files.push(fpath);
+        writeln!(
+            vtm_w,
+            "    <DataSet index=\"{ci}\" name=\"{}\" file=\"{}\"/>",
+            xml_escape(&res.case_name),
+            xml_escape(&fname)
+        )
+        .map_err(&vtm_err)?;
+    }
+
+    vtm_w.write_all(b"  </vtkMultiBlockDataSet>\n").map_err(&vtm_err)?;
+    vtm_w.write_all(b"</VTKFile>\n").map_err(&vtm_err)?;
+    vtm_w.flush().map_err(&vtm_err)?;
+    total_bytes += vtm_w.bytes;
+
+    if extra_files.is_empty() {
+        return Err("no cases contained exportable spatial fields".into());
+    }
+    Ok(ExportSummary {
+        path: vtm_path,
+        format: ExportFormat::Vtu,
+        bytes: total_bytes,
+        records: total_cells,
+        note: format!("multi-case ParaView export ({} case file(s))", extra_files.len()),
+        extra_files,
+        warnings,
     })
 }
 
 /// Writes spatial fields and `FieldData` from a [`CaseResult`] to a compressed ParaView VTKHDF 2.1 file (`.vtkhdf`, `.h5`, `.hdf5`).
 pub fn export_vtkhdf(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
     crate::hdf5::export_vtkhdf(path, result, opts)
+}
+
+/// Writes spatial fields using [`VtkExtendedOptions`] (supporting `mode_index`, `Particles`,
+/// `Nozzle`, and `Harmonics`) to a compressed ParaView VTKHDF 2.1 file.
+pub fn export_vtkhdf_ext(path: &Path, result: &CaseResult, opts: &VtkExtendedOptions) -> Result<ExportSummary, String> {
+    crate::hdf5::export_vtkhdf_ext(path, result, opts)
+}
+
+/// Writes ALL cases to a compressed ParaView VTKHDF 2.1 archive: case 0 under `/VTKHDF` (direct
+/// ParaView compatibility) and, when `results.len() > 1`, every case under `/omp_cases/case_N/VTKHDF`.
+pub fn export_vtkhdf_cases(path: &Path, results: &[CaseResult], opts: &VtkOptions) -> Result<ExportSummary, String> {
+    crate::hdf5::export_vtkhdf_cases(path, results, opts)
+}
+
+/// Writes ALL spatial domains of `result` to a compressed VTKHDF 2.1 archive: the primary domain
+/// under `/VTKHDF` and every additional domain under `/omp_domains/<tag>/VTKHDF`.
+pub fn export_vtkhdf_all_domains(path: &Path, result: &CaseResult, opts: &VtkOptions) -> Result<ExportSummary, String> {
+    crate::hdf5::export_vtkhdf_all_domains(path, result, opts)
 }
 
 // --------------------------------------------------------------------------- 3. Touchstone (.s1p / .s2p) exporter
@@ -2172,6 +4583,7 @@ pub fn export_touchstone(path: &Path, result: &CaseResult, opts: &TouchstoneOpti
             effective.z0
         ),
         extra_files: vec![],
+        warnings: vec![],
     })
 }
 
@@ -3040,7 +5452,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
     if opts.include_analysis {
         out.push_str("\n* --- Study analysis ---\n");
         match proj.study.kind {
-            StudyKind::Static | StudyKind::Modal | StudyKind::Buckling => {
+            StudyKind::Static | StudyKind::Modal | StudyKind::Buckling | StudyKind::RandomVibration => {
                 out.push_str(".OP\n");
             }
             StudyKind::Transient => {
@@ -3096,6 +5508,7 @@ pub fn export_spice(path: &Path, project: &Project, opts: &SpiceOptions) -> Resu
         records: n_devices,
         note: format!("SPICE netlist ({n_devices} device(s))"),
         extra_files: vec![],
+        warnings: vec![],
     })
 }
 
@@ -3115,6 +5528,27 @@ pub fn export_glb(
         records: 1,
         note: format!("glTF 2.0 binary 3D scene ({bytes} bytes)"),
         extra_files: vec![],
+        warnings: vec![],
+    })
+}
+
+/// Writes a binary glTF 2.0 (`.glb`) 3D scene with extended mode and multi-scalar field options.
+pub fn export_glb_ext(
+    path: &Path,
+    results: &[CaseResult],
+    case: Option<usize>,
+    opts: &crate::gltf_export::GlbExtendedOptions,
+) -> Result<ExportSummary, String> {
+    let r = select_case(results, case)?;
+    let bytes = crate::gltf_export::export_glb_file_ext(path, r, opts)?;
+    Ok(ExportSummary {
+        path: path.to_path_buf(),
+        format: ExportFormat::Glb,
+        bytes,
+        records: 1,
+        note: format!("glTF 2.0 binary 3D scene ({bytes} bytes)"),
+        extra_files: vec![],
+        warnings: vec![],
     })
 }
 
@@ -3145,6 +5579,7 @@ pub fn export_html3d(
         records: 1,
         note: format!("{label} ({bytes} bytes{qty_note})"),
         extra_files: vec![],
+        warnings: vec![],
     })
 }
 
@@ -3481,6 +5916,9 @@ mod tests {
             store: None,
             store_key: crate::result_store::StoreKey::fresh(),
             sections: Default::default(),
+            fe_volumes: vec![],
+            stress_tensors: vec![],
+            fatigue_maps: vec![],
         }
     }
 
@@ -3576,6 +6014,192 @@ mod tests {
         assert!(xml.contains("NumberOfPoints=\"3\" NumberOfCells=\"1\""));
         assert!(xml.contains("Name=\"displacement\""));
         assert!(xml.contains("Name=\"von_mises_stress_Pa\""));
+    }
+
+    #[test]
+    fn vtk_and_vtkhdf_fe_volume_tet4_hex8_with_stress_tensors() {
+        let mut res = sample_case_result();
+        let node_ids: Arc<Vec<i32>> = Arc::new((0..12).collect());
+        // Visual::Mesh only carries boundary skin triangles, while FeVolumeCells carries true 3D interior cells.
+        res.visuals.push(Visual::Mesh {
+            comp: 42,
+            src: NodeSrc::Global,
+            nodes: node_ids.clone(),
+            tris: Arc::new(vec![[0, 1, 2]]),
+            tri_elem: Arc::new(vec![0]),
+            lines: Arc::new(vec![]),
+            color: [170, 170, 200],
+            name: "SolidBlock".into(),
+            stress: Some(0),
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        });
+        res.fe_volumes.push(crate::result::FeVolumeCells {
+            comp: 42,
+            name: "SolidBlock".into(),
+            src: NodeSrc::Global,
+            nodes: node_ids,
+            conn: Arc::new(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            offsets: Arc::new(vec![4, 12]),
+            vtk_types: Arc::new(vec![VTK_TETRA, VTK_HEXAHEDRON]),
+            elem_ids: Arc::new(vec![0, 1]),
+        });
+
+        let pts0 = vec![
+            // Tet4 (0..4)
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            // Hex8 (4..12)
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [3.0, 0.0, 1.0],
+            [3.0, 1.0, 1.0],
+            [2.0, 1.0, 1.0],
+        ];
+        let mut pts1 = pts0.clone();
+        pts1[3][2] += 0.02;
+        pts1[11][0] += 0.05;
+
+        res.frames.push(Snapshot {
+            t: 0.0,
+            nodes: pts0,
+            stress: vec![vec![0.0, 0.0]],
+            plastic: vec![vec![0.0, 0.0]],
+            ..Default::default()
+        });
+        res.frames.push(Snapshot {
+            t: 0.25,
+            nodes: pts1,
+            // Tet4: uniaxial 100 MPa (vm = 100 MPa); Hex8: pure shear tau_xy = 50 MPa (vm = sqrt(3)*50 MPa)
+            stress: vec![vec![100.0e6, 50.0e6 * 3.0_f32.sqrt()]],
+            plastic: vec![vec![0.0, 0.015]],
+            ..Default::default()
+        });
+        res.stress_tensors.push(crate::result::StressTensorFrame {
+            part: "SolidBlock".into(),
+            t: 0.0,
+            tensors: vec![[0.0; 6], [0.0; 6]],
+            shell_resultants: vec![],
+            max_vm: 0.0,
+            max_elem: 0,
+            max_pos: [0.0; 3],
+        });
+        res.stress_tensors.push(crate::result::StressTensorFrame {
+            part: "SolidBlock".into(),
+            t: 0.25,
+            tensors: vec![
+                [100.0e6, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 50.0e6, 0.0, 0.0],
+            ],
+            shell_resultants: vec![],
+            max_vm: 100.0e6,
+            max_elem: 0,
+            max_pos: [0.25, 0.25, 0.25],
+        });
+
+        // 1. Direct VtkGrid & VTU XML verification
+        let (grid, t, note) = build_fe_vtk(&res, Some(1), &None).unwrap();
+        assert!((t - 0.25).abs() < 1e-12);
+        assert!(note.contains("FE volume mesh"), "note = {note}");
+        assert_eq!(grid.points.len(), 12);
+        assert_eq!(grid.types, vec![VTK_TETRA, VTK_HEXAHEDRON]);
+        assert_eq!(grid.offsets, vec![4, 12]);
+        assert_eq!(grid.connectivity, (0..12).collect::<Vec<i32>>());
+
+        let find_cell = |name: &str| -> &VtkArrayF32 {
+            grid.cell_f32.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("missing CellData {name}"))
+        };
+        assert_eq!(find_cell("stress_tensor_Pa").n_comp, 6);
+        assert!((find_cell("von_mises_stress_Pa").data[0] - 100.0e6).abs() < 1.0);
+        assert!((find_cell("sigma_1").data[0] - 100.0e6).abs() < 10.0);
+        assert!(find_cell("sigma_3").data[0].abs() < 10.0);
+        assert!((find_cell("tresca").data[0] - 100.0e6).abs() < 10.0);
+        // Pure shear tau_xy = 50 MPa => sigma_1 = +50 MPa, sigma_2 = 0, sigma_3 = -50 MPa, tresca = 100 MPa.
+        assert!((find_cell("sigma_1").data[1] - 50.0e6).abs() < 10.0);
+        assert!(find_cell("sigma_2").data[1].abs() < 10.0);
+        assert!((find_cell("sigma_3").data[1] + 50.0e6).abs() < 10.0);
+        assert!((find_cell("tresca").data[1] - 100.0e6).abs() < 10.0);
+        assert!((find_cell("equivalent_plastic_strain").data[1] - 0.015).abs() < 1e-6);
+
+        let (xml, _) = export_vtu_to_string(&res, &VtkOptions::default()).unwrap();
+        assert!(xml.contains("NumberOfPoints=\"12\" NumberOfCells=\"2\""));
+        assert!(xml.contains("Name=\"types\""));
+        assert!(xml.contains("10 12"));
+        assert!(xml.contains("Name=\"offsets\""));
+        assert!(xml.contains("4 12"));
+        assert!(xml.contains("0 1 2 3 4 5 6 7 8 9 10 11"));
+        assert!(xml.contains("Name=\"stress_tensor_Pa\" NumberOfComponents=\"6\""));
+        assert!(xml.contains("Name=\"stress_xx\""));
+        assert!(xml.contains("Name=\"stress_xz\""));
+        assert!(xml.contains("Name=\"sigma_1\""));
+        assert!(xml.contains("Name=\"sigma_3\""));
+        assert!(xml.contains("Name=\"tresca\""));
+
+        // 2. VTKHDF 2.1 round-trip verification (/VTKHDF/Types, /VTKHDF/Connectivity, /VTKHDF/Offsets, CellData)
+        let hdf_path = std::env::temp_dir().join(format!("omp_test_fe_vol_export_{}.vtkhdf", std::process::id()));
+        let sum = export_vtkhdf(&hdf_path, &res, &VtkOptions::default()).unwrap();
+        assert!(sum.bytes > 0);
+        let raw = std::fs::read(&hdf_path).unwrap();
+        let _ = std::fs::remove_file(&hdf_path);
+
+        let rd = crate::hdf5::Hdf5Reader::open(&raw).unwrap();
+        assert_eq!(rd.read_i64_vec("/VTKHDF/NumberOfPoints").unwrap(), vec![12]);
+        assert_eq!(rd.read_i64_vec("/VTKHDF/NumberOfCells").unwrap(), vec![2]);
+        assert_eq!(rd.read_i64_vec("/VTKHDF/NumberOfConnectivityIds").unwrap(), vec![12]);
+        assert_eq!(rd.read_u8_vec("/VTKHDF/Types").unwrap(), vec![VTK_TETRA, VTK_HEXAHEDRON]);
+        assert_eq!(rd.read_i64_vec("/VTKHDF/Connectivity").unwrap(), (0..12i64).collect::<Vec<_>>());
+        assert_eq!(rd.read_i64_vec("/VTKHDF/Offsets").unwrap(), vec![0, 4, 12]);
+        let s1_all = rd.read_f32_vec("/VTKHDF/CellData/sigma_1").unwrap();
+        let s3_all = rd.read_f32_vec("/VTKHDF/CellData/sigma_3").unwrap();
+        let tr_all = rd.read_f32_vec("/VTKHDF/CellData/tresca").unwrap();
+        let st_all = rd.read_f32_vec("/VTKHDF/CellData/stress_tensor_Pa").unwrap();
+        assert_eq!(s1_all.len(), 4); // 2 frames * 2 cells
+        assert_eq!(st_all.len(), 24); // 2 frames * 2 cells * 6 components
+        assert!((s1_all[2] - 100.0e6).abs() < 10.0);
+        assert!((s1_all[3] - 50.0e6).abs() < 10.0);
+        assert!((s3_all[3] + 50.0e6).abs() < 10.0);
+        assert!((tr_all[3] - 100.0e6).abs() < 10.0);
+    }
+
+    #[test]
+    fn vtk_fe_volume_wedge_pyramid_quadratic_csr_offsets_and_mp_temp() {
+        let mut res = sample_case_result();
+        let n_pts = 20;
+        let node_ids: Arc<Vec<i32>> = Arc::new((0..n_pts as i32).collect());
+        // CSR offsets (len = n_cells + 1, leading 0) covering Pyramid(5) + Wedge(6) + Tet10(10) + Hex20(20).
+        let mut conn = Vec::new();
+        conn.extend_from_slice(&[0, 1, 2, 3, 4]); // Pyramid
+        conn.extend_from_slice(&[0, 2, 1, 4, 6, 5]); // Wedge
+        conn.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]); // Tet10
+        conn.extend(0..20u32); // Hex20
+        res.fe_volumes.push(crate::result::FeVolumeCells {
+            comp: 99,
+            name: "MpSolid".into(),
+            src: NodeSrc::Mp(0),
+            nodes: node_ids,
+            conn: Arc::new(conn),
+            offsets: Arc::new(vec![0, 5, 11, 21, 41]),
+            vtk_types: Arc::new(vec![VTK_PYRAMID, VTK_WEDGE, VTK_QUADRATIC_TETRA, VTK_QUADRATIC_HEXAHEDRON]),
+            elem_ids: Arc::new(vec![0, 1, 2, 3]),
+        });
+        let mp_nodes: Vec<[f32; 4]> = (0..n_pts).map(|i| [i as f32, 0.0, 0.0, 300.0 + 10.0 * i as f32]).collect();
+        res.frames.push(Snapshot { t: 0.0, mp: vec![mp_nodes], ..Default::default() });
+
+        let (grid, _, _) = build_fe_vtk(&res, Some(0), &None).unwrap();
+        assert_eq!(grid.types, vec![VTK_PYRAMID, VTK_WEDGE, VTK_QUADRATIC_TETRA, VTK_QUADRATIC_HEXAHEDRON]);
+        assert_eq!(grid.offsets, vec![5, 11, 21, 41]);
+        let pt_temp = grid.point_f32.iter().find(|a| a.name == "temperature").unwrap();
+        let cell_temp = grid.cell_f32.iter().find(|a| a.name == "temperature").unwrap();
+        assert_eq!(pt_temp.data.len(), n_pts);
+        assert_eq!(cell_temp.data.len(), 4);
+        // Pyramid nodes 0..5 have T = 300, 310, 320, 330, 340 -> mean 320 K.
+        assert!((cell_temp.data[0] - 320.0).abs() < 1e-4);
     }
 
     #[test]
@@ -3742,5 +6366,229 @@ mod tests {
             line1.contains("PWL(0 1 2e-6 1 3e-6 5)"),
             "Step with t0>0 should emit 3 strictly increasing breakpoints: {line1}"
         );
+    }
+
+    #[test]
+    fn mag2d_rotor_transform_and_harmonic_h_im_export() {
+        let dom = MagDomainViz {
+            comp: "PM Motor (rotor)".into(),
+            axisymmetric: false,
+            depth: 0.1,
+            axis: [0.0, 0.0, 1.0],
+            origin: [1.0, 2.0, 3.0],
+            motion_axis: [1.0, 0.0, 0.0],
+            nodes: vec![[1.0, 0.0], [2.0, 0.0], [1.0, 1.0]],
+            tris: vec![[0, 1, 2]],
+            elem_region: vec![0],
+            region_names: vec!["Rotor Iron".into()],
+            frames: vec![MagFrame {
+                t: 0.01,
+                freq: Some(50.0),
+                potential: vec![0.1, 0.2, 0.3],
+                bx: vec![1.0],
+                by: vec![0.0],
+                hx: vec![100.0],
+                hy: vec![0.0],
+                hx_im: vec![0.0],
+                hy_im: vec![50.0],
+                rotor_angle: std::f64::consts::FRAC_PI_2,
+                translation: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (grid, coord, _) = build_mag2d_vtk(&dom, Some(0)).unwrap();
+        assert!((coord - 50.0).abs() < 1e-12);
+        // Node (1, 0) rotated +90 deg -> (0, 1), translated +0.5 along x -> (0.5, 1.0), plus origin (1, 2, 3) -> (1.5, 3.0, 3.0)
+        assert!((grid.points[0][0] - 1.5).abs() < 1e-5, "p0 = {:?}", grid.points[0]);
+        assert!((grid.points[0][1] - 3.0).abs() < 1e-5, "p0 = {:?}", grid.points[0]);
+        assert!((grid.points[0][2] - 3.0).abs() < 1e-5, "p0 = {:?}", grid.points[0]);
+        // B = (1, 0) rotated +90 deg -> (0, 1, 0)
+        let b = grid.cell_f32.iter().find(|a| a.name == "B_T").unwrap();
+        assert!(b.data[0].abs() < 1e-5 && (b.data[1] - 1.0).abs() < 1e-5);
+        // H_im = (0, 50) rotated +90 deg -> (-50, 0, 0)
+        let him = grid.cell_f32.iter().find(|a| a.name == "H_im_Am").unwrap();
+        assert!((him.data[0] + 50.0).abs() < 1e-4 && him.data[1].abs() < 1e-4);
+        let hmag = grid.cell_f32.iter().find(|a| a.name == "H_mag_Am").unwrap();
+        assert!((hmag.data[0] - (100.0f32).hypot(50.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn vtk_particles_nozzle_harmonics_mode_and_all_domains() {
+        let mut res = sample_case_result();
+        // Add FE visual + 2 modes
+        res.visuals.push(Visual::Mesh {
+            comp: 1,
+            src: NodeSrc::Global,
+            nodes: Arc::new(vec![0, 1, 2]),
+            tris: Arc::new(vec![[0, 1, 2]]),
+            tri_elem: Arc::new(vec![0]),
+            lines: Arc::new(vec![]),
+            color: [100, 150, 200],
+            name: "Plate".into(),
+            stress: None,
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        });
+        res.frames.push(Snapshot {
+            t: 0.0,
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            particles: vec![vec![[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]],
+            ..Default::default()
+        });
+        res.modes.push(crate::result::Mode {
+            freq: 10.0,
+            damping: 0.01,
+            eff_mass: [1.0, 0.0, 0.0],
+            frames: vec![
+                Snapshot { t: 0.0, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ..Default::default() },
+                Snapshot { t: 0.25, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.1], [0.0, 1.0, 0.0]], ..Default::default() },
+            ],
+        });
+        res.modes.push(crate::result::Mode {
+            freq: 45.0,
+            damping: 0.02,
+            eff_mass: [0.0, 2.0, 0.0],
+            frames: vec![
+                Snapshot { t: 0.0, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ..Default::default() },
+                Snapshot { t: 0.25, nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.5], [0.0, 1.0, 0.0]], ..Default::default() },
+            ],
+        });
+        // Add harmonic shape
+        res.harmonics.push(crate::result::Harmonic {
+            freq: 120.0,
+            nodes: vec![[[0.0, 0.0]; 3], [[0.03, 0.04], [0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0]; 3]],
+            ..Default::default()
+        });
+        // Add 2D nozzle field (2x1 quads)
+        res.nozzle_fields.push(crate::gas::nozzle_fv::FieldViz {
+            comp: "Noz1".into(),
+            dim3: false,
+            ni: 2,
+            nj: 1,
+            ni_ext: 0,
+            nj_ext: 0,
+            nth: vec![1],
+            x: vec![0.0, 0.5, 1.0],
+            r_wall: vec![0.1, 0.15, 0.2],
+            eta: vec![0.0, 1.0],
+            x_throat: 0.0,
+            r_throat: 0.1,
+            axis: [1.0, 0.0, 0.0],
+            ref_dir: [0.0, 1.0, 0.0],
+            throat_pos: [0.0, 0.0, 0.0],
+            body: None,
+            fields: vec![
+                crate::cfd::viz::ExtraMeta { name: "pressure".into(), unit: "Pa".into(), group: "Flow".into(), signed: false },
+                crate::cfd::viz::ExtraMeta { name: "Mach number (frozen)".into(), unit: "-".into(), group: "Flow".into(), signed: false },
+            ],
+            frames: vec![crate::gas::nozzle_fv::NozzleFrame {
+                t: 0.05,
+                v: vec![
+                    crate::cfd::viz::QField::new(&[2.0e5, 1.0e5]),
+                    crate::cfd::viz::QField::new(&[1.2, 2.4]),
+                ],
+            }],
+        });
+
+        // 1. Mode 1 export selects z=0.5 displacement instead of mode 0 (z=0.1)
+        let (xml_m1, _) = export_vtu_mode_to_string(&res, &VtkOptions::default(), Some(1)).unwrap();
+        assert!(xml_m1.contains("5.0000000e-1"), "mode 1 displacement missing in VTU");
+
+        // 2. Particles VTU export
+        let (p_grid, _, _) = build_particles_vtk(&res, Some(0), &None).unwrap();
+        assert_eq!(p_grid.points.len(), 2);
+        assert_eq!(p_grid.types, vec![VTK_VERTEX, VTK_VERTEX]);
+
+        // 3. Nozzle VTU export
+        let (n_grid, _, _) = build_nozzle_vtk(&res.nozzle_fields[0], Some(0)).unwrap();
+        assert_eq!(n_grid.types, vec![VTK_QUAD, VTK_QUAD]);
+        assert!(n_grid.cell_f32.iter().any(|a| a.name == "pressure"));
+        assert!(n_grid.cell_f32.iter().any(|a| a.name.contains("Mach")));
+
+        // 4. Harmonics VTU export
+        let (h_grid, f_hz, _) = build_harmonics_vtk(&res, Some(0), &None).unwrap();
+        assert!((f_hz - 120.0).abs() < 1e-12);
+        let mag = h_grid.point_f32.iter().find(|a| a.name == "displacement_mag").unwrap();
+        assert!((mag.data[1] - 0.05).abs() < 1e-5);
+
+        // 5. Single-domain export_vtk reports warnings for skipped nozzle/harmonics/particles
+        let p_single = std::env::temp_dir().join(format!("omp_test_single_{}.vtu", std::process::id()));
+        let sum_single = export_vtk(&p_single, &res, &VtkOptions::default()).unwrap();
+        assert!(!sum_single.warnings.is_empty(), "expected skipped-source warnings");
+        let _ = std::fs::remove_file(&p_single);
+
+        // 6. export_vtk_all_domains writes .vtm + one .vtu per domain
+        let dir = std::env::temp_dir().join(format!("omp_test_all_dom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sum_all = export_vtk_all_domains(&dir.join("scene.vtm"), &res, &VtkOptions::default()).unwrap();
+        assert!(sum_all.path.exists());
+        assert_eq!(sum_all.extra_files.len(), 4); // fe + nozzle + harmonics + particles
+        assert!(sum_all.extra_files.iter().all(|p| p.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_circuit_nets_and_pipe_profiles_sections() {
+        let mut res = sample_case_result();
+        res.circ = Some(crate::circuit::viz::CircuitViz {
+            layout: crate::circuit::viz::CircuitLayout {
+                comps: vec![crate::circuit::viz::CircGeo {
+                    name: "V1".into(),
+                    kind: "el_vsource".into(),
+                    pos: [0.0, 0.0],
+                    size: [40.0, 40.0],
+                    pins: vec![
+                        crate::circuit::viz::PinGeo { name: "p".into(), pos: [0.0, 20.0], dir: [0.0, 1.0], node: 1 },
+                        crate::circuit::viz::PinGeo { name: "n".into(), pos: [0.0, -20.0], dir: [0.0, -1.0], node: 0 },
+                    ],
+                    label: "5 V".into(),
+                    machine: None,
+                    wave: "dc".into(),
+                }],
+                wires: vec![],
+                n_nodes: 2,
+                lo: [0.0, 0.0],
+                hi: [100.0, 100.0],
+            },
+            frames: vec![
+                crate::circuit::viz::CircFrame { t: 0.0, v: vec![0.0, 5.0], w: vec![], c: vec![] },
+                crate::circuit::viz::CircFrame { t: 1e-3, v: vec![0.0, 4.9], w: vec![], c: vec![] },
+            ],
+            ..Default::default()
+        });
+        res.flow = Some(crate::gas::viz::FlowLayout {
+            pipes: vec![crate::gas::viz::PipeGeo {
+                comp: "IntakePipe".into(),
+                kind: "gas_pipe".into(),
+                len: 1.0,
+                n: 2,
+                d: vec![0.05, 0.05, 0.05],
+                path: vec![[0.0, 0.0], [100.0, 0.0]],
+                periodic: false,
+                closed: [false, false],
+                outline: None,
+            }],
+            ..Default::default()
+        });
+        res.flow_frames = vec![crate::gas::viz::FlowFrame {
+            t: 0.02,
+            pipes: vec![vec![101325.0, 300.0, 173.5, 1.18, 347.0, 100000.0, 298.0, 347.0, 1.16, 347.0]],
+            ..Default::default()
+        }];
+
+        let opts = CsvOptions { include_circuit_nets: true, include_pipe_profiles: true, ..Default::default() };
+        let csv = export_csv_to_string(std::slice::from_ref(&res), Some(0), &opts).unwrap();
+        assert!(csv.contains("# circuit net voltages"));
+        assert!(csv.contains("net_1 (V1.p) [V]"));
+        assert!(csv.contains("# pipe profile: IntakePipe"));
+        assert!(csv.contains("x [m],pressure [Pa],temperature [K],velocity [m/s],density [kg/m^3],speed_of_sound [m/s],Mach [-]"));
+        assert!(csv.contains("0.25,101325,300,173.5,1.18,347,0.5"));
+
+        let c_only = export_circuit_nets_csv_to_string(std::slice::from_ref(&res), Some(0)).unwrap();
+        assert!(c_only.contains("net_1 (V1.p) [V]"));
+        let p_only = export_pipe_profiles_csv_to_string(std::slice::from_ref(&res), Some(0), Some(0)).unwrap();
+        assert!(p_only.contains("0.75,100000,298,347,1.16,347,1"));
     }
 }

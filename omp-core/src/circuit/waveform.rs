@@ -36,6 +36,12 @@ impl Carrier {
     }
     /// Command (switch on) for a duty ratio in [0, 1].
     pub fn command(self, duty: f64, t: f64, f: f64, phase: f64) -> bool {
+        if duty <= 1e-12 {
+            return false;
+        }
+        if duty >= 1.0 - 1e-12 {
+            return true;
+        }
         let c = self.value(t, f, phase);
         match self {
             Carrier::Triangle => duty > c,

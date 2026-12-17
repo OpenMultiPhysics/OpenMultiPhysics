@@ -168,6 +168,12 @@ struct InitReply {
     bbox_min: Option<[f64; 3]>,
     #[serde(default)]
     bbox_max: Option<[f64; 3]>,
+    #[serde(default)]
+    mean_pressure: f64,
+    #[serde(default)]
+    max_plastic_strain: f64,
+    #[serde(default)]
+    mean_density: f64,
 }
 
 impl HelperReply for InitReply {
@@ -216,6 +222,8 @@ struct StepReply {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    substeps: u32,
+    #[serde(default)]
     particle_count: usize,
     #[serde(default)]
     total_mass: f64,
@@ -230,7 +238,15 @@ struct StepReply {
     #[serde(default)]
     bbox_max: [f64; 3],
     #[serde(default)]
+    mean_pressure: f64,
+    #[serde(default)]
+    max_plastic_strain: f64,
+    #[serde(default)]
+    mean_density: f64,
+    #[serde(default)]
     wrenches: Vec<WrenchReply>,
+    #[serde(default)]
+    gpu_busy_secs: Option<f64>,
 }
 
 impl HelperReply for StepReply {
@@ -371,17 +387,20 @@ impl MpmHelper {
         if detail.is_empty() { format!("omp-mpm {what}") } else { format!("omp-mpm {what}: {detail}") }
     }
 
-    fn call<Req: Serialize, Resp: for<'de> Deserialize<'de> + HelperReply>(
-        &mut self,
-        req: &Req,
-        timeout: Duration,
-    ) -> Result<Resp, String> {
+    fn send_req<Req: Serialize>(&mut self, req: &Req) -> Result<(), String> {
         if self.dead {
             return Err("omp-mpm helper is not running".into());
         }
         let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
         if writeln!(self.stdin, "{line}").is_err() || self.stdin.flush().is_err() {
             return Err(self.fail("stopped"));
+        }
+        Ok(())
+    }
+
+    fn recv_reply<Resp: for<'de> Deserialize<'de> + HelperReply>(&mut self, timeout: Duration) -> Result<Resp, String> {
+        if self.dead {
+            return Err("omp-mpm helper is not running".into());
         }
         match self.rx.recv_timeout(timeout) {
             Ok(HelperMsg::Line(resp)) => match serde_json::from_str::<Resp>(&resp) {
@@ -399,6 +418,15 @@ impl MpmHelper {
             Ok(HelperMsg::Eof) | Err(RecvTimeoutError::Disconnected) => Err(self.fail("ended unexpectedly")),
             Err(RecvTimeoutError::Timeout) => Err(self.fail(&format!("timed out after {} s", timeout.as_secs()))),
         }
+    }
+
+    fn call<Req: Serialize, Resp: for<'de> Deserialize<'de> + HelperReply>(
+        &mut self,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, String> {
+        self.send_req(req)?;
+        self.recv_reply(timeout)
     }
 }
 
@@ -425,6 +453,7 @@ enum DomainBackend {
 }
 
 struct CoupledBody {
+    name: String,
     chrono_id: i32,
     body_idx: usize,
     kind: RigidKind,
@@ -441,12 +470,22 @@ struct MpmDomainItem {
     material: MaterialKind,
     particle_radius: f64,
     backend: DomainBackend,
+    is_gpu: bool,
+    gpu_busy_secs: Option<f64>,
     bodies: Vec<CoupledBody>,
     /// Persistent per-body kinematic scratch reused in-place each step (zero per-step
     /// `Vec` allocations or `Arc<MeshSdfGrid>` refcount churn).
     kin_buf: Vec<BodyKinState>,
     /// Persistent helper RPC body payload reused in-place each step.
     bodies_req_buf: Vec<StepBodyReq>,
+    /// Attached `ThermalNet` external exchange index (`None` when `heat` interface is unwired).
+    heat_ext: Option<usize>,
+    /// Linear thermal modulus/yield coefficient α_T [1/K] (0 = temperature-independent).
+    temp_tc: f64,
+    /// Most recently sampled thermal-node temperature [K] (293.15 K when unwired).
+    temp_k: f64,
+    /// Last step's mechanical-to-thermal dissipation power [W].
+    last_diss_w: f64,
     base: usize,
 }
 
@@ -649,7 +688,17 @@ fn resolve_body(
     let pv = P { comp, project, case };
     let mu = pv.num("friction").unwrap_or(0.5).max(0.0);
 
-    Ok(CoupledBody { chrono_id, body_idx: 0, kind, dims, offset, mu, mesh_sdf, mesh_sdf_id: None })
+    Ok(CoupledBody {
+        name: comp.name.clone(),
+        chrono_id,
+        body_idx: 0,
+        kind,
+        dims,
+        offset,
+        mu,
+        mesh_sdf,
+        mesh_sdf_id: None,
+    })
 }
 
 fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
@@ -675,6 +724,7 @@ pub(crate) fn build(
     case: usize,
     _mech_interfaces: &HashMap<(u32, String), FrameRef>,
     targets: &HashMap<(u32, String), Target>,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
 ) -> Result<Option<MpmRt>, String> {
     let comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| c.kind == KIND).collect();
     if comps.is_empty() {
@@ -742,11 +792,19 @@ pub(crate) fn build(
             bodies.push(cb);
         }
 
-        let backend_choice = mp.backend;
-        let want_helper = !backend_choice.eq_ignore_ascii_case("CPU");
-        let require_gpu = backend_choice.eq_ignore_ascii_case("GPU");
+        let heat_ext = if let Some(th) = thermal.as_mut() { th.ext_attach(c.id, "heat")? } else { None };
+        let temp_tc = mp.temp_tc;
+        let temp_k = if let (Some(th), Some(ei)) = (thermal.as_ref(), heat_ext) { th.ext_temp(ei) } else { 293.15 };
+        let init_temp_scale = (1.0 + temp_tc * (temp_k - 293.15)).clamp(0.05, 10.0);
 
-        let (backend, init_stats, backend_desc) = if want_helper {
+        let backend_choice = mp.backend;
+        // When the optional `heat` interface is wired, run in-process Rayon CPU so plastic,
+        // viscous, and contact dissipation power [W] and temperature-dependent softening close
+        // deterministically with the lumped thermal network.
+        let want_helper = heat_ext.is_none() && !backend_choice.eq_ignore_ascii_case("CPU");
+        let require_gpu = heat_ext.is_none() && backend_choice.eq_ignore_ascii_case("GPU");
+
+        let (backend, is_gpu, init_stats, backend_desc) = if want_helper {
             match MpmHelper::spawn() {
                 Ok((mut helper, _hello)) => {
                     let mesh_sdfs: Vec<MeshSdfReq<'_>> = bodies
@@ -793,6 +851,7 @@ pub(crate) fn build(
                             let rt = if reply.runtime.is_empty() { "cpu" } else { reply.runtime.as_str() };
                             let db =
                                 if reply.device_backend.is_empty() { "cpu" } else { reply.device_backend.as_str() };
+                            let is_gpu = !rt.eq_ignore_ascii_case("cpu") && !db.eq_ignore_ascii_case("cpu");
                             let desc = format!("{rt}/{db} ({dev})");
                             let com = reply.com.unwrap_or([
                                 0.5 * (cfg.seed_min[0] + cfg.seed_max[0]),
@@ -823,14 +882,20 @@ pub(crate) fn build(
                             init_ch[13] = bmax[1];
                             init_ch[14] = bmin[2];
                             init_ch[15] = bmax[2];
-                            (DomainBackend::Helper(helper), init_ch, desc)
+                            init_ch[20] = reply.mean_pressure;
+                            init_ch[21] = reply.max_plastic_strain;
+                            init_ch[22] = reply.mean_density;
+                            init_ch[23] = 0.0;
+                            init_ch[24] = temp_k;
+                            (DomainBackend::Helper(helper), is_gpu, init_ch, desc)
                         }
                         Err(e) => {
                             if require_gpu {
                                 return Err(ctx_err(e));
                             }
                             warnings.push(format!("{}: {e}; using Rayon CPU fallback", c.name));
-                            let cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                            let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                            cpu.set_temp_scale(init_temp_scale);
                             let st = cpu.stats();
                             let init_ch = vec![
                                 st.particle_count as f64,
@@ -849,8 +914,17 @@ pub(crate) fn build(
                                 st.bbox_max[1],
                                 st.bbox_min[2],
                                 st.bbox_max[2],
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                st.mean_pressure,
+                                st.max_plastic_strain,
+                                st.mean_density,
+                                0.0,
+                                temp_k,
                             ];
-                            (DomainBackend::CpuFallback(cpu), init_ch, "in-process Rayon CPU fallback".into())
+                            (DomainBackend::CpuFallback(cpu), false, init_ch, "in-process Rayon CPU fallback".into())
                         }
                     }
                 }
@@ -859,7 +933,8 @@ pub(crate) fn build(
                         return Err(ctx_err(e));
                     }
                     warnings.push(format!("{}: {e}; using in-process Rayon CPU fallback", c.name));
-                    let cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                    let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                    cpu.set_temp_scale(init_temp_scale);
                     let st = cpu.stats();
                     let init_ch = vec![
                         st.particle_count as f64,
@@ -878,12 +953,22 @@ pub(crate) fn build(
                         st.bbox_max[1],
                         st.bbox_min[2],
                         st.bbox_max[2],
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        st.mean_pressure,
+                        st.max_plastic_strain,
+                        st.mean_density,
+                        0.0,
+                        temp_k,
                     ];
-                    (DomainBackend::CpuFallback(cpu), init_ch, "in-process Rayon CPU fallback".into())
+                    (DomainBackend::CpuFallback(cpu), false, init_ch, "in-process Rayon CPU fallback".into())
                 }
             }
         } else {
-            let cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+            let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+            cpu.set_temp_scale(init_temp_scale);
             let st = cpu.stats();
             let init_ch = vec![
                 st.particle_count as f64,
@@ -902,13 +987,29 @@ pub(crate) fn build(
                 st.bbox_max[1],
                 st.bbox_min[2],
                 st.bbox_max[2],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                st.mean_pressure,
+                st.max_plastic_strain,
+                st.mean_density,
+                0.0,
+                temp_k,
             ];
-            (DomainBackend::CpuFallback(cpu), init_ch, "in-process Rayon CPU".into())
+            let desc = if heat_ext.is_some() {
+                "in-process Rayon CPU (thermal coupled)".into()
+            } else {
+                "in-process Rayon CPU".into()
+            };
+            (DomainBackend::CpuFallback(cpu), false, init_ch, desc)
         };
 
         let base = out.len();
         out.extend(init_stats);
-        reg_channels.push((c.name.clone(), base));
+        let body_names: Vec<String> = bodies.iter().map(|b| b.name.clone()).collect();
+        out.resize(base + CHANNELS.len() + 6 * body_names.len(), 0.0);
+        reg_channels.push((c.name.clone(), base, body_names));
 
         cx.log.push(format!(
             "mpm: {} ({}, {} particles, {} coupled body(ies), backend: {})",
@@ -956,9 +1057,15 @@ pub(crate) fn build(
             material: mat,
             particle_radius,
             backend,
+            is_gpu,
+            gpu_busy_secs: None,
             bodies,
             kin_buf,
             bodies_req_buf,
+            heat_ext,
+            temp_tc,
+            temp_k,
+            last_diss_w: 0.0,
             base,
         });
     }
@@ -974,9 +1081,18 @@ pub(crate) fn build(
     let nb = body_ids.len();
 
     let buf = Arc::new(Mutex::new(out.clone()));
-    for (name, base) in reg_channels {
+    for (name, base, body_names) in reg_channels {
         for (i, (cname, unit)) in CHANNELS.iter().enumerate() {
             cx.ch(&name, cname, unit, Probe::Vt(buf.clone(), base + i));
+        }
+        for (bi, bname) in body_names.iter().enumerate() {
+            let off = base + CHANNELS.len() + 6 * bi;
+            cx.ch(&name, &format!("{bname} force x"), "N", Probe::Vt(buf.clone(), off));
+            cx.ch(&name, &format!("{bname} force y"), "N", Probe::Vt(buf.clone(), off + 1));
+            cx.ch(&name, &format!("{bname} force z"), "N", Probe::Vt(buf.clone(), off + 2));
+            cx.ch(&name, &format!("{bname} torque x"), "N·m", Probe::Vt(buf.clone(), off + 3));
+            cx.ch(&name, &format!("{bname} torque y"), "N·m", Probe::Vt(buf.clone(), off + 4));
+            cx.ch(&name, &format!("{bname} torque z"), "N·m", Probe::Vt(buf.clone(), off + 5));
         }
     }
 
@@ -992,16 +1108,75 @@ pub(crate) fn build(
     }))
 }
 
+/// In-flight MPM step whose GPU helper requests have been dispatched and whose replies and
+/// rigid-body reaction wrenches will be collected by [`MpmRt::finish_step`].
+pub(crate) struct MpmPendingStep {
+    dt: f64,
+    dispatched_helpers: Vec<usize>,
+}
+
 impl MpmRt {
-    /// Advances all MPM domains across `dt` [s] and pushes two-way rigid-body reaction wrenches
-    /// into Chrono's local-frame body-load accumulators before the Chrono mechanical step.
-    pub fn step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
+    /// Returns `true` when at least one MPM domain has its optional `heat` interface wired.
+    pub fn has_thermal_coupling(&self) -> bool {
+        self.domains.iter().any(|d| d.heat_ext.is_some())
+    }
+
+    /// Reads current lumped thermal node temperatures into all thermally-coupled MPM domains
+    /// and updates temperature-dependent elastic modulus / yield stress (`temp_tc`).
+    pub fn sync_thermal_before(&mut self, thermal: &crate::thermal_net::Runtime) {
+        for dom in &mut self.domains {
+            let Some(ei) = dom.heat_ext else { continue };
+            let t_k = thermal.ext_temp(ei);
+            dom.temp_k = t_k;
+            if let DomainBackend::CpuFallback(cpu) = &mut dom.backend {
+                let scale = (1.0 + dom.temp_tc * (t_k - 293.15)).clamp(0.05, 10.0);
+                cpu.set_temp_scale(scale);
+            }
+        }
+    }
+
+    /// Exports each thermally-coupled MPM domain's step-averaged dissipation power [W] into its
+    /// wired thermal node (`ext_set(ei, 0.0, T_k, -P_diss)` where negative `q` enters the node).
+    pub fn push_heat_to_thermal(&self, thermal: &mut crate::thermal_net::Runtime) {
+        for dom in &self.domains {
+            let Some(ei) = dom.heat_ext else { continue };
+            let p_w = if dom.last_diss_w.is_finite() { dom.last_diss_w.max(0.0) } else { 0.0 };
+            thermal.ext_set(ei, 0.0, dom.temp_k, -p_w);
+        }
+    }
+
+    /// Returns `(total_diss_w, pairs[(ext_idx, diss_w)])` across all thermally-coupled MPM domains.
+    pub fn thermal_heat_summary(&self) -> (f64, Vec<(usize, f64)>) {
+        let mut tot = 0.0;
+        let mut pairs = Vec::new();
+        for dom in &self.domains {
+            if let Some(ei) = dom.heat_ext {
+                let p_w = if dom.last_diss_w.is_finite() { dom.last_diss_w.max(0.0) } else { 0.0 };
+                tot += p_w;
+                pairs.push((ei, p_w));
+            }
+        }
+        (tot, pairs)
+    }
+
+    /// Returns `true` when at least one MPM domain is backed by an out-of-process GPU helper
+    /// whose step can overlap with CPU domain work.
+    pub(crate) fn has_gpu_helper(&self) -> bool {
+        !self.has_thermal_coupling() && self.domains.iter().any(|d| matches!(d.backend, DomainBackend::Helper(_)))
+    }
+
+    /// Snapshots coupled Chrono body kinematics and dispatches non-blocking step requests to all
+    /// helper-backed MPM domains. Call [`Self::finish_step`] (or [`Self::cancel_step`] on error)
+    /// to collect replies and apply body reaction wrenches.
+    pub(crate) fn begin_step(&mut self, sim: &mut Sim, dt: f64) -> Result<MpmPendingStep, String> {
         for (slot, &bid) in self.body_states.iter_mut().zip(&self.body_ids) {
             *slot = sim.body_get(bid);
         }
         self.accum.fill(([0.0; 3], [0.0; 3]));
 
-        for dom in &mut self.domains {
+        let mut dispatched_helpers = Vec::new();
+        let mut send_err: Option<String> = None;
+        for (di, dom) in self.domains.iter_mut().enumerate() {
             for (kin, cb) in dom.kin_buf.iter_mut().zip(&dom.bodies) {
                 let s = self.body_states[cb.body_idx];
                 kin.pos = [s[0], s[1], s[2]];
@@ -1009,14 +1184,50 @@ impl MpmRt {
                 kin.vel = [s[7], s[8], s[9]];
                 kin.angvel = [s[10], s[11], s[12]];
             }
+            if let DomainBackend::Helper(helper) = &mut dom.backend {
+                for (req_b, kin) in dom.bodies_req_buf.iter_mut().zip(&dom.kin_buf) {
+                    req_b.pos = kin.pos;
+                    req_b.quat = kin.quat;
+                    req_b.vel = kin.vel;
+                    req_b.angvel = kin.angvel;
+                }
+                let req = StepReq { cmd: "step", dt, include_particles: false, bodies: &dom.bodies_req_buf };
+                if let Err(e) = helper.send_req(&req) {
+                    send_err = Some(format!("{}: {e}", dom.name));
+                    break;
+                }
+                dispatched_helpers.push(di);
+            }
+        }
+        if let Some(msg) = send_err {
+            self.cancel_step(MpmPendingStep { dt, dispatched_helpers });
+            return Err(msg);
+        }
+        Ok(MpmPendingStep { dt, dispatched_helpers })
+    }
 
+    /// Collects replies from all dispatched helper-backed MPM domains, advances any CPU-fallback
+    /// domains, and applies reaction wrenches to Chrono in deterministic domain order.
+    pub(crate) fn finish_step(&mut self, sim: &mut Sim, pending: MpmPendingStep) -> Result<(), String> {
+        let MpmPendingStep { dt, dispatched_helpers } = pending;
+        let mut first_err: Option<String> = None;
+
+        for (di, dom) in self.domains.iter_mut().enumerate() {
             let mut rigid_f_sum = [0.0_f64; 3];
+            let mut rigid_t_sum = [0.0_f64; 3];
+            let body_ch_base = dom.base + CHANNELS.len();
             match &mut dom.backend {
                 DomainBackend::CpuFallback(cpu) => {
+                    if first_err.is_some() {
+                        continue;
+                    }
                     let (st, wrenches) = cpu.step(dt, &dom.kin_buf);
-                    for (cb, (f, tq)) in dom.bodies.iter().zip(wrenches.iter()) {
+                    for (bi, (cb, (f, tq))) in dom.bodies.iter().zip(wrenches.iter()).enumerate() {
                         for k in 0..3 {
                             rigid_f_sum[k] += f[k];
+                            rigid_t_sum[k] += tq[k];
+                            self.out[body_ch_base + 6 * bi + k] = f[k];
+                            self.out[body_ch_base + 6 * bi + 3 + k] = tq[k];
                         }
                         let entry = &mut self.accum[cb.body_idx];
                         for k in 0..3 {
@@ -1041,22 +1252,48 @@ impl MpmRt {
                     o[13] = st.bbox_max[1];
                     o[14] = st.bbox_min[2];
                     o[15] = st.bbox_max[2];
+                    o[16] = rigid_t_sum[0];
+                    o[17] = rigid_t_sum[1];
+                    o[18] = rigid_t_sum[2];
+                    o[19] = f64::from(st.substeps);
+                    o[20] = st.mean_pressure;
+                    o[21] = st.max_plastic_strain;
+                    o[22] = st.mean_density;
+                    dom.last_diss_w = st.dissipation_power;
+                    o[23] = dom.last_diss_w;
+                    o[24] = dom.temp_k;
                 }
                 DomainBackend::Helper(helper) => {
-                    for (req_b, kin) in dom.bodies_req_buf.iter_mut().zip(&dom.kin_buf) {
-                        req_b.pos = kin.pos;
-                        req_b.quat = kin.quat;
-                        req_b.vel = kin.vel;
-                        req_b.angvel = kin.angvel;
+                    if !dispatched_helpers.contains(&di) {
+                        continue;
                     }
-                    let req = StepReq { cmd: "step", dt, include_particles: false, bodies: &dom.bodies_req_buf };
-                    let rep: StepReply = helper.call(&req, T_STEP).map_err(|e| format!("{}: {e}", dom.name))?;
+                    let rep: StepReply = match helper.recv_reply(T_STEP) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(format!("{}: {e}", dom.name));
+                            }
+                            continue;
+                        }
+                    };
+                    if first_err.is_some() {
+                        continue;
+                    }
+                    if let Some(secs) = rep.gpu_busy_secs
+                        && secs.is_finite()
+                        && secs >= 0.0
+                    {
+                        dom.gpu_busy_secs = Some(dom.gpu_busy_secs.unwrap_or(0.0) + secs);
+                    }
                     for (bi, wv) in rep.wrenches.iter().enumerate() {
                         let Some(cb) = dom.bodies.get(bi) else { continue };
                         let f = wv.force;
                         let tq = wv.torque;
                         for k in 0..3 {
                             rigid_f_sum[k] += f[k];
+                            rigid_t_sum[k] += tq[k];
+                            self.out[body_ch_base + 6 * bi + k] = f[k];
+                            self.out[body_ch_base + 6 * bi + 3 + k] = tq[k];
                         }
                         let entry = &mut self.accum[cb.body_idx];
                         for k in 0..3 {
@@ -1081,8 +1318,22 @@ impl MpmRt {
                     o[13] = rep.bbox_max[1];
                     o[14] = rep.bbox_min[2];
                     o[15] = rep.bbox_max[2];
+                    o[16] = rigid_t_sum[0];
+                    o[17] = rigid_t_sum[1];
+                    o[18] = rigid_t_sum[2];
+                    o[19] = f64::from(rep.substeps);
+                    o[20] = rep.mean_pressure;
+                    o[21] = rep.max_plastic_strain;
+                    o[22] = rep.mean_density;
+                    dom.last_diss_w = 0.0;
+                    o[23] = 0.0;
+                    o[24] = dom.temp_k;
                 }
             }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         // Push body reaction wrenches into Chrono local-frame accumulators
@@ -1103,6 +1354,50 @@ impl MpmRt {
             b.clone_from(&self.out);
         }
         Ok(())
+    }
+
+    /// Drains replies from all dispatched helper-backed MPM domains without applying wrenches,
+    /// keeping the helper pipes synchronized when the enclosing co-simulation step aborts early.
+    pub(crate) fn cancel_step(&mut self, pending: MpmPendingStep) {
+        for di in pending.dispatched_helpers {
+            if let Some(dom) = self.domains.get_mut(di)
+                && let DomainBackend::Helper(helper) = &mut dom.backend
+            {
+                let _ = helper.recv_reply::<StepReply>(T_STEP);
+            }
+        }
+    }
+
+    /// Advances all MPM domains across `dt` [s] and pushes two-way rigid-body reaction wrenches
+    /// into Chrono's local-frame body-load accumulators before the Chrono mechanical step.
+    pub fn step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
+        let pending = self.begin_step(sim, dt)?;
+        self.finish_step(sim, pending)
+    }
+
+    /// Returns `(gpu_active, reported_gpu_busy_secs)` across all MPM domains.
+    /// When a GPU helper is active without reporting per-step GPU timing telemetry,
+    /// returns `(true, None)` so callers can report `active (timing not reported)`.
+    pub fn gpu_telemetry(&self) -> (bool, Option<f64>) {
+        let mut any_gpu = false;
+        let mut all_timed = true;
+        let mut total = 0.0;
+        for d in &self.domains {
+            if d.is_gpu {
+                any_gpu = true;
+                match d.gpu_busy_secs {
+                    Some(s) => total += s,
+                    None => all_timed = false,
+                }
+            }
+        }
+        if !any_gpu {
+            (false, None)
+        } else if all_timed {
+            (true, Some(total))
+        } else {
+            (true, None)
+        }
     }
 
     /// Number of MPM particle clouds managed by this runtime (one per `mpm_domain`).
@@ -1196,11 +1491,25 @@ impl MpmRt {
 }
 
 impl crate::assemble::Built {
-    /// Advances all MPM continuum domains across `dt` [s] and pushes reaction wrenches to Chrono.
+    /// Advances all MPM continuum domains across `dt` [s], exchanges temperature and dissipation
+    /// power with any wired thermal nodes, and pushes reaction wrenches to Chrono.
     pub(crate) fn mpm_step(&mut self, dt: f64) -> Result<(), String> {
-        if let Some(m) = self.domains.get_mut_typed::<MpmRt>() {
-            m.step(&mut self.sim, dt)?;
+        let Some(mut m) = self.domains.take_typed::<MpmRt>() else {
+            return Ok(());
+        };
+        if m.has_thermal_coupling()
+            && let Some(th) = self.domains.get_typed::<crate::thermal_net::Runtime>()
+        {
+            m.sync_thermal_before(th);
         }
-        Ok(())
+        let r = m.step(&mut self.sim, dt);
+        if r.is_ok()
+            && m.has_thermal_coupling()
+            && let Some(th) = self.domains.get_mut_typed::<crate::thermal_net::Runtime>()
+        {
+            m.push_heat_to_thermal(th);
+        }
+        self.domains.put_typed(m);
+        r
     }
 }

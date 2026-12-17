@@ -53,6 +53,11 @@
 //! eigenproblem of the full FE system.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use faer::MatMut;
+use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, Triplet};
+use rayon::prelude::*;
 
 use super::assembly::{Trip, assemble_scalar, locate};
 use super::direct::{Csr, DirectSolver};
@@ -453,6 +458,350 @@ impl Cavity {
             power_walls: p_wall,
             power_sources: p_src,
         })
+    }
+
+    /// Precomputes the frequency-invariant CSC sparsity pattern, affine matrix value arrays
+    /// $A(\omega) = A_0 + \omega A_1 + \omega^2 A_2$, and a single fill-reducing symbolic LU
+    /// factorization for fast parallel frequency-response sweeps via [`HarmonicSweepPlan`].
+    pub fn prepare_harmonic_sweep(&self, modes: &StructuralModes, eta: f64) -> Result<HarmonicSweepPlan, String> {
+        let ns = modes.len();
+        let n = self.n;
+        let nn = ns + n;
+        let j = C64::new(0.0, 1.0);
+
+        let mut coupling_nz: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ns);
+        let mut pat_trips: Vec<Triplet<usize, usize, f64>> =
+            Vec::with_capacity(ns + self.kf.len() + self.mf.len() + 2 * ns * (n / 8).max(1));
+        for a in 0..ns {
+            pat_trips.push(Triplet::new(a, a, 1.0));
+            let mut row_nz = Vec::new();
+            for (jj, &cv) in self.coupling[a].iter().enumerate() {
+                if cv != 0.0 {
+                    row_nz.push((jj, cv));
+                    pat_trips.push(Triplet::new(a, ns + jj, 1.0));
+                    pat_trips.push(Triplet::new(ns + jj, a, 1.0));
+                }
+            }
+            coupling_nz.push(row_nz);
+        }
+        for &(i, jj, _) in &self.kf {
+            pat_trips.push(Triplet::new(ns + i as usize, ns + jj as usize, 1.0));
+        }
+        for &(i, jj, _) in &self.mf {
+            pat_trips.push(Triplet::new(ns + i as usize, ns + jj as usize, 1.0));
+        }
+        for (b, _) in &self.walls {
+            for &(i, jj, _) in b {
+                pat_trips.push(Triplet::new(ns + i as usize, ns + jj as usize, 1.0));
+            }
+        }
+
+        let pat_mat = SparseColMat::<usize, f64>::try_new_from_triplets(nn, nn, &pat_trips)
+            .map_err(|e| format!("vibroacoustic sweep pattern assembly failed: {e:?}"))?;
+        let (sym_csc, _) = pat_mat.into_parts();
+        let nnz = sym_csc.compute_nnz();
+
+        let sym_ref = sym_csc.as_ref();
+        let slot_of = |row: usize, col: usize| -> usize {
+            let range = sym_ref.col_range(col);
+            let rows = &sym_ref.row_idx()[range.clone()];
+            let pos = rows
+                .binary_search(&row)
+                .ok()
+                .or_else(|| rows.iter().position(|&r| r == row))
+                .expect("vibroacoustic entry present in freshly built CSC pattern");
+            range.start + pos
+        };
+
+        let mut a0 = vec![C64::new(0.0, 0.0); nnz];
+        let mut a1 = vec![C64::new(0.0, 0.0); nnz];
+        let mut a2 = vec![0.0f64; nnz];
+        let mut modes_m_om2_eta = Vec::with_capacity(ns);
+
+        for a in 0..ns {
+            let om2 = modes.omega[a] * modes.omega[a];
+            let m_a = modes.mass[a];
+            modes_m_om2_eta.push(m_a * om2 * eta);
+            let s_diag = slot_of(a, a);
+            a0[s_diag] += C64::new(om2 * m_a, om2 * eta * m_a);
+            a2[s_diag] -= m_a;
+            for &(jj, cv) in &coupling_nz[a] {
+                a0[slot_of(a, ns + jj)] += C64::new(cv, 0.0);
+                a2[slot_of(ns + jj, a)] += self.rho * cv;
+            }
+        }
+        for &(i, jj, v) in &self.kf {
+            a0[slot_of(ns + i as usize, ns + jj as usize)] += C64::new(v, 0.0);
+        }
+        for &(i, jj, v) in &self.mf {
+            a2[slot_of(ns + i as usize, ns + jj as usize)] -= v;
+        }
+        let mut wall_terms = Vec::with_capacity(self.walls.len());
+        for (b, z) in &self.walls {
+            let y1 = j * self.rho * z.inv();
+            for &(i, jj, v) in b {
+                a1[slot_of(ns + i as usize, ns + jj as usize)] += y1 * v;
+            }
+            wall_terms.push((0.5 * z.inv().re, b.clone()));
+        }
+
+        let sym_lu = faer::sparse::linalg::lu::factorize_symbolic_lu(sym_csc.as_ref(), Default::default())
+            .map_err(|e| format!("vibroacoustic symbolic LU failed: {e:?}"))?;
+
+        Ok(HarmonicSweepPlan {
+            ns,
+            n,
+            nn,
+            rho: self.rho,
+            has_walls: !self.walls.is_empty(),
+            sym_csc,
+            a0,
+            a1,
+            a2,
+            sym_lu: Arc::new(sym_lu),
+            coupling_nz,
+            modes_m_om2_eta,
+            wall_terms,
+        })
+    }
+}
+
+/// Precomputed invariant CSC sparsity pattern, affine frequency matrices
+/// $A(\omega) = A_0 + \omega A_1 + \omega^2 A_2$, and shared symbolic LU ordering for parallel
+/// harmonic frequency sweeps of a [`Cavity`].
+pub struct HarmonicSweepPlan {
+    ns: usize,
+    n: usize,
+    nn: usize,
+    rho: f64,
+    has_walls: bool,
+    sym_csc: SymbolicSparseColMat<usize>,
+    a0: Vec<C64>,
+    a1: Vec<C64>,
+    a2: Vec<f64>,
+    sym_lu: Arc<faer::sparse::linalg::lu::SymbolicLu<usize>>,
+    coupling_nz: Vec<Vec<(usize, f64)>>,
+    modes_m_om2_eta: Vec<f64>,
+    wall_terms: Vec<(f64, Vec<Trip<f64>>)>,
+}
+
+fn vibro_sweep_worker_count(n_items: usize, est_bytes_per_worker: usize) -> usize {
+    if n_items <= 1 {
+        return 1;
+    }
+    let perf = crate::exec::performance_cores().min(crate::exec::thread_budget()).max(1);
+    let budget_mb: usize = std::env::var("OMP_SWEEP_MEM_BUDGET_MB")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(2048);
+    let budget_bytes = budget_mb.saturating_mul(1024 * 1024);
+    let mem_cap = (budget_bytes / est_bytes_per_worker.max(1)).max(1);
+    perf.min(mem_cap).min(n_items).max(1)
+}
+
+impl HarmonicSweepPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn solve_one_freq(
+        &self,
+        freq_hz: f64,
+        f: &[C64],
+        unit_src: &[(u32, f64)],
+        q_src: f64,
+        numeric: &mut faer::sparse::linalg::lu::NumericLu<usize, C64>,
+        fac_buf: &mut faer::dyn_stack::MemBuffer,
+        sol_buf: &mut faer::dyn_stack::MemBuffer,
+        vals: &mut [C64],
+        rhs: &mut [C64],
+    ) -> Result<HarmonicResponse, String> {
+        let w = 2.0 * std::f64::consts::PI * freq_hz;
+        if !(w > 0.0) {
+            return Err("vibroacoustic response: the angular frequency must be positive".into());
+        }
+        let w2 = w * w;
+        if self.has_walls {
+            for (((v, &c0), &c1), &c2) in vals.iter_mut().zip(&self.a0).zip(&self.a1).zip(&self.a2) {
+                *v = C64::new(c0.re + w * c1.re + w2 * c2, c0.im + w * c1.im);
+            }
+        } else {
+            for ((v, &c0), &c2) in vals.iter_mut().zip(&self.a0).zip(&self.a2) {
+                *v = C64::new(c0.re + w2 * c2, c0.im);
+            }
+        }
+
+        let mat_ref = SparseColMatRef::new(self.sym_csc.as_ref(), vals);
+        self.sym_lu
+            .factorize_numeric_lu::<C64>(
+                numeric,
+                mat_ref,
+                faer::Par::Seq,
+                faer::dyn_stack::MemStack::new(fac_buf),
+                Default::default(),
+            )
+            .map_err(|e| format!("vibroacoustic numeric LU failed at {freq_hz} Hz: {e:?}"))?;
+
+        rhs[..self.ns].copy_from_slice(f);
+        rhs[self.ns..].fill(C64::new(0.0, 0.0));
+        let src_scale = w * self.rho * q_src;
+        for &(d, v) in unit_src {
+            rhs[self.ns + d as usize] += C64::new(0.0, src_scale * v);
+        }
+
+        faer::sparse::linalg::lu::LuRef::new_unchecked(&self.sym_lu, numeric).solve_in_place_with_conj(
+            faer::Conj::No,
+            MatMut::from_column_major_slice_mut(rhs, self.nn, 1),
+            faer::Par::Seq,
+            faer::dyn_stack::MemStack::new(sol_buf),
+        );
+
+        let q = rhs[..self.ns].to_vec();
+        let p = rhs[self.ns..].to_vec();
+        let j = C64::new(0.0, 1.0);
+        let mut p_in = 0.0;
+        let mut p_struct = 0.0;
+        let mut p_fluid = 0.0;
+        for a in 0..self.ns {
+            let va = j * w * q[a];
+            let va_conj = va.conj();
+            p_in += (f[a] * va_conj).re;
+            p_struct += w * self.modes_m_om2_eta[a] * q[a].norm_sqr();
+            let cp: C64 = self.coupling_nz[a].iter().map(|&(jj, c)| p[jj] * c).sum();
+            p_fluid += (cp * va_conj).re;
+        }
+        p_in *= 0.5;
+        p_struct *= 0.5;
+        p_fluid *= 0.5;
+
+        let mut p_wall = 0.0;
+        for (half_re_adm, b) in &self.wall_terms {
+            let s: C64 = b.iter().map(|&(i, jj, bv)| p[i as usize].conj() * p[jj as usize] * bv).sum();
+            p_wall += half_re_adm * s.re;
+        }
+        let mut pg = C64::new(0.0, 0.0);
+        for &(d, v) in unit_src {
+            pg += p[d as usize].conj() * C64::new(0.0, src_scale * v);
+        }
+        let p_src = pg.im / (2.0 * w * self.rho);
+
+        Ok(HarmonicResponse {
+            q,
+            p,
+            power_in: p_in,
+            power_structure: p_struct,
+            power_to_fluid: p_fluid,
+            power_walls: p_wall,
+            power_sources: p_src,
+        })
+    }
+
+    /// Sweeps `freqs` [Hz] in parallel across bounded Rayon workers (strictly `Par::Seq` inside
+    /// each worker, reusing per-worker `NumericLu` and scratch buffers) and applies `extract` to
+    /// each frequency response immediately so full cavity pressure vectors are not retained across
+    /// all frequencies. Returns outputs in exact deterministic `0..freqs.len()` order.
+    pub fn solve_sweep_map<R, F>(
+        &self,
+        freqs: &[f64],
+        f: &[C64],
+        unit_src: &[(u32, f64)],
+        q_src: f64,
+        cancel: &AtomicBool,
+        extract: F,
+    ) -> Result<Vec<R>, String>
+    where
+        R: Send,
+        F: Fn(usize, f64, &HarmonicResponse) -> R + Sync,
+    {
+        if f.len() != self.ns {
+            return Err(format!("vibroacoustic response: {} modal forces for {} modes", f.len(), self.ns));
+        }
+        if unit_src.iter().any(|&(d, _)| d as usize >= self.n) {
+            return Err("vibroacoustic response: source DOF out of range".into());
+        }
+        if freqs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nnz = self.a0.len();
+        let make_worker_bufs = || -> Result<
+            (
+                faer::sparse::linalg::lu::NumericLu<usize, C64>,
+                faer::dyn_stack::MemBuffer,
+                faer::dyn_stack::MemBuffer,
+                Vec<C64>,
+                Vec<C64>,
+            ),
+            String,
+        > {
+            let fac_req = self.sym_lu.factorize_numeric_lu_scratch::<C64>(faer::Par::Seq, Default::default());
+            let sol_req = self.sym_lu.solve_in_place_scratch::<C64>(1, faer::Par::Seq);
+            let fac_buf = faer::dyn_stack::MemBuffer::try_new(fac_req)
+                .map_err(|_| "vibroacoustic LU scratch allocation failed".to_string())?;
+            let sol_buf = faer::dyn_stack::MemBuffer::try_new(sol_req)
+                .map_err(|_| "vibroacoustic solve scratch allocation failed".to_string())?;
+            Ok((
+                faer::sparse::linalg::lu::NumericLu::new(),
+                fac_buf,
+                sol_buf,
+                vec![C64::new(0.0, 0.0); nnz],
+                vec![C64::new(0.0, 0.0); self.nn],
+            ))
+        };
+
+        let est_worker_bytes = (nnz.saturating_mul(256) + self.nn.saturating_mul(256)).max(64 * 1024);
+        let n_workers = vibro_sweep_worker_count(freqs.len(), est_worker_bytes);
+        if n_workers <= 1 {
+            let (mut numeric, mut fac_buf, mut sol_buf, mut vals, mut rhs) = make_worker_bufs()?;
+            let mut out = Vec::with_capacity(freqs.len());
+            for (idx, &freq) in freqs.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::run::STOPPED.into());
+                }
+                let resp = self.solve_one_freq(
+                    freq,
+                    f,
+                    unit_src,
+                    q_src,
+                    &mut numeric,
+                    &mut fac_buf,
+                    &mut sol_buf,
+                    &mut vals,
+                    &mut rhs,
+                )?;
+                out.push(extract(idx, freq, &resp));
+            }
+            return Ok(out);
+        }
+
+        crate::exec::run_with_threads(n_workers, || {
+            freqs
+                .par_iter()
+                .enumerate()
+                .map_init(make_worker_bufs, |bufs_res, (idx, &freq)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(crate::run::STOPPED.into());
+                    }
+                    let (numeric, fac_buf, sol_buf, vals, rhs) = bufs_res.as_mut().map_err(|e| e.clone())?;
+                    crate::exec::with_thread_budget(Some(1), || {
+                        let resp =
+                            self.solve_one_freq(freq, f, unit_src, q_src, numeric, fac_buf, sol_buf, vals, rhs)?;
+                        Ok(extract(idx, freq, &resp))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Convenience wrapper over [`Self::solve_sweep_map`] returning all [`HarmonicResponse`] structs
+    /// in deterministic frequency order.
+    pub fn solve_sweep(
+        &self,
+        freqs: &[f64],
+        f: &[C64],
+        unit_src: &[(u32, f64)],
+        q_src: f64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<HarmonicResponse>, String> {
+        self.solve_sweep_map(freqs, f, unit_src, q_src, cancel, |_, _, r| r.clone())
     }
 }
 

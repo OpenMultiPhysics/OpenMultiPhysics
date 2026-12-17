@@ -191,6 +191,19 @@ pub(super) struct SprayParams {
     /// normal restitution (0: the parcels stick)
     pub rest: f64,
     pub d_min: f64,
+    /// whether evaporated vapor mass, cooling heat, and drag reaction feed back into LBM
+    pub two_way: bool,
+    pub vforce_id: i64,
+    pub src_base: i64,
+}
+
+/// Bucket of pending two-way droplet exchanges accumulated for one lattice cell.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SpraySourceBucket {
+    pub evap_mass: f64,
+    pub evap_t_mass: f64,
+    pub heat_to_gas: f64,
+    pub impulse_to_gas: V3,
 }
 
 /// A droplet set (`cfd_particles`, droplet mode) with its walls and statistics.
@@ -206,6 +219,11 @@ pub(super) struct SprayRt {
     lo: V3,
     size: V3,
     dim3: bool,
+    pub two_way: bool,
+    pub vforce_id: i64,
+    pub src_base: i64,
+    pub prev_src_slots: usize,
+    pending: std::collections::BTreeMap<(usize, usize, usize), SpraySourceBucket>,
     m0: f64,
     evaporated: f64,
     impacts: usize,
@@ -216,6 +234,8 @@ pub(super) struct SprayRt {
     pub mean_t: f64,
     pub mean_pos: V3,
     pub mean_speed: f64,
+    pub heat_to_gas_rate: f64,
+    pub force_to_gas: V3,
 }
 
 impl SprayRt {
@@ -263,6 +283,11 @@ impl SprayRt {
             lo: sp.lo,
             size: sp.size,
             dim3: sp.dim3,
+            two_way: sp.two_way,
+            vforce_id: sp.vforce_id,
+            src_base: sp.src_base,
+            prev_src_slots: 0,
+            pending: std::collections::BTreeMap::new(),
             m0,
             evaporated: 0.0,
             impacts: 0,
@@ -272,6 +297,8 @@ impl SprayRt {
             mean_t: t_drop,
             mean_pos: [0.0; 3],
             mean_speed: 0.0,
+            heat_to_gas_rate: 0.0,
+            force_to_gas: [0.0; 3],
         };
         s.stats();
         s
@@ -283,7 +310,7 @@ impl SprayRt {
     }
 
     /// Advances the parcels by `dt` with the gas velocity (and temperature, `has_t`) the lattice has at them.
-    pub fn update(&mut self, sampled: &[[f64; 5]], has_t: bool, dt: f64) -> Result<(), String> {
+    pub fn update(&mut self, sampled: &[[f64; 5]], has_t: bool, dx: f64, n_lat: [usize; 3], dt: f64) -> Result<(), String> {
         let base = self.cfg.gas;
         let env: Vec<LocalGas> = (0..self.parcels.len())
             .map(|i| {
@@ -302,12 +329,60 @@ impl SprayRt {
         if env.iter().any(|e| !e.u.iter().all(|x| x.is_finite())) {
             return Err(format!("{}: the gas velocity at the droplets is not finite (the flow diverged)", self.comp));
         }
-        let (ev, ni) =
-            spray::advance_in_local_flow(&env, &self.cfg, dt, self.lo, self.size, &mut self.parcels, &mut self.walls);
-        self.evaporated += ev;
-        self.impacts += ni;
+        if self.two_way {
+            let (ev, ni, srcs) = spray::advance_in_local_flow_two_way(
+                &env,
+                &self.cfg,
+                dt,
+                self.lo,
+                self.size,
+                &mut self.parcels,
+                &mut self.walls,
+            );
+            self.evaporated += ev;
+            self.impacts += ni;
+            let mut q_tot = 0.0_f64;
+            let mut j_tot = [0.0_f64; 3];
+            let inv_dx = 1.0 / dx.max(1e-12);
+            for sc in srcs {
+                q_tot += sc.heat_to_gas;
+                j_tot[0] += sc.impulse_to_gas[0];
+                j_tot[1] += sc.impulse_to_gas[1];
+                j_tot[2] += sc.impulse_to_gas[2];
+                let ix = (((sc.x[0] - self.lo[0]) * inv_dx).floor() as isize)
+                    .clamp(0, n_lat[0].saturating_sub(1) as isize) as usize;
+                let iy = (((sc.x[1] - self.lo[1]) * inv_dx).floor() as isize)
+                    .clamp(0, n_lat[1].saturating_sub(1) as isize) as usize;
+                let iz = if self.dim3 {
+                    (((sc.x[2] - self.lo[2]) * inv_dx).floor() as isize)
+                        .clamp(0, n_lat[2].saturating_sub(1) as isize) as usize
+                } else {
+                    0
+                };
+                let b = self.pending.entry((ix, iy, iz)).or_default();
+                b.evap_mass += sc.evap_mass;
+                b.evap_t_mass += sc.evap_t_mass;
+                b.heat_to_gas += sc.heat_to_gas;
+                b.impulse_to_gas[0] += sc.impulse_to_gas[0];
+                b.impulse_to_gas[1] += sc.impulse_to_gas[1];
+                b.impulse_to_gas[2] += sc.impulse_to_gas[2];
+            }
+            let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+            self.heat_to_gas_rate = q_tot * inv_dt;
+            self.force_to_gas = [j_tot[0] * inv_dt, j_tot[1] * inv_dt, j_tot[2] * inv_dt];
+        } else {
+            let (ev, ni) =
+                spray::advance_in_local_flow(&env, &self.cfg, dt, self.lo, self.size, &mut self.parcels, &mut self.walls);
+            self.evaporated += ev;
+            self.impacts += ni;
+        }
         self.stats();
         Ok(())
+    }
+
+    /// Drains pending two-way droplet cell buckets when `nsteps > 0`.
+    pub(super) fn drain_pending_sources(&mut self) -> Vec<((usize, usize, usize), SpraySourceBucket)> {
+        std::mem::take(&mut self.pending).into_iter().collect()
     }
 
     fn stats(&mut self) {

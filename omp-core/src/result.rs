@@ -1,8 +1,11 @@
-//! Result metadata, curve, snapshot, modal, harmonic, and terrain-tile primitives.
+//! Result metadata, curve, snapshot, modal, harmonic, stress-tensor, volume-mesh, fatigue-map,
+//! and terrain-tile primitives.
 //!
-//! Pure `kernel` layer: zero dependencies on other `omp-core` modules.
+//! Pure `kernel` layer: depends only on `crate::scene::NodeSrc` (also `kernel`).
 
+use crate::scene::NodeSrc;
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 /// File format identifier for saved `.ompr` models with embedded results.
@@ -231,4 +234,373 @@ pub struct Curve {
     /// physics / solver domain that produced this curve
     #[serde(default)]
     pub domain: CurveDomain,
+}
+
+/// Standard VTK cell type ID for a 4-node linear tetrahedron (`VTK_TETRA`).
+pub const VTK_TETRA: u8 = 10;
+/// Standard VTK cell type ID for an 8-node linear hexahedron (`VTK_HEXAHEDRON`).
+pub const VTK_HEXAHEDRON: u8 = 12;
+/// Standard VTK cell type ID for a 6-node linear triangular prism / wedge (`VTK_WEDGE`).
+pub const VTK_WEDGE: u8 = 13;
+/// Standard VTK cell type ID for a 5-node linear pyramid (`VTK_PYRAMID`).
+pub const VTK_PYRAMID: u8 = 14;
+/// Standard VTK cell type ID for a 10-node quadratic tetrahedron (`VTK_QUADRATIC_TETRA`).
+pub const VTK_QUADRATIC_TETRA: u8 = 24;
+/// Standard VTK cell type ID for a 20-node quadratic hexahedron (`VTK_QUADRATIC_HEXAHEDRON`).
+pub const VTK_QUADRATIC_HEXAHEDRON: u8 = 25;
+
+/// Full 3D elemental stress tensor and optional shell section resultants for one FE part at one instant.
+///
+/// # Governing equations and sign conventions (SI units)
+/// * **Voigt stress ordering**:
+///   `[sxx, syy, szz, sxy, syz, sxz]` in [Pa] (tension positive).
+/// * **Shell section resultants**:
+///   `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]` with membrane forces and transverse shears in [N/m]
+///   and bending/twisting moments in [N·m/m].
+/// * **von Mises equivalent stress** [Pa]:
+///   $$\sigma_{\text{vM}} = \sqrt{\tfrac12\big[(\sigma_{xx}-\sigma_{yy})^2 + (\sigma_{yy}-\sigma_{zz})^2 + (\sigma_{zz}-\sigma_{xx})^2 + 6(\tau_{xy}^2 + \tau_{yz}^2 + \tau_{xz}^2)\big]}$$
+/// * **Principal stresses** $\sigma_1 \ge \sigma_2 \ge \sigma_3$ [Pa]:
+///   analytic Cardano / Smith (1961) trigonometric eigensolver for the symmetric 3×3 Cauchy tensor.
+/// * **Tresca stress intensity** [Pa]: $S_{\text{int}} = \sigma_1 - \sigma_3$.
+/// * **Hydrostatic (mean normal) stress** [Pa]: $\sigma_h = (\sigma_{xx} + \sigma_{yy} + \sigma_{zz}) / 3$.
+/// * **Signed von Mises stress** [Pa] (uniaxial-equivalent fatigue scalarization):
+///   $\sigma_{\text{vM,s}} = \operatorname{sign}(\sigma_1 + \sigma_2 + \sigma_3)\,\sigma_{\text{vM}}$
+///   (where $\sigma_1 + \sigma_2 + \sigma_3 = \sigma_{xx} + \sigma_{yy} + \sigma_{zz}$; negative trace
+///   takes $-1$, non-negative trace takes $+1$, and $\sigma_{\text{vM}} = 0$ gives `0.0`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct StressTensorFrame {
+    pub part: String,
+    pub t: f64,
+    /// Per-element Voigt stress tensors `[sxx, syy, szz, sxy, syz, sxz]` [Pa].
+    pub tensors: Vec<[f32; 6]>,
+    /// Optional per-element shell section resultants `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_resultants: Vec<[f32; 8]>,
+    pub max_vm: f64,
+    pub max_elem: u32,
+    pub max_pos: [f64; 3],
+}
+
+#[inline]
+fn sort_desc3(v: &mut [f64; 3]) {
+    if v[0] < v[1] {
+        v.swap(0, 1);
+    }
+    if v[1] < v[2] {
+        v.swap(1, 2);
+    }
+    if v[0] < v[1] {
+        v.swap(0, 1);
+    }
+}
+
+impl StressTensorFrame {
+    /// Converts element `elem`'s stored Voigt tensor to `f64` `[sxx, syy, szz, sxy, syz, sxz]` [Pa].
+    #[inline]
+    pub fn tensor_f64(&self, elem: usize) -> Option<[f64; 6]> {
+        self.tensors.get(elem).map(|t| [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64])
+    }
+
+    /// von Mises equivalent stress [Pa] of a Voigt tensor `[sxx, syy, szz, sxy, syz, sxz]`.
+    #[inline]
+    pub fn tensor_von_mises(s: [f64; 6]) -> f64 {
+        let [sxx, syy, szz, sxy, syz, sxz] = s;
+        let d1 = sxx - syy;
+        let d2 = syy - szz;
+        let d3 = szz - sxx;
+        (0.5 * (d1 * d1 + d2 * d2 + d3 * d3 + 6.0 * (sxy * sxy + syz * syz + sxz * sxz))).max(0.0).sqrt()
+    }
+
+    /// Exact sorted principal stresses `[s1, s2, s3]` ($\sigma_1 \ge \sigma_2 \ge \sigma_3$) [Pa]
+    /// of a symmetric 3×3 Voigt stress tensor `[sxx, syy, szz, sxy, syz, sxz]` via the analytic
+    /// Cardano / Smith (1961) trigonometric eigensolver.
+    pub fn tensor_principals(s: [f64; 6]) -> [f64; 3] {
+        let [sxx, syy, szz, sxy, syz, sxz] = s;
+        let p1 = sxy * sxy + sxz * sxz + syz * syz;
+        if p1 <= 1e-30 * (sxx * sxx + syy * syy + szz * szz + 1.0) {
+            let mut e = [sxx, syy, szz];
+            sort_desc3(&mut e);
+            return e;
+        }
+        let q = (sxx + syy + szz) / 3.0;
+        let dxx = sxx - q;
+        let dyy = syy - q;
+        let dzz = szz - q;
+        let p2 = dxx * dxx + dyy * dyy + dzz * dzz + 2.0 * p1;
+        let p = (p2 / 6.0).sqrt();
+        if p == 0.0 || !p.is_finite() {
+            return [q, q, q];
+        }
+        let inv_p = 1.0 / p;
+        let b00 = dxx * inv_p;
+        let b11 = dyy * inv_p;
+        let b22 = dzz * inv_p;
+        let b01 = sxy * inv_p;
+        let b02 = sxz * inv_p;
+        let b12 = syz * inv_p;
+        let det_b =
+            b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
+        let r = (0.5 * det_b).clamp(-1.0, 1.0);
+        let phi = r.acos() / 3.0;
+        let eig1 = q + 2.0 * p * phi.cos();
+        let eig3 = q + 2.0 * p * (phi + 2.0 * PI / 3.0).cos();
+        let eig2 = 3.0 * q - eig1 - eig3;
+        let mut e = [eig1, eig2, eig3];
+        sort_desc3(&mut e);
+        e
+    }
+
+    /// Tresca stress intensity `s1 - s3` [Pa] of a Voigt tensor `[sxx, syy, szz, sxy, syz, sxz]`.
+    #[inline]
+    pub fn tensor_tresca(s: [f64; 6]) -> f64 {
+        let p = Self::tensor_principals(s);
+        p[0] - p[2]
+    }
+
+    /// Hydrostatic (mean normal) stress `(sxx + syy + szz) / 3` [Pa] of a Voigt tensor.
+    #[inline]
+    pub fn tensor_hydrostatic(s: [f64; 6]) -> f64 {
+        (s[0] + s[1] + s[2]) / 3.0
+    }
+
+    /// Signed von Mises stress `sign(s1 + s2 + s3) * vm` [Pa] for fatigue cycle counting.
+    ///
+    /// Because the trace $I_1 = \sigma_1 + \sigma_2 + \sigma_3 = \sigma_{xx} + \sigma_{yy} + \sigma_{zz}$
+    /// is invariant, this avoids an eigensolve: negative trace returns `-vm`, non-negative trace
+    /// returns `+vm` (and zero von Mises returns `0.0`).
+    #[inline]
+    pub fn tensor_signed_von_mises(s: [f64; 6]) -> f64 {
+        let vm = Self::tensor_von_mises(s);
+        if vm == 0.0 {
+            return 0.0;
+        }
+        let trace = s[0] + s[1] + s[2];
+        if trace < 0.0 { -vm } else { vm }
+    }
+
+    /// von Mises stress [Pa] for a single element `elem`.
+    #[inline]
+    pub fn von_mises_at(&self, elem: usize) -> Option<f64> {
+        self.tensor_f64(elem).map(Self::tensor_von_mises)
+    }
+
+    /// Principal stresses `[s1, s2, s3]` [Pa] for a single element `elem`.
+    #[inline]
+    pub fn principals_at(&self, elem: usize) -> Option<[f64; 3]> {
+        self.tensor_f64(elem).map(Self::tensor_principals)
+    }
+
+    /// Tresca stress intensity `s1 - s3` [Pa] for a single element `elem`.
+    #[inline]
+    pub fn tresca_at(&self, elem: usize) -> Option<f64> {
+        self.tensor_f64(elem).map(Self::tensor_tresca)
+    }
+
+    /// Hydrostatic stress `(sxx + syy + szz) / 3` [Pa] for a single element `elem`.
+    #[inline]
+    pub fn hydrostatic_at(&self, elem: usize) -> Option<f64> {
+        self.tensor_f64(elem).map(Self::tensor_hydrostatic)
+    }
+
+    /// Signed von Mises stress [Pa] for a single element `elem`.
+    #[inline]
+    pub fn signed_von_mises_at(&self, elem: usize) -> Option<f64> {
+        self.tensor_f64(elem).map(Self::tensor_signed_von_mises)
+    }
+
+    /// Per-element von Mises stress vector [Pa].
+    pub fn von_mises(&self) -> Vec<f64> {
+        self.tensors
+            .iter()
+            .map(|t| Self::tensor_von_mises([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]))
+            .collect()
+    }
+
+    /// Per-element sorted principal stresses `[s1, s2, s3]` [Pa].
+    pub fn principals(&self) -> Vec<[f64; 3]> {
+        self.tensors
+            .iter()
+            .map(|t| Self::tensor_principals([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]))
+            .collect()
+    }
+
+    /// Per-element Tresca stress intensity `s1 - s3` [Pa].
+    pub fn tresca(&self) -> Vec<f64> {
+        self.tensors
+            .iter()
+            .map(|t| Self::tensor_tresca([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]))
+            .collect()
+    }
+
+    /// Per-element hydrostatic stress `(sxx + syy + szz) / 3` [Pa].
+    pub fn hydrostatic(&self) -> Vec<f64> {
+        self.tensors
+            .iter()
+            .map(|t| Self::tensor_hydrostatic([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]))
+            .collect()
+    }
+
+    /// Per-element signed von Mises stress `sign(s1 + s2 + s3) * vm` [Pa].
+    pub fn signed_von_mises(&self) -> Vec<f64> {
+        self.tensors
+            .iter()
+            .map(|t| {
+                Self::tensor_signed_von_mises([
+                    t[0] as f64,
+                    t[1] as f64,
+                    t[2] as f64,
+                    t[3] as f64,
+                    t[4] as f64,
+                    t[5] as f64,
+                ])
+            })
+            .collect()
+    }
+
+    /// Recomputes `max_vm`, `max_elem`, and (when element positions are supplied) `max_pos` from `tensors`.
+    pub fn recompute_max(&mut self, elem_positions: Option<&[[f64; 3]]>) {
+        let mut best_vm = 0.0f64;
+        let mut best_elem = 0u32;
+        for (i, t) in self.tensors.iter().enumerate() {
+            let vm =
+                Self::tensor_von_mises([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]);
+            if vm.is_finite() && (i == 0 || vm > best_vm) {
+                best_vm = vm;
+                best_elem = i as u32;
+            }
+        }
+        self.max_vm = best_vm;
+        self.max_elem = best_elem;
+        if let Some(pos) = elem_positions.and_then(|ps| ps.get(best_elem as usize)) {
+            self.max_pos = *pos;
+        }
+    }
+}
+
+/// 3D finite-element volume cell connectivity for unstructured VTU / VTKHDF export and
+/// volumetric post-processing.
+///
+/// `vtk_types` uses standard VTK cell type identifiers:
+/// `10` = [`VTK_TETRA`], `12` = [`VTK_HEXAHEDRON`], `13` = [`VTK_WEDGE`],
+/// `14` = [`VTK_PYRAMID`], `24` = [`VTK_QUADRATIC_TETRA`], `25` = [`VTK_QUADRATIC_HEXAHEDRON`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FeVolumeCells {
+    pub comp: u32,
+    pub name: String,
+    pub src: NodeSrc,
+    pub nodes: Arc<Vec<i32>>,
+    pub conn: Arc<Vec<u32>>,
+    pub offsets: Arc<Vec<u32>>,
+    pub vtk_types: Arc<Vec<u8>>,
+    pub elem_ids: Arc<Vec<u32>>,
+}
+
+impl FeVolumeCells {
+    /// Number of volume cells stored in this part.
+    #[inline]
+    pub fn cell_count(&self) -> usize {
+        self.offsets.len().min(self.vtk_types.len())
+    }
+
+    /// Local node indices (indexing into `self.nodes`) for volume cell `cell`.
+    #[inline]
+    pub fn cell_nodes(&self, cell: usize) -> Option<&[u32]> {
+        if cell >= self.cell_count() {
+            return None;
+        }
+        let start = if cell == 0 { 0usize } else { *self.offsets.get(cell - 1)? as usize };
+        let end = *self.offsets.get(cell)? as usize;
+        if start <= end && end <= self.conn.len() { Some(&self.conn[start..end]) } else { None }
+    }
+}
+
+/// Per-element high-cycle fatigue life and Palmgren–Miner damage map across an FE part.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FatigueMapResult {
+    pub part: String,
+    /// Equivalent cycles to failure per element (`f64::INFINITY` when damage is zero).
+    pub elem_life_cycles: Vec<f64>,
+    /// Cumulative Palmgren–Miner damage per element over the analyzed load history [-].
+    pub elem_damage: Vec<f64>,
+    /// Minimum life across all elements [cycles].
+    pub min_life_cycles: f64,
+    /// Maximum Palmgren–Miner damage across all elements [-].
+    pub max_damage: f64,
+    /// Element index of the critical fatigue hot-spot.
+    pub critical_elem: u32,
+    /// World coordinates `[x, y, z]` [m] of the critical element centroid.
+    pub critical_pos: [f64; 3],
+    /// Human-readable description of the counting / S-N / mean-stress method.
+    pub method: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stress_tensor_invariants_match_exact_closed_form() {
+        // 1. Uniaxial tension +100 MPa -> principals [100, 0, 0], vM = 100, Tresca = 100, signed vM = +100
+        let t_pos = [100.0e6, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!((StressTensorFrame::tensor_von_mises(t_pos) - 100.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_signed_von_mises(t_pos) - 100.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_tresca(t_pos) - 100.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_hydrostatic(t_pos) - 100.0e6 / 3.0).abs() < 1e-6);
+
+        // 2. Uniaxial compression -80 MPa -> signed vM = -80 MPa, vM = +80 MPa, principals [0, 0, -80]
+        let t_neg = [-80.0e6, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!((StressTensorFrame::tensor_von_mises(t_neg) - 80.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_signed_von_mises(t_neg) + 80.0e6).abs() < 1e-6);
+        let p_neg = StressTensorFrame::tensor_principals(t_neg);
+        assert!(p_neg[0].abs() < 1e-6 && p_neg[1].abs() < 1e-6 && (p_neg[2] + 80.0e6).abs() < 1e-6);
+
+        // 3. Pure shear tau_xy = 50 MPa -> principals [50, 0, -50], Tresca = 100, vM = 50*sqrt(3)
+        let t_sh = [0.0, 0.0, 0.0, 50.0e6, 0.0, 0.0];
+        let p_sh = StressTensorFrame::tensor_principals(t_sh);
+        assert!((p_sh[0] - 50.0e6).abs() < 1e-6);
+        assert!(p_sh[1].abs() < 1e-6);
+        assert!((p_sh[2] + 50.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_tresca(t_sh) - 100.0e6).abs() < 1e-6);
+        assert!((StressTensorFrame::tensor_von_mises(t_sh) - 50.0e6 * 3.0_f64.sqrt()).abs() < 1e-4);
+
+        // 4. General 3D rotated tensor with known eigenvalues (300, 100, -50) MPa via orthonormal rotation Q
+        let th = 0.7_f64;
+        let ph = -0.4_f64;
+        let (ct, st) = (th.cos(), th.sin());
+        let (cp, sp) = (ph.cos(), ph.sin());
+        // R = Rz(th) * Ry(ph)
+        let r = [
+            [ct * cp, -st, ct * sp],
+            [st * cp, ct, st * sp],
+            [-sp, 0.0, cp],
+        ];
+        let lam = [300.0e6, 100.0e6, -50.0e6];
+        let mut m = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] = (0..3).map(|k| r[i][k] * lam[k] * r[j][k]).sum();
+            }
+        }
+        let voigt = [m[0][0], m[1][1], m[2][2], m[0][1], m[1][2], m[0][2]];
+        let p = StressTensorFrame::tensor_principals(voigt);
+        assert!((p[0] - 300.0e6).abs() < 1e-3);
+        assert!((p[1] - 100.0e6).abs() < 1e-3);
+        assert!((p[2] + 50.0e6).abs() < 1e-3);
+        assert!((StressTensorFrame::tensor_tresca(voigt) - 350.0e6).abs() < 1e-3);
+        assert!((StressTensorFrame::tensor_hydrostatic(voigt) - 350.0e6 / 3.0).abs() < 1e-3);
+
+        // Frame vector helpers
+        let mut frame = StressTensorFrame {
+            part: "Beam".into(),
+            t: 0.1,
+            tensors: vec![[100.0e6, 0.0, 0.0, 0.0, 0.0, 0.0], [-80.0e6, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            ..Default::default()
+        };
+        frame.recompute_max(Some(&[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]));
+        assert_eq!(frame.max_elem, 0);
+        assert!((frame.max_vm - 100.0e6).abs() < 1.0);
+        assert_eq!(frame.max_pos, [1.0, 2.0, 3.0]);
+        assert_eq!(frame.signed_von_mises().len(), 2);
+        assert!(frame.signed_von_mises()[1] < 0.0);
+    }
 }

@@ -598,6 +598,7 @@ fn study_kind_py(kind: StudyKind) -> &'static str {
         StudyKind::Frequency => "frequency",
         StudyKind::DcSweep => "dc_sweep",
         StudyKind::Buckling => "buckling",
+        StudyKind::RandomVibration => "random_vibration",
     }
 }
 

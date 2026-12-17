@@ -3,9 +3,8 @@
 //! `faer` CSC sparse LU above a configurable dimension threshold, and helpers for the 2×2 / 4×4
 //! machine models.
 
+use crate::exec::{ParSparseLu as FaerSparseLu, ParSymbolicLu as SymbolicLu};
 use faer::MatMut;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Lu as FaerSparseLu, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use num_complex::Complex64;
 
@@ -515,7 +514,7 @@ struct SparseLuEntry {
     hash: u64,
     tol: f64,
     vals: Vec<f64>,
-    lu: FaerSparseLu<usize, f64>,
+    lu: FaerSparseLu<f64>,
     last_used: u64,
 }
 
@@ -533,7 +532,7 @@ enum RealBackend {
         csc: Option<SparseColMat<usize, f64>>,
         /// Pre-resolved CSC value-slot index for diagonal `(i, i)` (`usize::MAX` if absent).
         diag_slots: Vec<usize>,
-        sym: Option<SymbolicLu<usize>>,
+        sym: Option<SymbolicLu>,
         cache: Vec<SparseLuEntry>,
         active: Option<usize>,
         clock: u64,
@@ -1351,8 +1350,8 @@ enum ComplexBackend {
         csc: Option<SparseColMat<usize, Complex64>>,
         /// Pre-resolved CSC value-slot index for diagonal `(i, i)` (`usize::MAX` if absent).
         diag_slots: Vec<usize>,
-        sym: Option<SymbolicLu<usize>>,
-        lu: Option<FaerSparseLu<usize, Complex64>>,
+        sym: Option<SymbolicLu>,
+        lu: Option<FaerSparseLu<Complex64>>,
         a_fact: Vec<Complex64>,
     },
 }

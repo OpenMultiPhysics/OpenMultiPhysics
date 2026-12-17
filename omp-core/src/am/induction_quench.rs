@@ -391,6 +391,15 @@ impl InductionQuenchSolver {
 
         let mut energy_induced_j = 0.0;
         let mut energy_lost_j = 0.0;
+        let mut q_src_w = vec![0.0; n_cells];
+        let mut deltas = vec![0.0; nr];
+        let mut weights = vec![0.0; nr];
+        let mut h_conv_z = vec![self.cfg.h_air; nz];
+        let mut t_inf_z = vec![self.cfg.t_init; nz];
+        let mut t_prev = vec![0.0; n_cells];
+        let mut solver_2d: Option<DirectSolver> = None;
+        let mut trips_2d: Vec<(u32, u32, f64)> = if nz > 1 { Vec::with_capacity(n_cells * 5) } else { Vec::new() };
+        let mut rhs_2d: Vec<f64> = if nz > 1 { vec![0.0; n_cells] } else { Vec::new() };
 
         for step in 0..n_steps {
             let t_mid = (step as f64 + 0.5) * dt;
@@ -399,7 +408,7 @@ impl InductionQuenchSolver {
             let z_coil = self.cfg.z_start + self.cfg.scan_speed * t_mid;
 
             // Compute volumetric eddy heat source q_vol [W/m^3] per cell
-            let mut q_src_w = vec![0.0; n_cells];
+            q_src_w.fill(0.0);
             for j in 0..nz {
                 let z = z_centers[j];
                 let axial_gain = if nz == 1 || self.cfg.coil_width <= 0.0 {
@@ -414,7 +423,6 @@ impl InductionQuenchSolver {
                 }
                 let base = j * nr;
                 let h_mag = if self.cfg.nonlinear_bh { h_loc } else { 0.0 };
-                let mut deltas = vec![0.0; nr];
                 for i in 0..nr {
                     deltas[i] = self.mat.skin_depth(self.cfg.freq_hz, temp[base + i], h_mag);
                 }
@@ -429,7 +437,6 @@ impl InductionQuenchSolver {
 
                 // Sub-cell exact attenuation integral across radial boundaries
                 let mut tau_outer = 0.0;
-                let mut weights = vec![0.0; nr];
                 for i in (0..nr).rev() {
                     let dr = r_faces[i + 1] - r_faces[i];
                     let d_i = deltas[i].max(1e-12);
@@ -450,8 +457,8 @@ impl InductionQuenchSolver {
             }
 
             // Determine boundary convection per axial slice (supports trailing spray quench)
-            let mut h_conv_z = vec![self.cfg.h_air; nz];
-            let mut t_inf_z = vec![self.cfg.t_init; nz];
+            h_conv_z.fill(self.cfg.h_air);
+            t_inf_z.fill(self.cfg.t_init);
             for j in 0..nz {
                 let in_trailing_quench = self
                     .cfg
@@ -463,14 +470,26 @@ impl InductionQuenchSolver {
                 }
             }
 
-            let t_prev = temp.clone();
+            t_prev.copy_from_slice(&temp);
             if nz == 1 {
                 // Fast Thomas tridiagonal solver for 1D radial conduction
                 temp = self.solve_step_1d(&t_prev, &q_src_w, &vols, &r_faces, &r_centers, dt, h_conv_z[0], t_inf_z[0]);
             } else {
-                // 2D axisymmetric sparse linear solve via DirectSolver (faer)
-                temp =
-                    self.solve_step_2d(&t_prev, &q_src_w, &vols, &r_faces, &r_centers, dz, dt, &h_conv_z, &t_inf_z)?;
+                // 2D axisymmetric sparse linear solve via DirectSolver with symbolic reuse across steps
+                temp = self.solve_step_2d(
+                    &t_prev,
+                    &q_src_w,
+                    &vols,
+                    &r_faces,
+                    &r_centers,
+                    dz,
+                    dt,
+                    &h_conv_z,
+                    &t_inf_z,
+                    &mut trips_2d,
+                    &mut rhs_2d,
+                    &mut solver_2d,
+                )?;
             }
 
             // Track boundary energy loss using updated surface temperatures
@@ -607,6 +626,7 @@ impl InductionQuenchSolver {
         solve_tridiagonal(&a, &b, &c, &d)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn solve_step_2d(
         &self,
         t_prev: &[f64],
@@ -618,12 +638,14 @@ impl InductionQuenchSolver {
         dt: f64,
         h_conv_z: &[f64],
         t_inf_z: &[f64],
+        trips: &mut Vec<(u32, u32, f64)>,
+        rhs: &mut [f64],
+        solver_cache: &mut Option<DirectSolver>,
     ) -> Result<Vec<f64>, String> {
         let nr = self.cfg.nr.max(4);
         let nz = self.cfg.nz.max(1);
         let n = nr * nz;
-        let mut trips: Vec<(u32, u32, f64)> = Vec::with_capacity(n * 5);
-        let mut rhs = vec![0.0; n];
+        trips.clear();
 
         for j in 0..nz {
             for i in 0..nr {
@@ -669,8 +691,11 @@ impl InductionQuenchSolver {
                 rhs[idx] = r_val;
             }
         }
-        let solver = DirectSolver::factor(n, &trips, true)?;
-        Ok(solver.solve(&rhs))
+        match solver_cache {
+            Some(s) => s.refactor_values(n, trips, true)?,
+            None => *solver_cache = Some(DirectSolver::factor(n, trips, true)?),
+        }
+        Ok(solver_cache.as_ref().unwrap().solve(rhs))
     }
 }
 

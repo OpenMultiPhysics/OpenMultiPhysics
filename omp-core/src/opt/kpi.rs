@@ -844,10 +844,13 @@ fn resolve_named<T>(
 pub(crate) fn resolve_channel<'a>(
     res: &'a CaseResult,
     query: &str,
-) -> Result<(usize, &'a ChannelMeta, &'a [f64]), String> {
+) -> Result<(usize, &'a ChannelMeta, std::borrow::Cow<'a, [f64]>), String> {
     let idx = resolve_named(&res.channels, |c| &c.comp, |c| &c.name, query, "channel")?;
-    let vals = res.data.get(idx).ok_or_else(|| format!("channel '{query}' has no data array"))?;
-    Ok((idx, &res.channels[idx], vals.as_slice()))
+    let has_data = res.data.get(idx).is_some() || res.store.as_ref().is_some_and(|s| idx < s.channel_count());
+    if !has_data {
+        return Err(format!("channel '{query}' has no data array"));
+    }
+    Ok((idx, &res.channels[idx], res.channel_cow(idx)))
 }
 
 pub(crate) fn resolve_spectrum<'a>(res: &'a CaseResult, query: &str) -> Result<(usize, &'a Spectrum), String> {
@@ -1537,7 +1540,7 @@ impl Ev<'_> {
             "min" if args.len() == 1 => {
                 let ch = Self::str_arg(args, 0, "min")?;
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
+                let fv = finite_values(&vals, ch)?;
                 let (best_idx, v) = fv
                     .iter()
                     .copied()
@@ -1549,7 +1552,7 @@ impl Ev<'_> {
             "max" if args.len() == 1 => {
                 let ch = Self::str_arg(args, 0, "max")?;
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
+                let fv = finite_values(&vals, ch)?;
                 let (best_idx, v) = fv
                     .iter()
                     .copied()
@@ -1561,14 +1564,14 @@ impl Ev<'_> {
             "initial" => {
                 let ch = Self::str_arg(args, 0, "initial")?;
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
+                let fv = finite_values(&vals, ch)?;
                 let unit = meta.unit.clone();
                 Ok(self.leaf_from_unit(fv[0], &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: 0 }))
             }
             "final" => {
                 let ch = Self::str_arg(args, 0, "final")?;
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
+                let fv = finite_values(&vals, ch)?;
                 let last = fv.len() - 1;
                 let unit = meta.unit.clone();
                 Ok(self.leaf_from_unit(fv[last], &unit, KpiLeaf::ChannelSample { ch_idx, sample_idx: last }))
@@ -1580,11 +1583,12 @@ impl Ev<'_> {
                 }
                 if args.len() == 1 {
                     let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                    let fv = finite_values(vals, ch)?;
+                    let fv = finite_values(&vals, ch)?;
                     let unit = meta.unit.clone();
+                    let time = self.res.time_cow();
                     let mut weighted = vec![];
-                    let v = if self.res.time.len() == vals.len() && vals.len() >= 2 {
-                        let pts = finite_pairs(&self.res.time, vals, ch)?;
+                    let v = if time.len() == vals.len() && vals.len() >= 2 {
+                        let pts = finite_pairs(&time, &vals, ch)?;
                         let span = pts[pts.len() - 1].0 - pts[0].0;
                         if pts.len() >= 2 && span > 0.0 {
                             let mut wts = vec![0.0; pts.len()];
@@ -1651,7 +1655,8 @@ impl Ev<'_> {
                     }
                     let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                     let unit = meta.unit.clone();
-                    let pts = finite_pairs(&self.res.time, vals, ch)?;
+                    let time = self.res.time_cow();
+                    let pts = finite_pairs(&time, &vals, ch)?;
                     let seg = clip_time_window_indexed(&pts, t0, t1);
                     let span = t1 - t0;
                     let mut wts = vec![0.0; pts.len()];
@@ -1684,11 +1689,12 @@ impl Ev<'_> {
                 }
                 if args.len() == 1 {
                     let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                    let fv = finite_values(vals, ch)?;
+                    let fv = finite_values(&vals, ch)?;
                     let unit = meta.unit.clone();
+                    let time = self.res.time_cow();
                     let mut wts = vec![0.0; fv.len()];
-                    let v = if self.res.time.len() == vals.len() && vals.len() >= 2 {
-                        let pts = finite_pairs(&self.res.time, vals, ch)?;
+                    let v = if time.len() == vals.len() && vals.len() >= 2 {
+                        let pts = finite_pairs(&time, &vals, ch)?;
                         let span = pts[pts.len() - 1].0 - pts[0].0;
                         if pts.len() >= 2 && span > 0.0 {
                             let mut sq_int = 0.0;
@@ -1761,7 +1767,8 @@ impl Ev<'_> {
                     }
                     let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                     let unit = meta.unit.clone();
-                    let pts = finite_pairs(&self.res.time, vals, ch)?;
+                    let time = self.res.time_cow();
+                    let pts = finite_pairs(&time, &vals, ch)?;
                     let seg = clip_time_window_indexed(&pts, t0, t1);
                     let span = t1 - t0;
                     let mut wts = vec![0.0; pts.len()];
@@ -1803,7 +1810,8 @@ impl Ev<'_> {
                 let f0 = self.freq_arg(&args[1], "thd")?;
                 let t_start = if args.len() == 3 { Some(self.time_arg(&args[2], "thd")?) } else { None };
                 let (_, _, vals) = resolve_channel(self.res, ch)?;
-                let pts = finite_pairs(&self.res.time, vals, ch)?;
+                let time = self.res.time_cow();
+                let pts = finite_pairs(&time, &vals, ch)?;
                 let t_first = pts[0].0;
                 let t_b = pts[pts.len() - 1].0;
                 let t_lo = t_start.map_or(t_first, |ts| ts.max(t_first));
@@ -1848,7 +1856,8 @@ impl Ev<'_> {
             "integral" => {
                 let ch = Self::str_arg(args, 0, "integral")?;
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
-                let pts = finite_pairs(&self.res.time, vals, ch)?;
+                let time = self.res.time_cow();
+                let pts = finite_pairs(&time, &vals, ch)?;
                 if pts.len() < 2 {
                     return Ok(q_plain(0.0, Some(0.0), DimInfo::Any, None));
                 }
@@ -1919,7 +1928,8 @@ impl Ev<'_> {
                 };
                 let (ch_idx, meta, vals) = resolve_channel(self.res, ch)?;
                 let unit = meta.unit.clone();
-                let pts = finite_pairs(&self.res.time, vals, ch)?;
+                let time = self.res.time_cow();
+                let pts = finite_pairs(&time, &vals, ch)?;
                 let x_lo = pts[0].0;
                 let x_hi = pts[pts.len() - 1].0;
                 let tol = 1e-9 * (x_hi - x_lo).abs().max(x_hi.abs()).max(1.0);
@@ -1950,7 +1960,8 @@ impl Ev<'_> {
                     return Err(format!("settling_time(): invalid band fraction {}", band_q.v));
                 }
                 let (_, meta, vals) = resolve_channel(self.res, ch)?;
-                let pts = finite_pairs(&self.res.time, vals, ch)?;
+                let time = self.res.time_cow();
+                let pts = finite_pairs(&time, &vals, ch)?;
                 let ch_sample = from_unit(pts[0].1, &meta.unit, self.strict);
                 self.same(ch_sample.d, target_q.d, "compare");
 
@@ -2006,7 +2017,7 @@ impl Ev<'_> {
                 let ch = Self::str_arg(args, 0, "overshoot")?;
                 let target_q = self.ev(&args[1])?;
                 let (_, meta, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
+                let fv = finite_values(&vals, ch)?;
                 let ch_sample = from_unit(fv[0], &meta.unit, self.strict);
                 self.same(ch_sample.d, target_q.d, "compare");
 
@@ -2055,9 +2066,10 @@ impl Ev<'_> {
                     params.push(self.ev(a)?.v);
                 }
                 let (_, _, vals) = resolve_channel(self.res, ch)?;
-                let fv = finite_values(vals, ch)?;
-                let t: Vec<f64> = if self.res.time.len() == fv.len() {
-                    self.res.time.clone()
+                let fv = finite_values(&vals, ch)?;
+                let time = self.res.time_cow();
+                let t: Vec<f64> = if time.len() == fv.len() {
+                    time.into_owned()
                 } else {
                     (0..fv.len()).map(|i| i as f64).collect()
                 };
@@ -2080,11 +2092,12 @@ impl Ev<'_> {
                     (pf, pa, spec.unit.clone(), Some(KpiLeaf::SpectrumSample { spec_idx, freq_idx: best_fi }))
                 } else {
                     let (_, meta, vals) = resolve_channel(self.res, ch)?;
-                    if self.res.time.len() >= 2 && !vals.is_empty() {
+                    let time = self.res.time_cow();
+                    if time.len() >= 2 && !vals.is_empty() {
                         if self.tape.is_some() {
                             return Err("time-series peak_amp() is not supported by analytical adjoint".into());
                         }
-                        let pts = finite_pairs(&self.res.time, vals, ch)?;
+                        let pts = finite_pairs(&time, &vals, ch)?;
                         let (pf, pa) = time_series_peak(&pts, ch)?;
                         let u = if f == "peak_amp" { meta.unit.clone() } else { "Hz".into() };
                         (pf, pa, u, None)
@@ -2668,7 +2681,7 @@ pub fn workcell_joint_margin(
             return Err(format!("workcell_joint_margin: invalid joint limits [{lo}, {hi}] (require lo < hi)"));
         }
         let (_, _, vals) = resolve_channel(res, ch)?;
-        let fv = finite_values(vals, ch)?;
+        let fv = finite_values(&vals, ch)?;
         let margin = fv.iter().fold(f64::INFINITY, |m, &q| m.min(q - lo).min(hi - q));
         return Ok(margin);
     }
@@ -2881,17 +2894,16 @@ pub fn compute_project_cad_kpi_metrics(
             ch.comp == c.name
                 && matches!(ch.name.to_ascii_lowercase().as_str(), "angle" | "position" | "displacement" | "stroke")
         });
-        if let Some(idx) = ch_idx
-            && let Some(vals) = res.data.get(idx)
-            && !vals.is_empty()
-            && vals.iter().all(|v| v.is_finite())
-        {
-            let margin = vals.iter().fold(f64::INFINITY, |m, &x| m.min(x - lo).min(hi - x));
-            let unit = res.channels[idx].unit.clone();
-            out.push((c.name.clone(), "workcell_joint_margin".into(), margin, unit.clone()));
-            if margin < min_joint_margin {
-                min_joint_margin = margin;
-                min_joint_unit = unit;
+        if let Some(idx) = ch_idx {
+            let vals = res.channel_cow(idx);
+            if !vals.is_empty() && vals.iter().all(|v| v.is_finite()) {
+                let margin = vals.iter().fold(f64::INFINITY, |m, &x| m.min(x - lo).min(hi - x));
+                let unit = res.channels[idx].unit.clone();
+                out.push((c.name.clone(), "workcell_joint_margin".into(), margin, unit.clone()));
+                if margin < min_joint_margin {
+                    min_joint_margin = margin;
+                    min_joint_unit = unit;
+                }
             }
         }
     }
@@ -2900,4 +2912,84 @@ pub fn compute_project_cad_kpi_metrics(
     }
 
     out
+}
+
+fn metric_query_needs_cad_kpis(query: &str) -> bool {
+    let q = query.to_ascii_lowercase();
+    q.contains("cad")
+        || q.contains("min_clearance")
+        || q.contains("interference")
+        || q.contains("total_mass")
+        || q.contains("dfm_min_wall_thickness")
+        || q.contains("wall_thickness")
+        || q.contains("workcell")
+        || q.contains("clearance")
+        || q.contains("mass")
+        || q.contains("volume")
+        || q.contains("surface area")
+        || q.contains("surface_area")
+        || q.contains("bounding box")
+        || q.contains("bounding_box")
+}
+
+fn node_needs_cad_kpis(node: &MeasNode) -> bool {
+    match node {
+        MeasNode::Num(_) | MeasNode::Const(_) | MeasNode::Str(_) | MeasNode::Var(_) => false,
+        MeasNode::Neg(a) | MeasNode::Unit(a, ..) => node_needs_cad_kpis(a),
+        MeasNode::Bin(_, a, b) => node_needs_cad_kpis(a) || node_needs_cad_kpis(b),
+        MeasNode::Call(f, args) => match f.as_str() {
+            "cad_min_clearance"
+            | "cad_interference_volume"
+            | "cad_total_mass"
+            | "dfm_min_wall_thickness"
+            | "workcell_joint_margin" => true,
+            "metric" => args.iter().any(|a| match a {
+                MeasNode::Str(s) => metric_query_needs_cad_kpis(s),
+                _ => true,
+            }),
+            _ => args.iter().any(node_needs_cad_kpis),
+        },
+    }
+}
+
+/// Returns `true` when any measurement expression in `exprs` references a CAD, DFM, or workcell
+/// KPI computed by [`compute_project_cad_kpi_metrics`] (or fails to parse, falling back safely).
+pub fn expressions_need_cad_kpis(exprs: &[&str]) -> bool {
+    for &expr in exprs {
+        let Ok(node) = parse_measurement(expr) else {
+            return true;
+        };
+        if node_needs_cad_kpis(&node) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod cad_kpi_filter_tests {
+    use super::expressions_need_cad_kpis;
+
+    #[test]
+    fn skips_cad_kpis_for_pure_channel_or_non_cad_metric_exprs() {
+        assert!(!expressions_need_cad_kpis(&[
+            r#"max("Body | y")"#,
+            r#"final("Node | T") - 300"#,
+            r#"metric("Motor | efficiency")"#,
+        ]));
+        assert!(!expressions_need_cad_kpis(&[]));
+    }
+
+    #[test]
+    fn detects_direct_cad_and_metric_cad_expressions() {
+        assert!(expressions_need_cad_kpis(&["cad_total_mass()"]));
+        assert!(expressions_need_cad_kpis(&[r#"cad_min_clearance("Asm")"#]));
+        assert!(expressions_need_cad_kpis(&["dfm_min_wall_thickness()"]));
+        assert!(expressions_need_cad_kpis(&["workcell_joint_margin()"]));
+        assert!(expressions_need_cad_kpis(&[r#"metric("CAD | total_mass")"#]));
+        assert!(expressions_need_cad_kpis(&[r#"metric("Housing | clearance")"#]));
+        assert!(expressions_need_cad_kpis(&[r#"metric("Part | bounding box")"#]));
+        // Unparseable expressions fall back conservatively to computing CAD KPIs.
+        assert!(expressions_need_cad_kpis(&["max((("]));
+    }
 }

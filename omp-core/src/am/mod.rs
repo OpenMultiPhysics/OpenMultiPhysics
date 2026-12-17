@@ -35,7 +35,7 @@ pub use weld_birth::{
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
 use crate::exec::STOPPED;
 use crate::issue::Issue;
-use crate::model::{Component, FnSpec, Project};
+use crate::model::{Component, FnSpec, Project, StudyKind};
 use crate::params::P;
 use crate::pde::solid::mat::PlaneKind;
 use crate::pde::solid::mesh2d::{ElemKind, Mesh2d};
@@ -74,16 +74,65 @@ pub fn has_am(p: &Project) -> bool {
     p.components.iter().any(|c| is_am(&c.kind))
 }
 
-/// Whether the model contains any self-contained AM/welding process component (`weld_process`,
-/// `am_lpbf`, `am_quench`) that runs via the Rust AM solver even when paired with Chrono bodies.
-pub fn has_standalone_am(p: &Project) -> bool {
-    p.components.iter().any(|c| matches!(c.kind.as_str(), WELD_PROCESS | AM_LPBF | AM_QUENCH))
+/// Whether `c` is a `weld_process` wired to a live thermal or thermo-elastic FE part in a Transient
+/// study (depositing a moving Goldak / Gaussian heat source directly onto the Chrono FE mesh so
+/// thermal expansion drives real-time weld distortion and residual stress).
+///
+/// Legacy standalone J2 element-birth models that pair `fe_solid` + `heat_source_moving` +
+/// `weld_process` (as model-map parameter imports) remain on the standalone `WeldBirthSolver` path
+/// when a separate `heat_source_moving` component is also wired onto the same workpiece.
+pub fn is_live_weld_fe(p: &Project, c: &Component) -> bool {
+    if c.kind != WELD_PROCESS || p.study.kind != StudyKind::Transient {
+        return false;
+    }
+    let parts = analysis_map::connected_by_kinds(p, c.id, &["part"], &["fe_solid", "fe_shell"]);
+    if parts.is_empty() {
+        return false;
+    }
+    let has_thermal_fe = parts.iter().any(|part| {
+        let pp = P { comp: part, project: p, case: 0 };
+        let phys = pp.choice("physics").to_ascii_lowercase();
+        phys.contains("thermo") || phys.contains("thermal")
+    });
+    if !has_thermal_fe {
+        return false;
+    }
+    analysis_map::connected_by_kinds(p, c.id, &["part"], &[HEAT_SOURCE_MOVING]).is_empty()
 }
 
-/// Whether the model is driven exclusively by AM / welding components (either standalone or with
-/// workpiece FE parts, moving heat sources, supports, thermal BCs, and magnetic coils wired to
-/// `weld_process` / `am_lpbf` / `am_quench` on the model map, with no unrelated Chrono bodies).
+/// Whether `p` contains at least one live Chrono-FE-coupled `weld_process`.
+pub fn has_live_weld_fe(p: &Project) -> bool {
+    p.components.iter().any(|c| is_live_weld_fe(p, c))
+}
+
+/// Whether FE part `fe_id` is wired to a live Chrono-FE-coupled `weld_process` (and therefore must
+/// be assembled into Chrono FEA rather than skipped as an AM-standalone parameter import).
+pub fn is_fe_wired_to_live_weld(p: &Project, fe_id: u32) -> bool {
+    p.components.iter().any(|c| {
+        is_live_weld_fe(p, c)
+            && analysis_map::connected_by_kinds(p, c.id, &["part"], &["fe_solid", "fe_shell"])
+                .iter()
+                .any(|part| part.id == fe_id)
+    })
+}
+
+/// Whether the model contains any self-contained AM/welding process component (`weld_process` in
+/// standalone mode, `am_lpbf`, `am_quench`) that runs via the Rust AM solver even when paired with
+/// Chrono bodies.
+pub fn has_standalone_am(p: &Project) -> bool {
+    p.components.iter().any(|c| {
+        matches!(c.kind.as_str(), AM_LPBF | AM_QUENCH) || (c.kind == WELD_PROCESS && !is_live_weld_fe(p, c))
+    })
+}
+
+/// Whether the model is driven exclusively by standalone AM / welding components (either standalone
+/// or with workpiece FE parts, moving heat sources, supports, thermal BCs, and magnetic coils wired
+/// to `weld_process` / `am_lpbf` / `am_quench` on the model map, with no unrelated Chrono bodies and
+/// no live Chrono-FE-coupled `weld_process`).
 pub fn am_only(p: &Project) -> bool {
+    if has_live_weld_fe(p) {
+        return false;
+    }
     if has_standalone_am(p) {
         analysis_map::is_dedicated_family_only(p, analysis_map::is_am_analysis_comp)
     } else {
@@ -347,7 +396,7 @@ pub fn defs() -> Vec<CompDef> {
             also: &[],
             icon: "⚡",
             chrono: "AM & Welding solver: 3D staggered Goldak + element-birth J2 FEM",
-            description: "Staggered 3D Tet4/Hex8 moving Goldak/Gaussian thermal + quiet element-birth J2 thermo-elastoplastic welding solver. Wire 'part' to the workpiece fe_solid (with its fixed_support, heat_source_moving, and convection_bc/temperature_bc) and 'thermal' to thermal boundary/sink items on the model map (also runs standalone). Reports T_max, T_weld, t_85, melt_length, fusion depth/width, distortion, residual stress, and 3D node fields.",
+            description: "3D moving Goldak double-ellipsoid / Gaussian welding process solver. Wire 'part' to a thermal or thermo-elastic FE part in a Transient study for live moving-source heat deposition and real-time thermal-strain distortion inside Chrono FEA; or leave unwired (or pair with a separate heat_source_moving) for the standalone staggered 3D Tet4/Hex8 quiet element-birth J2 thermo-elastoplastic welding study.",
             interfaces: vec![
                 interface("part", Domain::Mech, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
@@ -557,8 +606,13 @@ pub fn run_standalone_am_components(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
-    let comps: Vec<&Component> =
-        project.components.iter().filter(|c| matches!(c.kind.as_str(), WELD_PROCESS | AM_LPBF | AM_QUENCH)).collect();
+    let comps: Vec<&Component> = project
+        .components
+        .iter()
+        .filter(|c| {
+            matches!(c.kind.as_str(), AM_LPBF | AM_QUENCH) || (c.kind == WELD_PROCESS && !is_live_weld_fe(project, c))
+        })
+        .collect();
     if comps.is_empty() {
         return Ok(());
     }
@@ -1705,4 +1759,307 @@ fn run_moving_source_standalone(
         cell.regime.as_str(),
     ));
     Ok(())
+}
+
+// ------------------------------------------------------------------------------------ live FE handoff
+
+/// Live Transient coupling handle between a `weld_process` component and a Chrono multiphysics
+/// thermal / thermo-elastic FE part (`ChFEModelThermoDeformation` or `ChFEModelThermal`).
+///
+/// The moving Goldak double-ellipsoid / Gaussian heat source is registered directly on Chrono's
+/// `ChLoaderHeatMovingSource` so volumetric heat deposition $q'''(\mathbf{x}, t)$ and thermal
+/// expansion $\varepsilon_{\text{th}} = \alpha(T - T_0)$ evolve live inside Chrono FEA at every
+/// time step. [`LiveWeldFe::sample`] reads live nodal coordinates and temperatures back into
+/// `weld_process` output channels (`T_max`, `T_mean`, `thermal energy`, `heat power`,
+/// `cumulative heat input`, `max_distortion`, `bowing_z`, `torch_x`).
+#[derive(Clone, Debug)]
+pub struct LiveWeldFe {
+    pub comp_id: u32,
+    pub comp_name: String,
+    pub mp_id: i32,
+    pub src: WeldHeatSource,
+    /// Undeformed reference nodal coordinates [m] of the coupled FE solid.
+    pub nodes_xyz0: Vec<[f64; 3]>,
+    /// Lumped nodal volumes $V_i = \sum_{e \ni i} V_e / n_e$ [m³].
+    pub node_vol: Vec<f64>,
+    /// Volumetric heat capacity $\rho c_p$ [J/(m³·K)] of the FE solid.
+    pub rho_cp: f64,
+    /// Initial reference temperature $T_0$ [K] of the FE solid.
+    pub t0_k: f64,
+    /// Shared output buffer polled by `Probe::Vt(buf, k)`.
+    pub buf: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
+}
+
+impl LiveWeldFe {
+    /// Exact piecewise-linear integral $\int_0^t \eta P(\tau)\,d\tau$ [J] over the torch waypoints.
+    pub fn cumulative_heat_input_j(&self, t: f64) -> f64 {
+        let wps = &self.src.waypoints;
+        if wps.is_empty() || t <= 0.0 {
+            return 0.0;
+        }
+        let eta = self.src.efficiency;
+        let mut total = 0.0;
+        if t <= wps[0].t_s {
+            return eta * wps[0].power_w * t;
+        }
+        if wps[0].t_s > 0.0 {
+            total += eta * wps[0].power_w * wps[0].t_s;
+        }
+        for w in wps.windows(2) {
+            let t0 = w[0].t_s;
+            let t1 = w[1].t_s;
+            if t <= t0 {
+                break;
+            }
+            let seg_end = t.min(t1);
+            let dt = (seg_end - t0).max(0.0);
+            if dt > 0.0 {
+                let p1 = if t1 > t0 {
+                    let s = (seg_end - t0) / (t1 - t0);
+                    w[0].power_w + s * (w[1].power_w - w[0].power_w)
+                } else {
+                    w[1].power_w
+                };
+                total += 0.5 * (w[0].power_w + p1) * eta * dt;
+            }
+        }
+        let last = wps.last().unwrap();
+        if t > last.t_s {
+            total += eta * last.power_w * (t - last.t_s);
+        }
+        total
+    }
+
+    /// Reads live nodal coordinates and temperatures from Chrono FEA at time `t` [s] and refreshes
+    /// the `weld_process` channel buffer.
+    pub fn sample(&self, sim: &mut crate::chrono::Sim, t: f64) {
+        let raw = sim.mp_nodes(self.mp_id);
+        let n = (raw.len() / 4).min(self.nodes_xyz0.len());
+        let mut t_max = self.t0_k;
+        let mut t_vol_sum = 0.0;
+        let mut vol_sum = 0.0;
+        let mut e_th = 0.0;
+        let mut max_disp = 0.0_f64;
+        let mut max_bow_z = 0.0_f64;
+        for i in 0..n {
+            let x = raw[4 * i];
+            let y = raw[4 * i + 1];
+            let z = raw[4 * i + 2];
+            let temp = raw[4 * i + 3];
+            let x0 = self.nodes_xyz0[i];
+            let vi = self.node_vol.get(i).copied().unwrap_or(0.0);
+            if temp > t_max {
+                t_max = temp;
+            }
+            t_vol_sum += temp * vi;
+            vol_sum += vi;
+            e_th += self.rho_cp * vi * (temp - self.t0_k);
+            let dx = x - x0[0];
+            let dy = y - x0[1];
+            let dz = z - x0[2];
+            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+            if d > max_disp {
+                max_disp = d;
+            }
+            if dz.abs() > max_bow_z {
+                max_bow_z = dz.abs();
+            }
+        }
+        let t_mean = if vol_sum > 1e-18 { t_vol_sum / vol_sum } else { self.t0_k };
+        let st = self.src.evaluate_at(t);
+        let q_cum = self.cumulative_heat_input_j(t);
+        if let Ok(mut b) = self.buf.lock() {
+            if b.len() < 8 {
+                b.resize(8, 0.0);
+            }
+            b[0] = t_max;
+            b[1] = t_mean;
+            b[2] = e_th;
+            b[3] = st.power_eff_w;
+            b[4] = q_cum;
+            b[5] = max_disp;
+            b[6] = max_bow_z;
+            b[7] = st.pos_m[0];
+        }
+    }
+}
+
+/// Attaches every live FE-coupled `weld_process` component (`is_live_weld_fe`) onto its wired
+/// Chrono multiphysics thermal / thermo-elastic `fe_solid`, registering the moving 3D Goldak /
+/// Gaussian heat source loader and live read-back channels (`T_max`, `T_mean`, `thermal energy`,
+/// `heat power`, `cumulative heat input`, `max_distortion`, `bowing_z`, `torch_x`).
+pub fn attach_live_weld_fe(
+    cx: &mut crate::assemble::Ctx,
+    project: &Project,
+    case: usize,
+) -> Result<Vec<LiveWeldFe>, String> {
+    let mut out = Vec::new();
+    for comp in &project.components {
+        if !is_live_weld_fe(project, comp) {
+            continue;
+        }
+        let p = P { comp, project, case };
+        let wp = WeldProcessParams::try_read(&p)?;
+        let parts = analysis_map::connected_by_kinds(project, comp.id, &["part"], &["fe_solid", "fe_shell"]);
+        let Some(part) = parts.first() else { continue };
+        let Some(th_fe) = cx.thermal_fe_parts.iter().find(|tp| tp.comp_id == part.id).cloned() else {
+            return Err(format!(
+                "{}: live FE handoff requires a multiphysics thermal or thermo-elastic 'fe_solid' wired to 'part'",
+                comp.name
+            ));
+        };
+        let Some(mp_id) = th_fe.mp else {
+            return Err(format!(
+                "{}: wired FE part '{}' must use multiphysics Thermal or Thermo-elastic physics",
+                comp.name, part.name
+            ));
+        };
+
+        // Compute FE solid bounding box and nodal lumped volumes
+        let mut pmin = [f64::INFINITY; 3];
+        let mut pmax = [f64::NEG_INFINITY; 3];
+        for nd in &th_fe.nodes {
+            for k in 0..3 {
+                pmin[k] = pmin[k].min(nd[k]);
+                pmax[k] = pmax[k].max(nd[k]);
+            }
+        }
+        let mut node_vol = vec![0.0; th_fe.nodes.len()];
+        for (ei, e) in th_fe.elems.iter().enumerate() {
+            let v = th_fe.elem_vols.get(ei).copied().unwrap_or(0.0);
+            let share = v / e.len().max(1) as f64;
+            for &nid in e {
+                if let Some(slot) = node_vol.get_mut(nid as usize) {
+                    *slot += share;
+                }
+            }
+        }
+
+        // Read material volumetric heat capacity and T0 from the wired FE part
+        let pp = P { comp: part, project, case };
+        let rho = pp.num("rho").unwrap_or(7850.0).max(1.0);
+        let cp = pp.num("cp").unwrap_or(465.0).max(1.0);
+        let t0_k = pp.num("T0").unwrap_or(wp.t_init);
+
+        // Build WeldHeatSource (Goldak double-ellipsoid or Gaussian surface) on the FE top face
+        let power = wp.power.max(0.0);
+        let eta = wp.eta.clamp(1e-3, 1.0);
+        let speed = wp.speed.max(1e-5);
+        let a = wp.a.max(1e-5);
+        let b = wp.b.max(1e-5);
+        let c_f = wp.c_f.max(1e-5);
+        let c_r = wp.c_r.max(1e-5);
+        let f_f = wp.f_f.clamp(0.05, 1.95);
+        let heat_kind = if wp.heat_model == HEAT_MODELS[1] {
+            WeldHeatSourceKind::GaussianSurface { radius_m: a }
+        } else {
+            WeldHeatSourceKind::GoldakDoubleEllipsoid {
+                a_front_m: c_f,
+                a_rear_m: c_r,
+                b_half_m: a,
+                c_depth_m: b,
+                f_front: Some(f_f),
+            }
+        };
+
+        let waypoints = if !wp.waypoints.trim().is_empty() {
+            parse_waypoints(&wp.waypoints)?
+        } else {
+            let lx = (pmax[0] - pmin[0]).max(1e-4);
+            let x0 = pmin[0] + 0.08 * lx;
+            let x1 = pmax[0] - 0.08 * lx;
+            let y_mid = 0.5 * (pmin[1] + pmax[1]);
+            let z_top = pmax[2];
+            let dist = (x1 - x0).max(1e-4);
+            let t_travel = (dist / speed).max(1e-3);
+            let up = [0.0, 0.0, 1.0];
+            let mut pts = Vec::new();
+            if wp.arc_dropout {
+                let f0 = wp.dropout_frac_start.clamp(0.05, 0.90);
+                let f1 = wp.dropout_frac_end.clamp(f0 + 0.02, 0.98);
+                let dt_edge = (0.005 * t_travel).min(0.02);
+                let xa = x0 + f0 * (x1 - x0);
+                let xb = x0 + f1 * (x1 - x0);
+                let ta = f0 * t_travel;
+                let tb = f1 * t_travel;
+                pts.push(WeldWaypoint::new(0.0, [x0, y_mid, z_top], up, power));
+                pts.push(WeldWaypoint::new((ta - dt_edge).max(1e-4), [xa, y_mid, z_top], up, power));
+                pts.push(WeldWaypoint::new(ta, [xa, y_mid, z_top], up, 0.0));
+                pts.push(WeldWaypoint::new(tb, [xb, y_mid, z_top], up, 0.0));
+                pts.push(WeldWaypoint::new((tb + dt_edge).min(t_travel - 1e-4), [xb, y_mid, z_top], up, power));
+                pts.push(WeldWaypoint::new(t_travel, [x1, y_mid, z_top], up, power));
+            } else {
+                pts.push(WeldWaypoint::new(0.0, [x0, y_mid, z_top], up, power));
+                pts.push(WeldWaypoint::new(t_travel, [x1, y_mid, z_top], up, power));
+            }
+            // Post-travel cooling tail: torch turns off cleanly after reaching x1
+            pts.push(WeldWaypoint::new(t_travel + 1e-4, [x1, y_mid, z_top], up, 0.0));
+            pts
+        };
+
+        let src = WeldHeatSource {
+            kind: heat_kind,
+            efficiency: eta,
+            waypoints: waypoints.clone(),
+            max_zeta_above_m: None,
+            normalize_volumetric: false,
+        };
+
+        let (src_kind, params) = match src.kind {
+            WeldHeatSourceKind::GoldakDoubleEllipsoid { a_front_m, a_rear_m, b_half_m, c_depth_m, f_front } => {
+                let ff = f_front.unwrap_or_else(|| 2.0 * a_front_m / (a_front_m + a_rear_m).max(1e-12));
+                (0i32, vec![a_front_m, a_rear_m, b_half_m, c_depth_m, ff, 2.0 - ff, src.efficiency, 1.0])
+            }
+            WeldHeatSourceKind::GaussianSurface { radius_m } => {
+                (1i32, vec![radius_m, (radius_m * 0.5).max(1e-4), src.efficiency, 1.0])
+            }
+        };
+        let mut wps = Vec::with_capacity(waypoints.len() * 8);
+        for w in &waypoints {
+            wps.extend_from_slice(&[w.t_s, w.pos_m[0], w.pos_m[1], w.pos_m[2], w.up[0], w.up[1], w.up[2], w.power_w]);
+        }
+        let all_elems: Vec<i32> = (0..th_fe.elems.len() as i32).collect();
+        cx.sim.mp_moving_heat_source_add(mp_id, &all_elems, src_kind, &params, &wps, 3)?;
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(vec![t0_k, t0_k, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        let live = LiveWeldFe {
+            comp_id: comp.id,
+            comp_name: comp.name.clone(),
+            mp_id,
+            src,
+            nodes_xyz0: th_fe.nodes,
+            node_vol,
+            rho_cp: rho * cp,
+            t0_k,
+            buf: buf.clone(),
+        };
+        live.sample(&mut cx.sim, 0.0);
+
+        for (idx, (ch_name, unit)) in [
+            ("T_max", "K"),
+            ("T_mean", "K"),
+            ("thermal energy", "J"),
+            ("heat power", "W"),
+            ("cumulative heat input", "J"),
+            ("max_distortion", "m"),
+            ("bowing_z", "m"),
+            ("torch_x", "m"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cx.ch(&comp.name, ch_name, unit, crate::assemble::Probe::Vt(buf.clone(), idx));
+        }
+
+        cx.log.push(format!(
+            "{}: coupled live moving {} heat source (P_eff = {:.0} W, v = {:.1} mm/s) to FE part '{}'",
+            comp.name,
+            wp.heat_model,
+            power * eta,
+            speed * 1e3,
+            part.name
+        ));
+        out.push(live);
+    }
+    Ok(out)
 }

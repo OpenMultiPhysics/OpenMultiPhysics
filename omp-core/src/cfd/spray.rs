@@ -583,17 +583,19 @@ pub fn inject_cone(
         .collect()
 }
 
-fn run_one(
+fn advance_parcel(
     field: &FrozenField,
     cfg: &SprayConfig,
     walls: &[Wall],
     mut dr: Droplet,
-) -> (Droplet, Vec<Impact>, Vec<(usize, f64)>) {
+    collect_sources: bool,
+) -> (Droplet, Vec<Impact>, Vec<(usize, f64)>, Vec<SprayCellSource>) {
     let liq = &cfg.liquid;
     let gas = &cfg.gas;
     let h_cell = field.cell().iter().cloned().fold(f64::INFINITY, f64::min);
     let mut impacts = vec![];
     let mut vapor: Vec<(usize, f64)> = vec![];
+    let mut sources: Vec<SprayCellSource> = vec![];
     let mut t = 0.0;
     let mut steps = 0usize;
     if let Evaporation::Isothermal(td) = cfg.evaporation {
@@ -623,6 +625,9 @@ fn run_one(
             let tau_t = liq.rho * liq.cp * dr.d * dr.d / (6.0 * nu * gas.k);
             dt = dt.min(0.5 * tau_t).max(1e-15);
         }
+        let x_old = dr.x;
+        let v_old = dr.v;
+        let t_old = dr.t;
         // exact update of velocity and position for the frozen force
         let g_eff = scale(cfg.gravity, 1.0 - gas.rho / liq.rho);
         let (v_new, dx) = if cfg.drag {
@@ -658,37 +663,86 @@ fn run_one(
             Some((_, fr)) => (dt * fr, add(dr.x, scale(dx, fr)), add(dr.v, scale(sub(v_new, dr.v), fr))),
             None => (dt, x_new, v_new),
         };
+        let m_before = dr.mass(liq.rho);
+        let mut cell_ev_mass = 0.0_f64;
+        let mut cell_ev_t = dr.t;
+        let mut cell_heat = 0.0_f64;
+        let mut dt_active = dt_used;
+        let mut x_act = x_end;
+        let mut v_act = v_end;
+        let mut m_after_phys = m_before;
+        let mut burned_out = false;
         // evaporation over the part of the step flown
         if k_evap > 0.0 {
             let d2 = dr.d * dr.d;
-            let m_before = dr.mass(liq.rho);
             let d2_new = d2 - k_evap * dt_used;
             if d2_new <= cfg.d_min * cfg.d_min {
-                let dt_fin = (d2 - cfg.d_min * cfg.d_min) / k_evap;
+                let dt_fin = ((d2 - cfg.d_min * cfg.d_min) / k_evap).clamp(0.0, dt_used);
+                dt_active = dt_fin;
+                if dt_used > 0.0 {
+                    let fr_b = dt_active / dt_used;
+                    x_act = add(x_old, scale(sub(x_end, x_old), fr_b));
+                    v_act = add(v_old, scale(sub(v_end, v_old), fr_b));
+                }
                 dr.age += dt_fin;
-                vapor.push((field.cell_index(x_end), dr.weight * m_before));
+                cell_ev_mass = dr.weight * m_before;
+                cell_ev_t = t_old;
+                m_after_phys = 0.0;
+                cell_heat = -cell_ev_mass * liq.l_v;
+                vapor.push((field.cell_index(x_end), cell_ev_mass));
                 dr.d = cfg.d_min;
                 dr.x = x_end;
                 dr.alive = false;
                 dr.fate = Fate::Evaporated;
-                break;
+                burned_out = true;
+            } else {
+                let d_new = d2_new.sqrt();
+                let m_after = liq.rho * PI * d_new.powi(3) / 6.0;
+                let dm_ev = m_before - m_after;
+                cell_ev_mass = dr.weight * dm_ev;
+                vapor.push((field.cell_index(x_end), cell_ev_mass));
+                if let Evaporation::Lumped = cfg.evaporation {
+                    // implicit convection, explicit latent heat (mass-weighted)
+                    let m_d = 0.5 * (m_before + m_after);
+                    let q_ev = dm_ev / dt_used * liq.l_v;
+                    let tau_t = m_d * liq.cp / (nu * PI * dr.d * gas.k);
+                    dr.t = (dr.t + dt_used / tau_t * gas.t - dt_used * q_ev / (m_d * liq.cp)) / (1.0 + dt_used / tau_t);
+                    let q_conv = m_d * liq.cp * (dt_used / tau_t) * (gas.t - dr.t);
+                    cell_ev_t = 0.5 * (t_old + dr.t);
+                    cell_heat = -dr.weight * q_conv;
+                } else {
+                    cell_ev_t = dr.t;
+                    cell_heat = -cell_ev_mass * liq.l_v;
+                }
+                dr.d = d_new;
+                m_after_phys = m_after;
             }
-            let d_new = d2_new.sqrt();
-            let m_after = liq.rho * PI * d_new.powi(3) / 6.0;
-            vapor.push((field.cell_index(x_end), dr.weight * (m_before - m_after)));
-            if let Evaporation::Lumped = cfg.evaporation {
-                // implicit convection, explicit latent heat (mass-weighted)
-                let m_d = 0.5 * (m_before + m_after);
-                let q_ev = (m_before - m_after) / dt_used * liq.l_v;
-                let tau_t = m_d * liq.cp / (nu * PI * dr.d * gas.k);
-                dr.t = (dr.t + dt_used / tau_t * gas.t - dt_used * q_ev / (m_d * liq.cp)) / (1.0 + dt_used / tau_t);
-            }
-            dr.d = d_new;
         } else if let Evaporation::Lumped = cfg.evaporation {
             let tau_t = dr.mass(liq.rho) * liq.cp / (nu * PI * dr.d * gas.k);
             dr.t = (dr.t + dt_used / tau_t * gas.t) / (1.0 + dt_used / tau_t);
+            let q_conv = m_before * liq.cp * (dt_used / tau_t) * (gas.t - dr.t);
+            cell_heat = -dr.weight * q_conv;
         }
         let _ = t_d;
+        if collect_sources {
+            let m_mid = 0.5 * (m_before + m_after_phys);
+            let dm_real = m_before - m_after_phys;
+            let v_mid = scale(add(v_old, v_act), 0.5);
+            let dv_drag = if cfg.drag { sub(sub(v_act, v_old), scale(g_eff, dt_active)) } else { [0.0; 3] };
+            let j_to_gas = scale(sub(scale(v_mid, dm_real), scale(dv_drag, m_mid)), dr.weight);
+            if cell_ev_mass > 0.0 || cell_heat != 0.0 || j_to_gas != [0.0; 3] {
+                sources.push(SprayCellSource {
+                    x: scale(add(x_old, x_act), 0.5),
+                    evap_mass: cell_ev_mass,
+                    evap_t_mass: cell_ev_mass * cell_ev_t,
+                    heat_to_gas: cell_heat,
+                    impulse_to_gas: j_to_gas,
+                });
+            }
+        }
+        if burned_out {
+            break;
+        }
         t += dt_used;
         dr.age += dt_used;
         dr.x = x_end;
@@ -725,7 +779,32 @@ fn run_one(
             dr.fate = Fate::Escaped;
         }
     }
-    (dr, impacts, vapor)
+    (dr, impacts, vapor, sources)
+}
+
+/// Per-step droplet-to-gas two-way exchange in physical SI units (`kg`, `J`, `N·s`, `K`).
+#[derive(Clone, Debug, Default)]
+pub struct SprayCellSource {
+    /// Physical midpoint coordinate of the exchange event inside the domain.
+    pub x: V3,
+    /// Evaporated vapor mass transferred to the gas phase `[kg]` (parcel weight applied).
+    pub evap_mass: f64,
+    /// Mass-weighted vapor temperature `[K·kg]` (`evap_mass * T_vap`).
+    pub evap_t_mass: f64,
+    /// Thermal energy transferred into the gas phase `[J]` (negative = cooling).
+    pub heat_to_gas: f64,
+    /// Momentum impulse transferred into the gas phase `[N·s]` (vapor release minus drag).
+    pub impulse_to_gas: V3,
+}
+
+fn run_one(
+    field: &FrozenField,
+    cfg: &SprayConfig,
+    walls: &[Wall],
+    dr: Droplet,
+) -> (Droplet, Vec<Impact>, Vec<(usize, f64)>) {
+    let (dr_out, impacts, vapor, _) = advance_parcel(field, cfg, walls, dr, false);
+    (dr_out, impacts, vapor)
 }
 
 /// Adds the impacts of a parcel to the maps of the walls.
@@ -815,4 +894,44 @@ pub fn advance_in_local_flow(
         droplets[i] = d;
     }
     (evap, n_imp)
+}
+
+/// Two-way variant of [`advance_in_local_flow`]: also returns per-parcel evaporated mass, thermal cooling heat,
+/// and drag/vapor momentum impulse into the carrier gas over step `dt`.
+pub fn advance_in_local_flow_two_way(
+    env: &[LocalGas],
+    cfg: &SprayConfig,
+    dt: f64,
+    lo: V3,
+    size: V3,
+    droplets: &mut [Droplet],
+    walls: &mut [Wall],
+) -> (f64, usize, Vec<SprayCellSource>) {
+    let mut c = *cfg;
+    c.t_end = dt;
+    c.dt_max = c.dt_max.min(dt);
+    let walls_ro: &[Wall] = walls;
+    let outs: Vec<(Droplet, Vec<Impact>, Vec<(usize, f64)>, Vec<SprayCellSource>)> = droplets
+        .par_iter()
+        .zip(env.par_iter())
+        .map(|(d, e)| {
+            if !d.alive {
+                return (d.clone(), vec![], vec![], vec![]);
+            }
+            let mut ci = c;
+            ci.gas = e.gas;
+            let field = FrozenField::uniform(lo, size, e.u);
+            advance_parcel(&field, &ci, walls_ro, d.clone(), true)
+        })
+        .collect();
+    let (mut evap, mut n_imp) = (0.0, 0);
+    let mut all_sources = Vec::new();
+    for (i, (d, imps, vap, srcs)) in outs.into_iter().enumerate() {
+        evap += vap.iter().map(|v| v.1).sum::<f64>();
+        n_imp += imps.len();
+        deposit(walls, imps);
+        all_sources.extend(srcs);
+        droplets[i] = d;
+    }
+    (evap, n_imp, all_sources)
 }

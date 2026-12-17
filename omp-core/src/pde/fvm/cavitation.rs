@@ -175,6 +175,9 @@ impl MixtureCavitation {
         if flux.len() != mesh.n_faces() || p.len() != nc || bc.len() != mesh.n_boundary() {
             return Err("cavitation: field sizes do not match the mesh".into());
         }
+        if flux.iter().any(|v| !v.is_finite()) || p.iter().any(|v| !v.is_finite()) {
+            return Err("cavitation: non-finite flow fields supplied".into());
+        }
         let old = self.alpha.clone();
         let (_, grad) = ops::grad_and_bvals(mesh, &old, bc, GradScheme::LeastSquares);
         let gv: Vec<V3> = grad;
@@ -189,15 +192,17 @@ impl MixtureCavitation {
             a.diag[c] -= sp * v;
             b[0][c] += su * v;
         }
-        self.solver.solve(&a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut self.alpha, &self.ctrl);
+        let mut next = old.clone();
+        self.solver.solve(&a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut next, &self.ctrl);
+        if next.iter().any(|v| !v.is_finite()) {
+            return Err("cavitation: vapour fraction is not finite".into());
+        }
         let mut dmax = 0.0f64;
         for c in 0..nc {
-            if !self.alpha[c].is_finite() {
-                return Err("cavitation: vapour fraction is not finite".into());
-            }
-            self.alpha[c] = self.alpha[c].clamp(0.0, 1.0);
-            dmax = dmax.max((self.alpha[c] - old[c]).abs());
+            next[c] = next[c].clamp(0.0, 1.0);
+            dmax = dmax.max((next[c] - old[c]).abs());
         }
+        self.alpha = next;
         Ok(dmax)
     }
 
@@ -208,7 +213,11 @@ impl MixtureCavitation {
 
     /// Net evaporation rate per cell [kg/(m³·s)].
     pub fn mass_rate(&self, p: &[f64]) -> Vec<f64> {
-        self.alpha.iter().zip(p).map(|(a, pc)| self.model.rate(&self.fluid, *a, *pc)).collect()
+        self.alpha
+            .iter()
+            .zip(p)
+            .map(|(a, pc)| if a.is_finite() && pc.is_finite() { self.model.rate(&self.fluid, *a, *pc) } else { 0.0 })
+            .collect()
     }
 
     /// Dilatation ∇·u = ṁ (1/ρ_v − 1/ρ_l) per cell [1/s] for the continuity equation of a two-way
@@ -235,14 +244,17 @@ const CAV_SS: &[&str] = &["Schnerr-Sauer"];
 
 /// Attributes of the cavitation option of `fvm_flow_2d` (group `g`).
 pub fn flow2d_params(g: &'static str) -> Vec<crate::library::ParamDef> {
-    use crate::library::{choice, int, num};
+    use crate::library::{boolean, choice, int, num};
     vec![
-        choice("cavitation", "Cavitation (mixture model, one-way)", g, FLOW2D_MODELS, "None").help(
-            "Vapour volume fraction of a homogeneous liquid-vapour mixture transported with the final flow field, with the Schnerr-Sauer or \
+        choice("cavitation", "Cavitation (mixture model)", g, FLOW2D_MODELS, "None").help(
+            "Vapour volume fraction of a homogeneous liquid-vapour mixture transported with the flow field, with the Schnerr-Sauer or \
              Zwart-Gerber-Belamri mass transfer driven by the local absolute pressure (reference pressure + flow pressure) against the vapour \
-             pressure. One-way: the vapour does not change the flow (valid while the vapour fraction stays small). Reports the vapour volume, the \
-             largest vapour fraction, the minimum absolute pressure and the cavitation number.",
+             pressure. One-way by default (post-hoc transport); enable 'Two-way cavitation dilatation' to feed ∇·u = ṁ(1/ρ_v − 1/ρ_l) back \
+             into the pressure-correction continuity equation.",
         ),
+        boolean("cav_feedback", "Two-way cavitation dilatation", g, false)
+            .when("cavitation", CAV_ON)
+            .help("Feeds the cavitation mass-transfer dilatation ∇·u = ṁ(1/ρ_v − 1/ρ_l) back into the FVM continuity/pressure-correction equation."),
         num("p_ref_abs", "Reference (ambient) pressure", g, "Pa", 101_325.0).when("cavitation", CAV_ON).help("Added to the flow pressure (which is relative to the outlet pressure attribute) to give the absolute pressure."),
         num("p_vap", "Vapour pressure p_v", g, "Pa", 2339.0).when("cavitation", CAV_ON).help("Water at 20 °C: 2339 Pa."),
         num("rho_vap", "Vapour density ρ_v", g, "kg/m³", 0.0173).when("cavitation", CAV_ON),
@@ -298,8 +310,22 @@ pub fn flow2d_validate(p: &crate::assemble::P, c: &crate::model::Component, out:
     }
 }
 
-/// One-way cavitation on the final flow field of `fvm_flow_2d`: vapour transport over four
-/// flow-through times (implicit pseudo-time), metrics of the component. Does nothing when off.
+/// Attaches two-way cavitation mixture transport and continuity dilatation onto `sv` when
+/// `cavitation != None` and `cav_feedback == true`.
+pub fn flow2d_init(p: &crate::assemble::P, sv: &mut super::solver::FlowSolver) -> Result<(), String> {
+    if !p.boolean("cav_feedback") {
+        return Ok(());
+    }
+    let Some((model, fl)) = flow2d_model(p)? else {
+        return Ok(());
+    };
+    let p_ref = p.num("p_ref_abs")?;
+    let cav = MixtureCavitation::new(&sv.mesh, model, fl, 0.0)?;
+    sv.enable_cavitation(cav, p_ref);
+    Ok(())
+}
+
+/// Cavitation post-processing (or two-way live metrics) of `fvm_flow_2d`. Does nothing when off.
 pub fn flow2d_post(
     p: &crate::assemble::P,
     sv: &super::solver::FlowSolver,
@@ -314,29 +340,32 @@ pub fn flow2d_post(
     let ni = mesh.n_internal;
     let p_ref = p.num("p_ref_abs")?;
     let p_abs: Vec<f64> = sv.pressure().iter().map(|v| v + p_ref).collect();
-    // inflow faces carry pure liquid, others zero gradient
-    let bc: Vec<Bc> = (0..mesh.n_boundary())
-        .map(|i| if sv.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) })
-        .collect();
-    // flow-through time: domain size / largest cell speed
-    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    for x in &mesh.points {
-        for k in 0..2 {
-            lo[k] = lo[k].min(x[k]);
-            hi[k] = hi[k].max(x[k]);
+    let (vol, amax, change, two_way) = if let Some((cav, _)) = sv.cavitation.as_ref() {
+        (cav.vapour_volume(mesh), cav.alpha.iter().copied().fold(0.0, f64::max), 0.0, true)
+    } else {
+        // inflow faces carry pure liquid, others zero gradient
+        let bc: Vec<Bc> = (0..mesh.n_boundary())
+            .map(|i| if sv.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) })
+            .collect();
+        // flow-through time: domain size / largest cell speed
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for x in &mesh.points {
+            for k in 0..2 {
+                lo[k] = lo[k].min(x[k]);
+                hi[k] = hi[k].max(x[k]);
+            }
         }
-    }
-    let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-    let umax = sv.speed().iter().copied().fold(0.0, f64::max).max(1e-12);
-    let steps = p.int("cav_steps")?.max(1) as usize;
-    let dt = 4.0 * size / umax / steps as f64;
-    let mut m = MixtureCavitation::new(mesh, model, fl, 0.0)?;
-    let mut change = 0.0;
-    for _ in 0..steps {
-        change = m.step(mesh, &sv.f.phi, &p_abs, &bc, dt)?;
-    }
-    let vol = m.vapour_volume(mesh);
-    let amax = m.alpha.iter().copied().fold(0.0, f64::max);
+        let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let umax = sv.speed().iter().copied().fold(0.0, f64::max).max(1e-12);
+        let steps = p.int("cav_steps")?.max(1) as usize;
+        let dt = 4.0 * size / umax / steps as f64;
+        let mut m = MixtureCavitation::new(mesh, model, fl, 0.0)?;
+        let mut change = 0.0;
+        for _ in 0..steps {
+            change = m.step(mesh, &sv.f.phi, &p_abs, &bc, dt)?;
+        }
+        (m.vapour_volume(mesh), m.alpha.iter().copied().fold(0.0, f64::max), change, false)
+    };
     let pmin = p_abs.iter().copied().fold(f64::INFINITY, f64::min);
     let u_in: f64 = p.num("u_in").unwrap_or(0.0).abs();
     let push = |res: &mut crate::run::CaseResult, n: &str, v: f64, u: &str| {
@@ -350,13 +379,15 @@ pub fn flow2d_post(
         push(res, "cavitation number σ (outlet, inlet velocity)", sigma, "-");
     }
     log(format!(
-        "{name}: cavitation ({}) — vapour volume {vol:.4e} m³, max α_v {amax:.4}, p_min {pmin:.1} Pa (p_v {} Pa), last change of α {change:.1e}",
+        "{name}: cavitation ({}, {}) — vapour volume {vol:.4e} m³, max α_v {amax:.4}, p_min {pmin:.1} Pa (p_v {} Pa){}",
         p.choice("cavitation"),
-        fl.p_v
+        if two_way { "two-way dilatation" } else { "one-way" },
+        fl.p_v,
+        if two_way { String::new() } else { format!(", last change of α {change:.1e}") }
     ));
-    if amax > 0.1 {
+    if !two_way && amax > 0.1 {
         log(format!(
-            "{name}: warning: vapour fraction above 0.1 — the one-way coupling no longer holds (the vapour would change the flow)"
+            "{name}: warning: vapour fraction above 0.1 — enable 'Two-way cavitation dilatation' so vapour expansion feeds back into the flow"
         ));
     }
     Ok(())

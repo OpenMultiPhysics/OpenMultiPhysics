@@ -49,6 +49,30 @@ impl Markers {
     pub fn is_empty(&self) -> bool {
         self.at.is_empty()
     }
+    /// Maximum cross-section offset `|[off_y, off_z]|` among `Anchor::Seg` markers (0 if none are offset).
+    pub fn max_seg_offset(&self) -> f64 {
+        self.at.iter().fold(0.0_f64, |m, a| match *a {
+            Anchor::Seg(_, _, off) => m.max(off[0].hypot(off[1])),
+            _ => m,
+        })
+    }
+    /// Retains only markers for which `keep(anchor)` returns `true`.
+    pub fn retain<F: FnMut(Anchor) -> bool>(&mut self, mut keep: F) {
+        let mut w = 0usize;
+        for r in 0..self.at.len() {
+            if keep(self.at[r]) {
+                if w != r {
+                    self.at[w] = self.at[r];
+                    self.area[w] = self.area[r];
+                    self.normal[w] = self.normal[r];
+                }
+                w += 1;
+            }
+        }
+        self.at.truncate(w);
+        self.area.truncate(w);
+        self.normal.truncate(w);
+    }
     fn push(&mut self, a: Anchor, area: f64, n: V3) {
         self.at.push(a);
         self.area.push(area);
@@ -370,6 +394,19 @@ impl Flex {
         }
     }
 
+    /// Blended incremental rotation quaternion from the reference configuration for line element `n` at fraction `s`.
+    fn seg_rot(&self, n: [u32; 2], s: f64) -> [f64; 4] {
+        let (a, b) = (n[0] as usize, n[1] as usize);
+        let ra = qmul(self.qn[a], qconj(self.ref_q[a]));
+        let mut rb = qmul(self.qn[b], qconj(self.ref_q[b]));
+        if ra[0] * rb[0] + ra[1] * rb[1] + ra[2] * rb[2] + ra[3] * rb[3] < 0.0 {
+            rb = rb.map(|x| -x);
+        }
+        let q: [f64; 4] = std::array::from_fn(|k| ra[k] * (1.0 - s) + rb[k] * s);
+        let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-300);
+        q.map(|x| x / l)
+    }
+
     /// Offset of a section point (`off` along the section's y, z) of the line element `n` at fraction `s`, absolute
     /// frame: with rotational nodes the reference section turns with the nodes (twist, bending), else the section is
     /// set up from the current axis and the section y direction.
@@ -378,15 +415,7 @@ impl Flex {
         if self.rot {
             let (ey, ez) = self.section_axes(self.ref_pos[a], self.ref_pos[b]);
             let r0 = add(scale(ey, off[0]), scale(ez, off[1]));
-            // rotations of the end nodes from the reference, blended (nlerp)
-            let ra = qmul(self.qn[a], qconj(self.ref_q[a]));
-            let mut rb = qmul(self.qn[b], qconj(self.ref_q[b]));
-            if ra[0] * rb[0] + ra[1] * rb[1] + ra[2] * rb[2] + ra[3] * rb[3] < 0.0 {
-                rb = rb.map(|x| -x);
-            }
-            let q: [f64; 4] = std::array::from_fn(|k| ra[k] * (1.0 - s) + rb[k] * s);
-            let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-300);
-            return qrot(q.map(|x| x / l), r0);
+            return qrot(self.seg_rot(n, s), r0);
         }
         let (ey, ez) = self.section_axes(self.pos[a], self.pos[b]);
         add(scale(ey, off[0]), scale(ez, off[1]))
@@ -449,17 +478,47 @@ impl Flex {
         match self.kind {
             FlexKind::Line => {
                 let (circ, wy, wz, _) = self.section;
+                let mut deg = if !dim3 { vec![0usize; self.nodes.len()] } else { Vec::new() };
+                if !dim3 {
+                    for s in &self.segs {
+                        deg[s[0] as usize] += 1;
+                        deg[s[1] as usize] += 1;
+                    }
+                }
                 for s in &self.segs {
                     let (pa, pb) = (self.ref_pos[s[0] as usize], self.ref_pos[s[1] as usize]);
                     let l = norm(sub(pb, pa));
+                    if l <= 0.0 {
+                        continue;
+                    }
                     let ns = ((l / h.max(1e-12)).ceil() as usize).clamp(1, 100_000);
                     let ds = l / ns as f64;
                     let (ey, ez) = self.section_axes(pa, pb);
                     let perim = if circ { PI * wy } else { 2.0 * (wy + wz) };
+                    // In-plane transverse axis for 2D lattices: use `ey` (width `wy`) when `ey` lies
+                    // in the x–y plane, or `ez` (width `wz`, or `wy` if circular) when `ydir` is along z.
+                    let (in_y, thick_2d, n_2d) = if !dim3 && ey[2].abs() > 0.7 && ez[2].abs() < 0.7 {
+                        let w_in = if circ { wy } else { wz };
+                        (false, w_in, unit([ez[0], ez[1], 0.0]))
+                    } else {
+                        (true, wy, unit([ey[0], ey[1], 0.0]))
+                    };
+                    let resolved_2d = !dim3 && thick_2d >= 1.5 * h && norm(n_2d) > 0.5;
                     for i in 0..ns {
                         let f = (i as f64 + 0.5) / ns as f64;
                         if !dim3 {
-                            m.push(Anchor::Seg(*s, f, [0.0; 2]), ds, [0.0; 3]);
+                            if resolved_2d {
+                                let half_w = 0.5 * thick_2d;
+                                let (off_p, off_m) = if in_y {
+                                    ([half_w, 0.0], [-half_w, 0.0])
+                                } else {
+                                    ([0.0, half_w], [0.0, -half_w])
+                                };
+                                m.push(Anchor::Seg(*s, f, off_p), ds, n_2d);
+                                m.push(Anchor::Seg(*s, f, off_m), ds, scale(n_2d, -1.0));
+                            } else {
+                                m.push(Anchor::Seg(*s, f, [0.0; 2]), ds, [0.0; 3]);
+                            }
                         } else if perim < 3.0 * h {
                             // a section thinner than the marker spacing: a line of markers, each a strip one cell wide
                             m.push(Anchor::Seg(*s, f, [0.0; 2]), ds * dx, [0.0; 3]);
@@ -490,6 +549,25 @@ impl Flex {
                                         ds * len / k as f64,
                                         nrm,
                                     );
+                                }
+                            }
+                        }
+                    }
+                    // Close the 2D beam perimeter with end-cap markers on exposed (degree-1) ends so
+                    // wake base pressure acts across the section and enclosed-fluid winding is closed.
+                    if resolved_2d {
+                        let t_ax = unit([pb[0] - pa[0], pb[1] - pa[1], 0.0]);
+                        let nc = ((thick_2d / h.max(1e-12)).ceil() as usize).clamp(1, 100_000);
+                        let dc = thick_2d / nc as f64;
+                        for (end_idx, frac, n_cap) in [
+                            (s[0] as usize, 0.0, scale(t_ax, -1.0)),
+                            (s[1] as usize, 1.0, t_ax),
+                        ] {
+                            if deg[end_idx] == 1 {
+                                for j in 0..nc {
+                                    let u = ((j as f64 + 0.5) / nc as f64 - 0.5) * thick_2d;
+                                    let off = if in_y { [u, 0.0] } else { [0.0, u] };
+                                    m.push(Anchor::Seg(*s, frac, off), dc, n_cap);
                                 }
                             }
                         }
@@ -541,7 +619,19 @@ impl Flex {
                 let nc = if dot(nc, nr) < 0.0 { scale(nc, -1.0) } else { nc };
                 if dim3 { nc } else { [nc[0], nc[1], 0.0] }
             }
-            Anchor::Seg(n, s, off) if off != [0.0; 2] => self.section_offset(n, s, off),
+            Anchor::Seg(seg, s, _) => {
+                let nr = if self.rot {
+                    qrot(self.seg_rot(seg, s), n0)
+                } else {
+                    let (ia, ib) = (seg[0] as usize, seg[1] as usize);
+                    let t0 = unit(sub(self.ref_pos[ib], self.ref_pos[ia]));
+                    let (ey0, ez0) = self.section_axes(self.ref_pos[ia], self.ref_pos[ib]);
+                    let t1 = unit(sub(self.pos[ib], self.pos[ia]));
+                    let (ey1, ez1) = self.section_axes(self.pos[ia], self.pos[ib]);
+                    add(add(scale(t1, dot(n0, t0)), scale(ey1, dot(n0, ey0))), scale(ez1, dot(n0, ez0)))
+                };
+                if dim3 { nr } else { [nr[0], nr[1], 0.0] }
+            }
             _ => qrot(self.q, n0),
         };
         if norm(n) > 1e-12 { unit(n) } else { [0.0; 3] }
@@ -1102,5 +1192,41 @@ mod tests {
     fn chain_order() {
         assert_eq!(chain(&[[2, 1], [0, 1], [2, 3]]).map(|c| c.len()), Some(4));
         assert!(chain(&[[0, 1], [0, 2], [0, 3]]).is_none());
+    }
+
+    #[test]
+    fn line_2d_resolved_and_thin_markers() {
+        let pos = vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]];
+        let st: Vec<[f64; 13]> =
+            pos.iter().map(|p| [p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let make_line = |wy: f64| -> Flex {
+            let mut set = set_of(vec![0, 1, 2], pos.clone(), vec![], 1);
+            set.rot = true;
+            set.segs = vec![[0, 1], [1, 2]];
+            set.section = Some((false, wy, 1.0, [0.0, 1.0, 0.0]));
+            Flex::new(&set, &st).unwrap()
+        };
+
+        // Resolved 2D beam (wy = 0.02 >= 1.5 * h = 0.003): closed perimeter 2*L + 2*wy, zero net normal area.
+        let fx = make_line(0.02);
+        let mk = fx.markers(0.002, false, 0.004, 0.0);
+        let perim: f64 = mk.area.iter().sum();
+        assert!((perim - (2.0 * 0.2 + 2.0 * 0.02)).abs() < 1e-9);
+        let mut net_an = [0.0; 3];
+        for (a, n) in mk.area.iter().zip(&mk.normal) {
+            net_an = add(net_an, scale(*n, *a));
+        }
+        assert!(norm(net_an) < 1e-9);
+        assert!(mk.normal.iter().any(|n| (n[1] - 1.0).abs() < 1e-9));
+        assert!(mk.normal.iter().any(|n| (n[1] + 1.0).abs() < 1e-9));
+        assert!(mk.normal.iter().any(|n| (n[0] - 1.0).abs() < 1e-9));
+        assert!(mk.normal.iter().any(|n| (n[0] + 1.0).abs() < 1e-9));
+
+        // Thin/unresolved 2D filament (wy = 0.001 < 1.5 * h = 0.003): centerline fallback with zero normals.
+        let fx_thin = make_line(0.001);
+        let mk_thin = fx_thin.markers(0.002, false, 0.004, 0.0);
+        let len_thin: f64 = mk_thin.area.iter().sum();
+        assert!((len_thin - 0.2).abs() < 1e-9);
+        assert!(mk_thin.normal.iter().all(|n| norm(*n) == 0.0));
     }
 }

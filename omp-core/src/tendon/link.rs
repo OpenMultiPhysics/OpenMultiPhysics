@@ -56,8 +56,10 @@ struct TendonItem {
     scratch: TendonScratch,
     /// Minimum effective translational inertia [kg] among movable coupled bodies (`inf` if all fixed).
     m_eff: f64,
-    /// First index of this tendon's 7 channels in `TendonRt::out`.
+    /// First index of this tendon's channels (`TENDON_CHANNELS.len() + n_seg`) in `TendonRt::out`.
     base: usize,
+    /// Number of straight segments (`waypoints.len().saturating_sub(1)`) exposed as per-segment tension channels.
+    n_seg: usize,
 }
 
 /// Runtime state of one `mimic_joint` component.
@@ -396,7 +398,7 @@ pub(crate) fn build(
     let mut body_set: BTreeSet<i32> = BTreeSet::new();
     let mut body_loads: HashMap<i32, [i32; 6]> = HashMap::new();
     let mut out: Vec<f64> = Vec::new();
-    let mut reg_channels: Vec<(String, &'static [(&'static str, &'static str)], usize)> = Vec::new();
+    let mut reg_channels: Vec<(String, Vec<(String, &'static str, usize)>)> = Vec::new();
 
     // 1. Assemble spatial_tendon components
     for c in &tendon_comps {
@@ -460,8 +462,17 @@ pub(crate) fn build(
         let payout_fn = tp.payout;
 
         let base = out.len();
-        out.extend(std::iter::repeat_n(0.0, TENDON_CHANNELS.len()));
-        reg_channels.push((c.name.clone(), TENDON_CHANNELS, base));
+        let n_seg = waypoints.len().saturating_sub(1);
+        out.extend(std::iter::repeat_n(0.0, TENDON_CHANNELS.len() + n_seg));
+        let mut ch_list: Vec<(String, &'static str, usize)> = TENDON_CHANNELS
+            .iter()
+            .enumerate()
+            .map(|(i, &(cname, unit))| (cname.to_string(), unit, base + i))
+            .collect();
+        for k in 0..n_seg {
+            ch_list.push((format!("segment {k} tension"), "N", base + TENDON_CHANNELS.len() + k));
+        }
+        reg_channels.push((c.name.clone(), ch_list));
 
         let mut m_eff_bodies = f64::INFINITY;
         let mut body_props_map: HashMap<i32, (f64, [f64; 3])> = HashMap::new();
@@ -582,6 +593,7 @@ pub(crate) fn build(
             scratch: TendonScratch::default(),
             m_eff,
             base,
+            n_seg,
         });
     }
 
@@ -654,7 +666,26 @@ pub(crate) fn build(
 
         let base = out.len();
         out.extend(std::iter::repeat_n(0.0, MIMIC_CHANNELS.len()));
-        reg_channels.push((c.name.clone(), MIMIC_CHANNELS, base));
+        let (m_pos_u, m_eff_u, m_typed) = match master.kind {
+            JointKind::Prismatic => ("m", "N", "master_displacement"),
+            JointKind::Revolute => ("rad", "N·m", "master_angle"),
+        };
+        let (s_pos_u, s_rate_u, s_eff_u, s_typed, e_typed) = match slave.kind {
+            JointKind::Prismatic => ("m", "m/s", "N", "slave_displacement", "position_error"),
+            JointKind::Revolute => ("rad", "rad/s", "N·m", "slave_angle", "angle_error"),
+        };
+        let ch_list: Vec<(String, &'static str, usize)> = vec![
+            ("master_coord".to_string(), m_pos_u, base),
+            ("slave_coord".to_string(), s_pos_u, base + 1),
+            ("error".to_string(), s_pos_u, base + 2),
+            ("error_rate".to_string(), s_rate_u, base + 3),
+            ("effort".to_string(), s_eff_u, base + 4),
+            ("master_reaction".to_string(), m_eff_u, base + 5),
+            (m_typed.to_string(), m_pos_u, base),
+            (s_typed.to_string(), s_pos_u, base + 1),
+            (e_typed.to_string(), s_pos_u, base + 2),
+        ];
+        reg_channels.push((c.name.clone(), ch_list));
 
         // Visual kinematic coupling link between the resolved master and slave joint anchors
         cx.visuals.push(Visual::Link {
@@ -708,9 +739,9 @@ pub(crate) fn build(
     let max_stable_dt = (dt_lim.is_finite() && dt_lim > 0.0).then_some(dt_lim);
 
     let buf = Arc::new(Mutex::new(out.clone()));
-    for (name, chans, base) in reg_channels {
-        for (i, (cname, unit)) in chans.iter().enumerate() {
-            cx.ch(&name, cname, unit, Probe::Vt(buf.clone(), base + i));
+    for (name, chans) in reg_channels {
+        for (cname, unit, slot) in chans {
+            cx.ch(&name, &cname, unit, Probe::Vt(buf.clone(), slot));
         }
     }
 
@@ -1052,7 +1083,7 @@ impl TendonRt {
                 }
             }
 
-            let o = &mut self.out[td.base..td.base + TENDON_CHANNELS.len()];
+            let o = &mut self.out[td.base..td.base + TENDON_CHANNELS.len() + td.n_seg];
             o[0] = ev.length;
             o[1] = ev.length_rate;
             o[2] = ev.tension_start;
@@ -1060,6 +1091,9 @@ impl TendonRt {
             o[4] = ev.capstan_ratio;
             o[5] = ev.wrap_angle;
             o[6] = ev.winch_torque;
+            for k in 0..td.n_seg {
+                o[TENDON_CHANNELS.len() + k] = td.scratch.segment_tensions.get(k).copied().unwrap_or(0.0);
+            }
         }
 
         // 2. Evaluate mimic joint couplers

@@ -169,6 +169,9 @@ pub(super) struct DcmDyn {
     p_cu: f64,
     e_el: f64,
     p_el_prev: f64,
+    rad_vl: f64,
+    f_rad_mean: f64,
+    p_rad: f64,
 }
 
 impl DcmDyn {
@@ -188,6 +191,9 @@ impl DcmDyn {
             p_cu: m.p_cu,
             e_el: m.e_el,
             p_el_prev: m.p_el_prev,
+            rad_vl: m.rad_vl,
+            f_rad_mean: m.f_rad_mean,
+            p_rad: m.p_rad,
         }
     }
 
@@ -206,13 +212,19 @@ impl DcmDyn {
         m.p_cu = self.p_cu;
         m.e_el = self.e_el;
         m.p_el_prev = self.p_el_prev;
+        m.rad_vl = self.rad_vl;
+        m.f_rad_mean = self.f_rad_mean;
+        m.p_rad = self.p_rad;
     }
 }
 
 /// Dynamic state of [`crate::circuit::cells::Batt`] (omits immutable `ocv: FnSpec` and `Rc` definitions).
 pub(super) struct BattDyn {
+    q: f64,
     soc: f64,
     r0: f64,
+    temp_r_factor: f64,
+    aging_r_scale: f64,
     rc_rv: Vec<(f64, f64)>,
     i: f64,
     v: f64,
@@ -226,8 +238,11 @@ pub(super) struct BattDyn {
 impl BattDyn {
     pub(super) fn from_batt(b: &crate::circuit::cells::Batt) -> Self {
         Self {
+            q: b.q,
             soc: b.soc,
             r0: b.r0,
+            temp_r_factor: b.temp_r_factor,
+            aging_r_scale: b.aging_r_scale,
             rc_rv: b.rc.iter().map(|k| (k.r, k.v)).collect(),
             i: b.i,
             v: b.v,
@@ -241,8 +256,11 @@ impl BattDyn {
 
     #[inline]
     pub(super) fn capture(&mut self, b: &crate::circuit::cells::Batt) {
+        self.q = b.q;
         self.soc = b.soc;
         self.r0 = b.r0;
+        self.temp_r_factor = b.temp_r_factor;
+        self.aging_r_scale = b.aging_r_scale;
         self.rc_rv.clear();
         self.rc_rv.extend(b.rc.iter().map(|k| (k.r, k.v)));
         self.i = b.i;
@@ -256,8 +274,11 @@ impl BattDyn {
 
     #[inline]
     pub(super) fn restore_to(&self, b: &mut crate::circuit::cells::Batt) {
+        b.q = self.q;
         b.soc = self.soc;
         b.r0 = self.r0;
+        b.temp_r_factor = self.temp_r_factor;
+        b.aging_r_scale = self.aging_r_scale;
         for (k, &(r, v)) in b.rc.iter_mut().zip(&self.rc_rv) {
             k.r = r;
             k.v = v;
@@ -492,18 +513,20 @@ impl SolenoidDyn {
 pub(super) enum ElemDynState {
     None,
     R { r: f64, heat: Option<Heat> },
-    C { v0: f64, vm: f64, i0: f64, i: f64 },
+    C { v0: f64, vm: f64, i0: f64, i: f64, heat: Option<Heat> },
     Ind { r: [f64; 2], i0: [f64; 2], im: [f64; 2], vl0: [f64; 2], heat: Option<Heat> },
     Src { last: f64, e_del: f64, p_prev: f64 },
     Diode { vd: f64, id: f64 },
     Sw(Box<SwDyn>),
-    AvgLeg(f64),
+    AvgLeg { duty: f64, r_on: f64 },
     Pmsm(Box<Pmsm>),
     Im(Box<Im>),
     Dcm(Box<DcmDyn>),
     Meter { acc: f64, acc2: f64, e: f64, val: f64, pw: f64 },
     LossSum { e_sw_prev: f64, e_sw_pool: f64, g_sw: f64, p_sw_prev: f64 },
     Batt(Box<BattDyn>),
+    P2dCell(Box<super::super::cells::LiveP2dCell>),
+    FuelCell(Box<super::super::cells::LiveFuelCell>),
     Tec(Box<TecDyn>),
     Pv(Box<PvDyn>),
     Mosfet(Box<EkvmosState>),
@@ -520,13 +543,24 @@ pub(super) enum ElemDynState {
     SatInd(Box<SatIndDyn>),
     Solenoid(Box<SolenoidDyn>),
     MagPort { r_th: f64, v_th: f64, i: f64, v: f64 },
+    ConvHeat {
+        g_loss: f64,
+        p_cond: f64,
+        p_sw: f64,
+        e_cond: f64,
+        e_sw_acc: f64,
+        p_cond_prev: f64,
+        p_sw_prev: f64,
+        heat: Heat,
+    },
+    PiezoPort { v_bar_prev: f64, v_int: f64, v_prev: f64, h: f64 },
 }
 
 impl ElemDynState {
     pub(super) fn from_kind(kind: &mut Kind) -> Self {
         match kind {
             Kind::R { r, heat, .. } => Self::R { r: *r, heat: *heat },
-            Kind::C { v0, vm, i0, i, .. } => Self::C { v0: *v0, vm: *vm, i0: *i0, i: *i },
+            Kind::C { v0, vm, i0, i, heat, .. } => Self::C { v0: *v0, vm: *vm, i0: *i0, i: *i, heat: *heat },
             Kind::Ind(l) => Self::Ind { r: l.r, i0: l.i0, im: l.im, vl0: l.vl0, heat: l.heat },
             Kind::V(s) | Kind::I(s) => Self::Src { last: s.last, e_del: s.e_del, p_prev: s.p_prev },
             Kind::Vcvs { .. }
@@ -542,7 +576,7 @@ impl ElemDynState {
             }
             Kind::Diode { vd, id, .. } => Self::Diode { vd: *vd, id: *id },
             Kind::Sw(s) => Self::Sw(Box::new(SwDyn::from_sw(s))),
-            Kind::AvgLeg { duty, .. } => Self::AvgLeg(*duty),
+            Kind::AvgLeg { duty, r_on, .. } => Self::AvgLeg { duty: *duty, r_on: *r_on },
             Kind::Pmsm(m) => {
                 let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
                 let snap = Box::new(m.clone());
@@ -560,6 +594,8 @@ impl ElemDynState {
                 Self::Meter { acc: m.acc, acc2: m.acc2, e: m.e, val: m.val, pw: m.pw }
             }
             Kind::Batt(b) => Self::Batt(Box::new(BattDyn::from_batt(b))),
+            Kind::P2dCell(c) => Self::P2dCell(c.clone()),
+            Kind::FuelCell(fc) => Self::FuelCell(fc.clone()),
             Kind::Tec(t) => Self::Tec(Box::new(TecDyn::from_tec(t))),
             Kind::Pv(c) => Self::Pv(Box::new(PvDyn::from_pv(c))),
             Kind::Mosfet(m) => Self::Mosfet(Box::new(m.clone())),
@@ -576,6 +612,19 @@ impl ElemDynState {
             Kind::SatInd(s) => Self::SatInd(Box::new(SatIndDyn::from_sat(s))),
             Kind::Solenoid(s) => Self::Solenoid(Box::new(SolenoidDyn::from_sol(s))),
             Kind::MagPort { r_th, v_th, i, v, .. } => Self::MagPort { r_th: *r_th, v_th: *v_th, i: *i, v: *v },
+            Kind::ConvHeat(ch) => Self::ConvHeat {
+                g_loss: ch.g_loss,
+                p_cond: ch.p_cond,
+                p_sw: ch.p_sw,
+                e_cond: ch.e_cond,
+                e_sw_acc: ch.e_sw_acc,
+                p_cond_prev: ch.p_cond_prev,
+                p_sw_prev: ch.p_sw_prev,
+                heat: ch.heat,
+            },
+            Kind::PiezoPort(mp) => {
+                Self::PiezoPort { v_bar_prev: mp.v_bar_prev, v_int: mp.v_int, v_prev: mp.v_prev, h: mp.h }
+            }
         }
     }
 
@@ -606,11 +655,12 @@ impl ElemDynState {
                 *dr = *r;
                 *dh = *heat;
             }
-            (Self::C { v0: dv0, vm: dvm, i0: di0, i: di }, Kind::C { v0, vm, i0, i, .. }) => {
+            (Self::C { v0: dv0, vm: dvm, i0: di0, i: di, heat: dh }, Kind::C { v0, vm, i0, i, heat, .. }) => {
                 *dv0 = *v0;
                 *dvm = *vm;
                 *di0 = *i0;
                 *di = *i;
+                *dh = *heat;
             }
             (Self::Ind { r: dr, i0: di0, im: dim, vl0: dvl0, heat: dh }, Kind::Ind(l)) => {
                 *dr = l.r;
@@ -629,7 +679,10 @@ impl ElemDynState {
                 *did = *id;
             }
             (Self::Sw(dst), Kind::Sw(s)) => **dst = SwDyn::from_sw(s),
-            (Self::AvgLeg(dst), Kind::AvgLeg { duty, .. }) => *dst = *duty,
+            (Self::AvgLeg { duty: dd, r_on: dr }, Kind::AvgLeg { duty, r_on, .. }) => {
+                *dd = *duty;
+                *dr = *r_on;
+            }
             (Self::Pmsm(dst), Kind::Pmsm(m)) => {
                 let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
                 dst.as_mut().clone_from(m);
@@ -649,6 +702,8 @@ impl ElemDynState {
                 *pw = m.pw;
             }
             (Self::Batt(dst), Kind::Batt(b)) => dst.capture(b),
+            (Self::P2dCell(dst), Kind::P2dCell(c)) => **dst = (**c).clone(),
+            (Self::FuelCell(dst), Kind::FuelCell(fc)) => **dst = (**fc).clone(),
             (Self::Tec(dst), Kind::Tec(t)) => **dst = TecDyn::from_tec(t),
             (Self::Pv(dst), Kind::Pv(c)) => **dst = PvDyn::from_pv(c),
             (Self::Mosfet(dst), Kind::Mosfet(m)) => **dst = m.clone(),
@@ -670,6 +725,34 @@ impl ElemDynState {
                 *di = *i;
                 *dvv = *v;
             }
+            (
+                Self::ConvHeat {
+                    g_loss: dg,
+                    p_cond: dpc,
+                    p_sw: dps,
+                    e_cond: dec,
+                    e_sw_acc: des,
+                    p_cond_prev: dpcp,
+                    p_sw_prev: dpsp,
+                    heat: dh,
+                },
+                Kind::ConvHeat(ch),
+            ) => {
+                *dg = ch.g_loss;
+                *dpc = ch.p_cond;
+                *dps = ch.p_sw;
+                *dec = ch.e_cond;
+                *des = ch.e_sw_acc;
+                *dpcp = ch.p_cond_prev;
+                *dpsp = ch.p_sw_prev;
+                *dh = ch.heat;
+            }
+            (Self::PiezoPort { v_bar_prev: dvbp, v_int: dvi, v_prev: dvp, h: dh }, Kind::PiezoPort(mp)) => {
+                *dvbp = mp.v_bar_prev;
+                *dvi = mp.v_int;
+                *dvp = mp.v_prev;
+                *dh = mp.h;
+            }
             (slot, k) => *slot = Self::from_kind(k),
         }
     }
@@ -682,11 +765,12 @@ impl ElemDynState {
                 *r = *sr;
                 *heat = *sh;
             }
-            (Self::C { v0: sv0, vm: svm, i0: si0, i: si }, Kind::C { v0, vm, i0, i, .. }) => {
+            (Self::C { v0: sv0, vm: svm, i0: si0, i: si, heat: sh }, Kind::C { v0, vm, i0, i, heat, .. }) => {
                 *v0 = *sv0;
                 *vm = *svm;
                 *i0 = *si0;
                 *i = *si;
+                *heat = *sh;
             }
             (Self::Ind { r: sr, i0: si0, im: sim, vl0: svl0, heat: sh }, Kind::Ind(l)) => {
                 l.r = *sr;
@@ -705,7 +789,10 @@ impl ElemDynState {
                 *id = *sid;
             }
             (Self::Sw(src), Kind::Sw(s)) => src.restore_to(s),
-            (Self::AvgLeg(src), Kind::AvgLeg { duty, .. }) => *duty = *src,
+            (Self::AvgLeg { duty: sd, r_on: sr }, Kind::AvgLeg { duty, r_on, .. }) => {
+                *duty = *sd;
+                *r_on = *sr;
+            }
             (Self::Pmsm(src), Kind::Pmsm(m)) => {
                 let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
                 m.clone_from(src);
@@ -734,6 +821,8 @@ impl ElemDynState {
                 *p_sw_prev = *spp;
             }
             (Self::Batt(src), Kind::Batt(b)) => src.restore_to(b),
+            (Self::P2dCell(src), Kind::P2dCell(c)) => **c = (**src).clone(),
+            (Self::FuelCell(src), Kind::FuelCell(fc)) => **fc = (**src).clone(),
             (Self::Tec(src), Kind::Tec(t)) => src.restore_to(t),
             (Self::Pv(src), Kind::Pv(c)) => src.restore_to(c),
             (Self::Mosfet(src), Kind::Mosfet(m)) => *m = (**src).clone(),
@@ -754,6 +843,34 @@ impl ElemDynState {
                 *v_th = *sv;
                 *i = *si;
                 *v = *svv;
+            }
+            (
+                Self::ConvHeat {
+                    g_loss: sg,
+                    p_cond: spc,
+                    p_sw: sps,
+                    e_cond: sec,
+                    e_sw_acc: ses,
+                    p_cond_prev: spcp,
+                    p_sw_prev: spsp,
+                    heat: sh,
+                },
+                Kind::ConvHeat(ch),
+            ) => {
+                ch.g_loss = *sg;
+                ch.p_cond = *spc;
+                ch.p_sw = *sps;
+                ch.e_cond = *sec;
+                ch.e_sw_acc = *ses;
+                ch.p_cond_prev = *spcp;
+                ch.p_sw_prev = *spsp;
+                ch.heat = *sh;
+            }
+            (Self::PiezoPort { v_bar_prev: svbp, v_int: svi, v_prev: svp, h: sh }, Kind::PiezoPort(mp)) => {
+                mp.v_bar_prev = *svbp;
+                mp.v_int = *svi;
+                mp.v_prev = *svp;
+                mp.h = *sh;
             }
             _ => {}
         }

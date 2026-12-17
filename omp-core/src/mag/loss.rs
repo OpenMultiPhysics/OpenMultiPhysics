@@ -458,6 +458,71 @@ fn dlangevin(x: f64) -> f64 {
     }
 }
 
+/// Inverse Langevin function $\mathcal{L}^{-1}(y)$ for $y \in (-1, 1)$.
+#[inline]
+fn inv_langevin(y: f64) -> f64 {
+    let ay = y.abs();
+    if ay == 0.0 {
+        return 0.0;
+    }
+    if ay >= 0.998 {
+        let x = 1.0 / (1.0 - ay).max(1e-12);
+        return y.signum() * x;
+    }
+    let mut x = if ay < 1e-3 {
+        let y2 = ay * ay;
+        3.0 * ay * (1.0 + 0.6 * y2 + (17.0 / 35.0) * y2 * y2)
+    } else {
+        ay * (3.0 - ay * ay) / (1.0 - ay * ay)
+    };
+    for _ in 0..10 {
+        let f = langevin(x) - ay;
+        let df = dlangevin(x);
+        if df <= 0.0 {
+            break;
+        }
+        let dx = f / df;
+        x = (x - dx).max(0.0);
+        if dx.abs() <= 1e-14 * x.max(1.0) {
+            break;
+        }
+    }
+    y.signum() * x
+}
+
+/// Thermodynamic Jiles–Atherton pinning dissipation density [J/m³] over one constitutive substep:
+/// $$\delta q = \mu_0 (1 - c)\,[H_e - H_{\text{an}}(M_{\text{irr}})]\, dM_{\text{irr}} \ge 0.$$
+///
+/// Because $M = (1 - c) M_{\text{irr}} + c M_{\text{an}}(H_e)$ and $H_{\text{an}}(M_{\text{irr}}) = a\,\mathcal{L}^{-1}(M_{\text{irr}}/M_s)$
+/// is single-valued ($\oint H_{\text{an}}(M_{\text{irr}})\,dM_{\text{irr}} = 0$), integrating $\delta q$
+/// over any closed loop equals $\mu_0 (1 - c)\oint H_e\,dM_{\text{irr}} = \oint H\,dB$ identically—including
+/// when the $\delta_M$ minor-loop switch suppresses $dM_{\text{irr}}$ near field reversals—while remaining
+/// strictly non-negative ($\delta q \ge 0$) on every substep.
+#[inline]
+fn pinning_dissipation(
+    p: &JilesAthertonParams,
+    c: f64,
+    he_start: f64,
+    he_end: f64,
+    m_irr_start: f64,
+    m_irr_end: f64,
+) -> f64 {
+    let dm_irr = m_irr_end - m_irr_start;
+    if dm_irr == 0.0 || p.ms <= 0.0 || p.a <= 0.0 {
+        return 0.0;
+    }
+    let he_mid = 0.5 * (he_start + he_end);
+    let m_irr_mid = 0.5 * (m_irr_start + m_irr_end);
+    let y = m_irr_mid / p.ms;
+    let dq = if y.abs() >= 1.0 - 1e-12 {
+        MU0 * (1.0 - c) * p.k.max(0.0) * dm_irr.abs()
+    } else {
+        let han_mid = p.a * inv_langevin(y);
+        MU0 * (1.0 - c) * (he_mid - han_mid) * dm_irr
+    };
+    dq.max(0.0)
+}
+
 impl JilesAthertonState {
     pub fn new() -> Self {
         Self::default()
@@ -488,11 +553,11 @@ impl JilesAthertonState {
         chi_e / denom
     }
 
-    /// Advances the hysteresis state from current `self.h` to `h_target` over interval `dt` [s]
-    /// using adaptive sub-stepped midpoint RK2 integration. Does not mutate `self` if `dt <= 0.0`?
     /// Commits a pinning-dissipation-tracked step to `h_target` [A/m] over `dt` [s].
-    /// Integrates strictly non-negative pinning work $\delta q = \mu_0 k |dM_{\text{irr}}|$ across
-    /// substeps so reversible magnetization energy storage is never counted as heat.
+    /// Integrates strictly non-negative pinning dissipation
+    /// $\delta q = \mu_0 (1 - c)\,[H_e - H_{\text{an}}(M_{\text{irr}})]\,dM_{\text{irr}}$ across
+    /// substeps so reversible magnetization energy storage is never counted as heat and closed-cycle
+    /// loss matches $\oint H\,dB$ identically.
     pub fn step_h(&mut self, p: &JilesAthertonParams, h_target: f64, dt: f64) {
         let dh_total = h_target - self.h;
         if dh_total.abs() <= 1e-18 {
@@ -503,7 +568,6 @@ impl JilesAthertonState {
         let dh = dh_total / n_sub as f64;
         let c = p.c.clamp(0.0, 0.9999);
         let a_eff = p.a.max(1e-12);
-        let k_pin = MU0 * p.k.max(0.0);
         let mut h = self.h;
         let mut m = self.m;
         let mut m_irr = self.m_irr;
@@ -512,11 +576,13 @@ impl JilesAthertonState {
             let k1 = self.dm_dh(p, h, m, dh);
             let k2 = self.dm_dh(p, h + 0.5 * dh, m + 0.5 * dh * k1, dh);
             let dm = dh * k2;
+            let he_start = h + p.alpha * m;
             h += dh;
             m += dm;
-            let man_next = p.ms * langevin((h + p.alpha * m) / a_eff);
+            let he_end = h + p.alpha * m;
+            let man_next = p.ms * langevin(he_end / a_eff);
             let m_irr_next = (m - c * man_next) / (1.0 - c);
-            dq += k_pin * (m_irr_next - m_irr).abs();
+            dq += pinning_dissipation(p, c, he_start, he_end, m_irr, m_irr_next);
             m_irr = m_irr_next;
         }
         self.h = h;
@@ -535,7 +601,9 @@ impl JilesAthertonState {
         let db_total = b_target - self.b;
         if db_total.abs() <= 1e-18 {
             let dh_db = 1.0 / (MU0 * (1.0 + self.dm_dh(p, self.h, self.m, 1.0)));
-            return (*self, self.h, dh_db);
+            let mut next = *self;
+            next.inst_power_density = 0.0;
+            return (next, self.h, dh_db);
         }
         let b_scale = MU0 * p.k.max(1.0);
         let n_sub = ((db_total.abs() / (0.25 * b_scale)).ceil() as usize).clamp(1, 256);
@@ -543,7 +611,6 @@ impl JilesAthertonState {
         let dh_sign = db.signum();
         let c = p.c.clamp(0.0, 0.9999);
         let a_eff = p.a.max(1e-12);
-        let k_pin = MU0 * p.k.max(0.0);
 
         let mut h = self.h;
         let mut m = self.m;
@@ -560,11 +627,13 @@ impl JilesAthertonState {
             let s2 = dh_db_at(h + 0.5 * dh1, m + 0.5 * dm1);
             let dh = db * s2;
             let dm = db / MU0 - dh;
+            let he_start = h + p.alpha * m;
             h += dh;
             m += dm;
-            let man_next = p.ms * langevin((h + p.alpha * m) / a_eff);
+            let he_end = h + p.alpha * m;
+            let man_next = p.ms * langevin(he_end / a_eff);
             let m_irr_next = (m - c * man_next) / (1.0 - c);
-            dq += k_pin * (m_irr_next - m_irr).abs();
+            dq += pinning_dissipation(p, c, he_start, he_end, m_irr, m_irr_next);
             m_irr = m_irr_next;
         }
         let dh_db = dh_db_at(h, m);

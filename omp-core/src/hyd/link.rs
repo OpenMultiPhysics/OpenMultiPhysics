@@ -209,6 +209,13 @@ fn device_laws(net: &mut Net, comps: &mut [CompRt], t: f64, h: f64, frac: f64) {
                 };
                 net.branches[inj.br].law = orifice_law(inj.cda());
             }
+            K::LiquidInlet(li) => {
+                if li.synced {
+                    let p = (li.p_back0 + (li.p_back - li.p_back0) * frac).max(1.0);
+                    net.nodes[li.node].fixed = Some(p);
+                    net.nodes[li.node].p = p;
+                }
+            }
             _ => {}
         }
     }
@@ -242,6 +249,7 @@ struct PlungerRt {
     omega: f64,
     /// torque on the cam shaft of the last substep [N·m] and its mean over the study step
     torque: f64,
+    last_step_torque: f64,
     torque_acc: f64,
     t_acc: f64,
     port_area: f64,
@@ -455,7 +463,26 @@ enum K {
     Cyl(CylRt),
     Plunger(PlungerRt),
     Injector(InjRt),
+    LiquidInlet(LiquidInletRt),
     Setup,
+}
+
+/// CFD or SPH liquid inlet coupled to a fixed-pressure hydraulic boundary node.
+struct LiquidInletRt {
+    comp_id: u32,
+    node: usize,
+    p_back: f64,
+    p_back0: f64,
+    synced: bool,
+    mdot_acc: f64,
+    q_acc: f64,
+    t_acc: f64,
+    mdot: f64,
+    q_vol: f64,
+    mass: f64,
+    t_flow: f64,
+    rho: f64,
+    cp: f64,
 }
 
 struct CompRt {
@@ -513,6 +540,8 @@ pub struct HydRt {
     /// per-branch flag for local-loss sink branches (e.g., injector into dead-end back node)
     /// whose downstream cell/node temperature is neither coupled nor emitted
     sink_only_br: Vec<bool>,
+    /// `true` when hydraulic state has advanced since `out` was last populated.
+    outputs_dirty: bool,
 }
 
 fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
@@ -590,7 +619,11 @@ pub(crate) fn build(
     mech_interfaces: &HashMap<(u32, String), FrameRef>,
     thermal: &mut Option<crate::thermal_net::Runtime>,
 ) -> Result<Option<HydRt>, String> {
-    if !project.components.iter().any(|c| super::is_hyd(&c.kind)) {
+    if !project
+        .components
+        .iter()
+        .any(|c| super::is_hyd(&c.kind) || super::is_liquid_domain_inlet(project, c))
+    {
         return Ok(None);
     }
     let transient = project.study.kind == StudyKind::Transient;
@@ -716,7 +749,8 @@ pub(crate) fn build(
     let mut user_errs: Vec<(String, ErrSlot)> = vec![];
     let mut rp_specs: Vec<(usize, f64, f64, f64)> = vec![];
     for c in &project.components {
-        if !super::is_hyd(&c.kind) {
+        let is_inlet = super::is_liquid_domain_inlet(project, c);
+        if !super::is_hyd(&c.kind) && !is_inlet {
             continue;
         }
         let p = P { comp: c, project, case };
@@ -1369,6 +1403,7 @@ pub(crate) fn build(
                     theta: phase,
                     omega,
                     torque: 0.0,
+                    last_step_torque: 0.0,
                     torque_acc: 0.0,
                     t_acc: 0.0,
                     port_area: 0.0,
@@ -1449,6 +1484,32 @@ pub(crate) fn build(
                     vec![Cell::new(t_init, 1e-9)],
                 );
                 K::Injector(inj)
+            }
+            "cfd_inlet" | "sph_inlet" => {
+                let n = node("liquid")?;
+                let p_amb = p.num("p_amb").unwrap_or(P_ATM).max(1.0);
+                net.nodes[n].fixed = Some(p_amb);
+                net.nodes[n].p = p_amb;
+                let t_init = net.nodes[n].t;
+                let fl = &net.fluids[net.nodes[n].fluid];
+                let rho = fl.rho(t_init, p_amb);
+                let cp = fl.cp(t_init);
+                K::LiquidInlet(LiquidInletRt {
+                    comp_id: c.id,
+                    node: n,
+                    p_back: p_amb,
+                    p_back0: p_amb,
+                    synced: false,
+                    mdot_acc: 0.0,
+                    q_acc: 0.0,
+                    t_acc: 0.0,
+                    mdot: 0.0,
+                    q_vol: 0.0,
+                    mass: 0.0,
+                    t_flow: t_init,
+                    rho,
+                    cp,
+                })
             }
             other => return Err(e(format!("unknown liquid component kind '{other}'"))),
         };
@@ -1599,6 +1660,24 @@ pub(crate) fn build(
     device_laws(&mut net, &mut comps, 0.0, 0.0, 1.0);
     net.refresh_props();
     net.solve_hydraulics(None);
+    let has_liquid_inlet = comps.iter().any(|c| matches!(c.kind, K::LiquidInlet(_)));
+    if has_liquid_inlet {
+        let _ = net.advance_energy(None);
+        for c in comps.iter_mut() {
+            if let K::LiquidInlet(li) = &mut c.kind {
+                let nd = &net.nodes[li.node];
+                let fl = &net.fluids[nd.fluid];
+                let rho = fl.rho(nd.t, nd.p.max(P_ATM)).max(1.0);
+                let cp = fl.cp(nd.t);
+                let mdot = net.last_r.get(li.node).copied().unwrap_or(0.0);
+                li.mdot = mdot;
+                li.q_vol = mdot / rho;
+                li.t_flow = nd.t;
+                li.rho = rho;
+                li.cp = cp;
+            }
+        }
+    }
     for i in 0..net.moc.len() {
         let br = net.branches.iter().find(|b| b.moc == Some(i)).map(|b| (b.q, b.a, b.b));
         if let Some((q, a, b)) = br {
@@ -1627,7 +1706,8 @@ pub(crate) fn build(
             || crate::refrig::is_refrig(&c.kind)
     });
     let ncav = net.moc.len();
-    let energy_skip_eligible = exts.is_empty()
+    let energy_skip_eligible = !has_liquid_inlet
+        && exts.is_empty()
         && !net.branches.iter().any(|b| b.hx.is_some())
         && !net.branches.iter().any(|b| matches!(&b.dev, Dev::Valve(v) if v.wax.is_some()));
     let mut node_deg = vec![0usize; net.nodes.len()];
@@ -1667,6 +1747,7 @@ pub(crate) fn build(
         user_errs,
         energy_skip_eligible,
         sink_only_br,
+        outputs_dirty: false,
     };
     rt.check_user_code()?;
     let n_cyl = rt.comps.iter().filter(|c| matches!(c.kind, K::Cyl(_))).count();
@@ -1714,6 +1795,209 @@ impl HydRt {
         true
     }
 
+    /// Recomputes hydraulic channel outputs if deferred on non-output steps.
+    pub fn flush_outputs(&mut self) {
+        if !self.outputs_dirty {
+            return;
+        }
+        self.outputs();
+        self.outputs_dirty = false;
+    }
+
+    /// Gathers Chrono kinematics and thermal wall temperatures/debt before an off-thread Wave-A solve.
+    pub(crate) fn prepare_wave_a(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
+        if self.dt_build > 0.0 && (dt - self.dt_build).abs() > 1e-6 * self.dt_build && !self.net.moc.is_empty() {
+            return Err(format!(
+                "the wave pipes were built for the study step {} s: the step must stay constant",
+                crate::model::fmt_num(self.dt_build)
+            ));
+        }
+        let t = t0 + dt;
+        if let Some(th) = thermal {
+            for e in self.exts.iter_mut() {
+                let (e_cum, t_cum, dt_last_macro) = th.ext_energy(e.ext);
+                let dt_th = t_cum - e.st.th_t_prev;
+                if e.st.dt > 0.0 && dt_th > 1e-15 {
+                    if (dt_th - e.st.dt).abs() <= 1e-9 * e.st.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * e.st.dt {
+                        e.st.debt += (e.st.q - th.ext_heat(e.ext)) * e.st.dt;
+                    } else {
+                        e.st.debt += e.st.q * e.st.dt - (e_cum - e.st.th_e_prev);
+                    }
+                    e.st.dt = 0.0;
+                    e.st.th_e_prev = e_cum;
+                    e.st.th_t_prev = t_cum;
+                } else if e.st.dt == 0.0 {
+                    e.st.th_e_prev = e_cum;
+                    e.st.th_t_prev = t_cum;
+                }
+            }
+        }
+        self.inputs(sim, t, false);
+        self.walls(thermal);
+        Ok(())
+    }
+
+    /// Advances the hydraulic substeps, energy equation, and per-step accumulators off-thread
+    /// (without touching Chrono or thermal). Formats channel outputs only when `need_outputs` is true.
+    pub(crate) fn solve_wave_a(&mut self, t0: f64, dt: f64, need_outputs: bool) -> Result<(), String> {
+        self.hydraulics(dt)?;
+        self.check_user_code()?;
+        self.net.dissipation();
+        if !self.can_skip_energy() {
+            self.net.advance_energy(Some(dt))?;
+        }
+        self.net.t = t0 + dt;
+        for c in self.comps.iter_mut() {
+            match &mut c.kind {
+                K::Pump(pr) => {
+                    if let Dev::Pump(pd) = &self.net.branches[pr.br].dev {
+                        pr.energy += pd.p_shaft / pd.eta_motor.max(1e-3) * dt;
+                    }
+                }
+                K::Hx(hx) => {
+                    if let Some(HxRole::Primary(x)) = &self.net.branches[hx.br1].hx {
+                        hx.energy += x.q * dt;
+                    }
+                }
+                K::Plunger(pl) => {
+                    let tq = if pl.t_acc > 0.0 { pl.torque_acc / pl.t_acc } else { 0.0 };
+                    pl.last_step_torque = tq;
+                    if pl.t_acc > 0.0 {
+                        pl.torque = tq;
+                    }
+                    pl.torque_acc = 0.0;
+                    pl.t_acc = 0.0;
+                }
+                K::Injector(inj) => {
+                    inj.mdot = if inj.t_acc > 0.0 { inj.mdot_acc / inj.t_acc } else { 0.0 };
+                    inj.mdot_acc = 0.0;
+                    inj.t_acc = 0.0;
+                    // needle force on the stack for the next step (through the stroke ratio: work balance)
+                    inj.force = if matches!(inj.drive, NDrive::Piezo(_)) {
+                        let dp = self.net.nodes[self.net.branches[inj.br].a].p - self.net.nodes[inj.back].p;
+                        inj.ratio * inj.needle(dp).1
+                    } else {
+                        0.0
+                    };
+                }
+                K::LiquidInlet(li) => {
+                    if li.t_acc > 0.0 {
+                        li.mdot = li.mdot_acc / li.t_acc;
+                        li.q_vol = li.q_acc / li.t_acc;
+                    }
+                    li.mdot_acc = 0.0;
+                    li.q_acc = 0.0;
+                    li.t_acc = 0.0;
+                    let nd = &self.net.nodes[li.node];
+                    let fl = &self.net.fluids[nd.fluid];
+                    li.t_flow = nd.t;
+                    li.rho = fl.rho(nd.t, nd.p.max(P_ATM)).max(1.0);
+                    li.cp = fl.cp(nd.t);
+                }
+                _ => {}
+            }
+        }
+        for (i, m) in self.net.moc.iter().enumerate() {
+            self.cav_peak[i] = self.cav_peak[i].max(m.cavity_volume());
+        }
+        self.steps += 1;
+        if need_outputs {
+            self.outputs();
+            self.outputs_dirty = false;
+        } else {
+            self.outputs_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Scatters wall heat exchanges to thermal nodes and shaft torques / cylinder forces to Chrono
+    /// after [`Self::solve_wave_a`].
+    pub(crate) fn scatter_wave_a(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        dt: f64,
+        publish: bool,
+    ) {
+        if let Some(th) = thermal {
+            for e in self.exts.iter_mut() {
+                let br = &self.net.branches[e.br];
+                let (mut g, mut gt, mut q) = (0.0, 0.0, 0.0);
+                for &j in &e.cells {
+                    let c = &br.cells[j];
+                    g += c.g_eff;
+                    gt += c.g_eff * c.t_f;
+                    q += c.q_wall;
+                }
+                if publish && e.st.acc_dt == 0.0 {
+                    // Single-step fast path (Fixed mode): bit-identical to single-rate settlement.
+                    let extra = if dt > 0.0 { e.st.debt / dt } else { 0.0 };
+                    if g > 1e-12 {
+                        th.ext_set(e.ext, g, gt / g, extra);
+                    } else {
+                        th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), extra);
+                    }
+                    e.st.q = q;
+                    e.st.dt = dt;
+                } else {
+                    e.st.acc_e += q * dt;
+                    e.st.acc_g += g * dt;
+                    e.st.acc_gt += gt * dt;
+                    e.st.acc_dt += dt;
+                    if publish && e.st.acc_dt > 0.0 {
+                        let dt_tot = e.st.acc_dt;
+                        let g_bar = e.st.acc_g / dt_tot;
+                        let q_bar = e.st.acc_e / dt_tot;
+                        let extra = e.st.debt / dt_tot;
+                        if g_bar > 1e-12 {
+                            th.ext_set(e.ext, g_bar, e.st.acc_gt / e.st.acc_g, extra);
+                        } else {
+                            th.ext_set(e.ext, 0.0, th.ext_temp(e.ext), extra);
+                        }
+                        e.st.q = q_bar;
+                        e.st.dt = dt_tot;
+                        e.st.acc_e = 0.0;
+                        e.st.acc_g = 0.0;
+                        e.st.acc_gt = 0.0;
+                        e.st.acc_dt = 0.0;
+                    }
+                }
+            }
+        }
+        // shaft torques and body forces
+        for c in &self.comps {
+            match &c.kind {
+                K::Pump(pr) => {
+                    if let Drive::Shaft(sid, item) = pr.drive {
+                        let torque = if let Dev::Pump(pd) = &self.net.branches[pr.br].dev { pd.torque } else { 0.0 };
+                        let sgn = if sim.shaft_get(sid)[1] < 0.0 { -1.0 } else { 1.0 };
+                        sim.shaft_torque_set(item, -sgn * torque);
+                    }
+                }
+                K::Plunger(pl) => {
+                    if let PDrive::Shaft(_, item, _) = pl.drive {
+                        sim.shaft_torque_set(item, -pl.last_step_torque);
+                    }
+                }
+                K::Cyl(cy) => {
+                    if let Some(b) = &cy.body {
+                        sim.function_set_const(b.fp, cy.f_hyd);
+                        if b.fb >= 0 {
+                            sim.function_set_const(b.fb, cy.f_hyd);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Advances the liquid networks over a study step from `t0` (before the thermal network and Chrono).
     pub fn step(
         &mut self,
@@ -1722,7 +2006,7 @@ impl HydRt {
         t0: f64,
         dt: f64,
     ) -> Result<(), String> {
-        self.step_publish(sim, thermal, t0, dt, true)
+        self.step_publish_ex(sim, thermal, t0, dt, true, true)
     }
 
     /// Advances the liquid networks over a substep `dt` from `t0`. When `publish` is false (intermediate
@@ -1737,14 +2021,22 @@ impl HydRt {
         dt: f64,
         publish: bool,
     ) -> Result<(), String> {
-        if self.dt_build > 0.0 && (dt - self.dt_build).abs() > 1e-6 * self.dt_build && !self.net.moc.is_empty() {
-            return Err(format!(
-                "the wave pipes were built for the study step {} s: the step must stay constant",
-                crate::model::fmt_num(self.dt_build)
-            ));
-        }
-        self.advance(sim, thermal, t0 + dt, Some(dt), publish)?;
-        self.outputs();
+        self.step_publish_ex(sim, thermal, t0, dt, publish, true)
+    }
+
+    /// Like [`Self::step_publish`], deferring channel output formatting when `need_outputs == false`.
+    pub fn step_publish_ex(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+        publish: bool,
+        need_outputs: bool,
+    ) -> Result<(), String> {
+        self.prepare_wave_a(sim, thermal.as_deref(), t0, dt)?;
+        self.solve_wave_a(t0, dt, need_outputs)?;
+        self.scatter_wave_a(sim, thermal, dt, publish);
         Ok(())
     }
 
@@ -1782,6 +2074,7 @@ impl HydRt {
         }
         self.advance(sim, thermal, 0.0, None, true)?;
         self.outputs();
+        self.outputs_dirty = false;
         Ok(())
     }
 
@@ -1954,6 +2247,20 @@ impl HydRt {
                         } else {
                             0.0
                         };
+                    }
+                    K::LiquidInlet(li) => {
+                        if li.t_acc > 0.0 {
+                            li.mdot = li.mdot_acc / li.t_acc;
+                            li.q_vol = li.q_acc / li.t_acc;
+                        }
+                        li.mdot_acc = 0.0;
+                        li.q_acc = 0.0;
+                        li.t_acc = 0.0;
+                        let nd = &self.net.nodes[li.node];
+                        let fl = &self.net.fluids[nd.fluid];
+                        li.t_flow = nd.t;
+                        li.rho = fl.rho(nd.t, nd.p.max(P_ATM)).max(1.0);
+                        li.cp = fl.cp(nd.t);
                     }
                     _ => {}
                 }
@@ -2433,6 +2740,15 @@ impl HydRt {
                     inj.mdot_acc += mdot * h;
                     inj.t_acc += h;
                 }
+                K::LiquidInlet(li) => {
+                    let nd = &self.net.nodes[li.node];
+                    let rho = nd.rho.max(1.0);
+                    let mdot = self.net.last_r.get(li.node).copied().unwrap_or(0.0);
+                    li.mass += mdot * h;
+                    li.mdot_acc += mdot * h;
+                    li.q_acc += (mdot / rho) * h;
+                    li.t_acc += h;
+                }
                 _ => {}
             }
         }
@@ -2708,6 +3024,14 @@ impl HydRt {
                     f(nm, "hydraulic force", "N", cy.f_hyd);
                     f(nm, "hydraulic power", "W", cy.power);
                 }
+                K::LiquidInlet(li) => {
+                    let nd = &net.nodes[li.node];
+                    f(nm, "hydraulic back-pressure", "Pa", li.p_back);
+                    f(nm, "hydraulic inlet temperature", "K", nd.t);
+                    f(nm, "hydraulic volumetric flow", "L/min", li.q_vol * LPM);
+                    f(nm, "hydraulic mass flow", "kg/s", li.mdot);
+                    f(nm, "hydraulic delivered mass", "kg", li.mass);
+                }
             }
         }
     }
@@ -2793,6 +3117,41 @@ impl HydRt {
         self.comps.iter().any(|c| matches!(&c.kind, K::Injector(inj) if matches!(inj.drive, NDrive::Piezo(_))))
     }
 
+    /// Whether any hydraulic injector sprays into a gas cylinder.
+    pub(crate) fn has_gas_coupling(&self) -> bool {
+        self.comps.iter().any(|c| matches!(&c.kind, K::Injector(inj) if inj.gas.is_some()))
+    }
+
+    /// Whether any CFD or SPH fluid-domain inlet is coupled to the liquid network.
+    pub(crate) fn has_fluid_domain_coupling(&self) -> bool {
+        self.comps.iter().any(|c| matches!(c.kind, K::LiquidInlet(_)))
+    }
+
+    /// Latest `(mdot [kg/s], q_vol [m³/s], T_flow [K], rho [kg/m³], cp [J/(kg·K)])` delivered into
+    /// fluid-domain inlet component `comp_id`.
+    pub(crate) fn liquid_inlet_flow(&self, comp_id: u32) -> Option<(f64, f64, f64, f64, f64)> {
+        self.comps.iter().find_map(|c| match &c.kind {
+            K::LiquidInlet(li) if li.comp_id == comp_id => Some((li.mdot, li.q_vol, li.t_flow, li.rho, li.cp)),
+            _ => None,
+        })
+    }
+
+    /// Updates the domain-side back pressure [Pa abs] applied at the hydraulic boundary node of `comp_id`.
+    pub(crate) fn set_liquid_inlet_back_pressure(&mut self, comp_id: u32, p_abs: f64) {
+        let p_clamped = if p_abs.is_finite() { p_abs.max(1.0) } else { P_ATM };
+        for c in self.comps.iter_mut() {
+            if let K::LiquidInlet(li) = &mut c.kind
+                && li.comp_id == comp_id
+            {
+                li.p_back0 = if li.synced { li.p_back } else { p_clamped };
+                li.synced = true;
+                li.p_back = p_clamped;
+                self.net.nodes[li.node].fixed = Some(p_clamped);
+                self.net.nodes[li.node].p = p_clamped;
+            }
+        }
+    }
+
     fn take_strokes(&mut self, elems: &[crate::circuit::engine::Elem]) {
         for c in self.comps.iter_mut() {
             if let K::Injector(inj) = &mut c.kind
@@ -2858,7 +3217,14 @@ impl crate::assemble::Built {
     /// Advances the liquid networks over a study step (after the circuit, the gas networks and the refrigerant loops,
     /// before the thermal network and Chrono), with the exchanges of piezo-driven injectors (stack stroke in, needle
     /// force out) and of injectors spraying into gas cylinders (cylinder pressure in, injected mass flow out).
-    pub(crate) fn hyd_step_publish(&mut self, t0: f64, dt: f64, publish: bool) -> Result<(), String> {
+    /// Defers hydraulic channel output formatting when `need_outputs == false`.
+    pub(crate) fn hyd_step_publish_ex(
+        &mut self,
+        t0: f64,
+        dt: f64,
+        publish: bool,
+        need_outputs: bool,
+    ) -> Result<(), String> {
         let Some(mut h) = self.domains.take_typed::<HydRt>() else { return Ok(()) };
         let res = (|| -> Result<(), String> {
             if let Some(cr) = self.domains.get_typed::<crate::circuit::link::Runtime>() {
@@ -2867,12 +3233,13 @@ impl crate::assemble::Built {
             if let Some(g) = self.domains.get_typed::<crate::gas::link::GasRt>() {
                 h.take_back_pressures(&g.net);
             }
-            h.step_publish(
+            h.step_publish_ex(
                 &mut self.sim,
                 self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
                 t0,
                 dt,
                 publish,
+                need_outputs,
             )?;
             if let Some(cr) = self.domains.get_mut_typed::<crate::circuit::link::Runtime>() {
                 h.put_loads(&mut cr.circuit.elems);

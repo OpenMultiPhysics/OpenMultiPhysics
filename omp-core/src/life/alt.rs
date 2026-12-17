@@ -32,7 +32,7 @@
 //!   \left(\frac{-n\,\ln(1 - q)}{-\ln(1 - C)}\right)^{1/\beta}$$
 
 use crate::life::monitor::{Report, find_channel, series, to_kelvin};
-use crate::life::project::{ProjectionSpec, weibull_quantile_ratio};
+use crate::life::project::{ProjectionSpec, select_window, weibull_quantile_ratio};
 use crate::life::rainflow;
 use crate::life::thermal::KB_EV;
 use crate::params::P;
@@ -196,7 +196,11 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let t_skip = p.num("t_skip")?;
     let t_unit = p.choice("t_unit");
     let (_, meta, vals) = find_channel(res, &p.text("meas"))?;
-    let (off, t, y_main) = series(&res.time, vals, t_skip)?;
+    let (off, t_all, y_all) = series(&res.time, vals, t_skip)?;
+    let spec = ProjectionSpec::from_p(p, 2.0, 0.50);
+    let win = select_window(&t_all, &spec);
+    let t = &t_all[win.start..win.end];
+    let y_main = &y_all[win.start..win.end];
     let n = t.len();
     let span_s = (t[n - 1] - t[0]).max(0.0);
     if !(span_s > 0.0) {
@@ -216,9 +220,12 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let stress_q = p.text("stress_meas");
     let s_vec: Vec<f64> = if !stress_q.trim().is_empty() {
         let (_, _, sv) = find_channel(res, &stress_q)?;
-        let (_, _, ys) = series(&res.time, sv, t_skip)?;
+        let (_, _, ys_all) = series(&res.time, sv, t_skip)?;
+        if ys_all.len() < win.end {
+            return Err(format!("stress channel '{stress_q}' has fewer samples than primary channel"));
+        }
         let sc = p.num("stress_scale")?;
-        ys.iter().map(|v| (v * sc).abs()).collect()
+        ys_all[win.start..win.end].iter().map(|v| (v * sc).abs()).collect()
     } else if model == ALT_MODELS[3] {
         let sc = p.num("stress_scale")?;
         y_main.iter().map(|v| (v * sc).abs()).collect()
@@ -230,13 +237,16 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let rh_q = p.text("rh_meas");
     let rh_vec: Vec<f64> = if !rh_q.trim().is_empty() {
         let (_, _, rv) = find_channel(res, &rh_q)?;
-        let (_, _, yr) = series(&res.time, rv, t_skip)?;
-        yr
+        let (_, _, yr_all) = series(&res.time, rv, t_skip)?;
+        if yr_all.len() < win.end {
+            return Err(format!("RH channel '{rh_q}' has fewer samples than primary channel"));
+        }
+        yr_all[win.start..win.end].to_vec()
     } else {
         vec![p.num("rh_const")?; n]
     };
 
-    let tk: Vec<f64> = if model == ALT_MODELS[3] { vec![t_use_k; n] } else { to_kelvin(&y_main, &meta.unit, &t_unit) };
+    let tk: Vec<f64> = if model == ALT_MODELS[3] { vec![t_use_k; n] } else { to_kelvin(y_main, &meta.unit, &t_unit) };
 
     let mut af_series = vec![1.0; n];
     let mut note_extra = String::new();
@@ -260,7 +270,7 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
         let nl_n = p.num("nl_n")?;
         let nl_m = p.num("nl_m")?;
         let nl_ea_k = p.num("nl_ea_k")?;
-        let cycles = rainflow::rainflow(&tk, gate);
+        let cycles = if win.periodic { rainflow::rainflow_periodic(&tk, gate) } else { rainflow::rainflow(&tk, gate) };
         let c_tot = rainflow::total_count(&cycles);
         let f_stress = if c_tot > 0.0 {
             let f_set = p.num("f_stress_cpd")?;
@@ -302,11 +312,10 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
         }
     }
 
-    let (eq_field_h, hist) = integrate_equivalent_field_time(&t, &af_series);
+    let (eq_field_h, hist) = integrate_equivalent_field_time(t, &af_series);
     let af_mean = if span_h > 0.0 { eq_field_h / span_h } else { 0.0 };
     let af_peak = af_series.iter().copied().fold(0.0_f64, f64::max);
 
-    let spec = ProjectionSpec::from_p(p, 2.0, 0.50);
     let op_h_yr = spec.op_hours_per_year;
     let duty = spec.duty_factor;
     let beta = spec.weibull_beta;
@@ -328,7 +337,7 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let mut r = Report {
         hist_name: "equivalent field time".into(),
         hist_unit: "h".into(),
-        offset: off,
+        offset: off + win.start,
         hist,
         ..Default::default()
     };

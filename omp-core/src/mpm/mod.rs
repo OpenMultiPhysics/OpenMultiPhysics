@@ -13,8 +13,11 @@
 
 pub mod cpu_fallback;
 pub mod link;
+pub mod named_links;
 
-use crate::comp_def::{Cat, CompDef, Dim};
+pub use named_links::{named_body_links, unmatched_body_link_warnings};
+
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
 use crate::params::P;
@@ -50,6 +53,15 @@ pub const CHANNELS: &[(&str, &str)] = &[
     ("max_y", "m"),
     ("min_z", "m"),
     ("max_z", "m"),
+    ("rigid_tx", "N·m"),
+    ("rigid_ty", "N·m"),
+    ("rigid_tz", "N·m"),
+    ("sub_steps", "-"),
+    ("mean_pressure", "Pa"),
+    ("max_plastic_strain", "-"),
+    ("mean_density", "kg/m³"),
+    ("dissipation_power", "W"),
+    ("temperature", "K"),
 ];
 
 /// Returns `true` if `kind` belongs to the `mpm` module.
@@ -101,6 +113,8 @@ crate::define_params! {
             .help("Courant–Friedrichs–Lewy safety factor in (0, 1] scaling the internal explicit sub-step Δt ≤ CFL·Δx / c_eff."),
         coupled_bodies: text("Coupled rigid bodies", "Coupling", "")
             .help("Semicolon-separated rigid body component names for two-way SDF momentum-exchange coupling."),
+        temp_tc: num("Temperature coefficient α_T", "Thermal", "1/K", 0.0)
+            .help("Linear thermal stiffness/yield coefficient α_T [1/K] applied as clamp(1 + α_T·(T − 293.15 K), 0.05, 10) when the optional 'heat' interface is wired (0 = temperature-independent)."),
         solver_mode: choice("Grid momentum solver", "Solver", SOLVER_MODES, SOLVER_MODES[0])
             .help("Explicit (CFL-limited) or Implicit backward-Euler linearized grid momentum solve (unconditionally stable for stiff elastomers at larger time steps)."),
         backend: choice("Compute backend", "Solver", BACKENDS, BACKENDS[0])
@@ -118,8 +132,8 @@ pub fn defs() -> Vec<CompDef> {
         also: &[],
         icon: "mpm_domain",
         chrono: "CubeCL GPU / Rayon CPU MLS-MPM continuum solver",
-        description: "3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum solver supporting Drucker–Prager granular sand, compaction-hardening snow, compressible Neo-Hookean soft solids, weakly-compressible viscous continua, and two-way rigid-body coupling.",
-        interfaces: vec![],
+        description: "3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum solver supporting Drucker–Prager granular sand, compaction-hardening snow, compressible Neo-Hookean soft solids, weakly-compressible viscous continua, two-way rigid-body coupling, and optional thermal dissipation exchange via the 'heat' interface.",
+        interfaces: vec![interface("heat", Domain::Heat, false, Side::Bottom)],
         params: MpmDomainParams::param_defs(),
     }]
 }
@@ -142,6 +156,7 @@ pub fn notes(kind: &str) -> &'static str {
                  - Materials: Sand (Klar 2016 Hencky-strain Drucker–Prager), Snow (Stomakhin 2013 fixed-corotated compaction hardening), Soft Solid (compressible Neo-Hookean), and Viscous Continuum (Tait EOS + Newtonian deviatoric shear).\n\
                  - Two-way Chrono coupling: list semicolon-separated rigid body names in 'Coupled rigid bodies'. On each step, analytic or voxelized triangle-mesh signed-distance boundaries (sampled from SparseVoxelSdf) on the Eulerian grid transfer contact impulses back onto Chrono bodies via equal-and-opposite reaction forces and torques.\n\
                  - Grid momentum solver: 'Explicit' (default, CFL-limited) or 'Implicit' (linearized backward-Euler matrix-free PCG/Jacobi momentum solve for unconditional stability of stiff elastomers at larger time steps).\n\
+                 - Optional thermal coupling: wiring the 'heat' interface to a lumped thermal node exports plastic, viscous, and contact/wall frictional dissipation power [W] ('dissipation_power') into the node and reads back node temperature [K] ('temperature'), scaling modulus and yield stress by clamp(1 + temp_tc·(T − 293.15 K), 0.05, 10) when temp_tc ≠ 0.\n\
                  - GPU acceleration: 'Auto (GPU)' and 'GPU' run on the standalone CubeCL `0.11.4` `omp-mpm` helper (Metal / Vulkan / DX12 / CUDA), with automatic Rayon CPU fallback in 'Auto (GPU)' mode when no GPU or helper binary is present."
         }
         _ => "",
@@ -215,6 +230,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             && ppc < 1
         {
             err(out, c, "particles per cell (ppc) must be >= 1".into());
+        }
+        if let Ok(tc) = pv.num("temp_tc")
+            && !tc.is_finite()
+        {
+            err(out, c, "temperature coefficient temp_tc must be finite".into());
         }
 
         if let (Ok(bmin), Ok(bmax), Ok(smin), Ok(smax)) =

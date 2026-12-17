@@ -39,11 +39,11 @@ use super::aftertreatment::{
 };
 use super::dac::{DacBedConfig, DacColumnSolver, IsothermModel, SorbentMaterial};
 use super::fuel_cell::{FuelCellChannel1d, FuelCellConfig, FuelCellSolver, FuelCellTech};
-use super::p2d::{LiIonCellParams, P2dBatterySolver, SpmeBatterySolver};
+use super::p2d::{LiIonCellParams, P2dBatterySolver, P2dResult, SpmeBatterySolver};
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Physics, Side, interface};
 use crate::exec::STOPPED;
 use crate::issue::Issue;
-use crate::model::{Component, Project, Value};
+use crate::model::{Component, Project, StudyKind, Value};
 use crate::params::P;
 use crate::result::{ChannelMeta, Curve, CurveDomain};
 use crate::run::CaseResult;
@@ -72,10 +72,65 @@ pub fn has_echem(p: &Project) -> bool {
     p.components.iter().any(|c| is_echem(&c.kind))
 }
 
-/// Whether the model is driven exclusively by `echem_*` components (standalone or wired to
-/// electrical bus elements, gas supplies/plenums, and thermal sources/sinks on the model map).
+/// Whether `interface` of component `comp_id` has at least one wire on the model map.
+pub fn iface_wired(p: &Project, comp_id: u32, iface: &str) -> bool {
+    p.connections
+        .iter()
+        .any(|c| (c.a.comp == comp_id && c.a.interface == iface) || (c.b.comp == comp_id && c.b.interface == iface))
+}
+
+/// Whether `c` is a live two-terminal `echem_p2d_cell` coupled into a Transient electrical circuit
+/// (both `elec` positive and `n` negative electrical interfaces wired).
+pub fn is_live_p2d(p: &Project, c: &Component) -> bool {
+    c.kind == P2D_CELL
+        && p.study.kind == StudyKind::Transient
+        && iface_wired(p, c.id, "elec")
+        && iface_wired(p, c.id, "n")
+}
+
+/// Whether `c` is a live two-terminal `echem_fuel_cell` coupled into a Transient electrical circuit
+/// (both `elec` positive and `n` negative electrical interfaces wired).
+pub fn is_live_fuel_cell(p: &Project, c: &Component) -> bool {
+    c.kind == FUEL_CELL
+        && p.study.kind == StudyKind::Transient
+        && iface_wired(p, c.id, "elec")
+        && iface_wired(p, c.id, "n")
+}
+
+/// Whether `c` is a live flow-through `echem_catalyst_brick` coupled into a Transient gas network
+/// (both inlet `gas` and outlet `gas_out` interfaces wired).
+pub fn is_live_catalyst(p: &Project, c: &Component) -> bool {
+    c.kind == CATALYST_BRICK
+        && p.study.kind == StudyKind::Transient
+        && iface_wired(p, c.id, "gas")
+        && iface_wired(p, c.id, "gas_out")
+}
+
+/// Whether `c` participates as a live electrochemical element in the circuit MNA engine.
+pub fn is_live_circuit_echem(p: &Project, c: &Component) -> bool {
+    is_live_p2d(p, c) || is_live_fuel_cell(p, c)
+}
+
+/// Whether `c` participates as a live electrochemical/aftertreatment element in the gas network.
+pub fn is_live_gas_echem(p: &Project, c: &Component) -> bool {
+    is_live_catalyst(p, c)
+        || (is_live_fuel_cell(p, c) && (iface_wired(p, c.id, "gas") || iface_wired(p, c.id, "cathode")))
+}
+
+/// Whether `c` runs in live Transient multiphysics co-simulation mode rather than standalone sweep mode.
+pub fn is_live_echem(p: &Project, c: &Component) -> bool {
+    is_live_p2d(p, c) || is_live_fuel_cell(p, c) || is_live_catalyst(p, c)
+}
+
+/// Whether `p` contains any live coupled `echem_*` component.
+pub fn has_live_echem(p: &Project) -> bool {
+    p.components.iter().any(|c| is_live_echem(p, c))
+}
+
+/// Whether the model is driven exclusively by standalone `echem_*` components (unwired or import-only
+/// model-map companions, with no live two-way coupled circuit/gas `echem_*` elements).
 pub fn echem_only(p: &Project) -> bool {
-    analysis_map::is_dedicated_family_only(p, is_echem)
+    !has_live_echem(p) && analysis_map::is_dedicated_family_only(p, is_echem)
 }
 
 /// Physics filter classification for library panels.
@@ -283,9 +338,10 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "Li+",
             chrono: "Electrochemistry: Doyle–Fuller–Newman P2D / SPMe Li-ion cell solver",
-            description: "1D Pseudo-2D (Newman P2D) and Single-Particle Model with Electrolyte (SPMe) lithium-ion cell discharge study. Computes terminal voltage, SOC, irreversible and entropic heat generation, total polarization overpotential, and temperature rise for Graphite/NMC and Graphite/LFP chemistries. Wire 'elec' to an electrical bus/load/fuel-cell stack and 'thermal' to a cooling boundary on the model map (also runs standalone).",
+            description: "1D Pseudo-2D (Newman P2D) and Single-Particle Model with Electrolyte (SPMe) lithium-ion cell. Wire both 'elec' (+) and 'n' (-) into a Transient electrical circuit (and optionally 'thermal' to a thermal node) for live two-way electrochemical-circuit-thermal co-simulation, or leave unwired to run a standalone constant-current discharge study.",
             interfaces: vec![
                 interface("elec", Domain::Electric, false, Side::Left),
+                interface("n", Domain::Electric, false, Side::Right),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
             params: P2dCellParams::param_defs(),
@@ -298,10 +354,12 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D1],
             icon: "FC",
             chrono: "Electrochemistry: PEMFC / SOFC / PEMWE polarization & BoP solver",
-            description: "Electrochemical stack polarization study for PEMFC, SOFC, and PEM water electrolyzers (PEMWE). Sweeps current density from j_min to j_max to compute cell voltage V(j), power density P(j), Faraday H2 mass flow, stack/BoP efficiency, and thermoneutral heat generation, with optional 1D along-channel reactant depletion. Wire 'elec' to an electrical bus/battery, 'gas' to H2/air supply/storage, and 'thermal' to a thermal sink/source on the model map (also runs standalone).",
+            description: "Electrochemical stack model for PEMFC, SOFC, and PEM water electrolyzers (PEMWE). Wire both 'elec' (+) and 'n' (-) into a Transient electrical circuit, 'gas' (anode/H2) and optional 'cathode' (air/O2) to gas volumes, and 'thermal' to a thermal node for live two-way co-simulation (Faraday gas consumption/production, Nernst pressure/temperature feedback, and waste heat rejection); or leave unwired for a standalone polarization sweep.",
             interfaces: vec![
                 interface("elec", Domain::Electric, false, Side::Left),
+                interface("n", Domain::Electric, false, Side::Right),
                 interface("gas", Domain::Gas, false, Side::Top),
+                interface("cathode", Domain::Gas, false, Side::Right),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
             params: FuelCellParams::param_defs(),
@@ -314,9 +372,10 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "CAT",
             chrono: "Aftertreatment: 1D DOC / NH3-SCR monolith & wall-flow DPF solver",
-            description: "Exhaust aftertreatment light-off study for Diesel Oxidation Catalysts (DOC, Voltz kinetics), NH3-SCR deNOx monoliths, and wall-flow Diesel Particulate Filters (DPF, Darcy wall + soot cake pressure drop). Sweeps inlet gas temperature T_min..T_max to report CO conversion, NOx conversion, DPF pressure drop, and T50 light-off temperatures. Wire 'gas' to an exhaust gas supply/plenum and 'thermal' to a thermal boundary on the model map (also runs standalone).",
+            description: "Exhaust aftertreatment monolith (DOC Voltz CO/HC oxidation, NH3-SCR deNOx, and optional wall-flow DPF). Wire both 'gas' (inlet) and 'gas_out' (outlet) into a Transient gas network (and optionally 'thermal' to a wall thermal mass) for live transient flow resistance, light-off conversion, exotherm enthalpy, and wall heat exchange; or leave 'gas_out' unwired for a standalone inlet-temperature light-off sweep.",
             interfaces: vec![
                 interface("gas", Domain::Gas, false, Side::Left),
+                interface("gas_out", Domain::Gas, false, Side::Right),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
             ],
             params: CatalystBrickParams::param_defs(),
@@ -389,7 +448,8 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let err = |out: &mut Vec<Issue>, id: u32, msg: String| {
         out.push(Issue { error: true, comp: Some(id), conn: None, msg });
     };
-    if !echem_only(project) {
+    let any_live = has_live_echem(project);
+    if !echem_only(project) && !any_live {
         for c in &comps {
             err(
                 out,
@@ -401,6 +461,18 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     }
 
     for c in comps {
+        let is_live = is_live_echem(project, c);
+        if any_live && !is_live {
+            err(
+                out,
+                c.id,
+                format!(
+                    "'{}' is in standalone mode alongside live coupled components: wire both electrical terminals ('elec' + 'n') or gas inlet/outlet ('gas' + 'gas_out') for live Transient coupling",
+                    c.kind
+                ),
+            );
+            continue;
+        }
         let p = P { comp: c, project, case: 0 };
         let check_pos = |out: &mut Vec<Issue>, key: &str| match p_num(&p, key) {
             Ok(v) if v.is_finite() && v > 0.0 => {}
@@ -414,20 +486,23 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         };
         match c.kind.as_str() {
             P2D_CELL => {
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "thermal",
-                    &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
-                    out,
-                );
+                if !is_live {
+                    warn_unaccepted_imports(
+                        project,
+                        c.id,
+                        "thermal",
+                        &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+                        out,
+                    );
+                }
                 for k in ["c_rate", "temp", "duration", "dt", "v_cutoff", "area"] {
                     check_pos(out, k);
                 }
                 for k in ["h_cool", "r_film"] {
                     check_nonneg(out, k);
                 }
-                if let (Ok(dt), Ok(dur)) = (p_num(&p, "dt"), p_num(&p, "duration"))
+                if !is_live
+                    && let (Ok(dt), Ok(dur)) = (p_num(&p, "dt"), p_num(&p, "duration"))
                     && dt > dur
                 {
                     err(out, c.id, "time step 'dt' must not exceed 'duration'".into());
@@ -440,14 +515,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
             }
             FUEL_CELL => {
-                warn_unaccepted_imports(
-                    project,
-                    c.id,
-                    "thermal",
-                    &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
-                    out,
-                );
-                warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_source"], out);
+                if !is_live {
+                    warn_unaccepted_imports(
+                        project,
+                        c.id,
+                        "thermal",
+                        &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+                        out,
+                    );
+                    warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_source"], out);
+                }
                 for k in ["active_area", "temp", "p_anode", "p_cathode", "j_lim"] {
                     check_pos(out, k);
                 }
@@ -468,7 +545,9 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 {
                     err(out, c.id, "'bop_parasitic' must lie in [0, 0.95)".into());
                 }
-                if let (Ok(j0), Ok(j1), Ok(jl)) = (p_num(&p, "j_min"), p_num(&p, "j_max"), p_num(&p, "j_lim")) {
+                if !is_live
+                    && let (Ok(j0), Ok(j1), Ok(jl)) = (p_num(&p, "j_min"), p_num(&p, "j_max"), p_num(&p, "j_lim"))
+                {
                     if !(j1 > j0) {
                         err(out, c.id, "'j_max' must exceed 'j_min'".into());
                     }
@@ -478,15 +557,18 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
                 }
             }
             CATALYST_BRICK => {
-                warn_unaccepted_imports(project, c.id, "thermal", &["th_temperature", "temperature_bc"], out);
-                warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_combustor"], out);
+                if !is_live {
+                    warn_unaccepted_imports(project, c.id, "thermal", &["th_temperature", "temperature_bc"], out);
+                    warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_combustor"], out);
+                }
                 for k in ["length", "frontal_area", "mass_flow", "t_min", "t_max"] {
                     check_pos(out, k);
                 }
                 for k in ["y_co_ppm", "y_no_ppm", "y_no2_ppm", "y_nh3_ppm", "initial_soot"] {
                     check_nonneg(out, k);
                 }
-                if let (Ok(t0), Ok(t1)) = (p_num(&p, "t_min"), p_num(&p, "t_max"))
+                if !is_live
+                    && let (Ok(t0), Ok(t1)) = (p_num(&p, "t_min"), p_num(&p, "t_max"))
                     && !(t1 > t0)
                 {
                     err(out, c.id, "'t_max' must exceed 't_min'".into());
@@ -679,102 +761,137 @@ fn run_p2d_cell(
     let theta_n_min = 0.05;
     let soc_of = |th_n: f64| ((th_n - theta_n_min) / (theta_n0 - theta_n_min).max(1e-6)).clamp(0.0, 1.0);
 
-    let mut times = Vec::with_capacity(n_steps);
-    let mut voltages = Vec::with_capacity(n_steps);
-    let mut socs = Vec::with_capacity(n_steps);
-    let mut heats = Vec::with_capacity(n_steps);
-    let mut overpots = Vec::with_capacity(n_steps);
-    let mut temps = Vec::with_capacity(n_steps);
-    let mut currents = Vec::with_capacity(n_steps);
+    let mut on_step = |k: usize, n: usize| -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        progress((k + 1) as f32 / n.max(1) as f32);
+        Ok(())
+    };
+    let result: P2dResult = if is_spme {
+        let mut solver = SpmeBatterySolver::new(params.clone());
+        solver.run_constant_current(i_app, dt, n_steps, v_cutoff, &mut on_step)?
+    } else {
+        let mut solver = P2dBatterySolver::new(params.clone());
+        solver.run_constant_current(i_app, dt, n_steps, v_cutoff, &mut on_step)?
+    };
+
+    let n_out = result.steps.len();
+    let mut times = Vec::with_capacity(n_out);
+    let mut voltages = Vec::with_capacity(n_out);
+    let mut socs = Vec::with_capacity(n_out);
+    let mut soc_pcts = Vec::with_capacity(n_out);
+    let mut heats = Vec::with_capacity(n_out);
+    let mut heat_rev_w = Vec::with_capacity(n_out);
+    let mut heat_irrev_w = Vec::with_capacity(n_out);
+    let mut heat_total_w = Vec::with_capacity(n_out);
+    let mut theta_n = Vec::with_capacity(n_out);
+    let mut theta_p = Vec::with_capacity(n_out);
+    let mut elec_inv_mol = Vec::with_capacity(n_out);
+    let mut overpots = Vec::with_capacity(n_out);
+    let mut temps = Vec::with_capacity(n_out);
+    let mut currents = Vec::with_capacity(n_out);
     let mut li_solid_0 = 0.0_f64;
     let mut li_solid_last = 0.0_f64;
 
-    if is_spme {
-        let mut solver = SpmeBatterySolver::new(params.clone());
-        for k in 0..n_steps {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(STOPPED.into());
-            }
-            let out = solver.step(i_app, dt);
-            if k == 0 {
-                li_solid_0 = out.solid_li_mol_m2;
-            }
-            li_solid_last = out.solid_li_mol_m2;
-            let (u_n, _) = params.ocp_anode(out.theta_n_mean);
-            let (u_p, _) = params.ocp_cathode(out.theta_p_mean);
-            let ocv = u_p - u_n;
-            times.push(out.time_s);
-            voltages.push(out.voltage_v);
-            socs.push(soc_of(out.theta_n_mean));
-            heats.push(out.heat_total_w_m2);
-            overpots.push(ocv - out.voltage_v);
-            temps.push(out.temp_k);
-            currents.push(out.current_a_m2);
-            progress((k + 1) as f32 / n_steps as f32);
-            if out.voltage_v <= v_cutoff {
-                break;
-            }
+    for (k, out) in result.steps.iter().enumerate() {
+        if k == 0 {
+            li_solid_0 = out.solid_li_mol_m2;
         }
-    } else {
-        let mut solver = P2dBatterySolver::new(params.clone());
-        for k in 0..n_steps {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(STOPPED.into());
-            }
-            let out = solver.step(i_app, dt)?;
-            if k == 0 {
-                li_solid_0 = out.solid_li_mol_m2;
-            }
-            li_solid_last = out.solid_li_mol_m2;
-            let (u_n, _) = params.ocp_anode(out.theta_n_mean);
-            let (u_p, _) = params.ocp_cathode(out.theta_p_mean);
-            let ocv = u_p - u_n;
-            times.push(out.time_s);
-            voltages.push(out.voltage_v);
-            socs.push(soc_of(out.theta_n_mean));
-            heats.push(out.heat_total_w_m2);
-            overpots.push(ocv - out.voltage_v);
-            temps.push(out.temp_k);
-            currents.push(out.current_a_m2);
-            progress((k + 1) as f32 / n_steps as f32);
-            if out.voltage_v <= v_cutoff {
-                break;
-            }
-        }
+        li_solid_last = out.solid_li_mol_m2;
+        let (u_n, _) = params.ocp_anode(out.theta_n_mean);
+        let (u_p, _) = params.ocp_cathode(out.theta_p_mean);
+        let ocv = u_p - u_n;
+        let soc = soc_of(out.theta_n_mean);
+        times.push(out.time_s);
+        voltages.push(out.voltage_v);
+        socs.push(soc);
+        soc_pcts.push(100.0 * soc);
+        heats.push(out.heat_total_w_m2);
+        heat_rev_w.push(out.heat_rev_w_m2 * area);
+        heat_irrev_w.push(out.heat_irrev_w_m2 * area);
+        heat_total_w.push(out.heat_total_w_m2 * area);
+        theta_n.push(out.theta_n_mean);
+        theta_p.push(out.theta_p_mean);
+        elec_inv_mol.push(out.electrolyte_li_mol_m2 * area);
+        overpots.push(ocv - out.voltage_v);
+        temps.push(out.temp_k);
+        currents.push(out.current_a_m2);
     }
 
+    let charge_ah = result.cumulative_charge_ah(area);
+    let energy_wh = result.cumulative_energy_wh(area);
+    let q_total_ah = charge_ah.last().copied().unwrap_or(0.0);
+    let e_total_wh = energy_wh.last().copied().unwrap_or(0.0);
     let v_init = voltages.first().copied().unwrap_or(f64::NAN);
     let v_final = voltages.last().copied().unwrap_or(f64::NAN);
     let soc_final = socs.last().copied().unwrap_or(f64::NAN);
+    let soc_final_pct = 100.0 * soc_final;
     let q_mean = heats.iter().sum::<f64>() / heats.len().max(1) as f64;
+    let q_rev_mean_w = heat_rev_w.iter().sum::<f64>() / heat_rev_w.len().max(1) as f64;
+    let q_irrev_mean_w = heat_irrev_w.iter().sum::<f64>() / heat_irrev_w.len().max(1) as f64;
+    let theta_p_final = theta_p.last().copied().unwrap_or(f64::NAN);
+    let elec_inv_final = elec_inv_mol.last().copied().unwrap_or(f64::NAN);
     let eta_peak = overpots.iter().copied().fold(0.0_f64, |a, b| a.max(b.abs()));
     let t_final = temps.last().copied().unwrap_or(temp);
     let li_err = (li_solid_last - li_solid_0).abs() / li_solid_0.max(1e-12);
 
     push_series(res, comp, "voltage", "V", &times, &voltages);
+    // Canonical state of charge in % (0..100 %); "SOC" fraction kept for backward compatibility.
+    push_series(res, comp, "state of charge", "%", &times, &soc_pcts);
     push_series(res, comp, "SOC", "-", &times, &socs);
     push_series(res, comp, "heat generation", "W/m^2", &times, &heats);
+    push_series(res, comp, "reversible heat", "W", &times, &heat_rev_w);
+    push_series(res, comp, "irreversible heat", "W", &times, &heat_irrev_w);
+    push_series(res, comp, "total heat", "W", &times, &heat_total_w);
+    push_series(res, comp, "anode stoichiometry", "-", &times, &theta_n);
+    push_series(res, comp, "cathode stoichiometry", "-", &times, &theta_p);
+    push_series(res, comp, "electrolyte inventory", "mol", &times, &elec_inv_mol);
+    push_series(res, comp, "charge transferred", "Ah", &times, &charge_ah);
+    push_series(res, comp, "electrical energy", "Wh", &times, &energy_wh);
     push_series(res, comp, "overpotential", "V", &times, &overpots);
     push_series(res, comp, "cell temperature", "K", &times, &temps);
     push_series(res, comp, "current density", "A/m^2", &times, &currents);
 
     push_curve(res, comp, "voltage", "time", "s", "V", times.clone(), voltages.clone());
+    push_curve(res, comp, "state of charge", "time", "s", "%", times.clone(), soc_pcts.clone());
     push_curve(res, comp, "SOC", "time", "s", "-", times.clone(), socs.clone());
     push_curve(res, comp, "heat generation", "time", "s", "W/m^2", times.clone(), heats);
+    push_curve(res, comp, "reversible heat", "time", "s", "W", times.clone(), heat_rev_w);
+    push_curve(res, comp, "irreversible heat", "time", "s", "W", times.clone(), heat_irrev_w);
+    push_curve(res, comp, "cathode stoichiometry", "time", "s", "-", times.clone(), theta_p);
+    push_curve(res, comp, "electrolyte inventory", "time", "s", "mol", times.clone(), elec_inv_mol);
+    push_curve(res, comp, "charge transferred", "time", "s", "Ah", times.clone(), charge_ah);
+    push_curve(res, comp, "electrical energy", "time", "s", "Wh", times.clone(), energy_wh);
     push_curve(res, comp, "overpotential", "time", "s", "V", times, overpots);
+    push_curve(res, comp, "voltage vs state of charge", "state of charge", "%", "V", soc_pcts, voltages.clone());
     push_curve(res, comp, "voltage vs SOC", "SOC", "-", "V", socs, voltages);
+    let x_m = params.x_centers_m();
+    if result.final_ce.len() == x_m.len() && !x_m.is_empty() {
+        push_curve(res, comp, "electrolyte concentration", "position x", "m", "mol/m³", x_m.clone(), result.final_ce);
+    }
+    if result.final_phi_e.len() == x_m.len() && !x_m.is_empty() {
+        push_curve(res, comp, "electrolyte potential", "position x", "m", "V", x_m, result.final_phi_e);
+    }
 
     push_metric(res, comp, "initial voltage", v_init, "V");
     push_metric(res, comp, "final voltage", v_final, "V");
+    push_metric(res, comp, "final state of charge", soc_final_pct, "%");
     push_metric(res, comp, "final SOC", soc_final, "-");
+    push_metric(res, comp, "charge transferred", q_total_ah, "Ah");
+    push_metric(res, comp, "electrical energy", e_total_wh, "Wh");
     push_metric(res, comp, "mean heat generation", q_mean, "W/m^2");
+    push_metric(res, comp, "mean reversible heat", q_rev_mean_w, "W");
+    push_metric(res, comp, "mean irreversible heat", q_irrev_mean_w, "W");
+    push_metric(res, comp, "final cathode stoichiometry", theta_p_final, "-");
+    push_metric(res, comp, "final electrolyte inventory", elec_inv_final, "mol");
     push_metric(res, comp, "peak overpotential", eta_peak, "V");
     push_metric(res, comp, "final temperature", t_final, "K");
     push_metric(res, comp, "applied current density", i_app, "A/m^2");
     push_metric(res, comp, "solid lithium balance error", li_err, "-");
 
     log(format!(
-        "{comp}: {} ({}) @ {c_rate:.2}C ({i_app:.1} A/m²): V = {v_init:.3} -> {v_final:.3} V, SOC_end = {soc_final:.3}, q_mean = {q_mean:.1} W/m²",
+        "{comp}: {} ({}) @ {c_rate:.2}C ({i_app:.1} A/m²): V = {v_init:.3} -> {v_final:.3} V, SOC_end = {soc_final_pct:.1}% ({soc_final:.3}), Q = {q_total_ah:.3} Ah, E = {e_total_wh:.2} Wh, q_mean = {q_mean:.1} W/m²",
         if is_spme { "SPMe" } else { "P2D" },
         if is_lfp { "LFP" } else { "NMC" },
     ));
@@ -1233,4 +1350,108 @@ pub fn run_standalone(project: &Project, case: usize) -> Result<CaseResult, Stri
     run(project, case, &mut res, &cancel, &mut |_| {}, &mut |s| logs.push(s))?;
     res.log = logs;
     Ok(res)
+}
+
+// ------------------------------------------------------------------------------------ live builders
+
+/// Builds [`LiIonCellParams`] (with Arrhenius thermal feedback enabled) and `is_spme` for a live
+/// circuit-coupled `echem_p2d_cell`.
+pub fn build_live_p2d_params(p: &P<'_>) -> Result<(LiIonCellParams, bool), String> {
+    let cp = P2dCellParams::try_read(p)?;
+    let is_spme = cp.model.starts_with("SPMe");
+    let is_lfp = cp.chemistry.contains("LFP");
+    let nx = cp.n_cells_x.clamp(2, 64) as usize;
+    let nr = cp.n_radial.clamp(2, 32) as usize;
+
+    let mut params = if is_lfp { LiIonCellParams::lfp_graphite() } else { LiIonCellParams::nmc_graphite() };
+    params.n_n = nx;
+    params.n_s = (nx / 2).max(2);
+    params.n_p = nx;
+    params.n_r = nr;
+    params.area_m2 = cp.area.max(1e-6);
+    params.h_cool_w_m2_k = cp.h_cool.max(0.0);
+    params.t_ambient_k = cp.temp.clamp(220.0, 500.0);
+    params.r_film_n = cp.r_film.max(0.0);
+    params.thermal_arrhenius = true;
+    params.external_thermal = iface_wired(p.project, p.comp.id, "thermal");
+    Ok((params, is_spme))
+}
+
+/// Builds [`FuelCellConfig`] for a live circuit/gas/thermal-coupled `echem_fuel_cell`.
+pub fn build_live_fuel_cell_config(p: &P<'_>) -> Result<FuelCellConfig, String> {
+    let fp = FuelCellParams::try_read(p)?;
+    let mut cfg = match fp.tech.as_str() {
+        "SOFC" => FuelCellConfig::sofc_default(),
+        "PEMWE" => FuelCellConfig::pemwe_default(),
+        _ => FuelCellConfig::pemfc_default(),
+    };
+    cfg.n_cells = fp.n_cells.max(1) as usize;
+    cfg.active_area_m2 = fp.active_area.max(1e-6);
+    cfg.temp_k = fp.temp.clamp(250.0, 1500.0);
+    cfg.p_anode_pa = fp.p_anode.max(100.0);
+    cfg.p_cathode_pa = fp.p_cathode.max(100.0);
+    cfg.water_activity = fp.water_activity.clamp(1e-3, 1.0);
+    cfg.j_lim_a_m2 = fp.j_lim.max(10.0);
+    cfg.bop_parasitic_frac = fp.bop_parasitic.clamp(0.0, 0.95);
+    Ok(cfg)
+}
+
+/// Parsed configuration of a live gas-network `echem_catalyst_brick`.
+#[derive(Clone, Debug)]
+pub struct LiveCatalystSpec {
+    pub has_doc: bool,
+    pub has_scr: bool,
+    pub geom: MonolithGeometry,
+    pub dpf: Option<(DpfConfig, f64)>,
+    pub n_cells: usize,
+    pub t_init_k: f64,
+    /// Fallback trace mole fractions if the upstream gas mechanism lacks a species.
+    pub default_y_co: f64,
+    pub default_y_no: f64,
+    pub default_y_no2: f64,
+    pub default_y_nh3: f64,
+}
+
+/// Builds [`LiveCatalystSpec`] for a live gas-network `echem_catalyst_brick`.
+pub fn build_live_catalyst_spec(p: &P<'_>) -> Result<LiveCatalystSpec, String> {
+    let cp = CatalystBrickParams::try_read(p)?;
+    let is_train = cp.mode == CAT_MODES[2];
+    let has_doc = cp.mode == CAT_MODES[0] || is_train;
+    let has_scr = cp.mode == CAT_MODES[1] || is_train;
+    let use_dpf = is_train || cp.include_dpf;
+    let n_cells = cp.n_cells.clamp(4, 64) as usize;
+
+    let mut geom = MonolithGeometry::default();
+    geom.length_m = cp.length.max(1e-3);
+    geom.frontal_area_m2 = cp.frontal_area.max(1e-5);
+    geom.t_ambient_k = cp.t_min.clamp(200.0, 1500.0);
+    if iface_wired(p.project, p.comp.id, "thermal") {
+        // Metallic canning / monolith housing wall coupling: h_shell * perimeter / A_front
+        let perim = 2.0 * (std::f64::consts::PI * geom.frontal_area_m2).sqrt();
+        let h_shell = 500.0;
+        geom.ua_per_vol_w_m3_k = h_shell * perim / geom.frontal_area_m2;
+    }
+
+    let dpf = if use_dpf {
+        let mut dcfg = DpfConfig::default();
+        dcfg.length_m = geom.length_m;
+        dcfg.frontal_area_m2 = geom.frontal_area_m2;
+        dcfg.t_ambient_k = geom.t_ambient_k;
+        Some((dcfg, cp.initial_soot.max(0.0)))
+    } else {
+        None
+    };
+
+    Ok(LiveCatalystSpec {
+        has_doc,
+        has_scr,
+        geom,
+        dpf,
+        n_cells,
+        t_init_k: cp.t_min.clamp(200.0, 1500.0),
+        default_y_co: cp.y_co_ppm.max(0.0) * 1e-6,
+        default_y_no: cp.y_no_ppm.max(0.0) * 1e-6,
+        default_y_no2: cp.y_no2_ppm.max(0.0) * 1e-6,
+        default_y_nh3: cp.y_nh3_ppm.max(0.0) * 1e-6,
+    })
 }

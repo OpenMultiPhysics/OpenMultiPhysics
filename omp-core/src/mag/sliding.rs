@@ -12,10 +12,11 @@ use super::fem2d::{
     Fem2dHarmonicSolution, Fem2dModel, Fem2dSolution, HarmonicExcitation, TransientExcitation, edge1d_quad5, mix_u64,
     shape_edge2, shape_edge3,
 };
-use super::linalg::{SparseComplexCache, SparseRealCache};
+use super::linalg::{SolveSymmetry, SparseComplexCache, SparseRealCache};
+use super::{NU0, sweep_worker_count};
 use crate::circuit::engine::Coef;
+use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
 use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{Mat, MatMut, Side};
 use num_complex::Complex64 as C64;
@@ -394,8 +395,8 @@ struct SubdomainPlan {
     gap_dofs: Vec<usize>,
     dof_to_pos: Vec<(bool, usize)>,
     csc_ii_template: SparseColMat<usize, f64>,
-    sym_llt: Option<SymbolicLlt<usize>>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    sym_llt: Option<SymbolicLlt>,
+    sym_lu: Option<SymbolicLu>,
     elem_slots: Vec<ElemSlotOp>,
     robin_slots: Vec<ConstSlotOp>,
     mass_slots: Vec<ConstSlotOp>,
@@ -414,8 +415,8 @@ struct SubdomainWorkspace {
 
 enum InteriorFactor {
     Empty,
-    Llt(Llt<usize, f64>),
-    Lu(Lu<usize, f64>),
+    Llt(Llt<f64>),
+    Lu(Lu<f64>),
 }
 
 impl InteriorFactor {
@@ -423,8 +424,8 @@ impl InteriorFactor {
     fn solve_mat(&self, rhs: &Mat<f64>) -> Mat<f64> {
         match self {
             InteriorFactor::Empty => Mat::zeros(0, rhs.ncols()),
-            InteriorFactor::Llt(llt) => Solve::solve(llt, rhs),
-            InteriorFactor::Lu(lu) => Solve::solve(lu, rhs),
+            InteriorFactor::Llt(llt) => llt.solve(rhs),
+            InteriorFactor::Lu(lu) => lu.solve(rhs),
         }
     }
 
@@ -512,11 +513,11 @@ struct ComplexSubdomainSlot {
     i_dofs: Vec<usize>,
     dof_to_pos: Vec<(bool, usize)>,
     csc_ii: SparseColMat<usize, C64>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    sym_lu: Option<SymbolicLu>,
     ii_slots: Vec<(usize, usize, usize)>,
     // Cached complex Schur condensation for fixed `(omega, subdomain params)` across rotor angles
     harm_key: u64,
-    lu_ii: Option<Lu<usize, C64>>,
+    lu_ii: Option<Lu<C64>>,
     w_ib: Mat<C64>,
     a_bi_nz: Vec<(usize, usize, C64)>,
     k_gamma: Mat<C64>,
@@ -1101,11 +1102,17 @@ pub struct SlidingModel2D {
     gap_rotor_pos: HashMap<usize, usize>,
     last_lam: Vec<f64>,
     rt_newton_tol: Option<f64>,
+    avg_seg_param: f64,
+    lagrange_scale: f64,
+    fac_shift: f64,
+    fac_key: Option<u64>,
+    fac_reuse_steps: usize,
+    last_step_factorizations: usize,
+    total_factorizations: usize,
     prepared: bool,
     prepared_stator_epoch: u64,
     prepared_rotor_epoch: u64,
     epoch: u64,
-    step_seq: u64,
 }
 
 impl SlidingModel2D {
@@ -1125,11 +1132,40 @@ impl SlidingModel2D {
             gap_rotor_pos: HashMap::new(),
             last_lam: Vec::new(),
             rt_newton_tol: None,
+            avg_seg_param: 0.0,
+            lagrange_scale: NU0,
+            fac_shift: 0.0,
+            fac_key: None,
+            fac_reuse_steps: 0,
+            last_step_factorizations: 0,
+            total_factorizations: 0,
             prepared: false,
             prepared_stator_epoch: 0,
             prepared_rotor_epoch: 0,
             epoch: 1,
-            step_seq: 0,
+        }
+    }
+
+    /// Number of sparse matrix factorizations performed during the most recent static/transient solve.
+    pub fn last_step_factorizations(&self) -> usize {
+        self.last_step_factorizations
+    }
+
+    /// Cumulative sparse matrix factorizations performed across all static/transient solves on this model.
+    pub fn total_factorizations(&self) -> usize {
+        self.total_factorizations
+    }
+
+    #[inline]
+    fn shift_dist(&self, a: f64, b: f64) -> f64 {
+        let d = (a - b).abs();
+        if let Some(p) = self.interface.geom.period()
+            && p > 0.0
+        {
+            let m = d.rem_euclid(p);
+            m.min(p - m)
+        } else {
+            d
         }
     }
 
@@ -1185,6 +1221,21 @@ impl SlidingModel2D {
 
         self.schur = SlidingSchurCache::default();
         self.last_lam.clear();
+        self.fac_key = None;
+        self.fac_reuse_steps = 0;
+        let metric = self.interface.geom.metric_scale();
+        let mut param_sum = 0.0f64;
+        let mut seg_cnt = 0usize;
+        for s in &self.cached_segs2 {
+            let dp = (s.s1 - s.s0).abs();
+            if dp > 1e-18 {
+                param_sum += dp;
+                seg_cnt += 1;
+            }
+        }
+        self.avg_seg_param = if seg_cnt > 0 { param_sum / (seg_cnt as f64) } else { 0.0 };
+        let avg_seg_len = (self.avg_seg_param * metric).max(1e-9);
+        self.lagrange_scale = NU0 / avg_seg_len;
         self.prepared_stator_epoch = self.stator.epoch;
         self.prepared_rotor_epoch = self.rotor.epoch;
         self.prepared = true;
@@ -1208,15 +1259,22 @@ impl SlidingModel2D {
         assemble_mortar_segs(&self.stator, &self.rotor, &self.interface, &self.cached_segs1, &self.cached_segs2, shift)
     }
 
-    /// Builds a union-sparsity gap pattern (`half_win = ng` on periodic air gaps up to 1024 nodes)
-    /// so rotating-band fallback solves scatter into a permanent `SymbolicLu` without rebuilds.
-    fn gap_band_pattern(&self, mortar: &MortarCoupling, nf1: usize, nf2: usize) -> Vec<(usize, usize)> {
-        let ng = self.gap_stator_dofs.len();
+    /// Builds a narrow sliding-window gap sparsity pattern (`half_win = 8` for `ng > 24`) so small
+    /// rotor motion steps scatter into a reused symbolic factorization without creating a dense
+    /// `ng x ng` frontal clique in the sparse direct solver.
+    fn gap_band_pattern_for(
+        gap_stator_dofs: &[usize],
+        gap_stator_pos: &HashMap<usize, usize>,
+        mortar: &MortarCoupling,
+        nf1: usize,
+        nf2: usize,
+    ) -> Vec<(usize, usize)> {
+        let ng = gap_stator_dofs.len();
         let base_m = nf1 + nf2;
         if ng == 0 {
             return (0..mortar.n_mult).map(|r| (base_m + r, base_m + r)).collect();
         }
-        let half_win = if self.interface.geom.period().is_some() && ng <= 1024 { ng / 2 } else { 32usize.min(ng / 2) };
+        let half_win = if ng <= 24 { ng / 2 } else { 8usize.min(ng / 2) };
         let span = (2 * half_win + 1).min(ng);
         let mut out = Vec::with_capacity(mortar.n_mult * span * 2 + mortar.n_mult);
         for r in 0..mortar.n_mult {
@@ -1224,7 +1282,7 @@ impl SlidingModel2D {
         }
         if span == ng {
             for r in 0..mortar.n_mult {
-                for &sc in &self.gap_stator_dofs {
+                for &sc in gap_stator_dofs {
                     out.push((sc, base_m + r));
                     out.push((base_m + r, sc));
                 }
@@ -1236,17 +1294,49 @@ impl SlidingModel2D {
             if seen_row[row] {
                 continue;
             }
-            if let Some(&idx) = self.gap_stator_pos.get(&col) {
+            if let Some(&idx) = gap_stator_pos.get(&col) {
                 seen_row[row] = true;
                 for delta in 0..span {
                     let k = (idx + ng + delta - half_win) % ng;
-                    let sc = self.gap_stator_dofs[k];
+                    let sc = gap_stator_dofs[k];
                     out.push((sc, base_m + row));
                     out.push((base_m + row, sc));
                 }
             }
         }
         out
+    }
+
+    #[inline]
+    fn scale_saddle_neg_rhs(
+        res: &[f64],
+        base_m: usize,
+        nm: usize,
+        inactive_mask: &[bool],
+        s_m: f64,
+        k_scale: f64,
+    ) -> Vec<f64> {
+        let mut neg = Vec::with_capacity(res.len());
+        for (idx, &v) in res.iter().enumerate() {
+            if idx >= base_m && idx < base_m + nm {
+                let r = idx - base_m;
+                if inactive_mask[r] {
+                    neg.push(-(k_scale / s_m) * v);
+                } else {
+                    neg.push(-s_m * v);
+                }
+            } else {
+                neg.push(-v);
+            }
+        }
+        neg
+    }
+
+    #[inline]
+    fn unscale_saddle_dx(dx: &mut [f64], base_m: usize, nm: usize, s_m: f64) {
+        for r in 0..nm {
+            dx[base_m + r] *= s_m;
+        }
     }
 
     fn run_real_schur_newton(
@@ -1432,6 +1522,7 @@ impl SlidingModel2D {
         let mut scale_ref = 1.0f64;
         let mut chord_streak = 0usize;
         let mut iters = 0usize;
+        let mut step_facs = 0usize;
 
         for it in 0..40 {
             iters = it + 1;
@@ -1489,10 +1580,12 @@ impl SlidingModel2D {
                 if need_t1 {
                     factor_subdomain_schur(slot1, key1, ngs1 + n_v1)?;
                     step_s_lu = None;
+                    step_facs += 1;
                 }
                 if need_t2 {
                     factor_subdomain_schur(slot2, key2, ngs2 + n_v2)?;
                     step_s_lu = None;
+                    step_facs += 1;
                 }
             }
 
@@ -1537,6 +1630,8 @@ impl SlidingModel2D {
                 }
             }
         }
+        self.last_step_factorizations = step_facs;
+        self.total_factorizations += step_facs;
         Ok(iters)
     }
 
@@ -1600,63 +1695,36 @@ impl SlidingModel2D {
             let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
             let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
             let ep = self.epoch;
-            self.step_seq += 1;
-            let chord_key = self.step_seq;
-            let inactive_set: HashSet<usize> = mortar.inactive_rows.iter().copied().collect();
-            let extra_pat = self.gap_band_pattern(&mortar, nf1, nf2);
+            let base_m = nf1 + nf2;
+            let s_m = self.lagrange_scale;
+            let k_scale = NU0;
+            let sys_key = mix_u64(
+                subdomain_cache_key(&self.stator, self.stator.epoch, 0, &[], 0.0, false),
+                subdomain_cache_key(&self.rotor, self.rotor.epoch, 0, &[], 0.0, false),
+            );
+            let mut inactive_mask = vec![false; nm];
+            for &r in &mortar.inactive_rows {
+                if r < nm {
+                    inactive_mask[r] = true;
+                }
+            }
+            let max_reuse_shift = 0.5 * self.avg_seg_param;
 
             let mut iters = 0usize;
+            let mut step_facs = 0usize;
             let mut scale_ref = 1.0f64;
             let mut cached_res: Option<Vec<f64>> = None;
-            let mut prev_step_norm = 0.0f64;
-            let mut last_step_norm = 0.0f64;
-            let mut last_alpha = 0.0f64;
             let mut chord_streak = 0usize;
+            let mut counted_cross_step = false;
 
             for it in 0..40 {
                 iters = it + 1;
-                if let Some(res_cur) = cached_res.take() {
-                    let r2: f64 = res_cur.iter().map(|v| v * v).sum();
-                    let r_norm = r2.sqrt();
-                    if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
-                        break;
-                    }
-                    let can_chord = it >= 1
-                        && last_alpha == 1.0
-                        && (prev_step_norm == 0.0 || last_step_norm < 0.4 * prev_step_norm)
-                        && chord_streak < 3
-                        && self.cache_real.has_numeric(n_tot, ep, chord_key);
-                    if can_chord {
-                        let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
-                        if let Some(dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res) {
-                            let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
-                            let (r_try, _) =
-                                self.eval_static_sys(&x_try, &mortar, &inactive_set, &f1, &f2, n_tot, false)?;
-                            let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
-                            if r2_try <= 0.5 * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
-                                let step_n = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
-                                x = x_try;
-                                prev_step_norm = last_step_norm;
-                                last_step_norm = step_n;
-                                last_alpha = 1.0;
-                                chord_streak += 1;
-                                let r_try_norm = r2_try.sqrt();
-                                if r_try_norm <= rel_tol * scale_ref
-                                    || r_try_norm <= abs_tol
-                                    || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
-                                        && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
-                                {
-                                    break;
-                                }
-                                cached_res = Some(r_try);
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let (res, trips) = self.eval_static_sys(&x, &mortar, &inactive_set, &f1, &f2, n_tot, true)?;
-                let r2: f64 = res.iter().map(|v| v * v).sum();
+                // Lazy tangent: evaluate residual-only first (or reuse post-line-search residual).
+                let res_cur = match cached_res.take() {
+                    Some(r) => r,
+                    None => self.eval_static_sys(&x, &mortar, &inactive_mask, &f1, &f2, n_tot, false)?.0,
+                };
+                let r2: f64 = res_cur.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
                 if it == 0 {
                     scale_ref = r_norm.max(1.0);
@@ -1664,16 +1732,77 @@ impl SlidingModel2D {
                 if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
                     break;
                 }
-                let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = self
-                    .cache_real
-                    .solve_and_cache_with_pattern(n_tot, ep, &trips, &extra_pat, &neg_res, false, chord_key)?;
+
+                // Modified / chord Newton: reuse cached symmetric LDL^T / LU factor across Newton
+                // iterations and across steps while contraction rate stays fast (||r_k|| / ||r_{k-1}|| < 0.3)
+                // and rotor shift stays within the reuse window.
+                let can_chord = chord_streak < 8
+                    && self.fac_key == Some(sys_key)
+                    && self.fac_reuse_steps < 8
+                    && self.shift_dist(shift, self.fac_shift) <= max_reuse_shift
+                    && self.cache_real.has_numeric(n_tot, ep, sys_key);
+                if can_chord {
+                    let neg_res = Self::scale_saddle_neg_rhs(&res_cur, base_m, nm, &inactive_mask, s_m, k_scale);
+                    if let Some(mut dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, sys_key, &neg_res) {
+                        Self::unscale_saddle_dx(&mut dx, base_m, nm, s_m);
+                        let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
+                        let (r_try, _) =
+                            self.eval_static_sys(&x_try, &mortar, &inactive_mask, &f1, &f2, n_tot, false)?;
+                        let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
+                        let r_try_norm = r2_try.sqrt();
+                        if r_try_norm <= 0.3 * r_norm
+                            || r_try_norm <= rel_tol * scale_ref
+                            || r_try_norm <= abs_tol
+                        {
+                            let step_n = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
+                            x = x_try;
+                            chord_streak += 1;
+                            if step_facs == 0 && !counted_cross_step {
+                                self.fac_reuse_steps += 1;
+                                counted_cross_step = true;
+                            }
+                            if r_try_norm <= rel_tol * scale_ref
+                                || r_try_norm <= abs_tol
+                                || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                                    && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
+                            {
+                                break;
+                            }
+                            cached_res = Some(r_try);
+                            continue;
+                        }
+                    }
+                }
+
+                // Exact tangent assembly + equilibrated symmetric indefinite factorization (in-place refactor when pattern matches).
+                let (res, trips) = self.eval_static_sys(&x, &mortar, &inactive_mask, &f1, &f2, n_tot, true)?;
+                let r2: f64 = res.iter().map(|v| v * v).sum();
+                let r_norm = r2.sqrt();
+                if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
+                    break;
+                }
+                let neg_res = Self::scale_saddle_neg_rhs(&res, base_m, nm, &inactive_mask, s_m, k_scale);
+                let mut dx = self.cache_real.solve_and_cache_sym_with_pattern_lazy(
+                    n_tot,
+                    ep,
+                    &trips,
+                    || Self::gap_band_pattern_for(&self.gap_stator_dofs, &self.gap_stator_pos, &mortar, nf1, nf2),
+                    &neg_res,
+                    SolveSymmetry::SymIndef,
+                    sys_key,
+                )?;
+                Self::unscale_saddle_dx(&mut dx, base_m, nm, s_m);
+                self.fac_shift = shift;
+                self.fac_key = Some(sys_key);
+                self.fac_reuse_steps = 0;
+                step_facs += 1;
+
                 let mut alpha = 1.0;
                 let mut accepted = false;
                 let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
-                    let (r_try, _) = self.eval_static_sys(&x_try, &mortar, &inactive_set, &f1, &f2, n_tot, false)?;
+                    let (r_try, _) = self.eval_static_sys(&x_try, &mortar, &inactive_mask, &f1, &f2, n_tot, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                     if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
@@ -1689,10 +1818,13 @@ impl SlidingModel2D {
                     }
                 }
                 let step_n: f64 = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
-                prev_step_norm = last_step_norm;
-                last_step_norm = step_n;
-                last_alpha = alpha;
                 chord_streak = 0;
+                if let Some(ref r_acc) = accepted_r {
+                    let r_acc_norm = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if r_acc_norm <= rel_tol * scale_ref || r_acc_norm <= abs_tol {
+                        break;
+                    }
+                }
                 cached_res = accepted_r;
                 if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
                     && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref
@@ -1700,6 +1832,8 @@ impl SlidingModel2D {
                     break;
                 }
             }
+            self.last_step_factorizations = step_facs;
+            self.total_factorizations += step_facs;
             iters
         };
 
@@ -1849,80 +1983,124 @@ impl SlidingModel2D {
             let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
             let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
             let ep = self.epoch + 10_000 + (n_v1 as u64) * 100 + (n_v2 as u64);
-            self.step_seq += 1;
-            let chord_key = self.step_seq;
-            let inactive_set: HashSet<usize> = mortar.inactive_rows.iter().copied().collect();
-            let extra_pat = self.gap_band_pattern(&mortar, nf1, nf2);
+            let base_m = nf1 + nf2;
+            let s_m = self.lagrange_scale;
+            let k_scale = NU0;
+            let sym = if n_v1 == 0 && n_v2 == 0 { SolveSymmetry::SymIndef } else { SolveSymmetry::General };
+            let sys_key = mix_u64(
+                subdomain_cache_key(&self.stator, self.stator.epoch, n_v1, &v_idx1, cf.a0, true),
+                subdomain_cache_key(&self.rotor, self.rotor.epoch, n_v2, &v_idx2, cf.a0, true),
+            );
+            let mut inactive_mask = vec![false; nm];
+            for &r in &mortar.inactive_rows {
+                if r < nm {
+                    inactive_mask[r] = true;
+                }
+            }
+            let max_reuse_shift = 0.5 * self.avg_seg_param;
 
             let mut iters = 0usize;
+            let mut step_facs = 0usize;
             let mut scale_ref = 1.0f64;
             let mut cached_res: Option<Vec<f64>> = None;
-            let mut prev_step_norm = 0.0f64;
-            let mut last_step_norm = 0.0f64;
-            let mut last_alpha = 0.0f64;
             let mut chord_streak = 0usize;
+            let mut counted_cross_step = false;
 
             for it in 0..40 {
                 iters = it + 1;
-                if let Some(res_cur) = cached_res.take() {
-                    let r2: f64 = res_cur.iter().map(|v| v * v).sum();
-                    let r_norm = r2.sqrt();
-                    if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
-                        break;
+                // Lazy tangent: evaluate residual-only first (or reuse post-line-search residual).
+                let res_cur = match cached_res.take() {
+                    Some(r) => r,
+                    None => {
+                        self.eval_transient_sys(
+                            &x,
+                            cf,
+                            &mortar,
+                            &inactive_mask,
+                            &h1,
+                            &mh1,
+                            &h2,
+                            &mh2,
+                            stator_exc,
+                            rotor_exc,
+                            &v_idx1,
+                            &v_idx2,
+                            n_tot,
+                            false,
+                        )?
+                        .0
                     }
-                    let can_chord = it >= 1
-                        && last_alpha == 1.0
-                        && (prev_step_norm == 0.0 || last_step_norm < 0.4 * prev_step_norm)
-                        && chord_streak < 3
-                        && self.cache_real.has_numeric(n_tot, ep, chord_key);
-                    if can_chord {
-                        let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
-                        if let Some(dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, chord_key, &neg_res) {
-                            let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
-                            let (r_try, _) = self.eval_transient_sys(
-                                &x_try,
-                                cf,
-                                &mortar,
-                                &inactive_set,
-                                &h1,
-                                &mh1,
-                                &h2,
-                                &mh2,
-                                stator_exc,
-                                rotor_exc,
-                                &v_idx1,
-                                &v_idx2,
-                                n_tot,
-                                false,
-                            )?;
-                            let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
-                            if r2_try <= 0.5 * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
-                                let step_n = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
-                                x = x_try;
-                                prev_step_norm = last_step_norm;
-                                last_step_norm = step_n;
-                                last_alpha = 1.0;
-                                chord_streak += 1;
-                                let r_try_norm = r2_try.sqrt();
-                                if r_try_norm <= rel_tol * scale_ref
-                                    || r_try_norm <= abs_tol
-                                    || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
-                                        && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
-                                {
-                                    break;
-                                }
-                                cached_res = Some(r_try);
-                                continue;
+                };
+                let r2: f64 = res_cur.iter().map(|v| v * v).sum();
+                let r_norm = r2.sqrt();
+                if it == 0 {
+                    scale_ref = r_norm.max(1.0);
+                }
+                if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
+                    break;
+                }
+
+                // Modified / chord Newton: reuse cached factor across Newton iterations and across
+                // steps while contraction stays rapid (||r_k|| / ||r_{k-1}|| < 0.3) and rotor angle
+                // remains within the reuse window.
+                let can_chord = chord_streak < 8
+                    && self.fac_key == Some(sys_key)
+                    && self.fac_reuse_steps < 8
+                    && self.shift_dist(shift, self.fac_shift) <= max_reuse_shift
+                    && self.cache_real.has_numeric(n_tot, ep, sys_key);
+                if can_chord {
+                    let neg_res = Self::scale_saddle_neg_rhs(&res_cur, base_m, nm, &inactive_mask, s_m, k_scale);
+                    if let Some(mut dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, sys_key, &neg_res) {
+                        Self::unscale_saddle_dx(&mut dx, base_m, nm, s_m);
+                        let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
+                        let (r_try, _) = self.eval_transient_sys(
+                            &x_try,
+                            cf,
+                            &mortar,
+                            &inactive_mask,
+                            &h1,
+                            &mh1,
+                            &h2,
+                            &mh2,
+                            stator_exc,
+                            rotor_exc,
+                            &v_idx1,
+                            &v_idx2,
+                            n_tot,
+                            false,
+                        )?;
+                        let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
+                        let r_try_norm = r2_try.sqrt();
+                        if r_try_norm <= 0.3 * r_norm
+                            || r_try_norm <= rel_tol * scale_ref
+                            || r_try_norm <= abs_tol
+                        {
+                            let step_n = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
+                            x = x_try;
+                            chord_streak += 1;
+                            if step_facs == 0 && !counted_cross_step {
+                                self.fac_reuse_steps += 1;
+                                counted_cross_step = true;
                             }
+                            if r_try_norm <= rel_tol * scale_ref
+                                || r_try_norm <= abs_tol
+                                || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                                    && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
+                            {
+                                break;
+                            }
+                            cached_res = Some(r_try);
+                            continue;
                         }
                     }
                 }
 
+                // Exact tangent assembly + equilibrated symmetric LDL^T (or LU for voltage-driven windings).
                 let (res, trips) = self.eval_transient_sys(
                     &x,
                     cf,
                     &mortar,
-                    &inactive_set,
+                    &inactive_mask,
                     &h1,
                     &mh1,
                     &h2,
@@ -1936,16 +2114,25 @@ impl SlidingModel2D {
                 )?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
-                if it == 0 {
-                    scale_ref = r_norm.max(1.0);
-                }
                 if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
                     break;
                 }
-                let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = self
-                    .cache_real
-                    .solve_and_cache_with_pattern(n_tot, ep, &trips, &extra_pat, &neg_res, false, chord_key)?;
+                let neg_res = Self::scale_saddle_neg_rhs(&res, base_m, nm, &inactive_mask, s_m, k_scale);
+                let mut dx = self.cache_real.solve_and_cache_sym_with_pattern_lazy(
+                    n_tot,
+                    ep,
+                    &trips,
+                    || Self::gap_band_pattern_for(&self.gap_stator_dofs, &self.gap_stator_pos, &mortar, nf1, nf2),
+                    &neg_res,
+                    sym,
+                    sys_key,
+                )?;
+                Self::unscale_saddle_dx(&mut dx, base_m, nm, s_m);
+                self.fac_shift = shift;
+                self.fac_key = Some(sys_key);
+                self.fac_reuse_steps = 0;
+                step_facs += 1;
+
                 let mut alpha = 1.0;
                 let mut accepted = false;
                 let mut accepted_r = None;
@@ -1955,7 +2142,7 @@ impl SlidingModel2D {
                         &x_try,
                         cf,
                         &mortar,
-                        &inactive_set,
+                        &inactive_mask,
                         &h1,
                         &mh1,
                         &h2,
@@ -1982,10 +2169,13 @@ impl SlidingModel2D {
                     }
                 }
                 let step_n: f64 = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
-                prev_step_norm = last_step_norm;
-                last_step_norm = step_n;
-                last_alpha = alpha;
                 chord_streak = 0;
+                if let Some(ref r_acc) = accepted_r {
+                    let r_acc_norm = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if r_acc_norm <= rel_tol * scale_ref || r_acc_norm <= abs_tol {
+                        break;
+                    }
+                }
                 cached_res = accepted_r;
                 if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
                     && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref
@@ -1993,6 +2183,8 @@ impl SlidingModel2D {
                     break;
                 }
             }
+            self.last_step_factorizations = step_facs;
+            self.total_factorizations += step_facs;
             iters
         };
 
@@ -2049,7 +2241,7 @@ impl SlidingModel2D {
         &self,
         xc: &[f64],
         mortar: &MortarCoupling,
-        inactive_set: &HashSet<usize>,
+        inactive_mask: &[bool],
         f1: &[f64],
         f2: &[f64],
         n_tot: usize,
@@ -2058,6 +2250,7 @@ impl SlidingModel2D {
         let nf1 = self.stator.dof_map.n_free;
         let nf2 = self.rotor.dof_map.n_free;
         let nm = mortar.n_mult;
+        let s_m = self.lagrange_scale;
         let a1_full = self.stator.dof_map.expand(&xc[..nf1]);
         let a2_full = self.rotor.dof_map.expand(&xc[nf1..nf1 + nf2]);
         let lam = &xc[nf1 + nf2..];
@@ -2087,31 +2280,33 @@ impl SlidingModel2D {
             Vec::new()
         };
         for &(row, col, v) in &mortar.m_trips {
-            if inactive_set.contains(&row) {
+            if inactive_mask[row] {
                 continue;
             }
             res[col] += v * lam[row];
             res[nf1 + nf2 + row] += v * xc[col];
             if with_tangent {
-                trips.push((col, nf1 + nf2 + row, v));
-                trips.push((nf1 + nf2 + row, col, v));
+                let sv = s_m * v;
+                trips.push((col, nf1 + nf2 + row, sv));
+                trips.push((nf1 + nf2 + row, col, sv));
             }
         }
         for &(row, col, v) in &mortar.d_trips {
-            if inactive_set.contains(&row) {
+            if inactive_mask[row] {
                 continue;
             }
             res[nf1 + col] -= v * lam[row];
             res[nf1 + nf2 + row] -= v * xc[nf1 + col];
             if with_tangent {
-                trips.push((nf1 + col, nf1 + nf2 + row, -v));
-                trips.push((nf1 + nf2 + row, nf1 + col, -v));
+                let sv = -s_m * v;
+                trips.push((nf1 + col, nf1 + nf2 + row, sv));
+                trips.push((nf1 + nf2 + row, nf1 + col, sv));
             }
         }
         for &r in &mortar.inactive_rows {
             res[nf1 + nf2 + r] = lam[r];
             if with_tangent {
-                trips.push((nf1 + nf2 + r, nf1 + nf2 + r, 1.0));
+                trips.push((nf1 + nf2 + r, nf1 + nf2 + r, NU0));
             }
         }
         Ok((res, trips))
@@ -2122,7 +2317,7 @@ impl SlidingModel2D {
         xc: &[f64],
         cf: Coef,
         mortar: &MortarCoupling,
-        inactive_set: &HashSet<usize>,
+        inactive_mask: &[bool],
         h1: &[f64],
         mh1: &[f64],
         h2: &[f64],
@@ -2138,6 +2333,7 @@ impl SlidingModel2D {
         let nf2 = self.rotor.dof_map.n_free;
         let nm = mortar.n_mult;
         let base_v1 = nf1 + nf2 + nm;
+        let s_m = self.lagrange_scale;
         let a1_f = &xc[..nf1];
         let a2_f = &xc[nf1..nf1 + nf2];
         let lam = &xc[nf1 + nf2..base_v1];
@@ -2187,31 +2383,33 @@ impl SlidingModel2D {
         }
 
         for &(row, col, v) in &mortar.m_trips {
-            if inactive_set.contains(&row) {
+            if inactive_mask[row] {
                 continue;
             }
             res[col] += v * lam[row];
             res[nf1 + nf2 + row] += v * a1_f[col];
             if with_tangent {
-                trips.push((col, nf1 + nf2 + row, v));
-                trips.push((nf1 + nf2 + row, col, v));
+                let sv = s_m * v;
+                trips.push((col, nf1 + nf2 + row, sv));
+                trips.push((nf1 + nf2 + row, col, sv));
             }
         }
         for &(row, col, v) in &mortar.d_trips {
-            if inactive_set.contains(&row) {
+            if inactive_mask[row] {
                 continue;
             }
             res[nf1 + col] -= v * lam[row];
             res[nf1 + nf2 + row] -= v * a2_f[col];
             if with_tangent {
-                trips.push((nf1 + col, nf1 + nf2 + row, -v));
-                trips.push((nf1 + nf2 + row, nf1 + col, -v));
+                let sv = -s_m * v;
+                trips.push((nf1 + col, nf1 + nf2 + row, sv));
+                trips.push((nf1 + nf2 + row, nf1 + col, sv));
             }
         }
         for &r in &mortar.inactive_rows {
             res[nf1 + nf2 + r] = lam[r];
             if with_tangent {
-                trips.push((nf1 + nf2 + r, nf1 + nf2 + r, 1.0));
+                trips.push((nf1 + nf2 + r, nf1 + nf2 + r, NU0));
             }
         }
 
@@ -2587,7 +2785,7 @@ impl SlidingModel2D {
                     if ni > 0 {
                         let lu = Lu::try_new_with_symbolic(slot.sym_lu.as_ref().unwrap().clone(), slot.csc_ii.as_ref())
                             .map_err(|e| format!("complex interior LU failed: {e:?}"))?;
-                        let w_ib = Solve::solve(&lu, &a_ib);
+                        let w_ib = lu.solve(&a_ib);
                         let mut k_gamma = a_bb;
                         for c in 0..nb {
                             for &(b, i, v) in &a_bi_nz {
@@ -2903,7 +3101,9 @@ impl SlidingModel2D {
     }
 
     /// Solves a time-harmonic sweep across `(omegas[k], shifts[k], stator_excs[k], rotor_excs[k])`,
-    /// reusing symbolic complex LU factorizations and per-subdomain condensations within `crate::run::thread_budget()`.
+    /// reusing symbolic complex LU factorizations and per-subdomain condensations across workers
+    /// bounded by `performance_cores().min(thread_budget())` and available memory, using strictly
+    /// `Par::Seq` inside each worker to prevent nested Rayon contention.
     pub fn solve_harmonic_sweep(
         &mut self,
         omegas: &[f64],
@@ -2919,36 +3119,40 @@ impl SlidingModel2D {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let budget = crate::run::thread_budget();
-        if n == 1 || budget <= 1 {
+        let n_dofs = self.stator.dof_map.n_free + self.rotor.dof_map.n_free + self.gap_rotor_dofs.len();
+        let est_bytes = n_dofs.saturating_mul(2048).max(4 * 1024 * 1024);
+        let n_workers = sweep_worker_count(n, est_bytes);
+        if n_workers <= 1 {
             let mut out = Vec::with_capacity(n);
             for k in 0..n {
                 out.push(self.solve_harmonic(omegas[k], shifts[k], &stator_excs[k], &rotor_excs[k])?);
             }
             return Ok(out);
         }
-        let n_workers = budget.min(n);
         let chunk = n.div_ceil(n_workers);
         let base_model = &*self;
-        let per_chunk: Vec<Result<Vec<(usize, SlidingHarmonicSolution)>, String>> = crate::run::run_with_budget(|| {
-            (0..n_workers)
-                .into_par_iter()
-                .map(|w| {
-                    let start = w * chunk;
-                    let end = ((w + 1) * chunk).min(n);
-                    if start >= end {
-                        return Ok(Vec::new());
-                    }
-                    let mut local = base_model.clone();
-                    let mut res = Vec::with_capacity(end - start);
-                    for k in start..end {
-                        let sol = local.solve_harmonic(omegas[k], shifts[k], &stator_excs[k], &rotor_excs[k])?;
-                        res.push((k, sol));
-                    }
-                    Ok(res)
-                })
-                .collect()
-        });
+        let per_chunk: Vec<Result<Vec<(usize, SlidingHarmonicSolution)>, String>> =
+            crate::exec::run_with_threads(n_workers, || {
+                (0..n_workers)
+                    .into_par_iter()
+                    .map(|w| {
+                        crate::exec::with_thread_budget(Some(1), || {
+                            let start = w * chunk;
+                            let end = ((w + 1) * chunk).min(n);
+                            if start >= end {
+                                return Ok(Vec::new());
+                            }
+                            let mut local = base_model.clone();
+                            let mut res = Vec::with_capacity(end - start);
+                            for k in start..end {
+                                let sol = local.solve_harmonic(omegas[k], shifts[k], &stator_excs[k], &rotor_excs[k])?;
+                                res.push((k, sol));
+                            }
+                            Ok(res)
+                        })
+                    })
+                    .collect()
+            });
         let mut ordered: Vec<Option<SlidingHarmonicSolution>> = vec![None; n];
         for chunk_res in per_chunk {
             for (k, sol) in chunk_res? {
@@ -2983,6 +3187,7 @@ pub struct MultiSlidingModel2D {
     cache_real: SparseRealCache,
     cached_stator_segs: Vec<Vec<ParamSeg>>,
     cached_mover_segs: Vec<Vec<ParamSeg>>,
+    rt_newton_tol: Option<f64>,
     prepared: bool,
     step_seq: u64,
 }
@@ -2996,8 +3201,19 @@ impl MultiSlidingModel2D {
             cache_real: SparseRealCache::default(),
             cached_stator_segs: Vec::new(),
             cached_mover_segs: Vec::new(),
+            rt_newton_tol: None,
             prepared: false,
             step_seq: 0,
+        }
+    }
+
+    /// Overrides the Newton-Raphson relative convergence tolerance on the coupled multi-band solver
+    /// (`None` restores the strict `1e-11` default).
+    pub fn set_rt_newton_tol(&mut self, tol: Option<f64>) {
+        self.rt_newton_tol = tol.map(|t| t.clamp(1e-13, 1e-2));
+        self.stator.set_rt_newton_tol(tol);
+        for m in &mut self.movers {
+            m.set_rt_newton_tol(tol);
         }
     }
 
@@ -3188,29 +3404,40 @@ impl MultiSlidingModel2D {
                 Ok((res, trips))
             };
 
+            let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
+            let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
             let mut scale_ref = 1.0f64;
+            let mut cached_res: Option<Vec<f64>> = None;
             for it in 0..40 {
                 iters = it + 1;
+                let res_chk = match cached_res.take() {
+                    Some(r) => r,
+                    None => eval_sys(&x, false)?.0,
+                };
+                let r2_chk: f64 = res_chk.iter().map(|v| v * v).sum();
+                let r_norm_chk = r2_chk.sqrt();
+                if it == 0 {
+                    scale_ref = r_norm_chk.max(1.0);
+                }
+                if r_norm_chk <= rel_tol * scale_ref || r_norm_chk <= abs_tol {
+                    break;
+                }
                 let (res, trips) = eval_sys(&x, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
-                if it == 0 {
-                    scale_ref = r_norm.max(1.0);
-                }
-                if r_norm <= 1e-11 * scale_ref || r_norm <= 1e-13 {
-                    break;
-                }
                 let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = cache_real.solve(n_tot, ep, &trips, &neg_res)?;
+                let dx = cache_real.solve_sym_indef(n_tot, ep, &trips, &neg_res)?;
                 let mut alpha = 1.0;
                 let mut accepted = false;
+                let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
                     let (r_try, _) = eval_sys(&x_try, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
-                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= 1e-12 {
+                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
                         accepted = true;
+                        accepted_r = Some(r_try);
                         break;
                     }
                     alpha *= 0.5;
@@ -3222,7 +3449,14 @@ impl MultiSlidingModel2D {
                 }
                 let step_n = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
                 let x_n = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if step_n <= 1e-12 * (1.0 + x_n) && r_norm <= 1e-9 * scale_ref {
+                if let Some(ref r_acc) = accepted_r {
+                    let rn = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if rn <= rel_tol * scale_ref || rn <= abs_tol {
+                        break;
+                    }
+                }
+                cached_res = accepted_r;
+                if step_n <= 1e-12 * (1.0 + x_n) && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref {
                     break;
                 }
             }
@@ -3502,29 +3736,46 @@ impl MultiSlidingModel2D {
                 Ok((res, trips))
             };
 
+            let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
+            let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
             let mut scale_ref = 1.0f64;
+            let mut cached_res: Option<Vec<f64>> = None;
+            let is_sym_saddle = v_idx_s.iter().all(|v| v.is_none())
+                && v_idx_m.iter().all(|row| row.iter().all(|v| v.is_none()));
             for it in 0..40 {
                 iters = it + 1;
+                let res_chk = match cached_res.take() {
+                    Some(r) => r,
+                    None => eval_sys(&x, false)?.0,
+                };
+                let r2_chk: f64 = res_chk.iter().map(|v| v * v).sum();
+                let r_norm_chk = r2_chk.sqrt();
+                if it == 0 {
+                    scale_ref = r_norm_chk.max(1.0);
+                }
+                if r_norm_chk <= rel_tol * scale_ref || r_norm_chk <= abs_tol {
+                    break;
+                }
                 let (res, trips) = eval_sys(&x, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
-                if it == 0 {
-                    scale_ref = r_norm.max(1.0);
-                }
-                if r_norm <= 1e-11 * scale_ref || r_norm <= 1e-13 {
-                    break;
-                }
                 let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = cache_real.solve(n_tot, ep, &trips, &neg_res)?;
+                let dx = if is_sym_saddle {
+                    cache_real.solve_sym_indef(n_tot, ep, &trips, &neg_res)?
+                } else {
+                    cache_real.solve(n_tot, ep, &trips, &neg_res)?
+                };
                 let mut alpha = 1.0;
                 let mut accepted = false;
+                let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
                     let (r_try, _) = eval_sys(&x_try, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
-                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= 1e-12 {
+                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
                         accepted = true;
+                        accepted_r = Some(r_try);
                         break;
                     }
                     alpha *= 0.5;
@@ -3536,7 +3787,14 @@ impl MultiSlidingModel2D {
                 }
                 let step_n = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
                 let x_n = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if step_n <= 1e-12 * (1.0 + x_n) && r_norm <= 1e-9 * scale_ref {
+                if let Some(ref r_acc) = accepted_r {
+                    let rn = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if rn <= rel_tol * scale_ref || rn <= abs_tol {
+                        break;
+                    }
+                }
+                cached_res = accepted_r;
+                if step_n <= 1e-12 * (1.0 + x_n) && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref {
                     break;
                 }
             }
@@ -3754,7 +4012,12 @@ mod tests {
                 f1[d] += 12.0 * arm.vec_free[d];
             }
         }
-        let inactive: HashSet<usize> = mortar.inactive_rows.iter().copied().collect();
+        let mut inactive = vec![false; nm];
+        for &r in &mortar.inactive_rows {
+            if r < nm {
+                inactive[r] = true;
+            }
+        }
         let (r0_mono, _) = model
             .eval_static_sys(&vec![0.0; x.len()], &mortar, &inactive, &f1, &vec![0.0; nf2], x.len(), false)
             .unwrap();

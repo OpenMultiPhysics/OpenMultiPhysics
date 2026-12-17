@@ -38,12 +38,18 @@ pub struct Batt {
     /// open-circuit voltage of one cell versus state of charge (0..1)
     pub ocv: FnSpec,
     pub ns: f64,
-    /// pack capacity [C]
+    /// pack capacity [C] (active, scaled by aging capacity factor)
     pub q: f64,
+    /// nominal (BOL) pack capacity [C]
+    pub q_nom: f64,
     pub soc: f64,
     /// pack series resistance at the present temperature and at the reference temperature
     pub r0: f64,
     pub r0_ref: f64,
+    /// temperature resistance multiplier from thermal node
+    pub temp_r_factor: f64,
+    /// aging resistance growth multiplier (1.0 at BOL)
+    pub aging_r_scale: f64,
     pub rc: Vec<Rc>,
     /// entropic coefficient dU/dT of a cell [V/K]
     pub dudt: f64,
@@ -61,12 +67,30 @@ pub struct Batt {
 
 impl Batt {
     /// Scales every resistance of the cell model (series resistance and the polarization resistances) to the present
-    /// temperature: R = R_ref·`f`, with `f` the multiplier of the thermal node ([`Heat::factor`]). The capacitances
+    /// temperature: R = R_ref·`f`·`aging_r_scale`, with `f` the multiplier of the thermal node ([`Heat::factor`]). The capacitances
     /// stay, so the time constants of the polarization pairs follow the resistances.
     pub fn set_r_factor(&mut self, f: f64) {
-        self.r0 = self.r0_ref * f;
+        self.temp_r_factor = f;
+        let tot = self.temp_r_factor * self.aging_r_scale;
+        self.r0 = self.r0_ref * tot;
         for k in self.rc.iter_mut() {
-            k.r = k.r_ref * f;
+            k.r = k.r_ref * tot;
+        }
+    }
+
+    /// Applies live battery aging scales from a life/degradation monitor:
+    /// `cap_scale` in `[0.1, 1.0]` scales usable pack capacity `Q = Q_nom * cap_scale`,
+    /// `r_scale` in `[1.0, 20.0]` scales internal series and RC polarization resistances
+    /// multiplicatively with the thermal resistance factor (`R = R_ref * temp_r_factor * aging_r_scale`).
+    pub fn set_aging(&mut self, cap_scale: f64, r_scale: f64) {
+        let cs = cap_scale.clamp(0.1, 1.0);
+        let rs = r_scale.clamp(1.0, 20.0);
+        self.q = (self.q_nom * cs).max(1e-6);
+        self.aging_r_scale = rs;
+        let tot = self.temp_r_factor * self.aging_r_scale;
+        self.r0 = self.r0_ref * tot;
+        for k in self.rc.iter_mut() {
+            k.r = k.r_ref * tot;
         }
     }
 
@@ -325,6 +349,423 @@ impl Pv {
         let q = self.absorb * self.g * self.area - v * i;
         if let Some(hh) = &mut self.heat {
             hh.step(q, h, t_amb);
+        }
+    }
+}
+
+/// Live Doyle–Fuller–Newman P2D / SPMe Li-ion cell (`echem_p2d_cell`) coupled as an MNA Thévenin
+/// branch (`v_p − v_n − R_p2d · i_b = E_th`, discharge current `I = −i_b`) with two-way thermal
+/// network exchange ($\dot{Q}_{\text{gen}} = I(V_{\text{ocv}} - V_{\text{cell}}) - I T \frac{\partial U}{\partial T}$).
+#[derive(Clone, Debug)]
+pub struct LiveP2dCell {
+    pub comp_id: u32,
+    pub p: usize,
+    pub n: usize,
+    pub core: crate::electrochem::p2d::P2dCore,
+    pub area: f64,
+    pub theta_n0: f64,
+    /// Instantaneous linearized Thévenin impedance [Ω] and open-circuit equivalent EMF [V].
+    pub r_eff: f64,
+    pub e_th: f64,
+    /// Spatial finite-volume voltage offset `V_pde - V_est(I)` [V] preserved across Newton updates.
+    pub dv_pde: f64,
+    /// Last accepted discharge current [A], circuit terminal voltage [V], and P2D voltage [V].
+    pub i: f64,
+    pub v: f64,
+    pub v_cell: f64,
+    pub ocv: f64,
+    /// Usable anode state of charge in `[0, 1]`.
+    pub soc: f64,
+    pub temp_k: f64,
+    /// Total, irreversible, and reversible heat generation rates [W].
+    pub p_heat: f64,
+    pub p_heat_irrev: f64,
+    pub p_heat_rev: f64,
+    /// Macro-step heat energy [J] and elapsed circuit substep time [s] drained into `thermal_net`.
+    pub q_acc_j: f64,
+    pub dt_acc: f64,
+    /// Cumulative charge [Ah], electrical output energy [J], thermal energy [J], chemical enthalpy [J].
+    pub ah: f64,
+    pub e_elec_j: f64,
+    pub e_heat_j: f64,
+    pub e_chem_j: f64,
+    pub ext_thermal: bool,
+}
+
+impl LiveP2dCell {
+    pub fn new(
+        comp_id: u32,
+        p: usize,
+        n: usize,
+        params: crate::electrochem::p2d::LiIonCellParams,
+        is_spme: bool,
+    ) -> Self {
+        let area = params.area_m2.max(1e-6);
+        let theta_n0 = params.theta_n0;
+        let ext_thermal = params.external_thermal;
+        let temp_k = params.t_ambient_k;
+        let core = crate::electrochem::p2d::P2dCore::new(params, is_spme);
+        let (ocv, _) = core.ocv_and_dudt();
+        let r_eff = core.instantaneous_impedance_ohm(0.0);
+        Self {
+            comp_id,
+            p,
+            n,
+            core,
+            area,
+            theta_n0,
+            r_eff,
+            e_th: ocv,
+            dv_pde: 0.0,
+            i: 0.0,
+            v: ocv,
+            v_cell: ocv,
+            ocv,
+            soc: 1.0,
+            temp_k,
+            p_heat: 0.0,
+            p_heat_irrev: 0.0,
+            p_heat_rev: 0.0,
+            q_acc_j: 0.0,
+            dt_acc: 0.0,
+            ah: 0.0,
+            e_elec_j: 0.0,
+            e_heat_j: 0.0,
+            e_chem_j: 0.0,
+            ext_thermal,
+        }
+    }
+
+    #[inline]
+    pub fn thevenin(&self) -> (f64, f64) {
+        (self.r_eff, self.e_th)
+    }
+
+    #[inline]
+    fn soc_of(&self, theta_n_mean: f64) -> f64 {
+        let theta_min = 0.05;
+        ((theta_n_mean - theta_min) / (self.theta_n0 - theta_min).max(1e-6)).clamp(0.0, 1.0)
+    }
+
+    /// Updates the exact Butler–Volmer + ohmic tangent `(r_eff, e_th)` at branch current `i_b`.
+    /// Returns `true` when the linearization moved beyond Newton tolerance.
+    pub fn update_newton(&mut self, i_b: f64) -> bool {
+        let i_dis = (-i_b).clamp(-1e4 * self.area, 1e4 * self.area);
+        let r_new = self.core.instantaneous_impedance_ohm(i_dis);
+        let v_new = self.core.voltage_estimate(i_dis) + self.dv_pde;
+        let e_new = v_new + r_new * i_dis;
+        let moved = (r_new - self.r_eff).abs() > 1e-10 * (1.0 + self.r_eff)
+            || (e_new - self.e_th).abs() > 1e-10 * (1.0 + self.e_th.abs());
+        self.r_eff = r_new;
+        self.e_th = e_new;
+        moved
+    }
+
+    /// Updates DC operating point current/voltage without advancing electrochemical state.
+    pub fn set_dc_op(&mut self, i_b: f64, v: f64) {
+        let i_dis = -i_b;
+        self.i = i_dis;
+        self.v = v;
+        self.dv_pde = 0.0;
+        self.v_cell = self.core.voltage_estimate(i_dis);
+        self.r_eff = self.core.instantaneous_impedance_ohm(i_dis);
+        self.e_th = self.v_cell + self.r_eff * i_dis;
+        let (ocv, dudt) = self.core.ocv_and_dudt();
+        self.ocv = ocv;
+        self.p_heat_irrev = (i_dis * (ocv - self.v_cell)).max(0.0);
+        self.p_heat_rev = -i_dis * self.temp_k * dudt;
+        self.p_heat = self.p_heat_irrev + self.p_heat_rev;
+    }
+
+    /// Advances the P2D/SPMe PDE by `h` [s] at accepted circuit branch current `i_b` [A] (into `p`)
+    /// and circuit terminal voltage `v` [V].
+    pub fn commit(&mut self, h: f64, i_b: f64, v: f64) {
+        let i_dis = -i_b;
+        let i_app = i_dis / self.area;
+        match self.core.step(i_app, h) {
+            Ok(out) => {
+                let (ocv, _) = self.core.ocv_and_dudt();
+                let q_irrev_w = out.heat_irrev_w_m2 * self.area;
+                let q_rev_w = out.heat_rev_w_m2 * self.area;
+                let q_tot_w = out.heat_total_w_m2 * self.area;
+                self.i = i_dis;
+                self.v = v;
+                self.v_cell = out.voltage_v;
+                self.ocv = ocv;
+                self.soc = self.soc_of(out.theta_n_mean);
+                self.temp_k = self.core.temp_k();
+                self.p_heat = q_tot_w;
+                self.p_heat_irrev = q_irrev_w;
+                self.p_heat_rev = q_rev_w;
+                self.q_acc_j += q_tot_w * h;
+                self.dt_acc += h;
+                self.ah += i_dis * h / 3600.0;
+                self.e_elec_j += i_dis * v * h;
+                self.e_heat_j += q_tot_w * h;
+                self.e_chem_j += (i_dis * out.voltage_v + q_tot_w) * h;
+                self.dv_pde = out.voltage_v - self.core.voltage_estimate(i_dis);
+                self.r_eff = self.core.instantaneous_impedance_ohm(i_dis);
+                self.e_th = out.voltage_v + self.r_eff * i_dis;
+            }
+            Err(_) => {
+                // Fallback ohmic step if extreme current briefly exceeds Newton basin
+                self.i = i_dis;
+                self.v = v;
+                let q_tot_w = (self.r_eff * i_dis * i_dis).max(0.0);
+                self.p_heat = q_tot_w;
+                self.p_heat_irrev = q_tot_w;
+                self.p_heat_rev = 0.0;
+                self.q_acc_j += q_tot_w * h;
+                self.dt_acc += h;
+                self.ah += i_dis * h / 3600.0;
+                self.e_elec_j += i_dis * v * h;
+                self.e_heat_j += q_tot_w * h;
+                self.e_chem_j += (i_dis * v + q_tot_w) * h;
+            }
+        }
+    }
+
+    /// Updates live cell temperature [K] from a wired thermal node and immediately refreshes
+    /// Arrhenius impedance $R_{\text{p2d}}(I, T)$ and entropic OCV shift.
+    pub fn set_temp_k(&mut self, t_k: f64) {
+        let tc = t_k.clamp(220.0, 500.0);
+        if (tc - self.core.temp_k()).abs() < 1e-12 {
+            return;
+        }
+        let v_old = self.core.voltage_estimate(self.i);
+        self.core.set_temp_k(tc);
+        self.temp_k = self.core.temp_k();
+        let v_new = self.core.voltage_estimate(self.i);
+        self.v_cell += v_new - v_old;
+        self.r_eff = self.core.instantaneous_impedance_ohm(self.i);
+        self.e_th = self.v_cell + self.r_eff * self.i;
+        self.ocv = self.core.ocv_and_dudt().0;
+    }
+
+    /// Drains the exact time-averaged heat generation power [W] accumulated over the last macro step.
+    pub fn take_macro_heat_w(&mut self) -> f64 {
+        if self.dt_acc > 1e-15 {
+            let p = self.q_acc_j / self.dt_acc;
+            self.q_acc_j = 0.0;
+            self.dt_acc = 0.0;
+            p
+        } else {
+            self.p_heat
+        }
+    }
+}
+
+/// Live electrochemical fuel-cell / electrolyzer stack (`echem_fuel_cell`) coupled as a nonlinear
+/// MNA Thévenin branch with two-way Faraday gas consumption/production and thermal node exchange.
+///
+/// * Polarization: $V_{\text{stack}}(I, p_{\text{H}_2}, p_{\text{O}_2}, T) = N_{\text{cell}} (E_{\text{rev}} \mp (\eta_{\text{act}} + \eta_{\text{ohm}} + \eta_{\text{conc}}))$.
+/// * Faraday mass rates: $\dot{m}_{\text{H}_2} = N_{\text{cell}} I M_{\text{H}_2} / (2F)$, $\dot{m}_{\text{O}_2} = N_{\text{cell}} I M_{\text{O}_2} / (4F)$, $\dot{m}_{\text{H}_2\text{O}} = N_{\text{cell}} I M_{\text{H}_2\text{O}} / (2F)$.
+/// * Waste heat (FC): $\dot{Q}_{\text{waste}} = I(N_{\text{cell}} E_{\text{th}} - V_{\text{stack}})$, closing $P_{\text{elec}} + \dot{Q}_{\text{waste}} = \dot{m}_{\text{H}_2} \cdot \text{HHV}$ (PEMFC) or $\text{LHV}$ (SOFC).
+#[derive(Clone, Debug)]
+pub struct LiveFuelCell {
+    pub comp_id: u32,
+    pub p: usize,
+    pub n: usize,
+    pub solver: crate::electrochem::fuel_cell::FuelCellSolver,
+    pub r_tan: f64,
+    pub e_th: f64,
+    /// Current Newton linearization branch current `i_b` [A] (into `p`).
+    pub i_op: f64,
+    /// Last accepted stack current [A] (discharge positive for FC, load positive for PEMWE), voltage [V].
+    pub i: f64,
+    pub v: f64,
+    pub v_cell: f64,
+    pub e_nernst: f64,
+    pub p_elec: f64,
+    pub p_heat: f64,
+    pub mdot_h2: f64,
+    pub mdot_o2: f64,
+    pub mdot_h2o: f64,
+    pub eff_stack: f64,
+    /// Macro-step exact accumulators for thermal and gas co-simulation.
+    pub q_acc_j: f64,
+    pub m_h2_acc_kg: f64,
+    pub m_o2_acc_kg: f64,
+    pub m_h2o_acc_kg: f64,
+    pub dt_acc_th: f64,
+    pub dt_acc_gas: f64,
+    /// Cumulative energy and Faraday mass integrals.
+    pub e_elec_j: f64,
+    pub e_heat_j: f64,
+    pub m_h2_tot_kg: f64,
+    pub e_fuel_hhv_j: f64,
+    pub e_fuel_lhv_j: f64,
+    pub ext_thermal: bool,
+    pub ext_gas: bool,
+}
+
+impl LiveFuelCell {
+    pub fn new(
+        comp_id: u32,
+        p: usize,
+        n: usize,
+        cfg: crate::electrochem::fuel_cell::FuelCellConfig,
+        ext_thermal: bool,
+        ext_gas: bool,
+    ) -> Self {
+        let solver = crate::electrochem::fuel_cell::FuelCellSolver::new(cfg);
+        let (r_tan, e_th, pt) = solver.thevenin_at(0.0);
+        Self {
+            comp_id,
+            p,
+            n,
+            solver,
+            r_tan,
+            e_th,
+            i_op: 0.0,
+            i: 0.0,
+            v: pt.stack_voltage_v,
+            v_cell: pt.cell_voltage_v,
+            e_nernst: pt.e_nernst_v,
+            p_elec: 0.0,
+            p_heat: 0.0,
+            mdot_h2: 0.0,
+            mdot_o2: 0.0,
+            mdot_h2o: 0.0,
+            eff_stack: 0.0,
+            q_acc_j: 0.0,
+            m_h2_acc_kg: 0.0,
+            m_o2_acc_kg: 0.0,
+            m_h2o_acc_kg: 0.0,
+            dt_acc_th: 0.0,
+            dt_acc_gas: 0.0,
+            e_elec_j: 0.0,
+            e_heat_j: 0.0,
+            m_h2_tot_kg: 0.0,
+            e_fuel_hhv_j: 0.0,
+            e_fuel_lhv_j: 0.0,
+            ext_thermal,
+            ext_gas,
+        }
+    }
+
+    #[inline]
+    pub fn thevenin(&self) -> (f64, f64) {
+        (self.r_tan, self.e_th)
+    }
+
+    /// Updates the exact Newton-Raphson polarization tangent `(r_tan, e_th)` at branch current `i_b`.
+    /// Returns `true` when the linearization moved beyond Newton tolerance.
+    pub fn update_newton(&mut self, i_b: f64) -> bool {
+        let i_max = self.solver.cfg.active_area_m2 * (self.solver.cfg.j_lim_a_m2 * 0.99 - self.solver.cfg.j_leak_a_m2).max(1.0);
+        let i_clamped = if self.solver.is_electrolyzer() {
+            i_b.clamp(0.0, i_max)
+        } else {
+            i_b.clamp(-i_max, 0.0)
+        };
+        let (r_new, e_new, _) = self.solver.thevenin_at(i_clamped);
+        let moved = (r_new - self.r_tan).abs() > 1e-10 * (1.0 + self.r_tan)
+            || (e_new - self.e_th).abs() > 1e-10 * (1.0 + self.e_th.abs());
+        self.r_tan = r_new;
+        self.e_th = e_new;
+        self.i_op = i_clamped;
+        moved
+    }
+
+    /// Updates DC operating point outputs from the converged branch current `i_b` and terminal voltage `v`.
+    pub fn set_dc_op(&mut self, i_b: f64, v: f64) {
+        let (r_tan, e_th, pt) = self.solver.thevenin_at(i_b);
+        self.r_tan = r_tan;
+        self.e_th = e_th;
+        self.i_op = i_b;
+        self.i = if self.solver.is_electrolyzer() { i_b } else { -i_b };
+        self.v = v;
+        self.v_cell = pt.cell_voltage_v;
+        self.e_nernst = pt.e_nernst_v;
+        self.p_elec = pt.stack_power_w;
+        self.p_heat = pt.heat_gen_w;
+        self.mdot_h2 = pt.mdot_h2_kg_s;
+        self.mdot_o2 = pt.mdot_o2_kg_s;
+        self.mdot_h2o = pt.mdot_h2o_kg_s;
+        self.eff_stack = pt.efficiency_stack;
+    }
+
+    /// Accepts a circuit time step `h` [s] at branch current `i_b` [A] and terminal voltage `v` [V],
+    /// accumulating exact Faraday species masses and thermoneutral waste heat.
+    pub fn commit(&mut self, h: f64, i_b: f64, v: f64) {
+        let (r_tan, e_th, pt) = self.solver.thevenin_at(i_b);
+        self.r_tan = r_tan;
+        self.e_th = e_th;
+        self.i_op = i_b;
+        self.i = if self.solver.is_electrolyzer() { i_b } else { -i_b };
+        self.v = v;
+        self.v_cell = pt.cell_voltage_v;
+        self.e_nernst = pt.e_nernst_v;
+        self.p_elec = pt.stack_power_w;
+        self.p_heat = pt.heat_gen_w;
+        self.mdot_h2 = pt.mdot_h2_kg_s;
+        self.mdot_o2 = pt.mdot_o2_kg_s;
+        self.mdot_h2o = pt.mdot_h2o_kg_s;
+        self.eff_stack = pt.efficiency_stack;
+
+        self.q_acc_j += pt.heat_gen_w * h;
+        self.dt_acc_th += h;
+        self.m_h2_acc_kg += pt.mdot_h2_kg_s * h;
+        self.m_o2_acc_kg += pt.mdot_o2_kg_s * h;
+        self.m_h2o_acc_kg += pt.mdot_h2o_kg_s * h;
+        self.dt_acc_gas += h;
+
+        self.e_elec_j += pt.stack_power_w * h;
+        self.e_heat_j += pt.heat_gen_w * h;
+        self.m_h2_tot_kg += pt.mdot_h2_kg_s * h;
+        self.e_fuel_hhv_j += pt.mdot_h2_kg_s * crate::electrochem::fuel_cell::HHV_H2_J_KG * h;
+        self.e_fuel_lhv_j += pt.mdot_h2_kg_s * crate::electrochem::fuel_cell::LHV_H2_J_KG * h;
+    }
+
+    /// Updates live stack temperature [K] from a wired thermal node and refreshes polarization linearization.
+    pub fn set_temp_k(&mut self, t_k: f64) {
+        self.solver.set_temp_k(t_k);
+        let (r_tan, e_th, pt) = self.solver.thevenin_at(self.i_op);
+        self.r_tan = r_tan;
+        self.e_th = e_th;
+        self.e_nernst = pt.e_nernst_v;
+    }
+
+    /// Updates live anode `(p_pa, y_h2)` and/or cathode `(p_pa, y_o2)` gas states from the gas network.
+    pub fn set_gas_state(&mut self, anode: Option<(f64, f64)>, cathode: Option<(f64, f64)>) {
+        if let Some((p, yh2)) = anode {
+            self.solver.set_anode_gas(p, yh2);
+        }
+        if let Some((p, yo2)) = cathode {
+            self.solver.set_cathode_gas(p, yo2);
+        }
+        let (r_tan, e_th, pt) = self.solver.thevenin_at(self.i_op);
+        self.r_tan = r_tan;
+        self.e_th = e_th;
+        self.e_nernst = pt.e_nernst_v;
+    }
+
+    /// Drains exact macro-step mean waste heat [W] for `thermal_net`.
+    pub fn take_macro_heat_w(&mut self) -> f64 {
+        if self.dt_acc_th > 1e-15 {
+            let p = self.q_acc_j / self.dt_acc_th;
+            self.q_acc_j = 0.0;
+            self.dt_acc_th = 0.0;
+            p
+        } else {
+            self.p_heat
+        }
+    }
+
+    /// Drains exact macro-step mean Faraday reactant/product mass flows `(mdot_h2, mdot_o2, mdot_h2o, temp_k, is_electrolyzer)`.
+    pub fn take_macro_gas_flows(&mut self) -> (f64, f64, f64, f64, bool) {
+        let is_we = self.solver.is_electrolyzer();
+        let t_k = self.solver.cfg.temp_k;
+        if self.dt_acc_gas > 1e-15 {
+            let inv = 1.0 / self.dt_acc_gas;
+            let res = (self.m_h2_acc_kg * inv, self.m_o2_acc_kg * inv, self.m_h2o_acc_kg * inv, t_k, is_we);
+            self.m_h2_acc_kg = 0.0;
+            self.m_o2_acc_kg = 0.0;
+            self.m_h2o_acc_kg = 0.0;
+            self.dt_acc_gas = 0.0;
+            res
+        } else {
+            (self.mdot_h2, self.mdot_o2, self.mdot_h2o, t_k, is_we)
         }
     }
 }

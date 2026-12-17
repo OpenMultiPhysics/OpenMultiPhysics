@@ -308,10 +308,10 @@ crate::define_params! {
         cos_min: num("Smallest normal alignment", "FE surface", "-", 0.5)
             .when("source", &[RAD_FE])
             .help("only triangles whose normal makes at least this cosine with the baffle normal radiate"),
-        fluid_loading: boolean("Fluid loading (two-way, Modal study)", "Fluid loading", false)
+        fluid_loading: boolean("Fluid loading (two-way)", "Fluid loading", false)
             .when("source", &[RAD_FE])
             .help(
-                "Off: one-way radiation of the vibration of a frequency response or transient run. On: runs in the Modal study on the in-vacuo modes of the part; the pressure acts back on the structure (Z_ij = (jωρ/2π)∬ e^(-jkR)/R), giving the wet natural frequencies (added mass) and the fluid-loaded response to a point force.",
+                "Off: one-way radiation of the vibration of a frequency response or transient run. On: runs in a Modal or Steady State study on the in-vacuo modes of the part; the pressure acts back on the structure (Z_ij = (jωρ/2π)∬ e^(-jkR)/R), giving the wet natural frequencies (added mass) and the fluid-loaded response to a point force.",
             ),
         n_wet: int("Wet natural frequencies", "Fluid loading", 4)
             .when("source", &[RAD_FE])
@@ -441,7 +441,7 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D2],
             icon: "∿",
             chrono: "Duct acoustics: Rayleigh integral (rigid baffle)",
-            description: "Sound radiated by a vibrating surface in an infinite rigid baffle (Rayleigh integral): pressure at observation points, radiated sound power and level, radiation efficiency. The velocity field is analytic (baffled circular piston with uniform velocity: radiation efficiency 1 - 2 J1(2ka)/(2ka); simply supported plate mode (m, n)) or the complex surface velocities of the connected FE solid part from the study (frequency response, or the Fourier transform of a transient run). By default the structure drives the radiation only (one-way). With 'Fluid loading' on (FE surface, Modal study) the coupling is two-way: the radiated pressure loads the in-vacuo modes of the part through the radiation impedance matrix (added mass and radiation damping, important for light structures in water), and the radiator reports the wet natural frequencies and the response to a point force with and without fluid loading over its own frequency range. Mesh the surface finer than a sixth of the wavelength; curved FE surfaces are treated as locally baffled triangles.",
+            description: "Sound radiated by a vibrating surface in an infinite rigid baffle (Rayleigh integral): pressure at observation points, radiated sound power and level, radiation efficiency. The velocity field is analytic (baffled circular piston with uniform velocity: radiation efficiency 1 - 2 J1(2ka)/(2ka); simply supported plate mode (m, n)) or the complex surface velocities of the connected FE solid part from the study (frequency response, or the Fourier transform of a transient run). By default the structure drives the radiation only (one-way). With 'Fluid loading' on (FE surface, Modal or Steady State study) the coupling is two-way: the radiated pressure loads the in-vacuo modes of the part through the radiation impedance matrix (added mass and radiation damping, important for light structures in water), and the radiator reports the wet natural frequencies and the response to a point force with and without fluid loading. Mesh the surface finer than a sixth of the wavelength; curved FE surfaces are treated as locally baffled triangles.",
             interfaces: vec![interface("body", Domain::Mech, false, Side::Left)],
             params: RaylRadiatorParams::param_defs(),
         },

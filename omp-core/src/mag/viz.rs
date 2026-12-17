@@ -112,12 +112,24 @@ pub struct MagFrame {
     /// Element centroid $|J_z|$ or $|J_\phi|$ [A/m²].
     #[serde(with = "packed")]
     pub j_mag: Vec<f32>,
+    /// Signed element centroid current density $J_z$ or $J_\phi$ [A/m²] (real part if harmonic),
+    /// preserving winding polarity.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub j_signed: Vec<f32>,
+    /// Imaginary part of signed current density $J_z$ or $J_\phi$ [A/m²] for harmonic MQS frames.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub j_signed_im: Vec<f32>,
     /// Element volumetric loss density [W/m³].
     #[serde(with = "packed")]
     pub loss_density: Vec<f32>,
-    /// Element magnetic energy density [J/m³].
+    /// Element magnetic energy density [J/m³] ($\frac{1}{2}\mathbf{B}\cdot\mathbf{H}$ static/transient,
+    /// $\frac{1}{4}\operatorname{Re}(\tilde{\mathbf{B}}\cdot\tilde{\mathbf{H}}^*)$ time-averaged harmonic).
     #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
     pub energy_density: Vec<f32>,
+    /// Per-element permanent-magnet demagnetization margin $100(1 + H_\parallel / H_{cj})$ [%]
+    /// (`100.0` for non-magnet elements; `< 0` indicates irreversible demagnetization).
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    pub demag_margin_pct: Vec<f32>,
     /// Sliding-band rotor rotation angle [rad] for moving rotor display.
     #[serde(default)]
     pub rotor_angle: f64,
@@ -138,6 +150,8 @@ impl MagFrame {
             hx: sol.elem_h.iter().map(|h| h[0] as f32).collect(),
             hy: sol.elem_h.iter().map(|h| h[1] as f32).collect(),
             j_mag: sol.elem_jz.iter().map(|j| j.abs() as f32).collect(),
+            j_signed: sol.elem_jz.iter().map(|&j| j as f32).collect(),
+            j_signed_im: Vec::new(),
             loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
             energy_density: sol
                 .elem_b
@@ -145,6 +159,7 @@ impl MagFrame {
                 .zip(&sol.elem_h)
                 .map(|(b, h)| (0.5 * (b[0] * h[0] + b[1] * h[1])) as f32)
                 .collect(),
+            demag_margin_pct: sol.elem_demag_margin_pct.iter().map(|&m| m as f32).collect(),
             rotor_angle,
             translation,
             ..Default::default()
@@ -152,6 +167,18 @@ impl MagFrame {
     }
 
     pub fn from_fem2d_harmonic(freq_hz: f64, sol: &Fem2dHarmonicSolution) -> Self {
+        // Time-averaged magnetic energy density for peak phasors:
+        // <w_m> = (1/4) Re(B_tilde · H_tilde*) = (1/4)(Bx_r Hx_r + Bx_i Hx_i + By_r Hy_r + By_i Hy_i) [J/m³].
+        let energy_density: Vec<f32> = sol
+            .elem_b
+            .iter()
+            .zip(&sol.elem_h)
+            .map(|(b, h)| {
+                let wm = 0.25
+                    * (b[0].re * h[0].re + b[0].im * h[0].im + b[1].re * h[1].re + b[1].im * h[1].im);
+                wm as f32
+            })
+            .collect();
         Self {
             t: 0.0,
             freq: Some(freq_hz),
@@ -167,8 +194,11 @@ impl MagFrame {
             hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
             hy_im: sol.elem_h.iter().map(|h| h[1].im as f32).collect(),
             j_mag: sol.elem_jz.iter().map(|j| j.norm() as f32).collect(),
+            j_signed: sol.elem_jz.iter().map(|j| j.re as f32).collect(),
+            j_signed_im: sol.elem_jz.iter().map(|j| j.im as f32).collect(),
             loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
-            energy_density: Vec::new(),
+            energy_density,
+            demag_margin_pct: Vec::new(),
             rotor_angle: 0.0,
             translation: 0.0,
         }
@@ -185,6 +215,8 @@ impl MagFrame {
             hx: sol.elem_h.iter().map(|h| h[0] as f32).collect(),
             hy: sol.elem_h.iter().map(|h| h[1] as f32).collect(),
             j_mag: sol.elem_jphi.iter().map(|j| j.abs() as f32).collect(),
+            j_signed: sol.elem_jphi.iter().map(|&j| j as f32).collect(),
+            j_signed_im: Vec::new(),
             loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
             energy_density: sol
                 .elem_b
@@ -192,6 +224,7 @@ impl MagFrame {
                 .zip(&sol.elem_h)
                 .map(|(b, h)| (0.5 * (b[0] * h[0] + b[1] * h[1])) as f32)
                 .collect(),
+            demag_margin_pct: sol.elem_demag_margin_pct.iter().map(|&m| m as f32).collect(),
             rotor_angle: 0.0,
             translation: 0.0,
             ..Default::default()
@@ -199,6 +232,16 @@ impl MagFrame {
     }
 
     pub fn from_axi_harmonic(freq_hz: f64, sol: &AxiHarmonicSolution) -> Self {
+        let energy_density: Vec<f32> = sol
+            .elem_b
+            .iter()
+            .zip(&sol.elem_h)
+            .map(|(b, h)| {
+                let wm = 0.25
+                    * (b[0].re * h[0].re + b[0].im * h[0].im + b[1].re * h[1].re + b[1].im * h[1].im);
+                wm as f32
+            })
+            .collect();
         Self {
             t: 0.0,
             freq: Some(freq_hz),
@@ -214,8 +257,11 @@ impl MagFrame {
             hx_im: sol.elem_h.iter().map(|h| h[0].im as f32).collect(),
             hy_im: sol.elem_h.iter().map(|h| h[1].im as f32).collect(),
             j_mag: sol.elem_jphi.iter().map(|j| j.norm() as f32).collect(),
+            j_signed: sol.elem_jphi.iter().map(|j| j.re as f32).collect(),
+            j_signed_im: sol.elem_jphi.iter().map(|j| j.im as f32).collect(),
             loss_density: sol.elem_eddy_loss.iter().map(|&p| p as f32).collect(),
-            energy_density: Vec::new(),
+            energy_density,
+            demag_margin_pct: Vec::new(),
             rotor_angle: 0.0,
             translation: 0.0,
         }
@@ -232,6 +278,202 @@ fn is_default_axis_z(v: &[f64; 3]) -> bool {
 
 fn is_zero_v3(v: &[f64; 3]) -> bool {
     *v == [0.0, 0.0, 0.0]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm_or3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 1e-12 && l.is_finite() { [v[0] / l, v[1] / l, v[2] / l] } else { fallback }
+}
+
+/// Right-handed orthonormal basis `(u, v, w)` where `w` aligns with `axis` (matching `mag3d`).
+/// For default `axis = [0, 0, 1]`, returns `([1, 0, 0], [0, 1, 0], [0, 0, 1])`.
+pub fn domain_ortho_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let w = norm_or3(axis, [0.0, 0.0, 1.0]);
+    if w[0].abs() < 0.9 {
+        let v = norm_or3(cross3(w, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        let u = cross3(v, w);
+        (u, v, w)
+    } else {
+        let u = norm_or3(cross3([0.0, 1.0, 0.0], w), [0.0, 0.0, -1.0]);
+        let v = cross3(w, u);
+        (u, v, w)
+    }
+}
+
+/// Returns `true` if `dom` represents a dedicated moving sliding-band rotor or mover mesh.
+pub fn is_moving_domain(dom: &MagDomainViz) -> bool {
+    dom.comp.ends_with(" (rotor)") || dom.comp.contains(" (mover ")
+}
+
+/// Returns `true` if element `elem_idx` belongs to a rotating rotor or translating mover region.
+pub fn is_moving_elem(dom: &MagDomainViz, elem_idx: usize) -> bool {
+    if is_moving_domain(dom) {
+        return true;
+    }
+    let rid = dom.elem_region.get(elem_idx).copied().unwrap_or(0) as usize;
+    dom.region_names.get(rid).is_some_and(|n| {
+        let ln = n.to_ascii_lowercase();
+        ln.contains("rotor") || ln.contains("mover") || ln.contains("plunger") || ln.contains("armature")
+    })
+}
+
+fn motion_dir_2d(dom: &MagDomainViz) -> [f64; 2] {
+    let l = dom.motion_axis[0].hypot(dom.motion_axis[1]);
+    if l > 1e-9 { [dom.motion_axis[0] / l, dom.motion_axis[1] / l] } else { [1.0, 0.0] }
+}
+
+#[inline]
+fn apply_motion_2d(p: [f64; 2], frame: &MagFrame, moving: bool, mdir: [f64; 2]) -> [f64; 2] {
+    if !moving {
+        return p;
+    }
+    let ang = frame.rotor_angle;
+    let tr = frame.translation;
+    if ang == 0.0 && tr == 0.0 {
+        return p;
+    }
+    let (rx, ry) = if ang.abs() > 1e-12 {
+        let (s, c) = ang.sin_cos();
+        (p[0] * c - p[1] * s, p[0] * s + p[1] * c)
+    } else {
+        (p[0], p[1])
+    };
+    [rx + tr * mdir[0], ry + tr * mdir[1]]
+}
+
+fn node_is_moving(dom: &MagDomainViz, node_idx: usize) -> bool {
+    if is_moving_domain(dom) {
+        return true;
+    }
+    let target = node_idx as u32;
+    dom.tris
+        .iter()
+        .enumerate()
+        .any(|(ei, tri)| tri.contains(&target) && is_moving_elem(dom, ei))
+}
+
+/// Returns the 2D planar (`[x, y]`) or meridional (`[r, z]`) coordinate [m] of `node_idx` at `frame`,
+/// applying `frame.rotor_angle` [rad] and `frame.translation` [m] (along `dom.motion_axis`) for
+/// rotor/mover nodes.
+pub fn transformed_node_xy(dom: &MagDomainViz, frame: &MagFrame, node_idx: usize) -> [f64; 2] {
+    let Some(&p) = dom.nodes.get(node_idx) else {
+        return [0.0, 0.0];
+    };
+    let p64 = [p[0] as f64, p[1] as f64];
+    if dom.axisymmetric || (frame.rotor_angle.abs() <= 1e-12 && frame.translation.abs() <= 1e-12) {
+        return p64;
+    }
+    apply_motion_2d(p64, frame, node_is_moving(dom, node_idx), motion_dir_2d(dom))
+}
+
+/// Returns the 3D world-space coordinate `[x, y, z]` [m] of `node_idx` at `frame`, applying rotor
+/// rotation (`frame.rotor_angle`), linear translation (`frame.translation` along `dom.motion_axis`),
+/// domain extrusion/symmetry `dom.axis`, and world `dom.origin`.
+///
+/// For planar domains with default `axis = [0, 0, 1]` and `origin = [0, 0, 0]`, returns `[x', y', 0]`.
+/// For axisymmetric domains, maps meridional `[r, z]` onto `origin + r * u + z * w`.
+pub fn transformed_node_xyz(dom: &MagDomainViz, frame: &MagFrame, node_idx: usize) -> [f64; 3] {
+    let xy = transformed_node_xy(dom, frame, node_idx);
+    let (u, v, w) = domain_ortho_basis(dom.axis);
+    let o = dom.origin;
+    if dom.axisymmetric {
+        [
+            o[0] + xy[0] * u[0] + xy[1] * w[0],
+            o[1] + xy[0] * u[1] + xy[1] * w[1],
+            o[2] + xy[0] * u[2] + xy[1] * w[2],
+        ]
+    } else {
+        [
+            o[0] + xy[0] * u[0] + xy[1] * v[0],
+            o[1] + xy[0] * u[1] + xy[1] * v[1],
+            o[2] + xy[0] * u[2] + xy[1] * v[2],
+        ]
+    }
+}
+
+/// Batch O(N + E) version of [`transformed_node_xyz`] returning world-space `[x, y, z]` [m] for all
+/// nodes of `dom` at `frame` (preferred for VTU mesh export).
+pub fn transformed_nodes_xyz(dom: &MagDomainViz, frame: &MagFrame) -> Vec<[f64; 3]> {
+    let n = dom.nodes.len();
+    let has_motion =
+        !dom.axisymmetric && (frame.rotor_angle.abs() > 1e-12 || frame.translation.abs() > 1e-12);
+    let mut moving = vec![false; n];
+    if has_motion {
+        if is_moving_domain(dom) {
+            moving.fill(true);
+        } else {
+            for (ei, tri) in dom.tris.iter().enumerate() {
+                if is_moving_elem(dom, ei) {
+                    for &ni in tri {
+                        if let Some(m) = moving.get_mut(ni as usize) {
+                            *m = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mdir = motion_dir_2d(dom);
+    let (u, v, w) = domain_ortho_basis(dom.axis);
+    let o = dom.origin;
+    dom.nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let xy = if has_motion {
+                apply_motion_2d([p[0] as f64, p[1] as f64], frame, moving[i], mdir)
+            } else {
+                [p[0] as f64, p[1] as f64]
+            };
+            if dom.axisymmetric {
+                [
+                    o[0] + xy[0] * u[0] + xy[1] * w[0],
+                    o[1] + xy[0] * u[1] + xy[1] * w[1],
+                    o[2] + xy[0] * u[2] + xy[1] * w[2],
+                ]
+            } else {
+                [
+                    o[0] + xy[0] * u[0] + xy[1] * v[0],
+                    o[1] + xy[0] * u[1] + xy[1] * v[1],
+                    o[2] + xy[0] * u[2] + xy[1] * v[2],
+                ]
+            }
+        })
+        .collect()
+}
+
+/// Rotates an element-local 2D vector (e.g. `B` or `H`) of `elem_idx` into the stator/2D frame
+/// by `frame.rotor_angle` when `elem_idx` belongs to a moving rotor.
+pub fn transformed_vec_xy(dom: &MagDomainViz, frame: &MagFrame, elem_idx: usize, vec2: [f64; 2]) -> [f64; 2] {
+    if dom.axisymmetric || frame.rotor_angle.abs() <= 1e-12 || !is_moving_elem(dom, elem_idx) {
+        return vec2;
+    }
+    let (s, c) = frame.rotor_angle.sin_cos();
+    [vec2[0] * c - vec2[1] * s, vec2[0] * s + vec2[1] * c]
+}
+
+/// Maps an element-local 2D vector (e.g. `B` or `H`) of `elem_idx` into 3D world space using
+/// `frame.rotor_angle` and `dom.axis`.
+pub fn transformed_vec_xyz(dom: &MagDomainViz, frame: &MagFrame, elem_idx: usize, vec2: [f64; 2]) -> [f64; 3] {
+    let v2 = transformed_vec_xy(dom, frame, elem_idx, vec2);
+    let (u, v, w) = domain_ortho_basis(dom.axis);
+    if dom.axisymmetric {
+        [
+            v2[0] * u[0] + v2[1] * w[0],
+            v2[0] * u[1] + v2[1] * w[1],
+            v2[0] * u[2] + v2[1] * w[2],
+        ]
+    } else {
+        [
+            v2[0] * u[0] + v2[1] * v[0],
+            v2[0] * u[1] + v2[1] * v[1],
+            v2[0] * u[2] + v2[1] * v[2],
+        ]
+    }
 }
 
 /// One 2D planar or 2D axisymmetric domain mesh and its field frames.

@@ -4,7 +4,7 @@
 //! torques.
 
 use super::ahri;
-use super::cycle::{Arr, Compressor, Elem, EtaV, HiClosure, Hx, Ihx, Loop, Sec, VMode, Valve};
+use super::cycle::{Arr, Compressor, CycleCache, Elem, EtaV, HiClosure, Hx, Ihx, Loop, Sec, VMode, Valve};
 use super::dynamic::{DynSpec, Dynamic, ElemSpec};
 use super::eev::{Charact, Eev};
 use super::frost::CoilRt;
@@ -59,6 +59,8 @@ pub struct LoopRt {
     coils: Vec<CoilRt>,
     /// superheat setpoint of an electronic expansion valve over time
     sh_fn: Option<FnSpec>,
+    /// last converged quasi-steady cycle inputs and unscaled solution snapshot
+    cycle_cache: Option<CycleCache>,
 }
 
 /// Energy bookkeeping of one heat exchanger against its thermal node. The node takes its heat in an
@@ -502,6 +504,7 @@ pub(crate) fn build(
             settle: vec![Settle::default(); nhx],
             coils,
             sh_fn,
+            cycle_cache: None,
         });
     }
     let pure = project.components.iter().all(|c| {
@@ -902,8 +905,10 @@ impl RefRt {
                 } else {
                     // below SPIN_HI the cycle is solved at SPIN_HI and scaled
                     l.lp.comp.n = if ramp < 1.0 { SPIN_HI } else { l.n_eff };
-                    let r = l.lp.solve();
-                    self.solves += 1;
+                    let (r, cache_hit) = l.lp.solve_cached(&mut l.cycle_cache);
+                    if !cache_hit {
+                        self.solves += 1;
+                    }
                     let bad_solve = r > 5e-3;
                     // In transient quasi-steady operation, never publish an unconverged iterate that violates
                     // the First Law (h_end != h_suc) or a cycle whose pressure ratio collapsed to no lift

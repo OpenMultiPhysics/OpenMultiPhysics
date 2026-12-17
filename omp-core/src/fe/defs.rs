@@ -8,7 +8,7 @@ use super::params::{
     FeContactParams, FeLineParams, FeReductionParams, FeShellParams, FeSolidModeParams, FeSolidParams, PH_ELASTIC,
 };
 use super::{PartDim, element_labels};
-use crate::comp_def::{Cat, CompDef, Dim, ParamDef, ParamKind, pd};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, ParamDef, ParamKind, Side, interface, pd};
 use crate::model::Value;
 
 fn elems_1d() -> Vec<&'static str> {
@@ -98,8 +98,8 @@ pub fn defs() -> Vec<CompDef> {
         also: &[],
         icon: "◭",
         chrono: "ChMesh + ChElementTetraCorot_4|10 / ChElementHexaCorot_8|20 / ChElementHexaANCF_3813|3813_9|3843 / ChElementTetraCorot_4_P; ChFEModel* (multiphysics)",
-        description: "General solid part: boxes, spheres, cylinders, cones, tori and ellipsoids combined with boolean operations, imported STL/OBJ surfaces (CAD exports) or imported volume meshes; meshed with tetrahedra or hexahedra of order 1 or 2. Physics: elastic, thermal, thermo-elastic, hyperelastic (Neo-Hookean, Mooney-Rivlin, Ogden), elastoplastic (J2 with isotropic / kinematic hardening) or electrostatic.",
-        interfaces: vec![],
+        description: "General solid part: boxes, spheres, cylinders, cones, tori and ellipsoids combined with boolean operations, imported STL/OBJ surfaces (CAD exports) or imported volume meshes; meshed with tetrahedra or hexahedra of order 1 or 2. Physics: elastic, thermal, thermo-elastic, hyperelastic (Neo-Hookean, Mooney-Rivlin, Ogden), elastoplastic (J2 with isotropic / kinematic hardening) or electrostatic. For conducting electrostatics parts (σ > 0), wire the optional 'heat' interface to a thermal network node to transfer volumetric Joule heat P_J = ∫σ(T)|E|² dV and feed temperature back into σ(T). Enable 'electro_force' and wire electrode 'mech' interfaces to mechanical structures for two-way Maxwell surface traction and ALE dielectric mesh-morphing feedback.",
+        interfaces: vec![interface("heat", Domain::Heat, false, Side::Bottom)],
         params: p,
     });
 
@@ -119,7 +119,16 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
             "Electric permittivity ε of the part (F/m), ε = ε_r·ε0 with ε0 = 8.854e-12 F/m. Electrostatics: the default material of the part; a Dielectric Region overrides it in its elements."
         }
         ("fe_solid", "sigma") => {
-            "Electric conductivity σ (S/m) of an electrostatics part; 0 is a perfect insulator. With σ > 0 free charge relaxes with the time ε/σ (leaky dielectric) and electrodes carry a conduction current."
+            "Electric conductivity σ (S/m) of an electrostatics part; 0 is a perfect insulator. With σ > 0 free charge relaxes with the time ε/σ (leaky dielectric), electrodes carry a conduction current, and Joule heat q''' = σ(T)|E|² is generated."
+        }
+        ("fe_solid", "sigma_tc") => {
+            "Linear resistivity temperature coefficient α_T [1/K] in σ(T) = σ_0 / (1 + α_T·(T − T_ref)); 0 disables temperature dependence (default)."
+        }
+        ("fe_solid", "t_ref") => {
+            "Reference temperature T_ref [K] at which the nominal conductivity σ_0 is defined (default 293.15 K)."
+        }
+        ("fe_solid", "electro_force") => {
+            "Enable two-way Maxwell electrostatic surface traction and ALE dielectric mesh morphing when electrode 'mech' interfaces are wired to rigid bodies or structural FE parts (default false)."
         }
         ("fe_shell", "t") => "Shell thickness.",
         ("fe_line", "plastic") | ("fe_line", "yield_n") | ("fe_line", "yield_m") | ("fe_line", "hardening") => {

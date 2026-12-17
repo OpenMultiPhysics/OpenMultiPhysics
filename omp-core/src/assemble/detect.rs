@@ -546,7 +546,7 @@ pub const MULTICORE_AUTO_BODIES: usize = 64;
 pub fn needs_chrono(project: &Project) -> bool {
     use crate::model::{StaticContinuation, StudyKind};
     match project.study.kind {
-        StudyKind::Modal | StudyKind::Buckling => return true,
+        StudyKind::Modal | StudyKind::Buckling | StudyKind::RandomVibration => return true,
         StudyKind::Static if project.study.static_continuation == StaticContinuation::ArcLength => return true,
         _ => {}
     }
@@ -649,26 +649,79 @@ pub(super) fn curved_contacts(project: &Project, case: usize) -> bool {
     })
 }
 
+/// Returns `true` when `c`'s string attribute `key` (or any case value of its `[param]`
+/// choice reference) satisfies `pred`.
+fn attr_matches_str(
+    project: &Project,
+    c: &crate::model::Component,
+    key: &str,
+    pred: impl Fn(&str) -> bool,
+) -> bool {
+    match c.params.get(key) {
+        Some(Value::Choice(s) | Value::Text(s)) => pred(s),
+        Some(Value::Param(pname)) => project
+            .cases
+            .choice_params
+            .iter()
+            .find(|p| p.name == *pname)
+            .is_some_and(|p| p.values.iter().any(|v| pred(v))),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `c` configures deformable Soil Contact Model (SCM) terrain.
+fn is_scm_terrain_comp(project: &Project, c: &crate::model::Component) -> bool {
+    attr_matches_str(project, c, "type", |s| {
+        let low = s.to_ascii_lowercase();
+        low.contains("scm") || low.contains("deformable")
+    })
+}
+
+/// Returns `true` when a tire model choice or Chrono tire JSON path selects an FE tire
+/// (ANCF shell, Reissner shell, or corotational FEA).
+fn is_fe_tire_str(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("ancf") || low.contains("reissner") || low.contains("fea")
+}
+
+/// Returns `true` when a vehicle or tire component selects a finite-element deformable tire.
+fn is_fe_tire_comp(project: &Project, c: &crate::model::Component) -> bool {
+    match c.kind.as_str() {
+        "fe_tire" => true,
+        "vehicle_wheeled" => attr_matches_str(project, c, "tire", is_fe_tire_str),
+        "vehicle_json" => attr_matches_str(project, c, "tire_file", is_fe_tire_str),
+        "veh_tire" => attr_matches_str(project, c, "file", is_fe_tire_str),
+        _ => false,
+    }
+}
+
 /// Selects Chrono's OpenMP thread count from estimated mechanical complexity and the active case
 /// [`crate::run::thread_budget`], eliminating OpenMP fork-join barrier thrash on small rigid/shaft
 /// systems while never oversubscribing outer-parallel studies (multi-case, Opt, MC).
 ///
 /// * Explicit `project.study.threads > 0` always overrides automatic sizing (capped to `budget`).
-/// * Chrono::Multicore uses one thread per 250 colliding bodies in `2..=8` (capped to `budget`).
-/// * Standard Chrono systems without FEA/peridynamics/DEM clouds scale with body/DOF complexity:
+/// * Automatic sizing (`project.study.threads == 0`) is additionally capped to
+///   [`crate::exec::performance_cores`] so efficiency cores do not stall OpenMP barriers.
+/// * Chrono::Multicore uses one thread per 250 colliding bodies in `2..=8` (capped to `auto_cap`).
+/// * Standard Chrono systems with FEA, peridynamics, DEM clouds, SCM deformable soil terrain, or
+///   FE tires (ANCF / Reissner / corotational) receive full `auto_cap` threads; lighter rigid/shaft
+///   systems scale with body/DOF complexity:
 ///   - `n_bodies < 8 && est_dofs < 60`: 1 thread;
-///   - `est_dofs < 250`: `budget.min(2)` threads;
-///   - otherwise: full `budget`.
+///   - `est_dofs < 250`: `auto_cap.min(2)` threads;
+///   - otherwise: full `auto_cap`.
 pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: usize) -> usize {
     let budget = budget.max(1);
     if project.study.threads > 0 {
         return project.study.threads.min(budget).max(1);
     }
+    let auto_cap = budget.min(crate::exec::performance_cores().max(1)).max(1);
     if multicore {
-        return (multicore_compatible(project).unwrap_or(0) / 250).clamp(2, 8).min(budget).max(1);
+        return (multicore_compatible(project).unwrap_or(0) / 250).clamp(2, 8).min(auto_cap).max(1);
     }
     let mut has_fe = false;
     let mut has_dem = false;
+    let mut has_scm = false;
+    let mut has_fe_tire = false;
     let mut n_bodies: usize = 0;
     let mut est_dofs: usize = 0;
     for c in &project.components {
@@ -681,12 +734,23 @@ pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: us
             has_fe = true;
         } else if matches!(k, "granular" | "particle_cloud") {
             has_dem = true;
+        } else if k == "vehicle_terrain" || k == "veh_terrain" || k.starts_with("scm_") {
+            if k.starts_with("scm_") || is_scm_terrain_comp(project, c) {
+                has_scm = true;
+            }
+        } else if k == "veh_tire" || k == "fe_tire" {
+            if is_fe_tire_comp(project, c) {
+                has_fe_tire = true;
+            }
         } else if k == "vehicle_tracked" {
             n_bodies = n_bodies.saturating_add(120);
             est_dofs = est_dofs.saturating_add(720);
         } else if crate::vehicle::is_vehicle(k) {
             n_bodies = n_bodies.saturating_add(24);
             est_dofs = est_dofs.saturating_add(144);
+            if is_fe_tire_comp(project, c) {
+                has_fe_tire = true;
+            }
         } else if matches!(k, "body" | "hydro_body") {
             n_bodies = n_bodies.saturating_add(1);
             est_dofs = est_dofs.saturating_add(6);
@@ -694,12 +758,13 @@ pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: us
             est_dofs = est_dofs.saturating_add(1);
         }
     }
-    if !has_fe && !has_dem && n_bodies < 8 && est_dofs < 60 {
+    let has_heavy = has_fe || has_dem || has_scm || has_fe_tire;
+    if !has_heavy && n_bodies < 8 && est_dofs < 60 {
         1
-    } else if !has_fe && !has_dem && est_dofs < 250 {
-        budget.min(2).max(1)
+    } else if !has_heavy && est_dofs < 250 {
+        auto_cap.min(2).max(1)
     } else {
-        budget
+        auto_cap
     }
 }
 
@@ -769,4 +834,67 @@ pub fn has_unreduced_linear_fea(project: &Project) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_chrono_threads_respects_small_model_scm_fe_tire_and_budget() {
+        let pcores = crate::exec::performance_cores().max(1);
+        let budget = 64usize;
+        let expected_heavy = budget.min(pcores);
+
+        // Small rigid mechanism stays at 1 thread even with a large sweep budget (B8).
+        let mut small = Project::default();
+        small.study.threads = 0;
+        small.add("body", [0.0, 0.0]);
+        assert_eq!(auto_chrono_threads(&small, false, 4), 1);
+        assert_eq!(auto_chrono_threads(&small, false, budget), 1);
+
+        // Explicit study.threads > 0 is respected and clamped by active budget.
+        small.study.threads = 6;
+        assert_eq!(auto_chrono_threads(&small, false, 4), 4);
+        assert_eq!(auto_chrono_threads(&small, false, 8), 6);
+
+        // Rigid-ground wheeled vehicle with TMeasy tires remains capped at 2 threads.
+        let mut rigid_veh = Project::default();
+        rigid_veh.study.threads = 0;
+        let v = rigid_veh.add("vehicle_wheeled", [0.0, 0.0]);
+        rigid_veh.set(v, "tire", Value::Choice("TMeasy".into()));
+        let t = rigid_veh.add("vehicle_terrain", [100.0, 0.0]);
+        rigid_veh.set(t, "type", Value::Choice("Flat rigid".into()));
+        assert_eq!(auto_chrono_threads(&rigid_veh, false, budget), expected_heavy.min(2));
+
+        // SCM deformable soil scales to FE-class thread budget capped by performance_cores (B10).
+        let mut scm_veh = Project::default();
+        scm_veh.study.threads = 0;
+        scm_veh.add("vehicle_wheeled", [0.0, 0.0]);
+        let st = scm_veh.add("vehicle_terrain", [100.0, 0.0]);
+        scm_veh.set(st, "type", Value::Choice("SCM deformable soil".into()));
+        assert_eq!(auto_chrono_threads(&scm_veh, false, budget), expected_heavy);
+        assert_eq!(auto_chrono_threads(&scm_veh, false, 3), 3.min(pcores));
+
+        // FE tires (ANCF, Reissner, corotational FEA) scale to FE-class thread budget (B10).
+        for tire in ["ANCF shell", "Reissner shell", "FEA (corotational)"] {
+            let mut fe_veh = Project::default();
+            fe_veh.study.threads = 0;
+            let vid = fe_veh.add("vehicle_wheeled", [0.0, 0.0]);
+            fe_veh.set(vid, "tire", Value::Choice(tire.into()));
+            assert_eq!(
+                auto_chrono_threads(&fe_veh, false, budget),
+                expected_heavy,
+                "tire={tire} should scale to performance_cores().min(budget)"
+            );
+        }
+
+        // Assembled vehicle `veh_tire` and JSON vehicle `vehicle_json` with ANCF JSON also scale.
+        let mut custom_veh = Project::default();
+        custom_veh.study.threads = 0;
+        custom_veh.add("vehicle_custom", [0.0, 0.0]);
+        let tid = custom_veh.add("veh_tire", [100.0, 0.0]);
+        custom_veh.set(tid, "file", Value::Text("hmmwv/tire/HMMWV_ANCFTire.json".into()));
+        assert_eq!(auto_chrono_threads(&custom_veh, false, budget), expected_heavy);
+    }
 }

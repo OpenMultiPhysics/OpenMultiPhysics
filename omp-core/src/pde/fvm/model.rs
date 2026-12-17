@@ -262,13 +262,18 @@ fn geometry_mesh(p: &P, h: f64, depth: f64) -> Result<Mesh, String> {
 
 /// Velocities of the faces of an inlet patch: the profile across the patch (position along its
 /// tangent), directed along the inward normal of each face.
-fn inlet_velocities(mesh: &Mesh, patch: usize, u_mean: f64, prof: Profile) -> Vec<V3> {
+///
+/// When `half` is true (half-channel with symmetry at `s = 0`, wall at `s = w`), uses the
+/// half-channel parabolic profile `1.5 U_mean (1 − (s/w)²)` and wall distance `d = w − s` for
+/// the 1/7-power law.
+fn inlet_velocities(mesh: &Mesh, patch: usize, u_mean: f64, prof: Profile, half: bool) -> Vec<V3> {
     let faces: Vec<usize> = mesh.patches[patch].faces().collect();
     if faces.is_empty() {
         return vec![];
     }
     let n0 = mesh.normal(faces[0]);
-    let t = [-n0[1], n0[0], 0.0];
+    // Orient tangent so an inlet at x = 0 (outward normal [-1, 0, 0]) runs along +y (s = 0 at y = 0 symmetry, s = w at y = h wall).
+    let t = [n0[1], -n0[0], 0.0];
     let (mut smin, mut smax) = (f64::MAX, f64::MIN);
     for &f in &faces {
         for &v in &mesh.face_nodes[f] {
@@ -278,7 +283,24 @@ fn inlet_velocities(mesh: &Mesh, patch: usize, u_mean: f64, prof: Profile) -> Ve
         }
     }
     let w = (smax - smin).max(1e-300);
-    let speeds: Vec<f64> = faces.iter().map(|&f| prof.value(u_mean, dot(mesh.face_center[f], t) - smin, w)).collect();
+    let speeds: Vec<f64> = faces
+        .iter()
+        .map(|&f| {
+            let s = (dot(mesh.face_center[f], t) - smin).clamp(0.0, w);
+            if half {
+                match prof {
+                    Profile::Uniform => u_mean,
+                    Profile::Parabolic => 1.5 * u_mean * (1.0 - (s / w).powi(2)),
+                    Profile::PowerLaw { delta } => {
+                        let d = w - s;
+                        u_mean * (d / delta.max(1e-12)).min(1.0).powf(1.0 / 7.0)
+                    }
+                }
+            } else {
+                prof.value(u_mean, s, w)
+            }
+        })
+        .collect();
     // rescale so that the discrete inflow equals u_mean × area (the face-centre samples of a curved
     // profile integrate it with the midpoint rule, O(h²) off); not for the power law, whose input is
     // the free-stream speed
@@ -524,7 +546,7 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         bcs.push(match kind {
             "inlet" => {
                 inlets.push(pi);
-                PatchBc::Inlet { u: inlet_velocities(&mesh, pi, u_in, prof), k: k_in, omega: w_in, t: t_in }
+                PatchBc::Inlet { u: inlet_velocities(&mesh, pi, u_in, prof, half), k: k_in, omega: w_in, t: t_in }
             }
             "outlet" => {
                 outlets.push(pi);
@@ -732,7 +754,15 @@ fn curve(
 /// Scalar result quantities recorded per output time: (name, unit).
 fn channel_names(s: &Setup) -> Vec<(&'static str, &'static str)> {
     let set = &s.solver.set;
-    let mut v = vec![("u probe", "m/s"), ("v probe", "m/s"), ("p probe", "Pa"), ("speed max", "m/s")];
+    let mut v = vec![
+        ("u probe", "m/s"),
+        ("v probe", "m/s"),
+        ("p probe", "Pa"),
+        ("speed max", "m/s"),
+        ("vorticity max", "1/s"),
+        ("density mean", "kg/m³"),
+        ("Mach max", "-"),
+    ];
     if set.turbulent() {
         v.push(("k probe", "m²/s²"));
     }
@@ -757,6 +787,8 @@ fn channel_names(s: &Setup) -> Vec<(&'static str, &'static str)> {
     if !s.walls.is_empty() {
         v.push(("wall shear force x", "N"));
         v.push(("wall shear force y", "N"));
+        v.push(("y+ min", "-"));
+        v.push(("y+ max", "-"));
     }
     v.push(("mass imbalance (max cell, relative)", "-"));
     v
@@ -766,11 +798,20 @@ fn channel_values(s: &Setup) -> Vec<f64> {
     let sv = &s.solver;
     let set = &sv.set;
     let mesh = &sv.mesh;
+    let vort = sv.vorticity_z();
+    let vort_max = vort.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    let rho_cells = sv.cell_density();
+    let vol_tot: f64 = mesh.cell_volume.iter().sum::<f64>().max(1e-300);
+    let rho_mean: f64 = rho_cells.iter().zip(&mesh.cell_volume).map(|(r, dv)| r * dv).sum::<f64>() / vol_tot;
+    let mach_max = sv.cell_mach().iter().copied().fold(0.0_f64, f64::max);
     let mut v = vec![
         sv.sample(0, s.probe),
         sv.sample(1, s.probe),
         sv.sample(3, s.probe),
         sv.speed().iter().copied().fold(0.0, f64::max),
+        vort_max,
+        rho_mean,
+        mach_max,
     ];
     if set.turbulent() {
         v.push(sv.sample(4, s.probe));
@@ -817,8 +858,11 @@ fn channel_values(s: &Setup) -> Vec<f64> {
             fx += t[0] * mesh.mag_sf[f];
             fy += t[1] * mesh.mag_sf[f];
         }
+        let (yp_min, _yp_mean, yp_max) = sv.wall_y_plus_stats(&s.walls);
         v.push(fx);
         v.push(fy);
+        v.push(yp_min);
+        v.push(yp_max);
     }
     v.push(sv.max_mass_imbalance());
     v
@@ -1217,7 +1261,7 @@ fn field_mesh(mesh: &Mesh) -> FieldMesh {
 }
 
 /// Vertex values of every stored field quantity: (name, unit, values).
-fn vertex_fields(sv: &FlowSolver) -> Vec<(&'static str, &'static str, Vec<f32>)> {
+fn vertex_fields(sv: &FlowSolver, walls: &[usize]) -> Vec<(&'static str, &'static str, Vec<f32>)> {
     let mesh = &sv.mesh;
     let pt = |which: usize, phi: &[f64]| -> Vec<f64> {
         let bv = sv.boundary_values(which);
@@ -1228,13 +1272,34 @@ fn vertex_fields(sv: &FlowSolver) -> Vec<(&'static str, &'static str, Vec<f32>)>
     let uy = pt(1, &sv.f.u[1]);
     let sp: Vec<f64> = ux.iter().zip(&uy).map(|(a, b)| (a * a + b * b).sqrt()).collect();
     let pr: Vec<f64> = pt(3, &sv.f.p).iter().map(|v| v * sv.set.rho).collect();
+    let vort = ops::cell_to_point(mesh, &sv.vorticity_z(), None);
+    let rho = ops::cell_to_point(mesh, &sv.cell_density(), None);
+    let mach = ops::cell_to_point(mesh, &sv.cell_mach(), None);
     let f32v = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
     let mut out = vec![
         ("speed |u|", "m/s", f32v(&sp)),
         ("velocity u_x", "m/s", f32v(&ux)),
         ("velocity u_y", "m/s", f32v(&uy)),
         ("pressure p", "Pa", f32v(&pr)),
+        ("vorticity ω_z", "1/s", f32v(&vort)),
+        ("density ρ", "kg/m³", f32v(&rho)),
+        ("Mach number Ma", "-", f32v(&mach)),
     ];
+    if !walls.is_empty() {
+        let yp_cells = sv.cell_y_plus(walls);
+        let nb = mesh.n_boundary();
+        let ni = mesh.n_internal;
+        let mut yp_bv = vec![0.0; nb];
+        let mut yp_fx = vec![false; nb];
+        for &w in walls {
+            for f in mesh.patches[w].faces() {
+                let bi = f - ni;
+                yp_bv[bi] = sv.y_plus(f);
+                yp_fx[bi] = true;
+            }
+        }
+        out.push(("wall y⁺", "-", f32v(&ops::cell_to_point(mesh, &yp_cells, Some((&yp_bv, &yp_fx))))));
+    }
     if sv.set.turbulent() {
         out.push(("turbulent kinetic energy k", "m²/s²", f32v(&pt(4, &sv.f.k))));
         out.push(("specific dissipation ω", "1/s", f32v(&pt(5, &sv.f.omega))));
@@ -1266,24 +1331,44 @@ fn vertex_fields(sv: &FlowSolver) -> Vec<(&'static str, &'static str, Vec<f32>)>
 fn push_fields(
     res: &mut CaseResult,
     comp: &str,
-    fm: &FieldMesh,
+    fm: FieldMesh,
     probe: V3,
     times: &[f64],
-    frames: Vec<Vec<(&'static str, &'static str, Vec<f32>)>>,
+    mut frames: Vec<Vec<(&'static str, &'static str, Vec<f32>)>>,
 ) {
     let Some(first) = frames.first() else { return };
-    for (k, (fname, unit, _)) in first.iter().enumerate() {
-        let values: Vec<Vec<[f32; 2]>> = frames.iter().map(|fr| fr[k].2.iter().map(|&v| [v, 0.0]).collect()).collect();
+    let metas: Vec<(&'static str, &'static str)> = first.iter().map(|(n, u, _)| (*n, *u)).collect();
+    let n_fields = metas.len();
+    let probe_pt = [probe[0] as f32, probe[1] as f32, 0.0];
+    let n_tris = fm.tris.len();
+    let mut fm_opt = Some(fm);
+    for (k, (fname, unit)) in metas.into_iter().enumerate() {
+        // Consume each frame's f32 buffer as we go so transient runs do not hold both all raw
+        // f32 frames and all converted FieldResult buffers simultaneously in RAM.
+        let values: Vec<Vec<[f32; 2]>> = frames
+            .iter_mut()
+            .map(|fr| {
+                let raw = std::mem::take(&mut fr[k].2);
+                raw.into_iter().map(|v| [v, 0.0]).collect()
+            })
+            .collect();
+        let (verts, tris, lines) = if k + 1 == n_fields {
+            let owned = fm_opt.take().unwrap();
+            (owned.verts, owned.tris, owned.lines)
+        } else {
+            let r = fm_opt.as_ref().unwrap();
+            (r.verts.clone(), r.tris.clone(), r.lines.clone())
+        };
         res.fields.push(FieldResult {
             comp: comp.into(),
-            name: (*fname).into(),
-            unit: (*unit).into(),
+            name: fname.into(),
+            unit: unit.into(),
             freqs: times.to_vec(),
-            verts: fm.verts.clone(),
-            tris: fm.tris.clone(),
-            kinds: vec![0; fm.tris.len()],
-            lines: fm.lines.clone(),
-            points: vec![[probe[0] as f32, probe[1] as f32, 0.0]],
+            verts,
+            tris,
+            kinds: vec![0; n_tris],
+            lines,
+            points: vec![probe_pt],
             values,
             ..Default::default()
         });
@@ -1386,7 +1471,7 @@ fn steady(
     final_outputs(s, res, log);
     if s.store_fields {
         let fm = field_mesh(&s.solver.mesh);
-        push_fields(res, &name, &fm, s.probe, &[0.0], vec![vertex_fields(&s.solver)]);
+        push_fields(res, &name, fm, s.probe, &[0.0], vec![vertex_fields(&s.solver, &s.walls)]);
     }
     Ok(())
 }
@@ -1419,7 +1504,7 @@ fn transient(
     let mut res_max_col = vec![0.0];
     let fm = s.store_fields.then(|| field_mesh(&s.solver.mesh));
     let mut ftimes = vec![0.0];
-    let mut frames = if s.store_fields { vec![vertex_fields(&s.solver)] } else { vec![] };
+    let mut frames = if s.store_fields { vec![vertex_fields(&s.solver, &s.walls)] } else { vec![] };
     let mut next_out = out_dt;
     let mut n_written = 0usize;
     let t0 = std::time::Instant::now();
@@ -1457,7 +1542,7 @@ fn transient(
             res_max_col.push(r.max());
             if s.store_fields && (n_written % field_every == 0 || k == nsteps) {
                 ftimes.push(t);
-                frames.push(vertex_fields(&s.solver));
+                frames.push(vertex_fields(&s.solver, &s.walls));
             }
         }
     }
@@ -1495,7 +1580,7 @@ fn transient(
     metric(res, &name, "cells", s.solver.mesh.n_cells() as f64, "-");
     final_outputs(s, res, log);
     if let Some(fm) = fm {
-        push_fields(res, &name, &fm, s.probe, &ftimes, frames);
+        push_fields(res, &name, fm, s.probe, &ftimes, frames);
     }
     Ok(())
 }
@@ -1547,6 +1632,7 @@ fn run_one(
     }
     let p = P { comp, project, case };
     let mut s = setup(&p, study)?;
+    super::cavitation::flow2d_init(&p, &mut s.solver)?;
     let m = &s.solver.mesh;
     log(format!(
         "{}: {} mesh, {} cells, {} faces, max non-orthogonality {:.1}°; {} {}{}",

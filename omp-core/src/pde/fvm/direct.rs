@@ -21,8 +21,7 @@
 
 use std::cell::RefCell;
 
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
+use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
 use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef, Triplet};
 use faer::{MatMut, Side};
 
@@ -120,8 +119,8 @@ impl LduCsrMap {
 }
 
 enum CachedNumeric {
-    Llt(Llt<usize, f64>),
-    Lu(Lu<usize, f64>),
+    Llt(Llt<f64>),
+    Lu(Lu<f64>),
 }
 
 /// Cached `LduMatrix → faer CSC` sparsity pattern, value-scatter map, symbolic Cholesky / LU
@@ -137,8 +136,8 @@ struct LduCscCache {
     upper_pos: Vec<usize>,
     lower_pos: Vec<usize>,
     vals: Vec<f64>,
-    sym_llt: Option<SymbolicLlt<usize>>,
-    sym_lu: Option<SymbolicLu<usize>>,
+    sym_llt: Option<SymbolicLlt>,
+    sym_lu: Option<SymbolicLu>,
     last_diag: Vec<f64>,
     last_upper: Vec<f64>,
     last_lower: Vec<f64>,

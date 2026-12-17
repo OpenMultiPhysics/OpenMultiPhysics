@@ -260,11 +260,23 @@ pub struct RotaryChamber {
     pub q_wall: f64,
     // ---- cycle integration accumulators
     pub cyc_work: f64,
+    /// High-pressure (compression + expansion, `-270° <= alpha <= 270°`) indicated work [J]
+    pub cyc_work_gross: f64,
+    /// Gas-exchange (pumping, `|alpha| > 270°`) indicated work [J]
+    pub cyc_work_pump: f64,
     pub cyc_fric: f64,
     pub cyc_fuel: f64,
     pub cyc_supplied: f64,
     pub cyc_pmax: (f64, f64),
+    pub cyc_ca10: Option<f64>,
     pub cyc_ca50: Option<f64>,
+    pub cyc_ca90: Option<f64>,
+    /// Cumulative combustion heat release trace `(alpha_deg, Q_cum [J])` within current cycle
+    pub cyc_q_trace: Vec<(f64, f64)>,
+    /// Peak pressure rise rate `max(dp/dtheta)` [bar/deg] within current cycle
+    pub cyc_dp_dtheta_max: f64,
+    /// Previous `(alpha_deg, p [Pa])` sample for finite-difference `dp/dtheta`
+    pub cyc_p_prev: Option<(f64, f64)>,
     pub cycles: usize,
 }
 
@@ -285,11 +297,18 @@ impl RotaryChamber {
             h_coef: 0.0,
             q_wall: 0.0,
             cyc_work: 0.0,
+            cyc_work_gross: 0.0,
+            cyc_work_pump: 0.0,
             cyc_fric: 0.0,
             cyc_fuel: 0.0,
             cyc_supplied: 0.0,
             cyc_pmax: (0.0, 0.0),
+            cyc_ca10: None,
             cyc_ca50: None,
+            cyc_ca90: None,
+            cyc_q_trace: Vec::new(),
+            cyc_dp_dtheta_max: 0.0,
+            cyc_p_prev: None,
             cycles: 0,
         }
     }
@@ -299,6 +318,10 @@ impl RotaryChamber {
 #[derive(Clone, Debug)]
 pub struct RotaryStats {
     pub imep: f64,
+    /// Gross (high-pressure compression + expansion loop) IMEP [Pa]
+    pub imep_gross: f64,
+    /// Pumping (gas-exchange loop) IMEP [Pa]
+    pub imep_pump: f64,
     pub fmep: f64,
     pub bmep: f64,
     pub work: f64,
@@ -307,7 +330,13 @@ pub struct RotaryStats {
     pub fuel_supplied: f64,
     pub pmax: f64,
     pub pmax_deg: f64,
+    pub ca10: f64,
     pub ca50: f64,
+    pub ca90: f64,
+    /// Burn duration `CA90 - CA10` [deg e-shaft]
+    pub burn_dur: f64,
+    /// Peak pressure rise rate `max(dp/dtheta)` [bar/deg]
+    pub dp_dtheta_max: f64,
     pub period_s: f64,
 }
 

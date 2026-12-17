@@ -12,9 +12,11 @@
 //!   (with $5/6$ shear correction factor), effective laminate engineering moduli
 //!   $(E_x, E_y, G_{xy}, \nu_{xy})$, and ply-by-ply top/bottom material-axis stress/strain recovery.
 //! * **Composite Failure Envelopes & First-Ply Failure** ([`evaluate_ply_failure`],
-//!   [`first_ply_failure`]) — Tsai–Wu (with exact quadratic strength ratio / reserve factor),
-//!   Hashin 2D (4 distinct fiber/matrix tension/compression modes), Puck 2D (FF + IFF Modes A/B/C
-//!   with fracture-plane angle), Maximum Stress, and Maximum Strain.
+//!   [`first_ply_failure`], [`evaluate_shell_frame_laminate`], [`evaluate_case_shell_laminate`]) —
+//!   Tsai–Wu (with exact quadratic strength ratio / reserve factor), Tsai–Hill, Hashin 2D (4 distinct
+//!   fiber/matrix tension/compression modes), Puck 2D (FF + IFF Modes A/B/C with fracture-plane angle),
+//!   Maximum Stress, and Maximum Strain, both standalone and directly from stored shell section
+//!   resultants `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]` on a [`crate::result::StressTensorFrame`].
 //!
 //! # Governing equations and sign conventions
 //!
@@ -31,6 +33,7 @@
 //!   Units: $N_x, N_y, N_{xy}$ [N/m]; $M_x, M_y, M_{xy}$ [N·m/m = N]; $\varepsilon^0$ [-]; $\kappa$ [1/m];
 //!   $A_{ij}, A_{s,ij}$ [N/m]; $B_{ij}$ [N]; $D_{ij}$ [N·m]; stresses [Pa].
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Optional elastoplastic shell layer formulation (maps to Chrono `ChPlasticityReissner` /
@@ -750,6 +753,18 @@ pub struct TsaiWuResult {
     pub failed: bool,
 }
 
+/// Tsai–Hill 2D plane-stress interactive failure evaluation (sign-selected strengths $X, Y$).
+///
+/// $$\text{FI}_{\text{TH}} = \left(\frac{\sigma_1}{X}\right)^2 - \frac{\sigma_1\sigma_2}{X^2} + \left(\frac{\sigma_2}{Y}\right)^2 + \left(\frac{\tau_{12}}{S_{12}}\right)^2, \qquad R_{\text{TH}} = \frac{1}{\sqrt{\text{FI}_{\text{TH}}}}$$
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TsaiHillResult {
+    /// Tsai–Hill failure index ($\ge 1$ indicates failure).
+    pub fi: f64,
+    /// Reserve factor / strength ratio $1 / \sqrt{\text{FI}_{\text{TH}}}$ ($\le 1$ indicates failure).
+    pub reserve_factor: f64,
+    pub failed: bool,
+}
+
 /// Hashin 2D (1980) 4-mode failure evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HashinResult {
@@ -840,10 +855,11 @@ pub struct MaxStrainResult {
     pub failed: bool,
 }
 
-/// Combined ply failure report across all five composite failure criteria.
+/// Combined ply failure report across all six composite failure criteria.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlyFailureReport {
     pub tsai_wu: TsaiWuResult,
+    pub tsai_hill: TsaiHillResult,
     pub hashin: HashinResult,
     pub puck: PuckResult,
     pub max_stress: MaxStressResult,
@@ -892,6 +908,16 @@ pub fn evaluate_ply_failure_with_puck(
         strength_ratio: tw_sr,
         inverse_reserve_factor: if tw_sr.is_finite() && tw_sr > 0.0 { 1.0 / tw_sr } else { 0.0 },
         failed: tw_fi >= 1.0,
+    };
+
+    // 1b. Tsai-Hill (sign-selected strengths X, Y)
+    let x_th = if s1 >= 0.0 { xt } else { xc };
+    let y_th = if s2 >= 0.0 { yt } else { yc };
+    let th_fi = (s1 / x_th).powi(2) - (s1 * s2) / (x_th * x_th) + (s2 / y_th).powi(2) + (t12 / s12).powi(2);
+    let tsai_hill = TsaiHillResult {
+        fi: th_fi,
+        reserve_factor: if th_fi > 1e-30 { 1.0 / th_fi.sqrt() } else { f64::INFINITY },
+        failed: th_fi >= 1.0,
     };
 
     // 2. Hashin 2D (1980)
@@ -994,17 +1020,40 @@ pub fn evaluate_ply_failure_with_puck(
         failed: me_max >= 1.0,
     };
 
-    PlyFailureReport { tsai_wu, hashin, puck, max_stress, max_strain }
+    PlyFailureReport { tsai_wu, tsai_hill, hashin, puck, max_stress, max_strain }
 }
 
 /// Failure criterion selector for First-Ply Failure (FPF) load-factor computation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailureCriterion {
     TsaiWu,
+    TsaiHill,
     Hashin,
     Puck,
     MaxStress,
     MaxStrain,
+}
+
+fn criterion_fi_rf_mode(rep: &PlyFailureReport, criterion: FailureCriterion) -> (f64, f64, String) {
+    match criterion {
+        FailureCriterion::TsaiWu => (rep.tsai_wu.fi, rep.tsai_wu.strength_ratio, "Tsai-Wu".into()),
+        FailureCriterion::TsaiHill => (rep.tsai_hill.fi, rep.tsai_hill.reserve_factor, "Tsai-Hill".into()),
+        FailureCriterion::Hashin => (
+            rep.hashin.max_fi,
+            rep.hashin.reserve_factor,
+            format!("Hashin {}", rep.hashin.dominant_mode()),
+        ),
+        FailureCriterion::Puck => {
+            let m = if rep.puck.fiber_failure >= rep.puck.iff_exposure {
+                "Puck FF".to_string()
+            } else {
+                format!("Puck IFF {:?}", rep.puck.iff_mode)
+            };
+            (rep.puck.max_exposure, rep.puck.reserve_factor, m)
+        }
+        FailureCriterion::MaxStress => (rep.max_stress.max_fi, rep.max_stress.reserve_factor, "Max Stress".into()),
+        FailureCriterion::MaxStrain => (rep.max_strain.max_fi, rep.max_strain.reserve_factor, "Max Strain".into()),
+    }
 }
 
 /// First-Ply Failure (FPF) summary across all plies (both top and bottom surfaces).
@@ -1040,29 +1089,12 @@ pub fn first_ply_failure(
     let mut crit_mode = String::from("None");
     let mut ply_reports = Vec::with_capacity(resp.plies.len());
 
-    let extract_rf_mode = |rep: &PlyFailureReport| -> (f64, String) {
-        match criterion {
-            FailureCriterion::TsaiWu => (rep.tsai_wu.strength_ratio, "Tsai-Wu".into()),
-            FailureCriterion::Hashin => (rep.hashin.reserve_factor, format!("Hashin {}", rep.hashin.dominant_mode())),
-            FailureCriterion::Puck => {
-                let m = if rep.puck.fiber_failure >= rep.puck.iff_exposure {
-                    "Puck FF".to_string()
-                } else {
-                    format!("Puck IFF {:?}", rep.puck.iff_mode)
-                };
-                (rep.puck.reserve_factor, m)
-            }
-            FailureCriterion::MaxStress => (rep.max_stress.reserve_factor, "Max Stress".into()),
-            FailureCriterion::MaxStrain => (rep.max_strain.reserve_factor, "Max Strain".into()),
-        }
-    };
-
     for (ps, rp) in resp.plies.iter().zip(&abd.plies) {
         let rep_bot = evaluate_ply_failure(ps.bottom.stress_12, ps.bottom.strain_12, &rp.material);
         let rep_top = evaluate_ply_failure(ps.top.stress_12, ps.top.strain_12, &rp.material);
 
         for (st, rep) in [(&ps.bottom, &rep_bot), (&ps.top, &rep_top)] {
-            let (rf, mode) = extract_rf_mode(rep);
+            let (_, rf, mode) = criterion_fi_rf_mode(rep, criterion);
             if rf < best_rf {
                 best_rf = rf;
                 crit_ply = ps.ply_index;
@@ -1081,6 +1113,288 @@ pub fn first_ply_failure(
         mode: crit_mode,
         ply_reports,
     })
+}
+
+// --------------------------------------------------------------------------- Shell Section Resultants -> Ply Stress & Failure Evaluation
+
+/// Per-ply stress and failure evaluation for one shell element.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellPlyEval {
+    /// 0-based ply index (bottom to top).
+    pub ply_index: usize,
+    /// Ply fiber orientation angle [deg].
+    pub angle_deg: f64,
+    /// Material-axis stress `[\sigma_1, \sigma_2, \tau_{12}]` [Pa] at the bottom of the ply.
+    pub bottom_stress_12: [f64; 3],
+    /// Material-axis stress `[\sigma_1, \sigma_2, \tau_{12}]` [Pa] at the top of the ply.
+    pub top_stress_12: [f64; 3],
+    /// Maximum failure index across bottom and top stations of this ply for the selected criterion.
+    pub max_fi: f64,
+    /// Minimum reserve factor across bottom and top stations of this ply for the selected criterion.
+    pub reserve_factor: f64,
+    pub failed: bool,
+}
+
+/// Complete CLT ply-by-ply evaluation for one shell element given its section resultants
+/// `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellElementLaminateEval {
+    pub elem_index: u32,
+    /// Membrane force resultants `[Nxx, Nyy, Nxy]` [N/m].
+    pub n_force: [f64; 3],
+    /// Bending / twisting moment resultants `[Mxx, Myy, Mxy]` [N·m/m].
+    pub m_moment: [f64; 3],
+    /// Transverse shear force resultants `[Qx, Qy]` [N/m].
+    pub q_shear: [f64; 2],
+    /// Maximum failure index across all plies in this element.
+    pub max_fi: f64,
+    /// Minimum reserve factor (load factor to first-ply failure) across all plies in this element.
+    pub reserve_factor: f64,
+    /// 0-based index of the governing critical ply.
+    pub critical_ply: usize,
+    /// Through-thickness coordinate $z$ [m] of the critical station.
+    pub critical_z: f64,
+    /// Governing failure mode description.
+    pub critical_mode: String,
+    /// Material-axis stress `[\sigma_1, \sigma_2, \tau_{12}]` [Pa] at the critical ply station.
+    pub critical_stress_12: [f64; 3],
+    pub failed: bool,
+    pub plies: Vec<ShellPlyEval>,
+}
+
+/// Part-wide composite laminate failure summary evaluated from stored shell section resultants
+/// (`StressTensorFrame::shell_resultants`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellLaminateFailureResult {
+    pub part: String,
+    pub t: f64,
+    pub criterion: FailureCriterion,
+    pub elem_count: usize,
+    pub ply_count: usize,
+    /// Peak failure index across all shell elements and plies.
+    pub max_fi: f64,
+    /// Minimum reserve factor across all shell elements and plies (`< 1.0` indicates ply failure).
+    pub min_reserve_factor: f64,
+    /// Index of the critical shell element.
+    pub critical_elem: u32,
+    /// 0-based index of the critical ply within `critical_elem`.
+    pub critical_ply: usize,
+    /// Through-thickness $z$-coordinate [m] of the critical ply station.
+    pub critical_z: f64,
+    /// Dominant failure mode at the critical element/ply.
+    pub critical_mode: String,
+    /// Material-axis stress `[\sigma_1, \sigma_2, \tau_{12}]` [Pa] at the critical ply station.
+    pub critical_stress_12: [f64; 3],
+    /// Number of shell elements exceeding the criterion (`max_fi >= 1.0`).
+    pub failed_elem_count: usize,
+    /// Per-element maximum failure index (length == `elem_count`).
+    pub elem_max_fi: Vec<f64>,
+    /// Per-element minimum reserve factor (length == `elem_count`).
+    pub elem_reserve_factor: Vec<f64>,
+    /// Full ply-by-ply breakdown at the critical element.
+    pub critical_element_eval: ShellElementLaminateEval,
+    /// Optional per-element ply breakdowns (populated when `store_all_elements == true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<ShellElementLaminateEval>,
+}
+
+/// Evaluates ply-by-ply material-axis stresses `[\sigma_1, \sigma_2, \tau_{12}]`, failure index,
+/// and reserve factor for a single shell element from its stored section resultants
+/// `resultant = [Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]` using the precomputed [`AbdMatrix`]
+/// compliance inverse.
+pub fn evaluate_shell_resultant(
+    abd: &AbdMatrix,
+    resultant: [f32; 8],
+    elem_index: u32,
+    criterion: FailureCriterion,
+) -> ShellElementLaminateEval {
+    let n_force = [resultant[0] as f64, resultant[1] as f64, resultant[2] as f64];
+    let m_moment = [resultant[3] as f64, resultant[4] as f64, resultant[5] as f64];
+    let q_shear = [resultant[6] as f64, resultant[7] as f64];
+    let rhs = [n_force[0], n_force[1], n_force[2], m_moment[0], m_moment[1], m_moment[2]];
+
+    // [eps0; kappa] = compliance * [N; M]
+    let mut sol = [0.0f64; 6];
+    for row in 0..6 {
+        let mut s = 0.0;
+        for col in 0..6 {
+            s += abd.compliance[row][col] * rhs[col];
+        }
+        sol[row] = s;
+    }
+    let eps0 = [sol[0], sol[1], sol[2]];
+    let kappa = [sol[3], sol[4], sol[5]];
+
+    let mut plies = Vec::with_capacity(abd.plies.len());
+    let mut elem_max_fi = f64::NEG_INFINITY;
+    let mut elem_min_rf = f64::INFINITY;
+    let mut crit_ply = 0usize;
+    let mut crit_z = 0.0f64;
+    let mut crit_mode = String::from("None");
+    let mut crit_stress_12 = [0.0f64; 3];
+
+    for ply in &abd.plies {
+        let t_eps = strain_transform_matrix(ply.angle_deg);
+        let eval_z = |z: f64| -> ([f64; 3], [f64; 3], PlyFailureReport) {
+            let eps_xy = [eps0[0] + z * kappa[0], eps0[1] + z * kappa[1], eps0[2] + z * kappa[2]];
+            let eps_12 = mat3_vec(&t_eps, eps_xy);
+            let sig_12 = mat3_vec(&ply.q_local, eps_12);
+            let rep = evaluate_ply_failure(sig_12, eps_12, &ply.material);
+            (sig_12, eps_12, rep)
+        };
+
+        let (bot_s12, _, rep_bot) = eval_z(ply.z_bot);
+        let (top_s12, _, rep_top) = eval_z(ply.z_top);
+        let (fi_bot, rf_bot, mode_bot) = criterion_fi_rf_mode(&rep_bot, criterion);
+        let (fi_top, rf_top, mode_top) = criterion_fi_rf_mode(&rep_top, criterion);
+
+        let ply_fi = fi_bot.max(fi_top);
+        let ply_rf = rf_bot.min(rf_top);
+
+        for (z, s12, fi, rf, mode) in [
+            (ply.z_bot, bot_s12, fi_bot, rf_bot, mode_bot),
+            (ply.z_top, top_s12, fi_top, rf_top, mode_top),
+        ] {
+            let more_critical = rf < elem_min_rf || ((rf - elem_min_rf).abs() <= 1e-15 && fi > elem_max_fi);
+            if more_critical {
+                elem_min_rf = rf;
+                crit_ply = ply.index;
+                crit_z = z;
+                crit_mode = mode;
+                crit_stress_12 = s12;
+            }
+            if fi > elem_max_fi {
+                elem_max_fi = fi;
+            }
+        }
+
+        plies.push(ShellPlyEval {
+            ply_index: ply.index,
+            angle_deg: ply.angle_deg,
+            bottom_stress_12: bot_s12,
+            top_stress_12: top_s12,
+            max_fi: ply_fi,
+            reserve_factor: ply_rf,
+            failed: ply_fi >= 1.0,
+        });
+    }
+
+    if elem_max_fi == f64::NEG_INFINITY {
+        elem_max_fi = 0.0;
+    }
+
+    ShellElementLaminateEval {
+        elem_index,
+        n_force,
+        m_moment,
+        q_shear,
+        max_fi: elem_max_fi,
+        reserve_factor: elem_min_rf,
+        critical_ply: crit_ply,
+        critical_z: crit_z,
+        critical_mode: crit_mode,
+        critical_stress_12: crit_stress_12,
+        failed: elem_max_fi >= 1.0,
+        plies,
+    }
+}
+
+/// Evaluates ply-by-ply composite stresses and failure indices across all shell elements stored in
+/// `frame.shell_resultants` (`[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]`).
+///
+/// Uses Rayon parallelism automatically when the shell mesh has at least `1024` elements.
+pub fn evaluate_shell_frame_laminate(
+    frame: &crate::result::StressTensorFrame,
+    layup: &LaminateLayup,
+    criterion: FailureCriterion,
+    store_all_elements: bool,
+) -> Result<ShellLaminateFailureResult, String> {
+    if frame.shell_resultants.is_empty() {
+        return Err(format!(
+            "stress tensor frame for part '{}' contains no shell_resultants [Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]",
+            frame.part
+        ));
+    }
+    let abd = compute_abd(layup)?;
+    let n_elems = frame.shell_resultants.len();
+
+    let evals: Vec<ShellElementLaminateEval> = if n_elems >= 1024 {
+        frame
+            .shell_resultants
+            .par_iter()
+            .enumerate()
+            .map(|(ei, &sr)| evaluate_shell_resultant(&abd, sr, ei as u32, criterion))
+            .collect()
+    } else {
+        frame
+            .shell_resultants
+            .iter()
+            .enumerate()
+            .map(|(ei, &sr)| evaluate_shell_resultant(&abd, sr, ei as u32, criterion))
+            .collect()
+    };
+
+    let mut max_fi = f64::NEG_INFINITY;
+    let mut min_rf = f64::INFINITY;
+    let mut crit_idx = 0usize;
+    let mut failed_elem_count = 0usize;
+    let mut elem_max_fi = Vec::with_capacity(n_elems);
+    let mut elem_reserve_factor = Vec::with_capacity(n_elems);
+
+    for (i, ev) in evals.iter().enumerate() {
+        elem_max_fi.push(ev.max_fi);
+        elem_reserve_factor.push(ev.reserve_factor);
+        if ev.failed {
+            failed_elem_count += 1;
+        }
+        let more_critical = ev.reserve_factor < min_rf
+            || ((ev.reserve_factor - min_rf).abs() <= 1e-15 && ev.max_fi > max_fi);
+        if more_critical {
+            min_rf = ev.reserve_factor;
+            crit_idx = i;
+        }
+        if ev.max_fi > max_fi {
+            max_fi = ev.max_fi;
+        }
+    }
+
+    let crit = evals[crit_idx].clone();
+    let elements = if store_all_elements { evals } else { Vec::new() };
+
+    Ok(ShellLaminateFailureResult {
+        part: frame.part.clone(),
+        t: frame.t,
+        criterion,
+        elem_count: n_elems,
+        ply_count: abd.plies.len(),
+        max_fi: if max_fi == f64::NEG_INFINITY { 0.0 } else { max_fi },
+        min_reserve_factor: min_rf,
+        critical_elem: crit.elem_index,
+        critical_ply: crit.critical_ply,
+        critical_z: crit.critical_z,
+        critical_mode: crit.critical_mode.clone(),
+        critical_stress_12: crit.critical_stress_12,
+        failed_elem_count,
+        elem_max_fi,
+        elem_reserve_factor,
+        critical_element_eval: crit,
+        elements,
+    })
+}
+
+/// Evaluates ply-by-ply composite stresses and failure indices directly from a stored
+/// [`crate::run::CaseResult`]'s shell section resultants (selected by `part` and optional `frame`
+/// index, defaulting to the last stored frame).
+pub fn evaluate_case_shell_laminate(
+    res: &crate::run::CaseResult,
+    part: Option<&str>,
+    frame: Option<usize>,
+    layup: &LaminateLayup,
+    criterion: FailureCriterion,
+    store_all_elements: bool,
+) -> Result<ShellLaminateFailureResult, String> {
+    let stf = crate::post::select_stress_tensor_frame(res, part, frame)?;
+    evaluate_shell_frame_laminate(stf, layup, criterion, store_all_elements)
 }
 
 // --------------------------------------------------------------------------- unit tests
@@ -1240,5 +1554,69 @@ mod tests {
         assert!((fpf1.load_factor - 2.0 * fpf2.load_factor).abs() / fpf1.load_factor < 1e-10);
         // 90-degree ply fails first in matrix tension under uniaxial Nx
         assert!(fpf1.critical_ply == 1 || fpf1.critical_ply == 2);
+    }
+
+    #[test]
+    fn shell_resultants_ply_stresses_and_tsai_wu_match_exact_clt() {
+        use crate::result::StressTensorFrame;
+
+        // Symmetric cross-ply [0/90]s CFRP laminate (4 plies, 0.25 mm each, total h = 1.0 mm)
+        let mat = PlyMaterial::carbon_epoxy_as4_3501_6();
+        let layup = parse_stackup_notation("[0/90]s", 0.25e-3, &mat).unwrap();
+        let abd = compute_abd(&layup).unwrap();
+
+        // Two shell elements:
+        //   Elem 0: mild uniaxial tension Nx = 100 kN/m
+        //   Elem 1: stronger combined tension + bending Nx = 200 kN/m, Mx = 25 N*m/m
+        let sr0 = [100_000.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sr1 = [200_000.0f32, 0.0, 0.0, 25.0, 0.0, 0.0, 500.0, 0.0];
+        let frame = StressTensorFrame {
+            part: "CompositePanel".into(),
+            t: 0.5,
+            tensors: vec![[0.0; 6]; 2],
+            shell_resultants: vec![sr0, sr1],
+            ..Default::default()
+        };
+
+        // Closed-form CLT reference on Elem 1
+        let ref_clt = solve_clt(&abd, [200_000.0, 0.0, 0.0], [25.0, 0.0, 0.0]).unwrap();
+        let ref_fpf = first_ply_failure(&ref_clt, &abd, FailureCriterion::TsaiWu).unwrap();
+
+        let eval = evaluate_shell_frame_laminate(&frame, &layup, FailureCriterion::TsaiWu, true).unwrap();
+        assert_eq!(eval.elem_count, 2);
+        assert_eq!(eval.ply_count, 4);
+        assert_eq!(eval.critical_elem, 1);
+        assert_eq!(eval.critical_ply, ref_fpf.critical_ply);
+        assert!((eval.min_reserve_factor - ref_fpf.load_factor).abs() / ref_fpf.load_factor < 1e-6);
+
+        // Verify every ply's bottom and top [sigma_1, sigma_2, tau_12] and Tsai-Wu FI against exact CLT
+        let e1 = &eval.elements[1];
+        let mut expected_max_fi = 0.0f64;
+        for (p_got, (p_ref, (rep_bot, rep_top))) in
+            e1.plies.iter().zip(ref_clt.plies.iter().zip(&ref_fpf.ply_reports))
+        {
+            for c in 0..3 {
+                assert!(
+                    (p_got.bottom_stress_12[c] - p_ref.bottom.stress_12[c]).abs()
+                        <= 1e-4 * p_ref.bottom.stress_12[c].abs().max(1.0)
+                );
+                assert!(
+                    (p_got.top_stress_12[c] - p_ref.top.stress_12[c]).abs()
+                        <= 1e-4 * p_ref.top.stress_12[c].abs().max(1.0)
+                );
+            }
+            let ref_fi = rep_bot.tsai_wu.fi.max(rep_top.tsai_wu.fi);
+            expected_max_fi = expected_max_fi.max(ref_fi);
+            assert!((p_got.max_fi - ref_fi).abs() < 1e-6);
+        }
+        assert!((eval.max_fi - expected_max_fi).abs() < 1e-6);
+
+        // Verify Tsai-Hill exact uniaxial and biaxial formula
+        let th_uniax = evaluate_ply_failure([mat.xt, 0.0, 0.0], [mat.xt / mat.e1, 0.0, 0.0], &mat).tsai_hill;
+        assert!((th_uniax.fi - 1.0).abs() < 1e-12);
+        assert!((th_uniax.reserve_factor - 1.0).abs() < 1e-12);
+        let th_eval = evaluate_shell_frame_laminate(&frame, &layup, FailureCriterion::TsaiHill, false).unwrap();
+        assert_eq!(th_eval.critical_elem, 1);
+        assert!(th_eval.max_fi > 0.0 && th_eval.min_reserve_factor.is_finite());
     }
 }

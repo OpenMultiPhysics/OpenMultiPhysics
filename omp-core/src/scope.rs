@@ -121,6 +121,8 @@ impl RunScope {
             StudyKind::DcSweep => self.circuit,
             // critical load factors of the Chrono system's loads
             StudyKind::Buckling => self.mech,
+            // base-excited PSD random vibration of the Chrono system
+            StudyKind::RandomVibration => self.mech,
         }
     }
 
@@ -135,7 +137,7 @@ impl RunScope {
             StudyKind::Frequency => self.mech || self.circuit || self.magnetic || self.gas || self.wbm,
             // acoustic analyses run over the sweep after a static / modal study
             StudyKind::Static | StudyKind::Modal => self.wbm,
-            StudyKind::Transient | StudyKind::DcSweep | StudyKind::Buckling => false,
+            StudyKind::Transient | StudyKind::DcSweep | StudyKind::Buckling | StudyKind::RandomVibration => false,
         }
     }
 }

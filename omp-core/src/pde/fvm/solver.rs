@@ -135,7 +135,7 @@ pub struct Settings {
     /// gradient scheme of all fields except the pressure-gradient force
     pub grad: GradScheme,
     /// gradient scheme of the pressure-gradient force in the momentum predictor and corrector
-    /// (Gauss: conservative, Σ ∇p V equals the boundary pressure force on any mesh)
+    /// (LeastSquares: accurate on skewed/triangular meshes; Gauss: conservative sum over cells)
     pub grad_p: GradScheme,
     pub alpha_u: f64,
     pub alpha_p: f64,
@@ -160,6 +160,8 @@ pub struct Settings {
     pub boussinesq: Option<Boussinesq>,
     /// volumetric heat source of the energy equation (set by [`Radiation`] when radiation is coupled)
     pub heat_source: Option<HeatSource>,
+    /// continuity volume dilatation ∇·u = ṁ(1/ρ_v − 1/ρ_l) [1/s] per cell (two-way cavitation)
+    pub continuity_dil: Option<Vec<f64>>,
     pub u_ctrl: SolverControl,
     pub p_ctrl: SolverControl,
     pub s_ctrl: SolverControl,
@@ -199,6 +201,7 @@ impl Default for Settings {
             prt: 0.85,
             boussinesq: None,
             heat_source: None,
+            continuity_dil: None,
             u_ctrl: SolverControl { tol: 1e-14, rel_tol: 0.1, max_iter: 200 },
             p_ctrl: SolverControl { tol: 1e-14, rel_tol: 0.02, max_iter: 1000 },
             s_ctrl: SolverControl { tol: 1e-14, rel_tol: 0.1, max_iter: 200 },
@@ -352,6 +355,9 @@ pub(super) struct Aux {
     pub(super) sym_face: Vec<bool>,
     /// cell → its wall boundary faces
     pub(super) wall_faces_of: Vec<Vec<usize>>,
+    /// CSR incident-face adjacency per cell: `(face_idx << 1) | is_neighbour`, for O(deg(p)) local gradients
+    pub(super) cell_face_ptr: Vec<usize>,
+    pub(super) cell_face_enc: Vec<u32>,
     pub(super) has_outlet: bool,
     pub(super) ubc: [Vec<Bc>; 3],
     pub(super) pbc: Vec<Bc>,
@@ -500,6 +506,8 @@ pub struct FlowSolver {
     pub last_p_stats: SolveStats,
     /// discrete-ordinates radiation coupled to the energy equation (None: no radiation)
     pub radiation: Option<Radiation>,
+    /// two-way homogeneous mixture cavitation model and reference absolute pressure [Pa]
+    pub cavitation: Option<(super::cavitation::MixtureCavitation, f64)>,
     scratch: SolverScratch,
 }
 
@@ -542,6 +550,32 @@ impl FlowSolver {
                 wall_faces_of[mesh.owner[ni + i]].push(ni + i);
             }
         }
+        let nf = mesh.n_faces();
+        let mut deg = vec![0usize; nc];
+        for fi in 0..nf {
+            deg[mesh.owner[fi]] += 1;
+            if fi < ni {
+                deg[mesh.neighbour[fi]] += 1;
+            }
+        }
+        let mut cell_face_ptr = vec![0usize; nc + 1];
+        for c in 0..nc {
+            cell_face_ptr[c + 1] = cell_face_ptr[c] + deg[c];
+        }
+        let mut cell_face_enc = vec![0u32; cell_face_ptr[nc]];
+        let mut cur = cell_face_ptr[..nc].to_vec();
+        for fi in 0..nf {
+            let p = mesh.owner[fi];
+            let pos = cur[p];
+            cur[p] = pos + 1;
+            cell_face_enc[pos] = (fi as u32) << 1;
+            if fi < ni {
+                let n = mesh.neighbour[fi];
+                let pos_n = cur[n];
+                cur[n] = pos_n + 1;
+                cell_face_enc[pos_n] = ((fi as u32) << 1) | 1;
+            }
+        }
         let has_outlet = bc.iter().any(|b| matches!(b, PatchBc::Outlet { .. }));
         let f = Fields {
             u: [vec![init.u[0]; nc], vec![init.u[1]; nc], vec![if mesh.dim == 3 { init.u[2] } else { 0.0 }; nc]],
@@ -564,6 +598,8 @@ impl FlowSolver {
             face_patch,
             sym_face,
             wall_faces_of,
+            cell_face_ptr,
+            cell_face_enc,
             has_outlet,
             ubc: [vec![Bc::Gradient(0.0); nb], vec![Bc::Gradient(0.0); nb], vec![Bc::Gradient(0.0); nb]],
             pbc: vec![Bc::Gradient(0.0); nb],
@@ -594,6 +630,7 @@ impl FlowSolver {
             a_solver: Box::new(PBiCgStab),
             last_p_stats: SolveStats::default(),
             radiation: None,
+            cavitation: None,
             scratch,
         };
         // initial fluxes: interpolated initial velocity, boundary fluxes from the BCs
@@ -623,6 +660,11 @@ impl FlowSolver {
     /// One SIMPLE / SIMPLEC iteration of the steady equations; `final_pass` solves the pressure
     /// equation to `p_final_ctrl`.
     pub fn steady_iteration(&mut self, final_pass: bool) -> Residuals {
+        if self.cavitation.is_some() {
+            let max_phi = self.f.phi.iter().fold(0.0f64, |a, &v| a.max(v.abs())).max(1e-12);
+            let min_v = self.mesh.cell_volume.iter().fold(f64::INFINITY, |a, &v| a.min(v)).max(1e-12);
+            self.update_cavitation((min_v / max_phi).clamp(1e-5, 0.05));
+        }
         let FlowSolver { mesh, set, bc, f, aux, p_solver, a_solver, scratch, .. } = &mut *self;
         let mut res = Residuals::default();
         update_bcs(mesh, set, bc, f, aux);
@@ -810,9 +852,38 @@ impl FlowSolver {
         self.radiation.as_ref().and_then(|r| r.last.as_ref()).map(|r| r.g.as_slice())
     }
 
+    /// Attaches two-way cavitation mixture transport with reference absolute pressure `p_ref` [Pa].
+    pub fn enable_cavitation(&mut self, cav: super::cavitation::MixtureCavitation, p_ref: f64) {
+        self.cavitation = Some((cav, p_ref));
+    }
+
+    /// Advances the coupled cavitation vapour fraction over `dt` [s] and populates `set.continuity_dil`.
+    fn update_cavitation(&mut self, dt: f64) {
+        let Some((mut cav, p_ref)) = self.cavitation.take() else {
+            return;
+        };
+        if self.f.p.iter().any(|v| !v.is_finite()) || self.f.phi.iter().any(|v| !v.is_finite()) {
+            self.cavitation = Some((cav, p_ref));
+            return;
+        }
+        let ni = self.mesh.n_internal;
+        let nb = self.mesh.n_boundary();
+        let p_abs: Vec<f64> = self.f.p.iter().map(|v| v * self.set.rho + p_ref).collect();
+        let bc: Vec<Bc> = (0..nb)
+            .map(|i| if self.f.phi[ni + i] < 0.0 { Bc::Value(0.0) } else { Bc::Gradient(0.0) })
+            .collect();
+        if cav.step(&self.mesh, &self.f.phi, &p_abs, &bc, dt.max(1e-12)).is_ok() {
+            self.set.continuity_dil = Some(cav.continuity_source(&p_abs));
+        } else {
+            self.set.continuity_dil = None;
+        }
+        self.cavitation = Some((cav, p_ref));
+    }
+
     /// One time step `dt` [s] with PISO (PIMPLE when `n_outer` > 1).
     pub fn step(&mut self, dt: f64) -> Residuals {
         let rad_ok = self.update_radiation();
+        self.update_cavitation(dt);
         let set = &self.set;
         let keep_gamma =
             set.turbulent() && set.turbulence != Turbulence::ReynoldsStress && set.turb.transition == Transition::Gamma;
@@ -1004,6 +1075,11 @@ impl FlowSolver {
     }
 
     /// Wall shear stress on boundary face `f` [Pa]: force per area the fluid exerts on the wall.
+    ///
+    /// Consistent with the over-relaxed boundary diffusion flux of [`ops::add_transport`]:
+    /// `τ_w = ρ (ν + ν_t,w) P_t((u_P − u_w)/d_n − ((∇u)_P · T_f)/|S_f|)`, where
+    /// `T_f = S_f − (|S_f|/d_n) d` is the purely tangential non-orthogonal vector and `P_t`
+    /// projects onto the wall tangent plane.
     pub fn wall_shear(&self, f: usize) -> V3 {
         let ni = self.mesh.n_internal;
         let i = f - ni;
@@ -1012,8 +1088,37 @@ impl FlowSolver {
         let n = self.mesh.normal(f);
         let uw = [0, 1, 2].map(|c| self.aux.ubc[c][i].value(self.f.u[c][p], 0.0));
         let du = sub([self.f.u[0][p], self.f.u[1][p], self.f.u[2][p]], uw);
-        let dut = sub(du, scale(n, dot(du, n)));
-        scale(dut, self.set.rho * nu / self.mesh.wall_normal_distance(f))
+        let dn = self.mesh.wall_normal_distance(f);
+        let tv = self.mesh.tvec[f];
+        let mut grad_n = scale(du, 1.0 / dn);
+        if dot(tv, tv) > 0.0 {
+            let area = self.mesh.mag_sf[f].max(1e-300);
+            let mut gu_tv = [0.0; 3];
+            for c in 0..self.mesh.dim {
+                let uc = &self.f.u[c];
+                let mut g = [0.0; 3];
+                for pos in self.aux.cell_face_ptr[p]..self.aux.cell_face_ptr[p + 1] {
+                    let enc = self.aux.cell_face_enc[pos];
+                    let fi = (enc >> 1) as usize;
+                    let is_nei = (enc & 1) != 0;
+                    if fi < ni {
+                        let dphi = uc[self.mesh.neighbour[fi]] - uc[self.mesh.owner[fi]];
+                        let coeff = if is_nei { self.mesh.lsq_nei[fi] } else { self.mesh.lsq_own[fi] };
+                        g = add(g, scale(coeff, dphi));
+                    } else {
+                        let bv = self.aux.ubc[c][fi - ni].value(uc[p], self.mesh.wall_normal_distance(fi));
+                        g = add(g, scale(self.mesh.lsq_own[fi], bv - uc[p]));
+                    }
+                }
+                if self.mesh.dim == 2 {
+                    g[2] = 0.0;
+                }
+                gu_tv[c] = dot(g, tv) / area;
+            }
+            grad_n = sub(grad_n, gu_tv);
+        }
+        let grad_t = sub(grad_n, scale(n, dot(grad_n, n)));
+        scale(grad_t, self.set.rho * nu)
     }
 
     /// Heat flux from the wall into the fluid on boundary face `f` [W/m²].
@@ -1035,7 +1140,7 @@ impl FlowSolver {
         tau.sqrt() * self.mesh.wall_normal_distance(f) / self.set.nu()
     }
 
-    /// Net volume flux out of every cell [m³/s].
+    /// Net volume flux imbalance out of every cell minus cavitation dilatation source [m³/s].
     pub fn cell_continuity(&self) -> Vec<f64> {
         let m = &self.mesh;
         let mut d = vec![0.0; m.n_cells()];
@@ -1043,6 +1148,11 @@ impl FlowSolver {
             d[m.owner[f]] += self.f.phi[f];
             if f < m.n_internal {
                 d[m.neighbour[f]] -= self.f.phi[f];
+            }
+        }
+        if let Some(dil) = self.set.continuity_dil.as_deref() {
+            for c in 0..d.len().min(dil.len()) {
+                d[c] -= dil[c] * m.cell_volume[c];
             }
         }
         d
@@ -1065,6 +1175,98 @@ impl FlowSolver {
     /// Speed |u| per cell [m/s].
     pub fn speed(&self) -> Vec<f64> {
         (0..self.mesh.n_cells()).map(|i| norm([self.f.u[0][i], self.f.u[1][i], self.f.u[2][i]])).collect()
+    }
+
+    /// Out-of-plane 2D vorticity `ω_z = ∂u_y/∂x − ∂u_x/∂y` per cell [1/s].
+    pub fn vorticity_z(&self) -> Vec<f64> {
+        let gu = self.gradient(0);
+        let gv = self.gradient(1);
+        (0..self.mesh.n_cells()).map(|i| gv[i][0] - gu[i][1]).collect()
+    }
+
+    /// Local fluid density `ρ` per cell [kg/m³].
+    ///
+    /// Returns the Boussinesq density `ρ_0 (1 − β (T − T_ref))` (floored at `0.1 ρ_0`) when
+    /// thermal buoyancy is enabled, and constant `ρ_0` otherwise.
+    pub fn cell_density(&self) -> Vec<f64> {
+        let nc = self.mesh.n_cells();
+        if self.set.energy
+            && let Some(bq) = self.set.boussinesq
+        {
+            (0..nc)
+                .map(|i| self.set.rho * (1.0 - bq.beta * (self.f.t[i] - bq.t_ref)).max(0.1))
+                .collect()
+        } else {
+            vec![self.set.rho; nc]
+        }
+    }
+
+    /// Diagnostic local Mach number `Ma = |u| / c` per cell [-].
+    ///
+    /// Uses ideal-gas speed of sound `c = sqrt(γ R T)` (`γ = 1.4`, `R = 287.058 J/(kg·K)`,
+    /// `T = T_cell` when energy is enabled or `293.15 K` otherwise) for gas-like densities
+    /// (`ρ ≤ 100 kg/m³`), and liquid acoustic speed `c = sqrt(K / ρ)` (`K = 2.15 GPa`) for
+    /// liquid-like densities (`ρ > 100 kg/m³`).
+    pub fn cell_mach(&self) -> Vec<f64> {
+        let nc = self.mesh.n_cells();
+        let rho = self.cell_density();
+        let is_liquid = self.set.rho > 100.0;
+        const GAMMA_R_AIR: f64 = 1.4 * 287.058;
+        const BULK_MOD_LIQ: f64 = 2.15e9;
+        (0..nc)
+            .map(|i| {
+                let speed = norm([self.f.u[0][i], self.f.u[1][i], self.f.u[2][i]]);
+                let c = if is_liquid {
+                    (BULK_MOD_LIQ / rho[i].max(1e-9)).sqrt()
+                } else {
+                    let temp = if self.set.energy && self.f.t[i] > 1.0 { self.f.t[i] } else { 293.15 };
+                    (GAMMA_R_AIR * temp).sqrt()
+                };
+                speed / c.max(1e-9)
+            })
+            .collect()
+    }
+
+    /// Cell-centred dimensionless wall distance `y⁺ = y_wall u_τ / ν` [-] on wall-adjacent cells
+    /// (zero on interior cells not touching any patch in `wall_patches`).
+    pub fn cell_y_plus(&self, wall_patches: &[usize]) -> Vec<f64> {
+        let mut yp = vec![0.0; self.mesh.n_cells()];
+        for &w in wall_patches {
+            for f in self.mesh.patches[w].faces() {
+                let p = self.mesh.owner[f];
+                let v = self.y_plus(f);
+                if v > yp[p] {
+                    yp[p] = v;
+                }
+            }
+        }
+        yp
+    }
+
+    /// Summary `(y⁺ min, area-weighted y⁺ mean, y⁺ max)` [-] across all faces of `wall_patches`.
+    /// Returns `(0.0, 0.0, 0.0)` when `wall_patches` has no faces.
+    pub fn wall_y_plus_stats(&self, wall_patches: &[usize]) -> (f64, f64, f64) {
+        let mut y_min = f64::INFINITY;
+        let mut y_max = 0.0_f64;
+        let mut num = 0.0_f64;
+        let mut area = 0.0_f64;
+        for &w in wall_patches {
+            for f in self.mesh.patches[w].faces() {
+                let v = self.y_plus(f);
+                if v.is_finite() {
+                    let a = self.mesh.mag_sf[f];
+                    y_min = y_min.min(v);
+                    y_max = y_max.max(v);
+                    num += v * a;
+                    area += a;
+                }
+            }
+        }
+        if area > 0.0 {
+            (y_min, num / area, y_max)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
     }
 }
 
@@ -1724,6 +1926,11 @@ fn pressure_correction(
                 ps.rhs_p[p] += g * pb + q;
             }
         }
+        if let Some(dil) = set.continuity_dil.as_deref() {
+            for c in 0..nc.min(dil.len()) {
+                ps.rhs_p[c] += dil[c] * mesh.cell_volume[c];
+            }
+        }
         if !aux.has_outlet {
             // reference pressure in cell 0 (p̂ = initial value there)
             ps.rhs_p[0] += ref_diag * ps.p_prev[0];
@@ -1778,6 +1985,11 @@ fn pressure_correction(
             ps.div[mesh.neighbour[fi]] -= f.phi[fi];
         }
         thr += f.phi[fi].abs();
+    }
+    if let Some(dil) = set.continuity_dil.as_deref() {
+        for c in 0..nc.min(dil.len()) {
+            ps.div[c] -= dil[c] * mesh.cell_volume[c];
+        }
     }
     let cont = ps.div.iter().map(|d| d.abs()).sum::<f64>() / thr.max(1e-300);
     // explicit pressure relaxation and momentum corrector
@@ -2079,4 +2291,64 @@ fn solve_energy(
     let (rn, rd) = residual_parts(a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &f.t);
     solver.solve(a, &mesh.owner[..ni], &mesh.neighbour, &b[0], &mut f.t, &set.s_ctrl);
     rn / rd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_vorticity_yplus_density_and_mach() {
+        // Uniform 2D periodic channel of height H = 0.1 m with linear shear u_x(y) = S * y (S = 20 1/s)
+        let h = 0.1;
+        let shear = 20.0;
+        let mesh = super::super::cases::channel(0.2, h, 4, 10, 1.0, true, false, 1.0).expect("channel mesh");
+        let walls: Vec<usize> = mesh.patches.iter().enumerate().filter(|(_, p)| p.name == "wall").map(|(i, _)| i).collect();
+        let bc: Vec<PatchBc> = mesh
+            .patches
+            .iter()
+            .map(|_| PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic })
+            .collect();
+        let mut set = Settings::default();
+        set.rho = 1.2;
+        set.mu = 1.8e-5;
+        let init = Init { u: [0.0; 3], p: 0.0, k: 1e-6, omega: 1.0, t: 300.0 };
+        let mut sv = FlowSolver::new(mesh, set, bc, init).expect("solver init");
+
+        // Impose linear velocity u_x = S * y, u_y = 0
+        for c in 0..sv.mesh.n_cells() {
+            let y = sv.mesh.cell_center[c][1];
+            sv.f.u[0][c] = shear * y;
+            sv.f.u[1][c] = 0.0;
+        }
+
+        // Vorticity omega_z = du_y/dx - du_x/dy = -S = -20 1/s in interior cells
+        let vort = sv.vorticity_z();
+        let mut checked_interior = 0usize;
+        for c in 0..sv.mesh.n_cells() {
+            let y = sv.mesh.cell_center[c][1];
+            if y > 0.25 * h && y < 0.75 * h {
+                assert!((vort[c] - (-shear)).abs() < 1e-9, "interior vorticity {} vs {}", vort[c], -shear);
+                checked_interior += 1;
+            }
+        }
+        assert!(checked_interior > 0);
+
+        // Density equals rho_0 when Boussinesq is off
+        let rho = sv.cell_density();
+        assert!(rho.iter().all(|&r| (r - 1.2).abs() < 1e-12));
+
+        // Mach matches |u| / sqrt(1.4 * 287.058 * 293.15)
+        let c_ref = (1.4 * 287.058 * 293.15_f64).sqrt();
+        let mach = sv.cell_mach();
+        let max_mach = mach.iter().copied().fold(0.0_f64, f64::max);
+        let max_u = sv.speed().iter().copied().fold(0.0_f64, f64::max);
+        assert!((max_mach - max_u / c_ref).abs() < 1e-12, "Mach {max_mach} vs {}", max_u / c_ref);
+
+        // Positive y+ on walls in shear flow
+        let (yp_min, yp_mean, yp_max) = sv.wall_y_plus_stats(&walls);
+        assert!(yp_min > 0.0 && yp_mean >= yp_min && yp_max >= yp_mean, "y+ ({yp_min}, {yp_mean}, {yp_max})");
+        let yp_cells = sv.cell_y_plus(&walls);
+        assert!(yp_cells.iter().copied().fold(0.0_f64, f64::max) > 0.0);
+    }
 }

@@ -1,4 +1,4 @@
-use super::coupling_math::{DomainAsyncEligibility, cfd_can_pipeline_async_rt, rotor_performance};
+use super::coupling_math::{DomainAsyncEligibility, cfd_async_pipeline_diagnostic, rotor_performance};
 use super::helpers::fmt;
 use super::{
     AsyncFlight, AsyncStepPending, CfdRt, Dom, HeatMode, RES_FLOOR, Src, T_STEP, compute_and_apply_cloud_drag,
@@ -54,7 +54,7 @@ impl CfdRt {
                 .domains
                 .iter()
                 .any(|d| d.objs.iter().any(|o| o.comp == comp && o.rotor.as_ref().is_some_and(|r| r.shaft.is_none()))),
-            "flow" => self.domains.iter().any(|d| d.inlets.iter().any(|i| i.comp == comp && !i.gas)),
+            "flow" => self.domains.iter().any(|d| d.inlets.iter().any(|i| i.comp == comp && !i.gas && !i.liquid)),
             _ => false,
         }
     }
@@ -99,7 +99,7 @@ impl CfdRt {
             }
             "flow" => {
                 for d in self.domains.iter_mut() {
-                    for inl in d.inlets.iter_mut().filter(|i| i.comp == comp && !i.gas) {
+                    for inl in d.inlets.iter_mut().filter(|i| i.comp == comp && !i.gas && !i.liquid) {
                         match val {
                             Some(v) => {
                                 self.saved_fn.entry(lk.clone()).or_insert_with(|| inl.flow.clone());
@@ -126,6 +126,14 @@ impl CfdRt {
             put(&d.comp, "max. lattice velocity", "-", d.umax * d.dt / d.dx);
             put(&d.comp, "LBM time steps", "-", d.steps as f64);
             put(&d.comp, "performance", "MLUPs", d.mlups);
+            put(&d.comp, "total fluid mass", "kg", d.total_mass);
+            if d.record_stats {
+                put(&d.comp, "domain mean u_rms", "m/s", d.mean_u_rms);
+                put(&d.comp, "max. effective viscosity", "m²/s", d.max_nu_eff);
+            }
+            if d.record_vorticity {
+                put(&d.comp, "max. vorticity |ω|", "1/s", d.max_vort);
+            }
             if d.fsi_iter > 1 {
                 put(&d.comp, "coupling iterations", "-", d.cpl_iters);
                 put(&d.comp, "coupling residual", "-", d.cpl_res);
@@ -167,9 +175,15 @@ impl CfdRt {
             if d.thermal {
                 put(&d.comp, "heat content of the fluid", "J", d.heat_fluid.unwrap_or(0.0));
             }
+            if d.has_t() {
+                put(&d.comp, "min fluid temperature", "K", d.t_fluid_min);
+                put(&d.comp, "max fluid temperature", "K", d.t_fluid_max);
+            }
             if d.free_surface {
                 put(&d.comp, "liquid mass", "kg", d.fs_mass);
                 put(&d.comp, "liquid volume", "m³", d.fs_vol);
+                put(&d.comp, "interface area", "m²", d.fs_iface_area);
+                // Deprecated alias kept for one release (lattice-unit interface area)
                 put(&d.comp, "interface cells", "-", d.fs_iface);
             }
             for ps in &d.part_sets {
@@ -201,6 +215,12 @@ impl CfdRt {
                     put(&sp.comp, "eroded volume", "m³", vol);
                     put(&sp.comp, "peak erosion depth", "m", depth);
                 }
+                if sp.two_way {
+                    put(&sp.comp, "spray heat to gas", "W", sp.heat_to_gas_rate);
+                    put(&sp.comp, "droplet force to gas x", "N", sp.force_to_gas[0]);
+                    put(&sp.comp, "droplet force to gas y", "N", sp.force_to_gas[1]);
+                    put(&sp.comp, "droplet force to gas z", "N", sp.force_to_gas[2]);
+                }
             }
             for cl in &d.clouds {
                 put(&cl.comp, "fluid drag force x", "N", cl.total_drag[0]);
@@ -224,6 +244,19 @@ impl CfdRt {
                     put(&o.comp, "mean wall pressure", "Pa", v.p_mean);
                     put(&o.comp, "max. wall pressure", "Pa", v.p_max);
                 }
+            }
+            if d.wall_force {
+                put(&d.comp, "slosh wall force x", "N", d.follow_f[0]);
+                put(&d.comp, "slosh wall force y", "N", d.follow_f[1]);
+                put(&d.comp, "slosh wall force z", "N", d.follow_f[2]);
+                put(&d.comp, "slosh wall torque x", "N·m", d.follow_tq[0]);
+                put(&d.comp, "slosh wall torque y", "N·m", d.follow_tq[1]);
+                put(&d.comp, "slosh wall torque z", "N·m", d.follow_tq[2]);
+            }
+            if let Some(ml) = &d.mhd_live {
+                put(&d.comp, "MHD B x", "T", ml.last_b[0]);
+                put(&d.comp, "MHD B y", "T", ml.last_b[1]);
+                put(&d.comp, "MHD B z", "T", ml.last_b[2]);
             }
             if d.has_t() && (!d.inlets.is_empty() || d.objs.iter().any(|o| o.heat == HeatMode::Corr)) {
                 let q: f64 = d.inlets.iter().map(|i| i.q_sens).sum::<f64>()
@@ -314,6 +347,16 @@ impl CfdRt {
                             "-",
                             if qa > 1e-12 { o.tq[2] / (qa * o.l_char.max(1e-9)) } else { 0.0 },
                         );
+                    } else {
+                        let qal = qa * o.l_char.max(1e-9);
+                        for (k, a) in ["x", "y", "z"].iter().enumerate() {
+                            put(
+                                &o.comp,
+                                &format!("moment coefficient C_m {a}"),
+                                "-",
+                                if qal > 1e-12 { o.tq[k] / qal } else { 0.0 },
+                            );
+                        }
                     }
                     if let Some(ib) = &o.ibm {
                         put(&o.comp, "max. surface pressure", "Pa", ib.p_range.1);
@@ -325,6 +368,11 @@ impl CfdRt {
                             "-",
                             if q_dyn > 1e-12 { ib.p_range.0 / q_dyn } else { 0.0 },
                         );
+                        put(&o.comp, "y+ min", "-", ib.y_plus_min);
+                        put(&o.comp, "y+ max", "-", ib.y_plus_max);
+                        put(&o.comp, "mean wall shear", "Pa", ib.mean_wall_shear);
+                        put(&o.comp, "pressure drag", "N", ib.pressure_drag);
+                        put(&o.comp, "friction drag", "N", ib.friction_drag);
                         // the force of the fluid the closed surface carries along (included in the force)
                         if ib.vol.is_some() {
                             for (k, a) in ["x", "y", "z"].iter().enumerate() {
@@ -442,15 +490,41 @@ impl CfdRt {
     fn step_all_domains(
         &mut self,
         sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) -> Result<(), String> {
+        self.step_all_domains_with_peers(sim, thermal, gas, None, None, &[], t0, dt, field)
+    }
+
+    fn step_all_domains_with_peers(
+        &mut self,
+        sim: &mut Sim,
         mut thermal: Option<&mut crate::thermal_net::Runtime>,
         mut gas: Option<&mut crate::gas::link::GasRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
+        mag: Option<&crate::mag::link::MagRuntime>,
+        electro: &[std::sync::Arc<crate::fe::electro::Post>],
         t0: f64,
         dt: f64,
         field: bool,
     ) -> Result<(), String> {
         if self.domains.len() <= 1 || self.has_same_gpu_throttled() {
             for d in self.domains.iter_mut() {
-                d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
+                d.step(
+                    sim,
+                    thermal.as_deref_mut(),
+                    gas.as_deref_mut(),
+                    hyd.as_deref_mut(),
+                    mag,
+                    electro,
+                    t0,
+                    dt,
+                    field,
+                    self.g,
+                )?;
             }
             return Ok(());
         }
@@ -458,8 +532,18 @@ impl CfdRt {
             helper::acquire_gpu_permits_ordered(self.domains.iter().filter_map(|d| d.helper.gpu_slot()));
         let mut launched: Vec<Option<(u64, V3, f64, f64, f64)>> = Vec::with_capacity(self.domains.len());
         for i in 0..self.domains.len() {
-            match self.domains[i].begin_sync_step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, true)
-            {
+            match self.domains[i].begin_sync_step(
+                sim,
+                thermal.as_deref_mut(),
+                gas.as_deref_mut(),
+                hyd.as_deref_mut(),
+                mag,
+                electro,
+                t0,
+                dt,
+                field,
+                true,
+            ) {
                 Ok(opt) => launched.push(opt),
                 Err(e) => {
                     for (prev, opt) in self.domains[..i].iter_mut().zip(launched) {
@@ -491,6 +575,8 @@ impl CfdRt {
                     g,
                 ) {
                     first_err = Some(e);
+                } else if let Some(h) = hyd.as_deref_mut() {
+                    d.push_liquid_inlet_back_pressures(h);
                 }
             }
         }
@@ -510,8 +596,23 @@ impl CfdRt {
         t0: f64,
         dt: f64,
     ) -> Result<(), String> {
+        self.step_with_peers(sim, thermal, gas, None, None, &[], t0, dt)
+    }
+
+    /// One study step of every domain with optional liquid-network, magnetic FE, and electrostatic FE peers.
+    pub fn step_with_peers(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        hyd: Option<&mut crate::hyd::link::HydRt>,
+        mag: Option<&crate::mag::link::MagRuntime>,
+        electro: &[std::sync::Arc<crate::fe::electro::Post>],
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
         let field = std::mem::take(&mut self.want_field);
-        self.step_all_domains(sim, thermal, gas, t0, dt, field)?;
+        self.step_all_domains_with_peers(sim, thermal, gas, hyd, mag, electro, t0, dt, field)?;
         self.finish_step(t0, dt);
         Ok(())
     }
@@ -547,19 +648,42 @@ impl CfdRt {
         self.domains.iter().any(|d| d.inlets.iter().any(|i| i.gas))
     }
 
+    /// Whether any CFD domain has a liquid-network-fed inlet (`cfd_inlet` wired on its `liquid` interface).
+    pub fn has_liquid_inlets(&self) -> bool {
+        self.domains.iter().any(|d| d.inlets.iter().any(|i| i.liquid))
+    }
+
+    /// Whether any CFD domain reads live `B` from a magnetic domain or live `∇|E|²` from an electrostatic FE part.
+    pub fn has_live_em_fields(&self) -> bool {
+        self.domains.iter().any(|d| d.mhd_live.is_some() || !d.dep_lives.is_empty())
+    }
+
+    /// Evaluates staggered asynchronous CPU-Chrono / GPU-LBM eligibility across all CFD domains
+    /// and returns a diagnostic explanation (`Ok(engaged_reason)` or `Err(blocked_reason)`).
+    pub fn async_eligibility_diagnostic(&self) -> Result<String, String> {
+        let doms: Vec<(&str, DomainAsyncEligibility)> =
+            self.domains.iter().map(|d| (d.comp.as_str(), d.async_eligibility())).collect();
+        cfd_async_pipeline_diagnostic(self.strong(), &doms, self.rt_fast_mode, self.has_same_gpu_throttled())
+    }
+
     /// Whether every CFD domain is eligible for staggered asynchronous CPU-Chrono / GPU-LBM
-    /// overlap: non-strong coupling, not same-GPU multi-domain throttled, no gas-network inlets
-    /// (`has_gas_inlets`), no flexible FE parts, no external thermal-network coupling (`heat_ext`)
-    /// unless RT fast mode is active, and all applied moving bodies have staggered added-mass
-    /// feedback ratio `r0 < 0.8`. Purely explicit free-surface (VOF), thermal, passive-temperature,
-    /// species, reaction, smooth prescribed non-gas inlets, and prescribed-wall-temperature domains
-    /// are eligible because their GPU step has no synchronous dependency on Chrono's `t0 -> t1` step.
+    /// overlap: non-strong coupling, no gas-network inlets (`has_gas_inlets`), no flexible FE
+    /// parts, and all applied moving bodies have staggered added-mass feedback ratio `r0 < 0.8`.
+    /// Wired external thermal-network coupling (`heat_ext`) is supported safely via 1-step wall
+    /// temperature hold and `heat_pending` conservation when `thermal` is passed to
+    /// [`CfdRt::begin_async_step_with_thermal`]; multiple CFD domains sharing a single GPU are
+    /// supported safely via deduplicated per-device concurrency permits in
+    /// `acquire_gpu_permits_ordered`. Logs a clear one-time diagnostic line to stderr explaining
+    /// why async CFD coupling did or did not engage.
     pub fn can_pipeline_async(&self) -> bool {
-        if self.has_same_gpu_throttled() {
-            return false;
+        let diag = self.async_eligibility_diagnostic();
+        if !self.async_diag_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            match &diag {
+                Ok(msg) => eprintln!("omp-cfd: {msg}"),
+                Err(msg) => eprintln!("omp-cfd: {msg}"),
+            }
         }
-        let doms: Vec<DomainAsyncEligibility> = self.domains.iter().map(Dom::async_eligibility).collect();
-        cfd_can_pipeline_async_rt(self.strong(), &doms, self.rt_fast_mode)
+        diag.is_ok()
     }
 
     /// Starts an asynchronous pipelined CFD exchange over `[t0, t0 + dt]` without external thermal
@@ -594,6 +718,9 @@ impl CfdRt {
         }
         let has_ext_thermal = self.domains.iter().any(|d| d.objs.iter().any(|o| o.heat_ext.is_some()));
         if has_ext_thermal && thermal.is_none() {
+            eprintln!(
+                "omp-cfd: async CFD falling back to synchronous step: wired thermal network (heat_ext) requires thermal runtime handle"
+            );
             return Ok(false);
         }
         let field = self.want_field;
@@ -788,20 +915,29 @@ impl CfdRt {
     }
 
     /// Interface velocities of the coupled structures (absolute frame): rigid bodies v and ω·L (L the object's reach,
-    /// so both parts are speeds), FE parts the velocities of their coupled nodes.
+    /// so both parts are speeds), FE parts the velocities of their coupled nodes (plus ω·r_off when cross-section
+    /// markers have a nonzero offset from the beam centerline).
     fn interface(&self, sim: &mut Sim) -> Vec<f64> {
         let mut x = vec![];
         for d in &self.domains {
+            let dx = d.dx;
             for o in d.objs.iter().filter(|o| o.apply && o.rotor.is_none()) {
                 match (&o.flex, o.src) {
                     (Some(fx), _) => {
-                        for s in sim.nodes_state(&fx.nodes) {
+                        let st = sim.nodes_state(&fx.nodes);
+                        for s in &st {
                             x.extend_from_slice(&s[3..6]);
+                        }
+                        let r_off = if fx.rot { o.ibm.as_ref().map(|ib| ib.m.max_seg_offset()).unwrap_or(0.0) } else { 0.0 };
+                        if r_off > 0.0 {
+                            for s in &st {
+                                x.extend_from_slice(&[s[10] * r_off, s[11] * r_off, s[12] * r_off]);
+                            }
                         }
                     }
                     (None, Src::Body(b)) => {
                         let s = sim.body_get(b);
-                        let l = o.reach.max(d.dx);
+                        let l = o.reach.max(dx);
                         x.extend_from_slice(&[s[7], s[8], s[9], s[10] * l, s[11] * l, s[12] * l]);
                     }
                     (None, Src::Fixed) => {}
@@ -817,11 +953,29 @@ impl CfdRt {
         for d in self.domains.iter_mut() {
             let dx = d.dx;
             for o in d.objs.iter_mut().filter(|o| o.apply && o.rotor.is_none()) {
-                match (o.flex.as_ref().map(|fx| fx.nodes.len()), o.src) {
-                    (Some(n), _) => {
-                        o.guess =
-                            x.map(|x| (0..n).map(|k| [x[i + 3 * k], x[i + 3 * k + 1], x[i + 3 * k + 2]]).collect());
-                        i += 3 * n;
+                let r_off = o
+                    .flex
+                    .as_ref()
+                    .filter(|fx| fx.rot)
+                    .and_then(|_| o.ibm.as_ref().map(|ib| ib.m.max_seg_offset()))
+                    .unwrap_or(0.0);
+                match (o.flex.as_ref().map(|fx| (fx.nodes.len(), r_off)), o.src) {
+                    (Some((n, l_rot)), _) => {
+                        let use_rot = l_rot > 0.0;
+                        o.guess = x.map(|x| {
+                            let mut g = Vec::with_capacity(if use_rot { 2 * n } else { n });
+                            for k in 0..n {
+                                g.push([x[i + 3 * k], x[i + 3 * k + 1], x[i + 3 * k + 2]]);
+                            }
+                            if use_rot {
+                                let j = i + 3 * n;
+                                for k in 0..n {
+                                    g.push([x[j + 3 * k] / l_rot, x[j + 3 * k + 1] / l_rot, x[j + 3 * k + 2] / l_rot]);
+                                }
+                            }
+                            g
+                        });
+                        i += if use_rot { 6 * n } else { 3 * n };
                     }
                     (None, Src::Body(_)) => {
                         let l = o.reach.max(dx);
@@ -845,13 +999,27 @@ impl CfdRt {
     pub fn coupled_step(
         &mut self,
         sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
+        self.coupled_step_with_peers(sim, thermal, gas, None, None, &[], t0, dt)
+    }
+
+    pub fn coupled_step_with_peers(
+        &mut self,
+        sim: &mut Sim,
         mut thermal: Option<&mut crate::thermal_net::Runtime>,
         mut gas: Option<&mut crate::gas::link::GasRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
+        mag: Option<&crate::mag::link::MagRuntime>,
+        electro: &[std::sync::Arc<crate::fe::electro::Post>],
         t0: f64,
         dt: f64,
     ) -> Result<(), String> {
         let Some(mut sc) = self.strong.take() else {
-            self.step(sim, thermal, gas, t0, dt)?;
+            self.step_with_peers(sim, thermal, gas, hyd, mag, electro, t0, dt)?;
             return sim.step(dt);
         };
         let field = std::mem::take(&mut self.want_field);
@@ -883,7 +1051,17 @@ impl CfdRt {
                     })?;
                 }
                 self.set_guess(Some(&x));
-                self.step_all_domains(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field)?;
+                self.step_all_domains_with_peers(
+                    sim,
+                    thermal.as_deref_mut(),
+                    gas.as_deref_mut(),
+                    hyd.as_deref_mut(),
+                    mag,
+                    electro,
+                    t0,
+                    dt,
+                    field,
+                )?;
                 sim.step(dt)?;
                 let xt = self.interface(sim);
                 let r: Vec<f64> = xt.iter().zip(&x).map(|(a, b)| a - b).collect();
@@ -1114,17 +1292,28 @@ fn v_push_spl(put: &mut impl FnMut(&str, &str, &'static str, f64), comp: &str, m
 }
 
 impl crate::assemble::Built {
-    /// Advances the CFD domains over a study step (after the gas network, before the Chrono step).
+    /// Advances the CFD domains over a study step (after the gas/magnetic steps, before the hydraulic and Chrono steps).
     pub(crate) fn cfd_step(&mut self, t0: f64, dt: f64) -> Result<(), String> {
         if let Some(mut c) = self.domains.take_typed::<CfdRt>() {
             let mut g = self.domains.take_typed::<crate::gas::link::GasRt>();
-            let r = c.step(
+            let mut h = self.domains.take_typed::<crate::hyd::link::HydRt>();
+            let mag = self.domains.take_typed::<crate::mag::link::MagRuntime>();
+            let r = c.step_with_peers(
                 &mut self.sim,
                 self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
                 g.as_deref_mut(),
+                h.as_deref_mut(),
+                mag.as_deref(),
+                &self.electro,
                 t0,
                 dt,
             );
+            if let Some(m) = mag {
+                self.domains.put_typed(m);
+            }
+            if let Some(h) = h {
+                self.domains.put_typed(h);
+            }
             if let Some(g) = g {
                 self.domains.put_typed(g);
             }
@@ -1149,13 +1338,24 @@ impl crate::assemble::Built {
         )?;
         let r = if let Some(mut c) = self.domains.take_typed::<CfdRt>() {
             let mut g = self.domains.take_typed::<crate::gas::link::GasRt>();
-            let r = c.coupled_step(
+            let mut h = self.domains.take_typed::<crate::hyd::link::HydRt>();
+            let mag = self.domains.take_typed::<crate::mag::link::MagRuntime>();
+            let r = c.coupled_step_with_peers(
                 &mut self.sim,
                 self.domains.get_mut_typed::<crate::thermal_net::Runtime>(),
                 g.as_deref_mut(),
+                h.as_deref_mut(),
+                mag.as_deref(),
+                &self.electro,
                 t0,
                 dt,
             );
+            if let Some(m) = mag {
+                self.domains.put_typed(m);
+            }
+            if let Some(h) = h {
+                self.domains.put_typed(h);
+            }
             if let Some(g) = g {
                 self.domains.put_typed(g);
             }

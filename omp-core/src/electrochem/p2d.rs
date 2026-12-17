@@ -74,6 +74,12 @@ pub struct LiIonCellParams {
     pub c_th_area_j_m2_k: f64,
     pub h_cool_w_m2_k: f64,
     pub t_ambient_k: f64,
+    /// Enable Arrhenius temperature dependence of $D_s(T), D_e(T), \kappa_e(T), k(T)$ and entropic
+    /// OCV shift $U(T) = U(T_{\text{ref}}) + (T - T_{\text{ref}}) dU/dT$ (enabled in live co-sim mode).
+    pub thermal_arrhenius: bool,
+    /// When `true`, cell temperature is driven by an external thermal network node rather than the
+    /// internal lumped $C''_{\text{th}} dT/dt$ integrator.
+    pub external_thermal: bool,
 }
 
 impl Default for LiIonCellParams {
@@ -121,6 +127,8 @@ impl LiIonCellParams {
             c_th_area_j_m2_k: 4000.0,
             h_cool_w_m2_k: 15.0,
             t_ambient_k: 298.15,
+            thermal_arrhenius: false,
+            external_thermal: false,
         }
     }
 
@@ -132,9 +140,77 @@ impl LiIonCellParams {
         p
     }
 
+    /// Reference temperature $T_{\text{ref}} = 298.15\,\text{K}$ for Arrhenius transport scaling.
+    pub const T_REF_K: f64 = 298.15;
+
+    /// Arrhenius multiplier $\exp\left(\frac{E_a}{R}\left(\frac{1}{T_{\text{ref}}} - \frac{1}{T}\right)\right)$
+    /// anchored at $T_{\text{ref}} = 298.15\,\text{K}$ (`1.0` when `thermal_arrhenius == false`).
+    #[inline]
+    pub fn arrhenius_scale(&self, ea_j_mol: f64, temp_k: f64) -> f64 {
+        if !self.thermal_arrhenius {
+            return 1.0;
+        }
+        let t = temp_k.clamp(220.0, 500.0);
+        ((ea_j_mol / R_GAS) * (1.0 / Self::T_REF_K - 1.0 / t)).exp()
+    }
+
+    /// Electrolyte diffusivity & ionic conductivity Arrhenius scale ($E_{a,e} = 17.1\,\text{kJ/mol}$,
+    /// Gu & Wang 2000).
+    #[inline]
+    pub fn arrhenius_elec(&self, temp_k: f64) -> f64 {
+        self.arrhenius_scale(17_100.0, temp_k)
+    }
+
+    /// Solid-phase Li diffusivity Arrhenius scale ($E_{a,s} = 30.0\,\text{kJ/mol}$).
+    #[inline]
+    pub fn arrhenius_solid(&self, temp_k: f64) -> f64 {
+        self.arrhenius_scale(30_000.0, temp_k)
+    }
+
+    /// Butler–Volmer reaction rate constant Arrhenius scale ($E_{a,k} = 20.0\,\text{kJ/mol}$).
+    #[inline]
+    pub fn arrhenius_rxn(&self, temp_k: f64) -> f64 {
+        self.arrhenius_scale(20_000.0, temp_k)
+    }
+
+    /// Temperature-adjusted anode OCP $U_n(\theta, T) = U_n(\theta) + (T - T_{\text{ref}}) dU_n/dT$
+    /// (reduces identically to `ocp_anode(theta)` when `thermal_arrhenius == false`).
+    #[inline]
+    pub fn ocp_anode_at(&self, theta: f64, temp_k: f64) -> (f64, f64) {
+        let (u, dudt) = self.ocp_anode(theta);
+        if self.thermal_arrhenius { (u + (temp_k - Self::T_REF_K) * dudt, dudt) } else { (u, dudt) }
+    }
+
+    /// Temperature-adjusted cathode OCP $U_p(\theta, T) = U_p(\theta) + (T - T_{\text{ref}}) dU_p/dT$
+    /// (reduces identically to `ocp_cathode(theta)` when `thermal_arrhenius == false`).
+    #[inline]
+    pub fn ocp_cathode_at(&self, theta: f64, temp_k: f64) -> (f64, f64) {
+        let (u, dudt) = self.ocp_cathode(theta);
+        if self.thermal_arrhenius { (u + (temp_k - Self::T_REF_K) * dudt, dudt) } else { (u, dudt) }
+    }
+
     /// Theoretical anode stoichiometric lithium capacity per unit area [A·s/m² = C/m²].
     pub fn theoretical_anode_c_m2(&self) -> f64 {
         self.eps_s_n * self.l_n * self.cs_max_n * FARADAY
+    }
+
+    /// 1D axial cell-center coordinates $x$ [m] across anode `[0, L_n]`, separator `[L_n, L_n + L_s]`,
+    /// and cathode `[L_n + L_s, L_n + L_s + L_p]`, matching `final_ce` and `final_phi_e`.
+    pub fn x_centers_m(&self) -> Vec<f64> {
+        let mut xs = Vec::with_capacity(self.n_n + self.n_s + self.n_p);
+        let dx_n = self.l_n / self.n_n.max(1) as f64;
+        for i in 0..self.n_n {
+            xs.push((i as f64 + 0.5) * dx_n);
+        }
+        let dx_s = self.l_s / self.n_s.max(1) as f64;
+        for i in 0..self.n_s {
+            xs.push(self.l_n + (i as f64 + 0.5) * dx_s);
+        }
+        let dx_p = self.l_p / self.n_p.max(1) as f64;
+        for i in 0..self.n_p {
+            xs.push(self.l_n + self.l_s + (i as f64 + 0.5) * dx_p);
+        }
+        xs
     }
 
     /// Graphite open-circuit potential $U_n(\theta)$ [V] and entropic slope $dU_n/dT$ [V/K].
@@ -196,6 +272,46 @@ pub struct P2dResult {
     pub steps: Vec<P2dStepOutput>,
     pub final_ce: Vec<f64>,
     pub final_phi_e: Vec<f64>,
+}
+
+impl P2dResult {
+    /// Cumulative charge transferred $Q(t_k) = \frac{1}{3600} \sum_{j \le k} (i_j A) \Delta t_j$ [Ah].
+    pub fn cumulative_charge_ah(&self, area_m2: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.steps.len());
+        let mut q = 0.0;
+        let mut t_prev = 0.0;
+        for s in &self.steps {
+            let dt = (s.time_s - t_prev).max(0.0);
+            t_prev = s.time_s;
+            q += s.current_a_m2 * area_m2 * dt / 3600.0;
+            out.push(q);
+        }
+        out
+    }
+
+    /// Cumulative electrical energy delivered $E(t_k) = \frac{1}{3600} \sum_{j \le k} V_j (i_j A) \Delta t_j$ [Wh].
+    pub fn cumulative_energy_wh(&self, area_m2: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.steps.len());
+        let mut e = 0.0;
+        let mut t_prev = 0.0;
+        for s in &self.steps {
+            let dt = (s.time_s - t_prev).max(0.0);
+            t_prev = s.time_s;
+            e += s.voltage_v * s.current_a_m2 * area_m2 * dt / 3600.0;
+            out.push(e);
+        }
+        out
+    }
+
+    /// Total charge transferred over the run [Ah].
+    pub fn total_charge_ah(&self, area_m2: f64) -> f64 {
+        self.cumulative_charge_ah(area_m2).last().copied().unwrap_or(0.0)
+    }
+
+    /// Total electrical energy delivered over the run [Wh].
+    pub fn total_energy_wh(&self, area_m2: f64) -> f64 {
+        self.cumulative_energy_wh(area_m2).last().copied().unwrap_or(0.0)
+    }
 }
 
 struct RadialOperator {
@@ -325,6 +441,35 @@ fn smooth_sinh(arg: f64) -> f64 {
     }
 }
 
+/// Wrapper around cached sparse LU factorization so `P2dBatterySolver` remains `Clone + Debug`
+/// (clones start with an empty cache and lazily rebuild on first solve).
+struct CachedDirectSolver(Option<DirectSolver>);
+
+impl Clone for CachedDirectSolver {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for CachedDirectSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedDirectSolver")
+    }
+}
+
+/// Precomputed per-step FVM grid geometry and Bruggeman effective transport properties.
+struct P2dStepCoeffs {
+    dx: Vec<f64>,
+    eps_e: Vec<f64>,
+    eps_s: Vec<f64>,
+    a_s: Vec<f64>,
+    de_eff: Vec<f64>,
+    ke_eff: Vec<f64>,
+    sig_n_eff: f64,
+    sig_p_eff: f64,
+    kd_coeff: f64,
+}
+
 /// Full 1D Newman Pseudo-2D (P2D) Li-ion battery electrochemical-thermal solver.
 #[derive(Clone, Debug)]
 pub struct P2dBatterySolver {
@@ -337,6 +482,7 @@ pub struct P2dBatterySolver {
     pub cs_p: Vec<Vec<f64>>,
     pub temp_k: f64,
     pub time_s: f64,
+    lu_cache: CachedDirectSolver,
 }
 
 impl P2dBatterySolver {
@@ -351,7 +497,19 @@ impl P2dBatterySolver {
         let cs_n = vec![vec![p.theta_n0 * p.cs_max_n; p.n_r]; p.n_n];
         let cs_p = vec![vec![p.theta_p0 * p.cs_max_p; p.n_r]; p.n_p];
         let temp_k = p.t_ambient_k;
-        Self { p, ce, phi_e, phi_s_n, phi_s_p, cs_n, cs_p, temp_k, time_s: 0.0 }
+        Self { p, ce, phi_e, phi_s_n, phi_s_p, cs_n, cs_p, temp_k, time_s: 0.0, lu_cache: CachedDirectSolver(None) }
+    }
+
+    fn step_coeffs(&self, temp_k: f64) -> P2dStepCoeffs {
+        let (dx, eps_e, eps_s, a_s) = self.grid();
+        let (nn, ns) = (self.p.n_n, self.p.n_s);
+        let f_e = self.p.arrhenius_elec(temp_k);
+        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * f_e * e.powf(self.p.bruggeman)).collect();
+        let ke_eff: Vec<f64> = eps_e.iter().map(|e| self.p.kappa_e0 * f_e * e.powf(self.p.bruggeman)).collect();
+        let sig_n_eff = self.p.sigma_s_n * eps_s[0].powf(self.p.bruggeman);
+        let sig_p_eff = self.p.sigma_s_p * eps_s[nn + ns].powf(self.p.bruggeman);
+        let kd_coeff = 2.0 * R_GAS * temp_k / FARADAY * (1.0 - self.p.t_plus);
+        P2dStepCoeffs { dx, eps_e, eps_s, a_s, de_eff, ke_eff, sig_n_eff, sig_p_eff, kd_coeff }
     }
 
     fn grid(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -396,7 +554,7 @@ impl P2dBatterySolver {
         temp_k: f64,
     ) -> (f64, f64, f64, f64) {
         let cs_max = if is_cathode { self.p.cs_max_p } else { self.p.cs_max_n };
-        let k_rxn = if is_cathode { self.p.k_p } else { self.p.k_n };
+        let k_rxn = (if is_cathode { self.p.k_p } else { self.p.k_n }) * self.p.arrhenius_rxn(temp_k);
         let r_film = if is_cathode { self.p.r_film_p } else { self.p.r_film_n };
         let ce_pos = ce.max(1.0e-30);
         let coeff = 0.5 * FARADAY / (R_GAS * temp_k);
@@ -404,7 +562,8 @@ impl P2dBatterySolver {
         let eval_bv = |j_val: f64| -> (f64, f64, f64, f64) {
             let cs_s = (cs_free - gain * j_val).clamp(1.0e-3 * cs_max, 0.9999 * cs_max);
             let th = cs_s / cs_max;
-            let (u_eq, dudt) = if is_cathode { self.p.ocp_cathode(th) } else { self.p.ocp_anode(th) };
+            let (u_eq, dudt) =
+                if is_cathode { self.p.ocp_cathode_at(th, temp_k) } else { self.p.ocp_anode_at(th, temp_k) };
             let eta = phi_s - phi_e - u_eq - FARADAY * r_film * j_val;
             let i0 = FARADAY * k_rxn * (ce_pos * cs_s * (cs_max - cs_s)).max(0.0).sqrt();
             let j_bv = (i0 / FARADAY) * 2.0 * smooth_sinh(coeff * eta);
@@ -490,57 +649,31 @@ impl P2dBatterySolver {
         (j, eta, dudt, (cs_free - gain * j).clamp(0.0, cs_max))
     }
 
-    /// Evaluates the coupled P2D FVM residual with log-electrolyte unknowns `u_e = ln(c_e)` in
-    /// `z[0..nx]` (so `c_e = exp(u_e) > 0` strictly without hard-clamping at `1 mol/m³` during
-    /// high-C-rate cathode electrolyte depletion, and `ln(c_e[i+1]/c_e[i]) = u_e[i+1] - u_e[i]`
-    /// stays exact and linear). The electrolyte species rows are scaled by Faraday's constant `F`
-    /// into `[A/m²]` so all residuals share the same `O(i_app)` magnitude in Newton's line search.
-    fn eval_residual(
+    /// Evaluates the coupled P2D FVM residual given precomputed electrolyte concentrations `ce`
+    /// and surface reaction fluxes `jn` into `res`.
+    fn eval_residual_from_jn(
         &self,
         z: &[f64],
+        ce: &[f64],
+        jn: &[f64],
         ce_old: &[f64],
-        cs_free_n: &[f64],
-        cs_free_p: &[f64],
-        rad_n: &RadialOperator,
-        rad_p: &RadialOperator,
-        dx: &[f64],
-        eps_e: &[f64],
-        eps_s: &[f64],
-        a_s: &[f64],
+        coeffs: &P2dStepCoeffs,
         i_app: f64,
         dt: f64,
-        temp_k: f64,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        res: &mut [f64],
+    ) {
         let (nn, ns, np) = (self.p.n_n, self.p.n_s, self.p.n_p);
         let nx = nn + ns + np;
         let u_e = &z[0..nx];
-        let ce: Vec<f64> = u_e.iter().map(|&u| u.clamp(-60.0, 20.0).exp()).collect();
         let pe = &z[nx..2 * nx];
         let psn = &z[2 * nx..2 * nx + nn];
         let psp = &z[2 * nx + nn..];
-
-        let mut jn = vec![0.0; nx];
-        let mut eta = vec![0.0; nx];
-        let mut dudt = vec![0.0; nx];
-        for i in 0..nn {
-            let (j, et, du, _) = self.solve_jn_cell(false, psn[i], pe[i], ce[i], cs_free_n[i], rad_n.gain_surf, temp_k);
-            jn[i] = j;
-            eta[i] = et;
-            dudt[i] = du;
-        }
-        for k in 0..np {
-            let idx = nn + ns + k;
-            let (j, et, du, _) =
-                self.solve_jn_cell(true, psp[k], pe[idx], ce[idx], cs_free_p[k], rad_p.gain_surf, temp_k);
-            jn[idx] = j;
-            eta[idx] = et;
-            dudt[idx] = du;
-        }
-
-        let mut res = vec![0.0; z.len()];
-        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * e.powf(self.p.bruggeman)).collect();
-        let ke_eff: Vec<f64> = eps_e.iter().map(|e| self.p.kappa_e0 * e.powf(self.p.bruggeman)).collect();
-        let kd_coeff = 2.0 * R_GAS * temp_k / FARADAY * (1.0 - self.p.t_plus);
+        let dx = &coeffs.dx;
+        let eps_e = &coeffs.eps_e;
+        let a_s = &coeffs.a_s;
+        let de_eff = &coeffs.de_eff;
+        let ke_eff = &coeffs.ke_eff;
+        let kd_coeff = coeffs.kd_coeff;
 
         for i in 0..nx {
             let f_in = if i > 0 {
@@ -581,7 +714,7 @@ impl P2dBatterySolver {
             res[nx + i] = -(c_out - c_in) - a_s[i] * FARADAY * jn[i] * dx[i];
         }
 
-        let sig_n_eff = self.p.sigma_s_n * eps_s[0].powf(self.p.bruggeman);
+        let sig_n_eff = coeffs.sig_n_eff;
         for i in 0..nn {
             if i == 0 {
                 // Pin phi_s_n[0] = 0 reference potential (compatibility satisfied by KCL on electrolyte & cathode)
@@ -593,15 +726,255 @@ impl P2dBatterySolver {
             }
         }
 
-        let sig_p_eff = self.p.sigma_s_p * eps_s[nn + ns].powf(self.p.bruggeman);
+        let sig_p_eff = coeffs.sig_p_eff;
         for k in 0..np {
             let idx = nn + ns + k;
             let f_l = if k > 0 { sig_p_eff * (psp[k] - psp[k - 1]) / dx[idx - 1] } else { 0.0 };
             let f_r = if k + 1 == np { -i_app } else { sig_p_eff * (psp[k + 1] - psp[k]) / dx[idx] };
             res[2 * nx + nn + k] = (f_r - f_l) - a_s[idx] * FARADAY * jn[idx] * dx[idx];
         }
+    }
 
-        (res, jn, eta, dudt)
+    /// Evaluates the coupled P2D FVM residual with log-electrolyte unknowns `u_e = ln(c_e)` in
+    /// `z[0..nx]` (so `c_e = exp(u_e) > 0` strictly without hard-clamping at `1 mol/m³` during
+    /// high-C-rate cathode electrolyte depletion, and `ln(c_e[i+1]/c_e[i]) = u_e[i+1] - u_e[i]`
+    /// stays exact and linear). The electrolyte species rows are scaled by Faraday's constant `F`
+    /// into `[A/m²]` so all residuals share the same `O(i_app)` magnitude in Newton's line search.
+    fn eval_residual(
+        &self,
+        z: &[f64],
+        ce_old: &[f64],
+        cs_free_n: &[f64],
+        cs_free_p: &[f64],
+        rad_n: &RadialOperator,
+        rad_p: &RadialOperator,
+        coeffs: &P2dStepCoeffs,
+        i_app: f64,
+        dt: f64,
+        temp_k: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (nn, ns, np) = (self.p.n_n, self.p.n_s, self.p.n_p);
+        let nx = nn + ns + np;
+        let u_e = &z[0..nx];
+        let ce: Vec<f64> = u_e.iter().map(|&u| u.clamp(-60.0, 20.0).exp()).collect();
+        let pe = &z[nx..2 * nx];
+        let psn = &z[2 * nx..2 * nx + nn];
+        let psp = &z[2 * nx + nn..];
+
+        let mut jn = vec![0.0; nx];
+        let mut eta = vec![0.0; nx];
+        let mut dudt = vec![0.0; nx];
+        for i in 0..nn {
+            let (j, et, du, _) = self.solve_jn_cell(false, psn[i], pe[i], ce[i], cs_free_n[i], rad_n.gain_surf, temp_k);
+            jn[i] = j;
+            eta[i] = et;
+            dudt[i] = du;
+        }
+        for k in 0..np {
+            let idx = nn + ns + k;
+            let (j, et, du, _) =
+                self.solve_jn_cell(true, psp[k], pe[idx], ce[idx], cs_free_p[k], rad_p.gain_surf, temp_k);
+            jn[idx] = j;
+            eta[idx] = et;
+            dudt[idx] = du;
+        }
+
+        let mut res = vec![0.0; z.len()];
+        self.eval_residual_from_jn(z, &ce, &jn, ce_old, coeffs, i_app, dt, &mut res);
+        (res, ce, jn, eta, dudt)
+    }
+
+    /// Assembles the exact 1D tridiagonal-block finite-difference Jacobian using 9-color
+    /// structural graph coloring (3 variable kinds × 3 axial phases `cell % 3`) and per-cell
+    /// Butler–Volmer `j_n` caching: perturbing columns spaced by 3 cells never overlaps any
+    /// residual row (`|cell(r) - cell(c)| <= 1`) and re-solves `solve_jn_cell` ONLY for the
+    /// perturbed electrode cells (copying all other cells from `jn_base`). Always emits the
+    /// invariant structural stencil so `DirectSolver::refactor_values` reuses the symbolic LU.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_jacobian_colored(
+        &self,
+        z: &[f64],
+        ce_base: &[f64],
+        jn_base: &[f64],
+        res_base: &[f64],
+        ce_old: &[f64],
+        cs_free_n: &[f64],
+        cs_free_p: &[f64],
+        rad_n: &RadialOperator,
+        rad_p: &RadialOperator,
+        coeffs: &P2dStepCoeffs,
+        i_app: f64,
+        dt: f64,
+        temp_k: f64,
+        zp: &mut [f64],
+        ce_work: &mut [f64],
+        jn_work: &mut [f64],
+        rp: &mut [f64],
+        trips: &mut Vec<(u32, u32, f64)>,
+    ) -> Result<(), String> {
+        let (nn, ns, np) = (self.p.n_n, self.p.n_s, self.p.n_p);
+        let nx = nn + ns + np;
+        trips.clear();
+        zp.copy_from_slice(z);
+        ce_work.copy_from_slice(ce_base);
+        jn_work.copy_from_slice(jn_base);
+
+        let mut cols: Vec<(usize, usize, f64)> = Vec::with_capacity(nx / 3 + 2);
+
+        for kind in 0..3usize {
+            for phase in 0..3usize {
+                cols.clear();
+                match kind {
+                    0 => {
+                        let mut i = phase;
+                        while i < nx {
+                            let m = i;
+                            let dz = 1e-6 * z[m].abs().max(1.0);
+                            cols.push((m, i, dz));
+                            i += 3;
+                        }
+                    }
+                    1 => {
+                        let mut i = phase;
+                        while i < nx {
+                            let m = nx + i;
+                            let dz = 1e-6 * z[m].abs().max(1.0);
+                            cols.push((m, i, dz));
+                            i += 3;
+                        }
+                    }
+                    _ => {
+                        let mut i = phase;
+                        while i < nn {
+                            let m = 2 * nx + i;
+                            let dz = 1e-6 * z[m].abs().max(1.0);
+                            cols.push((m, i, dz));
+                            i += 3;
+                        }
+                        for k in 0..np {
+                            let cell = nn + ns + k;
+                            if cell % 3 == phase {
+                                let m = 2 * nx + nn + k;
+                                let dz = 1e-6 * z[m].abs().max(1.0);
+                                cols.push((m, cell, dz));
+                            }
+                        }
+                    }
+                }
+                if cols.is_empty() {
+                    continue;
+                }
+
+                // Perturb all independent columns in this color simultaneously and re-solve j_n
+                // ONLY for perturbed electrode cells.
+                for &(m, cell, dz) in &cols {
+                    zp[m] = z[m] + dz;
+                    if kind == 0 {
+                        ce_work[cell] = zp[cell].clamp(-60.0, 20.0).exp();
+                    }
+                    if cell < nn {
+                        jn_work[cell] = self
+                            .solve_jn_cell(
+                                false,
+                                zp[2 * nx + cell],
+                                zp[nx + cell],
+                                ce_work[cell],
+                                cs_free_n[cell],
+                                rad_n.gain_surf,
+                                temp_k,
+                            )
+                            .0;
+                    } else if cell >= nn + ns {
+                        let k = cell - (nn + ns);
+                        jn_work[cell] = self
+                            .solve_jn_cell(
+                                true,
+                                zp[2 * nx + nn + k],
+                                zp[nx + cell],
+                                ce_work[cell],
+                                cs_free_p[k],
+                                rad_p.gain_surf,
+                                temp_k,
+                            )
+                            .0;
+                    }
+                }
+
+                self.eval_residual_from_jn(zp, ce_work, jn_work, ce_old, coeffs, i_app, dt, rp);
+
+                // Extract derivatives along the invariant tridiagonal-block structural stencil.
+                for &(m, cell, dz) in &cols {
+                    let c_lo = cell.saturating_sub(1);
+                    let c_hi = (cell + 1).min(nx - 1);
+                    let mut push_row = |r: usize| -> Result<(), String> {
+                        let dr = (rp[r] - res_base[r]) / dz;
+                        if !dr.is_finite() {
+                            return Err("P2D Jacobian entry became non-finite".into());
+                        }
+                        trips.push((r as u32, m as u32, dr));
+                        Ok(())
+                    };
+                    match kind {
+                        0 => {
+                            for r in c_lo..=c_hi {
+                                push_row(r)?;
+                                push_row(nx + r)?;
+                            }
+                            if cell > 0 && cell < nn {
+                                push_row(2 * nx + cell)?;
+                            } else if cell >= nn + ns {
+                                push_row(2 * nx + nn + (cell - nn - ns))?;
+                            }
+                        }
+                        1 => {
+                            if cell < nn || cell >= nn + ns {
+                                push_row(cell)?;
+                            }
+                            for r in c_lo..=c_hi {
+                                push_row(nx + r)?;
+                            }
+                            if cell > 0 && cell < nn {
+                                push_row(2 * nx + cell)?;
+                            } else if cell >= nn + ns {
+                                push_row(2 * nx + nn + (cell - nn - ns))?;
+                            }
+                        }
+                        _ => {
+                            push_row(cell)?;
+                            push_row(nx + cell)?;
+                            if cell < nn {
+                                let r_hi = (cell + 1).min(nn - 1);
+                                for r in c_lo..=r_hi {
+                                    if r == 0 && cell != 0 {
+                                        continue;
+                                    }
+                                    push_row(2 * nx + r)?;
+                                }
+                            } else {
+                                let k = cell - (nn + ns);
+                                let k_lo = k.saturating_sub(1);
+                                let k_hi = (k + 1).min(np - 1);
+                                for rk in k_lo..=k_hi {
+                                    push_row(2 * nx + nn + rk)?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Restore only the touched entries back to base values.
+                for &(m, cell, _) in &cols {
+                    zp[m] = z[m];
+                    if kind == 0 {
+                        ce_work[cell] = ce_base[cell];
+                    }
+                    if cell < nn || cell >= nn + ns {
+                        jn_work[cell] = jn_base[cell];
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Advances the P2D battery by `dt` seconds at applied current density `i_app_a_m2` (discharge positive),
@@ -654,11 +1027,12 @@ impl P2dBatterySolver {
 
     /// Single damped-Newton step with backtracking line search; leaves `self` unchanged on error.
     fn step_single(&mut self, i_app_a_m2: f64, dt: f64) -> Result<P2dStepOutput, String> {
-        let (dx, eps_e, eps_s, a_s) = self.grid();
+        let coeffs = self.step_coeffs(self.temp_k);
         let (nn, ns, np) = (self.p.n_n, self.p.n_s, self.p.n_p);
         let nx = nn + ns + np;
-        let rad_n = RadialOperator::new(self.p.r_s_n, self.p.d_s_n, self.p.n_r, dt);
-        let rad_p = RadialOperator::new(self.p.r_s_p, self.p.d_s_p, self.p.n_r, dt);
+        let f_s = self.p.arrhenius_solid(self.temp_k);
+        let rad_n = RadialOperator::new(self.p.r_s_n, self.p.d_s_n * f_s, self.p.n_r, dt);
+        let rad_p = RadialOperator::new(self.p.r_s_p, self.p.d_s_p * f_s, self.p.n_r, dt);
         let cs_free_n: Vec<f64> = (0..nn).map(|i| rad_n.cs_free_surf(&self.cs_n[i], dt)).collect();
         let cs_free_p: Vec<f64> = (0..np).map(|k| rad_p.cs_free_surf(&self.cs_p[k], dt)).collect();
         let ce_old = self.ce.clone();
@@ -670,21 +1044,27 @@ impl P2dBatterySolver {
         z.extend_from_slice(&self.phi_s_n);
         z.extend_from_slice(&self.phi_s_p);
 
+        let mut zp = vec![0.0; n_z];
+        let mut ce_work = vec![0.0; nx];
+        let mut jn_work = vec![0.0; nx];
+        let mut rp = vec![0.0; n_z];
+        let mut neg_res = vec![0.0; n_z];
+        let mut trips: Vec<(u32, u32, f64)> = Vec::with_capacity(7 * n_z);
+
         let res_tol = 1e-9 + 1e-10 * i_app_a_m2.abs();
         let mut converged = false;
         let mut last_max_res = f64::INFINITY;
+        let mut final_fields: Option<(Vec<f64>, Vec<f64>, Vec<f64>)> = None;
+
         for _ in 0..40 {
-            let (res, _, _, _) = self.eval_residual(
+            let (res, ce_base, jn_base, eta_base, dudt_base) = self.eval_residual(
                 &z,
                 &ce_old,
                 &cs_free_n,
                 &cs_free_p,
                 &rad_n,
                 &rad_p,
-                &dx,
-                &eps_e,
-                &eps_s,
-                &a_s,
+                &coeffs,
                 i_app_a_m2,
                 dt,
                 self.temp_k,
@@ -696,42 +1076,38 @@ impl P2dBatterySolver {
             }
             last_max_res = max_res;
             if max_res < res_tol {
+                final_fields = Some((jn_base, eta_base, dudt_base));
                 converged = true;
                 break;
             }
-            let mut trips = Vec::new();
-            for m in 0..n_z {
-                let dz = 1e-6 * z[m].abs().max(1.0);
-                let mut zp = z.clone();
-                zp[m] += dz;
-                let (rp, _, _, _) = self.eval_residual(
-                    &zp,
-                    &ce_old,
-                    &cs_free_n,
-                    &cs_free_p,
-                    &rad_n,
-                    &rad_p,
-                    &dx,
-                    &eps_e,
-                    &eps_s,
-                    &a_s,
-                    i_app_a_m2,
-                    dt,
-                    self.temp_k,
-                );
-                for r in 0..n_z {
-                    let dr = (rp[r] - res[r]) / dz;
-                    if !dr.is_finite() {
-                        return Err("P2D Jacobian entry became non-finite".into());
-                    }
-                    if dr.abs() > 1e-30 {
-                        trips.push((r as u32, m as u32, dr));
-                    }
-                }
+            self.eval_jacobian_colored(
+                &z,
+                &ce_base,
+                &jn_base,
+                &res,
+                &ce_old,
+                &cs_free_n,
+                &cs_free_p,
+                &rad_n,
+                &rad_p,
+                &coeffs,
+                i_app_a_m2,
+                dt,
+                self.temp_k,
+                &mut zp,
+                &mut ce_work,
+                &mut jn_work,
+                &mut rp,
+                &mut trips,
+            )?;
+            for i in 0..n_z {
+                neg_res[i] = -res[i];
             }
-            let neg_res: Vec<f64> = res.iter().map(|v| -v).collect();
-            let solver = DirectSolver::factor(n_z, &trips, false)?;
-            let dz_step = solver.solve(&neg_res);
+            match &mut self.lu_cache.0 {
+                Some(s) => s.refactor_values(n_z, &trips, false)?,
+                None => self.lu_cache.0 = Some(DirectSolver::factor(n_z, &trips, false)?),
+            }
+            let dz_step = self.lu_cache.0.as_ref().unwrap().solve(&neg_res);
             if dz_step.iter().any(|v| !v.is_finite()) {
                 return Err("P2D Newton linear solve returned non-finite step".into());
             }
@@ -756,17 +1132,14 @@ impl P2dBatterySolver {
                         z_try[m] = z_try[m].clamp(-60.0, 20.0);
                     }
                 }
-                let (r_try, _, _, _) = self.eval_residual(
+                let (r_try, _, _, _, _) = self.eval_residual(
                     &z_try,
                     &ce_old,
                     &cs_free_n,
                     &cs_free_p,
                     &rad_n,
                     &rad_p,
-                    &dx,
-                    &eps_e,
-                    &eps_s,
-                    &a_s,
+                    &coeffs,
                     i_app_a_m2,
                     dt,
                     self.temp_k,
@@ -800,21 +1173,21 @@ impl P2dBatterySolver {
             return Err(format!("P2D Newton failed to converge (max_res={last_max_res:.3e})"));
         }
 
-        let (_, jn, eta, dudt) = self.eval_residual(
-            &z,
-            &ce_old,
-            &cs_free_n,
-            &cs_free_p,
-            &rad_n,
-            &rad_p,
-            &dx,
-            &eps_e,
-            &eps_s,
-            &a_s,
-            i_app_a_m2,
-            dt,
-            self.temp_k,
-        );
+        let (jn, eta, dudt) = final_fields.unwrap_or_else(|| {
+            let (_, _, j, e, d) = self.eval_residual(
+                &z,
+                &ce_old,
+                &cs_free_n,
+                &cs_free_p,
+                &rad_n,
+                &rad_p,
+                &coeffs,
+                i_app_a_m2,
+                dt,
+                self.temp_k,
+            );
+            (j, e, d)
+        });
         for i in 0..nx {
             self.ce[i] = z[i].clamp(-60.0, 20.0).exp();
         }
@@ -830,6 +1203,10 @@ impl P2dBatterySolver {
         }
 
         // Heat generation: reaction overpotential + ohmic + entropic
+        let dx = &coeffs.dx;
+        let eps_e = &coeffs.eps_e;
+        let eps_s = &coeffs.eps_s;
+        let a_s = &coeffs.a_s;
         let mut q_rxn = 0.0;
         let mut q_rev = 0.0;
         for i in 0..nx {
@@ -837,20 +1214,20 @@ impl P2dBatterySolver {
             q_rev += a_s[i] * FARADAY * jn[i] * self.temp_k * dudt[i] * dx[i];
         }
         let mut q_ohm = 0.0;
-        let ke_eff: Vec<f64> = eps_e.iter().map(|e| self.p.kappa_e0 * e.powf(self.p.bruggeman)).collect();
-        let kd_coeff = 2.0 * R_GAS * self.temp_k / FARADAY * (1.0 - self.p.t_plus);
+        let ke_eff = &coeffs.ke_eff;
+        let kd_coeff = coeffs.kd_coeff;
         for i in 0..(nx - 1) {
             let dcx = 0.5 * (dx[i] + dx[i + 1]);
             let kh = 2.0 / (1.0 / ke_eff[i] + 1.0 / ke_eff[i + 1]);
             let i_e = -kh * (self.phi_e[i + 1] - self.phi_e[i]) / dcx + kh * kd_coeff * (z[i + 1] - z[i]) / dcx;
             q_ohm += i_e * i_e / kh * dcx;
         }
-        let sig_n_eff = self.p.sigma_s_n * eps_s[0].powf(self.p.bruggeman);
+        let sig_n_eff = coeffs.sig_n_eff;
         for i in 0..(nn - 1) {
             let is_n = -sig_n_eff * (self.phi_s_n[i + 1] - self.phi_s_n[i]) / dx[i];
             q_ohm += is_n * is_n / sig_n_eff * dx[i];
         }
-        let sig_p_eff = self.p.sigma_s_p * eps_s[nn + ns].powf(self.p.bruggeman);
+        let sig_p_eff = coeffs.sig_p_eff;
         for k in 0..(np - 1) {
             let is_p = -sig_p_eff * (self.phi_s_p[k + 1] - self.phi_s_p[k]) / dx[nn + ns + k];
             q_ohm += is_p * is_p / sig_p_eff * dx[nn + ns + k];
@@ -858,10 +1235,12 @@ impl P2dBatterySolver {
         let heat_irrev_w_m2 = q_rxn + q_ohm;
         let heat_total_w_m2 = heat_irrev_w_m2 + q_rev;
 
-        // Implicit lumped cell temperature update
-        let c_th = self.p.c_th_area_j_m2_k.max(1.0);
-        self.temp_k = (c_th / dt * self.temp_k + heat_total_w_m2 + self.p.h_cool_w_m2_k * self.p.t_ambient_k)
-            / (c_th / dt + self.p.h_cool_w_m2_k);
+        // Implicit lumped cell temperature update (skipped when an external thermal node drives temp_k)
+        if !self.p.external_thermal {
+            let c_th = self.p.c_th_area_j_m2_k.max(1.0);
+            self.temp_k = (c_th / dt * self.temp_k + heat_total_w_m2 + self.p.h_cool_w_m2_k * self.p.t_ambient_k)
+                / (c_th / dt + self.p.h_cool_w_m2_k);
+        }
         self.time_s += dt;
 
         let voltage_v = self.phi_s_p[np - 1] - self.phi_s_n[0];
@@ -884,15 +1263,19 @@ impl P2dBatterySolver {
         })
     }
 
-    pub fn discharge_constant_current(
+    /// Executes a constant-current discharge with per-step cancellation/progress hook.
+    /// `on_step(step_index, total_steps)` returns `Err(msg)` to abort early.
+    pub fn run_constant_current(
         &mut self,
         i_app_a_m2: f64,
         dt: f64,
         n_steps: usize,
         v_cutoff_v: f64,
+        on_step: &mut dyn FnMut(usize, usize) -> Result<(), String>,
     ) -> Result<P2dResult, String> {
         let mut steps = Vec::with_capacity(n_steps);
-        for _ in 0..n_steps {
+        for k in 0..n_steps {
+            on_step(k, n_steps)?;
             let out = self.step(i_app_a_m2, dt)?;
             let v = out.voltage_v;
             steps.push(out);
@@ -901,6 +1284,16 @@ impl P2dBatterySolver {
             }
         }
         Ok(P2dResult { steps, final_ce: self.ce.clone(), final_phi_e: self.phi_e.clone() })
+    }
+
+    pub fn discharge_constant_current(
+        &mut self,
+        i_app_a_m2: f64,
+        dt: f64,
+        n_steps: usize,
+        v_cutoff_v: f64,
+    ) -> Result<P2dResult, String> {
+        self.run_constant_current(i_app_a_m2, dt, n_steps, v_cutoff_v, &mut |_, _| Ok(()))
     }
 }
 
@@ -930,8 +1323,11 @@ impl SpmeBatterySolver {
 
     /// Advances SPMe by `dt` seconds at applied current density `i_app_a_m2` (discharge positive).
     pub fn step(&mut self, i_app_a_m2: f64, dt: f64) -> P2dStepOutput {
-        let rad_n = RadialOperator::new(self.p.r_s_n, self.p.d_s_n, self.p.n_r, dt);
-        let rad_p = RadialOperator::new(self.p.r_s_p, self.p.d_s_p, self.p.n_r, dt);
+        let f_s = self.p.arrhenius_solid(self.temp_k);
+        let f_e = self.p.arrhenius_elec(self.temp_k);
+        let f_k = self.p.arrhenius_rxn(self.temp_k);
+        let rad_n = RadialOperator::new(self.p.r_s_n, self.p.d_s_n * f_s, self.p.n_r, dt);
+        let rad_p = RadialOperator::new(self.p.r_s_p, self.p.d_s_p * f_s, self.p.n_r, dt);
         let a_n = 3.0 * self.p.eps_s_n / self.p.r_s_n;
         let a_p = 3.0 * self.p.eps_s_p / self.p.r_s_p;
         let j_n = i_app_a_m2 / (a_n * self.p.l_n * FARADAY);
@@ -961,7 +1357,7 @@ impl SpmeBatterySolver {
             eps_e.push(self.p.eps_e_p);
             src.push(a_p * (1.0 - self.p.t_plus) * j_p);
         }
-        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * e.powf(self.p.bruggeman)).collect();
+        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * f_e * e.powf(self.p.bruggeman)).collect();
         let mut trips = Vec::new();
         let mut rhs = vec![0.0; nx];
         for i in 0..nx {
@@ -987,21 +1383,21 @@ impl SpmeBatterySolver {
 
         let cs_s_n = self.cs_n[self.p.n_r - 1].clamp(1e-3, self.p.cs_max_n - 1e-3);
         let cs_s_p = self.cs_p[self.p.n_r - 1].clamp(1e-3, self.p.cs_max_p - 1e-3);
-        let (u_n, dudt_n) = self.p.ocp_anode(cs_s_n / self.p.cs_max_n);
-        let (u_p, dudt_p) = self.p.ocp_cathode(cs_s_p / self.p.cs_max_p);
+        let (u_n, dudt_n) = self.p.ocp_anode_at(cs_s_n / self.p.cs_max_n, self.temp_k);
+        let (u_p, dudt_p) = self.p.ocp_cathode_at(cs_s_p / self.p.cs_max_p, self.temp_k);
 
         let ce_n_mean = self.ce[0..nn].iter().sum::<f64>() / nn as f64;
         let ce_p_mean = self.ce[nn + ns..].iter().sum::<f64>() / np as f64;
-        let i0_n = FARADAY * self.p.k_n * (ce_n_mean * cs_s_n * (self.p.cs_max_n - cs_s_n)).max(1.0).sqrt();
-        let i0_p = FARADAY * self.p.k_p * (ce_p_mean * cs_s_p * (self.p.cs_max_p - cs_s_p)).max(1.0).sqrt();
+        let i0_n = FARADAY * self.p.k_n * f_k * (ce_n_mean * cs_s_n * (self.p.cs_max_n - cs_s_n)).max(1.0).sqrt();
+        let i0_p = FARADAY * self.p.k_p * f_k * (ce_p_mean * cs_s_p * (self.p.cs_max_p - cs_s_p)).max(1.0).sqrt();
 
         let rt_f = R_GAS * self.temp_k / FARADAY;
         let eta_n = 2.0 * rt_f * ((FARADAY * j_n) / (2.0 * i0_n)).asinh();
         let eta_p = 2.0 * rt_f * ((FARADAY * j_p) / (2.0 * i0_p)).asinh();
 
-        let ke_n = self.p.kappa_e0 * self.p.eps_e_n.powf(self.p.bruggeman);
-        let ke_s = self.p.kappa_e0 * self.p.eps_e_s.powf(self.p.bruggeman);
-        let ke_p = self.p.kappa_e0 * self.p.eps_e_p.powf(self.p.bruggeman);
+        let ke_n = self.p.kappa_e0 * f_e * self.p.eps_e_n.powf(self.p.bruggeman);
+        let ke_s = self.p.kappa_e0 * f_e * self.p.eps_e_s.powf(self.p.bruggeman);
+        let ke_p = self.p.kappa_e0 * f_e * self.p.eps_e_p.powf(self.p.bruggeman);
         let r_e_ohm = self.p.l_n / (3.0 * ke_n) + self.p.l_s / ke_s + self.p.l_p / (3.0 * ke_p);
         let dphi_e_conc = 2.0 * rt_f * (1.0 - self.p.t_plus) * (ce_p_mean / ce_n_mean.max(1.0)).ln();
         let dphi_e = -i_app_a_m2 * r_e_ohm + dphi_e_conc;
@@ -1010,9 +1406,11 @@ impl SpmeBatterySolver {
         let q_rev = i_app_a_m2 * self.temp_k * (dudt_n - dudt_p);
         let q_irrev = i_app_a_m2 * ((u_p - u_n) - voltage_v);
         let heat_total = q_irrev + q_rev;
-        let c_th = self.p.c_th_area_j_m2_k.max(1.0);
-        self.temp_k = (c_th / dt * self.temp_k + heat_total + self.p.h_cool_w_m2_k * self.p.t_ambient_k)
-            / (c_th / dt + self.p.h_cool_w_m2_k);
+        if !self.p.external_thermal {
+            let c_th = self.p.c_th_area_j_m2_k.max(1.0);
+            self.temp_k = (c_th / dt * self.temp_k + heat_total + self.p.h_cool_w_m2_k * self.p.t_ambient_k)
+                / (c_th / dt + self.p.h_cool_w_m2_k);
+        }
         self.time_s += dt;
 
         let th_n = rad_n.mean(&self.cs_n) / self.p.cs_max_n;
@@ -1034,5 +1432,317 @@ impl SpmeBatterySolver {
             electrolyte_li_mol_m2: e_li,
             solid_li_mol_m2: s_li,
         }
+    }
+
+    /// Executes a constant-current SPMe discharge, returning a [`P2dResult`] with the final 1D
+    /// electrolyte concentration profile.
+    pub fn run_constant_current(
+        &mut self,
+        i_app_a_m2: f64,
+        dt: f64,
+        n_steps: usize,
+        v_cutoff_v: f64,
+        on_step: &mut dyn FnMut(usize, usize) -> Result<(), String>,
+    ) -> Result<P2dResult, String> {
+        let mut steps = Vec::with_capacity(n_steps);
+        for k in 0..n_steps {
+            on_step(k, n_steps)?;
+            let out = self.step(i_app_a_m2, dt);
+            let v = out.voltage_v;
+            steps.push(out);
+            if v <= v_cutoff_v {
+                break;
+            }
+        }
+        Ok(P2dResult { steps, final_ce: self.ce.clone(), final_phi_e: Vec::new() })
+    }
+}
+
+/// Unified P2D / SPMe electrochemical cell state for live circuit + thermal co-simulation.
+///
+/// Wraps either the full 1D Doyle–Fuller–Newman [`P2dBatterySolver`] or the reduced-order
+/// [`SpmeBatterySolver`], providing instantaneous linearized Thévenin impedance $R_{\text{p2d}}(I, T)$
+/// and temperature-coupled voltage estimation alongside exact PDE state advancement.
+#[derive(Clone, Debug)]
+pub enum P2dCore {
+    P2d(P2dBatterySolver),
+    Spme(SpmeBatterySolver),
+}
+
+impl P2dCore {
+    pub fn new(params: LiIonCellParams, is_spme: bool) -> Self {
+        if is_spme { Self::Spme(SpmeBatterySolver::new(params)) } else { Self::P2d(P2dBatterySolver::new(params)) }
+    }
+
+    #[inline]
+    pub fn params(&self) -> &LiIonCellParams {
+        match self {
+            Self::P2d(s) => &s.p,
+            Self::Spme(s) => &s.p,
+        }
+    }
+
+    #[inline]
+    pub fn temp_k(&self) -> f64 {
+        match self {
+            Self::P2d(s) => s.temp_k,
+            Self::Spme(s) => s.temp_k,
+        }
+    }
+
+    #[inline]
+    pub fn set_temp_k(&mut self, t_k: f64) {
+        let tc = t_k.clamp(220.0, 500.0);
+        match self {
+            Self::P2d(s) => s.temp_k = tc,
+            Self::Spme(s) => s.temp_k = tc,
+        }
+    }
+
+    /// Volume-weighted mean solid stoichiometries $(\bar{\theta}_n, \bar{\theta}_p)$ [-].
+    pub fn mean_stoich(&self) -> (f64, f64) {
+        let p = self.params();
+        let rad_n = RadialOperator::new(p.r_s_n, p.d_s_n, p.n_r, 1.0);
+        let rad_p = RadialOperator::new(p.r_s_p, p.d_s_p, p.n_r, 1.0);
+        match self {
+            Self::P2d(s) => {
+                let th_n = s.cs_n.iter().map(|c| rad_n.mean(c)).sum::<f64>() / (p.n_n.max(1) as f64 * p.cs_max_n);
+                let th_p = s.cs_p.iter().map(|c| rad_p.mean(c)).sum::<f64>() / (p.n_p.max(1) as f64 * p.cs_max_p);
+                (th_n, th_p)
+            }
+            Self::Spme(s) => (rad_n.mean(&s.cs_n) / p.cs_max_n, rad_p.mean(&s.cs_p) / p.cs_max_p),
+        }
+    }
+
+    /// Mean active-particle surface stoichiometries and electrode-mean electrolyte concentrations:
+    /// $(\theta_{n,\text{surf}}, \theta_{p,\text{surf}}, \bar{c}_{e,n}, \bar{c}_{e,p})$.
+    pub fn surface_state(&self) -> (f64, f64, f64, f64) {
+        let p = self.params();
+        let (nn, ns, np, nr) = (p.n_n.max(1), p.n_s, p.n_p.max(1), p.n_r.max(1));
+        match self {
+            Self::P2d(s) => {
+                let th_n = s.cs_n.iter().map(|c| c[nr - 1]).sum::<f64>() / (nn as f64 * p.cs_max_n);
+                let th_p = s.cs_p.iter().map(|c| c[nr - 1]).sum::<f64>() / (np as f64 * p.cs_max_p);
+                let ce_n = s.ce[0..nn].iter().sum::<f64>() / nn as f64;
+                let ce_p = s.ce[nn + ns..].iter().sum::<f64>() / np as f64;
+                (th_n, th_p, ce_n, ce_p)
+            }
+            Self::Spme(s) => {
+                let th_n = s.cs_n[nr - 1] / p.cs_max_n;
+                let th_p = s.cs_p[nr - 1] / p.cs_max_p;
+                let ce_n = s.ce[0..nn].iter().sum::<f64>() / nn as f64;
+                let ce_p = s.ce[nn + ns..].iter().sum::<f64>() / np as f64;
+                (th_n, th_p, ce_n, ce_p)
+            }
+        }
+    }
+
+    /// Cell open-circuit voltage $U_{\text{ocv}}(\bar{\theta}, T) = U_p - U_n$ [V] and
+    /// entropic slope $\partial U / \partial T = \partial U_p / \partial T - \partial U_n / \partial T$ [V/K].
+    pub fn ocv_and_dudt(&self) -> (f64, f64) {
+        let p = self.params();
+        let t = self.temp_k();
+        let (th_n, th_p) = self.mean_stoich();
+        let (u_n, du_n) = p.ocp_anode_at(th_n, t);
+        let (u_p, du_p) = p.ocp_cathode_at(th_p, t);
+        (u_p - u_n, du_p - du_n)
+    }
+
+    /// Instantaneous linearized cell polarization impedance $R_{\text{p2d}}(I, T)$ [Ω]:
+    /// electrolyte ohmic + SEI film + linearized Butler–Volmer charge-transfer resistance.
+    pub fn instantaneous_impedance_ohm(&self, i_discharge_a: f64) -> f64 {
+        let p = self.params();
+        let t = self.temp_k();
+        let area = p.area_m2.max(1e-9);
+        let i_app = i_discharge_a / area;
+        let (th_n, th_p, ce_n, ce_p) = self.surface_state();
+        let cs_s_n = (th_n * p.cs_max_n).clamp(1e-3, p.cs_max_n - 1e-3);
+        let cs_s_p = (th_p * p.cs_max_p).clamp(1e-3, p.cs_max_p - 1e-3);
+
+        let f_e = p.arrhenius_elec(t);
+        let f_k = p.arrhenius_rxn(t);
+        let ke_n = p.kappa_e0 * f_e * p.eps_e_n.powf(p.bruggeman);
+        let ke_s = p.kappa_e0 * f_e * p.eps_e_s.powf(p.bruggeman);
+        let ke_p = p.kappa_e0 * f_e * p.eps_e_p.powf(p.bruggeman);
+        let r_e_ohm = p.l_n / (3.0 * ke_n) + p.l_s / ke_s + p.l_p / (3.0 * ke_p);
+
+        let a_n = 3.0 * p.eps_s_n / p.r_s_n;
+        let a_p = 3.0 * p.eps_s_p / p.r_s_p;
+        let i0_n = FARADAY * p.k_n * f_k * (ce_n.max(1.0) * cs_s_n * (p.cs_max_n - cs_s_n)).max(1.0).sqrt();
+        let i0_p = FARADAY * p.k_p * f_k * (ce_p.max(1.0) * cs_s_p * (p.cs_max_p - cs_s_p)).max(1.0).sqrt();
+        let rt_f = R_GAS * t / FARADAY;
+        let j0_n_tot = (i0_n * a_n * p.l_n).max(1e-9);
+        let j0_p_tot = (i0_p * a_p * p.l_p).max(1e-9);
+        let r_ct_n = rt_f / (j0_n_tot * j0_n_tot + 0.25 * i_app * i_app).sqrt();
+        let r_ct_p = rt_f / (j0_p_tot * j0_p_tot + 0.25 * i_app * i_app).sqrt();
+
+        let r_film_eff = match self {
+            Self::P2d(_) => p.r_film_n / (a_n * p.l_n).max(1e-9) + p.r_film_p / (a_p * p.l_p).max(1e-9),
+            Self::Spme(_) => p.r_film_n + p.r_film_p,
+        };
+        ((r_e_ohm + r_film_eff + r_ct_n + r_ct_p) / area).max(1e-6)
+    }
+
+    /// Non-mutating terminal voltage estimate $V_{\text{cell}}(I, T)$ [V] at the current solid/electrolyte
+    /// state and cell temperature (used for `t = 0` DC operating point and temperature refreshes).
+    pub fn voltage_estimate(&self, i_discharge_a: f64) -> f64 {
+        let p = self.params();
+        let t = self.temp_k();
+        let area = p.area_m2.max(1e-9);
+        let i_app = i_discharge_a / area;
+        let (th_n, th_p, ce_n, ce_p) = self.surface_state();
+        let cs_s_n = (th_n * p.cs_max_n).clamp(1e-3, p.cs_max_n - 1e-3);
+        let cs_s_p = (th_p * p.cs_max_p).clamp(1e-3, p.cs_max_p - 1e-3);
+        let (u_n, _) = p.ocp_anode_at(cs_s_n / p.cs_max_n, t);
+        let (u_p, _) = p.ocp_cathode_at(cs_s_p / p.cs_max_p, t);
+
+        let f_e = p.arrhenius_elec(t);
+        let f_k = p.arrhenius_rxn(t);
+        let a_n = 3.0 * p.eps_s_n / p.r_s_n;
+        let a_p = 3.0 * p.eps_s_p / p.r_s_p;
+        let j_n = i_app / (a_n * p.l_n * FARADAY);
+        let j_p = -i_app / (a_p * p.l_p * FARADAY);
+        let i0_n = FARADAY * p.k_n * f_k * (ce_n.max(1.0) * cs_s_n * (p.cs_max_n - cs_s_n)).max(1.0).sqrt();
+        let i0_p = FARADAY * p.k_p * f_k * (ce_p.max(1.0) * cs_s_p * (p.cs_max_p - cs_s_p)).max(1.0).sqrt();
+        let rt_f = R_GAS * t / FARADAY;
+        let eta_n = 2.0 * rt_f * ((FARADAY * j_n) / (2.0 * i0_n)).asinh();
+        let eta_p = 2.0 * rt_f * ((FARADAY * j_p) / (2.0 * i0_p)).asinh();
+
+        let ke_n = p.kappa_e0 * f_e * p.eps_e_n.powf(p.bruggeman);
+        let ke_s = p.kappa_e0 * f_e * p.eps_e_s.powf(p.bruggeman);
+        let ke_p = p.kappa_e0 * f_e * p.eps_e_p.powf(p.bruggeman);
+        let r_e_ohm = p.l_n / (3.0 * ke_n) + p.l_s / ke_s + p.l_p / (3.0 * ke_p);
+        let dphi_e_conc = 2.0 * rt_f * (1.0 - p.t_plus) * (ce_p.max(1.0) / ce_n.max(1.0)).ln();
+        let r_film_eff = match self {
+            Self::P2d(_) => p.r_film_n / (a_n * p.l_n).max(1e-9) + p.r_film_p / (a_p * p.l_p).max(1e-9),
+            Self::Spme(_) => p.r_film_n + p.r_film_p,
+        };
+        u_p - u_n + eta_p - eta_n - i_app * (r_e_ohm + r_film_eff) + dphi_e_conc
+    }
+
+    /// Advances the P2D/SPMe electrochemical PDE by `dt` [s] at applied discharge current density `i_app_a_m2` [A/m²].
+    pub fn step(&mut self, i_app_a_m2: f64, dt: f64) -> Result<P2dStepOutput, String> {
+        match self {
+            Self::P2d(s) => s.step(i_app_a_m2, dt),
+            Self::Spme(s) => Ok(s.step(i_app_a_m2, dt)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_colored_matches_dense_fd(mut solver: P2dBatterySolver, i_app: f64, dt: f64) {
+        // Advance two steps so electrolyte concentration and potential profiles are non-uniform.
+        solver.step(i_app, dt).expect("step 1");
+        solver.step(i_app, dt).expect("step 2");
+
+        let coeffs = solver.step_coeffs(solver.temp_k);
+        let (nn, ns, np) = (solver.p.n_n, solver.p.n_s, solver.p.n_p);
+        let nx = nn + ns + np;
+        let rad_n = RadialOperator::new(solver.p.r_s_n, solver.p.d_s_n, solver.p.n_r, dt);
+        let rad_p = RadialOperator::new(solver.p.r_s_p, solver.p.d_s_p, solver.p.n_r, dt);
+        let cs_free_n: Vec<f64> = (0..nn).map(|i| rad_n.cs_free_surf(&solver.cs_n[i], dt)).collect();
+        let cs_free_p: Vec<f64> = (0..np).map(|k| rad_p.cs_free_surf(&solver.cs_p[k], dt)).collect();
+        let ce_old = solver.ce.clone();
+
+        let n_z = 2 * nx + nn + np;
+        let mut z = Vec::with_capacity(n_z);
+        z.extend(solver.ce.iter().map(|&c| c.max(1.0e-26).ln()));
+        z.extend_from_slice(&solver.phi_e);
+        z.extend_from_slice(&solver.phi_s_n);
+        z.extend_from_slice(&solver.phi_s_p);
+
+        let (res, ce_base, jn_base, _, _) = solver.eval_residual(
+            &z,
+            &ce_old,
+            &cs_free_n,
+            &cs_free_p,
+            &rad_n,
+            &rad_p,
+            &coeffs,
+            i_app,
+            dt,
+            solver.temp_k,
+        );
+
+        // Reference full dense finite-difference Jacobian (one full eval_residual per column).
+        let mut dense_ref = vec![0.0; n_z * n_z];
+        for m in 0..n_z {
+            let dz = 1e-6 * z[m].abs().max(1.0);
+            let mut zp = z.clone();
+            zp[m] += dz;
+            let (rp, _, _, _, _) = solver.eval_residual(
+                &zp,
+                &ce_old,
+                &cs_free_n,
+                &cs_free_p,
+                &rad_n,
+                &rad_p,
+                &coeffs,
+                i_app,
+                dt,
+                solver.temp_k,
+            );
+            for r in 0..n_z {
+                dense_ref[r * n_z + m] = (rp[r] - res[r]) / dz;
+            }
+        }
+
+        // Colored + per-cell j_n-cached sparse Jacobian.
+        let mut zp = vec![0.0; n_z];
+        let mut ce_work = vec![0.0; nx];
+        let mut jn_work = vec![0.0; nx];
+        let mut rp = vec![0.0; n_z];
+        let mut trips = Vec::new();
+        solver
+            .eval_jacobian_colored(
+                &z,
+                &ce_base,
+                &jn_base,
+                &res,
+                &ce_old,
+                &cs_free_n,
+                &cs_free_p,
+                &rad_n,
+                &rad_p,
+                &coeffs,
+                i_app,
+                dt,
+                solver.temp_k,
+                &mut zp,
+                &mut ce_work,
+                &mut jn_work,
+                &mut rp,
+                &mut trips,
+            )
+            .expect("colored Jacobian");
+
+        let mut dense_colored = vec![0.0; n_z * n_z];
+        for &(r, c, v) in &trips {
+            dense_colored[r as usize * n_z + c as usize] += v;
+        }
+
+        let mut max_rel_err = 0.0_f64;
+        for r in 0..n_z {
+            for c in 0..n_z {
+                let a = dense_ref[r * n_z + c];
+                let b = dense_colored[r * n_z + c];
+                let scale = a.abs().max(b.abs()).max(1.0);
+                let rel = (a - b).abs() / scale;
+                max_rel_err = max_rel_err.max(rel);
+            }
+        }
+        assert!(
+            max_rel_err < 1e-10,
+            "colored/cached P2D Jacobian diverged from dense FD: max_rel_err = {max_rel_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn colored_cached_jacobian_matches_dense_fd() {
+        verify_colored_matches_dense_fd(P2dBatterySolver::new(LiIonCellParams::nmc_graphite()), 30.0, 5.0);
+        verify_colored_matches_dense_fd(P2dBatterySolver::new(LiIonCellParams::lfp_graphite()), 25.0, 5.0);
     }
 }

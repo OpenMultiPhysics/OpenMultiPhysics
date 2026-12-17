@@ -6,11 +6,14 @@ use super::{
     AnalysisReq, Anchor, ArrowMeta, ArrowSrc, Ctx, Extent, LinkStyle, P, Probe, Ref, Target, Visual, dot3,
     parse_points, qrot,
 };
-use crate::chrono::FrameRef;
+use crate::chrono::{FrameRef, Sim};
 use crate::library;
 use crate::math::{v3_add as add, v3_norm as norm, v3_scale as scale, v3_sub as sub};
-use crate::model::FnSpec;
-use std::sync::Arc;
+use crate::model::{FnSpec, Project};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[allow(dead_code)]
 mod params {
@@ -64,6 +67,9 @@ mod params {
             tmax: num("Max. braking torque", "Main", "N·m", 100.0),
             modulation: func("Brake command", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
             stick: num("Sticking coefficient", "Main", "-", 1.0),
+            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0),
+            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15),
+            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2),
         }
     }
 
@@ -175,6 +181,8 @@ mod params {
             f_defl: func("Spring force F(deflection)", "Main", "deflection [m]", "N", FnSpec::Table { pts: vec![[-0.1, -200.0], [0.0, 0.0], [0.1, 100.0]] }),
             l0: num("Rest length (<0: initial)", "Main", "m", -1.0),
             force: func("Actuator force", "Main", "t [s]", "N", FnSpec::Const { v: 0.0 }),
+            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0),
+            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15),
         }
     }
 
@@ -200,6 +208,8 @@ mod params {
             c: num("Damping", "Main", "N·m·s/rad", 1.0),
             angle0: num("Rest angle", "Main", "rad", 0.0),
             torque: func("Actuator torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 0.0 }),
+            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0),
+            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15),
         }
     }
 
@@ -298,6 +308,7 @@ mod params {
             dir: vec3("Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0]),
             dir1: vec3("Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]),
             dir2: vec3("Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
         }
     }
 
@@ -340,6 +351,7 @@ mod params {
             ratio: num("Transmission ratio", "Main", "-", -0.5),
             teeth_in: int("Teeth input", "Main", 0),
             teeth_out: int("Teeth output", "Main", 0),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
         }
     }
 
@@ -347,6 +359,9 @@ mod params {
         pub struct ClutchBrakeParams {
             tmax: num("Max. transmitted torque", "Main", "N·m", 200.0),
             modulation: func("Engagement", "Main", "t [s]", "-", FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.0, y1: 1.0 }),
+            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0),
+            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15),
+            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2),
         }
     }
 
@@ -380,6 +395,7 @@ mod params {
             t0: num("Ordinary ratio", "Main", "-", -2.5),
             teeth_sun: int("Teeth sun", "Main", 0),
             teeth_ring: int("Teeth ring", "Main", 0),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
         }
     }
 
@@ -387,6 +403,9 @@ mod params {
         pub struct TorqueConverterParams {
             capacity: func("Capacity factor K(SR)", "Main", "speed ratio", "rad/s/√(N·m)", FnSpec::Const { v: 15.0 }),
             torque_ratio: func("Torque ratio TR(SR)", "Main", "speed ratio", "-", FnSpec::Const { v: 1.0 }),
+            visc_drag: num("Viscous churning drag", "Thermal", "N·m·s/rad", 0.0),
+            visc_beta: num("Oil viscosity exponent β", "Thermal", "K", 0.0),
+            visc_t_ref: num("Oil reference temperature", "Thermal", "K", 353.15),
         }
     }
 
@@ -701,7 +720,43 @@ pub(super) fn connector(
                     false,
                     &jb.modulation,
                 )?;
-                cx.sim.lock_link_add(0, ia, ib, pos, pos, axis, &[jb.tmax, jb.stick], f, &[])?
+                let hw = mech_heat_wired(p.project, comp.id);
+                let (f_use, fn_live_id) = if jb.fade_tc != 0.0 {
+                    if cx.interactive {
+                        (f, Some(f))
+                    } else {
+                        let live = cx.sim.function_wrap_live(f)?;
+                        (live, Some(live))
+                    }
+                } else {
+                    (f, None)
+                };
+                let lid = cx.sim.lock_link_add(0, ia, ib, pos, pos, axis, &[jb.tmax, jb.stick], f_use, &[])?;
+                if hw || jb.fade_tc != 0.0 {
+                    let axis_len = norm(axis).max(1e-12);
+                    let axis_u = scale(axis, 1.0 / axis_len);
+                    let axis_local_b = if ib >= 0 {
+                        let sb = cx.sim.body_get(ib);
+                        qrot([sb[3], -sb[4], -sb[5], -sb[6]], axis_u)
+                    } else {
+                        axis_u
+                    };
+                    cx.mech_heat.push(MechHeatEntry::new(
+                        comp.id,
+                        MechHeatKind::JointBrake {
+                            item_id: lid,
+                            ia,
+                            ib,
+                            axis_local_b,
+                            fn_live_id,
+                            base_mod: jb.modulation,
+                            fade_tc: jb.fade_tc,
+                            fade_t_ref: jb.fade_t_ref,
+                            fade_min: jb.fade_min.clamp(0.0, 1.0),
+                        },
+                    ));
+                }
+                lid
             } else {
                 let cj = params::ClearanceJointParams::try_read(p)?;
                 cx.sim.lock_link_add(
@@ -927,6 +982,38 @@ pub(super) fn connector(
         };
         let id = cx.sim.joint_add_x(jt, a, b, pos, axis, pos, &extra)?;
         cx.reaction_channels(name, id, true);
+        // Split constraint violation into translational [m] and rotational [rad] diagnostic
+        // channels where the constrained joint-frame DOFs are unambiguous (keeping the legacy
+        // combined `constraint violation` channel for backward compatibility).
+        let (t_mask, r_mask): ([bool; 3], [bool; 3]) = match jt {
+            0 | 17 => ([true, true, true], [true, true, false]),        // revolute
+            1 => ([true, true, true], [false, false, false]),           // spherical
+            2 | 18 => ([true, true, false], [true, true, true]),        // prismatic
+            3 => ([true, true, false], [true, true, false]),            // cylindrical
+            4 => ([true, true, true], [false, false, false]),           // universal (trans only)
+            5 => ([true, true, true], [true, true, true]),              // fixed_joint
+            7 => ([false, false, true], [true, true, false]),           // planar
+            8 => ([false, false, false], [true, true, false]),          // parallel
+            11 => ([true, true, false], [false, false, false]),         // point_line
+            12 => ([false, false, true], [false, false, false]),        // point_plane
+            13 => ([false, false, true], [true, true, true]),           // oldham
+            15 => ([false, false, false], [true, true, true]),          // align
+            16 => (
+                [extra[0] != 0.0, extra[1] != 0.0, extra[2] != 0.0],
+                [extra[3] != 0.0, extra[4] != 0.0, extra[5] != 0.0],
+            ),
+            _ => ([false; 3], [false; 3]),
+        };
+        let t_probes: Vec<Probe> =
+            (0..3).filter(|&k| t_mask[k]).map(|k| Probe::Item(id, 7 + k)).collect();
+        if !t_probes.is_empty() {
+            cx.ch(name, "translational constraint violation", "m", Probe::Norm(Arc::new(t_probes)));
+        }
+        let r_probes: Vec<Probe> =
+            (0..3).filter(|&k| r_mask[k]).map(|k| Probe::Item(id, 10 + k)).collect();
+        if !r_probes.is_empty() {
+            cx.ch(name, "rotational constraint violation", "rad", Probe::Norm(Arc::new(r_probes)));
+        }
         cx.resolved.push((comp.id, "joint location".into(), pos));
         if let Some(an) = cx.anchor(b, pos).or_else(|| cx.anchor(a, pos)) {
             let first = cx.anchor(a, pos);
@@ -960,6 +1047,7 @@ pub(super) fn connector(
             cx.reaction_channels(name, id, false);
             if ty == 6 {
                 cx.ch(name, "distance", "m", Probe::Item(id, 6));
+                cx.ch(name, "translational constraint violation", "m", Probe::Item(id, 13));
             }
             cx.resolved.push((comp.id, "point A".into(), pa));
             cx.resolved.push((comp.id, "point B".into(), pb));
@@ -972,7 +1060,10 @@ pub(super) fn connector(
             let (pa, pb) = two_points(cx, p, fa, fb)?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             let tp = params::TsdaParams::try_read(p)?;
-            let fid = if tp.force != (FnSpec::Const { v: 0.0 }) || crate::control::drives(p.project, name, "force") {
+            let hw = mech_heat_wired(p.project, comp.id);
+            let need_temp_c = tp.c_temp_tc != 0.0;
+            let fid_base = if tp.force != (FnSpec::Const { v: 0.0 }) || crate::control::drives(p.project, name, "force")
+            {
                 cx.func_live(
                     p.project,
                     comp.id,
@@ -986,11 +1077,36 @@ pub(super) fn connector(
                     false,
                     &tp.force,
                 )?
+            } else if need_temp_c {
+                cx.func(&tp.force)?
             } else {
                 cx.func_or(&tp.force, 0.0)?
             };
+            let (fid, fn_live_id) = if need_temp_c {
+                if cx.interactive && (tp.force != (FnSpec::Const { v: 0.0 }) || crate::control::drives(p.project, name, "force")) {
+                    (fid_base, Some(fid_base))
+                } else {
+                    let live = cx.sim.function_wrap_live(fid_base)?;
+                    (live, Some(live))
+                }
+            } else {
+                (fid_base, None)
+            };
             let fd = if tp.law == "Nonlinear table" { cx.func(&tp.f_defl)? } else { -1 };
             let id = cx.sim.tsda_add(ia, ib, pa, pb, tp.k, tp.c, tp.l0, fid, fd)?;
+            if hw || need_temp_c {
+                cx.mech_heat.push(MechHeatEntry::new(
+                    comp.id,
+                    MechHeatKind::SpringDamper {
+                        item_id: id,
+                        c0: tp.c.max(0.0),
+                        c_temp_tc: tp.c_temp_tc,
+                        c_t_ref: tp.c_t_ref,
+                        fn_live_id,
+                        base_act: tp.force,
+                    },
+                ));
+            }
             cx.ch(name, "length", "m", Probe::Item(id, 0));
             cx.ch(name, "length rate", "m/s", Probe::Item(id, 1));
             cx.ch(name, "force", "N", Probe::Item(id, 2));
@@ -1013,11 +1129,27 @@ pub(super) fn connector(
             let (pos, axis) = resolve_location(cx, p, "A", "B", fa, fb, [1.0, 0.0, 0.0])?;
             let (ia, ib) = (body(cx, "A")?, body(cx, "B")?);
             cx.resolved.push((comp.id, "location".into(), pos));
-            let law = crate::bearing::law_from_params(def.kind, p)?;
+            let hw = mech_heat_wired(p.project, comp.id);
+            let temp_atomic = hw.then(|| Arc::new(AtomicU64::new(293.15_f64.to_bits())));
+            let wear_atomic = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+            cx.bearing_clearance_handles.insert(name.to_string(), wear_atomic.clone());
+            let law = crate::bearing::comp::law_from_params_with_couplings(
+                def.kind,
+                p,
+                temp_atomic.clone(),
+                Some(wear_atomic),
+            )?;
             let chans = law.channels();
             let id = cx.sim.bodybody_law_add(ia, ib, pos, axis, law)?;
             for (k, (cname, unit)) in chans.iter().enumerate() {
                 cx.ch(name, cname, unit, Probe::Item(id, k));
+            }
+            if let Some(ta) = temp_atomic {
+                let power_idx = if def.kind == "bearing_journal" { 8 } else { 15 };
+                cx.mech_heat.push(MechHeatEntry::new(
+                    comp.id,
+                    MechHeatKind::Bearing { item_id: id, power_idx, temp_atomic: ta },
+                ));
             }
             use crate::mechviz::glyph::{Glyph, GlyphKind};
             let (at, first) = (
@@ -1086,7 +1218,9 @@ pub(super) fn connector(
             match def.kind {
                 "rsda" => {
                     let rp = params::RsdaParams::try_read(p)?;
-                    let fid = if rp.torque != (FnSpec::Const { v: 0.0 })
+                    let hw = mech_heat_wired(p.project, comp.id);
+                    let need_temp_c = rp.c_temp_tc != 0.0;
+                    let fid_base = if rp.torque != (FnSpec::Const { v: 0.0 })
                         || crate::control::drives(p.project, name, "torque")
                     {
                         cx.func_live(
@@ -1102,10 +1236,38 @@ pub(super) fn connector(
                             false,
                             &rp.torque,
                         )?
+                    } else if need_temp_c {
+                        cx.func(&rp.torque)?
                     } else {
                         cx.func_or(&rp.torque, 0.0)?
                     };
+                    let (fid, fn_live_id) = if need_temp_c {
+                        if cx.interactive
+                            && (rp.torque != (FnSpec::Const { v: 0.0 })
+                                || crate::control::drives(p.project, name, "torque"))
+                        {
+                            (fid_base, Some(fid_base))
+                        } else {
+                            let live = cx.sim.function_wrap_live(fid_base)?;
+                            (live, Some(live))
+                        }
+                    } else {
+                        (fid_base, None)
+                    };
                     let id = cx.sim.rsda_add(ia, ib, pos, axis, rp.k, rp.c, rp.angle0, fid)?;
+                    if hw || need_temp_c {
+                        cx.mech_heat.push(MechHeatEntry::new(
+                            comp.id,
+                            MechHeatKind::SpringDamper {
+                                item_id: id,
+                                c0: rp.c.max(0.0),
+                                c_temp_tc: rp.c_temp_tc,
+                                c_t_ref: rp.c_t_ref,
+                                fn_live_id,
+                                base_act: rp.torque,
+                            },
+                        ));
+                    }
                     cx.ch(name, "angle", "rad", Probe::Item(id, 0));
                     cx.ch(name, "angular rate", "rad/s", Probe::Item(id, 1));
                     cx.ch(name, "torque", "N·m", Probe::Item(id, 2));
@@ -1353,6 +1515,19 @@ pub(super) fn connector(
             let ratio = crate::mechviz::teeth::speed_ratio(gp.ratio, gp.teeth_in, gp.teeth_out)
                 .map_err(|e| format!("{name}: {e}"))?;
             let id = cx.sim.shaft_gearbox_add(ty, a, b, h, ratio, d1, d2)?;
+            let eta = gp.eta.clamp(0.01, 1.0);
+            let hw = mech_heat_wired(p.project, comp.id);
+            if eta < 1.0 || hw {
+                let drag_item = if eta < 1.0 {
+                    Some(cx.sim.shaft_couple_add(12, a, gs, -1, &[], -1, -1)?)
+                } else {
+                    None
+                };
+                cx.mech_heat.push(MechHeatEntry::new(
+                    comp.id,
+                    MechHeatKind::Gear { item_id: id, s_in: a, eta, drag_item },
+                ));
+            }
             cx.ch(name, "torque on input", "N·m", Probe::Item(id, 0));
             cx.ch(name, "torque on output", "N·m", Probe::Item(id, 1));
             for (k, l) in ["x", "y", "z"].iter().enumerate() {
@@ -1430,7 +1605,21 @@ pub(super) fn connector(
                     let gp = params::GearParams::try_read(p)?;
                     let ratio = crate::mechviz::teeth::speed_ratio(gp.ratio, gp.teeth_in, gp.teeth_out)
                         .map_err(|e| format!("{name}: {e}"))?;
-                    let id = cx.sim.shaft_couple_add(1, sh("in"), sh("out"), -1, &[ratio], -1, -1)?;
+                    let s_in = sh("in");
+                    let id = cx.sim.shaft_couple_add(1, s_in, sh("out"), -1, &[ratio], -1, -1)?;
+                    let eta = gp.eta.clamp(0.01, 1.0);
+                    let hw = mech_heat_wired(p.project, comp.id);
+                    if eta < 1.0 || hw {
+                        let drag_item = if eta < 1.0 {
+                            Some(cx.sim.shaft_couple_add(12, s_in, gs, -1, &[], -1, -1)?)
+                        } else {
+                            None
+                        };
+                        cx.mech_heat.push(MechHeatEntry::new(
+                            comp.id,
+                            MechHeatKind::Gear { item_id: id, s_in, eta, drag_item },
+                        ));
+                    }
                     cx.ch(name, "torque on input", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "torque on output", "N·m", Probe::Item(id, 1));
                 }
@@ -1450,8 +1639,32 @@ pub(super) fn connector(
                         false,
                         &cb.modulation,
                     )?;
+                    let hw = mech_heat_wired(p.project, comp.id);
+                    let (f_use, fn_live_id) = if cb.fade_tc != 0.0 {
+                        if cx.interactive {
+                            (f, Some(f))
+                        } else {
+                            let live = cx.sim.function_wrap_live(f)?;
+                            (live, Some(live))
+                        }
+                    } else {
+                        (f, None)
+                    };
                     let (a, b) = if k == "clutch" { (sh("A"), sh("B")) } else { (sh("shaft"), gs) };
-                    let id = cx.sim.shaft_couple_add(2, a, b, -1, &[cb.tmax], f, -1)?;
+                    let id = cx.sim.shaft_couple_add(2, a, b, -1, &[cb.tmax], f_use, -1)?;
+                    if hw || cb.fade_tc != 0.0 {
+                        cx.mech_heat.push(MechHeatEntry::new(
+                            comp.id,
+                            MechHeatKind::ClutchBrake {
+                                item_id: id,
+                                fn_live_id,
+                                base_mod: cb.modulation,
+                                fade_tc: cb.fade_tc,
+                                fade_t_ref: cb.fade_t_ref,
+                                fade_min: cb.fade_min.clamp(0.0, 1.0),
+                            },
+                        ));
+                    }
                     cx.ch(name, "transmitted torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "slip speed", "rad/s", Probe::Item(id, 1));
                     cx.ch(name, "engagement", "-", Probe::Item(id, 2));
@@ -1523,7 +1736,21 @@ pub(super) fn connector(
                     let pp = params::PlanetaryParams::try_read(p)?;
                     let t0 = crate::mechviz::teeth::willis_t0(pp.t0, pp.teeth_sun, pp.teeth_ring)
                         .map_err(|e| format!("{name}: {e}"))?;
-                    let id = cx.sim.shaft_couple_add(7, sh("carrier"), sh("ring"), sh("sun"), &[t0], -1, -1)?;
+                    let (s_c, s_r, s_s) = (sh("carrier"), sh("ring"), sh("sun"));
+                    let id = cx.sim.shaft_couple_add(7, s_c, s_r, s_s, &[t0], -1, -1)?;
+                    let eta = pp.eta.clamp(0.01, 1.0);
+                    let hw = mech_heat_wired(p.project, comp.id);
+                    if eta < 1.0 || hw {
+                        let drag_item = if eta < 1.0 {
+                            Some(cx.sim.shaft_couple_add(12, s_s, s_c, -1, &[], -1, -1)?)
+                        } else {
+                            None
+                        };
+                        cx.mech_heat.push(MechHeatEntry::new(
+                            comp.id,
+                            MechHeatKind::Planetary { item_id: id, s_carrier: s_c, s_sun: s_s, eta, drag_item },
+                        ));
+                    }
                     cx.ch(name, "torque on carrier", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "torque on ring", "N·m", Probe::Item(id, 1));
                     cx.ch(name, "torque on sun", "N·m", Probe::Item(id, 2));
@@ -1532,7 +1759,30 @@ pub(super) fn connector(
                     let tc = params::TorqueConverterParams::try_read(p)?;
                     let f1 = cx.func(&tc.capacity)?;
                     let f2 = cx.func(&tc.torque_ratio)?;
-                    let id = cx.sim.shaft_couple_add(8, sh("impeller"), sh("turbine"), sh("stator"), &[], f1, f2)?;
+                    let (s_i, s_t, s_st) = (sh("impeller"), sh("turbine"), sh("stator"));
+                    let id = cx.sim.shaft_couple_add(8, s_i, s_t, s_st, &[], f1, f2)?;
+                    let visc_drag = tc.visc_drag.max(0.0);
+                    let hw = mech_heat_wired(p.project, comp.id);
+                    if hw || visc_drag > 0.0 {
+                        let drag_item = if visc_drag > 0.0 {
+                            Some(cx.sim.shaft_couple_add(12, s_i, s_t, -1, &[], -1, -1)?)
+                        } else {
+                            None
+                        };
+                        cx.mech_heat.push(MechHeatEntry::new(
+                            comp.id,
+                            MechHeatKind::TorqueConverter {
+                                item_id: id,
+                                s_imp: s_i,
+                                s_turb: s_t,
+                                s_stator: s_st,
+                                visc_drag,
+                                visc_beta: tc.visc_beta,
+                                visc_t_ref: tc.visc_t_ref.max(1.0),
+                                drag_item,
+                            },
+                        ));
+                    }
                     cx.ch(name, "impeller torque", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "turbine torque", "N·m", Probe::Item(id, 1));
                     cx.ch(name, "speed ratio", "-", Probe::Item(id, 2));
@@ -1647,12 +1897,20 @@ pub(super) fn connector(
         "beam_stress" => {
             let parts = Arc::new(cx.beam_parts.clone());
             if parts.is_empty() {
-                return Err("needs at least one FE Line Part with IGA beam elements".into());
+                return Err("needs at least one FE Line Part with beam elements".into());
             }
             let bs = params::BeamStressParams::try_read(p)?;
-            cx.ch(name, "max. beam stress (axial + bending)", "Pa", Probe::BeamStress(parts, bs.t_skip));
+            cx.ch(name, "max. beam stress (axial + bending)", "Pa", Probe::BeamStressLoc(parts.clone(), bs.t_skip, 0));
+            cx.ch(name, "max. beam stress x", "m", Probe::BeamStressLoc(parts.clone(), bs.t_skip, 1));
+            cx.ch(name, "max. beam stress y", "m", Probe::BeamStressLoc(parts.clone(), bs.t_skip, 2));
+            cx.ch(name, "max. beam stress z", "m", Probe::BeamStressLoc(parts, bs.t_skip, 3));
         }
         "energy_probe" => {
+            // Live energy channels (kinetic, gravitational, linear springs); post-run
+            // `mechviz::append_energy_balance_channels` augments `"total mechanical energy"` with
+            // FE strain energy, bushings, and force-table springs, and appends `"FE strain energy"`,
+            // `"connector elastic energy"`, `"source work"`, `"dissipated energy"`,
+            // `"energy balance residual"`, and split translational/rotational constraint violations.
             for (k, (l, u)) in [
                 ("kinetic energy (bodies)", "J"),
                 ("kinetic energy (shafts)", "J"),
@@ -1681,6 +1939,9 @@ pub(super) fn connector(
             for (k, (l, u)) in diag.iter().enumerate() {
                 cx.ch(name, l, u, Probe::SysStat(k));
             }
+            cx.ch(name, "total tangential contact force", "N", Probe::BodyFriction(-1, 0));
+            cx.ch(name, "max. tangential contact force", "N", Probe::BodyFriction(-1, 1));
+            cx.ch(name, "sliding contacts", "-", Probe::BodyFriction(-1, 2));
         }
         // consumed when the assembled vehicle is built / evaluated after the run
         k if crate::vehicle::is_subsystem(k) || k == "vehicle_metrics" || crate::wbm_link::is_acoustic(k) => {}
@@ -1759,4 +2020,297 @@ fn point_tri_dist(x: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
     w = w.clamp(0.0, 1.0 - v);
     let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
     norm(sub(x, q))
+}
+
+// ----------------------------------------------------------------- Mechanical friction / loss -> heat coupling
+
+/// Returns `true` when component `comp` has a connection on its `heat` interface.
+fn mech_heat_wired(project: &Project, comp: u32) -> bool {
+    project
+        .connections
+        .iter()
+        .any(|x| (x.a.comp == comp && x.a.interface == "heat") || (x.b.comp == comp && x.b.interface == "heat"))
+}
+
+/// Mechanical loss / thermal-feedback entry attached to a connector component (`clutch`, `brake`,
+/// `joint_brake`, `bearing_journal`, `bearing_rolling`, `tsda`, `rsda`, `gear`, `gearbox`,
+/// `planetary`, `torque_converter`).
+///
+/// Governing equations (SI units):
+/// - Clutch / brake / joint_brake:
+///   $P_{\text{loss}} = |T_{\text{trans}} \cdot \omega_{\text{slip}}|$,
+///   thermal fade factor $\mu(T)/\mu_0 = \operatorname{clamp}(1 + \alpha_{\text{fade}} (T - T_{\text{ref}}), \mu_{\min}, 2)$.
+/// - Bearings (`bearing_journal`, `bearing_rolling`):
+///   $P_{\text{loss}} = T_f |\omega|$, oil viscosity $\mu(T) = \mu_0 \exp(\beta (1/T - 1/T_{\text{ref}}))$.
+/// - Dampers (`tsda`, `rsda`):
+///   $c(T) = c_0 \exp(\alpha_c (T - T_{\text{ref}}))$, $P_{\text{loss}} = c(T) \dot{q}^2$.
+/// - Gears (`gear`, `gearbox`):
+///   $P_{\text{loss}} = (1 - \eta) |T_{\text{in}} \omega_{\text{in}}|$,
+///   drag torque $\tau_{\text{drag}} = -\tanh(\omega_{\text{in}} / 10^{-3}) (1 - \eta) |T_{\text{in}}|$.
+/// - Planetary (`planetary`):
+///   carrier-frame rolling mesh power $P_{\text{mesh}} = |T_{\text{sun}} (\omega_{\text{sun}} - \omega_{\text{carrier}})|$,
+///   internal drag torque between sun and carrier $\tau_{\text{drag}} = -\tanh((\omega_s - \omega_c)/10^{-3})(1 - \eta)|T_{\text{sun}}|$,
+///   conserving external angular momentum.
+/// - Torque converter (`torque_converter`):
+///   hydrodynamic slip dissipation $P_{\text{hydro}} = \max(0, -T_{\text{in}}(\omega_i - \omega_{\text{st}}) - T_{\text{out}}(\omega_t - \omega_{\text{st}}))$
+///   plus optional oil-viscosity-scaled churning drag $c_{\text{visc}} \mu_{\text{rel}}(T) (\omega_i - \omega_t)^2$.
+#[derive(Clone, Debug)]
+pub struct MechHeatEntry {
+    pub comp_id: u32,
+    pub kind: MechHeatKind,
+    /// Attached `ThermalNet` external exchange index (`None` when `heat` interface is unwired).
+    pub ext_idx: Option<usize>,
+    /// Current coupled thermal-node temperature [K] (293.15 K default).
+    pub temp_k: f64,
+    /// Last computed mechanical loss power [W].
+    pub last_power_w: f64,
+}
+
+impl MechHeatEntry {
+    pub fn new(comp_id: u32, kind: MechHeatKind) -> Self {
+        Self { comp_id, kind, ext_idx: None, temp_k: 293.15, last_power_w: 0.0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum MechHeatKind {
+    ClutchBrake {
+        item_id: i32,
+        fn_live_id: Option<i32>,
+        base_mod: FnSpec,
+        fade_tc: f64,
+        fade_t_ref: f64,
+        fade_min: f64,
+    },
+    JointBrake {
+        item_id: i32,
+        ia: i32,
+        ib: i32,
+        axis_local_b: [f64; 3],
+        fn_live_id: Option<i32>,
+        base_mod: FnSpec,
+        fade_tc: f64,
+        fade_t_ref: f64,
+        fade_min: f64,
+    },
+    Bearing {
+        item_id: i32,
+        power_idx: usize,
+        temp_atomic: Arc<AtomicU64>,
+    },
+    SpringDamper {
+        item_id: i32,
+        c0: f64,
+        c_temp_tc: f64,
+        c_t_ref: f64,
+        fn_live_id: Option<i32>,
+        base_act: FnSpec,
+    },
+    Gear {
+        item_id: i32,
+        s_in: i32,
+        eta: f64,
+        drag_item: Option<i32>,
+    },
+    Planetary {
+        item_id: i32,
+        s_carrier: i32,
+        s_sun: i32,
+        eta: f64,
+        drag_item: Option<i32>,
+    },
+    TorqueConverter {
+        item_id: i32,
+        s_imp: i32,
+        s_turb: i32,
+        s_stator: i32,
+        visc_drag: f64,
+        visc_beta: f64,
+        visc_t_ref: f64,
+        drag_item: Option<i32>,
+    },
+}
+
+/// Attaches all mechanical components with wired `heat` interfaces to `ThermalNet` external exchanges
+/// and initializes their temperatures from the thermal nodes.
+pub fn mech_heat_attach(entries: &mut [MechHeatEntry], th: &mut crate::thermal_net::Runtime) -> Result<(), String> {
+    for e in entries.iter_mut() {
+        e.ext_idx = th.ext_attach(e.comp_id, "heat")?;
+        if let Some(ei) = e.ext_idx {
+            let t0 = th.ext_temp(ei);
+            e.temp_k = t0;
+            if let MechHeatKind::Bearing { temp_atomic, .. } = &e.kind {
+                temp_atomic.store(t0.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if any mechanical heat entry is wired to a thermal network node.
+#[inline]
+pub fn mech_heat_has_thermal(entries: &[MechHeatEntry]) -> bool {
+    entries.iter().any(|e| e.ext_idx.is_some())
+}
+
+/// Applies temperature-dependent friction fade, oil viscosity, damper `c(T)`, and gear mesh drag
+/// torques to Chrono before stepping `[t, t + dt]`.
+pub fn mech_heat_before(entries: &mut [MechHeatEntry], sim: &mut Sim, t: f64) {
+    for e in entries.iter_mut() {
+        match &e.kind {
+            MechHeatKind::ClutchBrake { fn_live_id, base_mod, fade_tc, fade_t_ref, fade_min, .. }
+            | MechHeatKind::JointBrake { fn_live_id, base_mod, fade_tc, fade_t_ref, fade_min, .. } => {
+                if *fade_tc != 0.0
+                    && let Some(fid) = *fn_live_id
+                {
+                    let fac = (1.0 + fade_tc * (e.temp_k - fade_t_ref)).clamp(*fade_min, 2.0);
+                    let m = (base_mod.eval(t) * fac).clamp(0.0, 2.0);
+                    sim.function_set_override(fid, true, m, 0.0);
+                }
+            }
+            MechHeatKind::SpringDamper { item_id, c0, c_temp_tc, c_t_ref, fn_live_id, base_act } => {
+                if *c_temp_tc != 0.0
+                    && let Some(fid) = *fn_live_id
+                {
+                    let c_eff = c0 * (c_temp_tc * (e.temp_k - c_t_ref)).exp().clamp(0.05, 20.0);
+                    let rate = sim.item_get(*item_id).get(1).copied().unwrap_or(0.0);
+                    let f_act = base_act.eval(t) - (c_eff - c0) * rate;
+                    sim.function_set_override(fid, true, f_act, 0.0);
+                }
+            }
+            MechHeatKind::Gear { item_id, s_in, eta, drag_item } => {
+                if *eta < 1.0
+                    && let Some(did) = *drag_item
+                {
+                    let t_in = sim.item_get(*item_id).first().copied().unwrap_or(0.0);
+                    let w_in = sim.shaft_get(*s_in)[1];
+                    let tau_drag = -(w_in / 1e-3).tanh() * (1.0 - eta) * t_in.abs();
+                    sim.shaft_torque_set(did, tau_drag);
+                }
+            }
+            MechHeatKind::Planetary { item_id, s_carrier, s_sun, eta, drag_item } => {
+                if *eta < 1.0
+                    && let Some(did) = *drag_item
+                {
+                    let t_sun = sim.item_get(*item_id).get(2).copied().unwrap_or(0.0);
+                    let w_rel = sim.shaft_get(*s_sun)[1] - sim.shaft_get(*s_carrier)[1];
+                    let tau_drag = -(w_rel / 1e-3).tanh() * (1.0 - eta) * t_sun.abs();
+                    sim.shaft_torque_set(did, tau_drag);
+                }
+            }
+            MechHeatKind::TorqueConverter { s_imp, s_turb, visc_drag, visc_beta, visc_t_ref, drag_item, .. } => {
+                if *visc_drag > 0.0
+                    && let Some(did) = *drag_item
+                {
+                    let mu_rel = if *visc_beta != 0.0 {
+                        (visc_beta * (1.0 / e.temp_k.max(1.0) - 1.0 / visc_t_ref.max(1.0))).exp().clamp(0.1, 10.0)
+                    } else {
+                        1.0
+                    };
+                    let w_slip = sim.shaft_get(*s_imp)[1] - sim.shaft_get(*s_turb)[1];
+                    sim.shaft_torque_set(did, -visc_drag * mu_rel * w_slip);
+                }
+            }
+            MechHeatKind::Bearing { .. } => {}
+        }
+    }
+}
+
+/// Samples mechanical dissipation powers [W] immediately after Chrono advances `[t, t + dt]` and
+/// injects them into the coupled `ThermalNet` external exchanges (negative `q` = heat entering node).
+pub fn mech_heat_after(
+    entries: &mut [MechHeatEntry],
+    sim: &mut Sim,
+    mut th: Option<&mut crate::thermal_net::Runtime>,
+) {
+    for e in entries.iter_mut() {
+        let p_w = match &e.kind {
+            MechHeatKind::ClutchBrake { item_id, .. } => {
+                sim.item_get(*item_id).get(3).copied().unwrap_or(0.0).max(0.0)
+            }
+            MechHeatKind::JointBrake { item_id, ia, ib, axis_local_b, .. } => {
+                let vals = sim.item_get(*item_id);
+                let tau = [
+                    vals.get(3).copied().unwrap_or(0.0),
+                    vals.get(4).copied().unwrap_or(0.0),
+                    vals.get(5).copied().unwrap_or(0.0),
+                ];
+                let wa = if *ia >= 0 {
+                    let s = sim.body_get(*ia);
+                    [s[10], s[11], s[12]]
+                } else {
+                    [0.0; 3]
+                };
+                let (wb, axis_w) = if *ib >= 0 {
+                    let s = sim.body_get(*ib);
+                    ([s[10], s[11], s[12]], qrot([s[3], s[4], s[5], s[6]], *axis_local_b))
+                } else {
+                    ([0.0; 3], *axis_local_b)
+                };
+                let w_slip = dot3(sub(wa, wb), axis_w);
+                let tau_ax = dot3(tau, axis_w);
+                (tau_ax * w_slip).abs()
+            }
+            MechHeatKind::Bearing { item_id, power_idx, .. } => {
+                sim.item_get(*item_id).get(*power_idx).copied().unwrap_or(0.0).max(0.0)
+            }
+            MechHeatKind::SpringDamper { item_id, c0, c_temp_tc, c_t_ref, .. } => {
+                let c_eff = if *c_temp_tc != 0.0 {
+                    c0 * (c_temp_tc * (e.temp_k - c_t_ref)).exp().clamp(0.05, 20.0)
+                } else {
+                    *c0
+                };
+                let rate = sim.item_get(*item_id).get(1).copied().unwrap_or(0.0);
+                (c_eff * rate * rate).max(0.0)
+            }
+            MechHeatKind::Gear { item_id, s_in, eta, .. } => {
+                let t_in = sim.item_get(*item_id).first().copied().unwrap_or(0.0);
+                let w_in = sim.shaft_get(*s_in)[1];
+                ((1.0 - eta) * (t_in * w_in).abs()).max(0.0)
+            }
+            MechHeatKind::Planetary { item_id, s_carrier, s_sun, eta, .. } => {
+                let t_sun = sim.item_get(*item_id).get(2).copied().unwrap_or(0.0);
+                let w_rel = sim.shaft_get(*s_sun)[1] - sim.shaft_get(*s_carrier)[1];
+                ((1.0 - eta) * (t_sun * w_rel).abs()).max(0.0)
+            }
+            MechHeatKind::TorqueConverter { item_id, s_imp, s_turb, s_stator, visc_drag, visc_beta, visc_t_ref, .. } => {
+                let vals = sim.item_get(*item_id);
+                let t_in = vals.first().copied().unwrap_or(0.0);
+                let t_out = vals.get(1).copied().unwrap_or(0.0);
+                let w_i = sim.shaft_get(*s_imp)[1];
+                let w_t = sim.shaft_get(*s_turb)[1];
+                let w_st = sim.shaft_get(*s_stator)[1];
+                let p_hydro = (-t_in * (w_i - w_st) - t_out * (w_t - w_st)).max(0.0);
+                let p_visc = if *visc_drag > 0.0 {
+                    let mu_rel = if *visc_beta != 0.0 {
+                        (visc_beta * (1.0 / e.temp_k.max(1.0) - 1.0 / visc_t_ref.max(1.0))).exp().clamp(0.1, 10.0)
+                    } else {
+                        1.0
+                    };
+                    visc_drag * mu_rel * (w_i - w_t).powi(2)
+                } else {
+                    0.0
+                };
+                p_hydro + p_visc
+            }
+        };
+        e.last_power_w = if p_w.is_finite() { p_w } else { 0.0 };
+        if let (Some(th_rt), Some(ei)) = (th.as_deref_mut(), e.ext_idx) {
+            let t_k = th_rt.ext_temp(ei);
+            th_rt.ext_set(ei, 0.0, t_k, -e.last_power_w);
+        }
+    }
+}
+
+/// Pulls updated node temperatures [K] from `ThermalNet` back into mechanical heat entries
+/// (and immediately refreshes shared bearing temperature atomics).
+pub fn mech_heat_pull_temp(entries: &mut [MechHeatEntry], th: &crate::thermal_net::Runtime) {
+    for e in entries.iter_mut() {
+        let Some(ei) = e.ext_idx else { continue };
+        let t_k = th.ext_temp(ei);
+        e.temp_k = t_k;
+        if let MechHeatKind::Bearing { temp_atomic, .. } = &e.kind {
+            temp_atomic.store(t_k.to_bits(), Ordering::Relaxed);
+        }
+    }
 }

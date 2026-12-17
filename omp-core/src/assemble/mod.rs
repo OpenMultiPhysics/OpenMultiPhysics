@@ -32,6 +32,12 @@ use connectors::attach;
 use live::fn_live_bounds;
 use pipeline::assemble_impl;
 
+pub use bcs::PressureChannelLink;
+pub(crate) use bcs::update_pressure_links;
+pub use connectors::{
+    MechHeatEntry, MechHeatKind, mech_heat_after, mech_heat_attach, mech_heat_before, mech_heat_has_thermal,
+    mech_heat_pull_temp,
+};
 pub use crate::math::{euler_quat, palette, parse_points, qmul, qrot, quat_euler};
 pub use crate::params::{P, parse_cap_hardening};
 pub use crate::scene::{
@@ -72,15 +78,27 @@ pub enum Probe {
     Stress(i32, usize, usize),
     /// equivalent plastic strain of a multiphysics J2 solid: (solid, elements, 0 max / 1 mean over the elements)
     MpPlastic(i32, usize, usize),
+    /// Fourier conduction heat-flux magnitude `|q| = k |∇T|` [W/m²] of a multiphysics thermal solid:
+    /// `(solid, mesh, k, what)` where `what` is `0` for max and `1` for mean over elements
+    MpHeatFlux(i32, Arc<crate::fe::Mesh>, f64, u8),
     /// other stress scalars of a part: (part, elements, 1 max principal (max over elements) / 2 min principal (min) /
     /// 3 mean hydrostatic (value of largest magnitude))
     StressKind(i32, usize, usize),
+    /// single-pass FE stress invariants, peak von Mises position, and shell section resultants
+    /// (`Sim::fe_part_stress_all`): `(part_id, nelem, want_shell_res, field)`:
+    /// 0 vm max [Pa], 1 vm mean [Pa], 2 s1 max [Pa], 3 s3 min [Pa], 4 Tresca max [Pa],
+    /// 5 hydrostatic peak signed [Pa], 6..=8 peak von Mises position x/y/z [m],
+    /// 10..=17 shell resultant signed peaks `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]`
+    StressAll(i32, usize, bool, u8),
     /// section resultant of a line part (`Sim::fe_part_section`): 0 N, 1 Vy, 2 Vz, 3 T, 4 My, 5 Mz, 6 bar axial stress
     Section(i32, usize),
     /// velocity (0-2, magnitude 3) and acceleration (4-6, magnitude 7) of an FEA node
     NodeKin(i32, usize),
-    /// peak beam stress [Pa] over IGA beam parts (part, c, A, I) once t >= t_skip
+    /// peak beam stress [Pa] over beam parts (part, c, A, I) once t >= t_skip
     BeamStress(Arc<Vec<(i32, f64, f64, f64)>>, f64),
+    /// peak combined beam stress and station position across beam parts `(parts, t_skip, field)`:
+    /// 0 peak von Mises stress [Pa], 1..=3 peak station global x/y/z [m]
+    BeamStressLoc(Arc<Vec<(i32, f64, f64, f64)>>, f64, u8),
     /// quantity of an electrostatics part (`fe::electro::Post`)
     Electro(Arc<crate::fe::electro::Post>, crate::fe::electro::Quantity),
     /// a ChFunction value times a scale
@@ -96,6 +114,12 @@ pub enum Probe {
     Conv(u8),
     /// number of contacts of a body
     BodyContacts(i32),
+    /// contact friction diagnostics of a body (`body_id >= 0`) or the whole model (`body_id = -1`):
+    /// 0 tangential force sum [N], 1 max tangential force [N], 2 sliding contact count [-]
+    BodyFriction(i32, u8),
+    /// FE contact statistics of an FE part (`part_id >= 0`) or multiphysics solid (`part_id < 0`):
+    /// 0 normal force sum [N], 1 tangential force sum [N], 2 max contact pressure [Pa]
+    FeContact(i32, u8),
     /// peridynamic matter: 0 nodes, 1 bonds, 2 broken bonds, 3 mean / 4 max node speed,
     /// 5 broken fraction
     Peri(i32, usize),
@@ -267,6 +291,8 @@ pub struct Built {
     pub sim: Sim,
     pub channels: Vec<Channel>,
     pub visuals: Vec<Visual>,
+    /// 3D solid FE volume-cell connectivity for VTU / VTKHDF interior export
+    pub fe_volumes: Vec<crate::result::FeVolumeCells>,
     pub n_bodies: usize,
     pub mp_solids: Vec<i32>,
     /// (part id, element count) of parts with stress output
@@ -292,8 +318,16 @@ pub struct Built {
     pub soil: Vec<HashMap<(i32, i32), Arc<Vec<f32>>>>,
     /// vehicles of the model for the Vehicle view of the results
     pub vehicle_viz: Vec<crate::vehicle::VehicleViz>,
-    /// slot-indexed runtime store for all 17 co-simulated physics domains
+    /// slot-indexed runtime store for all 18 co-simulated physics domains
     pub domains: crate::domain_runtime::DomainStore,
+    /// channel-driven pressure loads updated before Chrono steps
+    pub pressure_links: Vec<bcs::PressureChannelLink>,
+    /// live wear/aging clearance deltas [m] pushed atomically into bearing/gear laws
+    pub bearing_clearance_handles: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// mechanical loss / thermal-fade coupling entries wired to lumped thermal nodes
+    pub(crate) mech_heat: Vec<MechHeatEntry>,
+    /// live moving Goldak / Gaussian welding heat sources coupled to Chrono multiphysics FE parts
+    pub(crate) weld_fe: Vec<crate::am::LiveWeldFe>,
     /// vehicles registered for interactive real-time driving (populated only by [`assemble_interactive`])
     pub live_vehicles: Vec<crate::realtime::LiveVehicle>,
     /// actuator / motor / load controls registered for interactive real-time driving (populated only by [`assemble_interactive`])
@@ -302,6 +336,8 @@ pub struct Built {
     pub substeps: crate::model::PhysicsSteps,
     /// Multi-rate accumulator and adaptive-stepping state across macro steps.
     pub mr: MultiRateState,
+    /// End-of-run interface energy-error ledger across all active non-iterated couplings.
+    pub cosim_energy: crate::cosim_energy::InterfaceEnergyLedger,
     /// Effective study macro time step [s] recorded at assembly time.
     pub(crate) study_dt: f64,
     /// Study gravity vector [m/s²] recorded at assembly time (re-applied on in-place reset).
@@ -518,6 +554,99 @@ impl Built {
     pub fn vbd_mut(&mut self) -> Option<&mut crate::vbd::link::VbdRt> {
         self.domains.get_mut_typed::<crate::vbd::link::VbdRt>()
     }
+
+    /// Typed shared access to the lumped aerodynamic rotor runtime (`AeroRt`), if active.
+    #[inline]
+    pub fn aero(&self) -> Option<&crate::aero::AeroRt> {
+        self.domains.get_typed::<crate::aero::AeroRt>()
+    }
+
+    /// Typed mutable access to the lumped aerodynamic rotor runtime (`AeroRt`), if active.
+    #[inline]
+    pub fn aero_mut(&mut self) -> Option<&mut crate::aero::AeroRt> {
+        self.domains.get_mut_typed::<crate::aero::AeroRt>()
+    }
+
+    /// Pushes an accumulated wear clearance delta `delta_m` [m] atomically into a monitored
+    /// bearing/gear component's clearance handle (exact match, then case-insensitive fallback).
+    pub fn set_bearing_clearance_delta(&self, comp: &str, delta_m: f64) -> bool {
+        let bits = delta_m.max(0.0).to_bits();
+        if let Some(h) = self.bearing_clearance_handles.get(comp) {
+            h.store(bits, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        let target = comp.trim();
+        for (k, h) in &self.bearing_clearance_handles {
+            if k.trim().eq_ignore_ascii_case(target) {
+                h.store(bits, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Default element-count threshold below which full 6-component Cauchy stress tensors are
+    /// automatically recorded when `Study::store_stress_tensor` is `None`.
+    pub const STRESS_TENSOR_AUTO_LIMIT: usize = 50_000;
+
+    /// Evaluates every stress part in a single `omp_fe_part_stress_all` pass per part, returning:
+    /// 1. per-element von Mises stress arrays (`Vec<Vec<f32>>`) for [`crate::result::Snapshot::stress`], and
+    /// 2. full 6-component [`crate::result::StressTensorFrame`] entries (plus 8-component shell section
+    ///    resultants for shells) for each part whose element count satisfies `store_override`
+    ///    (`Some(true)` always, `Some(false)` never, `None` when `nelem <= STRESS_TENSOR_AUTO_LIMIT`).
+    pub fn capture_stress_frame(
+        &mut self,
+        t: f64,
+        store_override: Option<bool>,
+    ) -> (Vec<Vec<f32>>, Vec<crate::result::StressTensorFrame>) {
+        let Built { sim, stress_parts, channels, visuals, .. } = self;
+        let mut vm_out = Vec::with_capacity(stress_parts.len());
+        let mut tensor_frames = Vec::new();
+        for (si, &(pid, ne)) in stress_parts.iter().enumerate() {
+            let store_tensor = store_override.unwrap_or(ne <= Self::STRESS_TENSOR_AUTO_LIMIT) && ne > 0;
+            let is_shell = store_tensor
+                && channels.iter().any(|c| matches!(c.probe, Probe::StressAll(p, _, true, _) if p == pid));
+            let res = sim.fe_part_stress_all(pid, ne, store_tensor, is_shell);
+            vm_out.push(res.vm.iter().map(|&v| v as f32).collect());
+            if store_tensor && !res.tensors.is_empty() {
+                let part_name = visuals
+                    .iter()
+                    .find_map(|v| match v {
+                        Visual::Mesh { name, stress: Some(idx), .. } if *idx == si => Some(name.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("fe_part_{pid}"));
+                let tensors: Vec<[f32; 6]> =
+                    res.tensors.iter().map(|s| [s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32, s[4] as f32, s[5] as f32]).collect();
+                let shell_resultants: Vec<[f32; 8]> = res
+                    .shell_res
+                    .iter()
+                    .map(|r| {
+                        [
+                            r[0] as f32,
+                            r[1] as f32,
+                            r[2] as f32,
+                            r[3] as f32,
+                            r[4] as f32,
+                            r[5] as f32,
+                            r[6] as f32,
+                            r[7] as f32,
+                        ]
+                    })
+                    .collect();
+                tensor_frames.push(crate::result::StressTensorFrame {
+                    part: part_name,
+                    t,
+                    tensors,
+                    shell_resultants,
+                    max_vm: res.max_vm,
+                    max_elem: res.max_elem.max(0) as u32,
+                    max_pos: res.max_pos,
+                });
+            }
+        }
+        (vm_out, tensor_frames)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -532,7 +661,7 @@ pub(crate) enum Target {
 }
 
 #[derive(Clone, Debug)]
-enum Ref {
+pub(crate) enum Ref {
     Frame(FrameRef),
     NodeXyz(i32),
     Set(Arc<NodeSet>),
@@ -552,6 +681,8 @@ pub struct Ctx {
     pub sim: Sim,
     channels: Vec<Channel>,
     pub(crate) visuals: Vec<Visual>,
+    /// 3D solid FE volume-cell connectivity collected during FE part assembly
+    pub fe_volumes: Vec<crate::result::FeVolumeCells>,
     pub(crate) arrows: Vec<ArrowMeta>,
     /// particle clouds: (cloud id, particle count)
     clouds: Vec<(i32, usize)>,
@@ -565,6 +696,16 @@ pub struct Ctx {
     /// bodies of the 3D mechanical connector interfaces (housing interfaces of shaft drives) and the reaction shafts made for
     /// them, per (body, axis in the body frame ×1e6)
     pub(crate) frame_interfaces: HashMap<(u32, String), FrameRef>,
+    /// global Chrono node ids of FEA connection-area interfaces wired to non-owner connectors (e.g. `el_piezo` faces)
+    pub(crate) fe_face_interfaces: HashMap<(u32, String), Vec<i32>>,
+    /// thermal FE solid parts collected during assembly for co-located electro-thermal Joule coupling
+    pub(crate) thermal_fe_parts: Vec<crate::fe::electro::ThermalFePart>,
+    /// channel-driven pressure loads collected during assembly
+    pub(crate) pressure_links: Vec<bcs::PressureChannelLink>,
+    /// live wear/aging clearance deltas [m] registered by bearings/gears during assembly
+    pub(crate) bearing_clearance_handles: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// mechanical loss / thermal-fade entries collected during connector assembly
+    pub(crate) mech_heat: Vec<MechHeatEntry>,
     reaction_shafts: HashMap<(i32, [i64; 3]), i32>,
     reaction_shafts_trans: HashMap<(i32, [i64; 3]), i32>,
     max_body: i32,
@@ -940,6 +1081,11 @@ impl Ctx {
         self.ch(name, "kinetic energy", "J", Probe::BodyExt(id, 9));
         self.ch(name, "potential energy (gravity)", "J", Probe::BodyExt(id, 11));
         self.ch(name, "number of contacts", "-", Probe::BodyContacts(id));
+        if self.sim.body_collision(id)[3] > 0.5 {
+            self.ch(name, "contact tangential force (sum)", "N", Probe::BodyFriction(id, 0));
+            self.ch(name, "contact tangential force (max)", "N", Probe::BodyFriction(id, 1));
+            self.ch(name, "sliding contacts", "-", Probe::BodyFriction(id, 2));
+        }
     }
 
     /// Reaction of a support on FE nodes: the constraint items (partial supports; rotational ones add the moments) plus the
@@ -1101,6 +1247,151 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Converts a 3D solid finite-element mesh into VTK unstructured-grid volume connectivity
+/// ([`crate::result::FeVolumeCells`]) with VTK-compliant local node ordering and cumulative
+/// end-offsets (`offsets.len() == vtk_types.len() == elem_ids.len()`).
+///
+/// # VTK Cell Types & Local Node Ordering
+///
+/// All OpenMultiPhysics / Chrono solid element shapes map directly to VTK cell type codes:
+/// * `ElemShape::Tet4` (4 nodes) → `VTK_TETRA` (`10`): `[0, 1, 2, 3]`, matching Chrono
+///   `ChElementTetraCorot_4` with positive Jacobian $((p_1 - p_0) \times (p_2 - p_0)) \cdot (p_3 - p_0) > 0$.
+/// * `ElemShape::Hex8` (8 nodes) → `VTK_HEXAHEDRON` (`12`): bottom face CCW `[0, 1, 2, 3]`, top face
+///   CCW `[4, 5, 6, 7]`, matching Chrono `ChElementHexaCorot_8`.
+/// * `ElemShape::Tet10` (10 nodes) → `VTK_QUADRATIC_TETRA` (`24`): corners `0..4`, mid-edge nodes
+///   `4..10` on edges `(0,1), (1,2), (2,0), (0,3), (1,3), (2,3)` — identical to Chrono
+///   `ChElementTetraCorot_10` and `ElemShape::Tet10::mid_edges()`.
+/// * `ElemShape::Hex20` (20 nodes) → `VTK_QUADRATIC_HEXAHEDRON` (`25`): corners `0..8`, mid-edge
+///   nodes `8..20` on edges `(0,1), (1,2), (2,3), (3,0), (4,5), (5,6), (6,7), (7,4), (0,4), (1,5),
+///   (2,6), (3,7)` — identical to Chrono `ChElementHexaCorot_20` and `ElemShape::Hex20::mid_edges()`.
+/// * Mixed 3D 5-node pyramids → `VTK_PYRAMID` (`14`): quad base `[0, 1, 2, 3]` + apex `4`, with base
+///   reversed to `[0, 3, 2, 1, 4]` if $((p_1 - p_0) \times (p_3 - p_0)) \cdot (p_4 - p_0) < 0$.
+/// * Mixed 3D 6-node wedges/prisms → `VTK_WEDGE` (`13`): bottom triangle `[0, 1, 2]` + top triangle
+///   `[3, 4, 5]`, reordered to `[0, 2, 1, 3, 5, 4]` when $((p_1 - p_0) \times (p_2 - p_0)) \cdot (p_3 - p_0) > 0$
+///   to match VTK's `vtkWedge` outward bottom-normal convention.
+///
+/// Non-3D meshes (`mesh.shape.dim() != 3`, i.e. shells and beams) return an empty
+/// [`crate::result::FeVolumeCells`].
+pub fn build_fe_volume_cells(
+    comp: u32,
+    name: String,
+    src: NodeSrc,
+    mesh: &crate::fe::Mesh,
+    node_ids: Arc<Vec<i32>>,
+) -> crate::result::FeVolumeCells {
+    const VTK_TETRA: u8 = 10;
+    const VTK_HEXAHEDRON: u8 = 12;
+    const VTK_WEDGE: u8 = 13;
+    const VTK_PYRAMID: u8 = 14;
+    const VTK_QUADRATIC_TETRA: u8 = 24;
+    const VTK_QUADRATIC_HEXAHEDRON: u8 = 25;
+
+    if mesh.shape.dim() != 3 || mesh.elems.is_empty() || node_ids.is_empty() {
+        return crate::result::FeVolumeCells {
+            comp,
+            name,
+            src,
+            nodes: node_ids,
+            conn: Arc::new(Vec::new()),
+            offsets: Arc::new(Vec::new()),
+            vtk_types: Arc::new(Vec::new()),
+            elem_ids: Arc::new(Vec::new()),
+        };
+    }
+
+    let n_nodes = node_ids.len();
+    let total_conn: usize = mesh.elems.iter().map(Vec::len).sum();
+    let mut conn: Vec<u32> = Vec::with_capacity(total_conn);
+    let mut offsets: Vec<u32> = Vec::with_capacity(mesh.elems.len());
+    let mut vtk_types: Vec<u8> = Vec::with_capacity(mesh.elems.len());
+    let mut elem_ids: Vec<u32> = Vec::with_capacity(mesh.elems.len());
+
+    let node_pos = |idx: u32| -> Option<[f64; 3]> { mesh.nodes.get(idx as usize).copied() };
+
+    for (ei, elem) in mesh.elems.iter().enumerate() {
+        if elem.iter().any(|&n| (n as usize) >= n_nodes) {
+            continue;
+        }
+        match elem.len() {
+            4 => {
+                // VTK_TETRA (10): Chrono / OMP Tet4 ordering [0, 1, 2, 3] matches VTK directly.
+                conn.extend_from_slice(elem);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_TETRA);
+                elem_ids.push(ei as u32);
+            }
+            5 => {
+                // VTK_PYRAMID (14): base quad [0, 1, 2, 3] CCW when viewed from apex 4.
+                let mut ordered = [elem[0], elem[1], elem[2], elem[3], elem[4]];
+                if let (Some(p0), Some(p1), Some(p3), Some(p4)) =
+                    (node_pos(elem[0]), node_pos(elem[1]), node_pos(elem[3]), node_pos(elem[4]))
+                    && dot3(cross3(sub(p1, p0), sub(p3, p0)), sub(p4, p0)) < 0.0
+                {
+                    ordered = [elem[0], elem[3], elem[2], elem[1], elem[4]];
+                }
+                conn.extend_from_slice(&ordered);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_PYRAMID);
+                elem_ids.push(ei as u32);
+            }
+            6 => {
+                // VTK_WEDGE (13): VTK expects bottom triangle (0,1,2) oriented CW looking from top
+                // (3,4,5) so ((p1-p0) x (p2-p0)) . (p3-p0) <= 0 (outward normal on bottom face).
+                let mut ordered = [elem[0], elem[1], elem[2], elem[3], elem[4], elem[5]];
+                if let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                    (node_pos(elem[0]), node_pos(elem[1]), node_pos(elem[2]), node_pos(elem[3]))
+                    && dot3(cross3(sub(p1, p0), sub(p2, p0)), sub(p3, p0)) > 0.0
+                {
+                    ordered = [elem[0], elem[2], elem[1], elem[3], elem[5], elem[4]];
+                }
+                conn.extend_from_slice(&ordered);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_WEDGE);
+                elem_ids.push(ei as u32);
+            }
+            8 => {
+                // VTK_HEXAHEDRON (12): Chrono / OMP Hex8 ordering [0..8] matches VTK directly.
+                conn.extend_from_slice(elem);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_HEXAHEDRON);
+                elem_ids.push(ei as u32);
+            }
+            10 => {
+                // VTK_QUADRATIC_TETRA (24): corners 0..4 + mid-edges (01,12,20,03,13,23) match
+                // Chrono ChElementTetraCorot_10 and ElemShape::Tet10::mid_edges() directly.
+                conn.extend_from_slice(elem);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_QUADRATIC_TETRA);
+                elem_ids.push(ei as u32);
+            }
+            20 => {
+                // VTK_QUADRATIC_HEXAHEDRON (25): corners 0..8 + mid-edges (01,12,23,30,45,56,67,74,
+                // 04,15,26,37) match Chrono ChElementHexaCorot_20 and ElemShape::Hex20::mid_edges().
+                conn.extend_from_slice(elem);
+                offsets.push(conn.len() as u32);
+                vtk_types.push(VTK_QUADRATIC_HEXAHEDRON);
+                elem_ids.push(ei as u32);
+            }
+            _ => {}
+        }
+    }
+
+    crate::result::FeVolumeCells {
+        comp,
+        name,
+        src,
+        nodes: node_ids,
+        conn: Arc::new(conn),
+        offsets: Arc::new(offsets),
+        vtk_types: Arc::new(vtk_types),
+        elem_ids: Arc::new(elem_ids),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,5 +1493,74 @@ mod tests {
         assert!((eval_probe(&mut sim, &mut cache, &Probe::Body(bid, 1)) - 99.5).abs() < 1e-12);
         assert!((eval_probe(&mut sim, &mut cache, &Probe::BodyExt(bid, 3)) - (-77.25)).abs() < 1e-12);
         assert!((eval_probe(&mut sim, &mut cache, &Probe::Shaft(sid, 1)) - 33.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn build_fe_volume_cells_maps_all_solid_vtk_types_and_skips_shells() {
+        use crate::fe::{ElemShape, Mesh};
+
+        // Mixed 3D solid mesh containing Tet4 (4), Pyramid (5), Wedge (6), Hex8 (8), Tet10 (10), Hex20 (20).
+        let nodes = vec![
+            // Tet4 / Pyramid / Wedge / Hex8 corners (0..8)
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            // Extra nodes (8..20) for Tet10 / Hex20 mid-edges
+            [0.5, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [0.5, 1.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.5, 0.0, 1.0],
+            [1.0, 0.5, 1.0],
+            [0.5, 1.0, 1.0],
+            [0.0, 0.5, 1.0],
+            [0.0, 0.0, 0.5],
+            [1.0, 0.0, 0.5],
+            [1.0, 1.0, 0.5],
+            [0.0, 1.0, 0.5],
+        ];
+        let gids: Arc<Vec<i32>> = Arc::new((0..nodes.len() as i32).collect());
+        let mesh = Mesh {
+            nodes,
+            elems: vec![
+                vec![0, 1, 3, 4],                         // Tet4
+                vec![0, 1, 2, 3, 4],                      // Pyramid (positive orientation)
+                vec![0, 1, 3, 4, 5, 7],                   // Wedge (standard FEM prism -> reordered for VTK)
+                vec![0, 1, 2, 3, 4, 5, 6, 7],             // Hex8
+                vec![0, 1, 3, 4, 8, 9, 11, 16, 17, 19],   // Tet10
+                (0..20u32).collect(),                     // Hex20
+            ],
+            shape: ElemShape::Hex20,
+            ..Default::default()
+        };
+
+        let vol = build_fe_volume_cells(7, "Solid".into(), NodeSrc::Global, &mesh, gids.clone());
+        assert_eq!(vol.comp, 7);
+        assert_eq!(vol.name, "Solid");
+        assert_eq!(vol.vtk_types.as_slice(), &[10, 14, 13, 12, 24, 25]);
+        assert_eq!(vol.offsets.as_slice(), &[4, 9, 15, 23, 33, 53]);
+        assert_eq!(vol.elem_ids.as_slice(), &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(vol.conn.len(), 53);
+        // Wedge [0,1,3,4,5,7] had ((p1-p0)x(p3-p0)).(p4-p0) = +1 > 0 -> reordered to [0,3,1,4,7,5] for VTK_WEDGE.
+        assert_eq!(&vol.conn[9..15], &[0, 3, 1, 4, 7, 5]);
+        // Tet10 and Hex20 preserve identity Chrono/VTK ordering.
+        assert_eq!(&vol.conn[23..33], &[0, 1, 3, 4, 8, 9, 11, 16, 17, 19]);
+        assert_eq!(&vol.conn[33..53], &(0..20u32).collect::<Vec<_>>()[..]);
+
+        // 2D shells (Quad4 = 4 nodes) must NOT be misclassified as 3D Tet4.
+        let shell = Mesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            elems: vec![vec![0, 1, 2, 3]],
+            shape: ElemShape::Quad4,
+            ..Default::default()
+        };
+        let empty = build_fe_volume_cells(8, "Shell".into(), NodeSrc::Global, &shell, Arc::new(vec![0, 1, 2, 3]));
+        assert!(empty.vtk_types.is_empty());
+        assert!(empty.conn.is_empty());
     }
 }

@@ -17,7 +17,7 @@ pub fn is_dim3(dim: &str) -> bool {
     dim == DIMS[1] || dim == DIMS[2]
 }
 pub const FLUIDS: &[&str] = &["Air (20 °C, 1 atm)", "Water (20 °C)", "Custom"];
-pub const BCS: &[&str] = &["Far field (free stream)", "Periodic", "No-slip walls"];
+pub const BCS: &[&str] = &["Far field (free stream)", "Periodic", "No-slip walls", "Parabolic inlet / pressure outlet"];
 /// Choices of the removed attribute 'slice' (old models and example builders still name them; the result view chooses planes now).
 pub const SLICES: &[&str] = &["z (x–y plane)", "y (x–z plane)", "x (y–z plane)"];
 /// Source of a `cfd_body`'s geometry.
@@ -80,6 +80,26 @@ pub fn inlet_gas_wired(p: &crate::model::Project, id: u32) -> bool {
     p.connections
         .iter()
         .any(|k| (k.a.comp == id && k.a.interface == "gas") || (k.b.comp == id && k.b.interface == "gas"))
+}
+
+/// Whether the liquid interface of inlet `id` is wired (then a hydraulic network feeds it).
+pub fn inlet_liquid_wired(p: &crate::model::Project, id: u32) -> bool {
+    p.connections
+        .iter()
+        .any(|k| (k.a.comp == id && k.a.interface == "liquid") || (k.b.comp == id && k.b.interface == "liquid"))
+}
+
+/// Connected peer component ID wired to `(comp_id, iface_name)`, if any.
+pub fn wired_peer_comp(p: &crate::model::Project, comp_id: u32, iface_name: &str) -> Option<u32> {
+    p.connections.iter().find_map(|k| {
+        if k.a.comp == comp_id && k.a.interface == iface_name {
+            Some(k.b.comp)
+        } else if k.b.comp == comp_id && k.b.interface == iface_name {
+            Some(k.a.comp)
+        } else {
+            None
+        }
+    })
 }
 
 /// Fluid–structure coupling of an immersed body.
@@ -169,6 +189,7 @@ pub fn defs() -> Vec<CompDef> {
             vec![
                 interface("objects", Domain::Fluid, true, Side::Bottom),
                 interface("follow", Domain::Mech, false, Side::Left),
+                interface("mag", Domain::Magnetic, false, Side::Right),
             ],
             CfdDomainParams::param_defs(),
         ),
@@ -202,7 +223,11 @@ pub fn defs() -> Vec<CompDef> {
             "CFD Gas Inlet",
             "⇶",
             "An opening in a face of the fluid box through which gas enters the flow: wire its domain interface to a projected Face/Line interface on the CFD Fluid Domain (or to 'objects' with an optional bound Geometry Asset describing the opening). Driven by the combustor, reactor or pipe of the gas network wired to its gas interface (mass flow, total enthalpy and composition conserved exactly), or by a given mass flow, temperature and composition. The lattice gets the mass in the cells behind the opening with the jet momentum ṁ·u (u = ṁ/(ρ·A) with the density ρ of the domain's fluid: the lattice is incompressible, so a hot jet enters with its mass flow, not its volume flow), its sensible enthalpy as heat (temperature field of the domain) and its composition as transported species. To the gas network it is a reservoir at the pressure and temperature of the fluid at the opening.",
-            vec![fp("domain", Side::Top), interface("gas", Domain::Gas, false, Side::Left)],
+            vec![
+                fp("domain", Side::Top),
+                interface("gas", Domain::Gas, false, Side::Left),
+                interface("liquid", Domain::Liquid, false, Side::Right),
+            ],
             CfdInletParams::param_defs(),
         ),
         cc(
@@ -210,7 +235,7 @@ pub fn defs() -> Vec<CompDef> {
             "CFD Flow Probe",
             "⌖",
             "Samples the flow at a point: velocity, speed, gauge pressure, its fluctuation (sound pressure, listenable in the Audio tab and usable as the source strength of an acoustic model through 'Study output channel') and temperature.",
-            vec![fp("domain", Side::Top)],
+            vec![fp("domain", Side::Top), interface("electro", Domain::Fluid, false, Side::Right)],
             CfdProbeParams::param_defs(),
         ),
         cc(
@@ -218,7 +243,7 @@ pub fn defs() -> Vec<CompDef> {
             "CFD Liquid Region",
             "≈",
             "Initial liquid fill region (φ = 1) for a CFD Fluid Domain with 'Free surface (VOF)' enabled (`omp-lbm`). Multiple wired liquid regions unite via max(φ). Shape comes from an axis-aligned box/rectangle, sphere/circle, or bound Geometry Asset.",
-            vec![fp("domain", Side::Top)],
+            vec![fp("domain", Side::Top), interface("electro", Domain::Fluid, false, Side::Right)],
             CfdLiquidParams::param_defs(),
         ),
         cc(
@@ -226,7 +251,7 @@ pub fn defs() -> Vec<CompDef> {
             "CFD Particle Set",
             "∴",
             "Lagrangian point particles seeded into a CFD Fluid Domain (`omp-lbm`): either passive tracers (RK2 trilinear advection) or two-way coupled particles (Schiller–Naumann / Stokes drag and buoyancy with Peskin trilinear force spreading back onto the fluid).",
-            vec![fp("domain", Side::Top)],
+            vec![fp("domain", Side::Top), interface("electro", Domain::Fluid, false, Side::Right)],
             CfdParticlesParams::param_defs(),
         ),
     ]
@@ -254,7 +279,7 @@ pub fn notes(kind: &str) -> &'static str {
             "Defines an initial liquid volume (fill fraction φ = 1) inside a CFD Fluid Domain with 'Free surface (VOF)' switched on. Regions wired to the same domain combine by union (`max(φ)`). Shapes can be an axis-aligned box/rectangle, sphere/circle, or bound Geometry Asset."
         }
         PARTICLES => {
-            "Seeds a set of point particles inside the domain from a deterministic RNG (`seed`).\n\nPassive tracers: advected by RK2 midpoint trilinear interpolation of fluid velocity (supported in free-surface runs).\n\nTwo-way coupled: integrates Schiller–Naumann / Stokes drag and buoyancy with semi-implicit exponential relaxation, spreading the opposite fluid impulse cleanly onto the lattice force field via Peskin trilinear interpolation (point-particle approximation valid for d ≲ 0.5·Δx; larger resolved bodies should use CFD Immersed Body). Particles bounce off solid walls with normal restitution e and deactivate on leaving far-field boundaries.\n\nChannels: active count, mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J].\n\nDroplets (one-way parcels): the parcels are advanced by `cfd/spray.rs` on the host with the gas velocity the lattice has at their position (sampled each exchange and held over it): Schiller–Naumann drag with the exact exponential update, gravity with buoyancy, optional d²-law evaporation (Spalding number, Ranz–Marshall Sh/Nu, Clausius–Clapeyron vapor pressure; gas density, viscosity, conductivity, heat capacity and temperature from the domain) and Finnie erosion of one wall face. The droplets do not act on the fluid. Not available with a followed box, the strong coupling or 2D erosion on z faces. Channels: airborne parcels, evaporated mass fraction, mean diameter, mean d² (the d²-law makes it fall linearly with slope −K), mean droplet temperature, mean x, y, z, mean speed, wall impacts, eroded volume (parcel weights applied), peak erosion depth. Check: a droplet of d₀ in still dry air lives d₀²/K."
+            "Seeds a set of point particles inside the domain from a deterministic RNG (`seed`).\n\nPassive tracers: advected by RK2 midpoint trilinear interpolation of fluid velocity (supported in free-surface runs).\n\nTwo-way coupled: integrates Schiller–Naumann / Stokes drag and buoyancy with semi-implicit exponential relaxation, spreading the opposite fluid impulse cleanly onto the lattice force field via Peskin trilinear interpolation (point-particle approximation valid for d ≲ 0.5·Δx; larger resolved bodies should use CFD Immersed Body; also supports free-surface runs in wetted cells). Particles bounce off solid walls with normal restitution e and deactivate on leaving far-field boundaries.\n\nChannels: active count, mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J].\n\nDroplets (parcels): the parcels are advanced by `cfd/spray.rs` on the host with the gas velocity the lattice has at their position (sampled each exchange and held over it): Schiller–Naumann drag with the exact exponential update, gravity with buoyancy, optional d²-law evaporation (Spalding number, Ranz–Marshall Sh/Nu, Clausius–Clapeyron vapor pressure; gas density, viscosity, conductivity, heat capacity and temperature from the domain) and Finnie erosion of one wall face. Enabling 'Two-way coupling' feeds evaporated vapor mass (`SOURCE`), convective/latent cooling heat, and droplet drag/vapor momentum reaction (`VFORCE`) back into the CFD domain. Channels: airborne parcels, evaporated mass, evaporated mass fraction, mean diameter, mean d², mean droplet temperature, mean x, y, z, mean speed, wall impacts, eroded volume (parcel weights applied), peak erosion depth, and (when two-way) spray heat to gas, droplet force to gas x/y/z."
         }
         _ => "",
     }

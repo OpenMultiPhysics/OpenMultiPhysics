@@ -11,9 +11,8 @@
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+use crate::exec::{ParSparseLu as Lu, ParSymbolicLu as SymbolicLu};
 use faer::MatMut;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use rayon::prelude::*;
 
@@ -26,8 +25,8 @@ use super::accel::{self, CpuMatrixBackend, NativeSparseFactor, SparseKind, csr_t
 /// can update numeric values in place without redoing symbolic ordering.
 pub enum RealDirectLu {
     Faer {
-        factor: Lu<usize, f64>,
-        sym: SymbolicLu<usize>,
+        factor: Lu<f64>,
+        sym: SymbolicLu,
         csc: SparseColMat<usize, f64>,
         row_ptr: Vec<usize>,
         col_idx: Vec<usize>,
@@ -277,7 +276,7 @@ impl Scalar for f64 {
 
 impl Scalar for C64 {
     const IS_COMPLEX: bool = true;
-    type DirectLu = Lu<usize, C64>;
+    type DirectLu = Lu<C64>;
 
     #[inline]
     fn zero() -> Self {

@@ -74,7 +74,7 @@ fn next_u01(state: &mut u64) -> f64 {
     ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+pub(super) fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     let mut inside = false;
     let n = poly.len();
     let mut j = n.saturating_sub(1);

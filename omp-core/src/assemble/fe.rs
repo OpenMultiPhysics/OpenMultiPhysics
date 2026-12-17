@@ -48,14 +48,30 @@ fn node_set(
 // ------------------------------------------------------------------ FE parts
 
 /// Builds a finite element part and returns its interfaces.
-/// Stress channels of a part in `Ctx::stress_parts[si]` (solids at the element centres, shells at the critical surface).
-fn stress_channels(cx: &mut Ctx, name: &str, si: usize) {
+/// Stress channels of a part in `Ctx::stress_parts[si]` (solids at element centres, shells at the
+/// critical surface with 8 section resultants, beams/cables/bars at the critical fiber/station).
+/// All channels share a single `omp_fe_part_stress_all` evaluation per output frame.
+fn stress_channels(cx: &mut Ctx, name: &str, si: usize, is_shell: bool) {
     let (pid, ne) = cx.stress_parts[si];
-    cx.ch(name, "von Mises stress max", "Pa", Probe::Stress(pid, ne, 0));
-    cx.ch(name, "von Mises stress mean", "Pa", Probe::Stress(pid, ne, 1));
-    cx.ch(name, "max principal stress", "Pa", Probe::StressKind(pid, ne, 1));
-    cx.ch(name, "min principal stress", "Pa", Probe::StressKind(pid, ne, 2));
-    cx.ch(name, "hydrostatic stress (peak)", "Pa", Probe::StressKind(pid, ne, 3));
+    cx.ch(name, "von Mises stress max", "Pa", Probe::StressAll(pid, ne, is_shell, 0));
+    cx.ch(name, "von Mises stress mean", "Pa", Probe::StressAll(pid, ne, is_shell, 1));
+    cx.ch(name, "max principal stress", "Pa", Probe::StressAll(pid, ne, is_shell, 2));
+    cx.ch(name, "min principal stress", "Pa", Probe::StressAll(pid, ne, is_shell, 3));
+    cx.ch(name, "Tresca stress max", "Pa", Probe::StressAll(pid, ne, is_shell, 4));
+    cx.ch(name, "hydrostatic stress (peak)", "Pa", Probe::StressAll(pid, ne, is_shell, 5));
+    cx.ch(name, "max von Mises x", "m", Probe::StressAll(pid, ne, is_shell, 6));
+    cx.ch(name, "max von Mises y", "m", Probe::StressAll(pid, ne, is_shell, 7));
+    cx.ch(name, "max von Mises z", "m", Probe::StressAll(pid, ne, is_shell, 8));
+    if is_shell {
+        cx.ch(name, "max membrane Nxx", "N/m", Probe::StressAll(pid, ne, true, 10));
+        cx.ch(name, "max membrane Nyy", "N/m", Probe::StressAll(pid, ne, true, 11));
+        cx.ch(name, "max membrane Nxy", "N/m", Probe::StressAll(pid, ne, true, 12));
+        cx.ch(name, "max bending Mxx", "N·m/m", Probe::StressAll(pid, ne, true, 13));
+        cx.ch(name, "max bending Myy", "N·m/m", Probe::StressAll(pid, ne, true, 14));
+        cx.ch(name, "max bending Mxy", "N·m/m", Probe::StressAll(pid, ne, true, 15));
+        cx.ch(name, "max transverse shear Qx", "N/m", Probe::StressAll(pid, ne, true, 16));
+        cx.ch(name, "max transverse shear Qy", "N/m", Probe::StressAll(pid, ne, true, 17));
+    }
 }
 
 /// Section resultant channels of a line part (signed peak over the part, `Probe::Section`). Euler / Timoshenko beams and
@@ -499,6 +515,7 @@ pub(super) fn fe_part(
     };
     // create the Chrono objects; `gid` maps mesh nodes to bridge node ids
     let mut section_part: Option<i32> = None;
+    let mut fe_contact_part: Option<i32> = None;
     let section_code = code;
     let (gid, mp, stress, efield_idx): (Vec<i32>, Option<i32>, Option<usize>, Option<usize>) = if let Some(mode) =
         mp_mode
@@ -546,6 +563,7 @@ pub(super) fn fe_part(
                 ct_p.contact_rolling_friction,
                 ct_p.contact_spinning_friction,
             )?;
+            fe_contact_part = Some(-solid - 1);
         }
         // stress of deforming parts: the multiphysics solid as stress part −solid − 1 (`omp_fe_part_stress_kind`)
         let stress = (mode != 0).then(|| {
@@ -657,6 +675,7 @@ pub(super) fn fe_part(
                 ct_p.contact_rolling_friction,
                 ct_p.contact_spinning_friction,
             )?;
+            fe_contact_part = Some(pid);
         }
         let gid: Vec<i32> = if n as usize == mesh.nodes.len() {
             (first..first + n).collect()
@@ -680,7 +699,7 @@ pub(super) fn fe_part(
                 })
                 .collect()
         };
-        let stress = if (40..=43).contains(&code) || code == 20 || code == 24 {
+        let stress = if (40..=46).contains(&code) || (20..=24).contains(&code) || (0..=7).contains(&code) {
             cx.stress_parts.push((pid, mesh.elems.len()));
             Some(cx.stress_parts.len() - 1)
         } else {
@@ -693,14 +712,16 @@ pub(super) fn fe_part(
                 && let PartParams::Solid(sp) = &part_params
             {
                 efield_idx = Some(cx.electro.len());
-                let eb = crate::fe::electro::Builder::new(name, pid, first, &mesh, sp.eps, sp.sigma)?;
+                let eb = crate::fe::electro::Builder::new(name, pid, first, &mesh, sp.eps, sp.sigma)?
+                    .with_thermal(comp.id, sp.sigma_tc, sp.t_ref)
+                    .with_electro_force(sp.electro_force);
                 cx.electro.push(eb);
             }
         }
         if matches!(code, 0..=8) {
             section_part = Some(pid);
         }
-        if code == 1
+        if matches!(code, 0..=5)
             && let PartParams::Line(lp) = &part_params
         {
             // stress recovery data of the Beam Stress Monitor: the section's own, unless overridden
@@ -720,6 +741,7 @@ pub(super) fn fe_part(
     // per-node volume shares (scalar heat sources)
     let mut node_vol = vec![0.0; mesh.nodes.len()];
     if part_dim == PartDim::Solid {
+        let mut elem_vols = if thermal { Vec::with_capacity(mesh.elems.len()) } else { Vec::new() };
         for e in &mesh.elems {
             let q = |k: usize| mesh.nodes[e[k] as usize];
             let v = match shape.linear() {
@@ -729,9 +751,23 @@ pub(super) fn fe_part(
                     (d[0] * d[1] * d[2]).abs()
                 }
             };
+            if thermal {
+                elem_vols.push(v);
+            }
             for k in e {
                 node_vol[*k as usize] += v / e.len() as f64;
             }
+        }
+        if thermal {
+            cx.thermal_fe_parts.push(crate::fe::electro::ThermalFePart {
+                comp_id: comp.id,
+                name: name.to_string(),
+                mp,
+                first: if mp.is_some() { 0 } else { gid.first().copied().unwrap_or(0) },
+                nodes: mesh.nodes.clone(),
+                elems: mesh.elems.clone(),
+                elem_vols,
+            });
         }
     }
     let mut out = vec![];
@@ -835,10 +871,17 @@ pub(super) fn fe_part(
     } else {
         0.0
     };
+    let node_ids = Arc::new(gid.clone());
+    if part_dim == PartDim::Solid {
+        let vol = super::build_fe_volume_cells(comp.id, name.into(), src, &mesh, Arc::clone(&node_ids));
+        if !vol.vtk_types.is_empty() {
+            cx.fe_volumes.push(vol);
+        }
+    }
     cx.visuals.push(Visual::Mesh {
         comp: comp.id,
         src,
-        nodes: Arc::new(gid.clone()),
+        nodes: node_ids,
         tris: Arc::new(mesh.tris.clone()),
         tri_elem: Arc::new(tri_elem),
         lines: Arc::new(mesh.lines.clone()),
@@ -852,8 +895,22 @@ pub(super) fn fe_part(
     // channels
     let whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
     cx.set_channels(name, "part", &whole);
+    if thermal
+        && let Some(m) = mp
+        && let PartParams::Solid(sp) = &part_params
+        && sp.k > 0.0
+    {
+        cx.ch(name, "max heat flux", "W/m²", Probe::MpHeatFlux(m, Arc::clone(&mesh), sp.k, 0));
+        cx.ch(name, "mean heat flux", "W/m²", Probe::MpHeatFlux(m, Arc::clone(&mesh), sp.k, 1));
+    }
     if let Some(si) = stress {
-        stress_channels(cx, name, si);
+        let is_shell = mp.is_none() && (20..=24).contains(&code);
+        stress_channels(cx, name, si, is_shell);
+    }
+    if let Some(cpid) = fe_contact_part {
+        cx.ch(name, "FE contact normal force (sum)", "N", Probe::FeContact(cpid, 0));
+        cx.ch(name, "FE contact tangential force (sum)", "N", Probe::FeContact(cpid, 1));
+        cx.ch(name, "FE contact max pressure", "Pa", Probe::FeContact(cpid, 2));
     }
     if let Some(pid) = section_part {
         section_channels(cx, name, pid, section_code);

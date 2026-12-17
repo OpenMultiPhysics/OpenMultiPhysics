@@ -2610,9 +2610,9 @@ impl Lut2d {
         let ni = self.i_grid.len();
         let nx = self.x_grid.len();
 
-        let (kx, tx, hx, x_in) = if x <= self.x_grid[0] {
+        let (kx, tx, hx, x_in) = if x < self.x_grid[0] {
             (0usize, 0.0, self.x_grid[1] - self.x_grid[0], false)
-        } else if x >= self.x_grid[nx - 1] {
+        } else if x > self.x_grid[nx - 1] {
             (nx - 2, 1.0, self.x_grid[nx - 1] - self.x_grid[nx - 2], false)
         } else {
             let k = match self.x_grid.binary_search_by(|v| v.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Less)) {
@@ -2859,7 +2859,14 @@ impl SolenoidParams {
                         }
                         None => psi_lut.coenergy_force(i, xe),
                     };
-                    return SolenoidEval { psi, ld: (ld_e + dg_di * dx).max(1e-12), dpsi_dx: g, f_em, b_core: psi };
+                    let ld_floor = (0.1 * ld_e).max(1e-12);
+                    return SolenoidEval {
+                        psi,
+                        ld: (ld_e + dg_di * dx).max(ld_floor),
+                        dpsi_dx: g,
+                        f_em,
+                        b_core: psi,
+                    };
                 }
                 let (psi, ld, dpsi_dx) = psi_lut.eval(i, x);
                 let f_em = match force {

@@ -27,11 +27,13 @@
 //! | `ctl_life_wear` | contact force or pressure, velocity (optional temp) | Archard sliding wear and Knapp / Franc–Michel hydraulic cavitation erosion |
 //! | `ctl_life_mission` | target monitor / `ctl_lut1d` / `ctl_lut2d` / `TableAsset` | multi-case weighted mission profile combiner + inter-case macro thermal swings + LUT duty histogram |
 
+pub mod aging;
 pub mod alt;
 pub mod battery;
 pub mod bearing;
 pub mod capacitor;
 pub mod domains;
+pub mod fe_map;
 pub mod mission;
 pub mod monitor;
 pub mod power_module;
@@ -49,6 +51,10 @@ use crate::model::{Component, Project, fmt_num};
 use crate::params::P;
 use crate::result::ChannelMeta;
 use crate::run::CaseResult;
+pub use fe_map::{
+    FatigueMaterial, FeStressMetric, MeanStressCorrection, evaluate_case_fe_fatigue_map, evaluate_fe_fatigue_map,
+    evaluate_fe_fatigue_map_with_positions,
+};
 use alt::ALT_MODELS;
 use battery::BATTERY_CHEMISTRIES;
 use capacitor::CAP_PRESETS;
@@ -393,6 +399,17 @@ crate::define_params! {
         a_life: num("Life modification factor a_life", "Modified life", "-", 1.0)
             .when("life_mod", MODIFIED)
             .help("User-supplied life modification factor a_life (1 = none)."),
+        aging_feedback: boolean("Wear clearance feedback", "Feedback", false)
+            .help("Push accumulated wear clearance Δc [m] back into the monitored bearing during transient runs (default off)."),
+        time_accel: num("Wear time acceleration", "Feedback", "-", 1.0)
+            .when("aging_feedback", &["true"])
+            .help("Time acceleration multiplier scaling effective wear step Δt_eff = time_accel · Δt (1.0 = real time)."),
+        clearance_at_l10: num("Radial clearance growth at L10", "Feedback", "m", 50.0e-6)
+            .when("aging_feedback", &["true"])
+            .help("Radial clearance increase [m] at accumulated fatigue damage D = 1.0 (Δc = clearance_at_l10 · D)."),
+        target_comp: text("Target bearing (empty: from load channel)", "Feedback", "")
+            .when("aging_feedback", &["true"])
+            .help("Optional name of the bearing component to update; when empty, inferred from the radial load channel component."),
     }
 }
 
@@ -433,6 +450,14 @@ crate::define_params! {
             .help("Dimensionless multiplier scaling cycle capacity fade."),
         cal_scale: num("Calendar fade scale", "Calibration", "-", 1.0)
             .help("Dimensionless multiplier scaling calendar fade."),
+        aging_feedback: boolean("Aging feedback to battery", "Feedback", false)
+            .help("Push live capacity fade (capacity_scale) and internal resistance growth (r_scale) back into the monitored el_battery each step during transient runs (default off)."),
+        time_accel: num("Aging time acceleration", "Feedback", "-", 1.0)
+            .when("aging_feedback", &["true"])
+            .help("Time acceleration multiplier scaling effective aging step Δt_eff = time_accel · Δt for cycle and calendar fade (1.0 = real time)."),
+        target_comp: text("Target battery (empty: from current channel)", "Feedback", "")
+            .when("aging_feedback", &["true"])
+            .help("Optional name of the el_battery component to update; when empty, inferred from the current channel component."),
     }
 }
 
@@ -704,6 +729,17 @@ crate::define_params! {
             .help("External overload / application factor K_A >= 1.0."),
         accuracy_grade: int("Accuracy grade", "Rating factors", 5)
             .help("Gear manufacturing accuracy grade (5 = precision ground EV, 7 = standard industrial)."),
+        aging_feedback: boolean("Wear clearance feedback", "Feedback", false)
+            .help("Push accumulated wear clearance Δc [m] back into the monitored gear/bearing during transient runs (default off)."),
+        time_accel: num("Wear time acceleration", "Feedback", "-", 1.0)
+            .when("aging_feedback", &["true"])
+            .help("Time acceleration multiplier scaling effective wear step Δt_eff = time_accel · Δt (1.0 = real time)."),
+        clearance_at_l10: num("Wear clearance growth at D = 1", "Feedback", "m", 50.0e-6)
+            .when("aging_feedback", &["true"])
+            .help("Clearance/backlash increase [m] at accumulated wear damage D = 1.0."),
+        target_comp: text("Target device (empty: from torque channel)", "Feedback", "")
+            .when("aging_feedback", &["true"])
+            .help("Optional name of the target gear/bearing component to update; when empty, inferred from the torque channel component."),
     }
 }
 
@@ -763,6 +799,14 @@ crate::define_params! {
         cav_dp_ref: num("Reference collapse underpressure Δp_ref", "Cavitation erosion", "Pa", 1.0e5)
             .when("model", WEAR_CAV)
             .help("Reference underpressure scale Δp_ref [Pa]."),
+        aging_feedback: boolean("Wear clearance feedback", "Feedback", false)
+            .help("Push accumulated Archard wear depth h(t) [m] back as clearance increase into the monitored bearing/gear during transient runs (default off)."),
+        time_accel: num("Wear time acceleration", "Feedback", "-", 1.0)
+            .when("aging_feedback", &["true"])
+            .help("Time acceleration multiplier scaling effective wear step Δt_eff = time_accel · Δt (1.0 = real time)."),
+        target_comp: text("Target bearing/gear (empty: from force channel)", "Feedback", "")
+            .when("aging_feedback", &["true"])
+            .help("Optional name of the bearing/gear component to update; when empty, inferred from the force channel component."),
     }
 }
 
@@ -1378,20 +1422,103 @@ fn jnum(a: &serde_json::Value, k: &str, d: f64) -> f64 {
     a.get(k).and_then(|v| v.as_f64()).unwrap_or(d)
 }
 
-/// Fatigue analysis of any result channel for the MCP tool `fatigue_analysis` and the CLI. Arguments
-/// (JSON object): `channel` ('Component | channel', required), `method` (rainflow | dirlik | narrow_band |
-/// tovo_benasciutti | steinberg), `scale`, `offset` (stress [Pa] = scale · channel + offset), `t_skip`, `gate`,
-/// `sf`, `b` (Basquin), `su`, `se`, `mean_correction` (none | goodman | gerber | soderberg | morrow),
+/// Fatigue analysis of any result channel (or per-element FE stress-tensor history when
+/// `method = "fe_map"` or `part` is specified) for the MCP tool `fatigue_analysis` and the CLI.
+///
+/// Channel mode arguments (JSON object): `channel` ('Component | channel', required),
+/// `method` (rainflow | dirlik | narrow_band | tovo_benasciutti | steinberg | fe_map),
+/// `scale`, `offset` (stress [Pa] = scale · channel + offset), `t_skip`, `gate`, `sf`, `b` (Basquin),
+/// `su`, `sy`, `se`, `k_marin`, `mean_correction` (none | goodman | gerber | soderberg | morrow | walker),
 /// `psd_segments`, `f_min`, `f_max`, `z_allow`, `n_ref`, `steinberg_b`, `natural_frequency`.
+///
+/// FE fatigue map mode (`method = "fe_map"` or explicit `part`): evaluates rainflow + Basquin/Miner
+/// damage per element across `CaseResult::stress_tensors`, using optional `part`, `stress_metric`
+/// (`signed_von_mises` | `max_principal` | `abs_max_principal`), `sf`, `b`, `su`, `sy`, `se`, `k_marin`,
+/// `gate`, and `mean_correction`.
 pub fn fatigue_tool(res: &CaseResult, a: &serde_json::Value) -> Result<String, String> {
+    let raw_method = a.get("method").and_then(|v| v.as_str()).unwrap_or("rainflow");
+    let part_arg = a.get("part").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let is_fe_map = matches!(
+        raw_method.trim().to_ascii_lowercase().as_str(),
+        "fe_map" | "fe_fatigue" | "fatigue_map" | "femap"
+    ) || part_arg.is_some();
+
+    if is_fe_map {
+        let part = part_arg.or_else(|| {
+            a.get("channel")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('|'))
+        });
+        let sf = jnum(a, "sf", 900e6);
+        let b = jnum(a, "b", -0.09);
+        if !(sf > 0.0) || !(b < 0.0) {
+            return Err("Basquin needs sf > 0 and b < 0".into());
+        }
+        let corr = MeanStressCorrection::parse(
+            a.get("mean_correction").and_then(|v| v.as_str()).unwrap_or("none"),
+        )?;
+        let metric = FeStressMetric::parse(
+            a.get("stress_metric").and_then(|v| v.as_str()).unwrap_or("signed_von_mises"),
+        )?;
+        let mat = FatigueMaterial {
+            sf,
+            b,
+            su: jnum(a, "su", 0.0),
+            sy: jnum(a, "sy", 0.0),
+            se: jnum(a, "se", 0.0),
+            k_marin: jnum(a, "k_marin", 1.0),
+            gate: jnum(a, "gate", 0.0),
+            haibach_below_se: a.get("haibach_below_se").and_then(|v| v.as_bool()).unwrap_or(false),
+            metric,
+        };
+        let map = evaluate_case_fe_fatigue_map(res, part, &mat, corr)?;
+        let mut ranked: Vec<(usize, f64, f64)> = map
+            .elem_damage
+            .iter()
+            .zip(&map.elem_life_cycles)
+            .enumerate()
+            .map(|(i, (&d, &l))| (i, d, l))
+            .collect();
+        ranked.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let top_hotspots: Vec<serde_json::Value> = ranked
+            .into_iter()
+            .take(10)
+            .map(|(elem, damage, life_cycles)| {
+                serde_json::json!({
+                    "elem": elem,
+                    "damage": damage,
+                    "life_cycles": if life_cycles.is_finite() { serde_json::json!(life_cycles) } else { serde_json::json!(null) },
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "case": res.case,
+            "part": map.part,
+            "method": map.method,
+            "elem_count": map.elem_damage.len(),
+            "max_damage": map.max_damage,
+            "min_life_cycles": if map.min_life_cycles.is_finite() { serde_json::json!(map.min_life_cycles) } else { serde_json::json!(null) },
+            "critical_elem": map.critical_elem,
+            "critical_pos_m": map.critical_pos,
+            "top_hotspots": top_hotspots,
+            "note": "Verification & engineering analysis aid only; not a substitute for qualified PE sign-off or physical qualification testing.",
+        });
+        return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+    }
+
     let q = a.get("channel").and_then(|v| v.as_str()).ok_or("'channel' ('Component | channel') is required")?;
-    let method = match a.get("method").and_then(|v| v.as_str()).unwrap_or("rainflow") {
+    let method = match raw_method {
         "rainflow" => METHODS[0],
         "dirlik" => METHODS[1],
         "narrow_band" => METHODS[2],
         "tovo_benasciutti" => METHODS[3],
         "steinberg" => METHODS[4],
-        o => return Err(format!("unknown method '{o}' (rainflow, dirlik, narrow_band, tovo_benasciutti, steinberg)")),
+        o => {
+            return Err(format!(
+                "unknown method '{o}' (rainflow, dirlik, narrow_band, tovo_benasciutti, steinberg); or 'fe_map' for per-element FE stress tensors"
+            ));
+        }
     };
     let curve = curve_from_args(
         jnum(a, "sf", 900e6),

@@ -1381,6 +1381,9 @@ pub fn run(
             StudyKind::Frequency => frequency(&s, project, res, cancel, progress, log)?,
             StudyKind::DcSweep => return Err(format!("{}: the DC sweep study does not apply to PDE fields", s.name)),
             StudyKind::Buckling => return Err(format!("{}: the buckling study does not apply to PDE fields", s.name)),
+            StudyKind::RandomVibration => {
+                return Err(format!("{}: the random vibration study does not apply to PDE fields", s.name));
+            }
         };
         out.push(v);
     }

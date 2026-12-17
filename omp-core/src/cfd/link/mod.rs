@@ -214,6 +214,13 @@ struct IbmObj {
     p_range: (f64, f64),
     /// index into the surface output of the domain's viz (FE parts)
     viz: Option<usize>,
+    /// wall-model / boundary-layer diagnostics: first-cell y+ range [-], area-weighted mean wall shear [Pa],
+    /// and decomposition of drag into normal (pressure) and tangential (friction) contributions [N]
+    y_plus_min: f64,
+    y_plus_max: f64,
+    mean_wall_shear: f64,
+    pressure_drag: f64,
+    friction_drag: f64,
 }
 
 /// Rotation of `v` by the rotation vector `a` (Rodrigues).
@@ -501,9 +508,24 @@ struct Dom {
     /// run-time warnings for the run log (taken with the console lines) and whether the speed warning was given
     warnings: Vec<String>,
     fast_warned: bool,
-    /// the box accelerates with a followed body: the fictitious force −a goes to the fluid (GFORCE), its last value
+    /// the box accelerates with a followed body: baseline gravity in lattice units + the fictitious force −a (GFORCE),
+    /// plus wall bounce-back force/torque (`WALL_FORCE 1` -> `FWALL`) applied back to the followed Chrono body
     gforce: bool,
+    f_vol_base: V3,
     last_gf: V3,
+    /// last step: fluid/wall interaction metrics & live peer links
+    wall_force: bool,
+    follow_loads: Option<[i32; 6]>,
+    follow_f: V3,
+    follow_tq: V3,
+    follow_mass: f64,
+    follow_f_app: V3,
+    follow_tq_app: V3,
+    follow_has_app: bool,
+    /// live magnetic induction **B**(t) from a wired magnetic FE domain (`mag` interface)
+    mhd_live: Option<MhdLive>,
+    /// live dielectrophoresis $\nabla|\mathbf{E}|^2$ grids from wired electrostatic FE parts
+    dep_lives: Vec<DepLive>,
     /// passive temperature field (transported scalar of the helper, no buoyancy)
     passive: bool,
     /// transported species (None: none)
@@ -541,16 +563,34 @@ struct Dom {
     cpl_iters: f64,
     cpl_res: f64,
     saved: Option<DomSaved>,
-    /// free-surface VOF mode (`fs=1`) and last step metrics (`liquid mass` [kg], `liquid volume` [m³], `interface cells` [-])
+    /// free-surface VOF mode (`fs=1`) and last step metrics (`liquid mass` [kg], `liquid volume` [m³], `interface cells` [-], `interface area` [m²])
     free_surface: bool,
     fs_mass: f64,
     fs_vol: f64,
     fs_iface: f64,
+    fs_iface_area: f64,
+    /// global fluid temperature extrema [K] (thermal lattice TRANGE or passive temperature plane)
+    t_fluid_min: f64,
+    t_fluid_max: f64,
+    /// total fluid mass inside the domain [kg] (tracks density/VOF conservation drift)
+    total_mass: f64,
+    /// opt-in time-averaged flow statistics (`u_mean`, `u_rms`, `ν_eff`) and vorticity magnitude `|ω|`
+    record_stats: bool,
+    record_vorticity: bool,
+    rheo_cy: bool,
+    rheo_params: (f64, f64, f64, f64, f64),
+    stats_plane: Option<coupling_math::FlowStatsAccum>,
+    stats_vol: Option<coupling_math::FlowStatsAccum>,
+    mean_u_rms: f64,
+    max_nu_eff: f64,
+    max_vort: f64,
     /// time after which momentum LBM freezes (`0`: disabled), and whether `FROZEN_FLOW 1` has been sent
     frozen_flow_after: f64,
     frozen_active: bool,
     /// whether the `omp-lbm` helper supports `FROZEN_FLOW` (`frozen=1` capability)
     can_freeze: bool,
+    /// whether the `omp-lbm` helper supports GPU-reduced `PSTATS` + `STEP ... part=stats` (`pstats=1` capability)
+    has_pstats: bool,
     /// whether thermal Boussinesq buoyancy is active (couples temperature to momentum; disables auto-freeze)
     buoyancy_active: bool,
     /// whether `FROZEN_FLOW 1` was activated automatically by steady-flow detection
@@ -875,12 +915,15 @@ struct DomSaved {
     last_gf: V3,
     /// per-object coupling, thermal, resting-pose and rotor state at the save (in the order of `objs`)
     objs: Vec<ObjSaved>,
-    fs_metrics: (f64, f64, f64),
+    fs_metrics: (f64, f64, f64, f64),
+    t_fluid_range: (f64, f64),
+    total_mass: f64,
     part_sets: Vec<PartSet>,
     frozen_active: bool,
     auto_frozen: bool,
     auto_freeze_streak: u32,
     auto_freeze_prev: Option<(f64, Vec<V3>, Vec<V3>, Vec<f64>)>,
+    follow_wall_app: (bool, V3, V3),
 }
 
 /// Reactions of the transported species in a lattice and what they did in the last step.
@@ -962,9 +1005,35 @@ impl SpeciesSet {
     }
 }
 
-/// A hot-gas inlet: source cells behind an opening of a face, fed by the gas network or its own attributes.
+/// Live magnetic induction **B** sampled from a wired `mag_domain_*` FE domain.
+#[derive(Clone)]
+struct MhdLive {
+    mag_comp_id: u32,
+    sample_pts: Vec<V3>,
+    sigma_lat: f64,
+    e_lat: V3,
+    wall_c: f64,
+    last_b: V3,
+    sent_once: bool,
+}
+
+/// Live dielectrophoresis $\nabla|\mathbf{E}|^2$ grid coupled from a wired electrostatic `fe_solid` part.
+#[derive(Clone)]
+struct DepLive {
+    part_id: u16,
+    electro_comp_id: u32,
+    alpha_lat: f64,
+    dims: [usize; 3],
+    lo: V3,
+    size: V3,
+    dim3: bool,
+    last_sig: Option<u64>,
+}
+
+/// A hot-gas or hydraulic liquid inlet: source cells behind an opening of a face, fed by the gas/liquid network or its own attributes.
 struct Inlet {
     comp: String,
+    comp_id: u32,
     /// SOURCE id of the helper (VFORCE id 1000 + it for the jet momentum)
     src: u32,
     /// source cell centers (lattice coordinates, x y z per cell), cells per layer, area of the opening [m²], inward normal
@@ -975,6 +1044,8 @@ struct Inlet {
     momentum: bool,
     /// the gas network feeds it (its reservoir: resolved at the first step)
     gas: bool,
+    /// a liquid hydraulic network feeds it (`liquid` interface wired)
+    liquid: bool,
     vi: Option<usize>,
     /// cached species index map from `gas::net::Runtime.mech` (possibly active-species compacted)
     /// into this domain's full `SpeciesSet.mech`
@@ -1036,6 +1107,8 @@ pub struct CfdRt {
     async_pending: Option<AsyncStepPending>,
     /// strictly RT-gated fast mode (default `false` — never active in Regular, Opt/FD, MC, or V&V runs)
     rt_fast_mode: bool,
+    /// ensures the async CFD eligibility diagnostic line is logged at most once per runtime
+    async_diag_logged: std::sync::atomic::AtomicBool,
 }
 
 /// Floor of the residual scale of the strong coupling, as a fraction of the reference speed per interface component.

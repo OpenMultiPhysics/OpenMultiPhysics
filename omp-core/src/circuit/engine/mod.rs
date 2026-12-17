@@ -97,9 +97,36 @@ pub struct Ind {
     /// winding currents at the point before `i0` (BDF2 history)
     pub im: [f64; 2],
     pub vl0: [f64; 2],
-    /// winding resistances at the reference temperature and the thermal model of the winding (single inductors)
+    /// winding resistances at the reference temperature, optional parallel core-loss resistance across
+    /// primary (p[0], n[0]) [Ω] (0 = lossless), and the thermal model of the winding / core
     pub r0: [f64; 2],
+    pub r_core: f64,
     pub heat: Option<Heat>,
+}
+
+/// Converter thermal-network hub (`el_half_bridge`, `el_hbridge`, `el_inverter3`).
+/// Placed with empty tag (`e.tag = ""`) so `thermal_net::Runtime` automatically attaches its `heat`
+/// interface via `heat_of`/`take_heat`/`set_heat_temp`.
+#[derive(Clone, Debug)]
+pub struct ConvHeatState {
+    pub sw_idx: Vec<usize>,
+    pub avg_idx: Vec<usize>,
+    pub dcp: Node,
+    pub dcn: Node,
+    pub fsw: f64,
+    pub r_on0: f64,
+    pub tc_r: f64,
+    pub e_sw: f64,
+    pub i_ref: f64,
+    pub v_ref: f64,
+    pub g_loss: f64,
+    pub p_cond: f64,
+    pub p_sw: f64,
+    pub e_cond: f64,
+    pub e_sw_acc: f64,
+    pub p_cond_prev: f64,
+    pub p_sw_prev: f64,
+    pub heat: Heat,
 }
 
 /// Power semiconductor (transistor with anti-parallel diode, or a diode) with loss and thermal models.
@@ -315,16 +342,19 @@ pub enum Kind {
         r0: f64,
         heat: Option<Heat>,
     },
-    /// `v0`, `vm`: voltage at the last two points, `i0`: current at the last point (derivative history)
+    /// `v0`, `vm`: internal capacitor voltage at the last two points, `i0`: current at the last point;
+    /// optional series resistance `esr` [Ω] (0 = ideal) and external/lumped thermal node `heat`.
     C {
         a: Node,
         b: Node,
         c: f64,
+        esr: f64,
         ic: f64,
         v0: f64,
         vm: f64,
         i0: f64,
         i: f64,
+        heat: Option<Heat>,
     },
     Ind(Ind),
     V(Src),
@@ -374,13 +404,14 @@ pub enum Kind {
         id: f64,
     },
     Sw(Sw),
-    /// averaged converter leg: v_out = d·v_dc+ + (1 − d)·v_dc−
+    /// averaged converter leg: v_out = d·v_dc+ + (1 − d)·v_dc− − r_on·i_out
     AvgLeg {
         dcp: Node,
         dcn: Node,
         out: Node,
         leg: usize,
         duty: f64,
+        r_on: f64,
     },
     Pmsm(Pmsm),
     Im(Im),
@@ -408,6 +439,10 @@ pub enum Kind {
     },
     /// battery equivalent circuit (Thevenin branch)
     Batt(super::cells::Batt),
+    /// live Doyle–Fuller–Newman P2D / SPMe Li-ion cell (Thevenin branch)
+    P2dCell(Box<super::cells::LiveP2dCell>),
+    /// live PEMFC / SOFC / PEMWE electrochemical stack (nonlinear Thevenin branch)
+    FuelCell(Box<super::cells::LiveFuelCell>),
     /// thermoelectric module (Thevenin branch with the Seebeck EMF)
     Tec(super::cells::Tec),
     /// photovoltaic cell / module (single-diode model, Newton-linearized Norton equivalent)
@@ -453,13 +488,18 @@ pub enum Kind {
         i: f64,
         v: f64,
     },
+    /// Converter thermal-network hub for `el_half_bridge`, `el_hbridge`, `el_inverter3`.
+    ConvHeat(ConvHeatState),
+    /// Two-way 3D mechanical coupling port for `el_piezo` when `mech_a`/`mech_b` is wired.
+    PiezoPort(crate::circuit::piezo::MechPort),
 }
 
 /// Mutable thermal node of a component, if it has one.
 pub fn heat_mut(kind: &mut Kind) -> Option<&mut Heat> {
     match kind {
-        Kind::R { heat, .. } => heat.as_mut(),
+        Kind::R { heat, .. } | Kind::C { heat, .. } => heat.as_mut(),
         Kind::Ind(l) => l.heat.as_mut(),
+        Kind::ConvHeat(ch) => Some(&mut ch.heat),
         Kind::Pmsm(m) => m.heat.as_mut(),
         Kind::Im(m) => m.heat.as_mut(),
         Kind::Dcm(m) => m.heat.as_mut(),
@@ -502,11 +542,20 @@ pub fn set_heat_temp(kind: &mut Kind, t: f64) {
             h.set_temp(t);
             *r = *r0 * h.factor();
         }
+        Kind::C { heat: Some(h), .. } => {
+            h.set_temp(t);
+        }
         Kind::Ind(l) => {
             if let Some(h) = &mut l.heat {
                 h.set_temp(t);
-                l.r[0] = l.r0[0] * h.factor();
+                let f = h.factor();
+                for w in 0..l.nw {
+                    l.r[w] = l.r0[w] * f;
+                }
             }
+        }
+        Kind::ConvHeat(ch) => {
+            ch.heat.set_temp(t);
         }
         Kind::Pmsm(m) => {
             if let Some(h) = &mut m.heat {
@@ -633,8 +682,9 @@ pub fn dc_heat(kind: &Kind) -> f64 {
 /// The thermal node of a component, if it has one.
 pub fn heat_of(kind: &Kind) -> Option<&Heat> {
     match kind {
-        Kind::R { heat, .. } => heat.as_ref(),
+        Kind::R { heat, .. } | Kind::C { heat, .. } => heat.as_ref(),
         Kind::Ind(l) => l.heat.as_ref(),
+        Kind::ConvHeat(ch) => Some(&ch.heat),
         Kind::Pmsm(m) => m.heat.as_ref(),
         Kind::Im(m) => m.heat.as_ref(),
         Kind::Dcm(m) => m.heat.as_ref(),
@@ -881,6 +931,8 @@ impl Elem {
             | Kind::Dcm(_)
             | Kind::Ammeter(_)
             | Kind::Batt(_)
+            | Kind::P2dCell(_)
+            | Kind::FuelCell(_)
             | Kind::Tec(_)
             | Kind::OpAmp(_)
             | Kind::SatInd(_)
@@ -1089,8 +1141,8 @@ enum ElemSlots {
     BranchDiag(usize),
     /// Coupled inductor `nw × nw` branch block slots `[[usize; 2]; 2]` (`nw <= 2`; incidence in `a_lin`).
     IndBlock([[usize; 2]; 2]),
-    /// Averaged converter leg 6 slots `[dcp_b, dcn_b, out_b, b_out, b_dcp, b_dcn]`.
-    AvgLeg([usize; 6]),
+    /// Averaged converter leg 7 slots `[dcp_b, dcn_b, out_b, b_out, b_dcp, b_dcn, b_b]`.
+    AvgLeg([usize; 7]),
     /// Three-terminal machine Norton `3 × 3` matrix slots.
     Mat3([[usize; 3]; 3]),
     /// Four-terminal MOSFET `4 × 4` matrix slots.
@@ -1203,6 +1255,8 @@ pub struct Circuit {
     nonlinear: bool,
     pub labels: Vec<(String, String, String)>,
     pub out: Vec<f64>,
+    /// Optional opt-in list of `(node_id, net_name)` recorded as `Net <name> | voltage [V]` channels.
+    pub recorded_nets: Vec<(Node, String)>,
     pub stats: Stats,
     /// nominal (fixed, or initial adaptive) step of [`Circuit::advance`]
     pub h_sub: f64,

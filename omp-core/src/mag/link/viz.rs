@@ -3,7 +3,9 @@ use super::{
     DomainSolver, Island0D, MachineLut, MagDomainSummary, MagFieldSummary, MagRuntime, default_core_loss_speed_exp,
 };
 use crate::mag::fem2d::HarmonicExcitation;
-use crate::mag::fem3d_edge::{EdgeDirichletComplexBc, EdgeHarmonicConfig, recover_node_b_tet4, solve_edge_harmonic};
+use crate::mag::fem3d_edge::{
+    EdgeDirichletComplexBc, EdgeHarmonicConfig, recover_node_b_tet4, solve_edge_harmonic_sweep,
+};
 use crate::mag::fem3d_scalar::ScalarResult;
 use crate::mag::reluctance::{AcMmfExcitation, MagBranch};
 use crate::mag::viz::{
@@ -431,6 +433,140 @@ impl MagRuntime {
         self.build_viz(true)
     }
 
+    /// Incrementally exports only newly added 0D/2D/3D magnetics visualization frames since the
+    /// previous live emission, avoiding O(N²) full-history cloning across transient live updates.
+    ///
+    /// * On the first call (`!*initialized`), returns the full initial static meshes/metadata and
+    ///   frames collected so far with `is_delta = false`, and records per-series frame cursors in
+    ///   `cursors = [cores, islands, domains_2d, domains_3d]`.
+    /// * On subsequent calls (`*initialized == true`), returns lightweight delta payloads carrying
+    ///   only component/domain names and newly appended frames since `cursors` with `is_delta = true`
+    ///   (skipping all static mesh cloning and previously emitted frames).
+    pub fn live_viz_delta(
+        &self,
+        initialized: &mut bool,
+        cursors: &mut [Vec<usize>; 4],
+    ) -> (Option<MagViz>, Option<Mag3dViz>, bool) {
+        if !*initialized {
+            let (mv, mv3) = self.build_viz(true);
+            cursors[0].clear();
+            cursors[1].clear();
+            cursors[2].clear();
+            cursors[3].clear();
+            for isl in &self.islands {
+                for c in &isl.core_viz {
+                    cursors[0].push(c.history.len());
+                }
+                cursors[1].push(isl.viz_frames.len());
+            }
+            for dom in &self.domains {
+                match &dom.solver {
+                    DomainSolver::Planar { frames, .. } | DomainSolver::Axi { frames, .. } => {
+                        cursors[2].push(frames.len());
+                    }
+                    DomainSolver::PlanarSliding { stator_frames, rotor_frames, .. } => {
+                        cursors[2].push(stator_frames.len());
+                        cursors[2].push(rotor_frames.len());
+                    }
+                    DomainSolver::PlanarMultiSliding { stator_frames, mover_frames, .. } => {
+                        cursors[2].push(stator_frames.len());
+                        for mf in mover_frames {
+                            cursors[2].push(mf.len());
+                        }
+                    }
+                    DomainSolver::Scalar3D { frames, .. } | DomainSolver::Edge3D { frames, .. } => {
+                        cursors[3].push(frames.len());
+                    }
+                }
+            }
+            *initialized = true;
+            return (mv, mv3, false);
+        }
+
+        let mut mv = MagViz::default();
+        let mut mv3 = Mag3dViz::default();
+        let mut core_i = 0usize;
+        let mut isl_i = 0usize;
+        for isl in &self.islands {
+            for c in &isl.core_viz {
+                let prev = cursors[0].get(core_i).copied().unwrap_or(0).min(c.history.len());
+                if c.history.len() > prev {
+                    mv.cores.push(CoreBhViz {
+                        comp: c.comp.clone(),
+                        curve: Vec::new(),
+                        history: c.history[prev..].to_vec(),
+                    });
+                }
+                if let Some(slot) = cursors[0].get_mut(core_i) {
+                    *slot = c.history.len();
+                } else {
+                    cursors[0].push(c.history.len());
+                }
+                core_i += 1;
+            }
+            let prev = cursors[1].get(isl_i).copied().unwrap_or(0).min(isl.viz_frames.len());
+            if isl.viz_frames.len() > prev {
+                mv.islands.push(MagIslandViz { name: isl.name.clone(), frames: isl.viz_frames[prev..].to_vec() });
+            }
+            if let Some(slot) = cursors[1].get_mut(isl_i) {
+                *slot = isl.viz_frames.len();
+            } else {
+                cursors[1].push(isl.viz_frames.len());
+            }
+            isl_i += 1;
+        }
+
+        let mut d2_i = 0usize;
+        let mut d3_i = 0usize;
+        let mut push_2d = |comp: String, frames: &[MagFrame], cursors_2d: &mut Vec<usize>, out: &mut MagViz| {
+            let prev = cursors_2d.get(d2_i).copied().unwrap_or(0).min(frames.len());
+            if frames.len() > prev {
+                out.domains.push(MagDomainViz { comp, frames: frames[prev..].to_vec(), ..Default::default() });
+            }
+            if let Some(slot) = cursors_2d.get_mut(d2_i) {
+                *slot = frames.len();
+            } else {
+                cursors_2d.push(frames.len());
+            }
+            d2_i += 1;
+        };
+
+        for dom in &self.domains {
+            match &dom.solver {
+                DomainSolver::Planar { frames, .. } | DomainSolver::Axi { frames, .. } => {
+                    push_2d(dom.comp_name.clone(), frames, &mut cursors[2], &mut mv);
+                }
+                DomainSolver::PlanarSliding { stator_frames, rotor_frames, .. } => {
+                    push_2d(format!("{} (stator)", dom.comp_name), stator_frames, &mut cursors[2], &mut mv);
+                    push_2d(format!("{} (rotor)", dom.comp_name), rotor_frames, &mut cursors[2], &mut mv);
+                }
+                DomainSolver::PlanarMultiSliding { stator_frames, mover_frames, .. } => {
+                    push_2d(format!("{} (stator)", dom.comp_name), stator_frames, &mut cursors[2], &mut mv);
+                    for (k, mf) in mover_frames.iter().enumerate() {
+                        push_2d(format!("{} (mover {})", dom.comp_name, k + 1), mf, &mut cursors[2], &mut mv);
+                    }
+                }
+                DomainSolver::Scalar3D { frames, .. } | DomainSolver::Edge3D { frames, .. } => {
+                    let prev = cursors[3].get(d3_i).copied().unwrap_or(0).min(frames.len());
+                    if frames.len() > prev {
+                        mv3.domains.push(Mag3dDomainViz {
+                            comp: dom.comp_name.clone(),
+                            frames: frames[prev..].to_vec(),
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(slot) = cursors[3].get_mut(d3_i) {
+                        *slot = frames.len();
+                    } else {
+                        cursors[3].push(frames.len());
+                    }
+                    d3_i += 1;
+                }
+            }
+        }
+        ((!mv.is_empty()).then_some(mv), (!mv3.domains.is_empty()).then_some(mv3), true)
+    }
+
     /// Returns true if the runtime contains at least one 2D planar, sliding-band, or axisymmetric FE domain.
     pub fn has_2d_or_axi_domains(&self) -> bool {
         self.domains.iter().any(|d| {
@@ -685,21 +821,21 @@ impl MagRuntime {
                 .map(|w| HarmonicExcitation::Current(C64::from_polar(w.ac_mag, w.ac_phase_deg.to_radians())))
                 .collect();
 
+            let omegas: Vec<f64> = freqs.iter().map(|&f| 2.0 * PI * f).collect();
             match &mut dom.solver {
                 DomainSolver::Planar { model, frames, .. } => {
-                    let mut sols = Vec::with_capacity(freqs.len());
+                    let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
+                    for (wi, w) in dom.windings.iter().enumerate() {
+                        m_exc[w.winding_idx] = exc[wi];
+                    }
+                    let excs = vec![m_exc; freqs.len()];
+                    let sols = model.solve_harmonic_sweep(&omegas, &excs, 6)?;
                     let mut eddy_loss = Vec::with_capacity(freqs.len());
                     let mut max_b = Vec::with_capacity(freqs.len());
-                    for &f in freqs {
-                        let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
-                        for (wi, w) in dom.windings.iter().enumerate() {
-                            m_exc[w.winding_idx] = exc[wi];
-                        }
-                        let s = model.solve_harmonic(2.0 * PI * f, &m_exc, 6)?;
+                    for (&f, s) in freqs.iter().zip(&sols) {
                         eddy_loss.push(s.total_eddy_loss);
                         max_b.push(s.max_b);
-                        frames.push(MagFrame::from_fem2d_harmonic(f, &s));
-                        sols.push(s);
+                        frames.push(MagFrame::from_fem2d_harmonic(f, s));
                     }
                     fields.push(build_harmonic_field_result_2d(&dom.comp_name, model, freqs, &sols, &probes_2d));
                     spectra.push(Spectrum {
@@ -718,21 +854,22 @@ impl MagRuntime {
                     });
                 }
                 DomainSolver::PlanarSliding { model, stator_frames, rotor_frames, shift, .. } => {
+                    let mut s_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.stator.windings.len()];
+                    let mut r_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.rotor.windings.len()];
+                    for (wi, w) in dom.windings.iter().enumerate() {
+                        if w.on_rotor {
+                            r_exc[w.winding_idx] = exc[wi];
+                        } else {
+                            s_exc[w.winding_idx] = exc[wi];
+                        }
+                    }
+                    let shifts = vec![*shift; freqs.len()];
+                    let s_excs = vec![s_exc; freqs.len()];
+                    let r_excs = vec![r_exc; freqs.len()];
+                    let sols = model.solve_harmonic_sweep(&omegas, &shifts, &s_excs, &r_excs)?;
                     let mut eddy_loss = Vec::with_capacity(freqs.len());
                     let mut max_b = Vec::with_capacity(freqs.len());
-                    for &f in freqs {
-                        let mut s_exc =
-                            vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.stator.windings.len()];
-                        let mut r_exc =
-                            vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.rotor.windings.len()];
-                        for (wi, w) in dom.windings.iter().enumerate() {
-                            if w.on_rotor {
-                                r_exc[w.winding_idx] = exc[wi];
-                            } else {
-                                s_exc[w.winding_idx] = exc[wi];
-                            }
-                        }
-                        let s = model.solve_harmonic(2.0 * PI * f, *shift, &s_exc, &r_exc)?;
+                    for (&f, s) in freqs.iter().zip(&sols) {
                         eddy_loss.push(s.stator.total_eddy_loss + s.rotor.total_eddy_loss);
                         max_b.push(s.stator.max_b.max(s.rotor.max_b));
                         stator_frames.push(MagFrame::from_fem2d_harmonic(f, &s.stator));
@@ -754,19 +891,20 @@ impl MagRuntime {
                     });
                 }
                 DomainSolver::Axi { model, frames, .. } => {
+                    let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
+                    for (wi, w) in dom.windings.iter().enumerate() {
+                        m_exc[w.winding_idx] = exc[wi];
+                    }
+                    let excs = vec![m_exc; freqs.len()];
+                    let sols = model.solve_harmonic_sweep(&omegas, &excs, 6)?;
                     let mut eddy_loss = Vec::with_capacity(freqs.len());
                     let mut max_b = Vec::with_capacity(freqs.len());
                     let mut values = Vec::with_capacity(freqs.len());
-                    for &f in freqs {
-                        let mut m_exc = vec![HarmonicExcitation::Current(C64::new(0.0, 0.0)); model.windings.len()];
-                        for (wi, w) in dom.windings.iter().enumerate() {
-                            m_exc[w.winding_idx] = exc[wi];
-                        }
-                        let s = model.solve_harmonic(2.0 * PI * f, &m_exc, 6)?;
+                    for (&f, s) in freqs.iter().zip(&sols) {
                         eddy_loss.push(s.total_eddy_loss);
                         max_b.push(s.max_b);
                         values.push(s.u.iter().map(|v| [v.re as f32, v.im as f32]).collect());
-                        frames.push(MagFrame::from_axi_harmonic(f, &s));
+                        frames.push(MagFrame::from_axi_harmonic(f, s));
                     }
                     let verts: Vec<[f32; 3]> = model.nodes.iter().map(|p| [p[0] as f32, p[1] as f32, 0.0]).collect();
                     let tris: Vec<[u32; 3]> =
@@ -803,35 +941,31 @@ impl MagRuntime {
                     let mut eddy_loss = Vec::with_capacity(freqs.len());
                     let mut max_b = Vec::with_capacity(freqs.len());
                     let mut values = Vec::with_capacity(freqs.len());
-                    let dirichlet_a: Vec<EdgeDirichletComplexBc> = if true {
-                        edge_mesh
-                            .boundary_edges
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(ei, &b)| {
-                                b.then_some(EdgeDirichletComplexBc { edge: ei, value: C64::new(0.0, 0.0) })
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
-                    for &f in freqs {
-                        let mut elem_js = vec![[C64::new(0.0, 0.0); 3]; mesh.elems.len()];
-                        for w in &dom.windings {
-                            let i_ac = C64::from_polar(w.ac_mag, w.ac_phase_deg.to_radians());
-                            if let Some(unit_js) = &w.edge_js_unit {
-                                for (ei, j) in unit_js.iter().enumerate() {
-                                    elem_js[ei][0] += i_ac * j[0];
-                                    elem_js[ei][1] += i_ac * j[1];
-                                    elem_js[ei][2] += i_ac * j[2];
-                                }
+                    let dirichlet_a: Vec<EdgeDirichletComplexBc> = edge_mesh
+                        .boundary_edges
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ei, &b)| {
+                            b.then_some(EdgeDirichletComplexBc { edge: ei, value: C64::new(0.0, 0.0) })
+                        })
+                        .collect();
+                    let mut elem_js = vec![[C64::new(0.0, 0.0); 3]; mesh.elems.len()];
+                    for w in &dom.windings {
+                        let i_ac = C64::from_polar(w.ac_mag, w.ac_phase_deg.to_radians());
+                        if let Some(unit_js) = &w.edge_js_unit {
+                            for (ei, j) in unit_js.iter().enumerate() {
+                                elem_js[ei][0] += i_ac * j[0];
+                                elem_js[ei][1] += i_ac * j[1];
+                                elem_js[ei][2] += i_ac * j[2];
                             }
                         }
-                        let mut cfg = EdgeHarmonicConfig::new(f, region_specs);
-                        cfg.gauge = *gauge;
-                        cfg.dirichlet_a = &dirichlet_a;
-                        cfg.elem_js = Some(&elem_js);
-                        let res = solve_edge_harmonic(mesh, edge_mesh, materials, &cfg)?;
+                    }
+                    let mut base_cfg = EdgeHarmonicConfig::new(freqs.first().copied().unwrap_or(50.0), region_specs);
+                    base_cfg.gauge = *gauge;
+                    base_cfg.dirichlet_a = &dirichlet_a;
+                    base_cfg.elem_js = Some(&elem_js);
+                    let results = solve_edge_harmonic_sweep(mesh, edge_mesh, materials, &base_cfg, freqs)?;
+                    for (&f, res) in freqs.iter().zip(&results) {
                         eddy_loss.push(res.total_eddy_loss);
                         max_b.push(res.max_b);
                         let b_re: Vec<[f64; 3]> = res.elem_b.iter().map(|b| [b[0].re, b[1].re, b[2].re]).collect();

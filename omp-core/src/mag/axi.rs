@@ -11,17 +11,18 @@
 //! avoids $1/0$; on-axis $B_z(0, z)$ uses L'Hôpital's rule $\partial^2 u/\partial r^2|_{r=0}$ on `Tri6`
 //! and quadratic-patch / non-axis extrapolation on `Tri3`.
 
-use super::NU0;
 use super::fem2d::{
     DofMap, HarmonicExcitation, TransientExcitation, TriElemGeom, build_tri_elem_geoms, edge1d_quad3, eval_tri_gp,
     mix_u64, shape_edge2, shape_edge3, tri3_quad, tri6_quad, validate_tri_mesh,
 };
 use super::linalg::{SparseComplexCache, SparseRealCache};
 use super::materials::MagMaterial;
+use super::{NU0, sweep_worker_count};
 use crate::circuit::engine::Coef;
 use crate::fe::Mesh;
 use faer::Mat;
 use num_complex::Complex64 as C64;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -136,6 +137,9 @@ pub struct AxiSolution {
     /// Element centroid azimuthal current density $J_\phi$ [A/m²].
     pub elem_jphi: Vec<f64>,
     pub elem_eddy_loss: Vec<f64>,
+    /// Per-element permanent-magnet demagnetization margin `100 * (1 + H_par / H_cj)` [%]
+    /// (`100.0` for non-magnet elements; `< 0` indicates irreversible demagnetization).
+    pub elem_demag_margin_pct: Vec<f64>,
     pub max_b: f64,
     pub total_energy: f64,
     pub total_coenergy: f64,
@@ -193,7 +197,7 @@ pub struct AxiModel {
     pub windings: Vec<WindingAxi>,
 
     l_char: f64,
-    axis_nodes: Vec<usize>,
+    pub axis_nodes: Vec<usize>,
     pub(crate) dof_map: DofMap,
     compiled_windings: Vec<CompiledAxiWinding>,
     robin_trips: Vec<(usize, usize, f64)>,
@@ -215,8 +219,11 @@ pub struct AxiModel {
     dpsi_dt_prev: Vec<f64>,
 
     cache_real: SparseRealCache,
+    cache_ind: SparseRealCache,
     cache_cplx: SparseComplexCache,
     lin_f_mag0: Option<(u64, Vec<f64>)>,
+    lin_inductance: Option<(u64, Vec<Vec<f64>>)>,
+    pub(crate) rt_newton_tol: Option<f64>,
     epoch: u64,
     prepared: bool,
 }
@@ -278,11 +285,19 @@ impl AxiModel {
             psi_prev2: Vec::new(),
             dpsi_dt_prev: Vec::new(),
             cache_real: SparseRealCache::default(),
+            cache_ind: SparseRealCache::default(),
             cache_cplx: SparseComplexCache::default(),
             lin_f_mag0: None,
+            lin_inductance: None,
+            rt_newton_tol: None,
             epoch: 1,
             prepared: false,
         })
+    }
+
+    /// Overrides the Newton-Raphson relative convergence tolerance (`None` restores the strict `1e-11` default).
+    pub fn set_rt_newton_tol(&mut self, tol: Option<f64>) {
+        self.rt_newton_tol = tol.map(|t| t.clamp(1e-13, 1e-2));
     }
 
     /// Returns `true` when every region uses a linear reluctivity (constant linear `B(H)` or PM recoil).
@@ -525,7 +540,9 @@ impl AxiModel {
         self.dpsi_dt_prev.resize(solid_bars, 0.0);
         self.elem_geom = build_tri_elem_geoms(&self.nodes, &self.elems, self.is_tri6)?;
         self.lin_f_mag0 = None;
+        self.lin_inductance = None;
         self.cache_real.invalidate_numeric();
+        self.cache_ind.invalidate_numeric();
         self.epoch += 1;
         self.prepared = true;
         Ok(())
@@ -701,39 +718,95 @@ impl AxiModel {
             }
         }
 
+        let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
+        let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
+        let mut static_key = mix_u64(self.epoch, 0xa1_51a7u64);
+        let mut reg_mix = 0u64;
+        for (&rid, rp) in &self.regions {
+            reg_mix ^= mix_u64(rid as u64, rp.temp_c.to_bits());
+        }
+        static_key = mix_u64(static_key, reg_mix);
+
         let mut iters = 0usize;
         let mut scale_ref = 1.0f64;
+        let mut cached_res: Option<(Vec<f64>, f64)> = None;
+        let mut chord_streak = 0usize;
         for it in 0..40 {
             iters = it + 1;
+            let (res_cur, _pi_cur) = match cached_res.take() {
+                Some(pair) => pair,
+                None => {
+                    let u_full = self.dof_map.expand(&u_free);
+                    let (mut res, _, mut pi) = self.assemble_magnetic(&u_full, false)?;
+                    for d in 0..nf {
+                        res[d] -= f_wind[d];
+                        pi -= f_wind[d] * u_free[d];
+                    }
+                    (res, pi)
+                }
+            };
+            let r_norm: f64 = res_cur.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if it == 0 {
+                scale_ref = r_norm.max(1.0);
+            }
+            if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
+                break;
+            }
+
+            // Chord / modified Newton factor reuse while convergence stays fast (< 0.3).
+            if chord_streak < 8 && self.cache_real.has_numeric(nf, self.epoch, static_key) {
+                let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
+                if let Some(du) = self.cache_real.solve_cached_numeric_only(nf, self.epoch, static_key, &neg_res) {
+                    let try_free: Vec<f64> = u_free.iter().zip(&du).map(|(u, d)| u + d).collect();
+                    let try_full = self.dof_map.expand(&try_free);
+                    let (mut r_try, _, mut pi_try) = self.assemble_magnetic(&try_full, false)?;
+                    for d in 0..nf {
+                        r_try[d] -= f_wind[d];
+                        pi_try -= f_wind[d] * try_free[d];
+                    }
+                    let r_try_norm: f64 = r_try.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if r_try_norm <= 0.3 * r_norm || r_try_norm <= rel_tol * scale_ref || r_try_norm <= abs_tol {
+                        let step_n: f64 = du.iter().map(|d| d * d).sum::<f64>().sqrt();
+                        u_free = try_free;
+                        chord_streak += 1;
+                        let u_n: f64 = u_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        if r_try_norm <= rel_tol * scale_ref
+                            || r_try_norm <= abs_tol
+                            || (step_n <= 1e-12 * (1.0 + u_n) && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
+                        {
+                            break;
+                        }
+                        cached_res = Some((r_try, pi_try));
+                        continue;
+                    }
+                }
+            }
+
             let u_full = self.dof_map.expand(&u_free);
             let (mut res, trips, mut pi) = self.assemble_magnetic(&u_full, true)?;
             for d in 0..nf {
                 res[d] -= f_wind[d];
                 pi -= f_wind[d] * u_free[d];
             }
-            let r_norm: f64 = res.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if it == 0 {
-                scale_ref = r_norm.max(1.0);
-            }
-            if r_norm <= 1e-11 * scale_ref || r_norm <= 1e-13 {
-                break;
-            }
             let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-            let du = self.cache_real.solve_spd(nf, self.epoch, &trips, &neg_res)?;
+            let du = self.cache_real.solve_and_cache(nf, self.epoch, &trips, &neg_res, true, static_key)?;
             let dir_deriv: f64 = res.iter().zip(&du).map(|(r, d)| r * d).sum();
 
             let mut alpha = 1.0;
             let mut accepted = false;
+            let mut accepted_state = None;
             for _ in 0..16 {
                 let try_free: Vec<f64> = u_free.iter().zip(&du).map(|(u, d)| u + alpha * d).collect();
                 let try_full = self.dof_map.expand(&try_free);
-                let (_, _, mut pi_try) = self.assemble_magnetic(&try_full, false)?;
+                let (mut r_try, _, mut pi_try) = self.assemble_magnetic(&try_full, false)?;
                 for d in 0..nf {
+                    r_try[d] -= f_wind[d];
                     pi_try -= f_wind[d] * try_free[d];
                 }
                 if pi_try <= pi + 1e-4 * alpha * dir_deriv {
                     u_free = try_free;
                     accepted = true;
+                    accepted_state = Some((r_try, pi_try));
                     break;
                 }
                 alpha *= 0.5;
@@ -743,9 +816,17 @@ impl AxiModel {
                     u_free[d] += alpha * du[d];
                 }
             }
+            chord_streak = 0;
             let step_n: f64 = du.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
             let u_n: f64 = u_free.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if step_n <= 1e-12 * (1.0 + u_n) && r_norm <= 1e-9 * scale_ref {
+            if let Some((ref r_acc, _)) = accepted_state {
+                let rn: f64 = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if rn <= rel_tol * scale_ref || rn <= abs_tol {
+                    break;
+                }
+            }
+            cached_res = accepted_state;
+            if step_n <= 1e-12 * (1.0 + u_n) && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref {
                 break;
             }
         }
@@ -993,35 +1074,96 @@ impl AxiModel {
             }
             iters = 1;
         } else {
+            let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
+            let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
+            let mut tr_key = mix_u64(epoch, cf.a0.to_bits());
+            let mut reg_mix = 0u64;
+            for (&rid, rp) in &self.regions {
+                let mut rh = mix_u64(rid as u64, rp.temp_c.to_bits());
+                rh = mix_u64(rh, rp.effective_sigma().to_bits());
+                reg_mix ^= rh;
+            }
+            tr_key = mix_u64(tr_key, reg_mix);
+            for (wk, w) in self.windings.iter().enumerate() {
+                let is_v = volt_idx[wk].is_some() as u64;
+                tr_key = mix_u64(tr_key, ((wk as u64) << 1) | is_v);
+                if is_v != 0 {
+                    tr_key = mix_u64(tr_key, w.resistance_at_temp().to_bits());
+                    tr_key = mix_u64(tr_key, w.l_end.to_bits());
+                }
+            }
+
             let mut scale_ref = 1.0f64;
+            let mut cached_res: Option<Vec<f64>> = None;
+            let mut chord_streak = 0usize;
             for it in 0..40 {
                 iters = it + 1;
+                let res_cur = match cached_res.take() {
+                    Some(r) => r,
+                    None => {
+                        self.eval_transient_sys(&x, cf, excitations, &volt_idx, &h_u_free, &mh_free, n_tot, false)?.0
+                    }
+                };
+                let r2_cur: f64 = res_cur.iter().map(|v| v * v).sum();
+                let r_norm = r2_cur.sqrt();
+                if it == 0 {
+                    scale_ref = r_norm.max(1.0);
+                }
+                if r_norm <= rel_tol * scale_ref || r_norm <= abs_tol {
+                    break;
+                }
+
+                // Modified / chord Newton: reuse cached factor across iterations and steps while rapid (< 0.3).
+                if chord_streak < 8 && self.cache_real.has_numeric(n_tot, epoch, tr_key) {
+                    let neg_res: Vec<f64> = res_cur.iter().map(|&v| -v).collect();
+                    if let Some(dx) = self.cache_real.solve_cached_numeric_only(n_tot, epoch, tr_key, &neg_res) {
+                        let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
+                        let (r_try, _) = self.eval_transient_sys(
+                            &x_try,
+                            cf,
+                            excitations,
+                            &volt_idx,
+                            &h_u_free,
+                            &mh_free,
+                            n_tot,
+                            false,
+                        )?;
+                        let r_try_norm: f64 = r_try.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        if r_try_norm <= 0.3 * r_norm || r_try_norm <= rel_tol * scale_ref || r_try_norm <= abs_tol {
+                            let step_n: f64 = dx.iter().map(|d| d * d).sum::<f64>().sqrt();
+                            x = x_try;
+                            chord_streak += 1;
+                            if r_try_norm <= rel_tol * scale_ref
+                                || r_try_norm <= abs_tol
+                                || (step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                                    && r_try_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref)
+                            {
+                                break;
+                            }
+                            cached_res = Some(r_try);
+                            continue;
+                        }
+                    }
+                }
+
                 let (res, trips) =
                     self.eval_transient_sys(&x, cf, excitations, &volt_idx, &h_u_free, &mh_free, n_tot, true)?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
-                if it == 0 {
-                    scale_ref = r_norm.max(1.0);
-                }
-                if r_norm <= 1e-11 * scale_ref || r_norm <= 1e-13 {
-                    break;
-                }
                 let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-                let dx = if try_spd {
-                    self.cache_real.solve_spd(n_tot, epoch, &trips, &neg_res)?
-                } else {
-                    self.cache_real.solve(n_tot, epoch, &trips, &neg_res)?
-                };
+                let dx = self.cache_real.solve_and_cache(n_tot, epoch, &trips, &neg_res, try_spd, tr_key)?;
                 let mut alpha = 1.0;
                 let mut accepted = false;
+                let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
                     let (r_try, _) =
                         self.eval_transient_sys(&x_try, cf, excitations, &volt_idx, &h_u_free, &mh_free, n_tot, false)?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
-                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= 1e-12 {
+                    if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
                         x = x_try;
                         accepted = true;
+                        accepted_r = Some(r_try);
                         break;
                     }
                     alpha *= 0.5;
@@ -1031,8 +1173,18 @@ impl AxiModel {
                         x[k] += alpha * dx[k];
                     }
                 }
+                chord_streak = 0;
                 let step_n: f64 = dx.iter().map(|d| (alpha * d) * (alpha * d)).sum::<f64>().sqrt();
-                if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt()) && r_norm <= 1e-9 * scale_ref {
+                if let Some(ref r_acc) = accepted_r {
+                    let rn: f64 = r_acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if rn <= rel_tol * scale_ref || rn <= abs_tol {
+                        break;
+                    }
+                }
+                cached_res = accepted_r;
+                if step_n <= 1e-12 * (1.0 + x.iter().map(|v| v * v).sum::<f64>().sqrt())
+                    && r_norm <= (rel_tol * 1e2).min(1e-3) * scale_ref
+                {
                     break;
                 }
             }
@@ -1519,6 +1671,68 @@ impl AxiModel {
         })
     }
 
+    /// Solves a time-harmonic axisymmetric frequency sweep across `(omegas[k], excitations[k])`,
+    /// reusing symbolic complex sparse LU factorizations across workers bounded by
+    /// `performance_cores().min(thread_budget())` and available memory, using strictly `Par::Seq`
+    /// inside each worker to prevent nested Rayon contention.
+    pub fn solve_harmonic_sweep(
+        &mut self,
+        omegas: &[f64],
+        excitations_per_freq: &[Vec<HarmonicExcitation>],
+        nonlinear_iters: usize,
+    ) -> Result<Vec<AxiHarmonicSolution>, String> {
+        if omegas.len() != excitations_per_freq.len() {
+            return Err("solve_harmonic_sweep: omegas and excitations lengths differ".into());
+        }
+        if !self.prepared {
+            self.prepare()?;
+        }
+        let n = omegas.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let est_bytes = self.dof_map.n_free.saturating_mul(2048).max(4 * 1024 * 1024);
+        let n_workers = sweep_worker_count(n, est_bytes);
+        if n_workers <= 1 {
+            let mut out = Vec::with_capacity(n);
+            for k in 0..n {
+                out.push(self.solve_harmonic(omegas[k], &excitations_per_freq[k], nonlinear_iters)?);
+            }
+            return Ok(out);
+        }
+        let chunk = n.div_ceil(n_workers);
+        let base_model = &*self;
+        let per_chunk: Vec<Result<Vec<(usize, AxiHarmonicSolution)>, String>> =
+            crate::exec::run_with_threads(n_workers, || {
+                (0..n_workers)
+                    .into_par_iter()
+                    .map(|w| {
+                        crate::exec::with_thread_budget(Some(1), || {
+                            let start = w * chunk;
+                            let end = ((w + 1) * chunk).min(n);
+                            if start >= end {
+                                return Ok(Vec::new());
+                            }
+                            let mut local = base_model.clone();
+                            let mut res = Vec::with_capacity(end - start);
+                            for k in start..end {
+                                let sol = local.solve_harmonic(omegas[k], &excitations_per_freq[k], nonlinear_iters)?;
+                                res.push((k, sol));
+                            }
+                            Ok(res)
+                        })
+                    })
+                    .collect()
+            });
+        let mut ordered: Vec<Option<AxiHarmonicSolution>> = vec![None; n];
+        for chunk_res in per_chunk {
+            for (k, sol) in chunk_res? {
+                ordered[k] = Some(sol);
+            }
+        }
+        Ok(ordered.into_iter().map(|s| s.unwrap()).collect())
+    }
+
     fn postprocess(
         &self,
         u: &[f64],
@@ -1559,6 +1773,7 @@ impl AxiModel {
         let mut elem_h = Vec::with_capacity(ne);
         let mut elem_jphi = Vec::with_capacity(ne);
         let mut elem_eddy_loss = Vec::with_capacity(ne);
+        let mut elem_demag_margin_pct = Vec::with_capacity(ne);
         let mut max_b = 0.0f64;
         let mut total_energy = 0.0;
         let mut total_coenergy = 0.0;
@@ -1618,10 +1833,12 @@ impl AxiModel {
                 let (margin, demag) = pm.demag_margin(h_par, prop.temp_c);
                 pm_min_margin = pm_min_margin.min(margin);
                 pm_demag |= demag;
+                elem_demag_margin_pct.push(margin);
                 elem_h.push([hr, hz]);
                 Some((mm * udir[0], mm * udir[1], np))
             } else {
                 let nu = prop.mat.bh.eval_nu_dnu(b_mag * b_mag).0;
+                elem_demag_margin_pct.push(100.0);
                 elem_h.push([nu * br, nu * bz]);
                 None
             };
@@ -1728,6 +1945,7 @@ impl AxiModel {
             elem_h,
             elem_jphi,
             elem_eddy_loss,
+            elem_demag_margin_pct,
             max_b,
             total_energy,
             total_coenergy,
@@ -1936,8 +2154,34 @@ impl AxiModel {
         if nw == 0 {
             return Ok(vec![]);
         }
+        let is_linear = self.is_linear();
+        let linear_key = if is_linear {
+            let mut key = self.epoch;
+            let mut reg_mix = 0u64;
+            for (&rid, rp) in &self.regions {
+                let nu = rp.mat.nu_pm().unwrap_or_else(|| rp.mat.bh.eval_nu_dnu(0.0).0);
+                reg_mix ^= mix_u64(rid as u64, nu.to_bits());
+            }
+            key = mix_u64(key, reg_mix);
+            for &wk in &stranded {
+                key = mix_u64(key, wk as u64);
+                key = mix_u64(key, self.windings[wk].l_end.to_bits());
+            }
+            if let Some((cached_key, ref lmat)) = self.lin_inductance
+                && cached_key == key
+            {
+                return Ok(lmat.clone());
+            }
+            Some(key)
+        } else {
+            None
+        };
+
         let nf = self.dof_map.n_free;
-        let mut trips = self.robin_trips.clone();
+        let nloc_est = if self.is_tri6 { 6 } else { 3 };
+        let mut trips = Vec::with_capacity(self.robin_trips.len() + self.elems.len() * nloc_est * nloc_est);
+        trips.extend_from_slice(&self.robin_trips);
+        let use_geom = self.elem_geom.len() == self.elems.len();
         let q3 = tri3_quad();
         let q7 = tri6_quad();
         let qpts: &[(f64, f64, f64)] = if self.is_tri6 { &q7 } else { &q3 };
@@ -1946,15 +2190,28 @@ impl AxiModel {
 
         for (ei, elem) in self.elems.iter().enumerate() {
             let prop = self.region_of(ei);
-            let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
             let nloc = elem.len();
-            let mut ke = vec![0.0; nloc * nloc];
-            for &(xi, eta, wq) in qpts {
-                let (_, dn, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
+            let mut ke = [0.0; 36];
+            let nu_pm = prop.mat.nu_pm();
+            let mut coords = [[0.0; 2]; 6];
+            if !use_geom {
+                for a in 0..nloc {
+                    coords[a] = self.nodes[elem[a]];
+                }
+            }
+            let n_gp = if use_geom { self.elem_geom[ei].n_gp } else { qpts.len() };
+            for q in 0..n_gp {
+                let (dn, xq, wt) = if use_geom {
+                    let g = &self.elem_geom[ei].gps[q];
+                    (g.dn, g.xq, g.wt)
+                } else {
+                    let (xi, eta, wq) = qpts[q];
+                    let (_, dn, xq, detj) = eval_tri_gp(&coords[..nloc], self.is_tri6, xi, eta)?;
+                    (dn, xq, wq * detj)
+                };
                 let rq = xq[0].max(rf);
                 let inv_r = 1.0 / rq;
                 let inv_r2 = inv_r * inv_r;
-                let wt = wq * detj;
                 let mut gr = 0.0;
                 let mut gz = 0.0;
                 for (a, &na) in elem.iter().enumerate() {
@@ -1962,21 +2219,18 @@ impl AxiModel {
                     gz += dn[a][1] * sol.u[na];
                 }
                 let b2 = (gr * gr + gz * gz) * inv_r2;
-                let (nu, dnu) = if let Some(np) = prop.mat.nu_pm() {
+                let (nu, dnu) = if let Some(np) = nu_pm {
                     (np, 0.0)
                 } else {
                     let (nuv, dnuv) = prop.mat.bh.eval_nu_dnu(b2);
                     (nuv, if incremental { dnuv } else { 0.0 })
                 };
                 for a in 0..nloc {
+                    let g_a = dn[a][0] * gr + dn[a][1] * gz;
                     for b in 0..nloc {
                         let d_ab = inv_r
                             * (nu * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1])
-                                + 2.0
-                                    * dnu
-                                    * inv_r2
-                                    * (dn[a][0] * gr + dn[a][1] * gz)
-                                    * (dn[b][0] * gr + dn[b][1] * gz));
+                                + 2.0 * dnu * inv_r2 * g_a * (dn[b][0] * gr + dn[b][1] * gz));
                         ke[a * nloc + b] += wt * d_ab;
                     }
                 }
@@ -1996,7 +2250,7 @@ impl AxiModel {
             let wk = stranded[c];
             self.compiled_windings[wk].arms.iter().map(|arm| arm.vec_free[r]).sum()
         });
-        let u_cols = self.cache_real.solve_multi(nf, self.epoch + 30_000, &trips, &rhs)?;
+        let u_cols = self.cache_ind.solve_multi_spd(nf, self.epoch, &trips, &rhs)?;
         let mut lmat = vec![vec![0.0; nw]; nw];
         for i in 0..nw {
             let wi = stranded[i];
@@ -2012,6 +2266,9 @@ impl AxiModel {
                 }
                 lmat[i][j] = psi;
             }
+        }
+        if let Some(key) = linear_key {
+            self.lin_inductance = Some((key, lmat.clone()));
         }
         Ok(lmat)
     }

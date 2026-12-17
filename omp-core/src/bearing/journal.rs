@@ -37,7 +37,10 @@
 
 use super::law::{BodyLaw, RelState};
 use std::f64::consts::PI;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Film model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,8 +253,16 @@ pub struct JournalBearing {
     pub l: f64,
     /// radial clearance c [m]
     pub c: f64,
-    /// dynamic viscosity μ [Pa s]
+    /// dynamic viscosity μ [Pa s] at `t_ref`
     pub mu: f64,
+    /// Arrhenius viscosity-temperature exponent β [K] in μ(T) = μ·exp(β·(1/T − 1/t_ref)) (0 = constant)
+    pub visc_beta: f64,
+    /// reference temperature for viscosity [K]
+    pub t_ref: f64,
+    /// optional live thermal-node temperature [K] (f64 bits) pushed from ThermalNet
+    pub temp_k: Option<Arc<AtomicU64>>,
+    /// optional live radial wear clearance increment Δc ≥ 0 [m] (f64 bits) pushed from life/wear monitor
+    pub wear_clearance: Option<Arc<AtomicU64>>,
     pub film: Film,
     /// contact stiffness beyond the clearance [N/m]
     pub k_contact: f64,
@@ -335,6 +346,10 @@ impl JournalBearing {
             l,
             c,
             mu,
+            visc_beta: 0.0,
+            t_ref: 313.15,
+            temp_k: None,
+            wear_clearance: None,
             film,
             k_contact: 0.0,
             k_axial: 0.0,
@@ -343,6 +358,25 @@ impl JournalBearing {
             gl: gauss_legendre(48),
             scratch: Mutex::new(FiniteScratch::default()),
         }
+    }
+
+    /// Effective radial clearance c + Δc_wear [m] including live wear growth.
+    #[inline]
+    pub fn c_eff(&self) -> f64 {
+        let dc = self.wear_clearance.as_ref().map(|a| f64::from_bits(a.load(Ordering::Relaxed))).unwrap_or(0.0);
+        self.c + if dc.is_finite() { dc.max(0.0) } else { 0.0 }
+    }
+
+    /// Effective lubricant dynamic viscosity μ(T) [Pa·s] at the current coupled thermal temperature.
+    #[inline]
+    pub fn mu_eff(&self) -> f64 {
+        if self.visc_beta == 0.0 {
+            return self.mu;
+        }
+        let Some(tk) = self.temp_k.as_ref() else { return self.mu };
+        let t = f64::from_bits(tk.load(Ordering::Relaxed)).max(1.0);
+        let fac = (self.visc_beta * (1.0 / t - 1.0 / self.t_ref.max(1.0))).exp().clamp(0.01, 100.0);
+        self.mu * fac
     }
 
     /// Short-bearing film force on the journal [N] (|e| < c).
@@ -357,13 +391,14 @@ impl JournalBearing {
         let (lo, hi) = (t0 + 0.5 * PI, t0 + 1.5 * PI);
         let (half, mid) = (0.5 * (hi - lo), 0.5 * (hi + lo));
         let l3 = self.l.powi(3);
+        let c_eff = self.c_eff();
         let (mut fx, mut fy) = (0.0, 0.0);
         for &(xg, wg) in &self.gl {
             let t = mid + half * xg;
             let (s, c) = t.sin_cos();
             let g = a * c + b * s;
-            let h = self.c - e[0] * c - e[1] * s;
-            let p = -self.mu * g * l3 / (h * h * h);
+            let h = c_eff - e[0] * c - e[1] * s;
+            let p = -self.mu_eff() * g * l3 / (h * h * h);
             fx += wg * p * c;
             fy += wg * p * s;
         }
@@ -377,9 +412,10 @@ impl JournalBearing {
         let a = -0.5 * omega * e[1] - v[0];
         let b = 0.5 * omega * e[0] - v[1];
         let l3 = self.l.powi(3);
+        let c_eff = self.c_eff();
         if a == 0.0 && b == 0.0 {
             // Centered π-film limit (h = c): exact half-circle damping and cross-coupled stiffness
-            let c0 = 0.5 * PI * self.mu * self.r * l3 / self.c.powi(3);
+            let c0 = 0.5 * PI * self.mu_eff() * self.r * l3 / c_eff.powi(3);
             let k_xy = 0.5 * omega * c0;
             return ([0.0; 2], [[0.0, k_xy], [-k_xy, 0.0]], [[c0, 0.0], [0.0, c0]]);
         }
@@ -387,7 +423,7 @@ impl JournalBearing {
         let (lo, hi) = (t0 + 0.5 * PI, t0 + 1.5 * PI);
         let (half, mid) = (0.5 * (hi - lo), 0.5 * (hi + lo));
         let pre = self.r * half;
-        let mul3 = self.mu * l3;
+        let mul3 = self.mu_eff() * l3;
         let (mut fx, mut fy) = (0.0, 0.0);
         let (mut k00, mut k01, mut k10, mut k11) = (0.0, 0.0, 0.0, 0.0);
         let (mut c00, mut c01, mut c11) = (0.0, 0.0, 0.0);
@@ -395,7 +431,7 @@ impl JournalBearing {
             let t = mid + half * xg;
             let (s, c) = t.sin_cos();
             let g = a * c + b * s;
-            let h = self.c - e[0] * c - e[1] * s;
+            let h = c_eff - e[0] * c - e[1] * s;
             let inv_h = 1.0 / h;
             let inv_h3 = inv_h * inv_h * inv_h;
             let q_fac = wg * mul3 * inv_h3;
@@ -449,15 +485,17 @@ impl JournalBearing {
         let n_unk = nt * m;
         let stride = m + 1;
 
+        let c_eff = self.c_eff();
+        let mu = self.mu_eff();
         let mut b_scale = 0.0f64;
         let mut any_pos_rhs = false;
         for i in 0..nt {
             let s = sc.sin_t[i];
             let c = sc.cos_t[i];
-            sc.h[i] = self.c - e[0] * c - e[1] * s;
+            sc.h[i] = c_eff - e[0] * c - e[1] * s;
             let dhdt_theta = e[0] * s - e[1] * c;
             let dhdt = -v[0] * c - v[1] * s;
-            let r_i = 6.0 * self.mu * omega * dhdt_theta + 12.0 * self.mu * dhdt;
+            let r_i = 6.0 * mu * omega * dhdt_theta + 12.0 * mu * dhdt;
             sc.rhs[i] = r_i;
             b_scale = b_scale.max(r_i.abs());
             if r_i < 0.0 {
@@ -731,7 +769,7 @@ impl JournalBearing {
             for si in 0..nt {
                 let i = (shift + si) % nt;
                 let trig = if axis == 0 { sc.cos_t[i] } else { sc.sin_t[i] };
-                let db = 12.0 * self.mu * trig;
+                let db = 12.0 * self.mu_eff() * trig;
                 let s_base = si * m;
                 let p_base = i * m;
                 for jl in 0..m {
@@ -759,8 +797,8 @@ impl JournalBearing {
                 let i = (shift + si) % nt;
                 let ip = if i + 1 < nt { i + 1 } else { 0 };
                 let im = if i > 0 { i - 1 } else { nt - 1 };
-                let db_i =
-                    if axis == 0 { -6.0 * self.mu * omega * sc.sin_t[i] } else { 6.0 * self.mu * omega * sc.cos_t[i] };
+                let mu = self.mu_eff();
+                let db_i = if axis == 0 { -6.0 * mu * omega * sc.sin_t[i] } else { 6.0 * mu * omega * sc.cos_t[i] };
                 let dap_i = sc.dap[i];
                 let dam_i = sc.dap[im];
                 let daz_i = sc.daz[i];
@@ -804,8 +842,9 @@ impl JournalBearing {
     }
 
     fn film_force_ex(&self, e: [f64; 2], v: [f64; 2], omega: f64, update_warm: bool) -> [f64; 2] {
+        let c_eff = self.c_eff();
         let en = e[0].hypot(e[1]);
-        let e = if en > EPS_MAX * self.c { [e[0] * EPS_MAX * self.c / en, e[1] * EPS_MAX * self.c / en] } else { e };
+        let e = if en > EPS_MAX * c_eff { [e[0] * EPS_MAX * c_eff / en, e[1] * EPS_MAX * c_eff / en] } else { e };
         match self.film {
             Film::Short => self.short_force(e, v, omega),
             Film::Finite { n_theta, n_z } => self.finite_solve_pdas(e, v, omega, n_theta, n_z, false, update_warm).0,
@@ -818,10 +857,11 @@ impl JournalBearing {
     }
 
     fn force_ex(&self, e: [f64; 2], v: [f64; 2], omega: f64, update_warm: bool) -> [f64; 2] {
+        let c_eff = self.c_eff();
         let mut f = self.film_force_ex(e, v, omega, update_warm);
         let en = e[0].hypot(e[1]);
-        if en > self.c && self.k_contact > 0.0 {
-            let pen = self.k_contact * (en - self.c);
+        if en > c_eff && self.k_contact > 0.0 {
+            let pen = self.k_contact * (en - c_eff);
             f[0] -= pen * e[0] / en;
             f[1] -= pen * e[1] / en;
         }
@@ -831,17 +871,19 @@ impl JournalBearing {
     /// Viscous friction torque magnitude on the journal [N m] for the film force `w` [N] and the
     /// attitude angle `phi` [rad].
     pub fn friction_torque(&self, eps: f64, omega: f64, w: f64, phi: f64) -> f64 {
+        let c_eff = self.c_eff();
         let eps = eps.min(EPS_MAX);
-        2.0 * PI * self.mu * omega.abs() * self.r.powi(3) * self.l / (self.c * (1.0 - eps * eps).sqrt())
-            + 0.5 * eps * self.c * w * phi.sin().abs()
+        2.0 * PI * self.mu_eff() * omega.abs() * self.r.powi(3) * self.l / (c_eff * (1.0 - eps * eps).sqrt())
+            + 0.5 * eps * c_eff * w * phi.sin().abs()
     }
 
     /// Stiffness $K_{ij} = -\partial F_i/\partial x_j$ [N/m] and damping $C_{ij} = -\partial F_i/\partial \dot x_j$
     /// [N s/m] at the static position `e` (analytic active-set tangent for finite-length and short
     /// bearings; does not disturb warm-start state).
     pub fn coefficients(&self, e: [f64; 2], omega: f64) -> ([[f64; 2]; 2], [[f64; 2]; 2]) {
+        let c_eff = self.c_eff();
         let en = e[0].hypot(e[1]);
-        let ec = if en > EPS_MAX * self.c { [e[0] * EPS_MAX * self.c / en, e[1] * EPS_MAX * self.c / en] } else { e };
+        let ec = if en > EPS_MAX * c_eff { [e[0] * EPS_MAX * c_eff / en, e[1] * EPS_MAX * c_eff / en] } else { e };
         match self.film {
             Film::Short => {
                 let (_, k, cc) = self.short_force_and_jac(ec, [0.0; 2], omega);
@@ -851,8 +893,8 @@ impl JournalBearing {
                 if let (_, Some((k, cc)), _) = self.finite_solve_pdas(ec, [0.0; 2], omega, n_theta, n_z, true, false) {
                     return (k, cc);
                 }
-                let h = 1e-5 * self.c;
-                let hv = 1e-5 * self.c * omega.abs().max(1.0);
+                let h = 1e-5 * c_eff;
+                let hv = 1e-5 * c_eff * omega.abs().max(1.0);
                 let (mut k, mut cc) = ([[0.0f64; 2]; 2], [[0.0f64; 2]; 2]);
                 for j in 0..2 {
                     let (mut ep, mut em) = (e, e);
@@ -900,8 +942,10 @@ impl BodyLaw for JournalBearing {
         if self.friction && omega != 0.0 {
             let fm = f[0].hypot(f[1]);
             let en = e[0].hypot(e[1]);
-            let phi = if fm > 0.0 && en > 0.0 { attitude(e, f) } else { 0.0 };
-            w[5] = -omega.signum() * self.friction_torque(en / self.c, omega, fm, phi);
+            let c_eff = self.c_eff();
+            let en_floor = (1e-10 * c_eff).max(1e-14);
+            let phi = if fm > 1e-9 && en > en_floor { attitude(e, f) } else { 0.0 };
+            w[5] = -omega.signum() * self.friction_torque(en / c_eff, omega, fm, phi);
         }
         w
     }
@@ -911,16 +955,20 @@ impl BodyLaw for JournalBearing {
     }
 
     fn diagnostics(&self, s: &RelState, out: &mut [f64]) {
+        let c_eff = self.c_eff();
         let e = [s.pos[0], s.pos[1]];
         let omega = s.angvel[2];
         let f = self.force_ex(e, [s.vel[0], s.vel[1]], omega, false);
         let fm = f[0].hypot(f[1]);
         let en = e[0].hypot(e[1]);
-        let eps = en / self.c;
-        let phi = if fm > 0.0 && en > 0.0 { attitude(e, f) } else { 0.0 };
+        let eps = en / c_eff;
         // S = μ N L D / W (R/c)², N in rev/s
         let n = omega.abs() / (2.0 * PI);
-        let som = if fm > 0.0 { self.mu * n * self.l * 2.0 * self.r / fm * (self.r / self.c).powi(2) } else { 0.0 };
+        let f_ref = self.mu_eff() * n * self.l * 2.0 * self.r * (self.r / c_eff).powi(2);
+        let en_floor = (1e-10 * c_eff).max(1e-14);
+        let fm_floor = (1e-9 * f_ref).max(1e-9);
+        let phi = if fm > fm_floor && en > en_floor { attitude(e, f) } else { 0.0 };
+        let som = if fm > fm_floor { f_ref / fm } else { 0.0 };
         let t = if omega != 0.0 { self.friction_torque(eps, omega, fm, phi) } else { 0.0 };
         let vals = [
             fm,
@@ -928,7 +976,7 @@ impl BodyLaw for JournalBearing {
             f[1],
             eps,
             phi.to_degrees(),
-            (self.c - en).max(0.0),
+            (c_eff - en).max(0.0),
             som,
             t,
             t * omega.abs(),
@@ -940,11 +988,12 @@ impl BodyLaw for JournalBearing {
     }
 
     fn wrench_and_jacobian(&self, s: &RelState) -> Option<([f64; 6], [[f64; 6]; 6], [[f64; 6]; 6])> {
+        let c_eff = self.c_eff();
         let e = [s.pos[0], s.pos[1]];
         let v = [s.vel[0], s.vel[1]];
         let omega = s.angvel[2];
         let en = e[0].hypot(e[1]);
-        let emax = EPS_MAX * self.c;
+        let emax = EPS_MAX * c_eff;
         let clamped = en > emax;
         let ec = if clamped { [e[0] * emax / en, e[1] * emax / en] } else { e };
 
@@ -977,14 +1026,14 @@ impl BodyLaw for JournalBearing {
         }
 
         // Contact penalty beyond radial clearance c
-        if en > self.c && self.k_contact > 0.0 {
+        if en > c_eff && self.k_contact > 0.0 {
             let inv_en = 1.0 / en;
             let ex = e[0] * inv_en;
             let ey = e[1] * inv_en;
-            let pen = self.k_contact * (en - self.c);
+            let pen = self.k_contact * (en - c_eff);
             f[0] -= pen * ex;
             f[1] -= pen * ey;
-            let c_over_en = self.c * inv_en;
+            let c_over_en = c_eff * inv_en;
             let kt = self.k_contact * (1.0 - c_over_en);
             let kr = self.k_contact * c_over_en;
             k2[0][0] += kt + kr * ex * ex;
@@ -1015,19 +1064,20 @@ impl BodyLaw for JournalBearing {
 
         if self.friction && omega != 0.0 {
             let fm = f[0].hypot(f[1]);
-            let phi = if fm > 0.0 && en > 0.0 { attitude(e, f) } else { 0.0 };
-            let eps = (en / self.c).min(EPS_MAX);
+            let en_floor = (1e-10 * c_eff).max(1e-14);
+            let phi = if fm > 1e-9 && en > en_floor { attitude(e, f) } else { 0.0 };
+            let eps = (en / c_eff).min(EPS_MAX);
             let sgn_w = omega.signum();
             w[5] = -sgn_w * self.friction_torque(eps, omega, fm, phi);
             // Petroff viscous spin damping + pressure-moment spin sensitivity
-            let pet_c = 2.0 * PI * self.mu * self.r.powi(3) * self.l / (self.c * (1.0 - eps * eps).sqrt());
+            let pet_c = 2.0 * PI * self.mu_eff() * self.r.powi(3) * self.l / (c_eff * (1.0 - eps * eps).sqrt());
             let mut c55 = pet_c;
-            if fm > 0.0 && en > 0.0 {
+            if fm > 1e-9 && en > en_floor {
                 let cross_ef = e[0] * f[1] - e[1] * f[0];
                 if cross_ef != 0.0 {
                     let sgn_c = cross_ef.signum();
                     let dcross_dw = -e[0] * c6[1][5] + e[1] * c6[0][5];
-                    c55 += 0.5 * (eps * self.c / en) * sgn_w * sgn_c * dcross_dw;
+                    c55 += 0.5 * (eps * c_eff / en) * sgn_w * sgn_c * dcross_dw;
                 }
             }
             c6[5][5] = c55;

@@ -634,15 +634,54 @@ pub fn nodal_forces_axi(model: &AxiModel, sol: &AxiSolution, body_regions: &[u32
     Ok(fnodes)
 }
 
+/// Returns `true` if `body_regions` shares at least one tetrahedral facet with `air_regions`.
+pub fn has_air_interface_3d(mesh: &Mesh, body_regions: &[u32], air_regions: &[u32]) -> bool {
+    if body_regions.is_empty() || air_regions.is_empty() {
+        return false;
+    }
+    let body_set: HashSet<u32> = body_regions.iter().copied().collect();
+    let air_set: HashSet<u32> = air_regions.iter().copied().collect();
+    let faces = ElemShape::Tet4.faces();
+    let mut body_faces: HashSet<[u32; 3]> = HashSet::new();
+    for (ei, e) in mesh.elems.iter().enumerate() {
+        if e.len() < 4 || !body_set.contains(&mesh.elem_region_of(ei)) {
+            continue;
+        }
+        for f in faces {
+            let mut key = [e[f[0]], e[f[1]], e[f[2]]];
+            key.sort_unstable();
+            body_faces.insert(key);
+        }
+    }
+    if body_faces.is_empty() {
+        return false;
+    }
+    for (ei, e) in mesh.elems.iter().enumerate() {
+        let rid = mesh.elem_region_of(ei);
+        if e.len() < 4 || body_set.contains(&rid) || !air_set.contains(&rid) {
+            continue;
+        }
+        for f in faces {
+            let mut key = [e[f[0]], e[f[1]], e[f[2]]];
+            key.sort_unstable();
+            if body_faces.contains(&key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Extracts nodal electromagnetic forces `[Fx, Fy, Fz]` [N] on every mesh node of a 3D Tet4/Tet10
 /// domain for `body_regions`:
 /// * Maxwell Stress Tensor surface tractions across interface facets shared with `air_regions`
 ///   (evaluating $\mathbf{B}$ strictly in the air element), split equally (`1/3` each) onto the
 ///   three facet vertices so the nodal sum matches the facet force and the nodal moment about any
 ///   point matches the facet-centroid moment identically;
-/// * Optional volumetric Lorentz force $\mathbf{J} \times \mathbf{B}$ inside `body_regions`
-///   elements (when `elem_je` is `Some`), split equally (`1/4` each) onto the four tetrahedral
-///   vertices so force and centroid moment match `lorentz_force_and_torque` identically.
+/// * Volumetric Lorentz force $\mathbf{J} \times \mathbf{B}$ inside `body_regions` elements (when
+///   `elem_je` is `Some` and no MST air-interface facets enclose `body_regions`), split equally
+///   (`1/4` each) onto the four tetrahedral vertices so force and centroid moment match
+///   `lorentz_force_and_torque` identically.
 pub fn nodal_forces_3d(
     mesh: &Mesh,
     elem_b: &[[f64; 3]],
@@ -693,6 +732,7 @@ pub fn nodal_forces_3d(
             0.25,
         )
     };
+    let mut n_mst_faces = 0usize;
     for (tri, list) in face_map {
         if list.len() != 2 {
             continue;
@@ -709,6 +749,7 @@ pub fn nodal_forces_3d(
         if air_e >= elem_b.len() {
             continue;
         }
+        n_mst_faces += 1;
         let p0 = mesh.nodes[tri[0] as usize];
         let p1 = mesh.nodes[tri[1] as usize];
         let p2 = mesh.nodes[tri[2] as usize];
@@ -725,8 +766,10 @@ pub fn nodal_forces_3d(
         }
     }
 
-    // 2. Volumetric Lorentz J x B inside body elements
-    if let Some(je) = elem_je {
+    // 2. Volumetric Lorentz J x B inside body elements (only when no MST air-interface encloses the body)
+    if n_mst_faces == 0
+        && let Some(je) = elem_je
+    {
         for (ei, e) in mesh.elems.iter().enumerate() {
             if !body_set.contains(&mesh.elem_region_of(ei)) || ei >= je.len() || ei >= elem_b.len() || e.len() < 4 {
                 continue;

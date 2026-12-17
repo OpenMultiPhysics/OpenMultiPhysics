@@ -61,10 +61,18 @@ fn find(parent: &mut [usize], i: usize) -> usize {
     r
 }
 
+/// Whether `c` is a fluid-domain inlet (`cfd_inlet` or `sph_inlet`) with a wired `liquid` interface.
+pub fn is_liquid_domain_inlet(p: &Project, c: &crate::model::Component) -> bool {
+    matches!(c.kind.as_str(), "cfd_inlet" | "sph_inlet")
+        && p.connections
+            .iter()
+            .any(|x| (x.a.comp == c.id && x.a.interface == "liquid") || (x.b.comp == c.id && x.b.interface == "liquid"))
+}
+
 /// Groups the liquid interfaces of the model into nodes (an unwired interface is a node of its own).
 pub fn topology(p: &Project) -> Topo {
     let mut keys: Vec<(u32, String)> = vec![];
-    for c in p.components.iter().filter(|c| is_hyd(&c.kind)) {
+    for c in p.components.iter().filter(|c| is_hyd(&c.kind) || is_liquid_domain_inlet(p, c)) {
         for i in library::interfaces_of(c) {
             if i.domain == Domain::Liquid {
                 keys.push((c.id, i.name.clone()));
@@ -153,7 +161,7 @@ pub fn branch_ends(c: &Component) -> Vec<(&'static str, &'static str)> {
 
 /// Model checks of the liquid networks.
 pub fn validate(p: &Project, out: &mut Vec<Issue>) {
-    if !p.components.iter().any(|c| is_hyd(&c.kind)) {
+    if !p.components.iter().any(|c| is_hyd(&c.kind) || is_liquid_domain_inlet(p, c)) {
         return;
     }
     let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
@@ -243,6 +251,19 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             _ => {
                 fluids.insert(g, f);
             }
+        }
+    }
+    for c in p.components.iter().filter(|c| is_liquid_domain_inlet(p, c)) {
+        let Some(n) = topo.node(c.id, "liquid") else { continue };
+        let g = find(&mut parent, n);
+        *refs.entry(g).or_default() += 1;
+        if let Some(other) = fixed_at.insert(n, c.id) {
+            let name = p.comp(other).map(|o| o.name.clone()).unwrap_or_default();
+            err(
+                out,
+                Some(c.id),
+                format!("two pressure references ('{name}' and this one) are wired to the same node: keep one"),
+            );
         }
     }
     let mut reported: Vec<usize> = vec![];

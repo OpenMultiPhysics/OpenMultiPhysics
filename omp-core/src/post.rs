@@ -37,13 +37,19 @@
 //!   $$\text{MAC}_{ij} = \frac{|\boldsymbol{\phi}_i^H \boldsymbol{\psi}_j|^2}{(\boldsymbol{\phi}_i^H \boldsymbol{\phi}_i)(\boldsymbol{\psi}_j^H \boldsymbol{\psi}_j)}, \qquad \text{COMAC}(q) = \frac{\left(\sum_l |\phi_{q,a_l}\psi_{q,b_l}|\right)^2}{\left(\sum_l \phi_{q,a_l}^2\right)\left(\sum_l \psi_{q,b_l}^2\right)}$$
 //!   $$\text{FRAC} = \frac{|\mathbf{H}_a^H \mathbf{H}_b|^2}{(\mathbf{H}_a^H \mathbf{H}_a)(\mathbf{H}_b^H \mathbf{H}_b)}$$
 
+use crate::assemble::{NodeSrc, Visual};
 use crate::expr::{self, Node, Op};
 use crate::fe::{ElemShape, Mesh};
+use crate::result::{
+    FeVolumeCells, StressTensorFrame, VTK_HEXAHEDRON, VTK_PYRAMID, VTK_QUADRATIC_HEXAHEDRON, VTK_QUADRATIC_TETRA,
+    VTK_TETRA, VTK_WEDGE,
+};
 use crate::run::{CaseResult, ChannelMeta, Curve, Harmonic, Mode};
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 /// Default number of sample points along an ASME Stress Classification Line (odd for Simpson 1/3).
 pub const DEFAULT_SCL_SAMPLES: usize = 51;
@@ -138,6 +144,158 @@ pub fn summarize_stress(tensor: [f64; 6]) -> StressSummary {
     let von_mises = von_mises_stress(tensor);
     let hydrostatic = (tensor[0] + tensor[1] + tensor[2]) / 3.0;
     StressSummary { tensor, principals, stress_intensity, von_mises, hydrostatic }
+}
+
+/// Summary statistics of a stored [`StressTensorFrame`] across all elements of an FE part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StressFieldStats {
+    pub part: String,
+    pub t: f64,
+    pub elem_count: usize,
+    pub max_von_mises: f64,
+    pub max_von_mises_elem: u32,
+    pub max_tresca: f64,
+    pub max_tresca_elem: u32,
+    pub max_principal_1: f64,
+    pub max_principal_1_elem: u32,
+    pub min_principal_3: f64,
+    pub min_principal_3_elem: u32,
+    pub max_hydrostatic: f64,
+    pub min_hydrostatic: f64,
+    pub max_pos: [f64; 3],
+    pub critical_summary: StressSummary,
+}
+
+fn match_part_name(part_name: &str, filter: &str) -> (bool, bool) {
+    let exact = part_name.eq_ignore_ascii_case(filter);
+    let sub = !exact && part_name.to_lowercase().contains(&filter.to_lowercase());
+    (exact, sub)
+}
+
+/// Returns all stored [`StressTensorFrame`]s for `part` in recorded time order.
+///
+/// If `part` is `None`, selects the first part name present in `res.stress_tensors`.
+pub fn part_stress_tensor_frames<'a>(res: &'a CaseResult, part: Option<&str>) -> Result<Vec<&'a StressTensorFrame>, String> {
+    if res.stress_tensors.is_empty() {
+        return Err("case result contains no stored stress_tensors".into());
+    }
+    let target: String = match part.map(str::trim).filter(|s| !s.is_empty()) {
+        None => res.stress_tensors[0].part.clone(),
+        Some(q) => {
+            if let Some(f) = res.stress_tensors.iter().find(|f| match_part_name(&f.part, q).0) {
+                f.part.clone()
+            } else if let Some(f) = res.stress_tensors.iter().find(|f| match_part_name(&f.part, q).1) {
+                f.part.clone()
+            } else {
+                let mut avail: Vec<&str> = res.stress_tensors.iter().map(|f| f.part.as_str()).collect();
+                avail.sort_unstable();
+                avail.dedup();
+                return Err(format!("stress tensor part '{q}' not found (available: {})", avail.join(", ")));
+            }
+        }
+    };
+    let frames: Vec<&StressTensorFrame> = res.stress_tensors.iter().filter(|f| f.part == target).collect();
+    if frames.is_empty() {
+        return Err(format!("no stress tensor frames found for part '{target}'"));
+    }
+    Ok(frames)
+}
+
+/// Selects one [`StressTensorFrame`] from `res.stress_tensors` by optional `part` name and
+/// optional `frame` index (defaulting to the last stored frame for that part).
+pub fn select_stress_tensor_frame<'a>(
+    res: &'a CaseResult,
+    part: Option<&str>,
+    frame: Option<usize>,
+) -> Result<&'a StressTensorFrame, String> {
+    let frames = part_stress_tensor_frames(res, part)?;
+    let idx = frame.unwrap_or(frames.len() - 1);
+    frames.get(idx).copied().ok_or_else(|| {
+        format!(
+            "stress tensor frame index {idx} out of range for part '{}' ({} frames available)",
+            frames[0].part,
+            frames.len()
+        )
+    })
+}
+
+/// Computes full invariant statistics (von Mises, Tresca, principal extrema, hydrostatic range,
+/// and critical-element summary) over a [`StressTensorFrame`].
+pub fn summarize_stress_tensor_frame(frame: &StressTensorFrame) -> StressFieldStats {
+    let mut max_vm = f64::NEG_INFINITY;
+    let mut max_vm_elem = 0u32;
+    let mut max_tr = f64::NEG_INFINITY;
+    let mut max_tr_elem = 0u32;
+    let mut max_s1 = f64::NEG_INFINITY;
+    let mut max_s1_elem = 0u32;
+    let mut min_s3 = f64::INFINITY;
+    let mut min_s3_elem = 0u32;
+    let mut max_h = f64::NEG_INFINITY;
+    let mut min_h = f64::INFINITY;
+    let mut crit_summary = StressSummary::default();
+
+    for (i, t) in frame.tensors.iter().enumerate() {
+        let s = [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64];
+        let sum = summarize_stress(s);
+        if sum.von_mises > max_vm {
+            max_vm = sum.von_mises;
+            max_vm_elem = i as u32;
+            crit_summary = sum;
+        }
+        if sum.stress_intensity > max_tr {
+            max_tr = sum.stress_intensity;
+            max_tr_elem = i as u32;
+        }
+        if sum.principals[0] > max_s1 {
+            max_s1 = sum.principals[0];
+            max_s1_elem = i as u32;
+        }
+        if sum.principals[2] < min_s3 {
+            min_s3 = sum.principals[2];
+            min_s3_elem = i as u32;
+        }
+        if sum.hydrostatic > max_h {
+            max_h = sum.hydrostatic;
+        }
+        if sum.hydrostatic < min_h {
+            min_h = sum.hydrostatic;
+        }
+    }
+
+    if frame.tensors.is_empty() {
+        max_vm = 0.0;
+        max_tr = 0.0;
+        max_s1 = 0.0;
+        min_s3 = 0.0;
+        max_h = 0.0;
+        min_h = 0.0;
+    }
+
+    StressFieldStats {
+        part: frame.part.clone(),
+        t: frame.t,
+        elem_count: frame.tensors.len(),
+        max_von_mises: max_vm,
+        max_von_mises_elem: max_vm_elem,
+        max_tresca: max_tr,
+        max_tresca_elem: max_tr_elem,
+        max_principal_1: max_s1,
+        max_principal_1_elem: max_s1_elem,
+        min_principal_3: min_s3,
+        min_principal_3_elem: min_s3_elem,
+        max_hydrostatic: max_h,
+        min_hydrostatic: min_h,
+        max_pos: frame.max_pos,
+        critical_summary: crit_summary,
+    }
+}
+
+/// Returns the [`StressSummary`] of element `elem` in `frame`.
+pub fn element_stress_summary(frame: &StressTensorFrame, elem: usize) -> Result<StressSummary, String> {
+    let t = frame.tensor_f64(elem).ok_or_else(|| {
+        format!("element index {elem} out of range for part '{}' ({} elements)", frame.part, frame.tensors.len())
+    })?;
+    Ok(summarize_stress(t))
 }
 
 // --------------------------------------------------------------------------- 1. ASME Sec. VIII Div. 2 Stress Linearization
@@ -625,6 +783,347 @@ pub fn linearize_fe_stress_path(
     linearize_stress_path(p_start, p_end, n_samples, |p| eval_fe_stress_at_point(mesh, field, &bboxes, &centroids, p))
 }
 
+/// Samples a stored [`StressTensorFrame`] against an explicit FE [`Mesh`] along `[p_start, p_end]`.
+pub fn sample_stress_tensor_frame_along_path(
+    mesh: &Mesh,
+    frame: &StressTensorFrame,
+    p_start: [f64; 3],
+    p_end: [f64; 3],
+    n_samples: usize,
+) -> Result<Vec<([f64; 3], [f64; 6])>, String> {
+    let tensors: Vec<[f64; 6]> = frame
+        .tensors
+        .iter()
+        .map(|t| [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64])
+        .collect();
+    let field = if tensors.len() == mesh.nodes.len() && tensors.len() != mesh.elems.len() {
+        FeStressField::Nodal(&tensors)
+    } else {
+        FeStressField::Elemental(&tensors)
+    };
+    sample_fe_stress_along_path(mesh, &field, p_start, p_end, n_samples)
+}
+
+/// Samples and ASME-linearizes a stored [`StressTensorFrame`] against an explicit FE [`Mesh`] along `[p_start, p_end]`.
+pub fn linearize_stress_tensor_frame(
+    mesh: &Mesh,
+    frame: &StressTensorFrame,
+    p_start: [f64; 3],
+    p_end: [f64; 3],
+    n_samples: usize,
+) -> Result<StressLinearizationResult, String> {
+    let tensors: Vec<[f64; 6]> = frame
+        .tensors
+        .iter()
+        .map(|t| [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64])
+        .collect();
+    let field = if tensors.len() == mesh.nodes.len() && tensors.len() != mesh.elems.len() {
+        FeStressField::Nodal(&tensors)
+    } else {
+        FeStressField::Elemental(&tensors)
+    };
+    linearize_fe_stress_path(mesh, &field, p_start, p_end, n_samples)
+}
+
+/// 3-tetrahedra partition of a 6-node VTK wedge (`VTK_WEDGE`: bottom 0-1-2, top 3-4-5).
+const WEDGE_TETS: [[usize; 4]; 3] = [[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5]];
+/// 2-tetrahedra partition of a 5-node VTK pyramid (`VTK_PYRAMID`: base 0-1-2-3, apex 4).
+const PYRAMID_TETS: [[usize; 4]; 2] = [[0, 1, 2, 4], [0, 2, 3, 4]];
+
+fn node_pos_from_snapshot(snap: &crate::result::Snapshot, src: NodeSrc, nid: i32) -> Option<[f64; 3]> {
+    if nid < 0 {
+        return None;
+    }
+    let idx = nid as usize;
+    match src {
+        NodeSrc::Global => snap.nodes.get(idx).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+        NodeSrc::Mp(mp_idx) => snap.mp.get(mp_idx).and_then(|v| v.get(idx)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+    }
+}
+
+fn nearest_snapshot_for_time(res: &CaseResult, t: f64) -> Option<crate::result::Snapshot> {
+    let nf = res.frame_count();
+    if nf > 0 {
+        let mut best_i = 0usize;
+        let mut best_dt = f64::INFINITY;
+        for i in 0..nf {
+            if let Some(s) = res.frame_at(i) {
+                let dt = (s.t - t).abs();
+                if dt < best_dt {
+                    best_dt = dt;
+                    best_i = i;
+                }
+            }
+        }
+        return res.frame_at(best_i).map(|f| (*f).clone());
+    }
+    res.modes.first().and_then(|m| m.frames.first()).cloned()
+}
+
+fn find_fe_volume<'a>(res: &'a CaseResult, part: &str) -> Option<&'a FeVolumeCells> {
+    res.fe_volumes
+        .iter()
+        .find(|v| match_part_name(&v.name, part).0)
+        .or_else(|| res.fe_volumes.iter().find(|v| match_part_name(&v.name, part).1))
+        .or_else(|| (res.fe_volumes.len() == 1).then(|| &res.fe_volumes[0]))
+}
+
+struct PartGeometrySampler {
+    /// Local vertex coordinates [m].
+    verts: Vec<[f64; 3]>,
+    /// Volume tetrahedra `(v0, v1, v2, v3, elem_id, bbox_min, bbox_max)`.
+    tets: Vec<([usize; 4], usize, [f64; 3], [f64; 3])>,
+    /// Element centroids `(elem_id, [x, y, z])` for nearest-element fallback (shells / exterior points).
+    elem_centroids: Vec<(usize, [f64; 3])>,
+}
+
+impl PartGeometrySampler {
+    fn from_volume(vol: &FeVolumeCells, snap: &crate::result::Snapshot) -> Option<Self> {
+        let mut verts = Vec::with_capacity(vol.nodes.len());
+        for &nid in vol.nodes.iter() {
+            verts.push(node_pos_from_snapshot(snap, vol.src, nid)?);
+        }
+        let n_cells = vol.cell_count();
+        let mut tets = Vec::with_capacity(n_cells * 2);
+        let mut elem_sum: HashMap<usize, ([f64; 3], usize)> = HashMap::new();
+
+        for ci in 0..n_cells {
+            let Some(cn) = vol.cell_nodes(ci) else { continue };
+            let elem_id = vol.elem_ids.get(ci).copied().unwrap_or(ci as u32) as usize;
+            let vtype = vol.vtk_types[ci];
+
+            let mut ctr = [0.0; 3];
+            let mut cnt = 0usize;
+            for &li in cn {
+                if let Some(&p) = verts.get(li as usize) {
+                    ctr[0] += p[0];
+                    ctr[1] += p[1];
+                    ctr[2] += p[2];
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let entry = elem_sum.entry(elem_id).or_insert(([0.0; 3], 0));
+                entry.0[0] += ctr[0] / cnt as f64;
+                entry.0[1] += ctr[1] / cnt as f64;
+                entry.0[2] += ctr[2] / cnt as f64;
+                entry.1 += 1;
+            }
+
+            let push_tet = |ids: [usize; 4], out: &mut Vec<([usize; 4], usize, [f64; 3], [f64; 3])>| {
+                if ids.iter().any(|&i| i >= verts.len()) {
+                    return;
+                }
+                let mut bmin = [f64::INFINITY; 3];
+                let mut bmax = [f64::NEG_INFINITY; 3];
+                for &i in &ids {
+                    let p = verts[i];
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(p[k]);
+                        bmax[k] = bmax[k].max(p[k]);
+                    }
+                }
+                out.push((ids, elem_id, bmin, bmax));
+            };
+
+            match vtype {
+                VTK_TETRA | VTK_QUADRATIC_TETRA if cn.len() >= 4 => {
+                    push_tet([cn[0] as usize, cn[1] as usize, cn[2] as usize, cn[3] as usize], &mut tets);
+                }
+                VTK_HEXAHEDRON | VTK_QUADRATIC_HEXAHEDRON if cn.len() >= 8 => {
+                    for t in HEX_TETS {
+                        push_tet(
+                            [cn[t[0]] as usize, cn[t[1]] as usize, cn[t[2]] as usize, cn[t[3]] as usize],
+                            &mut tets,
+                        );
+                    }
+                }
+                VTK_WEDGE if cn.len() >= 6 => {
+                    for t in WEDGE_TETS {
+                        push_tet(
+                            [cn[t[0]] as usize, cn[t[1]] as usize, cn[t[2]] as usize, cn[t[3]] as usize],
+                            &mut tets,
+                        );
+                    }
+                }
+                VTK_PYRAMID if cn.len() >= 5 => {
+                    for t in PYRAMID_TETS {
+                        push_tet(
+                            [cn[t[0]] as usize, cn[t[1]] as usize, cn[t[2]] as usize, cn[t[3]] as usize],
+                            &mut tets,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut elem_centroids: Vec<(usize, [f64; 3])> = elem_sum
+            .into_iter()
+            .map(|(eid, (s, c))| (eid, [s[0] / c as f64, s[1] / c as f64, s[2] / c as f64]))
+            .collect();
+        elem_centroids.sort_by_key(|x| x.0);
+        if elem_centroids.is_empty() {
+            return None;
+        }
+        Some(Self { verts, tets, elem_centroids })
+    }
+
+    fn from_visual_mesh(res: &CaseResult, part: &str, snap: &crate::result::Snapshot) -> Option<Self> {
+        let mut meshes: Vec<(&str, NodeSrc, &Arc<Vec<i32>>, &Arc<Vec<[u32; 3]>>, &Arc<Vec<u32>>)> = Vec::new();
+        for vis in &res.visuals {
+            if let Visual::Mesh { name, src, nodes, tris, tri_elem, .. } = vis {
+                meshes.push((name.as_str(), *src, nodes, tris, tri_elem));
+            }
+        }
+        let chosen = meshes
+            .iter()
+            .find(|m| match_part_name(m.0, part).0)
+            .or_else(|| meshes.iter().find(|m| match_part_name(m.0, part).1))
+            .or_else(|| (meshes.len() == 1).then(|| &meshes[0]))?;
+        let (_, src, nodes, tris, tri_elem) = *chosen;
+
+        let mut verts = Vec::with_capacity(nodes.len());
+        for &nid in nodes.iter() {
+            verts.push(node_pos_from_snapshot(snap, src, nid)?);
+        }
+        let mut elem_sum: HashMap<usize, ([f64; 3], usize)> = HashMap::new();
+        for (ti, tri) in tris.iter().enumerate() {
+            let eid = tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
+            let (Some(&a), Some(&b), Some(&c)) =
+                (verts.get(tri[0] as usize), verts.get(tri[1] as usize), verts.get(tri[2] as usize))
+            else {
+                continue;
+            };
+            let entry = elem_sum.entry(eid).or_insert(([0.0; 3], 0));
+            entry.0[0] += (a[0] + b[0] + c[0]) / 3.0;
+            entry.0[1] += (a[1] + b[1] + c[1]) / 3.0;
+            entry.0[2] += (a[2] + b[2] + c[2]) / 3.0;
+            entry.1 += 1;
+        }
+        let mut elem_centroids: Vec<(usize, [f64; 3])> = elem_sum
+            .into_iter()
+            .map(|(eid, (s, c))| (eid, [s[0] / c as f64, s[1] / c as f64, s[2] / c as f64]))
+            .collect();
+        elem_centroids.sort_by_key(|x| x.0);
+        if elem_centroids.is_empty() {
+            return None;
+        }
+        Some(Self { verts, tets: Vec::new(), elem_centroids })
+    }
+
+    fn resolve(res: &CaseResult, part: &str, t: f64) -> Option<Self> {
+        let snap = nearest_snapshot_for_time(res, t)?;
+        if let Some(vol) = find_fe_volume(res, part)
+            && let Some(g) = Self::from_volume(vol, &snap)
+        {
+            return Some(g);
+        }
+        Self::from_visual_mesh(res, part, &snap)
+    }
+
+    fn sample(&self, frame: &StressTensorFrame, p: [f64; 3]) -> [f64; 6] {
+        let tol = 1e-6;
+        let pad = 1e-6;
+        for &(ids, elem_id, bmin, bmax) in &self.tets {
+            if p[0] < bmin[0] - pad
+                || p[0] > bmax[0] + pad
+                || p[1] < bmin[1] - pad
+                || p[1] > bmax[1] + pad
+                || p[2] < bmin[2] - pad
+                || p[2] > bmax[2] + pad
+            {
+                continue;
+            }
+            if tet_barycentric(p, self.verts[ids[0]], self.verts[ids[1]], self.verts[ids[2]], self.verts[ids[3]], tol)
+                .is_some()
+            {
+                return frame.tensor_f64(elem_id).unwrap_or([0.0; 6]);
+            }
+        }
+        let mut best_elem = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for &(eid, c) in &self.elem_centroids {
+            let d2 = dist2(p, c);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_elem = eid;
+            }
+        }
+        frame.tensor_f64(best_elem).unwrap_or([0.0; 6])
+    }
+}
+
+/// Computes world-space element centroids `[x, y, z]` [m] for FE part `part` at time `t` from
+/// `CaseResult::fe_volumes` (preferred) or `CaseResult::visuals`.
+pub fn part_element_centroids(res: &CaseResult, part: &str, t: f64) -> Option<Vec<[f64; 3]>> {
+    let geom = PartGeometrySampler::resolve(res, part, t)?;
+    let max_eid = geom.elem_centroids.iter().map(|x| x.0).max()?;
+    let mut out = vec![[0.0; 3]; max_eid + 1];
+    for (eid, c) in geom.elem_centroids {
+        out[eid] = c;
+    }
+    Some(out)
+}
+
+/// Samples a stored [`CaseResult`] stress tensor frame along the line `[p_start, p_end]`
+/// using `CaseResult::fe_volumes` (exact 3D cell containment for Tet4/Tet10/Hex8/Hex20/Wedge6/Pyramid5)
+/// with automatic fallback to `CaseResult::visuals` element centroids.
+pub fn sample_case_stress_path(
+    res: &CaseResult,
+    part: Option<&str>,
+    frame: Option<usize>,
+    p_start: [f64; 3],
+    p_end: [f64; 3],
+    n_samples: usize,
+) -> Result<Vec<([f64; 3], [f64; 6])>, String> {
+    let stf = select_stress_tensor_frame(res, part, frame)?;
+    if stf.tensors.is_empty() {
+        return Err(format!("stress tensor frame for part '{}' has no elements", stf.part));
+    }
+    let geom = PartGeometrySampler::resolve(res, &stf.part, stf.t).ok_or_else(|| {
+        format!(
+            "cannot resolve FE geometry for part '{}' (neither fe_volumes nor Visual::Mesh matched with snapshot coordinates)",
+            stf.part
+        )
+    })?;
+    let n = if n_samples == 0 { DEFAULT_SCL_SAMPLES } else { n_samples.max(2) };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let frac = i as f64 / (n - 1) as f64;
+        let p = [
+            p_start[0] + frac * (p_end[0] - p_start[0]),
+            p_start[1] + frac * (p_end[1] - p_start[1]),
+            p_start[2] + frac * (p_end[2] - p_start[2]),
+        ];
+        out.push((p, geom.sample(stf, p)));
+    }
+    Ok(out)
+}
+
+/// Samples and ASME Sec. VIII Div. 2 linearizes a stored [`CaseResult`] stress tensor frame along
+/// the Stress Classification Line `[p_start, p_end]`.
+pub fn linearize_case_stress_path(
+    res: &CaseResult,
+    part: Option<&str>,
+    frame: Option<usize>,
+    p_start: [f64; 3],
+    p_end: [f64; 3],
+    n_samples: usize,
+) -> Result<StressLinearizationResult, String> {
+    let stf = select_stress_tensor_frame(res, part, frame)?;
+    if stf.tensors.is_empty() {
+        return Err(format!("stress tensor frame for part '{}' has no elements", stf.part));
+    }
+    let geom = PartGeometrySampler::resolve(res, &stf.part, stf.t).ok_or_else(|| {
+        format!(
+            "cannot resolve FE geometry for part '{}' (neither fe_volumes nor Visual::Mesh matched with snapshot coordinates)",
+            stf.part
+        )
+    })?;
+    linearize_stress_path(p_start, p_end, n_samples, |p| geom.sample(stf, p))
+}
+
 // --------------------------------------------------------------------------- 2. Linear Load-Case Combinations
 
 /// Rule for combining multiple load cases.
@@ -801,8 +1300,106 @@ pub struct LoadCombinationResult {
     /// Combined final-frame elemental von Mises scalar envelopes per stress part (when full Voigt
     /// tensors are not supplied via [`combine_load_cases_with_fe`]).
     pub stress_envelope: Vec<Vec<f64>>,
+    /// Combined per-part full Voigt stress tensor frames (and shell section resultants when present)
+    /// derived from `CaseResult::stress_tensors`, with `max_vm` recomputed from the combined tensors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combined_stress_tensors: Vec<StressTensorFrame>,
     /// Optional full Voigt-tensor FE field combination (populated by [`combine_load_cases_with_fe`]).
     pub fe_field: Option<CombinedFeField>,
+}
+
+/// Combines multiple [`StressTensorFrame`]s component-by-component under `rule` (`Linear`, `Srss`,
+/// `Abs`, `Min`, `Max`) and recomputes `max_vm` / `max_elem` directly from the combined Voigt
+/// stress tensors (never by adding scalar von Mises values).
+pub fn combine_stress_tensor_frames(
+    frames: &[(f64, &StressTensorFrame)],
+    rule: CombinationRule,
+) -> Result<StressTensorFrame, String> {
+    if frames.is_empty() {
+        return Err("at least one StressTensorFrame is required for combination".into());
+    }
+    let n_el = frames[0].1.tensors.len();
+    for (idx, (_, f)) in frames.iter().enumerate() {
+        if f.tensors.len() != n_el {
+            return Err(format!(
+                "stress tensor element count mismatch at case {idx} (part '{}'): expected {n_el}, got {}",
+                f.part,
+                f.tensors.len()
+            ));
+        }
+    }
+
+    let mut terms = Vec::with_capacity(frames.len());
+    let mut tensors = Vec::with_capacity(n_el);
+    for ei in 0..n_el {
+        let mut sig = [0.0f32; 6];
+        for c in 0..6 {
+            terms.clear();
+            for &(fac, f) in frames {
+                terms.push((fac, f.tensors[ei][c] as f64));
+            }
+            sig[c] = combine_scalars(&terms, rule) as f32;
+        }
+        tensors.push(sig);
+    }
+
+    let n_sr = frames[0].1.shell_resultants.len();
+    let mut shell_resultants = Vec::new();
+    if n_sr > 0 && frames.iter().all(|(_, f)| f.shell_resultants.len() == n_sr) {
+        shell_resultants.reserve(n_sr);
+        for ei in 0..n_sr {
+            let mut sr = [0.0f32; 8];
+            for c in 0..8 {
+                terms.clear();
+                for &(fac, f) in frames {
+                    terms.push((fac, f.shell_resultants[ei][c] as f64));
+                }
+                sr[c] = combine_scalars(&terms, rule) as f32;
+            }
+            shell_resultants.push(sr);
+        }
+    }
+
+    let mut combined = StressTensorFrame {
+        part: frames[0].1.part.clone(),
+        t: frames[0].1.t,
+        tensors,
+        shell_resultants,
+        max_vm: 0.0,
+        max_elem: 0,
+        max_pos: [0.0; 3],
+    };
+    combined.recompute_max(None);
+    if let Some((_, src)) = frames.iter().find(|(_, f)| f.max_elem == combined.max_elem && f.max_pos != [0.0; 3]) {
+        combined.max_pos = src.max_pos;
+    }
+    Ok(combined)
+}
+
+/// Combines stored [`StressTensorFrame`]s for `part` (and optional `frame` index) across multiple
+/// [`CaseResult`]s under `rule`, returning a [`CombinedFeField`] with recomputed von Mises,
+/// principal stresses, and Tresca stress intensity.
+pub fn combine_case_stress_tensors(
+    cases: &[(f64, &CaseResult)],
+    part: Option<&str>,
+    frame: Option<usize>,
+    rule: CombinationRule,
+) -> Result<CombinedFeField, String> {
+    if cases.is_empty() {
+        return Err("at least one load case is required for stress tensor combination".into());
+    }
+    let mut snaps: Vec<FeFieldSnapshot> = Vec::with_capacity(cases.len());
+    for &(_, r) in cases {
+        let stf = select_stress_tensor_frame(r, part, frame)?;
+        let stresses: Vec<[f64; 6]> = stf
+            .tensors
+            .iter()
+            .map(|t| [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64])
+            .collect();
+        snaps.push(FeFieldSnapshot { displacements: Vec::new(), stresses, scalars: BTreeMap::new() });
+    }
+    let weighted: Vec<(f64, &FeFieldSnapshot)> = cases.iter().zip(&snaps).map(|(&(fac, _), s)| (fac, s)).collect();
+    combine_fe_fields(&weighted, rule)
 }
 
 /// Combines multiple [`CaseResult`] load cases under `rule` (`Linear`, `Srss`, `Abs`, `Min`, `Max`).
@@ -967,6 +1564,32 @@ pub fn combine_load_cases_with_fe(
         }
     }
 
+    // Combine stored per-part final StressTensorFrames when present across all cases
+    let mut combined_stress_tensors = Vec::new();
+    if !base.stress_tensors.is_empty() {
+        let mut seen_parts: Vec<&str> = Vec::new();
+        for f in &base.stress_tensors {
+            if !seen_parts.contains(&f.part.as_str()) {
+                seen_parts.push(f.part.as_str());
+            }
+        }
+        for pname in seen_parts {
+            let mut matched: Vec<(f64, &StressTensorFrame)> = Vec::with_capacity(cases.len());
+            let mut all_ok = true;
+            for &(fac, r) in cases {
+                if let Some(f) = r.stress_tensors.iter().rev().find(|s| s.part == pname) {
+                    matched.push((fac, f));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && let Ok(comb_frame) = combine_stress_tensor_frames(&matched, rule) {
+                combined_stress_tensors.push(comb_frame);
+            }
+        }
+    }
+
     let fe_field = match fe_snapshots {
         Some(snaps) => Some(combine_fe_fields(snaps, rule)?),
         None => None,
@@ -983,6 +1606,7 @@ pub fn combine_load_cases_with_fe(
         nodal_displacements,
         nodal_field,
         stress_envelope,
+        combined_stress_tensors,
         fe_field,
     })
 }
@@ -1500,5 +2124,88 @@ mod tests {
         assert!((res.values[2] - 0.4).abs() < 1e-12);
         assert!((res.min - 0.4).abs() < 1e-12);
         assert!((res.max - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn case_result_stress_tensor_linearization_and_combination() {
+        use crate::model::Project;
+        use crate::result::{FeVolumeCells, Snapshot, StressTensorFrame, VTK_HEXAHEDRON};
+        use crate::run::empty_result;
+        use std::sync::Arc;
+
+        // Build a 2-element Hex8 stack along z in [0, 0.02] (each 0.01 m thick) with constant
+        // bending stress in lower half (-100 MPa) and upper half (+100 MPa) + 50 MPa membrane.
+        // Exact ASME Sec. VIII integrals:
+        //   P_m = ( (-50) + (+150) ) / 2 = +50 MPa
+        //   P_b = 3/2 * [ integral_{-1}^0 (-50)*xi dxi + integral_0^1 (150)*xi dxi ]
+        //       = 3/2 * [ (-50)*(-1/2) + 150*(1/2) ] = 3/2 * 100 = 150 MPa
+        let nodes = vec![
+            // z = 0.00
+            [0.0f32, 0.0, 0.0],
+            [0.02, 0.0, 0.0],
+            [0.02, 0.02, 0.0],
+            [0.0, 0.02, 0.0],
+            // z = 0.01
+            [0.0, 0.0, 0.01],
+            [0.02, 0.0, 0.01],
+            [0.02, 0.02, 0.01],
+            [0.0, 0.02, 0.01],
+            // z = 0.02
+            [0.0, 0.0, 0.02],
+            [0.02, 0.0, 0.02],
+            [0.02, 0.02, 0.02],
+            [0.0, 0.02, 0.02],
+        ];
+        let vol = FeVolumeCells {
+            comp: 1,
+            name: "Wall".into(),
+            src: NodeSrc::Global,
+            nodes: Arc::new((0..12).collect()),
+            conn: Arc::new(vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]),
+            offsets: Arc::new(vec![8, 16]),
+            vtk_types: Arc::new(vec![VTK_HEXAHEDRON, VTK_HEXAHEDRON]),
+            elem_ids: Arc::new(vec![0, 1]),
+        };
+
+        let mut res1 = empty_result(&Project::default(), 0);
+        res1.frames.push(Snapshot { t: 1.0, nodes: nodes.clone(), ..Default::default() });
+        res1.fe_volumes.push(vol.clone());
+        let mut stf1 = StressTensorFrame {
+            part: "Wall".into(),
+            t: 1.0,
+            tensors: vec![[-50.0e6, 0.0, 0.0, 0.0, 0.0, 0.0], [150.0e6, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            ..Default::default()
+        };
+        stf1.recompute_max(None);
+        res1.stress_tensors.push(stf1);
+
+        let scl = linearize_case_stress_path(&res1, Some("Wall"), None, [0.01, 0.01, 0.0], [0.01, 0.01, 0.02], 101)
+            .unwrap();
+        assert!((scl.thickness - 0.02).abs() < 1e-12);
+        assert!((scl.membrane.tensor[0] - 50.0e6).abs() < 2.0e6);
+        assert!((scl.bending.tensor[0] - 150.0e6).abs() < 4.0e6);
+
+        // Load combination directly from CaseResult::stress_tensors:
+        // Case 2 has sigma_yy = [0, 150 MPa] -> combined elem 1 is equibiaxial (150, 150, 0) => vM = 150 MPa!
+        let mut res2 = empty_result(&Project::default(), 1);
+        res2.frames.push(Snapshot { t: 1.0, nodes, ..Default::default() });
+        res2.fe_volumes.push(vol);
+        let mut stf2 = StressTensorFrame {
+            part: "Wall".into(),
+            t: 1.0,
+            tensors: vec![[0.0, -50.0e6, 0.0, 0.0, 0.0, 0.0], [0.0, 150.0e6, 0.0, 0.0, 0.0, 0.0]],
+            ..Default::default()
+        };
+        stf2.recompute_max(None);
+        res2.stress_tensors.push(stf2);
+
+        let comb = combine_load_cases(&[(1.0, &res1), (1.0, &res2)], CombinationRule::Linear).unwrap();
+        assert_eq!(comb.combined_stress_tensors.len(), 1);
+        assert!((comb.combined_stress_tensors[0].max_vm - 150.0e6).abs() < 10.0);
+        assert_eq!(comb.combined_stress_tensors[0].max_elem, 1);
+
+        let stats = summarize_stress_tensor_frame(&comb.combined_stress_tensors[0]);
+        assert!((stats.max_von_mises - 150.0e6).abs() < 10.0);
+        assert!((stats.max_tresca - 150.0e6).abs() < 10.0);
     }
 }

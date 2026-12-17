@@ -813,6 +813,8 @@ impl Runtime {
                 FlowKind::FuelInj(inj) => {
                     (if inj.inj_rate > 0.0 { 1.0 } else { 0.0 }, if inj.cut { 0.0 } else { inj.mass * 1e6 })
                 }
+                FlowKind::Catalyst(cat) => (1.0, cat.conv_co),
+                FlowKind::FuelCellGas(fc) => (if fl.mdot_mean.abs() > 0.0 { 1.0 } else { 0.0 }, fc.total_h2),
             };
             f.flows.push([fl.mdot_mean as f32, open as f32, aux as f32]);
         }

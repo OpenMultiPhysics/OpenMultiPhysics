@@ -2520,25 +2520,28 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
             wired_inputs[id].insert(dst.interface.clone(), (comps.len() + k, "out".to_string()));
         }
     }
-    // Signal outputs of `ctl_*` blocks wired directly to an `el_dac` `sig_in` interface:
-    // each connection becomes a hidden `BlockImpl::Actuator` node targeting `"DAC | sig_in"`.
-    let mut dac_sinks: Vec<(u32, String, usize, String)> = vec![];
+    // Signal outputs of `ctl_*` blocks wired directly to non-control signal sinks
+    // (`el_dac` `sig_in`, `wind_rotor` `pitch`): each connection becomes a hidden
+    // `BlockImpl::Actuator` node targeting `"Component | interface"`.
+    let mut signal_sinks: Vec<(u32, String, String, usize, String)> = vec![];
     for conn in &project.connections {
         for (src, dst) in [(&conn.a, &conn.b), (&conn.b, &conn.a)] {
             let (Some(&src_idx), Some(dc)) = (id_to_idx.get(&src.comp), project.comp(dst.comp)) else {
                 continue;
             };
-            if dc.kind != "el_dac" || dst.interface != "sig_in" || !is_out_port(src_idx, &src.interface) {
+            let is_sink = (dc.kind == "el_dac" && dst.interface == "sig_in")
+                || (dc.kind == crate::aero::KIND && dst.interface == "pitch");
+            if !is_sink || !is_out_port(src_idx, &src.interface) {
                 continue;
             }
-            if !dac_sinks.iter().any(|d| d.0 == dc.id) {
-                dac_sinks.push((dc.id, dc.name.clone(), src_idx, src.interface.clone()));
+            if !signal_sinks.iter().any(|d| d.0 == dc.id && d.2 == dst.interface) {
+                signal_sinks.push((dc.id, dc.name.clone(), dst.interface.clone(), src_idx, src.interface.clone()));
             }
         }
     }
 
-    let mut nodes = Vec::with_capacity(comps.len() + ext.len() + dac_sinks.len());
-    let mut node_kinds: Vec<&str> = Vec::with_capacity(comps.len() + ext.len() + dac_sinks.len());
+    let mut nodes = Vec::with_capacity(comps.len() + ext.len() + signal_sinks.len());
+    let mut node_kinds: Vec<&str> = Vec::with_capacity(comps.len() + ext.len() + signal_sinks.len());
     let mut wireless_bus = BTreeMap::new();
     let mut sensor_specs: Vec<String> = Vec::new();
     let mut sensor_map: HashMap<String, usize> = HashMap::new();
@@ -3401,8 +3404,8 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
             imp: BlockImpl::Sensor { sensor_idx, scale: 1.0, offset: 0.0, default_val: 0.0 },
         });
     }
-    for (dac_id, dac_name, src_idx, src_port) in &dac_sinks {
-        let target_spec = format!("{dac_name} | sig_in");
+    for (sink_id, sink_name, sink_iface, src_idx, src_port) in &signal_sinks {
+        let target_spec = format!("{sink_name} | {sink_iface}");
         let target_idx = intern_target(&target_spec);
         let in_bindings = nodes[*src_idx]
             .out_names
@@ -3412,7 +3415,7 @@ pub fn build_signal_graph(project: &Project, case: usize) -> Result<Option<Signa
             .unwrap_or_default();
         node_kinds.push("ctl_actuator");
         nodes.push(SignalNode {
-            comp_id: *dac_id,
+            comp_id: *sink_id,
             comp_name: target_spec,
             in_bindings,
             out_names: vec![],

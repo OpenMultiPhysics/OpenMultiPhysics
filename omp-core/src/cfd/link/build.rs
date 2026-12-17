@@ -5,8 +5,8 @@ use super::helpers::{
 };
 use super::validate::gravity_confined;
 use super::{
-    Actuator, CASE_DEVICE, CfdCloud, CfdRt, Corr, Dom, HeatMode, IbmObj, Inlet, LATTICE_SOUND_SPEED, NO_HELPER, Obj,
-    PartSet, ProbeComp, RT_FAST_BUILD, Reacting, Rotor, Src, Strong, T_CMD, T_INIT, poly_props,
+    Actuator, CASE_DEVICE, CfdCloud, CfdRt, Corr, DepLive, Dom, HeatMode, IbmObj, Inlet, LATTICE_SOUND_SPEED, MhdLive,
+    NO_HELPER, Obj, PartSet, ProbeComp, RT_FAST_BUILD, Reacting, Rotor, Src, Strong, T_CMD, T_INIT, poly_props,
 };
 use crate::assemble::{Ctx, Probe};
 use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
@@ -69,6 +69,7 @@ pub(crate) fn build(
         saved_fn: HashMap::new(),
         async_pending: None,
         rt_fast_mode: rt_fast_build,
+        async_diag_logged: std::sync::atomic::AtomicBool::new(false),
     };
     // strong coupling: one sub-iteration loop runs every domain of the model, so the largest 'Coupling iterations' and
     // the smallest tolerance of the domains that ask for it apply to all of them (and so do its limits)
@@ -319,9 +320,15 @@ pub(crate) fn build(
         // diffusivity c_s²·(τ_T − 1/2) = α/2: pass twice the diffusivity (τ_T = 4·α_lat + 1/2)
         let alpha_fx = 2.0 * alpha_lat;
         let g_confined = gravity_confined(&dp, dim3, g_dom);
+        let follow_attached =
+            mech_interfaces.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).is_some_and(|b| b >= 0);
         let need_vol_g = buoy
             || (free_surface && norm(g_dom) > 0.0)
-            || (!free_surface && !thermal_on && g_confined && any_coupled_particles && norm(g_dom) > 0.0);
+            || (!free_surface
+                && !thermal_on
+                && g_confined
+                && (any_coupled_particles || follow_attached)
+                && norm(g_dom) > 0.0);
         if !free_surface && !thermal_on && any_coupled_particles && norm(g_dom) > 0.0 && !g_confined {
             cx.log.push(format!(
                 "{name}: warning: coupled particles have gravity along an open/periodic axis: fluid body gravity is suppressed so the open domain does not drain (particle settling weight omitted unless bounded by 'No-slip walls' along gravity)"
@@ -477,12 +484,13 @@ pub(crate) fn build(
         let ff0 = scale(sub(scale(dir, u_inf.eval(0.0)), v_frame), dt / dx);
         let ff0 = if dim3 { ff0 } else { [ff0[0], ff0[1], 0.0] };
         let mut has_ff = false;
-        let bc_axes: &[(&str, &str)] = if dim3 {
-            &[("x", dom_p.bc_x.as_str()), ("y", dom_p.bc_y.as_str()), ("z", dom_p.bc_z.as_str())]
+        let bc_axes: &[(&str, usize, &str)] = if dim3 {
+            &[("x", 0, dom_p.bc_x.as_str()), ("y", 1, dom_p.bc_y.as_str()), ("z", 2, dom_p.bc_z.as_str())]
         } else {
-            &[("x", dom_p.bc_x.as_str()), ("y", dom_p.bc_y.as_str())]
+            &[("x", 0, dom_p.bc_x.as_str()), ("y", 1, dom_p.bc_y.as_str())]
         };
-        for &(ax, bc) in bc_axes {
+        for &(ax, ax_idx, bc) in bc_axes {
+            let inlet_side = if dir[ax_idx] >= 0.0 { "0" } else { "1" };
             for side in ["0", "1"] {
                 let face = format!("{ax}{side}");
                 let line = if bc == BCS[0] {
@@ -490,6 +498,13 @@ pub(crate) fn build(
                     format!("BOUNDARY {face} farfield {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
                 } else if bc == BCS[2] {
                     format!("BOUNDARY {face} wall 0 0 0 1 1")
+                } else if bc == BCS[3] {
+                    if side == inlet_side {
+                        has_ff = true;
+                        format!("BOUNDARY {face} parabolic {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
+                    } else {
+                        format!("BOUNDARY {face} outlet 0 0 0 1 1")
+                    }
                 } else {
                     continue;
                 };
@@ -518,7 +533,7 @@ pub(crate) fn build(
         // what the ramp acts on: the far field and initial flow (unless U∞(0) is zero: a free stream that starts from
         // rest is the user's own ramp), fan zones (both in the lattice), rotors with a prescribed speed and gas inlets
         // with their own flow that does not start from zero (both here)
-        let ff_ramp = norm(ff0) > 0.0;
+        let ff_ramp = has_ff && norm(ff0) > 0.0;
         let rotors = members.iter().any(|c| c.kind == "cfd_rotor");
         let fans = members.iter().any(|c| {
             let cp = P { comp: c, project, case };
@@ -529,6 +544,7 @@ pub(crate) fn build(
             c.kind == INLET
                 && cp.choice("mode") != INLET_MODES[1]
                 && !crate::cfd::defs::inlet_gas_wired(project, c.id)
+                && !crate::cfd::defs::inlet_liquid_wired(project, c.id)
                 && cp.func("flow").eval(0.0) > 0.0
         });
         // nothing to ramp in the lattice: ramp=0, so STEP is not split into the ramp's update intervals
@@ -588,8 +604,11 @@ pub(crate) fn build(
         // ---- transported scalars: species mass fractions (mechanism of the Gas Setup) and the passive temperature
         let mut sp_names: Vec<String> =
             dom_p.species.split([',', ';', ' ']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let has_inlets =
-            members.iter().any(|c| c.kind == INLET && P { comp: c, project, case }.choice("mode") != INLET_MODES[1]);
+        let has_inlets = members.iter().any(|c| {
+            c.kind == INLET
+                && P { comp: c, project, case }.choice("mode") != INLET_MODES[1]
+                && !crate::cfd::defs::inlet_liquid_wired(project, c.id)
+        });
         // reactions in the flow: their fuels, O2 and products are transported too
         let reaction = &dom_p.reaction;
         let react_on = REACTIONS[1..].contains(&reaction.as_str());
@@ -801,7 +820,16 @@ pub(crate) fn build(
             warnings: vec![],
             fast_warned: false,
             gforce: false,
-            last_gf: [0.0; 3],
+            f_vol_base: f_lat,
+            last_gf: f_lat,
+            wall_force: false,
+            follow_loads: None,
+            follow_f: [0.0; 3],
+            follow_tq: [0.0; 3],
+            follow_mass: 0.0,
+            follow_f_app: [0.0; 3],
+            follow_tq_app: [0.0; 3],
+            follow_has_app: false,
             passive,
             sp,
             inlets: vec![],
@@ -825,9 +853,36 @@ pub(crate) fn build(
             fs_mass: 0.0,
             fs_vol: 0.0,
             fs_iface: 0.0,
+            fs_iface_area: 0.0,
+            t_fluid_min: t0,
+            t_fluid_max: t0,
+            total_mass: if free_surface {
+                0.0
+            } else {
+                // Match VolFrame / 2D-plane fluid-cell mass by excluding 1-cell solid boundary
+                // layers on no-slip wall faces so t = 0 has no artificial step drop on frame 1.
+                let fx = if dom_p.bc_x == BCS[2] { n[0].saturating_sub(2) } else { n[0] };
+                let fy = if dom_p.bc_y == BCS[2] { n[1].saturating_sub(2) } else { n[1] };
+                let fz = if dim3 {
+                    if dom_p.bc_z == BCS[2] { n[2].saturating_sub(2) } else { n[2] }
+                } else {
+                    1
+                };
+                rho * (fx as f64 * dx) * (fy as f64 * dx) * if dim3 { fz as f64 * dx } else { span }
+            },
+            record_stats: dom_p.record_stats,
+            record_vorticity: dom_p.record_vorticity,
+            rheo_cy,
+            rheo_params: (nu_zero, nu_inf, cy_lambda, cy_n, cy_a),
+            stats_plane: None,
+            stats_vol: None,
+            mean_u_rms: 0.0,
+            max_nu_eff: nu,
+            max_vort: 0.0,
             frozen_flow_after,
             frozen_active: false,
             can_freeze: ver.contains("frozen=1"),
+            has_pstats: ver.contains("pstats=1"),
             buoyancy_active: buoy,
             auto_frozen: false,
             auto_freeze_logged: false,
@@ -846,14 +901,33 @@ pub(crate) fn build(
             batch_steps_skipped: 0,
             last_rotor_omega: vec![],
             rt_fast_mode: rt_fast_build,
+            mhd_live: None,
+            dep_lives: vec![],
         };
-        if follow.is_some() {
+        if let Some((b, _)) = follow {
             if thermal_on {
                 cx.log.push(format!("{name}: warning: with heat transfer on, the fluid does not get the fictitious force of the box's acceleration (the volume force of the thermal lattice is the gravity of its buoyancy): forces on bodies are approximate while the followed body accelerates"));
             } else if ver.contains("gforce=1") {
                 dom.gforce = true;
             } else {
                 cx.log.push(format!("{name}: warning: omp-lbm has no GFORCE command: the fluid does not get the fictitious force of the box's acceleration"));
+            }
+            let any_wall = dp.choice("bc_x") == BCS[2]
+                || dp.choice("bc_y") == BCS[2]
+                || (dim3 && dp.choice("bc_z") == BCS[2]);
+            if any_wall {
+                let mut f = [0i32; 6];
+                for (k, slot) in f.iter_mut().enumerate() {
+                    let fid = cx.sim.function(0, &[0.0])?;
+                    let mut e = [0.0; 3];
+                    e[k % 3] = 1.0;
+                    cx.sim.body_load(b, k >= 3, [0.0; 3], e, true, fid)?;
+                    *slot = fid;
+                }
+                dom.helper.call("WALL_FORCE 1", None, T_CMD).map_err(ctx)?;
+                dom.wall_force = true;
+                dom.follow_mass = cx.sim.body_get_ext(b)[10].max(0.0);
+                dom.follow_loads = Some(f);
             }
         }
         // ---- objects (and their geometry for the 3D view of the results, in the order of `dom.objs`)
@@ -911,6 +985,50 @@ pub(crate) fn build(
         if mhd_wall_c < 0.0 && (mhd_wall_c + 1.0).abs() > 1e-5 {
             return Err(ctx("MHD wall conductance ratio c_w must be >= 0 (or −1 for fixed E)".into()));
         }
+        if let Some(mag_comp_id) = crate::cfd::defs::wired_peer_comp(project, d.id, "mag") {
+            if mhd_sigma > 0.0 {
+                if !ver.contains("mhd=1") {
+                    return Err(ctx("omp-lbm does not report MHD support (mhd=1)".into()));
+                }
+                if free_surface {
+                    return Err(ctx("MHD is not supported with 'Free surface (VOF)'".into()));
+                }
+                let sigma_lat = mhd_sigma * dt / rho;
+                let e_lat = scale(mhd_e, dt / dx);
+                let size_box = [n[0] as f64 * dx, n[1] as f64 * dx, if dim3 { n[2] as f64 * dx } else { span }];
+                let mut sample_pts = Vec::new();
+                let ks: &[f64] = if dim3 { &[0.25, 0.5, 0.75] } else { &[0.5] };
+                for &fz in ks {
+                    for &fy in &[0.25, 0.5, 0.75] {
+                        for &fx in &[0.25, 0.5, 0.75] {
+                            sample_pts.push([
+                                dom.lo[0] + fx * size_box[0],
+                                dom.lo[1] + fy * size_box[1],
+                                dom.lo[2] + fz * size_box[2],
+                            ]);
+                        }
+                    }
+                }
+                dom.mhd_live = Some(MhdLive {
+                    mag_comp_id,
+                    sample_pts,
+                    sigma_lat,
+                    e_lat,
+                    wall_c: mhd_wall_c,
+                    last_b: mhd_b,
+                    sent_once: false,
+                });
+                cx.log.push(format!(
+                    "{name}: MHD Lorentz J×B wired to live magnetic domain (σ = {} S/m, σ_lat = {:e})",
+                    fmt(mhd_sigma),
+                    sigma_lat
+                ));
+            } else {
+                cx.log.push(format!(
+                    "{name}: warning: 'mag' interface is wired, but mhd_sigma = 0 S/m (MHD Lorentz forcing disabled)"
+                ));
+            }
+        }
         if mhd_sigma > 0.0 && norm(mhd_b) > 0.0 {
             if !ver.contains("mhd=1") {
                 return Err(ctx("omp-lbm does not report MHD support (mhd=1)".into()));
@@ -941,6 +1059,7 @@ pub(crate) fn build(
                 fmt(mhd_b[0]), fmt(mhd_b[1]), fmt(mhd_b[2]), fmt(mhd_sigma), ha_per_m, sigma_lat
             ));
         }
+        let mut solid_polys_2d: Vec<Vec<[f64; 2]>> = vec![];
         for m in &members {
             let mp = P { comp: m, project, case };
             let mname = m.name.clone();
@@ -1115,6 +1234,13 @@ pub(crate) fn build(
                     };
                     let noslip = [dom_p.bc_x == BCS[2], dom_p.bc_y == BCS[2], dom_p.bc_z == BCS[2]];
                     let size_b = [n[0] as f64 * dx, n[1] as f64 * dx, if dim3 { n[2] as f64 * dx } else { span }];
+                    let sp_idx = dom.sprays.len();
+                    let two_way_spray = pp.spray_two_way;
+                    if two_way_spray && free_surface && !matches!(evap, spray::Evaporation::Off) {
+                        return Err(mctx(format!(
+                            "two-way evaporating droplets need a single-phase domain: {name} has 'Free surface (VOF)' enabled"
+                        )));
+                    }
                     let sp = post::SprayParams {
                         liquid,
                         gas,
@@ -1128,10 +1254,14 @@ pub(crate) fn build(
                         erosion,
                         rest: pp.restitution.clamp(0.0, 1.0),
                         d_min: 0.01 * d0,
+                        two_way: two_way_spray,
+                        vforce_id: 2000 + sp_idx as i64,
+                        src_base: 40_000 + (sp_idx as i64) * 512,
                     };
                     let rt = post::SprayRt::new(&mname, &pts_w, v0, d0, t_drop, sp);
+                    let mode_tag = if two_way_spray { "two-way" } else { "one-way" };
                     cx.log.push(format!(
-                        "{mname}: {} droplet parcels (d = {} m, ρ_l = {} kg/m³, evaporation: {}, erosion: {}), one-way with the gas of {name}",
+                        "{mname}: {} droplet parcels (d = {} m, ρ_l = {} kg/m³, evaporation: {}, erosion: {}), {mode_tag} with the gas of {name}",
                         pts_w.len(), fmt(d0), fmt(rho_l), pp.evaporation, pp.erosion
                     ));
                     dom.sprays.push(rt);
@@ -1144,12 +1274,6 @@ pub(crate) fn build(
                     next_part_id += 1;
                     let pp = cfd_params::CfdParticlesParams::try_read(&mp)?;
                     let coupled = pp.mode == PARTICLE_MODES[1];
-                    if coupled && free_surface {
-                        return Err(mctx(format!(
-                            "two-way coupled particles are not supported with 'Free surface (VOF)' on {name}; use '{}'",
-                            PARTICLE_MODES[0]
-                        )));
-                    }
                     let (rho_p_phys, d_phys) = (pp.rho_p, pp.diameter);
                     if rho_p_phys <= 0.0 || d_phys <= 0.0 {
                         return Err(mctx("particle density and diameter must be positive".into()));
@@ -1232,19 +1356,39 @@ pub(crate) fn build(
                         let eps_m = eps_r_m * EPS0;
                         let alpha_phys = 2.0 * PI * r_p.powi(3) * eps_m * re_cm;
                         let alpha_lat = alpha_phys * dt * dt / (rho * dx.powi(4));
-                        dom.helper
-                            .call(
-                                &format!("DEP_FIELD {id} {alpha_lat:e} uniform {:e} {:e} {gz:e}", grad[0], grad[1]),
-                                None,
-                                T_CMD,
-                            )
-                            .map_err(mctx)?;
-                        let f_dep_mag = (alpha_phys * (grad[0] * grad[0] + grad[1] * grad[1] + gz * gz).sqrt()).abs();
-                        let v_dep = f_dep_mag / (6.0 * PI * (rho * nu) * r_p);
-                        cx.log.push(format!(
-                            "{mname}: DEP enabled (Re[f_CM] = {}, ε_r,m = {}, α = {:e} N·m³/V², Stokes drift v_DEP = {:e} m/s)",
-                            fmt(re_cm), fmt(eps_r_m), alpha_phys, v_dep
-                        ));
+                        if let Some(electro_comp_id) = crate::cfd::defs::wired_peer_comp(project, m.id, "electro") {
+                            let grid_dims = [n[0].min(32), n[1].min(32), if dim3 { n[2].min(32) } else { 1 }];
+                            let size_box =
+                                [n[0] as f64 * dx, n[1] as f64 * dx, if dim3 { n[2] as f64 * dx } else { span }];
+                            dom.dep_lives.push(DepLive {
+                                part_id: id,
+                                electro_comp_id,
+                                alpha_lat,
+                                dims: grid_dims,
+                                lo: dom.lo,
+                                size: size_box,
+                                dim3,
+                                last_sig: None,
+                            });
+                            cx.log.push(format!(
+                                "{mname}: live DEP enabled from electrostatic FE part (id {id}, Re[f_CM] = {}, ε_r,m = {}, α = {:e} N·m³/V², grid {}×{}×{})",
+                                fmt(re_cm), fmt(eps_r_m), alpha_phys, grid_dims[0], grid_dims[1], grid_dims[2]
+                            ));
+                        } else {
+                            dom.helper
+                                .call(
+                                    &format!("DEP_FIELD {id} {alpha_lat:e} uniform {:e} {:e} {gz:e}", grad[0], grad[1]),
+                                    None,
+                                    T_CMD,
+                                )
+                                .map_err(mctx)?;
+                            let f_dep_mag = (alpha_phys * (grad[0] * grad[0] + grad[1] * grad[1] + gz * gz).sqrt()).abs();
+                            let v_dep = f_dep_mag / (6.0 * PI * (rho * nu) * r_p);
+                            cx.log.push(format!(
+                                "{mname}: DEP enabled (Re[f_CM] = {}, ε_r,m = {}, α = {:e} N·m³/V², Stokes drift v_DEP = {:e} m/s)",
+                                fmt(re_cm), fmt(eps_r_m), alpha_phys, v_dep
+                            ));
+                        }
                     }
                     dom.part_sets.push(PartSet {
                         comp: mname.clone(),
@@ -1414,6 +1558,7 @@ pub(crate) fn build(
                     let per_layer = cells_f.len();
                     let area = per_layer as f64 * dx * dx * if dim3 { 1.0 } else { span / dx };
                     let gas = crate::cfd::defs::inlet_gas_wired(project, m.id);
+                    let liquid = crate::cfd::defs::inlet_liquid_wired(project, m.id);
                     let y_own = match dom.sp.as_ref() {
                         Some(s) => {
                             if ip.x_in.trim().is_empty() {
@@ -1426,9 +1571,15 @@ pub(crate) fn build(
                     };
                     let src = dom.inlets.len() as u32;
                     let flow = ip.flow;
-                    let ramp = !gas && flow.eval(0.0) > 0.0;
+                    let ramp = !gas && !liquid && flow.eval(0.0) > 0.0;
+                    let p_amb = if gas {
+                        crate::gas::link::setup(project, case).map(|s| s.p_amb).unwrap_or(ip.p_amb.max(1.0))
+                    } else {
+                        ip.p_amb.max(1.0)
+                    };
                     dom.inlets.push(Inlet {
                         comp: mname.clone(),
+                        comp_id: m.id,
                         src,
                         points,
                         per_layer,
@@ -1436,6 +1587,7 @@ pub(crate) fn build(
                         normal,
                         momentum: ip.momentum,
                         gas,
+                        liquid,
                         vi: None,
                         gas_sp_map: None,
                         flow,
@@ -1444,7 +1596,7 @@ pub(crate) fn build(
                         y_own,
                         probe: add(mid, scale(normal, 1.5)),
                         sample: 0,
-                        p_amb: crate::gas::link::setup(project, case).map(|s| s.p_amb).unwrap_or(101325.0),
+                        p_amb,
                         pending: (0.0, 0.0),
                         mdot: 0.0,
                         q_sens: 0.0,
@@ -1457,7 +1609,13 @@ pub(crate) fn build(
                     cx.log.push(format!(
                         "{mname}: opening of {per_layer} cells ({} m²) in the {face}, {depth} layer(s) of source cells{}",
                         fmt(area),
-                        if gas { ", fed by the gas network" } else { "" }
+                        if gas {
+                            ", fed by the gas network"
+                        } else if liquid {
+                            ", fed by the liquid hydraulic network"
+                        } else {
+                            ""
+                        }
                     ));
                     if !thermal_on && !passive {
                         cx.log.push(format!("{mname}: warning: {name} carries no temperature field ('Heat transfer and buoyancy' or 'Passive temperature field'): the enthalpy of the gas is not carried"));
@@ -1803,6 +1961,11 @@ pub(crate) fn build(
                                 press: vec![],
                                 p_range: (0.0, 0.0),
                                 viz: None,
+                                y_plus_min: 0.0,
+                                y_plus_max: 0.0,
+                                mean_wall_shear: 0.0,
+                                pressure_drag: 0.0,
+                                friction_drag: 0.0,
                             });
                         } else if !actuator {
                             if let Some(gr) = &m.geom {
@@ -2392,7 +2555,7 @@ pub(crate) fn build(
                                 Some(fx) => match fx.kind {
                                     FlexKind::Solid => true,
                                     FlexKind::Shell => false,
-                                    FlexKind::Line => dim3 && mk.normal.iter().any(|n| norm(*n) > 0.0),
+                                    FlexKind::Line => mk.normal.iter().any(|n| norm(*n) > 0.0),
                                 },
                                 None => true,
                             };
@@ -2406,7 +2569,13 @@ pub(crate) fn build(
                                 let (v, c, j) = mass_props(&m3);
                                 (v > 0.0).then_some((v, c, j))
                             } else {
-                                poly_props(&poly, span)
+                                let p2 = match &obj.flex {
+                                    Some(fx) if fx.kind == FlexKind::Line => {
+                                        fx.outline(0.0, center[2]).unwrap_or_else(|_| poly.clone())
+                                    }
+                                    _ => poly.clone(),
+                                };
+                                poly_props(&p2, span)
                             };
                             let wall = mp.boolean("wall_model");
                             if wall && mk.two_sided {
@@ -2455,6 +2624,11 @@ pub(crate) fn build(
                                 press: vec![],
                                 p_range: (0.0, 0.0),
                                 viz: None,
+                                y_plus_min: 0.0,
+                                y_plus_max: 0.0,
+                                mean_wall_shear: 0.0,
+                                pressure_drag: 0.0,
+                                friction_drag: 0.0,
                             });
                         }
                         if obj.heat != HeatMode::None {
@@ -2590,6 +2764,17 @@ pub(crate) fn build(
                             poly.iter().flat_map(|p| [(p[0] / dx) as f32, (p[1] / dx) as f32]).collect();
                         dom.helper.send(&format!("OBJECT {id} poly {marker}"), None).map_err(mctx)?;
                         dom.helper.call(&format!("POLY {}", poly.len()), Some(&flat), T_CMD).map_err(mctx)?;
+                        if obj.ibm.is_none() && obj.rotor.is_none() {
+                            let (c0, q0) = (add(body_pos, qrot(body_q, obj.off)), qmul(body_q, obj.q_off));
+                            solid_polys_2d.push(
+                                poly.iter()
+                                    .map(|&[px, py]| {
+                                        let w = add(c0, qrot(q0, [px, py, 0.0]));
+                                        [w[0], w[1]]
+                                    })
+                                    .collect(),
+                            );
+                        }
                         cx.log.push(format!(
                             "{mname}: outline of {} points, reach {} m ({} cells)",
                             poly.len(),
@@ -2715,6 +2900,55 @@ pub(crate) fn build(
                     });
                 }
                 _ => {}
+            }
+        }
+        // Strip 2D beam end-cap IBM markers at clamped/welded ends that sit inside or flush against
+        // another voxelized solid body in the same domain (preventing solid-IBM force transfer overlap).
+        if !dim3 && !solid_polys_2d.is_empty() {
+            let tol = 1.5 * dx;
+            let near_solid = |p: [f64; 2]| -> bool {
+                solid_polys_2d.iter().any(|poly| {
+                    if super::helpers::point_in_poly_2d(p, poly) {
+                        return true;
+                    }
+                    let m = poly.len();
+                    for k in 0..m {
+                        let a = poly[k];
+                        let b = poly[(k + 1) % m];
+                        let ab = [b[0] - a[0], b[1] - a[1]];
+                        let l2 = ab[0] * ab[0] + ab[1] * ab[1];
+                        let t = if l2 > 0.0 {
+                            (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / l2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dxp = p[0] - (a[0] + t * ab[0]);
+                        let dyp = p[1] - (a[1] + t * ab[1]);
+                        if dxp * dxp + dyp * dyp <= tol * tol {
+                            return true;
+                        }
+                    }
+                    false
+                })
+            };
+            for o in &mut dom.objs {
+                if let (Some(fx), Some(ib)) = (&o.flex, o.ibm.as_mut())
+                    && fx.kind == FlexKind::Line
+                {
+                    let before = ib.m.len();
+                    ib.m.retain(|a| match a {
+                        fsi::Anchor::Seg(seg, frac, _) if frac == 0.0 || frac == 1.0 => {
+                            let end_idx = seg[usize::from(frac == 1.0)] as usize;
+                            let ep = fx.ref_pos[end_idx];
+                            !near_solid([ep[0], ep[1]])
+                        }
+                        _ => true,
+                    });
+                    if ib.m.len() != before {
+                        ib.force.resize(ib.m.len(), [0.0; 3]);
+                        ib.press_m.resize(ib.m.len(), 0.0);
+                    }
+                }
             }
         }
         // ---- probe pairs: pressure (with the hydrostatic part, where the lattice leaves it out) and temperature differences
@@ -2886,6 +3120,34 @@ pub(crate) fn build(
                 name: "fill fraction φ".into(),
                 unit: "-".into(),
                 group: "Free surface".into(),
+                signed: false,
+            });
+        }
+        if dom.record_stats {
+            extras.push(ExtraMeta {
+                name: "mean speed |<u>|".into(),
+                unit: "m/s".into(),
+                group: "Statistics".into(),
+                signed: false,
+            });
+            extras.push(ExtraMeta {
+                name: "RMS velocity u_rms".into(),
+                unit: "m/s".into(),
+                group: "Statistics".into(),
+                signed: false,
+            });
+            extras.push(ExtraMeta {
+                name: "effective viscosity ν_eff".into(),
+                unit: "m²/s".into(),
+                group: "Statistics".into(),
+                signed: false,
+            });
+        }
+        if dom.record_vorticity {
+            extras.push(ExtraMeta {
+                name: "vorticity magnitude |ω|".into(),
+                unit: "1/s".into(),
+                group: "Statistics".into(),
                 signed: false,
             });
         }

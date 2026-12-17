@@ -63,6 +63,8 @@ crate::define_params! {
             .help("Linear capacitance C [F]: i = C·dv/dt from p to n, storing energy ½·C·v²."),
         ic: num("Initial voltage", "Main", "V", 0.0)
             .help("Voltage across the capacitor at t = 0 (p minus n); used when the circuit starts from zero state."),
+        esr: num("Equivalent series resistance (ESR)", "Losses", "Ω", 0.0)
+            .help("Optional series resistance ESR [Ω] (0: ideal lossless capacitor). When > 0, terminal voltage is v = v_C + ESR·i and I²·ESR heat is exported to a wired heat interface."),
     }
 }
 
@@ -96,6 +98,8 @@ crate::define_params! {
         bw_gamma: num("Hysteresis shape γ", "Hysteresis", "1/V", 0.01)
             .when("hyst", &["true"])
             .help("Asymmetry between the loading and unloading branches (γ = β: the branch toward zero h runs straight); |γ| ≤ β keeps the loop bounded."),
+        axis: vec3("Mechanical axis", "Mechanics", "-", [0.0, 0.0, 1.0])
+            .help("Unit axial direction of the piezo stack when 'mech_a' or 'mech_b' is wired to 3D bodies or FE faces (positive extension pushes mech_b along +axis and mech_a along −axis)."),
     }
 }
 
@@ -139,6 +143,12 @@ crate::define_params! {
             .help("Series winding resistance R_1 [Ω] of the primary winding (p1–n1)."),
         r2: num("Resistance R2", "Main", "Ω", 0.0)
             .help("Series winding resistance R_2 [Ω] of the secondary winding (p2–n2)."),
+        r_core: num("Core loss resistance R_core", "Losses", "Ω", 0.0)
+            .help("Optional parallel core-loss resistance R_core [Ω] across primary terminals p1–n1 (0: lossless core). Dissipates v₁²/R_core into the wired heat interface."),
+        alpha_r: num("Resistance temperature coefficient α", "Thermal", "1/K", 0.0)
+            .help("Relative change of winding resistances per kelvin when the heat interface is wired: R(T) = R_ref·(1 + α·(T − T_ref)); 0 keeps resistances constant (copper ≈ +0.0039 1/K)."),
+        t_ref("T_ref"): num("Reference temperature of R", "Thermal", "°C", 25.0)
+            .help("Reference temperature [°C] at which R1 and R2 apply when α ≠ 0 and the heat interface is wired."),
     }
 }
 
@@ -155,6 +165,12 @@ crate::define_params! {
             .help("Primary winding series resistance R_1 [Ω] between p1 and n1."),
         r2: num("Secondary resistance", "Main", "Ω", 0.01)
             .help("Secondary winding series resistance R_2 [Ω] between p2 and n2."),
+        r_core: num("Core loss resistance R_core", "Losses", "Ω", 0.0)
+            .help("Optional parallel core-loss resistance R_core [Ω] across primary terminals p1–n1 (0: lossless core). Dissipates v₁²/R_core into the wired heat interface."),
+        alpha_r: num("Resistance temperature coefficient α", "Thermal", "1/K", 0.0)
+            .help("Relative change of winding resistances per kelvin when the heat interface is wired: R(T) = R_ref·(1 + α·(T − T_ref)); 0 keeps resistances constant (copper ≈ +0.0039 1/K)."),
+        t_ref("T_ref"): num("Reference temperature of R", "Thermal", "°C", 25.0)
+            .help("Reference temperature [°C] at which R1 and R2 apply when α ≠ 0 and the heat interface is wired."),
     }
 }
 

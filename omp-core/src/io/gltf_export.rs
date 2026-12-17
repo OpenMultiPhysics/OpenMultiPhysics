@@ -200,6 +200,75 @@ pub struct GlbScene {
     pub warnings: Vec<String>,
 }
 
+/// Scalar field selector for FE mesh coloring and custom glTF 2.0 vertex attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GlbScalarField {
+    /// Automatically pick the richest available field (von Mises stress > temperature > electric field > scalar > displacement).
+    #[default]
+    Auto,
+    /// Element-averaged von Mises equivalent stress [Pa].
+    VonMisesStress,
+    /// Nodal multiphysics temperature [K].
+    Temperature,
+    /// Element-averaged electric field magnitude |E| [V/m].
+    ElectricField,
+    /// Nodal scalar field (`Snapshot::field`).
+    ScalarField,
+    /// Nodal displacement magnitude |u| [m].
+    Displacement,
+    /// Element-averaged equivalent plastic strain [-].
+    PlasticStrain,
+}
+
+impl GlbScalarField {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "stress" | "vm" | "von_mises" | "von_mises_stress" => Some(Self::VonMisesStress),
+            "temp" | "temperature" | "t" => Some(Self::Temperature),
+            "efield" | "e" | "electric_field" => Some(Self::ElectricField),
+            "scalar" | "field" => Some(Self::ScalarField),
+            "disp" | "displacement" | "u" => Some(Self::Displacement),
+            "plastic" | "plastic_strain" | "peeq" => Some(Self::PlasticStrain),
+            _ => None,
+        }
+    }
+
+    pub fn attr_key(self) -> &'static str {
+        match self {
+            Self::Auto => "_OMP_SCALAR_AUTO",
+            Self::VonMisesStress => "_OMP_SCALAR_VON_MISES_STRESS_PA",
+            Self::Temperature => "_OMP_SCALAR_TEMPERATURE_K",
+            Self::ElectricField => "_OMP_SCALAR_ELECTRIC_FIELD_VM",
+            Self::ScalarField => "_OMP_SCALAR_FIELD",
+            Self::Displacement => "_OMP_SCALAR_DISPLACEMENT_M",
+            Self::PlasticStrain => "_OMP_SCALAR_PLASTIC_STRAIN",
+        }
+    }
+}
+
+/// Extended options for [`build_glb_scene_from_case_ext`], [`export_case_to_glb_ext`], and
+/// [`export_glb_file_ext`], adding modal shape index selection and multi-scalar field selection /
+/// attachment while preserving [`GlbOptions`] source compatibility.
+#[derive(Clone, Debug, Default)]
+pub struct GlbExtendedOptions {
+    pub base: GlbOptions,
+    /// Optional 0-based modal shape index (`0..res.modes.len()`); `None` uses `res.frames` (or mode `0` if modal-only).
+    pub mode_index: Option<usize>,
+    /// Primary scalar field used to drive vertex `COLOR_0` coloring.
+    pub scalar_field: GlbScalarField,
+    /// Additional scalar fields attached to each FE primitive as custom glTF 2.0 `SCALAR` attributes (`_OMP_SCALAR_*`).
+    pub extra_scalar_fields: Vec<GlbScalarField>,
+    /// When `true`, attaches every available scalar field on each FE mesh as a custom glTF 2.0 vertex attribute.
+    pub attach_all_scalars: bool,
+}
+
+impl From<GlbOptions> for GlbExtendedOptions {
+    fn from(base: GlbOptions) -> Self {
+        Self { base, ..Default::default() }
+    }
+}
+
 /// Options for converting an OpenMultiPhysics [`CaseResult`] into a glTF 2.0 `.glb` scene.
 #[derive(Clone, Debug)]
 pub struct GlbOptions {
@@ -519,7 +588,7 @@ impl TexTable {
 /// Splits the vertices of `mesh` by the dominant axis of the face normal of each triangle and gives them box-projected
 /// texture coordinates: the two other coordinates of the base pose divided by `scale` (the mirror image of a face that looks
 /// along the negative axis is undone). Normals, colors and morph targets follow the vertices.
-fn project_box_uvs(mesh: &GlbMesh, scale: f32) -> GlbMesh {
+fn project_box_uvs_with_src(mesh: &GlbMesh, scale: f32) -> (GlbMesh, Vec<u32>) {
     let scale = if scale.is_finite() && scale > 1e-6 { scale } else { 0.1 };
     let normals = if mesh.normals.len() == mesh.positions.len() {
         mesh.normals.clone()
@@ -567,7 +636,7 @@ fn project_box_uvs(mesh: &GlbMesh, scale: f32) -> GlbMesh {
     let take3 = |v: &Vec<[f32; 3]>| -> Vec<[f32; 3]> {
         if v.len() == mesh.positions.len() { src.iter().map(|&i| v[i as usize]).collect() } else { Vec::new() }
     };
-    GlbMesh {
+    let out_mesh = GlbMesh {
         name: mesh.name.clone(),
         positions: take3(&mesh.positions),
         normals: src.iter().map(|&i| normals[i as usize]).collect(),
@@ -580,7 +649,8 @@ fn project_box_uvs(mesh: &GlbMesh, scale: f32) -> GlbMesh {
         uvs,
         material: mesh.material.clone(),
         morph_frames: mesh.morph_frames.iter().map(|f| take3(f)).collect(),
-    }
+    };
+    (out_mesh, src)
 }
 
 /// The glTF material object of `m`; textures go through `tex`.
@@ -654,6 +724,16 @@ fn gltf_material_json(
 
 /// Serializes a [`GlbScene`] into a valid binary glTF 2.0 (`.glb`) byte vector.
 pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
+    write_glb_with_scalars(scene, &[])
+}
+
+/// Serializes a [`GlbScene`] with optional per-mesh custom scalar vertex attributes
+/// (`mesh_scalars[mesh_idx] = Vec<(attr_key, label, values)>`, embedded as glTF 2.0 `SCALAR`
+/// accessors with `min`/`max` bounds and catalogued in `scenes[0].extras.scalarFields`).
+pub fn write_glb_with_scalars(
+    scene: &GlbScene,
+    mesh_scalars: &[Vec<(String, String, Vec<f32>)>],
+) -> Result<Vec<u8>, String> {
     if scene.meshes.is_empty() {
         return Err("cannot write GLB: scene contains no meshes".into());
     }
@@ -666,6 +746,7 @@ pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
     let mut anim_channels: Vec<JsonValue> = Vec::new();
     let mut tex = TexTable::default();
     let mut ext_used: Vec<&'static str> = Vec::new();
+    let mut scalar_catalog: Vec<JsonValue> = Vec::new();
 
     // Shared keyframe timestamp accessor if animated
     let time_acc = if scene.frame_times.len() >= 2 && scene.meshes.iter().any(|m| !m.morph_frames.is_empty()) {
@@ -680,8 +761,10 @@ pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
+        let orig_n_verts = mesh.positions.len();
         // a textured mesh without usable UVs gets box-projected ones (its vertices are split along the projection seams)
         let projected;
+        let mut src_remap: Option<Vec<u32>> = None;
         let mesh = {
             let m = &mesh.material;
             let textured = m.textures.any();
@@ -693,7 +776,9 @@ pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
                     UvMode::Uv => false,
                 };
             if project {
-                projected = project_box_uvs(mesh, m.uv_scale);
+                let (pm, remap) = project_box_uvs_with_src(mesh, m.uv_scale);
+                projected = pm;
+                src_remap = Some(remap);
                 &projected
             } else {
                 mesh
@@ -736,6 +821,37 @@ pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
         if !mesh.uvs.is_empty() {
             let uv_acc = bb.push_vec2_f32(&mesh.uvs);
             attrs["TEXCOORD_0"] = json!(uv_acc);
+        }
+        if let Some(extras_for_mesh) = mesh_scalars.get(mi) {
+            for (attr_key, label, vals) in extras_for_mesh {
+                if vals.len() != orig_n_verts {
+                    continue;
+                }
+                let remapped: Vec<f32>;
+                let slice: &[f32] = if let Some(ref remap) = src_remap {
+                    remapped = remap.iter().map(|&idx| vals[idx as usize]).collect();
+                    &remapped
+                } else {
+                    vals.as_slice()
+                };
+                let sc_acc = bb.push_scalar_f32(slice, true);
+                let key = if attr_key.starts_with('_') { attr_key.clone() } else { format!("_{attr_key}") };
+                attrs[&key] = json!(sc_acc);
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &v in slice {
+                    if v.is_finite() {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                scalar_catalog.push(json!({
+                    "mesh": if mesh.name.is_empty() { format!("mesh_{mi}") } else { mesh.name.clone() },
+                    "attribute": key,
+                    "label": label,
+                    "accessor": sc_acc,
+                    "range": if lo.is_finite() { json!([sanitize_f32(lo), sanitize_f32(hi)]) } else { json!([0.0, 0.0]) },
+                }));
+            }
         }
 
         let mat_idx = gltf_materials.len();
@@ -819,6 +935,9 @@ pub fn write_glb(scene: &GlbScene) -> Result<Vec<u8>, String> {
     }
     if let Some((lo, hi)) = scene.scalar_range {
         extras["scalarRange"] = json!([sanitize_f32(lo), sanitize_f32(hi)]);
+    }
+    if !scalar_catalog.is_empty() {
+        extras["scalarFields"] = JsonValue::Array(scalar_catalog);
     }
 
     let mut root = json!({
@@ -1234,28 +1353,177 @@ impl<'a> MaterialBuilder<'a> {
     }
 }
 
-/// Converts an OpenMultiPhysics [`CaseResult`] into a [`GlbScene`] (deformed FE meshes with
-/// vertex-colored scalar fields, rigid/CAD bodies, and optional morph-target animation).
-pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<GlbScene, String> {
-    let frames: &[Snapshot] = if !res.frames.is_empty() {
-        &res.frames
-    } else if let Some(m) = res.modes.first() {
-        &m.frames
-    } else {
-        return Err("case result contains no 3D frames to export".into());
+fn eval_fe_scalar_field(
+    res: &CaseResult,
+    kind: GlbScalarField,
+    src: NodeSrc,
+    nodes: &[i32],
+    tris: &[[u32; 3]],
+    tri_elem: &[u32],
+    stress: Option<usize>,
+    scalar: bool,
+    efield: Option<usize>,
+    ref_snap: &Snapshot,
+    color_snap: &Snapshot,
+) -> Option<(GlbScalarField, String, Vec<f32>)> {
+    let nv = nodes.len();
+    let elem_to_node_avg = |el_vals: &[f32]| -> Vec<f32> {
+        let mut sum = vec![0.0f32; nv];
+        let mut cnt = vec![0u32; nv];
+        for (ti, tri) in tris.iter().enumerate() {
+            let elem = tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
+            if let Some(&sv) = el_vals.get(elem)
+                && sv.is_finite()
+            {
+                for &v in tri {
+                    let vi_l = v as usize;
+                    if vi_l < nv {
+                        sum[vi_l] += sv;
+                        cnt[vi_l] += 1;
+                    }
+                }
+            }
+        }
+        sum.into_iter().zip(cnt).map(|(s, c)| if c > 0 { s / (c as f32) } else { 0.0 }).collect()
     };
 
-    let frame_ids = select_frame_indices(frames.len(), opts);
+    match kind {
+        GlbScalarField::VonMisesStress => {
+            let si = stress?;
+            let el_stress = color_snap.stress.get(si).filter(|v| !v.is_empty())?;
+            Some((GlbScalarField::VonMisesStress, "von Mises Stress [Pa]".into(), elem_to_node_avg(el_stress)))
+        }
+        GlbScalarField::Temperature => {
+            let NodeSrc::Mp(m) = src else { return None };
+            let mp_nodes = color_snap.mp.get(m).filter(|v| !v.is_empty())?;
+            let vals: Vec<f32> = (0..nv)
+                .map(|l| {
+                    let id = nodes[l].max(0) as usize;
+                    mp_nodes.get(id).map(|p| p[3]).unwrap_or(0.0)
+                })
+                .collect();
+            Some((GlbScalarField::Temperature, "Temperature [K]".into(), vals))
+        }
+        GlbScalarField::ElectricField => {
+            let ei = efield?;
+            let ef = color_snap.efield.get(ei).filter(|v| !v.is_empty())?;
+            Some((GlbScalarField::ElectricField, "Electric Field |E| [V/m]".into(), elem_to_node_avg(ef)))
+        }
+        GlbScalarField::ScalarField => {
+            if !scalar || !matches!(src, NodeSrc::Global) || color_snap.field.is_empty() {
+                return None;
+            }
+            let vals: Vec<f32> = (0..nv)
+                .map(|l| {
+                    let id = nodes[l].max(0) as usize;
+                    color_snap.field.get(id).copied().unwrap_or(0.0)
+                })
+                .collect();
+            let label = if res.field_name.is_empty() { "Scalar Field".into() } else { res.field_name.clone() };
+            Some((GlbScalarField::ScalarField, label, vals))
+        }
+        GlbScalarField::PlasticStrain => {
+            let si = stress?;
+            let pl = color_snap.plastic.get(si).filter(|v| !v.is_empty())?;
+            Some((GlbScalarField::PlasticStrain, "Equivalent Plastic Strain [-]".into(), elem_to_node_avg(pl)))
+        }
+        GlbScalarField::Displacement => {
+            let vals: Vec<f32> = (0..nv)
+                .map(|l| {
+                    let p = fe_node_pos(color_snap, src, nodes, l);
+                    let p0 = fe_node_pos(ref_snap, src, nodes, l);
+                    let dx = p[0] - p0[0];
+                    let dy = p[1] - p0[1];
+                    let dz = p[2] - p0[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .collect();
+            vals.iter().any(|&v| v > 1e-12).then_some((
+                GlbScalarField::Displacement,
+                "Displacement |u| [m]".into(),
+                vals,
+            ))
+        }
+        GlbScalarField::Auto => {
+            for cand in [
+                GlbScalarField::VonMisesStress,
+                GlbScalarField::Temperature,
+                GlbScalarField::ElectricField,
+                GlbScalarField::ScalarField,
+                GlbScalarField::Displacement,
+            ] {
+                if let Some(found) = eval_fe_scalar_field(
+                    res, cand, src, nodes, tris, tri_elem, stress, scalar, efield, ref_snap, color_snap,
+                ) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Converts an OpenMultiPhysics [`CaseResult`] into a [`GlbScene`] plus per-mesh extra custom
+/// scalar vertex arrays, honoring `opts.mode_index`, `opts.scalar_field`, and `opts.extra_scalar_fields`.
+pub fn build_glb_scene_with_scalars(
+    res: &CaseResult,
+    ext: &GlbExtendedOptions,
+) -> Result<(GlbScene, Vec<Vec<(String, String, Vec<f32>)>>), String> {
+    let opts = &ext.base;
+    if let Some(mi) = ext.mode_index
+        && mi >= res.modes.len()
+    {
+        return Err(format!("requested mode_index {mi} out of range (case has {} mode(s))", res.modes.len()));
+    }
+
+    let n_frames = if let Some(mi) = ext.mode_index {
+        res.modes.get(mi).map_or(0, |m| m.frames.len())
+    } else {
+        let nf = res.frame_count();
+        if nf > 0 { nf } else { res.modes.first().map_or(0, |m| m.frames.len()) }
+    };
+    if n_frames == 0 {
+        return Err(match ext.mode_index {
+            Some(mi) => format!("mode {mi} contains no 3D frames to export"),
+            None => "case result contains no 3D frames to export".into(),
+        });
+    }
+
+    let load_frame = |fi: usize| -> Result<crate::result_store::FrameRef<'_>, String> {
+        if let Some(mi) = ext.mode_index {
+            res.modes
+                .get(mi)
+                .and_then(|m| m.frames.get(fi))
+                .map(crate::result_store::FrameRef::Borrowed)
+                .ok_or_else(|| format!("mode {mi} frame {fi} unavailable"))
+        } else if res.frame_count() > 0 {
+            res.frame_at(fi).ok_or_else(|| format!("frame {fi} unavailable"))
+        } else {
+            res.modes
+                .first()
+                .and_then(|m| m.frames.get(fi))
+                .map(crate::result_store::FrameRef::Borrowed)
+                .ok_or_else(|| format!("mode 0 frame {fi} unavailable"))
+        }
+    };
+
+    let frame_ids = select_frame_indices(n_frames, opts);
     let base_fi = frame_ids[0];
     let color_fi = *frame_ids.last().unwrap_or(&base_fi);
-    let ref_snap = &frames[0];
-    let color_snap = &frames[color_fi];
+    let ref_snap_ref = load_frame(0)?;
+    let color_snap_ref = load_frame(color_fi)?;
+    let ref_snap: &Snapshot = &ref_snap_ref;
+    let color_snap: &Snapshot = &color_snap_ref;
+    let mut loaded_frames: Vec<crate::result_store::FrameRef<'_>> = Vec::with_capacity(frame_ids.len());
+    for &fi in &frame_ids {
+        loaded_frames.push(load_frame(fi)?);
+    }
     let disp_scale = if opts.displacement_scale.is_finite() { opts.displacement_scale } else { 1.0 };
 
     let mut scene = GlbScene {
         name: res.case_name.clone(),
         meshes: Vec::new(),
-        frame_times: frame_ids.iter().map(|&fi| frames[fi].t as f32).collect(),
+        frame_times: loaded_frames.iter().map(|f| f.t as f32).collect(),
         scalar_label: None,
         scalar_range: None,
         colormap: opts.colormap,
@@ -1266,7 +1534,8 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
     // Track global scalar min/max across FE parts for consistent coloring
     let mut global_min = f32::INFINITY;
     let mut global_max = f32::NEG_INFINITY;
-    let mut fe_raw_scalars: Vec<(usize, Option<(String, Vec<f32>)>)> = Vec::new();
+    type FeExtraScalars = Vec<(String, String, Vec<f32>)>;
+    let mut fe_raw_scalars: Vec<(usize, Option<(String, Vec<f32>)>, FeExtraScalars)> = Vec::new();
 
     if opts.include_fe {
         for (vi, vis) in res.visuals.iter().enumerate() {
@@ -1274,89 +1543,42 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
                 if nodes.is_empty() || tris.is_empty() {
                     continue;
                 }
-                let nv = nodes.len();
-                let mut field_info: Option<(String, Vec<f32>)> = None;
+                let primary = eval_fe_scalar_field(
+                    res,
+                    ext.scalar_field,
+                    *src,
+                    nodes,
+                    tris,
+                    tri_elem,
+                    *stress,
+                    *scalar,
+                    *efield,
+                    ref_snap,
+                    color_snap,
+                );
+                let field_info = primary.as_ref().map(|(_, lbl, vals)| (lbl.clone(), vals.clone()));
 
-                // Priority: von Mises stress > temperature (MP) > electric field > scalar node field > displacement magnitude
-                if let Some(si) = *stress
-                    && let Some(el_stress) = color_snap.stress.get(si)
-                    && !el_stress.is_empty()
-                {
-                    let mut sum = vec![0.0f32; nv];
-                    let mut cnt = vec![0u32; nv];
-                    for (ti, tri) in tris.iter().enumerate() {
-                        let elem = tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
-                        if let Some(&sv) = el_stress.get(elem)
-                            && sv.is_finite()
-                        {
-                            for &v in tri {
-                                let vi_l = v as usize;
-                                if vi_l < nv {
-                                    sum[vi_l] += sv;
-                                    cnt[vi_l] += 1;
-                                }
-                            }
-                        }
-                    }
-                    let vals: Vec<f32> =
-                        sum.into_iter().zip(cnt).map(|(s, c)| if c > 0 { s / (c as f32) } else { 0.0 }).collect();
-                    field_info = Some(("von Mises Stress [Pa]".into(), vals));
-                } else if let NodeSrc::Mp(m) = *src
-                    && let Some(mp_nodes) = color_snap.mp.get(m)
-                    && !mp_nodes.is_empty()
-                {
-                    let vals: Vec<f32> = (0..nv)
-                        .map(|l| {
-                            let id = nodes[l].max(0) as usize;
-                            mp_nodes.get(id).map(|p| p[3]).unwrap_or(0.0)
-                        })
-                        .collect();
-                    field_info = Some(("Temperature [K]".into(), vals));
-                } else if let Some(ei) = *efield
-                    && let Some(ef) = color_snap.efield.get(ei)
-                    && !ef.is_empty()
-                {
-                    let mut sum = vec![0.0f32; nv];
-                    let mut cnt = vec![0u32; nv];
-                    for (ti, tri) in tris.iter().enumerate() {
-                        let elem = tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
-                        if let Some(&ev) = ef.get(elem)
-                            && ev.is_finite()
-                        {
-                            for &v in tri {
-                                let vi_l = v as usize;
-                                if vi_l < nv {
-                                    sum[vi_l] += ev;
-                                    cnt[vi_l] += 1;
-                                }
-                            }
-                        }
-                    }
-                    let vals: Vec<f32> =
-                        sum.into_iter().zip(cnt).map(|(s, c)| if c > 0 { s / (c as f32) } else { 0.0 }).collect();
-                    field_info = Some(("Electric Field |E| [V/m]".into(), vals));
-                } else if *scalar && matches!(*src, NodeSrc::Global) && !color_snap.field.is_empty() {
-                    let vals: Vec<f32> = (0..nv)
-                        .map(|l| {
-                            let id = nodes[l].max(0) as usize;
-                            color_snap.field.get(id).copied().unwrap_or(0.0)
-                        })
-                        .collect();
-                    let label = if res.field_name.is_empty() { "Scalar Field".into() } else { res.field_name.clone() };
-                    field_info = Some((label, vals));
+                let mut extra_fields_for_mesh: FeExtraScalars = Vec::new();
+                let requested_extras: Vec<GlbScalarField> = if ext.attach_all_scalars {
+                    vec![
+                        GlbScalarField::VonMisesStress,
+                        GlbScalarField::Temperature,
+                        GlbScalarField::ElectricField,
+                        GlbScalarField::ScalarField,
+                        GlbScalarField::Displacement,
+                        GlbScalarField::PlasticStrain,
+                    ]
                 } else {
-                    let vals: Vec<f32> = (0..nv)
-                        .map(|l| {
-                            let p = fe_node_pos(color_snap, *src, nodes, l);
-                            let p0 = fe_node_pos(ref_snap, *src, nodes, l);
-                            let dx = p[0] - p0[0];
-                            let dy = p[1] - p0[1];
-                            let dz = p[2] - p0[2];
-                            (dx * dx + dy * dy + dz * dz).sqrt()
-                        })
-                        .collect();
-                    if vals.iter().any(|&v| v > 1e-12) {
-                        field_info = Some(("Displacement |u| [m]".into(), vals));
+                    ext.extra_scalar_fields.clone()
+                };
+                let mut seen_kinds: Vec<GlbScalarField> = Vec::new();
+                for req in requested_extras {
+                    if let Some((actual_kind, lbl, vals)) = eval_fe_scalar_field(
+                        res, req, *src, nodes, tris, tri_elem, *stress, *scalar, *efield, ref_snap, color_snap,
+                    ) && !seen_kinds.contains(&actual_kind)
+                    {
+                        seen_kinds.push(actual_kind);
+                        extra_fields_for_mesh.push((actual_kind.attr_key().to_string(), lbl, vals));
                     }
                 }
 
@@ -1371,7 +1593,7 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
                         }
                     }
                 }
-                fe_raw_scalars.push((vi, field_info));
+                fe_raw_scalars.push((vi, field_info, extra_fields_for_mesh));
             }
         }
     }
@@ -1380,14 +1602,16 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
         scene.scalar_range = Some((global_min, global_max));
     }
 
+    let mut mesh_scalars: Vec<FeExtraScalars> = Vec::new();
+
     // Build FE meshes
-    for (vi, field_info) in fe_raw_scalars {
+    for (vi, field_info, extras_for_mesh) in fe_raw_scalars {
         let Visual::Mesh { comp, src, nodes, tris, color, name, .. } = &res.visuals[vi] else {
             continue;
         };
         let nv = nodes.len();
-        let pos_at = |fi: usize| -> Vec<[f32; 3]> {
-            let snap = &frames[fi];
+        let pos_at = |slot: usize| -> Vec<[f32; 3]> {
+            let snap: &Snapshot = &loaded_frames[slot];
             (0..nv)
                 .map(|l| {
                     let p0 = fe_node_pos(ref_snap, *src, nodes, l);
@@ -1401,7 +1625,7 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
                 .collect()
         };
 
-        let base_pos = pos_at(base_fi);
+        let base_pos = pos_at(0);
         let mut indices = Vec::with_capacity(tris.len() * 3);
         for t in tris.iter() {
             indices.push(t[0]);
@@ -1417,9 +1641,9 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
         };
 
         let mut morph_frames = Vec::new();
-        if frame_ids.len() >= 2 {
-            for &fi in &frame_ids[1..] {
-                let p_f = pos_at(fi);
+        if loaded_frames.len() >= 2 {
+            for slot in 1..loaded_frames.len() {
+                let p_f = pos_at(slot);
                 let deltas: Vec<[f32; 3]> =
                     p_f.iter().zip(&base_pos).map(|(a, b)| [a[0] - b[0], a[1] - b[1], a[2] - b[2]]).collect();
                 morph_frames.push(deltas);
@@ -1459,6 +1683,7 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
             material,
             morph_frames,
         });
+        mesh_scalars.push(extras_for_mesh);
     }
 
     // Build rigid / CAD bodies
@@ -1466,7 +1691,7 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
         for vis in &res.visuals {
             if let Visual::Body { id, comp, shape, dims, offset, color, name, surf, .. } = vis {
                 let Some(bid) = usize::try_from(*id).ok() else { continue };
-                let Some(&base_pose) = frames[base_fi].bodies.get(bid) else { continue };
+                let Some(&base_pose) = loaded_frames[0].bodies.get(bid) else { continue };
 
                 let (local_verts, indices) = match *shape {
                     0 => tessellate_box(*dims),
@@ -1489,9 +1714,9 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
                     local_verts.iter().map(|&v| transform_by_body(v, *offset, base_pose)).collect();
 
                 let mut morph_frames = Vec::new();
-                if frame_ids.len() >= 2 {
-                    for &fi in &frame_ids[1..] {
-                        let pose = frames[fi].bodies.get(bid).copied().unwrap_or(base_pose);
+                if loaded_frames.len() >= 2 {
+                    for slot in 1..loaded_frames.len() {
+                        let pose = loaded_frames[slot].bodies.get(bid).copied().unwrap_or(base_pose);
                         let deltas: Vec<[f32; 3]> = local_verts
                             .iter()
                             .zip(&base_pos)
@@ -1531,6 +1756,7 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
                     material,
                     morph_frames,
                 });
+                mesh_scalars.push(Vec::new());
             }
         }
     }
@@ -1540,13 +1766,33 @@ pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<
     }
 
     scene.warnings = mats.warnings;
-    Ok(scene)
+    Ok((scene, mesh_scalars))
+}
+
+/// Converts an OpenMultiPhysics [`CaseResult`] into a [`GlbScene`] (deformed FE meshes with
+/// vertex-colored scalar fields, rigid/CAD bodies, and optional morph-target animation).
+pub fn build_glb_scene_from_case(res: &CaseResult, opts: &GlbOptions) -> Result<GlbScene, String> {
+    build_glb_scene_from_case_ext(res, &GlbExtendedOptions::from(opts.clone()))
+}
+
+/// Converts a [`CaseResult`] into a [`GlbScene`] using [`GlbExtendedOptions`] (explicit
+/// `mode_index` and primary `scalar_field` selection).
+pub fn build_glb_scene_from_case_ext(res: &CaseResult, opts: &GlbExtendedOptions) -> Result<GlbScene, String> {
+    build_glb_scene_with_scalars(res, opts).map(|(scene, _)| scene)
 }
 
 /// Exports a [`CaseResult`] directly to binary glTF 2.0 (`.glb`) bytes.
 pub fn export_case_to_glb(res: &CaseResult, opts: &GlbOptions) -> Result<Vec<u8>, String> {
     let scene = build_glb_scene_from_case(res, opts)?;
     write_glb(&scene)
+}
+
+/// Exports a [`CaseResult`] to `.glb` bytes using [`GlbExtendedOptions`], supporting explicit
+/// `mode_index`, selectable primary `COLOR_0` scalar field, and multiple custom scalar vertex
+/// attributes (`_OMP_SCALAR_*`).
+pub fn export_case_to_glb_ext(res: &CaseResult, opts: &GlbExtendedOptions) -> Result<Vec<u8>, String> {
+    let (scene, mesh_scalars) = build_glb_scene_with_scalars(res, opts)?;
+    write_glb_with_scalars(&scene, &mesh_scalars)
 }
 
 /// Writes `bytes` to `<path>.partial` and renames it onto `path`, so a failed or interrupted write never leaves a half file under
@@ -1565,7 +1811,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Writes a `.glb` file for `res` to `path`, returning bytes written.
 pub fn export_glb_file(path: &Path, res: &CaseResult, opts: &GlbOptions) -> Result<usize, String> {
-    let bytes = export_case_to_glb(res, opts)?;
+    export_glb_file_ext(path, res, &GlbExtendedOptions::from(opts.clone()))
+}
+
+/// Writes a `.glb` file for `res` using [`GlbExtendedOptions`] (`mode_index`, selectable primary
+/// scalar field, and multiple attached custom scalar vertex attributes).
+pub fn export_glb_file_ext(path: &Path, res: &CaseResult, opts: &GlbExtendedOptions) -> Result<usize, String> {
+    let bytes = export_case_to_glb_ext(res, opts)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -2113,5 +2365,80 @@ mod tests {
         assert!(html.contains(&base64_encode(&glb)));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn glb_mode_index_and_multi_scalar_attributes() {
+        let mut res = crate::run::empty_result(&crate::model::Project::default(), 0);
+        res.visuals.push(Visual::Mesh {
+            comp: 1,
+            src: NodeSrc::Mp(0),
+            nodes: Arc::new(vec![0, 1, 2]),
+            tris: Arc::new(vec![[0, 1, 2]]),
+            tri_elem: Arc::new(vec![0]),
+            lines: Arc::new(vec![]),
+            color: [120, 140, 180],
+            name: "Part".into(),
+            stress: Some(0),
+            scalar: false,
+            efield: None,
+            line_radius: 0.0,
+        });
+        res.modes.push(crate::result::Mode {
+            freq: 15.0,
+            damping: 0.01,
+            eff_mass: [1.0, 0.0, 0.0],
+            frames: vec![
+                Snapshot {
+                    t: 0.0,
+                    mp: vec![vec![[0.0, 0.0, 0.0, 300.0], [1.0, 0.0, 0.0, 310.0], [0.0, 1.0, 0.0, 320.0]]],
+                    stress: vec![vec![1.0e6]],
+                    ..Default::default()
+                },
+                Snapshot {
+                    t: 0.5,
+                    mp: vec![vec![[0.0, 0.0, 0.0, 300.0], [1.0, 0.0, 0.1, 350.0], [0.0, 1.0, 0.0, 320.0]]],
+                    stress: vec![vec![2.0e6]],
+                    ..Default::default()
+                },
+            ],
+        });
+        res.modes.push(crate::result::Mode {
+            freq: 42.0,
+            damping: 0.02,
+            eff_mass: [0.0, 2.0, 0.0],
+            frames: vec![
+                Snapshot {
+                    t: 0.0,
+                    mp: vec![vec![[0.0, 0.0, 0.0, 300.0], [1.0, 0.0, 0.0, 310.0], [0.0, 1.0, 0.0, 320.0]]],
+                    stress: vec![vec![1.0e6]],
+                    ..Default::default()
+                },
+                Snapshot {
+                    t: 0.5,
+                    mp: vec![vec![[0.0, 0.0, 0.0, 300.0], [1.0, 0.0, 0.8, 400.0], [0.0, 1.0, 0.0, 320.0]]],
+                    stress: vec![vec![9.0e6]],
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let opts = GlbExtendedOptions {
+            base: GlbOptions::default(),
+            mode_index: Some(1),
+            scalar_field: GlbScalarField::Temperature,
+            extra_scalar_fields: vec![GlbScalarField::VonMisesStress, GlbScalarField::Displacement],
+            attach_all_scalars: false,
+        };
+        let glb = export_case_to_glb_ext(&res, &opts).unwrap();
+        let j = glb_json(&glb);
+        assert_eq!(j["scenes"][0]["extras"]["scalarLabel"], "Temperature [K]");
+        let attrs = &j["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attrs.get("_OMP_SCALAR_VON_MISES_STRESS_PA").is_some());
+        assert!(attrs.get("_OMP_SCALAR_DISPLACEMENT_M").is_some());
+        // Position max z on mode 1 frame 1 should be ~0.8 (not 0.1 from mode 0)
+        let pos_acc = attrs["POSITION"].as_u64().unwrap() as usize;
+        let max_z = j["accessors"][pos_acc]["max"][2].as_f64().unwrap();
+        assert!((max_z - 0.8).abs() < 1e-5, "mode 1 max_z = {max_z}");
     }
 }

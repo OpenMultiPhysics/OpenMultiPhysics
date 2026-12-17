@@ -55,7 +55,7 @@ use crate::model::{CaseParam, Project};
 use crate::opt::lbfgsb::{LbfgsbConfig, minimize_box};
 use crate::opt::local::nelder_mead_box;
 use crate::opt::schema::{DesignVar, GradMode, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
-use crate::run::{EvalMode, EvalRequest};
+use crate::run::{EvalMode, EvalOptions, EvalRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1065,7 +1065,13 @@ pub fn calibrate_problem(
 fn project_model(project: &Project, setup: &CalSetup, cancel: &AtomicBool, p: &[f64]) -> Result<ModelTrace, String> {
     let overrides: Vec<(String, f64)> =
         setup.params.iter().zip(p.iter()).map(|(cp, v)| (cp.name.clone(), *v)).collect();
-    let res = crate::run::run_eval_single(project, &EvalRequest { id: 0, overrides, mode: EvalMode::KpiOnly }, cancel);
+    let eval_opts = EvalOptions { selected_channels: None, compute_cad_kpis: false };
+    let res = crate::run::run_eval_single_with_options(
+        project,
+        &EvalRequest { id: 0, overrides, mode: EvalMode::KpiOnly },
+        &eval_opts,
+        cancel,
+    );
     if let Some(e) = &res.error {
         return Err(e.clone());
     }

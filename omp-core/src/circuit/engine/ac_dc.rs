@@ -40,6 +40,20 @@ impl Circuit {
                     *g_sw = 0.0;
                     *p_sw_prev = 0.0;
                 }
+                Kind::ConvHeat(ch) => {
+                    ch.g_loss = 0.0;
+                    ch.p_cond = 0.0;
+                    ch.p_sw = 0.0;
+                    ch.e_cond = 0.0;
+                    ch.e_sw_acc = 0.0;
+                    ch.p_cond_prev = 0.0;
+                    ch.p_sw_prev = 0.0;
+                }
+                Kind::PiezoPort(mp) => {
+                    mp.v_int = 0.0;
+                    mp.v_prev = 0.0;
+                    mp.v_bar_prev = mp.v_bar;
+                }
                 _ => {}
             }
         }
@@ -61,6 +75,7 @@ impl Circuit {
                 *duty = self.legs[*leg].duty;
             }
         }
+        self.sync_conv_temps();
         if self.opts.dc_init {
             self.dc_op()?;
         }
@@ -213,6 +228,12 @@ impl Circuit {
                         Kind::Batt(b) => {
                             b.i = -x[nn - 1 + br];
                             b.v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
+                        }
+                        Kind::P2dCell(c) => {
+                            c.set_dc_op(x[nn - 1 + br], Self::volt(&x, c.p) - Self::volt(&x, c.n));
+                        }
+                        Kind::FuelCell(fc) => {
+                            fc.set_dc_op(x[nn - 1 + br], Self::volt(&x, fc.p) - Self::volt(&x, fc.n));
                         }
                         Kind::Tec(m) => {
                             m.i = x[nn - 1 + br];
@@ -414,6 +435,7 @@ impl Circuit {
     /// When `opts.continuation == true`, falls back through Gmin stepping -> source stepping ->
     /// Pseudo-Transient Continuation (PTC, `C_ptc = 1e-11 F`) if direct Newton fails.
     pub fn dc_op(&mut self) -> Result<(), String> {
+        self.sync_conv_temps();
         self.refresh_duties(0.0);
         for (k, l) in self.legs.iter_mut().enumerate() {
             l.update(0.0);
@@ -607,6 +629,20 @@ impl Circuit {
                     *g_sw = 0.0;
                     *p_sw_prev = 0.0;
                 }
+                Kind::ConvHeat(ch) => {
+                    ch.g_loss = 0.0;
+                    ch.p_cond = 0.0;
+                    ch.p_sw = 0.0;
+                    ch.e_cond = 0.0;
+                    ch.e_sw_acc = 0.0;
+                    ch.p_cond_prev = 0.0;
+                    ch.p_sw_prev = 0.0;
+                }
+                Kind::PiezoPort(mp) => {
+                    mp.v_prev = Self::volt(&x, mp.p) - Self::volt(&x, mp.n);
+                    mp.v_int = 0.0;
+                    mp.v_bar_prev = mp.v_bar;
+                }
                 Kind::Batt(b) => {
                     b.i = -x[nn - 1 + br];
                     b.v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
@@ -617,6 +653,12 @@ impl Circuit {
                     }
                     let t = b.heat.as_ref().map(|h| h.t).unwrap_or(self.opts.t_amb) + 273.15;
                     b.p_heat = (b.r0 + b.rc.iter().map(|k| k.r).sum::<f64>()) * i * i - b.ns * i * t * b.dudt;
+                }
+                Kind::P2dCell(c) => {
+                    c.set_dc_op(x[nn - 1 + br], Self::volt(&x, c.p) - Self::volt(&x, c.n));
+                }
+                Kind::FuelCell(fc) => {
+                    fc.set_dc_op(x[nn - 1 + br], Self::volt(&x, fc.p) - Self::volt(&x, fc.n));
                 }
                 Kind::Tec(m) => {
                     m.i = x[nn - 1 + br];
@@ -683,7 +725,19 @@ impl Circuit {
                     let v = Self::volt(&x, *a) - Self::volt(&x, *b);
                     v * v / r.max(R_MIN)
                 }
-                Kind::Ind(l) if l.heat.is_some() => l.r[0] * x[nn - 1 + br] * x[nn - 1 + br],
+                Kind::C { heat: Some(_), .. } => 0.0,
+                Kind::Ind(l) if l.heat.is_some() => {
+                    let mut p_tot = 0.0;
+                    for w in 0..l.nw {
+                        let iw = x[nn - 1 + br + w];
+                        p_tot += l.r[w] * iw * iw;
+                    }
+                    if l.r_core > 0.0 {
+                        let v1 = Self::volt(&x, l.p[0]) - Self::volt(&x, l.n[0]);
+                        p_tot += v1 * v1 / l.r_core;
+                    }
+                    p_tot
+                }
                 Kind::Dcm(m) if m.heat.is_some() => m.ra * m.i * m.i,
                 // steady current: the polarization voltages are R_k·i, so the heat is (R0 + ΣR_k)·i², minus the reversible n_s·i·T·dU/dT
                 Kind::Batt(b) if b.heat.is_some() => {
@@ -704,6 +758,37 @@ impl Circuit {
             };
             if let Some(h) = heat_mut(&mut e.kind) {
                 h.p = p;
+            }
+        }
+        // Populate DC operating-point heat on converter thermal hubs from bridge switches / avg legs.
+        for ei in 0..self.elems.len() {
+            let p_dc = match &self.elems[ei].kind {
+                Kind::ConvHeat(ch) if !ch.sw_idx.is_empty() => ch
+                    .sw_idx
+                    .iter()
+                    .filter_map(|&si| if let Kind::Sw(s) = &self.elems[si].kind { Some(s.p_cond) } else { None })
+                    .sum(),
+                Kind::ConvHeat(ch) if !ch.avg_idx.is_empty() => ch
+                    .avg_idx
+                    .iter()
+                    .filter_map(|&ai| {
+                        let br_a = self.elems[ai].br;
+                        if let Kind::AvgLeg { r_on, .. } = &self.elems[ai].kind {
+                            let i_out = -x[nn - 1 + br_a];
+                            Some(*r_on * i_out * i_out)
+                        } else {
+                            None
+                        }
+                    })
+                    .sum(),
+                _ => continue,
+            };
+            if let Kind::ConvHeat(ch) = &mut self.elems[ei].kind {
+                ch.heat.p = p_dc;
+                if !ch.avg_idx.is_empty() {
+                    ch.p_cond = p_dc;
+                    ch.p_cond_prev = p_dc;
+                }
             }
         }
         self.collect();
@@ -754,8 +839,18 @@ impl Circuit {
             let b = nn - 1 + e.br;
             match &e.kind {
                 Kind::R { a: p, b: q, r, .. } => admit(*p, *q, cm(1.0 / r.max(R_MIN), 0.0), &mut add),
-                Kind::C { a: p, b: q, c, .. } => admit(*p, *q, cm(0.0, w * c), &mut add),
+                Kind::C { a: p, b: q, c, esr, .. } => {
+                    let y = if *esr > 0.0 {
+                        cm(0.0, w * c) / cm(1.0, w * c * esr)
+                    } else {
+                        cm(0.0, w * c)
+                    };
+                    admit(*p, *q, y, &mut add);
+                }
                 Kind::Ind(l) => {
+                    if l.r_core > 0.0 {
+                        admit(l.p[0], l.n[0], cm(1.0 / l.r_core, 0.0), &mut add);
+                    }
                     for k in 0..l.nw {
                         add(rw(l.p[k]), Some(b + k), cm(1.0, 0.0));
                         add(rw(l.n[k]), Some(b + k), cm(-1.0, 0.0));
@@ -838,13 +933,16 @@ impl Circuit {
                     admit(*p, *q, cm(g + GMIN, 0.0), &mut add);
                 }
                 Kind::Sw(s) => admit(s.d, s.s, cm(s.ac_conductance(), 0.0), &mut add),
-                Kind::AvgLeg { dcp, dcn, out, duty, .. } => {
+                Kind::AvgLeg { dcp, dcn, out, duty, r_on, .. } => {
                     add(rw(*dcp), Some(b), cm(-duty, 0.0));
                     add(rw(*dcn), Some(b), cm(-(1.0 - duty), 0.0));
                     add(rw(*out), Some(b), cm(1.0, 0.0));
                     add(Some(b), rw(*out), cm(1.0, 0.0));
                     add(Some(b), rw(*dcp), cm(-duty, 0.0));
                     add(Some(b), rw(*dcn), cm(-(1.0 - duty), 0.0));
+                    if *r_on > 0.0 {
+                        add(Some(b), Some(b), cm(-r_on, 0.0));
+                    }
                 }
                 Kind::Dcm(m) => {
                     add(rw(m.p), Some(b), cm(1.0, 0.0));
@@ -853,7 +951,14 @@ impl Circuit {
                     add(Some(b), rw(m.n), cm(-1.0, 0.0));
                     let mut z = cm(m.ra.max(R_MIN), w * m.la);
                     if m.linear && w > 0.0 {
-                        z += cm(m.k * m.k, 0.0) / cm(m.mech.b, w * m.mech.j - m.mech.k_s / w);
+                        let mut zm = cm(m.mech.b, w * m.mech.j - m.mech.k_s / w);
+                        if m.piston_r > 0.0 && m.rho_air > 0.0 && m.c_air > 0.0 {
+                            let ka = w * m.piston_r / m.c_air;
+                            let (r1, x1) = crate::acoustics1d::special::piston_impedance(2.0 * ka);
+                            let s_rad = std::f64::consts::PI * m.piston_r * m.piston_r;
+                            zm += cm(r1, x1) * (m.rho_air * m.c_air * s_rad);
+                        }
+                        z += cm(m.k * m.k, 0.0) / zm;
                     }
                     add(Some(b), Some(b), -z);
                 }
@@ -867,6 +972,20 @@ impl Circuit {
                     add(Some(b), rw(bt.p), cm(1.0, 0.0));
                     add(Some(b), rw(bt.n), cm(-1.0, 0.0));
                     add(Some(b), Some(b), -z);
+                }
+                Kind::P2dCell(c) => {
+                    add(rw(c.p), Some(b), cm(1.0, 0.0));
+                    add(rw(c.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(c.p), cm(1.0, 0.0));
+                    add(Some(b), rw(c.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), cm(-c.r_eff.max(R_MIN), 0.0));
+                }
+                Kind::FuelCell(fc) => {
+                    add(rw(fc.p), Some(b), cm(1.0, 0.0));
+                    add(rw(fc.n), Some(b), cm(-1.0, 0.0));
+                    add(Some(b), rw(fc.p), cm(1.0, 0.0));
+                    add(Some(b), rw(fc.n), cm(-1.0, 0.0));
+                    add(Some(b), Some(b), cm(-fc.r_tan.max(R_MIN), 0.0));
                 }
                 Kind::Pv(c) => admit(c.p, c.n, cm((-c.g_op).max(0.0), 0.0), &mut add),
                 Kind::Tec(m) => {
@@ -1078,8 +1197,14 @@ impl Circuit {
                         }
                     }
                 }
-                // three-phase machines are not part of the small-signal model (open terminals)
-                Kind::Pmsm(_) | Kind::Im(_) | Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => {}
+                // three-phase machines and thermal/mechanical coupling stubs are open in AC small-signal
+                Kind::Pmsm(_)
+                | Kind::Im(_)
+                | Kind::Voltmeter(_)
+                | Kind::Zprobe { .. }
+                | Kind::LossSum { .. }
+                | Kind::ConvHeat(_)
+                | Kind::PiezoPort(_) => {}
             }
         }
         if let Some((p, q)) = inject {
@@ -1362,6 +1487,14 @@ impl Circuit {
             Kind::Batt(b) => {
                 out("current", "A", -xs[br]);
                 out("voltage", "V", v(b.p) - v(b.n));
+            }
+            Kind::P2dCell(c) => {
+                out("current", "A", -xs[br]);
+                out("voltage", "V", v(c.p) - v(c.n));
+            }
+            Kind::FuelCell(fc) => {
+                out("current", "A", if fc.solver.is_electrolyzer() { xs[br] } else { -xs[br] });
+                out("voltage", "V", v(fc.p) - v(fc.n));
             }
             Kind::Tec(m) => {
                 out("current", "A", xs[br]);

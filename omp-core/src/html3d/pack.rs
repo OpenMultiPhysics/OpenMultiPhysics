@@ -2256,6 +2256,7 @@ fn build_timeline(
                 ("sweep", vals, unit, lbl)
             }
             StudyKind::Transient => ("time", vals, "s".into(), "Time".into()),
+            StudyKind::RandomVibration => ("envelope", vals, "σ".into(), "PSD Envelope".into()),
         };
     }
     if let Some(cfd) = &res.cfd

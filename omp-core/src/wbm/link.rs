@@ -20,7 +20,7 @@ use crate::exec::{STOPPED, run_with_budget, thread_budget};
 use crate::math::qrot;
 use crate::model::{FnSpec, Project, Value};
 use crate::params::P;
-use crate::result::ChannelMeta;
+use crate::result::{ChannelMeta, Curve, CurveDomain};
 use num_complex::Complex64 as C64;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -595,6 +595,11 @@ impl FieldEval {
         self.0.is_some()
     }
 
+    /// Accesses the stored in-memory WBM solutions (aligned with `FieldResult::freqs`).
+    pub fn solutions(&self) -> Option<&[wbm::solver::Solution]> {
+        self.0.as_deref().map(Vec::as_slice)
+    }
+
     /// Field values (Re, Im) at `pts` for frequency index `k`; NaN outside the fluid or at
     /// singular points of the wave functions.
     pub fn eval(&self, k: usize, pts: &[[f64; 3]]) -> Vec<[f32; 2]> {
@@ -608,6 +613,48 @@ impl FieldEval {
             points: vec![],
         };
         field_values(sol, &g)
+    }
+}
+
+/// Evaluates the far-field azimuthal directivity pattern (`SPL` at 1 m reference distance [dB re 20 µPa]
+/// versus angle $\theta \in [0^\circ, 360^\circ]$ in the horizontal XY plane) of one exterior WBM solution.
+/// Returns `None` for interior/bounded problems without an exterior far-field expansion.
+pub fn directivity_curve(sol: &wbm::solver::Solution, comp: &str, freq_hz: f64, n_angles: usize) -> Option<Curve> {
+    let n = n_angles.max(8);
+    let mut angles = Vec::with_capacity(n + 1);
+    let mut spl_db = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let deg = 360.0 * (i as f64) / (n as f64);
+        let rad = deg.to_radians();
+        let f = sol.far_field(wbm::geom::V3::new(rad.cos(), rad.sin(), 0.0))?;
+        angles.push(deg);
+        spl_db.push(wbm::solver::spl(f));
+    }
+    Some(Curve {
+        comp: comp.to_string(),
+        name: format!("directivity pattern ({} Hz)", crate::model::fmt_num(freq_hz)),
+        x_name: "angle".into(),
+        x_unit: "deg".into(),
+        unit: "dB".into(),
+        x: angles,
+        y: spl_db,
+        log_x: false,
+        log_y: false,
+        domain: CurveDomain::Other,
+    })
+}
+
+impl FieldResult {
+    /// Computes far-field directivity curves (`SPL` [dB] vs angle [deg] at 1 m) for every frequency
+    /// whose in-memory WBM solution has an exterior far-field expansion.
+    pub fn directivity_curves(&self) -> Vec<Curve> {
+        let Some(sols) = self.eval.solutions() else {
+            return Vec::new();
+        };
+        sols.iter()
+            .zip(&self.freqs)
+            .filter_map(|(sol, &f)| directivity_curve(sol, &self.comp, f, 72))
+            .collect()
     }
 }
 
@@ -997,12 +1044,13 @@ fn est_solve_bytes(prep: &wbm::model::Prepared, f_max: f64, n_trunc: f64) -> (us
     let n_wb = wbm::solver::build_sets(prep, k, &wbm::solver::Settings::new(f_max.max(1e-3), n_trunc))
         .map(|sets| sets.iter().map(|w| w.len()).sum())
         .unwrap_or(0);
-    let wb_bytes = 4.0 * 16.0 * (n_wb as f64).powi(2);
+    // Streamed face assembly + in-place equilibration keep dense WB working memory ~3 * n_wb^2 * 16 B.
+    let wb_bytes = 3.0 * 16.0 * (n_wb as f64).powi(2);
     if let Some(mesh) = &prep.fe {
         let nfe = mesh.nodes.len();
         let m = n_wb + 1;
-        // Dense RHS/solution block (nfe * m * 16 B) + triplet buffer + CSC storage
-        let rhs_bytes = (nfe as f64) * (m as f64) * 16.0;
+        // Bounded column-batched RHS buffers (<= 64 MiB combined) + triplet buffer + CSC storage.
+        let rhs_bytes = wbm::solver::fe_rhs_working_bytes(nfe, m) as f64;
         let trip_bytes = (mesh.elems.len() as f64) * 64.0 * 32.0;
         let csc_bytes = (nfe as f64) * 26.0 * 24.0;
         // 3D sparse factorization fill-in scales ~O(N^(4/3)); faer LU needs roughly 2x symmetric LDL^T.
@@ -1014,6 +1062,13 @@ fn est_solve_bytes(prep: &wbm::model::Prepared, f_max: f64, n_trunc: f64) -> (us
         (nfe, n_wb, wb_bytes + rhs_bytes + trip_bytes + csc_bytes + fill_bytes)
     } else {
         (0, n_wb, wb_bytes)
+    }
+}
+
+fn fmt_wbm_rss() -> String {
+    match wbm::sparse::process_footprint_bytes() {
+        Some(b) => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        None => "n/a".into(),
     }
 }
 
@@ -1038,9 +1093,10 @@ fn solve_freqs(
         return Err(STOPPED.to_string());
     }
 
+    let timing = std::env::var("WBM_TIMING").is_ok();
     let prep0 = prep_at(0);
     let f_max = fs.iter().copied().fold(0.0_f64, f64::max);
-    let (nfe, _n_wb, est_bytes) = est_solve_bytes(&prep0, f_max, n_trunc);
+    let (nfe, n_wb, est_bytes) = est_solve_bytes(&prep0, f_max, n_trunc);
     let host = crate::preflight::host_capabilities();
     let max_env_gb = std::env::var("OMP_WBM_MAX_GB").ok().and_then(|v| v.parse::<f64>().ok());
     let hard_limit_bytes = if let Some(gb) = max_env_gb {
@@ -1075,6 +1131,16 @@ fn solve_freqs(
         cpu_budget.min(ram_chunk).max(1)
     };
     chunk = chunk.min(fs.len()).max(1);
+    if timing {
+        eprintln!(
+            "wbm sweep start: nf = {}, nfe = {nfe}, n_wb = {n_wb}, est = {:.1} MB, avail = {:.1} MB, chunk = {chunk}, rhs_batch = {} cols, rss = {}",
+            fs.len(),
+            est_bytes / (1024.0 * 1024.0),
+            avail_bytes / (1024.0 * 1024.0),
+            wbm::solver::fe_rhs_batch_cols(nfe, n_wb + 1),
+            fmt_wbm_rss()
+        );
+    }
 
     let one = |i: usize| -> Result<(Vec<f64>, f64, Option<(Vec<[f32; 2]>, wbm::solver::Solution)>), String> {
         if cancel.load(Ordering::Relaxed) {
@@ -1142,10 +1208,22 @@ fn solve_freqs(
                 Err(e) => err = err.or(Some(e)),
             }
         }
+        if timing {
+            eprintln!("wbm sweep chunk [{c0}..{c1}/{}] done (rss = {})", fs.len(), fmt_wbm_rss());
+        }
         if err.is_some() {
             break;
         }
         progress(c1 as f32 / fs.len() as f32);
+    }
+    // Release cached FE symbolic factorizations immediately once the sweep finishes so retained
+    // FieldEval solutions hold only geometry/coefficients/FE nodal pressures for plots & slices.
+    prep0.fe_cache.clear();
+    for sol in &out.sols {
+        sol.prep.fe_cache.clear();
+    }
+    if timing {
+        eprintln!("wbm sweep done (fe_cache cleared, rss = {})", fmt_wbm_rss());
     }
     match err {
         Some(e) => Err(e),
@@ -1156,6 +1234,28 @@ fn solve_freqs(
 /// Solves the model over the sweep: `models` holds one model for every frequency, or a single
 /// model used at all of them (constant excitations). With `store`, the pressure field is kept at
 /// every frequency (cut planes of `res` points per side).
+/// Reference baffle-plane radiation power $\frac{1}{2}\rho c \int_{\Gamma_v} |\tilde{v}_n|^2\,dS$ [W]
+/// over all vibrating (`Bc::Velocity`) faces of a prepared WBM model (complex peak amplitude convention),
+/// used to compute radiation efficiency $\sigma_{\text{rad}} = W_{\text{rad}} / (\rho c S \langle v_n^2 \rangle)$.
+fn velocity_ref_power(prep: &wbm::model::Prepared) -> Option<f64> {
+    let rho_c = prep.model.fluid.rho * prep.model.fluid.c;
+    if !(rho_c > 0.0 && rho_c.is_finite()) {
+        return None;
+    }
+    let mut vn2_s = 0.0;
+    for face in &prep.faces {
+        if let Bc::Velocity { vn } = face.bc {
+            let vn2 = vn.norm_sqr();
+            if vn2 > 0.0 {
+                let area: f64 = face.geom.quadrature(0.0, 2.0).iter().map(|qp| qp.w).sum();
+                vn2_s += vn2 * area;
+            }
+        }
+    }
+    let pref = 0.5 * rho_c * vn2_s;
+    (pref > 1e-30).then_some(pref)
+}
+
 fn sweep(
     models: &[Model],
     fs: &[f64],
@@ -1203,6 +1303,17 @@ fn sweep(
             .iter()
             .map(|w| if w.is_finite() { 10.0 * (w.max(1e-30) / 1e-12).log10() } else { f64::NAN })
             .collect();
+        let sigma: Vec<f64> = power
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| {
+                let prep = &preps[if preps.len() == fs.len() { i } else { 0 }];
+                match velocity_ref_power(prep) {
+                    Some(pref) if w.is_finite() => w / pref,
+                    _ => f64::NAN,
+                }
+            })
+            .collect();
         out.push(Spectrum {
             comp: comp.into(),
             name: "radiated power".into(),
@@ -1217,6 +1328,15 @@ fn sweep(
             freq: fs.to_vec(),
             data: lw,
         });
+        if sigma.iter().any(|s| s.is_finite()) {
+            out.push(Spectrum {
+                comp: comp.into(),
+                name: "radiation efficiency".into(),
+                unit: "-".into(),
+                freq: fs.to_vec(),
+                data: sigma,
+            });
+        }
     }
     Ok(out)
 }
@@ -1530,14 +1650,14 @@ impl<'t> RotorChain<'t> {
     }
 }
 
-/// Surface of a body split into patches: (OBJ text, patch centroids, outward normals) in world coordinates.
+/// Surface of a body split into patches: (OBJ text, patch centroids, outward normals, patch areas [m²]) in world coordinates.
 fn body_surface(
     shape: u8,
     dims: [f64; 3],
     pos: [f64; 3],
     quat: [f64; 4],
     k: usize,
-) -> (String, Vec<[f64; 3]>, Vec<[f64; 3]>) {
+) -> (String, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<f64>) {
     let rot = |v: [f64; 3]| qrot(quat, v);
     let w = |v: [f64; 3]| {
         let r = rot(v);
@@ -1547,6 +1667,7 @@ fn body_surface(
     let mut nv = 0usize;
     let mut cents = vec![];
     let mut normals = vec![];
+    let mut areas = vec![];
     let mut quad = |obj: &mut String, nv: &mut usize, name: &str, q: [[f64; 3]; 4], n: [f64; 3]| {
         // one closed shell ("o", for the inside test); each quad is a patch ("g")
         if obj.is_empty() {
@@ -1554,8 +1675,10 @@ fn body_surface(
         }
         obj.push_str(&format!("g {name}\n"));
         let mut c = [0.0; 3];
-        for p in q {
-            let x = w(p);
+        let mut wx = [[0.0; 3]; 4];
+        for (idx, p) in q.iter().enumerate() {
+            let x = w(*p);
+            wx[idx] = x;
             obj.push_str(&format!("v {} {} {}\n", x[0], x[1], x[2]));
             for i in 0..3 {
                 c[i] += x[i] * 0.25;
@@ -1565,6 +1688,7 @@ fn body_surface(
         *nv += 4;
         cents.push(c);
         normals.push(rot(n));
+        areas.push(tri_area(wx[0], wx[1], wx[2]) + tri_area(wx[0], wx[2], wx[3]));
     };
     let k = k.max(1);
     match shape {
@@ -1667,7 +1791,7 @@ fn body_surface(
             }
         }
     }
-    (obj, cents, normals)
+    (obj, cents, normals, areas)
 }
 
 /// Runs the analysis of component `comp_id`.
@@ -2019,8 +2143,9 @@ pub fn run_with_options(
             let fluid = Fluid { c: c_snd, rho: rho_f, eta: 0.0 };
             let k = (p.num("patches")? as usize).clamp(1, 8);
             // radiating surface: OBJ with one object per patch, per-frequency patch normal
-            // velocities, center and half extent, frequencies, surface velocity spectrum
-            let (obj, names, center, ext, fs, vns, vel, label) = match rad {
+            // velocities, center and half extent, frequencies, surface velocity spectrum,
+            // and per-frequency integral int_S |v_n|^2 dS [m^4/s^2] (peak amplitude) for sigma_rad.
+            let (obj, names, center, ext, fs, vns, vel, vn2_int, label) = match rad {
                 Radiator::None => return Err("connect the 'body' interface to a rigid body or an FE Solid Part".into()),
                 Radiator::Rigid { shape, dims, pos, quat, hist, harmonic } => {
                     // complex velocity amplitudes [V; Ω] per frequency
@@ -2042,34 +2167,39 @@ pub fn run_with_options(
                         }
                         (None, None) => return Err("radiation needs a transient or a frequency-domain study".into()),
                     };
-                    let (obj, cents, normals) = body_surface(shape, dims, pos, quat, k);
+                    let (obj, cents, normals, pareas) = body_surface(shape, dims, pos, quat, k);
                     let names: Vec<String> =
                         obj.lines().filter(|l| l.starts_with("g ")).map(|l| l[2..].to_string()).collect();
                     // half extents of the world-space bounding box about the body center (orientation included)
                     let ext = obj_half_extent(&obj, pos);
                     let mut vns: Vec<Vec<(C64, [C64; 3])>> = vec![];
                     let mut vel = vec![];
+                    let mut vn2_int = vec![];
                     for a in &amps {
                         vel.push((a[0].norm_sqr() + a[1].norm_sqr() + a[2].norm_sqr()).sqrt());
-                        vns.push(
-                            cents
-                                .iter()
-                                .zip(&normals)
-                                .map(|(cc, n)| {
-                                    let r = [cc[0] - pos[0], cc[1] - pos[1], cc[2] - pos[2]];
-                                    // v_n = (V + Ω × r) · n
-                                    let wxr = [
-                                        a[4] * r[2] - a[5] * r[1],
-                                        a[5] * r[0] - a[3] * r[2],
-                                        a[3] * r[1] - a[4] * r[0],
-                                    ];
-                                    let v = [a[0] + wxr[0], a[1] + wxr[1], a[2] + wxr[2]];
-                                    (v[0] * n[0] + v[1] * n[1] + v[2] * n[2], v)
-                                })
-                                .collect(),
-                        );
+                        let mut ms = 0.0;
+                        let pv: Vec<(C64, [C64; 3])> = cents
+                            .iter()
+                            .zip(&normals)
+                            .zip(&pareas)
+                            .map(|((cc, n), &ar)| {
+                                let r = [cc[0] - pos[0], cc[1] - pos[1], cc[2] - pos[2]];
+                                // v_n = (V + Ω × r) · n
+                                let wxr = [
+                                    a[4] * r[2] - a[5] * r[1],
+                                    a[5] * r[0] - a[3] * r[2],
+                                    a[3] * r[1] - a[4] * r[0],
+                                ];
+                                let v = [a[0] + wxr[0], a[1] + wxr[1], a[2] + wxr[2]];
+                                let vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+                                ms += vn.norm_sqr() * ar;
+                                (vn, v)
+                            })
+                            .collect();
+                        vn2_int.push(ms);
+                        vns.push(pv);
                     }
-                    (obj, names, pos, ext, fs, vns, vel, "body velocity amplitude |V|")
+                    (obj, names, pos, ext, fs, vns, vel, vn2_int, "body velocity amplitude |V|")
                 }
                 Radiator::Flexible(fx) => {
                     if fx.tris.is_empty() {
@@ -2096,6 +2226,7 @@ pub fn run_with_options(
                     let total: f64 = parea.iter().sum();
                     let mut vns: Vec<Vec<(C64, [C64; 3])>> = vec![];
                     let mut vel = vec![];
+                    let mut vn2_int = vec![];
                     for v in &fx.vel {
                         let mut acc = vec![C64::new(0.0, 0.0); np];
                         let mut accv = vec![[C64::new(0.0, 0.0); 3]; np];
@@ -2116,6 +2247,7 @@ pub fn run_with_options(
                             ms += vn.norm_sqr() * ar;
                         }
                         vel.push((ms / total.max(1e-300)).sqrt());
+                        vn2_int.push(ms);
                         vns.push(
                             (0..np)
                                 .map(|q| {
@@ -2125,7 +2257,7 @@ pub fn run_with_options(
                                 .collect(),
                         );
                     }
-                    (obj, names, center, ext, fx.freqs.clone(), vns, vel, "surface normal velocity amplitude (RMS)")
+                    (obj, names, center, ext, fx.freqs.clone(), vns, vel, vn2_int, "surface normal velocity amplitude (RMS)")
                 }
             };
             let core = [ext[0] * 1.3 + 2.0 * hh, ext[1] * 1.3 + 2.0 * hh, ext[2] * 1.3 + 2.0 * hh];
@@ -2201,8 +2333,20 @@ pub fn run_with_options(
                 .iter()
                 .map(|w| if w.is_finite() { 10.0 * (w.max(1e-30) / 1e-12).log10() } else { f64::NAN })
                 .collect();
+            // Radiation efficiency sigma_rad = W_rad / (rho * c * S * <v_n^2>), with <v_n^2> = 0.5 * |v_n_peak|^2.
+            let sigma: Vec<f64> = power
+                .iter()
+                .zip(&vn2_int)
+                .map(|(&w, &ms)| {
+                    let denom = 0.5 * rho_f * c_snd * ms;
+                    if w.is_finite() && denom > 1e-30 { w / denom } else { f64::NAN }
+                })
+                .collect();
             out.push(spec(&c.name, "radiated power".into(), "W", fs.clone(), power));
-            out.push(spec(&c.name, "sound power level".into(), "dB", fs, lw));
+            out.push(spec(&c.name, "sound power level".into(), "dB", fs.clone(), lw));
+            if sigma.iter().any(|s| s.is_finite()) {
+                out.push(spec(&c.name, "radiation efficiency".into(), "-", fs, sigma));
+            }
             Ok((out, field))
         }
     }

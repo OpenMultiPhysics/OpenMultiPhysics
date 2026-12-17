@@ -88,6 +88,24 @@ pub struct SelCache {
     results: KeyedOnce<Arc<Picked>>,
 }
 
+impl SelCache {
+    /// Approximate heap footprint [bytes] of the cached surface graph (if built).
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        if let Some(g) = self.graph.get() {
+            bytes += std::mem::size_of::<SurfaceGraph>();
+            bytes += g.corners.capacity() * std::mem::size_of::<Vec<u32>>();
+            bytes += g.corners.iter().map(|c| c.capacity() * std::mem::size_of::<u32>()).sum::<usize>();
+            bytes += g.normal.capacity() * std::mem::size_of::<V3>();
+            bytes += g.nbr.capacity() * std::mem::size_of::<Vec<u32>>();
+            bytes += g.nbr.iter().map(|n| n.capacity() * std::mem::size_of::<u32>()).sum::<usize>();
+            bytes += g.edges.capacity() * std::mem::size_of::<([u32; 2], Vec<u32>)>();
+            bytes += g.edges.iter().map(|(_, v)| v.capacity() * std::mem::size_of::<u32>()).sum::<usize>();
+        }
+        bytes
+    }
+}
+
 impl Clone for SelCache {
     fn clone(&self) -> Self {
         SelCache::default()

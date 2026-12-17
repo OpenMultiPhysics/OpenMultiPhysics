@@ -57,6 +57,13 @@ pub fn is_sph(kind: &str) -> bool {
     matches!(kind, "sph_domain" | "sph_liquid" | "sph_body" | "sph_inlet" | "sph_probe")
 }
 
+/// Whether the `liquid` hydraulic network interface of `sph_inlet` `id` is wired.
+pub fn inlet_liquid_wired(p: &crate::model::Project, id: u32) -> bool {
+    p.connections
+        .iter()
+        .any(|k| (k.a.comp == id && k.a.interface == "liquid") || (k.b.comp == id && k.b.interface == "liquid"))
+}
+
 /// Resolve domain baseline particle spacing `Δx` [m] from the domain detail preset or custom input.
 pub fn resolve_dx(detail: &str, dim3: bool, size: [f64; 3], particles_across: i64, explicit_dx: f64) -> f64 {
     let l_max =
@@ -388,6 +395,8 @@ crate::define_params! {
             .help("Time-varying discharge speed u(t) [m/s] along the inflow direction (also controllable live during simulation)."),
         temp("T"): func("Inflow temperature T(t)", "Thermal", "t [s]", "T [K]", FnSpec::Const { v: 293.15 })
             .help("Temperature T(t) [K] of newly emitted fluid particles when thermal transport is enabled on the domain."),
+        p_amb: num("Ambient pressure (liquid interface)", "Flow", "Pa", 101_325.0)
+            .help("Reference ambient pressure [Pa abs] added to sampled local SPH gauge pressure when feeding back-pressure to a wired 'liquid' hydraulic network interface."),
         t_start: num("Start time", "Schedule", "s", 0.0)
             .help("Simulation time t_start [s] when particle emission begins."),
         t_end: num("End time", "Schedule", "s", 10.0)
@@ -430,7 +439,7 @@ pub fn defs() -> Vec<CompDef> {
             icon: "sph_liquid",
             chrono: "Initial SPH fluid particle volume",
             description: "Seeds initial SPH liquid particles inside a box, sphere/circle, cylinder, or Geometry Asset with independent per-region detail and lattice packing.",
-            interfaces: vec![fluid_if("domain", Side::Top)],
+            interfaces: vec![fluid_if("domain", Side::Top), interface("liquid", Domain::Liquid, false, Side::Left)],
             params: SphLiquidParams::param_defs(),
         },
         CompDef {
@@ -458,7 +467,7 @@ pub fn defs() -> Vec<CompDef> {
             icon: "sph_inlet",
             chrono: "Continuous SPH nozzle / inflow emitter",
             description: "Continuously emits SPH liquid particles from a rectangle or circle nozzle at prescribed speed u(t) and temperature T(t) with independent nozzle particle detail.",
-            interfaces: vec![fluid_if("domain", Side::Top)],
+            interfaces: vec![fluid_if("domain", Side::Top), interface("liquid", Domain::Liquid, false, Side::Left)],
             params: SphInletParams::param_defs(),
         },
         CompDef {
@@ -470,7 +479,7 @@ pub fn defs() -> Vec<CompDef> {
             icon: "sph_probe",
             chrono: "Shepard-interpolated SPH point sensor",
             description: "Samples velocity, speed, pressure, temperature, density, and fill fraction φ at a fixed spatial location using Shepard-normalized SPH kernel interpolation.",
-            interfaces: vec![fluid_if("domain", Side::Top)],
+            interfaces: vec![fluid_if("domain", Side::Top), interface("liquid", Domain::Liquid, false, Side::Left)],
             params: SphProbeParams::param_defs(),
         },
     ]

@@ -18,6 +18,7 @@
 use std::any::Any;
 use std::fmt;
 
+use crate::aero::AeroRt;
 use crate::assemble::{EvalCache, MultiRateState, SolverConvSnap};
 use crate::cfd::link::CfdRt;
 use crate::chrono::Sim;
@@ -64,11 +65,12 @@ pub enum DomainId {
     Hydroelastic = 14,
     Hydro = 15,
     Sensors = 16,
+    Aero = 17,
 }
 
 impl DomainId {
     /// Total number of registered domain slots.
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 18;
 
     /// Canonical dense array of all domain IDs, ordered by discriminant `0..COUNT`.
     pub const ALL: [DomainId; Self::COUNT] = [
@@ -89,6 +91,7 @@ impl DomainId {
         Self::Hydroelastic,
         Self::Hydro,
         Self::Sensors,
+        Self::Aero,
     ];
 
     /// Stable lowercase domain identifier used in diagnostics and schedule checks.
@@ -111,6 +114,7 @@ impl DomainId {
             Self::Hydroelastic => "hydroelastic",
             Self::Hydro => "hydro",
             Self::Sensors => "sensors",
+            Self::Aero => "aero",
         }
     }
 }
@@ -229,11 +233,18 @@ pub const DEFAULT_COSIM_SCHEDULE: CosimSchedule = CosimSchedule {
         DomainId::Cfd, // k > 0 cloud drag refresh
         DomainId::Tendon,
         DomainId::Hydroelastic,
+        DomainId::Aero,
         DomainId::Hydro, // if present, executes tdpf_step instead of sim.step
     ],
-    chrono_macro_post_order: &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd],
-    cfd_coupled_pre_order: &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd],
-    cfd_coupled_post_order: &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd],
+    chrono_macro_post_order: &[
+        DomainId::Sensors,
+        DomainId::Tendon,
+        DomainId::Hydroelastic,
+        DomainId::Vbd,
+        DomainId::Aero,
+    ],
+    cfd_coupled_pre_order: &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd, DomainId::Aero],
+    cfd_coupled_post_order: &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd, DomainId::Aero],
     wave_b_join_order: &[
         StageAction {
             stage: StageId::WaveBJoinAndBarrier,
@@ -277,7 +288,7 @@ pub const DEFAULT_COSIM_SCHEDULE: CosimSchedule = CosimSchedule {
     snapshot_contacts_order: &[DomainId::Hydroelastic],
     snapshot_particle_order: &[DomainId::Mpm],
     snapshot_scalars_order: &[DomainId::Valvetrain],
-    reset_in_place_order: &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Control],
+    reset_in_place_order: &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Aero, DomainId::Control],
 };
 
 /// Shared per-step diagnostics and cross-domain latches carried through `Built::step_inner`.
@@ -1203,6 +1214,57 @@ impl DomainRuntime for HydroRt {
     }
 }
 
+impl DomainTyped for AeroRt {
+    const DOMAIN_ID: DomainId = DomainId::Aero;
+}
+
+impl DomainRuntime for AeroRt {
+    fn id(&self) -> DomainId {
+        DomainId::Aero
+    }
+
+    fn name(&self) -> &'static str {
+        DomainId::Aero.name()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn applies_external_mech_load(&self) -> bool {
+        true
+    }
+
+    fn on_mech_substep_pre(&mut self, sim: &mut Sim, _sub_idx: usize, h: f64) -> Result<(), String> {
+        self.pre_step(sim, h)
+    }
+
+    fn on_mech_macro_post(&mut self, sim: &mut Sim) -> Result<(), String> {
+        self.post_step(sim)
+    }
+
+    fn on_cfd_coupled_pre(&mut self, sim: &mut Sim, macro_dt: f64) -> Result<(), String> {
+        self.pre_step(sim, macro_dt)
+    }
+
+    fn reset_capability(&self) -> ResetCapability {
+        ResetCapability::InPlaceMutate
+    }
+
+    fn reset_in_place(&mut self, _sim: &mut Sim) -> Result<(), String> {
+        self.reset_state();
+        Ok(())
+    }
+}
+
 // =============================================================================
 // Phases 2-5: Remaining 12 Co-Simulated Domain `DomainRuntime` Implementations
 // =============================================================================
@@ -1571,7 +1633,7 @@ mod tests {
 
     #[test]
     fn domain_id_count_and_dense_discriminants() {
-        assert_eq!(DomainId::COUNT, 17);
+        assert_eq!(DomainId::COUNT, 18);
         assert_eq!(DomainId::ALL.len(), DomainId::COUNT);
         let mut seen = HashSet::new();
         for (idx, &id) in DomainId::ALL.iter().enumerate() {
@@ -1603,6 +1665,7 @@ mod tests {
         assert_send::<SensorRt>();
         assert_send::<VbdRt>();
         assert_send::<HydroRt>();
+        assert_send::<AeroRt>();
     }
 
     #[test]
@@ -1688,14 +1751,20 @@ mod tests {
         assert_eq!(s.chrono_macro_pre_order, &[DomainId::Vbd]);
         assert_eq!(
             s.chrono_substep_pre_order,
-            &[DomainId::Cfd, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Hydro,]
+            &[DomainId::Cfd, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Aero, DomainId::Hydro,]
         );
         assert_eq!(
             s.chrono_macro_post_order,
-            &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd,]
+            &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd, DomainId::Aero,]
         );
-        assert_eq!(s.cfd_coupled_pre_order, &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd]);
-        assert_eq!(s.cfd_coupled_post_order, &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd]);
+        assert_eq!(
+            s.cfd_coupled_pre_order,
+            &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd, DomainId::Aero]
+        );
+        assert_eq!(
+            s.cfd_coupled_post_order,
+            &[DomainId::Tendon, DomainId::Hydroelastic, DomainId::Vbd, DomainId::Aero]
+        );
 
         // Wave B join barrier strictly ascending seq_order
         assert!(!s.wave_b_join_order.is_empty());
@@ -1713,7 +1782,7 @@ mod tests {
         assert_eq!(s.snapshot_scalars_order, &[DomainId::Valvetrain]);
         assert_eq!(
             s.reset_in_place_order,
-            &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Control]
+            &[DomainId::Sensors, DomainId::Tendon, DomainId::Hydroelastic, DomainId::Aero, DomainId::Control]
         );
 
         // Every DomainId except Valvetrain (interleaved inside Gas's substep loop) appears explicitly

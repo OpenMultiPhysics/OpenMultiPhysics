@@ -520,6 +520,130 @@ struct Item {
     chrono_launches: u64,
 }
 
+/// Environment variable overriding the cumulative raw camera/depth/LiDAR capture byte budget (MiB; `0` = unlimited).
+pub const SENSOR_RAW_MAX_MB_ENV: &str = "OMP_SENSOR_RAW_MAX_MB";
+/// Default cumulative raw sensor capture byte budget per case (256 MiB) so long transient runs
+/// with `store_raw = true` keep a bounded rolling window instead of exhausting RAM.
+pub const DEFAULT_SENSOR_RAW_MAX_MB: usize = 256;
+
+fn sensor_raw_byte_budget() -> Option<usize> {
+    let mb = std::env::var(SENSOR_RAW_MAX_MB_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SENSOR_RAW_MAX_MB);
+    if mb == 0 { None } else { Some(mb.saturating_mul(1024 * 1024)) }
+}
+
+fn raw_capture_bytes(cap: &SensorRawCapture) -> usize {
+    match &cap.data {
+        SensorRawData::CameraRgba(v) => v.iter().map(|f| f.rgba.len()).sum(),
+        SensorRawData::CameraDepth(v) => v.iter().map(|f| f.depth.len() * std::mem::size_of::<f32>()).sum(),
+        SensorRawData::Lidar(v) => v.iter().map(|s| s.points.len() * std::mem::size_of::<[f32; 4]>()).sum(),
+    }
+}
+
+/// Evicts the oldest frame/scan from the sensor holding the largest byte footprint (among sensors
+/// with more than one stored item) until total raw capture bytes stay within `max_bytes`. Always
+/// retains at least the latest frame per active sensor.
+fn enforce_raw_byte_budget(raw: &mut [SensorRawCapture], total_bytes: &mut usize, max_bytes: Option<usize>) {
+    let Some(cap) = max_bytes else { return };
+    while *total_bytes > cap {
+        let victim = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.len() > 1)
+            .max_by_key(|(_, c)| raw_capture_bytes(c))
+            .map(|(i, _)| i);
+        let Some(idx) = victim else { break };
+        let freed = match &mut raw[idx].data {
+            SensorRawData::CameraRgba(v) => v.remove(0).rgba.len(),
+            SensorRawData::CameraDepth(v) => v.remove(0).depth.len() * std::mem::size_of::<f32>(),
+            SensorRawData::Lidar(v) => v.remove(0).points.len() * std::mem::size_of::<[f32; 4]>(),
+        };
+        *total_bytes = total_bytes.saturating_sub(freed);
+    }
+}
+
+fn push_raw_rgba(
+    raw: &mut [SensorRawCapture],
+    total_bytes: &mut usize,
+    max_bytes: Option<usize>,
+    ridx: usize,
+    frame: CameraRgbaFrame,
+    latest_only: bool,
+) {
+    let add = frame.rgba.len();
+    if let SensorRawData::CameraRgba(frames) = &mut raw[ridx].data {
+        if latest_only {
+            if let Some(prev) = frames.first_mut() {
+                *total_bytes = total_bytes.saturating_sub(prev.rgba.len()).saturating_add(add);
+                *prev = frame;
+            } else {
+                frames.push(frame);
+                *total_bytes = total_bytes.saturating_add(add);
+            }
+            return;
+        }
+        frames.push(frame);
+        *total_bytes = total_bytes.saturating_add(add);
+    }
+    enforce_raw_byte_budget(raw, total_bytes, max_bytes);
+}
+
+fn push_raw_depth(
+    raw: &mut [SensorRawCapture],
+    total_bytes: &mut usize,
+    max_bytes: Option<usize>,
+    ridx: usize,
+    frame: CameraDepthFrame,
+    latest_only: bool,
+) {
+    let add = frame.depth.len() * std::mem::size_of::<f32>();
+    if let SensorRawData::CameraDepth(frames) = &mut raw[ridx].data {
+        if latest_only {
+            if let Some(prev) = frames.first_mut() {
+                let prev_b = prev.depth.len() * std::mem::size_of::<f32>();
+                *total_bytes = total_bytes.saturating_sub(prev_b).saturating_add(add);
+                *prev = frame;
+            } else {
+                frames.push(frame);
+                *total_bytes = total_bytes.saturating_add(add);
+            }
+            return;
+        }
+        frames.push(frame);
+        *total_bytes = total_bytes.saturating_add(add);
+    }
+    enforce_raw_byte_budget(raw, total_bytes, max_bytes);
+}
+
+fn push_raw_lidar(
+    raw: &mut [SensorRawCapture],
+    total_bytes: &mut usize,
+    max_bytes: Option<usize>,
+    ridx: usize,
+    scan: LidarPointCloud,
+    latest_only: bool,
+) {
+    let add = scan.points.len() * std::mem::size_of::<[f32; 4]>();
+    if let SensorRawData::Lidar(scans) = &mut raw[ridx].data {
+        if latest_only {
+            if let Some(prev) = scans.first_mut() {
+                let prev_b = prev.points.len() * std::mem::size_of::<[f32; 4]>();
+                *total_bytes = total_bytes.saturating_sub(prev_b).saturating_add(add);
+                *prev = scan;
+            } else {
+                scans.push(scan);
+                *total_bytes = total_bytes.saturating_add(add);
+            }
+            return;
+        }
+        scans.push(scan);
+        *total_bytes = total_bytes.saturating_add(add);
+    }
+    enforce_raw_byte_budget(raw, total_bytes, max_bytes);
+}
+
 /// The sensors of a model (Chrono::Sensor items, pure-Rust FE/thermal camera overlays, and `sensor_contact` wrenches).
 pub struct SensorRt {
     has_chrono_sensor: bool,
@@ -531,6 +655,10 @@ pub struct SensorRt {
     extra_fe_surfaces: Vec<OwnedFeSurface>,
     /// raw frames / point clouds for `sens_camera` / `sens_lidar` components with `store_raw = true`
     raw: Vec<SensorRawCapture>,
+    /// cumulative payload bytes currently retained in `raw`
+    raw_bytes: usize,
+    /// maximum cumulative payload bytes permitted in `raw` (`None` = unlimited)
+    raw_max_bytes: Option<usize>,
     /// when `true`, overwrite slot 0 in place instead of appending every captured frame/scan (used by `CoSim` RL rollouts)
     latest_only: bool,
     /// held readings of all sensors (the result channels read it through `Probe::Vt`)
@@ -876,6 +1004,8 @@ pub(crate) fn build(
         fe_meshes,
         extra_fe_surfaces: Vec::new(),
         raw,
+        raw_bytes: 0,
+        raw_max_bytes: sensor_raw_byte_budget(),
         latest_only: false,
         out,
         buf,
@@ -927,6 +1057,7 @@ impl SensorRt {
                 SensorRawData::Lidar(v) => v.clear(),
             }
         }
+        self.raw_bytes = 0;
         self.out.fill(0.0);
         if let Ok(mut b) = self.buf.lock() {
             b.fill(0.0);
@@ -939,6 +1070,7 @@ impl SensorRt {
 
     /// Moves all captured raw camera frames and LiDAR point clouds out of the runtime (zero-copy hand-off to `CaseResult`).
     pub fn take_raw_captures(&mut self) -> Vec<SensorRawCapture> {
+        self.raw_bytes = 0;
         std::mem::take(&mut self.raw)
     }
 
@@ -1055,33 +1187,8 @@ impl SensorRt {
         let mut fe_cache: Option<Vec<OwnedFeSurface>> = None;
         let has_fe_sources = !self.fe_meshes.is_empty() || !self.extra_fe_surfaces.is_empty();
         let mut any_changed = false;
-
-        let push_rgba = |raw: &mut Vec<SensorRawCapture>, ridx: usize, frame: CameraRgbaFrame, latest_only: bool| {
-            if let SensorRawData::CameraRgba(frames) = &mut raw[ridx].data {
-                if latest_only {
-                    if frames.is_empty() {
-                        frames.push(frame);
-                    } else {
-                        frames[0] = frame;
-                    }
-                } else {
-                    frames.push(frame);
-                }
-            }
-        };
-        let push_depth = |raw: &mut Vec<SensorRawCapture>, ridx: usize, frame: CameraDepthFrame, latest_only: bool| {
-            if let SensorRawData::CameraDepth(frames) = &mut raw[ridx].data {
-                if latest_only {
-                    if frames.is_empty() {
-                        frames.push(frame);
-                    } else {
-                        frames[0] = frame;
-                    }
-                } else {
-                    frames.push(frame);
-                }
-            }
-        };
+        let raw_max_bytes = self.raw_max_bytes;
+        let latest_only = self.latest_only;
 
         for it in self.items.iter_mut() {
             if it.chrono_rate > 0.0 && (!any_chrono_due || t_now <= (it.chrono_launches as f64) / it.chrono_rate - 1e-6)
@@ -1235,7 +1342,7 @@ impl SensorRt {
                                 o[3] = stats.valid_fraction;
                                 o[4] = it.frames as f64;
                                 if let Some(ridx) = raw_idx {
-                                    push_depth(&mut self.raw, ridx, frame, self.latest_only);
+                                    push_raw_depth(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, frame, latest_only);
                                 }
                             } else {
                                 let mut rgba_buf = vec![0u8; width * height * 4];
@@ -1263,7 +1370,7 @@ impl SensorRt {
                                 o[4] = stats.max_luma;
                                 o[5] = it.frames as f64;
                                 if let Some(ridx) = raw_idx {
-                                    push_rgba(&mut self.raw, ridx, frame, self.latest_only);
+                                    push_raw_rgba(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, frame, latest_only);
                                 }
                             }
                         }
@@ -1312,7 +1419,7 @@ impl SensorRt {
                                         }
                                     }
                                     if let Some(ridx) = raw_idx {
-                                        push_depth(&mut self.raw, ridx, frame, self.latest_only);
+                                        push_raw_depth(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, frame, latest_only);
                                     }
                                 }
                             } else if let Some((w, h, ts, buf)) = sim.sensor_get_camera_rgba(id, width * height * 4)? {
@@ -1337,7 +1444,7 @@ impl SensorRt {
                                     }
                                 }
                                 if let Some(ridx) = raw_idx {
-                                    push_rgba(&mut self.raw, ridx, frame, self.latest_only);
+                                    push_raw_rgba(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, frame, latest_only);
                                 }
                             }
                         }
@@ -1378,19 +1485,9 @@ impl SensorRt {
                             o[3] = hi;
                             o[4] = isum / nf;
                             o[5] = it.frames as f64;
-                            if let Some(ridx) = raw_idx
-                                && let SensorRawData::Lidar(scans) = &mut self.raw[ridx].data
-                            {
+                            if let Some(ridx) = raw_idx {
                                 let scan = LidarPointCloud { t: ts, points: valid_pts };
-                                if self.latest_only {
-                                    if scans.is_empty() {
-                                        scans.push(scan);
-                                    } else {
-                                        scans[0] = scan;
-                                    }
-                                } else {
-                                    scans.push(scan);
-                                }
+                                push_raw_lidar(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, scan, latest_only);
                             }
                         }
                     }
@@ -1552,5 +1649,49 @@ mod tests {
         );
         assert!(stats.fe_pixels_drawn > 0);
         assert!(depth.depth.iter().all(|d| d.is_finite() && *d > 0.0));
+    }
+
+    #[test]
+    fn raw_sensor_byte_budget_evicts_oldest_and_retains_latest() {
+        let mut raw = vec![
+            SensorRawCapture {
+                comp: "Cam".into(),
+                kind: CAMERA.into(),
+                data: SensorRawData::CameraRgba(Vec::new()),
+            },
+            SensorRawCapture {
+                comp: "Lidar".into(),
+                kind: LIDAR.into(),
+                data: SensorRawData::Lidar(Vec::new()),
+            },
+        ];
+        let mut total = 0usize;
+        let cap = Some(250usize);
+        for i in 0..5 {
+            push_raw_rgba(
+                &mut raw,
+                &mut total,
+                cap,
+                0,
+                CameraRgbaFrame { t: i as f64, width: 5, height: 5, rgba: vec![i as u8; 100] },
+                false,
+            );
+        }
+        assert!(total <= 250, "total={total}");
+        assert_eq!(raw[0].len(), 2);
+        assert_eq!(raw[0].latest_rgba().unwrap().t, 4.0);
+        // Push a LiDAR scan (160 B): evicts oldest camera frame so total stays <= 250 while keeping both latest.
+        push_raw_lidar(
+            &mut raw,
+            &mut total,
+            cap,
+            1,
+            LidarPointCloud { t: 5.0, points: vec![[1.0; 4]; 10] },
+            false,
+        );
+        assert_eq!(raw[0].len(), 1);
+        assert_eq!(raw[1].len(), 1);
+        assert_eq!(raw[0].latest_rgba().unwrap().t, 4.0);
+        assert_eq!(raw[1].latest_lidar().unwrap().t, 5.0);
     }
 }

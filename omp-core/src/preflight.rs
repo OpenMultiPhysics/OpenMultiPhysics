@@ -304,6 +304,15 @@ fn probe_gpu_once() -> (Option<String>, Option<u64>) {
     (None, None)
 }
 
+/// Live host available RAM in bytes (fast OS query; does not trigger GPU adapter probing).
+pub fn available_ram_bytes() -> u64 {
+    static TOTAL_RAM: OnceLock<u64> = OnceLock::new();
+    let total = *TOTAL_RAM.get_or_init(|| os_mem::total_ram().unwrap_or(8 * GIB));
+    os_mem::available_ram(total)
+        .unwrap_or_else(|| (total as f64 * 0.65) as u64)
+        .min(total)
+}
+
 /// Queries host RAM, CPU logical core count, and cached GPU adapter capabilities.
 ///
 /// Static fields (total RAM, CPU count, GPU adapter info) are cached once per process;
@@ -316,9 +325,7 @@ pub fn host_capabilities() -> HostCapabilities {
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
         (total, cpus)
     });
-    let available_ram_bytes = os_mem::available_ram(total_ram_bytes)
-        .unwrap_or_else(|| (total_ram_bytes as f64 * 0.65) as u64)
-        .min(total_ram_bytes);
+    let available_ram_bytes = available_ram_bytes().min(total_ram_bytes);
     let (gpu_name, gpu_vram_bytes) = probe_gpu_once();
     HostCapabilities { total_ram_bytes, available_ram_bytes, logical_cpus, gpu_name, gpu_vram_bytes }
 }
@@ -860,9 +867,23 @@ fn estimate_fea_and_am_mag(
     host: &HostCapabilities,
 ) -> Option<DomainFootprint> {
     let mut total_dofs: usize = 0;
+    let mut total_fe_nodes: usize = 0;
+    let mut total_am_nodes: usize = 0;
+    let mut total_mag_2d_elems: usize = 0;
+    let mut total_mag_3d_elems: usize = 0;
     let mut total_ram: u64 = 0;
     let mut total_wall = 0.0;
     let mut driver = String::new();
+
+    let n_frames: f64 = match project.study.kind {
+        StudyKind::Transient => (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9))
+            .ceil()
+            .clamp(1.0, 100_000.0),
+        StudyKind::Frequency => project.study.n_freq.max(1) as f64,
+        StudyKind::Modal | StudyKind::Buckling | StudyKind::RandomVibration => (project.study.n_modes.max(1) as f64) * 24.0,
+        StudyKind::Static => 2.0,
+        _ => 1.0,
+    };
 
     for c in &project.components {
         let p = P { comp: c, project, case };
@@ -920,6 +941,7 @@ fn estimate_fea_and_am_mag(
                 } else {
                     3
                 };
+                total_fe_nodes = total_fe_nodes.saturating_add(nodes);
                 total_dofs = total_dofs.saturating_add(nodes * dpn);
                 if driver.is_empty() {
                     driver = format!("3D/Structural FEA (~{} DOFs)", total_dofs);
@@ -930,6 +952,7 @@ fn estimate_fea_and_am_mag(
                 let ny = opt_int(&p, "ny").unwrap_or(8).max(2) as usize;
                 let nz = opt_int(&p, "nz").unwrap_or(3).max(1) as usize;
                 let nodes = (nx + 1) * (ny + 1) * (nz + 1);
+                total_am_nodes = total_am_nodes.saturating_add(nodes);
                 total_dofs = total_dofs.saturating_add(nodes * 4);
                 driver = format!("AM / Welding 3D FEM (~{nodes} nodes)");
             }
@@ -949,6 +972,11 @@ fn estimate_fea_and_am_mag(
                 } else {
                     ((size[0] * size[1]) / (0.43 * h * h)).clamp(20.0, 5.0e5) as usize
                 };
+                if is_3d {
+                    total_mag_3d_elems = total_mag_3d_elems.saturating_add((nodes as f64 * 4.8) as usize);
+                } else {
+                    total_mag_2d_elems = total_mag_2d_elems.saturating_add(nodes.saturating_mul(2));
+                }
                 let dpn = if is_3d && opt_choice(&p, "solver").contains("Edge") { 3 } else { 1 };
                 total_dofs = total_dofs.saturating_add(nodes * dpn);
                 if driver.is_empty() {
@@ -977,12 +1005,23 @@ fn estimate_fea_and_am_mag(
     let direct = solver.is_direct();
     let dofs_f = total_dofs as f64;
     let sparse_bytes = if direct { (dofs_f.powf(4.0 / 3.0) * 260.0).min(256.0 * GIB as f64) } else { dofs_f * 4_096.0 };
-    total_ram = total_ram.saturating_add(sparse_bytes as u64 + 64 * MIB);
+    // Recorded 3D snapshot history for FE meshes (~48 B/node structural, ~64 B/node AM/multiphysics)
+    // and magnetics field frames (2D MagFrame ~32–48 B/elem, 3D QField Mag3dFrame ~24–32 B/elem).
+    let fe_frame_bytes =
+        ((total_fe_nodes as f64 * 48.0 + total_am_nodes as f64 * 64.0) * n_frames).min(256.0 * GIB as f64) as u64;
+    let mag2d_bpe = if project.study.kind == StudyKind::Frequency { 48.0 } else { 32.0 };
+    let mag3d_bpe = if project.study.kind == StudyKind::Frequency { 32.0 } else { 24.0 };
+    let mag_frame_bytes = ((total_mag_2d_elems as f64 * mag2d_bpe + total_mag_3d_elems as f64 * mag3d_bpe) * n_frames)
+        .min(256.0 * GIB as f64) as u64;
+    total_ram = total_ram
+        .saturating_add(sparse_bytes as u64 + 64 * MIB)
+        .saturating_add(fe_frame_bytes)
+        .saturating_add(mag_frame_bytes);
 
     let steps = match project.study.kind {
         StudyKind::Transient => (project.study.t_end / project.study.dt.max(1e-7)).ceil().clamp(1.0, 50_000.0),
         StudyKind::Frequency => project.study.n_freq.max(1) as f64,
-        StudyKind::Modal => project.study.n_modes.max(1) as f64 * 0.5,
+        StudyKind::Modal | StudyKind::RandomVibration => project.study.n_modes.max(1) as f64 * 0.5,
         StudyKind::Static => 4.0,
         _ => 10.0,
     };
@@ -1149,6 +1188,47 @@ fn estimate_baseline_chrono(project: &Project, host: &HostCapabilities) -> Domai
         wbm_fe_dofs: 0,
         warnings: Vec::new(),
     }
+}
+
+/// Fast static single-case host RAM estimate in bytes (used by [`crate::run::CasePlan`] for
+/// RAM-aware worker concurrency without triggering GPU adapter probing).
+pub fn estimate_case_ram_bytes(project: &Project, case: usize) -> u64 {
+    let avail = available_ram_bytes();
+    let logical_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
+    let host = HostCapabilities {
+        total_ram_bytes: avail.max(8 * GIB),
+        available_ram_bytes: avail,
+        logical_cpus,
+        gpu_name: None,
+        gpu_vram_bytes: None,
+    };
+    let rooted = project.rooted();
+    let resolved = rooted.as_ref().resolve_choice_params(case);
+    let proj = resolved.as_ref();
+    let env = case_env(&proj.cases, case);
+
+    let mut ram: u64 = 0;
+    let mut any = false;
+    if let Some(w) = estimate_wbm(proj, case, &env, &host) {
+        ram = ram.saturating_add(w.ram_bytes);
+        any = true;
+    }
+    if let Some(c) = estimate_cfd_lbm(proj, case, &env, &host) {
+        ram = ram.saturating_add(c.ram_bytes);
+        any = true;
+    }
+    if let Some(f) = estimate_fea_and_am_mag(proj, case, &env, &host) {
+        ram = ram.saturating_add(f.ram_bytes);
+        any = true;
+    }
+    if let Some(p) = estimate_particles(proj, case, &host) {
+        ram = ram.saturating_add(p.ram_bytes);
+        any = true;
+    }
+    if !any {
+        ram = estimate_baseline_chrono(proj, &host).ram_bytes;
+    }
+    ram
 }
 
 /// Estimates RAM, GPU VRAM, CPU thread usage, and approximate wall time for running `project`
@@ -1370,5 +1450,42 @@ mod tests {
         assert!(h.total_ram_bytes > 0);
         assert!(h.available_ram_bytes <= h.total_ram_bytes);
         assert!(h.logical_cpus >= 1);
+    }
+
+    #[test]
+    fn fe_and_mag_estimates_scale_with_recorded_frame_count() {
+        let mut fe_few = Project::default();
+        fe_few.study.kind = StudyKind::Transient;
+        fe_few.study.t_end = 1.0;
+        fe_few.study.dt = 1e-3;
+        fe_few.study.out_dt = 0.1; // ~10 frames
+        fe_few.add("fe_solid", [0.0, 0.0]);
+
+        let mut fe_many = fe_few.clone();
+        fe_many.study.out_dt = 1e-3; // ~1000 frames
+
+        let ram_fe_few = estimate_case_ram_bytes(&fe_few, 0);
+        let ram_fe_many = estimate_case_ram_bytes(&fe_many, 0);
+        assert!(
+            ram_fe_many > ram_fe_few,
+            "expected FE RAM estimate to grow with frame count ({ram_fe_many} vs {ram_fe_few})"
+        );
+
+        let mut mag_few = Project::default();
+        mag_few.study.kind = StudyKind::Transient;
+        mag_few.study.t_end = 1.0;
+        mag_few.study.dt = 1e-3;
+        mag_few.study.out_dt = 0.1; // ~10 frames
+        mag_few.add("mag_domain_3d", [0.0, 0.0]);
+
+        let mut mag_many = mag_few.clone();
+        mag_many.study.out_dt = 1e-3; // ~1000 frames
+
+        let ram_mag_few = estimate_case_ram_bytes(&mag_few, 0);
+        let ram_mag_many = estimate_case_ram_bytes(&mag_many, 0);
+        assert!(
+            ram_mag_many > ram_mag_few,
+            "expected magnetics RAM estimate to grow with frame count ({ram_mag_many} vs {ram_mag_few})"
+        );
     }
 }

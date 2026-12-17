@@ -29,8 +29,8 @@ pub use crate::opt::surrogate::{
     CoKriging, RbfKernel, RbfSurrogate, SurrogateModel, SurrogateTarget, screen_surrogate,
 };
 use crate::run::{
-    CaseResult, EvalMode, EvalRequest, STOPPED, eval_worker_count, run_eval_async_map_selected,
-    run_eval_batch_map_selected,
+    CaseResult, EvalMode, EvalOptions, EvalRequest, STOPPED, eval_worker_count, run_eval_async_map_with_options,
+    run_eval_batch_map_with_options,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -432,7 +432,7 @@ fn collect_required_channels(project: &Project, exprs: &[&str], tracked: &[Strin
     Some(Arc::new(dedup))
 }
 
-fn opt_required_channels(project: &Project, setup: &OptSetup) -> Option<Arc<Vec<String>>> {
+fn opt_eval_options(project: &Project, setup: &OptSetup) -> EvalOptions {
     let mut exprs: Vec<&str> = Vec::with_capacity(setup.objectives.len() + setup.constraints.len());
     for o in &setup.objectives {
         exprs.push(o.expr.as_str());
@@ -440,10 +440,13 @@ fn opt_required_channels(project: &Project, setup: &OptSetup) -> Option<Arc<Vec<
     for c in &setup.constraints {
         exprs.push(c.expr.as_str());
     }
-    collect_required_channels(project, &exprs, &[])
+    EvalOptions {
+        selected_channels: collect_required_channels(project, &exprs, &[]),
+        compute_cad_kpis: crate::opt::kpi::expressions_need_cad_kpis(&exprs),
+    }
 }
 
-fn mc_required_channels(project: &Project, setup: &McSetup) -> Option<Arc<Vec<String>>> {
+fn mc_eval_options(project: &Project, setup: &McSetup) -> EvalOptions {
     let mut exprs: Vec<&str> = Vec::with_capacity(setup.outputs.len() + setup.constraints.len());
     for o in &setup.outputs {
         exprs.push(o.expr.as_str());
@@ -451,7 +454,10 @@ fn mc_required_channels(project: &Project, setup: &McSetup) -> Option<Arc<Vec<St
     for c in &setup.constraints {
         exprs.push(c.expr.as_str());
     }
-    collect_required_channels(project, &exprs, &setup.settings.tracked_channels)
+    EvalOptions {
+        selected_channels: collect_required_channels(project, &exprs, &setup.settings.tracked_channels),
+        compute_cad_kpis: crate::opt::kpi::expressions_need_cad_kpis(&exprs),
+    }
 }
 
 fn is_stopped_res(res: &CaseResult) -> bool {
@@ -1015,13 +1021,13 @@ pub fn run_doe_with_setup(
             let mut best_scalar = None::<f64>;
             let objectives = &setup.objectives;
             let constraints = &setup.constraints;
-            let selected_channels = opt_required_channels(project, setup);
+            let eval_opts = opt_eval_options(project, setup);
 
             if !local_cancel.load(Ordering::Relaxed) {
-                run_eval_async_map_selected(
+                run_eval_async_map_with_options(
                     project,
                     None,
-                    selected_channels,
+                    &eval_opts,
                     local_cancel,
                     reqs,
                     |req, out| {
@@ -1116,7 +1122,7 @@ struct BatchEvalCtx<'a> {
     codec: &'a DomainCodec,
     setup: &'a OptSetup,
     rdo: Option<&'a RdoSetup>,
-    selected_channels: Option<Arc<Vec<String>>>,
+    eval_opts: EvalOptions,
     cancel: &'a AtomicBool,
     tx: Option<&'a Sender<OptMsg>>,
     t0: Instant,
@@ -1192,10 +1198,10 @@ fn eval_batch_units(
                 reqs.push(EvalRequest { id: u_idx * m_rdo + k, overrides: ov, mode: EvalMode::KpiOnly });
             }
         }
-        let flat_samples: Vec<Option<RdoSampleOutcome>> = run_eval_batch_map_selected(
+        let flat_samples: Vec<Option<RdoSampleOutcome>> = run_eval_batch_map_with_options(
             ctx.project,
             &reqs,
-            ctx.selected_channels.clone(),
+            &ctx.eval_opts,
             ctx.cancel,
             None,
             |_, req, out| {
@@ -1256,10 +1262,10 @@ fn eval_batch_units(
         if !reqs.is_empty() {
             let phys_ref = &unique_phys;
             let active_ref = &active_indices;
-            let solved = run_eval_batch_map_selected(
+            let solved = run_eval_batch_map_with_options(
                 ctx.project,
                 &reqs,
-                ctx.selected_channels.clone(),
+                &ctx.eval_opts,
                 ctx.cancel,
                 None,
                 |k, req, out| {
@@ -1607,13 +1613,13 @@ pub fn run_optimization_with_setup(
             let mut eval_state = OptEvalState::default();
             let mut lbfgsb_diag: Option<LbfgsbGradDiag> = None;
 
-            let selected_channels = opt_required_channels(project, setup);
+            let eval_opts = opt_eval_options(project, setup);
             let batch_ctx = BatchEvalCtx {
                 project,
                 codec: &codec,
                 setup,
                 rdo: rdo_setup.as_ref(),
-                selected_channels: selected_channels.clone(),
+                eval_opts: eval_opts.clone(),
                 cancel: local_cancel,
                 tx,
                 t0,
@@ -1887,10 +1893,10 @@ pub fn run_optimization_with_setup(
                                 }
                                 let mut issued = candidates.len() + init_reqs.len();
 
-                                run_eval_async_map_selected(
+                                run_eval_async_map_with_options(
                                     project,
                                     Some(workers),
-                                    selected_channels.clone(),
+                                    &eval_opts,
                                     local_cancel,
                                     init_reqs,
                                     |req, out| {
@@ -2876,7 +2882,7 @@ pub fn run_monte_carlo_with_setup(
         let mut band_accums: Vec<PercentileBandAccumulator> =
             setup.settings.tracked_channels.iter().map(|ch| PercentileBandAccumulator::new(ch.clone())).collect();
 
-        let selected_channels = mc_required_channels(project, setup);
+        let eval_opts = mc_eval_options(project, setup);
         let eval_mc_batch = |xs: &[Vec<f64>],
                              band_accums: &mut [PercentileBandAccumulator],
                              stage: &str|
@@ -2899,10 +2905,10 @@ pub fn run_monte_carlo_with_setup(
             let tracked_ref = &setup.settings.tracked_channels;
 
             if !local_cancel.load(Ordering::Relaxed) && !reqs.is_empty() {
-                run_eval_async_map_selected(
+                run_eval_async_map_with_options(
                     project,
                     None,
-                    selected_channels.clone(),
+                    &eval_opts,
                     local_cancel,
                     reqs,
                     |req, out| {

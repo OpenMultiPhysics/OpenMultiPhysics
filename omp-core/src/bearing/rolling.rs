@@ -43,6 +43,10 @@
 use super::ehd;
 use super::law::{BodyLaw, RelState, wrap_pi};
 use std::f64::consts::PI;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Rolling element type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +156,7 @@ pub struct ElementLoad {
 }
 
 /// Rolling-element bearing (see the module documentation).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct RollingBearing {
     pub element: Element,
     /// number of rolling elements
@@ -180,10 +184,20 @@ pub struct RollingBearing {
     pub c_contact: f64,
     /// elements move with the cage (varying compliance); otherwise fixed at $2\pi j/Z$
     pub cage: bool,
-    /// lubricant viscosity at ambient pressure for the film thickness output [Pa s] (0: none)
+    /// lubricant viscosity at ambient pressure for the film thickness / viscous drag [Pa s] (0: none)
     pub eta0: f64,
     /// pressure-viscosity coefficient [1/Pa]
     pub alpha_pv: f64,
+    /// load-dependent rolling friction coefficient μ_f [-] (0: frictionless spin)
+    pub mu_friction: f64,
+    /// Arrhenius viscosity-temperature exponent β [K] in η(T) = η0·exp(β·(1/T − 1/t_ref)) (0 = constant)
+    pub visc_beta: f64,
+    /// reference temperature for lubricant viscosity [K]
+    pub t_ref: f64,
+    /// optional live thermal-node temperature [K] (f64 bits) pushed from ThermalNet
+    pub temp_k: Option<Arc<AtomicU64>>,
+    /// optional live radial wear clearance increment Δr_L ≥ 0 [m] (f64 bits) pushed from life/wear monitor
+    pub wear_clearance: Option<Arc<AtomicU64>>,
     /// relative spin at the last committed step (raw rotation-vector component) and unwrapped [rad]
     spin_raw: f64,
     spin: f64,
@@ -220,6 +234,11 @@ impl RollingBearing {
             cage: false,
             eta0: 0.0,
             alpha_pv: 0.0,
+            mu_friction: 0.0,
+            visc_beta: 0.0,
+            t_ref: 313.15,
+            temp_k: None,
+            wear_clearance: None,
             spin_raw: 0.0,
             spin: 0.0,
         };
@@ -248,9 +267,61 @@ impl RollingBearing {
             cage: false,
             eta0: 0.0,
             alpha_pv: 0.0,
+            mu_friction: 0.0,
+            visc_beta: 0.0,
+            t_ref: 313.15,
+            temp_k: None,
+            wear_clearance: None,
             spin_raw: 0.0,
             spin: 0.0,
         }
+    }
+
+    /// Effective radial clearance r_L + Δr_wear [m] including live wear growth.
+    #[inline]
+    pub fn clearance_eff(&self) -> f64 {
+        let dc = self.wear_clearance.as_ref().map(|a| f64::from_bits(a.load(Ordering::Relaxed))).unwrap_or(0.0);
+        self.clearance + if dc.is_finite() { dc.max(0.0) } else { 0.0 }
+    }
+
+    /// Effective lubricant dynamic viscosity η(T) [Pa·s] at the current coupled thermal temperature.
+    #[inline]
+    pub fn eta_eff(&self) -> f64 {
+        if self.eta0 <= 0.0 || self.visc_beta == 0.0 {
+            return self.eta0;
+        }
+        let Some(tk) = self.temp_k.as_ref() else { return self.eta0 };
+        let t = f64::from_bits(tk.load(Ordering::Relaxed)).max(1.0);
+        let fac = (self.visc_beta * (1.0 / t - 1.0 / self.t_ref.max(1.0))).exp().clamp(0.01, 100.0);
+        self.eta0 * fac
+    }
+
+    /// Rolling-element bearing friction torque [N·m] (Palmgren load + lubricant viscous terms;
+    /// Harris & Kotzalas, *Essential Concepts of Bearing Technology*, ch. 11).
+    /// Returns 0 when `mu_friction == 0` and `eta0 == 0`.
+    pub fn friction_torque(&self, fr: f64, fa: f64, omega: f64) -> f64 {
+        if omega == 0.0 || (self.mu_friction <= 0.0 && self.eta0 <= 0.0) {
+            return 0.0;
+        }
+        let m_load = self.mu_friction.max(0.0) * (fr + fa) * 0.5 * self.dm;
+        let eta = self.eta_eff();
+        let m_visc = if eta > 0.0 {
+            // Kinematic viscosity ν [mm²/s] ≈ (η / ρ_oil) · 1e6 with ρ_oil ≈ 870 kg/m³, n [rpm] = |ω|·30/π.
+            let nu_cst = (eta / 870.0) * 1e6;
+            let n_rpm = omega.abs() * 30.0 / PI;
+            let f0 = 2.0;
+            let dm_mm = self.dm * 1e3;
+            let nu_n = nu_cst * n_rpm;
+            let m0_nmm = if nu_n >= 2000.0 {
+                1e-7 * f0 * nu_n.powf(2.0 / 3.0) * dm_mm.powi(3)
+            } else {
+                160e-7 * f0 * dm_mm.powi(3) * (nu_n / 2000.0).clamp(0.0, 1.0)
+            };
+            m0_nmm * 1e-3
+        } else {
+            0.0
+        };
+        m_load + m_visc
     }
 
     /// $\gamma = D\cos\alpha_0/d_m$.
@@ -299,7 +370,7 @@ impl RollingBearing {
     pub fn element(&self, q: &[f64; 5], qd: &[f64; 5], psi: f64) -> ElementLoad {
         let (s, c) = psi.sin_cos();
         let ri = self.r_inner();
-        let dr = q[0] * c + q[1] * s - self.clearance;
+        let dr = q[0] * c + q[1] * s - self.clearance_eff();
         let dz = q[2] + ri * (q[3] * s - q[4] * c);
         let vr = qd[0] * c + qd[1] * s;
         let vz = qd[2] + ri * (qd[3] * s - qd[4] * c);
@@ -404,9 +475,10 @@ impl RollingBearing {
             if f == 0.0 { 0.0 } else { f.signum() * ((f.abs() / kz).powf(1.0 / n) + extra) }
         };
         let sa = self.alpha0.sin().abs().max(0.2);
+        let cl = self.clearance_eff();
         let mut u = [
-            guess(load[0], self.clearance),
-            guess(load[1], self.clearance),
+            guess(load[0], cl),
+            guess(load[1], cl),
             guess(load[2] / sa, 0.0),
             guess(load[3] / ri, 0.0),
             guess(load[4] / ri, 0.0),
@@ -535,12 +607,20 @@ pub const CHANNELS: &[(&str, &str)] = &[
     ("max contact pressure", "Pa"),
     ("min film thickness", "m"),
     ("speed (rpm)", "rpm"),
+    ("friction torque", "N·m"),
+    ("power loss", "W"),
 ];
 
 impl BodyLaw for RollingBearing {
     fn wrench(&self, s: &RelState) -> [f64; 6] {
         let (q, qd) = RollingBearing::state5(s);
-        self.loads(&q, &qd, self.cage_angle(self.spin_of(s))).1
+        let mut w = self.loads(&q, &qd, self.cage_angle(self.spin_of(s))).1;
+        let omega = s.angvel[2];
+        if self.mu_friction > 0.0 && omega != 0.0 {
+            let tf = self.friction_torque(w[0].hypot(w[1]), w[2].abs(), omega);
+            w[5] = -omega.signum() * tf;
+        }
+        w
     }
 
     fn channels(&self) -> Vec<(&'static str, &'static str)> {
@@ -554,6 +634,7 @@ impl BodyLaw for RollingBearing {
         let loaded = els.iter().filter(|e| e.q > 0.0).count() as f64;
         let omega = s.angvel[2];
         let g = self.gamma();
+        let eta = self.eta_eff();
         // inner-race contact of the most loaded element: Hertz pressure and EHL film
         let (p0, film) = match self.element {
             Element::Ball => {
@@ -561,7 +642,7 @@ impl BodyLaw for RollingBearing {
                 let u = 0.25 * self.dm * (1.0 - g * g) * omega.abs();
                 let rx = 0.5 * self.d * (1.0 - g);
                 let ry = self.fi * self.d / (2.0 * self.fi - 1.0);
-                (ci.max_pressure(qmax), ehd::point_contact(self.eta0, self.alpha_pv, u, rx, ry, qmax, self.e_eff).h_min)
+                (ci.max_pressure(qmax), ehd::point_contact(eta, self.alpha_pv, u, rx, ry, qmax, self.e_eff).h_min)
             }
             Element::Roller => {
                 let rx = 0.5 * self.d * (1.0 - g);
@@ -570,12 +651,15 @@ impl BodyLaw for RollingBearing {
                 let b = (8.0 * wl * rx / (PI * self.e_eff)).sqrt();
                 let p0 = if b > 0.0 { 2.0 * wl / (PI * b) } else { 0.0 };
                 let u = 0.25 * self.dm * (1.0 - g * g) * omega.abs();
-                (p0, ehd::line_contact(self.eta0, self.alpha_pv, u, rx, wl, self.e_eff).h_min)
+                (p0, ehd::line_contact(eta, self.alpha_pv, u, rx, wl, self.e_eff).h_min)
             }
         };
+        let fr = w[0].hypot(w[1]);
+        let fa = w[2].abs();
+        let tf = self.friction_torque(fr, fa, omega);
         let vals = [
-            w[0].hypot(w[1]),
-            w[2].abs(),
+            fr,
+            fa,
             w[0],
             w[1],
             w[2],
@@ -588,6 +672,8 @@ impl BodyLaw for RollingBearing {
             p0,
             film,
             omega * 60.0 / (2.0 * PI),
+            tf,
+            tf * omega.abs(),
         ];
         for (o, v) in out.iter_mut().zip(vals.iter()) {
             *o = *v;

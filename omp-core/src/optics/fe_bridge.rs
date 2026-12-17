@@ -711,21 +711,23 @@ pub fn extract_part_nodes_and_displacements(
     part_name: &str,
     frame_index: Option<usize>,
 ) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>, Option<Vec<f64>>, Option<Vec<f64>>), String> {
-    if case_result.frames.is_empty() {
+    let n_frames = case_result.frame_count();
+    if n_frames == 0 {
         return Err("CaseResult contains no snapshot frames".into());
     }
     let idx_target = match frame_index {
-        Some(idx) if idx < case_result.frames.len() => idx,
-        Some(idx) => return Err(format!("frame_index {idx} out of bounds for {} frames", case_result.frames.len())),
-        None => case_result.frames.len() - 1,
+        Some(idx) if idx < n_frames => idx,
+        Some(idx) => return Err(format!("frame_index {idx} out of bounds for {n_frames} frames")),
+        None => n_frames - 1,
     };
 
     let (src, node_ids) = find_mesh_visual(case_result, part_name)?;
     if node_ids.is_empty() {
         return Err(format!("FE mesh part '{part_name}' has zero nodes"));
     }
-    let snap_ref = &case_result.frames[0];
-    let snap_cur = &case_result.frames[idx_target];
+    let snap_ref = case_result.frame_at(0).ok_or_else(|| "Reference snapshot 0 unavailable".to_string())?;
+    let snap_cur =
+        case_result.frame_at(idx_target).ok_or_else(|| format!("Target snapshot {idx_target} unavailable"))?;
 
     let mut nodes = Vec::with_capacity(node_ids.len());
     let mut displacements = Vec::with_capacity(node_ids.len());
@@ -738,9 +740,9 @@ pub fn extract_part_nodes_and_displacements(
             continue;
         }
         let id = raw_id as usize;
-        let (p0, t0) = read_node_pos_temp(snap_ref, src, id)
+        let (p0, t0) = read_node_pos_temp(&snap_ref, src, id)
             .ok_or_else(|| format!("Missing reference node index {id} in snapshot 0 for '{part_name}'"))?;
-        let (p1, t1) = read_node_pos_temp(snap_cur, src, id)
+        let (p1, t1) = read_node_pos_temp(&snap_cur, src, id)
             .ok_or_else(|| format!("Missing deformed node index {id} in snapshot {idx_target} for '{part_name}'"))?;
         nodes.push(p0);
         displacements.push(sub3(p1, p0));

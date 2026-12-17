@@ -39,14 +39,13 @@ use super::direct::Reduction;
 use super::krylov::{SolverOptions, cg};
 use super::precond::Jacobi;
 use super::sparse::CsrMatrix;
+use crate::exec::{ParSparseLlt as Llt, ParSymbolicLlt as SymbolicLlt};
 use crate::geom::implicit::{DomainRole, Implicit3D, MultiRegionImplicit3D};
 use crate::topopt::mma::{
     DrawDirectionFilter, LangelaarAmFilter, LocalVolumeCapFilter, MmaConfig, MmaSolver, VirtualPoissonVoidConstraint,
 };
 use faer::Mat;
 use faer::Side;
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
 use faer::sparse::{SparseColMat, Triplet};
 
 /// Plane elasticity assumption for 2D SIMP.
@@ -1225,7 +1224,7 @@ enum FilterOp {
 }
 
 enum HelmholtzBackend {
-    Cholesky(Llt<usize, f64>),
+    Cholesky(Llt<f64>),
     AmgCg { csr: CsrMatrix<f64>, amg: Amg<f64>, opts: SolverOptions },
     JacobiCg { csr: CsrMatrix<f64>, pre: Jacobi<f64>, opts: SolverOptions },
 }
@@ -1688,7 +1687,7 @@ pub fn evaluate_compliance(
     red: &Reduction,
     edofs: &[Vec<usize>],
     ke0: &[f64],
-    sym_cache: &mut Option<SymbolicLlt<usize>>,
+    sym_cache: &mut Option<SymbolicLlt>,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), String> {
     evaluate_compliance_multi(p, x_phys, red, edofs, ke0, &[(&p.loads, 1.0)], sym_cache)
 }
@@ -1703,7 +1702,7 @@ pub fn evaluate_compliance_multi(
     edofs: &[Vec<usize>],
     ke0: &[f64],
     load_cases: &[(&[f64], f64)],
-    sym_cache: &mut Option<SymbolicLlt<usize>>,
+    sym_cache: &mut Option<SymbolicLlt>,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), String> {
     let (c, mut us, dc) = evaluate_compliance_multi_inner(p, x_phys, red, edofs, ke0, load_cases, sym_cache, false)?;
     let u0 = us.drain(..).next().unwrap_or_else(|| vec![0.0; p.ndof()]);
@@ -1717,7 +1716,7 @@ fn evaluate_compliance_multi_inner(
     edofs: &[Vec<usize>],
     ke0: &[f64],
     load_cases: &[(&[f64], f64)],
-    sym_cache: &mut Option<SymbolicLlt<usize>>,
+    sym_cache: &mut Option<SymbolicLlt>,
     return_all_u: bool,
 ) -> Result<(f64, Vec<Vec<f64>>, Vec<f64>), String> {
     if load_cases.is_empty() {
@@ -2414,7 +2413,7 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
     let s_incr = 1.2;
     let s_decr = 0.7;
 
-    let mut sym_cache: Option<SymbolicLlt<usize>> = None;
+    let mut sym_cache: Option<SymbolicLlt> = None;
     let mut history = Vec::with_capacity(p.max_iter);
     let snap_stride = (p.max_iter / 18).max(1);
     let mut raw_snaps: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(20);

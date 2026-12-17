@@ -1,5 +1,6 @@
-//! Execution control, cancellation constants, CPU thread-budget scheduling, and the global
-//! Chrono assembly lock.
+//! Execution control, cancellation constants, CPU thread-budget scheduling, work-sized
+//! parallelism helpers, explicit-parallelism `faer` sparse wrappers, and the global Chrono
+//! assembly lock.
 //!
 //! Pure `kernel` layer: zero dependencies on other `omp-core` modules.
 
@@ -32,19 +33,89 @@ thread_local! {
     pub(crate) static CASE_THREAD_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+fn logical_cores() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1))
+}
+
+fn hw_performance_cores() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let mut v: i32 = 0;
+            let mut sz = std::mem::size_of::<i32>();
+            // SAFETY: reads one i32 sysctl value into a local of the passed size.
+            let r = unsafe {
+                libc::sysctlbyname(
+                    c"hw.perflevel0.physicalcpu".as_ptr(),
+                    &mut v as *mut i32 as *mut libc::c_void,
+                    &mut sz,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if r == 0 && v > 0 {
+                return v as usize;
+            }
+        }
+        logical_cores()
+    })
+}
+
+fn parse_env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+fn parse_env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn resolve_performance_cores(
+    hw_p_cores: usize,
+    all_cores: usize,
+    perf_override: Option<usize>,
+    use_efficiency_cores: bool,
+) -> usize {
+    if let Some(n) = perf_override.filter(|&n| n > 0) {
+        return n;
+    }
+    if use_efficiency_cores {
+        return all_cores.max(1);
+    }
+    hw_p_cores.max(1)
+}
+
+/// Performance cores available for compute-bound parallel passes.
+///
+/// On hybrid CPUs (Apple Silicon, Intel big.LITTLE), efficiency cores can stall barrier-heavy
+/// parallel loops; this tuning default queries `hw.perflevel0.physicalcpu` on macOS and falls back
+/// to `std::thread::available_parallelism()` elsewhere. Override explicitly with
+/// `OMP_PERF_CORES=<N>` or opt into all logical cores with `OMP_USE_EFFICIENCY_CORES=1`.
+pub fn performance_cores() -> usize {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        resolve_performance_cores(
+            hw_performance_cores(),
+            logical_cores(),
+            parse_env_usize("OMP_PERF_CORES"),
+            parse_env_bool("OMP_USE_EFFICIENCY_CORES"),
+        )
+    })
+}
+
 /// Threads the case running on the calling thread may use for its own parallel work (the chunks of
 /// a frequency sweep): the share of the cores that the case planner gives it while cases run at the
 /// same time, else all cores.
 pub fn thread_budget() -> usize {
-    CASE_THREAD_BUDGET
-        .with(|b| b.get())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
-        .max(1)
+    CASE_THREAD_BUDGET.with(|b| b.get()).unwrap_or_else(logical_cores).max(1)
 }
 
 /// Temporarily overrides [`CASE_THREAD_BUDGET`] on the calling thread for the duration of `f`,
 /// restoring the previous value on return or unwind.
-pub(crate) fn with_thread_budget<R>(budget: Option<usize>, f: impl FnOnce() -> R) -> R {
+pub fn with_thread_budget<R>(budget: Option<usize>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -58,6 +129,71 @@ pub(crate) fn with_thread_budget<R>(budget: Option<usize>, f: impl FnOnce() -> R
     });
     let _guard = Restore(prev);
     f()
+}
+
+fn resolve_threads_for(
+    work_items: usize,
+    items_per_thread: usize,
+    budget: usize,
+    perf_cores: usize,
+    override_threads: Option<usize>,
+) -> usize {
+    if let Some(n) = override_threads {
+        return n.max(1);
+    }
+    if items_per_thread == 0 || work_items < items_per_thread.saturating_mul(2) {
+        return 1;
+    }
+    (work_items / items_per_thread).min(budget.max(1)).min(perf_cores.max(1)).max(1)
+}
+
+/// Sizes the thread count for a parallel pass over `work_items` with a target grain of
+/// `items_per_thread`, bounded by [`thread_budget`] and [`performance_cores`].
+///
+/// Returns `1` when `items_per_thread == 0` or `work_items < 2 * items_per_thread` so small
+/// workloads stay strictly serial without waking worker threads. Set `OMP_THREADS_OVERRIDE=<N>`
+/// (clamped to `>= 1`) to force a fixed thread count for tuning or diagnostics.
+pub fn threads_for(work_items: usize, items_per_thread: usize) -> usize {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    let override_threads = *OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    resolve_threads_for(work_items, items_per_thread, thread_budget(), performance_cores(), override_threads)
+}
+
+fn resolve_faer_par(
+    dim: usize,
+    nnz: usize,
+    budget: usize,
+    perf_cores: usize,
+    threads_override: Option<usize>,
+    sparse_override: Option<usize>,
+) -> faer::Par {
+    if let Some(n) = sparse_override {
+        return if n <= 1 { faer::Par::Seq } else { faer::Par::rayon(n) };
+    }
+    if dim < 3_000 && nnz < 60_000 {
+        return faer::Par::Seq;
+    }
+    let n = if dim < 6_000 && nnz < 150_000 {
+        resolve_threads_for(nnz, 15_000, budget, perf_cores, threads_override).min(4)
+    } else {
+        resolve_threads_for(nnz, 25_000, budget, perf_cores, threads_override)
+    };
+    if n <= 1 { faer::Par::Seq } else { faer::Par::rayon(n) }
+}
+
+/// Chooses explicit `faer::Par` parallelism for sparse factorization and solve operations of
+/// dimension `dim` and stored nonzero count `nnz`.
+///
+/// Small matrices (`dim < 3_000 && nnz < 60_000`) always use `faer::Par::Seq` to avoid Rayon
+/// synchronization overhead; medium systems cap at 4 threads; large systems scale with `nnz` up to
+/// `performance_cores().min(thread_budget())`. Override explicitly with `OMP_SPARSE_PAR_THREADS`
+/// (`1` = `Par::Seq`, `N > 1` = `Par::rayon(N)`).
+pub fn faer_par_for(dim: usize, nnz: usize) -> faer::Par {
+    static SPARSE_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    static THREADS_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    let sparse_override = *SPARSE_OVERRIDE.get_or_init(|| parse_env_usize("OMP_SPARSE_PAR_THREADS"));
+    let threads_override = *THREADS_OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    resolve_faer_par(dim, nnz, thread_budget(), performance_cores(), threads_override, sparse_override)
 }
 
 /// Cached bounded Rayon thread pools keyed by thread count (`1..cores`) so multi-case sweeps and
@@ -78,6 +214,29 @@ fn bounded_rayon_pool(n_threads: usize) -> Option<Arc<rayon::ThreadPool>> {
     Some(guard.entry(n_threads).or_insert(pool).clone())
 }
 
+/// Runs `f` on a cached bounded Rayon thread pool of `n_threads`, propagating
+/// `CASE_THREAD_BUDGET = Some(n_threads.max(1))` inside `f`.
+///
+/// * `n_threads <= 1` — installs `f` on a cached 1-thread pool (unless already inside a 1-thread
+///   pool or on a 1-core host) so nested `par_iter` calls execute strictly serially.
+/// * `2..cores` — installs `f` on a cached bounded pool of `n_threads` (or runs directly if
+///   already inside a Rayon pool with `<= n_threads` threads).
+/// * `>= available_parallelism` — runs `f` directly with `CASE_THREAD_BUDGET` updated.
+pub fn run_with_threads<R: Send>(n_threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    let n = n_threads.max(1);
+    let cores = logical_cores();
+    if n >= cores {
+        return with_thread_budget(Some(n), f);
+    }
+    if rayon::current_thread_index().is_some() && rayon::current_num_threads() <= n {
+        return with_thread_budget(Some(n), f);
+    }
+    match bounded_rayon_pool(n) {
+        Some(pool) => pool.install(|| with_thread_budget(Some(n), f)),
+        None => with_thread_budget(Some(n), f),
+    }
+}
+
 /// Executes `f` under the calling thread's unified CPU [`thread_budget`]:
 ///
 /// * `0` or `>= available_parallelism` — runs `f()` directly on the global Rayon pool.
@@ -88,16 +247,191 @@ fn bounded_rayon_pool(n_threads: usize) -> Option<Arc<rayon::ThreadPool>> {
 /// Propagates `CASE_THREAD_BUDGET` onto the pool worker thread so nested queries stay bounded.
 pub fn run_with_budget<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let budget = thread_budget();
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
+    let cores = logical_cores();
     if budget == 0 || budget >= cores {
         return f();
     }
-    if rayon::current_thread_index().is_some() && rayon::current_num_threads() <= budget {
-        return f();
+    run_with_threads(budget, f)
+}
+
+/// Runs `f` inside a cached bounded Rayon pool when `par` requests `n < logical_cores()` threads
+/// so `faer` does not wake all global Rayon worker threads on medium sparse solves.
+fn run_with_faer_par<R: Send>(par: faer::Par, f: impl FnOnce() -> R + Send) -> R {
+    match par {
+        faer::Par::Rayon(n) if n.get() < logical_cores() => run_with_threads(n.get(), f),
+        _ => f(),
     }
-    match bounded_rayon_pool(budget) {
-        Some(pool) => pool.install(|| with_thread_budget(Some(budget), f)),
-        None => f(),
+}
+
+/// Reference-counted symbolic sparse LU pattern for [`ParSparseLu`].
+#[derive(Debug, Clone)]
+pub struct ParSymbolicLu {
+    inner: Arc<faer::sparse::linalg::lu::SymbolicLu<usize>>,
+}
+
+impl ParSymbolicLu {
+    /// Computes the fill-reducing symbolic sparse LU structure of `mat`.
+    pub fn try_new(mat: faer::sparse::SymbolicSparseColMatRef<'_, usize>) -> Result<Self, faer::sparse::FaerError> {
+        let inner = faer::sparse::linalg::lu::factorize_symbolic_lu(mat, Default::default())?;
+        Ok(Self { inner: Arc::new(inner) })
+    }
+}
+
+/// Sparse LU factorization using explicit [`faer_par_for`] parallelism for numeric factorization
+/// and triangular solves, avoiding `faer::get_global_parallelism()` contention on small systems.
+#[derive(Debug, Clone)]
+pub struct ParSparseLu<T> {
+    symbolic: ParSymbolicLu,
+    numeric: faer::sparse::linalg::lu::NumericLu<usize, T>,
+    dim: usize,
+    nnz: usize,
+}
+
+impl<T: faer::traits::ComplexField + Send + Sync> ParSparseLu<T> {
+    /// Computes the numeric sparse LU factorization reusing `symbolic`, sized with [`faer_par_for`].
+    pub fn try_new_with_symbolic(
+        symbolic: ParSymbolicLu,
+        mat: faer::sparse::SparseColMatRef<'_, usize, T>,
+    ) -> Result<Self, faer::sparse::linalg::LuError> {
+        let dim = mat.nrows();
+        let nnz = mat.compute_nnz();
+        let par = faer_par_for(dim, nnz);
+        let numeric = run_with_faer_par(par, || -> Result<_, faer::sparse::linalg::LuError> {
+            let mut numeric = faer::sparse::linalg::lu::NumericLu::new();
+            let scratch = symbolic.inner.factorize_numeric_lu_scratch::<T>(par, Default::default());
+            let mut buf =
+                faer::dyn_stack::MemBuffer::try_new(scratch).map_err(|_| faer::sparse::FaerError::OutOfMemory)?;
+            symbolic.inner.factorize_numeric_lu::<T>(
+                &mut numeric,
+                mat,
+                par,
+                faer::dyn_stack::MemStack::new(&mut buf),
+                Default::default(),
+            )?;
+            Ok(numeric)
+        })?;
+        Ok(Self { symbolic, numeric, dim, nnz })
+    }
+
+    /// Solves `A x = rhs` in place using [`faer_par_for`] parallelism.
+    pub fn solve_in_place(&self, rhs: faer::MatMut<'_, T>) {
+        let par = faer_par_for(self.dim, self.nnz);
+        run_with_faer_par(par, || {
+            let scratch = self.symbolic.inner.solve_in_place_scratch::<T>(rhs.ncols(), par);
+            let mut buf = faer::dyn_stack::MemBuffer::new(scratch);
+            faer::sparse::linalg::lu::LuRef::new_unchecked(&self.symbolic.inner, &self.numeric)
+                .solve_in_place_with_conj(faer::Conj::No, rhs, par, faer::dyn_stack::MemStack::new(&mut buf));
+        });
+    }
+
+    /// Solves `A^T x = rhs` (unconjugated transpose) in place using [`faer_par_for`] parallelism.
+    pub fn solve_transpose_in_place(&self, rhs: faer::MatMut<'_, T>) {
+        let par = faer_par_for(self.dim, self.nnz);
+        run_with_faer_par(par, || {
+            let scratch = self.symbolic.inner.solve_transpose_in_place_scratch::<T>(rhs.ncols(), par);
+            let mut buf = faer::dyn_stack::MemBuffer::new(scratch);
+            faer::sparse::linalg::lu::LuRef::new_unchecked(&self.symbolic.inner, &self.numeric)
+                .solve_transpose_in_place_with_conj(
+                    faer::Conj::No,
+                    rhs,
+                    par,
+                    faer::dyn_stack::MemStack::new(&mut buf),
+                );
+        });
+    }
+
+    /// Solves `A X = rhs` returning a newly allocated solution matrix.
+    pub fn solve(&self, rhs: &faer::Mat<T>) -> faer::Mat<T> {
+        let mut out = rhs.clone();
+        self.solve_in_place(out.as_mut());
+        out
+    }
+}
+
+/// Reference-counted symbolic sparse LLᵀ pattern for [`ParSparseLlt`].
+#[derive(Debug, Clone)]
+pub struct ParSymbolicLlt {
+    inner: Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
+}
+
+impl ParSymbolicLlt {
+    /// Computes the fill-reducing symbolic sparse Cholesky structure of `mat`.
+    pub fn try_new(
+        mat: faer::sparse::SymbolicSparseColMatRef<'_, usize>,
+        side: faer::Side,
+    ) -> Result<Self, faer::sparse::FaerError> {
+        let inner = faer::sparse::linalg::cholesky::factorize_symbolic_cholesky(
+            mat,
+            side,
+            Default::default(),
+            Default::default(),
+        )?;
+        Ok(Self { inner: Arc::new(inner) })
+    }
+}
+
+/// Sparse LLᵀ factorization using explicit [`faer_par_for`] parallelism for numeric factorization
+/// and triangular solves, avoiding `faer::get_global_parallelism()` contention on small systems.
+#[derive(Debug, Clone)]
+pub struct ParSparseLlt<T> {
+    symbolic: ParSymbolicLlt,
+    numeric: Vec<T>,
+    dim: usize,
+    nnz: usize,
+}
+
+impl<T: faer::traits::ComplexField + Send + Sync> ParSparseLlt<T> {
+    /// Computes the numeric sparse LLᵀ factorization reusing `symbolic`, sized with [`faer_par_for`].
+    pub fn try_new_with_symbolic(
+        symbolic: ParSymbolicLlt,
+        mat: faer::sparse::SparseColMatRef<'_, usize, T>,
+        side: faer::Side,
+    ) -> Result<Self, faer::sparse::linalg::LltError> {
+        let dim = mat.nrows();
+        let nnz = mat.compute_nnz();
+        let par = faer_par_for(dim, nnz);
+        let len_val = symbolic.inner.len_val();
+        let numeric = run_with_faer_par(par, || -> Result<Vec<T>, faer::sparse::linalg::LltError> {
+            let mut numeric = Vec::new();
+            numeric.try_reserve_exact(len_val).map_err(|_| faer::sparse::FaerError::OutOfMemory)?;
+            numeric.resize(len_val, T::zero_impl());
+            let scratch = symbolic.inner.factorize_numeric_llt_scratch::<T>(par, Default::default());
+            let mut buf =
+                faer::dyn_stack::MemBuffer::try_new(scratch).map_err(|_| faer::sparse::FaerError::OutOfMemory)?;
+            symbolic.inner.factorize_numeric_llt::<T>(
+                &mut numeric,
+                mat,
+                side,
+                Default::default(),
+                par,
+                faer::dyn_stack::MemStack::new(&mut buf),
+                Default::default(),
+            )?;
+            Ok(numeric)
+        })?;
+        Ok(Self { symbolic, numeric, dim, nnz })
+    }
+
+    /// Solves `A x = rhs` in place using [`faer_par_for`] parallelism.
+    pub fn solve_in_place(&self, rhs: faer::MatMut<'_, T>) {
+        let par = faer_par_for(self.dim, self.nnz);
+        run_with_faer_par(par, || {
+            let scratch = self.symbolic.inner.solve_in_place_scratch::<T>(rhs.ncols(), par);
+            let mut buf = faer::dyn_stack::MemBuffer::new(scratch);
+            faer::sparse::linalg::cholesky::LltRef::new(&self.symbolic.inner, &self.numeric).solve_in_place_with_conj(
+                faer::Conj::No,
+                rhs,
+                par,
+                faer::dyn_stack::MemStack::new(&mut buf),
+            );
+        });
+    }
+
+    /// Solves `A X = rhs` returning a newly allocated solution matrix.
+    pub fn solve(&self, rhs: &faer::Mat<T>) -> faer::Mat<T> {
+        let mut out = rhs.clone();
+        self.solve_in_place(out.as_mut());
+        out
     }
 }
 
@@ -166,5 +500,125 @@ pub mod assembly_lock {
                 hold();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn performance_cores_bounds_and_overrides() {
+        let p = performance_cores();
+        assert!(p >= 1);
+        assert_eq!(resolve_performance_cores(10, 14, None, false), 10);
+        assert_eq!(resolve_performance_cores(10, 14, None, true), 14);
+        assert_eq!(resolve_performance_cores(10, 14, Some(6), true), 6);
+        assert_eq!(resolve_performance_cores(0, 14, Some(0), false), 1);
+    }
+
+    #[test]
+    fn threads_for_grain_budget_and_override() {
+        assert_eq!(resolve_threads_for(0, 1024, 8, 8, None), 1);
+        assert_eq!(resolve_threads_for(256, 1024, 8, 8, None), 1);
+        assert_eq!(resolve_threads_for(2047, 1024, 8, 8, None), 1);
+        assert_eq!(resolve_threads_for(2048, 1024, 8, 8, None), 2);
+        assert_eq!(resolve_threads_for(10_000, 1024, 8, 4, None), 4);
+        assert_eq!(resolve_threads_for(10_000, 1024, 3, 8, None), 3);
+        assert_eq!(resolve_threads_for(10_000, 0, 8, 8, None), 1);
+        assert_eq!(resolve_threads_for(10, 1024, 1, 1, Some(5)), 5);
+        assert_eq!(resolve_threads_for(10_000, 1024, 8, 8, Some(0)), 1);
+
+        let bounded = with_thread_budget(Some(1), || threads_for(1_000_000, 100));
+        assert_eq!(bounded, 1);
+    }
+
+    #[test]
+    fn run_with_threads_serial_and_bounded_pools() {
+        let (pool_1, budget_1, distinct_1, sum_1) = run_with_threads(1, || {
+            let ids: HashSet<_> = (0..128usize).into_par_iter().map(|_| std::thread::current().id()).collect();
+            let s: usize = (0..128usize).into_par_iter().sum();
+            (rayon::current_num_threads(), thread_budget(), ids.len(), s)
+        });
+        assert_eq!(pool_1, 1);
+        assert_eq!(budget_1, 1);
+        assert_eq!(distinct_1, 1);
+        assert_eq!(sum_1, 128 * 127 / 2);
+
+        // Zero clamps to 1 and nested run_with_threads(4, ..) inside a 1-thread pool does not deadlock.
+        let nested_ok = run_with_threads(0, || run_with_threads(4, || rayon::current_num_threads()));
+        assert_eq!(nested_ok, 1);
+
+        let (pool_2, budget_2, distinct_2) = run_with_threads(2, || {
+            let ids: HashSet<_> = (0..512usize).into_par_iter().map(|_| std::thread::current().id()).collect();
+            (rayon::current_num_threads(), thread_budget(), ids.len())
+        });
+        assert!(pool_2 <= 2);
+        assert_eq!(budget_2, 2);
+        assert!(distinct_2 <= 2);
+    }
+
+    #[test]
+    fn faer_par_for_sizing_and_overrides() {
+        assert_eq!(resolve_faer_par(500, 8_000, 10, 10, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(799, 14_999, 10, 10, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(2_000, 20_000, 10, 10, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(2_000, 45_000, 10, 10, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(2_999, 59_999, 10, 10, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(3_000, 45_000, 10, 10, None, None), faer::Par::rayon(3));
+        assert_eq!(resolve_faer_par(2_000, 60_000, 10, 10, None, None), faer::Par::rayon(4));
+        assert_eq!(resolve_faer_par(2_000, 120_000, 10, 10, None, None), faer::Par::rayon(4));
+        assert_eq!(resolve_faer_par(10_000, 250_000, 10, 8, None, None), faer::Par::rayon(8));
+        assert_eq!(resolve_faer_par(10_000, 250_000, 3, 8, None, None), faer::Par::rayon(3));
+        assert_eq!(resolve_faer_par(10_000, 250_000, 1, 8, None, None), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(100, 200, 10, 10, None, Some(6)), faer::Par::rayon(6));
+        assert_eq!(resolve_faer_par(10_000, 250_000, 10, 10, None, Some(1)), faer::Par::Seq);
+        assert_eq!(resolve_faer_par(10_000, 250_000, 10, 10, None, Some(0)), faer::Par::Seq);
+
+        assert_eq!(faer_par_for(400, 5_000), faer::Par::Seq);
+        assert_eq!(faer_par_for(2_500, 50_000), faer::Par::Seq);
+        assert_eq!(with_thread_budget(Some(1), || faer_par_for(20_000, 400_000)), faer::Par::Seq);
+    }
+
+    #[test]
+    fn par_sparse_lu_and_llt_solve_small_systems() {
+        use faer::sparse::{SparseColMat, Triplet};
+        use num_complex::Complex64;
+
+        // 3x3 SPD tridiagonal: diag 4, off-diag -1
+        let trips = vec![
+            Triplet::new(0usize, 0usize, 4.0f64),
+            Triplet::new(1, 0, -1.0),
+            Triplet::new(0, 1, -1.0),
+            Triplet::new(1, 1, 4.0),
+            Triplet::new(2, 1, -1.0),
+            Triplet::new(1, 2, -1.0),
+            Triplet::new(2, 2, 4.0),
+        ];
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(3, 3, &trips).unwrap();
+        let sym_llt = ParSymbolicLlt::try_new(a.symbolic(), faer::Side::Lower).unwrap();
+        let llt = ParSparseLlt::try_new_with_symbolic(sym_llt, a.as_ref(), faer::Side::Lower).unwrap();
+        let mut b = [3.0f64, 2.0, 3.0];
+        llt.solve_in_place(faer::MatMut::from_column_major_slice_mut(&mut b, 3, 1));
+        for v in b {
+            assert!((v - 1.0).abs() < 1e-12);
+        }
+
+        // Non-symmetric complex 2x2: [[2, i], [0, 3]]
+        let ctrips = vec![
+            Triplet::new(0usize, 0usize, Complex64::new(2.0, 0.0)),
+            Triplet::new(0, 1, Complex64::new(0.0, 1.0)),
+            Triplet::new(1, 1, Complex64::new(3.0, 0.0)),
+        ];
+        let ca = SparseColMat::<usize, Complex64>::try_new_from_triplets(2, 2, &ctrips).unwrap();
+        let csym = ParSymbolicLu::try_new(ca.symbolic()).unwrap();
+        let clu = ParSparseLu::try_new_with_symbolic(csym, ca.as_ref()).unwrap();
+        // A^T = [[2, 0], [i, 3]]; solve A^T x = [2, 3 + i] -> x = [1, 1]
+        let mut cb = [Complex64::new(2.0, 0.0), Complex64::new(3.0, 1.0)];
+        clu.solve_transpose_in_place(faer::MatMut::from_column_major_slice_mut(&mut cb, 2, 1));
+        assert!((cb[0] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+        assert!((cb[1] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
     }
 }

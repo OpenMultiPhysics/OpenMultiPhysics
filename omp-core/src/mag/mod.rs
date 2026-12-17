@@ -57,14 +57,50 @@ pub fn is_magnetic(kind: &str) -> bool {
     crate::library::is_kind_family(kind, "mag")
 }
 
+/// Memory- and CPU-bounded worker count for parallel frequency sweeps.
+///
+/// Caps workers at `performance_cores().min(thread_budget()).min(n_items)` and further bounds
+/// concurrent sparse-LU workers so estimated peak factor memory stays within the process budget
+/// (override with `OMP_SWEEP_MEM_BUDGET_MB=<MB>`; default 2048 MB).
+pub(crate) fn sweep_worker_count(n_items: usize, est_bytes_per_worker: usize) -> usize {
+    if n_items <= 1 {
+        return 1;
+    }
+    let cpu_cap = crate::exec::performance_cores().min(crate::exec::thread_budget()).min(n_items).max(1);
+    if cpu_cap <= 1 || est_bytes_per_worker == 0 {
+        return cpu_cap;
+    }
+    let mem_budget_mb: usize = std::env::var("OMP_SWEEP_MEM_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(2048);
+    let mem_budget_bytes = mem_budget_mb.saturating_mul(1024 * 1024);
+    let mem_cap = (mem_budget_bytes / est_bytes_per_worker).max(1);
+    cpu_cap.min(mem_cap).max(1)
+}
+
 /// Shared `faer` 0.24 sparse direct linear algebra helpers with symbolic-pattern, symmetric LLᵀ,
+/// native Apple Accelerate / Intel oneMKL sparse Cholesky / LDLᵀ / LU (with in-place refactorization),
 /// CSC value-slot, and optional numeric-factor caching.
 pub(crate) mod linalg {
-    use faer::linalg::solvers::Solve;
-    use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
+    use crate::exec::{ParSparseLlt as Llt, ParSparseLu as Lu, ParSymbolicLlt as SymbolicLlt, ParSymbolicLu as SymbolicLu};
+    use crate::pde::accel::{self, NativeSparseFactor, SparseKind};
     use faer::sparse::{SparseColMat, Triplet};
     use faer::{Mat, MatMut, Side};
     use num_complex::Complex64 as C64;
+
+    /// Symmetry class of a real sparse linear system for selecting the cheapest direct factorization.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SolveSymmetry {
+        /// Symmetric positive definite (Cholesky LLᵀ, falling back to LDLᵀ / LU if indefinite).
+        Spd,
+        /// Symmetric indefinite saddle-point matrix such as `[K, M^T; M, 0]` (native supernodal
+        /// LDLᵀ with threshold partial pivoting, falling back to LU).
+        SymIndef,
+        /// General unsymmetric matrix (LU).
+        General,
+    }
 
     #[inline]
     fn find_row_pos(rows: &[usize], target: usize) -> Option<usize> {
@@ -100,9 +136,10 @@ pub(crate) mod linalg {
         (slot_map, slot_coords)
     }
 
-    /// Scatters `triplets` into a cached CSC value buffer in place (O(nnz_trips) linear pass when
-    /// assembly order is unchanged, falling back to per-column lookup if reordered). Returns
-    /// `false` if any triplet lies outside the cached sparsity pattern.
+    /// Scatters `triplets` into a cached CSC value buffer in place (O(nnz_trips) linear pass over
+    /// the matching prefix when assembly order is unchanged, falling back to per-column lookup for
+    /// any reordered tail such as sliding-band mortar entries). Returns `false` if any triplet lies
+    /// outside the cached sparsity pattern.
     fn scatter_into_csc<T: Copy + std::ops::AddAssign>(
         csc: &mut SparseColMat<usize, T>,
         zero: T,
@@ -113,22 +150,19 @@ pub(crate) mod linalg {
         let n = csc.nrows();
         let (symbolic, vals) = csc.parts_mut();
         vals.fill(zero);
-        let mut start_fallback = 0usize;
-        if triplets.len() == slot_map.len() {
-            let mut matched = true;
-            for k in 0..triplets.len() {
-                let (i, j, v) = triplets[k];
-                if (i, j) == slot_coords[k] {
-                    vals[slot_map[k]] += v;
-                } else {
-                    start_fallback = k;
-                    matched = false;
-                    break;
-                }
+        let prefix = triplets.len().min(slot_map.len());
+        let mut start_fallback = prefix;
+        for k in 0..prefix {
+            let (i, j, v) = triplets[k];
+            if (i, j) == slot_coords[k] {
+                vals[slot_map[k]] += v;
+            } else {
+                start_fallback = k;
+                break;
             }
-            if matched {
-                return true;
-            }
+        }
+        if start_fallback == triplets.len() {
+            return true;
         }
         for &(i, j, v) in &triplets[start_fallback..] {
             if i >= n || j >= n {
@@ -145,8 +179,8 @@ pub(crate) mod linalg {
     }
 
     enum CachedFactor {
-        Llt(Llt<usize, f64>),
-        Lu(Lu<usize, f64>),
+        Llt(Llt<f64>),
+        Lu(Lu<f64>),
     }
 
     impl CachedFactor {
@@ -162,9 +196,79 @@ pub(crate) mod linalg {
         #[inline]
         fn solve_mat(&self, rhs: &Mat<f64>) -> Mat<f64> {
             match self {
-                CachedFactor::Llt(llt) => Solve::solve(llt, rhs),
-                CachedFactor::Lu(lu) => Solve::solve(lu, rhs),
+                CachedFactor::Llt(llt) => llt.solve(rhs),
+                CachedFactor::Lu(lu) => lu.solve(rhs),
             }
+        }
+    }
+
+    struct NativeCached {
+        kind: SparseKind,
+        factor: NativeSparseFactor,
+        /// Maps each `faer` CSC value slot to its index in `vals` (`usize::MAX` for skipped upper-triangle entries).
+        csc_to_native: Vec<usize>,
+        vals: Vec<f64>,
+    }
+
+    enum ActiveNumeric {
+        None,
+        Native,
+        Faer(CachedFactor),
+    }
+
+    fn build_native_from_csc(csc: &SparseColMat<usize, f64>, kind: SparseKind) -> Result<NativeCached, String> {
+        let n = csc.nrows();
+        let lower_only = matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt);
+        let symbolic = csc.symbolic();
+        let row_src = symbolic.row_idx();
+        let val_src = csc.val();
+        let total_src = val_src.len();
+
+        let mut col_ptr = Vec::with_capacity(n + 1);
+        col_ptr.push(0i64);
+        let mut row_idx = Vec::with_capacity(if lower_only { total_src / 2 + n } else { total_src });
+        let mut vals = Vec::with_capacity(if lower_only { total_src / 2 + n } else { total_src });
+        let mut csc_to_native = vec![usize::MAX; total_src];
+
+        for j in 0..n {
+            let range = symbolic.col_range(j);
+            let mut prev_r: i32 = -1;
+            for k in range {
+                let r = row_src[k];
+                if lower_only && r < j {
+                    continue;
+                }
+                let r_i32 = r as i32;
+                if r_i32 <= prev_r {
+                    return Err("native sparse factor: CSC column rows not strictly increasing".into());
+                }
+                prev_r = r_i32;
+                csc_to_native[k] = vals.len();
+                row_idx.push(r_i32);
+                vals.push(val_src[k]);
+            }
+            col_ptr.push(vals.len() as i64);
+        }
+        if vals.is_empty() {
+            return Err("native sparse factor: empty CSC matrix".into());
+        }
+        let factor = NativeSparseFactor::factor_from_csc_validated(n, &col_ptr, &row_idx, &vals, kind)?;
+        Ok(NativeCached { kind, factor, csc_to_native, vals })
+    }
+
+    fn native_kind_accepts(sym: SolveSymmetry, kind: SparseKind) -> bool {
+        match sym {
+            SolveSymmetry::Spd => matches!(kind, SparseKind::Cholesky | SparseKind::Ldlt | SparseKind::Lu),
+            SolveSymmetry::SymIndef => matches!(kind, SparseKind::Ldlt | SparseKind::Lu),
+            SolveSymmetry::General => matches!(kind, SparseKind::Lu),
+        }
+    }
+
+    fn native_kinds_for(sym: SolveSymmetry) -> &'static [SparseKind] {
+        match sym {
+            SolveSymmetry::Spd => &[SparseKind::Cholesky, SparseKind::Ldlt, SparseKind::Lu],
+            SolveSymmetry::SymIndef => &[SparseKind::Ldlt, SparseKind::Lu],
+            SolveSymmetry::General => &[SparseKind::Lu],
         }
     }
 
@@ -172,12 +276,13 @@ pub(crate) mod linalg {
         n: usize,
         epoch: u64,
         csc: SparseColMat<usize, f64>,
-        sym_lu: Option<SymbolicLu<usize>>,
-        sym_llt: Option<SymbolicLlt<usize>>,
+        sym_lu: Option<SymbolicLu>,
+        sym_llt: Option<SymbolicLlt>,
         slot_map: Vec<usize>,
         slot_coords: Vec<(usize, usize)>,
         num_key: Option<u64>,
-        num_factor: Option<CachedFactor>,
+        native: Option<NativeCached>,
+        active: ActiveNumeric,
     }
 
     impl Clone for CachedReal {
@@ -191,14 +296,16 @@ pub(crate) mod linalg {
                 slot_map: self.slot_map.clone(),
                 slot_coords: self.slot_coords.clone(),
                 num_key: None,
-                num_factor: None,
+                native: None,
+                active: ActiveNumeric::None,
             }
         }
     }
 
-    /// Cached CSC matrix, value-slot map, symbolic LLᵀ / LU factorization, and optional numeric
-    /// factor for real `f64` sparse systems. Invalidated when `(n, epoch)` changes or dynamic fill
-    /// introduces an entry outside the cached sparsity pattern.
+    /// Cached CSC matrix, value-slot map, symbolic LLᵀ / LU factorization, persistent native
+    /// Accelerate / MKL handle (supporting zero-allocation in-place numeric refactorization), and
+    /// optional cached numeric factor for real `f64` sparse systems. Invalidated when `(n, epoch)`
+    /// changes or dynamic fill introduces an entry outside the cached sparsity pattern.
     #[derive(Clone, Default)]
     pub struct SparseRealCache {
         cached: Option<CachedReal>,
@@ -220,20 +327,20 @@ pub(crate) mod linalg {
         pub fn invalidate_numeric(&mut self) {
             if let Some(c) = self.cached.as_mut() {
                 c.num_key = None;
-                c.num_factor = None;
+                c.active = ActiveNumeric::None;
             }
         }
 
         /// Returns whether a numeric factor matching `(n, epoch, num_key)` is ready for direct backsolve.
         #[inline]
         pub fn has_numeric(&self, n: usize, epoch: u64, num_key: u64) -> bool {
-            self.cached
-                .as_ref()
-                .is_some_and(|c| c.n == n && c.epoch == epoch && c.num_key == Some(num_key) && c.num_factor.is_some())
+            self.cached.as_ref().is_some_and(|c| {
+                c.n == n && c.epoch == epoch && c.num_key == Some(num_key) && !matches!(c.active, ActiveNumeric::None)
+            })
         }
 
-        /// Solves `A x = rhs` directly using a previously cached numeric LLᵀ or LU factor matching
-        /// `(n, epoch, num_key)`, skipping triplet scatter and factorization entirely.
+        /// Solves `A x = rhs` directly using a previously cached numeric LLᵀ, LDLᵀ, or LU factor
+        /// matching `(n, epoch, num_key)`, skipping triplet scatter and factorization entirely.
         pub fn solve_cached_numeric_only(&self, n: usize, epoch: u64, num_key: u64, rhs: &[f64]) -> Option<Vec<f64>> {
             if n == 0 {
                 return Some(Vec::new());
@@ -242,19 +349,27 @@ pub(crate) mod linalg {
             if c.n != n || c.epoch != epoch || c.num_key != Some(num_key) {
                 return None;
             }
-            let fac = c.num_factor.as_ref()?;
-            let mut out = rhs.to_vec();
-            fac.solve_in_place_vec(&mut out, n);
-            Some(out)
+            match &c.active {
+                ActiveNumeric::None => None,
+                ActiveNumeric::Native => c.native.as_ref()?.factor.solve(rhs).ok(),
+                ActiveNumeric::Faer(fac) => {
+                    let mut out = rhs.to_vec();
+                    fac.solve_in_place_vec(&mut out, n);
+                    Some(out)
+                }
+            }
         }
 
-        fn ensure_pattern(
+        fn ensure_pattern_lazy<F>(
             &mut self,
             n: usize,
             epoch: u64,
             triplets: &[(usize, usize, f64)],
-            extra_pattern: &[(usize, usize)],
-        ) -> Result<(), String> {
+            extra_pattern_fn: F,
+        ) -> Result<(), String>
+        where
+            F: FnOnce() -> Vec<(usize, usize)>,
+        {
             let mut reused = false;
             if let Some(c) = self.cached.as_mut()
                 && c.n == n
@@ -262,15 +377,17 @@ pub(crate) mod linalg {
                 && scatter_into_csc(&mut c.csc, 0.0, &c.slot_map, &c.slot_coords, triplets)
             {
                 c.num_key = None;
-                c.num_factor = None;
+                // Keep `c.native` alive so `factor_current` can refactorize in place without reallocation.
+                c.active = ActiveNumeric::None;
                 reused = true;
             }
             if !reused {
+                let extra_pattern = extra_pattern_fn();
                 let mut t: Vec<Triplet<usize, usize, f64>> = Vec::with_capacity(triplets.len() + extra_pattern.len());
                 for &(i, j, v) in triplets {
                     t.push(Triplet::new(i, j, v));
                 }
-                for &(i, j) in extra_pattern {
+                for &(i, j) in &extra_pattern {
                     if i < n && j < n {
                         t.push(Triplet::new(i, j, 0.0));
                     }
@@ -287,22 +404,55 @@ pub(crate) mod linalg {
                     slot_map,
                     slot_coords,
                     num_key: None,
-                    num_factor: None,
+                    native: None,
+                    active: ActiveNumeric::None,
                 });
             }
             Ok(())
         }
 
-        fn factor_current(&mut self, try_spd: bool) -> Result<CachedFactor, String> {
+        fn factor_current(&mut self, sym: SolveSymmetry) -> Result<(), String> {
             let c = self.cached.as_mut().unwrap();
-            if try_spd {
+            if accel::should_use_native_sparse(c.n) {
+                // Fast path: in-place numeric refactorization reusing existing symbolic & factor buffers.
+                if let Some(nat) = c.native.as_mut()
+                    && native_kind_accepts(sym, nat.kind)
+                {
+                    let src_vals = c.csc.val();
+                    if nat.csc_to_native.len() == src_vals.len() {
+                        for (k, &v) in src_vals.iter().enumerate() {
+                            let dst = nat.csc_to_native[k];
+                            if dst != usize::MAX {
+                                nat.vals[dst] = v;
+                            }
+                        }
+                        if nat.factor.refactor(&nat.vals).is_ok() {
+                            c.active = ActiveNumeric::Native;
+                            return Ok(());
+                        }
+                    }
+                }
+                // First factorization for this pattern/symmetry, or pivot structure changed during refactor.
+                c.native = None;
+                for &kind in native_kinds_for(sym) {
+                    if let Ok(nat) = build_native_from_csc(&c.csc, kind) {
+                        c.native = Some(nat);
+                        c.active = ActiveNumeric::Native;
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Pure-Rust `faer` fallback (also used for small systems below native threshold).
+            if sym == SolveSymmetry::Spd {
                 if c.sym_llt.is_none() {
                     c.sym_llt = SymbolicLlt::try_new(c.csc.symbolic(), Side::Lower).ok();
                 }
                 if let Some(sym_llt) = c.sym_llt.as_ref()
                     && let Ok(llt) = Llt::try_new_with_symbolic(sym_llt.clone(), c.csc.as_ref(), Side::Lower)
                 {
-                    return Ok(CachedFactor::Llt(llt));
+                    c.active = ActiveNumeric::Faer(CachedFactor::Llt(llt));
+                    return Ok(());
                 }
             }
             if c.sym_lu.is_none() {
@@ -312,30 +462,59 @@ pub(crate) mod linalg {
             // faer 0.24 `Lu::try_new_with_symbolic` takes `SymbolicLu` by value (`Arc` refcount bump).
             let lu = Lu::try_new_with_symbolic(c.sym_lu.as_ref().unwrap().clone(), c.csc.as_ref())
                 .map_err(|e| format!("numeric LU failed: {e:?}"))?;
-            Ok(CachedFactor::Lu(lu))
+            c.active = ActiveNumeric::Faer(CachedFactor::Lu(lu));
+            Ok(())
         }
 
-        fn solve_impl(
+        fn solve_active_vec(&mut self, rhs: &[f64], n: usize) -> Result<Vec<f64>, String> {
+            let c = self.cached.as_ref().unwrap();
+            match &c.active {
+                ActiveNumeric::Native => c.native.as_ref().unwrap().factor.solve(rhs),
+                ActiveNumeric::Faer(fac) => {
+                    let mut out = rhs.to_vec();
+                    fac.solve_in_place_vec(&mut out, n);
+                    Ok(out)
+                }
+                ActiveNumeric::None => Err("sparse cache has no active numeric factor".into()),
+            }
+        }
+
+        fn solve_active_mat(&self, rhs: &Mat<f64>) -> Result<Mat<f64>, String> {
+            let c = self.cached.as_ref().unwrap();
+            match &c.active {
+                ActiveNumeric::Native => c.native.as_ref().unwrap().factor.solve_mat(rhs),
+                ActiveNumeric::Faer(fac) => Ok(fac.solve_mat(rhs)),
+                ActiveNumeric::None => Err("sparse cache has no active numeric factor".into()),
+            }
+        }
+
+        fn solve_impl_lazy<F>(
             &mut self,
             n: usize,
             epoch: u64,
             triplets: &[(usize, usize, f64)],
-            extra_pattern: &[(usize, usize)],
+            extra_pattern_fn: F,
             rhs: &[f64],
-            try_spd: bool,
+            sym: SolveSymmetry,
             cache_key: Option<u64>,
-        ) -> Result<Vec<f64>, String> {
+        ) -> Result<Vec<f64>, String>
+        where
+            F: FnOnce() -> Vec<(usize, usize)>,
+        {
             if n == 0 {
                 return Ok(Vec::new());
             }
-            self.ensure_pattern(n, epoch, triplets, extra_pattern)?;
-            let fac = self.factor_current(try_spd)?;
-            let mut out = rhs.to_vec();
-            fac.solve_in_place_vec(&mut out, n);
+            self.ensure_pattern_lazy(n, epoch, triplets, extra_pattern_fn)?;
+            self.factor_current(sym)?;
+            let out = self.solve_active_vec(rhs, n)?;
+            let c = self.cached.as_mut().unwrap();
             if let Some(key) = cache_key {
-                let c = self.cached.as_mut().unwrap();
                 c.num_key = Some(key);
-                c.num_factor = Some(fac);
+            } else {
+                c.num_key = None;
+                if matches!(c.active, ActiveNumeric::Faer(_)) {
+                    c.active = ActiveNumeric::None;
+                }
             }
             Ok(out)
         }
@@ -347,10 +526,10 @@ pub(crate) mod linalg {
             triplets: &[(usize, usize, f64)],
             rhs: &[f64],
         ) -> Result<Vec<f64>, String> {
-            self.solve_impl(n, epoch, triplets, &[], rhs, false, None)
+            self.solve_impl_lazy(n, epoch, triplets, Vec::new, rhs, SolveSymmetry::General, None)
         }
 
-        /// Solves an SPD sparse system using symmetric `Llt` (falling back to general `Lu` if indefinite).
+        /// Solves an SPD sparse system using symmetric Cholesky `Llt` (falling back to `Ldlt` / `Lu`).
         pub fn solve_spd(
             &mut self,
             n: usize,
@@ -358,7 +537,19 @@ pub(crate) mod linalg {
             triplets: &[(usize, usize, f64)],
             rhs: &[f64],
         ) -> Result<Vec<f64>, String> {
-            self.solve_impl(n, epoch, triplets, &[], rhs, true, None)
+            self.solve_impl_lazy(n, epoch, triplets, Vec::new, rhs, SolveSymmetry::Spd, None)
+        }
+
+        /// Solves a symmetric indefinite saddle-point system (e.g. mortar Lagrange multipliers)
+        /// using native supernodal LDLᵀ with threshold partial pivoting when available, falling back to LU.
+        pub fn solve_sym_indef(
+            &mut self,
+            n: usize,
+            epoch: u64,
+            triplets: &[(usize, usize, f64)],
+            rhs: &[f64],
+        ) -> Result<Vec<f64>, String> {
+            self.solve_impl_lazy(n, epoch, triplets, Vec::new, rhs, SolveSymmetry::SymIndef, None)
         }
 
         /// Factors and solves `A x = rhs`, retaining the numeric factor under `num_key` for
@@ -372,23 +563,27 @@ pub(crate) mod linalg {
             try_spd: bool,
             num_key: u64,
         ) -> Result<Vec<f64>, String> {
-            self.solve_impl(n, epoch, triplets, &[], rhs, try_spd, Some(num_key))
+            let sym = if try_spd { SolveSymmetry::Spd } else { SolveSymmetry::General };
+            self.solve_impl_lazy(n, epoch, triplets, Vec::new, rhs, sym, Some(num_key))
         }
 
         /// Variant of [`Self::solve_and_cache`] that pre-allocates zero-valued `extra_pattern`
-        /// entries in the CSC sparsity structure when rebuilding, avoiding symbolic LU rebuilds
-        /// across small sliding-band motion steps.
-        pub fn solve_and_cache_with_pattern(
+        /// entries in the CSC sparsity structure only when rebuilding, avoiding symbolic rebuilds
+        /// across small sliding-band motion steps and eliminating per-step pattern allocations.
+        pub fn solve_and_cache_sym_with_pattern_lazy<F>(
             &mut self,
             n: usize,
             epoch: u64,
             triplets: &[(usize, usize, f64)],
-            extra_pattern: &[(usize, usize)],
+            extra_pattern_fn: F,
             rhs: &[f64],
-            try_spd: bool,
+            sym: SolveSymmetry,
             num_key: u64,
-        ) -> Result<Vec<f64>, String> {
-            self.solve_impl(n, epoch, triplets, extra_pattern, rhs, try_spd, Some(num_key))
+        ) -> Result<Vec<f64>, String>
+        where
+            F: FnOnce() -> Vec<(usize, usize)>,
+        {
+            self.solve_impl_lazy(n, epoch, triplets, extra_pattern_fn, rhs, sym, Some(num_key))
         }
 
         pub fn solve_multi(
@@ -401,9 +596,25 @@ pub(crate) mod linalg {
             if n == 0 {
                 return Ok(Mat::<f64>::zeros(0, rhs.ncols()));
             }
-            self.ensure_pattern(n, epoch, triplets, &[])?;
-            let fac = self.factor_current(false)?;
-            Ok(fac.solve_mat(rhs))
+            self.ensure_pattern_lazy(n, epoch, triplets, Vec::new)?;
+            self.factor_current(SolveSymmetry::General)?;
+            self.solve_active_mat(rhs)
+        }
+
+        /// Solves `A X = rhs` for an SPD matrix using symmetric Cholesky (falling back to `Ldlt` / `Lu`).
+        pub fn solve_multi_spd(
+            &mut self,
+            n: usize,
+            epoch: u64,
+            triplets: &[(usize, usize, f64)],
+            rhs: &Mat<f64>,
+        ) -> Result<Mat<f64>, String> {
+            if n == 0 {
+                return Ok(Mat::<f64>::zeros(0, rhs.ncols()));
+            }
+            self.ensure_pattern_lazy(n, epoch, triplets, Vec::new)?;
+            self.factor_current(SolveSymmetry::Spd)?;
+            self.solve_active_mat(rhs)
         }
     }
 
@@ -412,7 +623,7 @@ pub(crate) mod linalg {
         n: usize,
         epoch: u64,
         csc: SparseColMat<usize, C64>,
-        sym: SymbolicLu<usize>,
+        sym: SymbolicLu,
         slot_map: Vec<usize>,
         slot_coords: Vec<(usize, usize)>,
     }

@@ -34,7 +34,7 @@ use crate::opt::mc::sample_correlated;
 use crate::opt::pce::{Pce, multi_indices};
 use crate::opt::schema::{McSampler, McSetup, Objective, OptGoal};
 use crate::opt::surrogate::{RbfKernel, RbfSurrogate};
-use crate::run::{EvalMode, EvalRequest, STOPPED, run_eval_batch_map};
+use crate::run::{EvalMode, EvalOptions, EvalRequest, STOPPED, run_eval_batch_map_with_options};
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
@@ -751,7 +751,13 @@ pub fn run_mop_with_setup(
             mode: EvalMode::KpiOnly,
         })
         .collect();
-    let rows: Vec<Option<Vec<f64>>> = run_eval_batch_map(project, &reqs, cancel, None, |_, req, out| {
+    let exprs: Vec<&str> = setup.outputs.iter().map(|o| o.expr.as_str()).collect();
+    let eval_opts = EvalOptions {
+        selected_channels: None,
+        compute_cad_kpis: crate::opt::kpi::expressions_need_cad_kpis(&exprs),
+    };
+    let rows: Vec<Option<Vec<f64>>> =
+        run_eval_batch_map_with_options(project, &reqs, &eval_opts, cancel, None, |_, req, out| {
         if out.result.error.is_some() {
             return None;
         }

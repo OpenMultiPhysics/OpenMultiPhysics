@@ -626,7 +626,7 @@ fn run_mhd_blanket_duct(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(Str
     push_curve(res, comp, "T_wall(x)", "axial position x", "m", "K", sol.x_m.clone(), sol.t_wall_k.clone());
     push_curve(res, comp, "Hartmann velocity u(y/a)", "y / a", "-", "m/s", y_norm, u_prof);
 
-    let t_out_bulk = sol.t_bulk_k.last().copied().unwrap_or(t_inlet);
+    let t_out_bulk = sol.t_outlet_k;
     let t_wall_peak = sol.t_wall_k.iter().copied().fold(t_inlet, f64::max);
 
     push_metric(res, comp, "Hartmann number", sol.hartmann, "-");

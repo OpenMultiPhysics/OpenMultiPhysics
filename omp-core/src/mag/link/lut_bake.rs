@@ -421,13 +421,17 @@ pub fn bake_sliding_motor_lut(
     let sc_zero = vec![0.0; stator_winding_count];
     let sol0 = base_model.solve_static(0.0, &sc_zero, &rc_zero)?;
     let (pa0, pb0) = clarke_dq_forward(&sol0.stator.winding_flux_linkage, stator_winding_count, 0.0, 1.0);
-    let theta_d0_rad = pb0.atan2(pa0);
-    let dth_probe = (0.05 / pp).min(0.25 * std::f64::consts::TAU / pp);
-    let sol1 = base_model.solve_static(dth_probe, &sc_zero, &rc_zero)?;
-    let (pa1, pb1) = clarke_dq_forward(&sol1.stator.winding_flux_linkage, stator_winding_count, 0.0, 1.0);
-    let ang1 = pb1.atan2(pa1);
-    let d_ang = (ang1 - theta_d0_rad + PI).rem_euclid(2.0 * PI) - PI;
-    let seq_sign = if d_ang >= 0.0 { 1.0 } else { -1.0 };
+    let (theta_d0_rad, seq_sign) = if pa0.hypot(pb0) > 1e-12 {
+        let th0 = pb0.atan2(pa0);
+        let dth_probe = (0.05 / pp).min(0.25 * std::f64::consts::TAU / pp);
+        let sol1 = base_model.solve_static(dth_probe, &sc_zero, &rc_zero)?;
+        let (pa1, pb1) = clarke_dq_forward(&sol1.stator.winding_flux_linkage, stator_winding_count, 0.0, 1.0);
+        let ang1 = pb1.atan2(pa1);
+        let d_ang = (ang1 - th0 + PI).rem_euclid(2.0 * PI) - PI;
+        (th0, if d_ang >= 0.0 { 1.0 } else { -1.0 })
+    } else {
+        (0.0, 1.0)
+    };
 
     let nd = id_points.max(3);
     let nq = iq_points.max(3);
@@ -592,8 +596,9 @@ pub fn bake_sliding_motor_lut(
     lut.validate()?;
     let (ld0_h, lq0_h, psif0_wb) = lut.linear_equivalent();
 
-    // Validate against held-out FOM cell midpoints in parallel.
-    let mut val_pts = Vec::new();
+    // Validate against held-out FOM cell midpoints in parallel (deduplicated so small grids
+    // never double-count cells or bias RMS error).
+    let mut val_cells = std::collections::BTreeSet::new();
     let i_pick = [nd / 4, nd / 2, (3 * nd / 4).min(nd - 2)];
     let j_pick = [nq / 4, nq / 2, (3 * nq / 4).min(nq - 2)];
     for &ii in &i_pick {
@@ -601,13 +606,19 @@ pub fn bake_sliding_motor_lut(
         for &jj in &j_pick {
             let j0 = jj.min(nq - 2);
             let k0 = ((ii + jj) % (nt - 1)).min(nt - 2);
-            val_pts.push((
+            val_cells.insert((i0, j0, k0));
+        }
+    }
+    let val_pts: Vec<(f64, f64, f64)> = val_cells
+        .into_iter()
+        .map(|(i0, j0, k0)| {
+            (
                 0.5 * (id_grid[i0] + id_grid[i0 + 1]),
                 0.5 * (iq_grid[j0] + iq_grid[j0 + 1]),
                 0.5 * (angles_rad[k0] + angles_rad[k0 + 1]),
-            ));
-        }
-    }
+            )
+        })
+        .collect();
     let val_res: Vec<Result<(f64, f64, f64, f64, f64, f64), String>> = crate::exec::run_with_budget(|| {
         val_pts
             .par_iter()

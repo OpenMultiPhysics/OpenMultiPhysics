@@ -164,6 +164,10 @@ define_params! {
         vol_cells: int("Volume output (blocks, 0: off)", "Output", 50000)
             .when("dim", &DIMS[1..])
             .help("Number of blocks the whole box is box-filtered to for every result frame: velocity, pressure, temperature and solids of the entire volume. The CFD result view cuts its field plane (orientation and position chosen in the view) from it, and the 3D animation draws slices anywhere, isosurfaces, point clouds, streamlines, arrows and tracer particles. About 0.7 MB per frame in memory at 50 000 blocks (a plane then has about 37 blocks across in a cube); more blocks give sharper planes at a proportional memory cost; 0 stores only the full-resolution output plane."),
+        record_stats: boolean("Record time-averaged flow statistics (u_mean, u_rms, ν_eff)", "Output", false)
+            .help("Opt-in recording of running Welford time-averaged mean speed |<u>|, turbulent velocity fluctuation RMS u_rms, and effective viscosity ν_eff (molecular + Smagorinsky–Lilly SGS / Carreau–Yasuda) on stored field frames and volumes. Off by default so there is zero extra memory or compute overhead unless enabled."),
+        record_vorticity: boolean("Record vorticity magnitude |ω|", "Output", false)
+            .help("Opt-in recording of vorticity magnitude |ω| = |∇ × u| [1/s] on stored 2D field planes and 3D volumes. Off by default so there is zero extra memory or compute overhead unless enabled."),
     }
 }
 
@@ -295,7 +299,10 @@ define_params! {
             .help("Prescribed gas mass flow rate entering the domain over time when the 'gas' interface is unwired."),
         t("T"): func("Temperature (gas interface open)", "Flow", "t [s]", "K", FnSpec::Const { v: 600.0 })
             .when("mode", &INLET_MODES[0..1])
-            .help("Prescribed gas inlet temperature over time when the 'gas' interface is unwired."),
+            .help("Prescribed gas inlet temperature over time when the 'gas' and 'liquid' interfaces are unwired."),
+        p_amb: num("Ambient pressure (liquid / standalone)", "Flow", "Pa", 101_325.0)
+            .when("mode", &INLET_MODES[0..1])
+            .help("Reference ambient pressure [Pa abs] added to the CFD gauge pressure when feeding back-pressure to a wired 'liquid' network interface."),
         x_in: text("Composition, mole fractions (gas interface open)", "Flow", "")
             .when("mode", &INLET_MODES[0..1])
             .help("e.g. 'CO2:0.05, H2O:0.1, O2:0.1, N2:0.75'; empty: the ambient composition of the domain."),
@@ -403,6 +410,9 @@ define_params! {
         weight: num("Droplets per parcel", "Droplets", "-", 1.0)
             .when("mode", &PARTICLE_MODES[2..])
             .help("Real droplets one parcel stands for (the evaporated mass and the erosion are multiplied by it)."),
+        spray_two_way: boolean("Two-way coupling (mass, cooling, drag)", "Droplets", false)
+            .when("mode", &PARTICLE_MODES[2..])
+            .help("Feeds evaporated vapor mass, latent/convective cooling heat, and droplet drag/vapor momentum reaction back into the CFD lattice (`SOURCE` + `VFORCE`)."),
         erosion: choice("Wall erosion", "Droplets", EROSION_MODES, EROSION_MODES[0])
             .when("mode", &PARTICLE_MODES[2..])
             .help("Finnie (1960) cutting wear of ductile metal for the parcels that hit the eroding wall: V = (m v²/(p ψ K))[sin 2α − (6/K) sin²α] for tan α ≤ K/6, V = m v² cos²α/(6 p ψ) above (α: angle between velocity and wall). Solid-particle correlation: for liquid droplets it gives the angle dependence and an order of magnitude only."),

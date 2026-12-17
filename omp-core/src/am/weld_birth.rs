@@ -24,6 +24,8 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
+
 use crate::fe::{ElemShape, Mesh};
 use crate::pde::direct::{DirectSolver, Reduction};
 use crate::pde::solid::contact3d::{BondedContact3D, ContactFace3d};
@@ -92,20 +94,19 @@ fn integrate_table(table: &[(f64, f64)], t_a: f64, t_b: f64) -> f64 {
         return 0.0;
     }
     let (lo, hi, sign) = if t_b >= t_a { (t_a, t_b, 1.0) } else { (t_b, t_a, -1.0) };
-    let mut pts = Vec::with_capacity(table.len() + 2);
-    pts.push(lo);
+    let mut prev_t = lo;
+    let mut prev_v = interp_table(table, lo);
+    let mut sum = 0.0;
     for &(tk, _) in table {
         if tk > lo && tk < hi {
-            pts.push(tk);
+            let v = interp_table(table, tk);
+            sum += 0.5 * (prev_v + v) * (tk - prev_t);
+            prev_t = tk;
+            prev_v = v;
         }
     }
-    pts.push(hi);
-    let mut sum = 0.0;
-    for w in pts.windows(2) {
-        let a = interp_table(table, w[0]);
-        let b = interp_table(table, w[1]);
-        sum += 0.5 * (a + b) * (w[1] - w[0]);
-    }
+    let end_v = interp_table(table, hi);
+    sum += 0.5 * (prev_v + end_v) * (hi - prev_t);
     sign * sum
 }
 
@@ -1133,12 +1134,97 @@ fn von_mises_stress(s: &[f64; 6]) -> f64 {
         .sqrt()
 }
 
-/// Precomputed element shape gradients and quadrature weights.
+/// Precomputed element shape gradients, quadrature weights, and unit thermal stiffness.
 struct ElemGeom {
     nodes: Vec<usize>,
     /// Per Gauss point: `(world_pos, shape_vals, dndx_cols, det_w)`.
     gps: Vec<([f64; 3], Vec<f64>, Vec<[f64; 3]>, f64)>,
     vol: f64,
+    /// Precomputed `∫ (∇N_a · ∇N_b) dV` (`m × m` row-major in first `m*m` entries, `m <= 8`).
+    k_t_unit: [f64; 64],
+}
+
+fn compute_k_t_unit(m: usize, gps: &[([f64; 3], Vec<f64>, Vec<[f64; 3]>, f64)]) -> [f64; 64] {
+    let mut k_unit = [0.0_f64; 64];
+    for (_, _, dndx, w) in gps {
+        for a in 0..m {
+            for b in 0..m {
+                k_unit[a * m + b] += w * dot3(dndx[a], dndx[b]);
+            }
+        }
+    }
+    k_unit
+}
+
+/// Precomputes constant isotropic linear-elastic quiet stiffness matrix `K_e(ALPHA_QUIET * e0, nu)`
+/// for an element that starts inactive (`elem_birth_time > 0.0`), avoiding Gauss-point quadrature
+/// and J2 return-mapping while the element has not yet been deposited.
+fn compute_quiet_mech_ke(g: &ElemGeom, e_quiet: f64, nu: f64) -> Box<[f64; 576]> {
+    let k_bulk = e_quiet / (3.0 * (1.0 - 2.0 * nu));
+    let g_shear = e_quiet / (2.0 * (1.0 + nu));
+    let lam = k_bulk - 2.0 * g_shear / 3.0;
+    let mut c_el = [[0.0_f64; 6]; 6];
+    for i in 0..3 {
+        for j in 0..3 {
+            c_el[i][j] = lam;
+        }
+        c_el[i][i] = lam + 2.0 * g_shear;
+        c_el[i + 3][i + 3] = g_shear;
+    }
+    let m = g.nodes.len();
+    let ldof = 3 * m;
+    let mut ke = Box::new([0.0_f64; 576]);
+    let mut cb = [[0.0_f64; 6]; 24];
+    for (_, _, dndx, w) in &g.gps {
+        for a in 0..m {
+            let [bx, by, bz] = dndx[a];
+            let base = 3 * a;
+            for r in 0..6 {
+                cb[base][r] = c_el[r][0] * bx + c_el[r][4] * bz + c_el[r][5] * by;
+                cb[base + 1][r] = c_el[r][1] * by + c_el[r][3] * bz + c_el[r][5] * bx;
+                cb[base + 2][r] = c_el[r][2] * bz + c_el[r][3] * by + c_el[r][4] * bx;
+            }
+        }
+        for a in 0..m {
+            let [bx, by, bz] = dndx[a];
+            let r0 = (3 * a) * ldof;
+            let r1 = r0 + ldof;
+            let r2 = r1 + ldof;
+            for col in 0..ldof {
+                let v = &cb[col];
+                ke[r0 + col] += w * (bx * v[0] + bz * v[4] + by * v[5]);
+                ke[r1 + col] += w * (by * v[1] + bz * v[3] + bx * v[5]);
+                ke[r2 + col] += w * (bz * v[2] + by * v[3] + bx * v[4]);
+            }
+        }
+    }
+    ke
+}
+
+/// Per-element thermal assembly output for parallel evaluation + deterministic ordered scatter.
+#[derive(Clone, Copy)]
+struct ThermElemOut {
+    fe: [f64; 8],
+    ke: [f64; 64],
+}
+
+impl Default for ThermElemOut {
+    fn default() -> Self {
+        Self { fe: [0.0; 8], ke: [0.0; 64] }
+    }
+}
+
+/// Per-element mechanical assembly output for parallel evaluation + deterministic ordered scatter.
+#[derive(Clone, Copy)]
+struct MechElemOut {
+    fe: [f64; 24],
+    ke: [f64; 576],
+}
+
+impl Default for MechElemOut {
+    fn default() -> Self {
+        Self { fe: [0.0; 24], ke: [0.0; 576] }
+    }
 }
 
 fn build_elem_geom(mesh: &WeldMesh3d) -> Result<Vec<ElemGeom>, String> {
@@ -1188,7 +1274,9 @@ fn build_elem_geom(mesh: &WeldMesh3d) -> Result<Vec<ElemGeom>, String> {
                     ]);
                 }
                 let cen = scale3(add3(add3(c[0], c[1]), add3(c[2], c[3])), 0.25);
-                out.push(ElemGeom { nodes: t.to_vec(), gps: vec![(cen, vec![0.25; 4], dndx, vol)], vol });
+                let gps = vec![(cen, vec![0.25; 4], dndx, vol)];
+                let k_t_unit = compute_k_t_unit(4, &gps);
+                out.push(ElemGeom { nodes: t.to_vec(), gps, vol, k_t_unit });
             }
         }
         WeldElems::Hex8(hexs) => {
@@ -1268,7 +1356,8 @@ fn build_elem_geom(mesh: &WeldMesh3d) -> Result<Vec<ElemGeom>, String> {
                         }
                     }
                 }
-                out.push(ElemGeom { nodes: h.to_vec(), gps, vol });
+                let k_t_unit = compute_k_t_unit(8, &gps);
+                out.push(ElemGeom { nodes: h.to_vec(), gps, vol, k_t_unit });
             }
         }
     }
@@ -1355,6 +1444,192 @@ fn face_geom(nodes: &[[f64; 3]], fnodes: &[usize]) -> (f64, [f64; 3], [f64; 3]) 
         let l = len3(cr);
         let cen = scale3(add3(add3(a, b), add3(c, d)), 0.25);
         (0.5 * l, cen, norm_or(cr, [0.0, 0.0, 1.0]))
+    }
+}
+
+/// Precomputed fixed CSC-ordered deduplicated triplet buffer and element-to-slot map for
+/// zero-allocation Newton Jacobian assembly across steps and iterations.
+struct FixedTripletPattern {
+    trips: Vec<(u32, u32, f64)>,
+    elem_slots: Vec<u32>,
+    elem_offsets: Vec<usize>,
+    diag_slots: Vec<u32>,
+    contact_slots: Vec<(u32, f64)>,
+}
+
+impl FixedTripletPattern {
+    fn finalize(mut col_rows: Vec<Vec<u32>>) -> (Vec<(u32, u32, f64)>, Vec<usize>, Vec<Vec<u32>>) {
+        let n_free = col_rows.len();
+        let mut col_ptr = Vec::with_capacity(n_free + 1);
+        col_ptr.push(0usize);
+        let mut nnz = 0usize;
+        for col in &mut col_rows {
+            col.sort_unstable();
+            col.dedup();
+            nnz += col.len();
+            col_ptr.push(nnz);
+        }
+        debug_assert!(nnz < u32::MAX as usize);
+        let mut trips = Vec::with_capacity(nnz);
+        for (c, rows) in col_rows.iter().enumerate() {
+            let cu = c as u32;
+            for &r in rows {
+                trips.push((r, cu, 0.0));
+            }
+        }
+        (trips, col_ptr, col_rows)
+    }
+
+    fn build_thermal(
+        n_nodes: usize,
+        geoms: &[ElemGeom],
+        red: &Reduction,
+        contact_trips: &[(u32, u32, f64)],
+    ) -> Self {
+        let n_free = red.n_free();
+        let mut col_rows: Vec<Vec<u32>> = vec![Vec::new(); n_free];
+        for i in 0..n_nodes {
+            let r = red.map[i];
+            if r != u32::MAX {
+                col_rows[r as usize].push(r);
+            }
+        }
+        let mut total_elem_slots = 0usize;
+        for g in geoms {
+            let m = g.nodes.len();
+            debug_assert!(m <= 8);
+            total_elem_slots += m * m;
+            let mut free_n = [0u32; 8];
+            let mut nf_el = 0usize;
+            for &nid in &g.nodes {
+                let r = red.map[nid];
+                if r != u32::MAX {
+                    free_n[nf_el] = r;
+                    nf_el += 1;
+                }
+            }
+            for &rb in &free_n[..nf_el] {
+                col_rows[rb as usize].extend_from_slice(&free_n[..nf_el]);
+            }
+        }
+        for &(r, c, _) in contact_trips {
+            let ra = red.map[r as usize];
+            let rb = red.map[c as usize];
+            if ra != u32::MAX && rb != u32::MAX {
+                col_rows[rb as usize].push(ra);
+            }
+        }
+        let (trips, col_ptr, col_rows) = Self::finalize(col_rows);
+        let slot_of = |r: u32, c: u32| -> u32 {
+            let cu = c as usize;
+            let pos = col_rows[cu].binary_search(&r).expect("thermal pattern entry present");
+            (col_ptr[cu] + pos) as u32
+        };
+
+        let mut diag_slots = vec![u32::MAX; n_nodes];
+        for i in 0..n_nodes {
+            let r = red.map[i];
+            if r != u32::MAX {
+                diag_slots[i] = slot_of(r, r);
+            }
+        }
+        let mut elem_offsets = Vec::with_capacity(geoms.len() + 1);
+        let mut elem_slots = Vec::with_capacity(total_elem_slots);
+        elem_offsets.push(0);
+        for g in geoms {
+            for &na in &g.nodes {
+                let ra = red.map[na];
+                for &nb in &g.nodes {
+                    let rb = red.map[nb];
+                    let slot = if ra != u32::MAX && rb != u32::MAX { slot_of(ra, rb) } else { u32::MAX };
+                    elem_slots.push(slot);
+                }
+            }
+            elem_offsets.push(elem_slots.len());
+        }
+        let mut contact_slots = Vec::with_capacity(contact_trips.len());
+        for &(r, c, v) in contact_trips {
+            let ra = red.map[r as usize];
+            let rb = red.map[c as usize];
+            if ra != u32::MAX && rb != u32::MAX {
+                contact_slots.push((slot_of(ra, rb), v));
+            }
+        }
+        Self { trips, elem_slots, elem_offsets, diag_slots, contact_slots }
+    }
+
+    fn build_mech(geoms: &[ElemGeom], red: &Reduction, contact_trips: &[(u32, u32, f64)]) -> Self {
+        let n_free = red.n_free();
+        let mut col_rows: Vec<Vec<u32>> = vec![Vec::new(); n_free];
+        let mut total_elem_slots = 0usize;
+        for g in geoms {
+            let m = g.nodes.len();
+            debug_assert!(m <= 8);
+            let ldof = 3 * m;
+            total_elem_slots += ldof * ldof;
+            let mut free_d = [0u32; 24];
+            let mut nf_el = 0usize;
+            for &nid in &g.nodes {
+                for comp in 0..3 {
+                    let r = red.map[3 * nid + comp];
+                    if r != u32::MAX {
+                        free_d[nf_el] = r;
+                        nf_el += 1;
+                    }
+                }
+            }
+            for &rb in &free_d[..nf_el] {
+                col_rows[rb as usize].extend_from_slice(&free_d[..nf_el]);
+            }
+        }
+        for &(r, c, _) in contact_trips {
+            let ra = red.map[r as usize];
+            let rb = red.map[c as usize];
+            if ra != u32::MAX && rb != u32::MAX {
+                col_rows[rb as usize].push(ra);
+            }
+        }
+        let (trips, col_ptr, col_rows) = Self::finalize(col_rows);
+        let slot_of = |r: u32, c: u32| -> u32 {
+            let cu = c as usize;
+            let pos = col_rows[cu].binary_search(&r).expect("mechanical pattern entry present");
+            (col_ptr[cu] + pos) as u32
+        };
+
+        let mut elem_offsets = Vec::with_capacity(geoms.len() + 1);
+        let mut elem_slots = Vec::with_capacity(total_elem_slots);
+        elem_offsets.push(0);
+        for g in geoms {
+            for &na in &g.nodes {
+                for ca in 0..3 {
+                    let ra = red.map[3 * na + ca];
+                    for &nb in &g.nodes {
+                        for cb in 0..3 {
+                            let rb = red.map[3 * nb + cb];
+                            let slot = if ra != u32::MAX && rb != u32::MAX { slot_of(ra, rb) } else { u32::MAX };
+                            elem_slots.push(slot);
+                        }
+                    }
+                }
+            }
+            elem_offsets.push(elem_slots.len());
+        }
+        let mut contact_slots = Vec::with_capacity(contact_trips.len());
+        for &(r, c, v) in contact_trips {
+            let ra = red.map[r as usize];
+            let rb = red.map[c as usize];
+            if ra != u32::MAX && rb != u32::MAX {
+                contact_slots.push((slot_of(ra, rb), v));
+            }
+        }
+        Self { trips, elem_slots, elem_offsets, diag_slots: Vec::new(), contact_slots }
+    }
+
+    #[inline]
+    fn clear_values(&mut self) {
+        for entry in &mut self.trips {
+            entry.2 = 0.0;
+        }
     }
 }
 
@@ -1469,8 +1744,31 @@ impl WeldBirthSolver {
 
         let mut thermal_solver: Option<DirectSolver> = None;
         let mut mech_solver: Option<DirectSolver> = None;
+        let mut pat_t = FixedTripletPattern::build_thermal(n_nodes, &geoms, &red_t, &contact_t_trips);
+        let mut pat_m = FixedTripletPattern::build_mech(&geoms, &red_m, &contact_m_trips);
+        let mut res_t = vec![0.0_f64; n_nodes];
+        let mut neg_rr_t = vec![0.0_f64; red_t.n_free()];
+        let mut dt_full = vec![0.0_f64; n_nodes];
+        let mut cand_t = vec![0.0_f64; n_nodes];
+        let mut f_int = vec![0.0_f64; ndof_m];
+        let mut neg_rr_m = vec![0.0_f64; red_m.n_free()];
+        let mut du_full = vec![0.0_f64; ndof_m];
+        let mut cand_m = vec![0.0_f64; ndof_m];
         let mut t_elem_prev: Vec<f64> = vec![self.cfg.t_init_k; ne];
         let mut vm_elem = vec![0.0_f64; ne];
+        let quiet_ke_m: Vec<Option<Box<[f64; 576]>>> = geoms
+            .iter()
+            .enumerate()
+            .map(|(e, g)| {
+                if self.mesh.elem_birth_time[e] > 0.0 {
+                    Some(compute_quiet_mech_ke(g, ALPHA_QUIET * e0, self.mat.poisson))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut therm_par_buf: Vec<ThermElemOut> = Vec::new();
+        let mut mech_par_buf: Vec<MechElemOut> = Vec::new();
 
         // Initial lumped volume per node for initial energy baseline
         let mut v_node_init = vec![0.0_f64; n_nodes];
@@ -1578,7 +1876,7 @@ impl WeldBirthSolver {
             let mut t_iter = t_prev.clone();
 
             for it in 0..24 {
-                let (res, trips) = self.eval_thermal_system(
+                self.eval_thermal_system(
                     &t_iter,
                     &v_node,
                     &h_prev,
@@ -1588,35 +1886,38 @@ impl WeldBirthSolver {
                     &elem_active,
                     &active_faces,
                     &contact_t_trips,
-                    true,
+                    &mut res_t,
+                    Some(&mut pat_t),
+                    &mut therm_par_buf,
                 );
-                let rr = red_t.gather(&res);
-                let rn = rr.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let mut rn2 = 0.0_f64;
+                for (k, &g) in red_t.free.iter().enumerate() {
+                    let v = res_t[g as usize];
+                    rn2 += v * v;
+                    neg_rr_t[k] = -v;
+                }
+                let rn = rn2.sqrt();
                 if it > 0 && rn <= 1e-8 * (step_q_in.abs() + 1.0) {
                     break;
                 }
                 if red_t.n_free() == 0 {
                     break;
                 }
-                let rt = red_t.restrict(&trips);
                 match &mut thermal_solver {
-                    Some(s) => s.refactor_values(red_t.n_free(), &rt, true)?,
-                    None => thermal_solver = Some(DirectSolver::factor(red_t.n_free(), &rt, true)?),
+                    Some(s) => s.refactor_values(red_t.n_free(), &pat_t.trips, true)?,
+                    None => thermal_solver = Some(DirectSolver::factor(red_t.n_free(), &pat_t.trips, true)?),
                 }
-                let neg_rr: Vec<f64> = rr.iter().map(|v| -v).collect();
-                let dt_free = thermal_solver.as_ref().unwrap().solve(&neg_rr);
-                let mut dt_full = vec![0.0; n_nodes];
+                let dt_free = thermal_solver.as_ref().unwrap().solve(&neg_rr_t);
                 red_t.scatter(&dt_free, &mut dt_full);
 
                 let mut alpha = 1.0_f64;
-                let mut cand = vec![0.0; n_nodes];
                 let mut accepted = false;
                 for _ in 0..12 {
                     for i in 0..n_nodes {
-                        cand[i] = if fixed_t[i] { t_iter[i] } else { (t_iter[i] + alpha * dt_full[i]).max(50.0) };
+                        cand_t[i] = if fixed_t[i] { t_iter[i] } else { (t_iter[i] + alpha * dt_full[i]).max(50.0) };
                     }
-                    let (rc_full, _) = self.eval_thermal_system(
-                        &cand,
+                    self.eval_thermal_system(
+                        &cand_t,
                         &v_node,
                         &h_prev,
                         dt,
@@ -1625,12 +1926,13 @@ impl WeldBirthSolver {
                         &elem_active,
                         &active_faces,
                         &contact_t_trips,
-                        false,
+                        &mut res_t,
+                        None,
+                        &mut therm_par_buf,
                     );
-                    let rc = red_t.gather(&rc_full);
-                    let rc_norm = rc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let rc_norm = red_t.free.iter().map(|&g| { let v = res_t[g as usize]; v * v }).sum::<f64>().sqrt();
                     if rc_norm < (1.0 - 1e-4 * alpha) * rn || rc_norm <= 1e-10 {
-                        t_iter.copy_from_slice(&cand);
+                        t_iter.copy_from_slice(&cand_t);
                         accepted = true;
                         break;
                     }
@@ -1666,7 +1968,7 @@ impl WeldBirthSolver {
                 }
             }
             if !self.cfg.fixed_temps.is_empty() {
-                let (res_end, _) = self.eval_thermal_system(
+                self.eval_thermal_system(
                     &t_curr,
                     &v_node,
                     &h_prev,
@@ -1676,11 +1978,13 @@ impl WeldBirthSolver {
                     &elem_active,
                     &active_faces,
                     &contact_t_trips,
-                    false,
+                    &mut res_t,
+                    None,
+                    &mut therm_par_buf,
                 );
                 for (i, &is_f) in fixed_t.iter().enumerate() {
                     if is_f {
-                        energy_loss_j += (-res_end[i]) * dt;
+                        energy_loss_j += (-res_t[i]) * dt;
                     }
                 }
             }
@@ -1777,10 +2081,11 @@ impl WeldBirthSolver {
                     let mut sub_ok = false;
                     let max_it = self.cfg.max_newton_iters.max(20);
                     for it in 0..max_it {
-                        let (f_int, trips) = self.eval_mech_system(
+                        self.eval_mech_system(
                             &u_w,
                             &geoms,
                             &elem_active,
+                            &quiet_ke_m,
                             &te_sub,
                             e0,
                             sy0,
@@ -1788,11 +2093,17 @@ impl WeldBirthSolver {
                             &eth_w,
                             &ep_w,
                             &pb_w,
-                            &contact_m_trips,
-                            true,
+                            &mut f_int,
+                            Some(&mut pat_m),
+                            &mut mech_par_buf,
                         );
-                        let rr = red_m.gather(&f_int);
-                        let res_norm = rr.iter().map(|v| v * v).sum::<f64>().sqrt();
+                        let mut rn2 = 0.0_f64;
+                        for (k, &g) in red_m.free.iter().enumerate() {
+                            let v = f_int[g as usize];
+                            rn2 += v * v;
+                            neg_rr_m[k] = -v;
+                        }
+                        let res_norm = rn2.sqrt();
                         if !res_norm.is_finite() {
                             break;
                         }
@@ -1807,31 +2118,28 @@ impl WeldBirthSolver {
                             sub_ok = true;
                             break;
                         }
-                        let rt = red_m.restrict(&trips);
                         match &mut mech_solver {
-                            Some(s) => s.refactor_values(red_m.n_free(), &rt, true)?,
-                            None => mech_solver = Some(DirectSolver::factor(red_m.n_free(), &rt, true)?),
+                            Some(s) => s.refactor_values(red_m.n_free(), &pat_m.trips, true)?,
+                            None => mech_solver = Some(DirectSolver::factor(red_m.n_free(), &pat_m.trips, true)?),
                         }
-                        let neg_rr: Vec<f64> = rr.iter().map(|v| -v).collect();
-                        let du_free = mech_solver.as_ref().unwrap().solve(&neg_rr);
+                        let du_free = mech_solver.as_ref().unwrap().solve(&neg_rr_m);
                         if du_free.iter().any(|v| !v.is_finite()) {
                             break;
                         }
-                        let mut du_full = vec![0.0; ndof_m];
                         red_m.scatter(&du_free, &mut du_full);
 
                         let du_inf = du_free.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                         let mut alpha = if du_inf > 0.05 * l_char { (0.05 * l_char / du_inf).min(1.0) } else { 1.0 };
                         let mut accepted = false;
-                        let mut cand = vec![0.0; ndof_m];
                         for _ in 0..12 {
                             for k in 0..ndof_m {
-                                cand[k] = if fixed_m[k] { u_w[k] } else { u_w[k] + alpha * du_full[k] };
+                                cand_m[k] = if fixed_m[k] { u_w[k] } else { u_w[k] + alpha * du_full[k] };
                             }
-                            let (fc_int, _) = self.eval_mech_system(
-                                &cand,
+                            self.eval_mech_system(
+                                &cand_m,
                                 &geoms,
                                 &elem_active,
+                                &quiet_ke_m,
                                 &te_sub,
                                 e0,
                                 sy0,
@@ -1839,16 +2147,17 @@ impl WeldBirthSolver {
                                 &eth_w,
                                 &ep_w,
                                 &pb_w,
-                                &contact_m_trips,
-                                false,
+                                &mut f_int,
+                                None,
+                                &mut mech_par_buf,
                             );
-                            let rrc = red_m.gather(&fc_int);
-                            let rc_norm = rrc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                            let rc_norm =
+                                red_m.free.iter().map(|&g| { let v = f_int[g as usize]; v * v }).sum::<f64>().sqrt();
                             if rc_norm.is_finite()
                                 && (rc_norm < (1.0 - 1e-4 * alpha) * res_norm || rc_norm < 1e-8)
                                 && alpha * du_inf <= 0.1 * l_char
                             {
-                                u_w.copy_from_slice(&cand);
+                                u_w.copy_from_slice(&cand_m);
                                 accepted = true;
                                 break;
                             }
@@ -2013,6 +2322,23 @@ impl WeldBirthSolver {
             }
         }
 
+        // Release solver factorizations and Jacobian scratch buffers before post-processing.
+        drop(pat_t);
+        drop(pat_m);
+        drop(thermal_solver);
+        drop(mech_solver);
+        drop(res_t);
+        drop(neg_rr_t);
+        drop(dt_full);
+        drop(cand_t);
+        drop(f_int);
+        drop(neg_rr_m);
+        drop(du_full);
+        drop(cand_m);
+        drop(therm_par_buf);
+        drop(mech_par_buf);
+        drop(quiet_ke_m);
+
         // Post-processing: t_85, fusion zone geometry, melted length, nodal stresses, energy audit
         let mut t_85_node_s = vec![f64::NAN; n_nodes];
         let mut valid_t85 = Vec::new();
@@ -2096,6 +2422,32 @@ impl WeldBirthSolver {
         })
     }
 
+    #[inline]
+    fn eval_thermal_elem(mat: &WeldMaterial, g: &ElemGeom, is_active: bool, t_iter: &[f64], build_jac: bool) -> ThermElemOut {
+        let m = g.nodes.len();
+        debug_assert!(m <= 8);
+        let scale = if is_active { 1.0 } else { ALPHA_QUIET };
+        let t_el = g.nodes.iter().map(|&n| t_iter[n]).sum::<f64>() / m as f64;
+        let ke_val = mat.k(t_el) * scale;
+        let mut out = ThermElemOut::default();
+        for a in 0..m {
+            let mut row_s = 0.0;
+            let row_off = a * m;
+            for b in 0..m {
+                let g_ab = ke_val * g.k_t_unit[row_off + b];
+                if g_ab != 0.0 {
+                    row_s += g_ab * t_iter[g.nodes[b]];
+                    if build_jac {
+                        out.ke[row_off + b] = g_ab;
+                    }
+                }
+            }
+            out.fe[a] = row_s;
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_thermal_system(
         &self,
         t_iter: &[f64],
@@ -2107,40 +2459,66 @@ impl WeldBirthSolver {
         elem_active: &[bool],
         active_faces: &[&MeshFace],
         contact_t_trips: &[(u32, u32, f64)],
-        build_jac: bool,
-    ) -> (Vec<f64>, Vec<(u32, u32, f64)>) {
+        res: &mut [f64],
+        mut jac: Option<&mut FixedTripletPattern>,
+        par_buf: &mut Vec<ThermElemOut>,
+    ) {
         let n_nodes = t_iter.len();
-        let ne = geoms.len();
-        let mut res = vec![0.0_f64; n_nodes];
-        let mut trips = if build_jac { Vec::with_capacity(ne * 32 + contact_t_trips.len()) } else { Vec::new() };
+        res.fill(0.0);
+        let build_jac = jac.is_some();
+        if let Some(pat) = jac.as_deref_mut() {
+            pat.clear_values();
+        }
 
         for i in 0..n_nodes {
             let h_c = self.mat.volumetric_enthalpy(t_iter[i], self.cfg.t_init_k);
             res[i] = v_node[i] * (h_c - h_prev[i]) / dt - q_nodal[i];
-            if build_jac {
-                let c_eff = self.mat.apparent_capacity(t_iter[i]);
-                trips.push((i as u32, i as u32, v_node[i] * c_eff / dt));
+            if let Some(pat) = jac.as_deref_mut() {
+                let slot = pat.diag_slots[i];
+                if slot != u32::MAX {
+                    let c_eff = self.mat.apparent_capacity(t_iter[i]);
+                    pat.trips[slot as usize].2 += v_node[i] * c_eff / dt;
+                }
             }
         }
 
-        for (e, g) in geoms.iter().enumerate() {
-            let scale = if elem_active[e] { 1.0 } else { ALPHA_QUIET };
-            let t_el = g.nodes.iter().map(|&n| t_iter[n]).sum::<f64>() / g.nodes.len() as f64;
-            let ke_val = self.mat.k(t_el) * scale;
-            for (_, _, dndx, w) in &g.gps {
-                let kw = ke_val * w;
+        let mat = &self.mat;
+        let active_elems = elem_active.iter().filter(|&&a| a).count();
+        let n_threads = crate::exec::threads_for(active_elems, 64);
+        if n_threads > 1 {
+            par_buf.resize(geoms.len(), ThermElemOut::default());
+            crate::exec::run_with_threads(n_threads, || {
+                par_buf.par_iter_mut().enumerate().for_each(|(e, out)| {
+                    *out = Self::eval_thermal_elem(mat, &geoms[e], elem_active[e], t_iter, build_jac);
+                });
+            });
+            for (e, g) in geoms.iter().enumerate() {
+                let out = &par_buf[e];
                 for (a, &na) in g.nodes.iter().enumerate() {
-                    let mut row_s = 0.0;
-                    for (b, &nb) in g.nodes.iter().enumerate() {
-                        let g_ab = kw * dot3(dndx[a], dndx[b]);
-                        if g_ab != 0.0 {
-                            row_s += g_ab * t_iter[nb];
-                            if build_jac {
-                                trips.push((na as u32, nb as u32, g_ab));
-                            }
+                    res[na] += out.fe[a];
+                }
+                if let Some(pat) = jac.as_deref_mut() {
+                    let slots = &pat.elem_slots[pat.elem_offsets[e]..pat.elem_offsets[e + 1]];
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        if slot != u32::MAX {
+                            pat.trips[slot as usize].2 += out.ke[idx];
                         }
                     }
-                    res[na] += row_s;
+                }
+            }
+        } else {
+            for (e, g) in geoms.iter().enumerate() {
+                let out = Self::eval_thermal_elem(mat, g, elem_active[e], t_iter, build_jac);
+                for (a, &na) in g.nodes.iter().enumerate() {
+                    res[na] += out.fe[a];
+                }
+                if let Some(pat) = jac.as_deref_mut() {
+                    let slots = &pat.elem_slots[pat.elem_offsets[e]..pat.elem_offsets[e + 1]];
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        if slot != u32::MAX {
+                            pat.trips[slot as usize].2 += out.ke[idx];
+                        }
+                    }
                 }
             }
         }
@@ -2158,9 +2536,12 @@ impl WeldBirthSolver {
                 let g_conv = share_a * h_c;
                 res[nid] +=
                     g_conv * (ts - t_inf) + share_a * self.mat.emissivity * SIGMA_SB * (ts.powi(4) - ta.powi(4));
-                if build_jac {
-                    let dh_rad = 4.0 * self.mat.emissivity * SIGMA_SB * ts.powi(3);
-                    trips.push((nid as u32, nid as u32, g_conv + share_a * dh_rad));
+                if let Some(pat) = jac.as_deref_mut() {
+                    let slot = pat.diag_slots[nid];
+                    if slot != u32::MAX {
+                        let dh_rad = 4.0 * self.mat.emissivity * SIGMA_SB * ts.powi(3);
+                        pat.trips[slot as usize].2 += g_conv + share_a * dh_rad;
+                    }
                 }
             }
         }
@@ -2168,18 +2549,138 @@ impl WeldBirthSolver {
         for &(r, c, v) in contact_t_trips {
             res[r as usize] += v * t_iter[c as usize];
         }
-        if build_jac {
-            trips.extend_from_slice(contact_t_trips);
+        if let Some(pat) = jac {
+            for &(slot, v) in &pat.contact_slots {
+                pat.trips[slot as usize].2 += v;
+            }
         }
-
-        (res, trips)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_mech_elem(
+        mat: &WeldMaterial,
+        g: &ElemGeom,
+        is_act: bool,
+        quiet_ke: Option<&[f64; 576]>,
+        te: f64,
+        e0: f64,
+        sy0: f64,
+        u_vec: &[f64],
+        eb_e: &[[f64; 6]],
+        eth_e: &[[f64; 6]],
+        ep_e: &[[f64; 6]],
+        pb_e: &[f64],
+        build_jac: bool,
+    ) -> MechElemOut {
+        let m = g.nodes.len();
+        debug_assert!(m <= 8);
+        let ldof = 3 * m;
+        let mut out = MechElemOut::default();
+
+        // Early fast path for not-yet-deposited quiet elements: reuse precomputed constant
+        // linear-elastic stiffness `K_e(ALPHA_QUIET * e0, nu)` and skip all Gauss-point loops
+        // and J2 return-mapping.
+        if !is_act && let Some(ke_q) = quiet_ke {
+            let mut u_loc = [0.0_f64; 24];
+            for a in 0..m {
+                let nid = g.nodes[a];
+                u_loc[3 * a] = u_vec[3 * nid];
+                u_loc[3 * a + 1] = u_vec[3 * nid + 1];
+                u_loc[3 * a + 2] = u_vec[3 * nid + 2];
+            }
+            for r in 0..ldof {
+                let row_off = r * ldof;
+                let mut s = 0.0;
+                for c in 0..ldof {
+                    s += ke_q[row_off + c] * u_loc[c];
+                }
+                out.fe[r] = s;
+            }
+            return out;
+        }
+
+        let (e_mod, sig_y, hard_h, molten) = if !is_act {
+            (ALPHA_QUIET * e0, 1.0e12, 0.0, false)
+        } else if te >= mat.t_solidus {
+            let e_molten = (1.0e-3 * e0).max(0.01 * mat.young(mat.t_solidus));
+            (e_molten, 1.0e12, 0.0, true)
+        } else {
+            let e_val = mat.young(te).max(1.0e-3 * e0);
+            let sy_val = mat.yield_stress(te).max(1.0e-4 * sy0);
+            let hh_val = mat.hardening_h.max(1.0e-4 * e_val);
+            (e_val, sy_val, hh_val, false)
+        };
+
+        let mut cb = [[0.0_f64; 6]; 24];
+
+        for (gi, (_, _, dndx, w)) in g.gps.iter().enumerate() {
+            let eps_tot = elem_strain_at_gp(&g.nodes, dndx, u_vec);
+            let (sig, _, _, c_alg) = if !is_act {
+                j2_radial_return(eps_tot, [0.0; 6], 0.0, e_mod, mat.poisson, sig_y, hard_h)
+            } else if molten {
+                let eps_inc = [
+                    eps_tot[0] - eb_e[gi][0],
+                    eps_tot[1] - eb_e[gi][1],
+                    eps_tot[2] - eb_e[gi][2],
+                    eps_tot[3] - eb_e[gi][3],
+                    eps_tot[4] - eb_e[gi][4],
+                    eps_tot[5] - eb_e[gi][5],
+                ];
+                j2_radial_return(eps_inc, [0.0; 6], 0.0, e_mod, mat.poisson, sig_y, hard_h)
+            } else {
+                let eps_e_tr = [
+                    eps_tot[0] - eb_e[gi][0] - eth_e[gi][0] - ep_e[gi][0],
+                    eps_tot[1] - eb_e[gi][1] - eth_e[gi][1] - ep_e[gi][1],
+                    eps_tot[2] - eb_e[gi][2] - eth_e[gi][2] - ep_e[gi][2],
+                    eps_tot[3] - eb_e[gi][3] - eth_e[gi][3] - ep_e[gi][3],
+                    eps_tot[4] - eb_e[gi][4] - eth_e[gi][4] - ep_e[gi][4],
+                    eps_tot[5] - eb_e[gi][5] - eth_e[gi][5] - ep_e[gi][5],
+                ];
+                j2_radial_return(eps_e_tr, ep_e[gi], pb_e[gi], e_mod, mat.poisson, sig_y, hard_h)
+            };
+
+            for a in 0..m {
+                let [bx, by, bz] = dndx[a];
+                out.fe[3 * a] += w * (bx * sig[0] + bz * sig[4] + by * sig[5]);
+                out.fe[3 * a + 1] += w * (by * sig[1] + bz * sig[3] + bx * sig[5]);
+                out.fe[3 * a + 2] += w * (bz * sig[2] + by * sig[3] + bx * sig[4]);
+            }
+
+            if build_jac {
+                for a in 0..m {
+                    let [bx, by, bz] = dndx[a];
+                    let base = 3 * a;
+                    for r in 0..6 {
+                        cb[base][r] = c_alg[r][0] * bx + c_alg[r][4] * bz + c_alg[r][5] * by;
+                        cb[base + 1][r] = c_alg[r][1] * by + c_alg[r][3] * bz + c_alg[r][5] * bx;
+                        cb[base + 2][r] = c_alg[r][2] * bz + c_alg[r][3] * by + c_alg[r][4] * bx;
+                    }
+                }
+                for a in 0..m {
+                    let [bx, by, bz] = dndx[a];
+                    let r0 = (3 * a) * ldof;
+                    let r1 = r0 + ldof;
+                    let r2 = r1 + ldof;
+                    for col in 0..ldof {
+                        let v = &cb[col];
+                        out.ke[r0 + col] += w * (bx * v[0] + bz * v[4] + by * v[5]);
+                        out.ke[r1 + col] += w * (by * v[1] + bz * v[3] + bx * v[5]);
+                        out.ke[r2 + col] += w * (bz * v[2] + by * v[3] + bx * v[4]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_mech_system(
         &self,
         u_vec: &[f64],
         geoms: &[ElemGeom],
         elem_active: &[bool],
+        quiet_ke_m: &[Option<Box<[f64; 576]>>],
         t_elem: &[f64],
         e0: f64,
         sy0: f64,
@@ -2187,99 +2688,95 @@ impl WeldBirthSolver {
         eps_th: &[Vec<[f64; 6]>],
         eps_p: &[Vec<[f64; 6]>],
         pbar: &[Vec<f64>],
-        contact_m_trips: &[(u32, u32, f64)],
-        build_jac: bool,
-    ) -> (Vec<f64>, Vec<(u32, u32, f64)>) {
-        let ndof_m = u_vec.len();
-        let ne = geoms.len();
-        let mut f_int = vec![0.0_f64; ndof_m];
-        let mut trips = if build_jac { Vec::with_capacity(ne * 64 + contact_m_trips.len()) } else { Vec::new() };
+        f_int: &mut [f64],
+        mut jac: Option<&mut FixedTripletPattern>,
+        par_buf: &mut Vec<MechElemOut>,
+    ) {
+        f_int.fill(0.0);
+        let build_jac = jac.is_some();
+        if let Some(pat) = jac.as_deref_mut() {
+            pat.clear_values();
+        }
 
-        for (e, g) in geoms.iter().enumerate() {
-            let is_act = elem_active[e];
-            let te = t_elem[e];
-            let (e_mod, sig_y, hard_h, molten) = if !is_act {
-                (ALPHA_QUIET * e0, 1.0e12, 0.0, false)
-            } else if te >= self.mat.t_solidus {
-                let e_molten = (1.0e-3 * e0).max(0.01 * self.mat.young(self.mat.t_solidus));
-                (e_molten, 1.0e12, 0.0, true)
-            } else {
-                let e_val = self.mat.young(te).max(1.0e-3 * e0);
-                let sy_val = self.mat.yield_stress(te).max(1.0e-4 * sy0);
-                let hh_val = self.mat.hardening_h.max(1.0e-4 * e_val);
-                (e_val, sy_val, hh_val, false)
-            };
+        let mat = &self.mat;
+        let active_elems = elem_active.iter().filter(|&&a| a).count();
+        let n_threads = crate::exec::threads_for(active_elems, 64);
 
-            for (gi, (_, _, dndx, w)) in g.gps.iter().enumerate() {
-                let eps_tot = elem_strain_at_gp(&g.nodes, dndx, u_vec);
-                let (sig, _, _, c_alg) = if !is_act {
-                    j2_radial_return(eps_tot, [0.0; 6], 0.0, e_mod, self.mat.poisson, sig_y, hard_h)
-                } else if molten {
-                    let eps_inc = [
-                        eps_tot[0] - eps_birth[e][gi][0],
-                        eps_tot[1] - eps_birth[e][gi][1],
-                        eps_tot[2] - eps_birth[e][gi][2],
-                        eps_tot[3] - eps_birth[e][gi][3],
-                        eps_tot[4] - eps_birth[e][gi][4],
-                        eps_tot[5] - eps_birth[e][gi][5],
-                    ];
-                    j2_radial_return(eps_inc, [0.0; 6], 0.0, e_mod, self.mat.poisson, sig_y, hard_h)
-                } else {
-                    let eps_e_tr = [
-                        eps_tot[0] - eps_birth[e][gi][0] - eps_th[e][gi][0] - eps_p[e][gi][0],
-                        eps_tot[1] - eps_birth[e][gi][1] - eps_th[e][gi][1] - eps_p[e][gi][1],
-                        eps_tot[2] - eps_birth[e][gi][2] - eps_th[e][gi][2] - eps_p[e][gi][2],
-                        eps_tot[3] - eps_birth[e][gi][3] - eps_th[e][gi][3] - eps_p[e][gi][3],
-                        eps_tot[4] - eps_birth[e][gi][4] - eps_th[e][gi][4] - eps_p[e][gi][4],
-                        eps_tot[5] - eps_birth[e][gi][5] - eps_th[e][gi][5] - eps_p[e][gi][5],
-                    ];
-                    j2_radial_return(eps_e_tr, eps_p[e][gi], pbar[e][gi], e_mod, self.mat.poisson, sig_y, hard_h)
-                };
-
-                let m = g.nodes.len();
-                for a in 0..m {
-                    let [bx, by, bz] = dndx[a];
-                    let nid = g.nodes[a];
-                    f_int[3 * nid] += w * (bx * sig[0] + bz * sig[4] + by * sig[5]);
-                    f_int[3 * nid + 1] += w * (by * sig[1] + bz * sig[3] + bx * sig[5]);
-                    f_int[3 * nid + 2] += w * (bz * sig[2] + by * sig[3] + bx * sig[4]);
+        if n_threads > 1 {
+            par_buf.resize(geoms.len(), MechElemOut::default());
+            crate::exec::run_with_threads(n_threads, || {
+                par_buf.par_iter_mut().enumerate().for_each(|(e, out)| {
+                    *out = Self::eval_mech_elem(
+                        mat,
+                        &geoms[e],
+                        elem_active[e],
+                        quiet_ke_m[e].as_deref(),
+                        t_elem[e],
+                        e0,
+                        sy0,
+                        u_vec,
+                        &eps_birth[e],
+                        &eps_th[e],
+                        &eps_p[e],
+                        &pbar[e],
+                        build_jac,
+                    );
+                });
+            });
+            // Deterministic sequential ordered scatter into `f_int` and `FixedTripletPattern`.
+            for (e, g) in geoms.iter().enumerate() {
+                let out = &par_buf[e];
+                for (a, &nid) in g.nodes.iter().enumerate() {
+                    f_int[3 * nid] += out.fe[3 * a];
+                    f_int[3 * nid + 1] += out.fe[3 * a + 1];
+                    f_int[3 * nid + 2] += out.fe[3 * a + 2];
                 }
-
-                if build_jac {
-                    let mut cb = Vec::with_capacity(3 * m);
-                    for a in 0..m {
-                        let [bx, by, bz] = dndx[a];
-                        let mut c0 = [0.0; 6];
-                        let mut c1 = [0.0; 6];
-                        let mut c2 = [0.0; 6];
-                        for r in 0..6 {
-                            c0[r] = c_alg[r][0] * bx + c_alg[r][4] * bz + c_alg[r][5] * by;
-                            c1[r] = c_alg[r][1] * by + c_alg[r][3] * bz + c_alg[r][5] * bx;
-                            c2[r] = c_alg[r][2] * bz + c_alg[r][3] * by + c_alg[r][4] * bx;
+                if let Some(pat) = jac.as_deref_mut() {
+                    let ke_slice: &[f64; 576] = if !elem_active[e] {
+                        quiet_ke_m[e].as_deref().unwrap_or(&out.ke)
+                    } else {
+                        &out.ke
+                    };
+                    let slots = &pat.elem_slots[pat.elem_offsets[e]..pat.elem_offsets[e + 1]];
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        if slot != u32::MAX {
+                            pat.trips[slot as usize].2 += ke_slice[idx];
                         }
-                        cb.push(c0);
-                        cb.push(c1);
-                        cb.push(c2);
                     }
-                    for a in 0..m {
-                        let [bx, by, bz] = dndx[a];
-                        let da = 3 * g.nodes[a];
-                        for (col, v) in cb.iter().enumerate() {
-                            let b_idx = col / 3;
-                            let c_idx = col % 3;
-                            let dj = 3 * g.nodes[b_idx] + c_idx;
-                            let k0 = w * (bx * v[0] + bz * v[4] + by * v[5]);
-                            let k1 = w * (by * v[1] + bz * v[3] + bx * v[5]);
-                            let k2 = w * (bz * v[2] + by * v[3] + bx * v[4]);
-                            if k0 != 0.0 {
-                                trips.push((da as u32, dj as u32, k0));
-                            }
-                            if k1 != 0.0 {
-                                trips.push(((da + 1) as u32, dj as u32, k1));
-                            }
-                            if k2 != 0.0 {
-                                trips.push(((da + 2) as u32, dj as u32, k2));
-                            }
+                }
+            }
+        } else {
+            for (e, g) in geoms.iter().enumerate() {
+                let out = Self::eval_mech_elem(
+                    mat,
+                    g,
+                    elem_active[e],
+                    quiet_ke_m[e].as_deref(),
+                    t_elem[e],
+                    e0,
+                    sy0,
+                    u_vec,
+                    &eps_birth[e],
+                    &eps_th[e],
+                    &eps_p[e],
+                    &pbar[e],
+                    build_jac,
+                );
+                for (a, &nid) in g.nodes.iter().enumerate() {
+                    f_int[3 * nid] += out.fe[3 * a];
+                    f_int[3 * nid + 1] += out.fe[3 * a + 1];
+                    f_int[3 * nid + 2] += out.fe[3 * a + 2];
+                }
+                if let Some(pat) = jac.as_deref_mut() {
+                    let ke_slice: &[f64; 576] = if !elem_active[e] {
+                        quiet_ke_m[e].as_deref().unwrap_or(&out.ke)
+                    } else {
+                        &out.ke
+                    };
+                    let slots = &pat.elem_slots[pat.elem_offsets[e]..pat.elem_offsets[e + 1]];
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        if slot != u32::MAX {
+                            pat.trips[slot as usize].2 += ke_slice[idx];
                         }
                     }
                 }
@@ -2292,15 +2789,15 @@ impl WeldBirthSolver {
                     iface.penalty_n_pa_m,
                     iface.penalty_t_pa_m,
                     u_vec,
-                    &mut f_int,
+                    f_int,
                 );
             }
         }
-        if build_jac {
-            trips.extend_from_slice(contact_m_trips);
+        if let Some(pat) = jac {
+            for &(slot, v) in &pat.contact_slots {
+                pat.trips[slot as usize].2 += v;
+            }
         }
-
-        (f_int, trips)
     }
 }
 

@@ -276,15 +276,27 @@ fn main() {
     let out = out_dir.join("bridge");
     // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
     // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
-    // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out.
-    let package_build =
-        env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
+    // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out or <target>/<profile>/build/<crate>/<hash>/out.
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let package_build = env_flag("OMP_PACKAGE") || profile_dir.as_deref() == Some("dist");
     // Only watch `.git/*` and `../Cargo.lock` when packaging or running in CI so local commits and unrelated lockfile
     // edits do not force bridge CMake + full `omp` rebuilds.
     let watch_release_meta = package_build || env::var_os("CI").is_some();
     println!("cargo:rerun-if-env-changed=CI");
     let version = omp_version(&manifest, watch_release_meta);
     println!("cargo:rustc-env=OMP_VERSION={version}");
+    let build_profile =
+        profile_dir.unwrap_or_else(|| env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string()));
+    let opt_level = env::var("OPT_LEVEL").unwrap_or_else(|_| "?".to_string());
+    println!("cargo:rustc-env=OMP_BUILD_PROFILE={build_profile}");
+    println!("cargo:rustc-env=OMP_CORE_OPT_LEVEL={opt_level}");
     println!("cargo:rustc-env=OMP_CHRONO_REF={}", chrono_ref(&root).unwrap_or_default());
     // versions of the other bundled libraries (empty when the build does not use them), see omp::versions
     if watch_release_meta {

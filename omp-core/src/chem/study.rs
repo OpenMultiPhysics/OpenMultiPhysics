@@ -11,10 +11,18 @@ use crate::params::P;
 use crate::result::{Curve, CurveDomain};
 use crate::run::CaseResult;
 use crate::validate::analysis_map;
+use rayon::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const NEEDS_CANTERA: &str = "needs Cantera (run scripts/build_cantera.sh and rebuild)";
+
+fn chem_worker_count(n_items: usize) -> usize {
+    if n_items <= 1 {
+        return 1;
+    }
+    crate::exec::performance_cores().min(crate::exec::thread_budget()).min(n_items).max(1)
+}
 
 // ---- mixture ------------------------------------------------------------------------------------------------------
 
@@ -580,48 +588,101 @@ impl Equilibrium {
             ));
         }
         let n = sw.vals.len();
-        let mut tt = vec![];
-        let mut pp = vec![];
-        let mut xs: Vec<Vec<f64>> = vec![vec![]; sp.len()];
-        for (i, &v) in sw.vals.iter().enumerate() {
-            cx.stop()?;
-            let (y, t, p) = point(&m, sw.var, v)?;
-            let (te, ye) = match &gas {
-                Some(g) => {
-                    let (mname, second) = if mode == EQ_HP {
-                        ("HP", p)
-                    } else if mode == EQ_TP {
-                        ("TP", p)
-                    } else {
-                        ("UV", g.props(t, p, &y)?.rho)
-                    };
-                    g.equilibrate(mname, t, second, &y)
-                        .map_err(|e| format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v))?
+        let mut tt = Vec::with_capacity(n);
+        let mut pp = Vec::with_capacity(if mode == EQ_UV { n } else { 0 });
+        let mut xs: Vec<Vec<f64>> = vec![Vec::with_capacity(n); sp.len()];
+        let n_workers = if gas.is_some() && n >= 2 { chem_worker_count(n) } else { 1 };
+        if n_workers >= 2 {
+            drop(gas);
+            let cancel = cx.cancel;
+            let eval_rows: Result<Vec<(f64, Option<f64>, Vec<f64>)>, String> =
+                crate::exec::run_with_threads(n_workers, || {
+                    sw.vals
+                        .par_iter()
+                        .map_init(
+                            || m.gas(),
+                            |gas_res, &v| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(STOPPED.to_string());
+                                }
+                                let g = gas_res.as_ref().map_err(|e| e.clone())?;
+                                crate::exec::with_thread_budget(Some(1), || {
+                                    let (y, t, p) = point(&m, sw.var, v)?;
+                                    let (mname, second) = if mode == EQ_HP {
+                                        ("HP", p)
+                                    } else if mode == EQ_TP {
+                                        ("TP", p)
+                                    } else {
+                                        ("UV", g.props(t, p, &y)?.rho)
+                                    };
+                                    let (te, ye) = g.equilibrate(mname, t, second, &y).map_err(|e| {
+                                        format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v)
+                                    })?;
+                                    let xe = m.mech.y_to_x(&ye);
+                                    let sp_x: Vec<f64> = sp.iter().map(|&(_, k)| xe[k]).collect();
+                                    let pe = if mode == EQ_UV {
+                                        let rho = p / (m.mech.mix(&y).r * t);
+                                        Some(rho * m.mech.mix(&ye).r * te)
+                                    } else {
+                                        None
+                                    };
+                                    Ok((te, pe, sp_x))
+                                })
+                            },
+                        )
+                        .collect()
+                });
+            for (te, pe, sp_x) in eval_rows? {
+                for (j, xj) in sp_x.into_iter().enumerate() {
+                    xs[j].push(xj);
                 }
-                None => {
-                    let yb = m.mech.complete_combustion(&y)?;
-                    let (mu, mb) = (m.mech.mix(&y), m.mech.mix(&yb));
-                    let te = if mode == EQ_HP {
-                        mb.t_from_h(mu.h(t), t.max(1000.0))
-                    } else if mode == EQ_TP {
-                        t
-                    } else {
-                        mb.t_from_e(mu.e(t), t.max(1000.0))
-                    };
-                    (te, yb)
+                tt.push(te);
+                if let Some(pval) = pe {
+                    pp.push(pval);
                 }
-            };
-            let xe = m.mech.y_to_x(&ye);
-            for (j, (_, k)) in sp.iter().enumerate() {
-                xs[j].push(xe[*k]);
             }
-            tt.push(te);
-            if mode == EQ_UV {
-                // ideal gas at the initial density
-                let rho = p / (m.mech.mix(&y).r * t);
-                pp.push(rho * m.mech.mix(&ye).r * te);
+            (cx.prog)(1.0);
+        } else {
+            for (i, &v) in sw.vals.iter().enumerate() {
+                cx.stop()?;
+                let (y, t, p) = point(&m, sw.var, v)?;
+                let (te, ye) = match &gas {
+                    Some(g) => {
+                        let (mname, second) = if mode == EQ_HP {
+                            ("HP", p)
+                        } else if mode == EQ_TP {
+                            ("TP", p)
+                        } else {
+                            ("UV", g.props(t, p, &y)?.rho)
+                        };
+                        g.equilibrate(mname, t, second, &y)
+                            .map_err(|e| format!("{name}: equilibrium at {} = {} failed: {e}", sw.var.name(), v))?
+                    }
+                    None => {
+                        let yb = m.mech.complete_combustion(&y)?;
+                        let (mu, mb) = (m.mech.mix(&y), m.mech.mix(&yb));
+                        let te = if mode == EQ_HP {
+                            mb.t_from_h(mu.h(t), t.max(1000.0))
+                        } else if mode == EQ_TP {
+                            t
+                        } else {
+                            mb.t_from_e(mu.e(t), t.max(1000.0))
+                        };
+                        (te, yb)
+                    }
+                };
+                let xe = m.mech.y_to_x(&ye);
+                for (j, (_, k)) in sp.iter().enumerate() {
+                    xs[j].push(xe[*k]);
+                }
+                tt.push(te);
+                if mode == EQ_UV {
+                    // ideal gas at the initial density
+                    let rho = p / (m.mech.mix(&y).r * t);
+                    pp.push(rho * m.mech.mix(&ye).r * te);
+                }
+                (cx.prog)((i + 1) as f32 / n as f32);
             }
-            (cx.prog)((i + 1) as f32 / n as f32);
         }
         let (xn, xu) = (sw.var.name(), sw.var.unit());
         let tname = if mode == EQ_TP { "T" } else { "T_eq" };
@@ -679,39 +740,94 @@ impl Properties {
         }
         let y0 = m.y(m.phi)?;
         let n = sw.vals.len();
+        let has_cantera = gas.is_some();
         // rho, cp, cv, h, s, W, gamma, a, cp(frozen)
-        let mut cols: Vec<Vec<f64>> = vec![vec![]; 9];
-        for (i, &t) in sw.vals.iter().enumerate() {
-            cx.stop()?;
-            let row: [f64; 9] = match &gas {
-                Some(g) => {
-                    let eqy = |t: f64| -> Result<Vec<f64>, String> {
-                        Ok(g.equilibrate("TP", t, m.p, &y0)
-                            .map_err(|e| format!("{name}: equilibrium at {t} K failed: {e}"))?
-                            .1)
-                    };
-                    let y = if equilibrium { eqy(t)? } else { y0.clone() };
-                    let pr = g.props(t, m.p, &y)?;
-                    let mut cp = pr.cp;
-                    if equilibrium {
-                        // equilibrium specific heat: dh/dT along the equilibrium composition
-                        let dt = (1e-3 * t).max(0.5);
-                        let (tl, th) = (t - dt, t + dt);
-                        let (hl, hh) = (g.props(tl, m.p, &eqy(tl)?)?.h, g.props(th, m.p, &eqy(th)?)?.h);
-                        cp = (hh - hl) / (th - tl);
-                    }
-                    [pr.rho, cp, pr.cv, pr.h, pr.s, pr.w, pr.gamma, pr.sound, pr.cp]
+        let mut cols: Vec<Vec<f64>> = vec![Vec::with_capacity(n); 9];
+        let par_thresh = if equilibrium { 2 } else { 16 };
+        let n_workers = if has_cantera && n >= par_thresh { chem_worker_count(n) } else { 1 };
+        if n_workers >= 2 {
+            drop(gas);
+            let cancel = cx.cancel;
+            let rows: Result<Vec<[f64; 9]>, String> = crate::exec::run_with_threads(n_workers, || {
+                sw.vals
+                    .par_iter()
+                    .map_init(
+                        || m.gas(),
+                        |gas_res, &t| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(STOPPED.to_string());
+                            }
+                            let g = gas_res.as_ref().map_err(|e| e.clone())?;
+                            crate::exec::with_thread_budget(Some(1), || {
+                                let eqy = |tv: f64| -> Result<Vec<f64>, String> {
+                                    Ok(g.equilibrate("TP", tv, m.p, &y0)
+                                        .map_err(|e| format!("{name}: equilibrium at {tv} K failed: {e}"))?
+                                        .1)
+                                };
+                                let y = if equilibrium { eqy(t)? } else { y0.clone() };
+                                let pr = g.props(t, m.p, &y)?;
+                                let mut cp = pr.cp;
+                                if equilibrium {
+                                    let dt = (1e-3 * t).max(0.5);
+                                    let (tl, th) = (t - dt, t + dt);
+                                    let (hl, hh) = (g.props(tl, m.p, &eqy(tl)?)?.h, g.props(th, m.p, &eqy(th)?)?.h);
+                                    cp = (hh - hl) / (th - tl);
+                                }
+                                Ok([pr.rho, cp, pr.cv, pr.h, pr.s, pr.w, pr.gamma, pr.sound, pr.cp])
+                            })
+                        },
+                    )
+                    .collect()
+            });
+            for row in rows? {
+                for (c, v) in cols.iter_mut().zip(row) {
+                    c.push(v);
                 }
-                None => {
-                    let mx = m.mech.mix(&y0);
-                    let rho = m.p / (mx.r * t);
-                    [rho, mx.cp(t), mx.cv(t), mx.h(t), f64::NAN, m.mech.mean_w(&y0), mx.gamma(t), mx.sound(t), mx.cp(t)]
-                }
-            };
-            for (c, v) in cols.iter_mut().zip(row) {
-                c.push(v);
             }
-            (cx.prog)((i + 1) as f32 / n as f32);
+            (cx.prog)(1.0);
+        } else {
+            for (i, &t) in sw.vals.iter().enumerate() {
+                cx.stop()?;
+                let row: [f64; 9] = match &gas {
+                    Some(g) => {
+                        let eqy = |t: f64| -> Result<Vec<f64>, String> {
+                            Ok(g.equilibrate("TP", t, m.p, &y0)
+                                .map_err(|e| format!("{name}: equilibrium at {t} K failed: {e}"))?
+                                .1)
+                        };
+                        let y = if equilibrium { eqy(t)? } else { y0.clone() };
+                        let pr = g.props(t, m.p, &y)?;
+                        let mut cp = pr.cp;
+                        if equilibrium {
+                            // equilibrium specific heat: dh/dT along the equilibrium composition
+                            let dt = (1e-3 * t).max(0.5);
+                            let (tl, th) = (t - dt, t + dt);
+                            let (hl, hh) = (g.props(tl, m.p, &eqy(tl)?)?.h, g.props(th, m.p, &eqy(th)?)?.h);
+                            cp = (hh - hl) / (th - tl);
+                        }
+                        [pr.rho, cp, pr.cv, pr.h, pr.s, pr.w, pr.gamma, pr.sound, pr.cp]
+                    }
+                    None => {
+                        let mx = m.mech.mix(&y0);
+                        let rho = m.p / (mx.r * t);
+                        [
+                            rho,
+                            mx.cp(t),
+                            mx.cv(t),
+                            mx.h(t),
+                            f64::NAN,
+                            m.mech.mean_w(&y0),
+                            mx.gamma(t),
+                            mx.sound(t),
+                            mx.cp(t),
+                        ]
+                    }
+                };
+                for (c, v) in cols.iter_mut().zip(row) {
+                    c.push(v);
+                }
+                (cx.prog)((i + 1) as f32 / n as f32);
+            }
         }
         let x = sw.vals.clone();
         let cpn = if equilibrium { "cp (equilibrium)" } else { "cp" };
@@ -722,7 +838,7 @@ impl Properties {
         }
         curve(res, &name, "cv (frozen composition)", "T", "K", "J/(kg·K)", x.clone(), cols[2].clone(), false);
         curve(res, &name, "h", "T", "K", "kJ/kg", x.clone(), cols[3].iter().map(|v| v / 1e3).collect(), false);
-        if gas.is_some() {
+        if has_cantera {
             curve(res, &name, "s", "T", "K", "kJ/(kg·K)", x.clone(), cols[4].iter().map(|v| v / 1e3).collect(), false);
         }
         curve(res, &name, "W (mean molar mass)", "T", "K", "kg/kmol", x.clone(), cols[5].clone(), false);
@@ -762,27 +878,80 @@ impl Transport {
         m.cantera_species(&g)?;
         let y = m.y(m.phi)?;
         let n = sw.vals.len();
-        let (mut mu, mut lam, mut pr, mut nu, mut al) = (vec![], vec![], vec![], vec![], vec![]);
-        let mut d: Vec<Vec<f64>> = vec![vec![]; sp.len()];
-        let mut le: Vec<Vec<f64>> = vec![vec![]; sp.len()];
-        for (i, &t) in sw.vals.iter().enumerate() {
-            cx.stop()?;
-            let (mi, li) = g.transport(t, m.p, &y).map_err(|e| format!("{name}: {e}"))?;
-            let st = g.props(t, m.p, &y)?;
-            let alpha = li / (st.rho * st.cp);
-            mu.push(mi);
-            lam.push(li);
-            pr.push(mi * st.cp / li);
-            nu.push(mi / st.rho);
-            al.push(alpha);
-            if !sp.is_empty() {
-                let dd = g.mix_diff(t, m.p, &y)?;
-                for (j, (_, k)) in sp.iter().enumerate() {
-                    d[j].push(dd[*k]);
-                    le[j].push(alpha / dd[*k]);
+        let (mut mu, mut lam, mut pr, mut nu, mut al) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        let mut d: Vec<Vec<f64>> = vec![Vec::with_capacity(n); sp.len()];
+        let mut le: Vec<Vec<f64>> = vec![Vec::with_capacity(n); sp.len()];
+        let par_thresh = if sp.is_empty() { 8 } else { 4 };
+        let n_workers = if n >= par_thresh { chem_worker_count(n) } else { 1 };
+        if n_workers >= 2 {
+            drop(g);
+            let cancel = cx.cancel;
+            let rows: Result<Vec<([f64; 5], Vec<(f64, f64)>)>, String> =
+                crate::exec::run_with_threads(n_workers, || {
+                    sw.vals
+                        .par_iter()
+                        .map_init(
+                            || m.gas(),
+                            |gas_res, &t| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(STOPPED.to_string());
+                                }
+                                let gw = gas_res.as_ref().map_err(|e| e.clone())?;
+                                crate::exec::with_thread_budget(Some(1), || {
+                                    let (mi, li) = gw.transport(t, m.p, &y).map_err(|e| format!("{name}: {e}"))?;
+                                    let st = gw.props(t, m.p, &y)?;
+                                    let alpha = li / (st.rho * st.cp);
+                                    let mut sp_dl = Vec::with_capacity(sp.len());
+                                    if !sp.is_empty() {
+                                        let dd = gw.mix_diff(t, m.p, &y)?;
+                                        for &(_, k) in &sp {
+                                            sp_dl.push((dd[k], alpha / dd[k]));
+                                        }
+                                    }
+                                    Ok(([mi, li, mi * st.cp / li, mi / st.rho, alpha], sp_dl))
+                                })
+                            },
+                        )
+                        .collect()
+                });
+            for (vals5, sp_dl) in rows? {
+                mu.push(vals5[0]);
+                lam.push(vals5[1]);
+                pr.push(vals5[2]);
+                nu.push(vals5[3]);
+                al.push(vals5[4]);
+                for (j, (dj, lej)) in sp_dl.into_iter().enumerate() {
+                    d[j].push(dj);
+                    le[j].push(lej);
                 }
             }
-            (cx.prog)((i + 1) as f32 / n as f32);
+            (cx.prog)(1.0);
+        } else {
+            for (i, &t) in sw.vals.iter().enumerate() {
+                cx.stop()?;
+                let (mi, li) = g.transport(t, m.p, &y).map_err(|e| format!("{name}: {e}"))?;
+                let st = g.props(t, m.p, &y)?;
+                let alpha = li / (st.rho * st.cp);
+                mu.push(mi);
+                lam.push(li);
+                pr.push(mi * st.cp / li);
+                nu.push(mi / st.rho);
+                al.push(alpha);
+                if !sp.is_empty() {
+                    let dd = g.mix_diff(t, m.p, &y)?;
+                    for (j, (_, k)) in sp.iter().enumerate() {
+                        d[j].push(dd[*k]);
+                        le[j].push(alpha / dd[*k]);
+                    }
+                }
+                (cx.prog)((i + 1) as f32 / n as f32);
+            }
         }
         let x = sw.vals.clone();
         curve(res, &name, "μ (viscosity)", "T", "K", "Pa·s", x.clone(), mu.clone(), false);
@@ -839,17 +1008,51 @@ impl Ignition {
         m.cantera_species(&g)?;
         let y = m.y(m.phi)?;
         let n = sw.vals.len();
-        let mut pts: Vec<(f64, f64)> = vec![];
-        for (i, &t) in sw.vals.iter().enumerate() {
-            cx.stop()?;
-            match g
-                .ignition_delay_mode(constant_p, t, m.p, &y, t_max, cx.set)
-                .map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))?
-            {
-                Some(tau) => pts.push((t, tau)),
-                None => cx.say(format!("{name}: no ignition at {t:.0} K within {t_max} s")),
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(n);
+        let n_workers = chem_worker_count(n);
+        if n_workers >= 2 {
+            drop(g);
+            let cancel = cx.cancel;
+            let set = cx.set;
+            let rows: Result<Vec<(f64, Option<f64>)>, String> = crate::exec::run_with_threads(n_workers, || {
+                sw.vals
+                    .par_iter()
+                    .map_init(
+                        || m.gas(),
+                        |gas_res, &t| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(STOPPED.to_string());
+                            }
+                            let gw = gas_res.as_ref().map_err(|e| e.clone())?;
+                            crate::exec::with_thread_budget(Some(1), || {
+                                let tau = gw
+                                    .ignition_delay_mode(constant_p, t, m.p, &y, t_max, set)
+                                    .map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))?;
+                                Ok((t, tau))
+                            })
+                        },
+                    )
+                    .collect()
+            });
+            for (t, tau_opt) in rows? {
+                match tau_opt {
+                    Some(tau) => pts.push((t, tau)),
+                    None => cx.say(format!("{name}: no ignition at {t:.0} K within {t_max} s")),
+                }
             }
-            (cx.prog)((i + 1) as f32 / n as f32);
+            (cx.prog)(1.0);
+        } else {
+            for (i, &t) in sw.vals.iter().enumerate() {
+                cx.stop()?;
+                match g
+                    .ignition_delay_mode(constant_p, t, m.p, &y, t_max, cx.set)
+                    .map_err(|e| format!("{name}: ignition at {t} K failed: {e}"))?
+                {
+                    Some(tau) => pts.push((t, tau)),
+                    None => cx.say(format!("{name}: no ignition at {t:.0} K within {t_max} s")),
+                }
+                (cx.prog)((i + 1) as f32 / n as f32);
+            }
         }
         if pts.is_empty() {
             return Err(format!("{name}: the mixture does not ignite at any temperature within {t_max} s"));
@@ -988,34 +1191,96 @@ impl Flame {
         m.cantera_species(&g)?;
         let n = sw.vals.len();
         let (mut xs, mut sl, mut xt, mut tad) = (vec![], vec![], vec![], vec![]);
-        for (i, &v) in sw.vals.iter().enumerate() {
-            cx.stop()?;
-            let (y, t, p) = point(&m, sw.var, v)?;
-            let t0 = std::time::Instant::now();
-            match g.flame_speed(t, p, &y, cx.set) {
-                Ok(s) if s.is_finite() && s > 0.0 => {
-                    cx.say(format!(
-                        "{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)",
+        let n_workers = chem_worker_count(n);
+        if n_workers >= 2 {
+            // Each free-flame point builds an independent Sim1D in omp_ct_flame_speed (no cross-point
+            // warm-start), so independent sweep points parallelize cleanly with one Gas per worker.
+            drop(g);
+            let cancel = cx.cancel;
+            let set = cx.set;
+            let rows: Result<Vec<(f64, Result<f64, String>, f64, Option<f64>)>, String> =
+                crate::exec::run_with_threads(n_workers, || {
+                    sw.vals
+                        .par_iter()
+                        .map_init(
+                            || m.gas(),
+                            |gas_res, &v| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(STOPPED.to_string());
+                                }
+                                let gw = gas_res.as_ref().map_err(|e| e.clone())?;
+                                crate::exec::with_thread_budget(Some(1), || {
+                                    let (y, t, p) = point(&m, sw.var, v)?;
+                                    let t0 = std::time::Instant::now();
+                                    let s_res = gw.flame_speed(t, p, &y, set);
+                                    let dt_s = t0.elapsed().as_secs_f64();
+                                    let te_opt = if t_ad {
+                                        gw.equilibrate("HP", t, p, &y).ok().map(|(te, _)| te)
+                                    } else {
+                                        None
+                                    };
+                                    Ok((v, s_res, dt_s, te_opt))
+                                })
+                            },
+                        )
+                        .collect()
+                });
+            for (v, s_res, dt_s, te_opt) in rows? {
+                match s_res {
+                    Ok(s) if s.is_finite() && s > 0.0 => {
+                        cx.say(format!(
+                            "{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)",
+                            sw.var.name(),
+                            sw.var.unit(),
+                            s,
+                            dt_s
+                        ));
+                        xs.push(v);
+                        sl.push(s);
+                    }
+                    Ok(s) => cx.say(format!("{name}: {} = {v:.4}: no flame (S_L = {s})", sw.var.name())),
+                    Err(e) => cx.say(format!(
+                        "{name}: {} = {v:.4}: the flame solver failed ({})",
                         sw.var.name(),
-                        sw.var.unit(),
-                        s,
-                        t0.elapsed().as_secs_f64()
-                    ));
-                    xs.push(v);
-                    sl.push(s);
+                        e.lines().next().unwrap_or("")
+                    )),
                 }
-                Ok(s) => cx.say(format!("{name}: {} = {v:.4}: no flame (S_L = {s})", sw.var.name())),
-                Err(e) => cx.say(format!(
-                    "{name}: {} = {v:.4}: the flame solver failed ({})",
-                    sw.var.name(),
-                    e.lines().next().unwrap_or("")
-                )),
+                if let Some(te) = te_opt {
+                    xt.push(v);
+                    tad.push(te);
+                }
             }
-            if t_ad && let Ok((te, _)) = g.equilibrate("HP", t, p, &y) {
-                xt.push(v);
-                tad.push(te);
+            (cx.prog)(1.0);
+        } else {
+            for (i, &v) in sw.vals.iter().enumerate() {
+                cx.stop()?;
+                let (y, t, p) = point(&m, sw.var, v)?;
+                let t0 = std::time::Instant::now();
+                match g.flame_speed(t, p, &y, cx.set) {
+                    Ok(s) if s.is_finite() && s > 0.0 => {
+                        cx.say(format!(
+                            "{name}: {} = {v:.4} {}: S_L = {:.4} m/s ({:.1} s)",
+                            sw.var.name(),
+                            sw.var.unit(),
+                            s,
+                            t0.elapsed().as_secs_f64()
+                        ));
+                        xs.push(v);
+                        sl.push(s);
+                    }
+                    Ok(s) => cx.say(format!("{name}: {} = {v:.4}: no flame (S_L = {s})", sw.var.name())),
+                    Err(e) => cx.say(format!(
+                        "{name}: {} = {v:.4}: the flame solver failed ({})",
+                        sw.var.name(),
+                        e.lines().next().unwrap_or("")
+                    )),
+                }
+                if t_ad && let Ok((te, _)) = g.equilibrate("HP", t, p, &y) {
+                    xt.push(v);
+                    tad.push(te);
+                }
+                (cx.prog)((i + 1) as f32 / n as f32);
             }
-            (cx.prog)((i + 1) as f32 / n as f32);
         }
         if xs.is_empty() {
             return Err(format!("{name}: the flame solver found no flame in the range"));

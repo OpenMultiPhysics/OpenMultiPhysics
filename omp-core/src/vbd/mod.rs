@@ -9,7 +9,7 @@
 pub mod link;
 pub mod solver;
 
-use crate::comp_def::{Cat, CompDef, Dim};
+use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::issue::Issue;
 use crate::model::{Project, StudyKind};
 use crate::params::P;
@@ -35,6 +35,12 @@ pub const CHANNELS: &[(&str, &str)] = &[
     ("rigid_fx", "N"),
     ("rigid_fy", "N"),
     ("rigid_fz", "N"),
+    ("min volume ratio", "-"),
+    ("torque x", "N·m"),
+    ("torque y", "N·m"),
+    ("torque z", "N·m"),
+    ("dissipation_power", "W"),
+    ("temperature", "K"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +138,8 @@ crate::define_params! {
             .help("Self-collision separation diameter [m] (broadphase spatial-hash cell size = 2 * contact_thickness)."),
         coupled_bodies: text("Coupled rigid bodies (;)", "Coupling", "")
             .help("Semicolon-separated names of Chrono rigid bodies for two-way contact and friction wrench coupling."),
+        temp_tc: num("Temperature coefficient α_T", "Thermal", "1/K", 0.0)
+            .help("Linear thermal stiffness coefficient α_T [1/K] scaling elastic stiffnesses by clamp(1 + α_T·(T − 293.15 K), 0.05, 10) when the optional 'heat' interface is wired (0 = temperature-independent)."),
         backend: choice("Compute backend", "Solver", BACKENDS, "Auto (GPU)")
             .help("'Auto (GPU)' prefers omp-vbd CubeCL GPU and falls back cleanly to CPU; 'GPU' requires omp-vbd GPU; 'CPU' uses in-process Rayon."),
     }
@@ -146,8 +154,8 @@ pub fn defs() -> Vec<CompDef> {
         also: &[Dim::D2, Dim::D1],
         icon: "🕸",
         chrono: "Unified Vertex Block Descent (omp-vbd CubeCL wgpu/CUDA + CPU Rayon) coupled to Chrono rigid bodies",
-        description: "Primal graph-colored Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cable/rod structures. Executes atomic-free GPU color sweeps via omp-vbd (Metal/Vulkan/DX12/CUDA) or in-process Rayon CPU, with two-way penalty contact and Coulomb friction against named Chrono rigid bodies ('coupled_bodies').",
-        interfaces: vec![],
+        description: "Primal graph-colored Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cable/rod structures. Executes atomic-free GPU color sweeps via omp-vbd (Metal/Vulkan/DX12/CUDA) or in-process Rayon CPU, with two-way penalty contact and Coulomb friction against named Chrono rigid bodies ('coupled_bodies') and optional thermal dissipation exchange via the 'heat' interface.",
+        interfaces: vec![interface("heat", Domain::Heat, false, Side::Bottom)],
         params: VbdBodyParams::param_defs(),
     }]
 }
@@ -163,7 +171,8 @@ pub fn channel_notes(kind: &str) -> Option<&'static str> {
         VBD_BODY => Some(
             "Primal graph-colored Unified Vertex Block Descent (VBD / AVBD) solver for cloth/thin shells (membrane stretch + Discrete Shells bending), volumetric Stable Neo-Hookean tetrahedral solids, and elastic cables/rods. Executes atomic-free GPU color sweeps via omp-vbd (CubeCL wgpu Metal/Vulkan/DX12 + CUDA) or an in-process Rayon CPU fallback, with two-way penalty contact and smooth Coulomb friction against Chrono rigid bodies named in 'coupled_bodies'.\n\n\
 - Substeps & sweeps: increase 'substeps' and 'iterations' for stiff materials or high-speed rigid impact; use objective Rayleigh 'damping' to settle oscillations without dragging rigid motion.\n\
-- Channels: vertex_count [-], kinetic_energy [J], elastic_energy [J], com_x / com_y / com_z [m], max_disp [m], rigid_fx / rigid_fy / rigid_fz [N].",
+- Optional thermal coupling: wiring the 'heat' interface to a lumped thermal node exports Rayleigh damping and contact friction dissipation power [W] ('dissipation_power') into the node and reads back node temperature [K] ('temperature'), scaling elastic stiffnesses by clamp(1 + temp_tc·(T − 293.15 K), 0.05, 10) when temp_tc ≠ 0.\n\
+- Channels: vertex_count [-], kinetic_energy [J], elastic_energy [J], com_x / com_y / com_z [m], max_disp [m], rigid_fx / rigid_fy / rigid_fz [N], dissipation_power [W], temperature [K].",
         ),
         _ => None,
     }
@@ -295,6 +304,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             && (!ct.is_finite() || ct <= 0.0)
         {
             err(out, "contact_thickness must be finite and > 0 m".into());
+        }
+        if let Ok(tc) = pp.num("temp_tc")
+            && !tc.is_finite()
+        {
+            err(out, "temperature coefficient temp_tc must be finite".into());
         }
 
         let coupled = parse_coupled_bodies(&pp.text("coupled_bodies"));

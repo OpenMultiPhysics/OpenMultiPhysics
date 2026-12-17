@@ -225,7 +225,7 @@ pub fn eval_cubic(length: f64, length_rate: f64, rest_length: f64, k1: f64, k3: 
 
 Follow the exact assembly pattern in `omp-core/src/tendon/link.rs` and `omp-core/src/hydroelastic/link.rs`:
 
-1. **Resolve connected bodies** from `targets: &HashMap<(u32, String), Target>` (created when `omp-core/src/assemble.rs` builds rigid bodies and ground).
+1. **Resolve connected bodies** from `targets: &HashMap<(u32, String), Target>` (created when `omp-core/src/assemble/pipeline.rs` builds rigid bodies and ground).
 2. **Read typed parameters** using `CubicDamperParams::try_read(&P { comp: c, project, case })?` so Case Setup expressions (`"[k1]"`, dropdown choices) resolve automatically.
 3. **Attach local-frame 6-DOF Chrono body-load accumulators** via `cx.sim.function(0, &[0.0])` and `cx.sim.body_load(bid, is_torque, [0.0; 3], axis, true, fid)`.
 4. **Register result channels** in a shared `Arc<Mutex<Vec<f64>>>` buffer via `cx.ch(&c.name, cname, unit, Probe::Vt(buf.clone(), base + i))`.
@@ -287,7 +287,7 @@ pub(crate) fn build(
 
 Then wire the runtime struct into two places in `omp-core/src/`:
 
-* **`omp-core/src/assemble.rs`**: add a field on `Built` (next to `pub tendon: Option<crate::tendon::link::TendonRt>`) and call your domain's `link::build(...)` during assembly.
+* **`omp-core/src/assemble/mod.rs` & `omp-core/src/assemble/pipeline.rs`**: register your runtime in `DomainStore` and call your domain's `link::build(...)` during assembly.
 * **`omp-core/src/cosim.rs`**: call `rt.step(&mut self.sim, t, Some(dt))` before each Chrono step (mirroring how `self.tendon` is stepped, including any explicit stability substep ceiling `max_stable_dt()`).
 
 ---

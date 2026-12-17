@@ -61,6 +61,9 @@ pub const CHANNELS: &[(&str, &str)] = &[
     ("patch_area", "m²"),
     ("peak_pressure", "Pa"),
     ("max_penetration", "m"),
+    ("center of pressure x", "m"),
+    ("center of pressure y", "m"),
+    ("center of pressure z", "m"),
 ];
 
 /// Control-signal outputs of `hydroelastic_contact`: `(interface_name, result_channel_name)`.

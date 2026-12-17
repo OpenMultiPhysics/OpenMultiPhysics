@@ -688,6 +688,8 @@ pub enum StudyKind {
     Modal,
     /// steady-state response to harmonic (periodic) loads over a frequency sweep
     Frequency,
+    /// modal/FRF random vibration under base-acceleration or generalized PSD excitation
+    RandomVibration,
     /// DC parametric sweep of a source or component attribute (with optional nested secondary sweep)
     DcSweep,
     /// linear (eigenvalue) buckling: critical load factors and buckling modes of the applied loads
@@ -695,11 +697,12 @@ pub enum StudyKind {
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 6] = [
+    pub const ALL: [StudyKind; 7] = [
         StudyKind::Transient,
         StudyKind::Static,
         StudyKind::Modal,
         StudyKind::Frequency,
+        StudyKind::RandomVibration,
         StudyKind::DcSweep,
         StudyKind::Buckling,
     ];
@@ -709,6 +712,7 @@ impl StudyKind {
             StudyKind::Static => "Static equilibrium",
             StudyKind::Modal => "Modal analysis (Chrono::Modal)",
             StudyKind::Frequency => "Steady State (Frequency Domain)",
+            StudyKind::RandomVibration => "Random vibration (PSD)",
             StudyKind::DcSweep => "DC sweep",
             StudyKind::Buckling => "Linear buckling",
         }
@@ -720,9 +724,26 @@ impl StudyKind {
             StudyKind::Static => "Static",
             StudyKind::Modal => "Modal",
             StudyKind::Frequency => "Frequency",
+            StudyKind::RandomVibration => "RandomVibration",
             StudyKind::DcSweep => "DcSweep",
             StudyKind::Buckling => "Buckling",
         }
+    }
+}
+
+/// Ordinate unit of `Study::psd_points` for [`StudyKind::RandomVibration`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PsdInputUnit {
+    /// Base acceleration Auto-Spectral Density in $g^2/\text{Hz}$ ($g_0 = 9.80665\,\text{m/s}^2$).
+    #[default]
+    G2PerHz,
+    /// Base acceleration Auto-Spectral Density directly in SI $(\text{m/s}^2)^2/\text{Hz}$.
+    AccelSi2PerHz,
+}
+
+impl PsdInputUnit {
+    pub fn is_default(&self) -> bool {
+        *self == PsdInputUnit::G2PerHz
     }
 }
 
@@ -1065,6 +1086,9 @@ pub struct CircuitSettings {
     pub logic_vil_frac: f64,
     /// default normalized high-input threshold `V_IH / (V_DD - V_SS)`
     pub logic_vih_frac: f64,
+    /// record all circuit net voltages automatically (in addition to `el_ground.record_net_voltages`)
+    #[serde(default)]
+    pub record_net_voltages: bool,
 }
 
 impl Default for CircuitSettings {
@@ -1091,6 +1115,7 @@ impl Default for CircuitSettings {
             logic_vdd_default: 1.8,
             logic_vil_frac: 0.3,
             logic_vih_frac: 0.7,
+            record_net_voltages: false,
         }
     }
 }
@@ -1166,16 +1191,16 @@ impl Default for ChemSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteppingMode {
     /// Legacy fixed global macro step (and optional static per-physics substeps).
-    #[default]
     Fixed,
     /// Physics-aware, event-driven adaptive multi-rate stepping across all domains.
+    #[default]
     AutoAdaptive,
     /// User-controlled per-physics cadences with individually selectable adaptive features.
     CustomMultiRate,
 }
 
 impl SteppingMode {
-    pub const ALL: [SteppingMode; 3] = [SteppingMode::Fixed, SteppingMode::AutoAdaptive, SteppingMode::CustomMultiRate];
+    pub const ALL: [SteppingMode; 3] = [SteppingMode::AutoAdaptive, SteppingMode::Fixed, SteppingMode::CustomMultiRate];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -1294,7 +1319,7 @@ impl PhysicsSteps {
             && self.control_dt == 0.0
             && self.sph_dt == 0.0
             && self.mpm_dt == 0.0
-            && self.mode == SteppingMode::Fixed
+            && self.mode == SteppingMode::AutoAdaptive
             && self.accuracy == AccuracyPreset::Standard
             && !self.adaptive_mech
             && !self.adaptive_thermal
@@ -1490,6 +1515,30 @@ pub struct Study {
     /// structural loss factor η (complex stiffness K·(1 + iη)) of the frequency-domain study
     #[serde(default = "loss_default")]
     pub loss_factor: f64,
+    /// random vibration PSD breakpoints: `[freq_hz, asd]` (log-log piecewise power-law interpolation)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub psd_points: Vec<[f64; 2]>,
+    /// base excitation direction vector for `StudyKind::RandomVibration` (normalized automatically)
+    #[serde(default = "psd_axis_default")]
+    pub psd_axis: [f64; 3],
+    /// modal viscous damping ratio ζ for `StudyKind::RandomVibration` (used when `damped_modal` is false or modes have zero damping)
+    #[serde(default = "psd_damping_default")]
+    pub psd_damping: f64,
+    /// lower frequency bound [Hz] for `StudyKind::RandomVibration`
+    #[serde(default = "psd_f_min_default")]
+    pub psd_f_min: f64,
+    /// upper frequency bound [Hz] for `StudyKind::RandomVibration`
+    #[serde(default = "psd_f_max_default")]
+    pub psd_f_max: f64,
+    /// baseline frequency grid count for `StudyKind::RandomVibration` (augmented automatically around modal resonances)
+    #[serde(default = "psd_n_freqs_default")]
+    pub psd_n_freqs: usize,
+    /// input ASD ordinate unit for `psd_points` (`g²/Hz` default, or `(m/s²)²/Hz`)
+    #[serde(default, skip_serializing_if = "PsdInputUnit::is_default")]
+    pub psd_unit: PsdInputUnit,
+    /// optional full 6-component Cauchy stress tensor retention hint (`None` = default scalar/auto)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_stress_tensor: Option<bool>,
     /// electrical circuit engine settings (models with `el_*` components)
     #[serde(default)]
     pub circuit: CircuitSettings,
@@ -1537,6 +1586,21 @@ fn n_freq_default() -> usize {
 }
 fn loss_default() -> f64 {
     0.02
+}
+fn psd_axis_default() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+fn psd_damping_default() -> f64 {
+    0.02
+}
+fn psd_f_min_default() -> f64 {
+    1.0
+}
+fn psd_f_max_default() -> f64 {
+    2000.0
+}
+fn psd_n_freqs_default() -> usize {
+    200
 }
 fn default_periodic_tol() -> f64 {
     1e-3
@@ -1634,6 +1698,14 @@ impl Default for Study {
             n_freq: n_freq_default(),
             freq_log: false,
             loss_factor: loss_default(),
+            psd_points: Vec::new(),
+            psd_axis: psd_axis_default(),
+            psd_damping: psd_damping_default(),
+            psd_f_min: psd_f_min_default(),
+            psd_f_max: psd_f_max_default(),
+            psd_n_freqs: psd_n_freqs_default(),
+            psd_unit: PsdInputUnit::default(),
+            store_stress_tensor: None,
             circuit: CircuitSettings::default(),
             dc_sweep: DcSweepSettings::default(),
             chem: ChemSettings::default(),

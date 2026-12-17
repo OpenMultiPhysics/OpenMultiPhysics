@@ -488,6 +488,10 @@ struct PlcInstance {
     timer_fns: Vec<(String, i32)>,
     /// Per-counter `cnt:<inst>.CV` channel function handles.
     counter_fns: Vec<(String, i32)>,
+    /// Per-variable `var:<name>` channel function handles for named internal PLC variables.
+    var_fns: Vec<(String, i32)>,
+    /// Per-SFC-step `sfc:<step_name>` indicator channel function handles `(step_id, fid)`.
+    sfc_step_fns: Vec<(i64, i32)>,
     /// Fault window breakpoints [s] so adaptive stepping aligns cleanly with fault edges.
     fault_breakpoints: Vec<f64>,
 }
@@ -528,7 +532,13 @@ impl PlcSystemRt {
 
             let is_sil = lang.to_ascii_lowercase().contains("modbus") || lang.to_ascii_lowercase().contains("sil");
 
-            let (bus, timer_names, counter_names): (Box<dyn PlcIoBus>, Vec<String>, Vec<String>) = if is_sil {
+            let (bus, timer_names, counter_names, var_names, sfc_steps): (
+                Box<dyn PlcIoBus>,
+                Vec<String>,
+                Vec<String>,
+                Vec<(String, f64)>,
+                Vec<(i64, String)>,
+            ) = if is_sil {
                 let host = pp.sil_host;
                 let port = pp.sil_port.clamp(1, 65535) as u16;
                 let unit_id = pp.sil_unit_id.clamp(0, 255) as u8;
@@ -542,7 +552,7 @@ impl PlcSystemRt {
                     Duration::from_secs(2),
                 )
                 .map_err(ctx)?;
-                (Box::new(sil), Vec::new(), Vec::new())
+                (Box::new(sil), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             } else {
                 let ir = compile_program_for_lang(&lang, &prog_src).map_err(ctx)?;
                 let rt = PlcRuntime::new(
@@ -558,7 +568,19 @@ impl PlcSystemRt {
                     rt.fbs.iter().filter(|(_, fb)| fb.timer_status().is_some()).map(|(k, _)| k.clone()).collect();
                 let c_names: Vec<String> =
                     rt.fbs.iter().filter(|(_, fb)| fb.counter_status().is_some()).map(|(k, _)| k.clone()).collect();
-                (Box::new(InProcessPlcBus::new(c.name.clone(), rt)), t_names, c_names)
+                let io_tags: std::collections::BTreeSet<&str> = bindings.iter().map(|b| b.tag.as_str()).collect();
+                let mut v_names: Vec<(String, f64)> = rt
+                    .program
+                    .var_decls
+                    .iter()
+                    .filter(|d| !d.name.starts_with("__") && d.name != "safety_ok" && !io_tags.contains(d.name.as_str()))
+                    .map(|d| (d.name.clone(), d.initial.as_real()))
+                    .collect();
+                v_names.sort_by(|a, b| a.0.cmp(&b.0));
+                v_names.dedup_by(|a, b| a.0 == b.0);
+                let steps: Vec<(i64, String)> =
+                    rt.program.sfc_step_names.iter().map(|(&id, name)| (id, name.clone())).collect();
+                (Box::new(InProcessPlcBus::new(c.name.clone(), rt)), t_names, c_names, v_names, steps)
             };
 
             let mut inputs = Vec::new();
@@ -612,6 +634,8 @@ impl PlcSystemRt {
             let mut io_fns = Vec::new();
             let mut timer_fns = Vec::new();
             let mut counter_fns = Vec::new();
+            let mut var_fns = Vec::new();
+            let mut sfc_step_fns = Vec::new();
             if emit_io {
                 for b in &bindings {
                     let fid = cx.sim.function(0, &[b.default_val])?;
@@ -629,6 +653,16 @@ impl PlcSystemRt {
                     cx.ch(&c.name, &format!("cnt:{cn}.CV"), "-", Probe::Func(fid, 1.0));
                     counter_fns.push((cn, fid));
                 }
+                for (vn, init) in var_names {
+                    let fid = cx.sim.function(0, &[init])?;
+                    cx.ch(&c.name, &format!("var:{vn}"), "-", Probe::Func(fid, 1.0));
+                    var_fns.push((vn, fid));
+                }
+                for (step_id, step_name) in sfc_steps {
+                    let fid = cx.sim.function(0, &[0.0])?;
+                    cx.ch(&c.name, &format!("sfc:{step_name}"), "-", Probe::Func(fid, 1.0));
+                    sfc_step_fns.push((step_id, fid));
+                }
             }
 
             instances.push(PlcInstance {
@@ -644,6 +678,8 @@ impl PlcSystemRt {
                 io_fns,
                 timer_fns,
                 counter_fns,
+                var_fns,
+                sfc_step_fns,
                 fault_breakpoints,
             });
         }
@@ -761,6 +797,14 @@ impl PlcSystemRt {
                         b.sim.function_set_const(*fid, cv as f64);
                     }
                 }
+                for (vn, fid) in &inst.var_fns {
+                    if let Some(v) = tr.var_snapshot.get(vn).or_else(|| tr.io_snapshot.get(vn)) {
+                        b.sim.function_set_const(*fid, v.as_real());
+                    }
+                }
+                for (step_id, fid) in &inst.sfc_step_fns {
+                    b.sim.function_set_const(*fid, if tr.active_sfc_step == *step_id { 1.0 } else { 0.0 });
+                }
             } else {
                 // Loopback SIL mode: update I/O channels from sent inputs & received outputs
                 for (tag, fid) in &inst.io_fns {
@@ -811,6 +855,8 @@ pub struct InterlockReport {
     pub meets_all_criteria: bool,
     pub final_safety_ok: bool,
     pub final_active_sfc_step: i64,
+    #[serde(default)]
+    pub final_active_sfc_step_name: String,
     pub final_rung_mask: u64,
     pub disclaimer: String,
 }
@@ -896,6 +942,7 @@ pub fn run_interlock_verification(
         meets_all_criteria: meets_all,
         final_safety_ok: rt.last_trace.safety_ok,
         final_active_sfc_step: rt.last_trace.active_sfc_step,
+        final_active_sfc_step_name: rt.last_trace.active_sfc_step_name.clone(),
         final_rung_mask: rt.last_trace.rung_mask,
         disclaimer: PLC_VV_DISCLAIMER.into(),
     })
@@ -926,21 +973,38 @@ pub fn mcp_inspect_io(project: &Project, results: &[CaseResult], comp_name: Opti
             _ => 10.0,
         };
         let mut live_channels = BTreeMap::new();
+        let mut live_vars = BTreeMap::new();
         if let Some(res) = last_case {
             for (idx, ch) in res.channels.iter().enumerate() {
                 if ch.comp == c.name {
                     if let Some(v) = res.data.get(idx).and_then(|d| d.last()).copied() {
+                        if let Some(vn) = ch.name.strip_prefix("var:") {
+                            live_vars.insert(vn.to_string(), v);
+                        }
                         live_channels.insert(ch.name.clone(), v);
                     }
                 }
             }
         }
+        let prog_src = match c.params.get("program") {
+            Some(Value::Text(s)) => s.as_str(),
+            _ => "",
+        };
+        let sfc_steps: BTreeMap<i64, String> = compile_program_for_lang(&lang, prog_src)
+            .map(|ir| ir.sfc_step_names)
+            .unwrap_or_default();
+        let active_sfc_step = live_channels.get("active_sfc_step").copied().map(|v| v.round() as i64).unwrap_or(-1);
+        let active_sfc_step_name = sfc_steps.get(&active_sfc_step).cloned().unwrap_or_default();
         out.push(json!({
             "component": c.name,
             "lang": lang,
             "scan_ms": scan_ms,
             "bindings": bindings,
             "faults": faults,
+            "sfc_steps": sfc_steps,
+            "active_sfc_step": active_sfc_step,
+            "active_sfc_step_name": active_sfc_step_name,
+            "final_vars": live_vars,
             "final_channels": live_channels,
         }));
     }

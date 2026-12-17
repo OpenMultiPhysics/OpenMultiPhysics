@@ -248,8 +248,8 @@ pub fn defs() -> Vec<CompDef> {
             "th_reaction",
             "Exothermic Reaction",
             "ΔH",
-            "Heat released by a chemical reaction at the temperature of its node: conversion X from 0 to 1 at the rate dX/dt = A·exp(−E_a/(R·T))·(1 − X)ⁿ, heat flow Q_total·dX/dt into the node (a catalyst pellet, a reactive particle, the decomposition reactions of a battery cell, curing resin). Wired to a Thermal Mass that is cooled (convection, a CFD body), it shows ignition and extinction: thermal runaway when the heat release grows faster with temperature than the cooling (Semenov).",
-            vec![hp("node", Side::Top)],
+            "Heat released by a chemical reaction at the temperature of its node: conversion X from 0 to 1 at the rate dX/dt = A·exp(−E_a/(R·T))·(1 − X)ⁿ, heat flow Q_total·dX/dt into the node (a catalyst pellet, a reactive particle, the decomposition reactions of a battery cell, curing resin). Wired to a Thermal Mass that is cooled (convection, a CFD body), it shows ignition and extinction: thermal runaway when the heat release grows faster with temperature than the cooling (Semenov). Wire the optional 'gas' interface to a Gas Volume with 'vent_gas_yield' > 0 to vent decomposition gas (ṁ_vent = Y_vent·dX/dt at node temperature) into an enclosure.",
+            vec![hp("node", Side::Top), interface("gas", Domain::Gas, false, Side::Right)],
             ThReactionParams::param_defs(),
         ),
         ct(
@@ -365,12 +365,20 @@ pub(crate) struct Node {
 #[derive(Clone, Debug)]
 pub(crate) struct Surf {
     mp: i32,
-    /// node lists and areas of the faces
-    faces: Vec<(Vec<i32>, f64)>,
+    /// deduplicated sorted local node indices on this painted surface for subset FFI queries
+    uniq_nodes: Vec<i32>,
+    /// face corner slots (indices into `uniq_nodes`) and face areas
+    face_slots: Vec<(Vec<usize>, f64)>,
+    /// reusable buffer receiving scalar temperatures for `uniq_nodes`
+    temps_buf: Vec<f64>,
     area: f64,
     /// area-weighted mean temperature and mean of T⁴
     t: f64,
     t4: f64,
+    /// substep-averaged surface T and T⁴ over Chrono substeps inside a macro step (for exact Robin energy debt)
+    t_gain_acc: f64,
+    t4_gain_acc: f64,
+    gain_dt_acc: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -430,6 +438,12 @@ pub(crate) struct Source {
 
 /// Exothermic reaction of a source: dX/dt = k(T)·(1 − X)ⁿ with k = a·exp(−ea/(R·T)), heat q_total·dX/dt.
 ///
+/// When `vent_gas_yield` > 0 [kg] (total gas mass released as X: 0 → 1), the reaction simultaneously
+/// generates decomposition vent gas at mass flow rate
+/// $\dot{m}_{\text{vent}} = Y_{\text{vent}} \frac{\Delta X}{\Delta t}$ [kg/s] at temperature
+/// $T_{\text{vent}} = \max(T_{\text{node}} + \Delta T_{\text{vent}}, 200\text{ K})$, conserving
+/// cumulative vented mass $\int \dot{m}_{\text{vent}}\,dt = Y_{\text{vent}} (X(t) - X(0))$.
+///
 /// Time integration over a step of length h: with Y = 1 − X the equation dY/dt = −k·Yⁿ has the closed form
 /// Y^m(h) = Y^m(0) − m·k̄·h (m = 1 − n, exponential for m = 0) for a constant rate constant, so the conversion is
 /// advanced exactly (and stays in [0, 1] for any step) with the trapezoidal mean k̄ = ½·(k(T_start) + k(T_end)).
@@ -437,17 +451,29 @@ pub(crate) struct Source {
 /// extrapolation of the FE surface temperature (FE surfaces).
 #[derive(Clone, Debug)]
 pub(crate) struct Rx {
+    comp_id: u32,
     q_total: f64,
     a: f64,
     /// activation temperature E_a/R [K]
     ta: f64,
     order: f64,
     x: f64,
+    x_init: f64,
     /// rate of the last step [1/s]
     rate: f64,
     /// temperature [K] and length [s] of the previous step (extrapolation on FE surfaces; NaN: none)
     t_prev: f64,
     dt_prev: f64,
+    /// Total gas mass yield Y_vent [kg] per unit conversion (0 = venting disabled)
+    vent_gas_yield: f64,
+    /// Vent gas temperature offset ΔT_vent [K]
+    vent_temp_offset: f64,
+    /// Last step vent mass flow rate [kg/s]
+    vent_mdot: f64,
+    /// Reaction conversion `x` already handed off to the coupled gas network (telescoping mass conservation)
+    vent_x_handed: f64,
+    /// Last vent gas temperature [K]
+    vent_temp: f64,
 }
 
 impl Rx {
@@ -509,9 +535,21 @@ impl Rx {
             Some(h) => {
                 let x0 = self.x;
                 self.x = self.x_after(0.5 * (k0 + self.k_at(t)), h);
-                self.q_total * (self.x - x0) / h.max(1e-300)
+                let dx = (self.x - x0).max(0.0);
+                if self.vent_gas_yield > 0.0 {
+                    let dm = self.vent_gas_yield * dx;
+                    self.vent_mdot = dm / h.max(1e-300);
+                    self.vent_temp = (t + self.vent_temp_offset).max(200.0);
+                } else {
+                    self.vent_mdot = 0.0;
+                }
+                self.q_total * dx / h.max(1e-300)
             }
-            None => self.q_total * self.rate_at(t),
+            None => {
+                self.vent_mdot = self.vent_gas_yield * self.rate_at(t);
+                self.vent_temp = (t + self.vent_temp_offset).max(200.0);
+                self.q_total * self.rate_at(t)
+            }
         };
         self.rate = self.rate_at(t);
         q
@@ -542,6 +580,46 @@ pub(crate) struct Attach {
 }
 
 /// The thermal network of a model.
+/// Diagnostics and energy tracking for one lumped thermal mass / monitored thermal node.
+#[derive(Clone, Debug)]
+pub(crate) struct MassRec {
+    pub(crate) comp: String,
+    pub(crate) node: usize,
+    /// Lumped heat capacity C [J/K] used for stored thermal energy E = C·(T − T0) and net heat input C·dT/dt.
+    pub(crate) cap: f64,
+    /// Reference initial temperature T0 [K] at t = 0.
+    pub(crate) t0: f64,
+    /// Net heat input into this mass [W] over the last step.
+    pub(crate) q_net: f64,
+    /// Minimum temperature observed [K].
+    pub(crate) t_min: f64,
+    /// Peak temperature observed [K].
+    pub(crate) t_max: f64,
+    /// Time-integral ∫ T dt [K·s] for mean temperature metric.
+    pub(crate) t_int: f64,
+    /// Total elapsed transient time [s].
+    pub(crate) t_elapsed: f64,
+    /// Whether `t_min`/`t_max` have been initialized from at least one solved state.
+    pub(crate) seen: bool,
+}
+
+impl MassRec {
+    fn new(comp: String, node: usize, cap: f64) -> Self {
+        Self {
+            comp,
+            node,
+            cap: cap.max(0.0),
+            t0: f64::NAN,
+            q_net: 0.0,
+            t_min: f64::INFINITY,
+            t_max: f64::NEG_INFINITY,
+            t_int: 0.0,
+            t_elapsed: 0.0,
+            seen: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) nodes: Vec<Node>,
@@ -550,8 +628,8 @@ pub struct Runtime {
     pub(crate) sources: Vec<Source>,
     pub(crate) fixed: Vec<Fixed>,
     pub(crate) attach: Vec<Attach>,
-    /// masses: (component, node) for channels / metrics, peak temperature
-    pub(crate) masses: Vec<(String, usize, f64)>,
+    /// Lumped thermal masses & monitored nodes: channels, stored energy, net heat input, and temperature metrics.
+    pub(crate) masses: Vec<MassRec>,
     pub out: Vec<f64>,
     pub t: f64,
     iterations: usize,
@@ -591,6 +669,10 @@ pub struct Runtime {
     scratch: SolveScratch,
     /// `true` when thermal state advanced since the last [`Runtime::outputs`] refresh.
     outputs_dirty: bool,
+    /// Chrono simulation time [s] of the last [`Runtime::read_surfs`] sync (`NaN` = not yet read),
+    /// allowing `prepare_wave_b` to skip a duplicate surface read when `scatter_wave_b` already
+    /// fetched post-Chrono temperatures at the same timestamp.
+    surfs_sim_time: f64,
 }
 
 /// A shaft-driven pump or fan (affinity laws): flow ∝ n, shaft power ∝ n³, load torque P/ω on its shaft.
@@ -914,7 +996,7 @@ pub(crate) fn build(
             if faces.is_empty() || area_sum <= 0.0 {
                 return Err(format!("{pname}:{area} has no boundary faces (paint the area on the part's surface)"));
             }
-            surfs.push(Surf { mp, faces, area: area_sum, t: 293.15, t4: 293.15f64.powi(4) });
+            surfs.push(Surf::new(mp, faces, area_sum));
             end_of_net.push(End::Surf(surfs.len() - 1));
         } else {
             nodes.push(Node { t: f64::NAN, c: 0.0, fixed: None });
@@ -973,6 +1055,7 @@ pub(crate) fn build(
         last_bond_scale: 0.0,
         scratch: SolveScratch::default(),
         outputs_dirty: false,
+        surfs_sim_time: f64::NAN,
     };
     for s in rt.surfs.iter_mut() {
         s.refresh(&mut cx.sim);
@@ -1010,13 +1093,13 @@ pub(crate) fn build(
                         if rt.nodes[i].t.is_nan() {
                             rt.nodes[i].t = mp.t0;
                         }
-                        rt.masses.push((name.clone(), i, 0.0));
+                        rt.masses.push(MassRec::new(name.clone(), i, cap));
                     }
                     End::Free => {
                         // an isolated mass: its own node
                         rt.nodes.push(Node { t: mp.t0, c: cap.max(0.0), fixed: None });
                         let i = rt.nodes.len() - 1;
-                        rt.masses.push((name.clone(), i, 0.0));
+                        rt.masses.push(MassRec::new(name.clone(), i, cap));
                     }
                 }
             }
@@ -1061,15 +1144,23 @@ pub(crate) fn build(
                     fn_q = settable(cx, 0.0)?;
                     face_load(cx, si, 2, 0.0, fn_q)?;
                 }
+                let x0 = rp.x0.clamp(0.0, 1.0);
                 let rx = Rx {
+                    comp_id: c.id,
                     q_total: rp.q_total.max(0.0),
                     a: rp.a.max(0.0),
                     ta: rp.ea * 1000.0 / 8.314462618,
                     order: rp.order.max(0.0),
-                    x: rp.x0.clamp(0.0, 1.0),
+                    x: x0,
+                    x_init: x0,
                     rate: 0.0,
                     t_prev: f64::NAN,
                     dt_prev: 0.0,
+                    vent_gas_yield: rp.vent_gas_yield.max(0.0),
+                    vent_temp_offset: rp.vent_temp_offset,
+                    vent_mdot: 0.0,
+                    vent_x_handed: x0,
+                    vent_temp: 293.15,
                 };
                 rt.sources.push(Source {
                     comp: name.clone(),
@@ -1441,11 +1532,13 @@ pub(crate) fn build(
                         area: 0.0,
                         dx: 0.0,
                     });
-                    rt.masses.push((name.clone(), ni, 0.0));
+                    let pcm_cap = rt.nodes[ni].c;
+                    rt.masses.push(MassRec::new(name.clone(), ni, pcm_cap));
                 }
             }
             "th_delphi" => {
                 let comp_id = c.id;
+                let mut delphi_masses: Vec<(String, usize)> = Vec::new();
                 let _ = crate::delphi_dc::stamp_delphi_into_thermal_net(
                     &p,
                     |port, add_cap, t0| match end(comp_id, port) {
@@ -1508,12 +1601,16 @@ pub(crate) fn build(
                     },
                     |comp_name, j_end, p_diss| {
                         if let End::Node(ji) = j_end {
-                            rt.masses.push((comp_name.clone(), ji, 0.0));
+                            delphi_masses.push((comp_name.clone(), ji));
                         }
                         rt.sources.push(Source { comp: comp_name, at: j_end, p: p_diss, fn_q: -1, q: 0.0, rx: None });
                         Ok(())
                     },
                 )?;
+                for (comp_name, ji) in delphi_masses {
+                    let jcap = rt.nodes[ji].c;
+                    rt.masses.push(MassRec::new(comp_name, ji, jcap));
+                }
             }
             "th_s2s_enclosure" => {
                 let comp_id = c.id;
@@ -1525,14 +1622,14 @@ pub(crate) fn build(
                             if rt.nodes[i].t.is_nan() {
                                 rt.nodes[i].t = t0;
                             }
-                            rt.masses.push((label.to_string(), i, 0.0));
+                            rt.masses.push(MassRec::new(label.to_string(), i, cap));
                             Ok(End::Node(i))
                         }
                         End::Surf(si) => Ok(End::Surf(si)),
                         End::Free => {
                             rt.nodes.push(Node { t: t0, c: cap.max(0.0), fixed: None });
                             let i = rt.nodes.len() - 1;
-                            rt.masses.push((label.to_string(), i, 0.0));
+                            rt.masses.push(MassRec::new(label.to_string(), i, cap));
                             Ok(End::Node(i))
                         }
                     },
@@ -1733,6 +1830,13 @@ pub(crate) fn build(
             n.t = 293.15;
         }
     }
+    for m in rt.masses.iter_mut() {
+        let t_init = rt.nodes[m.node].t;
+        m.t0 = t_init;
+        m.t_min = t_init;
+        m.t_max = t_init;
+        m.seen = true;
+    }
     // Build O(1) link -> heat pipe index lookup table once at setup.
     rt.rebuild_hp_index();
     // keep the Chrono clock running for a model without Chrono parts
@@ -1754,21 +1858,60 @@ pub(crate) fn build(
 }
 
 impl Surf {
-    /// Area-weighted mean temperature (and mean T⁴) of the painted faces from the FE part.
-    fn refresh(&mut self, sim: &mut crate::chrono::Sim) {
-        let v = sim.mp_nodes(self.mp);
-        self.read(&v);
+    fn new(mp: i32, faces: Vec<(Vec<i32>, f64)>, area: f64) -> Self {
+        let mut uniq_nodes: Vec<i32> = faces.iter().flat_map(|(ns, _)| ns.iter().copied()).collect();
+        uniq_nodes.sort_unstable();
+        uniq_nodes.dedup();
+        let face_slots: Vec<(Vec<usize>, f64)> = faces
+            .into_iter()
+            .map(|(ns, a)| {
+                let slots = ns.into_iter().map(|n| uniq_nodes.binary_search(&n).unwrap()).collect();
+                (slots, a)
+            })
+            .collect();
+        let temps_buf = vec![0.0; uniq_nodes.len()];
+        Self {
+            mp,
+            uniq_nodes,
+            face_slots,
+            temps_buf,
+            area,
+            t: 293.15,
+            t4: 293.15f64.powi(4),
+            t_gain_acc: 0.0,
+            t4_gain_acc: 0.0,
+            gain_dt_acc: 0.0,
+        }
     }
 
-    fn read(&mut self, v: &[f64]) {
+    #[inline]
+    fn gain_t(&self) -> f64 {
+        if self.gain_dt_acc > 0.0 { self.t_gain_acc / self.gain_dt_acc } else { self.t }
+    }
+
+    #[inline]
+    fn gain_t4(&self) -> f64 {
+        if self.gain_dt_acc > 0.0 { self.t4_gain_acc / self.gain_dt_acc } else { self.t4 }
+    }
+
+    /// Area-weighted mean temperature (and mean T⁴) of the painted faces from the FE part,
+    /// reading only the deduplicated surface node temperatures via `mp_nodes_temp_subset`.
+    fn refresh(&mut self, sim: &mut crate::chrono::Sim) {
+        if self.uniq_nodes.is_empty() {
+            return;
+        }
+        if sim.mp_nodes_temp_subset(self.mp, &self.uniq_nodes, &mut self.temps_buf) {
+            self.read_subset();
+        }
+    }
+
+    fn read_subset(&mut self) {
         let (mut st, mut st4, mut sa) = (0.0, 0.0, 0.0);
-        for (ns, a) in &self.faces {
+        for (slots, a) in &self.face_slots {
             let (mut m, mut m4, mut k) = (0.0, 0.0, 0.0);
-            for n in ns {
-                let i = 4 * *n as usize + 3;
-                if let Some(t) = v.get(i)
-                    && *t > 0.0
-                {
+            for &slot in slots {
+                let t = self.temps_buf[slot];
+                if t > 0.0 {
                     m += t;
                     m4 += t.powi(4);
                     k += 1.0;
@@ -1811,6 +1954,32 @@ impl Runtime {
                 Ok(Some(self.ext.len() - 1))
             }
         }
+    }
+
+    /// Drains newly converted decomposition vent gas mass from every `th_reaction` with
+    /// `vent_gas_yield > 0` over a macro step `dt` [s], returning `(comp_id, mdot [kg/s], t_vent [K])`.
+    /// Computing `Δm = Y_vent · (x − vent_x_handed)` and advancing `vent_x_handed = x` guarantees
+    /// exact telescoping mass conservation $\sum \Delta m = Y_{\text{vent}} (X(t) - X(0))$ even
+    /// across adaptive thermal substep rejections and retries.
+    pub fn take_reaction_vents(&mut self, dt: f64) -> Vec<(u32, f64, f64)> {
+        let mut out = Vec::new();
+        let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+        for s in &mut self.sources {
+            if let Some(rx) = s.rx.as_mut()
+                && rx.vent_gas_yield > 0.0
+            {
+                let dx = (rx.x - rx.vent_x_handed).max(0.0);
+                rx.vent_x_handed = rx.x;
+                let dm = rx.vent_gas_yield * dx;
+                out.push((rx.comp_id, dm * inv_dt, rx.vent_temp));
+            }
+        }
+        out
+    }
+
+    /// True if any `th_reaction` in the network vents decomposition gas (`vent_gas_yield > 0`).
+    pub fn has_reaction_vents(&self) -> bool {
+        self.sources.iter().any(|s| s.rx.as_ref().is_some_and(|rx| rx.vent_gas_yield > 0.0))
     }
 
     /// Sets the heat exchange of an external coupling for the next step: heat leaving the node = g·(T − t_f) + q.
@@ -2050,8 +2219,12 @@ impl Runtime {
     /// step (see [`Runtime::after`]). Heat sources and circuit losses are prescribed fluxes P/A over the step;
     /// an exothermic reaction on a surface is advanced here, over this step, not in the network step.
     pub fn before(&mut self, sim: &mut crate::chrono::Sim, circuit: Option<&mut Circuit>, t: f64, dt: f64) {
-        // Reset per-macro-step external-coupling energy accumulators so `ext_heat` returns the
-        // time-averaged power across any thermal substeps taken during this macro step.
+        // Reset per-macro-step FE surface substep accumulators and external-coupling energy accumulators.
+        for s in self.surfs.iter_mut() {
+            s.t_gain_acc = 0.0;
+            s.t4_gain_acc = 0.0;
+            s.gain_dt_acc = 0.0;
+        }
         for e in self.ext.iter_mut() {
             e.e_out_acc = 0.0;
             e.e_dt_acc = 0.0;
@@ -2145,22 +2318,37 @@ impl Runtime {
         }
     }
 
-    /// Reads area-weighted mean temperatures `T` and `T⁴` of all painted FE surfaces from Chrono,
-    /// plus heat-flow monitors for fixed-temperature boundaries wired directly to FE surfaces.
+    /// Reads area-weighted mean temperatures `T` and `T⁴` of all painted FE surfaces from Chrono
+    /// (querying only the coupled surface node subset via `mp_nodes_temp_subset`), plus heat-flow
+    /// monitors for fixed-temperature boundaries wired directly to FE surfaces.
+    /// Records FE surface temperatures after each Chrono substep of length `h` so Robin-load
+    /// energy debt uses the exact substep-integrated surface temperature across multi-substep
+    /// (adaptive or multi-rate) Chrono advances.
+    pub fn record_fe_substep(&mut self, sim: &mut crate::chrono::Sim, h: f64) {
+        if self.surfs.is_empty() || !(h > 0.0) {
+            return;
+        }
+        for s in self.surfs.iter_mut() {
+            s.refresh(sim);
+            s.t_gain_acc += s.t * h;
+            s.t4_gain_acc += s.t4 * h;
+            s.gain_dt_acc += h;
+        }
+    }
+
     fn read_surfs(&mut self, sim: &mut crate::chrono::Sim) {
         if self.surfs.is_empty() {
             return;
         }
-        let mut cache: HashMap<i32, Vec<f64>> = HashMap::new();
         for s in self.surfs.iter_mut() {
-            let v = cache.entry(s.mp).or_insert_with(|| sim.mp_nodes(s.mp));
-            s.read(v);
+            s.refresh(sim);
         }
         for f in self.fixed.iter_mut() {
             if f.mon >= 0 {
                 f.surf_q = sim.monitor_get(f.mon).first().copied().unwrap_or(0.0);
             }
         }
+        self.surfs_sim_time = sim.time();
     }
 
     /// Updates heat flow absorbed (`f.q`, "heat flow out") for Fixed Temperatures wired directly
@@ -2204,7 +2392,7 @@ impl Runtime {
     /// Chrono or Circuit borrows.
     pub fn prepare_wave_b(&mut self, sim: &mut crate::chrono::Sim, circuit: Option<&mut Circuit>, t0: f64, dt: f64) {
         self.before(sim, circuit, t0, dt);
-        if !self.surfs.is_empty() {
+        if !self.surfs.is_empty() && self.surfs_sim_time != sim.time() {
             self.read_surfs(sim);
         }
     }
@@ -2275,8 +2463,8 @@ impl Runtime {
                                 continue;
                             }
                             let gain = match l.path {
-                                Path::Lin(g) => g * (l.env[k] - self.surfs[si].t),
-                                Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].t4),
+                                Path::Lin(g) => g * (l.env[k] - self.surfs[si].gain_t()),
+                                Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].gain_t4()),
                                 Path::Adv(_) => 0.0,
                             };
                             let into = if k == 0 { -l.q } else { l.q };
@@ -2354,8 +2542,8 @@ impl Runtime {
                         continue;
                     }
                     let gain = match l.path {
-                        Path::Lin(g) => g * (l.env[k] - self.surfs[si].t),
-                        Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].t4),
+                        Path::Lin(g) => g * (l.env[k] - self.surfs[si].gain_t()),
+                        Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].gain_t4()),
                         Path::Adv(_) => 0.0,
                     };
                     let into = if k == 0 { -l.q } else { l.q };
@@ -2480,8 +2668,8 @@ impl Runtime {
                                         continue;
                                     }
                                     let gain = match l.path {
-                                        Path::Lin(g) => g * (l.env[k] - self.surfs[si].t),
-                                        Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].t4),
+                                        Path::Lin(g) => g * (l.env[k] - self.surfs[si].gain_t()),
+                                        Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].gain_t4()),
                                         Path::Adv(_) => 0.0,
                                     };
                                     let into = if k == 0 { -l.q } else { l.q };
@@ -2672,12 +2860,16 @@ impl Runtime {
             // Lightweight snapshot for exact rollback on step rejection.
             let snap_t: Vec<f64> = self.nodes.iter().map(|nd| nd.t).collect();
             let snap_pcms: Vec<(f64, f64)> = self.pcms.iter().map(|pc| (pc.phi, pc.h)).collect();
-            let snap_rxs: Vec<Option<(f64, f64)>> =
-                self.sources.iter().map(|s| s.rx.as_ref().map(|rx| (rx.x, rx.rate))).collect();
+            let snap_rxs: Vec<Option<(f64, f64, f64, f64)>> = self
+                .sources
+                .iter()
+                .map(|s| s.rx.as_ref().map(|rx| (rx.x, rx.rate, rx.vent_mdot, rx.vent_temp)))
+                .collect();
             let snap_hps: Vec<(bool, f64)> = self.hp.iter().map(|hp| (hp.limited, hp.g_op)).collect();
             let snap_links: Vec<(Path, [f64; 2], f64, f64)> =
                 self.links.iter().map(|l| (l.path, l.debt, l.q, l.e)).collect();
-            let snap_masses: Vec<f64> = self.masses.iter().map(|m| m.2).collect();
+            let snap_masses: Vec<(f64, f64, f64, f64, f64, bool)> =
+                self.masses.iter().map(|m| (m.t_min, m.t_max, m.t_int, m.t_elapsed, m.q_net, m.seen)).collect();
 
             let mut halvings = 0u32;
             let max_dt_step = loop {
@@ -2725,9 +2917,11 @@ impl Runtime {
                         pc.h = h_val;
                     }
                     for (s, r_old) in self.sources.iter_mut().zip(&snap_rxs) {
-                        if let (Some(rx), Some((x, rate))) = (s.rx.as_mut(), *r_old) {
+                        if let (Some(rx), Some((x, rate, v_mdot, v_temp))) = (s.rx.as_mut(), *r_old) {
                             rx.x = x;
                             rx.rate = rate;
+                            rx.vent_mdot = v_mdot;
+                            rx.vent_temp = v_temp;
                         }
                     }
                     for (hp, &(lim, gop)) in self.hp.iter_mut().zip(&snap_hps) {
@@ -2740,8 +2934,15 @@ impl Runtime {
                         l.q = q;
                         l.e = e;
                     }
-                    for (m, &pk) in self.masses.iter_mut().zip(&snap_masses) {
-                        m.2 = pk;
+                    for (m, &(t_min, t_max, t_int, t_elapsed, q_net, seen)) in
+                        self.masses.iter_mut().zip(&snap_masses)
+                    {
+                        m.t_min = t_min;
+                        m.t_max = t_max;
+                        m.t_int = t_int;
+                        m.t_elapsed = t_elapsed;
+                        m.q_net = q_net;
+                        m.seen = seen;
                     }
                     h = (0.5 * h).max(h_floor);
                     halvings += 1;
@@ -2774,8 +2975,8 @@ impl Runtime {
                             continue;
                         }
                         let gain = match l.path {
-                            Path::Lin(g) => g * (l.env[k] - self.surfs[si].t),
-                            Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].t4),
+                            Path::Lin(g) => g * (l.env[k] - self.surfs[si].gain_t()),
+                            Path::Rad(kr) => kr * (l.env[k].powi(4) - self.surfs[si].gain_t4()),
                             Path::Adv(_) => 0.0,
                         };
                         let into = if k == 0 { -l.q } else { l.q };
@@ -3834,7 +4035,25 @@ impl Runtime {
         }
         self.update_surf_fixed_flows();
         for m in self.masses.iter_mut() {
-            m.2 = m.2.max(self.nodes[m.1].t);
+            let t_new = self.nodes[m.node].t;
+            let t_old = sc.old[m.node];
+            if !m.seen {
+                m.t_min = t_new;
+                m.t_max = t_new;
+                m.seen = true;
+            } else {
+                m.t_min = m.t_min.min(t_new);
+                m.t_max = m.t_max.max(t_new);
+            }
+            if let Some(h) = dt
+                && h > 0.0
+            {
+                m.q_net = m.cap * (t_new - t_old) / h;
+                m.t_int += 0.5 * (t_old + t_new) * h;
+                m.t_elapsed += h;
+            } else {
+                m.q_net = 0.0;
+            }
         }
         Ok(())
     }
@@ -3868,9 +4087,11 @@ impl Runtime {
         let lab = |v: &mut Vec<(String, String, String)>, c: &str, n: &str, u: &str| {
             v.push((c.to_string(), n.to_string(), u.to_string()))
         };
-        for (c, _, _) in &self.masses {
-            lab(&mut v, c, "temperature", "K");
-            lab(&mut v, c, "temperature (°C)", "°C");
+        for m in &self.masses {
+            lab(&mut v, &m.comp, "temperature", "K");
+            lab(&mut v, &m.comp, "temperature (°C)", "°C");
+            lab(&mut v, &m.comp, "stored thermal energy", "J");
+            lab(&mut v, &m.comp, "net heat input", "W");
         }
         for f in &self.fixed {
             lab(&mut v, &f.comp, "heat flow out", "W");
@@ -3880,10 +4101,14 @@ impl Runtime {
         for s in &self.sources {
             lab(&mut v, &s.comp, "temperature", "K");
             lab(&mut v, &s.comp, "heat flow", "W");
-            if s.rx.is_some() {
+            if let Some(rx) = &s.rx {
                 lab(&mut v, &s.comp, "conversion", "-");
                 lab(&mut v, &s.comp, "reaction rate", "1/s");
                 lab(&mut v, &s.comp, "heat released", "J");
+                if rx.vent_gas_yield > 0.0 {
+                    lab(&mut v, &s.comp, "vent mass flow", "kg/s");
+                    lab(&mut v, &s.comp, "vented gas mass", "kg");
+                }
             }
         }
         for l in &self.links {
@@ -3958,9 +4183,12 @@ impl Runtime {
         let t = self.t;
         let mut o = std::mem::take(&mut self.out);
         o.clear();
-        for (_, i, _) in &self.masses {
-            o.push(self.nodes[*i].t);
-            o.push(self.nodes[*i].t - K0);
+        for m in &self.masses {
+            let temp = self.nodes[m.node].t;
+            o.push(temp);
+            o.push(temp - K0);
+            o.push(m.cap * (temp - m.t0));
+            o.push(m.q_net);
         }
         for f in &self.fixed {
             o.push(f.q);
@@ -3975,6 +4203,10 @@ impl Runtime {
                     o.push(rx.x);
                     o.push(rx.rate);
                     o.push(rx.x * rx.q_total);
+                    if rx.vent_gas_yield > 0.0 {
+                        o.push(rx.vent_mdot);
+                        o.push(rx.vent_gas_yield * (rx.x - rx.x_init).max(0.0));
+                    }
                 }
                 None => o.push(s.p.eval(t)),
             }
@@ -4023,11 +4255,18 @@ impl Runtime {
         self.outputs_dirty = false;
     }
 
-    /// Scalar results: peak temperatures of the masses, mean heat flows of the paths.
+    /// Scalar results: temperature statistics of the masses, mean heat flows of the paths.
     pub fn metrics(&self, out: &mut Vec<(String, String, f64, String)>) {
         let t = self.t.max(1e-12);
-        for (c, _, tmax) in &self.masses {
-            out.push((c.clone(), "peak temperature".into(), *tmax, "K".into()));
+        for m in &self.masses {
+            let t_final = self.nodes[m.node].t;
+            let t_mean = if m.t_elapsed > 0.0 { m.t_int / m.t_elapsed } else { t_final };
+            let t_min = if m.t_min.is_finite() { m.t_min } else { t_final };
+            let t_max = if m.t_max.is_finite() { m.t_max } else { t_final };
+            out.push((m.comp.clone(), "peak temperature".into(), t_max, "K".into()));
+            out.push((m.comp.clone(), "min temperature".into(), t_min, "K".into()));
+            out.push((m.comp.clone(), "mean temperature".into(), t_mean, "K".into()));
+            out.push((m.comp.clone(), "final temperature".into(), t_final, "K".into()));
         }
         for l in &self.links {
             if self.t > 0.0 {
@@ -4368,11 +4607,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         let nonpos = |k: &str| num(k).map(|v| v <= 0.0).unwrap_or(false);
         match c.kind.as_str() {
             "th_mass" | "th_temperature" | "th_heat_source" | "th_reaction" => {
-                if c.kind == "th_reaction" && (neg("q_total") || neg("a") || neg("order")) {
+                if c.kind == "th_reaction" && (neg("q_total") || neg("a") || neg("order") || neg("vent_gas_yield")) {
                     err(
                         out,
                         id,
-                        "the heat of reaction, the pre-exponential factor and the order must not be negative".into(),
+                        "the heat of reaction, pre-exponential factor, order, and vent gas yield must not be negative"
+                            .into(),
                     );
                 }
                 if c.kind == "th_reaction" && p.study.kind == StudyKind::Static {
@@ -4716,6 +4956,7 @@ mod tests {
             last_bond_scale: 0.0,
             scratch: SolveScratch::default(),
             outputs_dirty: false,
+            surfs_sim_time: f64::NAN,
         };
         rt.rebuild_hp_index();
         rt

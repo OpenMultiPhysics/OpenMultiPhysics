@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::mesh::SimplexMesh;
 use super::space::{Space, SpaceKind};
 use super::sparse::C64;
-use super::vibroacoustic::{Cavity, ModeShape, StructuralModes, point_source, point_value_c};
+use super::vibroacoustic::{Cavity, ModeShape, StructuralModes, point_source};
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::issue::Issue;
 use crate::model::{Component, Project, StudyKind};
@@ -615,38 +615,42 @@ pub fn analyse(
     } else {
         vec![]
     };
-    let drive_shape: Option<(usize, [f64; 3])> = if cfg.excitation == 1 {
+    let drive_proj: Option<Vec<f64>> = if cfg.excitation == 1 {
         let (iv, _) = surf.nearest_vertex(cfg.force_point).unwrap_or((0, 0.0));
         let dl = (cfg.force_dir.iter().map(|v| v * v).sum::<f64>()).sqrt().max(1e-300);
-        Some((iv, [cfg.force_dir[0] / dl, cfg.force_dir[1] / dl, cfg.force_dir[2] / dl]))
+        let dir = [cfg.force_dir[0] / dl, cfg.force_dir[1] / dl, cfg.force_dir[2] / dl];
+        Some(used.iter().map(|&m| (0..3).map(|k| surf.shapes[m][iv][k] * dir[k]).sum::<f64>()).collect())
     } else {
         None
     };
-    let np = cfg.probes.len();
-    let mut pamp = vec![Vec::with_capacity(cfg.freqs.len()); np];
-    let (mut v_drive, mut p_in, mut p_fl, mut p_wall, mut p_src, mut p_st) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
-    let mut err = 0.0f64;
-    for &f in &cfg.freqs {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(crate::run::STOPPED.into());
-        }
+    let probe_weights: Vec<Option<Vec<(u32, f64)>>> =
+        cfg.probes.iter().map(|&x| point_source(&mesh, &space, x)).collect();
+    let plan = cav.prepare_harmonic_sweep(&modes, cfg.eta)?;
+
+    struct FreqSample {
+        p_probes: Vec<f64>,
+        v_drive: Option<f64>,
+        p_in: f64,
+        p_st: f64,
+        p_fl: f64,
+        p_wall: f64,
+        p_src: f64,
+        err: f64,
+    }
+    let samples = plan.solve_sweep_map(&cfg.freqs, &fvec, &unit_src, cfg.q_src, cancel, |_, f, r| {
         let w = 2.0 * std::f64::consts::PI * f;
-        let g: Vec<(u32, C64)> =
-            unit_src.iter().map(|&(d, v)| (d, C64::new(0.0, w * cfg.rho * cfg.q_src * v))).collect();
-        let r = cav.harmonic_response_with_sources(&modes, &fvec, &g, w, cfg.eta)?;
-        for (k, x) in cfg.probes.iter().enumerate() {
-            pamp[k].push(point_value_c(&mesh, &space, &r.p, *x).map(|v| v.norm()).unwrap_or(f64::NAN));
-        }
-        if let Some((iv, dir)) = drive_shape {
-            let v: C64 = used
-                .iter()
-                .zip(&r.q)
-                .map(|(&m, q)| *q * (0..3).map(|k| surf.shapes[m][iv][k] * dir[k]).sum::<f64>())
-                .sum::<C64>()
-                * C64::new(0.0, w);
-            v_drive.push(v.norm());
-        }
+        let p_probes: Vec<f64> = probe_weights
+            .iter()
+            .map(|pw| {
+                pw.as_ref()
+                    .map(|wts| wts.iter().map(|&(d, v)| r.p[d as usize] * v).sum::<C64>().norm())
+                    .unwrap_or(f64::NAN)
+            })
+            .collect();
+        let v_drive = drive_proj.as_ref().map(|proj| {
+            let v: C64 = proj.iter().zip(&r.q).map(|(&c, q)| *q * c).sum::<C64>() * C64::new(0.0, w);
+            v.norm()
+        });
         let scale = r
             .power_in
             .abs()
@@ -654,13 +658,45 @@ pub fn analyse(
             .max(r.power_sources.abs())
             .max(r.power_to_fluid.abs())
             .max(1e-300);
-        err = err.max((r.power_in - r.power_structure - r.power_to_fluid).abs() / scale);
-        err = err.max((r.power_walls - r.power_to_fluid - r.power_sources).abs() / scale);
-        p_in.push(r.power_in);
-        p_st.push(r.power_structure);
-        p_fl.push(r.power_to_fluid);
-        p_wall.push(r.power_walls);
-        p_src.push(r.power_sources);
+        let err = ((r.power_in - r.power_structure - r.power_to_fluid).abs() / scale)
+            .max((r.power_walls - r.power_to_fluid - r.power_sources).abs() / scale);
+        FreqSample {
+            p_probes,
+            v_drive,
+            p_in: r.power_in,
+            p_st: r.power_structure,
+            p_fl: r.power_to_fluid,
+            p_wall: r.power_walls,
+            p_src: r.power_sources,
+            err,
+        }
+    })?;
+
+    let np = cfg.probes.len();
+    let nf = cfg.freqs.len();
+    let mut pamp = vec![Vec::with_capacity(nf); np];
+    let mut v_drive = Vec::with_capacity(if drive_proj.is_some() { nf } else { 0 });
+    let (mut p_in, mut p_fl, mut p_wall, mut p_src, mut p_st) = (
+        Vec::with_capacity(nf),
+        Vec::with_capacity(nf),
+        Vec::with_capacity(nf),
+        Vec::with_capacity(nf),
+        Vec::with_capacity(nf),
+    );
+    let mut err = 0.0f64;
+    for s in samples {
+        for (k, val) in s.p_probes.into_iter().enumerate() {
+            pamp[k].push(val);
+        }
+        if let Some(vd) = s.v_drive {
+            v_drive.push(vd);
+        }
+        err = err.max(s.err);
+        p_in.push(s.p_in);
+        p_st.push(s.p_st);
+        p_fl.push(s.p_fl);
+        p_wall.push(s.p_wall);
+        p_src.push(s.p_src);
     }
     let mut add = |nm: String, unit: &str, data: Vec<f64>| {
         out.spectra.push(Spectrum { comp: name.clone(), name: nm, unit: unit.into(), freq: cfg.freqs.clone(), data })

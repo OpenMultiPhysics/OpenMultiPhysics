@@ -10,6 +10,13 @@ use serde_json::{Value as Json, json};
 /// the log and the audit stay, which is what optimisation / Monte Carlo KPIs and the portal read.
 pub fn light(r: &CaseResult) -> CaseResult {
     let mut o = r.clone();
+    if o.time.is_empty() && r.sample_count() > 0 {
+        o.time = r.time_cow().into_owned();
+    }
+    if o.data.is_empty() && !r.channels.is_empty() && r.store.is_some() {
+        o.data = (0..r.channels.len()).map(|i| r.channel_cow(i).into_owned()).collect();
+    }
+    o.store = None;
     o.frames.clear();
     for m in o.modes.iter_mut() {
         m.frames.clear();
@@ -60,7 +67,20 @@ pub fn channels_json(r: &CaseResult, query: Option<&str>) -> Vec<Json> {
             q.as_ref().is_none_or(|q| c.comp.to_lowercase().contains(q) || c.name.to_lowercase().contains(q))
         })
         .map(|(i, c)| {
-            let (f, mn, mx) = r.data.get(i).map(|d| stats(d)).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
+            let (f, mn, mx) = if let Some(d) = r.data.get(i).filter(|d| !d.is_empty()) {
+                stats(d)
+            } else {
+                let n = r.channel_len(i);
+                if n == 0 {
+                    (f64::NAN, f64::NAN, f64::NAN)
+                } else {
+                    let last = r.channel_at(i, n - 1).unwrap_or(f64::NAN);
+                    match r.channel_summary(i) {
+                        Some(cs) if cs.finite_count > 0 => (last, cs.min, cs.max),
+                        _ => (last, f64::NAN, f64::NAN),
+                    }
+                }
+            };
             json!({"index": i, "component": c.comp, "name": c.name, "unit": c.unit, "final": f, "min": mn, "max": mx})
         })
         .collect()
@@ -68,13 +88,14 @@ pub fn channels_json(r: &CaseResult, query: Option<&str>) -> Vec<Json> {
 
 /// Summary of one case: the object of the `/results` answers (case index and name, kind, wall time, sample count, end time, error, channel statistics, metrics, curves, spectra, modes).
 pub fn case_summary(r: &CaseResult) -> Json {
-    let t_end = r.time.last().copied().unwrap_or(0.0);
+    let n_samples = r.sample_count();
+    let t_end = n_samples.checked_sub(1).and_then(|i| r.time_at(i)).unwrap_or(0.0);
     json!({
         "case": r.case,
         "name": r.case_name,
         "kind": format!("{:?}", r.kind),
         "wall_s": r.wall_time,
-        "samples": r.time.len(),
+        "samples": n_samples,
         "t_end": t_end,
         "error": r.error,
         "channels": channels_json(r, None),
@@ -146,10 +167,15 @@ pub fn decimate(x: &[f64], y: &[f64], max_points: usize) -> (Vec<f64>, Vec<f64>)
 pub fn series_json(r: &CaseResult, channels: &[String], max_points: usize) -> Result<Json, String> {
     let mut series = vec![];
     let mut time_out: Vec<f64> = vec![];
+    let time_all = r.time_cow();
     for spec in channels {
         let i = find_channel(r, spec).ok_or_else(|| format!("no channel '{spec}' in case {}", r.case))?;
-        let d = r.data.get(i).ok_or("channel has no data")?;
-        let (t, y) = decimate(&r.time, d, max_points);
+        let has_data = r.data.get(i).is_some() || r.store.as_ref().is_some_and(|s| i < s.channel_count());
+        if !has_data {
+            return Err("channel has no data".into());
+        }
+        let d = r.channel_cow(i);
+        let (t, y) = decimate(&time_all, &d, max_points);
         if time_out.is_empty() || t.len() > time_out.len() {
             time_out = t;
         }
@@ -164,7 +190,8 @@ pub fn series_json(r: &CaseResult, channels: &[String], max_points: usize) -> Re
         let mut with_t = vec![];
         for spec in channels {
             let i = find_channel(r, spec).ok_or("channel")?;
-            let (t, y) = decimate(&r.time, &r.data[i], max_points);
+            let d = r.channel_cow(i);
+            let (t, y) = decimate(&time_all, &d, max_points);
             let ch = &r.channels[i];
             with_t.push(
                 json!({"index": i, "component": ch.comp, "name": ch.name, "unit": ch.unit, "time": t, "data": y}),

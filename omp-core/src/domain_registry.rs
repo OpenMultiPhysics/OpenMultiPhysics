@@ -200,6 +200,15 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         migrate: None,
     },
     DomainDescriptor {
+        id: "aero",
+        kind_prefixes: &["wind_rotor"],
+        defs: crate::aero::defs,
+        validate: Some(crate::aero::validate),
+        specific_help: Some(crate::aero::specific_help),
+        channel_notes: Some(crate::aero::channel_notes),
+        migrate: None,
+    },
+    DomainDescriptor {
         id: "sph",
         kind_prefixes: &["sph_"],
         defs: crate::sph::defs,

@@ -93,6 +93,7 @@ pub(super) fn assemble_impl(
         sim,
         channels: vec![],
         visuals: vec![],
+        fe_volumes: vec![],
         arrows: vec![],
         clouds: vec![],
         terrains: vec![],
@@ -102,6 +103,11 @@ pub(super) fn assemble_impl(
         driven: HashMap::new(),
         ground_shaft: None,
         frame_interfaces: HashMap::new(),
+        fe_face_interfaces: HashMap::new(),
+        thermal_fe_parts: vec![],
+        pressure_links: vec![],
+        bearing_clearance_handles: HashMap::new(),
+        mech_heat: vec![],
         reaction_shafts: HashMap::new(),
         reaction_shafts_trans: HashMap::new(),
         max_body: -1,
@@ -1100,9 +1106,12 @@ pub(super) fn assemble_impl(
                 cx.body_channels(name, id);
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
-                // Hybrid AM/welding models (e.g. FabKit rigid fixtures + weld_process/am_lpbf/am_quench):
-                // skip Chrono FE assembly for the workpiece solved by the dedicated AM solver.
-                if crate::validate::analysis_map::is_wired_to_am_analysis(project, comp.id) {
+                // Hybrid AM/welding models (e.g. FabKit rigid fixtures + standalone weld_process/am_lpbf/am_quench):
+                // skip Chrono FE assembly for workpieces solved by the dedicated standalone AM solver,
+                // while assembling FE parts wired to a live Chrono-FE-coupled `weld_process`.
+                if crate::validate::analysis_map::is_wired_to_am_analysis(project, comp.id)
+                    && !crate::am::is_fe_wired_to_live_weld(project, comp.id)
+                {
                     continue;
                 }
                 out = fe_part(&mut cx, comp, &p, cancel)
@@ -1349,6 +1358,7 @@ pub(super) fn assemble_impl(
         r?;
     }
     crate::vehicle::finish(&mut cx, &vehicles_with_terrain)?;
+    crate::vehicle::attach_external_shafts(&mut cx, project, case, &refs, &targets)?;
     // electrostatics parts: materials, electrodes, charges, initial field and result channels, once all their components are known
     for eb in std::mem::take(&mut cx.electro) {
         let fin = eb.finish(&mut cx.sim, &project.study)?;
@@ -1363,6 +1373,10 @@ pub(super) fn assemble_impl(
         refs.iter().filter_map(|(k, r)| if let Ref::Shaft(s) = r { Some((k.clone(), *s)) } else { None }).collect();
     cx.frame_interfaces =
         refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
+    cx.fe_face_interfaces = refs
+        .iter()
+        .filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.nodes.clone())) } else { None })
+        .collect();
     // Snapshot whether any real mechanical Chrono entity exists before 0D domain builders run
     // (pure-0D circuit/thermal/gas builders may add a legacy dummy clock shaft if they think
     // Chrono must keep time, which we bypass below for pure-0D transient studies).
@@ -1376,6 +1390,12 @@ pub(super) fn assemble_impl(
         || !cx.reaction_shafts.is_empty()
         || !cx.reaction_shafts_trans.is_empty()
         || !shaft_interfaces.is_empty();
+    // All Chrono bodies, joints, FEA meshes, vehicles, and collision shapes have now been created;
+    // subsequent domain builders (circuit, thermal, gas, valvetrain, CFD, SPH, MPM, refrigerant,
+    // hydraulics, ROM, magnetics, hydro, sensors, tendons, hydroelastic, VBD, control) do not
+    // touch Chrono's global collision envelope/margin defaults and can assemble concurrently
+    // across parallel sweep / optimization workers.
+    drop(_one_at_a_time);
     let mut circuit = crate::circuit::link::build(&mut cx, project, case, &shaft_interfaces)?;
     // If a hybrid AM/welding model wires lumped thermal or magnetic items exclusively to an AM
     // analysis component, strip those AM-owned items before building live Chrono thermal/mag networks.
@@ -1403,10 +1423,52 @@ pub(super) fn assemble_impl(
     let net_project = am_stripped.as_ref().unwrap_or(project);
     // lumped heat transfer network, coupled to the circuit losses and to painted FE surfaces
     let mut thermal = crate::thermal_net::build(&mut cx, net_project, case, &targets, &mut circuit, &shaft_interfaces)?;
+    if let Some(th) = thermal.as_mut() {
+        super::mech_heat_attach(&mut cx.mech_heat, th)?;
+        if let Some(crt) = circuit.as_mut() {
+            crt.attach_echem_thermal(th)?;
+        }
+    }
+    for i in 0..cx.electro_posts.len() {
+        let ep = cx.electro_posts[i].clone();
+        if let Some(th) = thermal.as_mut()
+            && let Some(ei) = th.ext_attach(ep.comp_id, "heat")?
+        {
+            ep.set_heat_ext(ei);
+        }
+        for th_fe in &cx.thermal_fe_parts {
+            if th_fe.comp_id != ep.comp_id && ep.attach_colocated_thermal_fe(&mut cx.sim, th_fe)? {
+                cx.log.push(format!(
+                    "{}: coupled volumetric Joule heating to co-located thermal FE part '{}'",
+                    ep.name, th_fe.name
+                ));
+            }
+        }
+        if ep.has_thermal_coupling() {
+            ep.pull_temperature(&mut cx.sim, thermal.as_ref())?;
+            ep.push_joule_heat(&mut cx.sim, thermal.as_mut());
+        }
+    }
     // gas dynamics network, coupled to the shafts and the bodies of its mechanical interfaces
     let mech_interfaces: HashMap<(u32, String), FrameRef> =
         refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
     let mut gas = crate::gas::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &mut thermal)?;
+    if let (Some(crt), Some(g)) = (circuit.as_mut(), gas.as_mut())
+        && g.has_fuel_cell_links()
+    {
+        let states = g.fuel_cell_states();
+        crt.set_echem_fc_gas_states(&states);
+        let _ = crt.circuit.dc_op();
+        crt.circuit.collect();
+        let flows = crt.take_echem_fc_gas_flows();
+        g.set_fuel_cell_flows(&flows);
+        if let Some(th) = thermal.as_mut()
+            && crt.has_echem_thermal()
+        {
+            crt.push_echem_heat(th);
+        }
+    }
+    let weld_fe = crate::am::attach_live_weld_fe(&mut cx, project, case)?;
     // valvetrains (cams, followers, springs, valves), coupled to the camshaft shafts and the valves of the engine cylinders
     let mut valvetrain = crate::valvetrain::link::build(&mut cx, project, case, &shaft_interfaces)?;
     if let (Some(v), Some(g)) = (valvetrain.as_mut(), gas.as_mut()) {
@@ -1417,6 +1479,17 @@ pub(super) fn assemble_impl(
         .iter()
         .filter_map(|(k, r)| if let Ref::Set(s) = r { Some((k.clone(), s.clone())) } else { None })
         .collect();
+    for ep in &cx.electro_posts {
+        if !ep.has_mech_coupling() {
+            continue;
+        }
+        for el in &ep.electrodes {
+            let frame = mech_interfaces.get(&(el.comp, "mech".into())).copied();
+            let set = set_interfaces.get(&(el.comp, "mech".into())).cloned();
+            ep.attach_mech(&mut cx.sim, el.comp, frame, set)?;
+        }
+        ep.init_mech(&mut cx.sim)?;
+    }
     let cfd = crate::cfd::link::build(
         &mut cx,
         project,
@@ -1428,8 +1501,8 @@ pub(super) fn assemble_impl(
     )?;
     // Lagrangian SPH fluid domains (pure-Rust DFSPH / δ-WCSPH), coupled to Chrono bodies and the thermal network
     let sph = crate::sph::link::SphRt::build(&mut cx, project, case, &mech_interfaces, &mut thermal)?;
-    // MLS-MPM continuum domains (omp-mpm CubeCL GPU / Rayon CPU fallback), coupled two-way to Chrono bodies
-    let mpm = crate::mpm::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
+    // MLS-MPM continuum domains (omp-mpm CubeCL GPU / Rayon CPU fallback), coupled two-way to Chrono bodies and optionally thermal
+    let mpm = crate::mpm::link::build(&mut cx, project, case, &mech_interfaces, &targets, &mut thermal)?;
     if let Some(ref m) = mpm {
         let mpm_cloud_base = cx.clouds.len();
         cx.visuals.extend(m.visuals(mpm_cloud_base));
@@ -1455,8 +1528,9 @@ pub(super) fn assemble_impl(
     if let Some(m) = mag.as_mut() {
         m.push_forces_to_chrono(&mut cx.sim)?;
     }
-    // wave hydrodynamics (TDPF) of floating bodies and body sensors
+    // wave hydrodynamics (TDPF) of floating bodies, lumped aerodynamic rotors, and body sensors
     let hydro = crate::hydro::link::build(&mut cx, project, case, &mech_interfaces)?;
+    let aero = crate::aero::wind_rotor::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces)?;
     let sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
     let mut tendon = crate::tendon::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &targets)?;
     if let Some(td) = tendon.as_mut() {
@@ -1466,7 +1540,7 @@ pub(super) fn assemble_impl(
     if let Some(he) = hydroelastic.as_mut() {
         he.pre_step(&mut cx.sim, 0.0)?;
     }
-    let mut vbd = crate::vbd::link::build(&mut cx, project, case, &targets)?;
+    let mut vbd = crate::vbd::link::build(&mut cx, project, case, &targets, &mut thermal)?;
     let mut mp_next = cx.mp_solids.len();
     if let Some(vb) = vbd.as_mut() {
         vb.pre_step(&mut cx.sim, 0.0)?;
@@ -1501,6 +1575,7 @@ pub(super) fn assemble_impl(
         || valvetrain.is_some()
         || mag.is_some()
         || hydro.is_some()
+        || aero.is_some()
         || sensors.is_some()
         || tendon.is_some()
         || hydroelastic.is_some()
@@ -1567,10 +1642,6 @@ pub(super) fn assemble_impl(
         // and EulerImplicit even in SteppingMode::Fixed (dt stays fixed; Chrono auto-refactors if
         // Newton convergence degrades).
         cx.sim.set_auto_jacobian(true);
-        if project.study.substeps.use_adaptive_mech() && hydro.is_none() {
-            cx.sim.set_step_control(true);
-            cx.sim.set_sleeping(true, 1e-3, 1e-3, 0.25);
-        }
     }
     // Always expose relevant solver convergence indicators as plottable channels under "Solver".
     {
@@ -1583,7 +1654,11 @@ pub(super) fn assemble_impl(
             cx.ch(solver_comp, "Newton non-converged steps", "-", Probe::Conv(4));
             cx.ch(solver_comp, "wall time per step", "s", Probe::Conv(5));
             cx.ch(solver_comp, "real-time factor", "-", Probe::Conv(6));
+            cx.ch(solver_comp, "real-time factor (Chrono mechanics only)", "-", Probe::Vt(cx.sim.diag_buf(), 0));
             cx.ch(solver_comp, "mechanics step size", "s", Probe::Conv(7));
+        } else {
+            cx.ch(solver_comp, "wall time per step", "s", Probe::Conv(5));
+            cx.ch(solver_comp, "real-time factor", "-", Probe::Conv(6));
         }
         if (!pure_0d_clock && (cfd.is_some() || thermal.is_some() || circuit.is_some()))
             || project.study.substeps.use_power_bond()
@@ -1620,6 +1695,7 @@ pub(super) fn assemble_impl(
     domains.insert_opt(rom);
     domains.insert_opt(thermal);
     domains.insert_opt(hydro);
+    domains.insert_opt(aero);
     domains.insert_opt(sensors);
     domains.insert_opt(tendon);
     domains.insert_opt(hydroelastic);
@@ -1629,6 +1705,7 @@ pub(super) fn assemble_impl(
         sim: cx.sim,
         channels: cx.channels,
         visuals: cx.visuals,
+        fe_volumes: cx.fe_volumes,
         mp_solids: cx.mp_solids,
         stress_parts: cx.stress_parts,
         plastic_parts: cx.plastic_parts,
@@ -1644,10 +1721,15 @@ pub(super) fn assemble_impl(
         soil: vec![],
         vehicle_viz: cx.vehicle_viz,
         domains,
+        pressure_links: cx.pressure_links,
+        bearing_clearance_handles: cx.bearing_clearance_handles,
+        mech_heat: cx.mech_heat,
+        weld_fe,
         live_vehicles: cx.live_vehicles,
         live_controls: cx.live_controls,
         substeps: project.study.substeps.clone(),
         mr: MultiRateState::default(),
+        cosim_energy: crate::cosim_energy::InterfaceEnergyLedger::default(),
         study_dt: project.study.dt.max(crate::scope::min_dt_for(project)),
         initial_gravity: project.study.gravity,
         interactive,

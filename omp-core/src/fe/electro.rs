@@ -16,6 +16,9 @@
 
 use crate::chrono::Sim;
 use crate::model::{FnSpec, Study, StudyKind};
+use crate::scene::NodeSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// Vacuum permittivity [F/m] (CODATA 2018).
@@ -34,7 +37,7 @@ const ETA_REL: f64 = 1e-6;
 // =================================================================================================== P1 operators
 
 /// Linear tetrahedra: shape-function gradients, volumes and the sparsity pattern of the nodal matrices.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Core {
     pub n: usize,
     pub tets: Vec<[u32; 4]>,
@@ -136,6 +139,50 @@ impl Core {
             .collect();
         let diag = (0..n).map(|i| find(i, i as u32)).collect();
         Ok(Core { n, tets: tets.to_vec(), grad, vol, row_ptr, col, pos, diag })
+    }
+
+    /// Recomputes shape-function gradients `grad` and element volumes `vol` in place after nodal coordinates change,
+    /// preserving the CSR sparsity pattern.
+    pub fn update_coords(&mut self, nodes: &[[f64; 3]]) -> Result<(), String> {
+        if nodes.len() != self.n {
+            return Err("Core::update_coords node count mismatch".into());
+        }
+        for (ei, t) in self.tets.iter().enumerate() {
+            let p0 = nodes[t[0] as usize];
+            let a = [sub3(nodes[t[1] as usize], p0), sub3(nodes[t[2] as usize], p0), sub3(nodes[t[3] as usize], p0)];
+            let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+            let scale = dot3(a[0], a[0]).max(dot3(a[1], a[1])).max(dot3(a[2], a[2])).powf(1.5);
+            if det.abs() <= 1e-14 * scale {
+                return Err(format!("degenerate tetrahedron {ei} after ALE morphing"));
+            }
+            let inv = [
+                [
+                    (a[1][1] * a[2][2] - a[1][2] * a[2][1]) / det,
+                    (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / det,
+                    (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / det,
+                ],
+                [
+                    (a[1][2] * a[2][0] - a[1][0] * a[2][2]) / det,
+                    (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / det,
+                    (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / det,
+                ],
+                [
+                    (a[1][0] * a[2][1] - a[1][1] * a[2][0]) / det,
+                    (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / det,
+                    (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / det,
+                ],
+            ];
+            let mut g = [[0.0; 3]; 4];
+            for k in 0..3 {
+                g[k + 1] = [inv[0][k], inv[1][k], inv[2][k]];
+            }
+            g[0] = [-(g[1][0] + g[2][0] + g[3][0]), -(g[1][1] + g[2][1] + g[3][1]), -(g[1][2] + g[2][2] + g[3][2])];
+            self.grad[ei] = g;
+            self.vol[ei] = det.abs() / 6.0;
+        }
+        Ok(())
     }
 
     /// Values of Σ_e c_e ∫ ∇N_a · ∇N_b dV on the CSR pattern (c: one coefficient per element).
@@ -240,26 +287,49 @@ impl Core {
         if r0 == 0.0 {
             return Ok(0);
         }
+        // Normalize free rows by their mean diagonal (typically O(eps_0 * h) ~ 1e-14) so free and
+        // unit-diagonal fixed rows share O(1) scale inside AMG and CG.
+        let mut diag_sum = 0.0;
+        let mut diag_cnt = 0usize;
+        for i in 0..n {
+            if !fixed[i] {
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    if self.col[p] as usize == i {
+                        diag_sum += k[p].abs();
+                        diag_cnt += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        let scale = if diag_cnt > 0 && diag_sum > 0.0 { diag_sum / diag_cnt as f64 } else { 1.0 };
+        let inv_scale = 1.0 / scale;
         let mut vals = k.to_vec();
         let mut b = f.to_vec();
         for i in 0..n {
-            for p in self.row_ptr[i]..self.row_ptr[i + 1] {
-                let j = self.col[p] as usize;
-                if fixed[i] {
-                    vals[p] = if i == j { 1.0 } else { 0.0 };
-                } else if fixed[j] {
-                    b[i] -= vals[p] * x[j];
-                    vals[p] = 0.0;
-                }
-            }
             if fixed[i] {
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    let j = self.col[p] as usize;
+                    vals[p] = if i == j { 1.0 } else { 0.0 };
+                }
                 b[i] = x[i];
+            } else {
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    let j = self.col[p] as usize;
+                    if fixed[j] {
+                        b[i] -= vals[p] * x[j];
+                        vals[p] = 0.0;
+                    } else {
+                        vals[p] *= inv_scale;
+                    }
+                }
+                b[i] *= inv_scale;
             }
         }
         let a = CsrMatrix::new(n, n, self.row_ptr.clone(), self.col.iter().map(|&c| c as usize).collect(), vals)?;
         let amg = Amg::new(&a, &AmgOptions::default())
             .map_err(|e| format!("the potential problem is singular (does every region touch an electrode?): {e}"))?;
-        let opts = SolverOptions { rtol: 0.0, atol: PCG_TOL * r0, max_iter: 10 * n + 100, ..Default::default() };
+        let opts = SolverOptions { rtol: 0.0, atol: PCG_TOL * r0 * inv_scale, max_iter: 10 * n + 100, ..Default::default() };
         let s = cg(&a, &b, x, &amg, &opts);
         if !s.converged {
             return Err(format!(
@@ -286,6 +356,32 @@ impl Core {
                 e
             })
             .collect()
+    }
+
+    /// Element-averaged electric potential $V_e = \frac{1}{4}\sum_{a=0}^3 V_{t_e[a]}$ [V].
+    pub fn elem_potential(&self, v: &[f64]) -> Vec<f64> {
+        self.tets
+            .iter()
+            .map(|t| 0.25 * (v[t[0] as usize] + v[t[1] as usize] + v[t[2] as usize] + v[t[3] as usize]))
+            .collect()
+    }
+
+    /// Conduction fields from nodal potential `v` [V] and per-element conductivity `sigma` [S/m]:
+    /// returns `(E [V/m], J = σ E [A/m²], q_J = σ |E|² [W/m³], P_J = Σ q_J V_e [W])`.
+    pub fn conduction_fields(&self, v: &[f64], sigma: &[f64]) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<f64>, f64) {
+        let evec = self.field(v);
+        let ne = evec.len();
+        let mut jvec = Vec::with_capacity(ne);
+        let mut q_joule = Vec::with_capacity(ne);
+        let mut total_joule = 0.0;
+        for (i, e) in evec.iter().enumerate() {
+            let s = sigma.get(i).copied().unwrap_or(0.0);
+            jvec.push([s * e[0], s * e[1], s * e[2]]);
+            let q = s * dot3(*e, *e);
+            q_joule.push(q);
+            total_joule += q * self.vol[i];
+        }
+        (evec, jvec, q_joule, total_joule)
     }
 
     /// Lumped volume shares ∫N_i dV = V_e/4 of the elements `elems`, per node.
@@ -403,16 +499,99 @@ pub struct Source {
 /// Collects a part, its regions, electrodes and charge sources during assembly.
 #[derive(Debug)]
 pub struct Builder {
+    pub comp_id: u32,
     pub name: String,
     pub part: i32,
     pub first: i32,
     pub nodes: Vec<[f64; 3]>,
     pub tets: Vec<[u32; 4]>,
+    /// Boundary triangle faces `(elem_idx, [n0, n1, n2], outward_orient_sign)` pointing out of dielectric.
+    pub bfaces: Vec<(u32, [u32; 3], f64)>,
     pub eps: Vec<f64>,
     pub sigma: Vec<f64>,
+    /// Linear resistivity temperature coefficient α_T [1/K] in σ(T) = σ_0 / (1 + α_T·(T − T_ref)).
+    pub sigma_tc: f64,
+    /// Reference temperature T_ref [K] for σ_0.
+    pub t_ref: f64,
+    /// Enable Maxwell electrostatic surface pressure + ALE deformation coupling.
+    pub electro_force: bool,
     pub electrodes: Vec<Electrode>,
     pub sources: Vec<Source>,
     pub regions: Vec<String>,
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn quat_conj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if n <= 1e-15 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let (w, x, y, z) = (q[0] / n, q[1] / n, q[2] / n, q[3] / n);
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+}
+
+fn mat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn extract_bfaces(nodes: &[[f64; 3]], tets: &[[u32; 4]], mesh: &crate::fe::Mesh) -> Vec<(u32, [u32; 3], f64)> {
+    let orient_face = |elem: u32, tri: [u32; 3]| -> f64 {
+        let tet = tets[elem as usize];
+        let opp = tet.iter().copied().find(|v| !tri.contains(v)).unwrap_or(tet[0]);
+        let p0 = nodes[tri[0] as usize];
+        let p1 = nodes[tri[1] as usize];
+        let p2 = nodes[tri[2] as usize];
+        let n = cross3(sub3(p1, p0), sub3(p2, p0));
+        if dot3(n, sub3(nodes[opp as usize], p0)) > 0.0 { -1.0 } else { 1.0 }
+    };
+    if !mesh.bfaces.is_empty() {
+        return mesh
+            .bfaces
+            .iter()
+            .filter(|b| b.nodes.len() >= 3 && (b.elem as usize) < tets.len())
+            .map(|b| {
+                let tri = [b.nodes[0], b.nodes[1], b.nodes[2]];
+                (b.elem, tri, orient_face(b.elem, tri))
+            })
+            .collect();
+    }
+    let mut map: BTreeMap<[u32; 3], (u32, [u32; 3], usize)> = BTreeMap::new();
+    for (ei, tet) in tets.iter().enumerate() {
+        for &[i, j, k] in &[[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
+            let tri = [tet[i], tet[j], tet[k]];
+            let mut key = tri;
+            key.sort_unstable();
+            map.entry(key).and_modify(|e| e.2 += 1).or_insert((ei as u32, tri, 1));
+        }
+    }
+    map.into_values()
+        .filter(|(_, _, count)| *count == 1)
+        .map(|(elem, tri, _)| (elem, tri, orient_face(elem, tri)))
+        .collect()
 }
 
 impl Builder {
@@ -435,19 +614,41 @@ impl Builder {
         if !(eps > 0.0) || sigma < 0.0 {
             return Err(format!("{name}: the permittivity must be positive and the conductivity not negative"));
         }
+        let bfaces = extract_bfaces(&mesh.nodes, &tets, mesh);
         let ne = tets.len();
         Ok(Builder {
+            comp_id: 0,
             name: name.to_string(),
             part,
             first,
             nodes: mesh.nodes.clone(),
             tets,
+            bfaces,
             eps: vec![eps; ne],
             sigma: vec![sigma; ne],
+            sigma_tc: 0.0,
+            t_ref: 293.15,
+            electro_force: false,
             electrodes: vec![],
             sources: vec![],
             regions: vec![],
         })
+    }
+
+    /// Attaches component id and temperature-dependent conductivity parameters `sigma_tc` [1/K],
+    /// `t_ref` [K] for thermo-electric Joule coupling:
+    /// $\sigma(T) = \sigma_0 / \max(1 + \alpha_T (T - T_{\text{ref}}), 10^{-3})$.
+    pub fn with_thermal(mut self, comp_id: u32, sigma_tc: f64, t_ref: f64) -> Self {
+        self.comp_id = comp_id;
+        self.sigma_tc = sigma_tc;
+        self.t_ref = t_ref;
+        self
+    }
+
+    /// Enables two-way Maxwell electrostatic surface pressure and ALE dielectric mesh morphing.
+    pub fn with_electro_force(mut self, enable: bool) -> Self {
+        self.electro_force = enable;
+        self
     }
 
     /// Whether global node `g` belongs to the part.
@@ -612,8 +813,26 @@ pub enum Quantity {
     EMax,
     /// volume mean of |E| [V/m]
     EMean,
+    /// volume-weighted mean electric field components Ex, Ey, Ez [V/m]
+    EXMean,
+    EYMean,
+    EZMean,
+    /// minimum, maximum, and volume-weighted mean electric potential V [V]
+    VMin,
+    VMax,
+    VMean,
     /// ∫σ|E|² [W]
     Joule,
+    /// largest and volume-weighted mean conduction current density |J| = σ|E| [A/m²]
+    JMax,
+    JMean,
+    /// volume-weighted mean conduction current density components Jx, Jy, Jz [A/m²]
+    JXMean,
+    JYMean,
+    JZMean,
+    /// largest and volume-weighted mean volumetric Joule power density q_J = σ|E|² [W/m³]
+    JouleDensityMax,
+    JouleDensityMean,
     /// free charge in the dielectric [C]: injected charge and the interface (Maxwell–Wagner) charge brought by
     /// conduction, from Gauss's law over the part: −Σ_k Q_k
     FreeCharge,
@@ -648,23 +867,162 @@ pub enum Quantity {
     Effective(usize),
     /// charge of source s [C]
     SourceCharge(usize),
+    /// volume-weighted mean effective conductivity σ(T) [S/m]
+    ConductivityMean,
+    /// volume-weighted mean coupled temperature T [K]
+    CoupledTemp,
+    /// Maxwell electrostatic force component on active mechanically-coupled electrode [N]
+    ActiveForce(usize),
+    /// Maxwell electrostatic force component on electrode k [N]
+    ElecForce(usize, usize),
+    /// Maxwell electrostatic force magnitude on electrode k [N]
+    ElecForceMag(usize),
+}
+
+/// Metadata of a thermal FE solid part registered during assembly so co-located conducting
+/// electrostatic parts can transfer volumetric Joule heat $q''' = \sigma(T) |\mathbf{E}|^2$
+/// [W/m³] and read back per-element temperatures $T_e$ [K].
+#[derive(Clone, Debug)]
+pub struct ThermalFePart {
+    pub comp_id: u32,
+    pub name: String,
+    /// Multiphysics solid handle (`Some(mp_id)`), or `None` for scalar `Tetra 4_P` heat conduction.
+    pub mp: Option<i32>,
+    /// Global node id of local node 0 (scalar thermal parts; `0` for multiphysics parts).
+    pub first: i32,
+    pub nodes: Vec<[f64; 3]>,
+    pub elems: Vec<Vec<u32>>,
+    pub elem_vols: Vec<f64>,
+}
+
+/// Volumetric Joule-heat and temperature link between a conducting electrostatic FE part and a
+/// co-located thermal FE part (scalar `Tetra 4_P` or multiphysics `ChFEModel*`).
+#[derive(Debug)]
+pub struct FeThermalLink {
+    pub target_name: String,
+    pub mp: Option<i32>,
+    pub first: i32,
+    pub n_nodes: usize,
+    /// Thermal element node connectivity (local node indices).
+    pub th_elems: Vec<Vec<u32>>,
+    /// Volume of each thermal element [m³].
+    pub th_elem_vols: Vec<f64>,
+    /// For each electrostatic element `e`, index of the co-located thermal element receiving its Joule heat.
+    pub electro_to_th_elem: Vec<Option<usize>>,
+    /// Multiphysics thermal parts: settable `ChFunctionConst` per active thermal element (`q'''` [W/m³]).
+    pub elem_fns: Vec<(usize, i32)>,
+    /// Scalar thermal parts: settable `ChFunctionConst` per active thermal node (lumped nodal power `Q_i` [W]).
+    pub node_fns: Vec<(usize, i32)>,
+    /// Preallocated node index list for `mp_nodes_temp_subset`.
+    pub mp_node_ids: Vec<i32>,
+    /// Scratch buffer for reading multiphysics nodal temperatures.
+    pub temp_buf: Vec<f64>,
 }
 
 // =================================================================================================== results
+
+/// Full electrostatic / electro-quasistatic field snapshot at a single time instant:
+///
+/// * Nodal electric potential $V$ [V] and element-averaged potential $V_e = \frac{1}{4}\sum_a V_{t_a}$ [V].
+/// * Per-element electric field $\mathbf{E} = -\nabla V$ [V/m] and magnitude $|\mathbf{E}|$ [V/m].
+/// * In conducting regions ($\sigma > 0$), per-element conduction current density
+///   $\mathbf{J} = \sigma \mathbf{E}$ [A/m²], volumetric Joule power density
+///   $q_J = \sigma |\mathbf{E}|^2$ [W/m³], and total Joule power $P_J = \int \sigma |\mathbf{E}|^2\,dV$ [W].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ElectroFieldSnapshot {
+    pub t: f64,
+    pub nodal_potential: Vec<f32>,
+    pub elem_potential: Vec<f32>,
+    pub elem_e: Vec<[f32; 3]>,
+    pub elem_e_mag: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elem_j: Vec<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elem_joule_density: Vec<f32>,
+    pub total_joule_power: f64,
+    pub stored_energy: f64,
+}
 
 #[derive(Debug, Default)]
 struct Frame {
     t: f64,
     v: Vec<f64>,
+    v_elem: Vec<f64>,
+    evec: Vec<[f64; 3]>,
     emag: Vec<f64>,
+    jvec: Vec<[f64; 3]>,
+    jmag: Vec<f64>,
+    q_joule: Vec<f64>,
     energy: f64,
     joule: f64,
     emax: f64,
     emean: f64,
+    e_vec_mean: [f64; 3],
+    v_min: f64,
+    v_max: f64,
+    v_mean: f64,
+    j_max: f64,
+    j_mean: f64,
+    j_vec_mean: [f64; 3],
+    q_joule_max: f64,
+    q_joule_mean: f64,
     q: Vec<f64>,
     cond: Vec<f64>,
     cur: Vec<f64>,
     pot: Vec<f64>,
+    elec_forces: Vec<[f64; 3]>,
+}
+
+/// Boundary triangle belonging to an electrode (`electro_force` traction integration).
+#[derive(Clone, Copy, Debug)]
+struct ElectrodeFace {
+    elem: usize,
+    nodes: [u32; 3],
+    sign: f64,
+}
+
+/// Mechanical structure target attached to an electrode's `mech` interface.
+#[derive(Debug)]
+enum MechTarget {
+    Ground,
+    Body {
+        bid: i32,
+        pos0: [f64; 3],
+        q0: [f64; 4],
+        fns: [i32; 6],
+    },
+    FeSet {
+        set: Arc<NodeSet>,
+        /// Mapping from local electrode node index (`u32`) to `(struct_idx, weight)`
+        node_map: Vec<(u32, Vec<(usize, f64)>)>,
+        q0: Vec<[f64; 4]>,
+    },
+    Node {
+        nid: i32,
+        pos0: [f64; 3],
+    },
+}
+
+/// Live ALE-deformed geometry, updated capacitance/permittivity operators, and mechanical loads.
+#[derive(Debug)]
+struct DynElectroGeom {
+    core: Core,
+    nodes0: Vec<[f64; 3]>,
+    nodes_cur: Vec<[f64; 3]>,
+    base_det: Vec<f64>,
+    k_lap: Vec<f64>,
+    k_eps: Vec<f64>,
+    cap: Vec<Vec<f64>>,
+    cond: Vec<Vec<f64>>,
+    cap_dc: Vec<Vec<f64>>,
+    last_u: Vec<[f64; 3]>,
+    last_static_nodes: Vec<[f64; 3]>,
+    morphed: bool,
+    geom_dirty: bool,
+    mech_targets: Vec<Option<MechTarget>>,
+    active_elec: usize,
+    elec_forces: Vec<[f64; 3]>,
+    clamped_noted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -672,6 +1030,23 @@ struct State {
     frame: Option<Frame>,
     /// time and Σ(K_ε V) of the electrodes at the previous distinct time (displacement currents)
     prev: Option<(f64, Vec<f64>)>,
+    /// per-element temperature [K]
+    elem_temp: Vec<f64>,
+    /// effective per-element conductivity σ(T) [S/m]
+    sigma_cur: Vec<f64>,
+    /// effective conduction matrix K_σ(T) on CSR sparsity pattern
+    k_sig_cur: Vec<f64>,
+    /// true when conductivity changed since `frame` was cached
+    sigma_dirty: bool,
+    /// volume-weighted mean effective conductivity [S/m] and mean temperature [K]
+    sigma_mean: f64,
+    temp_mean: f64,
+    /// thermal network `Ext` slot when `fe_solid.heat` is wired to a lumped thermal network
+    heat_ext: Option<usize>,
+    /// co-located thermal FE parts receiving volumetric Joule heat and returning element temperatures
+    fe_links: Vec<FeThermalLink>,
+    /// Live ALE geometry & mechanical force state when `electro_force` is enabled
+    dyn_geom: Option<Box<DynElectroGeom>>,
 }
 
 /// Port model for the circuit coupling.
@@ -932,6 +1307,7 @@ pub fn reduce_port(
 
 /// Result evaluation of one electrostatics part.
 pub struct Post {
+    pub comp_id: u32,
     pub name: String,
     pub first: i32,
     pub mode: Mode,
@@ -941,10 +1317,19 @@ pub struct Post {
     pub electrodes: Vec<Electrode>,
     pub sources: Vec<Source>,
     core: Core,
+    nodes: Vec<[f64; 3]>,
     k_eps: Vec<f64>,
     k_sig: Vec<f64>,
     eps: Vec<f64>,
     sigma: Vec<f64>,
+    /// Linear resistivity temperature coefficient α_T [1/K] in σ(T) = σ_0 / (1 + α_T·(T − T_ref)).
+    pub sigma_tc: f64,
+    /// Reference temperature T_ref [K] at which `sigma` is specified.
+    pub t_ref: f64,
+    /// True when Maxwell electrostatic surface traction + ALE mesh morphing is enabled.
+    pub electro_force: bool,
+    /// Boundary triangles owned by each electrode for Maxwell surface traction integration.
+    elec_faces: Vec<Vec<ElectrodeFace>>,
     /// node → electrode (the last electrode wins where areas share nodes)
     owner: Vec<Option<usize>>,
     /// per source: effective density tables per relaxation time (bits of τ) for the conductive mode, or one table
@@ -1168,7 +1553,40 @@ impl Builder {
             ));
         }
 
+        let vol_tot: f64 = core.vol.iter().sum();
+        let sigma_mean0 = if vol_tot > 0.0 {
+            self.sigma.iter().zip(&core.vol).map(|(s, v)| s * v).sum::<f64>() / vol_tot
+        } else {
+            0.0
+        };
+        let ne_el_init = self.electrodes.len();
+        let mut elec_faces = vec![Vec::new(); ne_el_init];
+        if self.electro_force {
+            for &(elem, tri, sign) in &self.bfaces {
+                let o0 = owner[tri[0] as usize];
+                if let Some(k) = o0
+                    && owner[tri[1] as usize] == Some(k)
+                    && owner[tri[2] as usize] == Some(k)
+                {
+                    elec_faces[k].push(ElectrodeFace { elem: elem as usize, nodes: tri, sign });
+                }
+            }
+        }
+        let init_state = State {
+            frame: None,
+            prev: None,
+            elem_temp: vec![self.t_ref; ne],
+            sigma_cur: self.sigma.clone(),
+            k_sig_cur: k_sig.clone(),
+            sigma_dirty: false,
+            sigma_mean: sigma_mean0,
+            temp_mean: self.t_ref,
+            heat_ext: None,
+            fe_links: vec![],
+            dyn_geom: None,
+        };
         let mut post = Post {
+            comp_id: self.comp_id,
             name: name.clone(),
             first: self.first,
             mode,
@@ -1177,10 +1595,15 @@ impl Builder {
             electrodes: self.electrodes,
             sources: self.sources,
             core,
+            nodes: self.nodes,
             k_eps,
             k_sig,
             eps: self.eps,
             sigma: self.sigma,
+            sigma_tc: self.sigma_tc,
+            t_ref: self.t_ref,
+            electro_force: self.electro_force,
+            elec_faces,
             owner,
             eff,
             tau_e,
@@ -1193,7 +1616,7 @@ impl Builder {
             induced: vec![],
             t_end,
             dt,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(init_state),
         };
 
         // ------------------------------------------------------------ port matrices
@@ -1310,18 +1733,71 @@ impl Builder {
         };
         let conducts = mode != Mode::Electrostatic;
         put(&name, "stored energy W", "J", Quantity::Energy);
+        put(&name, "electric potential min", "V", Quantity::VMin);
+        put(&name, "electric potential max", "V", Quantity::VMax);
+        put(&name, "electric potential mean", "V", Quantity::VMean);
         put(&name, "electric field |E| max", "V/m", Quantity::EMax);
         put(&name, "electric field |E| mean", "V/m", Quantity::EMean);
+        put(&name, "electric field Ex (mean)", "V/m", Quantity::EXMean);
+        put(&name, "electric field Ey (mean)", "V/m", Quantity::EYMean);
+        put(&name, "electric field Ez (mean)", "V/m", Quantity::EZMean);
         if !post.sources.is_empty() || mode == Mode::Conductive {
             put(&name, "free charge (total)", "C", Quantity::FreeCharge);
         }
         if conducts {
             put(&name, "Joule power", "W", Quantity::Joule);
+            put(&name, "current density |J| max", "A/m²", Quantity::JMax);
+            put(&name, "current density |J| mean", "A/m²", Quantity::JMean);
+            put(&name, "current density Jx (mean)", "A/m²", Quantity::JXMean);
+            put(&name, "current density Jy (mean)", "A/m²", Quantity::JYMean);
+            put(&name, "current density Jz (mean)", "A/m²", Quantity::JZMean);
+            put(&name, "Joule power density max", "W/m³", Quantity::JouleDensityMax);
+            put(&name, "Joule power density mean", "W/m³", Quantity::JouleDensityMean);
+            if post.sigma_tc != 0.0 {
+                put(&name, "conductivity σ (mean)", "S/m", Quantity::ConductivityMean);
+                put(&name, "temperature (coupled)", "K", Quantity::CoupledTemp);
+            }
         }
         if let Mode::Uniform { .. } = mode {
             put(&name, "relaxation time τ", "s", Quantity::Tau);
         }
         let have_cap = !post.cap.is_empty();
+        if post.electro_force {
+            let signed_det = |pts: &[[f64; 3]], t: &[u32; 4]| -> f64 {
+                let p0 = pts[t[0] as usize];
+                let a = [
+                    sub3(pts[t[1] as usize], p0),
+                    sub3(pts[t[2] as usize], p0),
+                    sub3(pts[t[3] as usize], p0),
+                ];
+                dot3(a[0], cross3(a[1], a[2]))
+            };
+            let base_det: Vec<f64> = post.core.tets.iter().map(|t| signed_det(&post.nodes, t)).collect();
+            let k_lap = post.core.matrix(&vec![1.0; post.core.tets.len()]);
+            let dg = DynElectroGeom {
+                core: post.core.clone(),
+                nodes0: post.nodes.clone(),
+                nodes_cur: post.nodes.clone(),
+                base_det,
+                k_lap,
+                k_eps: post.k_eps.clone(),
+                cap: post.cap.clone(),
+                cond: post.cond.clone(),
+                cap_dc: post.cap_dc.clone(),
+                last_u: vec![[0.0; 3]; post.core.n],
+                last_static_nodes: post.nodes.clone(),
+                morphed: false,
+                geom_dirty: false,
+                mech_targets: (0..ne_el).map(|_| None).collect(),
+                active_elec: ne_el.saturating_sub(1),
+                elec_forces: vec![[0.0; 3]; ne_el],
+                clamped_noted: false,
+            };
+            post.state.lock().unwrap().dyn_geom = Some(Box::new(dg));
+            if transient {
+                let _ = post.init_mech(sim);
+            }
+        }
         if have_cap && ne_el == 2 {
             put(&name, "capacitance C", "F", Quantity::Cap2);
             if conducts {
@@ -1334,6 +1810,12 @@ impl Builder {
                 put(&name, "charge ratio Q/ΔV", "F", Quantity::Ratio2);
             }
         }
+        if post.electro_force {
+            put(&name, "capacitance", "F", if ne_el == 2 { Quantity::Cap2 } else { Quantity::Cap(0, 0) });
+            put(&name, "electrostatic force x", "N", Quantity::ActiveForce(0));
+            put(&name, "electrostatic force y", "N", Quantity::ActiveForce(1));
+            put(&name, "electrostatic force z", "N", Quantity::ActiveForce(2));
+        }
         for (k, el) in post.electrodes.iter().enumerate() {
             put(&el.name, "imposed potential", "V", Quantity::Imposed(k));
             put(&el.name, "surface potential (mean)", "V", Quantity::Potential(k));
@@ -1341,6 +1823,12 @@ impl Builder {
             put(&el.name, "current I (into part)", "A", Quantity::Current(k));
             if conducts {
                 put(&el.name, "conduction current", "A", Quantity::Conduction(k));
+            }
+            if post.electro_force {
+                put(&el.name, "electrostatic force x", "N", Quantity::ElecForce(k, 0));
+                put(&el.name, "electrostatic force y", "N", Quantity::ElecForce(k, 1));
+                put(&el.name, "electrostatic force z", "N", Quantity::ElecForce(k, 2));
+                put(&el.name, "electrostatic force |F|", "N", Quantity::ElecForceMag(k));
             }
             if have_cap {
                 put(&el.name, "self capacitance", "F", Quantity::Cap(k, k));
@@ -1394,15 +1882,53 @@ impl Post {
         Ok((m, xs, its))
     }
 
-    /// Σ_{i ∈ electrode k} (K x − f)_i for every electrode.
-    fn residual_charges(&self, k: &[f64], x: &[f64], f: &[f64]) -> Vec<f64> {
-        let mut q = vec![0.0; self.electrodes.len()];
-        for (i, o) in self.owner.iter().enumerate() {
+    /// Σ_{i ∈ electrode k} (K x − f)_i for every electrode, using explicit CSR operator `core` and `k`.
+    fn residual_charges_core(
+        core: &Core,
+        owner: &[Option<usize>],
+        ne: usize,
+        k: &[f64],
+        x: &[f64],
+        f: &[f64],
+    ) -> Vec<f64> {
+        let mut q = vec![0.0; ne];
+        for (i, o) in owner.iter().enumerate() {
             if let Some(e) = o {
-                q[*e] += self.core.row_dot(k, x, i) - f[i];
+                q[*e] += core.row_dot(k, x, i) - f[i];
             }
         }
         q
+    }
+
+    /// Σ_{i ∈ electrode k} (K x − f)_i for every electrode.
+    fn residual_charges(&self, k: &[f64], x: &[f64], f: &[f64]) -> Vec<f64> {
+        Self::residual_charges_core(&self.core, &self.owner, self.electrodes.len(), k, x, f)
+    }
+
+    fn unit_solves_core(
+        core: &Core,
+        owner: &[Option<usize>],
+        ne: usize,
+        fixed: &[bool],
+        k_solve: &[f64],
+        k_res: &[&[f64]],
+    ) -> Result<(Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>, usize), String> {
+        let zero = vec![0.0; core.n];
+        let mut m = vec![vec![vec![0.0; ne]; ne]; k_res.len()];
+        let mut xs = Vec::with_capacity(ne);
+        let mut its = 0;
+        for j in 0..ne {
+            let mut x: Vec<f64> = owner.iter().map(|o| if *o == Some(j) { 1.0 } else { 0.0 }).collect();
+            its += core.solve(k_solve, fixed, &zero, &mut x)?;
+            for (r, k) in k_res.iter().enumerate() {
+                let q = Self::residual_charges_core(core, owner, ne, k, &x, &zero);
+                for i in 0..ne {
+                    m[r][i][j] = q[i];
+                }
+            }
+            xs.push(x);
+        }
+        Ok((m, xs, its))
     }
 
     /// Effective density of source s at element relaxation time `tau` and time t.
@@ -1431,9 +1957,9 @@ impl Post {
         }
     }
 
-    /// Nodal free charge [C] at time t (the effective densities of all sources).
-    fn free_charge(&self, t: f64) -> Vec<f64> {
-        let mut f = vec![0.0; self.core.n];
+    /// Nodal free charge [C] at time t using element volumes from `core`.
+    fn free_charge_core(&self, core: &Core, t: f64) -> Vec<f64> {
+        let mut f = vec![0.0; core.n];
         for (s, src) in self.sources.iter().enumerate() {
             if src.surface {
                 for (n, w) in &src.shares {
@@ -1443,14 +1969,19 @@ impl Post {
             } else {
                 for e in &src.elems {
                     let tau = if self.mode == Mode::Conductive { self.tau_e[*e as usize] } else { self.uniform_tau() };
-                    let q = self.core.vol[*e as usize] / 4.0 * self.weight(s, tau, t);
-                    for k in self.core.tets[*e as usize] {
+                    let q = core.vol[*e as usize] / 4.0 * self.weight(s, tau, t);
+                    for k in core.tets[*e as usize] {
                         f[k as usize] += q;
                     }
                 }
             }
         }
         f
+    }
+
+    /// Nodal free charge [C] at time t (the effective densities of all sources).
+    fn free_charge(&self, t: f64) -> Vec<f64> {
+        self.free_charge_core(&self.core, t)
     }
 
     fn uniform_tau(&self) -> f64 {
@@ -1468,38 +1999,190 @@ impl Post {
             if self.electrodes[k].wired { wired.get(k).copied().unwrap_or(0.0) } else { self.electrodes[k].v.eval(t) }
         };
         let mut x: Vec<f64> = self.owner.iter().map(|o| o.map(pot).unwrap_or(0.0)).collect();
-        let f = self.free_charge(t);
-        self.core.solve(&self.k_eps, &fixed, &f, &mut x)?;
+        let st = self.state.lock().unwrap();
+        if let Some(dg) = &st.dyn_geom {
+            let f = self.free_charge_core(&dg.core, t);
+            dg.core.solve(&dg.k_eps, &fixed, &f, &mut x)?;
+        } else {
+            let f = self.free_charge_core(&self.core, t);
+            self.core.solve(&self.k_eps, &fixed, &f, &mut x)?;
+        }
         Ok(x)
     }
 
-    fn compute(&self, t: f64, v: Vec<f64>, prev: &Option<(f64, Vec<f64>)>) -> (Frame, Vec<f64>) {
-        let e = self.core.field(&v);
+    /// Evaluates Maxwell electrostatic surface traction on every electrode:
+    /// $\mathbf{t}_e = \varepsilon_e \left[ \frac{1}{2}|\mathbf{E}_e|^2 \hat{\mathbf{n}}_{\text{out}} - (\mathbf{E}_e\cdot\hat{\mathbf{n}}_{\text{out}})\mathbf{E}_e \right]$,
+    /// returning per-electrode resultant `(force, torque_about_centroid)` and local nodal force vectors
+    /// (indexed by position in `self.electrodes[k].nodes`).
+    fn compute_maxwell_tractions(
+        &self,
+        core: &Core,
+        nodes_cur: &[[f64; 3]],
+        evec: &[[f64; 3]],
+        ref_pts: Option<&[Option<[f64; 3]>]>,
+    ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<Vec<[f64; 3]>>) {
+        let ne = self.electrodes.len();
+        let mut forces = vec![[0.0; 3]; ne];
+        let mut centroids = vec![[0.0; 3]; ne];
+        let mut areas = vec![0.0; ne];
+        let mut nodal_f: Vec<Vec<[f64; 3]>> =
+            self.electrodes.iter().map(|el| vec![[0.0; 3]; el.nodes.len()]).collect();
+        let mut local_maps: Vec<HashMap<u32, usize>> = Vec::with_capacity(ne);
+        for el in &self.electrodes {
+            let mut m = HashMap::with_capacity(el.nodes.len());
+            for (idx, &nid) in el.nodes.iter().enumerate() {
+                m.insert(nid, idx);
+            }
+            local_maps.push(m);
+        }
+
+        let mut tris_out: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
+        for (k, faces) in self.elec_faces.iter().enumerate() {
+            for f in faces {
+                let p0 = nodes_cur[f.nodes[0] as usize];
+                let p1 = nodes_cur[f.nodes[1] as usize];
+                let p2 = nodes_cur[f.nodes[2] as usize];
+                let c_vec = cross3(sub3(p1, p0), sub3(p2, p0));
+                let twice_a = dot3(c_vec, c_vec).sqrt();
+                if twice_a <= 1e-24 {
+                    continue;
+                }
+                let area = 0.5 * twice_a;
+                let s = f.sign / twice_a;
+                let n_out = [c_vec[0] * s, c_vec[1] * s, c_vec[2] * s];
+                let e = evec[f.elem];
+                let en = dot3(e, n_out);
+                let e2 = dot3(e, e);
+                let eps_e = self.eps[f.elem];
+                let t_cond = [
+                    eps_e * (0.5 * e2 * n_out[0] - en * e[0]),
+                    eps_e * (0.5 * e2 * n_out[1] - en * e[1]),
+                    eps_e * (0.5 * e2 * n_out[2] - en * e[2]),
+                ];
+                let df = [area * t_cond[0], area * t_cond[1], area * t_cond[2]];
+                let fcen = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ];
+                for d in 0..3 {
+                    forces[k][d] += df[d];
+                    centroids[k][d] += area * fcen[d];
+                }
+                areas[k] += area;
+                let df_node = [df[0] / 3.0, df[1] / 3.0, df[2] / 3.0];
+                for &nid in &f.nodes {
+                    if let Some(&li) = local_maps[k].get(&nid) {
+                        for d in 0..3 {
+                            nodal_f[k][li][d] += df_node[d];
+                        }
+                    }
+                }
+                tris_out.push((k, fcen, df));
+            }
+        }
+        let mut torques = vec![[0.0; 3]; ne];
+        for k in 0..ne {
+            if let Some(Some(rp)) = ref_pts.and_then(|s| s.get(k)) {
+                centroids[k] = *rp;
+            } else if areas[k] > 0.0 {
+                for d in 0..3 {
+                    centroids[k][d] /= areas[k];
+                }
+            }
+        }
+        for (k, fcen, df) in tris_out {
+            let r = sub3(fcen, centroids[k]);
+            let tau = cross3(r, df);
+            for d in 0..3 {
+                torques[k][d] += tau[d];
+            }
+        }
+        let _ = core;
+        (forces, torques, nodal_f)
+    }
+
+    fn compute_with(
+        &self,
+        core: &Core,
+        k_eps: &[f64],
+        nodes_cur: &[[f64; 3]],
+        t: f64,
+        v: Vec<f64>,
+        prev: &Option<(f64, Vec<f64>)>,
+        sigma: &[f64],
+        k_sig: &[f64],
+    ) -> (Frame, Vec<f64>) {
+        let (evec, jvec, q_joule, total_joule) = core.conduction_fields(&v, sigma);
+        let v_elem = core.elem_potential(&v);
         let mut fr = Frame { t, ..Default::default() };
         let mut vol_sum = 0.0;
         let mut emean = 0.0;
-        fr.emag = e.iter().map(|x| dot3(*x, *x).sqrt()).collect();
-        for (i, m) in fr.emag.iter().enumerate() {
-            let vol = self.core.vol[i];
+        let mut e_sum = [0.0; 3];
+        let mut v_sum = 0.0;
+        let mut j_sum = 0.0;
+        let mut j_vec_sum = [0.0; 3];
+        let mut qj_sum = 0.0;
+        fr.emag = evec.iter().map(|x| dot3(*x, *x).sqrt()).collect();
+        fr.jmag = jvec.iter().map(|x| dot3(*x, *x).sqrt()).collect();
+        fr.v_min = v.iter().copied().fold(f64::INFINITY, f64::min);
+        fr.v_max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !fr.v_min.is_finite() {
+            fr.v_min = 0.0;
+            fr.v_max = 0.0;
+        }
+        for i in 0..fr.emag.len() {
+            let m = fr.emag[i];
+            let jm = fr.jmag[i];
+            let qj = q_joule[i];
+            let vol = core.vol[i];
             fr.energy += 0.5 * self.eps[i] * m * m * vol;
-            fr.joule += self.sigma[i] * m * m * vol;
-            fr.emax = fr.emax.max(*m);
+            fr.emax = fr.emax.max(m);
+            fr.j_max = fr.j_max.max(jm);
+            fr.q_joule_max = fr.q_joule_max.max(qj);
             emean += m * vol;
+            j_sum += jm * vol;
+            qj_sum += qj * vol;
+            v_sum += v_elem[i] * vol;
+            for d in 0..3 {
+                e_sum[d] += evec[i][d] * vol;
+                j_vec_sum[d] += jvec[i][d] * vol;
+            }
             vol_sum += vol;
         }
-        fr.emean = if vol_sum > 0.0 { emean / vol_sum } else { 0.0 };
-        let f = self.free_charge(t);
-        let zero = vec![0.0; self.core.n];
-        fr.q = self.residual_charges(&self.k_eps, &v, &f);
-        let qt = self.residual_charges(&self.k_eps, &v, &zero);
-        fr.cond = self.residual_charges(&self.k_sig, &v, &zero);
+        fr.joule = total_joule;
+        if vol_sum > 0.0 {
+            fr.emean = emean / vol_sum;
+            fr.v_mean = v_sum / vol_sum;
+            fr.j_mean = j_sum / vol_sum;
+            fr.q_joule_mean = qj_sum / vol_sum;
+            for d in 0..3 {
+                fr.e_vec_mean[d] = e_sum[d] / vol_sum;
+                fr.j_vec_mean[d] = j_vec_sum[d] / vol_sum;
+            }
+        }
+        let ne = self.electrodes.len();
+        if self.electro_force {
+            let (elec_forces, _, _) = self.compute_maxwell_tractions(core, nodes_cur, &evec, None);
+            fr.elec_forces = elec_forces;
+        } else {
+            fr.elec_forces = vec![[0.0; 3]; ne];
+        }
+        fr.v_elem = v_elem;
+        fr.evec = evec;
+        fr.jvec = jvec;
+        fr.q_joule = q_joule;
+        let f = self.free_charge_core(core, t);
+        let zero = vec![0.0; core.n];
+        fr.q = Self::residual_charges_core(core, &self.owner, ne, k_eps, &v, &f);
+        let qt = Self::residual_charges_core(core, &self.owner, ne, k_eps, &v, &zero);
+        fr.cond = Self::residual_charges_core(core, &self.owner, ne, k_sig, &v, &zero);
         fr.cur = match prev {
             Some((tp, qp)) if t > *tp => {
                 qt.iter().zip(qp).zip(&fr.cond).map(|((a, b), c)| (a - b) / (t - tp) + c).collect()
             }
             _ => fr.cond.clone(),
         };
-        let ne = self.electrodes.len();
         let mut ps = vec![0.0; ne];
         let mut pc = vec![0usize; ne];
         for (i, o) in self.owner.iter().enumerate() {
@@ -1513,32 +2196,403 @@ impl Post {
         (fr, qt)
     }
 
-    /// Frame of the present Chrono state (cached while time and potentials are unchanged).
-    fn with_frame<R>(&self, sim: &mut Sim, f: impl FnOnce(&Frame) -> R) -> R {
+    /// Frame of the present Chrono state (cached while time, potentials, geometry and σ(T) are unchanged).
+    fn with_frame<R>(&self, sim: &mut Sim, f: impl FnOnce(&Frame, usize) -> R) -> R {
         let v = sim.nodes_field(self.first, self.core.n);
         let t = sim.time();
         let mut st = self.state.lock().unwrap();
+        let geom_dirty = st.dyn_geom.as_ref().is_some_and(|dg| dg.geom_dirty);
         let fresh = match &st.frame {
-            Some(fr) => fr.t == t && fr.v == v,
+            Some(fr) => !st.sigma_dirty && !geom_dirty && fr.t == t && fr.v == v,
             None => false,
         };
         if !fresh {
-            let (fr, qt) = self.compute(t, v, &st.prev);
+            let (fr, qt) = if let Some(dg) = &st.dyn_geom {
+                self.compute_with(&dg.core, &dg.k_eps, &dg.nodes_cur, t, v, &st.prev, &st.sigma_cur, &st.k_sig_cur)
+            } else {
+                self.compute_with(
+                    &self.core,
+                    &self.k_eps,
+                    &self.nodes,
+                    t,
+                    v,
+                    &st.prev,
+                    &st.sigma_cur,
+                    &st.k_sig_cur,
+                )
+            };
             st.prev = Some((t, qt));
             st.frame = Some(fr);
+            st.sigma_dirty = false;
+            let elec_forces = st.frame.as_ref().unwrap().elec_forces.clone();
+            if let Some(dg) = st.dyn_geom.as_mut() {
+                dg.geom_dirty = false;
+                dg.elec_forces = elec_forces;
+            }
         }
-        f(st.frame.as_ref().unwrap())
+        let active_idx = st.dyn_geom.as_ref().map(|dg| dg.active_elec).unwrap_or(0);
+        f(st.frame.as_ref().unwrap(), active_idx)
+    }
+
+    /// Temperature-dependent electrical conductivity:
+    /// $\sigma(T) = \sigma_0 / \max(1 + \alpha_T (T - T_{\text{ref}}), 10^{-3})$ [S/m].
+    #[inline]
+    pub fn sigma_at(sigma0: f64, alpha_t: f64, temp_k: f64, t_ref: f64) -> f64 {
+        if sigma0 <= 0.0 {
+            return 0.0;
+        }
+        if alpha_t == 0.0 || !temp_k.is_finite() {
+            return sigma0;
+        }
+        let denom = (1.0 + alpha_t * (temp_k - t_ref)).max(1e-3);
+        sigma0 / denom
+    }
+
+    /// Registers a thermal network `Ext` slot when `fe_solid.heat` is wired to a lumped thermal node.
+    pub fn set_heat_ext(&self, ext_idx: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.heat_ext = Some(ext_idx);
+    }
+
+    /// True when this conducting part is coupled to a thermal network node or a co-located thermal FE part.
+    pub fn has_thermal_coupling(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.heat_ext.is_some() || !st.fe_links.is_empty()
+    }
+
+    /// Attaches a co-located thermal FE part when its bounding box overlaps this conducting
+    /// electrostatic part. Maps every electrostatic element centroid inside the thermal part's
+    /// bounding box to its nearest thermal element, allocating settable Chrono functions for
+    /// exact volume-conservative volumetric Joule heat transfer $P_J = \sum_e q'''_e V_e$.
+    /// Returns `Ok(true)` if overlap was found and a link was created.
+    pub fn attach_colocated_thermal_fe(&self, sim: &mut Sim, th: &ThermalFePart) -> Result<bool, String> {
+        if self.mode == Mode::Electrostatic || th.elems.is_empty() || th.nodes.is_empty() {
+            return Ok(false);
+        }
+        let bbox = |pts: &[[f64; 3]]| -> ([f64; 3], [f64; 3]) {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in pts {
+                for d in 0..3 {
+                    lo[d] = lo[d].min(p[d]);
+                    hi[d] = hi[d].max(p[d]);
+                }
+            }
+            (lo, hi)
+        };
+        let (elo, ehi) = bbox(&self.nodes);
+        let (tlo, thi) = bbox(&th.nodes);
+        let diag = ((ehi[0] - elo[0]).powi(2) + (ehi[1] - elo[1]).powi(2) + (ehi[2] - elo[2]).powi(2))
+            .sqrt()
+            .max(1e-6);
+        let tol = 1e-4 * diag;
+        for d in 0..3 {
+            if ehi[d] < tlo[d] - tol || thi[d] < elo[d] - tol {
+                return Ok(false);
+            }
+        }
+        // Compute thermal element centroids
+        let th_centroids: Vec<[f64; 3]> = th
+            .elems
+            .iter()
+            .map(|el| {
+                let mut c = [0.0; 3];
+                let inv = 1.0 / el.len().max(1) as f64;
+                for &ni in el {
+                    let p = th.nodes[ni as usize];
+                    for d in 0..3 {
+                        c[d] += p[d] * inv;
+                    }
+                }
+                c
+            })
+            .collect();
+        // Map each electrostatic tet centroid inside thermal bbox to nearest thermal element
+        let mut electro_to_th_elem = Vec::with_capacity(self.core.tets.len());
+        let mut active_th_elems = std::collections::BTreeSet::new();
+        let mut active_th_nodes = std::collections::BTreeSet::new();
+        let mut matched = 0usize;
+        for t in &self.core.tets {
+            let mut c = [0.0; 3];
+            for &ni in t {
+                let p = self.nodes[ni as usize];
+                for d in 0..3 {
+                    c[d] += 0.25 * p[d];
+                }
+            }
+            let inside = (0..3).all(|d| c[d] >= tlo[d] - tol && c[d] <= thi[d] + tol);
+            if !inside {
+                electro_to_th_elem.push(None);
+                continue;
+            }
+            let (best_i, _) = th_centroids
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let da = sub3(*a.1, c);
+                    let db = sub3(*b.1, c);
+                    dot3(da, da).partial_cmp(&dot3(db, db)).unwrap()
+                })
+                .unwrap();
+            electro_to_th_elem.push(Some(best_i));
+            active_th_elems.insert(best_i);
+            for &ni in &th.elems[best_i] {
+                active_th_nodes.insert(ni as usize);
+            }
+            matched += 1;
+        }
+        if matched == 0 {
+            return Ok(false);
+        }
+        let mut elem_fns = Vec::new();
+        let mut node_fns = Vec::new();
+        if let Some(mp_id) = th.mp {
+            for &ei in &active_th_elems {
+                let fid = sim.function(0, &[0.0])?;
+                sim.mp_volume_bc(mp_id, &[ei as i32], fid)?;
+                elem_fns.push((ei, fid));
+            }
+        } else {
+            for &ni in &active_th_nodes {
+                let fid = sim.function(0, &[0.0])?;
+                sim.node_scalar_bc(th.first + ni as i32, false, 1.0, fid)?;
+                node_fns.push((ni, fid));
+            }
+        }
+        let mp_node_ids: Vec<i32> = (0..th.nodes.len() as i32).collect();
+        let link = FeThermalLink {
+            target_name: th.name.clone(),
+            mp: th.mp,
+            first: th.first,
+            n_nodes: th.nodes.len(),
+            th_elems: th.elems.clone(),
+            th_elem_vols: th.elem_vols.clone(),
+            electro_to_th_elem,
+            elem_fns,
+            node_fns,
+            mp_node_ids,
+            temp_buf: vec![self.t_ref; th.nodes.len()],
+        };
+        let mut st = self.state.lock().unwrap();
+        st.fe_links.push(link);
+        Ok(true)
+    }
+
+    /// Evaluates volumetric Joule heat $q'''_e = \sigma_e(T_e) |\mathbf{E}_e|^2$ [W/m³] and pushes:
+    /// 1. total Joule power $P_J = \sum_e q'''_e V_e$ [W] into the wired thermal network `Ext` node
+    ///    (with `q = -P_J` since `Ext::q` is heat leaving the node), and
+    /// 2. per-element / lumped nodal Joule heat into any co-located thermal FE parts (preserving
+    ///    exact total power $\sum Q = P_J$).
+    pub fn push_joule_heat(&self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>) -> f64 {
+        if self.mode == Mode::Electrostatic {
+            return 0.0;
+        }
+        let (total_joule, q_joule): (f64, Vec<f64>) = self.with_frame(sim, |fr, _| (fr.joule, fr.q_joule.clone()));
+        let mut st = self.state.lock().unwrap();
+        if let (Some(ei), Some(th)) = (st.heat_ext, thermal) {
+            let t_k = th.ext_temp(ei);
+            // In thermal_net::Runtime, Ext::q is heat leaving the node, so -P_J injects Joule power.
+            th.ext_set(ei, 0.0, t_k, -total_joule);
+        }
+        for link in &st.fe_links {
+            if link.mp.is_some() {
+                let mut th_q = vec![0.0; link.th_elems.len()];
+                for (e, &q_e) in q_joule.iter().enumerate() {
+                    if let Some(ti) = link.electro_to_th_elem[e] {
+                        let v_th = link.th_elem_vols.get(ti).copied().unwrap_or(0.0);
+                        if v_th > 0.0 {
+                            th_q[ti] += q_e * self.core.vol[e] / v_th;
+                        }
+                    }
+                }
+                for &(ei, fid) in &link.elem_fns {
+                    sim.function_set_const(fid, th_q[ei]);
+                }
+            } else {
+                let mut node_q = vec![0.0; link.n_nodes];
+                for (e, &q_e) in q_joule.iter().enumerate() {
+                    if let Some(ti) = link.electro_to_th_elem[e] {
+                        let el = &link.th_elems[ti];
+                        let share = q_e * self.core.vol[e] / el.len().max(1) as f64;
+                        for &ni in el {
+                            node_q[ni as usize] += share;
+                        }
+                    }
+                }
+                for &(ni, fid) in &link.node_fns {
+                    sim.function_set_const(fid, node_q[ni]);
+                }
+            }
+        }
+        total_joule
+    }
+
+    /// Pulls updated temperatures from the wired thermal network node and/or co-located thermal FE
+    /// parts, updates $\sigma_e(T_e) = \sigma_{0,e} / (1 + \alpha_T (T_e - T_{\text{ref}}))$ and
+    /// $K_\sigma(T)$, and — if $\sigma(T)$ varies spatially across elements — refreshes the
+    /// steady-conduction potential field in Chrono via `Core::solve`.
+    pub fn pull_temperature(&self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>) -> Result<(), String> {
+        if self.mode == Mode::Electrostatic {
+            return Ok(());
+        }
+        let ne = self.core.tets.len();
+        let mut st = self.state.lock().unwrap();
+        let mut updated = false;
+
+        // 1. Lumped thermal network node temperature (uniform across part unless overridden by FE link)
+        if let (Some(ei), Some(th)) = (st.heat_ext, thermal) {
+            let t_k = th.ext_temp(ei);
+            if t_k.is_finite() && t_k > 0.0 {
+                st.elem_temp.fill(t_k);
+                updated = true;
+            }
+        }
+        // 2. Co-located thermal FE part element temperatures
+        for li in 0..st.fe_links.len() {
+            let temps_ok = {
+                let link = &mut st.fe_links[li];
+                if let Some(mp_id) = link.mp {
+                    sim.mp_nodes_temp_subset(mp_id, &link.mp_node_ids, &mut link.temp_buf)
+                } else {
+                    let f = sim.nodes_field(link.first, link.n_nodes);
+                    if f.len() == link.n_nodes {
+                        link.temp_buf.copy_from_slice(&f);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if temps_ok {
+                for e in 0..ne {
+                    if let Some(ti) = st.fe_links[li].electro_to_th_elem[e] {
+                        let el = &st.fe_links[li].th_elems[ti];
+                        let mut ts = 0.0;
+                        for &ni in el {
+                            ts += st.fe_links[li].temp_buf[ni as usize];
+                        }
+                        let te = ts / el.len().max(1) as f64;
+                        if te.is_finite() && te > 0.0 {
+                            st.elem_temp[e] = te;
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !updated {
+            return Ok(());
+        }
+
+        // Update volume-weighted mean temperature
+        let vol_tot: f64 = self.core.vol.iter().sum();
+        if vol_tot > 0.0 {
+            st.temp_mean =
+                st.elem_temp.iter().zip(&self.core.vol).map(|(t, v)| t * v).sum::<f64>() / vol_tot;
+        }
+        if self.sigma_tc == 0.0 {
+            return Ok(());
+        }
+
+        // Recompute σ_e(T_e) and check whether spatial conductivity ratio changed non-uniformly
+        let mut ratio_min = f64::INFINITY;
+        let mut ratio_max = 0.0_f64;
+        let mut changed = false;
+        for e in 0..ne {
+            let s_new = Self::sigma_at(self.sigma[e], self.sigma_tc, st.elem_temp[e], self.t_ref);
+            if (s_new - st.sigma_cur[e]).abs() > 1e-12 * st.sigma_cur[e].abs().max(1e-30) {
+                changed = true;
+            }
+            st.sigma_cur[e] = s_new;
+            if self.sigma[e] > 0.0 {
+                let r = s_new / self.sigma[e];
+                ratio_min = ratio_min.min(r);
+                ratio_max = ratio_max.max(r);
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        if vol_tot > 0.0 {
+            st.sigma_mean =
+                st.sigma_cur.iter().zip(&self.core.vol).map(|(s, v)| s * v).sum::<f64>() / vol_tot;
+        }
+        st.k_sig_cur = self.core.matrix(&st.sigma_cur);
+        st.sigma_dirty = true;
+        st.frame = None;
+
+        // When temperature varies spatially (non-uniform σ(T)/σ_0), re-solve ∇·(σ(T)∇V) = 0
+        // with current electrode potentials so the electric field E = −∇V reflects local resistivity.
+        let spatially_nonuniform = ratio_min.is_finite() && (ratio_max - ratio_min) > 1e-6 * ratio_max.max(1e-30);
+        if spatially_nonuniform && self.sources.is_empty() {
+            let mut v = sim.nodes_field(self.first, self.core.n);
+            let fixed: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
+            let zero = vec![0.0; self.core.n];
+            // Add tiny permittivity regularization for any insulating sub-regions
+            let eta = if self.mode == Mode::Conductive {
+                ETA_REL * st.sigma_mean / self.eps.first().copied().unwrap_or(EPS0).max(1e-30)
+            } else {
+                0.0
+            };
+            let k_solve: Vec<f64> = if eta > 0.0 {
+                st.k_sig_cur.iter().zip(&self.k_eps).map(|(s, e)| s + eta * e).collect()
+            } else {
+                st.k_sig_cur.clone()
+            };
+            if self.core.solve(&k_solve, &fixed, &zero, &mut v).is_ok() {
+                sim.nodes_set_field(self.first, &v)?;
+            }
+        }
+        Ok(())
     }
 
     /// Value of a quantity on the present Chrono state.
     pub fn eval(&self, sim: &mut Sim, q: Quantity) -> f64 {
         let get = |m: &Vec<Vec<f64>>, k: usize, j: usize| m.get(k).and_then(|r| r.get(j)).copied().unwrap_or(f64::NAN);
         match q {
-            Quantity::Cap(k, j) => return get(&self.cap, k, j),
-            Quantity::Cap2 => return -get(&self.cap, 0, 1),
-            Quantity::CapDc2 => return -get(&self.cap_dc, 0, 1),
-            Quantity::Cond(k, j) => return get(&self.cond, k, j),
-            Quantity::Cond2 => return -get(&self.cond, 0, 1),
+            Quantity::Cap(k, j) => {
+                let st = self.state.lock().unwrap();
+                return st.dyn_geom.as_ref().map(|d| get(&d.cap, k, j)).unwrap_or_else(|| get(&self.cap, k, j));
+            }
+            Quantity::Cap2 => {
+                let st = self.state.lock().unwrap();
+                return st
+                    .dyn_geom
+                    .as_ref()
+                    .map(|d| -get(&d.cap, 0, 1))
+                    .unwrap_or_else(|| -get(&self.cap, 0, 1));
+            }
+            Quantity::CapDc2 => {
+                let st = self.state.lock().unwrap();
+                return st
+                    .dyn_geom
+                    .as_ref()
+                    .map(|d| -get(&d.cap_dc, 0, 1))
+                    .unwrap_or_else(|| -get(&self.cap_dc, 0, 1));
+            }
+            Quantity::Cond(k, j) => {
+                let st = self.state.lock().unwrap();
+                let base = st.dyn_geom.as_ref().map(|d| get(&d.cond, k, j)).unwrap_or_else(|| get(&self.cond, k, j));
+                if self.sigma_tc != 0.0 && matches!(self.mode, Mode::Uniform { .. }) {
+                    let s0 = self.sigma.first().copied().unwrap_or(0.0);
+                    let scale = if s0 > 0.0 { st.sigma_mean / s0 } else { 1.0 };
+                    return base * scale;
+                }
+                return base;
+            }
+            Quantity::Cond2 => {
+                let st = self.state.lock().unwrap();
+                let base =
+                    st.dyn_geom.as_ref().map(|d| -get(&d.cond, 0, 1)).unwrap_or_else(|| -get(&self.cond, 0, 1));
+                if self.sigma_tc != 0.0 && matches!(self.mode, Mode::Uniform { .. }) {
+                    let s0 = self.sigma.first().copied().unwrap_or(0.0);
+                    let scale = if s0 > 0.0 { st.sigma_mean / s0 } else { 1.0 };
+                    return base * scale;
+                }
+                return base;
+            }
+            Quantity::ConductivityMean => return self.state.lock().unwrap().sigma_mean,
+            Quantity::CoupledTemp => return self.state.lock().unwrap().temp_mean,
             Quantity::Tau => return self.uniform_tau(),
             _ => {}
         }
@@ -1550,21 +2604,42 @@ impl Post {
             Quantity::SourceCharge(s) => return self.source_charge(s, t),
             _ => {}
         }
-        self.with_frame(sim, |fr| match q {
+        let cap_fallback = -self.state.lock().unwrap().dyn_geom.as_ref().map(|d| get(&d.cap, 0, 1)).unwrap_or_else(|| get(&self.cap, 0, 1));
+        self.with_frame(sim, |fr, active_idx| match q {
             Quantity::Energy => fr.energy,
             Quantity::EMax => fr.emax,
             Quantity::EMean => fr.emean,
+            Quantity::EXMean => fr.e_vec_mean[0],
+            Quantity::EYMean => fr.e_vec_mean[1],
+            Quantity::EZMean => fr.e_vec_mean[2],
+            Quantity::VMin => fr.v_min,
+            Quantity::VMax => fr.v_max,
+            Quantity::VMean => fr.v_mean,
             Quantity::Joule => fr.joule,
+            Quantity::JMax => fr.j_max,
+            Quantity::JMean => fr.j_mean,
+            Quantity::JXMean => fr.j_vec_mean[0],
+            Quantity::JYMean => fr.j_vec_mean[1],
+            Quantity::JZMean => fr.j_vec_mean[2],
+            Quantity::JouleDensityMax => fr.q_joule_max,
+            Quantity::JouleDensityMean => fr.q_joule_mean,
             Quantity::Charge(k) => fr.q.get(k).copied().unwrap_or(f64::NAN),
             Quantity::Current(k) => fr.cur.get(k).copied().unwrap_or(f64::NAN),
             Quantity::Conduction(k) => fr.cond.get(k).copied().unwrap_or(f64::NAN),
             Quantity::Potential(k) | Quantity::Imposed(k) => fr.pot.get(k).copied().unwrap_or(f64::NAN),
+            Quantity::ActiveForce(d) => fr.elec_forces.get(active_idx).and_then(|v| v.get(d)).copied().unwrap_or(0.0),
+            Quantity::ElecForce(k, d) => fr.elec_forces.get(k).and_then(|v| v.get(d)).copied().unwrap_or(0.0),
+            Quantity::ElecForceMag(k) => fr
+                .elec_forces
+                .get(k)
+                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                .unwrap_or(0.0),
             // Gauss's law over the part (the rows of K_ε sum to zero): the free charge inside balances the
             // electrode charges
             Quantity::FreeCharge => -fr.q.iter().sum::<f64>(),
             Quantity::Ratio2 => match (fr.q.first(), fr.pot.first(), fr.pot.get(1)) {
                 (Some(q), Some(a), Some(b)) if a != b => q / (a - b),
-                _ => -get(&self.cap, 0, 1),
+                _ => cap_fallback,
             },
             _ => f64::NAN,
         })
@@ -1614,7 +2689,208 @@ impl Post {
 
     /// |E| per element [V/m] of the present state (3D result view).
     pub fn elem_field(&self, sim: &mut Sim) -> Vec<f32> {
-        self.with_frame(sim, |fr| fr.emag.iter().map(|v| *v as f32).collect())
+        self.with_frame(sim, |fr, _| fr.emag.iter().map(|v| *v as f32).collect())
+    }
+
+    /// Nodal electric potential V [V] of the present state.
+    pub fn nodal_potential(&self, sim: &mut Sim) -> Vec<f32> {
+        self.with_frame(sim, |fr, _| fr.v.iter().map(|v| *v as f32).collect())
+    }
+
+    /// Element-averaged electric potential V_e [V] of the present state.
+    pub fn elem_potential(&self, sim: &mut Sim) -> Vec<f32> {
+        self.with_frame(sim, |fr, _| fr.v_elem.iter().map(|v| *v as f32).collect())
+    }
+
+    /// Per-element electric field vector [Ex, Ey, Ez] [V/m] of the present state.
+    pub fn elem_e_vec(&self, sim: &mut Sim) -> Vec<[f32; 3]> {
+        self.with_frame(sim, |fr, _| fr.evec.iter().map(|e| [e[0] as f32, e[1] as f32, e[2] as f32]).collect())
+    }
+
+    /// Per-element conduction current density vector J = σ E [A/m²] of the present state.
+    pub fn elem_j_vec(&self, sim: &mut Sim) -> Vec<[f32; 3]> {
+        self.with_frame(sim, |fr, _| fr.jvec.iter().map(|j| [j[0] as f32, j[1] as f32, j[2] as f32]).collect())
+    }
+
+    /// Per-element volumetric Joule power density q_J = σ |E|² [W/m³] of the present state.
+    pub fn elem_joule_density(&self, sim: &mut Sim) -> Vec<f32> {
+        self.with_frame(sim, |fr, _| fr.q_joule.iter().map(|q| *q as f32).collect())
+    }
+
+    /// Samples the dielectrophoresis field gradient $\nabla|\mathbf{E}|^2$ [V²/m³] onto a regular
+    /// `(dims[0] × dims[1] × dims[2])` cell-centered grid spanning `[lo, lo + size]`, returning a
+    /// structure-of-arrays `Vec<f32>` of length `3 * nx * ny * nz` (`[gx..., gy..., gz...]`, with
+    /// `gz = 0` when `!dim3`) only when the electrostatic potential signature differs from `prev_sig`.
+    ///
+    /// Computes volume-weighted nodal $\mathbf{E}_a$ and $s_a = |\mathbf{E}_a|^2$, evaluates
+    /// $\nabla s|_e = \sum_{a=0}^3 s_{t_e[a]} \nabla N_a$ on each linear tetrahedron, and samples
+    /// each voxel center from its containing tetrahedron (falling back to the nearest centroid).
+    pub fn sample_dep_grad_e2_grid_if_changed(
+        &self,
+        sim: &mut Sim,
+        lo: [f64; 3],
+        size: [f64; 3],
+        dims: [usize; 3],
+        dim3: bool,
+        prev_sig: Option<u64>,
+    ) -> Option<(u64, Vec<f32>)> {
+        let [nx, ny, nz] = dims;
+        let ne = self.core.tets.len();
+        if nx == 0 || ny == 0 || nz == 0 || ne == 0 || self.core.n == 0 {
+            return None;
+        }
+        self.with_frame(sim, |fr, _| {
+            // FNV-1a 64-bit signature over f32-quantized nodal potentials (ignores sub-1e-7 noise)
+            let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+            for &v in &fr.v {
+                let q = if v == 0.0 || !v.is_finite() { 0u32 } else { (v as f32).to_bits() };
+                sig ^= q as u64;
+                sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            if prev_sig == Some(sig) {
+                return None;
+            }
+
+            // Volume-weighted nodal E recovery -> nodal |E|^2
+            let nn = self.core.n;
+            let mut e_acc = vec![[0.0_f64; 3]; nn];
+            let mut v_acc = vec![0.0_f64; nn];
+            for (ei, t) in self.core.tets.iter().enumerate() {
+                let vol = self.core.vol[ei];
+                let ev = fr.evec[ei];
+                for &nd in t {
+                    let ni = nd as usize;
+                    e_acc[ni][0] += vol * ev[0];
+                    e_acc[ni][1] += vol * ev[1];
+                    e_acc[ni][2] += vol * ev[2];
+                    v_acc[ni] += vol;
+                }
+            }
+            let mut e2_node = vec![0.0_f64; nn];
+            for ni in 0..nn {
+                if v_acc[ni] > 0.0 {
+                    let inv = 1.0 / v_acc[ni];
+                    let ex = e_acc[ni][0] * inv;
+                    let ey = e_acc[ni][1] * inv;
+                    let ez = e_acc[ni][2] * inv;
+                    e2_node[ni] = ex * ex + ey * ey + ez * ez;
+                }
+            }
+
+            // Per-tet gradient of |E|^2, AABBs, and centroids
+            let mut grad_e2 = Vec::with_capacity(ne);
+            let mut bb_lo = Vec::with_capacity(ne);
+            let mut bb_hi = Vec::with_capacity(ne);
+            let mut cen = Vec::with_capacity(ne);
+            for (ei, t) in self.core.tets.iter().enumerate() {
+                let g = &self.core.grad[ei];
+                let mut ge = [0.0_f64; 3];
+                let mut blo = [f64::INFINITY; 3];
+                let mut bhi = [f64::NEG_INFINITY; 3];
+                let mut c = [0.0_f64; 3];
+                for a in 0..4 {
+                    let ni = t[a] as usize;
+                    let s = e2_node[ni];
+                    let p = self.nodes[ni];
+                    for d in 0..3 {
+                        ge[d] += s * g[a][d];
+                        blo[d] = blo[d].min(p[d]);
+                        bhi[d] = bhi[d].max(p[d]);
+                        c[d] += 0.25 * p[d];
+                    }
+                }
+                for d in 0..3 {
+                    if !ge[d].is_finite() {
+                        ge[d] = 0.0;
+                    }
+                }
+                grad_e2.push(ge);
+                bb_lo.push(blo);
+                bb_hi.push(bhi);
+                cen.push(c);
+            }
+
+            let n_cells = nx * ny * nz;
+            let mut out = vec![0.0_f32; 3 * n_cells];
+            let dx = size[0] / nx as f64;
+            let dy = size[1] / ny as f64;
+            let dz = size[2] / nz as f64;
+            let eps_b = 1e-6;
+
+            for k in 0..nz {
+                let pz = lo[2] + (k as f64 + 0.5) * dz;
+                for j in 0..ny {
+                    let py = lo[1] + (j as f64 + 0.5) * dy;
+                    for i in 0..nx {
+                        let px = lo[0] + (i as f64 + 0.5) * dx;
+                        let pt = [px, py, pz];
+                        let mut hit: Option<usize> = None;
+                        let mut best_ei = 0usize;
+                        let mut best_d2 = f64::INFINITY;
+                        for ei in 0..ne {
+                            let blo = bb_lo[ei];
+                            let bhi = bb_hi[ei];
+                            if px >= blo[0] - 1e-9
+                                && px <= bhi[0] + 1e-9
+                                && py >= blo[1] - 1e-9
+                                && py <= bhi[1] + 1e-9
+                                && pz >= blo[2] - 1e-9
+                                && pz <= bhi[2] + 1e-9
+                            {
+                                let p0 = self.nodes[self.core.tets[ei][0] as usize];
+                                let dp = sub3(pt, p0);
+                                let g = &self.core.grad[ei];
+                                let n1 = dot3(g[1], dp);
+                                let n2 = dot3(g[2], dp);
+                                let n3 = dot3(g[3], dp);
+                                let n0 = 1.0 - n1 - n2 - n3;
+                                if n0 >= -eps_b && n1 >= -eps_b && n2 >= -eps_b && n3 >= -eps_b {
+                                    hit = Some(ei);
+                                    break;
+                                }
+                            }
+                            let c = cen[ei];
+                            let d2 = (px - c[0]).powi(2) + (py - c[1]).powi(2) + (pz - c[2]).powi(2);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_ei = ei;
+                            }
+                        }
+                        let ge = grad_e2[hit.unwrap_or(best_ei)];
+                        let idx = (k * ny + j) * nx + i;
+                        out[idx] = ge[0] as f32;
+                        out[n_cells + idx] = ge[1] as f32;
+                        out[2 * n_cells + idx] = if dim3 { ge[2] as f32 } else { 0.0 };
+                    }
+                }
+            }
+            Some((sig, out))
+        })
+    }
+
+    /// Full field snapshot (nodal/elemental potential, E vector, and in conducting regions J vector
+    /// and volumetric Joule power density) of the present Chrono state.
+    pub fn field_snapshot(&self, sim: &mut Sim) -> ElectroFieldSnapshot {
+        let conducts = self.mode != Mode::Electrostatic;
+        self.with_frame(sim, |fr, _| ElectroFieldSnapshot {
+            t: fr.t,
+            nodal_potential: fr.v.iter().map(|v| *v as f32).collect(),
+            elem_potential: fr.v_elem.iter().map(|v| *v as f32).collect(),
+            elem_e: fr.evec.iter().map(|e| [e[0] as f32, e[1] as f32, e[2] as f32]).collect(),
+            elem_e_mag: fr.emag.iter().map(|v| *v as f32).collect(),
+            elem_j: if conducts {
+                fr.jvec.iter().map(|j| [j[0] as f32, j[1] as f32, j[2] as f32]).collect()
+            } else {
+                Vec::new()
+            },
+            elem_joule_density: if conducts {
+                fr.q_joule.iter().map(|q| *q as f32).collect()
+            } else {
+                Vec::new()
+            },
+            total_joule_power: fr.joule,
+            stored_energy: fr.energy,
+        })
     }
 
     /// Circuit port of the part, if any electrode is wired to a circuit pin.
@@ -1682,6 +2958,9 @@ impl Post {
         if self.transient {
             let x = self.static_field(0.0, v)?;
             sim.nodes_set_field(self.first, &x)?;
+            if self.electro_force {
+                self.init_mech(sim)?;
+            }
         }
         Ok(())
     }
@@ -1689,6 +2968,519 @@ impl Post {
     /// Function ids of the wired electrodes and their component ids: set to the circuit node voltage every step.
     pub fn wired_functions(&self) -> Vec<(u32, i32)> {
         self.electrodes.iter().filter(|e| e.wired).map(|e| (e.comp, e.fid)).collect()
+    }
+
+    /// True when two-way Maxwell electrostatic surface pressure / ALE mesh morphing is enabled.
+    pub fn has_mech_coupling(&self) -> bool {
+        self.electro_force
+    }
+
+    /// Attaches a rigid body, FE node set, or FE node from an electrode's `mech` interface so
+    /// Maxwell surface forces drive the structure and live structural motion morphs the dielectric mesh.
+    pub fn attach_mech(
+        &self,
+        sim: &mut Sim,
+        elec_comp_id: u32,
+        frame: Option<crate::chrono::FrameRef>,
+        set: Option<Arc<NodeSet>>,
+    ) -> Result<bool, String> {
+        if !self.electro_force {
+            return Ok(false);
+        }
+        let Some(k) = self.electrodes.iter().position(|e| e.comp == elec_comp_id) else {
+            return Ok(false);
+        };
+        let target = if let Some(s) = set.filter(|s| !s.nodes.is_empty() && !s.scalar) {
+            let l_char = {
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for p in &self.nodes {
+                    for d in 0..3 {
+                        lo[d] = lo[d].min(p[d]);
+                        hi[d] = hi[d].max(p[d]);
+                    }
+                }
+                ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2))
+                    .sqrt()
+                    .max(1e-6)
+            };
+            let eps2 = (1e-6 * l_char).powi(2);
+            let mut node_map = Vec::with_capacity(self.electrodes[k].nodes.len());
+            for &ni in &self.electrodes[k].nodes {
+                let mp = self.nodes[ni as usize];
+                let mut d2s: Vec<(usize, f64)> = s
+                    .pos
+                    .iter()
+                    .enumerate()
+                    .map(|(j, sp)| {
+                        let d2 = (mp[0] - sp[0]).powi(2) + (mp[1] - sp[1]).powi(2) + (mp[2] - sp[2]).powi(2);
+                        (j, d2)
+                    })
+                    .collect();
+                d2s.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let d_min = d2s[0].1.sqrt();
+                if d_min <= 1e-4 * l_char {
+                    let tol2 = (1.05 * d_min + 1e-9 * l_char).powi(2);
+                    let cols: Vec<usize> = d2s.iter().take_while(|(_, d2)| *d2 <= tol2).map(|(j, _)| *j).collect();
+                    let w = 1.0 / (cols.len().max(1) as f64);
+                    node_map.push((ni, cols.into_iter().map(|j| (j, w)).collect()));
+                } else {
+                    let m = d2s.len().min(4);
+                    let mut chosen: Vec<(usize, f64)> = d2s[..m].iter().map(|&(j, d2)| (j, 1.0 / (d2 + eps2))).collect();
+                    let sw: f64 = chosen.iter().map(|(_, w)| *w).sum();
+                    for (_, w) in &mut chosen {
+                        *w /= sw.max(1e-30);
+                    }
+                    node_map.push((ni, chosen));
+                }
+            }
+            let mut q0 = vec![[1.0, 0.0, 0.0, 0.0]; s.nodes.len()];
+            if s.mp.is_none() && s.rot {
+                let st_nodes = sim.nodes_state(&s.nodes);
+                for (j, row) in st_nodes.iter().enumerate() {
+                    q0[j] = [row[6], row[7], row[8], row[9]];
+                }
+            }
+            Some(MechTarget::FeSet { set: s, node_map, q0 })
+        } else {
+            match frame {
+                Some(crate::chrono::FrameRef::Body(bid)) => {
+                    let b = sim.body_get(bid);
+                    let pos0 = [b[0], b[1], b[2]];
+                    let q0 = [b[3], b[4], b[5], b[6]];
+                    let mut fns = [-1i32; 6];
+                    for d in 0..6 {
+                        let fid = sim.function(0, &[0.0])?;
+                        let mut e = [0.0; 3];
+                        e[d % 3] = 1.0;
+                        sim.body_load(bid, d >= 3, pos0, e, false, fid)?;
+                        fns[d] = fid;
+                    }
+                    Some(MechTarget::Body { bid, pos0, q0, fns })
+                }
+                Some(crate::chrono::FrameRef::Node(nid)) => {
+                    let n = sim.node_get(nid);
+                    Some(MechTarget::Node { nid, pos0: [n[0], n[1], n[2]] })
+                }
+                Some(crate::chrono::FrameRef::Ground) => Some(MechTarget::Ground),
+                None => None,
+            }
+        };
+        if let Some(t) = target {
+            let movable = !matches!(t, MechTarget::Ground);
+            let mut st = self.state.lock().unwrap();
+            if let Some(dg) = st.dyn_geom.as_deref_mut() {
+                dg.mech_targets[k] = Some(t);
+                if movable {
+                    // Prefer the first movable coupled electrode for part-level force channels
+                    let already_movable = dg
+                        .mech_targets
+                        .get(dg.active_elec)
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|m| !matches!(m, MechTarget::Ground));
+                    if !already_movable || k < dg.active_elec {
+                        dg.active_elec = k;
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Initializes $t = 0$ electrostatic forces and frame on attached mechanical targets.
+    pub fn init_mech(&self, sim: &mut Sim) -> Result<(), String> {
+        if !self.electro_force {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap();
+        let _ = self.solve_mech_step(&mut st, sim, 0.0, true, true)?;
+        Ok(())
+    }
+
+    /// Pre-Chrono transient step: morphs to current geometry $\mathbf{x}(t_0)$, evaluates
+    /// Maxwell surface forces at $V(t_1)$, and pushes loads into Chrono before `chrono_step_with`.
+    pub fn sync_mech_pre(&self, sim: &mut Sim, t: f64) -> Result<(), String> {
+        if !self.electro_force {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap();
+        let _ = self.solve_mech_step(&mut st, sim, t, false, false)?;
+        Ok(())
+    }
+
+    /// Post-Chrono transient step: reads deformed structural positions $\mathbf{x}(t_1)$, morphs
+    /// the dielectric mesh via harmonic ALE smoothing, re-solves $K_\varepsilon(\mathbf{x}_1)V = f$,
+    /// writes $V(t_1)$ to Chrono, updates live capacitance $C(\mathbf{x}_1)$, and commits frame.
+    pub fn sync_mech_post(&self, sim: &mut Sim, t: f64) -> Result<(), String> {
+        if !self.electro_force {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap();
+        let _ = self.solve_mech_step(&mut st, sim, t, true, true)?;
+        Ok(())
+    }
+
+    /// Static Picard step: syncs ALE dielectric geometry from Chrono, solves $K_\varepsilon V = f$,
+    /// writes $V$ and Maxwell forces back to Chrono, and returns maximum nodal displacement change.
+    pub fn sync_mech_static(&self, sim: &mut Sim, t: f64) -> Result<f64, String> {
+        if !self.electro_force {
+            return Ok(0.0);
+        }
+        let mut st = self.state.lock().unwrap();
+        self.solve_mech_step(&mut st, sim, t, true, true)
+    }
+
+    fn solve_mech_step(
+        &self,
+        st: &mut State,
+        sim: &mut Sim,
+        t: f64,
+        write_field: bool,
+        commit_frame: bool,
+    ) -> Result<f64, String> {
+        let Some(mut dg) = st.dyn_geom.take() else {
+            return Ok(0.0);
+        };
+        let res = (|| -> Result<f64, String> {
+            let nn = dg.nodes0.len();
+            let ne_el = self.electrodes.len();
+            let fixed_elec: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
+            let mut u_presc = vec![[0.0; 3]; nn];
+            let mut max_presc = 0.0_f64;
+            let mut fe_cur_positions: Vec<Option<Vec<[f64; 3]>>> = vec![None; ne_el];
+            let mut ref_pts: Vec<Option<[f64; 3]>> = vec![None; ne_el];
+
+            for (k, tgt) in dg.mech_targets.iter().enumerate() {
+                match tgt {
+                    Some(MechTarget::Body { bid, pos0, q0, .. }) => {
+                        ref_pts[k] = Some(*pos0);
+                        let b = sim.body_get(*bid);
+                        let cur_p = [b[0], b[1], b[2]];
+                        let dr = quat_to_mat3(quat_mul([b[3], b[4], b[5], b[6]], quat_conj(*q0)));
+                        let dpos = sub3(cur_p, *pos0);
+                        for &ni in &self.electrodes[k].nodes {
+                            let i = ni as usize;
+                            let r0 = sub3(dg.nodes0[i], *pos0);
+                            let rr = mat3_mul_vec(dr, r0);
+                            let u = [dpos[0] + rr[0] - r0[0], dpos[1] + rr[1] - r0[1], dpos[2] + rr[2] - r0[2]];
+                            u_presc[i] = u;
+                            max_presc = max_presc.max(u[0].abs()).max(u[1].abs()).max(u[2].abs());
+                        }
+                    }
+                    Some(MechTarget::FeSet { set, node_map, q0 }) => {
+                        let ns = set.nodes.len();
+                        let mut cur_s = vec![[0.0; 3]; ns];
+                        let mut quats = vec![[1.0, 0.0, 0.0, 0.0]; ns];
+                        if let Some(mp_id) = set.mp {
+                            let raw = sim.mp_nodes(mp_id);
+                            for (j, &nid) in set.nodes.iter().enumerate() {
+                                let idx = nid as usize;
+                                cur_s[j] = if 4 * idx + 3 < raw.len() {
+                                    [raw[4 * idx], raw[4 * idx + 1], raw[4 * idx + 2]]
+                                } else {
+                                    set.pos[j]
+                                };
+                            }
+                        } else {
+                            let sns = sim.nodes_state(&set.nodes);
+                            for (j, row) in sns.iter().enumerate() {
+                                cur_s[j] = [row[0], row[1], row[2]];
+                                if set.rot {
+                                    quats[j] = [row[6], row[7], row[8], row[9]];
+                                } else if j < q0.len() {
+                                    quats[j] = q0[j];
+                                }
+                            }
+                        }
+                        let drs: Vec<[[f64; 3]; 3]> = if set.rot {
+                            quats.iter().zip(q0).map(|(&qc, &q)| quat_to_mat3(quat_mul(qc, quat_conj(q)))).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        for (ni, weights) in node_map {
+                            let i = *ni as usize;
+                            let mut u = [0.0; 3];
+                            for &(j, w) in weights {
+                                let uj = sub3(cur_s[j], set.pos[j]);
+                                if set.rot {
+                                    let lever = sub3(dg.nodes0[i], set.pos[j]);
+                                    let rotated = mat3_mul_vec(drs[j], lever);
+                                    for d in 0..3 {
+                                        u[d] += w * (uj[d] + rotated[d] - lever[d]);
+                                    }
+                                } else {
+                                    for d in 0..3 {
+                                        u[d] += w * uj[d];
+                                    }
+                                }
+                            }
+                            u_presc[i] = u;
+                            max_presc = max_presc.max(u[0].abs()).max(u[1].abs()).max(u[2].abs());
+                        }
+                        fe_cur_positions[k] = Some(cur_s);
+                    }
+                    Some(MechTarget::Node { nid, pos0 }) => {
+                        let s = sim.node_get(*nid);
+                        let u = sub3([s[0], s[1], s[2]], *pos0);
+                        for &ni in &self.electrodes[k].nodes {
+                            let i = ni as usize;
+                            u_presc[i] = u;
+                        }
+                        max_presc = max_presc.max(u[0].abs()).max(u[1].abs()).max(u[2].abs());
+                    }
+                    Some(MechTarget::Ground) | None => {}
+                }
+            }
+
+            // Morph dielectric mesh via harmonic Laplace smoothing with invariant anti-inversion guard
+            if max_presc > 1e-14 || dg.morphed {
+                let mut u_full = dg.last_u.clone();
+                for i in 0..nn {
+                    if fixed_elec[i] {
+                        u_full[i] = u_presc[i];
+                    }
+                }
+                let zero = vec![0.0; nn];
+                let mut comp = vec![0.0; nn];
+                for d in 0..3 {
+                    for i in 0..nn {
+                        comp[i] = u_full[i][d];
+                    }
+                    dg.core.solve(&dg.k_lap, &fixed_elec, &zero, &mut comp)?;
+                    for i in 0..nn {
+                        u_full[i][d] = comp[i];
+                    }
+                }
+                let cand_pos = |alpha: f64| -> Vec<[f64; 3]> {
+                    (0..nn)
+                        .map(|i| {
+                            [
+                                dg.nodes0[i][0] + alpha * u_full[i][0],
+                                dg.nodes0[i][1] + alpha * u_full[i][1],
+                                dg.nodes0[i][2] + alpha * u_full[i][2],
+                            ]
+                        })
+                        .collect()
+                };
+                let valid_alpha = |pts: &[[f64; 3]]| -> bool {
+                    for (ei, tet) in dg.core.tets.iter().enumerate() {
+                        let d0 = dg.base_det[ei];
+                        let p0 = pts[tet[0] as usize];
+                        let a = [
+                            sub3(pts[tet[1] as usize], p0),
+                            sub3(pts[tet[2] as usize], p0),
+                            sub3(pts[tet[3] as usize], p0),
+                        ];
+                        let det = dot3(a[0], cross3(a[1], a[2]));
+                        if d0 > 0.0 && det < 0.02 * d0 {
+                            return false;
+                        }
+                        if d0 < 0.0 && det > 0.02 * d0 {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                let mut new_nodes = cand_pos(1.0);
+                if !valid_alpha(&new_nodes) {
+                    dg.clamped_noted = true;
+                    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                    for _ in 0..24 {
+                        let mid = 0.5 * (lo + hi);
+                        if valid_alpha(&cand_pos(mid)) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    new_nodes = cand_pos(lo);
+                    for ui in &mut u_full {
+                        ui[0] *= lo;
+                        ui[1] *= lo;
+                        ui[2] *= lo;
+                    }
+                }
+                let mut diff = 0.0_f64;
+                for i in 0..nn {
+                    for d in 0..3 {
+                        diff = diff.max((new_nodes[i][d] - dg.nodes_cur[i][d]).abs());
+                    }
+                }
+                if diff > 1e-13 {
+                    dg.core.update_coords(&new_nodes)?;
+                    dg.nodes_cur = new_nodes;
+                    dg.k_eps = dg.core.matrix(&self.eps);
+                    if self.mode != Mode::Electrostatic {
+                        st.k_sig_cur = dg.core.matrix(&st.sigma_cur);
+                    }
+                    if ne_el <= MAX_PORTS {
+                        let (mut cm, _, _) =
+                            Self::unit_solves_core(&dg.core, &self.owner, ne_el, &fixed_elec, &dg.k_eps, &[dg.k_eps.as_slice()])?;
+                        dg.cap = cm.remove(0);
+                        if let Mode::Uniform { tau } = self.mode {
+                            dg.cond = dg.cap.iter().map(|r| r.iter().map(|c| c / tau).collect()).collect();
+                        }
+                    }
+                    dg.last_u = u_full;
+                    dg.morphed = max_presc > 1e-14;
+                    dg.geom_dirty = true;
+                    st.frame = None;
+                }
+            }
+
+            // Re-solve electric potential on morphed mesh
+            let mut wired_vals = vec![0.0; ne_el];
+            if self.electrodes.iter().any(|e| e.wired) {
+                let sim_v = sim.nodes_field(self.first, dg.core.n);
+                for (k, el) in self.electrodes.iter().enumerate() {
+                    if el.wired && let Some(&n0) = el.nodes.first() {
+                        wired_vals[k] = sim_v.get(n0 as usize).copied().unwrap_or(0.0);
+                    }
+                }
+            }
+            let pot = |k: usize| {
+                if self.electrodes[k].wired { wired_vals[k] } else { self.electrodes[k].v.eval(t) }
+            };
+            let mut v: Vec<f64> = self.owner.iter().map(|o| o.map(pot).unwrap_or(0.0)).collect();
+            let f_rhs = self.free_charge_core(&dg.core, t);
+            dg.core.solve(&dg.k_eps, &fixed_elec, &f_rhs, &mut v)?;
+            if write_field {
+                sim.nodes_set_field(self.first, &v)?;
+            }
+
+            // Compute Maxwell electrostatic surface tractions & push loads to Chrono
+            let evec = dg.core.field(&v);
+            let (forces, torques, nodal_f) =
+                self.compute_maxwell_tractions(&dg.core, &dg.nodes_cur, &evec, Some(&ref_pts));
+            dg.elec_forces = forces.clone();
+
+            let mut fe_forces: HashMap<i32, [f64; 3]> = HashMap::new();
+            let add_f = |map: &mut HashMap<i32, [f64; 3]>, nid: i32, vec: [f64; 3]| {
+                let e = map.entry(nid).or_insert([0.0; 3]);
+                e[0] += vec[0];
+                e[1] += vec[1];
+                e[2] += vec[2];
+            };
+            for (k, tgt) in dg.mech_targets.iter().enumerate() {
+                match tgt {
+                    Some(MechTarget::Body { fns, .. }) => {
+                        for d in 0..3 {
+                            sim.function_set_const(fns[d], forces[k][d]);
+                            sim.function_set_const(fns[3 + d], torques[k][d]);
+                        }
+                    }
+                    Some(MechTarget::FeSet { set, node_map, .. }) => {
+                        let cur_s = fe_cur_positions[k].as_deref().unwrap_or(&set.pos);
+                        let ns = set.nodes.len();
+                        let mut out_f = vec![[0.0; 3]; ns];
+                        let mut local_idx = HashMap::with_capacity(self.electrodes[k].nodes.len());
+                        for (li, &ni) in self.electrodes[k].nodes.iter().enumerate() {
+                            local_idx.insert(ni, li);
+                        }
+                        for (ni, weights) in node_map {
+                            if let Some(&li) = local_idx.get(ni) {
+                                let fv = nodal_f[k][li];
+                                for &(j, w) in weights {
+                                    for d in 0..3 {
+                                        out_f[j][d] += w * fv[d];
+                                    }
+                                }
+                            }
+                        }
+                        // Conservative force + moment match against exact surface resultant on `cur_s`
+                        if ns > 0 {
+                            let inv_n = 1.0 / (ns as f64);
+                            let mut xc = [0.0; 3];
+                            for p in cur_s {
+                                xc[0] += p[0] * inv_n;
+                                xc[1] += p[1] * inv_n;
+                                xc[2] += p[2] * inv_n;
+                            }
+                            let mut f_src = [0.0; 3];
+                            let mut m_src = [0.0; 3];
+                            for (li, &ni) in self.electrodes[k].nodes.iter().enumerate() {
+                                let fv = nodal_f[k][li];
+                                let r = sub3(dg.nodes_cur[ni as usize], xc);
+                                let m = cross3(r, fv);
+                                for d in 0..3 {
+                                    f_src[d] += fv[d];
+                                    m_src[d] += m[d];
+                                }
+                            }
+                            let mut f_map = [0.0; 3];
+                            let mut m_map = [0.0; 3];
+                            for (j, fv) in out_f.iter().enumerate() {
+                                let m = cross3(sub3(cur_s[j], xc), *fv);
+                                for d in 0..3 {
+                                    f_map[d] += fv[d];
+                                    m_map[d] += m[d];
+                                }
+                            }
+                            let df = sub3(f_src, f_map);
+                            let dm = sub3(m_src, m_map);
+                            let df_node = [df[0] * inv_n, df[1] * inv_n, df[2] * inv_n];
+                            let mut r2_sum = 0.0;
+                            for p in cur_s {
+                                let r = sub3(*p, xc);
+                                r2_sum += dot3(r, r);
+                            }
+                            for (j, fv) in out_f.iter_mut().enumerate() {
+                                let mut tot = [fv[0] + df_node[0], fv[1] + df_node[1], fv[2] + df_node[2]];
+                                if r2_sum > 1e-24 {
+                                    let c_rot = cross3(dm, sub3(cur_s[j], xc));
+                                    let inv_r2 = 1.0 / r2_sum;
+                                    for d in 0..3 {
+                                        tot[d] += c_rot[d] * inv_r2;
+                                    }
+                                }
+                                *fv = tot;
+                                add_f(&mut fe_forces, set.nodes[j], tot);
+                            }
+                        }
+                    }
+                    Some(MechTarget::Node { nid, .. }) => {
+                        add_f(&mut fe_forces, *nid, forces[k]);
+                    }
+                    Some(MechTarget::Ground) | None => {}
+                }
+            }
+            if !fe_forces.is_empty() {
+                let mut entries: Vec<(i32, [f64; 3])> = fe_forces.into_iter().collect();
+                entries.sort_by_key(|&(id, _)| id);
+                let ids: Vec<i32> = entries.iter().map(|&(id, _)| id).collect();
+                let fs: Vec<[f64; 3]> = entries.iter().map(|&(_, f)| f).collect();
+                sim.nodes_ext_force(&ids, &fs)?;
+            }
+
+            if commit_frame {
+                let (fr, qt) = self.compute_with(
+                    &dg.core,
+                    &dg.k_eps,
+                    &dg.nodes_cur,
+                    t,
+                    v,
+                    &st.prev,
+                    &st.sigma_cur,
+                    &st.k_sig_cur,
+                );
+                st.prev = Some((t, qt));
+                st.frame = Some(fr);
+                st.sigma_dirty = false;
+                dg.geom_dirty = false;
+            }
+
+            let mut step_du = 0.0_f64;
+            for i in 0..nn {
+                for d in 0..3 {
+                    step_du = step_du.max((dg.nodes_cur[i][d] - dg.last_static_nodes[i][d]).abs());
+                }
+            }
+            dg.last_static_nodes.clone_from(&dg.nodes_cur);
+            Ok(step_du)
+        })();
+        st.dyn_geom = Some(dg);
+        res
     }
 }
 

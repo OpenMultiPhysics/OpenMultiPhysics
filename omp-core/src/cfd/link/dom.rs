@@ -1,14 +1,14 @@
 use super::coupling_math::{
-    DomainAsyncEligibility, actuator_annulus_loads, correlation_heat_injection, effective_batch_max_for,
-    enclosed_fluid_rigid_wrench, gas_inlet_boundary_state, gas_inlet_flow_and_enthalpy,
-    heat_pending_after_thermal_step, ibm_marker_force_si, ibm_marker_pressure_pa, impulse_scale_factor,
-    inlet_sensible_state, inlet_step_injection, lattice_load_scales, remap_gas_species, resolved_heat_robin_bc,
-    resolved_wall_ramp, rotor_load_split, scale_lattice_wrench,
+    DomainAsyncEligibility, FlowStatsAccum, actuator_annulus_loads, compute_vort_and_nu_2d, compute_vort_and_nu_3d,
+    correlation_heat_injection, effective_batch_max_for, enclosed_fluid_rigid_wrench, gas_inlet_boundary_state,
+    gas_inlet_flow_and_enthalpy, heat_pending_after_thermal_step, ibm_marker_force_si, ibm_marker_pressure_pa,
+    impulse_scale_factor, inlet_sensible_state, inlet_step_injection, lattice_load_scales, remap_gas_species,
+    resolved_heat_robin_bc, resolved_wall_ramp, rotor_load_split, scale_lattice_wrench, stabilize_follow_wall_wrench,
 };
 use super::helpers::{fmt, nusselt, nusselt_natural, perp, ring_dirs, startup_ramp, yaw};
 use super::{
     ActuatorGeomCache, Dom, DomSaved, HeatMode, LATTICE_SOUND_SPEED, ObjSaved, Src, T_CMD, T_STEP, VolVelGrid,
-    compute_and_apply_cloud_drag,
+    compute_and_apply_cloud_drag, rigid_body_local_wrench,
 };
 use crate::cfd::fsi::Anchor;
 use crate::cfd::geom::{V3, add, cross, dot, norm, qaxis, qmul, qrot, scale, sub, unit};
@@ -65,12 +65,15 @@ impl Dom {
                     rotor: o.rotor.as_ref().map(|r| (r.angle, r.omega)),
                 })
                 .collect(),
-            fs_metrics: (self.fs_mass, self.fs_vol, self.fs_iface),
+            fs_metrics: (self.fs_mass, self.fs_vol, self.fs_iface, self.fs_iface_area),
+            t_fluid_range: (self.t_fluid_min, self.t_fluid_max),
+            total_mass: self.total_mass,
             part_sets: self.part_sets.clone(),
             frozen_active: self.frozen_active,
             auto_frozen: self.auto_frozen,
             auto_freeze_streak: self.auto_freeze_streak,
             auto_freeze_prev: self.auto_freeze_prev.clone(),
+            follow_wall_app: (self.follow_has_app, self.follow_f_app, self.follow_tq_app),
         });
         Ok(())
     }
@@ -83,17 +86,26 @@ impl Dom {
         self.batch_dt_acc = 0.0;
         self.batch_steps_skipped = 0;
         self.last_rotor_omega.clear();
+        if let Some(ml) = &mut self.mhd_live {
+            ml.sent_once = false;
+        }
+        for dl in &mut self.dep_lives {
+            dl.last_sig = None;
+        }
         if let Some(s) = self.saved.as_ref() {
             self.steps = s.steps;
             self.viz.frames.truncate(s.frames);
             self.last_ff = s.last_ff;
             self.last_gf = s.last_gf;
-            (self.fs_mass, self.fs_vol, self.fs_iface) = s.fs_metrics;
+            (self.fs_mass, self.fs_vol, self.fs_iface, self.fs_iface_area) = s.fs_metrics;
+            (self.t_fluid_min, self.t_fluid_max) = s.t_fluid_range;
+            self.total_mass = s.total_mass;
             self.part_sets.clone_from(&s.part_sets);
             self.frozen_active = s.frozen_active;
             self.auto_frozen = s.auto_frozen;
             self.auto_freeze_streak = s.auto_freeze_streak;
             self.auto_freeze_prev.clone_from(&s.auto_freeze_prev);
+            (self.follow_has_app, self.follow_f_app, self.follow_tq_app) = s.follow_wall_app;
             for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
                 p.p_mean = *m;
             }
@@ -188,6 +200,8 @@ impl Dom {
             && self.follow.is_none()
             && !self.part_sets.iter().any(|p| p.coupled)
             && !self.clouds.iter().any(|c| c.two_way)
+            && self.mhd_live.is_none()
+            && self.dep_lives.is_empty()
     }
 
     /// Whether any coupled object in this domain is currently moving (or flexible / spinning).
@@ -315,8 +329,16 @@ impl Dom {
                     // nodal velocities of the sub-iteration's guess)
                     let mut st = sim.nodes_state(&fx.nodes);
                     if let Some(g) = o.guess.as_ref() {
-                        for (s, v) in st.iter_mut().zip(g) {
-                            s[3..6].copy_from_slice(v);
+                        let n_nd = st.len();
+                        for (k, s) in st.iter_mut().enumerate() {
+                            if let Some(v) = g.get(k) {
+                                s[3..6].copy_from_slice(v);
+                            }
+                            if fx.rot
+                                && let Some(w) = g.get(n_nd + k)
+                            {
+                                s[10..13].copy_from_slice(w);
+                            }
                         }
                     }
                     fx.update(&st);
@@ -595,7 +617,7 @@ impl Dom {
                             o.cap,
                             self.step_dt,
                             o.cpl_dt,
-                            predict_dt.is_some() && self.rt_fast_mode,
+                            predict_dt.is_some(),
                         )
                     }
                     (Some(_), None) => {
@@ -860,10 +882,21 @@ impl Dom {
     /// delivered into its reservoir over this study step, or its own flow), and the correlation heat that left the thermal
     /// node of every body in the last thermal step into the fluid cells next to it. Amounts of a step without LBM steps
     /// wait for the next one, so the lattice gets exactly what the networks give.
+    /// Pushes local opening back-pressure (`p_amb + p_gauge`) to every wired `cfd_inlet.liquid` boundary node.
+    pub(super) fn push_liquid_inlet_back_pressures(&self, hyd: &mut crate::hyd::link::HydRt) {
+        for inl in self.inlets.iter().filter(|i| i.liquid) {
+            if let Some(s) = self.sampled.get(inl.sample) {
+                let p_abs = (inl.p_amb + s[0]).max(1.0);
+                hyd.set_liquid_inlet_back_pressure(inl.comp_id, p_abs);
+            }
+        }
+    }
+
     pub(super) fn sources(
         &mut self,
         thermal: Option<&crate::thermal_net::Runtime>,
         mut gas: Option<&mut crate::gas::link::GasRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
         t0: f64,
         dt: f64,
         dt_study: f64,
@@ -877,6 +910,81 @@ impl Dom {
         // equivalent temperatures of the inlet gas [K] (range check of the lattice temperature)
         let mut t_in: Vec<(f64, String)> = vec![];
         for inl in self.inlets.iter_mut() {
+            if inl.liquid {
+                let Some(h) = hyd.as_deref() else {
+                    return Err(format!("{}: liquid hydraulic network runtime missing for liquid-coupled inlet", inl.comp));
+                };
+                let (mdot_raw, _q_vol, t_flow, _rho_hyd, cp_hyd) = h
+                    .liquid_inlet_flow(inl.comp_id)
+                    .ok_or_else(|| format!("{}: its boundary node is not in the liquid network", inl.comp))?;
+                if mdot_raw < -1e-12 && !self.backflow_warned {
+                    self.backflow_warned = true;
+                    self.warnings.push(format!(
+                        "{}: Warning: at t = {} s the hydraulic network drew {} kg/s back out through {} (backflow clipped to zero on the lattice)",
+                        self.comp,
+                        fmt(t0),
+                        fmt(-mdot_raw),
+                        inl.comp
+                    ));
+                }
+                let mdot = mdot_raw.max(0.0);
+                let cp_use = if cp_hyd > 0.0 { cp_hyd } else { cp };
+                let q_sens = if carry_t { mdot * cp_use * (t_flow - t0d) } else { 0.0 };
+                let t_eq = if carry_t && cp > 0.0 { t0d + q_sens / (mdot.max(1e-30) * cp) } else { t_flow };
+                let u_jet = mdot / (self.rho * inl.area.max(1e-12));
+                inl.mdot = mdot;
+                inl.q_sens = q_sens;
+                inl.t_gas = t_flow;
+                inl.t_eq = if mdot > 0.0 { t_eq } else { t0d };
+                inl.u_jet = u_jet;
+                let npts = inl.points.len() / 3;
+                let inj = inlet_step_injection(
+                    inl.pending,
+                    mdot,
+                    q_sens,
+                    dt,
+                    self.dt,
+                    nsteps,
+                    m_unit,
+                    cp,
+                    t0d,
+                    self.t_span,
+                    carry_t,
+                    inl.per_layer,
+                    npts,
+                    inl.momentum,
+                );
+                inl.pending = inj.pending_after;
+                if nsteps == 0 {
+                    continue;
+                }
+                if let Some(t_k) = inj.t_inj_k {
+                    t_in.push((t_k, inl.comp.clone()));
+                }
+                let mut line = format!("SOURCE {} {npts} {:e} 0 {:e}", inl.src, inj.m_lat, inj.t_lat);
+                if let Some(sp) = self.sp.as_ref() {
+                    let y = if inl.y_own.is_empty() { sp.y_amb.clone() } else { inl.y_own.clone() };
+                    for v in &sp.pick(&y) {
+                        line += &format!(" {v:e}");
+                    }
+                    inl.y_now = y;
+                }
+                cmds.push((line, inl.points.clone()));
+                let f = inj.f_jet_per_cell;
+                let mut pay: Vec<f32> = Vec::with_capacity(6 * npts);
+                for p in inl.points.chunks_exact(3) {
+                    pay.extend_from_slice(&[
+                        p[0],
+                        p[1],
+                        p[2],
+                        (f * inl.normal[0]) as f32,
+                        (f * inl.normal[1]) as f32,
+                        (f * inl.normal[2]) as f32,
+                    ]);
+                }
+                cmds.push((format!("VFORCE {} {npts}", 1000 + inl.src), pay));
+                continue;
+            }
             // what enters over this step: mass flow, total enthalpy per kg (absolute, with formation), composition
             let (mdot, h0, y): (f64, f64, Vec<f64>) = match (inl.gas, gas.as_deref_mut(), self.sp.as_ref()) {
                 (true, Some(g), Some(sp)) => {
@@ -894,19 +1002,59 @@ impl Dom {
                         }
                     };
                     let v = &g.net.vols[vi];
-                    // the network may draw gas out of the box through the opening (backflow): the source cells only add gas
+                    let p_cfd = v.p;
+                    let mdot_mean = v.mdot_mean;
+                    let hdot_mean = v.hdot_mean;
+                    // Reverse flow out of a CFD Gas Inlet is closed in the gas network (one-way check
+                    // boundary) because the LBM `SOURCE` operator only adds mass (m >= 0); clipping
+                    // remains as defense-in-depth so mass and enthalpy never appear from nothing.
                     let (md, h, bf) =
-                        gas_inlet_flow_and_enthalpy(v.mdot_mean, v.hdot_mean, || sp.mech.mix(&inl.y_own).h(t0d), dt);
+                        gas_inlet_flow_and_enthalpy(mdot_mean, hdot_mean, || sp.mech.mix(&inl.y_own).h(t0d), dt);
                     inl.backflow += bf;
-                    if v.mdot_mean < -1e-12 && !self.backflow_warned {
+                    if mdot_mean < -1e-12 && !self.backflow_warned {
                         self.backflow_warned = true;
                         self.warnings.push(format!(
-                            "{}: Warning: at t = {} s the gas network draws {} kg/s out of the box through {} (backflow): an inlet only adds gas, so the reverse flow is set to zero (the network's mass and enthalpy of it are not taken from the fluid; the channel 'backflow not taken from the box' of the inlet sums the mass); the pressure behind the inlet must stay above the pressure in the box",
+                            "{}: Warning: at t = {} s the gas network drew {} kg/s out of the box through {} (backflow): reverse flow is set to zero on the lattice",
                             self.comp,
                             fmt(t0),
-                            fmt(-v.mdot_mean),
+                            fmt(-mdot_mean),
                             inl.comp
                         ));
+                    } else if md <= 1e-15 && !self.backflow_warned {
+                        let me = crate::gas::net::NodeRef::Vol(vi);
+                        let mut p_low: Option<f64> = None;
+                        for fl in &g.net.flows {
+                            let peer = if fl.b == Some(me) {
+                                Some(fl.a)
+                            } else if fl.a == me {
+                                fl.b
+                            } else {
+                                None
+                            };
+                            if let Some(nr) = peer {
+                                let p_peer = match nr {
+                                    crate::gas::net::NodeRef::Vol(vj) => g.net.vols[vj].p,
+                                    crate::gas::net::NodeRef::End(pi, e) => {
+                                        let pp = &g.net.pipes[pi];
+                                        pp.prim[if e == 0 { 0 } else { pp.n - 1 }].p
+                                    }
+                                };
+                                if p_peer < p_cfd - 1.0 {
+                                    p_low = Some(p_low.map_or(p_peer, |x| x.min(p_peer)));
+                                }
+                            }
+                        }
+                        if let Some(p_net) = p_low {
+                            self.backflow_warned = true;
+                            self.warnings.push(format!(
+                                "{}: Warning: at t = {} s gas-network pressure ({} Pa) fell below the CFD opening pressure ({} Pa) at {}: reverse flow is blocked (opening closed to backflow so mass and enthalpy stay conserved)",
+                                self.comp,
+                                fmt(t0),
+                                fmt(p_net),
+                                fmt(p_cfd),
+                                inl.comp
+                            ));
+                        }
                     }
                     let y = if md > 0.0 {
                         let y_gas = g.net.inflow_y(vi);
@@ -1012,13 +1160,16 @@ impl Dom {
                 }
             }
         }
-        // back-pressure and temperature of the fluid at the openings for the next gas step
+        // back-pressure and temperature of the fluid at the openings for the next gas/hydraulic step
         if let Some(g) = gas.as_deref_mut() {
-            for inl in &self.inlets {
+            for inl in self.inlets.iter().filter(|i| i.gas) {
                 let (Some(vi), Some(s)) = (inl.vi, self.sampled.get(inl.sample)) else { continue };
                 let (p_abs, tf) = gas_inlet_boundary_state(inl.p_amb, s[0], s[4], t0d, carry_t);
                 g.net.vols[vi].fixed = Some((FnSpec::Const { v: p_abs }, FnSpec::Const { v: tf }));
             }
+        }
+        if let Some(h) = hyd.as_deref_mut() {
+            self.push_liquid_inlet_back_pressures(h);
         }
         for (t, what) in t_in {
             self.t_guard(t, &format!("the gas of {what}"))?;
@@ -1067,6 +1218,130 @@ impl Dom {
                 }
             }
         }
+        // Two-way spray droplets: inject evaporated mass, latent/convective cooling heat (`SOURCE`),
+        // and drag/vapor momentum reaction (`VFORCE`) into occupied fluid cells when `nsteps > 0`.
+        if nsteps > 0 && !self.sprays.is_empty() {
+            let n_step_f = nsteps as f64;
+            let t_step = n_step_f * self.dt;
+            let fs_force = m_unit * dx / (self.dt * self.dt);
+            let dim3 = self.dim3;
+            let y_suffix = if let Some(sp_set) = self.sp.as_ref() {
+                let mut yv = if let Some(k) = sp_set
+                    .names
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case("H2O") || s.eq_ignore_ascii_case("H2O(g)"))
+                {
+                    let mut v = vec![0.0_f64; sp_set.names.len()];
+                    v[k] = 1.0;
+                    v
+                } else {
+                    sp_set.pick(&sp_set.y_amb)
+                };
+                if yv.iter().sum::<f64>() > 1.0 {
+                    yv.fill(0.0);
+                }
+                let mut s = String::new();
+                for v in &yv {
+                    s.push_str(&format!(" {v:e}"));
+                }
+                s
+            } else {
+                String::new()
+            };
+            let y_zero = if let Some(sp_set) = self.sp.as_ref() {
+                " 0".repeat(sp_set.names.len())
+            } else {
+                String::new()
+            };
+            for sp in self.sprays.iter_mut() {
+                if !sp.two_way {
+                    continue;
+                }
+                let buckets = sp.drain_pending_sources();
+                // VFORCE momentum reaction into gas
+                let mut vf_pay: Vec<f32> = Vec::with_capacity(6 * buckets.len());
+                const MAX_CELL_FORCE_LAT: f64 = 0.05;
+                for &((ix, iy, iz), ref b) in &buckets {
+                    let mut f_lat = scale(b.impulse_to_gas, 1.0 / (t_step * fs_force));
+                    if !dim3 {
+                        f_lat[2] = 0.0;
+                    }
+                    let fm = norm(f_lat);
+                    if fm > 0.0 {
+                        if fm > MAX_CELL_FORCE_LAT {
+                            f_lat = scale(f_lat, MAX_CELL_FORCE_LAT / fm);
+                        }
+                        vf_pay.extend_from_slice(&[
+                            ix as f32 + 0.5,
+                            iy as f32 + 0.5,
+                            if dim3 { iz as f32 + 0.5 } else { 0.5 },
+                            f_lat[0] as f32,
+                            f_lat[1] as f32,
+                            f_lat[2] as f32,
+                        ]);
+                    }
+                }
+                let vf_n = vf_pay.len() / 6;
+                cmds.push((format!("VFORCE {} {vf_n}", sp.vforce_id), vf_pay));
+
+                // Evaporated mass & heat SOURCE slots (per occupied cell; zero-clear stale slots)
+                const MAX_SPRAY_SLOTS: usize = 512;
+                let active: Vec<((usize, usize, usize), crate::cfd::post::SpraySourceBucket)> = buckets
+                    .into_iter()
+                    .filter(|(_, b)| b.evap_mass > 0.0 || (carry_t && b.heat_to_gas != 0.0))
+                    .collect();
+                let mut merged: Vec<(V3, f64, f64, f64)> = Vec::new();
+                if active.len() <= MAX_SPRAY_SLOTS {
+                    for ((ix, iy, iz), b) in active {
+                        let pt = [ix as f32 + 0.5, iy as f32 + 0.5, if dim3 { iz as f32 + 0.5 } else { 0.5 }];
+                        let _ = pt;
+                        merged.push((
+                            [ix as f64 + 0.5, iy as f64 + 0.5, if dim3 { iz as f64 + 0.5 } else { 0.5 }],
+                            b.evap_mass,
+                            b.evap_t_mass,
+                            b.heat_to_gas,
+                        ));
+                    }
+                } else {
+                    // Fold excess cells deterministically while conserving total mass & heat
+                    let mut acc: std::collections::BTreeMap<(usize, usize, usize), crate::cfd::post::SpraySourceBucket> =
+                        std::collections::BTreeMap::new();
+                    for (idx, (_, b)) in active.into_iter().enumerate() {
+                        let bin = (idx % 8, (idx / 8) % 8, (idx / 64) % 8);
+                        let e = acc.entry(bin).or_default();
+                        e.evap_mass += b.evap_mass;
+                        e.evap_t_mass += b.evap_t_mass;
+                        e.heat_to_gas += b.heat_to_gas;
+                    }
+                    let sx = (self.n[0] as f64) / 8.0;
+                    let sy = (self.n[1] as f64) / 8.0;
+                    let sz = if dim3 { (self.n[2] as f64) / 8.0 } else { 1.0 };
+                    for ((bx, by, bz), b) in acc {
+                        merged.push((
+                            [(bx as f64 + 0.5) * sx, (by as f64 + 0.5) * sy, if dim3 { (bz as f64 + 0.5) * sz } else { 0.5 }],
+                            b.evap_mass,
+                            b.evap_t_mass,
+                            b.heat_to_gas,
+                        ));
+                    }
+                }
+                let new_slots = merged.len();
+                for (slot, (pt, m_kg, t_m, q_j)) in merged.into_iter().enumerate() {
+                    let id = sp.src_base + slot as i64;
+                    let m_lat = (m_kg / (n_step_f * m_unit)).max(0.0);
+                    let t_vap = if m_kg > 0.0 { t_m / m_kg } else { t0d };
+                    let t_lat = if m_kg > 0.0 && carry_t { 1.0 + (t_vap - t0d) / self.t_span } else { 1.0 };
+                    let h_lat = if carry_t { q_j / (n_step_f * e_unit) } else { 0.0 };
+                    let line = format!("SOURCE {id} 1 {m_lat:e} {h_lat:e} {t_lat:e}{y_suffix}");
+                    cmds.push((line, vec![pt[0] as f32, pt[1] as f32, pt[2] as f32]));
+                }
+                for slot in new_slots..sp.prev_src_slots {
+                    let id = sp.src_base + slot as i64;
+                    cmds.push((format!("SOURCE {id} 0 0 0 1{y_zero}"), vec![]));
+                }
+                sp.prev_src_slots = new_slots;
+            }
+        }
         for (l, pay) in cmds {
             let pay_opt = if pay.is_empty() && !l.starts_with("SOURCE") && !l.starts_with("VFORCE") {
                 None
@@ -1108,6 +1383,9 @@ impl Dom {
             || (self.t_end > 0.0 && t0 + dt >= self.t_end - 1e-12 * self.t_end.abs().max(1.0))
             || self.fsi_iter > 1
             || self.free_surface
+            || self.wall_force
+            || self.mhd_live.is_some()
+            || !self.dep_lives.is_empty()
             || !self.inlets.is_empty()
             || !self.fwh.is_empty()
             || !self.sprays.is_empty()
@@ -1210,6 +1488,9 @@ impl Dom {
         sim: &mut Sim,
         mut thermal: Option<&mut crate::thermal_net::Runtime>,
         gas: Option<&mut crate::gas::link::GasRt>,
+        hyd: Option<&mut crate::hyd::link::HydRt>,
+        mag: Option<&crate::mag::link::MagRuntime>,
+        electro: &[Arc<crate::fe::electro::Post>],
         t0: f64,
         dt: f64,
         field: bool,
@@ -1268,12 +1549,12 @@ impl Dom {
         self.step_dt = dt_exch;
         let _ = self.place_inner(sim, thermal.as_deref(), t0, None, self.vol.is_some() && field).map_err(ctx)?;
         self.record_rotor_omegas();
-        // a box that follows an accelerating body is not an inertial frame: the fluid gets the fictitious force −ρ·a
+        // a box that follows an accelerating body is not an inertial frame: the fluid gets baseline gravity plus −ρ·a
         if self.gforce
             && let Some((b, _)) = self.follow
         {
             let s = sim.body_get(b);
-            let mut gf = scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx);
+            let mut gf = add(self.f_vol_base, scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx));
             if !self.dim3 {
                 gf[2] = 0.0;
             }
@@ -1303,7 +1584,63 @@ impl Dom {
                 fmt(t0),
             ));
         }
-        self.sources(thermal.as_deref(), gas, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
+        self.sources(thermal.as_deref(), gas, hyd, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
+        let mhd_cmd = if let (Some(ml), Some(mag_rt)) = (&mut self.mhd_live, mag) {
+            let mut b_sum = [0.0; 3];
+            let mut cnt = 0usize;
+            for &pt in &ml.sample_pts {
+                if let Some(b) = mag_rt.sample_b_at(ml.mag_comp_id, pt) {
+                    b_sum = add(b_sum, b);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let b_avg = scale(b_sum, 1.0 / cnt as f64);
+                if !ml.sent_once || norm(sub(b_avg, ml.last_b)) > 1e-7 {
+                    let bz = b_avg[2];
+                    ml.last_b = b_avg;
+                    ml.sent_once = true;
+                    Some(format!(
+                        "MHD {:e} {:e} {:e} {:e} Ex={:e} Ey={:e} Ez={:e} wc={:e}",
+                        b_avg[0], b_avg[1], bz, ml.sigma_lat, ml.e_lat[0], ml.e_lat[1], ml.e_lat[2], ml.wall_c
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cmd) = mhd_cmd {
+            self.queue_cmd(&cmd, None, T_CMD).map_err(ctx)?;
+        }
+        let mut dep_cmds: Vec<(String, Vec<f32>)> = Vec::new();
+        for dl in &mut self.dep_lives {
+            if let Some(post) = electro.iter().find(|p| p.comp_id == dl.electro_comp_id)
+                && let Some((sig, grid_soa)) = post.sample_dep_grad_e2_grid_if_changed(
+                    sim,
+                    dl.lo,
+                    dl.size,
+                    dl.dims,
+                    dl.dim3,
+                    dl.last_sig,
+                )
+            {
+                dep_cmds.push((
+                    format!(
+                        "DEP_FIELD {} {:e} grid {} {} {}",
+                        dl.part_id, dl.alpha_lat, dl.dims[0], dl.dims[1], dl.dims[2]
+                    ),
+                    grid_soa,
+                ));
+                dl.last_sig = Some(sig);
+            }
+        }
+        for (cmd, grid_soa) in dep_cmds {
+            self.queue_cmd(&cmd, Some(&grid_soa), T_CMD).map_err(ctx)?;
+        }
         // Auto-unfreeze: if an inlet/boundary changed or a body started moving while
         // auto-frozen, immediately issue `FROZEN_FLOW 0` to resume full momentum LBM.
         let inlet_changed = self.auto_freeze_prev.as_ref().is_some_and(|(_, _, _, prev_mdot)| {
@@ -1354,7 +1691,13 @@ impl Dom {
             return Ok(None);
         }
         let revox_eff = self.effective_revox();
-        let step_cmd = format!("STEP {nsteps} {revox_eff} {}", field as i32);
+        let part_stats_only =
+            !field && self.has_pstats && !self.part_sets.is_empty() && self.v_frame == [0.0; 3];
+        let step_cmd = if part_stats_only {
+            format!("STEP {nsteps} {revox_eff} 0 part=stats")
+        } else {
+            format!("STEP {nsteps} {revox_eff} {}", field as i32)
+        };
         if external_permit {
             self.helper.send_async_with_external_permit(&step_cmd).map_err(ctx)?;
         } else {
@@ -1454,15 +1797,30 @@ impl Dom {
         sim: &mut Sim,
         mut thermal: Option<&mut crate::thermal_net::Runtime>,
         gas: Option<&mut crate::gas::link::GasRt>,
+        mut hyd: Option<&mut crate::hyd::link::HydRt>,
+        mag: Option<&crate::mag::link::MagRuntime>,
+        electro: &[Arc<crate::fe::electro::Post>],
         t0: f64,
         dt: f64,
         field: bool,
         g: V3,
     ) -> Result<(), String> {
-        if let Some((nsteps, u_world, t0_exch, dt_exch, dt_study)) =
-            self.begin_sync_step(sim, thermal.as_deref_mut(), gas, t0, dt, field, false)?
-        {
+        if let Some((nsteps, u_world, t0_exch, dt_exch, dt_study)) = self.begin_sync_step(
+            sim,
+            thermal.as_deref_mut(),
+            gas,
+            hyd.as_deref_mut(),
+            mag,
+            electro,
+            t0,
+            dt,
+            field,
+            false,
+        )? {
             self.finish_sync_step(sim, thermal, t0_exch, dt_exch, dt_study, nsteps, field, u_world, g)?;
+            if let Some(h) = hyd {
+                self.push_liquid_inlet_back_pressures(h);
+            }
         }
         Ok(())
     }
@@ -1478,6 +1836,12 @@ impl Dom {
             has_reactions: self.react.is_some(),
             has_inlets: !self.inlets.is_empty(),
             has_gas_inlets: self.inlets.iter().any(|i| i.gas),
+            has_live_coupling: self.inlets.iter().any(|i| i.liquid)
+                || self.mhd_live.is_some()
+                || !self.dep_lives.is_empty()
+                || self.wall_force
+                || self.sprays.iter().any(|s| s.two_way),
+            has_two_way_particles: self.clouds.iter().any(|c| c.two_way),
             has_flex: self.objs.iter().any(|o| o.flex.is_some()),
             has_ext_thermal: self.objs.iter().any(|o| o.heat_ext.is_some()),
             max_applied_r0,
@@ -1530,7 +1894,7 @@ impl Dom {
             && let Some((b, _)) = self.follow
         {
             let s = sim.body_get(b);
-            let mut gf = scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx);
+            let mut gf = add(self.f_vol_base, scale([s[13], s[14], s[15]], -self.dt * self.dt / self.dx));
             if !self.dim3 {
                 gf[2] = 0.0;
             }
@@ -1563,7 +1927,7 @@ impl Dom {
         }
         // Deposit prescribed-inlet and correlation heat (`QWALL` / `SOURCE`) for unwired bodies
         // (and 1-step ZOH external-thermal correlation bodies when `thermal` is supplied in RT mode).
-        self.sources(thermal, None, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
+        self.sources(thermal, None, None, t0_exch, dt_exch, dt, nsteps).map_err(ctx)?;
         let inlet_changed = self.auto_freeze_prev.as_ref().is_some_and(|(_, _, _, prev_mdot)| {
             self.inlets.iter().enumerate().any(|(i, inl)| {
                 inl.momentum
@@ -1662,7 +2026,7 @@ impl Dom {
             r.all("TRANGE").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
         let bad_fs =
             r.all("FS").iter().any(|f| f.iter().any(|x| x.parse::<f64>().map(|v| !v.is_finite()).unwrap_or(false)));
-        if bad("F") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange || bad_fs {
+        if bad("F") || bad("FWALL") || bad("IBMT") || bad("IBMP") || bad("P") || bad_trange || bad_fs {
             return Err(ctx(format!(
                 "the lattice diverged at t = {} s (non-finite loads or probe values): use more cells, a smaller lattice velocity, a smaller Run Setup step or the strong coupling ('Coupling iterations' > 1 on the domain) for light bodies",
                 fmt(t0 + dt)
@@ -1691,6 +2055,8 @@ impl Dom {
             self.fs_vol = vol_lat * (m_unit / self.rho);
             self.fs_mass = mass_lat * m_unit;
             self.fs_iface = area_lat;
+            self.fs_iface_area = area_lat * if self.dim3 { dx * dx } else { dx * self.span };
+            self.total_mass = self.fs_mass;
         }
         let us = dx / dtl;
         let ps = rho * us * us / 3.0;
@@ -1755,6 +2121,36 @@ impl Dom {
             }
         }
         // forces
+        if self.wall_force
+            && let Some(wf) = r.first("FWALL")
+        {
+            let v: Vec<f64> = wf.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
+            if v.len() >= 6 {
+                let (fw, tw) = scale_lattice_wrench([v[0], v[1], v[2], v[3], v[4], v[5]], fs, ts, 1.0, self.dim3);
+                let m_fluid = if self.free_surface { self.fs_mass } else { self.total_mass };
+                let (f_stab, t_stab) = stabilize_follow_wall_wrench(
+                    fw,
+                    tw,
+                    &mut self.follow_has_app,
+                    &mut self.follow_f_app,
+                    &mut self.follow_tq_app,
+                    m_fluid,
+                    self.follow_mass,
+                );
+                self.follow_f = f_stab;
+                self.follow_tq = t_stab;
+                if let (Some((b, _)), Some(fns)) = (self.follow, self.follow_loads) {
+                    let sb = sim.body_get(b);
+                    let pb = [sb[0], sb[1], sb[2]];
+                    let qb = [sb[3], sb[4], sb[5], sb[6]];
+                    let (fl, tl) = rigid_body_local_wrench(f_stab, t_stab, self.center, [0.0; 3], [0.0; 3], pb, qb);
+                    for k in 0..3 {
+                        sim.function_set_const(fns[k], fl[k]);
+                        sim.function_set_const(fns[3 + k], tl[k]);
+                    }
+                }
+            }
+        }
         let mut fmap: HashMap<u8, [f64; 7]> = HashMap::new();
         for f in r.all("F") {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
@@ -1917,35 +2313,82 @@ impl Dom {
                 if let Some(v) = ibmt.get(&o.id) {
                     (o.f, o.tq) = scale_lattice_wrench(*v, fs, ts, k_mom, self.dim3);
                 }
-                if let Some(mf) = ibmf.get(&o.id)
-                    && mf.len() == 5 * ib.m.len()
-                {
-                    // marker forces come in the frame of the upload (material directions): turned on by half the
-                    // study step, the mean orientation of the structure during the coming Chrono step
-                    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                    for k in 0..ib.m.len() {
-                        ib.force[k] = ibm_marker_force_si(
-                            [mf[5 * k] as f64, mf[5 * k + 1] as f64, mf[5 * k + 2] as f64],
-                            fs,
-                            k_mom,
-                            o.w,
-                            dt,
-                            self.dim3,
-                        );
-                        // surface pressure from the probes off the surface (shells: + side minus − side)
-                        ib.press_m[k] = ibm_marker_pressure_pa(
-                            mf[5 * k + 3] as f64,
-                            mf[5 * k + 4] as f64,
-                            ib.m.normal[k],
-                            ib.mode & 2 != 0,
-                            ps,
-                        );
-                        if ib.press_m[k].is_finite() {
-                            lo = lo.min(ib.press_m[k]);
-                            hi = hi.max(ib.press_m[k]);
+                if let Some(mf) = ibmf.get(&o.id) {
+                    let stride = if !ib.m.is_empty() && mf.len() == 7 * ib.m.len() {
+                        7
+                    } else if mf.len() == 5 * ib.m.len() {
+                        5
+                    } else {
+                        0
+                    };
+                    if stride > 0 {
+                        // marker forces come in the frame of the upload (material directions): turned on by half the
+                        // study step, the mean orientation of the structure during the coming Chrono step
+                        let nu_lat = self.nu * dtl / (dx * dx);
+                        let tau_scale = rho * us * us;
+                        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                        let (mut yp_lo, mut yp_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                        let (mut tau_area_sum, mut area_sum) = (0.0_f64, 0.0_f64);
+                        let mut f_fric_sum = [0.0_f64; 3];
+                        for k in 0..ib.m.len() {
+                            let b = stride * k;
+                            ib.force[k] = ibm_marker_force_si(
+                                [mf[b] as f64, mf[b + 1] as f64, mf[b + 2] as f64],
+                                fs,
+                                k_mom,
+                                o.w,
+                                dt,
+                                self.dim3,
+                            );
+                            // surface pressure from the probes off the surface (shells: + side minus − side)
+                            ib.press_m[k] = ibm_marker_pressure_pa(
+                                mf[b + 3] as f64,
+                                mf[b + 4] as f64,
+                                ib.m.normal[k],
+                                ib.mode & 2 != 0,
+                                ps,
+                            );
+                            if ib.press_m[k].is_finite() {
+                                lo = lo.min(ib.press_m[k]);
+                                hi = hi.max(ib.press_m[k]);
+                            }
+                            let n_local = ib.m.normal[k];
+                            if norm(n_local) > 0.5 {
+                                let n_up = match (&ib.m.at[k], &o.flex) {
+                                    (a, Some(fx)) => fx.marker_normal(a, n_local, self.dim3),
+                                    _ => qrot(o.q, n_local),
+                                };
+                                let mut n_mid = super::rotv(scale(o.w, 0.5 * dt), n_up);
+                                if !self.dim3 {
+                                    n_mid[2] = 0.0;
+                                }
+                                let n_hat = unit(n_mid);
+                                let fk = ib.force[k];
+                                let fn_mag = dot(fk, n_hat);
+                                let ft = sub(fk, scale(n_hat, fn_mag));
+                                f_fric_sum = add(f_fric_sum, ft);
+                                if stride >= 7 {
+                                    let u_tau_lat = mf[b + 5] as f64;
+                                    let tau_w_lat = mf[b + 6] as f64;
+                                    if u_tau_lat.is_finite() && tau_w_lat.is_finite() {
+                                        let yp = if nu_lat > 1e-30 { 0.5 * u_tau_lat / nu_lat } else { 0.0 };
+                                        yp_lo = yp_lo.min(yp);
+                                        yp_hi = yp_hi.max(yp);
+                                        let ak = ib.m.area[k];
+                                        if ak > 0.0 {
+                                            tau_area_sum += tau_w_lat * tau_scale * ak;
+                                            area_sum += ak;
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        ib.p_range = if lo <= hi { (lo, hi) } else { (0.0, 0.0) };
+                        ib.y_plus_min = if yp_lo <= yp_hi { yp_lo } else { 0.0 };
+                        ib.y_plus_max = if yp_lo <= yp_hi { yp_hi } else { 0.0 };
+                        ib.mean_wall_shear = if area_sum > 1e-30 { tau_area_sum / area_sum } else { 0.0 };
+                        ib.friction_drag = dot(f_fric_sum, flow_dir);
                     }
-                    ib.p_range = if lo <= hi { (lo, hi) } else { (0.0, 0.0) };
                 }
                 // the markers also accelerate the fluid enclosed by a closed surface with the body: its momentum change
                 // belongs to the load of the structure (Kempe & Fröhlich 2012). The change since the end of the
@@ -2020,6 +2463,10 @@ impl Dom {
             }
             o.drag = dot(o.f, flow_dir);
             o.lift = dot(o.f, lift_dir);
+            if let Some(ib) = o.ibm.as_mut() {
+                // Exact decomposition: pressure_drag + friction_drag == o.drag
+                ib.pressure_drag = o.drag - ib.friction_drag;
+            }
             // loads on Chrono
             if let Some(r) = o.rotor.as_mut() {
                 if is_async && let Src::Body(b) = o.src {
@@ -2318,6 +2765,8 @@ impl Dom {
             {
                 let t_min = self.t0 + (tlo - 1.0) * self.t_span;
                 let t_max = self.t0 + (thi - 1.0) * self.t_span;
+                self.t_fluid_min = t_min;
+                self.t_fluid_max = t_max;
                 self.t_guard(t_max, "the peak fluid temperature").map_err(ctx)?;
                 self.t_guard(t_min, "the minimum fluid temperature").map_err(ctx)?;
             }
@@ -2339,7 +2788,7 @@ impl Dom {
             f.update(&self.sampled, t0 + dt).map_err(ctx)?;
         }
         for sp in self.sprays.iter_mut() {
-            sp.update(&self.sampled, has_t, dt).map_err(ctx)?;
+            sp.update(&self.sampled, has_t, dx, self.n, dt).map_err(ctx)?;
         }
         // If a coarse 3D VOLUME payload arrived in this reply and particle clouds are attached,
         // cache its world-frame velocity grid before updating clouds so spatial velocity gradients
@@ -2386,6 +2835,11 @@ impl Dom {
                 for (k, &pi) in cl.s_idx.iter().enumerate() {
                     let base = cl.s0 + stride * k;
                     if let Some(&samp) = self.sampled.get(base) {
+                        // Under VOF free-surface (`free_surface`), probes in dry `FS_GAS` cells encode
+                        // `tc = 0.0` (`samp[4] = t0 - t_span`): zero liquid drag, buoyancy, and VFORCE there.
+                        if self.free_surface && samp[4] < self.t0 - 0.5 * self.t_span {
+                            continue;
+                        }
                         let u0 = [samp[1], samp[2], samp[3]];
                         cl.u_fluid[pi] = Some(u0);
                         cl.rho_fluid[pi] = rho;
@@ -2420,6 +2874,36 @@ impl Dom {
         // particles: convert lattice coords -> world [m] and lattice velocity -> [m/s]
         let mut part_frames: Vec<PartFrame> = Vec::new();
         if !self.part_sets.is_empty() {
+            // Exact GPU-reduced scalar metrics across all `0..np` particles (independent of frame stride).
+            let mut pstats_map: HashMap<u16, (u64, [f64; 3], [f64; 3], f64, f64, f64)> = HashMap::new();
+            for fields in r.all("PSTATS") {
+                if fields.len() < 12 {
+                    continue;
+                }
+                let Ok(id) = fields[0].parse::<u16>() else { continue };
+                let Ok(cnt) = fields[1].parse::<u64>() else { continue };
+                let parse_f = |k: usize| fields[k].parse::<f64>().unwrap_or(f64::NAN);
+                let sp = [parse_f(2), parse_f(3), parse_f(4)];
+                let sv = [parse_f(5), parse_f(6), parse_f(7)];
+                let s_spd = parse_f(8);
+                let m_spd = parse_f(9);
+                let s_v2 = parse_f(10);
+                let nf = fields[11].parse::<u8>().unwrap_or(1);
+                if nf != 0
+                    || !sp.iter().all(|v| v.is_finite())
+                    || !sv.iter().all(|v| v.is_finite())
+                    || !s_spd.is_finite()
+                    || !m_spd.is_finite()
+                    || !s_v2.is_finite()
+                {
+                    return Err(ctx(format!(
+                        "the particles diverged at t = {} s (non-finite position or velocity)",
+                        fmt(t0 + dt)
+                    )));
+                }
+                pstats_map.insert(id, (cnt, sp, sv, s_spd, m_spd, s_v2));
+            }
+
             let mut pmap: HashMap<u16, (usize, usize, Vec<f32>)> = HashMap::new();
             for (fields, bytes) in &r.part {
                 let Some(id) = fields.first().and_then(|s| s.parse::<u16>().ok()) else { continue };
@@ -2434,8 +2918,92 @@ impl Dom {
                 }
                 pmap.insert(id, (n_out, stride, vals));
             }
+            let moving_frame = self.v_frame != [0.0; 3];
             for ps_set in self.part_sets.iter_mut() {
-                if let Some((n_out, stride, vals)) = pmap.get(&ps_set.id) {
+                let pstats = pstats_map.get(&ps_set.id);
+                let pdata = pmap.get(&ps_set.id);
+                if let Some(&(cnt_u64, sp_lat, sv_lat, sum_spd_lat, max_spd_lat, sum_v2_lat)) = pstats {
+                    let cnt = cnt_u64 as f64;
+                    ps_set.active_count = cnt;
+                    if cnt_u64 == 0 {
+                        ps_set.mean_pos = [0.0; 3];
+                        ps_set.mean_vel = [0.0; 3];
+                        ps_set.mean_speed = 0.0;
+                        ps_set.max_speed = 0.0;
+                        ps_set.kinetic_energy = 0.0;
+                        if field {
+                            part_frames.push(PartFrame {
+                                set_id: ps_set.id,
+                                pos: vec![],
+                                vel: vec![],
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        let inv = 1.0 / cnt;
+                        let vf = self.v_frame;
+                        ps_set.mean_pos = [
+                            self.lo[0] + sp_lat[0] * inv * dx,
+                            self.lo[1] + sp_lat[1] * inv * dx,
+                            self.lo[2] + sp_lat[2] * inv * dx,
+                        ];
+                        ps_set.mean_vel = [
+                            sv_lat[0] * inv * us + vf[0],
+                            sv_lat[1] * inv * us + vf[1],
+                            sv_lat[2] * inv * us + vf[2],
+                        ];
+                        let sum_v2_w = us * us * sum_v2_lat
+                            + 2.0 * us * (vf[0] * sv_lat[0] + vf[1] * sv_lat[1] + vf[2] * sv_lat[2])
+                            + cnt * (vf[0] * vf[0] + vf[1] * vf[1] + vf[2] * vf[2]);
+                        ps_set.kinetic_energy = 0.5 * ps_set.m_p * sum_v2_w.max(0.0);
+                        if !moving_frame {
+                            ps_set.mean_speed = sum_spd_lat * inv * us;
+                            ps_set.max_speed = max_spd_lat * us;
+                        }
+                        if field || moving_frame {
+                            if let Some((n_out, _stride, vals)) = pdata {
+                                let count_in = (*n_out).min(vals.len() / 6);
+                                let mut f_pos = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                                let mut f_vel = if field { Vec::with_capacity(count_in) } else { Vec::new() };
+                                let (mut sum_spd, mut max_spd) = (0.0, 0.0_f64);
+                                for k in 0..count_in {
+                                    let b = 6 * k;
+                                    let pw = [
+                                        self.lo[0] + vals[b] as f64 * dx,
+                                        self.lo[1] + vals[b + 1] as f64 * dx,
+                                        self.lo[2] + vals[b + 2] as f64 * dx,
+                                    ];
+                                    let vw = [
+                                        vals[b + 3] as f64 * us + vf[0],
+                                        vals[b + 4] as f64 * us + vf[1],
+                                        vals[b + 5] as f64 * us + vf[2],
+                                    ];
+                                    if moving_frame {
+                                        let spd = (vw[0] * vw[0] + vw[1] * vw[1] + vw[2] * vw[2]).sqrt();
+                                        sum_spd += spd;
+                                        max_spd = max_spd.max(spd);
+                                    }
+                                    if field {
+                                        f_pos.push([pw[0] as f32, pw[1] as f32, pw[2] as f32]);
+                                        f_vel.push([vw[0] as f32, vw[1] as f32, vw[2] as f32]);
+                                    }
+                                }
+                                if moving_frame && count_in > 0 {
+                                    ps_set.mean_speed = sum_spd / (count_in as f64);
+                                    ps_set.max_speed = max_spd;
+                                }
+                                if field {
+                                    part_frames.push(PartFrame {
+                                        set_id: ps_set.id,
+                                        pos: f_pos,
+                                        vel: f_vel,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((n_out, stride, vals)) = pdata {
                     let count_in = (*n_out).min(vals.len() / 6);
                     ps_set.active_count = (count_in * *stride) as f64;
                     if count_in == 0 {
@@ -2531,71 +3099,215 @@ impl Dom {
                 if self.free_surface && v.len() >= 7 * np {
                     frame_extra.push(ExtraPlane { v: plane(6).to_vec() });
                 }
+                let ua_vec: Vec<f32> = plane(0).iter().map(|x| x * usf + vf[ha] as f32).collect();
+                let ub_vec: Vec<f32> = plane(1).iter().map(|x| x * usf + vf[va] as f32).collect();
+                let un_vec: Vec<f32> =
+                    if self.dim3 { plane(2).iter().map(|x| x * usf + vf[n_] as f32).collect() } else { vec![] };
+                let temp_vec: Vec<f32> = if self.has_t() {
+                    plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect()
+                } else {
+                    vec![]
+                };
+                let solid_vec: Vec<u8> = plane(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+                if self.passive && !temp_vec.is_empty() {
+                    let (mut tlo, mut thi) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for (&tv, &sv) in temp_vec.iter().zip(solid_vec.iter()) {
+                        if sv <= 127 && tv.is_finite() {
+                            tlo = tlo.min(tv as f64);
+                            thi = thi.max(tv as f64);
+                        }
+                    }
+                    if tlo <= thi {
+                        self.t_fluid_min = tlo;
+                        self.t_fluid_max = thi;
+                    }
+                }
+                if !self.free_surface && !self.dim3 {
+                    let dv = (self.n[0] as f64 * dx) * (self.n[1] as f64 * dx) * self.span / (np as f64);
+                    let mut m_sum = 0.0_f64;
+                    for (&rho_lat, &sol_f) in plane(3).iter().zip(plane(5).iter()) {
+                        let fluid_frac = (1.0 - sol_f.clamp(0.0, 1.0)) as f64;
+                        if rho_lat.is_finite() && fluid_frac > 0.0 {
+                            m_sum += fluid_frac * (rho_lat as f64) * self.rho * dv;
+                        }
+                    }
+                    self.total_mass = m_sum;
+                }
+                if self.record_stats || self.record_vorticity {
+                    let da = (self.n[ha] as f64 * dx) / (w as f64).max(1.0);
+                    let db = (self.n[va] as f64 * dx) / (h as f64).max(1.0);
+                    let les_delta = if self.dim3 { dx } else { 0.0 };
+                    let (vort_2d, nu_2d, max_v2d, max_nu2d) = compute_vort_and_nu_2d(
+                        &ua_vec,
+                        &ub_vec,
+                        &solid_vec,
+                        w,
+                        h,
+                        da,
+                        db,
+                        self.nu,
+                        les_delta,
+                        self.rheo_cy,
+                        self.rheo_params,
+                    );
+                    if self.record_stats {
+                        let acc = self.stats_plane.get_or_insert_with(FlowStatsAccum::default);
+                        let (u_mean_2d, u_rms_2d, mean_rms_2d) = acc.update(&ua_vec, &ub_vec, &un_vec, &solid_vec);
+                        self.mean_u_rms = mean_rms_2d;
+                        self.max_nu_eff = max_nu2d;
+                        frame_extra.push(ExtraPlane { v: u_mean_2d });
+                        frame_extra.push(ExtraPlane { v: u_rms_2d });
+                        frame_extra.push(ExtraPlane { v: nu_2d });
+                    }
+                    if self.record_vorticity {
+                        self.max_vort = max_v2d;
+                        frame_extra.push(ExtraPlane { v: vort_2d });
+                    }
+                }
+                let has_t_dom = self.has_t();
+                let mut vol_mass_update: Option<f64> = None;
+                let mut vol_stats_update: Option<(f64, f64)> = None;
+                let mut vol_vort_update: Option<f64> = None;
+                let vol_opt = self.vol.and_then(|vn| {
+                    let dims = r.first("VOLUME")?;
+                    let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
+                    let nv = vn[0] * vn[1] * vn[2];
+                    let b = r.more.first()?;
+                    let v = helper::f32s(b);
+                    if got != vn || v.len() < 6 * nv {
+                        return None;
+                    }
+                    let ch = |k: usize| &v[k * nv..(k + 1) * nv];
+                    let bs = [
+                        (self.n[0] as f64 * dx) / vn[0] as f64,
+                        (self.n[1] as f64 * dx) / vn[1] as f64,
+                        (self.n[2] as f64 * dx) / vn[2] as f64,
+                    ];
+                    if !self.free_surface {
+                        let dv = bs[0] * bs[1] * bs[2];
+                        let mut m_sum = 0.0_f64;
+                        for (&rho_lat, &sol_f) in ch(3).iter().zip(ch(5).iter()) {
+                            let fluid_frac = (1.0 - sol_f.clamp(0.0, 1.0)) as f64;
+                            if rho_lat.is_finite() && fluid_frac > 0.0 {
+                                m_sum += fluid_frac * (rho_lat as f64) * self.rho * dv;
+                            }
+                        }
+                        vol_mass_update = Some(m_sum);
+                    }
+                    let qfield_map = |src: &[f32], f: &dyn Fn(f32) -> f32| -> QField {
+                        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for &raw in src {
+                            let x = f(raw);
+                            if x.is_finite() {
+                                lo = lo.min(x);
+                                hi = hi.max(x);
+                            }
+                        }
+                        if !lo.is_finite() {
+                            (lo, hi) = (0.0, 0.0);
+                        }
+                        let span = hi - lo;
+                        let mut q = Vec::with_capacity(src.len());
+                        for &raw in src {
+                            let x = f(raw);
+                            let vq = if span > 0.0 && x.is_finite() {
+                                (((x - lo) / span) * 65535.0).round().clamp(0.0, 65535.0) as u16
+                            } else {
+                                0
+                            };
+                            q.push(vq);
+                        }
+                        QField { lo, hi, q }
+                    };
+                    let vel = |k: usize| {
+                        let vfk = vf[k] as f32;
+                        qfield_map(ch(k), &|x| x * usf + vfk)
+                    };
+                    let solid_vol: Vec<u8> = ch(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+                    let mut vol_extra: Vec<QField> = match self
+                        .sp
+                        .as_ref()
+                        .filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv)
+                    {
+                        Some(s) => {
+                            let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
+                            s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
+                        }
+                        None => vec![],
+                    };
+                    if self.free_surface && v.len() >= 7 * nv {
+                        vol_extra.push(QField::new(ch(6)));
+                    }
+                    if self.record_stats || self.record_vorticity {
+                        let ux_v: Vec<f32> = ch(0).iter().map(|x| x * usf + vf[0] as f32).collect();
+                        let uy_v: Vec<f32> = ch(1).iter().map(|x| x * usf + vf[1] as f32).collect();
+                        let uz_v: Vec<f32> = ch(2).iter().map(|x| x * usf + vf[2] as f32).collect();
+                        let (vort_3d, nu_3d, max_v3d, max_nu3d) = compute_vort_and_nu_3d(
+                            &ux_v,
+                            &uy_v,
+                            &uz_v,
+                            &solid_vol,
+                            vn,
+                            bs,
+                            self.nu,
+                            dx,
+                            self.rheo_cy,
+                            self.rheo_params,
+                        );
+                        if self.record_stats {
+                            let acc = self.stats_vol.get_or_insert_with(FlowStatsAccum::default);
+                            let (u_mean_3d, u_rms_3d, mean_rms_3d) = acc.update(&ux_v, &uy_v, &uz_v, &solid_vol);
+                            vol_stats_update = Some((mean_rms_3d, max_nu3d));
+                            vol_extra.push(QField::new(&u_mean_3d));
+                            vol_extra.push(QField::new(&u_rms_3d));
+                            vol_extra.push(QField::new(&nu_3d));
+                        }
+                        if self.record_vorticity {
+                            vol_vort_update = Some(max_v3d);
+                            vol_extra.push(QField::new(&vort_3d));
+                        }
+                    }
+                    Some(Box::new(VolFrame {
+                        n: vn,
+                        ux: vel(0),
+                        uy: vel(1),
+                        uz: vel(2),
+                        p: qfield_map(ch(3), &|x| ((x as f64 - 1.0) * ps) as f32),
+                        temp: if has_t_dom {
+                            let t0_s = self.t0;
+                            let t_span = self.t_span;
+                            qfield_map(ch(4), &|x| (t0_s + (x as f64 - 1.0) * t_span) as f32)
+                        } else {
+                            QField::default()
+                        },
+                        solid: solid_vol,
+                        // species, VOF fill-fraction, and optional statistics/vorticity volumes follow the six flow volumes
+                        extra: vol_extra,
+                    }))
+                });
+                if let Some(m_vol) = vol_mass_update {
+                    self.total_mass = m_vol;
+                }
+                if let Some((rms_v, nu_v)) = vol_stats_update {
+                    self.mean_u_rms = rms_v;
+                    self.max_nu_eff = nu_v;
+                }
+                if let Some(vort_v) = vol_vort_update {
+                    self.max_vort = vort_v;
+                }
                 let frame = FieldFrame {
                     t: t0 + dt,
                     w,
                     h,
                     origin: [self.lo[ha], self.lo[va]],
-                    ua: plane(0).iter().map(|x| x * usf + vf[ha] as f32).collect(),
-                    ub: plane(1).iter().map(|x| x * usf + vf[va] as f32).collect(),
-                    un: if self.dim3 { plane(2).iter().map(|x| x * usf + vf[n_] as f32).collect() } else { vec![] },
+                    ua: ua_vec,
+                    ub: ub_vec,
+                    un: un_vec,
                     p: plane(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect(),
-                    temp: if self.has_t() {
-                        plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect()
-                    } else {
-                        vec![]
-                    },
-                    solid: plane(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+                    temp: temp_vec,
+                    solid: solid_vec,
                     lo_n: self.lo[n_],
-                    vol: self.vol.and_then(|vn| {
-                        let dims = r.first("VOLUME")?;
-                        let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
-                        let nv = vn[0] * vn[1] * vn[2];
-                        let b = r.more.first()?;
-                        let v = helper::f32s(b);
-                        if got != vn || v.len() < 6 * nv {
-                            return None;
-                        }
-                        let ch = |k: usize| &v[k * nv..(k + 1) * nv];
-                        let vel =
-                            |k: usize| QField::new(&ch(k).iter().map(|x| x * usf + vf[k] as f32).collect::<Vec<f32>>());
-                        let mut vol_extra: Vec<QField> = match self
-                            .sp
-                            .as_ref()
-                            .filter(|s| !s.names.is_empty() && v.len() >= (6 + s.names.len()) * nv)
-                        {
-                            Some(s) => {
-                                let ys: Vec<&[f32]> = (0..s.names.len()).map(|k| ch(6 + k)).collect();
-                                s.extras(&ys, nv).iter().map(|e| QField::new(e)).collect()
-                            }
-                            None => vec![],
-                        };
-                        if self.free_surface && v.len() >= 7 * nv {
-                            vol_extra.push(QField::new(ch(6)));
-                        }
-                        Some(Box::new(VolFrame {
-                            n: vn,
-                            ux: vel(0),
-                            uy: vel(1),
-                            uz: vel(2),
-                            p: QField::new(
-                                &ch(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect::<Vec<f32>>(),
-                            ),
-                            temp: if self.has_t() {
-                                QField::new(
-                                    &ch(4)
-                                        .iter()
-                                        .map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32)
-                                        .collect::<Vec<f32>>(),
-                                )
-                            } else {
-                                QField::default()
-                            },
-                            solid: ch(5).iter().map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
-                            // species or VOF fill-fraction planes follow the six flow volumes
-                            extra: vol_extra,
-                        }))
-                    }),
+                    vol: vol_opt,
                     extra: frame_extra,
                     particles: part_frames,
                     surf_p: self

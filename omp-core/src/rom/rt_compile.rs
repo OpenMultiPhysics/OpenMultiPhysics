@@ -29,6 +29,7 @@
 //!    strictly passive drive `rom_shaft` when compiled.
 
 use crate::cfd::defs::fluid_props;
+use crate::comp_types::Domain;
 use crate::exec::run_with_budget;
 use crate::fe::{ElemShape, Mesh};
 use crate::geom::ParamEnv;
@@ -133,6 +134,103 @@ pub struct RtCompiledModel {
     pub validations: Vec<DomainValidation>,
     pub estimated_total_speedup: f64,
     pub warnings: Vec<String>,
+}
+
+/// Serializable held-out validation error report produced from [`RtCompiledModel::report`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RtCompileReport {
+    pub compiled_count: usize,
+    pub validations: Vec<DomainValidation>,
+    pub estimated_total_speedup: f64,
+    pub max_rel_error_tolerance: f64,
+    pub all_within_tolerance: bool,
+    pub all_passive: bool,
+    pub warnings: Vec<String>,
+    pub disclaimer: String,
+}
+
+impl RtCompiledModel {
+    /// Builds a structured held-out validation error report including the standard V&V disclaimer.
+    pub fn report(&self, max_rel_error_tolerance: f64) -> RtCompileReport {
+        let all_within_tolerance = self
+            .validations
+            .iter()
+            .all(|v| v.max_rel_error.is_finite() && v.rms_rel_error.is_finite() && v.max_rel_error <= max_rel_error_tolerance);
+        let all_passive = self.validations.iter().all(|v| v.passive);
+        RtCompileReport {
+            compiled_count: self.validations.len(),
+            validations: self.validations.clone(),
+            estimated_total_speedup: self.estimated_total_speedup,
+            max_rel_error_tolerance,
+            all_within_tolerance,
+            all_passive,
+            warnings: self.warnings.clone(),
+            disclaimer: crate::attest::DISCLAIMER.into(),
+        }
+    }
+}
+
+impl RtCompileReport {
+    /// Renders a human-readable CLI summary of held-out validation errors and warnings.
+    pub fn format_text(&self) -> String {
+        let mut s = String::new();
+        if self.validations.is_empty() {
+            s.push_str("Real-time compile: no slow domains compiled.\n");
+        } else {
+            s.push_str(&format!(
+                "Real-time compile: {} domain(s) compiled (estimated speedup {:.1}x, error bound <= {:.2}%)\n",
+                self.compiled_count,
+                self.estimated_total_speedup,
+                self.max_rel_error_tolerance * 100.0
+            ));
+            for v in &self.validations {
+                let bound_tag = if v.max_rel_error <= self.max_rel_error_tolerance {
+                    "meets criterion"
+                } else {
+                    "exceeds bound"
+                };
+                s.push_str(&format!(
+                    "  [{}] {} -> {}: rms_rel_err={:.4} ({:.2}%), max_rel_err={:.4} ({:.2}%) [{}], passive={}, speedup~{:.1}x\n    {}\n",
+                    v.domain,
+                    v.component,
+                    v.method,
+                    v.rms_rel_error,
+                    v.rms_rel_error * 100.0,
+                    v.max_rel_error,
+                    v.max_rel_error * 100.0,
+                    bound_tag,
+                    v.passive,
+                    v.estimated_speedup,
+                    v.notes
+                ));
+            }
+        }
+        for w in &self.warnings {
+            s.push_str(&format!("  warning: {w}\n"));
+        }
+        s.push_str(&format!("note: {}\n", self.disclaimer));
+        s
+    }
+}
+
+/// Formats [`inspect_rt_compile_candidates`] output for human-readable CLI display.
+pub fn format_candidates_text(candidates: &[RtCompileCandidate]) -> String {
+    let mut s = String::new();
+    if candidates.is_empty() {
+        s.push_str("Real-time compile inspect: no slow FE / CFD / gas engine candidates found.\n");
+    } else {
+        s.push_str(&format!("Real-time compile inspect: {} candidate(s) found:\n", candidates.len()));
+        for c in candidates {
+            let opt = if c.requires_opt_in { ", opt-in required" } else { "" };
+            let ac = if c.preserves_acoustics { "acoustics preserved" } else { "removes wave acoustics" };
+            s.push_str(&format!(
+                "  [{}] {} ({} -> {}, ~{:.1}x, {}{})\n    {}\n",
+                c.domain, c.label, c.source_method, c.target_method, c.estimated_speedup, ac, opt, c.notes
+            ));
+        }
+    }
+    s.push_str(&format!("note: {}\n", crate::attest::DISCLAIMER));
+    s
 }
 
 // =========================================================================
@@ -332,8 +430,21 @@ pub fn compile_for_realtime(project: &Project, cfg: &RtCompileConfig) -> Result<
             })
             .map(|c| c.id)
             .collect();
+        let mut compiled_fe_thermal = 0usize;
         for sid in solid_ids {
             let name = compiled.comp(sid).map(|c| c.name.clone()).unwrap_or_else(|| format!("FE Solid {sid}"));
+            if compiled.comp(sid).is_some_and(|c| c.geom.is_none()) {
+                warnings.push(format!("Thermal FE solid '{name}' has no bound GeometryAsset; skipped"));
+                continue;
+            }
+            let unsupported = unsupported_solid_thermal_partners(&compiled, sid);
+            if !unsupported.is_empty() {
+                warnings.push(format!(
+                    "Thermal FE solid '{name}' has non-heat / volumetric connections ({}); skipped to preserve structural or volumetric fidelity",
+                    unsupported.join(", ")
+                ));
+                continue;
+            }
             let wired_ifaces = connected_solid_heat_interfaces(&compiled, sid);
             if wired_ifaces.is_empty() {
                 warnings.push(format!("Thermal FE solid '{name}' has no wired thermal interfaces; skipped"));
@@ -361,6 +472,7 @@ pub fn compile_for_realtime(project: &Project, cfg: &RtCompileConfig) -> Result<
                 ));
             }
             replace_fe_solid_with_rom_thermal(&mut compiled, sid, &baked, cfg)?;
+            compiled_fe_thermal += 1;
             let speedup = (baked.fom_n_dof as f64 / (baked.system.r.max(1) as f64)).clamp(10.0, 400.0);
             work_before += 5.0;
             work_after += 5.0 / speedup;
@@ -381,6 +493,15 @@ pub fn compile_for_realtime(project: &Project, cfg: &RtCompileConfig) -> Result<
                     baked.passivity.summary()
                 ),
             });
+        }
+        if compiled_fe_thermal == 0 {
+            let dense_clusters = dense_lumped_thermal_clusters(&compiled, 16);
+            if !dense_clusters.is_empty() {
+                warnings.push(format!(
+                    "Detected {} dense lumped thermal RC cluster(s) (>= 16 nodes); retained in the implicit sparse thermal solver (use bake_passive_thermal_rom for custom boundary port reduction)",
+                    dense_clusters.len()
+                ));
+            }
         }
     }
 
@@ -539,7 +660,7 @@ pub fn compile_for_realtime(project: &Project, cfg: &RtCompileConfig) -> Result<
 // =========================================================================
 
 /// Sweeps `(i_d, i_q, theta_e)` across a sliding-band `mag_domain_2d` component via
-/// [`crate::run::run_with_budget`] and extracts a validated [`MachineLut`].
+/// [`crate::exec::run_with_budget`] and extracts a validated [`crate::mag::link::MachineLut`].
 pub fn bake_motor_machine_lut(
     project: &Project,
     domain_id: u32,
@@ -661,6 +782,8 @@ fn replace_sliding_motor_with_pmsm(
         }
     } else {
         // Synthesize star-connected 3-phase current sources so MNA branches (a, b, c) are valid.
+        // Add one 1 MOhm grounding reference resistor on phase `a` to fix the floating star-neutral
+        // common-mode potential (carries zero current when i_a + i_b + i_c = 0).
         let gnd_id = project.add("el_ground", [pos[0] - 260.0, pos[1] + 80.0]);
         for (k, pin) in phase_pins.iter().enumerate() {
             let src_id = project.add("el_isource", [pos[0] - 140.0, pos[1] - 70.0 + 70.0 * (k as f32)]);
@@ -670,6 +793,11 @@ fn replace_sliding_motor_with_pmsm(
             project.connect_auto((src_id, "p"), (pmsm_id, pin));
             project.connect_auto((src_id, "n"), (gnd_id, "p"));
         }
+        let ref_r = project.add("el_resistor", [pos[0] - 140.0, pos[1] + 150.0]);
+        project.rename(ref_r, &format!("{base_name}_GndRef"));
+        project.set(ref_r, "r", Value::Num(1e6));
+        project.connect_auto((ref_r, "p"), (pmsm_id, "a"));
+        project.connect_auto((ref_r, "n"), (gnd_id, "p"));
     }
 
     for &old_id in cluster {
@@ -1436,6 +1564,52 @@ fn bake_thermal_from_sparse_fom(fom: &SparseThermalFom, cfg: &RtCompileConfig) -
     })
 }
 
+fn is_convertible_thermal_fe_bc(kind: &str) -> bool {
+    matches!(kind, "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc")
+}
+
+fn unsupported_solid_thermal_partners(project: &Project, solid_id: u32) -> Vec<String> {
+    let mut bad = Vec::new();
+    for con in &project.connections {
+        let (other_id, other_iface) = if con.a.comp == solid_id {
+            (con.b.comp, con.b.interface.as_str())
+        } else if con.b.comp == solid_id {
+            (con.a.comp, con.a.interface.as_str())
+        } else {
+            continue;
+        };
+        let Some(other) = project.comp(other_id) else { continue };
+        let is_heat = crate::library::interfaces_of(other)
+            .into_iter()
+            .any(|i| i.name == other_iface && i.domain == Domain::Heat);
+        if !is_heat && !is_convertible_thermal_fe_bc(&other.kind) {
+            bad.push(format!("{} ({})", other.name, other.kind));
+        }
+    }
+    bad
+}
+
+fn scale_fn_spec(spec: FnSpec, factor: f64) -> FnSpec {
+    match spec {
+        FnSpec::Const { v } => FnSpec::Const { v: v * factor },
+        FnSpec::Ramp { y0, slope } => FnSpec::Ramp { y0: y0 * factor, slope: slope * factor },
+        FnSpec::Sine { amp, freq, phase, offset } => {
+            FnSpec::Sine { amp: amp * factor, freq, phase, offset: offset * factor }
+        }
+        FnSpec::Step { t0, y0, t1, y1 } => FnSpec::Step { t0, y0: y0 * factor, t1, y1: y1 * factor },
+        FnSpec::Pulse { t_on, t_off, value } => FnSpec::Pulse { t_on, t_off, value: value * factor },
+        FnSpec::Table { pts } => FnSpec::Table { pts: pts.into_iter().map(|[x, y]| [x, y * factor]).collect() },
+        FnSpec::Poly { c } => FnSpec::Poly { c: c.into_iter().map(|k| k * factor).collect() },
+        FnSpec::File { path, x_col, y_col, scale, pts } => FnSpec::File {
+            path,
+            x_col,
+            y_col,
+            scale: scale * factor,
+            pts: pts.into_iter().map(|[x, y]| [x, y * factor]).collect(),
+        },
+    }
+}
+
 fn connected_solid_heat_interfaces(project: &Project, solid_id: u32) -> Vec<String> {
     let mut set = BTreeSet::new();
     for con in &project.connections {
@@ -1512,17 +1686,15 @@ fn replace_fe_solid_with_rom_thermal(
         }
     }
 
-    // Critical thermal_net invariant: th_convection/th_radiation inherit surface area from FE
-    // faces when `area <= 0`. Propagate exact physical face area before replacing `fe_solid`.
+    // Critical thermal_net invariant: on a painted FE surface, th_convection/th_radiation always
+    // used the FE face area instead of their default lumped `area`. Propagate exact physical face
+    // area before replacing `fe_solid`.
     for &(k, other_id, _) in &ext_wires {
         let port_area = baked.port_areas[k];
         if let Some(other) = project.comp_mut(other_id)
             && matches!(other.kind.as_str(), "th_convection" | "th_radiation")
         {
-            let explicit_positive = other.params.get("area").is_some_and(|v| matches!(v, Value::Num(a) if *a > 0.0));
-            if !explicit_positive {
-                other.params.insert("area".into(), Value::Num(port_area));
-            }
+            other.params.insert("area".into(), Value::Num(port_area));
         }
     }
 
@@ -1533,16 +1705,79 @@ fn replace_fe_solid_with_rom_thermal(
     project.rename(rom_id, &format!("{base_name} (ROM)"));
     project.set(rom_id, "source", Value::Choice(SOURCES[1].into()));
     project.set(rom_id, "rom_data", Value::Text(json));
-    project.set(rom_id, "init", Value::Choice(INITS[0].into()));
+    // Start from the projected initial state x0 = V^T M_T (T0 * 1) so transient runs preserve T0.
+    project.set(rom_id, "init", Value::Choice(INITS[1].into()));
     let pas_choice = if cfg.verify_passivity { PASSIVITY[1] } else { PASSIVITY[0] };
     project.set(rom_id, "passivity", Value::Choice(pas_choice.into()));
 
+    let mut converted_fe_bcs: Vec<u32> = Vec::new();
     for (k, other_comp, other_iface) in ext_wires {
         let hname = heat_interface(k);
-        project.connect_auto((rom_id, &hname), (other_comp, &other_iface));
+        let port_area = baked.port_areas[k];
+        let kind_and_pos = project.comp(other_comp).map(|c| (c.kind.clone(), c.name.clone(), c.pos));
+        if let Some((kind, bc_name, bc_pos)) = kind_and_pos
+            && is_convertible_thermal_fe_bc(&kind)
+        {
+            let (new_id, new_port) = match kind.as_str() {
+                "temperature_bc" => {
+                    let t_fn = {
+                        let c = project.comp(other_comp).unwrap();
+                        P { comp: c, project, case: 0 }.func("T")
+                    };
+                    let nid = project.add("th_temperature", bc_pos);
+                    project.rename(nid, &format!("{bc_name}_th"));
+                    project.set(nid, "T", Value::Func(t_fn));
+                    (nid, "node")
+                }
+                "heat_flux_bc" => {
+                    let q_fn = {
+                        let c = project.comp(other_comp).unwrap();
+                        P { comp: c, project, case: 0 }.func("q")
+                    };
+                    let nid = project.add("th_heat_source", bc_pos);
+                    project.rename(nid, &format!("{bc_name}_th"));
+                    project.set(nid, "P", Value::Func(scale_fn_spec(q_fn, port_area)));
+                    (nid, "node")
+                }
+                "convection_bc" => {
+                    let (h_val, t_fn) = {
+                        let c = project.comp(other_comp).unwrap();
+                        let cp = P { comp: c, project, case: 0 };
+                        (cp.num("h").unwrap_or(25.0).max(0.0), cp.func("Tinf"))
+                    };
+                    let nid = project.add("th_convection", bc_pos);
+                    project.rename(nid, &format!("{bc_name}_th"));
+                    project.set(nid, "h", Value::Num(h_val));
+                    project.set(nid, "area", Value::Num(port_area));
+                    project.set(nid, "Tf", Value::Func(t_fn));
+                    (nid, "surface")
+                }
+                "radiation_bc" => {
+                    let (eps, t_fn) = {
+                        let c = project.comp(other_comp).unwrap();
+                        let cp = P { comp: c, project, case: 0 };
+                        (cp.num("emissivity").unwrap_or(1.0).clamp(0.0, 1.0), cp.func("Tenv"))
+                    };
+                    let nid = project.add("th_radiation", bc_pos);
+                    project.rename(nid, &format!("{bc_name}_th"));
+                    project.set(nid, "emissivity", Value::Num(eps));
+                    project.set(nid, "area", Value::Num(port_area));
+                    project.set(nid, "Tenv", Value::Func(t_fn));
+                    (nid, "surface")
+                }
+                _ => unreachable!(),
+            };
+            project.connect_auto((rom_id, &hname), (new_id, new_port));
+            converted_fe_bcs.push(other_comp);
+        } else {
+            project.connect_auto((rom_id, &hname), (other_comp, &other_iface));
+        }
     }
 
     project.remove(solid_id);
+    for bc_id in converted_fe_bcs {
+        project.remove(bc_id);
+    }
     Ok(())
 }
 
@@ -3284,5 +3519,330 @@ mod tests {
         assert!(!mvem_res.project.components.iter().any(|c| c.kind == "gas_cylinder"));
         assert!(mvem_res.project.components.iter().any(|c| c.kind == ROM_SHAFT));
         assert!(mvem_res.validations.iter().any(|v| v.domain == "gas" && v.passive));
+    }
+
+    #[test]
+    fn end_to_end_thermal_fe_solid_inspect_compile_validate_and_run() {
+        use crate::geom::{
+            BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset,
+            MeshSpec, v3_num,
+        };
+        use crate::model::StudyKind;
+        use std::sync::atomic::AtomicBool;
+
+        // 100 x 100 x 10 mm aluminium plate (rho = 2700, cp = 900, k = 200 W/(m*K), T0 = 293.15 K):
+        // 15 W heat source on bottom face, h = 25 W/(m^2*K) convection to 293.15 K on top face.
+        // Analytic lumped-capacitance check (Bi = h*L/k = 0.00125 << 0.1):
+        //   V = 1e-4 m^3, C = rho*cp*V = 243 J/K, G = h*A = 0.25 W/K, tau = C/G = 972 s,
+        //   dT_inf = P/G = 60 K, T(600 s) = 293.15 + 60*(1 - exp(-600/972)) = 320.79 K.
+        let mut proj = Project::default();
+        proj.name = "ThermalPlateRtCompileTest".into();
+        proj.study.kind = StudyKind::Transient;
+        proj.study.t_end = 600.0;
+        proj.study.dt = 5.0;
+        proj.study.out_dt = 20.0;
+        proj.study.gravity = [0.0; 3];
+
+        let plate = proj.add("fe_solid", [240.0, 180.0]);
+        proj.rename(plate, "AlPlate");
+        proj.set(plate, "physics", Value::Choice("Thermal (multiphysics)".into()));
+        proj.set(plate, "element", Value::Choice("Hexa 8 (corotational)".into()));
+        proj.set(plate, "rho", Value::Num(2700.0));
+        proj.set(plate, "k", Value::Num(200.0));
+        proj.set(plate, "cp", Value::Num(900.0));
+        proj.set(plate, "T0", Value::Num(293.15));
+
+        let plane_iface = |name: &str, point: [f64; 3], normal: [f64; 3]| GeomInterfaceDef {
+            name: name.into(),
+            entity_kind: GeomEntityKind::Face,
+            selectors: vec![GeomSelector::Plane { point, normal, tol: 1e-6 }],
+            surface_only: true,
+            frame_axis: None,
+            default_domain: None,
+        };
+        let asset = GeometryAsset {
+            name: "AlPlateGeom".into(),
+            dim: GeomDim::D3,
+            features: vec![GeomFeature {
+                id: 1,
+                name: "Box".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::Box {
+                    center: v3_num([0.05, 0.05, 0.005]),
+                    size: v3_num([0.10, 0.10, 0.010]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
+            }],
+            interfaces: vec![
+                plane_iface("bottom", [0.05, 0.05, 0.0], [0.0, 0.0, -1.0]),
+                plane_iface("top", [0.05, 0.05, 0.010], [0.0, 0.0, 1.0]),
+            ],
+            mesh_spec: Some(MeshSpec {
+                enabled: true,
+                shape: ElemShape::Hex8,
+                size: 0.025,
+                min_size: 0.005,
+                growth: 1.3,
+                ..Default::default()
+            }),
+            next_feature_id: 2,
+            ..Default::default()
+        };
+        let aid = proj.add_geometry(asset);
+        proj.bind_geometry(plate, aid, None, None);
+
+        let src = proj.add("th_heat_source", [80.0, 180.0]);
+        proj.rename(src, "Heater");
+        proj.set(src, "P", Value::Func(FnSpec::Const { v: 15.0 }));
+
+        let conv = proj.add("th_convection", [400.0, 180.0]);
+        proj.rename(conv, "AirCooling");
+        proj.set(conv, "h", Value::Num(25.0));
+        proj.set(conv, "Tf", Value::Func(FnSpec::Const { v: 293.15 }));
+
+        assert!(proj.connect((src, "node"), (plate, "bottom")));
+        assert!(proj.connect((conv, "surface"), (plate, "top")));
+
+        // (a) Candidate detection succeeds.
+        let cands = inspect_rt_compile_candidates(&proj);
+        assert!(
+            cands.iter().any(|c| c.domain == "thermal" && c.component_ids.contains(&plate)),
+            "expected thermal fe_solid candidate, got {cands:?}"
+        );
+
+        // (b) Compile for real-time without mutating source.
+        let cfg = RtCompileConfig { rom_rank: 8, max_rel_error: 0.05, verify_passivity: true, ..Default::default() };
+        let compiled = compile_for_realtime(&proj, &cfg).expect("compile thermal FE plate");
+        assert!(proj.components.iter().any(|c| c.kind == "fe_solid"), "source must stay unmodified");
+        assert!(!compiled.project.components.iter().any(|c| c.kind == "fe_solid"));
+        assert!(compiled.project.components.iter().any(|c| c.kind == ROM_THERMAL));
+
+        // (c) Held-out validation report & error bounds.
+        let report = compiled.report(cfg.max_rel_error);
+        assert_eq!(report.compiled_count, 1);
+        assert!(report.all_passive, "thermal ROM must pass KYP passivity check");
+        assert!(report.all_within_tolerance, "thermal ROM exceeded error bound: {:?}", report.validations);
+        assert!(report.disclaimer.contains("Professional Engineer"));
+        let th_val = &report.validations[0];
+        assert_eq!(th_val.domain, "thermal");
+        assert!(th_val.max_rel_error < 0.05, "max_rel_error {} >= 0.05", th_val.max_rel_error);
+        assert!(th_val.rms_rel_error < 0.03, "rms_rel_error {} >= 0.03", th_val.rms_rel_error);
+
+        // (d) Compiled model validates with zero errors and runs cleanly in pure Rust.
+        let issues = crate::subassembly::validate(&compiled.project);
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&compiled.project)).collect();
+        assert!(errors.is_empty(), "compiled thermal model validation errors: {errors:?}");
+
+        let cancel = AtomicBool::new(false);
+        let res = crate::run::run_case(&compiled.project, 0, &cancel, &mut |_| {});
+        assert!(res.error.is_none(), "compiled thermal ROM run failed: {:?}", res.error);
+        assert!(res.time.len() > 5, "expected transient time samples");
+
+        // Check final top-face temperature against lumped-capacitance analytic solution (~320.79 K).
+        let t_top_idx = res
+            .channels
+            .iter()
+            .position(|ch| ch.unit == "K" && ch.name.to_ascii_lowercase().contains("temperature"))
+            .expect("expected a thermal ROM temperature channel");
+        let t_final = *res.data[t_top_idx].last().expect("non-empty temperature series");
+        let t_analytic = 293.15 + 60.0 * (1.0 - (-600.0_f64 / 972.0).exp());
+        assert!(
+            (t_final - t_analytic).abs() < 4.0,
+            "compiled thermal ROM final T={t_final:.2} K diverged from analytic {t_analytic:.2} K"
+        );
+    }
+
+    #[test]
+    fn end_to_end_sliding_motor_inspect_compile_validate_and_run() {
+        use crate::fe::{BoolOp, Feature, Shape};
+        use crate::mag::link::MagInlineRegion;
+        use crate::model::StudyKind;
+        use std::sync::atomic::AtomicBool;
+
+        let reg = |name: &str, material: &str, features: Vec<Feature>| MagInlineRegion {
+            id: None,
+            name: name.into(),
+            material: material.into(),
+            features,
+            sigma: Some(0.0),
+            j_src: None,
+            pm_dir: None,
+            bh_points: None,
+            use_total_potential: None,
+        };
+        let circle = |r: f64| Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r } };
+        let sub_circle = |r: f64| Feature { op: BoolOp::Subtract, shape: Shape::Circle { center: [0.0, 0.0], r } };
+        let slot_feat = |deg: f64| -> Vec<Feature> {
+            let rad = deg.to_radians();
+            let r_slot = 0.043;
+            vec![Feature {
+                op: BoolOp::Union,
+                shape: Shape::Rect {
+                    center: [r_slot * rad.cos(), r_slot * rad.sin()],
+                    size: [0.008, 0.008],
+                    angle: deg,
+                },
+            }]
+        };
+
+        // 4-pole slotless-stator SPM motor with concentric circular sliding band at r_gap = 33 mm.
+        let regions = vec![
+            reg("stator_air", "Air", vec![circle(0.072)]),
+            reg("stator_core", "Non-oriented electrical steel (M19-class)", vec![circle(0.062), sub_circle(0.049)]),
+            reg("a_go", "Air", slot_feat(-30.0)),
+            reg("a_ret", "Air", slot_feat(30.0)),
+            reg("c_go", "Air", slot_feat(90.0)),
+            reg("c_ret", "Air", slot_feat(150.0)),
+            reg("b_go", "Air", slot_feat(210.0)),
+            reg("b_ret", "Air", slot_feat(270.0)),
+            reg("rotor_air", "Air", vec![circle(0.033)]),
+            reg("rotor_pm", "N42 NdFeB", vec![circle(0.027)]),
+            reg("rotor_core", "Non-oriented electrical steel (M19-class)", vec![circle(0.018)]),
+        ];
+
+        let mut proj = Project::default();
+        proj.name = "SlidingMotorRtCompileTest".into();
+        proj.study.kind = StudyKind::Transient;
+        proj.study.t_end = 0.004;
+        proj.study.dt = 2e-4;
+        proj.study.out_dt = 4e-4;
+        proj.study.gravity = [0.0; 3];
+
+        let dom = proj.add("mag_domain_2d", [240.0, 180.0]);
+        proj.rename(dom, "SpmMotor");
+        proj.set(dom, "formulation", Value::Choice("Transient (MQS)".into()));
+        proj.set(dom, "depth", Value::Num(0.05));
+        proj.set(dom, "elem", Value::Choice("Tri3".into()));
+        proj.set(dom, "size", Value::Num(0.0055));
+        proj.set(dom, "air_bc", Value::Choice("Dirichlet A=0".into()));
+        proj.comp_mut(dom).unwrap().mag_regions = Some(serde_json::to_string(&regions).unwrap());
+
+        let pha = proj.add("mag_winding", [60.0, 80.0]);
+        proj.rename(pha, "PhaseA");
+        proj.set(pha, "region", Value::Text("a_go".into()));
+        proj.set(pha, "return_region", Value::Text("a_ret".into()));
+        proj.set(pha, "type", Value::Choice("Stranded".into()));
+        proj.set(pha, "turns", Value::Int(40));
+        proj.set(pha, "polarity", Value::Int(1));
+        proj.set(pha, "r_dc", Value::Num(0.4));
+        proj.set(pha, "i_src", Value::Func(FnSpec::Sine { amp: 8.0, freq: 50.0, phase: 0.0, offset: 0.0 }));
+
+        let phb = proj.add("mag_winding", [60.0, 180.0]);
+        proj.rename(phb, "PhaseB");
+        proj.set(phb, "region", Value::Text("b_go".into()));
+        proj.set(phb, "return_region", Value::Text("b_ret".into()));
+        proj.set(phb, "type", Value::Choice("Stranded".into()));
+        proj.set(phb, "turns", Value::Int(40));
+        proj.set(phb, "polarity", Value::Int(1));
+        proj.set(phb, "r_dc", Value::Num(0.4));
+        proj.set(
+            phb,
+            "i_src",
+            Value::Func(FnSpec::Sine { amp: 8.0, freq: 50.0, phase: -2.0 * PI / 3.0, offset: 0.0 }),
+        );
+
+        let phc = proj.add("mag_winding", [60.0, 280.0]);
+        proj.rename(phc, "PhaseC");
+        proj.set(phc, "region", Value::Text("c_go".into()));
+        proj.set(phc, "return_region", Value::Text("c_ret".into()));
+        proj.set(phc, "type", Value::Choice("Stranded".into()));
+        proj.set(phc, "turns", Value::Int(40));
+        proj.set(phc, "polarity", Value::Int(1));
+        proj.set(phc, "r_dc", Value::Num(0.4));
+        proj.set(
+            phc,
+            "i_src",
+            Value::Func(FnSpec::Sine { amp: 8.0, freq: 50.0, phase: 2.0 * PI / 3.0, offset: 0.0 }),
+        );
+
+        let pm = proj.add("mag_magnet", [240.0, 40.0]);
+        proj.rename(pm, "RotorMagnets");
+        proj.set(pm, "region", Value::Text("rotor_pm".into()));
+        proj.set(pm, "grade", Value::Choice("N42 NdFeB".into()));
+        proj.set(pm, "dir_mode", Value::Choice("Radial".into()));
+        proj.set(pm, "pole_pairs", Value::Int(2));
+        proj.set(pm, "origin", Value::Vec3([0.0; 3]));
+
+        let link = proj.add("mag_motion_link", [420.0, 180.0]);
+        proj.rename(link, "RotorLink");
+        proj.set(link, "region", Value::Text("rotor_core,rotor_pm,rotor_air".into()));
+        proj.set(link, "air_regions", Value::Text("stator_air,rotor_air".into()));
+        proj.set(link, "motion", Value::Choice("Rotation".into()));
+        proj.set(link, "axis", Value::Vec3([0.0, 0.0, 1.0]));
+        proj.set(link, "origin", Value::Vec3([0.0; 3]));
+        proj.set(link, "sliding_band", Value::Bool(true));
+        proj.set(link, "gap_radius", Value::Num(0.033));
+        proj.set(link, "rotor_region", Value::Text("rotor_core,rotor_pm,rotor_air".into()));
+        proj.set(link, "stator_region", Value::Text("stator_air".into()));
+        proj.set(link, "force_method", Value::Choice("Arkkio / MST".into()));
+
+        assert!(proj.connect_auto((pha, "domain"), (dom, "domain")));
+        assert!(proj.connect_auto((phb, "domain"), (dom, "domain")));
+        assert!(proj.connect_auto((phc, "domain"), (dom, "domain")));
+        assert!(proj.connect_auto((pm, "domain"), (dom, "domain")));
+        assert!(proj.connect_auto((link, "domain"), (dom, "domain")));
+
+        // (a) Candidate detection succeeds.
+        let cands = inspect_rt_compile_candidates(&proj);
+        assert!(
+            cands.iter().any(|c| c.domain == "magnetics" && c.component_ids.contains(&dom)),
+            "expected magnetics candidate, got {cands:?}"
+        );
+
+        // (b) Compile to el_pmsm + MachineLut without mutating source.
+        let cfg = RtCompileConfig {
+            id_points: 5,
+            iq_points: 5,
+            theta_points: 7,
+            max_rel_error: 0.05,
+            ..Default::default()
+        };
+        let compiled = compile_for_realtime(&proj, &cfg).expect("compile 2D sliding motor");
+        assert!(proj.components.iter().any(|c| c.kind == "mag_domain_2d"), "source must stay unmodified");
+        assert!(!compiled.project.components.iter().any(|c| c.kind == "mag_domain_2d"));
+        let pmsm = compiled
+            .project
+            .components
+            .iter()
+            .find(|c| c.kind == "el_pmsm")
+            .expect("compiled model must contain el_pmsm");
+        assert!(
+            matches!(pmsm.params.get("machine_lut"), Some(Value::Text(s)) if !s.trim().is_empty()),
+            "el_pmsm must carry non-empty baked MachineLut JSON"
+        );
+
+        // (c) Held-out validation error stays within target bounds.
+        let report = compiled.report(cfg.max_rel_error);
+        assert_eq!(report.compiled_count, 1);
+        let mag_val = &report.validations[0];
+        assert_eq!(mag_val.domain, "magnetics");
+        assert!(mag_val.passive);
+        assert!(
+            mag_val.rms_rel_error < 0.05 && mag_val.max_rel_error < 0.10,
+            "motor MachineLut held-out error out of bounds: rms={:.4}, max={:.4}",
+            mag_val.rms_rel_error,
+            mag_val.max_rel_error
+        );
+
+        // (d) Compiled model validates with zero errors and runs cleanly in pure Rust.
+        let issues = crate::subassembly::validate(&compiled.project);
+        let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&compiled.project)).collect();
+        assert!(errors.is_empty(), "compiled motor validation errors: {errors:?}");
+
+        let cancel = AtomicBool::new(false);
+        let res = crate::run::run_case(&compiled.project, 0, &cancel, &mut |_| {});
+        assert!(res.error.is_none(), "compiled motor run failed: {:?}", res.error);
+        assert!(res.time.len() > 2, "expected transient time samples");
+        let tq_idx = res
+            .channels
+            .iter()
+            .position(|ch| ch.comp == pmsm.name && ch.name.to_ascii_lowercase().contains("torque"))
+            .expect("expected el_pmsm torque channel");
+        assert!(
+            res.data[tq_idx].iter().all(|v| v.is_finite()),
+            "el_pmsm torque channel contains non-finite samples"
+        );
     }
 }

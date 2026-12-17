@@ -242,8 +242,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             if mhd_wall_c < 0.0 && (mhd_wall_c + 1.0).abs() > 1e-5 {
                 err(out, c.id, "MHD wall conductance ratio c_w must be >= 0 (or −1 for fixed E)".into());
             }
-            if free_surface && mhd_sigma > 0.0 && norm(mhd_b) > 0.0 {
+            if free_surface && mhd_sigma > 0.0 && (norm(mhd_b) > 0.0 || wired(c.id, "mag")) {
                 err(out, c.id, "MHD cannot be combined with 'Free surface (VOF)'".into());
+            }
+            if wired(c.id, "mag") {
+                if mhd_sigma <= 0.0 {
+                    warn(out, c.id, "'mag' interface is wired, but MHD electrical conductivity σ = 0 S/m: set mhd_sigma > 0 to activate Lorentz forcing".into());
+                }
+                if let Some(peer) = crate::cfd::defs::wired_peer_comp(p, c.id, "mag")
+                    && !p.comp(peer).is_some_and(|mc| matches!(mc.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d"))
+                {
+                    err(out, c.id, "'mag' interface must wire to the 'domain' interface of a 2D/3D Magnetic Domain".into());
+                }
             }
             if !topopt_driven && helper::locate_lbm().is_none() {
                 warn(
@@ -557,6 +567,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if wired(c.id, "gas") {
                         err(out, c.id, "wave-maker inlet cannot connect its 'gas' interface".into());
                     }
+                    if wired(c.id, "liquid") {
+                        err(out, c.id, "wave-maker inlet cannot connect its 'liquid' interface".into());
+                    }
                     let amp = mp.num("wave_amp").unwrap_or(0.0);
                     let period = mp.num("wave_period").unwrap_or(0.0);
                     let depth_m = mp.num("wave_depth").unwrap_or(0.0);
@@ -579,12 +592,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         }
                     }
                 } else {
+                    if wired(c.id, "gas") && wired(c.id, "liquid") {
+                        err(out, c.id, "connect either 'gas' or 'liquid' on a CFD Inlet, not both".into());
+                    }
+                    if mp.num("p_amb").unwrap_or(101_325.0) <= 0.0 {
+                        err(out, c.id, "ambient pressure p_amb must be positive".into());
+                    }
                     if domain_fs {
                         err(
                             out,
                             c.id,
                             format!(
-                                "{} has 'Free surface (VOF)' enabled, which does not support gas inlets (select 'Wave maker' mode for VOF waves)",
+                                "{} has 'Free surface (VOF)' enabled, which does not support mass inlets (select 'Wave maker' mode for VOF waves or use an SPH domain for liquid jets)",
                                 d.name
                             ),
                         );
@@ -1018,16 +1037,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             k if k == PARTICLES => {
                 let mp = P { comp: c, project: p, case: 0 };
                 let coupled = get(c, "mode") == PARTICLE_MODES[1];
-                if domain_fs && coupled {
-                    err(
-                        out,
-                        c.id,
-                        format!(
-                            "two-way coupled particles are not supported with 'Free surface (VOF)' on {}: use '{}'",
-                            d.name, PARTICLE_MODES[0]
-                        ),
-                    );
-                }
                 if get(c, "mode") == PARTICLE_MODES[2] {
                     if wired(d.id, "follow") {
                         err(out, c.id, format!("droplets need a fixed box: {} follows a body", d.name));
@@ -1048,6 +1057,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         }
                     }
                     if get(c, "evaporation") != EVAP_MODES[0] {
+                        if domain_fs && get(c, "spray_two_way") == "true" {
+                            err(
+                                out,
+                                c.id,
+                                format!(
+                                    "two-way evaporating droplets need a single-phase domain: {} has 'Free surface (VOF)' enabled",
+                                    d.name
+                                ),
+                            );
+                        }
                         for key in ["h_lv", "m_vap", "t_boil", "d_vap", "p_gas", "t_drop"] {
                             if mp.num(key).unwrap_or(0.0) <= 0.0 {
                                 err(out, c.id, format!("the evaporation parameter '{key}' must be positive"));
@@ -1139,6 +1158,24 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 ),
                             );
                         }
+                    }
+                }
+                if wired(c.id, "electro") {
+                    if get(c, "dep") != "true" {
+                        warn(out, c.id, "'electro' interface is wired, but 'Dielectrophoresis (DEP)' is disabled on this particle set".into());
+                    }
+                    if let Some(peer) = crate::cfd::defs::wired_peer_comp(p, c.id, "electro")
+                        && !p.comp(peer).is_some_and(|fc| {
+                            fc.kind == "fe_solid"
+                                && fc.params.get("physics").is_some_and(|v| match v {
+                                    crate::model::Value::Choice(s) | crate::model::Value::Text(s) => {
+                                        s.contains("electro")
+                                    }
+                                    _ => false,
+                                })
+                        })
+                    {
+                        err(out, c.id, "'electro' interface must wire to an electrostatic FE Solid Part".into());
                     }
                 }
                 if get(c, "dep") == "true" {

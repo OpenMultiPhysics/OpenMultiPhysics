@@ -162,6 +162,11 @@ impl Recorder {
         Recorder { idx, every, tracks, tones, tone_every, combined }
     }
 
+    /// Returns `true` when audio recording reads domain step outputs on study step `k` at time `_t`.
+    pub fn needs_step_outputs(&self, k: usize, _t: f64) -> bool {
+        !self.idx.is_empty() && k.is_multiple_of(self.every)
+    }
+
     /// Records the state after study step `k` (0 = initial state).
     pub fn sample(&mut self, b: &crate::assemble::Built, k: usize) {
         if k > 0 && !self.tones.is_empty() && k.is_multiple_of(self.tone_every) {

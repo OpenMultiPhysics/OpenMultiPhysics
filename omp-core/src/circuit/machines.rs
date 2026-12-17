@@ -506,6 +506,20 @@ pub struct Dcm {
     pub bl_fn: Option<FnSpec>,
     /// effective radiating area of a moving coil's diaphragm [m²] (volume velocity S_d·u)
     pub sd: f64,
+    /// baffled circular piston radius a [m] (0: no acoustic radiation loading)
+    pub piston_r: f64,
+    /// acoustic medium density ρ [kg/m³] and sound speed c [m/s]
+    pub rho_air: f64,
+    pub c_air: f64,
+    /// Beranek radiation mass M_r = (8/3)·ρ·a³ [kg] and radiation resistance R_r = 128/(9π²)·ρ·c·(πa²) [N·s/m]
+    pub rad_m: f64,
+    pub rad_r: f64,
+    /// internal velocity state v_L [m/s] of the Beranek shunt radiation mass branch
+    pub rad_vl: f64,
+    /// step-mean acoustic radiation reaction force [N]
+    pub f_rad_mean: f64,
+    /// instantaneous acoustic radiated power R_r·(u − v_L)² [W]
+    pub p_rad: f64,
 }
 
 impl Dcm {
@@ -531,6 +545,36 @@ impl Dcm {
             linear: false,
             bl_fn: None,
             sd: 0.0,
+            piston_r: 0.0,
+            rho_air: 1.204,
+            c_air: 343.0,
+            rad_m: 0.0,
+            rad_r: 0.0,
+            rad_vl: 0.0,
+            f_rad_mean: 0.0,
+            p_rad: 0.0,
+        }
+    }
+
+    /// Initializes Beranek's baffled circular piston radiation analog (parallel radiation mass
+    /// `M_r = (8/3) ρ a³` and radiation resistance `R_r = (128 / (9 π²)) ρ c (π a²)`) when
+    /// `piston_r > 0`, matching the Rayleigh low-frequency mass/resistive asymptotes and
+    /// high-frequency radiation limit.
+    pub fn init_baffled_piston(&mut self) {
+        if self.piston_r > 0.0 && self.rho_air > 0.0 && self.c_air > 0.0 {
+            let a = self.piston_r;
+            let pi = std::f64::consts::PI;
+            self.rad_m = (8.0 / 3.0) * self.rho_air * a * a * a;
+            self.rad_r = (128.0 / (9.0 * pi * pi)) * self.rho_air * self.c_air * (pi * a * a);
+            self.rad_vl = self.mech.omega;
+            self.f_rad_mean = 0.0;
+            self.p_rad = 0.0;
+        } else {
+            self.rad_m = 0.0;
+            self.rad_r = 0.0;
+            self.rad_vl = 0.0;
+            self.f_rad_mean = 0.0;
+            self.p_rad = 0.0;
         }
     }
 
@@ -559,7 +603,36 @@ impl Dcm {
         self.te = te1;
         self.p_el = v * i1;
         self.p_cu = self.ra * i1 * i1;
-        self.mech.advance(t1, h, te_mean, None);
+        if self.linear && self.rad_m > 0.0 && self.rad_r > 0.0 && h > 0.0 {
+            let w0 = self.mech.omega;
+            let vl0 = self.rad_vl;
+            let alpha = self.rad_r / (2.0 * self.rad_m / h + self.rad_r);
+            let g_r = 0.5 * self.rad_r * (1.0 - alpha);
+            let f_r0 = self.rad_r * (1.0 - alpha) * (0.5 * w0 - vl0);
+            if !self.mech.ext {
+                let tl = self.mech.load.eval(t1) + self.mech.load_quad * w0 * w0.abs();
+                let ks = self.mech.k_s;
+                let w1 = (self.mech.j * w0 + h * (te_mean - tl - f_r0 - ks * (self.mech.theta + 0.5 * h * w0)))
+                    / (self.mech.j + h * (self.mech.b + g_r) + 0.5 * ks * h * h);
+                let vl1 = vl0 + alpha * (w0 + w1 - 2.0 * vl0);
+                self.mech.omega = w1;
+                self.mech.alpha = (w1 - w0) / h;
+                self.mech.theta += 0.5 * h * (w0 + w1);
+                self.mech.t_int += te_mean * h;
+                self.rad_vl = vl1;
+                self.f_rad_mean = g_r * w1 + f_r0;
+                self.p_rad = self.rad_r * (w1 - vl1).powi(2);
+            } else {
+                self.mech.advance(t1, h, te_mean, None);
+                let w1 = self.mech.omega;
+                let vl1 = vl0 + alpha * (w0 + w1 - 2.0 * vl0);
+                self.rad_vl = vl1;
+                self.f_rad_mean = g_r * w1 + f_r0;
+                self.p_rad = self.rad_r * (w1 - vl1).powi(2);
+            }
+        } else {
+            self.mech.advance(t1, h, te_mean, None);
+        }
         self.mech.te = te1;
         if let Some(f) = &self.bl_fn {
             self.k = f.eval(self.mech.theta);

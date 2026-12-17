@@ -69,11 +69,13 @@ pub fn def() -> CompDef {
         also: &[],
         icon: "▥",
         chrono: "Circuit engine: piezoelectric stack as an equivalent circuit (clamped capacitance, ideal transformer into a mass–damper–spring loop of the force–voltage analogy)",
-        description: "Multilayer piezo stack actuator with electrical pins p, n. Linear law F = n·V − k·x with n = F_block/V_nom and k = F_block/x_free: at the nominal voltage the free stack extends by x_free and a rigidly clamped stack pushes with F_block. The terminal current is i = C₀·dV/dt + n·ẋ with the clamped capacitance C₀ = C − n²/k (C the datasheet capacitance of the free stack). The stack mass and damping give the mechanical resonance f₀ = √(k/m)/2π: the study step must resolve it (about 1/20 of the period). Load: an optional spring k_load and an external force F_ext(t) against the extension; wire 'act' to the 'act' interface of a hydraulic Injector Nozzle and the stack drives the needle, the needle force loading the stack (one-step exchange). Channels: stack stroke [µm], stack velocity [mm/s], stack elastic force k·x [N], load force [N] (with a load spring), the voltage and current of C₀. Hysteresis (optional, group Hysteresis): Bouc–Wen, F = n·V − k·(x + h) with ḣ = α·d·V̇ − β·|V̇|·h − γ·V̇·|h|, d = x_free/V_nom; the stroke then lags the voltage along a loop (soft PZT: 10–15 % of the stroke wide).",
+        description: "Multilayer piezo stack actuator/sensor with electrical pins p, n. Linear law F = n·V − k·x with n = F_block/V_nom and k = F_block/x_free: at the nominal voltage the free stack extends by x_free and a rigidly clamped stack pushes with F_block. The terminal current is i = C₀·dV/dt + n·ẋ with the clamped capacitance C₀ = C − n²/k (C the datasheet capacitance of the free stack). Wire optional 3D mechanical interfaces 'mech_a' (base) and/or 'mech_b' (tip) to rigid bodies or FE faces (unwired = ground) for full two-way actuator and sensor/shunt-damper coupling along 'axis': axial force F = n·V − k·(x + h) − c·ẋ acts between mech_a and mech_b while relative velocity ẋ induces terminal current n·ẋ. With mech_a and mech_b unwired, the built-in stack dynamics (m_eff, ζ, k_load, F_ext) or hydraulic 'act' needle coupling apply. Hysteresis (optional, group Hysteresis): Bouc–Wen, F = n·V − k·(x + h) with ḣ = α·d·V̇ − β·|V̇|·h − γ·V̇·|h|.",
         interfaces: vec![
             interface("p", Domain::Electric, false, Side::Left),
             interface("n", Domain::Electric, false, Side::Right),
             interface("act", Domain::Signal, false, Side::Top),
+            interface("mech_a", Domain::Mech, false, Side::Bottom),
+            interface("mech_b", Domain::Mech, false, Side::Top),
         ],
         params: ElPiezoParams::param_defs(),
     }
@@ -212,7 +214,81 @@ impl Params {
 }
 
 fn cap(a: Node, b: Node, c: f64) -> Kind {
-    Kind::C { a, b, c, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 }
+    Kind::C { a, b, c, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None }
+}
+
+/// Electromechanical coupling port for `el_piezo` when `mech_a` and/or `mech_b` is wired to 3D bodies
+/// or FE faces.
+///
+/// Governing equations (IEEE Std 176-1987, axial extension `x = (x_B − x_A) − x_0`, rate `v = ẋ`):
+/// - Electrical: `i_em = n · v` drawn into pin `p` (leaving `n`), in parallel with clamped `C₀`:
+///   `i_total = C₀ · dV/dt + n · v`.
+/// - Mechanical: `F_act = n · V − k · (x + h) − c · v` pushing `mech_b` along `+axis` and `mech_a`
+///   along `−axis`. Elastic + damping `−k·x − c·v` is stamped implicitly on rigid-body shaft links,
+///   while `F_em = n · V_avg − k · h` is applied via `shaft_torque_set` (or total `F_act` on FE nodes).
+#[derive(Clone, Copy, Debug)]
+pub struct MechPort {
+    pub p: Node,
+    pub n: Node,
+    /// Electromechanical transformer ratio n = F_block / V_nom [N/V].
+    pub ratio: f64,
+    /// Stack stiffness k = F_block / x_free [N/m].
+    pub k: f64,
+    /// Stack mechanical damping c = 2·ζ·√(k·m) [N·s/m].
+    pub c: f64,
+    /// Current relative axial extension x [m].
+    pub x: f64,
+    /// Current relative axial velocity ẋ [m/s].
+    pub v: f64,
+    /// Mid-step extrapolated velocity v̄ [m/s] stamped as `i_em = n · v̄` over the circuit step.
+    pub v_bar: f64,
+    /// Previous ZOH velocity v̄ [m/s] already accounted for in the circuit state derivatives.
+    pub v_bar_prev: f64,
+    /// Time integral ∫ V(t) dt [V·s] accumulated across circuit substeps of the current macro step.
+    pub v_int: f64,
+    /// Terminal voltage V = v_p − v_n [V] at the end of the previous circuit stage.
+    pub v_prev: f64,
+    /// Bouc–Wen hysteretic displacement h [m] (0 when hysteresis is off).
+    pub h: f64,
+}
+
+impl MechPort {
+    pub fn new(p: Node, n: Node, par: &Params) -> Self {
+        Self {
+            p,
+            n,
+            ratio: par.n,
+            k: par.k,
+            c: par.c,
+            x: 0.0,
+            v: 0.0,
+            v_bar: 0.0,
+            v_bar_prev: 0.0,
+            v_int: 0.0,
+            v_prev: 0.0,
+            h: 0.0,
+        }
+    }
+
+    /// Electromechanical + hysteresis force `F_em = n·V_avg − k·h` [N] for the Chrono step.
+    pub fn em_force(&self, v_avg: f64) -> f64 {
+        self.ratio * v_avg - self.k * self.h
+    }
+
+    /// Total axial stack force `F_act = n·V − k·(x + h) − c·v` [N] (positive pushes B along +axis).
+    pub fn total_force(&self, v_el: f64) -> f64 {
+        self.ratio * v_el - self.k * (self.x + self.h) - self.c * self.v
+    }
+}
+
+/// Elements of a mechanically coupled `el_piezo` (`mech_a` and/or `mech_b` wired): clamped capacitor
+/// `C₀` between `(p, n)` plus [`Kind::PiezoPort`] carrying `i_em = n·ẋ` and emitting stroke/force channels.
+pub fn mech_elements(comp: &str, par: &Params, p: Node, n: Node) -> Vec<Elem> {
+    let mut e_c0 = Elem::new(comp, "", cap(p, n, par.c0));
+    e_c0.emit = true;
+    let mut e_mp = Elem::new(comp, STACK, Kind::PiezoPort(MechPort::new(p, n, par)));
+    e_mp.emit = true;
+    vec![e_c0, e_mp]
 }
 
 fn vsrc(p: Node, n: Node, wave: Waveform) -> Kind {
@@ -252,6 +328,7 @@ pub fn elements(comp: &str, par: &Params, f_ext: FnSpec, p: Node, n: Node, first
             im: [0.0; 2],
             vl0: [0.0; 2],
             r0: [par.c, 0.0],
+            r_core: 0.0,
             heat: None,
         }),
         false,
@@ -345,6 +422,9 @@ pub fn hysteresis_step(states: &mut [Hyst], elems: &mut [Elem]) {
         s.v_prev = v;
         if let Some(Elem { kind: Kind::V(src), .. }) = elems.iter_mut().find(|e| e.comp == s.comp && e.tag == HYST) {
             src.wave = Waveform::Dc(s.k * s.h);
+        }
+        if let Some(Elem { kind: Kind::PiezoPort(mp), .. }) = elems.iter_mut().find(|e| e.comp == s.comp && e.tag == STACK) {
+            mp.h = s.h;
         }
     }
 }

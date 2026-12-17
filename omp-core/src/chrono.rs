@@ -56,6 +56,7 @@ impl Default for Activity {
 
 type D = *const c_double;
 
+// SAFETY: FFI declarations matching the C ABI in `omp/bridge/omp_chrono.h` (verified by `scripts/dev.py audit`).
 unsafe extern "C" {
     fn omp_create_ex(nsc: c_int, multicore: c_int, threads: c_int) -> *mut OmpSys;
     fn omp_multicore_available() -> c_int;
@@ -129,12 +130,40 @@ unsafe extern "C" {
     fn omp_nodes_set_vel(s: *mut OmpSys, first: c_int, count: c_int, vel: D) -> c_int;
     fn omp_body_set_com(s: *mut OmpSys, body: c_int, com: D) -> c_int;
     fn omp_beam_stress(s: *mut OmpSys, part: c_int, c: c_double, area: c_double, inertia: c_double) -> c_double;
+    fn omp_beam_stress_loc(
+        s: *mut OmpSys,
+        part: c_int,
+        c: c_double,
+        area: c_double,
+        inertia: c_double,
+        loc_out: *mut c_double,
+    ) -> c_double;
     fn omp_body_get_ext(s: *mut OmpSys, body: c_int, out: *mut c_double);
     fn omp_body_load(s: *mut OmpSys, body: c_int, is_torque: c_int, point: D, dir: D, local: c_int, f: c_int) -> c_int;
     fn omp_energy(s: *mut OmpSys, out: *mut c_double);
     fn omp_elastic_energy(s: *mut OmpSys) -> c_double;
     fn omp_contact_stats(s: *mut OmpSys, body: c_int, out: *mut c_double);
+    fn omp_contact_friction_stats(
+        s: *mut OmpSys,
+        body_id: c_int,
+        tang_sum: *mut c_double,
+        tang_max: *mut c_double,
+        sliding_count: *mut c_int,
+    ) -> c_int;
+    fn omp_fe_contact_stats(
+        s: *mut OmpSys,
+        part_id: c_int,
+        normal_sum: *mut c_double,
+        tang_sum: *mut c_double,
+        max_pressure: *mut c_double,
+    ) -> c_int;
     fn omp_solver_stats(s: *mut OmpSys, out: *mut c_double);
+    fn omp_solver_detail_timers(
+        s: *mut OmpSys,
+        timers: *mut c_double,
+        total_steps: *mut u64,
+        factorizations: *mut u64,
+    );
     fn omp_max_violation(s: *mut OmpSys) -> c_double;
     fn omp_contacts(s: *mut OmpSys, cap: c_int, out: *mut c_double) -> c_int;
     fn omp_conveyor_add(
@@ -498,6 +527,20 @@ unsafe extern "C" {
     ) -> c_int;
     fn omp_fe_part_stress(s: *mut OmpSys, part: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_fe_part_stress_kind(s: *mut OmpSys, part: c_int, what: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_fe_part_stress_all(
+        s: *mut OmpSys,
+        part_id: c_int,
+        max_elems: c_int,
+        tensor_out: *mut c_double,
+        vm_out: *mut c_double,
+        s1_out: *mut c_double,
+        s3_out: *mut c_double,
+        tresca_out: *mut c_double,
+        hydro_out: *mut c_double,
+        shell_res_out: *mut c_double,
+        max_info_out: *mut c_double,
+        max_elem_out: *mut c_int,
+    ) -> c_int;
     fn omp_fe_part_section(s: *mut OmpSys, part: c_int, out: *mut c_double) -> c_int;
     fn omp_part_count(s: *mut OmpSys) -> c_int;
     fn omp_node_kin(s: *mut OmpSys, node: c_int, out: *mut c_double);
@@ -580,6 +623,13 @@ unsafe extern "C" {
     ) -> c_int;
     fn omp_mp_node_count(s: *mut OmpSys, solid: c_int) -> c_int;
     fn omp_mp_nodes_get(s: *mut OmpSys, solid: c_int, out: *mut c_double);
+    fn omp_mp_nodes_temp_subset(
+        s: *mut OmpSys,
+        mp_id: c_int,
+        indices: *const c_int,
+        count: c_int,
+        out_temps: *mut c_double,
+    ) -> c_int;
     fn omp_set_integrator(s: *mut OmpSys, ty: c_int, max_iters: c_int, tol: c_double);
     fn omp_set_newmark_params(s: *mut OmpSys, gamma: c_double, beta: c_double);
     fn omp_set_solver(s: *mut OmpSys, kind: c_int);
@@ -610,6 +660,15 @@ unsafe extern "C" {
     fn omp_modal_show(s: *mut OmpSys, mode: c_int, amplitude: c_double, phase: c_double) -> c_int;
     fn omp_modal_effective_mass(s: *mut OmpSys, out: *mut c_double, max: c_int) -> c_int;
     fn omp_modal_generalized_mass(s: *mut OmpSys, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_modal_mass_summary(
+        s: *mut OmpSys,
+        max_modes: c_int,
+        max_parts: c_int,
+        total_mass_out: *mut c_double,
+        total_inertia_out: *mut c_double,
+        signed_pf_out: *mut c_double,
+        part_strain_energy_out: *mut c_double,
+    ) -> c_int;
     fn omp_modal_restore(s: *mut OmpSys);
     fn omp_buckling_solve(s: *mut OmpSys, nmodes: c_int, load_factors: *mut c_double) -> c_int;
     fn omp_arclength_solve(
@@ -674,6 +733,7 @@ unsafe extern "C" {
         braking: c_double,
     ) -> c_int;
     fn omp_vehicle_set_drive_mode(s: *mut OmpSys, vehicle: c_int, mode: c_int) -> c_int;
+    fn omp_vehicle_attach_shaft(s: *mut OmpSys, vehicle: c_int, shaft: c_int, ratio: c_double) -> c_int;
     fn omp_vehicle_has_converter(s: *mut OmpSys, vehicle: c_int) -> c_int;
     fn omp_vehicle_wheel_info(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max_wheels: c_int) -> c_int;
     fn omp_vehicle_parts(s: *mut OmpSys, vehicle: c_int, out: *mut c_double, max: c_int) -> c_int;
@@ -860,6 +920,7 @@ pub fn chrono_version() -> String {
 
 /// Version number of the linked Chrono library (`CHRONO_VERSION` of its headers).
 pub fn chrono_library_version() -> String {
+    // SAFETY: `omp_chrono_version()` returns a static NUL-terminated C string from the bridge.
     unsafe { CStr::from_ptr(omp_chrono_version()).to_string_lossy().into_owned() }
 }
 
@@ -869,6 +930,7 @@ pub const EXPECTED_BRIDGE_ABI_VERSION: i32 = 1;
 
 /// Verifies that the linked C++ bridge matches [`EXPECTED_BRIDGE_ABI_VERSION`].
 pub fn check_bridge_abi() -> Result<(), String> {
+    // SAFETY: `omp_bridge_abi_version()` is a pure stateless C getter returning an integer constant.
     let got = unsafe { omp_bridge_abi_version() } as i32;
     if got != EXPECTED_BRIDGE_ABI_VERSION {
         return Err(format!(
@@ -1029,6 +1091,83 @@ struct InertFn {
     override_on: bool,
 }
 
+/// Cumulative Chrono internal timer totals [s] and step / factorization counts across a run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChronoDetailTimers {
+    pub step: f64,
+    pub advance: f64,
+    pub setup: f64,
+    pub update: f64,
+    pub collision: f64,
+    pub collision_broad: f64,
+    pub collision_narrow: f64,
+    pub jacobian: f64,
+    pub ls_setup: f64,
+    pub ls_solve: f64,
+    pub total_steps: u64,
+    pub factorizations: u64,
+}
+
+/// Per-domain cumulative wall-time accumulators [s] recorded across a co-simulated run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DomainTimers {
+    pub control: f64,
+    pub circuit: f64,
+    pub magnetics: f64,
+    pub gas: f64,
+    pub cfd: f64,
+    pub sph: f64,
+    pub mpm: f64,
+    pub refrig: f64,
+    pub hydraulics: f64,
+    pub thermal: f64,
+    pub rom: f64,
+    pub vbd: f64,
+    pub chrono: f64,
+    pub output: f64,
+}
+
+/// Single-pass elemental stress tensor, invariants, shell section resultants, and peak location
+/// returned by [`Sim::fe_part_stress_all`].
+#[derive(Clone, Debug, Default)]
+pub struct FeStressAll {
+    /// Per-element Voigt stress tensors `[sxx, syy, szz, sxy, syz, sxz]` [Pa] at the critical point (when requested).
+    pub tensors: Vec<[f64; 6]>,
+    /// Per-element von Mises equivalent stress [Pa].
+    pub vm: Vec<f64>,
+    /// Per-element maximum principal stress `s1` [Pa].
+    pub s1: Vec<f64>,
+    /// Per-element minimum principal stress `s3` [Pa].
+    pub s3: Vec<f64>,
+    /// Per-element Tresca stress intensity `s1 - s3` [Pa].
+    pub tresca: Vec<f64>,
+    /// Per-element mean hydrostatic stress `(sxx + syy + szz) / 3` [Pa].
+    pub hydro: Vec<f64>,
+    /// Per-element shell section resultants `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]` (when requested).
+    pub shell_res: Vec<[f64; 8]>,
+    /// Peak von Mises stress [Pa] across the part.
+    pub max_vm: f64,
+    /// Global position `[x, y, z]` [m] of the peak von Mises element/station.
+    pub max_pos: [f64; 3],
+    /// 0-based element index of peak von Mises (`-1` if none).
+    pub max_elem: i32,
+}
+
+/// Modal mass summary, signed 6-DOF participation factors, and per-FE-part modal strain energy
+/// fractions returned by [`Sim::modal_mass_summary`].
+#[derive(Clone, Debug, Default)]
+pub struct ModalMassSummary {
+    /// Total free translating mass along x, y, z [kg].
+    pub total_mass: [f64; 3],
+    /// Total free rotational inertia about the system COM along x, y, z [kg·m²].
+    pub total_inertia: [f64; 3],
+    /// Signed 6-DOF participation factors `[Tx, Ty, Tz, Rx, Ry, Rz]` per mode.
+    /// Squaring each component gives the corresponding effective modal mass [kg] or inertia [kg·m²].
+    pub signed_pf: Vec<[f64; 6]>,
+    /// Per-mode, per-FE-part modal strain energy fractions `U_{k,p} / U_k` in `[0, 1]`.
+    pub part_strain_energy: Vec<Vec<f64>>,
+}
+
 /// A Chrono `ChSystemSMC` with everything created through the bridge.
 pub struct Sim {
     p: *mut OmpSys,
@@ -1045,9 +1184,21 @@ pub struct Sim {
     inert_fns: Vec<InertFn>,
     /// Optional Newmark (gamma, beta) override applied whenever the Newmark integrator is selected.
     newmark_params: Option<(f64, f64)>,
+    /// Whole-step wall time [s], simulated dt [s], and whole-step RTF (`wall / dt`) of the last `Built::step_inner`.
+    last_whole_step_wall: f64,
+    last_whole_step_dt: f64,
+    last_whole_step_rtf: f64,
+    /// Chrono step wall time [s] accumulated during the current macro step (handles substeps and skips).
+    macro_chrono_wall: f64,
+    /// Cumulative Chrono internal timers and factorization counts across `Sim::step` / `Sim::tdpf_step`.
+    chrono_timers: ChronoDetailTimers,
+    /// Per-domain cumulative wall times [s] for the active run.
+    domain_timers: DomainTimers,
+    /// Shared diagnostic buffer exposed via `Probe::Vt` (`[0]`: Chrono mechanics-only RTF).
+    diag_buf: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
 }
 
-// The bridge object is only ever used from one thread at a time.
+// SAFETY: The opaque `OmpSys*` bridge handle is uniquely owned by `Sim` and never aliased across threads.
 unsafe impl Send for Sim {}
 
 pub type R<T> = Result<T, String>;
@@ -1055,6 +1206,7 @@ pub type R<T> = Result<T, String>;
 impl Drop for Sim {
     fn drop(&mut self) {
         if !self.p.is_null() {
+            // SAFETY: `self.p` is a valid non-null `OmpSys*` owned exclusively by `self` and destroyed once here.
             unsafe {
                 omp_set_cancel(self.p, std::ptr::null());
                 omp_destroy(self.p);
@@ -1085,6 +1237,13 @@ impl Sim {
             pure_clock_saved_t: 0.0,
             inert_fns: Vec::new(),
             newmark_params: None,
+            last_whole_step_wall: 0.0,
+            last_whole_step_dt: 0.0,
+            last_whole_step_rtf: 0.0,
+            macro_chrono_wall: 0.0,
+            chrono_timers: ChronoDetailTimers::default(),
+            domain_timers: DomainTimers::default(),
+            diag_buf: std::sync::Arc::new(std::sync::Mutex::new(vec![0.0; 1])),
         }
     }
 
@@ -1103,6 +1262,7 @@ impl Sim {
     /// with it); `threads`: OpenMP threads of the system (0 = all cores).
     pub fn new_ex(nsc: bool, multicore: bool, threads: usize) -> R<Sim> {
         check_bridge_abi()?;
+        // SAFETY: `omp_create_ex` allocates a new `OmpSys` or returns null on failure (checked below).
         let p = unsafe { omp_create_ex(nsc as c_int, multicore as c_int, threads as c_int) };
         if p.is_null() {
             return Err("could not create the Chrono system".into());
@@ -1110,6 +1270,7 @@ impl Sim {
         static INIT_DATA_PATH: std::sync::Once = std::sync::Once::new();
         INIT_DATA_PATH.call_once(|| {
             let d = cs(&data_dir());
+            // SAFETY: `d` is a valid NUL-terminated C string; `omp_set_data_path` copies it under `Once`.
             unsafe { omp_set_data_path(d.as_ptr()) };
         });
         Ok(Sim {
@@ -1121,6 +1282,13 @@ impl Sim {
             pure_clock_saved_t: 0.0,
             inert_fns: Vec::new(),
             newmark_params: None,
+            last_whole_step_wall: 0.0,
+            last_whole_step_dt: 0.0,
+            last_whole_step_rtf: 0.0,
+            macro_chrono_wall: 0.0,
+            chrono_timers: ChronoDetailTimers::default(),
+            domain_timers: DomainTimers::default(),
+            diag_buf: std::sync::Arc::new(std::sync::Mutex::new(vec![0.0; 1])),
         })
     }
 
@@ -1142,6 +1310,7 @@ impl Sim {
     pub fn set_cancel_arc(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         if !self.is_inert() {
             let p = flag.as_ref().map(|f| f.as_ptr() as *const u8).unwrap_or(std::ptr::null());
+            // SAFETY: `self.p` is valid and `self.cancel_arc` keeps the `Arc` alive until replaced or dropped.
             unsafe { omp_set_cancel(self.p, p) };
         }
         self.cancel_arc = flag;
@@ -1551,13 +1720,23 @@ impl Sim {
         self.check(r)
     }
 
-    /// Largest |N/A ± M_z·c/I| over the elements of an IGA beam part (cut force N and moment M_z
-    /// of the first Gauss point of every element); NaN for other parts.
+    /// Peak combined von Mises stress [Pa] (axial + biaxial bending + torsion) over any beam part
+    /// (Euler, IGA, Timoshenko, Timoshenko FPM, ANCF 3243/3333); NaN for non-beam parts.
     pub fn beam_stress(&mut self, part: i32, c: f64, area: f64, inertia: f64) -> f64 {
         if self.is_inert() {
             return f64::NAN;
         }
         unsafe { omp_beam_stress(self.p, part, c, area, inertia) }
+    }
+
+    /// Like [`Sim::beam_stress`], also returning the global coordinates `[x, y, z]` [m] of the peak station.
+    pub fn beam_stress_loc(&mut self, part: i32, c: f64, area: f64, inertia: f64) -> (f64, [f64; 3]) {
+        if self.is_inert() {
+            return (f64::NAN, [0.0; 3]);
+        }
+        let mut loc = [0.0; 3];
+        let vm = unsafe { omp_beam_stress_loc(self.p, part, c, area, inertia, loc.as_mut_ptr()) };
+        (vm, loc)
     }
 
     /// angacc[3], contact force[3], contact torque[3], kinetic energy, mass, potential energy
@@ -1685,16 +1864,149 @@ impl Sim {
         o
     }
 
-    /// Diagnostics of the last time step: [Newton iterations, iterative solver iterations, iterative solver
-    /// error, wall time of the step, real-time factor (wall time / simulated time)]. Entries that do not apply
-    /// to the active integrator / solver are 0.
-    pub fn solver_stats(&mut self) -> [f64; 5] {
+    /// Tangential friction force statistics for a body (`body_id >= 0`) or the whole system (`body_id < 0`):
+    /// returns `(tang_sum [N], tang_max [N], sliding_count)`.
+    pub fn contact_friction_stats(&mut self, body_id: i32) -> (f64, f64, i32) {
+        if self.is_inert() {
+            return (0.0, 0.0, 0);
+        }
+        let mut tang_sum = 0.0;
+        let mut tang_max = 0.0;
+        let mut sliding = 0 as c_int;
+        unsafe { omp_contact_friction_stats(self.p, body_id, &mut tang_sum, &mut tang_max, &mut sliding) };
+        (tang_sum, tang_max, sliding as i32)
+    }
+
+    /// FE contact force and pressure statistics for an FE part (`part_id >= 0`) or multiphysics solid
+    /// (`part_id < 0`, `solid = -part_id - 1`): returns `(normal_sum [N], tang_sum [N], max_pressure [Pa])`.
+    pub fn fe_contact_stats(&mut self, part_id: i32) -> (f64, f64, f64) {
+        if self.is_inert() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut normal_sum = 0.0;
+        let mut tang_sum = 0.0;
+        let mut max_pressure = 0.0;
+        unsafe { omp_fe_contact_stats(self.p, part_id, &mut normal_sum, &mut tang_sum, &mut max_pressure) };
+        (normal_sum, tang_sum, max_pressure)
+    }
+
+    /// Raw Chrono diagnostics of the last Chrono step: [Newton iterations, iterative solver iterations,
+    /// iterative solver error, Chrono step wall time [s], Chrono mechanics-only real-time factor].
+    pub fn chrono_solver_stats(&mut self) -> [f64; 5] {
         if self.pure_clock || self.is_inert() {
             return [0.0; 5];
         }
         let mut o = [0.0; 5];
+        // SAFETY: `self.p` is a live `OmpSys*` (checked non-null above) and `o` has room for 5 doubles.
         unsafe { omp_solver_stats(self.p, o.as_mut_ptr()) };
         o
+    }
+
+    /// Diagnostics of the last time step: [Newton iterations, iterative solver iterations, iterative solver
+    /// error, whole-step wall time [s], whole-step real-time factor (wall time / simulated time)]. Entries that
+    /// do not apply to the active integrator / solver are 0; when stepped directly without `Built::step_inner`,
+    /// wall time and real-time factor fall back to Chrono's step timer.
+    pub fn solver_stats(&mut self) -> [f64; 5] {
+        let mut o = self.chrono_solver_stats();
+        if self.last_whole_step_dt > 0.0 {
+            o[3] = self.last_whole_step_wall;
+            o[4] = self.last_whole_step_rtf;
+        }
+        o
+    }
+
+    /// Shared diagnostic buffer exposed via `Probe::Vt` (`[0]`: Chrono mechanics-only real-time factor).
+    pub fn diag_buf(&self) -> std::sync::Arc<std::sync::Mutex<Vec<f64>>> {
+        std::sync::Arc::clone(&self.diag_buf)
+    }
+
+    /// Marks the start of a whole co-simulation macro step (`Built::step_inner`).
+    #[inline]
+    pub fn begin_whole_step(&mut self) {
+        self.macro_chrono_wall = 0.0;
+    }
+
+    /// Records the whole-step wall time [s] and simulated `dt` [s] of a completed `Built::step_inner`,
+    /// updating whole-step RTF and Chrono mechanics-only RTF diagnostics.
+    #[inline]
+    pub fn end_whole_step(&mut self, wall_secs: f64, dt: f64) {
+        let wall = wall_secs.max(0.0);
+        self.last_whole_step_wall = wall;
+        self.last_whole_step_dt = dt;
+        self.last_whole_step_rtf = if dt > 0.0 && dt.is_finite() { wall / dt } else { 0.0 };
+        let chrono_rtf = if dt > 0.0 && dt.is_finite() { self.macro_chrono_wall / dt } else { 0.0 };
+        if let Ok(mut buf) = self.diag_buf.lock() {
+            if buf.is_empty() {
+                buf.push(chrono_rtf);
+            } else {
+                buf[0] = chrono_rtf;
+            }
+        }
+    }
+
+    /// Resets accumulated whole-step, per-domain, and Chrono internal timer totals (used on in-place reset).
+    pub fn reset_step_timing(&mut self) {
+        self.last_whole_step_wall = 0.0;
+        self.last_whole_step_dt = 0.0;
+        self.last_whole_step_rtf = 0.0;
+        self.macro_chrono_wall = 0.0;
+        self.chrono_timers = ChronoDetailTimers::default();
+        self.domain_timers = DomainTimers::default();
+        if let Ok(mut buf) = self.diag_buf.lock() {
+            buf.fill(0.0);
+        }
+    }
+
+    /// Cumulative Chrono internal timer totals [s] and step / factorization counts.
+    #[inline]
+    pub fn chrono_detail_timers(&self) -> ChronoDetailTimers {
+        self.chrono_timers
+    }
+
+    /// Cumulative per-domain wall times [s] for the current run.
+    #[inline]
+    pub fn domain_timers(&self) -> DomainTimers {
+        self.domain_timers
+    }
+
+    /// Mutable access to the cumulative per-domain wall-time accumulators [s].
+    #[inline]
+    pub fn domain_timers_mut(&mut self) -> &mut DomainTimers {
+        &mut self.domain_timers
+    }
+
+    fn accumulate_chrono_step_timers(&mut self, h: f64) {
+        if self.pure_clock || self.is_inert() {
+            return;
+        }
+        let mut t = [0.0_f64; 10];
+        let (mut steps, mut facts) = (0u64, 0u64);
+        // SAFETY: `self.p` is a live `OmpSys*` (checked non-null above), `t` has 10 doubles, and `steps`/`facts` are valid out-pointers.
+        unsafe { omp_solver_detail_timers(self.p, t.as_mut_ptr(), &mut steps, &mut facts) };
+        let nonneg = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let step_s = nonneg(t[0]);
+        self.macro_chrono_wall += step_s;
+        self.chrono_timers.step += step_s;
+        self.chrono_timers.advance += nonneg(t[1]);
+        self.chrono_timers.setup += nonneg(t[2]);
+        self.chrono_timers.update += nonneg(t[3]);
+        self.chrono_timers.collision += nonneg(t[4]);
+        self.chrono_timers.collision_broad += nonneg(t[5]);
+        self.chrono_timers.collision_narrow += nonneg(t[6]);
+        self.chrono_timers.jacobian += nonneg(t[7]);
+        self.chrono_timers.ls_setup += nonneg(t[8]);
+        self.chrono_timers.ls_solve += nonneg(t[9]);
+        self.chrono_timers.total_steps = if steps > 0 { steps } else { self.chrono_timers.total_steps + 1 };
+        self.chrono_timers.factorizations = facts;
+        if self.last_whole_step_dt == 0.0 && h > 0.0 && h.is_finite()
+            && let Ok(mut buf) = self.diag_buf.lock()
+        {
+            if buf.is_empty() {
+                buf.push(step_s / h);
+            } else {
+                buf[0] = step_s / h;
+            }
+        }
     }
 
     /// Largest constraint violation (norm of the constraint residual) over all links.
@@ -2534,6 +2846,79 @@ impl Sim {
         o
     }
 
+    /// Single-pass evaluation of elemental stress tensor, von Mises, principal stresses, Tresca,
+    /// hydrostatic stress, optional shell section resultants, and peak von Mises element/location.
+    pub fn fe_part_stress_all(
+        &mut self,
+        part: i32,
+        n: usize,
+        want_tensors: bool,
+        want_shell_res: bool,
+    ) -> FeStressAll {
+        if self.is_inert() || n == 0 {
+            return FeStressAll { max_elem: -1, ..Default::default() };
+        }
+        let mut tensors_raw = if want_tensors { vec![0.0; 6 * n] } else { Vec::new() };
+        let mut vm = vec![0.0; n];
+        let mut s1 = vec![0.0; n];
+        let mut s3 = vec![0.0; n];
+        let mut tresca = vec![0.0; n];
+        let mut hydro = vec![0.0; n];
+        let mut shell_raw = if want_shell_res { vec![0.0; 8 * n] } else { Vec::new() };
+        let mut max_info = [0.0; 4];
+        let mut max_elem: c_int = -1;
+        let written = unsafe {
+            omp_fe_part_stress_all(
+                self.p,
+                part,
+                n as c_int,
+                if want_tensors { tensors_raw.as_mut_ptr() } else { std::ptr::null_mut() },
+                vm.as_mut_ptr(),
+                s1.as_mut_ptr(),
+                s3.as_mut_ptr(),
+                tresca.as_mut_ptr(),
+                hydro.as_mut_ptr(),
+                if want_shell_res { shell_raw.as_mut_ptr() } else { std::ptr::null_mut() },
+                max_info.as_mut_ptr(),
+                &mut max_elem,
+            )
+        };
+        let k = (written.max(0) as usize).min(n);
+        vm.truncate(k);
+        s1.truncate(k);
+        s3.truncate(k);
+        tresca.truncate(k);
+        hydro.truncate(k);
+        let tensors = if want_tensors {
+            tensors_raw[..6 * k]
+                .chunks_exact(6)
+                .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let shell_res = if want_shell_res {
+            shell_raw[..8 * k]
+                .chunks_exact(8)
+                .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        FeStressAll {
+            tensors,
+            vm,
+            s1,
+            s3,
+            tresca,
+            hydro,
+            shell_res,
+            max_vm: max_info[0],
+            max_pos: [max_info[1], max_info[2], max_info[3]],
+            max_elem: max_elem as i32,
+        }
+    }
+
     /// Section resultants of a line part (signed peak): N, Vy, Vz, T, My, Mz, bar axial stress.
     pub fn fe_part_section(&mut self, part: i32) -> [f64; 7] {
         if self.is_inert() {
@@ -2851,6 +3236,26 @@ impl Sim {
         o
     }
 
+    /// Reads only scalar temperatures `T` [K] for the specified local node `indices` of
+    /// multiphysics solid `mp_id` directly into `out_temps` (zero full-mesh copy).
+    /// Returns `true` on success (`false` if inert or `mp_id` is invalid).
+    pub fn mp_nodes_temp_subset(&mut self, mp_id: i32, indices: &[i32], out_temps: &mut [f64]) -> bool {
+        if self.is_inert() {
+            return false;
+        }
+        let count = indices.len().min(out_temps.len());
+        if count == 0 {
+            return true;
+        }
+        // SAFETY: `self.p` is a valid non-null `OmpSys*` (verified by `!self.is_inert()`),
+        // `indices` has at least `count` readable `c_int` elements, and `out_temps` has at least
+        // `count` writable `c_double` elements.
+        let r = unsafe {
+            omp_mp_nodes_temp_subset(self.p, mp_id, indices.as_ptr(), count as c_int, out_temps.as_mut_ptr())
+        };
+        r == 0
+    }
+
     pub fn set_integrator(&mut self, ty: i32, max_iters: i32, tol: f64) {
         if self.is_inert() {
             return;
@@ -2913,6 +3318,7 @@ impl Sim {
         }
         let r = unsafe { omp_step(self.p, h) };
         self.terminated = self.check(r)?;
+        self.accumulate_chrono_step_timers(h);
         Ok(())
     }
 
@@ -3082,6 +3488,44 @@ impl Sim {
         }
         o.truncate(n as usize);
         Some(o)
+    }
+
+    /// Total free translating mass [kg], total rotational inertia about the system COM [kg·m²],
+    /// signed 6-DOF participation factors (`Gamma^2 = effective modal mass / inertia`), and
+    /// per-FE-part modal strain energy fractions `U_{k,p} / U_k` after [`Sim::modal_solve`].
+    pub fn modal_mass_summary(&mut self, nmodes: usize, nparts: usize) -> Option<ModalMassSummary> {
+        if self.is_inert() || nmodes == 0 {
+            return None;
+        }
+        let mut total_mass = [0.0; 3];
+        let mut total_inertia = [0.0; 3];
+        let mut pf_raw = vec![0.0; 6 * nmodes];
+        let mut se_raw = if nparts > 0 { vec![0.0; nmodes * nparts] } else { Vec::new() };
+        let got = unsafe {
+            omp_modal_mass_summary(
+                self.p,
+                nmodes as c_int,
+                nparts as c_int,
+                total_mass.as_mut_ptr(),
+                total_inertia.as_mut_ptr(),
+                pf_raw.as_mut_ptr(),
+                if nparts > 0 { se_raw.as_mut_ptr() } else { std::ptr::null_mut() },
+            )
+        };
+        if got <= 0 {
+            return None;
+        }
+        let nm = (got as usize).min(nmodes);
+        let signed_pf = pf_raw[..6 * nm]
+            .chunks_exact(6)
+            .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+            .collect();
+        let part_strain_energy = if nparts > 0 {
+            (0..nm).map(|k| se_raw[k * nparts..(k + 1) * nparts].to_vec()).collect()
+        } else {
+            Vec::new()
+        };
+        Some(ModalMassSummary { total_mass, total_inertia, signed_pf, part_strain_energy })
     }
 
     pub fn modal_show(&mut self, mode: usize, amplitude: f64, phase: f64) -> R<()> {
@@ -3302,6 +3746,16 @@ impl Sim {
         self.check(r).map(|code| code == 0)
     }
 
+    /// Couples an external OMP `ChShaft` (`shaft`) to the vehicle's driveline input shaft with
+    /// speed ratio `ratio = ω_driveshaft / ω_shaft`, replacing the built-in engine/transmission.
+    pub fn vehicle_attach_shaft(&mut self, vehicle: i32, shaft: i32, ratio: f64) -> R<()> {
+        if self.is_inert() {
+            return Ok(());
+        }
+        let r = unsafe { omp_vehicle_attach_shaft(self.p, vehicle, shaft, ratio) };
+        self.check(r).map(|_| ())
+    }
+
     /// Whether the vehicle's transmission is an automatic one with a torque converter.
     pub fn vehicle_has_converter(&mut self, vehicle: i32) -> bool {
         if self.is_inert() {
@@ -3321,8 +3775,8 @@ impl Sim {
         if self.is_inert() {
             return Vec::new();
         }
-        let mut o = vec![0.0; 256];
-        let n = unsafe { omp_vehicle_get(self.p, vehicle, o.as_mut_ptr(), 256) };
+        let mut o = vec![0.0; 320];
+        let n = unsafe { omp_vehicle_get(self.p, vehicle, o.as_mut_ptr(), 320) };
         o.truncate(n.max(0) as usize);
         o
     }
@@ -3755,7 +4209,9 @@ impl Sim {
         if self.is_inert() {
             return Err("tdpf_step requires an active Chrono system".into());
         }
-        self.check(unsafe { omp_tdpf_step(self.p, dt) }).map(|_| ())
+        self.check(unsafe { omp_tdpf_step(self.p, dt) }).map(|_| ())?;
+        self.accumulate_chrono_step_timers(dt);
+        Ok(())
     }
 
     pub fn tdpf_body_force(&self, idx: i32) -> R<[f64; 6]> {

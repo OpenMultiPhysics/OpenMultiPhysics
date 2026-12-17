@@ -220,6 +220,7 @@ pub struct MpmDomainCfg {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FallbackStats {
+    pub substeps: u32,
     pub particle_count: usize,
     pub total_mass: f64,
     pub kinetic_energy: f64,
@@ -227,6 +228,13 @@ pub struct FallbackStats {
     pub max_speed: f64,
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
+    pub mean_pressure: f64,
+    pub max_plastic_strain: f64,
+    pub mean_density: f64,
+    /// Total plastic, viscous, and contact/wall frictional dissipation energy [J] over the macro step.
+    pub dissipation_energy: f64,
+    /// Step-averaged mechanical-to-thermal dissipation power `dissipation_energy / dt` [W].
+    pub dissipation_power: f64,
 }
 
 #[inline]
@@ -505,8 +513,12 @@ pub struct CpuFallbackSolver {
     dims: [usize; 3],
     mu0: f64,
     lam0: f64,
+    mu0_base: f64,
+    lam0_base: f64,
     bulk: f64,
     alpha_dp: f64,
+    alpha_dp_base: f64,
+    temp_scale: f64,
     wall_mu: f64,
     side_wall_mu: f64,
     floor_face: usize,
@@ -532,7 +544,9 @@ pub struct CpuFallbackSolver {
     gvz: Vec<f64>,
     pcg_node_to_active: Vec<i32>,
     pcg_cell_to_active: Vec<i32>,
+    pcg_node_bc_mask: Vec<u8>,
     pcg_active_nodes: Vec<usize>,
+    pcg_bc_mask: Vec<u8>,
     pcg_active_cells: Vec<ActiveCell>,
     pcg_inc_cells: Vec<[(usize, u8); 8]>,
     pcg_m_act: Vec<f64>,
@@ -640,8 +654,12 @@ impl CpuFallbackSolver {
             dims,
             mu0,
             lam0,
+            mu0_base: mu0,
+            lam0_base: lam0,
             bulk,
             alpha_dp,
+            alpha_dp_base: alpha_dp,
+            temp_scale: 1.0,
             wall_mu,
             side_wall_mu,
             floor_face,
@@ -667,7 +685,9 @@ impl CpuFallbackSolver {
             gvz: vec![0.0; n_nodes],
             pcg_node_to_active: vec![-1; imp_len],
             pcg_cell_to_active: vec![-1; imp_len],
+            pcg_node_bc_mask: vec![0; imp_len],
             pcg_active_nodes: Vec::new(),
+            pcg_bc_mask: Vec::new(),
             pcg_active_cells: Vec::new(),
             pcg_inc_cells: Vec::new(),
             pcg_m_act: Vec::new(),
@@ -680,6 +700,34 @@ impl CpuFallbackSolver {
             pcg_cell_stress: Vec::new(),
             pcg_cell_hg: Vec::new(),
         })
+    }
+
+    /// Scales elastic Lamé moduli (`mu0`, `lam0`) and Drucker–Prager yield parameter (`alpha_dp`)
+    /// by `scale = clamp(1 + temp_tc * (T - 293.15 K), 0.05, 10.0)` for thermo-mechanical coupling.
+    /// No-op when `scale` is unchanged (zero overhead for default `temp_tc == 0.0`).
+    pub fn set_temp_scale(&mut self, scale: f64) {
+        if !scale.is_finite() {
+            return;
+        }
+        let s = scale.clamp(0.05, 10.0);
+        if (s - self.temp_scale).abs() <= 1e-12 {
+            return;
+        }
+        self.temp_scale = s;
+        self.mu0 = self.mu0_base * s;
+        self.lam0 = self.lam0_base * s;
+        self.alpha_dp = self.alpha_dp_base * s;
+        let stiff = match self.cfg.material {
+            MaterialKind::Snow if self.cfg.hardening > 0.0 => 20.0_f64.min(self.cfg.hardening.exp()),
+            _ => 1.0,
+        };
+        self.c_wave = ((stiff * (self.lam0 + 2.0 * self.mu0)) / self.cfg.rho).sqrt();
+        let (shear_sq, lame_sq) = match self.cfg.material {
+            MaterialKind::Viscous => (0.0, self.bulk / self.cfg.rho),
+            _ => (stiff * self.mu0 / self.cfg.rho, stiff * self.lam0 / self.cfg.rho),
+        };
+        self.implicit_shear_speed_sq = shear_sq;
+        self.implicit_lame_speed_sq = lame_sq;
     }
 
     /// Exports deterministically downsampled particle positions `[[x, y, z], ...]` capped at
@@ -701,14 +749,58 @@ impl CpuFallbackSolver {
     }
 
     pub fn stats(&self) -> FallbackStats {
-        let (tm, ke, mx, my, mz, mv2, bmin, bmax) = if self.x.len() >= PARALLEL_THRESHOLD {
-            self.x
-                .par_iter()
-                .zip(self.v.par_iter())
-                .zip(self.m.par_iter())
+        self.stats_with_substeps(0)
+    }
+
+    pub fn stats_with_substeps(&self, substeps: u32) -> FallbackStats {
+        let mat = self.cfg.material;
+        let vol0 = self.vol0;
+        let mu0 = self.mu0;
+        let lam0 = self.lam0;
+        let bulk = self.bulk;
+        let n = self.x.len();
+        let eval_thermo = |i: usize, mp: f64| -> (f64, f64, f64) {
+            let jp = self.jp[i].max(0.05);
+            let (j_tot, press, ep) = match mat {
+                MaterialKind::Sand | MaterialKind::Snow => {
+                    let je = mat3_det(self.f[i]).max(0.05);
+                    let jt = (je * jp).max(0.05);
+                    let t = self.tau[i];
+                    (jt, -(t[0] + t[1] + t[2]) / (3.0 * jt), jp.ln().abs())
+                }
+                MaterialKind::SoftSolid => {
+                    let f = self.f[i];
+                    let je = mat3_det(f).max(0.05);
+                    let f_fro2 = f[0][0] * f[0][0]
+                        + f[0][1] * f[0][1]
+                        + f[0][2] * f[0][2]
+                        + f[1][0] * f[1][0]
+                        + f[1][1] * f[1][1]
+                        + f[1][2] * f[1][2]
+                        + f[2][0] * f[2][0]
+                        + f[2][1] * f[2][1]
+                        + f[2][2] * f[2][2];
+                    let tr_tau = mu0 * (f_fro2 - 3.0) + 3.0 * lam0 * je.ln();
+                    (je, -tr_tau / (3.0 * je), 0.0)
+                }
+                MaterialKind::Viscous => {
+                    let jv = jp.max(0.1);
+                    let p = ((bulk / 7.0) * (jv.powi(-7) - 1.0)).max(0.0);
+                    (jv, p, 0.0)
+                }
+            };
+            let rho_p = if vol0 > 0.0 { mp / (vol0 * j_tot) } else { 0.0 };
+            (press, rho_p, ep)
+        };
+        let (tm, ke, mx, my, mz, mv2, bmin, bmax, sp, srho, mep) = if n >= PARALLEL_THRESHOLD {
+            (0..n)
+                .into_par_iter()
                 .fold(
-                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-                    |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi), ((xp, vp), &mp)| {
+                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0, 0.0, 0.0_f64),
+                    |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi, mut sp, mut srho, mut mep), i| {
+                        let xp = self.x[i];
+                        let vp = self.v[i];
+                        let mp = self.m[i];
                         let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
                         tm += mp;
                         ke += 0.5 * mp * v2;
@@ -724,11 +816,15 @@ impl CpuFallbackSolver {
                                 hi[k] = xp[k];
                             }
                         }
-                        (tm, ke, mx, my, mz, mv2, lo, hi)
+                        let (press, rho_p, ep) = eval_thermo(i, mp);
+                        sp += press;
+                        srho += rho_p;
+                        mep = mep.max(ep);
+                        (tm, ke, mx, my, mz, mv2, lo, hi, sp, srho, mep)
                     },
                 )
                 .reduce(
-                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                    || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0, 0.0, 0.0),
                     |a, b| {
                         (
                             a.0 + b.0,
@@ -739,6 +835,9 @@ impl CpuFallbackSolver {
                             a.5.max(b.5),
                             [a.6[0].min(b.6[0]), a.6[1].min(b.6[1]), a.6[2].min(b.6[2])],
                             [a.7[0].max(b.7[0]), a.7[1].max(b.7[1]), a.7[2].max(b.7[2])],
+                            a.8 + b.8,
+                            a.9 + b.9,
+                            a.10.max(b.10),
                         )
                     },
                 )
@@ -746,7 +845,11 @@ impl CpuFallbackSolver {
             let (mut tm, mut ke, mut mx, mut my, mut mz, mut mv2) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0_f64);
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
-            for ((xp, vp), &mp) in self.x.iter().zip(self.v.iter()).zip(self.m.iter()) {
+            let (mut sp, mut srho, mut mep) = (0.0, 0.0, 0.0_f64);
+            for i in 0..n {
+                let xp = self.x[i];
+                let vp = self.v[i];
+                let mp = self.m[i];
                 let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
                 tm += mp;
                 ke += 0.5 * mp * v2;
@@ -762,19 +865,30 @@ impl CpuFallbackSolver {
                         hi[k] = xp[k];
                     }
                 }
+                let (press, rho_p, ep) = eval_thermo(i, mp);
+                sp += press;
+                srho += rho_p;
+                mep = mep.max(ep);
             }
-            (tm, ke, mx, my, mz, mv2, lo, hi)
+            (tm, ke, mx, my, mz, mv2, lo, hi, sp, srho, mep)
         };
         let inv_m = if tm > 0.0 { 1.0 / tm } else { 0.0 };
+        let inv_n = if n > 0 { 1.0 / (n as f64) } else { 0.0 };
         let (bbox_min, bbox_max) = if self.x.is_empty() { ([0.0; 3], [0.0; 3]) } else { (bmin, bmax) };
         FallbackStats {
-            particle_count: self.x.len(),
+            substeps,
+            particle_count: n,
             total_mass: tm,
             kinetic_energy: ke,
             com: [mx * inv_m, my * inv_m, mz * inv_m],
             max_speed: mv2.sqrt(),
             bbox_min,
             bbox_max,
+            mean_pressure: sp * inv_n,
+            max_plastic_strain: mep,
+            mean_density: srho * inv_n,
+            dissipation_energy: 0.0,
+            dissipation_power: 0.0,
         }
     }
 
@@ -807,8 +921,9 @@ impl CpuFallbackSolver {
 
         let mut imp_acc = vec![([0.0_f64; 3], [0.0_f64; 3]); bodies.len()];
         let mut body_step = bodies.to_vec();
+        let mut e_diss_total = 0.0_f64;
         for sub in 0..n_sub {
-            self.step_sub(dt_sub, &body_step, &mut imp_acc);
+            e_diss_total += self.step_sub(dt_sub, &body_step, &mut imp_acc);
             if sub + 1 < n_sub {
                 for b in &mut body_step {
                     b.pos[0] += dt_sub * b.vel[0];
@@ -826,12 +941,16 @@ impl CpuFallbackSolver {
                 ([f[0] * inv_dt, f[1] * inv_dt, f[2] * inv_dt], [t[0] * inv_dt, t[1] * inv_dt, t[2] * inv_dt])
             })
             .collect();
-        let st = self.stats();
+        let mut st = self.stats_with_substeps(n_sub);
+        st.dissipation_energy = if e_diss_total.is_finite() { e_diss_total.max(0.0) } else { 0.0 };
+        st.dissipation_power = st.dissipation_energy * inv_dt;
         self.last_max_speed = st.max_speed;
         (st, wrenches)
     }
 
-    fn step_sub(&mut self, dt: f64, bodies: &[BodyKinState], imp_acc: &mut [([f64; 3], [f64; 3])]) {
+    /// Advances one MLS-MPM substep of duration `dt` [s] and returns total dissipated mechanical
+    /// energy [J] (rigid-body contact, wall impact/friction, plasticity, and viscous shear).
+    fn step_sub(&mut self, dt: f64, bodies: &[BodyKinState], imp_acc: &mut [([f64; 3], [f64; 3])]) -> f64 {
         let [nx, ny, nz] = self.dims;
         let n_nodes = nx * ny * nz;
         let dx = self.cfg.dx;
@@ -986,52 +1105,63 @@ impl CpuFallbackSolver {
             });
 
         if self.cfg.solver_mode == SolverMode::Implicit {
-            // Pre-clamp incoming domain-wall normal velocity before the implicit solve so the
-            // volumetric stiffness sees wall impacts and distributes lateral Poisson expansion
-            // instead of jamming single-step compression into boundary cells.
+            // Pre-clamp incoming domain-wall normal velocity before the implicit solve and record a
+            // per-node 3-bit Dirichlet mask so projected PCG holds wall-clamped components at 0.
+            if self.pcg_node_bc_mask.len() != n_nodes {
+                self.pcg_node_bc_mask.resize(n_nodes, 0);
+            }
             for nidx in 0..n_nodes {
                 if self.gm_val[nidx] <= 1e-18 {
+                    self.pcg_node_bc_mask[nidx] = 0;
                     continue;
                 }
                 let iz = nidx % nz;
                 let tmp = nidx / nz;
                 let iy = tmp % ny;
                 let ix = tmp / ny;
+                let mut mask = 0u8;
                 if ix <= 3 && self.gvx[nidx] < 0.0 {
                     self.gvx[nidx] = 0.0;
+                    mask |= 1;
                 } else if origin[0] + (ix as f64) * dx >= box_max[0] - 1e-9 * dx && self.gvx[nidx] > 0.0 {
                     self.gvx[nidx] = 0.0;
+                    mask |= 1;
                 }
                 if iy <= 3 && self.gvy[nidx] < 0.0 {
                     self.gvy[nidx] = 0.0;
+                    mask |= 2;
                 } else if origin[1] + (iy as f64) * dx >= box_max[1] - 1e-9 * dx && self.gvy[nidx] > 0.0 {
                     self.gvy[nidx] = 0.0;
+                    mask |= 2;
                 }
                 if iz <= 3 && self.gvz[nidx] < 0.0 {
                     self.gvz[nidx] = 0.0;
+                    mask |= 4;
                 } else if origin[2] + (iz as f64) * dx >= box_max[2] - 1e-9 * dx && self.gvz[nidx] > 0.0 {
                     self.gvz[nidx] = 0.0;
+                    mask |= 4;
                 }
+                self.pcg_node_bc_mask[nidx] = mask;
             }
             self.solve_implicit_grid_momentum(dt);
         }
 
         let gm_val = &self.gm_val;
-        let step_imp = self
+        let (step_imp, e_diss_grid) = self
             .gvx
             .par_iter_mut()
             .zip(self.gvy.par_iter_mut())
             .zip(self.gvz.par_iter_mut())
             .enumerate()
             .fold(
-                || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                |mut loc, (nidx, ((vx_o, vy_o), vz_o))| {
+                || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                |(mut loc, mut ed), (nidx, ((vx_o, vy_o), vz_o))| {
                     let mi = gm_val[nidx];
                     if mi <= 1e-18 {
                         *vx_o = 0.0;
                         *vy_o = 0.0;
                         *vz_o = 0.0;
-                        return loc;
+                        return (loc, ed);
                     }
                     let mut vi = [*vx_o, *vy_o, *vz_o];
                     let iz = nidx % nz;
@@ -1058,6 +1188,9 @@ impl CpuFallbackSolver {
                                     let s = mu_b * vn / vtn;
                                     [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
                                 };
+                                let vrel2 = vrel[0] * vrel[0] + vrel[1] * vrel[1] + vrel[2] * vrel[2];
+                                let vrn2 = vrn[0] * vrn[0] + vrn[1] * vrn[1] + vrn[2] * vrn[2];
+                                ed += (0.5 * mi * (vrel2 - vrn2)).max(0.0);
                                 let vi_new = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
                                 let dp = [mi * (vi_new[0] - vi[0]), mi * (vi_new[1] - vi[1]), mi * (vi_new[2] - vi[2])];
                                 vi = vi_new;
@@ -1070,6 +1203,8 @@ impl CpuFallbackSolver {
                         }
                     }
 
+                    let v_before_walls2 = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                    let mut hit_wall = false;
                     let idx_a = [ix, iy, iz];
                     for ax in 0..3 {
                         let lo_wall = idx_a[ax] == 3;
@@ -1088,6 +1223,7 @@ impl CpuFallbackSolver {
                         if wn != 0.0 {
                             let vn = vi[ax] * wn;
                             if vn < 0.0 {
+                                hit_wall = true;
                                 vi[ax] = 0.0;
                                 if apply_fric && wall_mu > 0.0 {
                                     let vtn = (vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2]).sqrt();
@@ -1103,22 +1239,26 @@ impl CpuFallbackSolver {
                             }
                         }
                     }
+                    if hit_wall {
+                        let v_after_walls2 = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                        ed += (0.5 * mi * (v_before_walls2 - v_after_walls2)).max(0.0);
+                    }
                     *vx_o = vi[0];
                     *vy_o = vi[1];
                     *vz_o = vi[2];
-                    loc
+                    (loc, ed)
                 },
             )
             .reduce(
-                || vec![([0.0; 3], [0.0; 3]); nb],
-                |mut a, b| {
+                || (vec![([0.0; 3], [0.0; 3]); nb], 0.0_f64),
+                |(mut a, ea), (b, eb)| {
                     for k in 0..nb {
                         for j in 0..3 {
                             a[k].0[j] += b[k].0[j];
                             a[k].1[j] += b[k].1[j];
                         }
                     }
-                    a
+                    (a, ea + eb)
                 },
             );
 
@@ -1137,7 +1277,7 @@ impl CpuFallbackSolver {
         let g2p_particle = |((((xp, vp), cp), fp), (jpp, taup)): (
             (((&mut [f64; 3], &mut [f64; 3]), &mut [[f64; 3]; 3]), &mut [[f64; 3]; 3]),
             (&mut f64, &mut [f64; 6]),
-        )| {
+        )| -> f64 {
             let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
             let (bx, by, bz) =
                 ((up[0] - 0.5).floor() as isize, (up[1] - 0.5).floor() as isize, (up[2] - 0.5).floor() as isize);
@@ -1232,7 +1372,10 @@ impl CpuFallbackSolver {
             ];
             let f_tr = mat3_mul(inc, *fp);
             match material {
-                MaterialKind::SoftSolid => *fp = f_tr,
+                MaterialKind::SoftSolid => {
+                    *fp = f_tr;
+                    0.0
+                }
                 MaterialKind::Snow => {
                     let (u, sig, v_m) = svd3(f_tr);
                     let sc = [sig[0].clamp(0.975, 1.0075), sig[1].clamp(0.975, 1.0075), sig[2].clamp(0.975, 1.0075)];
@@ -1256,6 +1399,14 @@ impl CpuFallbackSolver {
                         2.0 * mu_e * sc[2] * (sc[2] - 1.0) + vt,
                     ];
                     *taup = u_diag_ut_sym(u, diag);
+                    // Plastic compaction energy drop Psi(sig) - Psi(sc) [J] (Stomakhin 2013 FCR).
+                    let psi_tr = mu_e
+                        * ((sig[0] - 1.0).powi(2) + (sig[1] - 1.0).powi(2) + (sig[2] - 1.0).powi(2))
+                        + 0.5 * lam_e * (det_tr - 1.0).powi(2);
+                    let psi_c = mu_e
+                        * ((sc[0] - 1.0).powi(2) + (sc[1] - 1.0).powi(2) + (sc[2] - 1.0).powi(2))
+                        + 0.5 * lam_e * (je - 1.0).powi(2);
+                    (vol0 * (psi_tr - psi_c)).max(0.0)
                 }
                 MaterialKind::Sand => {
                     let (u, sig, v_m) = svd3(f_tr);
@@ -1291,24 +1442,43 @@ impl CpuFallbackSolver {
                         2.0 * mu0 * en[2] + lam0 * tr_en,
                     ];
                     *taup = u_diag_ut_sym(u, diag);
+                    // Hencky elastic strain energy released by Drucker-Prager return mapping [J].
+                    let psi_tr = mu0 * (eps[0] * eps[0] + eps[1] * eps[1] + eps[2] * eps[2]) + 0.5 * lam0 * tre * tre;
+                    let psi_en = mu0 * (en[0] * en[0] + en[1] * en[1] + en[2] * en[2]) + 0.5 * lam0 * tr_en * tr_en;
+                    (vol0 * (psi_tr - psi_en)).max(0.0)
                 }
                 MaterialKind::Viscous => {
                     let j_new = (mat3_det(inc) * *jpp).clamp(0.2, 5.0);
                     *jpp = j_new;
                     let s = j_new.cbrt();
                     *fp = [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]];
+                    // Newtonian deviatoric viscous dissipation V_p * 2 * mu * ||D'||_F^2 * dt [J].
+                    if viscosity > 0.0 {
+                        let tr_d = cn[0][0] + cn[1][1] + cn[2][2];
+                        let d00 = cn[0][0] - tr_d / 3.0;
+                        let d11 = cn[1][1] - tr_d / 3.0;
+                        let d22 = cn[2][2] - tr_d / 3.0;
+                        let d01 = 0.5 * (cn[0][1] + cn[1][0]);
+                        let d02 = 0.5 * (cn[0][2] + cn[2][0]);
+                        let d12 = 0.5 * (cn[1][2] + cn[2][1]);
+                        let frob2 = d00 * d00 + d11 * d11 + d22 * d22 + 2.0 * (d01 * d01 + d02 * d02 + d12 * d12);
+                        (vol0 * j_new * 2.0 * viscosity * frob2 * dt).max(0.0)
+                    } else {
+                        0.0
+                    }
                 }
             }
         };
 
-        if n_p >= PARALLEL_THRESHOLD {
+        let e_diss_constitutive: f64 = if n_p >= PARALLEL_THRESHOLD {
             self.x
                 .par_iter_mut()
                 .zip(self.v.par_iter_mut())
                 .zip(self.c.par_iter_mut())
                 .zip(self.f.par_iter_mut())
                 .zip(self.jp.par_iter_mut().zip(self.tau.par_iter_mut()))
-                .for_each(g2p_particle);
+                .map(g2p_particle)
+                .sum()
         } else {
             self.x
                 .iter_mut()
@@ -1316,12 +1486,14 @@ impl CpuFallbackSolver {
                 .zip(self.c.iter_mut())
                 .zip(self.f.iter_mut())
                 .zip(self.jp.iter_mut().zip(self.tau.iter_mut()))
-                .for_each(g2p_particle);
-        }
+                .map(g2p_particle)
+                .sum()
+        };
 
         // Particle-level rigid-body SDF non-penetration & Coulomb friction projection at end-of-substep
         // pose: prevents thin blades (thickness <= dx) from tunneling between Eulerian grid nodes while
         // preserving exact Newton's 3rd-law impulse balance on coupled rigid bodies.
+        let mut e_diss_part = 0.0_f64;
         if !bodies.is_empty() {
             let mut bodies_next = bodies.to_vec();
             for b in &mut bodies_next {
@@ -1333,7 +1505,7 @@ impl CpuFallbackSolver {
             let eps_surf = 1e-4 * dx;
             let box_max_p = self.cfg.box_max;
             let project_particle =
-                |loc: &mut Vec<([f64; 3], [f64; 3])>, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
+                |loc: &mut Vec<([f64; 3], [f64; 3])>, ed: &mut f64, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
                     let mut xn = *xp;
                     let mut vn = *vp;
                     let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
@@ -1381,6 +1553,9 @@ impl CpuFallbackSolver {
                                     let s = mu_b * vn_n / vt_n;
                                     [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
                                 };
+                                let vrel2 = vrel[0] * vrel[0] + vrel[1] * vrel[1] + vrel[2] * vrel[2];
+                                let vrn2 = vrn[0] * vrn[0] + vrn[1] * vrn[1] + vrn[2] * vrn[2];
+                                *ed += (0.5 * mp * (vrel2 - vrn2)).max(0.0);
                                 let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
                                 let dp =
                                     [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
@@ -1401,37 +1576,39 @@ impl CpuFallbackSolver {
                         *vp = vn;
                     }
                 };
-            let part_imp = if n_p >= PARALLEL_THRESHOLD {
+            let (part_imp, part_ed) = if n_p >= PARALLEL_THRESHOLD {
                 self.x
                     .par_iter_mut()
                     .zip(self.v.par_iter_mut())
                     .zip(self.m.par_iter())
                     .fold(
-                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                        |mut loc, item| {
-                            project_particle(&mut loc, item);
-                            loc
+                        || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                        |(mut loc, mut ed), item| {
+                            project_particle(&mut loc, &mut ed, item);
+                            (loc, ed)
                         },
                     )
                     .reduce(
-                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                        |mut a, b| {
+                        || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                        |(mut a, ea), (b, eb)| {
                             for k in 0..nb {
                                 for j in 0..3 {
                                     a[k].0[j] += b[k].0[j];
                                     a[k].1[j] += b[k].1[j];
                                 }
                             }
-                            a
+                            (a, ea + eb)
                         },
                     )
             } else {
                 let mut loc = vec![([0.0_f64; 3], [0.0_f64; 3]); nb];
+                let mut ed = 0.0_f64;
                 for item in self.x.iter_mut().zip(self.v.iter_mut()).zip(self.m.iter()) {
-                    project_particle(&mut loc, item);
+                    project_particle(&mut loc, &mut ed, item);
                 }
-                loc
+                (loc, ed)
             };
+            e_diss_part = part_ed;
             for k in 0..nb {
                 for j in 0..3 {
                     imp_acc[k].0[j] += part_imp[k].0[j];
@@ -1439,6 +1616,7 @@ impl CpuFallbackSolver {
                 }
             }
         }
+        e_diss_grid + e_diss_constitutive + e_diss_part
     }
 
     /// Matrix-free Jacobi-preconditioned Conjugate Gradient (PCG) solve for the rotationally-
@@ -1470,16 +1648,19 @@ impl CpuFallbackSolver {
         let gm = &self.gm_val;
 
         self.pcg_active_nodes.clear();
+        self.pcg_bc_mask.clear();
         self.pcg_m_act.clear();
         self.pcg_v_act.clear();
         for nidx in 0..n_nodes {
             let mi = gm[nidx];
             if mi > 1e-18 {
                 let aidx = self.pcg_active_nodes.len();
+                let mask = self.pcg_node_bc_mask.get(nidx).copied().unwrap_or(0);
                 self.pcg_node_to_active[nidx] = aidx as i32;
                 self.pcg_active_nodes.push(nidx);
+                self.pcg_bc_mask.push(mask);
                 self.pcg_m_act.push(mi);
-                self.pcg_v_act.push([self.gvx[nidx], self.gvy[nidx], self.gvz[nidx]]);
+                self.pcg_v_act.push(apply_bc_mask([self.gvx[nidx], self.gvy[nidx], self.gvz[nidx]], mask));
             }
         }
         let n_act = self.pcg_active_nodes.len();
@@ -1580,6 +1761,7 @@ impl CpuFallbackSolver {
         let (rhs_norm2, r_norm2, mut rz) = if n_act >= PARALLEL_THRESHOLD {
             let active_cells = &self.pcg_active_cells;
             let inc_cells = &self.pcg_inc_cells;
+            let bc_mask = &self.pcg_bc_mask;
             let m_act = &self.pcg_m_act;
             let v_act = &self.pcg_v_act;
             let q_vec = &self.pcg_q;
@@ -1592,6 +1774,7 @@ impl CpuFallbackSolver {
                 .map(|(aidx, (((d_o, r_o), z_o), p_o))| {
                     let mi = m_act[aidx];
                     let vi = v_act[aidx];
+                    let mask = bc_mask[aidx];
                     let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
                     let mut cm_sum = 0.0_f64;
                     for &(cd, _) in &inc_cells[aidx] {
@@ -1603,7 +1786,7 @@ impl CpuFallbackSolver {
                     *d_o = d;
                     let inv_d = 1.0 / d;
                     let qi = q_vec[aidx];
-                    let ri = [-qi[0], -qi[1], -qi[2]];
+                    let ri = apply_bc_mask([-qi[0], -qi[1], -qi[2]], mask);
                     let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
                     *r_o = ri;
                     *z_o = zi;
@@ -1616,6 +1799,7 @@ impl CpuFallbackSolver {
             for aidx in 0..n_act {
                 let mi = self.pcg_m_act[aidx];
                 let vi = self.pcg_v_act[aidx];
+                let mask = self.pcg_bc_mask[aidx];
                 let rhs2 = (mi * vi[0]).powi(2) + (mi * vi[1]).powi(2) + (mi * vi[2]).powi(2);
                 let mut cm_sum = 0.0_f64;
                 for &(cd, _) in &self.pcg_inc_cells[aidx] {
@@ -1626,7 +1810,7 @@ impl CpuFallbackSolver {
                 let d = mi + d_unit * cm_sum;
                 let inv_d = 1.0 / d;
                 let qi = self.pcg_q[aidx];
-                let ri = [-qi[0], -qi[1], -qi[2]];
+                let ri = apply_bc_mask([-qi[0], -qi[1], -qi[2]], mask);
                 let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
                 self.pcg_diag[aidx] = d;
                 self.pcg_r[aidx] = ri;
@@ -1655,6 +1839,7 @@ impl CpuFallbackSolver {
                     let inc_cells = &self.pcg_inc_cells;
                     let c_stress = &self.pcg_cell_stress;
                     let c_hg = &self.pcg_cell_hg;
+                    let bc_mask = &self.pcg_bc_mask;
                     let m_act = &self.pcg_m_act;
                     let p_vec = &self.pcg_p;
                     self.pcg_q
@@ -1664,7 +1849,10 @@ impl CpuFallbackSolver {
                             let kv = gather_node_kv(&inc_cells[aidx], c_stress, c_hg);
                             let mi = m_act[aidx];
                             let pi = p_vec[aidx];
-                            let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                            let qi = apply_bc_mask(
+                                [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]],
+                                bc_mask[aidx],
+                            );
                             *q_o = qi;
                             pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2]
                         })
@@ -1675,7 +1863,10 @@ impl CpuFallbackSolver {
                         let kv = gather_node_kv(&self.pcg_inc_cells[aidx], &self.pcg_cell_stress, &self.pcg_cell_hg);
                         let mi = self.pcg_m_act[aidx];
                         let pi = self.pcg_p[aidx];
-                        let qi = [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]];
+                        let qi = apply_bc_mask(
+                            [mi * pi[0] + kv[0], mi * pi[1] + kv[1], mi * pi[2] + kv[2]],
+                            self.pcg_bc_mask[aidx],
+                        );
                         self.pcg_q[aidx] = qi;
                         pq_s += pi[0] * qi[0] + pi[1] * qi[1] + pi[2] * qi[2];
                     }
@@ -1688,6 +1879,7 @@ impl CpuFallbackSolver {
                 let alpha_cg = rz / pq;
 
                 let (r_norm2_new, rz_new) = if n_act >= PARALLEL_THRESHOLD {
+                    let bc_mask = &self.pcg_bc_mask;
                     let p_vec = &self.pcg_p;
                     let q_vec = &self.pcg_q;
                     let diag_vec = &self.pcg_diag;
@@ -1697,12 +1889,17 @@ impl CpuFallbackSolver {
                         .zip(self.pcg_z.par_iter_mut())
                         .enumerate()
                         .map(|(aidx, ((v_o, r_o), z_o))| {
+                            let mask = bc_mask[aidx];
                             let pi = p_vec[aidx];
-                            v_o[0] += alpha_cg * pi[0];
-                            v_o[1] += alpha_cg * pi[1];
-                            v_o[2] += alpha_cg * pi[2];
+                            *v_o = apply_bc_mask(
+                                [v_o[0] + alpha_cg * pi[0], v_o[1] + alpha_cg * pi[1], v_o[2] + alpha_cg * pi[2]],
+                                mask,
+                            );
                             let qi = q_vec[aidx];
-                            let ri = [r_o[0] - alpha_cg * qi[0], r_o[1] - alpha_cg * qi[1], r_o[2] - alpha_cg * qi[2]];
+                            let ri = apply_bc_mask(
+                                [r_o[0] - alpha_cg * qi[0], r_o[1] - alpha_cg * qi[1], r_o[2] - alpha_cg * qi[2]],
+                                mask,
+                            );
                             *r_o = ri;
                             let inv_d = 1.0 / diag_vec[aidx];
                             let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
@@ -1716,16 +1913,22 @@ impl CpuFallbackSolver {
                 } else {
                     let (mut r2_s, mut rz_s) = (0.0_f64, 0.0_f64);
                     for aidx in 0..n_act {
+                        let mask = self.pcg_bc_mask[aidx];
                         let pi = self.pcg_p[aidx];
-                        self.pcg_v_act[aidx][0] += alpha_cg * pi[0];
-                        self.pcg_v_act[aidx][1] += alpha_cg * pi[1];
-                        self.pcg_v_act[aidx][2] += alpha_cg * pi[2];
+                        let vo = self.pcg_v_act[aidx];
+                        self.pcg_v_act[aidx] = apply_bc_mask(
+                            [vo[0] + alpha_cg * pi[0], vo[1] + alpha_cg * pi[1], vo[2] + alpha_cg * pi[2]],
+                            mask,
+                        );
                         let qi = self.pcg_q[aidx];
-                        let ri = [
-                            self.pcg_r[aidx][0] - alpha_cg * qi[0],
-                            self.pcg_r[aidx][1] - alpha_cg * qi[1],
-                            self.pcg_r[aidx][2] - alpha_cg * qi[2],
-                        ];
+                        let ri = apply_bc_mask(
+                            [
+                                self.pcg_r[aidx][0] - alpha_cg * qi[0],
+                                self.pcg_r[aidx][1] - alpha_cg * qi[1],
+                                self.pcg_r[aidx][2] - alpha_cg * qi[2],
+                            ],
+                            mask,
+                        );
                         self.pcg_r[aidx] = ri;
                         let inv_d = 1.0 / self.pcg_diag[aidx];
                         let zi = [ri[0] * inv_d, ri[1] * inv_d, ri[2] * inv_d];
@@ -1741,20 +1944,23 @@ impl CpuFallbackSolver {
                 }
                 let beta_cg = rz_new / rz;
                 if n_act >= PARALLEL_THRESHOLD {
+                    let bc_mask = &self.pcg_bc_mask;
                     let z_vec = &self.pcg_z;
                     self.pcg_p.par_iter_mut().enumerate().for_each(|(aidx, p_o)| {
                         let zi = z_vec[aidx];
-                        p_o[0] = zi[0] + beta_cg * p_o[0];
-                        p_o[1] = zi[1] + beta_cg * p_o[1];
-                        p_o[2] = zi[2] + beta_cg * p_o[2];
+                        *p_o = apply_bc_mask(
+                            [zi[0] + beta_cg * p_o[0], zi[1] + beta_cg * p_o[1], zi[2] + beta_cg * p_o[2]],
+                            bc_mask[aidx],
+                        );
                     });
                 } else {
                     for aidx in 0..n_act {
                         let zi = self.pcg_z[aidx];
-                        let po = &mut self.pcg_p[aidx];
-                        po[0] = zi[0] + beta_cg * po[0];
-                        po[1] = zi[1] + beta_cg * po[1];
-                        po[2] = zi[2] + beta_cg * po[2];
+                        let po = self.pcg_p[aidx];
+                        self.pcg_p[aidx] = apply_bc_mask(
+                            [zi[0] + beta_cg * po[0], zi[1] + beta_cg * po[1], zi[2] + beta_cg * po[2]],
+                            self.pcg_bc_mask[aidx],
+                        );
                     }
                 }
                 rz = rz_new;
@@ -1771,6 +1977,20 @@ impl CpuFallbackSolver {
             self.pcg_cell_to_active[nidx] = -1;
         }
     }
+}
+
+#[inline]
+fn apply_bc_mask(mut v: [f64; 3], mask: u8) -> [f64; 3] {
+    if (mask & 1) != 0 {
+        v[0] = 0.0;
+    }
+    if (mask & 2) != 0 {
+        v[1] = 0.0;
+    }
+    if (mask & 4) != 0 {
+        v[2] = 0.0;
+    }
+    v
 }
 
 #[inline]

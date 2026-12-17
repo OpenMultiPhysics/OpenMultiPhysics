@@ -269,39 +269,13 @@ pub struct FvRt {
 /// 3D grids (~14k cells) still saturate all performance cores.
 const CELLS_PER_THREAD: usize = 400;
 
-/// Performance cores of the machine (the efficiency cores of a hybrid CPU stall every parallel pass).
-fn performance_cores() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            let name = std::ffi::CString::new("hw.perflevel0.physicalcpu").unwrap();
-            let mut v: i32 = 0;
-            let mut sz = std::mem::size_of::<i32>();
-            // SAFETY: reads one i32 into a local of the size passed
-            let r = unsafe {
-                libc::sysctlbyname(
-                    name.as_ptr(),
-                    &mut v as *mut i32 as *mut libc::c_void,
-                    &mut sz,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if r == 0 && v > 0 {
-                return v as usize;
-            }
-        }
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-    })
-}
-
 /// Thread pool of the flow solver of a grid of `nc` cells: one thread per [`CELLS_PER_THREAD`] cells, at most the
 /// performance cores and the thread budget of the case. `OMP_NOZZLE_THREADS` sets the count, `RAYON_NUM_THREADS`
 /// caps it.
 fn solver_pool(nc: usize) -> (usize, Option<Arc<rayon::ThreadPool>>) {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0);
-    let mut n = (nc / CELLS_PER_THREAD).clamp(1, performance_cores().min(crate::run::thread_budget()).max(1));
+    let mut n =
+        (nc / CELLS_PER_THREAD).clamp(1, crate::exec::performance_cores().min(crate::exec::thread_budget()).max(1));
     if let Some(e) = env("OMP_NOZZLE_THREADS") {
         n = e;
     } else if let Some(e) = env("RAYON_NUM_THREADS") {

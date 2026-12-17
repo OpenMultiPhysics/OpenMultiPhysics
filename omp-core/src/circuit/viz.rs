@@ -394,6 +394,8 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
         Kind::Im(m) => (0..3).map(|k| (m.nodes[k], m.iabc[k])).collect(),
         Kind::Dcm(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
         Kind::Batt(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::P2dCell(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
+        Kind::FuelCell(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
         Kind::Tec(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
         Kind::Pv(c) => vec![(c.p, -c.i), (c.n, c.i)],
         Kind::Ammeter(m) => vec![(m.p, cur(0)), (m.n, -cur(0))],
@@ -500,7 +502,11 @@ fn contribs(e: &Elem, x: &[f64], nn: usize, t: f64) -> Vec<(usize, f64)> {
             cs
         }
         Kind::Dac(d) => vec![(d.out, -d.i_out), (d.vref_n, d.i_out)],
-        Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } => vec![],
+        Kind::Voltmeter(_) | Kind::Zprobe { .. } | Kind::LossSum { .. } | Kind::ConvHeat(_) => vec![],
+        Kind::PiezoPort(mp) => {
+            let i_em = mp.ratio * mp.v_bar;
+            vec![(mp.p, i_em), (mp.n, -i_em)]
+        }
     }
 }
 
@@ -522,12 +528,21 @@ fn ac_contribs(
             let i = (v(*a) - v(*b)) / r.max(1e-9);
             vec![(*a, i), (*b, -i)]
         }
-        Kind::C { a, b, c, .. } => {
-            let i = (v(*a) - v(*b)) * Complex64::new(0.0, w * c);
+        Kind::C { a, b, c, esr, .. } => {
+            let y = if *esr > 0.0 {
+                Complex64::new(0.0, w * c) / Complex64::new(1.0, w * c * esr)
+            } else {
+                Complex64::new(0.0, w * c)
+            };
+            let i = (v(*a) - v(*b)) * y;
             vec![(*a, i), (*b, -i)]
         }
         Kind::Ind(l) => {
             let mut o = vec![(l.p[0], xs[br]), (l.n[0], -xs[br])];
+            if l.r_core > 0.0 {
+                let ic = (v(l.p[0]) - v(l.n[0])) / l.r_core;
+                o.extend([(l.p[0], ic), (l.n[0], -ic)]);
+            }
             if l.nw > 1 {
                 o.extend([(l.p[1], xs[br + 1]), (l.n[1], -xs[br + 1])]);
             }
@@ -540,6 +555,8 @@ fn ac_contribs(
         }
         Kind::Dcm(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Batt(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
+        Kind::P2dCell(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
+        Kind::FuelCell(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Tec(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::Ammeter(m) => vec![(m.p, xs[br]), (m.n, -xs[br])],
         Kind::I(s) => {
@@ -994,6 +1011,14 @@ impl Recorder {
                     if let Some(h) = &b.heat {
                         st.temp = Some(fin(h.t));
                     }
+                }
+                Kind::P2dCell(c) => {
+                    st.x = vec![fin(c.soc), fin(c.ocv)];
+                    st.temp = Some(fin(c.temp_k - 273.15));
+                }
+                Kind::FuelCell(fc) => {
+                    st.x = vec![fin(fc.v_cell), fin(fc.mdot_h2)];
+                    st.temp = Some(fin(fc.solver.cfg.temp_k - 273.15));
                 }
                 Kind::Pv(c) => {
                     st.x = vec![fin(c.g)];
@@ -1493,6 +1518,74 @@ fn motor_state(circ: &Circuit, mr: &MotorRec) -> MState {
 
 fn vol_of(c: &Circuit, n: usize) -> f64 {
     if n == 0 { 0.0 } else { c.x.get(n - 1).copied().unwrap_or(0.0) }
+}
+
+/// Deterministic human-readable net names for every non-ground circuit node `1..layout.n_nodes`,
+/// returning `(node_index, net_name)` pairs derived from the schematic pins attached to each net.
+pub fn named_nets(layout: &CircuitLayout) -> Vec<(usize, String)> {
+    let n = layout.n_nodes;
+    if n <= 1 {
+        return Vec::new();
+    }
+    let mut pins_of: Vec<Vec<(String, String)>> = vec![Vec::new(); n];
+    for comp in &layout.comps {
+        for pin in &comp.pins {
+            if pin.node > 0 && (pin.node as usize) < n {
+                pins_of[pin.node as usize].push((comp.name.clone(), pin.name.clone()));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n - 1);
+    for (nd, list) in pins_of.iter_mut().enumerate().skip(1) {
+        list.sort();
+        list.dedup();
+        let name = if let Some((comp, pin)) = list.first() {
+            format!("N{nd} ({comp}.{pin})")
+        } else {
+            format!("N{nd}")
+        };
+        out.push((nd, name));
+    }
+    out
+}
+
+/// Returns all named non-ground circuit net voltage time series `(net_name, voltages_v)`
+/// from a recorded [`CircuitViz`] (aligned with `viz.frames[k].t`).
+pub fn named_net_voltage_series(viz: &CircuitViz) -> Vec<(String, Vec<f64>)> {
+    let nets = named_nets(&viz.layout);
+    let nf = viz.frames.len();
+    nets.into_iter()
+        .map(|(nd, name)| {
+            let mut vals = Vec::with_capacity(nf);
+            for fr in &viz.frames {
+                vals.push(fr.v.get(nd).copied().unwrap_or(0.0) as f64);
+            }
+            (name, vals)
+        })
+        .collect()
+}
+
+/// Formats all named non-ground circuit net voltage histories as a standalone CSV table
+/// (`time [s],Net <name> | voltage [V],...`).
+pub fn net_voltages_csv(viz: &CircuitViz) -> String {
+    let series = named_net_voltage_series(viz);
+    if series.is_empty() || viz.frames.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("time [s]");
+    for (name, _) in &series {
+        s.push_str(&format!(",Net {name} | voltage [V]"));
+    }
+    s.push('\n');
+    for (k, fr) in viz.frames.iter().enumerate() {
+        s.push_str(&format!("{:.9e}", fr.t));
+        for (_, vals) in &series {
+            let v = vals.get(k).copied().unwrap_or(0.0);
+            s.push_str(&format!(",{v:.9e}"));
+        }
+        s.push('\n');
+    }
+    s
 }
 
 /// Steady-state torque of an induction machine over the mechanical speed at stator angular

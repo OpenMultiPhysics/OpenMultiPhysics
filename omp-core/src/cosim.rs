@@ -34,11 +34,13 @@ use crate::gas::link::GasRt;
 use crate::hyd::link::HydRt;
 use crate::mag::link::MagRuntime;
 use crate::model::{Project, StudyKind, Value};
-use crate::mpm::link::MpmRt;
+use crate::mpm::link::{MpmPendingStep, MpmRt};
 use crate::realtime::{ControlTarget, LiveControl};
 use crate::refrig::link::RefRt;
 use crate::sph::link::SphRt;
 use crate::thermal_net::Runtime as ThermalRt;
+use crate::valvetrain::link::VtRt;
+use crate::vbd::link::{VbdPendingStep, VbdRt};
 
 /// Diagnostics summarizing which parallel Wave A / Wave B overlaps executed in the co-simulation stepper.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -604,8 +606,17 @@ impl CoSim {
 
     /// Advances the model by one study step `dt` with the held inputs.
     pub fn step(&mut self) -> Result<(), String> {
+        self.step_ex(true)
+    }
+
+    /// Advances one study step `dt` with the held inputs, optionally deferring pure-Rust channel
+    /// output formatting (`circuit`, `thermal`, `gas`) when `need_outputs` is `false`.
+    ///
+    /// Step-level probe readers (such as `control` / PLC blocks) automatically force output refresh
+    /// inside [`Built::step_inner`], preserving bit-identical closed-loop control.
+    fn step_ex(&mut self, need_outputs: bool) -> Result<(), String> {
         self.apply_inputs();
-        self.b.step_with_stats(self.dt, &mut self.wave_stats)?;
+        self.b.step_with_stats_ex(self.dt, &mut self.wave_stats, need_outputs)?;
         self.steps += 1;
         Ok(())
     }
@@ -616,10 +627,13 @@ impl CoSim {
     }
 
     /// Advances the model by `n` (at least 1) study steps `dt` with the held inputs.
+    ///
+    /// Intermediate sub-repeats (`i + 1 < count`) defer pure-Rust output formatting unless an
+    /// active step-level probe reader (e.g. a controller) requires per-step outputs.
     pub fn step_n(&mut self, n: usize) -> Result<(), String> {
         let count = n.max(1);
-        for _ in 0..count {
-            self.step()?;
+        for i in 0..count {
+            self.step_ex(i + 1 == count)?;
         }
         Ok(())
     }
@@ -633,10 +647,9 @@ impl CoSim {
         if (n * self.dt - h).abs() > 1e-6 * h.max(self.dt) {
             return Err(format!("the step {h} s is not a multiple of the model's study step {} s", self.dt));
         }
-        for _ in 0..n as usize {
-            self.step()?;
-        }
-        Ok(n as usize)
+        let count = n as usize;
+        self.step_n(count)?;
+        Ok(count)
     }
 
     /// All result channels at the current time, in the order of [`CoSim::outputs`].
@@ -855,6 +868,7 @@ fn prepare_circuit_motors(
         };
         w_bar.push(wb);
     }
+    rt.prepare_piezo_mech(sim, dt);
     (w_bar, w_start)
 }
 
@@ -902,14 +916,18 @@ fn finish_circuit_scatter(
         }
     }
     piezo::hysteresis_step(&mut rt.piezo, &mut rt.circuit.elems);
+    rt.scatter_piezo_mech(sim, dt);
     push_electrodes(sim, rt);
     for ((l, wb), w0) in rt.links.iter().zip(w_bar).zip(w_start) {
+        let f_rad_avg = match &rt.circuit.elems[l.elem].kind {
+            Kind::Dcm(d) if d.linear && d.rad_m > 0.0 => d.f_rad_mean,
+            _ => 0.0,
+        };
         if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
             let t_avg = m.t_int / dt;
-            sim.shaft_torque_set(l.item, t_avg + l.damp * wb);
-            if track_power_bond {
-                motor_bonds.push((l.clone(), w0, wb, t_avg));
-            }
+            sim.shaft_torque_set(l.item, t_avg + l.damp * wb - f_rad_avg);
+            let _ = track_power_bond;
+            motor_bonds.push((l.clone(), w0, wb, t_avg));
         }
     }
     let ops_now = thermostat_ops_total(&rt.circuit);
@@ -958,17 +976,48 @@ impl Built {
         self.step_inner(dt, false, |_, _| {}, None, need_outputs)
     }
 
-    /// Flushes any deferred per-step output channel formatting (`circuit`, `thermal`) before
-    /// sampling [`Built::channels`].
+    /// Flushes any deferred per-step output channel formatting (`circuit`, `thermal`, `gas`, `hyd`)
+    /// before sampling [`Built::channels`].
     pub fn flush_deferred_outputs(&mut self) {
         self.domains.flush_all_outputs();
+        if let Some(g) = self.gas_mut() {
+            g.flush_outputs();
+        }
+        if let Some(h) = self.hyd_mut() {
+            h.flush_outputs();
+        }
     }
 
-    /// True when any active subsystem samples result channel buffers (`circuit.out`, `thermal.out`)
-    /// during stepping rather than only at output frames.
+    /// True when any active subsystem will read result channel buffers at the next macro step
+    /// (`t_next`, advancing by `dt`), either via a non-control probe reader or a controller whose
+    /// sampling cadence fires at `t_next`.
     #[inline]
-    fn has_step_probe_readers(&self) -> bool {
-        self.domains.has_step_probe_readers()
+    fn has_step_probe_readers_at(&self, dt: f64, t_next: f64) -> bool {
+        if self.domains.iter().any(|(id, d)| id != DomainId::Control && d.has_step_probe_readers()) {
+            return true;
+        }
+        self.control().is_some_and(|c| {
+            MultiRateSchedule::will_run(dt, self.substeps.control_dt, self.mr.control_acc)
+                && c.will_sample_at(t_next)
+        })
+    }
+
+    /// Drains any dispatched MPM/VBD GPU helper replies without applying loads when a step aborts early.
+    fn cancel_pending_gpu_helpers(
+        &mut self,
+        mpm_pending: Option<MpmPendingStep>,
+        vbd_pending: Option<VbdPendingStep>,
+    ) {
+        if let Some(pending) = mpm_pending
+            && let Some(mpm) = self.domains.get_mut_typed::<MpmRt>()
+        {
+            mpm.cancel_step(pending);
+        }
+        if let Some(pending) = vbd_pending
+            && let Some(vbd) = self.domains.get_mut_typed::<VbdRt>()
+        {
+            vbd.cancel_pre_step(pending);
+        }
     }
 
     /// Sets a real-time-only iteration cap for iterative Chrono VI solvers (BB, APGD, PSOR, ADMM).
@@ -1094,8 +1143,10 @@ impl Built {
             self.mr = snap.mr.clone();
         }
         let _ = self.domains.reset_in_place_ordered(DEFAULT_COSIM_SCHEDULE.reset_in_place_order, &mut self.sim);
+        self.sim.reset_step_timing();
         let _ = crate::control::sample(self, 0.0);
         self.flush_deferred_outputs();
+        self.cosim_energy.reset();
         self.log.clear();
         Ok(true)
     }
@@ -1171,7 +1222,7 @@ impl Built {
     fn mech_superstep_active(&self, dt: f64) -> bool {
         !self.sim.is_pure_clock()
             && !self.domains.has_sim_step_owner()
-            && self.circuit().is_none_or(|c| c.links.is_empty())
+            && self.circuit().is_none_or(|c| c.links.is_empty() && c.piezo_mech.is_empty())
             && MultiRateSchedule::is_superstep(dt, self.substeps.mech_dt)
     }
 
@@ -1226,7 +1277,17 @@ impl Built {
 
     /// Like [`Built::step`], recording Wave A / Wave B overlap counters in `stats`.
     pub(crate) fn step_with_stats(&mut self, dt: f64, stats: &mut WaveStats) -> Result<(), String> {
-        self.step_inner(dt, false, |_, _| {}, Some(stats), true)
+        self.step_with_stats_ex(dt, stats, true)
+    }
+
+    /// Like [`Built::step_ex`], recording Wave A / Wave B overlap counters in `stats`.
+    pub(crate) fn step_with_stats_ex(
+        &mut self,
+        dt: f64,
+        stats: &mut WaveStats,
+        need_outputs: bool,
+    ) -> Result<(), String> {
+        self.step_inner(dt, false, |_, _| {}, Some(stats), need_outputs)
     }
 
     /// True if any active physics domain requires a strictly constant macro time step
@@ -1287,6 +1348,7 @@ impl Built {
 
     /// Completes a pipelined async CFD step against the current thermal network and bumps counters.
     fn finish_async_cfd(&mut self, t_cfd1: f64, dt_cfd: f64) -> Result<(), String> {
+        let t_dom = std::time::Instant::now();
         if let Some(mut cfd) = self.domains.take_typed::<CfdRt>() {
             let r = cfd.finish_async_step_with_thermal(
                 &mut self.sim,
@@ -1295,19 +1357,54 @@ impl Built {
                 dt_cfd,
             );
             self.domains.put_typed(cfd);
+            self.sim.domain_timers_mut().cfd += t_dom.elapsed().as_secs_f64();
             r?;
         }
         self.mr.async_cfd_steps += 1;
         Ok(())
     }
 
-    /// Synchronizes post-thermal temperatures into magnetics and refreshes circuit thermostat/output state.
-    fn post_thermal_sync(&mut self, eff_need_outputs: bool, step_event: &mut bool) {
+    /// Synchronizes post-thermal temperatures into magnetics, mechanical loss/fade elements,
+    /// conducting electrostatic FE parts, decomposition vent gas flows, and circuit thermostats/outputs.
+    fn post_thermal_sync(&mut self, dt_th: f64, eff_need_outputs: bool, step_event: &mut bool) -> Result<(), String> {
         if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
             if let Some(th) = self.domains.get_typed::<ThermalRt>() {
                 mag.pull_temp_from_thermal(th);
             }
             self.domains.put_typed(mag);
+        }
+        if !self.mech_heat.is_empty()
+            && let Some(th) = self.domains.get_typed::<ThermalRt>()
+        {
+            crate::assemble::mech_heat_pull_temp(&mut self.mech_heat, th);
+        }
+        if !self.electro.is_empty() {
+            let th_opt = self.domains.get_typed::<ThermalRt>();
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    ep.pull_temperature(&mut self.sim, th_opt)?;
+                }
+            }
+        }
+        if self.domains.has(DomainId::Gas)
+            && self.thermal().is_some_and(|th| th.has_reaction_vents())
+            && let Some(mut th) = self.domains.take_typed::<ThermalRt>()
+        {
+            let vents = th.take_reaction_vents(dt_th);
+            self.domains.put_typed(th);
+            if !vents.is_empty()
+                && let Some(gas) = self.domains.get_mut_typed::<GasRt>()
+            {
+                gas.set_reaction_vents(&vents);
+            }
+        }
+        if self.circuit().is_some_and(|rt| rt.has_echem_thermal())
+            && let Some(mut rt) = self.domains.take_typed::<CircuitRt>()
+        {
+            if let Some(th) = self.domains.get_typed::<ThermalRt>() {
+                rt.pull_echem_temp(th);
+            }
+            self.domains.put_typed(rt);
         }
         if let Some(rt) = self.domains.get_mut_typed::<CircuitRt>() {
             let ops_now = thermostat_ops_total(&rt.circuit);
@@ -1322,6 +1419,7 @@ impl Built {
                 rt.circuit.mark_outputs_dirty();
             }
         }
+        Ok(())
     }
 
     /// Arms a one-step ZOH order-drop on all interface extrapolators after a discrete event
@@ -1346,23 +1444,29 @@ impl Built {
 
     /// Sequential execution of the Wave-A pre-Chrono domains still resident on `self`
     /// (`circuit` if not overlapped or deferred to RT Jacobi Wave B, `mag`, `gas` if not overlapped,
-    /// non-strong `cfd`, `sph` if not overlapped, `mpm`, `refrig`, `hyd`).
+    /// non-strong `cfd` if not launched async upfront, `sph` if not overlapped, `mpm` if not
+    /// launched async upfront, `refrig` if not overlapped, `hyd` if not overlapped).
+    #[allow(clippy::too_many_arguments)]
     fn step_wave_a_remaining(
         &mut self,
         t0: f64,
         dt: f64,
-        strong: bool,
         skip_circuit: bool,
         gas_sched: MultiRateSchedule,
+        cfd_needs_rem: bool,
+        cfd_sched: MultiRateSchedule,
         sph_sched: MultiRateSchedule,
+        mpm_sched: MultiRateSchedule,
+        refrig_sched: MultiRateSchedule,
+        hyd_sched: MultiRateSchedule,
         thermal_will_run: bool,
         track_power_bond: bool,
         need_outputs: bool,
         motor_bonds: &mut Vec<(MotorLink, f64, f64, f64)>,
         step_event: &mut bool,
-        async_cfd_pending: &mut Option<(f64, f64)>,
     ) -> Result<(), String> {
         if !skip_circuit && let Some(mut rt) = self.domains.take_typed::<CircuitRt>() {
+            let t_dom = std::time::Instant::now();
             let r = (|| -> Result<(), String> {
                 let t0_c = rt.circuit.t;
                 if let Some(mag) = self.domains.get_mut_typed::<MagRuntime>() {
@@ -1370,6 +1474,17 @@ impl Built {
                 }
                 let (w_bar, w_start) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
                 rt.step_ex(dt, need_outputs)?;
+                if rt.has_echem_thermal()
+                    && let Some(th) = self.domains.get_mut_typed::<ThermalRt>()
+                {
+                    rt.push_echem_heat(th);
+                }
+                if rt.has_live_fuel_cell_gas() {
+                    let fc_flows = rt.take_echem_fc_gas_flows();
+                    if let Some(gas) = self.domains.get_mut_typed::<GasRt>() {
+                        gas.set_fuel_cell_flows(&fc_flows);
+                    }
+                }
                 finish_circuit_scatter(
                     &mut self.sim,
                     &mut self.log,
@@ -1385,10 +1500,13 @@ impl Built {
                 Ok(())
             })();
             self.domains.put_typed(rt);
+            self.sim.domain_timers_mut().circuit += t_dom.elapsed().as_secs_f64();
             r?;
         }
         if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
             let sched = MultiRateSchedule::plan(t0, dt, self.substeps.mag_dt, &mut self.mr.mag_acc);
+            let t_dom = std::time::Instant::now();
+            let ran = !matches!(sched, MultiRateSchedule::Skip);
             let r = match sched {
                 MultiRateSchedule::Skip => Ok(()),
                 MultiRateSchedule::Run { t_start, dt_sub, n, is_coarse } => {
@@ -1416,22 +1534,29 @@ impl Built {
                 }
             };
             self.domains.put_typed(mag);
+            if ran {
+                self.sim.domain_timers_mut().magnetics += t_dom.elapsed().as_secs_f64();
+            }
             r?;
         }
-        gas_sched.for_each(|_, _, _, dt_sub, _| self.gas_step(dt_sub))?;
+        if !matches!(gas_sched, MultiRateSchedule::Skip) {
+            let t_dom = std::time::Instant::now();
+            let r = gas_sched.for_each(|k, n, _, dt_sub, _| self.gas_step_ex(dt_sub, need_outputs && k + 1 == n));
+            self.sim.domain_timers_mut().gas += t_dom.elapsed().as_secs_f64();
+            r?;
+            if self.gas().is_some_and(|g| g.has_fuel_cell_links()) {
+                let states = self.gas().unwrap().fuel_cell_states();
+                if let Some(rt) = self.domains.get_mut_typed::<CircuitRt>() {
+                    rt.set_echem_fc_gas_states(&states);
+                }
+            }
+        }
 
-        // strong CFD–Chrono coupling: the sub-iterations take the CFD calls and the Chrono step together.
-        // Weakly coupled GPU LBM with added-mass ratio < 0.8 can overlap asynchronously with CPU Chrono substeps.
-        if !strong {
-            let try_async = self.substeps.use_async_cfd()
-                && self.cfd().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
-            match MultiRateSchedule::plan_start_immediate(
-                t0,
-                dt,
-                self.substeps.cfd_dt,
-                &mut self.mr.cfd_acc,
-                &mut self.mr.cfd_started,
-            ) {
+        // Synchronous CFD steps (and cloud drag refresh on multi-rate Skip steps); async GPU CFD
+        // steps have already been dispatched upfront before Wave-A CPU execution.
+        if cfd_needs_rem {
+            let t_dom = std::time::Instant::now();
+            let cfd_r: Result<(), String> = match cfd_sched {
                 MultiRateSchedule::Skip => {
                     if let Some(cfd) = self.domains.get_mut_typed::<CfdRt>() {
                         let mech_dt = self.substeps.mech_dt;
@@ -1442,64 +1567,54 @@ impl Built {
                         };
                         cfd.refresh_cloud_drag(&mut self.sim, dt_drag);
                     }
-                }
-                MultiRateSchedule::Run { t_start, dt_sub, n: 1, .. } => {
-                    let started = if try_async && let Some(mut cfd) = self.domains.take_typed::<CfdRt>() {
-                        let r = cfd.begin_async_step_with_thermal(
-                            &mut self.sim,
-                            self.domains.get_typed::<ThermalRt>(),
-                            t_start,
-                            dt_sub,
-                        );
-                        self.domains.put_typed(cfd);
-                        r?
-                    } else {
-                        false
-                    };
-                    if started {
-                        *async_cfd_pending = Some((t_start + dt_sub, dt_sub));
-                    } else {
-                        self.cfd_step(t_start, dt_sub)?;
-                    }
+                    Ok(())
                 }
                 MultiRateSchedule::Run { t_start, dt_sub, n, .. } => {
+                    let mut res = Ok(());
                     for k in 0..n {
-                        self.cfd_step(t_start + k as f64 * dt_sub, dt_sub)?;
+                        res = self.cfd_step(t_start + k as f64 * dt_sub, dt_sub);
+                        if res.is_err() {
+                            break;
+                        }
                     }
+                    res
                 }
-            }
+            };
+            self.sim.domain_timers_mut().cfd += t_dom.elapsed().as_secs_f64();
+            cfd_r?;
         }
-        sph_sched.for_each(|_, _, t_sub, dt_sub, _| self.sph_step(t_sub, dt_sub))?;
-        if let Some(mpm_sched) =
-            self.domains.get_typed::<MpmRt>().map(|mpm| mpm_mr_plan(mpm, t0, dt, self.substeps.mpm_dt))
-        {
-            mpm_sched.for_each(|_, _, _, dt_sub, _| self.mpm_step(dt_sub))?;
+        if !matches!(sph_sched, MultiRateSchedule::Skip) {
+            let t_dom = std::time::Instant::now();
+            let r = sph_sched.for_each(|_, _, t_sub, dt_sub, _| self.sph_step(t_sub, dt_sub));
+            self.sim.domain_timers_mut().sph += t_dom.elapsed().as_secs_f64();
+            r?;
+        }
+        if !matches!(mpm_sched, MultiRateSchedule::Skip) {
+            let t_dom = std::time::Instant::now();
+            let r = mpm_sched.for_each(|_, _, _, dt_sub, _| self.mpm_step(dt_sub));
+            self.sim.domain_timers_mut().mpm += t_dom.elapsed().as_secs_f64();
+            r?;
         }
 
-        let refrig_sched = MultiRateSchedule::plan(t0, dt, self.substeps.refrig_dt, &mut self.mr.refrig_acc);
-        refrig_sched.for_each(|k, n, t_sub, dt_sub, is_coarse| {
-            let publish = is_coarse || (k + 1 == n && thermal_will_run);
-            self.refrig_step_publish(t_sub, dt_sub, publish)
-        })?;
-
-        let hyd_dt = self.substeps.hyd_dt;
-        let hyd_override = self.has_fixed_grid_domain()
-            && self.domains.has(DomainId::Hyd)
-            && hyd_dt > 0.0
-            && (MultiRateSchedule::is_substep(dt, hyd_dt) || MultiRateSchedule::is_superstep(dt, hyd_dt));
-        if hyd_override && !self.log.iter().any(|s| s.contains("hydraulic multi-rate step overridden")) {
-            self.log.push(format!(
-                "note: hydraulic multi-rate step overridden ({} s -> {} s): fixed-grid domain (MOC wave pipes / TDPF) requires the constant study step",
-                crate::model::fmt_num(hyd_dt),
-                crate::model::fmt_num(dt),
-            ));
+        if !matches!(refrig_sched, MultiRateSchedule::Skip) {
+            let t_dom = std::time::Instant::now();
+            let r = refrig_sched.for_each(|k, n, t_sub, dt_sub, is_coarse| {
+                let publish = is_coarse || (k + 1 == n && thermal_will_run);
+                self.refrig_step_publish(t_sub, dt_sub, publish)
+            });
+            self.sim.domain_timers_mut().refrig += t_dom.elapsed().as_secs_f64();
+            r?;
         }
-        let effective_hyd_dt = if hyd_override { 0.0 } else { hyd_dt };
-        let hyd_sched = MultiRateSchedule::plan(t0, dt, effective_hyd_dt, &mut self.mr.hyd_acc);
-        hyd_sched.for_each(|k, n, t_sub, dt_sub, is_coarse| {
-            let publish = is_coarse || (k + 1 == n && thermal_will_run);
-            self.hyd_step_publish(t_sub, dt_sub, publish)
-        })?;
+
+        if !matches!(hyd_sched, MultiRateSchedule::Skip) {
+            let t_dom = std::time::Instant::now();
+            let r = hyd_sched.for_each(|k, n, t_sub, dt_sub, is_coarse| {
+                let publish = is_coarse || (k + 1 == n && thermal_will_run);
+                self.hyd_step_publish_ex(t_sub, dt_sub, publish, need_outputs && k + 1 == n)
+            });
+            self.sim.domain_timers_mut().hydraulics += t_dom.elapsed().as_secs_f64();
+            r?;
+        }
 
         Ok(())
     }
@@ -1515,11 +1630,12 @@ impl Built {
     where
         F: FnMut(&mut Self, f64),
     {
+        let step_t0 = std::time::Instant::now();
+        self.sim.begin_whole_step();
         let t0 = self.sim.time() + self.mr.mech_acc;
         if self.interactive && !self.initial_checkpoint_attempted && t0 == 0.0 && self.mr.mech_steps_taken == 0 {
             self.capture_initial_state();
         }
-        let eff_need_outputs = need_outputs || self.has_step_probe_readers();
         self.mr.last_dt = dt;
         let mut step_event = false;
         let n_term_before = self.sim.newton_terminated();
@@ -1531,7 +1647,10 @@ impl Built {
             &mut self.mr.control_started,
         );
         if run_control && self.domains.has(DomainId::Control) {
-            self.flush_deferred_outputs();
+            let t_dom = std::time::Instant::now();
+            if self.control().is_some_and(|c| c.will_sample_at(t0)) {
+                self.flush_deferred_outputs();
+            }
             if let Some(mut ctl) = self.domains.take_typed::<CtlRt>() {
                 let r = ctl.step(self, t0);
                 let fired = ctl.take_fired_transitions();
@@ -1541,9 +1660,11 @@ impl Built {
                     step_event = true;
                     self.arm_zoh_order_drop();
                 }
+                self.sim.domain_timers_mut().control += t_dom.elapsed().as_secs_f64();
                 r?;
             }
         }
+        let eff_need_outputs = need_outputs || self.has_step_probe_readers_at(dt, t0 + dt);
 
         // Snapshot motor shaft predictions for post-step Sadjina (2017) power-bond residual check.
         let mut motor_bonds: Vec<(MotorLink, f64, f64, f64)> = Vec::new();
@@ -1559,14 +1680,14 @@ impl Built {
         let mut async_cfd_pending: Option<(f64, f64)> = None;
 
         // -----------------------------------------------------------------------------------------
-        // Wave A (Disjoint Pre-Chrono Domains — Bit-Identical Parallel DAG)
+        // Wave A (GPU Helper Overlap + Disjoint Pre-Chrono CPU Parallel DAG)
         //
-        // All Wave-A domains sample Chrono kinematics and ThermalNet temperatures at `t0` (read-only
-        // until Chrono and Thermal step in Wave B) and write to disjoint per-domain Chrono load
-        // functions / shaft torque items / `thermal.ext` slots. Pure-Rust solves (`circuit.step_ex`
-        // when `mag` is absent and not deferred to RT Jacobi Wave B, `sph.solve_step`, and uncoupled
-        // `gas.net.advance_ex`) are gathered at `t0`, overlapped via the persistent bounded Rayon
-        // wave pool under `thread_budget()`, and scattered deterministically after join.
+        // 1. Launch ALL non-blocking GPU helpers upfront (async CFD, MPM, VBD) so their helper
+        //    processes run concurrently with CPU domains; collect replies and apply Chrono loads
+        //    in exact deterministic domain order.
+        // 2. Gather pure-Rust pre-Chrono CPU domains (`circuit`, `valvetrain + gas`, `sph`,
+        //    `refrig`, `hyd`) at `t0`, overlap disjoint solves via the persistent bounded Rayon
+        //    wave pool under `thread_budget()`, and scatter deterministically after join.
         // -----------------------------------------------------------------------------------------
         let budget = crate::run::thread_budget();
         let has_circuit = self.domains.has(DomainId::Circuit);
@@ -1574,14 +1695,91 @@ impl Built {
         let has_gas = self.domains.has(DomainId::Gas) || self.domains.has(DomainId::Valvetrain);
         let has_cfd_a = !strong && self.domains.has(DomainId::Cfd);
         let has_sph = self.domains.has(DomainId::Sph);
-        let has_mpm = self.domains.has(DomainId::Mpm);
         let has_refrig = self.domains.has(DomainId::Refrig);
         let has_hyd = self.domains.has(DomainId::Hyd);
         let hyd_uses_circuit = self.hyd().is_some_and(|h| h.has_circuit_coupling());
+        let hyd_uses_gas = self.hyd().is_some_and(|h| h.has_gas_coupling());
+        let hyd_uses_fluid = self.hyd().is_some_and(|h| h.has_fluid_domain_coupling());
 
         let mech_will_run =
             !self.mech_superstep_active(dt) || MultiRateSchedule::will_run(dt, self.substeps.mech_dt, self.mr.mech_acc);
         let (dt_tol_cfg, _v_imp_cfg, tol_e) = self.substeps.accuracy_tols();
+
+        // Launch non-blocking GPU helpers upfront before CPU Wave-A work begins.
+        let mut cfd_sched = MultiRateSchedule::Skip;
+        let mut cfd_needs_rem = false;
+        if has_cfd_a {
+            let try_async = self.substeps.use_async_cfd()
+                && self.cfd().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
+            cfd_sched = MultiRateSchedule::plan_start_immediate(
+                t0,
+                dt,
+                self.substeps.cfd_dt,
+                &mut self.mr.cfd_acc,
+                &mut self.mr.cfd_started,
+            );
+            if try_async
+                && let MultiRateSchedule::Run { t_start, dt_sub, n: 1, .. } = cfd_sched
+                && let Some(mut cfd) = self.domains.take_typed::<CfdRt>()
+            {
+                let t_dom = std::time::Instant::now();
+                let r = cfd.begin_async_step_with_thermal(
+                    &mut self.sim,
+                    self.domains.get_typed::<ThermalRt>(),
+                    t_start,
+                    dt_sub,
+                );
+                self.domains.put_typed(cfd);
+                self.sim.domain_timers_mut().cfd += t_dom.elapsed().as_secs_f64();
+                if r? {
+                    async_cfd_pending = Some((t_start + dt_sub, dt_sub));
+                    cfd_sched = MultiRateSchedule::Skip;
+                } else {
+                    cfd_needs_rem = true;
+                }
+            } else {
+                cfd_needs_rem = true;
+            }
+        }
+
+        let mut mpm_sched = self
+            .domains
+            .get_typed::<MpmRt>()
+            .map(|mpm| mpm_mr_plan(mpm, t0, dt, self.substeps.mpm_dt))
+            .unwrap_or(MultiRateSchedule::Skip);
+        let mut mpm_pending: Option<MpmPendingStep> = None;
+        if let MultiRateSchedule::Run { dt_sub, n: 1, .. } = mpm_sched
+            && self.domains.get_typed::<MpmRt>().is_some_and(|m| m.has_gpu_helper())
+            && let Some(mut mpm) = self.domains.take_typed::<MpmRt>()
+        {
+            let t_dom = std::time::Instant::now();
+            let r = mpm.begin_step(&mut self.sim, dt_sub);
+            self.domains.put_typed(mpm);
+            self.sim.domain_timers_mut().mpm += t_dom.elapsed().as_secs_f64();
+            mpm_pending = Some(r?);
+            mpm_sched = MultiRateSchedule::Skip;
+        }
+
+        let mut vbd_pending: Option<VbdPendingStep> = None;
+        if !strong
+            && !self.sim.is_pure_clock()
+            && mech_will_run
+            && self.domains.get_typed::<VbdRt>().is_some_and(|v| v.has_gpu_helper())
+            && let Some(mut vbd) = self.domains.take_typed::<VbdRt>()
+        {
+            let vbd_dt = if self.mech_superstep_active(dt) { self.mr.mech_acc + dt } else { dt };
+            let t_dom = std::time::Instant::now();
+            let r = vbd.begin_pre_step(&mut self.sim, vbd_dt);
+            self.domains.put_typed(vbd);
+            self.sim.domain_timers_mut().vbd += t_dom.elapsed().as_secs_f64();
+            match r {
+                Ok(p) => vbd_pending = Some(p),
+                Err(e) => {
+                    self.cancel_pending_gpu_helpers(mpm_pending, None);
+                    return Err(e);
+                }
+            }
+        }
 
         // Strictly RT-gated Jacobi staggered `Circuit || Chrono` in Wave B:
         // enabled ONLY when `substeps.rt_jacobi_circuit` is set (exclusive to `rt_fast_profile`),
@@ -1598,7 +1796,7 @@ impl Built {
             && mech_will_run
             && self.mr.power_bond_last_eps <= tol_e;
 
-        // Resolve multi-rate schedules for gas and SPH once for this macro step.
+        // Resolve multi-rate schedules for gas, SPH, refrig, and hydraulics once for this macro step.
         // When Chrono mechanics supersteps (`mech_dt > dt`), keep `gas` + `valvetrain` aligned to
         // at least `mech_dt` so `gas::net::Runtime::advance` integrates across its internal CFL
         // substeps with smooth crank extrapolation `th0 + w0*tau + 0.5*a0*tau^2`.
@@ -1617,6 +1815,28 @@ impl Built {
         } else {
             MultiRateSchedule::Skip
         };
+        let refrig_sched = if has_refrig {
+            MultiRateSchedule::plan(t0, dt, self.substeps.refrig_dt, &mut self.mr.refrig_acc)
+        } else {
+            MultiRateSchedule::Skip
+        };
+        let hyd_sched = if has_hyd {
+            let hyd_dt = self.substeps.hyd_dt;
+            let hyd_override = self.has_fixed_grid_domain()
+                && hyd_dt > 0.0
+                && (MultiRateSchedule::is_substep(dt, hyd_dt) || MultiRateSchedule::is_superstep(dt, hyd_dt));
+            if hyd_override && !self.log.iter().any(|s| s.contains("hydraulic multi-rate step overridden")) {
+                self.log.push(format!(
+                    "note: hydraulic multi-rate step overridden ({} s -> {} s): fixed-grid domain (MOC wave pipes / TDPF) requires the constant study step",
+                    crate::model::fmt_num(hyd_dt),
+                    crate::model::fmt_num(dt),
+                ));
+            }
+            let effective_hyd_dt = if hyd_override { 0.0 } else { hyd_dt };
+            MultiRateSchedule::plan(t0, dt, effective_hyd_dt, &mut self.mr.hyd_acc)
+        } else {
+            MultiRateSchedule::Skip
+        };
 
         let sph_single = match sph_sched {
             MultiRateSchedule::Run { t_start, dt_sub, n: 1, .. } => Some((t_start, dt_sub)),
@@ -1626,37 +1846,59 @@ impl Built {
             MultiRateSchedule::Run { dt_sub, n: 1, .. } => Some(dt_sub),
             _ => None,
         };
+        let hyd_single = match hyd_sched {
+            MultiRateSchedule::Run { t_start, dt_sub, n: 1, is_coarse } => Some((t_start, dt_sub, is_coarse)),
+            _ => None,
+        };
 
+        // Gas (optionally bundled with Valvetrain) can extract whenever it has no wall-heat links
+        // to the thermal network, no gas-inlet CFD coupling, no nozzles/FV nozzles, and no
+        // hydraulic injector coupling.
         let gas_can_extract = gas_single_dt.is_some()
-            && !self.domains.has(DomainId::Valvetrain)
-            && !self.domains.has(DomainId::Thermal)
             && !self.cfd().is_some_and(|c| c.has_gas_inlets())
-            && self
-                .gas()
-                .is_some_and(|g| g.fv.is_empty() && g.nozzles.is_empty() && (!has_hyd || !g.net.has_hyd_coupling()));
+            && self.gas().is_some_and(|g| {
+                !g.has_thermal_coupling()
+                    && !g.has_fuel_cell_links()
+                    && g.fv.is_empty()
+                    && g.nozzles.is_empty()
+                    && (!has_hyd || !g.net.has_hyd_coupling())
+            });
         let circ_wave_a = has_circuit && !can_jacobi_circuit;
-        let circ_can_extract = circ_wave_a && !has_mag && !hyd_uses_circuit;
-        let sph_can_extract = sph_single.is_some();
+        let circ_can_extract = circ_wave_a
+            && !has_mag
+            && !hyd_uses_circuit
+            && !self.circuit().is_some_and(|c| c.has_live_fuel_cell_gas() || c.has_echem_thermal());
+        let sph_can_extract = sph_single.is_some() && !self.sph().is_some_and(|s| s.has_liquid_inlets());
+        let refrig_can_extract = !matches!(refrig_sched, MultiRateSchedule::Skip)
+            && !self.domains.has(DomainId::Thermal)
+            && self.refrig().is_some_and(|r| r.pure);
+        let hyd_can_extract = hyd_single.is_some() && !hyd_uses_circuit && !hyd_uses_gas && !hyd_uses_fluid;
 
         let has_remaining_peers = has_mag
-            || has_cfd_a
-            || has_mpm
-            || has_refrig
-            || has_hyd
+            || cfd_needs_rem
+            || !matches!(mpm_sched, MultiRateSchedule::Skip)
             || (has_gas && !gas_can_extract && !matches!(gas_sched, MultiRateSchedule::Skip))
             || (has_sph && !sph_can_extract && !matches!(sph_sched, MultiRateSchedule::Skip))
+            || (has_refrig && !refrig_can_extract && !matches!(refrig_sched, MultiRateSchedule::Skip))
+            || (has_hyd && !hyd_can_extract && !matches!(hyd_sched, MultiRateSchedule::Skip))
             || (circ_wave_a && !circ_can_extract);
 
         let independent_wave_a_tasks = (has_remaining_peers as usize)
             + (sph_can_extract as usize)
             + (gas_can_extract as usize)
-            + (circ_can_extract as usize);
+            + (circ_can_extract as usize)
+            + (refrig_can_extract as usize)
+            + (hyd_can_extract as usize);
 
         let mut overlap_sph = false;
         let mut overlap_gas = false;
+        let mut overlap_hyd = false;
+        let mut overlap_refrig = false;
         let mut overlap_circuit = false;
         if budget >= 2 && independent_wave_a_tasks >= 2 {
-            let mut slots = has_remaining_peers as usize;
+            // Reserve 1 slot for `step_wave_a_remaining` whenever remaining peers exist OR when
+            // more independent tasks exist than `budget` (so un-extracted tasks execute on main).
+            let mut slots = usize::from(has_remaining_peers || independent_wave_a_tasks > budget);
             if sph_can_extract && slots < budget {
                 overlap_sph = true;
                 slots += 1;
@@ -1665,33 +1907,56 @@ impl Built {
                 overlap_gas = true;
                 slots += 1;
             }
+            if hyd_can_extract && slots < budget {
+                overlap_hyd = true;
+                slots += 1;
+            }
+            if refrig_can_extract && slots < budget {
+                overlap_refrig = true;
+                slots += 1;
+            }
             if circ_can_extract && slots < budget {
                 overlap_circuit = true;
             }
         }
-        let wave_a_pool = if overlap_sph || overlap_gas || overlap_circuit { wave_rayon_pool(budget) } else { None };
+        let wave_a_pool = if overlap_sph || overlap_gas || overlap_hyd || overlap_refrig || overlap_circuit {
+            wave_rayon_pool(budget)
+        } else {
+            None
+        };
 
         let mut circ_taken: Option<Box<CircuitRt>> = None;
         let mut circ_w_bar: Vec<f64> = Vec::new();
         let mut circ_w_start: Vec<f64> = Vec::new();
+        let mut circ_wave_secs = 0.0_f64;
         if wave_a_pool.is_some()
             && overlap_circuit
             && let Some(mut rt) = self.domains.take_typed::<CircuitRt>()
         {
+            let t_g = std::time::Instant::now();
             let (wb, ws) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
+            circ_wave_secs += t_g.elapsed().as_secs_f64();
             circ_w_bar = wb;
             circ_w_start = ws;
             circ_taken = Some(rt);
         }
 
+        let mut vt_taken: Option<Box<VtRt>> = None;
         let mut gas_taken: Option<Box<GasRt>> = None;
         let mut gas_dt_taken: f64 = dt;
+        let mut gas_wave_secs = 0.0_f64;
         if wave_a_pool.is_some()
             && overlap_gas
             && let Some(dt_g) = gas_single_dt
             && let Some(mut g) = self.domains.take_typed::<GasRt>()
         {
+            let t_g = std::time::Instant::now();
+            if let Some(mut vt) = self.domains.take_typed::<VtRt>() {
+                vt.prepare_wave_a(&mut self.sim, dt_g);
+                vt_taken = Some(vt);
+            }
             g.net.gather_sim_kinematics(&mut self.sim);
+            gas_wave_secs += t_g.elapsed().as_secs_f64();
             gas_dt_taken = dt_g;
             gas_taken = Some(g);
         }
@@ -1700,23 +1965,92 @@ impl Built {
         let mut sph_field = false;
         let mut sph_t_taken = t0;
         let mut sph_dt_taken = dt;
+        let mut sph_wave_secs = 0.0_f64;
         if wave_a_pool.is_some()
             && overlap_sph
             && let Some((t_s, dt_s)) = sph_single
             && let Some(mut sph_rt) = self.domains.take_typed::<SphRt>()
         {
+            let t_g = std::time::Instant::now();
             sph_field = sph_rt.prepare_step(&mut self.sim, self.domains.get_typed::<ThermalRt>(), t_s, dt_s);
+            sph_wave_secs += t_g.elapsed().as_secs_f64();
             sph_t_taken = t_s;
             sph_dt_taken = dt_s;
             sph_taken = Some(sph_rt);
         }
 
+        let mut refrig_taken: Option<Box<RefRt>> = None;
+        let mut refrig_wave_secs = 0.0_f64;
+        if wave_a_pool.is_some()
+            && overlap_refrig
+            && let Some(r_rt) = self.domains.take_typed::<RefRt>()
+        {
+            refrig_taken = Some(r_rt);
+        }
+
+        let mut hyd_taken: Option<Box<HydRt>> = None;
+        let mut hyd_t_taken = t0;
+        let mut hyd_dt_taken = dt;
+        let mut hyd_publish = false;
+        let mut hyd_wave_secs = 0.0_f64;
+        let mut hyd_prep_err: Option<String> = None;
+        if wave_a_pool.is_some()
+            && overlap_hyd
+            && let Some((t_h, dt_h, is_coarse_h)) = hyd_single
+            && let Some(mut h_rt) = self.domains.take_typed::<HydRt>()
+        {
+            let t_g = std::time::Instant::now();
+            match h_rt.prepare_wave_a(&mut self.sim, self.domains.get_typed::<ThermalRt>(), t_h, dt_h) {
+                Ok(()) => {
+                    hyd_wave_secs += t_g.elapsed().as_secs_f64();
+                    hyd_t_taken = t_h;
+                    hyd_dt_taken = dt_h;
+                    hyd_publish = is_coarse_h || thermal_will_run;
+                    hyd_taken = Some(h_rt);
+                }
+                Err(e) => {
+                    self.domains.put_typed(h_rt);
+                    hyd_prep_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = hyd_prep_err {
+            if let Some(rt) = circ_taken {
+                self.domains.put_typed(rt);
+            }
+            if let Some(vt) = vt_taken {
+                self.domains.put_typed(vt);
+            }
+            if let Some(g) = gas_taken {
+                self.domains.put_typed(g);
+            }
+            if let Some(sph) = sph_taken {
+                self.domains.put_typed(sph);
+            }
+            if let Some(r) = refrig_taken {
+                self.domains.put_typed(r);
+            }
+            self.cancel_pending_gpu_helpers(mpm_pending.take(), vbd_pending.take());
+            return Err(e);
+        }
+
         let gas_sched_rem = if gas_taken.is_some() { MultiRateSchedule::Skip } else { gas_sched };
         let sph_sched_rem = if sph_taken.is_some() { MultiRateSchedule::Skip } else { sph_sched };
+        let refrig_sched_rem = if refrig_taken.is_some() { MultiRateSchedule::Skip } else { refrig_sched };
+        let hyd_sched_rem = if hyd_taken.is_some() { MultiRateSchedule::Skip } else { hyd_sched };
         let skip_circuit_rem = can_jacobi_circuit || circ_taken.is_some();
+
+        let needs_remaining = has_remaining_peers
+            || !skip_circuit_rem && has_circuit
+            || !matches!(gas_sched_rem, MultiRateSchedule::Skip)
+            || !matches!(sph_sched_rem, MultiRateSchedule::Skip)
+            || !matches!(refrig_sched_rem, MultiRateSchedule::Skip)
+            || !matches!(hyd_sched_rem, MultiRateSchedule::Skip);
 
         let mut circ_res: Result<(), String> = Ok(());
         let mut gas_res: Result<(), String> = Ok(());
+        let mut refrig_res: Result<(), String> = Ok(());
+        let mut hyd_res: Result<(), String> = Ok(());
         let mut main_res: Result<(), String> = Ok(());
         let mut sph_panic: Option<String> = None;
 
@@ -1724,13 +2058,36 @@ impl Built {
             if let Some(st) = stats.as_deref_mut() {
                 st.wave_a_overlaps += 1;
             }
-            let run_circ_on_main = circ_taken.is_some() && !has_remaining_peers;
-            let run_gas_on_main = !run_circ_on_main && gas_taken.is_some() && !has_remaining_peers;
-            let has_main_rem = !run_circ_on_main && !run_gas_on_main;
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum WaveAMain {
+                Remaining,
+                Circuit,
+                Hyd,
+                Refrig,
+                Gas,
+                Sph,
+            }
+            let main_task = if needs_remaining {
+                WaveAMain::Remaining
+            } else if circ_taken.is_some() {
+                WaveAMain::Circuit
+            } else if hyd_taken.is_some() {
+                WaveAMain::Hyd
+            } else if refrig_taken.is_some() {
+                WaveAMain::Refrig
+            } else if gas_taken.is_some() {
+                WaveAMain::Gas
+            } else {
+                WaveAMain::Sph
+            };
+            let has_main_rem = main_task == WaveAMain::Remaining;
 
             // Partition thread budget cleanly across active multi-threaded Wave-A domains (SPH, Gas, Mag)
             // while reserving 1 thread for each single-threaded peer so cores are never oversubscribed.
-            let n_fixed_1t = (circ_taken.is_some() as usize) + ((has_main_rem && !has_mag) as usize);
+            let n_fixed_1t = (circ_taken.is_some() as usize)
+                + (hyd_taken.is_some() as usize)
+                + (refrig_taken.is_some() as usize)
+                + ((has_main_rem && !has_mag) as usize);
             let n_mt =
                 (sph_taken.is_some() as usize) + (gas_taken.is_some() as usize) + ((has_main_rem && has_mag) as usize);
             let pool_for_mt = budget.saturating_sub(n_fixed_1t).max(1);
@@ -1739,90 +2096,160 @@ impl Built {
             let gas_budget = if gas_taken.is_some() { per_mt } else { 1 };
             let main_budget = if has_main_rem && has_mag { per_mt } else { 1 };
 
-            let sph_ref = sph_taken.as_mut();
-            let sph_panic_slot = &mut sph_panic;
-            let circ_ref = circ_taken.as_mut();
-            let circ_res_slot = &mut circ_res;
-            let gas_ref = gas_taken.as_mut();
-            let gas_res_slot = &mut gas_res;
+            let mut sph_task = sph_taken.as_mut().map(|rt| (rt, &mut sph_panic, &mut sph_wave_secs));
+            let mut circ_task = circ_taken.as_mut().map(|rt| (rt, &mut circ_res, &mut circ_wave_secs));
+            let mut gas_task = gas_taken.as_mut().map(|rt| (vt_taken.as_mut(), rt, &mut gas_res, &mut gas_wave_secs));
+            let mut refrig_task = refrig_taken.as_mut().map(|rt| (rt, &mut refrig_res, &mut refrig_wave_secs));
+            let mut hyd_task = hyd_taken.as_mut().map(|rt| (rt, &mut hyd_res, &mut hyd_wave_secs));
+
             pool.in_place_scope(|s| {
-                let sph_panic_slot = sph_panic_slot;
-                if let Some(sph_rt) = sph_ref {
+                if main_task != WaveAMain::Sph
+                    && let Some((sph_rt, sph_panic_slot, sph_time_slot)) = sph_task.take()
+                {
                     s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             crate::run::with_thread_budget(Some(sph_budget), || sph_rt.solve_step(sph_dt_taken));
                         }));
+                        *sph_time_slot += t_s.elapsed().as_secs_f64();
                         if r.is_err() {
                             *sph_panic_slot = Some("SPH Wave A thread panicked".into());
                         }
                     });
                 }
-                match (run_circ_on_main, run_gas_on_main) {
-                    (true, _) => {
-                        if let Some(gas_rt) = gas_ref {
-                            s.spawn(move |_| {
-                                *gas_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::run::with_thread_budget(Some(gas_budget), || {
-                                        gas_rt.net.advance_ex(gas_dt_taken, eff_need_outputs)
-                                    })
-                                }))
-                                .unwrap_or_else(|_| Err("gas Wave A thread panicked".into()));
-                            });
-                        }
-                        if let Some(circ_rt) = circ_ref {
-                            *circ_res_slot = circ_rt.step_ex(dt, eff_need_outputs);
-                        }
-                    }
-                    (false, true) => {
-                        if let Some(circ_rt) = circ_ref {
-                            s.spawn(move |_| {
-                                *circ_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    circ_rt.step_ex(dt, eff_need_outputs)
-                                }))
-                                .unwrap_or_else(|_| Err("circuit Wave A thread panicked".into()));
-                            });
-                        }
-                        if let Some(gas_rt) = gas_ref {
-                            *gas_res_slot = crate::run::with_thread_budget(Some(gas_budget), || {
-                                gas_rt.net.advance_ex(gas_dt_taken, eff_need_outputs)
-                            });
-                        }
-                    }
-                    (false, false) => {
-                        if let Some(gas_rt) = gas_ref {
-                            s.spawn(move |_| {
-                                *gas_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::run::with_thread_budget(Some(gas_budget), || {
-                                        gas_rt.net.advance_ex(gas_dt_taken, eff_need_outputs)
-                                    })
-                                }))
-                                .unwrap_or_else(|_| Err("gas Wave A thread panicked".into()));
-                            });
-                        }
-                        if let Some(circ_rt) = circ_ref {
-                            s.spawn(move |_| {
-                                *circ_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    circ_rt.step_ex(dt, eff_need_outputs)
-                                }))
-                                .unwrap_or_else(|_| Err("circuit Wave A thread panicked".into()));
-                            });
-                        }
+                if main_task != WaveAMain::Gas
+                    && let Some((vt_opt, gas_rt, gas_res_slot, gas_time_slot)) = gas_task.take()
+                {
+                    s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
+                        *gas_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::run::with_thread_budget(Some(gas_budget), || {
+                                if let Some(vt) = vt_opt {
+                                    vt.solve_wave_a(gas_dt_taken, Some(gas_rt.as_mut()))?;
+                                }
+                                let r = gas_rt.net.advance_ex(gas_dt_taken, eff_need_outputs);
+                                if r.is_ok() {
+                                    gas_rt.set_outputs_dirty(!eff_need_outputs);
+                                }
+                                r
+                            })
+                        }))
+                        .unwrap_or_else(|_| Err("gas Wave A thread panicked".into()));
+                        *gas_time_slot += t_s.elapsed().as_secs_f64();
+                    });
+                }
+                if main_task != WaveAMain::Hyd
+                    && let Some((hyd_rt, hyd_res_slot, hyd_time_slot)) = hyd_task.take()
+                {
+                    s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
+                        *hyd_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            hyd_rt.solve_wave_a(hyd_t_taken, hyd_dt_taken, eff_need_outputs)
+                        }))
+                        .unwrap_or_else(|_| Err("hydraulics Wave A thread panicked".into()));
+                        *hyd_time_slot += t_s.elapsed().as_secs_f64();
+                    });
+                }
+                if main_task != WaveAMain::Refrig
+                    && let Some((ref_rt, refrig_res_slot, refrig_time_slot)) = refrig_task.take()
+                {
+                    s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
+                        *refrig_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut inert = crate::chrono::Sim::inert();
+                            refrig_sched
+                                .for_each(|_, _, t_sub, dt_sub, _| {
+                                    ref_rt.step_publish(&mut inert, None, t_sub, dt_sub, false)
+                                })
+                                .map(|_| ())
+                        }))
+                        .unwrap_or_else(|_| Err("refrigerant Wave A thread panicked".into()));
+                        *refrig_time_slot += t_s.elapsed().as_secs_f64();
+                    });
+                }
+                if main_task != WaveAMain::Circuit
+                    && let Some((circ_rt, circ_res_slot, circ_time_slot)) = circ_task.take()
+                {
+                    s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
+                        *circ_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            circ_rt.step_ex(dt, eff_need_outputs)
+                        }))
+                        .unwrap_or_else(|_| Err("circuit Wave A thread panicked".into()));
+                        *circ_time_slot += t_s.elapsed().as_secs_f64();
+                    });
+                }
+
+                match main_task {
+                    WaveAMain::Remaining => {
                         main_res = crate::run::with_thread_budget(Some(main_budget), || {
                             self.step_wave_a_remaining(
                                 t0,
                                 dt,
-                                strong,
                                 skip_circuit_rem,
                                 gas_sched_rem,
+                                cfd_needs_rem,
+                                cfd_sched,
                                 sph_sched_rem,
+                                mpm_sched,
+                                refrig_sched_rem,
+                                hyd_sched_rem,
                                 thermal_will_run,
                                 track_power_bond,
                                 eff_need_outputs,
                                 &mut motor_bonds,
                                 &mut step_event,
-                                &mut async_cfd_pending,
                             )
                         });
+                    }
+                    WaveAMain::Circuit => {
+                        if let Some((circ_rt, circ_res_slot, circ_time_slot)) = circ_task.take() {
+                            let t_s = std::time::Instant::now();
+                            *circ_res_slot = circ_rt.step_ex(dt, eff_need_outputs);
+                            *circ_time_slot += t_s.elapsed().as_secs_f64();
+                        }
+                    }
+                    WaveAMain::Hyd => {
+                        if let Some((hyd_rt, hyd_res_slot, hyd_time_slot)) = hyd_task.take() {
+                            let t_s = std::time::Instant::now();
+                            *hyd_res_slot = hyd_rt.solve_wave_a(hyd_t_taken, hyd_dt_taken, eff_need_outputs);
+                            *hyd_time_slot += t_s.elapsed().as_secs_f64();
+                        }
+                    }
+                    WaveAMain::Refrig => {
+                        if let Some((ref_rt, refrig_res_slot, refrig_time_slot)) = refrig_task.take() {
+                            let t_s = std::time::Instant::now();
+                            let mut inert = crate::chrono::Sim::inert();
+                            *refrig_res_slot = refrig_sched
+                                .for_each(|_, _, t_sub, dt_sub, _| {
+                                    ref_rt.step_publish(&mut inert, None, t_sub, dt_sub, false)
+                                })
+                                .map(|_| ());
+                            *refrig_time_slot += t_s.elapsed().as_secs_f64();
+                        }
+                    }
+                    WaveAMain::Gas => {
+                        if let Some((vt_opt, gas_rt, gas_res_slot, gas_time_slot)) = gas_task.take() {
+                            let t_s = std::time::Instant::now();
+                            *gas_res_slot = crate::run::with_thread_budget(Some(gas_budget), || {
+                                if let Some(vt) = vt_opt {
+                                    vt.solve_wave_a(gas_dt_taken, Some(gas_rt.as_mut()))?;
+                                }
+                                let r = gas_rt.net.advance_ex(gas_dt_taken, eff_need_outputs);
+                                if r.is_ok() {
+                                    gas_rt.set_outputs_dirty(!eff_need_outputs);
+                                }
+                                r
+                            });
+                            *gas_time_slot += t_s.elapsed().as_secs_f64();
+                        }
+                    }
+                    WaveAMain::Sph => {
+                        if let Some((sph_rt, _sph_panic_slot, sph_time_slot)) = sph_task.take() {
+                            let t_s = std::time::Instant::now();
+                            crate::run::with_thread_budget(Some(sph_budget), || sph_rt.solve_step(sph_dt_taken));
+                            *sph_time_slot += t_s.elapsed().as_secs_f64();
+                        }
                     }
                 }
             });
@@ -1830,21 +2257,32 @@ impl Built {
             main_res = self.step_wave_a_remaining(
                 t0,
                 dt,
-                strong,
                 skip_circuit_rem,
                 gas_sched_rem,
+                cfd_needs_rem,
+                cfd_sched,
                 sph_sched_rem,
+                mpm_sched,
+                refrig_sched_rem,
+                hyd_sched_rem,
                 thermal_will_run,
                 track_power_bond,
                 eff_need_outputs,
                 &mut motor_bonds,
                 &mut step_event,
-                &mut async_cfd_pending,
             );
         }
 
         // Deterministic Wave-A scatter after join barrier (strict sequential domain order).
+        let wave_a_ok = circ_res.is_ok()
+            && gas_res.is_ok()
+            && refrig_res.is_ok()
+            && hyd_res.is_ok()
+            && main_res.is_ok()
+            && sph_panic.is_none();
+
         if let Some(mut circ_rt) = circ_taken {
+            let t_sc = std::time::Instant::now();
             if circ_res.is_ok() {
                 finish_circuit_scatter(
                     &mut self.sim,
@@ -1860,15 +2298,27 @@ impl Built {
                 );
             }
             self.domains.put_typed(circ_rt);
+            self.sim.domain_timers_mut().circuit += circ_wave_secs + t_sc.elapsed().as_secs_f64();
+        }
+        if let Some(mut vt_rt) = vt_taken {
+            let t_sc = std::time::Instant::now();
+            if circ_res.is_ok() && gas_res.is_ok() {
+                vt_rt.scatter_wave_a(&mut self.sim, gas_dt_taken);
+            }
+            self.domains.put_typed(vt_rt);
+            self.sim.domain_timers_mut().gas += t_sc.elapsed().as_secs_f64();
         }
         if let Some(gas_rt) = gas_taken {
+            let t_sc = std::time::Instant::now();
             if circ_res.is_ok() && gas_res.is_ok() {
                 gas_rt.net.scatter_sim_loads(&mut self.sim, gas_dt_taken);
             }
             self.domains.put_typed(gas_rt);
+            self.sim.domain_timers_mut().gas += gas_wave_secs + t_sc.elapsed().as_secs_f64();
         }
         if let Some(mut sph_rt) = sph_taken {
-            if circ_res.is_ok() && gas_res.is_ok() && main_res.is_ok() && sph_panic.is_none() {
+            let t_sc = std::time::Instant::now();
+            if wave_a_ok {
                 sph_rt.finish_step(
                     &mut self.sim,
                     self.domains.get_mut_typed::<ThermalRt>(),
@@ -1878,22 +2328,100 @@ impl Built {
                 );
             }
             self.domains.put_typed(sph_rt);
+            self.sim.domain_timers_mut().sph += sph_wave_secs + t_sc.elapsed().as_secs_f64();
         }
-        circ_res?;
-        gas_res?;
-        main_res?;
-        if let Some(e) = sph_panic {
-            return Err(e);
+        if let Some(ref_rt) = refrig_taken {
+            self.domains.put_typed(ref_rt);
+            self.sim.domain_timers_mut().refrig += refrig_wave_secs;
+        }
+        if let Some(mut hyd_rt) = hyd_taken {
+            let t_sc = std::time::Instant::now();
+            if wave_a_ok {
+                hyd_rt.scatter_wave_a(
+                    &mut self.sim,
+                    self.domains.get_mut_typed::<ThermalRt>(),
+                    hyd_dt_taken,
+                    hyd_publish,
+                );
+            }
+            self.domains.put_typed(hyd_rt);
+            self.sim.domain_timers_mut().hydraulics += hyd_wave_secs + t_sc.elapsed().as_secs_f64();
+        }
+        if !wave_a_ok {
+            self.cancel_pending_gpu_helpers(mpm_pending.take(), vbd_pending.take());
+            circ_res?;
+            gas_res?;
+            refrig_res?;
+            hyd_res?;
+            main_res?;
+            if let Some(e) = sph_panic {
+                return Err(e);
+            }
         }
 
-        self.domains.rom_before(&mut self.sim, dt)?;
+        // Collect upfront-launched MPM GPU helper replies and apply reaction wrenches in deterministic order.
+        if let Some(pending) = mpm_pending {
+            let t_dom = std::time::Instant::now();
+            let r = if let Some(mut mpm) = self.domains.take_typed::<MpmRt>() {
+                let res = mpm.finish_step(&mut self.sim, pending);
+                self.domains.put_typed(mpm);
+                res
+            } else {
+                Ok(())
+            };
+            self.sim.domain_timers_mut().mpm += t_dom.elapsed().as_secs_f64();
+            if let Err(e) = r {
+                self.cancel_pending_gpu_helpers(None, vbd_pending);
+                return Err(e);
+            }
+        }
+
+        if self.domains.has(DomainId::Rom) {
+            let t_dom = std::time::Instant::now();
+            let r = self.domains.rom_before(&mut self.sim, dt);
+            self.sim.domain_timers_mut().rom += t_dom.elapsed().as_secs_f64();
+            if let Err(e) = r {
+                self.cancel_pending_gpu_helpers(None, vbd_pending);
+                return Err(e);
+            }
+        }
+        if !self.mech_heat.is_empty() {
+            crate::assemble::mech_heat_before(&mut self.mech_heat, &mut self.sim, t0);
+        }
+        if !self.electro.is_empty() {
+            let mut th = self.domains.take_typed::<ThermalRt>();
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    ep.push_joule_heat(&mut self.sim, th.as_deref_mut());
+                }
+            }
+            if let Some(th) = th {
+                self.domains.put_typed(th);
+            }
+            for ep in &self.electro {
+                if ep.has_mech_coupling() {
+                    ep.sync_mech_pre(&mut self.sim, t0 + dt)?;
+                }
+            }
+        }
+        if !self.pressure_links.is_empty() {
+            self.flush_deferred_outputs();
+            if let Err(e) = crate::assemble::update_pressure_links(self) {
+                self.cancel_pending_gpu_helpers(None, vbd_pending);
+                return Err(e);
+            }
+        }
+        let gas_mech_pre = self.snapshot_gas_mech_pre(dt);
         let mut thermal_dt_run: Option<f64> = None;
+        let mut circ_th_pre = None;
         if self.domains.has(DomainId::Thermal) {
+            let t_dom = std::time::Instant::now();
             if thermal_coarse {
                 if let MultiRateSchedule::Run { t_start, dt_sub: dt_th, .. } =
                     MultiRateSchedule::plan(t0, dt, thermal_dt, &mut self.mr.thermal_acc)
                 {
                     thermal_dt_run = Some(dt_th);
+                    circ_th_pre = self.snapshot_circuit_thermal_pre(thermal_dt_run);
                     if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
                         th.prepare_wave_b(
                             &mut self.sim,
@@ -1906,6 +2434,7 @@ impl Built {
                 }
             } else {
                 thermal_dt_run = Some(dt);
+                circ_th_pre = self.snapshot_circuit_thermal_pre(thermal_dt_run);
                 if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
                     th.prepare_wave_b(
                         &mut self.sim,
@@ -1916,6 +2445,25 @@ impl Built {
                     self.domains.put_typed(th);
                 }
             }
+            if thermal_dt_run.is_some() {
+                self.sim.domain_timers_mut().thermal += t_dom.elapsed().as_secs_f64();
+            }
+        }
+
+        // Collect upfront-launched VBD GPU helper replies and apply reaction wrenches right before Wave B.
+        let mut vbd_pre_done = false;
+        if let Some(pending) = vbd_pending {
+            let t_dom = std::time::Instant::now();
+            let r = if let Some(mut vbd) = self.domains.take_typed::<VbdRt>() {
+                let res = vbd.finish_pre_step(&mut self.sim, pending);
+                self.domains.put_typed(vbd);
+                res
+            } else {
+                Ok(())
+            };
+            self.sim.domain_timers_mut().vbd += t_dom.elapsed().as_secs_f64();
+            r?;
+            vbd_pre_done = true;
         }
 
         // -----------------------------------------------------------------------------------------
@@ -1929,12 +2477,17 @@ impl Built {
         // * RT-gated FEA-thermal (`!th.surfs.is_empty()`) & Jacobi `Circuit || Chrono`: enabled ONLY
         //   when `substeps.rt_jacobi_circuit` is active (`rt_fast_profile`) and `power_bond_last_eps <= tol_e`.
         // -----------------------------------------------------------------------------------------
+        self.sync_vbd_thermal_before();
         let thermal_wave_b_eligible = thermal_dt_run.is_some()
             && !strong
             && !has_substep_observer
             && !self.sim.is_pure_clock()
             && mech_will_run
             && budget >= 2
+            && !crate::assemble::mech_heat_has_thermal(&self.mech_heat)
+            && !self.vbd().is_some_and(|v| v.has_thermal_coupling())
+            && !self.electro.iter().any(|e| e.has_thermal_coupling())
+            && !self.circuit().is_some_and(|c| c.has_echem_thermal())
             && self.thermal().is_some_and(|th| {
                 !th.pure
                     && (th.surfs.is_empty()
@@ -1957,8 +2510,11 @@ impl Built {
             let mut wb_circ_taken: Option<Box<CircuitRt>> = None;
             let mut wb_circ_w_bar: Vec<f64> = Vec::new();
             let mut wb_circ_w_start: Vec<f64> = Vec::new();
+            let mut wb_circ_secs = 0.0_f64;
             if run_wb_circuit && let Some(mut rt) = self.domains.take_typed::<CircuitRt>() {
+                let t_g = std::time::Instant::now();
                 let (wb, ws) = prepare_circuit_motors(&mut self.sim, &mut rt, dt, self.substeps.any_active());
+                wb_circ_secs += t_g.elapsed().as_secs_f64();
                 wb_circ_w_bar = wb;
                 wb_circ_w_start = ws;
                 wb_circ_taken = Some(rt);
@@ -1966,6 +2522,7 @@ impl Built {
 
             let mut wb_th_taken: Option<Box<ThermalRt>> = None;
             let mut wb_dt_th = 0.0;
+            let mut wb_th_secs = 0.0_f64;
             let use_adapt_th = self.substeps.use_adaptive_thermal();
             let mut wb_h_cur_init = self.mr.thermal_dt_cur;
             if run_wb_thermal
@@ -1984,22 +2541,29 @@ impl Built {
 
             let wb_circ_ref = wb_circ_taken.as_mut();
             let wb_circ_res_slot = &mut wb_circ_res;
+            let wb_circ_time_slot = &mut wb_circ_secs;
             let wb_th_ref = wb_th_taken.as_mut();
             let wb_th_out_slot = &mut wb_th_out;
+            let wb_th_time_slot = &mut wb_th_secs;
 
             let chrono_res = pool.in_place_scope(|s| {
                 let wb_circ_res_slot = wb_circ_res_slot;
+                let wb_circ_time_slot = wb_circ_time_slot;
                 let wb_th_out_slot = wb_th_out_slot;
+                let wb_th_time_slot = wb_th_time_slot;
                 if let Some(circ_rt) = wb_circ_ref {
                     s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
                         *wb_circ_res_slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             circ_rt.step_ex(dt, eff_need_outputs)
                         }))
                         .unwrap_or_else(|_| Err("circuit Wave B Jacobi thread panicked".into()));
+                        *wb_circ_time_slot += t_s.elapsed().as_secs_f64();
                     });
                 }
                 if let Some(th_ref) = wb_th_ref {
                     s.spawn(move |_| {
+                        let t_s = std::time::Instant::now();
                         *wb_th_out_slot =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> WaveBThermalOut {
                                 if use_adapt_th {
@@ -2034,13 +2598,15 @@ impl Built {
                                 }
                             }))
                             .unwrap_or_else(|_| WaveBThermalOut::Err("thermal Wave B thread panicked".into()));
+                        *wb_th_time_slot += t_s.elapsed().as_secs_f64();
                     });
                 }
-                self.chrono_step_with(dt, on_substep)
+                self.chrono_step_with(dt, on_substep, vbd_pre_done)
             });
 
             // Deterministic Wave-B post-join scatter.
             if let Some(mut circ_rt) = wb_circ_taken {
+                let t_sc = std::time::Instant::now();
                 if wb_circ_res.is_ok() {
                     finish_circuit_scatter(
                         &mut self.sim,
@@ -2056,6 +2622,7 @@ impl Built {
                     );
                 }
                 self.domains.put_typed(circ_rt);
+                self.sim.domain_timers_mut().circuit += wb_circ_secs + t_sc.elapsed().as_secs_f64();
             }
             if let Some(th) = wb_th_taken {
                 self.domains.put_typed(th);
@@ -2068,6 +2635,7 @@ impl Built {
             if run_wb_thermal {
                 match wb_th_out {
                     WaveBThermalOut::Ok { steps, min_h, max_h, h_cur } => {
+                        let t_sc = std::time::Instant::now();
                         if let Some(mut th) = self.domains.take_typed::<ThermalRt>() {
                             th.scatter_wave_b(
                                 &mut self.sim,
@@ -2084,7 +2652,8 @@ impl Built {
                                 if self.mr.thermal_dt_min <= 0.0 { min_h } else { self.mr.thermal_dt_min.min(min_h) };
                         }
                         self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
-                        self.post_thermal_sync(eff_need_outputs, &mut step_event);
+                        self.post_thermal_sync(wb_dt_th, eff_need_outputs, &mut step_event)?;
+                        self.sim.domain_timers_mut().thermal += wb_th_secs + t_sc.elapsed().as_secs_f64();
                         thermal_done_in_wave_b = true;
                     }
                     WaveBThermalOut::Err(e) => return Err(e),
@@ -2092,12 +2661,40 @@ impl Built {
             }
         } else {
             if strong {
+                let chrono_before = self.sim.chrono_detail_timers().step;
+                let t_str = std::time::Instant::now();
                 self.cfd_coupled_step(t0, dt)?;
+                let w_tot = t_str.elapsed().as_secs_f64();
+                let chrono_part = (self.sim.chrono_detail_timers().step - chrono_before).clamp(0.0, w_tot);
+                self.sim.domain_timers_mut().chrono += chrono_part;
+                self.sim.domain_timers_mut().cfd += (w_tot - chrono_part).max(0.0);
             } else {
-                self.chrono_step_with(dt, on_substep)?;
+                self.chrono_step_with(dt, on_substep, vbd_pre_done)?;
             }
             if let Some((t_cfd1, dt_cfd)) = async_cfd_pending {
                 self.finish_async_cfd(t_cfd1, dt_cfd)?;
+            }
+        }
+
+        if !self.weld_fe.is_empty() {
+            let t_now = self.sim.time();
+            for w in &self.weld_fe {
+                w.sample(&mut self.sim, t_now);
+            }
+        }
+        if !self.mech_heat.is_empty() {
+            let mut th = self.domains.take_typed::<ThermalRt>();
+            crate::assemble::mech_heat_after(&mut self.mech_heat, &mut self.sim, th.as_deref_mut());
+            if let Some(th) = th {
+                self.domains.put_typed(th);
+            }
+        }
+        self.push_vbd_heat_to_thermal();
+        if !self.electro.is_empty() {
+            for ep in &self.electro {
+                if ep.has_mech_coupling() {
+                    ep.sync_mech_post(&mut self.sim, t0 + dt)?;
+                }
             }
         }
 
@@ -2105,6 +2702,7 @@ impl Built {
             && let Some(dt_th) = thermal_dt_run
             && let Some(mut th) = self.domains.take_typed::<ThermalRt>()
         {
+            let t_dom = std::time::Instant::now();
             let th_res = (|| -> Result<(), String> {
                 if self.substeps.use_adaptive_thermal() {
                     if self.mr.thermal_dt_cur <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
@@ -2161,10 +2759,22 @@ impl Built {
                 Ok(())
             })();
             self.domains.put_typed(th);
+            let sync_res = if th_res.is_ok() {
+                // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
+                // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
+                self.post_thermal_sync(dt_th, eff_need_outputs, &mut step_event)
+            } else {
+                Ok(())
+            };
+            self.sim.domain_timers_mut().thermal += t_dom.elapsed().as_secs_f64();
             th_res?;
-            // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
-            // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
-            self.post_thermal_sync(eff_need_outputs, &mut step_event);
+            sync_res?;
+        } else if thermal_dt_run.is_none() && !self.electro.is_empty() {
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    ep.pull_temperature(&mut self.sim, None)?;
+                }
+            }
         }
 
         // Track el_thermostat temperature margin T - T_hi / T - T_lo when adaptive thermal or AutoAdaptive is active.
@@ -2178,7 +2788,13 @@ impl Built {
                 rt.last_thermostat_dt = dt;
             }
         }
-        self.domains.rom_after(&mut self.sim, dt)?;
+        if self.domains.has(DomainId::Rom) {
+            let t_dom = std::time::Instant::now();
+            let r = self.domains.rom_after(&mut self.sim, dt);
+            self.sim.domain_timers_mut().rom += t_dom.elapsed().as_secs_f64();
+            r?;
+        }
+        self.record_cosim_energy(dt, thermal_dt_run, &motor_bonds, circ_th_pre, gas_mech_pre);
         // Sadjina (2017) power-bond energy residual monitor across CFD, thermal, and motor ports.
         if track_power_bond {
             let mut de_bond = 0.0_f64;
@@ -2225,6 +2841,7 @@ impl Built {
         if step_event {
             self.arm_zoh_order_drop();
         }
+        self.sim.end_whole_step(step_t0.elapsed().as_secs_f64(), dt);
         Ok(())
     }
 
@@ -2241,7 +2858,7 @@ impl Built {
     ///   hysteretic 3-step quiet dwell coarsening onto [`MECH_STEP_LADDER`], modified-Newton frozen-Jacobian reuse,
     ///   and FEA/contact quiescence hibernation with exact analytical coasting (`pos += v*dt`,
     ///   `q = exp(0.5*w*dt)*q`) when provably safe.
-    pub(crate) fn chrono_step_with<F>(&mut self, dt: f64, mut on_substep: F) -> Result<(), String>
+    pub(crate) fn chrono_step_with<F>(&mut self, dt: f64, mut on_substep: F, vbd_pre_done: bool) -> Result<(), String>
     where
         F: FnMut(&mut Self, f64),
     {
@@ -2297,9 +2914,17 @@ impl Built {
                 let ex_dt_capped = ex_dt.max(dt / 64.0);
                 mech_dt = if mech_dt > 0.0 { mech_dt.min(ex_dt_capped) } else { ex_dt_capped };
             }
-            // Step VBD once per macro step (VBD runs its own internal substeps and holds its
-            // reaction wrenches on Chrono bodies via ChFunctionConst across mechanics substeps).
-            self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
+            // Step VBD once per macro step (unless already overlapped & collected before Wave B).
+            if !vbd_pre_done {
+                let has_vbd = self.domains.has(DomainId::Vbd);
+                let t_pre = std::time::Instant::now();
+                self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
+                if has_vbd {
+                    self.sim.domain_timers_mut().vbd += t_pre.elapsed().as_secs_f64();
+                }
+            }
+            let out_before = self.sim.domain_timers().output;
+            let t_ch = std::time::Instant::now();
             if MultiRateSchedule::is_substep(dt, mech_dt) {
                 let n = MultiRateSchedule::sub_count(dt, mech_dt);
                 let dt_sub = dt / n as f64;
@@ -2310,6 +2935,9 @@ impl Built {
                         k,
                         dt_sub,
                     )?;
+                    if let Some(th) = self.domains.get_mut_typed::<ThermalRt>() {
+                        th.record_fe_substep(&mut self.sim, dt_sub);
+                    }
                     self.mr.mech_steps_taken += 1;
                     self.mr.mech_dt_min = self.mr.mech_dt_min.min(dt_sub);
                     self.mr.mech_dt_max = self.mr.mech_dt_max.max(dt_sub);
@@ -2330,6 +2958,8 @@ impl Built {
                 self.mr.mech_dt_max = self.mr.mech_dt_max.max(dt);
             }
             self.domains.run_mech_macro_post(DEFAULT_COSIM_SCHEDULE.chrono_macro_post_order, &mut self.sim)?;
+            let out_delta = self.sim.domain_timers().output - out_before;
+            self.sim.domain_timers_mut().chrono += (t_ch.elapsed().as_secs_f64() - out_delta).max(0.0);
             return Ok(());
         }
 
@@ -2348,8 +2978,10 @@ impl Built {
 
         if !self.mr.mech_dt_cur.is_finite() || self.mr.mech_dt_cur <= 0.0 {
             self.sim.set_auto_jacobian(true);
-            self.sim.set_step_control(true);
-            self.sim.set_sleeping(true, 1e-3, 1e-3, 0.25);
+            // Outer adaptive `mech_dt_cur` ladder already governs `h` and halves on Newton
+            // non-convergence; keep Chrono's internal HHT step controller off so mid-step
+            // subdivisions do not fight outer substeps or excite high-frequency ringing in stiff FE meshes.
+            self.sim.set_step_control(false);
             self.mr.mech_dt_cur = snap_ladder_floor(dt_fine, dt_fine, dt_coarse);
         } else {
             self.mr.mech_dt_cur = snap_ladder_floor(self.mr.mech_dt_cur.clamp(dt_fine, dt_coarse), dt_fine, dt_coarse);
@@ -2366,8 +2998,18 @@ impl Built {
         };
         let has_active_external_load = self.domains.has_external_mech_load() || live_input_active;
 
-        // Step VBD once per macro step before adaptive mechanics substepping.
-        self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
+        // Step VBD once per macro step before adaptive mechanics substepping (unless already
+        // overlapped & collected before Wave B).
+        if !vbd_pre_done {
+            let has_vbd = self.domains.has(DomainId::Vbd);
+            let t_pre = std::time::Instant::now();
+            self.domains.run_mech_macro_pre(DEFAULT_COSIM_SCHEDULE.chrono_macro_pre_order, &mut self.sim, dt)?;
+            if has_vbd {
+                self.sim.domain_timers_mut().vbd += t_pre.elapsed().as_secs_f64();
+            }
+        }
+        let out_before = self.sim.domain_timers().output;
+        let t_ch = std::time::Instant::now();
 
         let mut dt_rem = dt;
         let mut sub_iter: usize = 0;
@@ -2437,6 +3079,9 @@ impl Built {
             let term_before = self.sim.newton_terminated();
             self.sim.step(h)?;
             let term_after = self.sim.newton_terminated();
+            if let Some(th) = self.domains.get_mut_typed::<ThermalRt>() {
+                th.record_fe_substep(&mut self.sim, h);
+            }
 
             self.mr.mech_steps_taken += 1;
             self.mr.mech_dt_min = self.mr.mech_dt_min.min(h);
@@ -2459,6 +3104,8 @@ impl Built {
         }
 
         self.domains.run_mech_macro_post(DEFAULT_COSIM_SCHEDULE.chrono_macro_post_order, &mut self.sim)?;
+        let out_delta = self.sim.domain_timers().output - out_before;
+        self.sim.domain_timers_mut().chrono += (t_ch.elapsed().as_secs_f64() - out_delta).max(0.0);
         Ok(())
     }
 
@@ -2503,7 +3150,61 @@ impl Built {
         {
             return Ok(());
         }
-        self.sim.do_static(nonlinear)
+        let has_mag_fe_deform = self.domains.get_typed::<MagRuntime>().is_some_and(|m| m.has_fe_deformation());
+        let has_electro_mech = self.electro.iter().any(|e| e.has_mech_coupling());
+        if has_electro_mech {
+            for ep in &self.electro {
+                if ep.has_mech_coupling() {
+                    ep.sync_mech_static(&mut self.sim, 0.0)?;
+                }
+            }
+        }
+        self.sim.do_static(nonlinear)?;
+        if has_mag_fe_deform || has_electro_mech {
+            let tol = 1e-10 * self.size.max(1e-6);
+            let n_nodes = self.sim.node_count();
+            for _ in 0..24 {
+                let prev_pts = self.sim.nodes_pos(0, n_nodes);
+                let mut max_du = 0.0_f64;
+                for ep in &self.electro {
+                    if ep.has_mech_coupling() {
+                        max_du = max_du.max(ep.sync_mech_static(&mut self.sim, 0.0)?);
+                    }
+                }
+                if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
+                    let r = if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
+                        mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
+                    } else {
+                        mag.solve_static_with_sim(0.0, &mut self.sim)
+                    };
+                    self.domains.put_typed(mag);
+                    r?;
+                }
+                self.sim.do_static(nonlinear)?;
+                let cur_pts = self.sim.nodes_pos(0, n_nodes);
+                for (a, b) in prev_pts.iter().zip(&cur_pts) {
+                    max_du = max_du.max((a - b).abs());
+                }
+                if max_du <= tol {
+                    break;
+                }
+            }
+            for ep in &self.electro {
+                if ep.has_mech_coupling() {
+                    ep.sync_mech_static(&mut self.sim, 0.0)?;
+                }
+            }
+            if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
+                let r = if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
+                    mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
+                } else {
+                    mag.solve_static_with_sim(0.0, &mut self.sim)
+                };
+                self.domains.put_typed(mag);
+                r?;
+            }
+        }
+        Ok(())
     }
 
     /// Operating point of the circuit, heat network and refrigerant loops of a Static study.
@@ -3008,5 +3709,101 @@ mod tests {
 
         let rt_no_mech = PhysicsSteps::rt_fast_profile(1e-3, false, false, false, false, true);
         assert!(!rt_no_mech.rt_jacobi_circuit);
+    }
+
+    #[test]
+    fn step_n_defers_outputs_and_preserves_closed_loop_control_bit_exact() {
+        use crate::model::{FnSpec, Project, StudyKind, Value};
+
+        // Case 1: Electro-thermal plant without controllers (intermediate step_n sub-repeats defer outputs).
+        let mut p_open = Project::default();
+        p_open.name = "StepNOpenLoopBitExact".into();
+        p_open.study.kind = StudyKind::Transient;
+        p_open.study.dt = 1e-2;
+        p_open.study.t_end = 0.08;
+        p_open.study.threads = 1;
+
+        let vsrc = p_open.add("el_vsource", [0.0, 0.0]);
+        p_open.set(vsrc, "dc", Value::Num(12.0));
+        let res = p_open.add("el_resistor", [150.0, 0.0]);
+        p_open.set(res, "r", Value::Num(10.0));
+        let gnd = p_open.add("el_ground", [150.0, 120.0]);
+        assert!(p_open.connect((vsrc, "p"), (res, "p")));
+        assert!(p_open.connect((res, "n"), (gnd, "p")));
+        assert!(p_open.connect((vsrc, "n"), (gnd, "p")));
+
+        let mass = p_open.add("th_mass", [350.0, 0.0]);
+        p_open.set(mass, "c", Value::Num(20.0));
+        p_open.set(mass, "T0", Value::Num(300.0));
+        let cond = p_open.add("th_conduction", [500.0, 0.0]);
+        p_open.set(cond, "r", Value::Num(1.0));
+        let amb = p_open.add("th_temperature", [650.0, 0.0]);
+        p_open.set(amb, "T", Value::Func(FnSpec::Const { v: 293.15 }));
+        assert!(p_open.connect((res, "heat"), (mass, "node")));
+        assert!(p_open.connect((mass, "node"), (cond, "a")));
+        assert!(p_open.connect((cond, "b"), (amb, "node")));
+
+        // Case 2: Closed-loop PID thermal plant (controller samples probes every step).
+        let mut p_ctl = Project::default();
+        p_ctl.name = "StepNClosedLoopPidBitExact".into();
+        p_ctl.study.kind = StudyKind::Transient;
+        p_ctl.study.dt = 2e-2;
+        p_ctl.study.t_end = 0.2;
+        p_ctl.study.threads = 1;
+
+        let m = p_ctl.add("th_mass", [0.0, 0.0]);
+        p_ctl.components.iter_mut().find(|c| c.id == m).unwrap().name = "Mass".into();
+        p_ctl.set(m, "c", Value::Num(1000.0));
+        p_ctl.set(m, "T0", Value::Num(293.15));
+
+        let cv = p_ctl.add("th_convection", [150.0, 0.0]);
+        p_ctl.set(cv, "h", Value::Num(10.0));
+        p_ctl.set(cv, "area", Value::Num(1.0));
+        p_ctl.set(cv, "Tf", Value::Func(FnSpec::Const { v: 293.15 }));
+
+        let q = p_ctl.add("th_heat_source", [-150.0, 0.0]);
+        p_ctl.components.iter_mut().find(|c| c.id == q).unwrap().name = "Heater".into();
+        p_ctl.set(q, "P", Value::Func(FnSpec::Const { v: 0.0 }));
+
+        let pid = p_ctl.add("ctl_pid", [-150.0, -120.0]);
+        p_ctl.set(pid, "meas", Value::Text("Mass | temperature".into()));
+        p_ctl.set(pid, "sp", Value::Func(FnSpec::Const { v: 313.15 }));
+        p_ctl.set(pid, "target", Value::Text("Heater | P".into()));
+        p_ctl.set(pid, "kp", Value::Num(40.0));
+        p_ctl.set(pid, "ki", Value::Num(4.0));
+        p_ctl.set(pid, "u_min", Value::Num(-5000.0));
+        p_ctl.set(pid, "u_max", Value::Num(5000.0));
+
+        assert!(p_ctl.connect((cv, "surface"), (m, "node")));
+        assert!(p_ctl.connect((q, "node"), (m, "node")));
+
+        for (label, proj) in [("open_loop", &p_open), ("closed_loop_pid", &p_ctl)] {
+            let (y_single, y_batch, outs) = crate::run::with_thread_budget(Some(1), || {
+                let mut cs1 = CoSim::open_with_threads(proj, 0, Some(1)).expect("open single");
+                let outs: Vec<String> = cs1.outputs().iter().map(|o| o.name.clone()).collect();
+                for _ in 0..8 {
+                    cs1.step().expect("step");
+                }
+                let y1 = cs1.sample();
+
+                let mut cs2 = CoSim::open_with_threads(proj, 0, Some(1)).expect("open batch");
+                cs2.step_n(8).expect("step_n");
+                let y2 = cs2.sample();
+                (y1, y2, outs)
+            });
+
+            assert_eq!(y_single.len(), y_batch.len(), "{label}: output length mismatch");
+            for (i, (&a, &b)) in y_single.iter().zip(&y_batch).enumerate() {
+                let name = outs.get(i).map(String::as_str).unwrap_or("");
+                if name.starts_with("Solver | wall time") || name.starts_with("Solver | real-time factor") {
+                    continue;
+                }
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: channel {i} ({name}) diverged between 8x step() ({a}) and step_n(8) ({b})"
+                );
+            }
+        }
     }
 }

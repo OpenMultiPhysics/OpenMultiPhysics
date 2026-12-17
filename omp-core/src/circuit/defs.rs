@@ -325,7 +325,42 @@ fn leg_params() -> Vec<ParamDef> {
         num("r_ca", "R_th case → ambient per device", "Thermal", "K/W", 0.5)
             .when("model", &["Switching (PWM, power devices)"])
             .when("thermal", &["true"])
-            .help("Case-to-ambient heat-sink thermal resistance R_th,ca [K/W] per semiconductor switch in the bridge."),
+            .help("Case-to-ambient heat-sink thermal resistance R_th,ca [K/W] per semiconductor switch in the bridge (ignored when the heat interface is wired)."),
+    );
+    v.push(
+        boolean("avg_loss", "Averaged loss model", "Loss model (averaged)", false)
+            .when("model", &["Averaged (ideal duty)"])
+            .help("Enable conduction (R_on·i²) and switching (f_sw·E_sw) loss estimation in Averaged mode; draws the loss power from the DC link and exports it to the wired heat interface and loss channels."),
+    );
+    v.push(
+        num("avg_r_on", "Effective leg resistance R_on", "Loss model (averaged)", "Ω", 0.0)
+            .when("model", &["Averaged (ideal duty)"])
+            .when("avg_loss", &["true"])
+            .help("Effective series on-state resistance R_on [Ω] per converter leg at 25 °C: voltage drop R_on·i_out and conduction loss R_on·i_out²."),
+    );
+    v.push(
+        num("avg_tc_r", "R_on temperature coefficient", "Loss model (averaged)", "1/K", 0.0)
+            .when("model", &["Averaged (ideal duty)"])
+            .when("avg_loss", &["true"])
+            .help("Relative temperature coefficient of avg_r_on [1/K]: R_on(T) = avg_r_on·(1 + avg_tc_r·(T − 25 °C)) when the heat interface is wired (0: constant)."),
+    );
+    v.push(
+        num("avg_e_sw", "Switching energy per leg cycle E_sw", "Loss model (averaged)", "mJ", 0.0)
+            .when("model", &["Averaged (ideal duty)"])
+            .when("avg_loss", &["true"])
+            .help("Total switching energy E_sw = E_on + E_off + E_rr [mJ] per converter leg per switching period (at avg_i_ref, avg_v_ref when > 0, else constant per leg cycle)."),
+    );
+    v.push(
+        num("avg_i_ref", "Switching reference current I_ref", "Loss model (averaged)", "A", 0.0)
+            .when("model", &["Averaged (ideal duty)"])
+            .when("avg_loss", &["true"])
+            .help("Reference current I_ref [A] for linear switching-loss scaling P_sw = f_sw·E_sw·(|i_out|/I_ref)·(|V_dc|/V_ref); 0 uses constant f_sw·E_sw per leg."),
+    );
+    v.push(
+        num("avg_v_ref", "Switching reference voltage V_ref", "Loss model (averaged)", "V", 0.0)
+            .when("model", &["Averaged (ideal duty)"])
+            .when("avg_loss", &["true"])
+            .help("Reference DC-link voltage V_ref [V] for linear switching-loss scaling when avg_i_ref > 0; 0 uses constant f_sw·E_sw per leg."),
     );
     v
 }
@@ -351,7 +386,10 @@ pub fn defs() -> Vec<CompDef> {
         "⏚",
         "The reference node (0 V) of the circuit. Every circuit needs at least one ground; all pins wired to it form node 0.",
         vec![pin("p", Side::Top)],
-        vec![],
+        vec![
+            boolean("record_net_voltages", "Record net voltages as channels", "Outputs", false)
+                .help("When enabled, records every non-ground circuit net voltage as a standard channel 'Net <name> | voltage [V]'."),
+        ],
     ));
     v.push(ce(
         "el_resistor",
@@ -373,8 +411,8 @@ pub fn defs() -> Vec<CompDef> {
         "el_capacitor",
         "Capacitor",
         "⊣⊢",
-        "Ideal capacitor. Open in the DC operating point.",
-        two_pin(),
+        "Capacitor with optional equivalent series resistance (ESR) and heat interface. Open in the DC operating point; with ESR > 0 exports I²·ESR loss to a wired thermal node.",
+        two_pin_heat(),
         ElCapacitorParams::param_defs(),
     ));
     v.push(super::piezo::def());
@@ -390,16 +428,28 @@ pub fn defs() -> Vec<CompDef> {
         "el_coupled_inductors",
         "Coupled Inductors",
         "⧖",
-        "Two magnetically coupled windings with self inductances L1, L2 and coupling factor k (mutual inductance M = k·√(L1·L2)). Dots at p1 and p2.",
-        vec![pin("p1", Side::Left), pin("n1", Side::Left), pin("p2", Side::Right), pin("n2", Side::Right)],
+        "Two magnetically coupled windings with self inductances L1, L2, coupling factor k (mutual inductance M = k·√(L1·L2)), optional core loss R_core and heat interface. Dots at p1 and p2.",
+        vec![
+            pin("p1", Side::Left),
+            pin("n1", Side::Left),
+            pin("p2", Side::Right),
+            pin("n2", Side::Right),
+            heat_interface(Side::Bottom),
+        ],
         ElCoupledInductorsParams::param_defs(),
     ));
     v.push(ce(
         "el_transformer",
         "Transformer",
         "⌬",
-        "Transformer with magnetizing / leakage inductance: primary self inductance L1 (open-circuit, referred to the primary), turns ratio n = N1/N2 and coupling factor k (leakage inductance (1 − k)·L). Winding resistances R1, R2.",
-        vec![pin("p1", Side::Left), pin("n1", Side::Left), pin("p2", Side::Right), pin("n2", Side::Right)],
+        "Transformer with magnetizing / leakage inductance: primary self inductance L1 (open-circuit, referred to the primary), turns ratio n = N1/N2 and coupling factor k (leakage inductance (1 − k)·L). Winding resistances R1, R2, optional core loss R_core and heat interface.",
+        vec![
+            pin("p1", Side::Left),
+            pin("n1", Side::Left),
+            pin("p2", Side::Right),
+            pin("n2", Side::Right),
+            heat_interface(Side::Bottom),
+        ],
         ElTransformerParams::param_defs(),
     ));
     v.push(ce(
@@ -511,6 +561,9 @@ pub fn defs() -> Vec<CompDef> {
                 num("kms", "Suspension stiffness K_ms", "Mechanics", "N/m", 2000.0).help("Spider and surround (compliance C_ms = 1/K_ms)."),
                 func("load", "External force", "Mechanics", "t [s]", "N", FnSpec::Const { v: 0.0 }).help("Force opposing the motion (built-in mechanics only)."),
                 num("sd", "Diaphragm area S_d", "Mechanics", "m²", 0.0132).help("Effective radiating area of the cone (π·r² to the middle of the surround: ≈ 0.0013 for 2 in, 0.0055 for 4 in, 0.0132 for 6.5 in, 0.035 for 10 in drivers). Gives the 'volume velocity' channel S_d·u, the source strength of an acoustic monopole (Acoustic Point Source, 'Volume velocity' from that channel)."),
+                num("piston_radius", "Baffled piston radius a", "Acoustics", "m", 0.0).help("Effective radius a [m] of a circular piston in an infinite rigid baffle (0: no radiation load). When > 0, adds the exact Rayleigh baffled-piston acoustic radiation impedance Z_rad = ρ·c·πa²·(R_1(2ka) + j X_1(2ka)) in AC sweeps and Beranek's shunt-mass/resistance radiation load (M_r = 8ρa³/3, R_r = 128ρca²/(9π)) in transient runs, emitting 'radiated power' [W]."),
+                num("rho_air", "Air density ρ_air", "Acoustics", "kg/m³", 1.204).help("Acoustic medium density ρ [kg/m³] used for baffled-piston radiation loading when piston_radius > 0."),
+                num("c_air", "Sound speed c_air", "Acoustics", "m/s", 343.0).help("Acoustic medium speed of sound c [m/s] used for baffled-piston radiation loading when piston_radius > 0."),
                 num("x0", "Initial position", "Initial state", "m", 0.0).help("Initial axial displacement x_0 [m] of the coil at t = 0 (built-in mechanics only)."),
                 num("w0", "Initial velocity", "Initial state", "m/s", 0.0).help("Initial axial velocity u_0 [m/s] of the coil at t = 0 (built-in mechanics only)."),
                 housing_axis("Mechanics"),
@@ -965,8 +1018,8 @@ pub fn defs() -> Vec<CompDef> {
             "el_half_bridge",
             "Half Bridge",
             "⇅",
-            "Half bridge (converter leg): a high-side and a low-side switch between dc+ and dc−, with the output at 'out'. The duty ratio is a function of time. Use it as the building block of buck, boost and synchronous converters.",
-            vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("out", Side::Right)],
+            "Half bridge (converter leg): a high-side and a low-side switch between dc+ and dc−, with the output at 'out'. Wire the optional 'heat' interface to a thermal node to export total conduction + switching loss and feed case temperature back into the junction thermal model.",
+            vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("out", Side::Right), heat_interface(Side::Left)],
             p,
         ));
     }
@@ -982,8 +1035,15 @@ pub fn defs() -> Vec<CompDef> {
             "el_hbridge",
             "H-Bridge",
             "H",
-            "Full bridge (two legs) for DC motors and DC/DC converters. Duty ratio from a function of time or a DC drive controller wired to the 'cmd' interface.",
-            vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("a", Side::Left), pin("b", Side::Right), sig("cmd", Side::Top)],
+            "Full bridge (two legs) for DC motors and DC/DC converters. Duty ratio from a function of time or a DC drive controller wired to the 'cmd' interface. Wire the optional 'heat' interface to a thermal node to export total losses and read back case temperature.",
+            vec![
+                pin("dcp", Side::Top),
+                pin("dcn", Side::Bottom),
+                pin("a", Side::Left),
+                pin("b", Side::Right),
+                sig("cmd", Side::Top),
+                heat_interface(Side::Bottom),
+            ],
             p,
         ));
     }
@@ -1002,8 +1062,16 @@ pub fn defs() -> Vec<CompDef> {
             "el_inverter3",
             "Three-Phase Inverter",
             "3~",
-            "Two-level three-phase voltage-source inverter (three legs) with PWM modulator (carrier PWM with SPWM, SVPWM or DPWM). Voltage references come from a drive controller (FOC, V/Hz) wired to the 'cmd' interface, or open loop (sinusoidal reference).",
-            vec![pin("dcp", Side::Top), pin("dcn", Side::Bottom), pin("a", Side::Right), pin("b", Side::Right), pin("c", Side::Right), sig("cmd", Side::Left)],
+            "Two-level three-phase voltage-source inverter (three legs) with PWM modulator (carrier PWM with SPWM, SVPWM or DPWM). Voltage references come from a drive controller (FOC, V/Hz) wired to the 'cmd' interface, or open loop (sinusoidal reference). Wire the optional 'heat' interface to a thermal node to export total losses and read back case temperature.",
+            vec![
+                pin("dcp", Side::Top),
+                pin("dcn", Side::Bottom),
+                pin("a", Side::Right),
+                pin("b", Side::Right),
+                pin("c", Side::Right),
+                sig("cmd", Side::Left),
+                heat_interface(Side::Bottom),
+            ],
             p,
         ));
     }

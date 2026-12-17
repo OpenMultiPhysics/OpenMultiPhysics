@@ -653,14 +653,8 @@ pub(crate) fn dense_matmul_with_backend(a: &Mat<f64>, b: &Mat<f64>, requested: O
         }
     }
     let mut c = Mat::<f64>::zeros(m, n);
-    faer::linalg::matmul::matmul(
-        c.as_mut(),
-        Accum::Replace,
-        a.as_ref(),
-        b.as_ref(),
-        1.0,
-        faer::get_global_parallelism(),
-    );
+    let par = crate::exec::faer_par_for(m.max(n).max(k), m.saturating_mul(n).max(m.saturating_mul(k)));
+    faer::linalg::matmul::matmul(c.as_mut(), Accum::Replace, a.as_ref(), b.as_ref(), 1.0, par);
     c
 }
 

@@ -64,6 +64,10 @@ impl Modulation {
 pub struct Leg {
     pub duty: f64,
     pub duty_fn: Option<FnSpec>,
+    /// Optional three-phase open-loop modulation strategy `(modulation, phase_idx)` applied to a
+    /// sinusoidal `duty_fn = FnSpec::Sine { amp: 0.5 * m, freq, .. }`, enabling SVPWM / DPWM in
+    /// open-loop `el_inverter3`.
+    pub inv3_mod: Option<(Modulation, u8)>,
     /// duty = 1 − duty of another leg (bipolar PWM of an H-bridge)
     pub mirror: Option<usize>,
     pub fsw: f64,
@@ -88,6 +92,7 @@ impl Leg {
         Leg {
             duty: duty0,
             duty_fn,
+            inv3_mod: None,
             mirror: None,
             fsw,
             carrier,
@@ -101,6 +106,24 @@ impl Leg {
             cmd_prev: false,
             t_change: f64::NEG_INFINITY,
             started: false,
+        }
+    }
+
+    /// Evaluates the open-loop duty ratio at time `t` if driven by `duty_fn`, applying three-phase
+    /// zero-sequence injection (`SVPWM` or `DPWM`) when `inv3_mod` is set.
+    #[inline]
+    pub fn eval_open_duty(&self, t: f64) -> Option<f64> {
+        let f = self.duty_fn.as_ref()?;
+        if let (Some((mode, phase_idx)), FnSpec::Sine { amp, freq, .. }) = (self.inv3_mod, f) {
+            let th = TWO_PI * freq * t;
+            let v = [
+                amp * th.sin(),
+                amp * (th - TWO_PI / 3.0).sin(),
+                amp * (th - 2.0 * TWO_PI / 3.0).sin(),
+            ];
+            Some(mode.duties(v, 1.0)[phase_idx as usize])
+        } else {
+            Some(f.eval(t))
         }
     }
 

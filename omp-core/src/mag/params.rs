@@ -199,6 +199,8 @@ crate::define_params! {
         freq: num("Harmonic frequency", "Solver", "Hz", 50.0)
             .when("formulation", &["Time-harmonic (MQS)"])
             .help("Excitation frequency f [Hz] (ω = 2πf) for Time-harmonic (MQS) complex eddy-current analysis."),
+        rt_newton_tol: num("Newton tolerance", "Solver", "-", 1e-11)
+            .help("Relative Newton-Raphson residual convergence tolerance for nonlinear B(H) iterations (default 1e-11)."),
         regions: text("Inline regions JSON (fallback)", "Geometry", "")
             .help("Optional JSON array/object of multi-region 2D shapes and materials when no GeometryAsset is bound."),
     }
@@ -218,6 +220,8 @@ crate::define_params! {
         freq: num("Harmonic frequency", "Solver", "Hz", 50.0)
             .when("formulation", &["Time-harmonic (MQS)"])
             .help("Excitation frequency f [Hz] (ω = 2πf) for Time-harmonic (MQS) complex eddy-current analysis."),
+        rt_newton_tol: num("Newton tolerance", "Solver", "-", 1e-11)
+            .help("Relative Newton-Raphson residual convergence tolerance for nonlinear B(H) iterations (default 1e-11)."),
         regions: text("Inline regions JSON (fallback)", "Geometry", "")
             .help("Optional JSON array/object of meridional (r >= 0, z) shapes and materials when no GeometryAsset is bound."),
     }
@@ -251,6 +255,8 @@ crate::define_params! {
         freq: num("Harmonic frequency", "Solver", "Hz", 50.0)
             .when("formulation", &["Time-harmonic (MQS)"])
             .help("Excitation frequency f [Hz] (ω = 2πf) for Time-harmonic (MQS) complex eddy-current analysis."),
+        rt_newton_tol: num("Newton tolerance", "Solver", "-", 1e-11)
+            .help("Relative Newton-Raphson residual convergence tolerance for nonlinear B(H) iterations (default 1e-11)."),
         regions: text("Inline regions JSON (fallback)", "Geometry", "")
             .help("Optional JSON array/object of 3D solid regions and materials when no GeometryAsset is bound."),
     }

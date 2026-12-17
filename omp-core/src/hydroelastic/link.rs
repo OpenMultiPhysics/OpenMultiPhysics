@@ -803,6 +803,15 @@ impl HydroelasticRt {
                 o[8] = ev.patch_area;
                 o[9] = ev.peak_pressure;
                 o[10] = ev.max_penetration;
+                if ev.fn_sum > 0.0 && ev.pressure_centroid.iter().all(|v| v.is_finite()) {
+                    o[11] = ev.pressure_centroid[0];
+                    o[12] = ev.pressure_centroid[1];
+                    o[13] = ev.pressure_centroid[2];
+                } else {
+                    o[11] = 0.0;
+                    o[12] = 0.0;
+                    o[13] = 0.0;
+                }
             }
 
             if let Ok(mut b) = self.buf.lock() {

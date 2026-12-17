@@ -366,12 +366,24 @@ impl Circuit {
         for (ei, e) in self.elems.iter_mut().enumerate() {
             let br = e.br;
             match &mut e.kind {
-                Kind::C { a, b, c, v0, vm, i0, i, .. } => {
+                Kind::C { a, b, c, esr, v0, vm, i0, i, heat, .. } => {
                     let v = Self::volt(x, *a) - Self::volt(x, *b);
-                    *i = *c * (cf.a0 * v + cf.a1 * *v0 + cf.a2 * *vm) + cf.b1 * *i0;
+                    let i_prev = *i0;
+                    let gc = cf.a0 * *c;
+                    let i_hist = *c * (cf.a1 * *v0 + cf.a2 * *vm) + cf.b1 * *i0;
+                    *i = (gc * v + i_hist) / (1.0 + gc * *esr);
+                    let vc = v - *esr * *i;
                     *vm = *v0;
-                    *v0 = v;
+                    *v0 = vc;
                     *i0 = *i;
+                    if let Some(hh) = heat {
+                        let p_esr = if meter_restart {
+                            *esr * *i * *i
+                        } else {
+                            0.5 * *esr * (i_prev * i_prev + *i * *i)
+                        };
+                        hh.step(p_esr, h, t_amb);
+                    }
                 }
                 Kind::R { a, b, r, r0, heat: Some(hh) } => {
                     let v = Self::volt(x, *a) - Self::volt(x, *b);
@@ -379,17 +391,26 @@ impl Circuit {
                     *r = *r0 * f;
                 }
                 Kind::Ind(l) => {
+                    let mut p_cu = 0.0;
                     for w in 0..l.nw {
                         let cur = x[nn - 1 + br + w];
                         let v = Self::volt(x, l.p[w]) - Self::volt(x, l.n[w]);
                         l.vl0[w] = v - l.r[w].max(R_MIN) * cur;
                         l.im[w] = l.i0[w];
                         l.i0[w] = cur;
+                        p_cu += l.r[w] * cur * cur;
                     }
+                    let p_core = if l.r_core > 0.0 {
+                        let v1 = Self::volt(x, l.p[0]) - Self::volt(x, l.n[0]);
+                        v1 * v1 / l.r_core
+                    } else {
+                        0.0
+                    };
                     if let Some(hh) = &mut l.heat {
-                        let cur = x[nn - 1 + br];
-                        let f = hh.step(l.r[0] * cur * cur, h, t_amb);
-                        l.r[0] = l.r0[0] * f;
+                        let f = hh.step(p_cu + p_core, h, t_amb);
+                        for w in 0..l.nw {
+                            l.r[w] = l.r0[w] * f;
+                        }
                     }
                 }
                 Kind::V(s) => {
@@ -552,6 +573,14 @@ impl Circuit {
                         b.set_r_factor(f);
                     }
                 }
+                Kind::P2dCell(c) => {
+                    let v = Self::volt(x, c.p) - Self::volt(x, c.n);
+                    c.commit(h, x[nn - 1 + br], v);
+                }
+                Kind::FuelCell(fc) => {
+                    let v = Self::volt(x, fc.p) - Self::volt(x, fc.n);
+                    fc.commit(h, x[nn - 1 + br], v);
+                }
                 Kind::Tec(m) => {
                     let v = Self::volt(x, m.p) - Self::volt(x, m.n);
                     m.commit(h, x[nn - 1 + br], v);
@@ -699,10 +728,17 @@ impl Circuit {
                     *i = x[nn - 1 + br];
                     *v = Self::volt(x, *p) - Self::volt(x, *n);
                 }
+                Kind::PiezoPort(mp) => {
+                    let v_now = Self::volt(x, mp.p) - Self::volt(x, mp.n);
+                    // Terminal voltage across the parallel clamped capacitor C₀ is continuous across ZOH `i_em`
+                    // updates, so always use the trapezoidal rule for an unbiased step average `V_avg = v_int / dt`.
+                    mp.v_int += 0.5 * (mp.v_prev + v_now) * h;
+                    mp.v_prev = v_now;
+                }
                 _ => {}
             }
         }
-        // Update converter switching-loss DC-bus sinks after all switches commit their event energies.
+        // Update converter switching-loss DC-bus sinks and thermal hubs after all switches commit.
         for ei in 0..self.elems.len() {
             let update = if let Kind::LossSum { idx, dcp, dcn, g_sw, p_sw_prev, e_sw_prev, .. } = &self.elems[ei].kind {
                 let v_dc = Self::volt(&self.x, *dcp) - Self::volt(&self.x, *dcn);
@@ -726,6 +762,43 @@ impl Circuit {
                 *e_sw_pool = (*e_sw_pool - e_drawn).max(0.0) + delta_e;
                 *e_sw_prev = e_sw_now;
             }
+            if matches!(self.elems[ei].kind, Kind::ConvHeat(_)) {
+                let sw_list = if let Kind::ConvHeat(ch) = &self.elems[ei].kind { ch.sw_idx.clone() } else { vec![] };
+                let avg_list = if let Kind::ConvHeat(ch) = &self.elems[ei].kind { ch.avg_idx.clone() } else { vec![] };
+                if !sw_list.is_empty() {
+                    let mut de = 0.0;
+                    for si in sw_list {
+                        if let Kind::Sw(s) = &mut self.elems[si].kind {
+                            de += std::mem::take(&mut s.e_step);
+                        }
+                    }
+                    if let Kind::ConvHeat(ch) = &mut self.elems[ei].kind {
+                        ch.heat.step(de / h.max(1e-300), h, t_amb);
+                    }
+                } else if !avg_list.is_empty() {
+                    let mut p_cond_now = 0.0;
+                    for ai in avg_list {
+                        let br_a = self.elems[ai].br;
+                        if let Kind::AvgLeg { r_on, .. } = &self.elems[ai].kind {
+                            let i_out = -self.x[nn - 1 + br_a];
+                            p_cond_now += *r_on * i_out * i_out;
+                        }
+                    }
+                    if let Kind::ConvHeat(ch) = &mut self.elems[ei].kind {
+                        let v_dc = Self::volt(&self.x, ch.dcp) - Self::volt(&self.x, ch.dcn);
+                        let p_sw_now = ch.g_loss * v_dc * v_dc;
+                        let e_c = if meter_restart { p_cond_now * h } else { 0.5 * (ch.p_cond_prev + p_cond_now) * h };
+                        let e_s = if meter_restart { p_sw_now * h } else { 0.5 * (ch.p_sw_prev + p_sw_now) * h };
+                        ch.p_cond = p_cond_now;
+                        ch.p_sw = p_sw_now;
+                        ch.p_cond_prev = p_cond_now;
+                        ch.p_sw_prev = p_sw_now;
+                        ch.e_cond += e_c;
+                        ch.e_sw_acc += e_s;
+                        ch.heat.step((e_c + e_s) / h.max(1e-300), h, t_amb);
+                    }
+                }
+            }
         }
         self.sw_bad = bad;
         self.meter_restart = false;
@@ -734,6 +807,7 @@ impl Circuit {
 
     /// Refreshes the output vector from the element states.
     pub fn collect(&mut self) {
+        self.sync_conv_temps();
         let mut o = std::mem::take(&mut self.out);
         o.clear();
         let t = self.t;
@@ -801,6 +875,9 @@ impl Circuit {
             if !self.hold_by_reader {
                 c.kind.limits_mut().reset_hold();
             }
+        }
+        for &(node, _) in &self.recorded_nets {
+            o.push(Self::volt(&self.x, node));
         }
         self.out = o;
         self.collect_dirty = false;

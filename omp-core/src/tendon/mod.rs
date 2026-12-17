@@ -102,13 +102,17 @@ pub const TENDON_CHANNELS: &[(&str, &str)] = &[
 ];
 
 /// Result channels emitted by `mimic_joint`: `(name, unit)`.
+/// At runtime each channel receives the exact SI unit of its coupled joint (`m` / `m/s` / `N`
+/// for prismatic joints, `rad` / `rad/s` / `N·m` for revolute joints), alongside explicit typed
+/// aliases (`master_displacement`/`master_angle`, `slave_displacement`/`slave_angle`,
+/// `position_error`/`angle_error`).
 pub const MIMIC_CHANNELS: &[(&str, &str)] = &[
-    ("master_coord", "m / rad"),
-    ("slave_coord", "m / rad"),
-    ("error", "m / rad"),
-    ("error_rate", "m/s or rad/s"),
-    ("effort", "N or N·m"),
-    ("master_reaction", "N or N·m"),
+    ("master_coord", "rad"),
+    ("slave_coord", "rad"),
+    ("error", "rad"),
+    ("error_rate", "rad/s"),
+    ("effort", "N·m"),
+    ("master_reaction", "N·m"),
 ];
 
 /// Control-signal outputs of `spatial_tendon`: `(interface_name, result_channel_name)`.
@@ -275,8 +279,8 @@ crate::define_params! {
             .help("Exact component name of the slave revolute, prismatic, motor_rot, or motor_lin joint."),
         ratio: num("Mimic ratio k", "Coupling", "-", 1.0)
             .help("Transmission multiplier k in q_slave = k·q_master + offset (e.g. -1 for symmetric opposing parallel-jaw grippers)."),
-        offset: num("Coordinate offset b", "Coupling", "m / rad", 0.0)
-            .help("Constant offset b in q_slave = k·q_master + b (measured from initial assembly configuration q(0) = 0)."),
+        offset: num("Coordinate offset b", "Coupling", "-", 0.0)
+            .help("Constant offset b in q_slave = k·q_master + b (measured from initial assembly configuration q(0) = 0; m for prismatic slave, rad for revolute slave)."),
         kp: num("Coupling stiffness k_p", "Compliance", "N/m or N·m/rad", 1.0e4)
             .help("Proportional stiffness k_p of the mimic constraint Q = −(k_p·e + k_d·ė)."),
         kd: num("Coupling damping k_d", "Compliance", "N·s/m or N·m·s/rad", 1.0e2)

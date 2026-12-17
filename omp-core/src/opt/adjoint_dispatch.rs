@@ -3074,9 +3074,11 @@ enum ThChannelKind {
 
 fn thermal_channel_map(rt: &ThRuntime) -> Vec<ThChannelKind> {
     let mut v = Vec::new();
-    for (_, i, _) in &rt.masses {
-        v.push(ThChannelKind::MassTemp { node: *i });
-        v.push(ThChannelKind::MassTemp { node: *i });
+    for m in &rt.masses {
+        v.push(ThChannelKind::MassTemp { node: m.node });
+        v.push(ThChannelKind::MassTemp { node: m.node });
+        v.push(ThChannelKind::LinkEnergy);
+        v.push(ThChannelKind::LinkEnergy);
     }
     for fi in 0..rt.fixed.len() {
         v.push(ThChannelKind::FixedHeatOut { fi });
@@ -3275,9 +3277,9 @@ fn accum_thermal_metric_deriv(
     exp: &mut ThermalExpGrads,
 ) -> Result<(), AdjointEvalError> {
     if name == "peak temperature"
-        && let Some((_, i, _)) = rt.masses.iter().find(|(c, _, _)| c == comp)
+        && let Some(m) = rt.masses.iter().find(|m| m.comp == comp)
     {
-        dj_dt[*i] += w;
+        dj_dt[m.node] += w;
         return Ok(());
     }
     if name == "heat flow"
@@ -3757,7 +3759,11 @@ fn build_gas_ac_net(g: &GasRt) -> (AcNet, Vec<GasElemMeta>) {
                 continue;
             }
             GasFlowKind::Throttle(th) => th.area() * f.cd,
-            GasFlowKind::Injector { .. } | GasFlowKind::FuelInj(_) | GasFlowKind::RotaryPort { .. } => continue,
+            GasFlowKind::Injector { .. }
+            | GasFlowKind::FuelInj(_)
+            | GasFlowKind::RotaryPort { .. }
+            | GasFlowKind::Catalyst(_)
+            | GasFlowKind::FuelCellGas(_) => continue,
         };
         if area <= 0.0 {
             continue;

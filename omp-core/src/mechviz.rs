@@ -9,9 +9,12 @@
 //! (whose mass is not tracked) and the flows along the connections follow from Kirchhoff's law
 //! over a spanning tree of the connection graph.
 
+use crate::assemble::Visual;
 use crate::library::{self, Cat, Domain};
-use crate::model::Project;
+use crate::model::{FnSpec, Project};
+use crate::result::ChannelMeta;
 use crate::run::CaseResult;
+use crate::scene::NodeSrc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -23,9 +26,16 @@ fn fin(x: f64) -> f32 {
 pub struct MechViz {
     pub layout: MechLayout,
     /// per frame: kinetic energy of the bodies, of the shafts, gravitational potential energy,
-    /// elastic energy of the springs, work done by the sources (cumulative), energy dissipated
-    /// by dampers and clutches (cumulative), contact count
+    /// total elastic energy (springs, bushings, and FE strain), work done by the sources
+    /// (cumulative), energy dissipated by dampers, clutches and bushings (cumulative), contact count
     pub energy: Vec<[f32; 7]>,
+    /// per frame: total FE elastic strain energy across solid and shell FE parts [J]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fe_strain_energy: Vec<f32>,
+    /// per frame: total connector elastic energy (linear & nonlinear springs, RSDA, torsion springs,
+    /// bushings, valvetrain springs) [J]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connector_elastic_energy: Vec<f32>,
     /// per frame and component: power absorbed from the network [W] (negative: delivers)
     pub power: Vec<Vec<f32>>,
     /// per frame and link: power flowing from end a to end b [W]
@@ -102,6 +112,272 @@ fn rot_quat(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     [v[0] + q[0] * t2[0] + ct[0], v[1] + q[0] * t2[1] + ct[1], v[2] + q[0] * t2[2] + ct[2]]
 }
 
+/// Integrates spring elastic potential energy $U(\delta) = \int_0^\delta F(s)\,ds$ [J] for a
+/// nonlinear force-deflection law (`FnSpec`). Piecewise-linear tables are integrated exactly;
+/// general analytic functions use a 32-panel composite trapezoidal rule.
+pub fn integrate_spring_potential(spec: &FnSpec, deflection: f64) -> f64 {
+    if !deflection.is_finite() || deflection.abs() <= 1e-18 {
+        return 0.0;
+    }
+    match spec {
+        FnSpec::Table { pts } | FnSpec::File { pts, .. } if !pts.is_empty() => {
+            let mut sorted = pts.clone();
+            sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let (lo, hi, sgn) = if deflection >= 0.0 {
+                (0.0, deflection, 1.0)
+            } else {
+                (deflection, 0.0, -1.0)
+            };
+            let mut xs = Vec::with_capacity(sorted.len() + 2);
+            xs.push(lo);
+            for p in &sorted {
+                if p[0] > lo && p[0] < hi {
+                    xs.push(p[0]);
+                }
+            }
+            xs.push(hi);
+            let mut acc = 0.0;
+            for w in xs.windows(2) {
+                let (x0, x1) = (w[0], w[1]);
+                acc += 0.5 * (spec.eval(x0) + spec.eval(x1)) * (x1 - x0);
+            }
+            sgn * acc
+        }
+        _ => {
+            let n = 32usize;
+            let h = deflection / n as f64;
+            let mut acc = 0.5 * (spec.eval(0.0) + spec.eval(deflection));
+            for i in 1..n {
+                acc += spec.eval(i as f64 * h);
+            }
+            acc * h
+        }
+    }
+}
+
+fn tet_vol(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
+    dot3(sub3(b, a), cross3(sub3(c, a), sub3(d, a))).abs() / 6.0
+}
+
+fn tri_area3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let cr = cross3(sub3(b, a), sub3(c, a));
+    0.5 * dot3(cr, cr).sqrt()
+}
+
+/// Computes reference volume [m³] of a VTK 3D volume cell from its corner coordinates.
+fn vtk_cell_volume(vtk_type: u8, pts: &[[f64; 3]]) -> f64 {
+    match (vtk_type, pts.len()) {
+        // VTK_TETRA (10)
+        (10, 4..) => tet_vol(pts[0], pts[1], pts[2], pts[3]),
+        // VTK_HEXAHEDRON (12): 6-tet decomposition around diagonal 0-6
+        (12, 8..) => {
+            tet_vol(pts[0], pts[1], pts[2], pts[6])
+                + tet_vol(pts[0], pts[2], pts[3], pts[6])
+                + tet_vol(pts[0], pts[1], pts[6], pts[5])
+                + tet_vol(pts[0], pts[5], pts[6], pts[4])
+                + tet_vol(pts[0], pts[4], pts[6], pts[7])
+                + tet_vol(pts[0], pts[7], pts[6], pts[3])
+        }
+        // VTK_WEDGE (13): 3-tet decomposition
+        (13, 6..) => {
+            tet_vol(pts[0], pts[1], pts[2], pts[3])
+                + tet_vol(pts[1], pts[2], pts[3], pts[4])
+                + tet_vol(pts[2], pts[3], pts[4], pts[5])
+        }
+        // VTK_PYRAMID (14): 2-tet decomposition
+        (14, 5..) => tet_vol(pts[0], pts[1], pts[2], pts[4]) + tet_vol(pts[0], pts[2], pts[3], pts[4]),
+        _ => 0.0,
+    }
+}
+
+/// Isotropic 3D elastic strain energy density $u = \frac{1}{2}\boldsymbol{\sigma}:\boldsymbol{\varepsilon}$ [J/m³]
+/// from Voigt Cauchy stress `[sxx, syy, szz, sxy, syz, sxz]` [Pa], Young's modulus `e` [Pa], and Poisson ratio `nu`.
+#[inline]
+fn solid_strain_energy_density(s: [f32; 6], e: f64, nu: f64) -> f64 {
+    if !(e > 0.0 && e.is_finite()) {
+        return 0.0;
+    }
+    let (sxx, syy, szz) = (s[0] as f64, s[1] as f64, s[2] as f64);
+    let (sxy, syz, sxz) = (s[3] as f64, s[4] as f64, s[5] as f64);
+    let u = (sxx * sxx + syy * syy + szz * szz
+        - 2.0 * nu * (sxx * syy + syy * szz + szz * sxx)
+        + 2.0 * (1.0 + nu) * (sxy * sxy + syz * syz + sxz * sxz))
+        / (2.0 * e);
+    if u.is_finite() { u.max(0.0) } else { 0.0 }
+}
+
+/// Thin-shell membrane + bending elastic strain energy density per unit area [J/m²] from section
+/// resultants `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]` (forces in N/m, moments in N·m/m),
+/// Young's modulus `e` [Pa], Poisson ratio `nu`, and thickness `h` [m].
+#[inline]
+fn shell_strain_energy_density(r: [f32; 8], e: f64, nu: f64, h: f64) -> f64 {
+    if !(e > 0.0 && h > 0.0 && e.is_finite() && h.is_finite()) {
+        return 0.0;
+    }
+    let (nxx, nyy, nxy) = (r[0] as f64, r[1] as f64, r[2] as f64);
+    let (mxx, myy, mxy) = (r[3] as f64, r[4] as f64, r[5] as f64);
+    let u_mem = (nxx * nxx + nyy * nyy - 2.0 * nu * nxx * nyy + 2.0 * (1.0 + nu) * nxy * nxy) / (2.0 * e * h);
+    let u_bend = 6.0 * (mxx * mxx + myy * myy - 2.0 * nu * mxx * myy + 2.0 * (1.0 + nu) * mxy * mxy) / (e * h * h * h);
+    let u = u_mem + u_bend;
+    if u.is_finite() { u.max(0.0) } else { 0.0 }
+}
+
+/// Evaluates total FE elastic strain energy [J] at every timestamp of `res.time` from captured
+/// elemental Cauchy stress tensors (`res.stress_tensors`), 3D volume cells (`res.fe_volumes`),
+/// shell mesh areas (`res.visuals`), and component material parameters (`E`, `nu`, `t`).
+pub fn compute_fe_strain_energy(project: &Project, res: &CaseResult) -> Vec<f64> {
+    let nt = res.time.len();
+    if nt == 0 || res.stress_tensors.is_empty() || res.frames.is_empty() {
+        return vec![0.0; nt];
+    }
+    let snap0 = &res.frames[0];
+    let node_pos = |src: &NodeSrc, gid: i32| -> Option<[f64; 3]> {
+        if gid < 0 {
+            return None;
+        }
+        let i = gid as usize;
+        match src {
+            NodeSrc::Global => snap0.nodes.get(i).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+            NodeSrc::Mp(m) => snap0.mp.get(*m).and_then(|v| v.get(i)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]),
+        }
+    };
+
+    // Per-element volumes for 3D solid FE parts (indexed by part name -> Vec<f64> by elem_id)
+    let mut solid_vols: HashMap<&str, Vec<f64>> = HashMap::new();
+    for fv in &res.fe_volumes {
+        let nc = fv.cell_count();
+        let max_eid = fv.elem_ids.iter().copied().max().map(|m| m as usize + 1).unwrap_or(nc);
+        let mut vols = vec![0.0; max_eid.max(nc)];
+        let mut pts = Vec::with_capacity(8);
+        for ci in 0..nc {
+            let Some(cnodes) = fv.cell_nodes(ci) else { continue };
+            pts.clear();
+            let mut ok = true;
+            for &loc in cnodes {
+                let Some(&gid) = fv.nodes.get(loc as usize) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(p) = node_pos(&fv.src, gid) {
+                    pts.push(p);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let eid = fv.elem_ids.get(ci).copied().map(|e| e as usize).unwrap_or(ci);
+                if eid < vols.len() {
+                    vols[eid] += vtk_cell_volume(fv.vtk_types[ci], &pts);
+                }
+            }
+        }
+        solid_vols.insert(fv.name.as_str(), vols);
+    }
+
+    // Per-element surface areas for 2D shell FE parts from Visual::Mesh
+    let mut shell_areas: HashMap<&str, Vec<f64>> = HashMap::new();
+    for vis in &res.visuals {
+        if let Visual::Mesh { src, nodes, tris, tri_elem, name, .. } = vis {
+            if tris.is_empty() || tri_elem.len() != tris.len() {
+                continue;
+            }
+            let max_eid = tri_elem.iter().copied().max().map(|m| m as usize + 1).unwrap_or(0);
+            let mut areas = vec![0.0; max_eid];
+            for (ti, tri) in tris.iter().enumerate() {
+                let (Some(&g0), Some(&g1), Some(&g2)) =
+                    (nodes.get(tri[0] as usize), nodes.get(tri[1] as usize), nodes.get(tri[2] as usize))
+                else {
+                    continue;
+                };
+                if let (Some(p0), Some(p1), Some(p2)) = (node_pos(src, g0), node_pos(src, g1), node_pos(src, g2)) {
+                    let eid = tri_elem[ti] as usize;
+                    if eid < areas.len() {
+                        areas[eid] += tri_area3(p0, p1, p2);
+                    }
+                }
+            }
+            shell_areas.insert(name.as_str(), areas);
+        }
+    }
+
+    // Group stress frames by part name and compute per-frame strain energy (t, U_part [J])
+    let mut part_series: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
+    for sf in &res.stress_tensors {
+        let Some(comp) = project.components.iter().find(|c| c.name == sf.part) else { continue };
+        let p = crate::assemble::P { comp, project, case: res.case };
+        let e_mod = p.num("E").or_else(|_| p.num("Ex")).unwrap_or(0.0);
+        let nu = p.num("nu").or_else(|_| p.num("nuxy")).unwrap_or(0.3).clamp(-0.99, 0.499);
+        if !(e_mod > 0.0 && e_mod.is_finite()) {
+            continue;
+        }
+        let u_part = if comp.kind == "fe_shell" {
+            let h = p.num("t").unwrap_or(0.005).max(1e-9);
+            if let Some(areas) = shell_areas.get(sf.part.as_str()) {
+                if !sf.shell_resultants.is_empty() {
+                    sf.shell_resultants
+                        .iter()
+                        .enumerate()
+                        .map(|(ei, &sr)| {
+                            let ar = areas.get(ei).copied().unwrap_or(0.0);
+                            shell_strain_energy_density(sr, e_mod, nu, h) * ar
+                        })
+                        .sum::<f64>()
+                } else {
+                    sf.tensors
+                        .iter()
+                        .enumerate()
+                        .map(|(ei, &st)| {
+                            let ar = areas.get(ei).copied().unwrap_or(0.0);
+                            solid_strain_energy_density(st, e_mod, nu) * ar * h
+                        })
+                        .sum::<f64>()
+                }
+            } else {
+                0.0
+            }
+        } else if let Some(vols) = solid_vols.get(sf.part.as_str()) {
+            sf.tensors
+                .iter()
+                .enumerate()
+                .map(|(ei, &st)| {
+                    let vol = vols.get(ei).copied().unwrap_or(0.0);
+                    solid_strain_energy_density(st, e_mod, nu) * vol
+                })
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        part_series.entry(sf.part.as_str()).or_default().push((sf.t, u_part));
+    }
+
+    // Interpolate each part's strain energy series onto res.time and sum
+    let mut total = vec![0.0; nt];
+    for (_, mut pts) in part_series {
+        if pts.is_empty() {
+            continue;
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cursor = 0usize;
+        for (k, &t) in res.time.iter().enumerate() {
+            while cursor + 1 < pts.len() && pts[cursor + 1].0 <= t {
+                cursor += 1;
+            }
+            let u = if pts.len() == 1 || t <= pts[0].0 {
+                pts[0].1
+            } else if cursor + 1 >= pts.len() {
+                pts[pts.len() - 1].1
+            } else {
+                let (t0, u0) = pts[cursor];
+                let (t1, u1) = pts[cursor + 1];
+                if t1 > t0 { u0 + (u1 - u0) * (t - t0) / (t1 - t0) } else { u1 }
+            };
+            total[k] += u;
+        }
+    }
+    total
+}
+
 fn role_of(kind: &str) -> &'static str {
     match kind {
         "shaft" => "shaft",
@@ -176,6 +452,9 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         pb: [f64; 3],
         mass_kg: f64,
         shaft_wired: bool,
+        tsda_table: Option<FnSpec>,
+        bushing_k: [f64; 6],
+        bushing_c: [f64; 6],
     }
     let mut meta: Vec<CompMeta> = vec![];
     for c in project.components.iter().filter(|c| is_mech(c)) {
@@ -231,6 +510,24 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                 par.push((k.to_string(), v));
             }
         }
+        let tsda_table = if c.kind == "tsda" && p.choice("law") == "Nonlinear table" {
+            Some(p.func("f_defl"))
+        } else {
+            None
+        };
+        let (bushing_k, bushing_c) = if c.kind == "bushing" {
+            let bty = p.choice("type");
+            let kt = p.vec3("kt").unwrap_or([0.0; 3]);
+            let ct = p.vec3("ct").unwrap_or([0.0; 3]);
+            let (kr, cr) = if bty.starts_with("Spherical") || bty.starts_with("Plastic") {
+                ([0.0; 3], [0.0; 3])
+            } else {
+                (p.vec3("kr").unwrap_or([0.0; 3]), p.vec3("cr").unwrap_or([0.0; 3]))
+            };
+            ([kt[0], kt[1], kt[2], kr[0], kr[1], kr[2]], [ct[0], ct[1], ct[2], cr[0], cr[1], cr[2]])
+        } else {
+            ([0.0; 6], [0.0; 6])
+        };
         meta.push(CompMeta {
             dir: unit3(p.vec3("dir").unwrap_or([0.0, 0.0, 1.0])),
             point: p.vec3("point").unwrap_or([0.0; 3]),
@@ -240,6 +537,9 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
             pb: p.vec3("pb").unwrap_or([0.5, 0.0, 0.0]),
             mass_kg: if c.kind == "vt_valve" { p.num("mass").unwrap_or(0.0) * 1e-3 } else { 0.0 },
             shaft_wired: false,
+            tsda_table,
+            bushing_k,
+            bushing_c,
         });
         index.insert(c.id, ci);
         layout.comps.push(MechGeo {
@@ -416,6 +716,8 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         (n > 1e-12 && ch(g, "quaternion w").is_some()).then_some([w / n, x / n, y / n, z / n])
     };
 
+    let fe_strain = compute_fe_strain_energy(project, res);
+    let mut bush_d = vec![[0.0f64; 6]; nc];
     let mut viz = MechViz { layout: layout.clone(), ..Default::default() };
     let (mut w_in, mut e_diss) = (0.0f64, 0.0f64);
     for k in 0..nt {
@@ -428,10 +730,50 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                     p_abs[i] = par(c, "inertia") * val(ch(c, "speed"), k) * val(ch(c, "acceleration"), k);
                 }
                 "spring" => {
-                    let (f, v, d) = (val(ch(c, "force"), k), val(ch(c, "length rate"), k), val(ch(c, "deflection"), k));
-                    p_abs[i] = -f * v;
-                    e_el += 0.5 * par(c, "k") * d * d;
-                    p_dis += par(c, "c") * v * v;
+                    if c.kind == "bushing" {
+                        // Kelvin-Voigt 6-DOF bushing: c_m * d(delta_m)/dt + k_m * delta_m = F_m
+                        let labels = [
+                            "bushing Fx (local)",
+                            "bushing Fy (local)",
+                            "bushing Fz (local)",
+                            "bushing Tx (local)",
+                            "bushing Ty (local)",
+                            "bushing Tz (local)",
+                        ];
+                        let mut p_b = 0.0;
+                        for (m, lbl) in labels.iter().enumerate() {
+                            let km = meta[i].bushing_k[m];
+                            let cm = meta[i].bushing_c[m].max(0.0);
+                            if !(km > 0.0) {
+                                continue;
+                            }
+                            let fm = val(ch(c, lbl), k);
+                            let d_prev = bush_d[i][m];
+                            let d_new = if k == 0 || dt <= 0.0 || cm <= 0.0 {
+                                fm / km
+                            } else {
+                                (cm * d_prev + dt * fm) / (cm + km * dt)
+                            };
+                            bush_d[i][m] = d_new;
+                            e_el += 0.5 * km * d_new * d_new;
+                            if k > 0 && dt > 0.0 {
+                                let v_m = (d_new - d_prev) / dt;
+                                p_dis += cm * v_m * v_m;
+                                p_b += fm * v_m;
+                            }
+                        }
+                        p_abs[i] = p_b;
+                    } else {
+                        let (f, v, d) =
+                            (val(ch(c, "force"), k), val(ch(c, "length rate"), k), val(ch(c, "deflection"), k));
+                        p_abs[i] = -f * v;
+                        if let Some(spec) = &meta[i].tsda_table {
+                            e_el += integrate_spring_potential(spec, d).max(0.0);
+                        } else {
+                            e_el += 0.5 * par(c, "k") * d * d;
+                        }
+                        p_dis += par(c, "c") * v * v;
+                    }
                 }
                 "rspring" => {
                     if c.kind == "torsion_spring" {
@@ -627,12 +969,254 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         }
         w_in += p_src * dt;
         e_diss += p_dis * dt;
+        let fe_k = fe_strain.get(k).copied().unwrap_or(0.0);
         let e = energy.get(k).copied().unwrap_or([0.0; 4]);
-        viz.energy.push([fin(e[0]), fin(e[1]), fin(e[2]), fin(e_el), fin(w_in), fin(e_diss), fin(e[3])]);
+        viz.energy.push([fin(e[0]), fin(e[1]), fin(e[2]), fin(e_el + fe_k), fin(w_in), fin(e_diss), fin(e[3])]);
+        viz.fe_strain_energy.push(fin(fe_k));
+        viz.connector_elastic_energy.push(fin(e_el));
         viz.power.push(p_abs.iter().map(|x| fin(*x)).collect());
         viz.flow.push(flow.iter().map(|x| fin(*x)).collect());
     }
     Some(viz)
+}
+
+/// Post-run mechanical energy closure and diagnostic channel augmentation.
+///
+/// 1. Augments each `energy_probe` component's `"total mechanical energy"` [J] to include FE elastic
+///    strain energy, bushing elastic energy, and nonlinear force-table spring potential energy
+///    (fixing the linear-spring-only live total).
+/// 2. Appends `"FE strain energy"` [J], `"connector elastic energy"` [J], cumulative
+///    `"source work"` [J], cumulative `"dissipated energy"` [J], and `"energy balance residual"` [J]
+///    $= (E_{\text{tot}}(t) - E_{\text{tot}}(0)) - W_{\text{src}}(t) + E_{\text{diss}}(t)$
+///    on every `energy_probe` component (or `"Energy"` when `res.mech` exists without a probe),
+///    plus final-frame summary metrics so KPIs, CSV export, and MCP can assert mechanical energy
+///    closure.
+/// 3. Splits link constraint violations into `"max. translational constraint violation"` [m] and
+///    `"max. rotational constraint violation"` [rad] from per-joint diagnostic channels (retaining
+///    the legacy combined `"max. constraint violation"` channels for backward compatibility).
+pub fn append_energy_balance_channels(project: &Project, res: &mut CaseResult) {
+    let nt = res.time.len();
+    if nt == 0 {
+        return;
+    }
+
+    // Aggregate per-joint translational [m] and rotational [rad] constraint violations
+    let mut max_trans = vec![0.0f64; nt];
+    let mut max_rot = vec![0.0f64; nt];
+    let mut has_trans = false;
+    let mut has_rot = false;
+    for (ci, ch) in res.channels.iter().enumerate() {
+        if ch.name == "translational constraint violation" {
+            let series = res.channel_cow(ci);
+            if series.len() == nt {
+                has_trans = true;
+                for k in 0..nt {
+                    let v = series[k];
+                    if v.is_finite() {
+                        max_trans[k] = max_trans[k].max(v.abs());
+                    }
+                }
+            }
+        } else if ch.name == "rotational constraint violation" {
+            let series = res.channel_cow(ci);
+            if series.len() == nt {
+                has_rot = true;
+                for k in 0..nt {
+                    let v = series[k];
+                    if v.is_finite() {
+                        max_rot[k] = max_rot[k].max(v.abs());
+                    }
+                }
+            }
+        }
+    }
+
+    let fe_strain: Vec<f64> = if let Some(mv) = &res.mech
+        && mv.fe_strain_energy.len() == nt
+    {
+        mv.fe_strain_energy.iter().map(|&x| x as f64).collect()
+    } else {
+        compute_fe_strain_energy(project, res)
+    };
+    let conn_el_mech: Vec<f64> = if let Some(mv) = &res.mech
+        && mv.connector_elastic_energy.len() == nt
+    {
+        mv.connector_elastic_energy.iter().map(|&x| x as f64).collect()
+    } else {
+        vec![0.0; nt]
+    };
+    let source_work: Vec<f64> = if let Some(mv) = &res.mech
+        && mv.energy.len() == nt
+    {
+        mv.energy.iter().map(|e| e[4] as f64).collect()
+    } else {
+        vec![0.0; nt]
+    };
+    let dissipated: Vec<f64> = if let Some(mv) = &res.mech
+        && mv.energy.len() == nt
+    {
+        mv.energy.iter().map(|e| e[5] as f64).collect()
+    } else {
+        vec![0.0; nt]
+    };
+
+    let probes: Vec<String> = project
+        .components
+        .iter()
+        .filter(|c| c.kind == "energy_probe")
+        .map(|c| c.name.clone())
+        .collect();
+
+    let mut targets = probes.clone();
+    if targets.is_empty() && res.mech.is_some() {
+        targets.push("Energy".to_string());
+    }
+
+    let has_ch = |res: &CaseResult, comp: &str, name: &str| {
+        res.channels.iter().any(|c| c.comp == comp && c.name == name)
+    };
+    let find_ch = |res: &CaseResult, comp: &str, name: &str| {
+        res.channels.iter().position(|c| c.comp == comp && c.name == name)
+    };
+    if res.data.len() < res.channels.len() {
+        res.data.resize_with(res.channels.len(), Vec::new);
+    }
+
+    for target in &targets {
+        // Compute effective connector elastic energy (never below Chrono's linear spring energy)
+        let lin_el: Vec<f64> = find_ch(res, target, "elastic energy (springs)")
+            .map(|i| res.channel_cow(i).into_owned())
+            .filter(|v| v.len() == nt)
+            .unwrap_or_else(|| vec![0.0; nt]);
+        let connector_el: Vec<f64> =
+            (0..nt).map(|k| conn_el_mech[k].max(lin_el[k])).collect();
+
+        // Reconstruct true total mechanical energy = KE_bodies + KE_shafts + PE_gravity + connector_el + fe_strain
+        let ke_b: Vec<f64> = find_ch(res, target, "kinetic energy (bodies)")
+            .map(|i| res.channel_cow(i).into_owned())
+            .filter(|v| v.len() == nt)
+            .unwrap_or_else(|| {
+                res.mech
+                    .as_ref()
+                    .filter(|mv| mv.energy.len() == nt)
+                    .map(|mv| mv.energy.iter().map(|e| e[0] as f64).collect())
+                    .unwrap_or_else(|| vec![0.0; nt])
+            });
+        let ke_s: Vec<f64> = find_ch(res, target, "kinetic energy (shafts)")
+            .map(|i| res.channel_cow(i).into_owned())
+            .filter(|v| v.len() == nt)
+            .unwrap_or_else(|| {
+                res.mech
+                    .as_ref()
+                    .filter(|mv| mv.energy.len() == nt)
+                    .map(|mv| mv.energy.iter().map(|e| e[1] as f64).collect())
+                    .unwrap_or_else(|| vec![0.0; nt])
+            });
+        let pe_g: Vec<f64> = find_ch(res, target, "potential energy (gravity)")
+            .map(|i| res.channel_cow(i).into_owned())
+            .filter(|v| v.len() == nt)
+            .unwrap_or_else(|| {
+                res.mech
+                    .as_ref()
+                    .filter(|mv| mv.energy.len() == nt)
+                    .map(|mv| mv.energy.iter().map(|e| e[2] as f64).collect())
+                    .unwrap_or_else(|| vec![0.0; nt])
+            });
+
+        let total_mech: Vec<f64> =
+            (0..nt).map(|k| ke_b[k] + ke_s[k] + pe_g[k] + connector_el[k] + fe_strain[k]).collect();
+        let e0 = total_mech[0];
+        let balance_residual: Vec<f64> =
+            (0..nt).map(|k| (total_mech[k] - e0) - source_work[k] + dissipated[k]).collect();
+
+        // Update live "total mechanical energy" in place when present in res.data, else append it
+        if let Some(ti) = find_ch(res, target, "total mechanical energy") {
+            if let Some(slot) = res.data.get_mut(ti)
+                && slot.len() == nt
+            {
+                *slot = total_mech.clone();
+            }
+        } else {
+            res.channels.push(ChannelMeta {
+                comp: target.clone(),
+                name: "total mechanical energy".into(),
+                unit: "J".into(),
+            });
+            res.data.push(total_mech.clone());
+        }
+
+        let extra: [(&str, &str, Vec<f64>); 5] = [
+            ("FE strain energy", "J", fe_strain.clone()),
+            ("connector elastic energy", "J", connector_el.clone()),
+            ("source work", "J", source_work.clone()),
+            ("dissipated energy", "J", dissipated.clone()),
+            ("energy balance residual", "J", balance_residual.clone()),
+        ];
+        for (cname, unit, vals) in extra {
+            if !has_ch(res, target, cname) {
+                res.channels.push(ChannelMeta { comp: target.clone(), name: cname.into(), unit: unit.into() });
+                res.data.push(vals);
+            }
+        }
+        if has_trans && !has_ch(res, target, "max. translational constraint violation") {
+            res.channels.push(ChannelMeta {
+                comp: target.clone(),
+                name: "max. translational constraint violation".into(),
+                unit: "m".into(),
+            });
+            res.data.push(max_trans.clone());
+        }
+        if has_rot && !has_ch(res, target, "max. rotational constraint violation") {
+            res.channels.push(ChannelMeta {
+                comp: target.clone(),
+                name: "max. rotational constraint violation".into(),
+                unit: "rad".into(),
+            });
+            res.data.push(max_rot.clone());
+        }
+
+        // Scalar energy-closure and violation summary metrics for KPIs / CSV / MCP
+        let last = nt - 1;
+        res.metrics.push((target.clone(), "final FE strain energy".into(), fe_strain[last], "J".into()));
+        res.metrics.push((target.clone(), "final connector elastic energy".into(), connector_el[last], "J".into()));
+        res.metrics.push((target.clone(), "cumulative source work".into(), source_work[last], "J".into()));
+        res.metrics.push((target.clone(), "cumulative dissipated energy".into(), dissipated[last], "J".into()));
+        res.metrics.push((target.clone(), "energy balance residual".into(), balance_residual[last], "J".into()));
+        if has_trans {
+            let pk = max_trans.iter().copied().fold(0.0f64, f64::max);
+            res.metrics.push((target.clone(), "max. translational constraint violation".into(), pk, "m".into()));
+        }
+        if has_rot {
+            let pk = max_rot.iter().copied().fold(0.0f64, f64::max);
+            res.metrics.push((target.clone(), "max. rotational constraint violation".into(), pk, "rad".into()));
+        }
+    }
+
+    // Also attach split constraint violations to any Solver component carrying "max. constraint violation"
+    let solver_comps: Vec<String> = res
+        .channels
+        .iter()
+        .filter(|c| c.name == "max. constraint violation")
+        .map(|c| c.comp.clone())
+        .collect();
+    for sc in solver_comps {
+        if has_trans && !has_ch(res, &sc, "max. translational constraint violation") {
+            res.channels.push(ChannelMeta {
+                comp: sc.clone(),
+                name: "max. translational constraint violation".into(),
+                unit: "m".into(),
+            });
+            res.data.push(max_trans.clone());
+        }
+        if has_rot && !has_ch(res, &sc, "max. rotational constraint violation") {
+            res.channels.push(ChannelMeta {
+                comp: sc.clone(),
+                name: "max. rotational constraint violation".into(),
+                unit: "rad".into(),
+            });
+            res.data.push(max_rot.clone());
+        }
+    }
 }
 
 /// Tooth counts of gears. A gear component either gives no tooth counts (0 = unspecified: the

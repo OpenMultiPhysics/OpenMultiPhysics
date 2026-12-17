@@ -189,6 +189,117 @@ pub struct Loop {
     pub comp_path: Vec<(f64, f64)>,
 }
 
+/// Cached converged quasi-steady cycle inputs and unscaled solution snapshot so repeated steps
+/// with identical operating inputs (within `1e-12` relative tolerance) reuse the solved cycle in
+/// zero Newton iterations.
+#[derive(Clone, Debug)]
+pub(crate) struct CycleCache {
+    inputs: CycleInputs,
+    snap: CycleSnapshot,
+}
+
+#[derive(Clone, Debug)]
+struct HxInput {
+    t_sec: f64,
+    fan_now: f64,
+    ua: f64,
+    moist: Option<(f64, f64, f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct CycleInputs {
+    speed_rpm: f64,
+    valve_tag: u8,
+    valve_val: f64,
+    closure_tag: u8,
+    closure_val: f64,
+    hxs: Vec<HxInput>,
+}
+
+#[inline]
+fn approx_eq_rel(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let scale = a.abs().max(b.abs());
+    if scale == 0.0 { true } else { (a - b).abs() <= 1e-12 * scale }
+}
+
+impl CycleInputs {
+    fn matches(&self, other: &Self) -> bool {
+        if self.valve_tag != other.valve_tag
+            || self.closure_tag != other.closure_tag
+            || self.hxs.len() != other.hxs.len()
+            || !approx_eq_rel(self.speed_rpm, other.speed_rpm)
+            || !approx_eq_rel(self.valve_val, other.valve_val)
+            || !approx_eq_rel(self.closure_val, other.closure_val)
+        {
+            return false;
+        }
+        for (a, b) in self.hxs.iter().zip(&other.hxs) {
+            if !approx_eq_rel(a.t_sec, b.t_sec)
+                || !approx_eq_rel(a.fan_now, b.fan_now)
+                || !approx_eq_rel(a.ua, b.ua)
+            {
+                return false;
+            }
+            match (a.moist, b.moist) {
+                (None, None) => {}
+                (Some(ma), Some(mb)) => {
+                    if !approx_eq_rel(ma.0, mb.0)
+                        || !approx_eq_rel(ma.1, mb.1)
+                        || !approx_eq_rel(ma.2, mb.2)
+                        || !approx_eq_rel(ma.3, mb.3)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HxSnap {
+    h_in: f64,
+    h_out: f64,
+    q: f64,
+    q_lat: f64,
+    mass: f64,
+    t_sec_out: f64,
+    g: f64,
+    out: Option<State>,
+    path: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct CycleSnapshot {
+    x: Vec<f64>,
+    p_low: f64,
+    p_high: f64,
+    residual: f64,
+    charge: f64,
+    comp_path: Vec<(f64, f64)>,
+    mdot: f64,
+    eta_v_now: f64,
+    eta_is_now: f64,
+    p_shaft: f64,
+    suc: Option<State>,
+    dis: Option<State>,
+    hxs: Vec<HxSnap>,
+    valve_inlet: Option<State>,
+    valve_outlet: Option<State>,
+    valve_cda: f64,
+    receivers: Vec<Option<State>>,
+    accums: Vec<Option<State>>,
+    ihx: Vec<(f64, (f64, f64), (f64, f64))>,
+}
+
 fn norm(r: &[f64]) -> f64 {
     r.iter().fold(0.0, |m, v| m.max(v.abs()))
 }
@@ -323,10 +434,15 @@ impl Hx {
                 k = (q / dt).max(0.0);
             }
         }
-        // safety: never beyond the secondary temperature
+        // safety: never beyond the secondary inlet temperature of the segment
+        let c_s_lim = match self.sec {
+            Sec::Stream { c, arr: Arr::Counter } => c * self.fan_now.max(0.0),
+            _ => f64::INFINITY,
+        };
+        let ts_lim = if c_s_lim.is_finite() && c_s_lim > 1e-12 { ts + q / c_s_lim } else { ts };
         let se = f.state(p, h + q / mdot);
-        if (q > 0.0 && se.t > ts) || (q < 0.0 && se.t < ts) {
-            let hc = f.h_pt(p, ts);
+        if (q > 0.0 && se.t > ts_lim) || (q < 0.0 && se.t < ts_lim) {
+            let hc = f.h_pt(p, ts_lim);
             q = if q > 0.0 { q.min(mdot * (hc - h).max(0.0)) } else { q.max(mdot * (hc - h).min(0.0)) };
         }
         let mass = self.vol / n * f.rho_charge(&f.state(p, h + 0.5 * q / mdot));
@@ -370,6 +486,8 @@ impl Hx {
         let c_r = if dtr > 1e-9 { mdot * (h1 - h).abs() / dtr } else { f64::INFINITY };
         let ua = self.ua_seg(f, p, h, h1) * frac;
         let (c_min, c_max) = if c_r < c_s { (c_r, c_s) } else { (c_s, c_r) };
+        let is_parallel = matches!(self.sec, Sec::Stream { arr: Arr::Parallel, .. });
+        let is_counter = matches!(self.sec, Sec::Stream { arr: Arr::Counter, .. });
         let k = if !c_min.is_finite() {
             ua
         } else if c_min <= 1e-12 {
@@ -377,7 +495,9 @@ impl Hx {
         } else {
             let ntu = ua / c_min;
             let cr = if c_max.is_finite() { c_min / c_max } else { 0.0 };
-            let eps = if (1.0 - cr).abs() < 1e-6 {
+            let eps = if is_parallel {
+                (1.0 - (-ntu * (1.0 + cr)).exp()) / (1.0 + cr)
+            } else if (1.0 - cr).abs() < 1e-6 {
                 ntu / (1.0 + ntu)
             } else {
                 let e = (-ntu * (1.0 - cr)).exp();
@@ -385,7 +505,14 @@ impl Hx {
             };
             eps * c_min
         };
-        (k * dt, k)
+        // In counterflow, `ts` is the secondary OUTLET temperature of this segment (`T_{s,in} = ts + q/c_s`),
+        // so solving `q = k * (ts + q/c_s - t0)` gives `q = k / (1 - k/c_s) * (ts - t0)`.
+        let q = if is_counter && c_s.is_finite() && c_s > 1e-12 {
+            k / (1.0 - k / c_s).max(1e-12) * dt
+        } else {
+            k * dt
+        };
+        (q, k)
     }
 
     /// One pass along the segments with the secondary at `ts0` at the refrigerant inlet:
@@ -639,9 +766,8 @@ impl Loop {
         let mut h = h2;
         let mut p = ph;
         let mut mass = 0.0;
-        let seq = self.seq.clone();
-        for e in &seq {
-            match *e {
+        for idx in 0..self.seq.len() {
+            match self.seq[idx] {
                 Elem::Hx(i) => {
                     h = self.hxs[i].march(&f, p, h, mdot, rec);
                     mass += self.hxs[i].mass;
@@ -744,6 +870,127 @@ impl Loop {
             }
         });
         r
+    }
+
+    fn capture_inputs(&self) -> CycleInputs {
+        let (valve_tag, valve_val) = match self.valve.mode {
+            VMode::Txv(sh) => (0u8, sh),
+            VMode::Orifice(cda) => (1u8, cda),
+            VMode::HighP(_) => (2u8, self.valve.p_set),
+        };
+        let (closure_tag, closure_val) = match self.closure {
+            HiClosure::Subcool(sc) => (0u8, sc),
+            HiClosure::Charge(m) => (1u8, m),
+        };
+        let hxs = self
+            .hxs
+            .iter()
+            .map(|h| HxInput {
+                t_sec: h.t_sec,
+                fan_now: h.fan_now,
+                ua: h.ua,
+                moist: h.moist.map(|m| (m.w_in, m.p, m.cp, m.ua_fr)),
+            })
+            .collect();
+        CycleInputs { speed_rpm: self.comp.n, valve_tag, valve_val, closure_tag, closure_val, hxs }
+    }
+
+    fn capture_snapshot(&self) -> CycleSnapshot {
+        CycleSnapshot {
+            x: self.x.clone(),
+            p_low: self.p_low,
+            p_high: self.p_high,
+            residual: self.residual,
+            charge: self.charge,
+            comp_path: self.comp_path.clone(),
+            mdot: self.comp.mdot,
+            eta_v_now: self.comp.eta_v_now,
+            eta_is_now: self.comp.eta_is_now,
+            p_shaft: self.comp.p_shaft,
+            suc: self.comp.suc,
+            dis: self.comp.dis,
+            hxs: self
+                .hxs
+                .iter()
+                .map(|h| HxSnap {
+                    h_in: h.h_in,
+                    h_out: h.h_out,
+                    q: h.q,
+                    q_lat: h.q_lat,
+                    mass: h.mass,
+                    t_sec_out: h.t_sec_out,
+                    g: h.g,
+                    out: h.out,
+                    path: h.path.clone(),
+                })
+                .collect(),
+            valve_inlet: self.valve.inlet,
+            valve_outlet: self.valve.outlet,
+            valve_cda: self.valve.cda,
+            receivers: self.receivers.iter().map(|(_, s)| *s).collect(),
+            accums: self.accums.iter().map(|(_, s)| *s).collect(),
+            ihx: self.ihx.iter().map(|ix| (ix.q, ix.hot_in, ix.cold_in)).collect(),
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: &CycleSnapshot) {
+        self.x.clone_from(&snap.x);
+        self.started = true;
+        self.p_low = snap.p_low;
+        self.p_high = snap.p_high;
+        self.residual = snap.residual;
+        self.iterations = 0;
+        self.charge = snap.charge;
+        self.comp_path.clone_from(&snap.comp_path);
+        self.comp.mdot = snap.mdot;
+        self.comp.eta_v_now = snap.eta_v_now;
+        self.comp.eta_is_now = snap.eta_is_now;
+        self.comp.p_shaft = snap.p_shaft;
+        self.comp.suc = snap.suc;
+        self.comp.dis = snap.dis;
+        for (h, hs) in self.hxs.iter_mut().zip(&snap.hxs) {
+            h.h_in = hs.h_in;
+            h.h_out = hs.h_out;
+            h.q = hs.q;
+            h.q_lat = hs.q_lat;
+            h.mass = hs.mass;
+            h.t_sec_out = hs.t_sec_out;
+            h.g = hs.g;
+            h.out = hs.out;
+            h.path.clone_from(&hs.path);
+        }
+        self.valve.inlet = snap.valve_inlet;
+        self.valve.outlet = snap.valve_outlet;
+        self.valve.cda = snap.valve_cda;
+        for (r, &s) in self.receivers.iter_mut().zip(&snap.receivers) {
+            r.1 = s;
+        }
+        for (a, &s) in self.accums.iter_mut().zip(&snap.accums) {
+            a.1 = s;
+        }
+        for (ix, &(q, hi, ci)) in self.ihx.iter_mut().zip(&snap.ihx) {
+            ix.q = q;
+            ix.hot_in = hi;
+            ix.cold_in = ci;
+        }
+    }
+
+    /// Solves the cycle using `cache`: if all operating inputs match the last converged solve
+    /// within `1e-12` relative tolerance, restores the cached unscaled solution in zero iterations.
+    /// Returns `(residual_norm, cache_hit)`.
+    pub(crate) fn solve_cached(&mut self, cache: &mut Option<CycleCache>) -> (f64, bool) {
+        let inputs = self.capture_inputs();
+        if let Some(c) = cache.as_ref()
+            && c.inputs.matches(&inputs)
+        {
+            self.restore_snapshot(&c.snap);
+            return (c.snap.residual, true);
+        }
+        let nr = self.solve();
+        if nr.is_finite() && nr <= 1e-5 && self.p_high > self.p_low {
+            *cache = Some(CycleCache { inputs, snap: self.capture_snapshot() });
+        }
+        (nr, false)
     }
 
     /// Solves the cycle at the current inputs (secondary temperatures, speed, setpoints), warm-started
@@ -868,11 +1115,12 @@ impl Loop {
         // finite-difference step: fine, coarser after a stalled line search (kinks of the heat exchanger marches)
         let mut fd = 1e-6;
         let mut stalls = 0usize;
+        let mut xk = vec![0.0; n];
         while it < 60 && nr > 1e-8 {
             it += 1;
             let mut jac = vec![vec![0.0; n]; n];
             for k in 0..n {
-                let mut xk = x.clone();
+                xk.copy_from_slice(&x);
                 let d = fd * (1.0 + x[k].abs());
                 xk[k] += d;
                 let rk = self.eval(&xk, false);

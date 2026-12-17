@@ -301,6 +301,7 @@ where
         m.apply(&r, &mut z);
         p.copy_from_slice(&z);
         let mut rz = ip(&r, &z);
+        let rz0 = rz.abs().max(1e-300);
         loop {
             if mon.iters >= mon.max_iter {
                 break 'outer;
@@ -333,7 +334,7 @@ where
             }
             m.apply(&r, &mut z);
             let rz_new = ip(&r, &z);
-            if tiny(rz.abs(), 1.0) {
+            if tiny(rz.abs(), rz0) {
                 breakdown = Some("r^H z = 0".into());
                 break 'outer;
             }

@@ -14,10 +14,114 @@
 //!   $\mathbf{x}_{\text{comp}}^{(m+1)} = \mathbf{x}_{\text{comp}}^{(m)} - \alpha (\mathbf{x}_{\text{comp}}^{(m)} + \mathbf{u}_{\text{distort}} - \mathbf{x}_{\text{nom}})$.
 
 use crate::pde::direct::{DirectSolver, Reduction};
-use crate::pde::quad::gauss_legendre01;
 use crate::pde::solid::elem2d;
 use crate::pde::solid::mat::{self, C6, D2, PlaneKind};
 use crate::pde::solid::mesh2d::{ElemKind, Mesh2d};
+
+/// Reusable sparse direct factorizations across layers and pre-distortion compensation iterations.
+#[derive(Default)]
+struct LpbfSolverCache {
+    build_solver: Option<DirectSolver>,
+    release_solver: Option<DirectSolver>,
+}
+
+/// Precomputed CSC-ordered deduplicated triplet buffer with O(1) element-to-slot scatter maps
+/// and per-free-DOF diagonal slots so layer-by-layer element birth keeps a fixed sparsity pattern
+/// for [`DirectSolver::refactor_values`].
+struct FixedPattern {
+    trips: Vec<(u32, u32, f64)>,
+    elem_slots: Vec<u32>,
+    elem_offsets: Vec<usize>,
+    diag_slots: Vec<u32>,
+}
+
+impl FixedPattern {
+    fn build<F>(ne: usize, elem_dofs: F, red: &Reduction) -> Self
+    where
+        F: Fn(usize) -> Vec<usize>,
+    {
+        let n_free = red.n_free();
+        let mut col_rows: Vec<Vec<u32>> = vec![Vec::new(); n_free];
+        for r in 0..n_free {
+            col_rows[r].push(r as u32);
+        }
+        let mut cached_dofs: Vec<Vec<usize>> = Vec::with_capacity(ne);
+        let mut total_slots = 0usize;
+        for e in 0..ne {
+            let dofs = elem_dofs(e);
+            total_slots += dofs.len() * dofs.len();
+            let mut free_d = Vec::with_capacity(dofs.len());
+            for &g in &dofs {
+                let r = red.map[g];
+                if r != u32::MAX {
+                    free_d.push(r);
+                }
+            }
+            for &rb in &free_d {
+                col_rows[rb as usize].extend_from_slice(&free_d);
+            }
+            cached_dofs.push(dofs);
+        }
+        let mut col_ptr = Vec::with_capacity(n_free + 1);
+        col_ptr.push(0usize);
+        let mut nnz = 0usize;
+        for col in &mut col_rows {
+            col.sort_unstable();
+            col.dedup();
+            nnz += col.len();
+            col_ptr.push(nnz);
+        }
+        let mut trips = Vec::with_capacity(nnz);
+        for (c, rows) in col_rows.iter().enumerate() {
+            let cu = c as u32;
+            for &r in rows {
+                trips.push((r, cu, 0.0));
+            }
+        }
+        let slot_of = |r: u32, c: u32| -> u32 {
+            let cu = c as usize;
+            let pos = col_rows[cu].binary_search(&r).expect("LPBF pattern entry present");
+            (col_ptr[cu] + pos) as u32
+        };
+        let mut diag_slots = Vec::with_capacity(n_free);
+        for r in 0..n_free {
+            let ru = r as u32;
+            diag_slots.push(slot_of(ru, ru));
+        }
+        let mut elem_offsets = Vec::with_capacity(ne + 1);
+        let mut elem_slots = Vec::with_capacity(total_slots);
+        elem_offsets.push(0);
+        for dofs in &cached_dofs {
+            for &ga in dofs {
+                let ra = red.map[ga];
+                for &gb in dofs {
+                    let rb = red.map[gb];
+                    let slot = if ra != u32::MAX && rb != u32::MAX { slot_of(ra, rb) } else { u32::MAX };
+                    elem_slots.push(slot);
+                }
+            }
+            elem_offsets.push(elem_slots.len());
+        }
+        Self { trips, elem_slots, elem_offsets, diag_slots }
+    }
+
+    #[inline]
+    fn clear_values(&mut self) {
+        for entry in &mut self.trips {
+            entry.2 = 0.0;
+        }
+    }
+
+    #[inline]
+    fn scatter_elem(&mut self, e: usize, ke: &[f64]) {
+        let slots = &self.elem_slots[self.elem_offsets[e]..self.elem_offsets[e + 1]];
+        for (idx, &slot) in slots.iter().enumerate() {
+            if slot != u32::MAX {
+                self.trips[slot as usize].2 += ke[idx];
+            }
+        }
+    }
+}
 
 /// Anisotropic inherent plastic strain vector [xx, yy, zz] [-].
 #[derive(Clone, Copy, Debug, Default)]
@@ -209,69 +313,10 @@ impl Lpbf2dSolver {
         fe
     }
 
-    fn solve_active(
-        &self,
-        active_elems: &[usize],
-        load_elems: &[usize],
-        fixed: &[bool],
-        d: &D2,
-    ) -> Result<(Vec<f64>, Vec<f64>), String> {
-        let ndof = 2 * self.mesh.nodes.len();
-        let mut dof_active = vec![false; ndof];
-        for &e in active_elems {
-            for &dof in &self.elem_dofs(e) {
-                dof_active[dof] = true;
-            }
-        }
-        // Inactive or fixed DOFs are pinned during this layer step
-        let mut pinned = vec![false; ndof];
-        for k in 0..ndof {
-            pinned[k] = fixed[k] || !dof_active[k];
-        }
-
-        let mut trips: Vec<(u32, u32, f64)> = Vec::new();
-        for &e in active_elems {
-            let c = self.mesh.elem_coords(e);
-            let ke = elem2d::stiffness(self.mesh.kind, &c, d, self.thickness, self.order());
-            let dofs = self.elem_dofs(e);
-            let m = dofs.len();
-            for i in 0..m {
-                for j in 0..m {
-                    let v = ke[i * m + j];
-                    if v != 0.0 {
-                        trips.push((dofs[i] as u32, dofs[j] as u32, v));
-                    }
-                }
-            }
-        }
-
-        let mut rhs = vec![0.0; ndof];
-        for &e in load_elems {
-            let fe = self.elem_inherent_load(e, d);
-            for (a, &dof) in self.elem_dofs(e).iter().enumerate() {
-                rhs[dof] += fe[a];
-            }
-        }
-
-        let red = Reduction::new(&pinned);
-        let u = if red.n_free() > 0 {
-            let rt = red.restrict(&trips);
-            let rr = red.gather(&rhs);
-            let solver = DirectSolver::factor(red.n_free(), &rt, true)?;
-            let xr = solver.solve(&rr);
-            let mut full = vec![0.0; ndof];
-            red.scatter(&xr, &mut full);
-            full
-        } else {
-            vec![0.0; ndof]
-        };
-
-        Ok((u, rhs))
-    }
-
     /// Executes layer-by-layer element-birth solve, then sacrificial support release.
     pub fn solve(&self) -> Result<Lpbf2dResult, String> {
-        Ok(self.solve_internal(None)?.0)
+        let mut cache = LpbfSolverCache::default();
+        Ok(self.solve_internal(None, &mut cache)?.0)
     }
 
     /// Solves the 2D LPBF layer-birth build and computes per-layer recoater clearance (`+y` upward).
@@ -279,11 +324,16 @@ impl Lpbf2dSolver {
         &self,
         layer_thickness_m: f64,
     ) -> Result<(Lpbf2dResult, RecoaterClearanceReport), String> {
-        let (res, peaks) = self.solve_internal(Some(layer_thickness_m))?;
+        let mut cache = LpbfSolverCache::default();
+        let (res, peaks) = self.solve_internal(Some(layer_thickness_m), &mut cache)?;
         Ok((res, RecoaterClearanceReport::from_layer_peaks(layer_thickness_m, peaks)))
     }
 
-    fn solve_internal(&self, track_recoater: Option<f64>) -> Result<(Lpbf2dResult, Vec<f64>), String> {
+    fn solve_internal(
+        &self,
+        track_recoater: Option<f64>,
+        cache: &mut LpbfSolverCache,
+    ) -> Result<(Lpbf2dResult, Vec<f64>), String> {
         let ne = self.mesh.elems.len();
         if self.elem_layer.len() != ne || self.elem_strain.len() != ne {
             return Err("elem_layer and elem_strain lengths must match element count".into());
@@ -292,14 +342,30 @@ impl Lpbf2dSolver {
         let ndof = 2 * self.mesh.nodes.len();
         let max_layer = self.elem_layer.iter().copied().max().unwrap_or(0);
 
+        // Precompute element stiffness, inherent load, and DOF connectivity once per build.
+        let mut elem_ke: Vec<Vec<f64>> = Vec::with_capacity(ne);
+        let mut elem_fe: Vec<Vec<f64>> = Vec::with_capacity(ne);
+        let mut elem_dofs_all: Vec<Vec<usize>> = Vec::with_capacity(ne);
+        for e in 0..ne {
+            let c = self.mesh.elem_coords(e);
+            elem_ke.push(elem2d::stiffness(self.mesh.kind, &c, &d, self.thickness, self.order()));
+            elem_fe.push(self.elem_inherent_load(e, &d));
+            elem_dofs_all.push(self.elem_dofs(e));
+        }
+
         let mut build_fixed = vec![false; ndof];
         for k in 0..ndof {
             build_fixed[k] = self.base_fixed[k] || self.support_fixed[k];
         }
+        let red_build = Reduction::new(&build_fixed);
+        let mut pat_build = FixedPattern::build(ne, |e| elem_dofs_all[e].clone(), &red_build);
 
         let mut u_build = vec![0.0; ndof];
         let mut u_birth_layer: Vec<Vec<f64>> = vec![vec![0.0; ndof]; max_layer + 1];
-        let mut active_elems = Vec::new();
+        let mut active_elems = Vec::with_capacity(ne);
+        let mut dof_active = vec![false; ndof];
+        let mut rhs = vec![0.0; ndof];
+        let mut du = vec![0.0; ndof];
         let mut layer_max_upward = Vec::with_capacity(max_layer + 1);
         for layer in 0..=max_layer {
             u_birth_layer[layer] = u_build.clone();
@@ -308,6 +374,9 @@ impl Lpbf2dSolver {
                 if self.elem_layer[e] == layer {
                     active_elems.push(e);
                     new_elems.push(e);
+                    for &dof in &elem_dofs_all[e] {
+                        dof_active[dof] = true;
+                    }
                 }
             }
             if new_elems.is_empty() {
@@ -316,21 +385,45 @@ impl Lpbf2dSolver {
                 }
                 continue;
             }
-            let (du, _) = self.solve_active(&active_elems, &new_elems, &build_fixed, &d)?;
-            for k in 0..ndof {
-                u_build[k] += du[k];
-            }
-            if track_recoater.is_some() {
-                let mut node_active = vec![false; self.mesh.nodes.len()];
+            if red_build.n_free() > 0 {
+                pat_build.clear_values();
                 for &e in &active_elems {
-                    for &nid in &self.mesh.elems[e] {
-                        node_active[nid] = true;
+                    pat_build.scatter_elem(e, &elem_ke[e]);
+                }
+                // Decouple inactive free DOFs with unit diagonal so symbolic factorization is
+                // reused identically across all build layers via `refactor_values`.
+                for (r, &g) in red_build.free.iter().enumerate() {
+                    if !dof_active[g as usize] {
+                        pat_build.trips[pat_build.diag_slots[r] as usize].2 = 1.0;
                     }
                 }
+                rhs.fill(0.0);
+                for &e in &new_elems {
+                    let fe = &elem_fe[e];
+                    for (a, &dof) in elem_dofs_all[e].iter().enumerate() {
+                        rhs[dof] += fe[a];
+                    }
+                }
+                let rr = red_build.gather(&rhs);
+                match &mut cache.build_solver {
+                    Some(s) => s.refactor_values(red_build.n_free(), &pat_build.trips, true)?,
+                    None => {
+                        cache.build_solver = Some(DirectSolver::factor(red_build.n_free(), &pat_build.trips, true)?);
+                    }
+                }
+                let xr = cache.build_solver.as_ref().unwrap().solve(&rr);
+                du.fill(0.0);
+                red_build.scatter(&xr, &mut du);
+                for k in 0..ndof {
+                    u_build[k] += du[k];
+                }
+            }
+            if track_recoater.is_some() {
                 let mut max_up = 0.0_f64;
-                for (n, &act) in node_active.iter().enumerate() {
-                    if act {
-                        max_up = max_up.max(u_build[2 * n + 1]);
+                for n in 0..self.mesh.nodes.len() {
+                    let uy_dof = 2 * n + 1;
+                    if dof_active[uy_dof] {
+                        max_up = max_up.max(u_build[uy_dof]);
                     }
                 }
                 layer_max_upward.push(max_up);
@@ -345,10 +438,9 @@ impl Lpbf2dSolver {
         // Internal residual of kept elements using true post-birth displacement (u_build - u_birth[layer])
         let mut ku_minus_f = vec![0.0; ndof];
         for &e in release_elems {
-            let c = self.mesh.elem_coords(e);
-            let ke = elem2d::stiffness(self.mesh.kind, &c, &d, self.thickness, self.order());
-            let fe = self.elem_inherent_load(e, &d);
-            let dofs = self.elem_dofs(e);
+            let ke = &elem_ke[e];
+            let fe = &elem_fe[e];
+            let dofs = &elem_dofs_all[e];
             let ub = &u_birth_layer[self.elem_layer[e]];
             let m = dofs.len();
             for i in 0..m {
@@ -362,31 +454,40 @@ impl Lpbf2dSolver {
 
         let mut u_released = u_build.clone();
         if self.support_fixed.iter().any(|&f| f) || self.is_support.iter().any(|&s| s) {
-            let mut trips: Vec<(u32, u32, f64)> = Vec::new();
-            let mut dof_active = vec![false; ndof];
+            let mut rel_active = vec![false; ndof];
             for &e in release_elems {
-                let c = self.mesh.elem_coords(e);
-                let ke = elem2d::stiffness(self.mesh.kind, &c, &d, self.thickness, self.order());
-                let dofs = self.elem_dofs(e);
-                let m = dofs.len();
-                for i in 0..m {
-                    dof_active[dofs[i]] = true;
-                    for j in 0..m {
-                        let v = ke[i * m + j];
-                        if v != 0.0 {
-                            trips.push((dofs[i] as u32, dofs[j] as u32, v));
+                for &dof in &elem_dofs_all[e] {
+                    rel_active[dof] = true;
+                }
+            }
+            let pinned: Vec<bool> = (0..ndof).map(|k| self.base_fixed[k] || !rel_active[k]).collect();
+            let red = Reduction::new(&pinned);
+            if red.n_free() > 0 {
+                let mut trips: Vec<(u32, u32, f64)> = Vec::new();
+                for &e in release_elems {
+                    let ke = &elem_ke[e];
+                    let dofs = &elem_dofs_all[e];
+                    let m = dofs.len();
+                    for i in 0..m {
+                        let ri = red.map[dofs[i]];
+                        if ri == u32::MAX {
+                            continue;
+                        }
+                        for j in 0..m {
+                            let rj = red.map[dofs[j]];
+                            if rj != u32::MAX {
+                                trips.push((ri, rj, ke[i * m + j]));
+                            }
                         }
                     }
                 }
-            }
-            let pinned: Vec<bool> = (0..ndof).map(|k| self.base_fixed[k] || !dof_active[k]).collect();
-            let red = Reduction::new(&pinned);
-            if red.n_free() > 0 {
-                let rt = red.restrict(&trips);
                 let neg_res: Vec<f64> = ku_minus_f.iter().map(|v| -v).collect();
                 let rr = red.gather(&neg_res);
-                let solver = DirectSolver::factor(red.n_free(), &rt, true)?;
-                let xr = solver.solve(&rr);
+                match &mut cache.release_solver {
+                    Some(s) => s.refactor_values(red.n_free(), &trips, true)?,
+                    None => cache.release_solver = Some(DirectSolver::factor(red.n_free(), &trips, true)?),
+                }
+                let xr = cache.release_solver.as_ref().unwrap().solve(&rr);
                 let mut du_rel = vec![0.0; ndof];
                 red.scatter(&xr, &mut du_rel);
                 for k in 0..ndof {
@@ -456,9 +557,10 @@ impl Lpbf2dSolver {
     ) -> Result<(Vec<[f64; 2]>, Vec<CompensationStep>), String> {
         let nom = self.mesh.nodes.clone();
         let mut solver = self.clone();
+        let mut cache = LpbfSolverCache::default();
         let mut history = Vec::new();
         for iter in 0..max_iters.max(1) {
-            let res = solver.solve()?;
+            let (res, _) = solver.solve_internal(None, &mut cache)?;
             let mut max_err = 0.0_f64;
             let mut sum_sq = 0.0_f64;
             let n = nom.len();
@@ -606,9 +708,8 @@ fn hex8_shape_grad(coords: &[[f64; 3]; 8], xi: f64, eta: f64, zeta: f64) -> Opti
 }
 
 fn hex8_ke_fe(coords: &[[f64; 3]; 8], c6: &C6, eps: InherentStrain) -> ([f64; 24 * 24], [f64; 24]) {
-    let (pts, wts) = gauss_legendre01(2);
-    let gp: Vec<f64> = pts.iter().map(|s| 2.0 * s - 1.0).collect();
-    let gw: Vec<f64> = wts.iter().map(|w| 2.0 * w).collect();
+    let g = 1.0 / 3.0_f64.sqrt();
+    let gp = [-g, g];
     let mut ke = [0.0; 24 * 24];
     let mut fe = [0.0; 24];
     let eps6 = [eps.eps_xx, eps.eps_yy, eps.eps_zz, 0.0, 0.0, 0.0];
@@ -619,13 +720,13 @@ fn hex8_ke_fe(coords: &[[f64; 3]; 8], c6: &C6, eps: InherentStrain) -> ([f64; 24
         }
     }
 
-    for (ix, &xi) in gp.iter().enumerate() {
-        for (iy, &eta) in gp.iter().enumerate() {
-            for (iz, &zeta) in gp.iter().enumerate() {
+    for &xi in &gp {
+        for &eta in &gp {
+            for &zeta in &gp {
                 let Some((dndx, det)) = hex8_shape_grad(coords, xi, eta, zeta) else {
                     continue;
                 };
-                let wt = gw[ix] * gw[iy] * gw[iz] * det;
+                let wt = det;
                 // B columns: 24 x 6
                 let mut cb = [[0.0; 6]; 24];
                 for a in 0..8 {
@@ -695,7 +796,8 @@ impl Lpbf3dSolver {
     }
 
     pub fn solve(&self) -> Result<Lpbf3dResult, String> {
-        Ok(self.solve_internal(None)?.0)
+        let mut cache = LpbfSolverCache::default();
+        Ok(self.solve_internal(None, &mut cache)?.0)
     }
 
     /// Solves the 3D LPBF layer-birth build and computes per-layer recoater clearance (`+z` upward).
@@ -703,11 +805,16 @@ impl Lpbf3dSolver {
         &self,
         layer_thickness_m: f64,
     ) -> Result<(Lpbf3dResult, RecoaterClearanceReport), String> {
-        let (res, peaks) = self.solve_internal(Some(layer_thickness_m))?;
+        let mut cache = LpbfSolverCache::default();
+        let (res, peaks) = self.solve_internal(Some(layer_thickness_m), &mut cache)?;
         Ok((res, RecoaterClearanceReport::from_layer_peaks(layer_thickness_m, peaks)))
     }
 
-    fn solve_internal(&self, track_recoater: Option<f64>) -> Result<(Lpbf3dResult, Vec<f64>), String> {
+    fn solve_internal(
+        &self,
+        track_recoater: Option<f64>,
+        cache: &mut LpbfSolverCache,
+    ) -> Result<(Lpbf3dResult, Vec<f64>), String> {
         let ne = self.mesh.elems.len();
         if self.elem_layer.len() != ne || self.elem_strain.len() != ne {
             return Err("3D element layer and strain vector lengths must match element count".into());
@@ -725,10 +832,15 @@ impl Lpbf3dSolver {
         for k in 0..ndof {
             build_fixed[k] = self.base_fixed[k] || self.support_fixed[k];
         }
+        let red_build = Reduction::new(&build_fixed);
+        let mut pat_build = FixedPattern::build(ne, |e| self.elem_dofs(e).to_vec(), &red_build);
 
         let mut u_build = vec![0.0; ndof];
         let mut u_birth_layer: Vec<Vec<f64>> = vec![vec![0.0; ndof]; max_layer + 1];
-        let mut active_elems = Vec::new();
+        let mut active_elems = Vec::with_capacity(ne);
+        let mut dof_active = vec![false; ndof];
+        let mut rhs = vec![0.0; ndof];
+        let mut du = vec![0.0; ndof];
         let mut layer_max_upward = Vec::with_capacity(max_layer + 1);
         for layer in 0..=max_layer {
             u_birth_layer[layer] = u_build.clone();
@@ -737,6 +849,9 @@ impl Lpbf3dSolver {
                 if self.elem_layer[e] == layer {
                     active_elems.push(e);
                     new_elems.push(e);
+                    for dof in self.elem_dofs(e) {
+                        dof_active[dof] = true;
+                    }
                 }
             }
             if new_elems.is_empty() {
@@ -745,38 +860,34 @@ impl Lpbf3dSolver {
                 }
                 continue;
             }
-            let mut dof_active = vec![false; ndof];
-            let mut trips = Vec::new();
-            for &e in &active_elems {
-                let dofs = self.elem_dofs(e);
-                let ke = &elem_data[e].0;
-                for i in 0..24 {
-                    dof_active[dofs[i]] = true;
-                    for j in 0..24 {
-                        let v = ke[i * 24 + j];
-                        if v != 0.0 {
-                            trips.push((dofs[i] as u32, dofs[j] as u32, v));
-                        }
+            if red_build.n_free() > 0 {
+                pat_build.clear_values();
+                for &e in &active_elems {
+                    pat_build.scatter_elem(e, &elem_data[e].0);
+                }
+                for (r, &g) in red_build.free.iter().enumerate() {
+                    if !dof_active[g as usize] {
+                        pat_build.trips[pat_build.diag_slots[r] as usize].2 = 1.0;
                     }
                 }
-            }
-            let mut rhs = vec![0.0; ndof];
-            for &e in &new_elems {
-                let dofs = self.elem_dofs(e);
-                let fe = &elem_data[e].1;
-                for i in 0..24 {
-                    rhs[dofs[i]] += fe[i];
+                rhs.fill(0.0);
+                for &e in &new_elems {
+                    let dofs = self.elem_dofs(e);
+                    let fe = &elem_data[e].1;
+                    for i in 0..24 {
+                        rhs[dofs[i]] += fe[i];
+                    }
                 }
-            }
-            let pinned: Vec<bool> = (0..ndof).map(|k| build_fixed[k] || !dof_active[k]).collect();
-            let red = Reduction::new(&pinned);
-            if red.n_free() > 0 {
-                let rt = red.restrict(&trips);
-                let rr = red.gather(&rhs);
-                let solver = DirectSolver::factor(red.n_free(), &rt, true)?;
-                let xr = solver.solve(&rr);
-                let mut du = vec![0.0; ndof];
-                red.scatter(&xr, &mut du);
+                let rr = red_build.gather(&rhs);
+                match &mut cache.build_solver {
+                    Some(s) => s.refactor_values(red_build.n_free(), &pat_build.trips, true)?,
+                    None => {
+                        cache.build_solver = Some(DirectSolver::factor(red_build.n_free(), &pat_build.trips, true)?);
+                    }
+                }
+                let xr = cache.build_solver.as_ref().unwrap().solve(&rr);
+                du.fill(0.0);
+                red_build.scatter(&xr, &mut du);
                 for k in 0..ndof {
                     u_build[k] += du[k];
                 }
@@ -799,34 +910,48 @@ impl Lpbf3dSolver {
         let release_elems = if kept_elems.is_empty() { &all_elems } else { &kept_elems };
         let mut u_released = u_build.clone();
         if self.support_fixed.iter().any(|&f| f) || self.is_support.iter().any(|&s| s) {
-            let mut dof_active = vec![false; ndof];
-            let mut trips = Vec::new();
+            let mut rel_active = vec![false; ndof];
             let mut res_neg = vec![0.0; ndof];
             for &e in release_elems {
                 let dofs = self.elem_dofs(e);
                 let (ke, fe) = &elem_data[e];
                 let ub = &u_birth_layer[self.elem_layer[e]];
                 for i in 0..24 {
-                    dof_active[dofs[i]] = true;
+                    rel_active[dofs[i]] = true;
                     let mut ku_i = 0.0;
                     for j in 0..24 {
-                        let v = ke[i * 24 + j];
-                        ku_i += v * (u_build[dofs[j]] - ub[dofs[j]]);
-                        if v != 0.0 {
-                            trips.push((dofs[i] as u32, dofs[j] as u32, v));
-                        }
+                        ku_i += ke[i * 24 + j] * (u_build[dofs[j]] - ub[dofs[j]]);
                     }
                     res_neg[dofs[i]] += fe[i] - ku_i;
                 }
             }
-            let pinned: Vec<bool> = (0..ndof).map(|k| self.base_fixed[k] || !dof_active[k]).collect();
+            let pinned: Vec<bool> = (0..ndof).map(|k| self.base_fixed[k] || !rel_active[k]).collect();
             let red = Reduction::new(&pinned);
             if red.n_free() > 0 {
-                let rt = red.restrict(&trips);
+                let mut trips = Vec::new();
+                for &e in release_elems {
+                    let dofs = self.elem_dofs(e);
+                    let ke = &elem_data[e].0;
+                    for i in 0..24 {
+                        let ri = red.map[dofs[i]];
+                        if ri == u32::MAX {
+                            continue;
+                        }
+                        for j in 0..24 {
+                            let rj = red.map[dofs[j]];
+                            if rj != u32::MAX {
+                                trips.push((ri, rj, ke[i * 24 + j]));
+                            }
+                        }
+                    }
+                }
                 let rr = red.gather(&res_neg);
-                let solver = DirectSolver::factor(red.n_free(), &rt, true)?;
-                let xr = solver.solve(&rr);
-                let mut du = vec![0.0; ndof];
+                match &mut cache.release_solver {
+                    Some(s) => s.refactor_values(red.n_free(), &trips, true)?,
+                    None => cache.release_solver = Some(DirectSolver::factor(red.n_free(), &trips, true)?),
+                }
+                let xr = cache.release_solver.as_ref().unwrap().solve(&rr);
+                du.fill(0.0);
                 red.scatter(&xr, &mut du);
                 for k in 0..ndof {
                     u_released[k] += du[k];
@@ -896,9 +1021,10 @@ impl Lpbf3dSolver {
     ) -> Result<(Vec<[f64; 3]>, Vec<CompensationStep>), String> {
         let nom = self.mesh.nodes.clone();
         let mut solver = self.clone();
+        let mut cache = LpbfSolverCache::default();
         let mut history = Vec::new();
         for iter in 0..max_iters.max(1) {
-            let res = solver.solve()?;
+            let (res, _) = solver.solve_internal(None, &mut cache)?;
             let mut max_err = 0.0_f64;
             let mut sum_sq = 0.0_f64;
             let n = nom.len();

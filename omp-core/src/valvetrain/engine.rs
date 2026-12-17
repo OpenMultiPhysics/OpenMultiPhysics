@@ -306,6 +306,13 @@ pub struct ValveRt {
     pub chain: Vec<(usize, f64, f64)>,
     pub chain_close: Vec<(usize, f64, f64)>,
     pub gas_force: Option<FnSpec>,
+    /// valve head projected area A_head = (π/4)·d_head² [m²]
+    pub head_area: f64,
+    /// whether coupled cylinder-to-port gas pressure loads the valve head when wired to a gas cylinder
+    pub gas_pressure_load: bool,
+    /// coupled gas pressure force along the opening (+x) direction from the last gas step:
+    /// `F_gas_open = -(p_cyl - p_port) * A_head` [N] (negative when p_cyl > p_port, opposing inward opening)
+    pub gas_pressure_force: f64,
     /// nominal maximum lift [m]
     pub lift_nom: f64,
     /// timing reference of the curves: shaft and cycle length [rad]
@@ -357,6 +364,9 @@ impl ValveRt {
             chain: vec![],
             chain_close: vec![],
             gas_force: None,
+            head_area: 0.0,
+            gas_pressure_load: true,
+            gas_pressure_force: 0.0,
             lift_nom: 0.0,
             ang: None,
             period_deg: 360.0,
@@ -425,6 +435,7 @@ pub enum Ch {
     ValveTip(usize),
     ValveClose(usize),
     ValveSpring(usize),
+    ValveGasLoad(usize),
 }
 
 pub struct Runtime {
@@ -800,11 +811,16 @@ impl Runtime {
             }
             self.nodes[b].f += a.force;
         }
-        // gas force on the valves (function of the opening cam angle)
+        // gas force on the valves: coupled cylinder-to-port pressure load F_open = -(p_cyl - p_port)·A_head
+        // (from the last gas step when wired to a gas cylinder and `gas_pressure_load` is enabled) plus any
+        // user-prescribed `gas_force(cam_angle)` function (+ opens the valve)
         for vi in 0..self.valves.len() {
+            let mut fg = self.valves[vi].gas_pressure_force;
             if let (Some(f), Some(ci)) = (&self.valves[vi].gas_force, self.valves[vi].cam) {
                 let deg = self.cams[ci].phi.to_degrees().rem_euclid(360.0);
-                let fg = f.eval(deg);
+                fg += f.eval(deg);
+            }
+            if fg != 0.0 {
                 let ni = self.valves[vi].node;
                 self.nodes[ni].f += fg;
             }
@@ -952,6 +968,7 @@ impl Runtime {
             }
             Ch::ValveClose(i) => self.valves[i].close_links.iter().map(|l| self.links[*l].f_step).sum(),
             Ch::ValveSpring(i) => self.valves[i].spring_links.iter().map(|l| self.links[*l].force).sum(),
+            Ch::ValveGasLoad(i) => -self.valves[i].gas_pressure_force,
         }
     }
 

@@ -232,7 +232,10 @@ int omp_joint_add(OmpSys* s, int type, int ka, int ia, int kb, int ib, const dou
         case OMP_JOINT_ORTHOGONAL: {
             auto l = chrono_types::make_shared<ChLinkMateOrthogonal>();
             auto R = fr.GetRotMat();
-            l->Initialize(fa, fb, false, fr.GetPos(), fr.GetPos(), R.GetAxisZ(), R.GetAxisX());
+            ChVector3d xb(X(0), X(1), X(2));  // axis of B (absolute); zero = X axis of the joint frame
+            if (xb.Length() < 1e-12)
+                xb = R.GetAxisX();
+            l->Initialize(fa, fb, false, fr.GetPos(), fr.GetPos(), R.GetAxisZ(), xb.GetNormalized());
             link = l;
             break;
         }
@@ -646,8 +649,10 @@ int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3],
         case 0: {
             auto l = chrono_types::make_shared<ChLinkLockGear>();
             l->Initialize(ba, bb, ChFrame<>());
-            l->SetFrameShaft1(ChFrame<>(VNULL, qz));
-            l->SetFrameShaft2(ChFrame<>(VNULL, qzB));
+            // points of the two shafts (absolute) at p[5..11), else the body origins
+            const bool pts = np >= 11;
+            l->SetFrameShaft1(ChFrame<>(pts ? ba->TransformPointParentToLocal(V(p + 5)) : VNULL, qz));
+            l->SetFrameShaft2(ChFrame<>(pts ? bb->TransformPointParentToLocal(V(p + 8)) : VNULL, qzB));
             l->SetTransmissionRatio(P(0, 1) / std::max(P(1, 1), 1e-12));
             l->SetEpicyclic(P(2) > 0.5);
             l->SetEnforcePhase(true);

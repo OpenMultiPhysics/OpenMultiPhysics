@@ -12,9 +12,9 @@
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat" height="20"></a>
   <img alt="Platforms: Linux | macOS | Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat" height="20">
   <a href="BENCHMARKS.md"><img alt="Open V&amp;V Scorecard: 19/19 Meets Criterion" src="https://img.shields.io/badge/Open%20V%26V%20Scorecard-19%2F19%20meets%20criterion-brightgreen?style=flat" height="20"></a>
-  <img alt="Components: 378" src="https://img.shields.io/badge/components-378-teal?style=flat" height="20">
-  <img alt="Examples: 729" src="https://img.shields.io/badge/examples-729%20built--in-orange?style=flat" height="20">
-  <img alt="MCP Tools: 150" src="https://img.shields.io/badge/AI%20%2F%20MCP%20tools-150-purple?style=flat" height="20">
+  <img alt="Components: 379" src="https://img.shields.io/badge/components-379-teal?style=flat" height="20">
+  <img alt="Examples: 733" src="https://img.shields.io/badge/examples-733%20built--in-orange?style=flat" height="20">
+  <img alt="MCP Tools: 151" src="https://img.shields.io/badge/AI%20%2F%20MCP%20tools-151-purple?style=flat" height="20">
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 
 **OpenMultiPhysics** unifies 0D/1D system modeling and 2D/3D continuum physics inside one fast, self-contained Rust desktop application, headless CLI, Python SDK (`pyomp`), web portal, and MCP server. Built to be **multi-platform and hardware-agnostic**, it runs natively on **Linux, macOS (Apple Silicon), and Windows** across **Apple Metal, Vulkan, DirectX 12, and optional CUDA GPUs** alongside multi-core CPUs (Apple Accelerate, Intel oneMKL, pure-Rust `faer` &amp; Rayon) — avoiding OS, cloud, and GPU vendor lock-in while delivering fast local solves across laptops, desktops, and compute nodes.
 
-For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **150 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
+For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **151 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
 
 ---
 
@@ -165,9 +165,9 @@ Modern products — 800 V electric powertrains, liquid-cooled AI compute pods, e
 
 OpenMultiPhysics is built around five core goals:
 
-1. **True Strong &amp; Modular Multiphysics on One Canvas:** Wire **378 components** across **14 physical interface domains** (Mechanics, Shafts, Vehicles, Acoustics, Electrical, Magnetic, Signal, Heat, Gas, Fluid, Refrigerant, Valvetrain, Liquid, Duct) and **0D/1D/2D/3D** fidelities on one visual model map — backed by [Project Chrono](https://projectchrono.org), [Cantera](https://cantera.org), pure-Rust PDE/circuit/magnetics/EOS solvers, and GPU continuum kernels.
+1. **True Strong &amp; Modular Multiphysics on One Canvas:** Wire **379 components** across **14 physical interface domains** (Mechanics, Shafts, Vehicles, Acoustics, Electrical, Magnetic, Signal, Heat, Gas, Fluid, Refrigerant, Valvetrain, Liquid, Duct) and **0D/1D/2D/3D** fidelities on one visual model map — backed by [Project Chrono](https://projectchrono.org), [Cantera](https://cantera.org), pure-Rust PDE/circuit/magnetics/EOS solvers, and GPU continuum kernels.
 2. **Vendor-Neutral GPU Acceleration Everywhere:** Run Lattice Boltzmann CFD (`omp-lbm`), Material Point Method (`omp-mpm`), Vertex Block Descent (`omp-vbd`), sparse Krylov linear algebra (`omp::pde::gpu`), and path-traced rendering natively on **Apple Metal, Vulkan, DirectX 12, and optional CUDA** via CubeCL and `wgpu`.
-3. **Scriptable, Differentiable &amp; Agent-Accessible:** Give engineers and coding agents structured programmatic control through **150 MCP tools**, built-in ACP agent integration, forward-mode AD &amp; discrete adjoints, pure-Rust PINNs/surrogates, topology optimization, and vectorized Python RL (`pyomp.VecEnv`).
+3. **Scriptable, Differentiable &amp; Agent-Accessible:** Give engineers and coding agents structured programmatic control through **151 MCP tools**, built-in ACP agent integration, forward-mode AD &amp; discrete adjoints, pure-Rust PINNs/surrogates, topology optimization, and vectorized Python RL (`pyomp.VecEnv`).
 4. **Clean-Room Open Science &amp; Verifiable Accuracy:** Derive every constitutive law, solver, and correlation from peer-reviewed papers, textbooks, and open standards (documented in [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md)) and verify continuously against closed-form analytical and public benchmark criteria ([`BENCHMARKS.md`](BENCHMARKS.md)).
 5. **Zero Local Gatekeeping (`MIT OR Apache-2.0`):** Keep every physics solver, local CPU core, local GPU, Python binding, FMU export, VTKHDF/OpenUSD pipeline, and MCP server 100% permissive and open source.
 
@@ -179,7 +179,7 @@ Built for practical engineering and automated simulation workflows:
 
 | Pillar | Capabilities in OpenMultiPhysics |
 |---|---|
-| **Built-In Assistant, ACP &amp; MCP Automation** | **150 MCP tools** (`omp-mcp`, including CAD authoring, geometry, materials &amp; post-processing) plus a built-in chat assistant supporting signed-in **ACP coding agents** (Claude Code, Codex, Antigravity) and Anthropic / OpenAI-compatible / local Ollama &amp; LM Studio models — authoring, validating, running, optimizing, and rendering live in the GUI with full undo. |
+| **Built-In Assistant, ACP &amp; MCP Automation** | **151 MCP tools** (`omp-mcp`, including CAD authoring, geometry, materials &amp; post-processing) plus a built-in chat assistant supporting signed-in **ACP coding agents** (Claude Code, Codex, Antigravity) and Anthropic / OpenAI-compatible / local Ollama &amp; LM Studio models — authoring, validating, running, optimizing, and rendering live in the GUI with full undo. |
 | **Cross-Vendor GPU Physics** | Three pure-Rust CubeCL (`wgpu` Metal/Vulkan/DX12 + CUDA) GPU engines: **`omp-lbm`** (D2Q9/D3Q19/D3Q27, FP16S/FP32, LES, VOF free surface, Airy/JONSWAP waves, particles, MHD, weighted multi-GPU), **`omp-mpm`** (explicit/implicit MLS-MPM/APIC sand, snow, soft solids), and **`omp-vbd`** (graph-colored cloth, Neo-Hookean solids, cables, self-collision) — plus `wgpu` GPU CSR SpMV/CG/BiCGStab. |
 | **Differentiable Physics, TopOpt &amp; PINNs** | Forward AD (`Dual64`/`DualC64`) and **exact discrete adjoints** across structural, thermal, Darcy–Brinkman fluid/CHT, nonlinear magnetics, Wirtinger RF/acoustics, and PCB PDN `Z(f)`. **4-mode Topology Optimization** (MMC/MMV, Level-Set, SIMP/RAMP + Langelaar AM overhang + MMA/GCMMA, graded TPMS Gyroid/Schwarz-P lattices, CAD geometry extraction &amp; map workflow driver). Pure-Rust **`MlpPinn`**, ARD Matérn-5/2 GP, PCE, Co-Kriging, `Mop` surrogate tournament, ONNX NPU export, Bayesian optimization, CMA-ES, NSGA-II, FORM/SORM/Subset reliability, and POD/DMD/OpInf ROMs. |
 | **Embodied AI, Robotics, PLC &amp; Digital Twins** | Clean-room **Featherstone 6D dynamics** (RNEA/CRBA/ABA) + analytical derivatives, LM &amp; differential IK, Khatib operational-space force/motion control, iLQR &amp; Hermite–Simpson direct collocation, **IEC 61131-3 PLC** virtual commissioning (ST/LD/SFC + live PLC view), AMR LiDAR localization &amp; vision inspection, URDF &amp; **MuJoCo MJCF** import, **`ctl_onnx`** neural policy blocks, Rayon-parallel **`pyomp.VecEnv`** (1–256 envs, zero-copy **DLPack** camera/LiDAR tensors), **60 Hz interactive real-time mode**, and **`omp-stream`** (WebSocket / MQTT / Zenoh + online EnKF/LETKF/UKF data assimilation). |
@@ -190,7 +190,7 @@ Built for practical engineering and automated simulation workflows:
 
 ## Application Areas
 
-OpenMultiPhysics ships with **729 ready-to-run examples** (**36 full-system**, 172 advanced, 385 intermediate, 136 simple) across **48 engineering topics**:
+OpenMultiPhysics ships with **733 ready-to-run examples** (**36 full-system**, 176 advanced, 385 intermediate, 136 simple) across **48 engineering topics**:
 
 | Industry &amp; Application Area | Coupled Physics &amp; Capabilities | Built-In Examples |
 |---|---|---|
@@ -425,7 +425,7 @@ cargo run --release -p wbm --bin wbm                                     # Stand
 
 * **Development vs. Distribution profiles:** `--release` is tuned for fast incremental local iteration (`opt-level = 1` for workspace crates, `opt-level = 3` for dependencies and `wbm`/`omp-cad`). For maximum runtime speed, benchmarks, or portable archives, build with `--profile dist` (`opt-level = 3`, thin LTO, output in `target/dist`) and assemble self-contained packages with `scripts/package.sh`.
 * **GPU self-tests:** `omp-lbm --selftest`, `omp-mpm --selftest`, and `omp-vbd --selftest` validate kernels across all detected compute devices.
-* **Per-module integration tests** (`omp/tests/<module>/main.rs` — 42 domain modules, 1,215 test files):
+* **Per-module integration tests** (`omp/tests/<module>/main.rs` — 36 domain modules, 1,373 test files, including `cross_solver` with 69 files / 177 third-party solver comparison tests):
   ```bash
   cargo test --release -p omp --test thermal                               # One physics module
   cargo test --release -p omp --test mechanics -- frequency_response_sdof  # Single test

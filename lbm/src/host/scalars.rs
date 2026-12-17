@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::flags::{CELL_EQUIL, CELL_SOLID, MASK_BOUNDARY, is_fluid_or_moving};
-use crate::host::engine::{FACE_NAMES, FaceConfig, FaceType};
+use crate::host::engine::{FACE_NAMES, FaceConfig};
 use crate::host::objects::{LbmObject, coords};
 use crate::host::probes::nearest_cell;
 use crate::host::thermal::find_object_shell_cells;
@@ -395,7 +395,7 @@ impl ScalarsState {
 
         for (f_idx, face) in faces.iter().enumerate() {
             let axis = f_idx / 2;
-            if (nz == 1 && axis == 2) || face.kind != FaceType::Farfield {
+            if (nz == 1 && axis == 2) || !face.kind.is_equil() {
                 continue;
             }
             let yf = self.face_composition(f_idx);

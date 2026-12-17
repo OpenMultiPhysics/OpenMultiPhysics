@@ -623,6 +623,7 @@ pub fn thermal_collide_and_stream_kernel(
     inz: u32,
     #[comptime] lattice: u32,
     #[comptime] parity: bool,
+    #[comptime] has_frozen: bool,
     #[comptime] use_omega_t_buf: bool,
     #[comptime] les_dmp: bool,
 ) {
@@ -680,19 +681,21 @@ pub fn thermal_collide_and_stream_kernel(
             let slot = comptime!(esoteric_slot(i, parity));
             let mut gi_val = gi[src_cell + slot * n_cells];
 
-            if comptime!(i > 0) {
-                if bo == comptime!(CELL_MOVING) {
-                    let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
-                    if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
-                        // Thermal moving-wall bounce-back in excess-temperature form (Ladd 1994): 2 * w_T / c_{s,T}^2 = 1.0 exact.
-                        let cx = comptime!(thermal_cx(lattice, i) as f32);
-                        let cy = comptime!(thermal_cy(lattice, i) as f32);
-                        let cz = comptime!(thermal_cz(lattice, i) as f32);
-                        let uwx = u[nb_opp];
-                        let uwy = u[n_cells + nb_opp];
-                        let uwz = u[2usize * n_cells + nb_opp];
-                        let tw_m1 = t_frozen[n] - 1.0_f32;
-                        gi_val += tw_m1 * (cx * uwx + cy * uwy + cz * uwz);
+            if comptime!(has_frozen) {
+                if comptime!(i > 0) {
+                    if bo == comptime!(CELL_MOVING) {
+                        let nb_opp = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
+                        if (flags[nb_opp] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+                            // Thermal moving-wall bounce-back in excess-temperature form (Ladd 1994): 2 * w_T / c_{s,T}^2 = 1.0 exact.
+                            let cx = comptime!(thermal_cx(lattice, i) as f32);
+                            let cy = comptime!(thermal_cy(lattice, i) as f32);
+                            let cz = comptime!(thermal_cz(lattice, i) as f32);
+                            let uwx = u[nb_opp];
+                            let uwy = u[n_cells + nb_opp];
+                            let uwz = u[2usize * n_cells + nb_opp];
+                            let tw_m1 = t_frozen[n] - 1.0_f32;
+                            gi_val += tw_m1 * (cx * uwx + cy * uwy + cz * uwz);
+                        }
                     }
                 }
             }
@@ -874,6 +877,7 @@ pub fn collide_and_stream_thermal_kernel<F: Float>(
     #[comptime] non_newtonian: bool,
     #[comptime] has_porous: bool,
     #[comptime] has_mhd: bool,
+    #[comptime] has_f_field: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1013,9 +1017,14 @@ pub fn collide_and_stream_thermal_kernel<F: Float>(
         }
 
         let rho = 1.0_f32 + sum_f;
-        let fx0 = f_field[n] - fx_vol * beta * tm1;
-        let fy0 = f_field[n_cells + n] - fy_vol * beta * tm1;
-        let fz0 = f_field[2usize * n_cells + n] - fz_vol * beta * tm1;
+        let mut fx0 = -fx_vol * beta * tm1;
+        let mut fy0 = -fy_vol * beta * tm1;
+        let mut fz0 = -fz_vol * beta * tm1;
+        if comptime!(has_f_field) {
+            fx0 += f_field[n];
+            fy0 += f_field[n_cells + n];
+            fz0 += f_field[2usize * n_cells + n];
+        }
         let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
             solve_porous_mhd_guo(
                 flag,
@@ -1388,10 +1397,13 @@ pub fn launch_thermal_collide_and_stream_opts_sub(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
-    let frozen_handle = t_frozen.unwrap_or(t_buf);
-    let (omega_t_handle, use_omega_t_buf) = match omega_t_buf {
-        Some(h) => (h, true),
-        None => (t_buf, false),
+    let (frozen_handle, frozen_len, has_frozen) = match t_frozen {
+        Some(h) => (h, n_cells, true),
+        None => (t_buf, 1usize, false),
+    };
+    let (omega_t_handle, omega_t_len, use_omega_t_buf) = match omega_t_buf {
+        Some(h) => (h, n_cells, true),
+        None => (t_buf, 1usize, false),
     };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
@@ -1402,9 +1414,9 @@ pub fn launch_thermal_collide_and_stream_opts_sub(
             BufferArg::from_raw_parts(gi.clone(), q * n_cells),
             BufferArg::from_raw_parts(flags.clone(), n_cells),
             BufferArg::from_raw_parts(t_buf.clone(), n_cells),
-            BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
+            BufferArg::from_raw_parts(frozen_handle.clone(), frozen_len),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-            BufferArg::from_raw_parts(omega_t_handle.clone(), n_cells),
+            BufferArg::from_raw_parts(omega_t_handle.clone(), omega_t_len),
             cfg.omega_t(),
             cfg.nx,
             cfg.ny,
@@ -1417,6 +1429,7 @@ pub fn launch_thermal_collide_and_stream_opts_sub(
             ibox.inz,
             lattice,
             parity,
+            has_frozen,
             use_omega_t_buf,
             les_dmp,
         );
@@ -1577,7 +1590,7 @@ pub fn launch_thermal_update_t(
 /// Carreau–Yasuda rheology and porous/fan blockage.
 /// Fused coupled hydro + thermal stream-collide step with optional Carreau–Yasuda rheology,
 /// porous/fan blockage, and MHD Lorentz forcing inside interior sub-box `ibox`.
-pub fn launch_collide_and_stream_thermal_mhd_sub(
+pub fn launch_collide_and_stream_thermal_mhd_opt_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     tcfg: ThermalLaunchCfg,
@@ -1589,7 +1602,7 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
     t_buf: &Handle,
     t_frozen: Option<&Handle>,
     u: &Handle,
-    f_field: &Handle,
+    f_field: Option<&Handle>,
     beta: f32,
     rheo: RheologyCfg,
     porous: Option<(&Handle, usize)>,
@@ -1615,8 +1628,14 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
     let lattice = cfg.lattice_code();
     let tlattice = tcfg.lattice_code();
     let parity = (t & 1) != 0;
-    let frozen_handle = t_frozen.unwrap_or(t_buf);
-    let has_frozen = true;
+    let (frozen_handle, frozen_len, has_frozen) = match t_frozen {
+        Some(h) => (h, n_cells, true),
+        None => (t_buf, 1usize, false),
+    };
+    let (f_handle, f_len, has_f_field) = match f_field {
+        Some(h) => (h, 3 * n_cells, true),
+        None => (rho_equil, 1usize, false),
+    };
     let (porous_handle, porous_len, has_porous) = match porous {
         Some((h, len)) if len > 0 => (h, len, true),
         _ => (rho_equil, 1usize, false),
@@ -1634,9 +1653,9 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(t_buf.clone(), n_cells),
-                BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(frozen_handle.clone(), frozen_len),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1674,6 +1693,7 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
                 rheo.enabled,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         } else {
             collide_and_stream_thermal_kernel::launch_unchecked::<f32>(
@@ -1685,9 +1705,9 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(t_buf.clone(), n_cells),
-                BufferArg::from_raw_parts(frozen_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(frozen_handle.clone(), frozen_len),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1725,9 +1745,90 @@ pub fn launch_collide_and_stream_thermal_mhd_sub(
                 rheo.enabled,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         }
     }
+}
+
+/// Full-grid version of [`launch_collide_and_stream_thermal_mhd_opt_sub`].
+pub fn launch_collide_and_stream_thermal_mhd_opt(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: Option<&Handle>,
+    beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+) {
+    launch_collide_and_stream_thermal_mhd_opt_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        f_field,
+        beta,
+        rheo,
+        porous,
+        mhd,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+pub fn launch_collide_and_stream_thermal_mhd_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    tcfg: ThermalLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    gi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    t_buf: &Handle,
+    t_frozen: Option<&Handle>,
+    u: &Handle,
+    f_field: &Handle,
+    beta: f32,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+    ibox: InteriorBox,
+) {
+    launch_collide_and_stream_thermal_mhd_opt_sub(
+        client,
+        cfg,
+        tcfg,
+        t,
+        fi,
+        gi,
+        flags,
+        rho_equil,
+        t_buf,
+        t_frozen,
+        u,
+        Some(f_field),
+        beta,
+        rheo,
+        porous,
+        mhd,
+        ibox,
+    );
 }
 
 /// Full-grid version of [`launch_collide_and_stream_thermal_mhd_sub`].

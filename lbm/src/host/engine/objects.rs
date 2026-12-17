@@ -1,13 +1,14 @@
 //! Voxelized solid object placement, motion (`move_object`), force accumulators, and face application.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
-    OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK, is_fluid_or_moving,
+    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, EQUIL_EXTRA_MASK, EQUIL_FACE_SHIFT, EQUIL_PRESS_OUTLET,
+    EQUIL_VEL_INLET, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID,
+    OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK, is_fluid_or_moving,
 };
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::{
@@ -32,6 +33,27 @@ use super::state_io::{
     strip_stolen_cells,
 };
 use super::{FaceCellBackup, FaceType, LbmEngine, MovAccumulator, RestAccumulator, ff_backup_u};
+
+#[inline]
+fn bitset_test(bits: &[u64], idx: usize) -> bool {
+    (bits[idx >> 6] & (1_u64 << (idx & 63))) != 0
+}
+
+#[inline]
+fn bitset_set(bits: &mut [u64], idx: usize) -> bool {
+    let mask = 1_u64 << (idx & 63);
+    let w = &mut bits[idx >> 6];
+    let was_unset = (*w & mask) == 0;
+    *w |= mask;
+    was_unset
+}
+
+#[inline]
+fn bitset_clear_cells(bits: &mut [u64], cells: &[u32]) {
+    for &n in cells {
+        bits[(n as usize) >> 6] = 0;
+    }
+}
 
 impl LbmEngine {
     pub(super) fn evaluate_all_objects_instant(&mut self) -> Result<(), String> {
@@ -268,9 +290,79 @@ impl LbmEngine {
         Ok(())
     }
 
+    pub(super) fn evaluate_wall_instant(&mut self) -> Result<(), String> {
+        if !self.wall_force {
+            return Ok(());
+        }
+        if let Some(ref multi) = self.multi {
+            let wall_cells: Vec<u32> = self
+                .host_owner
+                .iter()
+                .enumerate()
+                .filter_map(|(n, &own)| (own == OWNER_WALL_FACE).then_some(n as u32))
+                .collect();
+            let _ = wall_cells;
+            let _ = multi;
+            return Ok(());
+        }
+        let wall_cells: Vec<u32> = self
+            .host_owner
+            .iter()
+            .enumerate()
+            .filter_map(|(n, &own)| (own == OWNER_WALL_FACE).then_some(n as u32))
+            .collect();
+        if wall_cells.is_empty() {
+            self.wall_n_f += 1;
+            return Ok(());
+        }
+        let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
+        let client = &self.client;
+        let d_cells = HostStaging::upload_slice(client, &wall_cells);
+        let zeros = vec![0.0_f32; wall_cells.len()];
+        let d_fx = HostStaging::upload_slice(client, &zeros);
+        let d_fy = HostStaging::upload_slice(client, &zeros);
+        let d_fz = HostStaging::upload_slice(client, &zeros);
+        let cfg = self.cfg;
+        let t_now = self.t_flow;
+        let fs_phi = gpu.fs.as_ref().map(|f| &f.phi);
+        run_kernel("launch_force_cells(wall)", || {
+            launch_force_cells_ext(
+                client,
+                cfg,
+                t_now,
+                &gpu.fi,
+                &gpu.flags,
+                &gpu.u,
+                fs_phi,
+                &d_cells,
+                wall_cells.len() as u32,
+                &d_fx,
+                &d_fy,
+                &d_fz,
+                false,
+            );
+        })?;
+        let raw_f = HostStaging::read_many_sync(client, vec![d_fx, d_fy, d_fz])?;
+        let fx = f32::from_bytes(&raw_f[0]);
+        let fy = f32::from_bytes(&raw_f[1]);
+        let fz = f32::from_bytes(&raw_f[2]);
+        let c_ref = [
+            0.5 * cfg.nx as f32,
+            0.5 * cfg.ny as f32,
+            if cfg.nz == 1 { 0.5 } else { 0.5 * cfg.nz as f32 },
+        ];
+        let (sum_f, sum_t) = fold_force_cells_range(&self.faces, cfg.nx, cfg.ny, cfg.nz, &wall_cells, fx, fy, fz, c_ref);
+        for a in 0..3 {
+            self.wall_s_f[a] += sum_f[a];
+            self.wall_s_t[a] += sum_t[a];
+        }
+        self.wall_n_f += 1;
+        Ok(())
+    }
+
     pub(super) fn rebuild_rest_accumulator(&mut self) -> Result<(), String> {
         if let Some(ref mut multi) = self.multi {
-            multi.rebuild_rest_accumulator(&self.clients, &self.objects);
+            multi.rebuild_rest_accumulator(&self.clients, &self.objects, self.wall_force, &self.host_owner);
             self.rest_dirty = false;
             return Ok(());
         }
@@ -289,6 +381,24 @@ impl LbmEngine {
                 ranges_host.push(len as u32);
                 centers_host.extend_from_slice(&c_ref);
             }
+        }
+        if self.wall_force {
+            let start = flat_cells.len();
+            for (n, &own) in self.host_owner.iter().enumerate() {
+                if own == OWNER_WALL_FACE {
+                    flat_cells.push(n as u32);
+                }
+            }
+            let len = flat_cells.len() - start;
+            let c_ref = [
+                0.5 * self.cfg.nx as f32,
+                0.5 * self.cfg.ny as f32,
+                if self.cfg.nz == 1 { 0.5 } else { 0.5 * self.cfg.nz as f32 },
+            ];
+            entries.push((OWNER_WALL_FACE, start, len));
+            ranges_host.push(start as u32);
+            ranges_host.push(len as u32);
+            centers_host.extend_from_slice(&c_ref);
         }
 
         let total_cells = flat_cells.len() as u32;
@@ -362,7 +472,9 @@ impl LbmEngine {
         }
         if acc.total_cells == 0 || raw.is_none() {
             for &(id, _, _) in &acc.entries {
-                if let Some(obj) = self.objects.get_mut(&id) {
+                if id == OWNER_WALL_FACE {
+                    self.wall_n_f += rest_steps;
+                } else if let Some(obj) = self.objects.get_mut(&id) {
                     obj.n_f += rest_steps;
                 }
             }
@@ -371,7 +483,13 @@ impl LbmEngine {
         let reduced = f32::from_bytes(raw.unwrap());
         for (idx, &(id, _, _)) in acc.entries.iter().enumerate() {
             let b = idx * 6;
-            if let Some(obj_mut) = self.objects.get_mut(&id) {
+            if id == OWNER_WALL_FACE {
+                for a in 0..3 {
+                    self.wall_s_f[a] += reduced[b + a] as f64;
+                    self.wall_s_t[a] += reduced[b + 3 + a] as f64;
+                }
+                self.wall_n_f += rest_steps;
+            } else if let Some(obj_mut) = self.objects.get_mut(&id) {
                 for a in 0..3 {
                     obj_mut.s_f[a] += reduced[b + a] as f64;
                     obj_mut.s_t[a] += reduced[b + 3 + a] as f64;
@@ -383,7 +501,15 @@ impl LbmEngine {
 
     pub(super) fn fold_rest_accumulator(&mut self, rest_steps: u64) -> Result<(), String> {
         if let Some(ref multi) = self.multi {
-            return multi.fold_rest_accumulator(&self.clients, &self.faces, &mut self.objects, rest_steps);
+            let (wf, wt) = multi.fold_rest_accumulator(&self.clients, &self.faces, &mut self.objects, rest_steps)?;
+            if self.wall_force {
+                for a in 0..3 {
+                    self.wall_s_f[a] += wf[a];
+                    self.wall_s_t[a] += wt[a];
+                }
+                self.wall_n_f += rest_steps;
+            }
+            return Ok(());
         }
         let out_h = self.enqueue_rest_reduce()?;
         if let Some(h) = out_h {
@@ -679,16 +805,28 @@ impl LbmEngine {
             nmin,
             nmax,
         )?;
-        let now_mine: HashSet<u32> =
-            raw_inside.into_iter().filter(|&n| self.host_owner[n as usize] != OWNER_WALL_FACE).collect();
+        let n_cells = self.n_cells();
+        let bit_words = n_cells.div_ceil(64).max(1);
+        if self.move_seen_bits.len() != bit_words {
+            self.move_seen_bits.resize(bit_words, 0);
+        }
+        if self.move_now_bits.len() != bit_words {
+            self.move_now_bits.resize(bit_words, 0);
+        }
+        if self.move_cell_to_k.len() != n_cells {
+            self.move_cell_to_k.resize(n_cells, u32::MAX);
+        }
 
         let mut cl = image_box_cells(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, omin, omax, 3);
-        let mut seen: HashSet<u32> = cl.iter().copied().collect();
+        for &n in &cl {
+            bitset_set(&mut self.move_seen_bits, n as usize);
+        }
         for n in image_box_cells(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, nmin, nmax, 3) {
-            if seen.insert(n) {
+            if bitset_set(&mut self.move_seen_bits, n as usize) {
                 cl.push(n);
             }
         }
+        bitset_clear_cells(&mut self.move_seen_bits, &cl);
         if cl.is_empty() {
             if self.thermal {
                 self.release_shell(id, true)?;
@@ -697,7 +835,6 @@ impl LbmEngine {
         }
 
         let nb = cl.len();
-        let n_cells = self.n_cells();
         let use_bbox_io = self.multi.is_none() && should_use_bbox_gather_scatter(nb, n_cells);
 
         // Free-surface kernels convert cells on the device every step; the host copy used below to
@@ -706,27 +843,37 @@ impl LbmEngine {
         if self.fs && self.started {
             if use_bbox_io {
                 let mut cl_halo = image_box_cells(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, omin, omax, 4);
-                let mut seen_h: HashSet<u32> = cl_halo.iter().copied().collect();
+                for &n in &cl_halo {
+                    bitset_set(&mut self.move_seen_bits, n as usize);
+                }
                 for n in image_box_cells(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, nmin, nmax, 4) {
-                    if seen_h.insert(n) {
+                    if bitset_set(&mut self.move_seen_bits, n as usize) {
                         cl_halo.push(n);
                     }
                 }
+                bitset_clear_cells(&mut self.move_seen_bits, &cl_halo);
                 let nh = cl_halo.len();
                 if should_use_bbox_gather_scatter(nh, n_cells) {
                     let (h_cells, h_flags, gpu_flags) = {
                         let client = &self.client;
                         let gpu = self.gpu.as_mut().ok_or("move: missing GPU buffers")?;
-                        if gpu.move_fs_cap == nh && gpu.move_fs_cells.is_some() && gpu.move_fs_flags.is_some() {
+                        let reuse_fs = gpu.move_fs_cap >= nh
+                            && gpu.move_fs_cap <= nh.saturating_add(nh / 4).saturating_add(256)
+                            && gpu.move_fs_cells.is_some()
+                            && gpu.move_fs_flags.is_some();
+                        if reuse_fs {
                             HostStaging::write_bytes(
                                 client,
                                 gpu.move_fs_cells.as_ref().unwrap(),
                                 bytemuck::cast_slice(&cl_halo),
                             );
                         } else {
-                            gpu.move_fs_cells = Some(HostStaging::upload_slice(client, &cl_halo));
-                            gpu.move_fs_flags = Some(client.empty(nh * std::mem::size_of::<u32>()));
-                            gpu.move_fs_cap = nh;
+                            let cap = nh.saturating_add(nh / 8).saturating_add(64);
+                            let h_c = client.empty(cap * std::mem::size_of::<u32>());
+                            HostStaging::write_bytes(client, &h_c, bytemuck::cast_slice(&cl_halo));
+                            gpu.move_fs_cells = Some(h_c);
+                            gpu.move_fs_flags = Some(client.empty(cap * std::mem::size_of::<u32>()));
+                            gpu.move_fs_cap = cap;
                         }
                         (
                             gpu.move_fs_cells.as_ref().unwrap().clone(),
@@ -738,7 +885,8 @@ impl LbmEngine {
                     run_kernel("launch_gather_u32(fs_halo)", || {
                         launch_gather_u32(client, n_cells, &gpu_flags, &h_cells, &h_flags, nh as u32);
                     })?;
-                    let gathered: Vec<u32> = HostStaging::read_typed(client, h_flags)?;
+                    let gathered_raw = HostStaging::read_sync(client, h_flags)?;
+                    let gathered = &u32::from_bytes(&gathered_raw)[..nh];
                     for (&n, &f) in cl_halo.iter().zip(gathered.iter()) {
                         self.host_flags[n as usize] = f;
                     }
@@ -753,11 +901,20 @@ impl LbmEngine {
             self.release_shell(id, true)?;
         }
 
-        let mut kmap: HashMap<u32, usize> = HashMap::with_capacity(nb);
+        let mut now_bits = std::mem::take(&mut self.move_now_bits);
+        let mut cell_to_k = std::mem::take(&mut self.move_cell_to_k);
+        let mut now_mine_cells = Vec::with_capacity(raw_inside.len());
+        for n in raw_inside {
+            let nu = n as usize;
+            if self.host_owner[nu] != OWNER_WALL_FACE && bitset_set(&mut now_bits, nu) {
+                now_mine_cells.push(n);
+            }
+        }
         for (k, &n) in cl.iter().enumerate() {
-            kmap.insert(n, k);
+            cell_to_k[n as usize] = k as u32;
         }
 
+        let move_res = (|| -> Result<(), String> {
         let cfg = self.cfg;
         let tcfg = self.thermal_cfg();
         let thermal = self.thermal;
@@ -790,29 +947,34 @@ impl LbmEngine {
             let (d_cl, d_pool, d_tpool, d_u_cl, d_u32, d_f32_a, d_f32_b) = {
                 let client = &self.client;
                 let gpu = self.gpu.as_mut().ok_or("move: missing GPU buffers")?;
-                if gpu.move_cap == nb
+                let reuse_move = gpu.move_cap >= nb
+                    && gpu.move_cap <= nb.saturating_add(nb / 4).saturating_add(256)
                     && gpu.move_cells.is_some()
                     && gpu.move_pool.is_some()
                     && gpu.move_u_cl.is_some()
-                    && gpu.move_u32.is_some()
-                {
+                    && gpu.move_u32.is_some();
+                if reuse_move {
                     HostStaging::write_bytes(client, gpu.move_cells.as_ref().unwrap(), bytemuck::cast_slice(&cl));
                 } else {
-                    gpu.move_cells = Some(HostStaging::upload_slice(client, &cl));
-                    gpu.move_pool = Some(client.empty(4 * nb * std::mem::size_of::<f32>()));
+                    let cap = nb.saturating_add(nb / 8).saturating_add(64);
+                    let h_cells = client.empty(cap * std::mem::size_of::<u32>());
+                    HostStaging::write_bytes(client, &h_cells, bytemuck::cast_slice(&cl));
+                    gpu.move_cells = Some(h_cells);
+                    gpu.move_pool = Some(client.empty(4 * cap * std::mem::size_of::<f32>()));
                     gpu.move_tpool = None;
-                    gpu.move_u_cl = Some(client.empty(3 * nb * std::mem::size_of::<f32>()));
-                    gpu.move_u32 = Some(client.empty(nb * std::mem::size_of::<u32>()));
+                    gpu.move_u_cl = Some(client.empty(3 * cap * std::mem::size_of::<f32>()));
+                    gpu.move_u32 = Some(client.empty(cap * std::mem::size_of::<u32>()));
                     gpu.move_f32_a = None;
                     gpu.move_f32_b = None;
-                    gpu.move_cap = nb;
+                    gpu.move_cap = cap;
                 }
+                let cap = gpu.move_cap;
                 if thermal && gpu.move_tpool.is_none() {
-                    gpu.move_tpool = Some(client.empty(nb * std::mem::size_of::<f32>()));
+                    gpu.move_tpool = Some(client.empty(cap * std::mem::size_of::<f32>()));
                 }
                 if fs_on && (gpu.move_f32_a.is_none() || gpu.move_f32_b.is_none()) {
-                    gpu.move_f32_a = Some(client.empty(nb * std::mem::size_of::<f32>()));
-                    gpu.move_f32_b = Some(client.empty(nb * std::mem::size_of::<f32>()));
+                    gpu.move_f32_a = Some(client.empty(cap * std::mem::size_of::<f32>()));
+                    gpu.move_f32_b = Some(client.empty(cap * std::mem::size_of::<f32>()));
                 }
                 (
                     gpu.move_cells.as_ref().unwrap().clone(),
@@ -869,11 +1031,11 @@ impl LbmEngine {
                 None
             };
             let raw = HostStaging::read_many_sync(client, handles)?;
-            let pb = f32::from_bytes(&raw[0]).to_vec();
-            let tb = tpool_idx.map(|i| f32::from_bytes(&raw[i]).to_vec()).unwrap_or_default();
-            let u_cl = f32::from_bytes(&raw[u_idx]).to_vec();
+            let pb = f32::from_bytes(&raw[0])[..4 * nb].to_vec();
+            let tb = tpool_idx.map(|i| f32::from_bytes(&raw[i])[..nb].to_vec()).unwrap_or_default();
+            let u_cl = f32::from_bytes(&raw[u_idx])[..3 * nb].to_vec();
             let (phi_cl, mass_cl) = if let Some(i) = fs_idx {
-                (f32::from_bytes(&raw[i]).to_vec(), f32::from_bytes(&raw[i + 1]).to_vec())
+                (f32::from_bytes(&raw[i])[..nb].to_vec(), f32::from_bytes(&raw[i + 1])[..nb].to_vec())
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -900,16 +1062,31 @@ impl LbmEngine {
             } else {
                 None
             };
-            HostStaging::sync(client)?;
-            let pb: Vec<f32> = HostStaging::read_typed(client, d_pool.clone())?;
-            let tb =
-                d_tpool.as_ref().map(|h| HostStaging::read_typed(client, h.clone())).transpose()?.unwrap_or_default();
-            let u_buf: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
-            let (phi_cl, mass_cl) = if fs_on {
+            // Single batched readback for all before-move full-grid/pool handles.
+            let mut handles = Vec::with_capacity(5);
+            handles.push(d_pool.clone());
+            let tpool_idx = d_tpool.as_ref().map(|h| {
+                handles.push(h.clone());
+                handles.len() - 1
+            });
+            let u_idx = handles.len();
+            handles.push(gpu.u.clone());
+            let fs_idx = if fs_on {
                 let fs_g = gpu.fs.as_ref().ok_or("move: missing FS GPU buffers")?;
-                let raw = HostStaging::read_many_sync(client, vec![fs_g.phi.clone(), fs_g.mass.clone()])?;
-                phi_g_full = f32::from_bytes(&raw[0]).to_vec();
-                mass_g_full = f32::from_bytes(&raw[1]).to_vec();
+                let idx = handles.len();
+                handles.push(fs_g.phi.clone());
+                handles.push(fs_g.mass.clone());
+                Some(idx)
+            } else {
+                None
+            };
+            let raw = HostStaging::read_many_sync(client, handles)?;
+            let pb = f32::from_bytes(&raw[0]).to_vec();
+            let tb = tpool_idx.map(|i| f32::from_bytes(&raw[i]).to_vec()).unwrap_or_default();
+            let u_buf = f32::from_bytes(&raw[u_idx]).to_vec();
+            let (phi_cl, mass_cl) = if let Some(i) = fs_idx {
+                phi_g_full = f32::from_bytes(&raw[i]).to_vec();
+                mass_g_full = f32::from_bytes(&raw[i + 1]).to_vec();
                 let pc: Vec<f32> = cl.iter().map(|&n| phi_g_full[n as usize]).collect();
                 let mc: Vec<f32> = cl.iter().map(|&n| mass_g_full[n as usize]).collect();
                 (pc, mc)
@@ -922,7 +1099,7 @@ impl LbmEngine {
 
         let fb: Vec<u32> = cl.iter().map(|&n| self.host_flags[n as usize]).collect();
         let owner_before: Vec<u16> = cl.iter().map(|&n| self.host_owner[n as usize]).collect();
-        let mut fs_changed_k: HashSet<usize> = HashSet::new();
+        let mut fs_changed = if fs_on { vec![false; nb] } else { Vec::new() };
         let mut liq_mass_delta = 0.0_f64;
         let mut rho_cl: Vec<f32> = (0..nb).map(|k| pb[4 * k].clamp(0.5, 2.0)).collect();
         let phi_before_cl: Vec<f32> = if fs_on { phi_cl.clone() } else { Vec::new() };
@@ -959,7 +1136,10 @@ impl LbmEngine {
                         let phase = fx & FS_MASK;
                         if is_fluid_or_moving(fx)
                             && (phase == FS_FLUID
-                                || (phase == FS_INTERFACE && kmap.get(&x).is_some_and(|&kx| phi_cl[kx] > 0.0)))
+                                || (phase == FS_INTERFACE && {
+                                    let kx = cell_to_k[x as usize];
+                                    kx != u32::MAX && phi_cl[kx as usize] > 0.0
+                                }))
                         {
                             let cu =
                                 v[0] as f64 * uw[0] as f64 + v[1] as f64 * uw[1] as f64 + v[2] as f64 * uw[2] as f64;
@@ -1002,7 +1182,7 @@ impl LbmEngine {
             let n = cl[k];
             let nu = n as usize;
             let was = owner_before[k] == id;
-            let now = now_mine.contains(&n);
+            let now = bitset_test(&now_bits, nu);
             let u_old = if multi_snap.is_some() || use_bbox_io {
                 [u_cl[3 * k], u_cl[3 * k + 1], u_cl[3 * k + 2]]
             } else {
@@ -1025,7 +1205,7 @@ impl LbmEngine {
                     }
                     phi_cl[k] = 0.0;
                     mass_cl[k] = 0.0;
-                    fs_changed_k.insert(k);
+                    fs_changed[k] = true;
                 }
                 let prev_owner = self.host_owner[nu];
                 if prev_owner <= OWNER_MAX_OBJECT_ID && prev_owner != id {
@@ -1068,7 +1248,7 @@ impl LbmEngine {
                             cfg.ny,
                             cfg.nz,
                             n,
-                            &kmap,
+                            &cell_to_k,
                             &fb,
                             &owner_before,
                             id,
@@ -1085,7 +1265,7 @@ impl LbmEngine {
                                     cfg.ny,
                                     cfg.nz,
                                     n,
-                                    &kmap,
+                                    &cell_to_k,
                                     &fb,
                                     &owner_before,
                                     id,
@@ -1127,7 +1307,9 @@ impl LbmEngine {
                                 cy as i64 + oy,
                                 cz as i64 + oz,
                             ) {
-                                if let Some(&kk) = kmap.get(&nb_cell) {
+                                let kk_u32 = cell_to_k[nb_cell as usize];
+                                if kk_u32 != u32::MAX {
+                                    let kk = kk_u32 as usize;
                                     if is_fluid_or_moving(fb[kk]) && owner_before[kk] != id {
                                         let nb_fs = fb[kk] & FS_MASK;
                                         if nb_fs == FS_GAS {
@@ -1147,7 +1329,7 @@ impl LbmEngine {
                             phi_cl[k] = 0.0;
                             mass_cl[k] = 0.0;
                             rho_cl[k] = 1.0;
-                            fs_changed_k.insert(k);
+                            fs_changed[k] = true;
                             u_upd_cells.push(n);
                             u_upd_xyz.extend_from_slice(&[0.0; 3]);
                             restored_rho.push((nu, 1.0));
@@ -1168,7 +1350,7 @@ impl LbmEngine {
                                 mass_cl[k] = m_u;
                                 liq_mass_delta -= m_u as f64;
                             }
-                            fs_changed_k.insert(k);
+                            fs_changed[k] = true;
                             refill_cells.push(n);
                             refill_rhos.push(r_mean);
                             refill_u_old.extend_from_slice(&u_old);
@@ -1184,7 +1366,7 @@ impl LbmEngine {
                             cfg.ny,
                             cfg.nz,
                             n,
-                            &kmap,
+                            &cell_to_k,
                             &fb,
                             &owner_before,
                             id,
@@ -1201,7 +1383,7 @@ impl LbmEngine {
                                     cfg.ny,
                                     cfg.nz,
                                     n,
-                                    &kmap,
+                                    &cell_to_k,
                                     &fb,
                                     &owner_before,
                                     id,
@@ -1271,7 +1453,7 @@ impl LbmEngine {
                     self.host_flags[nu] = (fc & !FS_MASK) | FS_INTERFACE;
                     phi_cl[k] = 1.0;
                     mass_cl[k] = rho_cl[k];
-                    fs_changed_k.insert(k);
+                    fs_changed[k] = true;
                 }
             }
             if liq_mass_delta.abs() > 1e-12 {
@@ -1296,7 +1478,7 @@ impl LbmEngine {
                             rem += share - (target_m - old_m);
                             mass_cl[kk] = target_m as f32;
                             phi_cl[kk] = (target_m / rc).clamp(0.0, 1.0) as f32;
-                            fs_changed_k.insert(kk);
+                            fs_changed[kk] = true;
                         }
                     }
                 }
@@ -1342,7 +1524,11 @@ impl LbmEngine {
             }
         }
         let fs_entries: Vec<(u32, f32, f32)> = if self.fs {
-            fs_changed_k.iter().map(|&kk| (cl[kk], phi_cl[kk], mass_cl[kk])).collect()
+            fs_changed
+                .iter()
+                .enumerate()
+                .filter_map(|(kk, &dirty)| dirty.then_some((cl[kk], phi_cl[kk], mass_cl[kk])))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1569,19 +1755,25 @@ impl LbmEngine {
                         handles.len() - 1
                     });
                     let raw = HostStaging::read_many_sync(client, handles)?;
-                    let flags_after = u32::from_bytes(&raw[0]);
+                    let flags_after = &u32::from_bytes(&raw[0])[..nb];
                     for (&n, &f) in cl.iter().zip(flags_after.iter()) {
                         self.host_flags[n as usize] = f;
                     }
-                    let pa = f32::from_bytes(&raw[1]).to_vec();
-                    let ta = tpool_idx.map(|i| f32::from_bytes(&raw[i]).to_vec()).unwrap_or_default();
+                    let pa = f32::from_bytes(&raw[1])[..4 * nb].to_vec();
+                    let ta = tpool_idx.map(|i| f32::from_bytes(&raw[i])[..nb].to_vec()).unwrap_or_default();
                     (pa, ta)
                 } else {
-                    HostStaging::sync(client)?;
-                    self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
-                    let pa: Vec<f32> = HostStaging::read_typed(client, d_pool)?;
-                    let ta =
-                        d_tpool.map(|h| HostStaging::read_typed::<f32>(client, h)).transpose()?.unwrap_or_default();
+                    let mut handles = Vec::with_capacity(3);
+                    handles.push(gpu.flags.clone());
+                    handles.push(d_pool);
+                    let tpool_idx = d_tpool.map(|h| {
+                        handles.push(h);
+                        handles.len() - 1
+                    });
+                    let raw = HostStaging::read_many_sync(client, handles)?;
+                    self.host_flags = u32::from_bytes(&raw[0]).to_vec();
+                    let pa = f32::from_bytes(&raw[1]).to_vec();
+                    let ta = tpool_idx.map(|i| f32::from_bytes(&raw[i]).to_vec()).unwrap_or_default();
                     (pa, ta)
                 }
             }
@@ -1660,7 +1852,7 @@ impl LbmEngine {
                 cfg.nz,
                 &cl,
                 &self.host_flags,
-                &kmap,
+                &cell_to_k,
                 &ev,
                 &evk,
                 velocities,
@@ -1689,7 +1881,7 @@ impl LbmEngine {
                     cfg.nz,
                     &cl,
                     &self.host_flags,
-                    &kmap,
+                    &cell_to_k,
                     &ev,
                     &evk,
                     velocities,
@@ -1731,7 +1923,7 @@ impl LbmEngine {
         }
 
         // Update object's cell lists and placement state.
-        let mut cells: Vec<u32> = now_mine.into_iter().collect();
+        let mut cells = now_mine_cells.clone();
         cells.sort_unstable();
         let force_cells: Vec<u32> = cells
             .iter()
@@ -1759,6 +1951,15 @@ impl LbmEngine {
             self.make_shell(id, true)?;
         }
         Ok(())
+        })();
+
+        for &n in &cl {
+            cell_to_k[n as usize] = u32::MAX;
+        }
+        bitset_clear_cells(&mut now_bits, &now_mine_cells);
+        self.move_cell_to_k = cell_to_k;
+        self.move_now_bits = now_bits;
+        move_res
     }
 
     pub(super) fn rebuild_all_force_cells(&mut self) {
@@ -1802,21 +2003,38 @@ impl LbmEngine {
                 continue;
             }
             let is_wave = self.freesurf.wave_makers.iter().any(|w| w.face as usize == f);
-            if self.faces[f].kind != FaceType::Farfield && !is_wave {
+            if !self.faces[f].kind.is_equil() && !is_wave {
                 continue;
             }
             let fc = self.faces[f];
-            let (f_rho, f_u) =
-                if fc.kind == FaceType::Farfield { (fc.rho, [fc.ux, fc.uy, fc.uz]) } else { (1.0_f32, [0.0_f32; 3]) };
+            let eq_extra = if is_wave {
+                0
+            } else {
+                match fc.kind {
+                    FaceType::Parabolic => EQUIL_VEL_INLET | ((f as u32) << EQUIL_FACE_SHIFT),
+                    FaceType::Outlet => EQUIL_PRESS_OUTLET | ((f as u32) << EQUIL_FACE_SHIFT),
+                    _ => 0,
+                }
+            };
+            let f_rho = if fc.kind.is_equil() { fc.rho } else { 1.0_f32 };
             for_face_layer(f, 0, nx, ny, nz, |nu| {
-                let flag = CELL_EQUIL | if self.thermal { CELL_TEMP_FIXED } else { 0 };
+                let f_u = if is_wave || fc.kind == FaceType::Outlet {
+                    [0.0_f32; 3]
+                } else if fc.kind == FaceType::Parabolic {
+                    let s = self.parabolic_profile(f, nu);
+                    [s * fc.ux, s * fc.uy, s * fc.uz]
+                } else {
+                    [fc.ux, fc.uy, fc.uz]
+                };
+                let flag = CELL_EQUIL | eq_extra | if self.thermal { CELL_TEMP_FIXED } else { 0 };
                 self.face_backup.insert(
                     nu as u32,
                     FaceCellBackup { owner_kind: OWNER_FARFIELD_FACE, flags: flag, rho: f_rho, u: f_u, temp: fc.temp },
                 );
                 if self.host_owner[nu] > OWNER_MAX_OBJECT_ID {
                     self.host_owner[nu] = OWNER_FARFIELD_FACE;
-                    self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | flag;
+                    self.host_flags[nu] =
+                        (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | flag;
                     rho[nu] = f_rho;
                     u[nu] = f_u[0];
                     u[n_cells + nu] = f_u[1];
@@ -1856,7 +2074,8 @@ impl LbmEngine {
                     },
                 );
                 self.host_owner[nu] = OWNER_WALL_FACE;
-                self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | CELL_SOLID;
+                self.host_flags[nu] =
+                    (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | CELL_SOLID;
                 rho[nu] = 1.0;
                 u[nu] = fc.ux;
                 u[n_cells + nu] = fc.uy;

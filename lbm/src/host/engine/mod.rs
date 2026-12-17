@@ -10,6 +10,7 @@ mod step;
 
 pub(crate) use state_io::run_kernel;
 pub use state_io::{parse_f32, parse_f64, parse_i64};
+pub(crate) use step::step_timing_enabled;
 
 use std::collections::BTreeMap;
 
@@ -21,11 +22,12 @@ use crate::domain::runtime::MultiDomainRuntime;
 use crate::flags::{CELL_EQUIL, MASK_BOUNDARY};
 use crate::gpu::DeviceCapabilities;
 use crate::gpu::devices::DeviceInfo;
+use crate::gpu::staging::HostStaging;
 use crate::host::freesurf::{FreeSurfState, FsStepReport};
 use crate::host::ibm::{IbmEnclosedState, IbmState};
 use crate::host::objects::LbmObject;
 use crate::host::output::{SliceConfig, VolumeConfig};
-use crate::host::particles::{ParticlesState, StepPartReport};
+use crate::host::particles::{ParticlesState, StepPartReport, StepPartStats};
 use crate::host::probes::VForceSet;
 use crate::host::react::ReactState;
 use crate::host::save::{GpuShadowSnapshot, SavedState};
@@ -44,6 +46,16 @@ pub enum FaceType {
     Wall,
     Farfield,
     Twall,
+    Parabolic,
+    Outlet,
+}
+
+impl FaceType {
+    /// Whether this face scatters equilibrium/Zou-He populations (`CELL_EQUIL`).
+    #[inline]
+    pub const fn is_equil(self) -> bool {
+        matches!(self, Self::Farfield | Self::Parabolic | Self::Outlet)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +138,19 @@ pub struct StepIbmReport {
     pub mean: Vec<f32>,
 }
 
+/// Optional per-`STEP` phase timing breakdown populated when `OMP_LBM_STEP_TIMING=1`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepTimingBreakdown {
+    pub n_steps: u64,
+    pub field: bool,
+    pub setup_us: u64,
+    pub kernels_us: u64,
+    pub post_gpu_us: u64,
+    pub readback_us: u64,
+    pub post_cpu_us: u64,
+    pub total_us: u64,
+}
+
 /// Reply data for `STEP`.
 #[derive(Clone, Debug)]
 pub struct StepOutput {
@@ -140,9 +165,12 @@ pub struct StepOutput {
     pub forces: Vec<(u16, [f32; 3], [f32; 3], f32)>,
     pub ibm: Vec<StepIbmReport>,
     pub part: Vec<StepPartReport>,
+    pub part_stats: Vec<StepPartStats>,
     pub probes: Vec<Vec<f32>>,
     pub field: Option<(u32, u32, Vec<f32>)>,
     pub volume: Option<(u32, u32, u32, Vec<f32>)>,
+    pub wall_force: Option<([f32; 3], [f32; 3])>,
+    pub timing: Option<StepTimingBreakdown>,
 }
 
 /// Reply data for `BUDGET`.
@@ -215,7 +243,11 @@ struct GpuBuffers {
     flags: Handle,
     rho: Handle,
     u: Handle,
-    f_field: Handle,
+    /// Lazily allocated `3 * n_cells` SoA body-force buffer (`None` when no VFORCE, IBM,
+    /// two-way coupled particles, or startup frame acceleration has written to it).
+    f_field: Option<Handle>,
+    /// Reusable 4-byte zero handle passed as a dummy binding to `#[comptime]`-elided optional inputs.
+    dummy_f32: Handle,
     max_u_buf: Handle,
     trange_buf: Handle,
     heat_buf: Option<Handle>,
@@ -345,6 +377,12 @@ pub struct LbmEngine {
     saved_gpu: Option<GpuShadowSnapshot>,
     rest_dirty: bool,
     rest_acc: Option<RestAccumulator>,
+    wall_force: bool,
+    wall_s_f: [f64; 3],
+    wall_s_t: [f64; 3],
+    wall_n_f: u64,
+    wall_last_f: [f32; 3],
+    wall_last_tq: [f32; 3],
     mov_dirty: bool,
     mov_acc: Option<MovAccumulator>,
     vforces: BTreeMap<i64, VForceSet>,
@@ -357,6 +395,12 @@ pub struct LbmEngine {
     gpu: Option<GpuBuffers>,
     multi: Option<MultiDomainRuntime>,
     startup: StartupState,
+    /// Lazily allocated compact bitset scratch for `move_object` (`now_mine` membership).
+    move_now_bits: Vec<u64>,
+    /// Lazily allocated compact bitset scratch for `move_object` bbox deduplication.
+    move_seen_bits: Vec<u64>,
+    /// Lazily allocated dense cell-to-bbox-index lookup (`u32::MAX` = absent), sparse-cleared in `O(nb)`.
+    move_cell_to_k: Vec<u32>,
 }
 
 impl LbmEngine {
@@ -408,6 +452,30 @@ impl LbmEngine {
         f < 4 || self.cfg.nz > 1
     }
 
+    /// Parabolic Poiseuille velocity profile factor (unit spatial mean across each no-slip walled
+    /// transverse axis) for a cell index `nu` on boundary face `f`.
+    pub(super) fn parabolic_profile(&self, f: usize, nu: usize) -> f32 {
+        let nx = self.cfg.nx as usize;
+        let ny = self.cfg.ny as usize;
+        let nz = self.cfg.nz as usize;
+        let coords = [nu % nx, (nu / nx) % ny, nu / (nx * ny)];
+        let dims = [nx, ny, nz];
+        let face_axis = f / 2;
+        let mut prof = 1.0_f32;
+        for ax in 0..3 {
+            if ax == face_axis || dims[ax] < 3 {
+                continue;
+            }
+            let walled = matches!(self.faces[2 * ax].kind, FaceType::Wall | FaceType::Twall)
+                && matches!(self.faces[2 * ax + 1].kind, FaceType::Wall | FaceType::Twall);
+            if walled {
+                let s = ((coords[ax] as f32 - 0.5_f32) / (dims[ax] - 2) as f32).clamp(0.0_f32, 1.0_f32);
+                prof *= 6.0_f32 * s * (1.0_f32 - s);
+            }
+        }
+        prof
+    }
+
     fn has_moving_thermal_boundary(&self) -> bool {
         self.objects.values().any(|o| o.posed && o.vox_moving())
             || (0..6).any(|f| {
@@ -417,12 +485,63 @@ impl LbmEngine {
             })
     }
 
+    /// Lazily allocates and zero-initializes the host `3 * n_cells` SoA `f_field` buffer.
+    pub(super) fn ensure_host_f_field(&mut self) -> &mut Vec<f32> {
+        let len = 3 * self.n_cells();
+        if self.host_f_field.len() != len {
+            self.host_f_field.resize(len, 0.0_f32);
+        }
+        &mut self.host_f_field
+    }
+
+    /// Lazily allocates zero-initialized GPU `f_field` buffer(s) on first force write.
+    pub(super) fn ensure_f_field_gpu(&mut self) -> Result<(), String> {
+        if let Some(ref mut multi) = self.multi {
+            multi.ensure_f_field(&self.clients);
+            return Ok(());
+        }
+        let n_cells = self.n_cells();
+        if let Some(ref mut gpu) = self.gpu {
+            if gpu.f_field.is_none() {
+                let zeros = vec![0.0_f32; 3 * n_cells];
+                gpu.f_field = Some(HostStaging::upload_slice(&self.client, &zeros));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lazily allocates `t_frozen` GPU buffer(s) (initialized from `t_buf`) on first moving-thermal
+    /// boundary use.
+    pub(super) fn ensure_t_frozen_gpu(&mut self) -> Result<(), String> {
+        if !self.thermal {
+            return Ok(());
+        }
+        if let Some(ref mut multi) = self.multi {
+            return multi.ensure_t_frozen(&self.clients);
+        }
+        let n_cells = self.n_cells();
+        let client = &self.client;
+        if let Some(ref mut gpu) = self.gpu {
+            if gpu.t_frozen.is_none() {
+                if let Some(th) = gpu.t_buf.as_ref() {
+                    let fr = client.empty((n_cells * 4).max(4));
+                    run_kernel("launch_copy_u32(t_frozen_init)", || {
+                        launch_copy_u32(client, th, &fr, n_cells);
+                    })?;
+                    gpu.t_frozen = Some(fr);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync_t_frozen_if_needed(&mut self) -> Result<(), String> {
         let has_moving_thermal = self.has_moving_thermal_boundary();
         if let Some(ref mut multi) = self.multi {
             return multi.sync_t_frozen(&self.clients, self.thermal, has_moving_thermal);
         }
         if self.thermal && has_moving_thermal {
+            self.ensure_t_frozen_gpu()?;
             if let Some(gpu) = self.gpu.as_ref() {
                 if let (Some(th), Some(fr)) = (&gpu.t_buf, &gpu.t_frozen) {
                     let n_cells = self.n_cells();

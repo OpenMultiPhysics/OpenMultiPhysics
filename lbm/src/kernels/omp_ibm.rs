@@ -4,9 +4,9 @@
 //!
 //! Buffer layouts (`lbm/PROTOCOL.md`):
 //! - `mk`: `10 * nm` `f32` marker descriptors `[X0.xyz, V0.xyz, area, n0.xyz]`.
-//! - `mfn`: `8 * nm` `f32` scratch forcing output `[f.xyz, X.xyz, pp, pm]`.
+//! - `mfn`: `10 * nm` `f32` scratch forcing output `[f.xyz, X.xyz, pp, pm, u_tau, tau_w]`.
 //! - `mf`: `6 * nm` `f32` persistent previous forcing `[f_old.xyz, p_old.xyz]`.
-//! - `ms`: `5 * nm` `f32` accumulated upload-frame force and pressure probes `[fu.xyz, pp, pm]`.
+//! - `ms`: `7 * nm` `f32` accumulated upload-frame force, pressure probes, and wall shear `[fu.xyz, pp, pm, u_tau, tau_w]`.
 //! - `tot`: `6` `f32` atomic accumulators `[Fx, Fy, Fz, Tqx, Tqy, Tqz]`.
 //! - `pts`: `6 * nm` `f32` current-step marker positions and area-weighted normals `[X.xyz, (a*n).xyz]`.
 //! - `out_red`: `7 * n_groups` `f32` partial sums `[V, Px, Py, Pz, Lx, Ly, Lz]` per 64-thread cube.
@@ -614,6 +614,8 @@ pub fn ibm_force_kernel<F: Float>(
     let nl = (nx_r * nx_r + ny_r * ny_r + nz_r * nz_r).sqrt();
     let mut pp = 0.0_f32;
     let mut pm = 0.0_f32;
+    let mut u_tau = 0.0_f32;
+    let mut tau_w = 0.0_f32;
     let mut vtx = vel_x;
     let mut vty = vel_y;
     let mut vtz = vel_z;
@@ -682,18 +684,20 @@ pub fn ibm_force_kernel<F: Float>(
             pm = rm - 1.0_f32;
         }
 
-        if (mode & 1u32) != 0u32 {
-            // Smooth-wall logarithmic law of the wall (kappa = 0.41, B = 5.2; Pope, Turbulent Flows, 2000, Ch. 7)
-            let urx = upx - vel_x;
-            let ury = upy - vel_y;
-            let urz = upz - vel_z;
-            let urn = urx * nx_r + ury * ny_r + urz * nz_r;
-            let utx = urx - urn * nx_r;
-            let uty = ury - urn * ny_r;
-            let utz = urz - urn * nz_r;
-            let ul = (utx * utx + uty * uty + utz * utz).sqrt();
-            if ul > 1.0e-6_f32 && (h * ul / nu_lat).sqrt() > 11.0_f32 {
-                let mut ub = (nu_lat * ul / h).sqrt();
+        // Wall friction velocity u_tau and wall shear stress tau_w = rho * u_tau^2 from tangential
+        // relative velocity at wall-normal probe distance h (viscous sublayer or smooth-wall log law).
+        let urx = upx - vel_x;
+        let ury = upy - vel_y;
+        let urz = upz - vel_z;
+        let urn = urx * nx_r + ury * ny_r + urz * nz_r;
+        let utx = urx - urn * nx_r;
+        let uty = ury - urn * ny_r;
+        let utz = urz - urn * nz_r;
+        let ul = (utx * utx + uty * uty + utz * utz).sqrt();
+        if ul > 1.0e-9_f32 && h > 0.0_f32 && nu_lat > 0.0_f32 {
+            let mut ub = (nu_lat * ul / h).sqrt();
+            if (mode & 1u32) != 0u32 && ul > 1.0e-6_f32 && (h * ul / nu_lat).sqrt() > 11.0_f32 {
+                // Smooth-wall logarithmic law of the wall (kappa = 0.41, B = 5.2; Pope, Turbulent Flows, 2000, Ch. 7)
                 for _it in 0u32..8u32 {
                     let fv = ul / ub - ((h * ub / nu_lat).ln() / 0.41_f32 + 5.2_f32);
                     let df = -ul / (ub * ub) - 1.0_f32 / (0.41_f32 * ub);
@@ -707,6 +711,8 @@ pub fn ibm_force_kernel<F: Float>(
                 vty = vel_y + uty * ratio;
                 vtz = vel_z + utz * ratio;
             }
+            u_tau = ub;
+            tau_w = rp.max(0.0_f32) * ub * ub;
         }
     }
 
@@ -755,7 +761,7 @@ pub fn ibm_force_kernel<F: Float>(
         fz = 0.0_f32;
     }
 
-    let out_base = i * 8usize;
+    let out_base = i * 10usize;
     mfn[out_base] = fx;
     mfn[out_base + 1usize] = fy;
     mfn[out_base + 2usize] = fz;
@@ -764,6 +770,8 @@ pub fn ibm_force_kernel<F: Float>(
     mfn[out_base + 5usize] = xz;
     mfn[out_base + 6usize] = pp;
     mfn[out_base + 7usize] = pm;
+    mfn[out_base + 8usize] = u_tau;
+    mfn[out_base + 9usize] = tau_w;
 }
 
 #[cube]
@@ -960,7 +968,7 @@ pub fn ibm_spread_cas_kernel(
             mf[mf_base + 1usize] = 0.0_f32;
             mf[mf_base + 2usize] = 0.0_f32;
         } else {
-            let mfn_base = i * 8usize;
+            let mfn_base = i * 10usize;
             let fx = mfn[mfn_base];
             let fy = mfn[mfn_base + 1usize];
             let fz = mfn[mfn_base + 2usize];
@@ -998,12 +1006,14 @@ pub fn ibm_spread_cas_kernel(
                 fsz = -fz * area;
                 let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
 
-                let ms_base = i * 5usize;
+                let ms_base = i * 7usize;
                 ms[ms_base] += fux;
                 ms[ms_base + 1usize] += fuy;
                 ms[ms_base + 2usize] += fuz;
                 ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
                 ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
+                ms[ms_base + 5usize] += mfn[mfn_base + 8usize];
+                ms[ms_base + 6usize] += mfn[mfn_base + 9usize];
 
                 let rx = xx - (c0x + vx * k);
                 let ry = xy - (c0y + vy * k);
@@ -1148,7 +1158,7 @@ pub fn ibm_spread_native_kernel(
             mf[mf_base + 1usize] = 0.0_f32;
             mf[mf_base + 2usize] = 0.0_f32;
         } else {
-            let mfn_base = i * 8usize;
+            let mfn_base = i * 10usize;
             let fx = mfn[mfn_base];
             let fy = mfn[mfn_base + 1usize];
             let fz = mfn[mfn_base + 2usize];
@@ -1186,12 +1196,14 @@ pub fn ibm_spread_native_kernel(
                 fsz = -fz * area;
                 let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
 
-                let ms_base = i * 5usize;
+                let ms_base = i * 7usize;
                 ms[ms_base] += fux;
                 ms[ms_base + 1usize] += fuy;
                 ms[ms_base + 2usize] += fuz;
                 ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
                 ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
+                ms[ms_base + 5usize] += mfn[mfn_base + 8usize];
+                ms[ms_base + 6usize] += mfn[mfn_base + 9usize];
 
                 let rx = xx - (c0x + vx * k);
                 let ry = xy - (c0y + vy * k);
@@ -1457,7 +1469,7 @@ pub fn launch_ibm_force_sub(
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
                 BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 8 * nm),
+                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
                 BufferArg::from_raw_parts(mf.clone(), 6 * nm),
                 kin.nm,
                 kin.c0[0],
@@ -1502,7 +1514,7 @@ pub fn launch_ibm_force_sub(
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(t_handle.clone(), n_cells),
                 BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 8 * nm),
+                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
                 BufferArg::from_raw_parts(mf.clone(), 6 * nm),
                 kin.nm,
                 kin.c0[0],
@@ -1623,9 +1635,9 @@ pub fn launch_ibm_spread_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 8 * nm),
+                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
                 BufferArg::from_raw_parts(mf.clone(), 6 * nm),
-                BufferArg::from_raw_parts(ms.clone(), 5 * nm),
+                BufferArg::from_raw_parts(ms.clone(), 7 * nm),
                 BufferArg::from_raw_parts(tot.clone(), 6),
                 kin.nm,
                 u32::from(remove),
@@ -1655,9 +1667,9 @@ pub fn launch_ibm_spread_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 8 * nm),
+                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
                 BufferArg::from_raw_parts(mf.clone(), 6 * nm),
-                BufferArg::from_raw_parts(ms.clone(), 5 * nm),
+                BufferArg::from_raw_parts(ms.clone(), 7 * nm),
                 BufferArg::from_raw_parts(tot.clone(), 6),
                 kin.nm,
                 u32::from(remove),

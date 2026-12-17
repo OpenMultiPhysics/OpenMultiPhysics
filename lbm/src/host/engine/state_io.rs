@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::flags::{is_fluid_or_moving, is_solid};
+use crate::flags::{FS_GAS, FS_MASK, is_fluid_or_moving, is_solid};
 use crate::gpu::staging::HostStaging;
 use crate::host::ibm::{IBM_MF_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE};
 use crate::host::objects::{LbmObject, arm, cell_at, coords};
@@ -64,7 +64,7 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
                     gpu.gi.as_ref(),
                     gpu.t_buf.as_ref(),
                 )
@@ -261,6 +261,17 @@ impl LbmEngine {
             self.multi = Some(multi);
             restore_res?;
         } else {
+            let shadow_has_f = self
+                .saved_gpu
+                .as_ref()
+                .ok_or("RESTORE: missing GPU shadow buffers")?
+                .f_field
+                .is_some();
+            if shadow_has_f {
+                self.ensure_f_field_gpu()?;
+            } else if let Some(gpu_mut) = self.gpu.as_mut() {
+                gpu_mut.f_field = None;
+            }
             let gpu = self.gpu.as_ref().ok_or("RESTORE: missing GPU buffers")?;
             let shadow = self.saved_gpu.as_ref().ok_or("RESTORE: missing GPU shadow buffers")?;
             let client = &self.client;
@@ -271,7 +282,7 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
                     gpu.gi.as_ref(),
                     gpu.t_buf.as_ref(),
                 )
@@ -313,12 +324,14 @@ impl LbmEngine {
         self.host_owner.clone_from(&saved.host_owner);
         let had_vforces = !self.vforces.is_empty();
         self.vforces.clone_from(&saved.vforces);
-        if had_vforces || !self.vforces.is_empty() {
+        if !self.vforces.is_empty() {
             let n_cells = self.n_cells();
-            self.host_f_field.fill(0.0);
+            self.ensure_host_f_field().fill(0.0);
             for vf in self.vforces.values() {
                 vf.add_to(&mut self.host_f_field, n_cells);
             }
+        } else if had_vforces && !self.host_f_field.is_empty() {
+            self.host_f_field.fill(0.0);
         }
         self.t = saved.t;
         self.t_flow = saved.t_flow;
@@ -374,7 +387,7 @@ pub(super) fn settle_pool_errors(
     nz: u32,
     cl: &[u32],
     host_flags: &[u32],
-    kmap: &HashMap<u32, usize>,
+    cell_to_k: &[u32],
     ev: &[i32],
     evk: &[usize],
     velocities: &[[i32; 3]],
@@ -401,7 +414,9 @@ pub(super) fn settle_pool_errors(
             if let Some(nb_cell) =
                 cell_at(faces, nx, ny, nz, cx as i64 + ox as i64, cy as i64 + oy as i64, cz as i64 + oz as i64)
             {
-                if let Some(&kk) = kmap.get(&nb_cell) {
+                let kk_u32 = cell_to_k[nb_cell as usize];
+                if kk_u32 != u32::MAX {
+                    let kk = kk_u32 as usize;
                     if ev[kk] != 0 {
                         es.push(kk);
                     }
@@ -430,7 +445,9 @@ pub(super) fn settle_pool_errors(
             if let Some(nb_cell) =
                 cell_at(faces, nx, ny, nz, cx as i64 + ox as i64, cy as i64 + oy as i64, cz as i64 + oz as i64)
             {
-                if let Some(&kk) = kmap.get(&nb_cell) {
+                let kk_u32 = cell_to_k[nb_cell as usize];
+                if kk_u32 != u32::MAX {
+                    let kk = kk_u32 as usize;
                     if is_fluid_or_moving(host_flags[cl[kk] as usize]) {
                         ps.push(kk);
                     }
@@ -453,7 +470,7 @@ pub(super) fn mean_neighbor_val(
     ny: u32,
     nz: u32,
     cell: u32,
-    kmap: &HashMap<u32, usize>,
+    cell_to_k: &[u32],
     fb: &[u32],
     owner_before: &[u16],
     id: u16,
@@ -467,7 +484,9 @@ pub(super) fn mean_neighbor_val(
     let mut cnt = 0.0_f64;
     for &[ox, oy, oz] in offsets {
         if let Some(nb_cell) = cell_at(faces, nx, ny, nz, cx as i64 + ox, cy as i64 + oy, cz as i64 + oz) {
-            if let Some(&kk) = kmap.get(&nb_cell) {
+            let kk_u32 = cell_to_k[nb_cell as usize];
+            if kk_u32 != u32::MAX {
+                let kk = kk_u32 as usize;
                 if is_fluid_or_moving(fb[kk]) && owner_before[kk] != id {
                     sum += vals[stride * kk] as f64;
                     cnt += 1.0;
@@ -507,6 +526,7 @@ pub(super) fn sample_probes_ext(
     scalar_buf: Option<&[f32]>,
     sc_ns: u32,
     sc_nt: u32,
+    fs_flags: Option<&[u32]>,
 ) -> Vec<Vec<f32>> {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
     let ny_spec = if scalar_buf.is_some() { sc_ns as usize } else { 0 };
@@ -514,7 +534,14 @@ pub(super) fn sample_probes_ext(
         .iter()
         .map(|&[px, py, pz]| {
             let c = nearest_cell(px, py, pz, nx, ny, nz);
-            let tc = cell_temp_value(c, n_cells, temp_buf, scalar_buf, sc_ns, sc_nt);
+            let mut tc = cell_temp_value(c, n_cells, temp_buf, scalar_buf, sc_ns, sc_nt);
+            if temp_buf.is_none()
+                && (scalar_buf.is_none() || sc_nt == 0)
+                && let Some(fl) = fs_flags
+                && (fl[c] & FS_MASK) == FS_GAS
+            {
+                tc = 0.0_f32;
+            }
             let mut row = Vec::with_capacity(5 + ny_spec);
             row.extend_from_slice(&[rho[c], u[c], u[n_cells + c], u[2 * n_cells + c], tc]);
             if let Some(sb) = scalar_buf {

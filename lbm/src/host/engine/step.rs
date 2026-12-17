@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -18,21 +19,23 @@ use crate::host::ibm::{IBM_MS_STRIDE, collect_set_averages};
 use crate::host::objects::{
     Placement, build_world_geom, coords, on_closed_face, rasterize_inside_cells, wall_velocity_at,
 };
+use crate::host::particles::StepPartStats;
 use crate::host::react::CH_MAX_REACTIONS;
 use crate::host::scalars::{SC_BLOCK, resolve_all_non_qwall_sources};
 use crate::host::startup::{StartupState, hydrostatic_free_surface, hydrostatic_single_phase, laplace_free_surface};
 use crate::host::thermal::{budget_thermal_pool_adjusted, kahan_fold_pairs};
 use crate::kernels::core::{
     InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq, enqueue_temp_minmax,
-    enqueue_thermal_heat_sum, host_compute_pool_budget, launch_apply_boundary_equil, launch_collide_and_stream_mhd,
-    launch_copy_u32, launch_macroscopic_update_mhd, launch_probe_sample, launch_seed_equilibrium,
+    enqueue_thermal_heat_sum, host_compute_pool_budget, launch_apply_boundary_equil, launch_collide_and_stream_mhd_opt,
+    launch_copy_u32, launch_macroscopic_update_mhd_opt, launch_probe_sample, launch_seed_equilibrium,
     launch_slice_box_filter, launch_volume_box_filter, mhd_mean_u_groups, thermal_heat_sum_groups,
 };
 use crate::kernels::freesurf::{fs_metrics_groups, launch_fs_metrics_sub, sum_fs_metrics_partials};
 use crate::kernels::omp_thermal::launch_pool_thermal;
+use crate::kernels::particles::{PartMetricsAccum, launch_part_metrics_reduce, sum_part_metrics_partials};
 use crate::kernels::thermal::{
-    launch_collide_and_stream_thermal_mhd, launch_thermal_apply_boundary_equil, launch_thermal_collide_and_stream_opts,
-    launch_thermal_init_equil, launch_thermal_update_t,
+    launch_collide_and_stream_thermal_mhd_opt, launch_thermal_apply_boundary_equil,
+    launch_thermal_collide_and_stream_opts, launch_thermal_init_equil, launch_thermal_update_t,
 };
 use crate::kernels::voxel::{launch_classify_moving_cells, launch_force_cells_ext};
 
@@ -42,7 +45,20 @@ use super::state_io::{
 };
 use super::{
     BudgetOutput, FaceType, FsGpuBuffers, GpuBuffers, LbmEngine, StartDomainInfo, StartInfo, StepIbmReport, StepOutput,
+    StepTimingBreakdown,
 };
+
+/// Returns `true` when `OMP_LBM_STEP_TIMING` is set to a truthy value (`1`, `true`, `yes`, `on`).
+/// Cached once so disabled runs incur zero syscall or timing overhead.
+#[inline]
+pub(crate) fn step_timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OMP_LBM_STEP_TIMING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
 
 impl LbmEngine {
     pub fn start(&mut self) -> Result<StartInfo, String> {
@@ -153,7 +169,7 @@ impl LbmEngine {
         let init_u0 = if self.startup.ramps_farfield() { [0.0_f32; 3] } else { self.init_u };
         if self.startup.ramps_farfield() {
             for f in 0..6 {
-                if !self.face_active(f) || self.faces[f].kind != FaceType::Farfield {
+                if !self.face_active(f) || !matches!(self.faces[f].kind, FaceType::Farfield | FaceType::Parabolic) {
                     continue;
                 }
                 if self.freesurf.wave_makers.iter().any(|w| w.face as usize == f) {
@@ -247,18 +263,22 @@ impl LbmEngine {
             self.multi = Some(multi);
             self.gpu = None;
         } else {
+            let has_moving_thermal = self.has_moving_thermal_boundary();
             let porous_table = self.porous_table.clone();
             let gpu = catch_unwind(AssertUnwindSafe(|| {
                 let fi = self.client.empty(fi_bytes);
                 let flags_h = HostStaging::upload_slice(&self.client, &self.host_flags);
                 let rho_h = HostStaging::upload_slice(&self.client, &rho);
                 let u_h = HostStaging::upload_slice(&self.client, &u);
-                let f_h = HostStaging::upload_slice(&self.client, &self.host_f_field);
+                let f_h = (!self.host_f_field.is_empty()).then(|| {
+                    HostStaging::upload_slice(&self.client, &self.host_f_field)
+                });
+                let dummy_f32 = HostStaging::upload_slice(&self.client, &[0.0_f32; 1]);
                 let (gi, t_buf, t_frozen) = if self.thermal {
                     (
                         Some(self.client.empty(gi_bytes)),
                         Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
-                        Some(HostStaging::upload_slice(&self.client, &t_buf_host)),
+                        has_moving_thermal.then(|| HostStaging::upload_slice(&self.client, &t_buf_host)),
                     )
                 } else {
                     (None, None, None)
@@ -294,6 +314,7 @@ impl LbmEngine {
                     rho: rho_h,
                     u: u_h,
                     f_field: f_h,
+                    dummy_f32,
                     max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
                     trange_buf: HostStaging::upload_slice(&self.client, &[0_u32; 2]),
                     heat_buf: self.thermal.then(|| {
@@ -371,8 +392,8 @@ impl LbmEngine {
                 if !self.fs {
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
                     let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-                    run_kernel("launch_macroscopic_update_mhd", || {
-                        launch_macroscopic_update_mhd(
+                    run_kernel("launch_macroscopic_update_mhd_opt", || {
+                        launch_macroscopic_update_mhd_opt(
                             client,
                             cfg,
                             0,
@@ -380,7 +401,8 @@ impl LbmEngine {
                             &gpu.flags,
                             &gpu.rho,
                             &gpu.u,
-                            &gpu.f_field,
+                            gpu.f_field.as_ref(),
+                            &gpu.dummy_f32,
                             th_param,
                             porous,
                             self.mhd,
@@ -465,13 +487,23 @@ impl LbmEngine {
             return Ok(multi.build_start_info(&self.devices, &self.scalars, self.thermal, self.fs));
         }
 
+        let has_f_field = self.gpu.as_ref().is_some_and(|g| g.f_field.is_some());
+        let has_t_frozen = self.gpu.as_ref().is_some_and(|g| g.t_frozen.is_some());
         let sc_bytes = if self.scalars.is_on() { (self.scalars.device_bytes_per_cell() as usize) * n_cells } else { 0 };
-        let th_bytes = if self.thermal { gi_bytes + 2 * n_cells * std::mem::size_of::<f32>() } else { 0 };
+        let th_bytes = if self.thermal {
+            gi_bytes
+                + n_cells * std::mem::size_of::<f32>()
+                + if has_t_frozen { n_cells * std::mem::size_of::<f32>() } else { 0 }
+        } else {
+            0
+        };
+        let f_bytes = if has_f_field { vec3_bytes } else { 0 };
         let fs_bytes = if self.fs { 20 * n_cells } else { 0 };
         let total_bytes = (fi_bytes
             + n_cells * std::mem::size_of::<u32>()
             + n_cells * std::mem::size_of::<f32>()
-            + 2 * vec3_bytes
+            + vec3_bytes
+            + f_bytes
             + th_bytes
             + fs_bytes
             + sc_bytes) as u64;
@@ -496,12 +528,23 @@ impl LbmEngine {
     }
 
     pub fn step(&mut self, tokens: &[&str]) -> Result<StepOutput, String> {
-        if tokens.len() != 4 {
+        let timing_on = step_timing_enabled();
+        let t_entry = timing_on.then(Instant::now);
+        if tokens.len() != 4 && tokens.len() != 5 {
             return Err(format!("STEP expects 3 arguments, got {}", tokens.len().saturating_sub(1)));
         }
         if !self.started {
             return Err("STEP needs START first".to_string());
         }
+        let part_stats_only = if tokens.len() == 5 {
+            if tokens[4] == "part=stats" {
+                true
+            } else {
+                return Err(format!("STEP: unknown option '{}' (expected part=stats)", tokens[4]));
+            }
+        } else {
+            false
+        };
         let n_steps = parse_i64("STEP", tokens[1])?;
         let revox = parse_i64("STEP", tokens[2])?;
         let field = parse_i64("STEP", tokens[3])?;
@@ -525,6 +568,9 @@ impl LbmEngine {
             obj.s_t = [0.0; 3];
             obj.n_f = 0;
         }
+        self.wall_s_f = [0.0; 3];
+        self.wall_s_t = [0.0; 3];
+        self.wall_n_f = 0;
         self.scalars.refresh_qwall_sources(
             &self.faces,
             self.cfg.nx,
@@ -538,9 +584,12 @@ impl LbmEngine {
 
         let frozen = self.frozen_flow;
         let any_moving = !frozen && self.objects.values().any(|o| o.posed && o.moving());
-        let any_rest = !frozen && self.objects.values().any(|o| o.posed && !o.moving());
+        let any_rest = !frozen && (self.wall_force || self.objects.values().any(|o| o.posed && !o.moving()));
         let any_objects = any_moving || any_rest;
         let has_moving_thermal = any_moving || (!frozen && self.has_moving_thermal_boundary());
+        if self.thermal && has_moving_thermal {
+            self.ensure_t_frozen_gpu()?;
+        }
         let any_ibm = !frozen && self.ibm.any_allocated();
         let any_particles = !self.particles.is_empty();
         let any_src = !self.scalars.sources.is_empty() && (!frozen || self.thermal);
@@ -564,6 +613,7 @@ impl LbmEngine {
 
         let mut lbm_seconds = 0.0_f64;
         let t_step_wall = Instant::now();
+        let setup_us = t_entry.map_or(0, |t0| t_step_wall.saturating_duration_since(t0).as_micros() as u64);
         let mut evaluated = false;
         let mut deferred_rest_steps = 0_u64;
         let mut deferred_rest_handle: Option<Handle> = None;
@@ -573,6 +623,7 @@ impl LbmEngine {
         if n_steps_u64 == 0 {
             if any_objects && self.t_eval != Some(self.t) {
                 self.evaluate_all_objects_instant()?;
+                self.evaluate_wall_instant()?;
                 evaluated = true;
             }
         } else {
@@ -707,8 +758,8 @@ impl LbmEngine {
                                 let gi = gpu.gi.as_ref().expect("thermal gi");
                                 let th = gpu.t_buf.as_ref().expect("thermal t_buf");
                                 let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
-                                run_kernel("launch_collide_and_stream_thermal_mhd", || {
-                                    launch_collide_and_stream_thermal_mhd(
+                                run_kernel("launch_collide_and_stream_thermal_mhd_opt", || {
+                                    launch_collide_and_stream_thermal_mhd_opt(
                                         client,
                                         cfg,
                                         tcfg,
@@ -720,7 +771,7 @@ impl LbmEngine {
                                         th,
                                         t_fr,
                                         &gpu.u,
-                                        &gpu.f_field,
+                                        gpu.f_field.as_ref(),
                                         beta,
                                         self.rheo,
                                         porous,
@@ -728,8 +779,8 @@ impl LbmEngine {
                                     );
                                 })?;
                             } else {
-                                run_kernel("launch_collide_and_stream_mhd", || {
-                                    launch_collide_and_stream_mhd(
+                                run_kernel("launch_collide_and_stream_mhd_opt", || {
+                                    launch_collide_and_stream_mhd_opt(
                                         client,
                                         cfg,
                                         t_cur,
@@ -737,7 +788,7 @@ impl LbmEngine {
                                         &gpu.flags,
                                         &gpu.rho,
                                         &gpu.u,
-                                        &gpu.f_field,
+                                        gpu.f_field.as_ref(),
                                         None,
                                         self.rheo,
                                         porous,
@@ -913,7 +964,7 @@ impl LbmEngine {
                                             let gi = gpu.gi.as_ref().expect("thermal gi");
                                             let th = gpu.t_buf.as_ref().expect("thermal t_buf");
                                             let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };
-                                            launch_collide_and_stream_thermal_mhd(
+                                            launch_collide_and_stream_thermal_mhd_opt(
                                                 client,
                                                 cfg,
                                                 tcfg,
@@ -925,14 +976,14 @@ impl LbmEngine {
                                                 th,
                                                 t_fr,
                                                 &gpu.u,
-                                                &gpu.f_field,
+                                                gpu.f_field.as_ref(),
                                                 beta,
                                                 self.rheo,
                                                 porous,
                                                 self.mhd,
                                             );
                                         } else {
-                                            launch_collide_and_stream_mhd(
+                                            launch_collide_and_stream_mhd_opt(
                                                 client,
                                                 cfg,
                                                 self.t_flow + s,
@@ -940,7 +991,7 @@ impl LbmEngine {
                                                 &gpu.flags,
                                                 &gpu.rho,
                                                 &gpu.u,
-                                                &gpu.f_field,
+                                                gpu.f_field.as_ref(),
                                                 None,
                                                 self.rheo,
                                                 porous,
@@ -1029,14 +1080,21 @@ impl LbmEngine {
             }
         }
 
+        let t_after_kernels = timing_on.then(Instant::now);
+        let kernels_us = t_after_kernels.map_or(0, |t1| t1.saturating_duration_since(t_step_wall).as_micros() as u64);
+        let mut post_gpu_us = 0_u64;
+        let mut readback_us = 0_u64;
+        let mut t_after_readback: Option<Instant> = None;
+
         let read_umax = if frozen { false } else { field == 1 || self.step_calls < 4 || (self.step_calls % 8 == 0) };
         let need_fields = field == 1 || read_umax || !self.probes.is_empty();
         let want_heat = thermal && field == 1;
-        let want_trange = thermal && self.is_3d() && (read_umax || field == 1);
+        let want_trange = thermal && (read_umax || field == 1);
         let need_t = want_heat || want_trange || (thermal && (field == 1 || !self.probes.is_empty()));
 
         let mut single_gpu_field: Option<Vec<f32>> = None;
         let mut single_gpu_volume: Option<Vec<f32>> = None;
+        let mut single_gpu_part_stats: Option<Vec<StepPartStats>> = None;
         let mut single_handled_end = false;
 
         let (
@@ -1080,6 +1138,10 @@ impl LbmEngine {
                 self.sync_t_frozen_if_needed()?;
             }
             let is_3d = self.is_3d();
+            let t_rb0 = timing_on.then(Instant::now);
+            if let (Some(tk), Some(tr0)) = (t_after_kernels, t_rb0) {
+                post_gpu_us = tr0.saturating_duration_since(tk).as_micros() as u64;
+            }
             let mut multi = self.multi.take().unwrap();
             let diag_res = multi.read_step_diagnostics(
                 &self.clients,
@@ -1095,6 +1157,11 @@ impl LbmEngine {
             );
             self.multi = Some(multi);
             let diag = diag_res?;
+            if let Some(tr0) = t_rb0 {
+                let tr1 = Instant::now();
+                readback_us = tr1.saturating_duration_since(tr0).as_micros() as u64;
+                t_after_readback = Some(tr1);
+            }
 
             if let Some(mut max_u) = diag.max_u {
                 if let (Some(flags), Some(u_buf)) = (diag.host_flags.as_ref(), diag.host_u.as_ref()) {
@@ -1148,8 +1215,8 @@ impl LbmEngine {
                 }
                 if need_fields && !frozen {
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    run_kernel("launch_macroscopic_update_mhd", || {
-                        launch_macroscopic_update_mhd(
+                    run_kernel("launch_macroscopic_update_mhd_opt", || {
+                        launch_macroscopic_update_mhd_opt(
                             client,
                             cfg,
                             t_flow_now,
@@ -1157,7 +1224,8 @@ impl LbmEngine {
                             &gpu.flags,
                             &gpu.rho,
                             &gpu.u,
-                            &gpu.f_field,
+                            gpu.f_field.as_ref(),
+                            &gpu.dummy_f32,
                             th_param,
                             porous,
                             self.mhd,
@@ -1254,6 +1322,7 @@ impl LbmEngine {
                 ibm_ms_tot_raw,
                 ibm_enc_raw,
                 part_raw,
+                part_stats_raw,
                 gpu_field_vec,
                 gpu_vol_vec,
             ) = {
@@ -1323,12 +1392,14 @@ impl LbmEngine {
                             n_cells,
                             p_cells_h,
                             np,
+                            &gpu.flags,
                             &gpu.rho,
                             &gpu.u,
                             gpu.t_buf.as_ref(),
                             sc_h,
                             sc_ns,
                             sc_nt,
+                            self.fs,
                             p_out_h,
                         );
                     })?;
@@ -1383,6 +1454,31 @@ impl LbmEngine {
                             v_out_h,
                         );
                     })?;
+                }
+
+                let mut part_stats_enqueued: Vec<(u16, u32, Option<Handle>)> = Vec::new();
+                if any_particles {
+                    for (&id, set) in &self.particles.sets {
+                        if !set.allocated || set.n == 0 {
+                            part_stats_enqueued.push((id, 0, None));
+                            continue;
+                        }
+                        if let Some(pg) = gpu.particles.get(&id) {
+                            let groups = run_kernel("launch_part_metrics_reduce", || {
+                                launch_part_metrics_reduce(
+                                    client,
+                                    pg.np,
+                                    [0.0; 3],
+                                    &pg.pv,
+                                    &pg.active,
+                                    &pg.metrics_out,
+                                )
+                            })?;
+                            part_stats_enqueued.push((id, groups, (groups > 0).then(|| pg.metrics_out.clone())));
+                        } else {
+                            part_stats_enqueued.push((id, 0, None));
+                        }
+                    }
                 }
 
                 let bacc_h = if self.scalars.is_on() { gpu.sc.as_ref().and_then(|s| s.bacc.as_ref()) } else { None };
@@ -1497,8 +1593,8 @@ impl LbmEngine {
                     ibm_enc_items.push((id, launched, idx));
                 }
 
-                let mut part_items: Vec<(u16, bool, usize, Option<usize>, usize)> = Vec::new();
-                if any_particles {
+                let mut part_items: Vec<(u16, usize, usize)> = Vec::new();
+                if any_particles && !part_stats_only {
                     for (&id, set) in &self.particles.sets {
                         if !set.allocated || set.n == 0 {
                             continue;
@@ -1508,21 +1604,36 @@ impl LbmEngine {
                         };
                         let pv_idx = handles.len();
                         handles.push(pg.pv.clone());
-                        let fj_idx = if set.mode.is_coupled() {
-                            let i = handles.len();
-                            handles.push(pg.old_fj.clone());
-                            Some(i)
-                        } else {
-                            None
-                        };
                         let act_idx = handles.len();
                         handles.push(pg.active.clone());
-                        part_items.push((id, set.mode.is_coupled(), pv_idx, fj_idx, act_idx));
+                        part_items.push((id, pv_idx, act_idx));
                     }
                 }
+                let mut part_stats_items: Vec<(u16, u32, Option<usize>)> = Vec::with_capacity(part_stats_enqueued.len());
+                for (id, groups, handle_opt) in part_stats_enqueued {
+                    let idx = handle_opt.map(|h| {
+                        let i = handles.len();
+                        handles.push(h);
+                        i
+                    });
+                    part_stats_items.push((id, groups, idx));
+                }
 
+                let t_rb0 = timing_on.then(Instant::now);
+                if let (Some(tk), Some(tr0)) = (t_after_kernels, t_rb0) {
+                    post_gpu_us = tr0.saturating_duration_since(tk).as_micros() as u64;
+                }
                 if handles.is_empty() {
                     HostStaging::sync(client)?;
+                    if let Some(tr0) = t_rb0 {
+                        let tr1 = Instant::now();
+                        readback_us = tr1.saturating_duration_since(tr0).as_micros() as u64;
+                        t_after_readback = Some(tr1);
+                    }
+                    let zero_stats: Vec<StepPartStats> = part_stats_items
+                        .into_iter()
+                        .map(|(id, _, _)| StepPartStats { id, metrics: PartMetricsAccum::default() })
+                        .collect();
                     (
                         None,
                         None,
@@ -1538,11 +1649,17 @@ impl LbmEngine {
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        zero_stats,
                         None,
                         None,
                     )
                 } else {
                     let bufs = HostStaging::read_many_sync(client, handles)?;
+                    if let Some(tr0) = t_rb0 {
+                        let tr1 = Instant::now();
+                        readback_us = tr1.saturating_duration_since(tr0).as_micros() as u64;
+                        t_after_readback = Some(tr1);
+                    }
                     let bacc_vals = bacc_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()).unwrap_or_default();
                     if let Some(bacc) = bacc_h {
                         let zeros = vec![0.0_f32; bacc_vals.len()];
@@ -1601,15 +1718,19 @@ impl LbmEngine {
                         .map(|(id, launched, idx)| (id, Self::decode_ibm_enclosed(cfg.nz, &bufs[idx], launched)))
                         .collect();
 
-                    let part_out: Vec<(u16, Vec<f32>, Option<Vec<f32>>, Vec<u32>)> = part_items
+                    let part_out: Vec<(u16, Vec<f32>, Vec<u32>)> = part_items
                         .into_iter()
-                        .map(|(id, _coupled, pv_i, fj_i, act_i)| {
-                            (
-                                id,
-                                f32::from_bytes(&bufs[pv_i]).to_vec(),
-                                fj_i.map(|fi| f32::from_bytes(&bufs[fi]).to_vec()),
-                                u32::from_bytes(&bufs[act_i]).to_vec(),
-                            )
+                        .map(|(id, pv_i, act_i)| {
+                            (id, f32::from_bytes(&bufs[pv_i]).to_vec(), u32::from_bytes(&bufs[act_i]).to_vec())
+                        })
+                        .collect();
+                    let part_stats_out: Vec<StepPartStats> = part_stats_items
+                        .into_iter()
+                        .map(|(id, groups, idx_opt)| {
+                            let metrics = idx_opt
+                                .map(|i| sum_part_metrics_partials(f32::from_bytes(&bufs[i]), groups))
+                                .unwrap_or_default();
+                            StepPartStats { id, metrics }
                         })
                         .collect();
 
@@ -1631,6 +1752,7 @@ impl LbmEngine {
                         ibm_out,
                         ibm_enc_out,
                         part_out,
+                        part_stats_out,
                         field_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
                         vol_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
                     )
@@ -1671,15 +1793,13 @@ impl LbmEngine {
                     s.enclosed.l1 = l1;
                 }
             }
-            for (id, pv, old_fj, active) in part_raw {
+            for (id, pv, active) in part_raw {
                 if let Some(set) = self.particles.sets.get_mut(&id) {
                     set.pv = pv;
-                    if let Some(fj) = old_fj {
-                        set.old_fj = fj;
-                    }
                     set.active = active;
                 }
             }
+            single_gpu_part_stats = Some(part_stats_raw);
             single_gpu_field = gpu_field_vec;
             single_gpu_volume = gpu_vol_vec;
 
@@ -1718,6 +1838,19 @@ impl LbmEngine {
                 let nf = obj.n_f.max(1) as f64;
                 obj.last_f = [(obj.s_f[0] / nf) as f32, (obj.s_f[1] / nf) as f32, (obj.s_f[2] / nf) as f32];
                 obj.last_tq = [(obj.s_t[0] / nf) as f32, (obj.s_t[1] / nf) as f32, (obj.s_t[2] / nf) as f32];
+            }
+            if self.wall_force {
+                let nf = self.wall_n_f.max(1) as f64;
+                self.wall_last_f = [
+                    (self.wall_s_f[0] / nf) as f32,
+                    (self.wall_s_f[1] / nf) as f32,
+                    (self.wall_s_f[2] / nf) as f32,
+                ];
+                self.wall_last_tq = [
+                    (self.wall_s_t[0] / nf) as f32,
+                    (self.wall_s_t[1] / nf) as f32,
+                    (self.wall_s_t[2] / nf) as f32,
+                ];
             }
             self.t_eval = Some(self.t);
         }
@@ -1793,13 +1926,27 @@ impl LbmEngine {
                 host_sc.as_deref(),
                 self.scalars.ns,
                 self.scalars.nt,
+                host_flags.as_deref().filter(|_| self.fs),
             )
         };
 
-        if any_particles && !single_handled_end {
+        let (part_reports, part_stats) = if !any_particles {
+            (Vec::new(), Vec::new())
+        } else if single_handled_end {
+            let stats = single_gpu_part_stats.unwrap_or_else(|| self.particles.build_step_stats_host());
+            let reports = if part_stats_only { Vec::new() } else { self.particles.build_step_reports() };
+            (reports, stats)
+        } else if part_stats_only {
+            let stats = if let Some(ref multi) = self.multi {
+                multi.part_reduce_stats(&self.clients, &self.particles)?
+            } else {
+                self.particles.build_step_stats_host()
+            };
+            (Vec::new(), stats)
+        } else {
             self.part_collect_all()?;
-        }
-        let part_reports = self.particles.build_step_reports();
+            (self.particles.build_step_reports(), self.particles.build_step_stats_host())
+        };
 
         let (field_out, volume_out) = if field == 1 {
             let slice = self.slice.as_ref().expect("slice checked above");
@@ -1853,6 +2000,21 @@ impl LbmEngine {
             (None, None)
         };
 
+        let timing = t_entry.map(|t0| {
+            let t_done = Instant::now();
+            let post_cpu_us = t_after_readback.map_or(0, |tr1| t_done.saturating_duration_since(tr1).as_micros() as u64);
+            StepTimingBreakdown {
+                n_steps: n_steps_u64,
+                field: field == 1,
+                setup_us,
+                kernels_us,
+                post_gpu_us,
+                readback_us,
+                post_cpu_us,
+                total_us: t_done.saturating_duration_since(t0).as_micros() as u64,
+            }
+        });
+
         Ok(StepOutput {
             t: self.t,
             max_u: self.last_max_u,
@@ -1865,9 +2027,12 @@ impl LbmEngine {
             forces,
             ibm: ibm_reports,
             part: part_reports,
+            part_stats,
             probes,
             field: field_out,
             volume: volume_out,
+            wall_force: self.wall_force.then_some((self.wall_last_f, self.wall_last_tq)),
+            timing,
         })
     }
 
@@ -1921,8 +2086,8 @@ impl LbmEngine {
         if !self.fs && !frozen {
             let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_mhd", || {
-                launch_macroscopic_update_mhd(
+            run_kernel("launch_macroscopic_update_mhd_opt", || {
+                launch_macroscopic_update_mhd_opt(
                     client,
                     cfg,
                     t_flow,
@@ -1930,7 +2095,8 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
+                    &gpu.dummy_f32,
                     th_param,
                     porous,
                     self.mhd,
@@ -1943,7 +2109,11 @@ impl LbmEngine {
         let flags: Vec<u32> = HostStaging::read_typed(client, gpu.flags.clone())?;
         let rho: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
         let u: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
-        let f_field: Vec<f32> = HostStaging::read_typed(client, gpu.f_field.clone())?;
+        let f_field: Vec<f32> = if let Some(ref f_h) = gpu.f_field {
+            HostStaging::read_typed(client, f_h.clone())?
+        } else {
+            Vec::new()
+        };
 
         let mut vals = if self.fs {
             let fs_g = gpu.fs.as_ref().ok_or("BUDGET: missing FS GPU buffers")?;

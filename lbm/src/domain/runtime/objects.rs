@@ -5,6 +5,7 @@ use super::{
     pad_local_idx, scatter_interior_into,
 };
 use crate::domain::reduce::reduce_obj_forces;
+use crate::flags::OWNER_WALL_FACE;
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, run_kernel};
 use crate::host::objects::{LbmObject, arm, coords};
@@ -118,7 +119,13 @@ impl MultiDomainRuntime {
         Ok(())
     }
 
-    pub fn rebuild_rest_accumulator(&mut self, clients: &[Client], objects: &BTreeMap<u16, LbmObject>) {
+    pub fn rebuild_rest_accumulator(
+        &mut self,
+        clients: &[Client],
+        objects: &BTreeMap<u16, LbmObject>,
+        wall_force: bool,
+        host_owner: &[u16],
+    ) {
         let g_dims = self.grid.global;
         let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> = vec![BTreeMap::new(); self.subs.len()];
         for (&id, obj) in objects {
@@ -128,6 +135,17 @@ impl MultiDomainRuntime {
                     let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
                     let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
                     per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                }
+            }
+        }
+        if wall_force {
+            for (n, &own) in host_owner.iter().enumerate() {
+                if own == OWNER_WALL_FACE {
+                    let gc = n as u32;
+                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                    per_sub_obj[sid].entry(OWNER_WALL_FACE).or_default().push((gc, lc));
                 }
             }
         }
@@ -368,7 +386,7 @@ impl MultiDomainRuntime {
         faces: &[FaceConfig; 6],
         objects: &mut BTreeMap<u16, LbmObject>,
         rest_steps: u64,
-    ) -> Result<(), String> {
+    ) -> Result<([f64; 3], [f64; 3]), String> {
         let g_dims = self.grid.global;
         let mut per_obj_dom: BTreeMap<u16, Vec<([f64; 3], [f64; 3], u64)>> = BTreeMap::new();
         for (&id, obj) in objects.iter() {
@@ -376,6 +394,11 @@ impl MultiDomainRuntime {
                 per_obj_dom.insert(id, Vec::new());
             }
         }
+        let wall_center = [
+            0.5 * g_dims[0] as f32,
+            0.5 * g_dims[1] as f32,
+            if g_dims[2] == 1 { 0.5 } else { 0.5 * g_dims[2] as f32 },
+        ];
 
         for sub in &self.subs {
             let Some(ref acc) = sub.rest_acc else {
@@ -394,10 +417,13 @@ impl MultiDomainRuntime {
             let fz = f32::from_bytes(&raw[2]);
 
             for &(id, start, len) in &acc.entries {
-                let Some(obj) = objects.get(&id) else {
+                let c_ref = if id == OWNER_WALL_FACE {
+                    wall_center
+                } else if let Some(obj) = objects.get(&id) {
+                    obj.vox.as_ref().map_or(obj.c0, |v| v.c)
+                } else {
                     continue;
                 };
-                let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
                 let mut sf = [0.0_f64; 3];
                 let mut st = [0.0_f64; 3];
                 for k in start..(start + len) {
@@ -421,9 +447,12 @@ impl MultiDomainRuntime {
             HostStaging::write_bytes(client, &acc.fz_handle, zb);
         }
 
+        let mut wall_out = ([0.0_f64; 3], [0.0_f64; 3]);
         for (id, list) in per_obj_dom {
             let (sf, st, _) = reduce_obj_forces(&list);
-            if let Some(obj) = objects.get_mut(&id) {
+            if id == OWNER_WALL_FACE {
+                wall_out = (sf, st);
+            } else if let Some(obj) = objects.get_mut(&id) {
                 for a in 0..3 {
                     obj.s_f[a] += sf[a];
                     obj.s_t[a] += st[a];
@@ -431,7 +460,7 @@ impl MultiDomainRuntime {
                 obj.n_f += rest_steps;
             }
         }
-        Ok(())
+        Ok(wall_out)
     }
 
     pub fn unplace_object_gpu(

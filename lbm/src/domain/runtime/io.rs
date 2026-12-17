@@ -2,7 +2,7 @@
 
 use super::{MultiDomainRuntime, SavedSubIbm, SavedSubParticles, SubIbmGpu, SubParticleGpu, SubSavedBuffers};
 use crate::gpu::staging::HostStaging;
-use crate::host::ibm::{IBM_MS_STRIDE, IbmState};
+use crate::host::ibm::{IBM_MFN_STRIDE, IBM_MS_STRIDE, IbmState};
 use crate::host::save::GpuShadowSnapshot;
 use crate::kernels::particles::ParticleGpuBuffers;
 use cubecl::prelude::*;
@@ -32,7 +32,7 @@ impl MultiDomainRuntime {
                 &sub.flags,
                 &sub.rho,
                 &sub.u,
-                &sub.f_field,
+                sub.f_field.as_ref(),
                 sub.gi.as_ref(),
                 sub.t_buf.as_ref(),
             )?;
@@ -84,13 +84,21 @@ impl MultiDomainRuntime {
         }
         for (sub, sb) in self.subs.iter_mut().zip(saved_subs.iter()) {
             let client = &clients[sub.spec.device_slot];
+            if sb.snapshot.f_field.is_some() {
+                if sub.f_field.is_none() {
+                    let n_pad = sub.spec.padded_cells() as usize;
+                    sub.f_field = Some(HostStaging::upload_slice(client, &vec![0.0_f32; 3 * n_pad]));
+                }
+            } else {
+                sub.f_field = None;
+            }
             sb.snapshot.restore_to(
                 client,
                 &sub.fi,
                 &sub.flags,
                 &sub.rho,
                 &sub.u,
-                &sub.f_field,
+                sub.f_field.as_ref(),
                 sub.gi.as_ref(),
                 sub.t_buf.as_ref(),
             )?;
@@ -116,7 +124,7 @@ impl MultiDomainRuntime {
                             coord_offset: s_ibm.coord_offset,
                             global_indices: s_ibm.global_indices.clone(),
                             mk: HostStaging::upload_slice(client, &s_ibm.local_markers),
-                            mfn: HostStaging::upload_slice(client, &vec![0.0_f32; nm_sub * 8]),
+                            mfn: HostStaging::upload_slice(client, &vec![0.0_f32; nm_sub * IBM_MFN_STRIDE]),
                             mf: HostStaging::upload_slice(client, &s_ibm.mf),
                             ms: HostStaging::upload_slice(client, &z_ms),
                             tot: HostStaging::upload_slice(client, &[0.0_f32; 6]),

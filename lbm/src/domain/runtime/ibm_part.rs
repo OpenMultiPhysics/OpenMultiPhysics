@@ -7,17 +7,18 @@ use crate::gpu::DeviceCapabilities;
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, FaceType, run_kernel};
 use crate::host::ibm::{
-    IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, IbmSet, IbmState, collect_set_averages,
-    enclosed_points_and_box, marker_pose_and_area_normal,
+    IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MFN_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, IbmSet, IbmState,
+    collect_set_averages, enclosed_points_and_box, marker_pose_and_area_normal,
 };
 use crate::host::particles::{
-    ParticleSet, ParticlesState, gather_particles_to_global, partition_particles, periodic_mask_for,
+    ParticleSet, ParticlesState, StepPartStats, gather_particles_to_global, partition_particles, periodic_mask_for,
 };
 use crate::kernels::core::CoreLaunchCfg;
 use crate::kernels::omp_ibm::{IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub};
 use crate::kernels::particles::{
-    DepKernelCfg, ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive_dep,
-    launch_particles_couple_stokes_dep, launch_particles_remove_forces,
+    DepKernelCfg, PartMetricsAccum, ParticleGpuBuffers, ParticlesLaunchCfg, launch_part_metrics_reduce,
+    launch_particles_advect_passive_dep, launch_particles_couple_stokes_dep, launch_particles_remove_forces,
+    sum_part_metrics_partials,
 };
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -35,6 +36,7 @@ impl MultiDomainRuntime {
         if set.n == 0 {
             return Ok(());
         }
+        self.ensure_f_field(clients);
         let bins = partition_ibm_markers_at(&self.grid, faces, set, 0.0);
         self.ibm_alloc_gpu_with_bins(clients, set, bins, true)
     }
@@ -70,7 +72,7 @@ impl MultiDomainRuntime {
                         coord_offset: bin.coord_offset,
                         global_indices: bin.global_indices,
                         mk: HostStaging::upload_slice(client, &bin.local_markers),
-                        mfn: HostStaging::upload_slice(client, &vec![0.0_f32; nm_sub * 8]),
+                        mfn: HostStaging::upload_slice(client, &vec![0.0_f32; nm_sub * IBM_MFN_STRIDE]),
                         mf: HostStaging::upload_slice(client, &mf_init),
                         ms: HostStaging::upload_slice(client, &vec![0.0_f32; nm_sub * IBM_MS_STRIDE]),
                         tot: HostStaging::upload_slice(client, &[0.0_f32; 6]),
@@ -151,36 +153,39 @@ impl MultiDomainRuntime {
                     continue;
                 };
                 if ig.nm > 0 {
-                    any_removed = true;
-                    let client = &clients[sub.spec.device_slot];
-                    let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
-                    let closed_outer_mask = closed_outer_mask_for(&self.grid, &sub.spec, faces);
-                    let kin = IbmKinematicsCfg { nm: ig.nm, c0: [0.0; 3], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
-                    run_kernel("launch_ibm_spread_sub(remove)", || {
-                        launch_ibm_spread_sub(
-                            client,
-                            sub.ccfg,
-                            native_atomics,
-                            &sub.flags,
-                            &sub.f_field,
-                            &ig.mk,
-                            &ig.mfn,
-                            &ig.mf,
-                            &ig.ms,
-                            &ig.tot,
-                            kin,
-                            true,
-                            false,
-                            split_mask,
-                            closed_outer_mask,
-                            halo_w,
-                        );
-                    })?;
+                    if let Some(f_h) = sub.f_field.as_ref() {
+                        any_removed = true;
+                        let client = &clients[sub.spec.device_slot];
+                        let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+                        let closed_outer_mask = closed_outer_mask_for(&self.grid, &sub.spec, faces);
+                        let kin = IbmKinematicsCfg { nm: ig.nm, c0: [0.0; 3], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
+                        run_kernel("launch_ibm_spread_sub(remove)", || {
+                            launch_ibm_spread_sub(
+                                client,
+                                sub.ccfg,
+                                native_atomics,
+                                &sub.flags,
+                                f_h,
+                                &ig.mk,
+                                &ig.mfn,
+                                &ig.mf,
+                                &ig.ms,
+                                &ig.tot,
+                                kin,
+                                true,
+                                false,
+                                split_mask,
+                                closed_outer_mask,
+                                halo_w,
+                            );
+                        })?;
+                    }
                 }
             }
         }
         if any_removed {
-            let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+            let f_hs: Vec<Handle> =
+                self.subs.iter().map(|s| s.f_field.clone().expect("f_field allocated")).collect();
             self.exchanger.merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, halo_w)?;
             self.sync_all_clients(clients)?;
         }
@@ -209,6 +214,9 @@ impl MultiDomainRuntime {
         }
 
         let ids: Vec<i32> = ibm.sets.iter().filter(|(_, s)| s.allocated).map(|(&id, _)| id).collect();
+        if !ids.is_empty() {
+            self.ensure_f_field(clients);
+        }
         for id in ids {
             let k = {
                 let s = &ibm.sets[&id];
@@ -289,7 +297,7 @@ impl MultiDomainRuntime {
                                 }
                                 restored_any = true;
                                 let nm_sub = ig.nm as usize;
-                                let mut mfn_seed = vec![0.0_f32; nm_sub * 8];
+                                let mut mfn_seed = vec![0.0_f32; nm_sub * IBM_MFN_STRIDE];
                                 let mut mf_seed = vec![0.0_f32; nm_sub * IBM_MF_STRIDE];
                                 for (li, &gi) in ig.global_indices.iter().enumerate() {
                                     let s = saved_mf[gi];
@@ -298,13 +306,13 @@ impl MultiDomainRuntime {
                                         s[4] + ig.coord_offset[1],
                                         s[5] + ig.coord_offset[2],
                                     ];
-                                    let b8 = li * 8;
-                                    mfn_seed[b8] = s[0];
-                                    mfn_seed[b8 + 1] = s[1];
-                                    mfn_seed[b8 + 2] = s[2];
-                                    mfn_seed[b8 + 3] = p_old_loc[0];
-                                    mfn_seed[b8 + 4] = p_old_loc[1];
-                                    mfn_seed[b8 + 5] = p_old_loc[2];
+                                    let bm = li * IBM_MFN_STRIDE;
+                                    mfn_seed[bm] = s[0];
+                                    mfn_seed[bm + 1] = s[1];
+                                    mfn_seed[bm + 2] = s[2];
+                                    mfn_seed[bm + 3] = p_old_loc[0];
+                                    mfn_seed[bm + 4] = p_old_loc[1];
+                                    mfn_seed[bm + 5] = p_old_loc[2];
                                     let b6 = li * IBM_MF_STRIDE;
                                     mf_seed[b6 + 3] = p_old_loc[0];
                                     mf_seed[b6 + 4] = p_old_loc[1];
@@ -318,13 +326,14 @@ impl MultiDomainRuntime {
                                 let mut sub_cfg = sub.ccfg;
                                 sub_cfg.f_vol = cfg.f_vol;
                                 let kin = IbmKinematicsCfg { nm: ig.nm, c0: ig.c0_local, v: sv, w: sw, k };
+                                let f_h = sub.f_field.as_ref().expect("f_field allocated");
                                 run_kernel("launch_ibm_spread_sub(migrate_restore)", || {
                                     launch_ibm_spread_sub(
                                         client,
                                         sub_cfg,
                                         native_atomics,
                                         &sub.flags,
-                                        &sub.f_field,
+                                        f_h,
                                         &ig.mk,
                                         &ig.mfn,
                                         &ig.mf,
@@ -341,7 +350,8 @@ impl MultiDomainRuntime {
                             }
                         }
                         if restored_any {
-                            let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+                            let f_hs: Vec<Handle> =
+                                self.subs.iter().map(|s| s.f_field.clone().expect("f_field allocated")).collect();
                             self.exchanger.merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, halo_w)?;
                         }
                     }
@@ -368,6 +378,7 @@ impl MultiDomainRuntime {
                         sub_cfg.f_vol = cfg.f_vol;
                         let kin = IbmKinematicsCfg { nm: ig.nm, c0: ig.c0_local, v: sv, w: sw, k };
                         let th_param = if thermal { sub.t_buf.as_ref().map(|buf| (buf, beta)) } else { None };
+                        let f_h = sub.f_field.as_ref().expect("f_field allocated");
                         run_kernel("launch_ibm_force_sub", || {
                             launch_ibm_force_sub(
                                 client,
@@ -377,7 +388,7 @@ impl MultiDomainRuntime {
                                 &sub.rho,
                                 &sub.u,
                                 &sub.flags,
-                                &sub.f_field,
+                                f_h,
                                 &ig.mk,
                                 &ig.mfn,
                                 &ig.mf,
@@ -398,7 +409,7 @@ impl MultiDomainRuntime {
                                 sub_cfg,
                                 native_atomics,
                                 &sub.flags,
-                                &sub.f_field,
+                                f_h,
                                 &ig.mk,
                                 &ig.mfn,
                                 &ig.mf,
@@ -415,7 +426,8 @@ impl MultiDomainRuntime {
                     }
                 }
                 if any_spread {
-                    let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+                    let f_hs: Vec<Handle> =
+                        self.subs.iter().map(|s| s.f_field.clone().expect("f_field allocated")).collect();
                     self.exchanger.merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, halo_w)?;
                 }
             }
@@ -512,6 +524,7 @@ impl MultiDomainRuntime {
         let shz = axis_box_shifts(b0[2], bn[2], self.grid.global[2], periodic_split[2]);
 
         let mut per_dom = Vec::new();
+        self.ensure_f_field(clients);
         for sub in &mut self.subs {
             let mut sub_vol = 0.0_f64;
             let mut sub_p = [0.0_f64; 3];
@@ -591,6 +604,7 @@ impl MultiDomainRuntime {
                         sub_cfg.f_vol = cfg.f_vol;
                         let closed_outer_mask = closed_outer_mask_for(&self.grid, &sub.spec, faces);
                         let th_param = if thermal { sub.t_buf.as_ref().map(|buf| (buf, beta)) } else { None };
+                        let f_h = sub.f_field.as_ref().expect("f_field allocated");
                         let launched = run_kernel("launch_ibm_enclosed_sub", || {
                             launch_ibm_enclosed_sub(
                                 client,
@@ -600,7 +614,7 @@ impl MultiDomainRuntime {
                                 &sub.rho,
                                 &sub.u,
                                 &sub.flags,
-                                &sub.f_field,
+                                f_h,
                                 &pts_h,
                                 nm,
                                 ck_loc,
@@ -644,6 +658,9 @@ impl MultiDomainRuntime {
         faces: &[FaceConfig; 6],
         set: &mut ParticleSet,
     ) -> Result<(), String> {
+        if set.mode.is_coupled() && set.n > 0 {
+            self.ensure_f_field(clients);
+        }
         let id = set.id;
         let bins = partition_particles(&self.grid, faces, set);
         for (sid, bin) in bins.into_iter().enumerate() {
@@ -677,6 +694,7 @@ impl MultiDomainRuntime {
         faces: &[FaceConfig; 6],
         id: u16,
         coupled: bool,
+        fs: bool,
     ) -> Result<(), String> {
         let mut any_removed = false;
         let pmask = periodic_mask_for(faces);
@@ -687,41 +705,44 @@ impl MultiDomainRuntime {
                 continue;
             };
             if coupled && sp.np > 0 {
-                any_removed = true;
-                let client = &clients[sub.spec.device_slot];
-                let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
-                let pcfg = ParticlesLaunchCfg {
-                    np: sp.np,
-                    nx: sub.ccfg.nx,
-                    ny: sub.ccfg.ny,
-                    nz: sub.ccfg.nz,
-                    rho_p: 1.0,
-                    diameter: 0.25,
-                    restitution: 1.0,
-                    g_lat: [0.0; 3],
-                    nu_lat: 0.1,
-                    fs_enabled: false,
-                    split_mask,
-                    periodic_mask: pmask,
-                    closed_outer_mask: closed_outer_mask_for(&self.grid, &sub.spec, faces),
-                    halo_w,
-                    ibox: sub.ibox,
-                };
-                run_kernel("launch_particles_remove_forces(sub)", || {
-                    launch_particles_remove_forces(
-                        client,
-                        pcfg,
-                        native_atomics,
-                        &sub.flags,
-                        &sub.f_field,
-                        &sp.buffers.old_fj,
-                        true,
-                    );
-                })?;
+                if let Some(f_h) = sub.f_field.as_ref() {
+                    any_removed = true;
+                    let client = &clients[sub.spec.device_slot];
+                    let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+                    let pcfg = ParticlesLaunchCfg {
+                        np: sp.np,
+                        nx: sub.ccfg.nx,
+                        ny: sub.ccfg.ny,
+                        nz: sub.ccfg.nz,
+                        rho_p: 1.0,
+                        diameter: 0.25,
+                        restitution: 1.0,
+                        g_lat: [0.0; 3],
+                        nu_lat: 0.1,
+                        fs_enabled: fs,
+                        split_mask,
+                        periodic_mask: pmask,
+                        closed_outer_mask: closed_outer_mask_for(&self.grid, &sub.spec, faces),
+                        halo_w,
+                        ibox: sub.ibox,
+                    };
+                    run_kernel("launch_particles_remove_forces(sub)", || {
+                        launch_particles_remove_forces(
+                            client,
+                            pcfg,
+                            native_atomics,
+                            &sub.flags,
+                            f_h,
+                            &sp.buffers.old_fj,
+                            true,
+                        );
+                    })?;
+                }
             }
         }
         if any_removed {
-            let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+            let f_hs: Vec<Handle> =
+                self.subs.iter().map(|s| s.f_field.clone().expect("f_field allocated")).collect();
             let part_w = halo_w.min(2);
             self.exchanger.merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, part_w)?;
             self.sync_all_clients(clients)?;
@@ -746,6 +767,9 @@ impl MultiDomainRuntime {
     ) -> Result<(), String> {
         if particles.is_empty() {
             return Ok(());
+        }
+        if particles.any_coupled() {
+            self.ensure_f_field(clients);
         }
         let part_w = self.grid.halo_width.min(2);
         if !fs && !frozen {
@@ -808,6 +832,7 @@ impl MultiDomainRuntime {
                 let dep_grid = sub.dep_grids.get(&id);
                 if coupled {
                     let native_atomics = caps[sub.spec.device_slot].shader_float32_atomic;
+                    let f_h = sub.f_field.as_ref().expect("f_field allocated");
                     run_kernel("launch_particles_couple_stokes_dep(sub)", || {
                         launch_particles_couple_stokes_dep(
                             client,
@@ -818,7 +843,7 @@ impl MultiDomainRuntime {
                             &sub.rho,
                             &sub.u,
                             &sub.flags,
-                            &sub.f_field,
+                            f_h,
                             &sp.buffers.pv,
                             &sp.buffers.old_fj,
                             &sp.buffers.active,
@@ -844,7 +869,8 @@ impl MultiDomainRuntime {
             }
 
             if coupled && !stepped_subs.is_empty() {
-                let f_hs: Vec<Handle> = self.subs.iter().map(|s| s.f_field.clone()).collect();
+                let f_hs: Vec<Handle> =
+                    self.subs.iter().map(|s| s.f_field.clone().expect("f_field allocated")).collect();
                 self.exchanger.merge_and_zero_f_field_halo(clients, &self.grid, &f_hs, part_w)?;
             }
 
@@ -918,6 +944,57 @@ impl MultiDomainRuntime {
             self.part_gather_one(clients, faces, set)?;
         }
         Ok(())
+    }
+
+    /// Reduces exact particle scalar metrics on GPU across all sub-domains without reading back
+    /// full particle position/velocity arrays.
+    pub fn part_reduce_stats(
+        &self,
+        clients: &[Client],
+        particles: &ParticlesState,
+    ) -> Result<Vec<StepPartStats>, String> {
+        let mut by_slot: BTreeMap<usize, Vec<(u16, u32, Handle)>> = BTreeMap::new();
+        for (&id, set) in &particles.sets {
+            if !set.allocated || set.n == 0 {
+                continue;
+            }
+            for sub in &self.subs {
+                let Some(sp) = sub.particles.get(&id) else {
+                    continue;
+                };
+                if sp.np == 0 {
+                    continue;
+                }
+                let client = &clients[sub.spec.device_slot];
+                let groups = run_kernel("launch_part_metrics_reduce(sub)", || {
+                    launch_part_metrics_reduce(
+                        client,
+                        sp.np,
+                        sp.coord_offset,
+                        &sp.buffers.pv,
+                        &sp.buffers.active,
+                        &sp.buffers.metrics_out,
+                    )
+                })?;
+                if groups > 0 {
+                    by_slot.entry(sub.spec.device_slot).or_default().push((id, groups, sp.buffers.metrics_out.clone()));
+                }
+            }
+        }
+
+        let mut merged: BTreeMap<u16, PartMetricsAccum> =
+            particles.sets.keys().map(|&id| (id, PartMetricsAccum::default())).collect();
+        for (slot, entries) in by_slot {
+            let handles: Vec<Handle> = entries.iter().map(|(_, _, h)| h.clone()).collect();
+            let raw = HostStaging::read_many_sync(&clients[slot], handles)?;
+            for ((id, groups, _), bytes) in entries.into_iter().zip(raw.iter()) {
+                let part = sum_part_metrics_partials(f32::from_bytes(bytes), groups);
+                if let Some(acc) = merged.get_mut(&id) {
+                    acc.merge(&part);
+                }
+            }
+        }
+        Ok(merged.into_iter().map(|(id, metrics)| StepPartStats { id, metrics }).collect())
     }
 }
 

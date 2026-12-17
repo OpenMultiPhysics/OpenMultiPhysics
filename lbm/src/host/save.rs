@@ -239,7 +239,7 @@ pub struct GpuShadowSnapshot {
     pub flags: Handle,
     pub rho: Handle,
     pub u: Handle,
-    pub f_field: Handle,
+    pub f_field: Option<Handle>,
     pub gi: Option<Handle>,
     pub temp: Option<Handle>,
     pub ibms: BTreeMap<i32, GpuShadowIbm>,
@@ -263,6 +263,7 @@ impl GpuShadowSnapshot {
         q: usize,
         fp16s: bool,
         thermal_q: usize,
+        has_f_field: bool,
         has_gi: bool,
         has_temp: bool,
     ) -> [usize; 7] {
@@ -270,7 +271,7 @@ impl GpuShadowSnapshot {
         let flags_bytes = n_cells * 4;
         let rho_bytes = n_cells * 4;
         let u_bytes = 3 * n_cells * 4;
-        let f_field_bytes = 3 * n_cells * 4;
+        let f_field_bytes = if has_f_field { 3 * n_cells * 4 } else { 0 };
         let gi_bytes = if has_gi { thermal_q * n_cells * 4 } else { 0 };
         let temp_bytes = if has_temp { n_cells * 4 } else { 0 };
         [fi_bytes, flags_bytes, rho_bytes, u_bytes, f_field_bytes, gi_bytes, temp_bytes]
@@ -284,6 +285,7 @@ impl GpuShadowSnapshot {
         q: usize,
         fp16s: bool,
         thermal_q: usize,
+        has_f_field: bool,
         has_gi: bool,
         has_temp: bool,
     ) -> bool {
@@ -291,6 +293,7 @@ impl GpuShadowSnapshot {
             && self.q == q
             && self.fp16s == fp16s
             && self.thermal_q == thermal_q
+            && self.f_field.is_some() == has_f_field
             && self.gi.is_some() == has_gi
             && self.temp.is_some() == has_temp
     }
@@ -308,19 +311,20 @@ impl GpuShadowSnapshot {
         flags: &Handle,
         rho: &Handle,
         u: &Handle,
-        f_field: &Handle,
+        f_field: Option<&Handle>,
         gi: Option<&Handle>,
         temp: Option<&Handle>,
     ) -> Result<usize, String> {
+        let has_f_field = f_field.is_some();
         let has_gi = gi.is_some();
         let has_temp = temp.is_some();
         let needs_alloc = match slot.as_ref() {
-            Some(s) => !s.matches_layout(n_cells, q, fp16s, thermal_q, has_gi, has_temp),
+            Some(s) => !s.matches_layout(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp),
             None => true,
         };
         if needs_alloc {
             let [fi_bytes, flags_bytes, rho_bytes, u_bytes, f_field_bytes, gi_bytes, temp_bytes] =
-                Self::expected_bytes(n_cells, q, fp16s, thermal_q, has_gi, has_temp);
+                Self::expected_bytes(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp);
             *slot = Some(Self {
                 n_cells,
                 q,
@@ -337,7 +341,7 @@ impl GpuShadowSnapshot {
                 flags: client.empty(flags_bytes.max(4)),
                 rho: client.empty(rho_bytes.max(4)),
                 u: client.empty(u_bytes.max(4)),
-                f_field: client.empty(f_field_bytes.max(4)),
+                f_field: has_f_field.then(|| client.empty(f_field_bytes.max(4))),
                 gi: has_gi.then(|| client.empty(gi_bytes.max(4))),
                 temp: has_temp.then(|| client.empty(temp_bytes.max(4))),
                 ibms: BTreeMap::new(),
@@ -348,7 +352,9 @@ impl GpuShadowSnapshot {
         launch_copy_device_bytes(client, flags, &dst.flags, dst.flags_bytes, false);
         launch_copy_device_bytes(client, rho, &dst.rho, dst.rho_bytes, false);
         launch_copy_device_bytes(client, u, &dst.u, dst.u_bytes, false);
-        launch_copy_device_bytes(client, f_field, &dst.f_field, dst.f_field_bytes, false);
+        if let (Some(src_f), Some(dst_f)) = (f_field, dst.f_field.as_ref()) {
+            launch_copy_device_bytes(client, src_f, dst_f, dst.f_field_bytes, false);
+        }
         if let (Some(src_gi), Some(dst_gi)) = (gi, dst.gi.as_ref()) {
             launch_copy_device_bytes(client, src_gi, dst_gi, dst.gi_bytes, false);
         }
@@ -366,7 +372,7 @@ impl GpuShadowSnapshot {
         flags: &Handle,
         rho: &Handle,
         u: &Handle,
-        f_field: &Handle,
+        f_field: Option<&Handle>,
         gi: Option<&Handle>,
         temp: Option<&Handle>,
     ) -> Result<(), String> {
@@ -374,7 +380,9 @@ impl GpuShadowSnapshot {
         launch_copy_device_bytes(client, &self.flags, flags, self.flags_bytes, false);
         launch_copy_device_bytes(client, &self.rho, rho, self.rho_bytes, false);
         launch_copy_device_bytes(client, &self.u, u, self.u_bytes, false);
-        launch_copy_device_bytes(client, &self.f_field, f_field, self.f_field_bytes, false);
+        if let (Some(src_f), Some(dst_f)) = (self.f_field.as_ref(), f_field) {
+            launch_copy_device_bytes(client, src_f, dst_f, self.f_field_bytes, false);
+        }
         if let (Some(src_gi), Some(dst_gi)) = (self.gi.as_ref(), gi) {
             launch_copy_device_bytes(client, src_gi, dst_gi, self.gi_bytes, false);
         }
@@ -955,14 +963,15 @@ mod tests {
 
     #[test]
     fn gpu_shadow_snapshot_byte_accounting_matches_lattice_layout() {
-        // D3Q19 FP32 + thermal D3Q7 on 10x10x10 = 1000 cells
-        let sizes_fp32 = GpuShadowSnapshot::expected_bytes(1000, 19, false, 7, true, true);
+        // D3Q19 FP32 + f_field + thermal D3Q7 on 10x10x10 = 1000 cells
+        let sizes_fp32 = GpuShadowSnapshot::expected_bytes(1000, 19, false, 7, true, true, true);
         assert_eq!(sizes_fp32, [76_000, 4_000, 4_000, 12_000, 12_000, 28_000, 4_000]);
         assert_eq!(sizes_fp32.iter().sum::<usize>(), 140_000);
 
-        // D2Q9 FP16S odd cell count (9 cells -> 81 f16 = 162 bytes, handled by f16 copy fallback)
-        let sizes_fp16 = GpuShadowSnapshot::expected_bytes(9, 9, true, 0, false, false);
+        // D2Q9 FP16S odd cell count without f_field (9 cells -> 81 f16 = 162 bytes)
+        let sizes_fp16 = GpuShadowSnapshot::expected_bytes(9, 9, true, 0, false, false, false);
         assert_eq!(sizes_fp16[0], 162);
+        assert_eq!(sizes_fp16[4], 0);
         assert_eq!(sizes_fp16[5], 0);
         assert_eq!(sizes_fp16[6], 0);
         assert_eq!(SavedDeviceSnapshot::empty().total_bytes(), 0);

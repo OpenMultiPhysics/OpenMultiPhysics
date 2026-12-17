@@ -21,7 +21,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::f16;
 
-use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY};
+use crate::flags::{
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
+};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, decode_ddf_elem, encode_ddf_elem, esoteric_slot,
     lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices, lattice_neighbor_indices_linear, lattice_q,
@@ -767,6 +769,108 @@ pub fn set_u_cells_kernel(u: &mut [f32], cells: &[u32], u_xyz: &[f32], n_cells_t
     }
 }
 
+/// Writes uniform far-field velocity `(ux, uy, uz)` into SoA `u` on all `CELL_EQUIL` cells
+/// belonging to the active boundary faces in `face_mask` (bits `0..6` = `x0, x1, y0, y1, z0, z1`)
+/// of interior box `ibox` inside a padded lattice of extent `(pnx, pny, *)` (`n_pad` cells per
+/// component). Face rectangles are partitioned disjointly so edge/corner cells are visited once.
+#[cube(launch_unchecked)]
+pub fn set_farfield_u_kernel(
+    u: &mut [f32],
+    flags: &[u32],
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    pnx: u32,
+    pny: u32,
+    n_pad: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+    face_mask: u32,
+) {
+    let n_tot = n_pad as usize;
+    let pnx_u = pnx as usize;
+    let pny_u = pny as usize;
+    let inx_u = inx as usize;
+    let iny_u = iny as usize;
+    let inz_u = inz as usize;
+
+    let m0 = (face_mask & 1u32) != 0u32;
+    let m1 = (face_mask & 2u32) != 0u32 && (!m0 || inx > 1u32);
+    let x_lo = if m0 { 1usize } else { 0usize };
+    let x_hi = if m1 { inx_u - 1usize } else { inx_u };
+    let x_span = if x_hi > x_lo { x_hi - x_lo } else { 0usize };
+
+    let m2 = (face_mask & 4u32) != 0u32 && x_span > 0usize;
+    let m3 = (face_mask & 8u32) != 0u32 && x_span > 0usize && (!m2 || iny > 1u32);
+    let y_lo = if m2 { 1usize } else { 0usize };
+    let y_hi = if m3 { iny_u - 1usize } else { iny_u };
+    let y_span = if y_hi > y_lo { y_hi - y_lo } else { 0usize };
+
+    let m4 = (face_mask & 16u32) != 0u32 && x_span > 0usize && y_span > 0usize;
+    let m5 = (face_mask & 32u32) != 0u32 && x_span > 0usize && y_span > 0usize && (!m4 || inz > 1u32);
+
+    let n0 = if m0 { iny_u * inz_u } else { 0usize };
+    let n1 = if m1 { iny_u * inz_u } else { 0usize };
+    let n2 = if m2 { x_span * inz_u } else { 0usize };
+    let n3 = if m3 { x_span * inz_u } else { 0usize };
+    let n4 = if m4 { x_span * y_span } else { 0usize };
+    let n5 = if m5 { x_span * y_span } else { 0usize };
+
+    let e0 = n0;
+    let e1 = e0 + n1;
+    let e2 = e1 + n2;
+    let e3 = e2 + n3;
+    let e4 = e3 + n4;
+    let total = e4 + n5;
+
+    let x_div = if x_span > 0usize { x_span } else { 1usize };
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let mut k = ABSOLUTE_POS;
+    while k < total {
+        let mut lx = 0usize;
+        let mut ly = 0usize;
+        let mut lz = 0usize;
+        if k < e0 {
+            ly = k % iny_u;
+            lz = k / iny_u;
+        } else if k < e1 {
+            let idx = k - e0;
+            lx = inx_u - 1usize;
+            ly = idx % iny_u;
+            lz = idx / iny_u;
+        } else if k < e2 {
+            let idx = k - e1;
+            lx = x_lo + (idx % x_div);
+            lz = idx / x_div;
+        } else if k < e3 {
+            let idx = k - e2;
+            lx = x_lo + (idx % x_div);
+            ly = iny_u - 1usize;
+            lz = idx / x_div;
+        } else if k < e4 {
+            let idx = k - e3;
+            lx = x_lo + (idx % x_div);
+            ly = y_lo + (idx / x_div);
+        } else {
+            let idx = k - e4;
+            lx = x_lo + (idx % x_div);
+            ly = y_lo + (idx / x_div);
+            lz = inz_u - 1usize;
+        }
+        let n = ((lz + hz as usize) * pny_u + (ly + hy as usize)) * pnx_u + (lx + hx as usize);
+        if (flags[n] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_EQUIL) {
+            u[n] = ux;
+            u[n_tot + n] = uy;
+            u[2usize * n_tot + n] = uz;
+        }
+        k += stride;
+    }
+}
+
 /// Adds the uniform force density `(dfx, dfy, dfz)` to the interior cells `ibox` of the padded SoA `f_field`
 /// (`pnx × pny` per layer, `n_pad` cells per component; frame acceleration of the startup ramp). Halo layers stay
 /// untouched: they hold no force of their own, and the halo merge would add it to the neighbor's interior again.
@@ -1336,6 +1440,98 @@ pub fn launch_set_u_cells(
     }
 }
 
+/// Total number of disjoint cells on the active boundary faces in `face_mask`
+/// (bits `0..6` = `x0, x1, y0, y1, z0, z1`) of interior box `ibox`.
+#[inline]
+pub fn farfield_face_cell_count(ibox: InteriorBox, face_mask: u32) -> u32 {
+    if ibox.inx == 0 || ibox.iny == 0 || ibox.inz == 0 || (face_mask & 0x3F) == 0 {
+        return 0;
+    }
+    let m0 = (face_mask & 1) != 0;
+    let m1 = (face_mask & 2) != 0 && (!m0 || ibox.inx > 1);
+    let x_lo = u32::from(m0);
+    let x_hi = if m1 { ibox.inx - 1 } else { ibox.inx };
+    let x_span = x_hi.saturating_sub(x_lo);
+
+    let m2 = (face_mask & 4) != 0 && x_span > 0;
+    let m3 = (face_mask & 8) != 0 && x_span > 0 && (!m2 || ibox.iny > 1);
+    let y_lo = u32::from(m2);
+    let y_hi = if m3 { ibox.iny - 1 } else { ibox.iny };
+    let y_span = y_hi.saturating_sub(y_lo);
+
+    let m4 = (face_mask & 16) != 0 && x_span > 0 && y_span > 0;
+    let m5 = (face_mask & 32) != 0 && x_span > 0 && y_span > 0 && (!m4 || ibox.inz > 1);
+
+    let mut total = 0_u64;
+    if m0 {
+        total += (ibox.iny as u64) * (ibox.inz as u64);
+    }
+    if m1 {
+        total += (ibox.iny as u64) * (ibox.inz as u64);
+    }
+    if m2 {
+        total += (x_span as u64) * (ibox.inz as u64);
+    }
+    if m3 {
+        total += (x_span as u64) * (ibox.inz as u64);
+    }
+    if m4 {
+        total += (x_span as u64) * (y_span as u64);
+    }
+    if m5 {
+        total += (x_span as u64) * (y_span as u64);
+    }
+    total as u32
+}
+
+/// Writes uniform far-field velocity `u_ff` directly into SoA `u` on the GPU for all
+/// `CELL_EQUIL` cells on the boundary faces enabled in `face_mask` (bits `0..6` = `x0, x1, y0, y1, z0, z1`)
+/// of interior box `ibox` inside a padded lattice of extent `padded` (`3 × padded cells` floats).
+/// Unsplit lattice: `InteriorBox::full`.
+pub fn launch_set_farfield_u(
+    client: &Client,
+    padded: [u32; 3],
+    ibox: InteriorBox,
+    u: &Handle,
+    flags: &Handle,
+    u_ff: [f32; 3],
+    face_mask: u32,
+) {
+    let masked = face_mask & 0x3F;
+    let total = farfield_face_cell_count(ibox, masked);
+    if total == 0 {
+        return;
+    }
+    let n_pad = (padded[0] as usize) * (padded[1] as usize) * (padded[2] as usize);
+    if n_pad == 0 {
+        return;
+    }
+    let (cube_count, cube_dim) = cell_list_dispatch(total);
+
+    unsafe {
+        set_farfield_u_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(u.clone(), 3 * n_pad),
+            BufferArg::from_raw_parts(flags.clone(), n_pad),
+            u_ff[0],
+            u_ff[1],
+            u_ff[2],
+            padded[0],
+            padded[1],
+            n_pad as u32,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+            masked,
+        );
+    }
+}
+
 /// Adds the uniform force density `df` to the interior cells `ibox` of the SoA `f_field` of a lattice of padded
 /// extent `padded` (`3 × padded cells` floats). Unsplit lattice: `InteriorBox::full`.
 pub fn launch_add_uniform_force(client: &Client, padded: [u32; 3], ibox: InteriorBox, f_field: &Handle, df: [f32; 3]) {
@@ -1550,5 +1746,50 @@ pub fn launch_force_reduce_objects(
             periodic_mask,
             u32::from(zero_after),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn farfield_face_cell_count_matches_unique_boundary_cells() {
+        let cases: &[([u32; 3], u32)] = &[
+            ([64, 32, 1], 0x0F),
+            ([64, 32, 1], 0x03),
+            ([64, 32, 1], 0x05),
+            ([64, 48, 32], 0x3F),
+            ([64, 48, 32], 0x25),
+            ([1, 1, 1], 0x3F),
+            ([2, 2, 2], 0x3F),
+            ([1, 4, 1], 0x0C),
+            ([5, 1, 3], 0x33),
+            ([8, 6, 4], 0),
+        ];
+        for &([nx, ny, nz], mask) in cases {
+            let ibox = InteriorBox::full(nx, ny, nz);
+            let mut expected = 0_u32;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let on = ((mask & 1) != 0 && x == 0)
+                            || ((mask & 2) != 0 && x == nx - 1)
+                            || ((mask & 4) != 0 && y == 0)
+                            || ((mask & 8) != 0 && y == ny - 1)
+                            || ((mask & 16) != 0 && z == 0)
+                            || ((mask & 32) != 0 && z == nz - 1);
+                        if on {
+                            expected += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                farfield_face_cell_count(ibox, mask),
+                expected,
+                "mismatch for dims=({nx},{ny},{nz}), mask=0x{mask:02x}"
+            );
+        }
     }
 }

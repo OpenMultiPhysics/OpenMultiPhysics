@@ -113,7 +113,7 @@ impl MultiDomainRuntime {
         probes_dirty: &mut bool,
         field: i64,
         read_umax: bool,
-        is_3d: bool,
+        _is_3d: bool,
     ) -> Result<StepDiagResult, String> {
         let g_dims = [cfg.nx, cfg.ny, cfg.nz];
         let n_global = (cfg.nx as usize) * (cfg.ny as usize) * (cfg.nz as usize);
@@ -153,12 +153,14 @@ impl MultiDomainRuntime {
                         sub.spec.padded_cells() as usize,
                         p_cells_h,
                         np as u32,
+                        &sub.flags,
                         &sub.rho,
                         &sub.u,
                         sub.t_buf.as_ref(),
                         sc_h,
                         scalars.ns,
                         scalars.nt,
+                        fs,
                         p_out_h,
                     );
                 })?;
@@ -234,7 +236,7 @@ impl MultiDomainRuntime {
                 fs.then_some(pg.as_mut_slice()),
             )?;
             let (h, tr) =
-                if thermal { compute_heat_and_trange(&fg, &tg, true, is_3d && read_umax) } else { (None, None) };
+                if thermal { compute_heat_and_trange(&fg, &tg, true, true) } else { (None, None) };
             host_flags = Some(fg);
             host_rho = Some(rg);
             host_u = Some(ug);
@@ -248,7 +250,7 @@ impl MultiDomainRuntime {
                 host_phi = Some(pg);
             }
             (h, tr)
-        } else if thermal && is_3d && read_umax {
+        } else if thermal && read_umax {
             let mut tr_handles = Vec::with_capacity(self.subs.len());
             for sub in &self.subs {
                 let client = &clients[sub.spec.device_slot];

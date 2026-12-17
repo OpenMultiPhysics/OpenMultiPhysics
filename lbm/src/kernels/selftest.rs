@@ -44,7 +44,8 @@ use crate::kernels::particles::{ParticlesLaunchCfg, launch_particles_advect_pass
 use crate::kernels::thermal::{ThermalLaunchCfg, check_thermal_phase5, launch_thermal_init_equil};
 use crate::kernels::voxel::{
     launch_add_mass, launch_classify_moving_cells, launch_force_cells, launch_pool_cells,
-    launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells, launch_refill, launch_set_u_cells, launch_wall_dv,
+    launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells, launch_refill, launch_set_farfield_u,
+    launch_set_u_cells, launch_wall_dv,
 };
 use crate::lattice::{LatticeKind, ThermalLatticeKind};
 
@@ -186,6 +187,7 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
     }
 
     check_copy_and_temp_minmax(&client, dev, caps.shader_f16)?;
+    check_set_farfield_u(&client, dev)?;
 
     // Core LBM collide_and_stream + macroscopic_update + max_speed_sq checks across D2Q9 / D3Q19 / D3Q27
     check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, false)?;
@@ -1005,9 +1007,9 @@ fn check_ibm_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) 
     }
 
     let mk = HostStaging::upload_slice(client, &mk_host);
-    let mfn = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * 8]);
+    let mfn = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * crate::host::ibm::IBM_MFN_STRIDE]);
     let mf = HostStaging::upload_slice(client, &mf_host);
-    let ms = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * 5]);
+    let ms = HostStaging::upload_slice(client, &vec![0.0_f32; (nm as usize) * crate::host::ibm::IBM_MS_STRIDE]);
     let tot = HostStaging::upload_slice(client, &vec![0.0_f32; 6]);
     let kin = IbmKinematicsCfg { nm, c0: [8.0, 8.0, 0.5], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
 
@@ -1038,6 +1040,7 @@ fn check_ibm_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) 
     HostStaging::sync(client)?;
 
     let tot_host: Vec<f32> = HostStaging::read_typed(client, tot)?;
+    let ms_host: Vec<f32> = HostStaging::read_typed(client, ms)?;
     let red_host: Vec<f32> = HostStaging::read_typed(client, out_red)?;
     let mut enc_vol = 0.0_f64;
     for g in 0..launched_groups as usize {
@@ -1048,6 +1051,25 @@ fn check_ibm_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) 
     // Enclosed circle area pi * R^2 = 28.27 cells^2 (within diffuse-band discretization tolerance).
     if !(tot_host[0] > 0.0 && tot_host[0].is_finite() && tot_host[1].abs() < 1e-4) {
         return Err(format!("device {} omp_ibm force/spread unexpected tot=({:?})", dev.id, tot_host));
+    }
+    let nu_lat = (cfg.tau0 - 0.5_f32) / 3.0_f32;
+    let mut max_yplus = 0.0_f32;
+    let mut max_tauw = 0.0_f32;
+    for i in 0..nm as usize {
+        let base = i * crate::host::ibm::IBM_MS_STRIDE;
+        let ut = ms_host[base + 5];
+        let tw = ms_host[base + 6];
+        if !ut.is_finite() || !tw.is_finite() {
+            return Err(format!("device {} omp_ibm non-finite wall shear at marker {i}: u_tau={ut} tau_w={tw}", dev.id));
+        }
+        max_yplus = max_yplus.max(0.5_f32 * ut / nu_lat);
+        max_tauw = max_tauw.max(tw);
+    }
+    if !(max_yplus > 0.0 && max_tauw > 0.0) {
+        return Err(format!(
+            "device {} omp_ibm expected positive y+ and tau_w in shear flow, got y+max={max_yplus} tau_w_max={max_tauw}",
+            dev.id
+        ));
     }
     let expected_area = std::f64::consts::PI * (rad as f64) * (rad as f64);
     if (enc_vol - expected_area).abs() > 4.0 {
@@ -1661,5 +1683,107 @@ fn check_copy_and_temp_minmax(client: &Client, dev: &DeviceInfo, shader_f16: boo
     }
 
     println!("  [PASS] copy_device_bytes + temp_minmax_kernel (full/subgrid/NaN)");
+    Ok(())
+}
+
+fn check_set_farfield_u(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
+    let run_case = |label: &str,
+                    padded: [u32; 3],
+                    ibox: InteriorBox,
+                    face_mask: u32,
+                    u_ff: [f32; 3]|
+     -> Result<(), String> {
+        let [pnx, pny, pnz] = padded;
+        let n_pad = (pnx as usize) * (pny as usize) * (pnz as usize);
+        let mut flags_h = vec![CELL_FLUID; n_pad];
+        let mut u_init = vec![0.0_f32; 3 * n_pad];
+        for n in 0..n_pad {
+            u_init[n] = 0.01 + (n as f32) * 1.0e-5;
+            u_init[n_pad + n] = -0.02 - (n as f32) * 1.0e-5;
+            u_init[2 * n_pad + n] = 0.03 + (n as f32) * 1.0e-5;
+        }
+        // Mark all outer boundary cells of padded and interior boxes as CELL_EQUIL, except
+        // selected solid corner/patch cells to ensure CELL_SOLID cells are never overwritten.
+        for z in 0..pnz {
+            for y in 0..pny {
+                for x in 0..pnx {
+                    let n = ((z * pny + y) * pnx + x) as usize;
+                    let in_x = x >= ibox.hx && x < ibox.hx + ibox.inx;
+                    let in_y = y >= ibox.hy && y < ibox.hy + ibox.iny;
+                    let in_z = z >= ibox.hz && z < ibox.hz + ibox.inz;
+                    let on_halo = !(in_x && in_y && in_z);
+                    let on_ib_face = in_x
+                        && in_y
+                        && in_z
+                        && (x == ibox.hx
+                            || x + 1 == ibox.hx + ibox.inx
+                            || y == ibox.hy
+                            || y + 1 == ibox.hy + ibox.iny
+                            || (ibox.inz > 1 && (z == ibox.hz || z + 1 == ibox.hz + ibox.inz)));
+                    if on_halo || on_ib_face {
+                        flags_h[n] = CELL_EQUIL;
+                    }
+                }
+            }
+        }
+        // Put CELL_SOLID at an interior corner and a face cell.
+        let solid_a = ((ibox.hz * pny + ibox.hy) * pnx + ibox.hx) as usize;
+        let solid_b = ((ibox.hz * pny + ibox.hy) * pnx + (ibox.hx + ibox.inx / 2)) as usize;
+        flags_h[solid_a] = CELL_SOLID;
+        flags_h[solid_b] = CELL_SOLID;
+
+        let d_flags = HostStaging::upload_slice(client, &flags_h);
+        let d_u = HostStaging::upload_slice(client, &u_init);
+        launch_set_farfield_u(client, padded, ibox, &d_u, &d_flags, u_ff, face_mask);
+        HostStaging::sync(client)?;
+        let got: Vec<f32> = HostStaging::read_typed(client, d_u)?;
+
+        for z in 0..pnz {
+            for y in 0..pny {
+                for x in 0..pnx {
+                    let n = ((z * pny + y) * pnx + x) as usize;
+                    let in_ib = x >= ibox.hx
+                        && x < ibox.hx + ibox.inx
+                        && y >= ibox.hy
+                        && y < ibox.hy + ibox.iny
+                        && z >= ibox.hz
+                        && z < ibox.hz + ibox.inz;
+                    let on_active = in_ib
+                        && (((face_mask & 1) != 0 && x == ibox.hx)
+                            || ((face_mask & 2) != 0 && x + 1 == ibox.hx + ibox.inx)
+                            || ((face_mask & 4) != 0 && y == ibox.hy)
+                            || ((face_mask & 8) != 0 && y + 1 == ibox.hy + ibox.iny)
+                            || ((face_mask & 16) != 0 && z == ibox.hz)
+                            || ((face_mask & 32) != 0 && z + 1 == ibox.hz + ibox.inz));
+                    let expect_updated = on_active && (flags_h[n] & MASK_BOUNDARY) == CELL_EQUIL;
+                    let exp = if expect_updated {
+                        u_ff
+                    } else {
+                        [u_init[n], u_init[n_pad + n], u_init[2 * n_pad + n]]
+                    };
+                    let act = [got[n], got[n_pad + n], got[2 * n_pad + n]];
+                    if act != exp {
+                        return Err(format!(
+                            "device {} set_farfield_u_kernel({label}) mismatch at ({x},{y},{z}): got={act:?}, expected={exp:?}",
+                            dev.id
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    run_case("2D-partial", [8, 6, 1], InteriorBox::full(8, 6, 1), 0b00_1101, [0.05, -0.02, 0.0])?;
+    run_case("3D-all6", [8, 6, 5], InteriorBox::full(8, 6, 5), 0x3F, [-0.04, 0.03, 0.01])?;
+    run_case(
+        "3D-padded-sub",
+        [10, 8, 7],
+        InteriorBox { hx: 1, hy: 1, hz: 1, inx: 8, iny: 6, inz: 5 },
+        0b10_0101,
+        [0.02, -0.01, 0.04],
+    )?;
+
+    println!("  [PASS] set_farfield_u_kernel (2D/3D/padded-sub)");
     Ok(())
 }

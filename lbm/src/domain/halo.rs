@@ -1,6 +1,57 @@
 //! Sequential axis-by-axis Esoteric Pull halo exchange schedule metadata.
 
 use crate::domain::decomp::DomainGrid;
+use crate::kernels::core::InteriorBox;
+
+/// Disjoint partition of a sub-domain interior box `ibox` into thin boundary shell slabs along
+/// every split axis (`split_axes[ax] == true`) and an optional strictly interior core box shrunk
+/// by `margin` cells on each split axis.
+///
+/// Invariants:
+/// - Every cell in `ibox` belongs to **exactly one** box in `shells ∪ core` (zero overlap, zero
+///   missed cells).
+/// - When no axis is split (`split_axes == [false; 3]`), or `margin == 0`, or any split axis has
+///   interior extent `<= 2 * margin`, returns `(vec![ibox], None)` (monolithic fallback).
+pub fn split_halo_and_interior(
+    ibox: InteriorBox,
+    split_axes: [bool; 3],
+    margin: u32,
+) -> (Vec<InteriorBox>, Option<InteriorBox>) {
+    if margin == 0 || !split_axes.iter().any(|&s| s) {
+        return (vec![ibox], None);
+    }
+    let min_span = margin.saturating_mul(2);
+    if (split_axes[0] && ibox.inx <= min_span)
+        || (split_axes[1] && ibox.iny <= min_span)
+        || (split_axes[2] && ibox.inz <= min_span)
+    {
+        return (vec![ibox], None);
+    }
+
+    let mut shells = Vec::with_capacity(6);
+    let mut rem = ibox;
+
+    if split_axes[0] {
+        shells.push(InteriorBox { inx: margin, ..rem });
+        shells.push(InteriorBox { hx: rem.hx + rem.inx - margin, inx: margin, ..rem });
+        rem.hx += margin;
+        rem.inx -= min_span;
+    }
+    if split_axes[1] {
+        shells.push(InteriorBox { iny: margin, ..rem });
+        shells.push(InteriorBox { hy: rem.hy + rem.iny - margin, iny: margin, ..rem });
+        rem.hy += margin;
+        rem.iny -= min_span;
+    }
+    if split_axes[2] {
+        shells.push(InteriorBox { inz: margin, ..rem });
+        shells.push(InteriorBox { hz: rem.hz + rem.inz - margin, inz: margin, ..rem });
+        rem.hz += margin;
+        rem.inz -= min_span;
+    }
+
+    (shells, Some(rem))
+}
 
 /// One directed face halo copy between two neighbor sub-domains along an axis sweep.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +171,18 @@ impl HaloPlan {
             .max()
             .unwrap_or(0)
     }
+
+    /// Returns `true` when at least one face transfer crosses between distinct GPU devices.
+    #[inline]
+    pub fn has_cross_device_transfers(&self) -> bool {
+        self.axes.iter().any(|a| a.transfers.iter().any(|t| !t.same_device))
+    }
+
+    /// Returns the highest axis index (`0..3`) that has at least one scheduled transfer.
+    #[inline]
+    pub fn last_active_axis(&self) -> Option<usize> {
+        (0..3_usize).rev().find(|&ax| !self.axes[ax].transfers.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -188,5 +251,93 @@ mod tests {
         for t in &plan.axes[2].transfers {
             assert_eq!(t.span, [12, 10, 2]);
         }
+        assert!(plan.has_cross_device_transfers());
+        assert_eq!(plan.last_active_axis(), Some(2));
+    }
+
+    fn verify_exact_partition(ibox: InteriorBox, split_axes: [bool; 3], margin: u32) {
+        let (shells, core) = split_halo_and_interior(ibox, split_axes, margin);
+        let nx = (ibox.hx + ibox.inx) as usize;
+        let ny = (ibox.hy + ibox.iny) as usize;
+        let nz = (ibox.hz + ibox.inz) as usize;
+        let mut counts = vec![0u8; nx * ny * nz];
+
+        let mut mark = |b: InteriorBox| {
+            for z in b.hz..(b.hz + b.inz) {
+                for y in b.hy..(b.hy + b.iny) {
+                    for x in b.hx..(b.hx + b.inx) {
+                        let idx = ((z as usize) * ny + (y as usize)) * nx + (x as usize);
+                        counts[idx] += 1;
+                    }
+                }
+            }
+        };
+        for &s in &shells {
+            mark(s);
+        }
+        if let Some(c) = core {
+            mark(c);
+        }
+
+        // Every cell inside `ibox` must be visited exactly once; outside `ibox` zero times.
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let idx = (z * ny + y) * nx + x;
+                    let inside = x >= (ibox.hx as usize)
+                        && x < ((ibox.hx + ibox.inx) as usize)
+                        && y >= (ibox.hy as usize)
+                        && y < ((ibox.hy + ibox.iny) as usize)
+                        && z >= (ibox.hz as usize)
+                        && z < ((ibox.hz + ibox.inz) as usize);
+                    let expected = u8::from(inside);
+                    assert_eq!(
+                        counts[idx], expected,
+                        "partition mismatch at ({x},{y},{z}) for split={split_axes:?} margin={margin}"
+                    );
+                }
+            }
+        }
+
+        // When core exists, verify every split boundary face cell is exclusively in `shells`.
+        if let Some(c) = core {
+            for ax in 0..3 {
+                if split_axes[ax] {
+                    let (ch, cin, ih, iin) = match ax {
+                        0 => (c.hx, c.inx, ibox.hx, ibox.inx),
+                        1 => (c.hy, c.iny, ibox.hy, ibox.iny),
+                        _ => (c.hz, c.inz, ibox.hz, ibox.inz),
+                    };
+                    assert_eq!(ch, ih + margin);
+                    assert_eq!(cin, iin - 2 * margin);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halo_interior_split_is_exact_disjoint_partition() {
+        let ibox_3d = InteriorBox { hx: 1, hy: 1, hz: 1, inx: 10, iny: 8, inz: 6 };
+        // Single-GPU / unsplit pass-through
+        let (shells0, core0) = split_halo_and_interior(ibox_3d, [false, false, false], 1);
+        assert_eq!(shells0, vec![ibox_3d]);
+        assert_eq!(core0, None);
+
+        // 1D, 2D, and 3D splits
+        verify_exact_partition(ibox_3d, [true, false, false], 1);
+        verify_exact_partition(ibox_3d, [false, true, false], 1);
+        verify_exact_partition(ibox_3d, [true, true, false], 1);
+        verify_exact_partition(ibox_3d, [true, true, true], 1);
+        verify_exact_partition(ibox_3d, [true, true, true], 2);
+
+        // 2D domain (inz = 1) split along X and Y
+        let ibox_2d = InteriorBox { hx: 2, hy: 2, hz: 0, inx: 12, iny: 9, inz: 1 };
+        verify_exact_partition(ibox_2d, [true, true, false], 1);
+
+        // Too-thin interior along split axis falls back cleanly to monolithic box
+        let thin = InteriorBox { hx: 1, hy: 0, hz: 0, inx: 2, iny: 8, inz: 1 };
+        let (s_thin, c_thin) = split_halo_and_interior(thin, [true, false, false], 1);
+        assert_eq!(s_thin, vec![thin]);
+        assert_eq!(c_thin, None);
     }
 }

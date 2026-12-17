@@ -8,7 +8,8 @@ use crate::host::objects::periodic_axis;
 
 pub const IBM_GAIN: f32 = 1.0;
 pub const IBM_MK_STRIDE: usize = 10; // x, y, z, vx, vy, vz, a, nx, ny, nz
-pub const IBM_MS_STRIDE: usize = 5; // fx, fy, fz, dp+, dp-
+pub const IBM_MFN_STRIDE: usize = 10; // fx, fy, fz, xx, xy, xz, pp, pm, u_tau, tau_w
+pub const IBM_MS_STRIDE: usize = 7; // fx, fy, fz, dp+, dp-, u_tau, tau_w
 pub const IBM_MF_STRIDE: usize = 6; // applied fx, fy, fz, px, py, pz
 pub const IBM_ENC_WG: u32 = 64;
 pub const MAX_IBM_ID: i64 = 255;
@@ -364,6 +365,30 @@ pub fn format_ibmp_line(set: &IbmSet) -> String {
     )
 }
 
+/// Host reference wall-shear evaluation matching `ibm_force_kernel`:
+///
+/// Given relative tangential flow speed `u_t` [lattice units] sampled at wall distance `h` [cells],
+/// fluid kinematic viscosity `nu_lat` [cells²/step], local density `rho_lat`, and whether the
+/// smooth-wall logarithmic law (`kappa = 0.41`, `B = 5.2`) is active (`log_law`), returns
+/// `(u_tau, y_plus, tau_w)` in lattice units (`y_plus = 0.5 * u_tau / nu_lat`, `tau_w = rho * u_tau²`).
+#[inline]
+pub fn ibm_wall_shear_model(u_t: f32, h: f32, nu_lat: f32, rho_lat: f32, log_law: bool) -> (f32, f32, f32) {
+    if !(u_t > 1.0e-9 && h > 0.0 && nu_lat > 0.0) {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut ub = (nu_lat * u_t / h).sqrt();
+    if log_law && u_t > 1.0e-6 && (h * u_t / nu_lat).sqrt() > 11.0 {
+        for _ in 0..8 {
+            let fv = u_t / ub - ((h * ub / nu_lat).ln() / 0.41 + 5.2);
+            let df = -u_t / (ub * ub) - 1.0 / (0.41 * ub);
+            ub = (ub - fv / df).max(1.0e-9);
+        }
+    }
+    let y_plus = 0.5 * ub / nu_lat;
+    let tau_w = rho_lat.max(0.0) * ub * ub;
+    (ub, y_plus, tau_w)
+}
+
 #[inline]
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
@@ -457,5 +482,23 @@ mod tests {
         let act = st.upsert(2, 0, [0.0; 3], [0.0; 3], [0.0; 3], 0, Vec::new(), 4, 7, true, false).unwrap();
         assert_eq!(act, IbmUpdateAction::Removed);
         assert!(!st.sets.contains_key(&2));
+    }
+
+    #[test]
+    fn ibm_wall_shear_positive_in_laminar_and_loglaw_shear_flow() {
+        // Laminar Couette shear: U = 0.05 at h = 2.0 cells, nu = 0.05, rho = 1.0
+        // => tau_w = rho * nu * U / h = 0.00125, u_tau = sqrt(0.00125), y+ = 0.5 * u_tau / nu > 0
+        let (u_tau_lam, y_plus_lam, tau_w_lam) = ibm_wall_shear_model(0.05, 2.0, 0.05, 1.0, false);
+        assert!(u_tau_lam > 0.0 && y_plus_lam > 0.0 && tau_w_lam > 0.0);
+        assert!((tau_w_lam - 0.00125).abs() < 1e-6);
+        assert!((y_plus_lam - 0.5 * u_tau_lam / 0.05).abs() < 1e-6);
+
+        // Turbulent log-law shear: U = 0.1 at h = 2.0, nu = 1e-4 => sqrt(h*U/nu) = 44.7 > 11
+        let (u_tau_log, y_plus_log, tau_w_log) = ibm_wall_shear_model(0.1, 2.0, 1e-4, 1.0, true);
+        assert!(u_tau_log > 0.0 && y_plus_log > 11.0 && tau_w_log > 0.0);
+        let lhs = 0.1 / u_tau_log;
+        let rhs = (2.0 * u_tau_log / 1e-4).ln() / 0.41 + 5.2;
+        assert!((lhs - rhs).abs() < 1e-4, "log-law residual lhs={lhs} rhs={rhs}");
+        assert!((tau_w_log - u_tau_log * u_tau_log).abs() < 1e-7);
     }
 }

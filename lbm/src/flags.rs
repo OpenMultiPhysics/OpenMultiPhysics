@@ -34,6 +34,31 @@ pub const CELL_MOVING: u32 = 2 << BOUNDARY_SHIFT;
 /// Solid no-slip boundary cell (`flags & MASK_BOUNDARY == CELL_SOLID`), excluded from collision.
 pub const CELL_SOLID: u32 = 3 << BOUNDARY_SHIFT;
 
+/// Bit shift of the 2-bit `CELL_EQUIL` sub-mode inside `flags`:
+/// `0` = standard fixed equilibrium far-field, `1` = Zou–He velocity inlet, `2` = Zou–He pressure outlet.
+pub const EQUIL_MODE_SHIFT: u32 = 5;
+
+/// 2-bit `CELL_EQUIL` sub-mode mask inside `flags`.
+pub const EQUIL_MODE_MASK: u32 = 0x03 << EQUIL_MODE_SHIFT;
+
+/// Standard equilibrium far-field (`CELL_EQUIL` sub-mode 0).
+pub const EQUIL_FARFIELD: u32 = 0 << EQUIL_MODE_SHIFT;
+
+/// Zou–He velocity inlet (`CELL_EQUIL` sub-mode 1): prescribed `u`, density solved from incoming DDFs.
+pub const EQUIL_VEL_INLET: u32 = 1 << EQUIL_MODE_SHIFT;
+
+/// Zou–He pressure outlet (`CELL_EQUIL` sub-mode 2): prescribed `rho`, normal velocity solved from incoming DDFs.
+pub const EQUIL_PRESS_OUTLET: u32 = 2 << EQUIL_MODE_SHIFT;
+
+/// Bit shift of the 3-bit boundary face index (`0..=5` = `x0, x1, y0, y1, z0, z1`) for Zou–He `CELL_EQUIL` cells.
+pub const EQUIL_FACE_SHIFT: u32 = 7;
+
+/// 3-bit boundary face index mask inside `flags`.
+pub const EQUIL_FACE_MASK: u32 = 0x07 << EQUIL_FACE_SHIFT;
+
+/// Combined mask of `EQUIL_MODE_MASK | EQUIL_FACE_MASK`.
+pub const EQUIL_EXTRA_MASK: u32 = EQUIL_MODE_MASK | EQUIL_FACE_MASK;
+
 /// Fixed-temperature Dirichlet thermal cell (`CELL_EQUIL|CELL_TEMP_FIXED`, `twall` layer, or `TWALL` shell).
 pub const CELL_TEMP_FIXED: u32 = 1 << 0;
 

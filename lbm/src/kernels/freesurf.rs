@@ -1768,6 +1768,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     #[comptime] non_newtonian: bool,
     #[comptime] has_porous: bool,
     #[comptime] fuse_convert_mark: bool,
+    #[comptime] has_f_field: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1903,9 +1904,14 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     }
 
     let r_new = 1.0_f32 + sum_f;
-    let fx0 = fx_vol + f_field[n];
-    let fy0 = fy_vol + f_field[n_cells + n];
-    let fz0 = fz_vol + f_field[2usize * n_cells + n];
+    let mut fx0 = fx_vol;
+    let mut fy0 = fy_vol;
+    let mut fz0 = fz_vol;
+    if comptime!(has_f_field) {
+        fx0 += f_field[n];
+        fy0 += f_field[n_cells + n];
+        fz0 += f_field[2usize * n_cells + n];
+    }
     let (ux, uy, uz, fx_tot, fy_tot, fz_tot) = if comptime!(has_porous) {
         solve_porous_guo(fc, r_new, jx_star, jy_star, jz_star, fx0, fy0, fz0, porous_tab)
     } else {
@@ -3480,7 +3486,7 @@ fn launch_fs_collide_and_stream_inner(
     flags: &Handle,
     rho: &Handle,
     u: &Handle,
-    f_field: &Handle,
+    f_field: Option<&Handle>,
     kappa: &Handle,
     rheo: RheologyCfg,
     porous: Option<(&Handle, usize)>,
@@ -3495,6 +3501,10 @@ fn launch_fs_collide_and_stream_inner(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
+    let (f_handle, f_len, has_f_field) = match f_field {
+        Some(h) => (h, 3 * n_cells, true),
+        None => (kappa, 1usize, false),
+    };
     let (porous_handle, porous_len, has_porous) = match porous {
         Some((h, len)) if len > 0 => (h, len, true),
         _ => (kappa, 1usize, false),
@@ -3515,7 +3525,7 @@ fn launch_fs_collide_and_stream_inner(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 BufferArg::from_raw_parts(mass_handle.clone(), n_cells),
@@ -3546,6 +3556,7 @@ fn launch_fs_collide_and_stream_inner(
                 rheo.enabled,
                 has_porous,
                 fuse_convert_mark,
+                has_f_field,
             );
         } else {
             fs_collide_and_stream_kernel::launch_unchecked::<f32>(
@@ -3556,7 +3567,7 @@ fn launch_fs_collide_and_stream_inner(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 BufferArg::from_raw_parts(mass_handle.clone(), n_cells),
@@ -3587,6 +3598,7 @@ fn launch_fs_collide_and_stream_inner(
                 rheo.enabled,
                 has_porous,
                 fuse_convert_mark,
+                has_f_field,
             );
         }
     }
@@ -3608,12 +3620,25 @@ pub fn launch_fs_collide_and_stream_opts_sub(
     ibox: InteriorBox,
 ) {
     launch_fs_collide_and_stream_inner(
-        client, cfg, t, sigma, fi, flags, rho, u, f_field, kappa, rheo, porous, None, ibox,
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        Some(f_field),
+        kappa,
+        rheo,
+        porous,
+        None,
+        ibox,
     );
 }
 
-/// Fused Sub-steps 3 + 4 (`fs_collide_and_stream` + `fs_convert_mark`) over `ibox`.
-pub fn launch_fs_collide_stream_and_mark_opts_sub(
+/// Fused Sub-steps 3 + 4 (`fs_collide_and_stream` + `fs_convert_mark`) over `ibox` with optional `f_field`.
+pub fn launch_fs_collide_stream_and_mark_opt_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -3622,7 +3647,7 @@ pub fn launch_fs_collide_stream_and_mark_opts_sub(
     flags: &Handle,
     rho: &Handle,
     u: &Handle,
-    f_field: &Handle,
+    f_field: Option<&Handle>,
     kappa: &Handle,
     mass: &Handle,
     fs_mark: &Handle,
@@ -3644,6 +3669,79 @@ pub fn launch_fs_collide_stream_and_mark_opts_sub(
         rheo,
         porous,
         Some((mass, fs_mark)),
+        ibox,
+    );
+}
+
+/// Full-grid version of [`launch_fs_collide_stream_and_mark_opt_sub`].
+pub fn launch_fs_collide_stream_and_mark_opt(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: Option<&Handle>,
+    kappa: &Handle,
+    mass: &Handle,
+    fs_mark: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_fs_collide_stream_and_mark_opt_sub(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        kappa,
+        mass,
+        fs_mark,
+        rheo,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Fused Sub-steps 3 + 4 (`fs_collide_and_stream` + `fs_convert_mark`) over `ibox`.
+pub fn launch_fs_collide_stream_and_mark_opts_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    mass: &Handle,
+    fs_mark: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    ibox: InteriorBox,
+) {
+    launch_fs_collide_stream_and_mark_opt_sub(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        Some(f_field),
+        kappa,
+        mass,
+        fs_mark,
+        rheo,
+        porous,
         ibox,
     );
 }

@@ -8,7 +8,8 @@ use cubecl::server::Handle;
 use crate::flags::{CELL_EQUIL, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::host::ibm::{
-    IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, collect_set_averages, enclosed_points_and_box,
+    IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MFN_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, collect_set_averages,
+    enclosed_points_and_box,
 };
 use crate::host::particles::periodic_mask_for;
 use crate::host::react::CH_MAX_REACTIONS;
@@ -17,11 +18,11 @@ use crate::host::thermal::{
     apply_shell_to_host, clear_shell_on_host, find_object_shell_cells, kahan_fold_pairs, shell_ramp_temperature,
 };
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, launch_copy_u32, launch_gather_u32, launch_macroscopic_update_mhd, launch_scatter_f32,
-    launch_scatter_u32, should_use_bbox_gather_scatter,
+    CoreLaunchCfg, InteriorBox, launch_copy_u32, launch_gather_u32, launch_macroscopic_update_mhd_opt,
+    launch_scatter_f32, launch_scatter_u32, should_use_bbox_gather_scatter,
 };
 use crate::kernels::freesurf::{
-    launch_fs_collide_stream_and_mark_opts, launch_fs_curvature_contact, launch_fs_finalize, launch_fs_mass_flux_wall,
+    launch_fs_collide_stream_and_mark_opt, launch_fs_curvature_contact, launch_fs_finalize, launch_fs_mass_flux_wall,
     launch_fs_mass_redist, launch_fs_repair_demote_and_init, launch_fs_repair_flags, launch_fs_wave_bc,
 };
 use crate::kernels::omp_ibm::{IbmKinematicsCfg, launch_ibm_enclosed_ext, launch_ibm_force_ext, launch_ibm_spread};
@@ -37,7 +38,7 @@ use crate::kernels::voxel::launch_add_mass;
 
 use super::state_io::{for_face_layer, run_kernel};
 use super::{
-    FaceType, IbmGpuBuffers, LbmEngine, ReactGpuBuffers, ScalarsGpuBuffers, ShellGpuBuffers, SourceGpuBuffers,
+    IbmGpuBuffers, LbmEngine, ReactGpuBuffers, ScalarsGpuBuffers, ShellGpuBuffers, SourceGpuBuffers,
 };
 
 impl LbmEngine {
@@ -361,6 +362,7 @@ impl LbmEngine {
                 &mut self.thermal_state,
             );
         }
+        self.ensure_t_frozen_gpu()?;
         {
             let gpu = self.gpu.as_ref().ok_or("moving_heat_block: missing GPU buffers")?;
             let client = &self.client;
@@ -373,8 +375,8 @@ impl LbmEngine {
                 launch_thermal_update_t(client, tcfg, t_now, gi, &gpu.flags, th, Some(t_fr), &gpu.u);
             })?;
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_mhd", || {
-                launch_macroscopic_update_mhd(
+            run_kernel("launch_macroscopic_update_mhd_opt", || {
+                launch_macroscopic_update_mhd_opt(
                     client,
                     cfg,
                     t_now,
@@ -382,7 +384,8 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
+                    &gpu.dummy_f32,
                     Some((th, beta)),
                     porous,
                     self.mhd,
@@ -432,13 +435,14 @@ impl LbmEngine {
             };
             return multi.ibm_alloc_gpu(&self.clients, &self.faces, set);
         }
+        if self.ibm.sets.get(&id).is_none_or(|s| s.n == 0) {
+            return Ok(());
+        }
+        self.ensure_f_field_gpu()?;
         let Some(set) = self.ibm.sets.get_mut(&id) else {
             return Ok(());
         };
         let n = set.n as usize;
-        if n == 0 {
-            return Ok(());
-        }
         let mut mf_init = vec![0.0_f32; n * IBM_MF_STRIDE];
         for i in 0..n {
             mf_init[i * IBM_MF_STRIDE + 3] = set.markers[i * IBM_MK_STRIDE];
@@ -450,7 +454,7 @@ impl LbmEngine {
         let ig = IbmGpuBuffers {
             nm: set.n,
             mk: HostStaging::upload_slice(&self.client, &set.markers),
-            mfn: HostStaging::upload_slice(&self.client, &vec![0.0_f32; n * 8]),
+            mfn: HostStaging::upload_slice(&self.client, &vec![0.0_f32; n * IBM_MFN_STRIDE]),
             mf: HostStaging::upload_slice(&self.client, &mf_init),
             ms: HostStaging::upload_slice(&self.client, &z_ms),
             tot: HostStaging::upload_slice(&self.client, &z_tot),
@@ -482,26 +486,28 @@ impl LbmEngine {
         if let Some(ig) = removed_ig {
             if ig.nm > 0 {
                 let gpu = self.gpu.as_ref().ok_or("ibm_remove: missing GPU buffers")?;
-                let client = &self.client;
-                let kin = IbmKinematicsCfg { nm: ig.nm, c0: [0.0; 3], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
-                run_kernel("launch_ibm_spread(remove)", || {
-                    launch_ibm_spread(
-                        client,
-                        cfg,
-                        native_atomics,
-                        &gpu.flags,
-                        &gpu.f_field,
-                        &ig.mk,
-                        &ig.mfn,
-                        &ig.mf,
-                        &ig.ms,
-                        &ig.tot,
-                        kin,
-                        true,
-                        false,
-                    );
-                })?;
-                HostStaging::sync(client)?;
+                if let Some(f_h) = gpu.f_field.as_ref() {
+                    let client = &self.client;
+                    let kin = IbmKinematicsCfg { nm: ig.nm, c0: [0.0; 3], v: [0.0; 3], w: [0.0; 3], k: 0.0 };
+                    run_kernel("launch_ibm_spread(remove)", || {
+                        launch_ibm_spread(
+                            client,
+                            cfg,
+                            native_atomics,
+                            &gpu.flags,
+                            f_h,
+                            &ig.mk,
+                            &ig.mfn,
+                            &ig.mf,
+                            &ig.ms,
+                            &ig.tot,
+                            kin,
+                            true,
+                            false,
+                        );
+                    })?;
+                    HostStaging::sync(client)?;
+                }
             }
         }
         if let Some(set) = self.ibm.sets.get_mut(&id) {
@@ -530,8 +536,13 @@ impl LbmEngine {
         let h = self.ibm.cfg.h;
         let beta = self.beta;
         let native_atomics = self.caps.shader_float32_atomic;
+        if !self.ibm.sets.values().any(|s| s.allocated) {
+            return Ok(());
+        }
+        self.ensure_f_field_gpu()?;
         {
             let gpu = self.gpu.as_ref().ok_or("ibm_step: missing GPU buffers")?;
+            let f_h = gpu.f_field.as_ref().expect("f_field allocated");
             let client = &self.client;
             let th_param = if self.thermal { gpu.t_buf.as_ref().map(|buf| (buf, beta)) } else { None };
             for (&id, s) in &self.ibm.sets {
@@ -552,7 +563,7 @@ impl LbmEngine {
                             &gpu.rho,
                             &gpu.u,
                             &gpu.flags,
-                            &gpu.f_field,
+                            f_h,
                             &ig.mk,
                             &ig.mfn,
                             &ig.mf,
@@ -569,7 +580,7 @@ impl LbmEngine {
                             cfg,
                             native_atomics,
                             &gpu.flags,
-                            &gpu.f_field,
+                            f_h,
                             &ig.mk,
                             &ig.mfn,
                             &ig.mf,
@@ -658,10 +669,12 @@ impl LbmEngine {
                 }
             }
         }
+        self.ensure_f_field_gpu()?;
         let cfg = self.cfg;
         let t_now = self.t;
         let beta = self.beta;
         let gpu = self.gpu.as_ref().ok_or("ibm_enclosed: missing GPU buffers")?;
+        let f_h = gpu.f_field.as_ref().expect("f_field allocated");
         let ig = &gpu.ibms[&id];
         let pts_h = ig.enc_pts.as_ref().unwrap();
         let red_h = ig.enc_red.as_ref().unwrap();
@@ -676,7 +689,7 @@ impl LbmEngine {
                 &gpu.rho,
                 &gpu.u,
                 &gpu.flags,
-                &gpu.f_field,
+                f_h,
                 pts_h,
                 nm,
                 ck,
@@ -822,8 +835,8 @@ impl LbmEngine {
         run_kernel("launch_fs_mass_flux", || {
             launch_fs_mass_flux_wall(client, cfg, t_cur, &gpu.fi, &gpu.flags, &gpu.u, &fs_g.phi, &fs_g.mass);
         })?;
-        run_kernel("launch_fs_collide_stream_and_mark_opts", || {
-            launch_fs_collide_stream_and_mark_opts(
+        run_kernel("launch_fs_collide_stream_and_mark_opt", || {
+            launch_fs_collide_stream_and_mark_opt(
                 client,
                 cfg,
                 t_cur,
@@ -832,7 +845,7 @@ impl LbmEngine {
                 &gpu.flags,
                 &gpu.rho,
                 &gpu.u,
-                &gpu.f_field,
+                gpu.f_field.as_ref(),
                 &fs_g.kappa,
                 &fs_g.mass,
                 &fs_g.fs_mark,
@@ -888,6 +901,12 @@ impl LbmEngine {
     }
 
     pub(super) fn part_alloc_gpu(&mut self, id: u16) -> Result<(), String> {
+        let Some((n, is_coupled)) = self.particles.sets.get(&id).map(|s| (s.n, s.mode.is_coupled())) else {
+            return Ok(());
+        };
+        if is_coupled && n > 0 {
+            self.ensure_f_field_gpu()?;
+        }
         let Some(set) = self.particles.sets.get_mut(&id) else {
             return Ok(());
         };
@@ -909,43 +928,45 @@ impl LbmEngine {
 
     pub(super) fn part_remove_gpu(&mut self, id: u16, coupled: bool) -> Result<(), String> {
         if let Some(ref mut multi) = self.multi {
-            return multi.part_remove_gpu(&self.clients, &self.all_caps, &self.faces, id, coupled);
+            return multi.part_remove_gpu(&self.clients, &self.all_caps, &self.faces, id, coupled, self.fs);
         }
         let removed = self.gpu.as_mut().and_then(|g| g.particles.remove(&id));
         if let Some(pg) = removed {
             if coupled && pg.np > 0 {
                 let gpu = self.gpu.as_ref().ok_or("PREMOVE: missing GPU buffers")?;
-                let client = &self.client;
-                let native_atomics = self.caps.shader_float32_atomic;
-                let pcfg = ParticlesLaunchCfg {
-                    np: pg.np,
-                    nx: self.cfg.nx,
-                    ny: self.cfg.ny,
-                    nz: self.cfg.nz,
-                    rho_p: 1.0,
-                    diameter: 0.25,
-                    restitution: 1.0,
-                    g_lat: [0.0; 3],
-                    nu_lat: 0.1,
-                    fs_enabled: false,
-                    split_mask: 0,
-                    periodic_mask: periodic_mask_for(&self.faces),
-                    closed_outer_mask: 0,
-                    halo_w: 0,
-                    ibox: InteriorBox::full(self.cfg.nx, self.cfg.ny, self.cfg.nz),
-                };
-                run_kernel("launch_particles_remove_forces", || {
-                    launch_particles_remove_forces(
-                        client,
-                        pcfg,
-                        native_atomics,
-                        &gpu.flags,
-                        &gpu.f_field,
-                        &pg.old_fj,
-                        true,
-                    );
-                })?;
-                HostStaging::sync(client)?;
+                if let Some(f_h) = gpu.f_field.as_ref() {
+                    let client = &self.client;
+                    let native_atomics = self.caps.shader_float32_atomic;
+                    let pcfg = ParticlesLaunchCfg {
+                        np: pg.np,
+                        nx: self.cfg.nx,
+                        ny: self.cfg.ny,
+                        nz: self.cfg.nz,
+                        rho_p: 1.0,
+                        diameter: 0.25,
+                        restitution: 1.0,
+                        g_lat: [0.0; 3],
+                        nu_lat: 0.1,
+                        fs_enabled: self.fs,
+                        split_mask: 0,
+                        periodic_mask: periodic_mask_for(&self.faces),
+                        closed_outer_mask: 0,
+                        halo_w: 0,
+                        ibox: InteriorBox::full(self.cfg.nx, self.cfg.ny, self.cfg.nz),
+                    };
+                    run_kernel("launch_particles_remove_forces", || {
+                        launch_particles_remove_forces(
+                            client,
+                            pcfg,
+                            native_atomics,
+                            &gpu.flags,
+                            f_h,
+                            &pg.old_fj,
+                            true,
+                        );
+                    })?;
+                    HostStaging::sync(client)?;
+                }
             }
         }
         Ok(())
@@ -972,6 +993,9 @@ impl LbmEngine {
                 &mut self.particles,
             );
         }
+        if self.particles.any_coupled() {
+            self.ensure_f_field_gpu()?;
+        }
         let tcfg = self.thermal_cfg();
         let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
         let client = &self.client;
@@ -988,8 +1012,8 @@ impl LbmEngine {
             }
             let th_param = gpu.t_buf.as_ref().map(|h| (h, self.beta));
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_mhd(part)", || {
-                launch_macroscopic_update_mhd(
+            run_kernel("launch_macroscopic_update_mhd_opt(part)", || {
+                launch_macroscopic_update_mhd_opt(
                     client,
                     cfg,
                     t_now,
@@ -997,7 +1021,8 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
+                    &gpu.dummy_f32,
                     th_param,
                     porous,
                     self.mhd,
@@ -1041,6 +1066,7 @@ impl LbmEngine {
                 .map_or_else(DepKernelCfg::default, |df| df.to_kernel_cfg([0.0; 3], [cfg.nx, cfg.ny, cfg.nz]));
             let dep_grid = gpu.dep_grids.get(&id);
             if set.mode.is_coupled() {
+                let f_h = gpu.f_field.as_ref().expect("f_field allocated");
                 run_kernel("launch_particles_couple_stokes_dep", || {
                     launch_particles_couple_stokes_dep(
                         client,
@@ -1051,7 +1077,7 @@ impl LbmEngine {
                         &gpu.rho,
                         &gpu.u,
                         &gpu.flags,
-                        &gpu.f_field,
+                        f_h,
                         &pg.pv,
                         &pg.old_fj,
                         &pg.active,
@@ -1191,7 +1217,7 @@ impl LbmEngine {
     }
 
     pub(super) fn sc_write_face(&mut self, face_idx: usize) -> Result<(), String> {
-        if !self.scalars.is_on() || !self.face_active(face_idx) || self.faces[face_idx].kind != FaceType::Farfield {
+        if !self.scalars.is_on() || !self.face_active(face_idx) || !self.faces[face_idx].kind.is_equil() {
             return Ok(());
         }
         let mut cells = Vec::new();
@@ -1294,7 +1320,10 @@ impl LbmEngine {
                     continue;
                 }
                 let n = cells.len();
-                let q_heat = if self.thermal { m * t_mass + h } else { 0.0 };
+                // Thermal lattice stores T_lat = 1 + (T - T0) / T_span, so injected mass `m`
+                // adds sensible heat `m * (t_mass - 1.0)` above the ambient baseline T_lat = 1.0
+                // (matching the passive scalar source `s.t_mass - 1.0` in `scalars.rs`).
+                let q_heat = if self.thermal { m * (t_mass - 1.0) + h } else { 0.0 };
                 let need_rebuild = dirty
                     || !self
                         .gpu

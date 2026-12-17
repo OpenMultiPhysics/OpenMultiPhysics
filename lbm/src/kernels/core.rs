@@ -31,8 +31,8 @@ use cubecl::server::Handle;
 use half::f16;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, MASK_BOUNDARY, POROUS_MASK, POROUS_SHIFT, is_fluid_or_moving,
-    is_solid,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, EQUIL_FACE_MASK, EQUIL_FACE_SHIFT, EQUIL_MODE_MASK,
+    EQUIL_VEL_INLET, FS_GAS, FS_MASK, MASK_BOUNDARY, POROUS_MASK, POROUS_SHIFT, is_fluid_or_moving, is_solid,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s};
 use crate::gpu::staging::HostStaging;
@@ -957,6 +957,7 @@ pub fn collide_and_stream_kernel<F: Float>(
     #[comptime] non_newtonian: bool,
     #[comptime] has_porous: bool,
     #[comptime] has_mhd: bool,
+    #[comptime] has_f_field: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -985,11 +986,67 @@ pub fn collide_and_stream_kernel<F: Float>(
     let next_parity = comptime!(!parity);
 
     if bo == comptime!(CELL_EQUIL) {
-        let r_eq = rho_equil[n];
+        let eq_mode = flag & comptime!(EQUIL_MODE_MASK);
+        let mut r_eq = rho_equil[n];
+        let mut ux = u[n];
+        let mut uy = u[n_cells + n];
+        let mut uz = u[2usize * n_cells + n];
+        if eq_mode != 0u32 {
+            // Zou-He macroscopic closure on face `f_id` (0..=5 = x0, x1, y0, y1, z0, z1) with
+            // inward unit normal `e = (enx, eny, enz)`: rho * (1 - u.e) = 1 + sum_{c.e=0} f_tilde + 2 * sum_{c.e=-1} f_tilde.
+            let f_id = (flag & comptime!(EQUIL_FACE_MASK)) >> comptime!(EQUIL_FACE_SHIFT);
+            let enx = if f_id == 0u32 {
+                1.0_f32
+            } else if f_id == 1u32 {
+                -1.0_f32
+            } else {
+                0.0_f32
+            };
+            let eny = if f_id == 2u32 {
+                1.0_f32
+            } else if f_id == 3u32 {
+                -1.0_f32
+            } else {
+                0.0_f32
+            };
+            let enz = if f_id == 4u32 {
+                1.0_f32
+            } else if f_id == 5u32 {
+                -1.0_f32
+            } else {
+                0.0_f32
+            };
+            let mut s0 = 0.0_f32;
+            let mut sm = 0.0_f32;
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let cn = cx * enx + cy * eny + cz * enz;
+                if cn <= 0.0_f32 {
+                    let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                    let slot = comptime!(esoteric_slot(i, parity));
+                    let fv = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+                    if cn < -0.5_f32 {
+                        sm += fv;
+                    } else {
+                        s0 += fv;
+                    }
+                }
+            }
+            let num = 1.0_f32 + s0 + 2.0_f32 * sm;
+            if eq_mode == comptime!(EQUIL_VEL_INLET) {
+                let un = ux * enx + uy * eny + uz * enz;
+                r_eq = (num / (1.0_f32 - un).max(0.25_f32)).clamp(0.5_f32, 2.0_f32);
+            } else {
+                let un = (1.0_f32 - num / r_eq.max(0.25_f32)).clamp(-0.45_f32, 0.45_f32);
+                ux = un * enx;
+                uy = un * eny;
+                uz = un * enz;
+            }
+        }
         let r_eq_m1 = r_eq - 1.0_f32;
-        let ux = u[n];
-        let uy = u[n_cells + n];
-        let uz = u[2usize * n_cells + n];
         let u2 = ux * ux + uy * uy + uz * uz;
 
         #[unroll]
@@ -1043,9 +1100,14 @@ pub fn collide_and_stream_kernel<F: Float>(
         }
 
         let rho = 1.0_f32 + sum_f;
-        let mut fx0 = f_field[n];
-        let mut fy0 = f_field[n_cells + n];
-        let mut fz0 = f_field[2usize * n_cells + n];
+        let mut fx0 = 0.0_f32;
+        let mut fy0 = 0.0_f32;
+        let mut fz0 = 0.0_f32;
+        if comptime!(has_f_field) {
+            fx0 = f_field[n];
+            fy0 = f_field[n_cells + n];
+            fz0 = f_field[2usize * n_cells + n];
+        }
         if comptime!(thermal) {
             // Boussinesq buoyancy (Krüger et al. 2017, ch. 8): the constant body force f_vol becomes
             // -f_vol * beta * (T - 1).
@@ -1227,6 +1289,7 @@ pub fn macroscopic_update_kernel<F: Float>(
     #[comptime] thermal: bool,
     #[comptime] has_porous: bool,
     #[comptime] has_mhd: bool,
+    #[comptime] has_f_field: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1287,9 +1350,14 @@ pub fn macroscopic_update_kernel<F: Float>(
     }
 
     let r = 1.0_f32 + sum_f;
-    let mut fx0 = f_field[n];
-    let mut fy0 = f_field[n_cells + n];
-    let mut fz0 = f_field[2usize * n_cells + n];
+    let mut fx0 = 0.0_f32;
+    let mut fy0 = 0.0_f32;
+    let mut fz0 = 0.0_f32;
+    if comptime!(has_f_field) {
+        fx0 = f_field[n];
+        fy0 = f_field[n_cells + n];
+        fz0 = f_field[2usize * n_cells + n];
+    }
     if comptime!(thermal) {
         let dt_b = t_buf[n] - 1.0_f32;
         fx0 -= fx_vol * beta * dt_b;
@@ -1780,7 +1848,7 @@ pub fn launch_apply_boundary_equil(
 
 /// Dispatches one LBM stream-and-collide step over interior sub-box `ibox` at step `t`
 /// with optional thermal Boussinesq coupling, Carreau–Yasuda rheology, porous/fan blockage, and MHD Lorentz forcing.
-pub fn launch_collide_and_stream_mhd_sub(
+pub fn launch_collide_and_stream_mhd_opt_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -1788,7 +1856,7 @@ pub fn launch_collide_and_stream_mhd_sub(
     flags: &Handle,
     rho_equil: &Handle,
     u: &Handle,
-    f_field: &Handle,
+    f_field: Option<&Handle>,
     thermal: Option<(&Handle, f32)>,
     rheo: RheologyCfg,
     porous: Option<(&Handle, usize)>,
@@ -1803,9 +1871,13 @@ pub fn launch_collide_and_stream_mhd_sub(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
-    let (t_handle, beta, thermal_on) = match thermal {
-        Some((t_buf, beta)) => (t_buf, beta, true),
-        None => (f_field, 0.0_f32, false),
+    let (f_handle, f_len, has_f_field) = match f_field {
+        Some(h) => (h, 3 * n_cells, true),
+        None => (rho_equil, 1usize, false),
+    };
+    let (t_handle, t_len, beta, thermal_on) = match thermal {
+        Some((t_buf, beta)) => (t_buf, n_cells, beta, true),
+        None => (rho_equil, 1usize, 0.0_f32, false),
     };
     let (porous_handle, porous_len, has_porous) = match porous {
         Some((h, len)) if len > 0 => (h, len, true),
@@ -1823,8 +1895,8 @@ pub fn launch_collide_and_stream_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
+                BufferArg::from_raw_parts(t_handle.clone(), t_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1860,6 +1932,7 @@ pub fn launch_collide_and_stream_mhd_sub(
                 rheo.enabled,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         } else {
             collide_and_stream_kernel::launch_unchecked::<f32>(
@@ -1870,8 +1943,8 @@ pub fn launch_collide_and_stream_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
+                BufferArg::from_raw_parts(t_handle.clone(), t_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -1907,9 +1980,75 @@ pub fn launch_collide_and_stream_mhd_sub(
                 rheo.enabled,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         }
     }
+}
+
+/// Full-grid version of [`launch_collide_and_stream_mhd_opt_sub`].
+pub fn launch_collide_and_stream_mhd_opt(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: Option<&Handle>,
+    thermal: Option<(&Handle, f32)>,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+) {
+    launch_collide_and_stream_mhd_opt_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho_equil,
+        u,
+        f_field,
+        thermal,
+        rheo,
+        porous,
+        mhd,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Launches `collide_and_stream_kernel` with an always-allocated `f_field`.
+pub fn launch_collide_and_stream_mhd_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho_equil: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+    ibox: InteriorBox,
+) {
+    launch_collide_and_stream_mhd_opt_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho_equil,
+        u,
+        Some(f_field),
+        thermal,
+        rheo,
+        porous,
+        mhd,
+        ibox,
+    );
 }
 
 /// Full-grid version of [`launch_collide_and_stream_mhd_sub`].
@@ -2081,7 +2220,7 @@ pub fn launch_collide_and_stream(
 }
 
 /// Recomputes macroscopic `rho` and Guo/porous/MHD-corrected `u` for fluid cells inside `ibox`.
-pub fn launch_macroscopic_update_mhd_sub(
+pub fn launch_macroscopic_update_mhd_opt_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -2089,7 +2228,8 @@ pub fn launch_macroscopic_update_mhd_sub(
     flags: &Handle,
     rho: &Handle,
     u: &Handle,
-    f_field: &Handle,
+    f_field: Option<&Handle>,
+    dummy_f32: &Handle,
     thermal: Option<(&Handle, f32)>,
     porous: Option<(&Handle, usize)>,
     mhd: MhdCfg,
@@ -2103,13 +2243,17 @@ pub fn launch_macroscopic_update_mhd_sub(
     let q = cfg.q();
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
-    let (t_handle, beta, thermal_on) = match thermal {
-        Some((t_buf, beta)) => (t_buf, beta, true),
-        None => (f_field, 0.0_f32, false),
+    let (f_handle, f_len, has_f_field) = match f_field {
+        Some(h) => (h, 3 * n_cells, true),
+        None => (dummy_f32, 1usize, false),
+    };
+    let (t_handle, t_len, beta, thermal_on) = match thermal {
+        Some((t_buf, beta)) => (t_buf, n_cells, beta, true),
+        None => (dummy_f32, 1usize, 0.0_f32, false),
     };
     let (porous_handle, porous_len, has_porous) = match porous {
         Some((h, len)) if len > 0 => (h, len, true),
-        _ => (rho, 1usize, false),
+        _ => (dummy_f32, 1usize, false),
     };
     let eff_e = mhd.effective_e();
     let (cube_count, cube_dim) = box_dispatch(ibox);
@@ -2123,8 +2267,8 @@ pub fn launch_macroscopic_update_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
+                BufferArg::from_raw_parts(t_handle.clone(), t_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -2152,6 +2296,7 @@ pub fn launch_macroscopic_update_mhd_sub(
                 thermal_on,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         } else {
             macroscopic_update_kernel::launch_unchecked::<f32>(
@@ -2162,8 +2307,8 @@ pub fn launch_macroscopic_update_mhd_sub(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(rho.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(f_handle.clone(), f_len),
+                BufferArg::from_raw_parts(t_handle.clone(), t_len),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
@@ -2191,9 +2336,73 @@ pub fn launch_macroscopic_update_mhd_sub(
                 thermal_on,
                 has_porous,
                 mhd.enabled,
+                has_f_field,
             );
         }
     }
+}
+
+/// Full-grid version of [`launch_macroscopic_update_mhd_opt_sub`].
+pub fn launch_macroscopic_update_mhd_opt(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: Option<&Handle>,
+    dummy_f32: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+) {
+    launch_macroscopic_update_mhd_opt_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        dummy_f32,
+        thermal,
+        porous,
+        mhd,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+pub fn launch_macroscopic_update_mhd_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    thermal: Option<(&Handle, f32)>,
+    porous: Option<(&Handle, usize)>,
+    mhd: MhdCfg,
+    ibox: InteriorBox,
+) {
+    launch_macroscopic_update_mhd_opt_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        rho,
+        u,
+        Some(f_field),
+        f_field,
+        thermal,
+        porous,
+        mhd,
+        ibox,
+    );
 }
 
 /// Full-grid version of [`launch_macroscopic_update_mhd_sub`].
@@ -2686,6 +2895,7 @@ pub fn launch_vforce_delta(client: &Client, n_cells: usize, cells: &Handle, df: 
 #[cube(launch_unchecked)]
 pub fn probe_sample_kernel(
     cells: &[u32],
+    flags: &[u32],
     rho: &[f32],
     u: &[f32],
     t_buf: &[f32],
@@ -2697,6 +2907,7 @@ pub fn probe_sample_kernel(
     has_sc: u32,
     sc_ns: u32,
     sc_nt: u32,
+    is_fs: u32,
 ) {
     let p = ABSOLUTE_POS;
     if p >= np as usize {
@@ -2718,6 +2929,8 @@ pub fn probe_sample_kernel(
         tc = t_buf[c];
     } else if has_sc != 0u32 && sc_nt != 0u32 {
         tc = 1.0_f32 + sc_buf[(sc_ns as usize) * nc + c];
+    } else if is_fs != 0u32 && (flags[c] & comptime!(FS_MASK)) == comptime!(FS_GAS) {
+        tc = 0.0_f32;
     }
     out[base + 4usize] = tc;
 
@@ -2735,12 +2948,14 @@ pub fn launch_probe_sample(
     n_cells: usize,
     cells: &Handle,
     np: u32,
+    flags: &Handle,
     rho: &Handle,
     u: &Handle,
     t_buf: Option<&Handle>,
     sc_buf: Option<&Handle>,
     sc_ns: u32,
     sc_nt: u32,
+    is_fs: bool,
     out: &Handle,
 ) {
     if n_cells == 0 || np == 0 {
@@ -2761,6 +2976,7 @@ pub fn launch_probe_sample(
             cube_count,
             cube_dim,
             BufferArg::from_raw_parts(cells.clone(), np as usize),
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
             BufferArg::from_raw_parts(rho.clone(), n_cells),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
             BufferArg::from_raw_parts(t_h.clone(), n_cells),
@@ -2772,15 +2988,17 @@ pub fn launch_probe_sample(
             has_sc,
             sc_ns,
             sc_nt,
+            u32::from(is_fs),
         );
     }
 }
 
 /// Returns `true` when indexed bbox gather/scatter transfers fewer bytes than a full-grid transfer
-/// (`nb > 0 && 4 * nb < n_cells`).
+/// (`nb > 0 && nb < 0.75 * n_cells`). Raising the cutoff from 25% to 75% avoids costly whole-grid
+/// host readbacks when moving/rotating objects occupy 25%–75% of the lattice.
 #[inline]
 pub const fn should_use_bbox_gather_scatter(nb: usize, n_cells: usize) -> bool {
-    nb > 0 && nb.saturating_mul(4) < n_cells
+    nb > 0 && (nb as u128) * 4 < (n_cells as u128) * 3
 }
 
 /// Indexed gather of `nb` `u32` elements (`out[i] = src[cells[i]]`) for bbox revoxelization.
@@ -3928,10 +4146,12 @@ mod tests {
     fn bbox_gather_scatter_threshold_and_indexing_math() {
         assert!(!should_use_bbox_gather_scatter(0, 1000));
         assert!(should_use_bbox_gather_scatter(1, 1000));
-        assert!(should_use_bbox_gather_scatter(249, 1000));
-        assert!(!should_use_bbox_gather_scatter(250, 1000));
+        assert!(should_use_bbox_gather_scatter(250, 1000));
+        assert!(should_use_bbox_gather_scatter(749, 1000));
+        assert!(!should_use_bbox_gather_scatter(750, 1000));
         assert!(!should_use_bbox_gather_scatter(1000, 1000));
-        assert!(!should_use_bbox_gather_scatter(usize::MAX / 2, usize::MAX));
+        assert!(should_use_bbox_gather_scatter((usize::MAX / 4) * 3, usize::MAX));
+        assert!(!should_use_bbox_gather_scatter((usize::MAX / 4) * 3 + 3, usize::MAX));
 
         // Verify SoA <-> AoS velocity gather & u32/f32 scatter indexing bit-exact parity
         let n_cells = 64usize;

@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use crate::domain::decomp::{DomainGrid, SubDomainSpec};
 use crate::host::engine::{FaceConfig, FaceType};
 use crate::host::save::SavedParticleSet;
-use crate::kernels::particles::{DepKernelCfg, PART_OLD_FJ_STRIDE, PART_PV_STRIDE};
+use crate::kernels::particles::{
+    DepKernelCfg, PART_OLD_FJ_STRIDE, PART_PV_STRIDE, PartMetricsAccum, host_compute_part_metrics,
+};
 
 pub const MAX_PARTICLE_ID: i64 = 255;
 pub const MAX_PARTICLE_COUNT: i64 = 100_000_000;
@@ -321,13 +323,8 @@ impl ParticlesState {
         cmd: &PseedCommand,
         payload_xyz: Vec<f32>,
         nz: u32,
-        fs: bool,
+        _fs: bool,
     ) -> Result<ParticleUpdateAction, String> {
-        if fs && cmd.mode.is_coupled() {
-            return Err(
-                "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive".to_string()
-            );
-        }
         if cmd.n == 0 {
             self.sets.remove(&cmd.id);
             self.dep_fields.remove(&cmd.id);
@@ -408,6 +405,15 @@ impl ParticlesState {
         self.sets.values().map(ParticleSet::build_part_report).collect()
     }
 
+    /// Computes exact scalar metrics over all `0..n` particles (independent of frame `stride`)
+    /// from the host mirror, ordered by ascending set `id`.
+    pub fn build_step_stats_host(&self) -> Vec<StepPartStats> {
+        self.sets
+            .values()
+            .map(|s| StepPartStats { id: s.id, metrics: host_compute_part_metrics(&s.pv, &s.active, [0.0; 3]) })
+            .collect()
+    }
+
     /// Captures snapshots for all active sets for `SAVE`.
     pub fn capture_saved_map(&self) -> BTreeMap<u16, SavedParticleSet> {
         self.sets.iter().map(|(&id, s)| (id, s.to_saved_set())).collect()
@@ -436,11 +442,18 @@ pub struct StepPartReport {
     pub data: Vec<f32>,
 }
 
+/// Per-set GPU-reduced exact particle scalar statistics emitted after `STEP` (`@@OMP PSTATS ...`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepPartStats {
+    pub id: u16,
+    pub metrics: PartMetricsAccum,
+}
+
 /// Parses `PSEED id n mode rho_p [d=<diam> vx=<vx> vy=<vy> vz=<vz> e=<rest> stride=<k>]`.
 /// Validates id (`0..=255`), count (`0..=100_000_000`), mode (`passive` | `coupled`),
 /// free-surface compatibility, positive `rho_p` and `d`, finite velocities, `e in [0, 1]`,
 /// and `stride >= 1`.
-pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
+pub fn parse_pseed(tokens: &[&str], _fs: bool) -> Result<PseedCommand, String> {
     if tokens.len() < 3 {
         return Err("PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string());
     }
@@ -473,11 +486,6 @@ pub fn parse_pseed(tokens: &[&str], fs: bool) -> Result<PseedCommand, String> {
         return Err("PSEED: expected PSEED id n mode rho_p [d= vx= vy= vz= e= stride=]".to_string());
     }
     let mode = ParticleMode::parse(tokens[3])?;
-    if fs && mode.is_coupled() {
-        return Err(
-            "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive".to_string()
-        );
-    }
     let rho_p = tokens[4].parse::<f32>().map_err(|_| format!("PSEED: bad rho_p {}", tokens[4]))?;
     if !rho_p.is_finite() || rho_p <= 0.0 {
         return Err("PSEED: rho_p must be finite and > 0".to_string());
@@ -810,10 +818,8 @@ mod tests {
         assert_eq!(cmd2.e, 0.75);
         assert_eq!(cmd2.stride, 5);
 
-        // Free-surface + coupled returns exact §12 ERR.
-        let err = parse_pseed(&["PSEED", "0", "2", "coupled", "2.0"], true).unwrap_err();
-        assert_eq!(err, "PSEED: two-way coupled particles are not supported with free surface (fs=1); use passive");
-        // Passive with fs=1 is allowed.
+        // Free-surface + coupled and passive are both supported with fs=1.
+        assert!(parse_pseed(&["PSEED", "0", "2", "coupled", "2.0"], true).is_ok());
         assert!(parse_pseed(&["PSEED", "0", "2", "passive", "1.0"], true).is_ok());
 
         // Bounds checks.

@@ -123,7 +123,10 @@ pub struct SubDomainGpu {
     pub flags: Handle,
     pub rho: Handle,
     pub u: Handle,
-    pub f_field: Handle,
+    /// Lazily allocated `3 * padded_cells` SoA body-force buffer (`None` when unused).
+    pub f_field: Option<Handle>,
+    /// Reusable 4-byte zero handle passed as a dummy binding to `#[comptime]`-elided optional inputs.
+    pub dummy_f32: Handle,
     pub max_u_buf: Handle,
     pub trange_buf: Handle,
     pub mhd_mean_buf: Handle,

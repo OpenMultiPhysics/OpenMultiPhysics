@@ -24,8 +24,11 @@ use crate::kernels::omp_ibm::ibm_cell_masked;
 
 pub const PART_PV_STRIDE: usize = 6;
 pub const PART_OLD_FJ_STRIDE: usize = 6;
+pub const PART_METRICS_STRIDE: usize = 11;
 
 const PART_WORKGROUP: u32 = 64;
+const PART_METRICS_WORKGROUP: u32 = 128;
+const PART_METRICS_MAX_GROUPS: u32 = 256;
 const PART_MAX_GRID_X: u32 = 32768;
 
 /// Launch configuration for Lagrangian particle kernels across unsplit (`split_mask = 0`)
@@ -80,6 +83,43 @@ impl Default for DepKernelCfg {
     }
 }
 
+/// Aggregated scalar metrics over all active particles (`0..np`), independent of frame `stride`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PartMetricsAccum {
+    pub active_count: u64,
+    pub sum_pos: [f64; 3],
+    pub sum_vel: [f64; 3],
+    pub sum_speed: f64,
+    pub sum_v2: f64,
+    pub max_speed: f64,
+    pub non_finite: bool,
+}
+
+impl PartMetricsAccum {
+    /// Merges another sub-domain or batch accumulation into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.active_count += other.active_count;
+        for a in 0..3 {
+            self.sum_pos[a] += other.sum_pos[a];
+            self.sum_vel[a] += other.sum_vel[a];
+        }
+        self.sum_speed += other.sum_speed;
+        self.sum_v2 += other.sum_v2;
+        self.max_speed = self.max_speed.max(other.max_speed);
+        self.non_finite |= other.non_finite;
+    }
+}
+
+/// Number of reduction workgroups for `np` particles (`0` when `np == 0`).
+#[inline]
+pub fn part_metrics_groups(np: u32) -> u32 {
+    if np == 0 {
+        0
+    } else {
+        np.div_ceil(PART_METRICS_WORKGROUP).clamp(1, PART_METRICS_MAX_GROUPS)
+    }
+}
+
 /// Device buffers allocated per particle set (single-domain or per sub-domain).
 #[derive(Clone, Debug)]
 pub struct ParticleGpuBuffers {
@@ -87,17 +127,24 @@ pub struct ParticleGpuBuffers {
     pub pv: Handle,
     pub old_fj: Handle,
     pub active: Handle,
+    /// Pre-allocated GPU reduction scratch (`PART_METRICS_STRIDE * metrics_groups.max(1)` `f32`).
+    pub metrics_out: Handle,
+    pub metrics_groups: u32,
 }
 
 impl ParticleGpuBuffers {
     /// Allocates and uploads `[pv, old_fj, active]` onto `client`.
     pub fn upload(client: &Client, pv: &[f32], old_fj: &[f32], active: &[u32]) -> Self {
         let np = active.len() as u32;
+        let metrics_groups = part_metrics_groups(np);
+        let metrics_len = PART_METRICS_STRIDE * (metrics_groups.max(1) as usize);
         Self {
             np,
             pv: HostStaging::upload_slice(client, pv),
             old_fj: HostStaging::upload_slice(client, old_fj),
             active: HostStaging::upload_slice(client, active),
+            metrics_out: HostStaging::upload_slice(client, &vec![0.0_f32; metrics_len]),
+            metrics_groups,
         }
     }
 
@@ -275,12 +322,13 @@ fn part_spread_sum_weights(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) -> f32 {
     let mut ws = 0.0_f32;
     for c in 0u32..8u32 {
         let (wc, n) =
             part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
-        if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
+        if wc > 0.0_f32 && part_is_valid_fluid(flags[n], fs_enabled) {
             ws += wc;
         }
     }
@@ -303,10 +351,25 @@ fn part_spread_at_native(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) -> bool {
     let (bx, by, bz, frx, fry, frz) = part_stencil(px, py, pz);
-    let ws =
-        part_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
+    let ws = part_spread_sum_weights(
+        bx,
+        by,
+        bz,
+        frx,
+        fry,
+        frz,
+        nx,
+        ny,
+        nz,
+        flags,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
+        fs_enabled,
+    );
     let mut spread_ok = false;
     if ws > 0.0_f32 {
         spread_ok = true;
@@ -315,7 +378,7 @@ fn part_spread_at_native(
         for c in 0u32..8u32 {
             let (wc, n) =
                 part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
-            if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
+            if wc > 0.0_f32 && part_is_valid_fluid(flags[n], fs_enabled) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
                 let fcy = fy * s;
@@ -351,10 +414,25 @@ fn part_spread_at_cas(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) -> bool {
     let (bx, by, bz, frx, fry, frz) = part_stencil(px, py, pz);
-    let ws =
-        part_spread_sum_weights(bx, by, bz, frx, fry, frz, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
+    let ws = part_spread_sum_weights(
+        bx,
+        by,
+        bz,
+        frx,
+        fry,
+        frz,
+        nx,
+        ny,
+        nz,
+        flags,
+        split_mask,
+        closed_outer_mask,
+        halo_w,
+        fs_enabled,
+    );
     let mut spread_ok = false;
     if ws > 0.0_f32 {
         spread_ok = true;
@@ -363,7 +441,7 @@ fn part_spread_at_cas(
         for c in 0u32..8u32 {
             let (wc, n) =
                 part_weight(bx, by, bz, frx, fry, frz, c, nx, ny, nz, flags, split_mask, closed_outer_mask, halo_w);
-            if wc > 0.0_f32 && part_is_valid_fluid(flags[n], false) {
+            if wc > 0.0_f32 && part_is_valid_fluid(flags[n], fs_enabled) {
                 let s = wc * inv_ws;
                 let fcx = fx * s;
                 let fcy = fy * s;
@@ -1135,6 +1213,7 @@ pub fn particles_couple_native_kernel(
     inz: u32,
     #[comptime] dep_on: bool,
     #[comptime] dep_has_grid: bool,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1169,6 +1248,7 @@ pub fn particles_couple_native_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
 
@@ -1179,8 +1259,8 @@ pub fn particles_couple_native_kernel(
     let vy0 = pv[base + 4usize];
     let vz0 = if nz == 1u32 { 0.0_f32 } else { pv[base + 5usize] };
 
-    let (_, _rf, ufx, ufy, ufz) =
-        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, false, true);
+    let (ws, _rf, ufx, ufy, ufz) =
+        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, fs_enabled, false);
     let (fdx, fdy, fdz) = dep_sample_grad(
         x0,
         y0,
@@ -1203,8 +1283,20 @@ pub fn particles_couple_native_kernel(
         dep_has_grid,
     );
 
-    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) =
-        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz);
+    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = if ws > 0.0_f32 {
+        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz)
+    } else {
+        let mp = rho_p * 0.5235987755982989_f32 * d * d * d;
+        let inv_mp = 1.0_f32 / mp.max(1.0e-30_f32);
+        (
+            vx0 + gx + fdx * inv_mp,
+            vy0 + gy + fdy * inv_mp,
+            if nz == 1u32 { 0.0_f32 } else { vz0 + gz + fdz * inv_mp },
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+        )
+    };
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
     let y_cand = y0 + 0.5_f32 * (vy0 + vy_cand);
@@ -1268,6 +1360,7 @@ pub fn particles_couple_native_kernel(
         split_mask,
         closed_outer_mask,
         halo_w,
+        fs_enabled,
     );
     if spread_ok {
         old_fj[base] = jx;
@@ -1331,6 +1424,7 @@ pub fn particles_couple_cas_kernel(
     inz: u32,
     #[comptime] dep_on: bool,
     #[comptime] dep_has_grid: bool,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1365,6 +1459,7 @@ pub fn particles_couple_cas_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
 
@@ -1375,8 +1470,8 @@ pub fn particles_couple_cas_kernel(
     let vy0 = pv[base + 4usize];
     let vz0 = if nz == 1u32 { 0.0_f32 } else { pv[base + 5usize] };
 
-    let (_, _rf, ufx, ufy, ufz) =
-        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, false, true);
+    let (ws, _rf, ufx, ufy, ufz) =
+        part_sample_rho_u(x0, y0, z0, rho, u, flags, nx, ny, nz, split_mask, closed_outer_mask, halo_w, fs_enabled, false);
     let (fdx, fdy, fdz) = dep_sample_grad(
         x0,
         y0,
@@ -1399,8 +1494,20 @@ pub fn particles_couple_cas_kernel(
         dep_has_grid,
     );
 
-    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) =
-        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz);
+    let (vx_cand, vy_cand, vz_cand, jx, jy, jz) = if ws > 0.0_f32 {
+        part_schiller_naumann_step(vx0, vy0, vz0, ufx, ufy, ufz, rho_p, d, nu, gx, gy, gz, fdx, fdy, fdz, nz)
+    } else {
+        let mp = rho_p * 0.5235987755982989_f32 * d * d * d;
+        let inv_mp = 1.0_f32 / mp.max(1.0e-30_f32);
+        (
+            vx0 + gx + fdx * inv_mp,
+            vy0 + gy + fdy * inv_mp,
+            if nz == 1u32 { 0.0_f32 } else { vz0 + gz + fdz * inv_mp },
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+        )
+    };
 
     let x_cand = x0 + 0.5_f32 * (vx0 + vx_cand);
     let y_cand = y0 + 0.5_f32 * (vy0 + vy_cand);
@@ -1464,6 +1571,7 @@ pub fn particles_couple_cas_kernel(
         split_mask,
         closed_outer_mask,
         halo_w,
+        fs_enabled,
     );
     if spread_ok {
         old_fj[base] = jx;
@@ -1493,6 +1601,7 @@ pub fn particles_remove_forces_native_kernel(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1521,6 +1630,7 @@ pub fn particles_remove_forces_native_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
     if clear_old_fj != 0u32 {
@@ -1544,6 +1654,7 @@ pub fn particles_remove_forces_cas_kernel(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1572,6 +1683,7 @@ pub fn particles_remove_forces_cas_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
     if clear_old_fj != 0u32 {
@@ -1595,6 +1707,7 @@ pub fn particles_seed_forces_native_kernel(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1627,6 +1740,7 @@ pub fn particles_seed_forces_native_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
 }
@@ -1645,6 +1759,7 @@ pub fn particles_seed_forces_cas_kernel(
     split_mask: u32,
     closed_outer_mask: u32,
     halo_w: u32,
+    #[comptime] fs_enabled: bool,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(PART_WORKGROUP) + UNIT_POS;
     if i_u32 >= np {
@@ -1677,6 +1792,7 @@ pub fn particles_seed_forces_cas_kernel(
             split_mask,
             closed_outer_mask,
             halo_w,
+            fs_enabled,
         );
     }
 }
@@ -1860,6 +1976,7 @@ pub fn launch_particles_couple_stokes_dep(
                 cfg.ibox.inz,
                 dep.enabled,
                 dep_has_grid,
+                cfg.fs_enabled,
             );
         } else {
             particles_couple_cas_kernel::launch_unchecked(
@@ -1911,6 +2028,7 @@ pub fn launch_particles_couple_stokes_dep(
                 cfg.ibox.inz,
                 dep.enabled,
                 dep_has_grid,
+                cfg.fs_enabled,
             );
         }
     }
@@ -1980,6 +2098,7 @@ pub fn launch_particles_remove_forces(
                 cfg.split_mask,
                 cfg.closed_outer_mask,
                 cfg.halo_w,
+                cfg.fs_enabled,
             );
         } else {
             particles_remove_forces_cas_kernel::launch_unchecked(
@@ -1997,6 +2116,7 @@ pub fn launch_particles_remove_forces(
                 cfg.split_mask,
                 cfg.closed_outer_mask,
                 cfg.halo_w,
+                cfg.fs_enabled,
             );
         }
     }
@@ -2035,6 +2155,7 @@ pub fn launch_particles_seed_forces(
                 cfg.split_mask,
                 cfg.closed_outer_mask,
                 cfg.halo_w,
+                cfg.fs_enabled,
             );
         } else {
             particles_seed_forces_cas_kernel::launch_unchecked(
@@ -2052,9 +2173,261 @@ pub fn launch_particles_seed_forces(
                 cfg.split_mask,
                 cfg.closed_outer_mask,
                 cfg.halo_w,
+                cfg.fs_enabled,
             );
         }
     }
+}
+
+#[cube]
+fn f32_is_non_finite_bits(v: f32) -> bool {
+    (u32::reinterpret(v) & 0x7FFF_FFFF_u32) >= 0x7F80_0000_u32
+}
+
+/// GPU workgroup reduction of exact scalar particle metrics over all `0..np` particles
+/// (active count, global position sum, velocity sum, speed sum, `|v|^2` sum, max speed,
+/// and non-finite sentinel), writing `PART_METRICS_STRIDE` floats per workgroup.
+#[cube(launch_unchecked)]
+pub fn part_metrics_reduce_kernel(
+    pv: &[f32],
+    active: &[u32],
+    out_red: &mut [f32],
+    np: u32,
+    off_x: f32,
+    off_y: f32,
+    off_z: f32,
+) {
+    let np_u = np as usize;
+    let total_threads = CUBE_COUNT * comptime!(PART_METRICS_WORKGROUP as usize);
+
+    let mut l_cnt = 0.0_f32;
+    let mut l_px = 0.0_f32;
+    let mut l_py = 0.0_f32;
+    let mut l_pz = 0.0_f32;
+    let mut l_vx = 0.0_f32;
+    let mut l_vy = 0.0_f32;
+    let mut l_vz = 0.0_f32;
+    let mut l_spd = 0.0_f32;
+    let mut l_v2 = 0.0_f32;
+    let mut l_max = 0.0_f32;
+    let mut l_nf = 0.0_f32;
+
+    let mut tid = ABSOLUTE_POS;
+    while tid < np_u {
+        if active[tid] != 0u32 {
+            let b = tid * 6usize;
+            let px = pv[b] - off_x;
+            let py = pv[b + 1usize] - off_y;
+            let pz = pv[b + 2usize] - off_z;
+            let vx = pv[b + 3usize];
+            let vy = pv[b + 4usize];
+            let vz = pv[b + 5usize];
+            let bad = f32_is_non_finite_bits(px)
+                || f32_is_non_finite_bits(py)
+                || f32_is_non_finite_bits(pz)
+                || f32_is_non_finite_bits(vx)
+                || f32_is_non_finite_bits(vy)
+                || f32_is_non_finite_bits(vz);
+            if bad {
+                l_nf = 1.0_f32;
+            } else {
+                let v2 = vx * vx + vy * vy + vz * vz;
+                let spd = v2.sqrt();
+                l_cnt += 1.0_f32;
+                l_px += px;
+                l_py += py;
+                l_pz += pz;
+                l_vx += vx;
+                l_vy += vy;
+                l_vz += vz;
+                l_spd += spd;
+                l_v2 += v2;
+                if spd > l_max {
+                    l_max = spd;
+                }
+            }
+        }
+        tid += total_threads;
+    }
+
+    comptime!(assert_eq!(PART_METRICS_WORKGROUP, 128));
+    let mut s_cnt = Shared::<[f32]>::new_slice(128usize);
+    let mut s_px = Shared::<[f32]>::new_slice(128usize);
+    let mut s_py = Shared::<[f32]>::new_slice(128usize);
+    let mut s_pz = Shared::<[f32]>::new_slice(128usize);
+    let mut s_vx = Shared::<[f32]>::new_slice(128usize);
+    let mut s_vy = Shared::<[f32]>::new_slice(128usize);
+    let mut s_vz = Shared::<[f32]>::new_slice(128usize);
+    let mut s_spd = Shared::<[f32]>::new_slice(128usize);
+    let mut s_v2 = Shared::<[f32]>::new_slice(128usize);
+    let mut s_max = Shared::<[f32]>::new_slice(128usize);
+    let mut s_nf = Shared::<[f32]>::new_slice(128usize);
+
+    let upos = UNIT_POS as usize;
+    s_cnt[upos] = l_cnt;
+    s_px[upos] = l_px;
+    s_py[upos] = l_py;
+    s_pz[upos] = l_pz;
+    s_vx[upos] = l_vx;
+    s_vy[upos] = l_vy;
+    s_vz[upos] = l_vz;
+    s_spd[upos] = l_spd;
+    s_v2[upos] = l_v2;
+    s_max[upos] = l_max;
+    s_nf[upos] = l_nf;
+    sync_cube();
+
+    let mut stride = 64usize;
+    while stride > 0usize {
+        if upos < stride {
+            s_cnt[upos] += s_cnt[upos + stride];
+            s_px[upos] += s_px[upos + stride];
+            s_py[upos] += s_py[upos + stride];
+            s_pz[upos] += s_pz[upos + stride];
+            s_vx[upos] += s_vx[upos + stride];
+            s_vy[upos] += s_vy[upos + stride];
+            s_vz[upos] += s_vz[upos + stride];
+            s_spd[upos] += s_spd[upos + stride];
+            s_v2[upos] += s_v2[upos + stride];
+            let cand = s_max[upos + stride];
+            if cand > s_max[upos] {
+                s_max[upos] = cand;
+            }
+            let nf_c = s_nf[upos + stride];
+            if nf_c > s_nf[upos] {
+                s_nf[upos] = nf_c;
+            }
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if UNIT_POS == 0u32 {
+        let g = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        let o = g * comptime!(PART_METRICS_STRIDE);
+        out_red[o] = s_cnt[0usize];
+        out_red[o + 1usize] = s_px[0usize];
+        out_red[o + 2usize] = s_py[0usize];
+        out_red[o + 3usize] = s_pz[0usize];
+        out_red[o + 4usize] = s_vx[0usize];
+        out_red[o + 5usize] = s_vy[0usize];
+        out_red[o + 6usize] = s_vz[0usize];
+        out_red[o + 7usize] = s_spd[0usize];
+        out_red[o + 8usize] = s_v2[0usize];
+        out_red[o + 9usize] = s_max[0usize];
+        out_red[o + 10usize] = s_nf[0usize];
+    }
+}
+
+/// Launches GPU reduction of exact particle scalar metrics into `out_red` and returns the
+/// number of workgroups launched.
+pub fn launch_part_metrics_reduce(
+    client: &Client,
+    np: u32,
+    coord_offset: [f32; 3],
+    pv: &Handle,
+    active: &Handle,
+    out_red: &Handle,
+) -> u32 {
+    let groups = part_metrics_groups(np);
+    if groups == 0 {
+        return 0;
+    }
+    let np_u = np as usize;
+    let out_len = PART_METRICS_STRIDE * (groups as usize);
+    unsafe {
+        part_metrics_reduce_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(groups, 1, 1),
+            CubeDim::new_1d(PART_METRICS_WORKGROUP),
+            BufferArg::from_raw_parts(pv.clone(), PART_PV_STRIDE * np_u),
+            BufferArg::from_raw_parts(active.clone(), np_u),
+            BufferArg::from_raw_parts(out_red.clone(), out_len),
+            np,
+            coord_offset[0],
+            coord_offset[1],
+            coord_offset[2],
+        );
+    }
+    groups
+}
+
+/// Folds `n_groups` workgroup partial rows emitted by [`part_metrics_reduce_kernel`] into exact
+/// double-precision aggregates.
+pub fn sum_part_metrics_partials(partials: &[f32], n_groups: u32) -> PartMetricsAccum {
+    let mut acc = PartMetricsAccum::default();
+    let ng = (n_groups as usize).min(partials.len() / PART_METRICS_STRIDE);
+    for g in 0..ng {
+        let o = g * PART_METRICS_STRIDE;
+        let cnt = partials[o];
+        if !cnt.is_finite() || partials[o + 10] > 0.0_f32 {
+            acc.non_finite = true;
+            continue;
+        }
+        acc.active_count += cnt.round().max(0.0) as u64;
+        acc.sum_pos[0] += partials[o + 1] as f64;
+        acc.sum_pos[1] += partials[o + 2] as f64;
+        acc.sum_pos[2] += partials[o + 3] as f64;
+        acc.sum_vel[0] += partials[o + 4] as f64;
+        acc.sum_vel[1] += partials[o + 5] as f64;
+        acc.sum_vel[2] += partials[o + 6] as f64;
+        acc.sum_speed += partials[o + 7] as f64;
+        acc.sum_v2 += partials[o + 8] as f64;
+        let ms = partials[o + 9] as f64;
+        if ms > acc.max_speed {
+            acc.max_speed = ms;
+        }
+        if !acc.sum_pos[0].is_finite()
+            || !acc.sum_pos[1].is_finite()
+            || !acc.sum_pos[2].is_finite()
+            || !acc.sum_vel[0].is_finite()
+            || !acc.sum_vel[1].is_finite()
+            || !acc.sum_vel[2].is_finite()
+            || !acc.sum_speed.is_finite()
+            || !acc.sum_v2.is_finite()
+            || !ms.is_finite()
+        {
+            acc.non_finite = true;
+        }
+    }
+    acc
+}
+
+/// CPU reference reduction matching [`part_metrics_reduce_kernel`] over all `0..active.len()` particles.
+pub fn host_compute_part_metrics(pv: &[f32], active: &[u32], coord_offset: [f32; 3]) -> PartMetricsAccum {
+    let mut acc = PartMetricsAccum::default();
+    let n = active.len().min(pv.len() / PART_PV_STRIDE);
+    for i in 0..n {
+        if active[i] == 0 {
+            continue;
+        }
+        let b = i * PART_PV_STRIDE;
+        let px = pv[b] - coord_offset[0];
+        let py = pv[b + 1] - coord_offset[1];
+        let pz = pv[b + 2] - coord_offset[2];
+        let vx = pv[b + 3];
+        let vy = pv[b + 4];
+        let vz = pv[b + 5];
+        if !(px.is_finite() && py.is_finite() && pz.is_finite() && vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+            acc.non_finite = true;
+            continue;
+        }
+        let v2 = (vx as f64) * (vx as f64) + (vy as f64) * (vy as f64) + (vz as f64) * (vz as f64);
+        let spd = v2.sqrt();
+        acc.active_count += 1;
+        acc.sum_pos[0] += px as f64;
+        acc.sum_pos[1] += py as f64;
+        acc.sum_pos[2] += pz as f64;
+        acc.sum_vel[0] += vx as f64;
+        acc.sum_vel[1] += vy as f64;
+        acc.sum_vel[2] += vz as f64;
+        acc.sum_speed += spd;
+        acc.sum_v2 += v2;
+        if spd > acc.max_speed {
+            acc.max_speed = spd;
+        }
+    }
+    acc
 }
 
 /// CPU-mirrored Schiller–Naumann semi-implicit step with Taylor cancellation guard (`1/tau_p < 1e-4`)
@@ -2320,5 +2693,62 @@ mod tests {
         let rel_err =
             ((v[0] as f64 - expected_v[0]).hypot(v[1] as f64 - expected_v[1])) / expected_v[0].hypot(expected_v[1]);
         assert!(rel_err < 1e-3, "coupled Stokes-DEP rel_err={rel_err}");
+    }
+
+    #[test]
+    fn part_metrics_partials_fold_matches_full_unthinned_population() {
+        // 500 particles with non-uniform velocities so strided sampling would bias kinetic energy.
+        let n = 500usize;
+        let mut pv = vec![0.0_f32; n * PART_PV_STRIDE];
+        let mut active = vec![1_u32; n];
+        for i in 0..n {
+            if i % 7 == 0 {
+                active[i] = 0;
+                continue;
+            }
+            let b = i * PART_PV_STRIDE;
+            pv[b] = 2.0 + (i as f32) * 0.1;
+            pv[b + 1] = 3.0 + ((i % 13) as f32) * 0.25;
+            pv[b + 2] = 0.5;
+            // Give odd indices much higher speed so stride=2 severely underestimates KE.
+            let s = if i % 2 == 1 { 0.12_f32 } else { 0.01_f32 };
+            pv[b + 3] = s;
+            pv[b + 4] = 0.5 * s;
+            pv[b + 5] = 0.0;
+        }
+        let exact = host_compute_part_metrics(&pv, &active, [0.0; 3]);
+        // Simulate 4 workgroup partials partitioning the population.
+        let mut partials = vec![0.0_f32; 4 * PART_METRICS_STRIDE];
+        for g in 0..4 {
+            let start = g * 125;
+            let end = (start + 125).min(n);
+            let sub = host_compute_part_metrics(
+                &pv[start * PART_PV_STRIDE..end * PART_PV_STRIDE],
+                &active[start..end],
+                [0.0; 3],
+            );
+            let o = g * PART_METRICS_STRIDE;
+            partials[o] = sub.active_count as f32;
+            partials[o + 1] = sub.sum_pos[0] as f32;
+            partials[o + 2] = sub.sum_pos[1] as f32;
+            partials[o + 3] = sub.sum_pos[2] as f32;
+            partials[o + 4] = sub.sum_vel[0] as f32;
+            partials[o + 5] = sub.sum_vel[1] as f32;
+            partials[o + 6] = sub.sum_vel[2] as f32;
+            partials[o + 7] = sub.sum_speed as f32;
+            partials[o + 8] = sub.sum_v2 as f32;
+            partials[o + 9] = sub.max_speed as f32;
+            partials[o + 10] = 0.0;
+        }
+        let folded = sum_part_metrics_partials(&partials, 4);
+        assert_eq!(folded.active_count, exact.active_count);
+        assert!(!folded.non_finite);
+        assert!((folded.sum_v2 - exact.sum_v2).abs() < 1e-4);
+        assert!((folded.max_speed - exact.max_speed).abs() < 1e-6);
+        assert!((folded.sum_speed - exact.sum_speed).abs() < 1e-3);
+
+        // Non-finite propagation flags divergence cleanly.
+        partials[10] = 1.0;
+        assert!(sum_part_metrics_partials(&partials, 4).non_finite);
     }
 }

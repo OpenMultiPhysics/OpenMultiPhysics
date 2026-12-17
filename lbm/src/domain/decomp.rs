@@ -530,16 +530,7 @@ pub fn plan_decomposition_weighted_with_min_interior(
 }
 
 fn select_auto_device(devices: &[DeviceInfo]) -> usize {
-    if let Some(pos) = devices.iter().position(|d| d.runtime == RuntimeKind::Cuda && d.is_gpu) {
-        return pos;
-    }
-    if let Some(pos) = devices.iter().position(|d| d.is_gpu && d.backend != BackendKind::Cpu) {
-        return pos;
-    }
-    if let Some(pos) = devices.iter().position(|d| d.is_gpu) {
-        return pos;
-    }
-    0
+    crate::gpu::devices::select_best_device_index_with_warning(devices).unwrap_or(0)
 }
 
 fn effective_buffer_cap(max_binding_bytes: u64, max_buffer_bytes: u64) -> Option<u64> {

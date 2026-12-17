@@ -13,7 +13,7 @@ use crate::host::engine::{FaceConfig, FaceType, StartDomainInfo, StartInfo, run_
 use crate::host::ibm::{IBM_MODE_TWOSIDED, IbmState};
 use crate::host::scalars::ScalarsState;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, MhdCfg, launch_apply_boundary_equil, launch_macroscopic_update_mhd_sub,
+    CoreLaunchCfg, InteriorBox, MhdCfg, launch_apply_boundary_equil, launch_macroscopic_update_mhd_opt_sub,
     launch_seed_equilibrium, mhd_mean_u_groups,
 };
 use crate::kernels::freesurf::fs_metrics_groups;
@@ -221,7 +221,8 @@ impl MultiDomainRuntime {
             let flags_pad = extract_interior_slice(host_flags, g_dims, spec, 1, 0_u32);
             let rho_pad = extract_interior_slice(rho, g_dims, spec, 1, 1.0_f32);
             let u_pad = extract_interior_slice(u, g_dims, spec, 3, 0.0_f32);
-            let f_pad = extract_interior_slice(host_f_field, g_dims, spec, 3, 0.0_f32);
+            let f_pad = (!host_f_field.is_empty())
+                .then(|| extract_interior_slice(host_f_field, g_dims, spec, 3, 0.0_f32));
             let t_pad = if thermal { extract_interior_slice(t_buf_host, g_dims, spec, 1, 1.0_f32) } else { Vec::new() };
             let fs_pads = fs_init.map(|(h_phi, h_mass)| {
                 (
@@ -235,12 +236,13 @@ impl MultiDomainRuntime {
                 let flags_h = HostStaging::upload_slice(client, &flags_pad);
                 let rho_h = HostStaging::upload_slice(client, &rho_pad);
                 let u_h = HostStaging::upload_slice(client, &u_pad);
-                let f_h = HostStaging::upload_slice(client, &f_pad);
+                let f_h = f_pad.as_ref().map(|fp| HostStaging::upload_slice(client, fp));
+                let dummy_f32 = HostStaging::upload_slice(client, &[0.0_f32; 1]);
                 let (gi, t_buf, t_frozen) = if thermal {
                     (
                         Some(client.empty(gi_bytes)),
                         Some(HostStaging::upload_slice(client, &t_pad)),
-                        Some(HostStaging::upload_slice(client, &t_pad)),
+                        has_moving_thermal.then(|| HostStaging::upload_slice(client, &t_pad)),
                     )
                 } else {
                     (None, None, None)
@@ -280,6 +282,7 @@ impl MultiDomainRuntime {
                     rho: rho_h,
                     u: u_h,
                     f_field: f_h,
+                    dummy_f32,
                     max_u_buf: HostStaging::upload_slice(client, &[0_u32]),
                     trange_buf: HostStaging::upload_slice(client, &[0_u32; 2]),
                     mhd_mean_buf: HostStaging::upload_slice(
@@ -386,8 +389,8 @@ impl MultiDomainRuntime {
                     }
                 }
                 let th_param = sub.t_buf.as_ref().map(|buf| (buf, beta));
-                run_kernel("launch_macroscopic_update_mhd_sub", || {
-                    launch_macroscopic_update_mhd_sub(
+                run_kernel("launch_macroscopic_update_mhd_opt_sub", || {
+                    launch_macroscopic_update_mhd_opt_sub(
                         client,
                         sub.ccfg,
                         0,
@@ -395,7 +398,8 @@ impl MultiDomainRuntime {
                         &sub.flags,
                         &sub.rho,
                         &sub.u,
-                        &sub.f_field,
+                        sub.f_field.as_ref(),
+                        &sub.dummy_f32,
                         th_param,
                         None,
                         rt.mhd,
@@ -435,10 +439,15 @@ impl MultiDomainRuntime {
             let n_pad = sub.spec.padded_cells();
             let fi_bytes = (q as u64) * n_pad * (ddf_bytes as u64);
             let vec3_bytes = 3 * n_pad * 4;
-            let th_bytes = if thermal { (t_q as u64) * n_pad * 4 + 2 * n_pad * 4 } else { 0 };
+            let f_bytes = if sub.f_field.is_some() { vec3_bytes } else { 0 };
+            let th_bytes = if thermal {
+                (t_q as u64) * n_pad * 4 + n_pad * 4 + if sub.t_frozen.is_some() { n_pad * 4 } else { 0 }
+            } else {
+                0
+            };
             let fs_bytes = if fs { 20 * n_pad } else { 0 };
             let sc_bytes = if scalars.is_on() { (scalars.device_bytes_per_cell() as u64) * n_pad } else { 0 };
-            let sub_bytes = fi_bytes + n_pad * 4 + n_pad * 4 + 2 * vec3_bytes + th_bytes + fs_bytes + sc_bytes;
+            let sub_bytes = fi_bytes + n_pad * 4 + n_pad * 4 + vec3_bytes + f_bytes + th_bytes + fs_bytes + sc_bytes;
             total_bytes += sub_bytes;
             let dev = &devices[sub.spec.device_slot];
             domains.push(StartDomainInfo {

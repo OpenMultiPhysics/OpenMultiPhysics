@@ -20,6 +20,7 @@ static INITIALIZED_WGPU: OnceLock<Mutex<HashSet<WgpuDevice>>> = OnceLock::new();
 /// For `wgpu` devices, registers `MemoryConfiguration::ExclusivePages` at most once per
 /// `WgpuDevice` so repeated calls never panic with `"Service already initialized."`.
 pub fn init_client(dev: &DeviceInfo) -> Result<Client, String> {
+    super::runtime::init_cubecl_cache();
     match dev.runtime {
         RuntimeKind::Wgpu => init_wgpu_client(dev),
         RuntimeKind::Cuda => init_cuda_client(dev),

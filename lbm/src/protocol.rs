@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::runtime::available_runtimes;
-use crate::host::engine::{LbmEngine, parse_i64};
+use crate::host::engine::{LbmEngine, StepTimingBreakdown, parse_i64, step_timing_enabled};
 use crate::host::objects::ObjectGeomKind;
 use crate::shm::ShmChannel;
 
@@ -55,11 +56,26 @@ struct LoopState {
     /// Reusable line scratch buffer for `OBJECT`/`FILL` `MESH`/`POLY` sub-headers.
     header_buf: Vec<u8>,
     opts: ProtocolOpts,
+    /// Optional `OMP_LBM_STEP_TIMING=1` accumulators between consecutive `STEP` calls.
+    idle_wait_us: u64,
+    pre_cmds_count: u32,
+    pre_cmds_us: u64,
+    last_step_timing: Option<(u64, f64, StepTimingBreakdown, Instant)>,
 }
 
 impl LoopState {
     fn new(opts: ProtocolOpts) -> Self {
-        Self { engine: None, shm: None, pending_shm_in: None, header_buf: Vec::with_capacity(128), opts }
+        Self {
+            engine: None,
+            shm: None,
+            pending_shm_in: None,
+            header_buf: Vec::with_capacity(128),
+            opts,
+            idle_wait_us: 0,
+            pre_cmds_count: 0,
+            pre_cmds_us: 0,
+            last_step_timing: None,
+        }
     }
 }
 
@@ -73,9 +89,14 @@ pub fn run_loop_with_opts<R: BufRead, W: Write>(mut reader: R, mut writer: W, op
     let mut state = LoopState::new(opts);
     let mut raw = Vec::with_capacity(256);
 
+    let timing_on = step_timing_enabled();
     loop {
         raw.clear();
+        let t_read0 = timing_on.then(Instant::now);
         let n = reader.read_until(b'\n', &mut raw)?;
+        if let Some(tr0) = t_read0 {
+            state.idle_wait_us = state.idle_wait_us.saturating_add(tr0.elapsed().as_micros() as u64);
+        }
         if n == 0 {
             return Ok(());
         }
@@ -112,6 +133,7 @@ pub fn run_loop_with_opts<R: BufRead, W: Write>(mut reader: R, mut writer: W, op
             }
         }
 
+        let t_cmd0 = (timing_on && cmd != "STEP").then(Instant::now);
         let outcome = handle_command(cmd, trimmed, &tokens, &mut reader, &mut writer, &mut state);
         match outcome {
             Ok(true) => return Ok(()),
@@ -123,6 +145,32 @@ pub fn run_loop_with_opts<R: BufRead, W: Write>(mut reader: R, mut writer: W, op
                     return Err(io::Error::new(ErrorKind::InvalidData, msg));
                 }
                 writer.flush()?;
+                if let Some(tc0) = t_cmd0 {
+                    state.pre_cmds_count = state.pre_cmds_count.saturating_add(1);
+                    state.pre_cmds_us = state.pre_cmds_us.saturating_add(tc0.elapsed().as_micros() as u64);
+                } else if let Some((t_cur, mlups, tb, t_rep0)) = state.last_step_timing.take() {
+                    let reply_us = t_rep0.elapsed().as_micros() as u64;
+                    eprintln!(
+                        "[omp-lbm timing] t={t_cur} n={} field={} pre_cmds={}({:.3}ms) idle={:.3}ms \
+                         setup={:.3}ms kernels={:.3}ms post_gpu={:.3}ms readback={:.3}ms \
+                         post_cpu={:.3}ms reply={:.3}ms step_total={:.3}ms mlups={mlups:.1}",
+                        tb.n_steps,
+                        u8::from(tb.field),
+                        state.pre_cmds_count,
+                        state.pre_cmds_us as f64 * 1e-3,
+                        state.idle_wait_us as f64 * 1e-3,
+                        tb.setup_us as f64 * 1e-3,
+                        tb.kernels_us as f64 * 1e-3,
+                        tb.post_gpu_us as f64 * 1e-3,
+                        tb.readback_us as f64 * 1e-3,
+                        tb.post_cpu_us as f64 * 1e-3,
+                        reply_us as f64 * 1e-3,
+                        tb.total_us as f64 * 1e-3,
+                    );
+                    state.idle_wait_us = 0;
+                    state.pre_cmds_count = 0;
+                    state.pre_cmds_us = 0;
+                }
             }
             Err(FrameErr::Framing(msg)) => {
                 let _ = write_err(&mut writer, &msg);
@@ -263,6 +311,13 @@ fn handle_command<R: BufRead, W: Write>(
         "GFORCE" => match engine.as_mut() {
             None => write_err(writer, "GFORCE needs INIT first")?,
             Some(eng) => match eng.set_gforce(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "WALL_FORCE" => match engine.as_mut() {
+            None => write_err(writer, "WALL_FORCE needs INIT first")?,
+            Some(eng) => match eng.set_wall_force(tokens) {
                 Ok(()) => writeln!(writer, "@@OMP END")?,
                 Err(err) => write_err(writer, &err)?,
             },
@@ -557,6 +612,9 @@ fn handle_command<R: BufRead, W: Write>(
             None => write_err(writer, "STEP needs INIT first")?,
             Some(eng) => match eng.step(tokens) {
                 Ok(out) => {
+                    if let Some(tb) = out.timing {
+                        state.last_step_timing = Some((out.t, out.mlups, tb, Instant::now()));
+                    }
                     if let Some(ch) = state.shm.as_mut() {
                         ch.reset_tx_cursor();
                     }
@@ -608,6 +666,18 @@ fn handle_command<R: BufRead, W: Write>(
                             fmt_f32(*q)
                         )?;
                     }
+                    if let Some((wf, wt)) = out.wall_force {
+                        writeln!(
+                            writer,
+                            "@@OMP FWALL {} {} {} {} {} {}",
+                            fmt_f32(wf[0]),
+                            fmt_f32(wf[1]),
+                            fmt_f32(wf[2]),
+                            fmt_f32(wt[0]),
+                            fmt_f32(wt[1]),
+                            fmt_f32(wt[2])
+                        )?;
+                    }
                     for ibm in &out.ibm {
                         writeln!(
                             writer,
@@ -641,12 +711,31 @@ fn handle_command<R: BufRead, W: Write>(
                             )?;
                         }
                         let bytes = ibm.mean.len() * std::mem::size_of::<f32>();
-                        let n_mk = ibm.mean.len() / 5;
+                        let n_mk = ibm.mean.len() / crate::host::ibm::IBM_MS_STRIDE;
                         write_step_f32_payload(
                             writer,
                             state.shm.as_mut(),
                             &format!("@@OMP IBMF {} {n_mk} {bytes}", ibm.id),
                             &ibm.mean,
+                        )?;
+                    }
+                    for ps in &out.part_stats {
+                        let m = &ps.metrics;
+                        writeln!(
+                            writer,
+                            "@@OMP PSTATS {} {} {} {} {} {} {} {} {} {} {} {}",
+                            ps.id,
+                            m.active_count,
+                            fmt_f64(m.sum_pos[0]),
+                            fmt_f64(m.sum_pos[1]),
+                            fmt_f64(m.sum_pos[2]),
+                            fmt_f64(m.sum_vel[0]),
+                            fmt_f64(m.sum_vel[1]),
+                            fmt_f64(m.sum_vel[2]),
+                            fmt_f64(m.sum_speed),
+                            fmt_f64(m.max_speed),
+                            fmt_f64(m.sum_v2),
+                            u8::from(m.non_finite),
                         )?;
                     }
                     for part in &out.part {
@@ -1018,7 +1107,7 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
         "@@OMP HELLO proto=3 engine=omp-lbm/{version} runtimes={runtimes} \
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
          volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
-         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1"
+         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1 pstats=1"
     )
 }
 

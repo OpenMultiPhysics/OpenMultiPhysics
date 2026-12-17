@@ -441,7 +441,9 @@ impl MultiDomainRuntime {
                     continue;
                 }
                 let global_n = cells.len() as f32;
-                let q_heat = if thermal { m * t_mass + h } else { 0.0 };
+                // Thermal lattice stores T_lat = 1 + (T - T0) / T_span, so injected mass `m`
+                // adds sensible heat `m * (t_mass - 1.0)` above ambient baseline T_lat = 1.0.
+                let q_heat = if thermal { m * (t_mass - 1.0) + h } else { 0.0 };
                 let mut lcells_per_sub: Vec<Vec<u32>> = vec![Vec::new(); self.subs.len()];
                 for &gc in &cells {
                     let (gx, gy, gz) = coords(gc, self.grid.global[0], self.grid.global[1]);

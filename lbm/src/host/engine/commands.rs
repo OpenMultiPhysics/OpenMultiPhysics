@@ -22,13 +22,14 @@ use crate::host::startup::{StartupState, chunk_factors, ramp_chunk};
 use crate::host::thermal::{ThermalState, TwallCommand};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, enqueue_mhd_mean_u_sub,
-    launch_apply_boundary_equil, launch_macroscopic_update_mhd, launch_vforce_delta,
+    launch_apply_boundary_equil, launch_macroscopic_update_mhd_opt, launch_vforce_delta,
 };
 use crate::kernels::thermal::{
     launch_compute_frozen_omega_t, launch_thermal_apply_boundary_equil, launch_thermal_update_t,
 };
 use crate::kernels::voxel::{
-    launch_add_uniform_force, launch_classify_moving_cells, launch_classify_moving_cells_sub, launch_set_u_cells,
+    launch_add_uniform_force, launch_classify_moving_cells, launch_classify_moving_cells_sub, launch_set_farfield_u,
+    launch_set_u_cells,
 };
 use crate::lattice::LatticeKind;
 
@@ -357,10 +358,16 @@ impl LbmEngine {
             saved_gpu: None,
             rest_dirty: true,
             rest_acc: None,
+            wall_force: false,
+            wall_s_f: [0.0; 3],
+            wall_s_t: [0.0; 3],
+            wall_n_f: 0,
+            wall_last_f: [0.0; 3],
+            wall_last_tq: [0.0; 3],
             mov_dirty: true,
             mov_acc: None,
             vforces: BTreeMap::new(),
-            host_f_field: vec![0.0_f32; 3 * n_cells],
+            host_f_field: Vec::new(),
             probes: Vec::new(),
             probe_cells: Vec::new(),
             probes_dirty: false,
@@ -369,6 +376,9 @@ impl LbmEngine {
             gpu: None,
             multi: None,
             startup: StartupState::default(),
+            move_now_bits: Vec::new(),
+            move_seen_bits: Vec::new(),
+            move_cell_to_k: Vec::new(),
         })
     }
 
@@ -384,8 +394,12 @@ impl LbmEngine {
             "wall" => FaceType::Wall,
             "farfield" => FaceType::Farfield,
             "twall" => FaceType::Twall,
+            "parabolic" => FaceType::Parabolic,
+            "outlet" => FaceType::Outlet,
             other => {
-                return Err(format!("BOUNDARY: unknown type {other} (expected periodic wall farfield twall)"));
+                return Err(format!(
+                    "BOUNDARY: unknown type {other} (expected periodic wall farfield twall parabolic outlet)"
+                ));
             }
         };
         if kind == FaceType::Twall && !self.thermal {
@@ -442,8 +456,8 @@ impl LbmEngine {
                     let client = &self.client;
                     let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
                     let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-                    run_kernel("launch_macroscopic_update_mhd", || {
-                        launch_macroscopic_update_mhd(
+                    run_kernel("launch_macroscopic_update_mhd_opt", || {
+                        launch_macroscopic_update_mhd_opt(
                             client,
                             cfg,
                             t,
@@ -451,7 +465,8 @@ impl LbmEngine {
                             &gpu.flags,
                             &gpu.rho,
                             &gpu.u,
-                            &gpu.f_field,
+                            gpu.f_field.as_ref(),
+                            &gpu.dummy_f32,
                             th_param,
                             porous,
                             self.mhd,
@@ -538,78 +553,81 @@ impl LbmEngine {
         let uz = if self.cfg.nz == 1 { 0.0 } else { parse_f32("FARFIELD", tokens[3])? };
 
         for f in &mut self.faces {
-            if f.kind == FaceType::Farfield {
+            if matches!(f.kind, FaceType::Farfield | FaceType::Parabolic) {
                 f.ux = ux;
                 f.uy = uy;
                 f.uz = uz;
             }
         }
+        let mut parab_cells: Vec<u32> = Vec::new();
+        let mut parab_u: Vec<f32> = Vec::new();
+        for f in 0..6 {
+            if !self.face_active(f) || self.faces[f].kind != FaceType::Parabolic {
+                continue;
+            }
+            for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |nu| {
+                if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_EQUIL {
+                    let s = self.parabolic_profile(f, nu);
+                    let pu = [s * ux, s * uy, s * uz];
+                    if let Some(bk) = self.face_backup.get_mut(&(nu as u32)) {
+                        bk.u = pu;
+                    }
+                    parab_cells.push(nu as u32);
+                    parab_u.extend_from_slice(&pu);
+                }
+            });
+        }
         for bk in self.face_backup.values_mut() {
-            if (bk.flags & MASK_BOUNDARY) == CELL_EQUIL {
+            if (bk.flags & MASK_BOUNDARY) == CELL_EQUIL && (bk.flags & crate::flags::EQUIL_MODE_MASK) == 0 {
                 bk.u = [ux, uy, uz];
             }
         }
 
         if self.started {
-            let cfg = self.cfg;
-            let alpha = self.alpha;
-            let beta = self.beta;
-            let thermal = self.thermal;
-            let t = self.t;
-            let n_cells = self.n_cells();
-            if let Some(ref mut multi) = self.multi {
-                let mut ff_cells = Vec::new();
-                for f in 0..6 {
-                    if (f < 4 || cfg.nz > 1) && self.faces[f].kind == FaceType::Farfield {
-                        for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
-                            if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
-                                ff_cells.push(n as u32);
-                            }
-                        });
-                    }
+            let mut face_mask = 0_u32;
+            for f in 0..6 {
+                if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
+                    face_mask |= 1_u32 << f;
                 }
-                multi.apply_farfield_update(&self.clients, cfg, alpha, beta, thermal, t, &ff_cells, [ux, uy, uz])?;
-            } else {
-                let mut u_buf = {
+            }
+            if face_mask != 0 {
+                let cfg = self.cfg;
+                if let Some(ref mut multi) = self.multi {
+                    multi.apply_farfield_faces(&self.clients, face_mask, [ux, uy, uz])?;
+                } else {
                     let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
                     let client = &self.client;
-                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-                    run_kernel("launch_macroscopic_update_mhd", || {
-                        launch_macroscopic_update_mhd(
+                    run_kernel("launch_set_farfield_u", || {
+                        launch_set_farfield_u(
                             client,
-                            cfg,
-                            t,
-                            &gpu.fi,
-                            &gpu.flags,
-                            &gpu.rho,
+                            [cfg.nx, cfg.ny, cfg.nz],
+                            InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
                             &gpu.u,
-                            &gpu.f_field,
-                            th_param,
-                            porous,
-                            self.mhd,
+                            &gpu.flags,
+                            [ux, uy, uz],
+                            face_mask,
                         );
                     })?;
-                    HostStaging::sync(client)?;
-                    HostStaging::read_typed(client, gpu.u.clone())?
-                };
-
-                for f in 0..6 {
-                    if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
-                        for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |n| {
-                            if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
-                                u_buf[n] = ux;
-                                u_buf[n_cells + n] = uy;
-                                u_buf[2 * n_cells + n] = uz;
-                            }
-                        });
-                    }
                 }
-
-                let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
-                let client = &self.client;
-                HostStaging::write_bytes(client, &gpu.u, bytemuck::cast_slice(&u_buf));
-                HostStaging::sync(client)?;
+            }
+            if !parab_cells.is_empty() {
+                let cfg = self.cfg;
+                if let Some(ref mut multi) = self.multi {
+                    let groups: Vec<(&[u32], [f32; 3])> = parab_cells
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| (std::slice::from_ref(c), [parab_u[3 * k], parab_u[3 * k + 1], parab_u[3 * k + 2]]))
+                        .collect();
+                    multi.apply_farfield_updates(&self.clients, cfg, self.alpha, self.beta, self.thermal, self.t, &groups)?;
+                } else {
+                    let gpu = self.gpu.as_ref().ok_or("FARFIELD: missing GPU buffers")?;
+                    let client = &self.client;
+                    let dc = HostStaging::upload_slice(client, &parab_cells);
+                    let du = HostStaging::upload_slice(client, &parab_u);
+                    run_kernel("launch_set_u_cells", || {
+                        launch_set_u_cells(client, cfg, &gpu.u, &dc, &du, parab_cells.len() as u32);
+                    })?;
+                }
             }
         }
 
@@ -633,6 +651,29 @@ impl LbmEngine {
         let fy = parse_f32("GFORCE", tokens[2])?;
         let fz = if self.cfg.nz == 1 { 0.0 } else { parse_f32("GFORCE", tokens[3])? };
         self.cfg.f_vol = [fx, fy, fz];
+        Ok(())
+    }
+
+    pub fn set_wall_force(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 2 {
+            return Err(format!("WALL_FORCE expects 1 argument, got {}", tokens.len().saturating_sub(1)));
+        }
+        let on = match tokens[1] {
+            "0" => false,
+            "1" => true,
+            other => return Err(format!("WALL_FORCE: expected 0 or 1, got {other}")),
+        };
+        if self.wall_force != on {
+            self.wall_force = on;
+            self.rest_dirty = true;
+        }
+        if !on {
+            self.wall_s_f = [0.0; 3];
+            self.wall_s_t = [0.0; 3];
+            self.wall_n_f = 0;
+            self.wall_last_f = [0.0; 3];
+            self.wall_last_tq = [0.0; 3];
+        }
         Ok(())
     }
 
@@ -706,25 +747,37 @@ impl LbmEngine {
         let cfg = self.cfg;
         // `farfield=0`: the far field keeps its own velocity, only the fans follow `s`
         let s_ff = if self.startup.ff_fixed { 1.0 } else { s };
-        // far-field faces (wave-maker faces keep their own boundary)
+        // far-field and parabolic inlet faces (wave-maker and pressure outlet faces keep their own boundary)
         let mut per_face: Vec<(Vec<u32>, [f32; 3])> = Vec::new();
+        let mut parab_cells: Vec<u32> = Vec::new();
+        let mut parab_u: Vec<f32> = Vec::new();
         for f in 0..6 {
-            if !self.face_active(f) || self.faces[f].kind != FaceType::Farfield {
+            if !self.face_active(f) || !matches!(self.faces[f].kind, FaceType::Farfield | FaceType::Parabolic) {
                 continue;
             }
             if self.freesurf.wave_makers.iter().any(|w| w.face as usize == f) {
                 continue;
             }
             let fc = self.faces[f];
-            let u_f = [s_ff * fc.ux, s_ff * fc.uy, s_ff * fc.uz];
-            let mut cells: Vec<u32> = Vec::new();
-            for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
-                if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
-                    cells.push(n as u32);
+            if fc.kind == FaceType::Parabolic {
+                for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
+                    if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
+                        let sp = s_ff * self.parabolic_profile(f, n);
+                        parab_cells.push(n as u32);
+                        parab_u.extend_from_slice(&[sp * fc.ux, sp * fc.uy, sp * fc.uz]);
+                    }
+                });
+            } else {
+                let u_f = [s_ff * fc.ux, s_ff * fc.uy, s_ff * fc.uz];
+                let mut cells: Vec<u32> = Vec::new();
+                for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
+                    if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
+                        cells.push(n as u32);
+                    }
+                });
+                if !cells.is_empty() {
+                    per_face.push((cells, u_f));
                 }
-            });
-            if !cells.is_empty() {
-                per_face.push((cells, u_f));
             }
         }
         let prev = self.startup.acc_applied;
@@ -737,22 +790,34 @@ impl LbmEngine {
             let t = self.t;
             if let Some(ref mut multi) = self.multi {
                 // all faces in one field update and halo swap
-                if !per_face.is_empty() {
-                    let groups: Vec<(&[u32], [f32; 3])> = per_face.iter().map(|(c, u)| (c.as_slice(), *u)).collect();
+                if !per_face.is_empty() || !parab_cells.is_empty() {
+                    let mut groups: Vec<(&[u32], [f32; 3])> =
+                        per_face.iter().map(|(c, u)| (c.as_slice(), *u)).collect();
+                    for (k, c) in parab_cells.iter().enumerate() {
+                        groups.push((
+                            std::slice::from_ref(c),
+                            [parab_u[3 * k], parab_u[3 * k + 1], parab_u[3 * k + 2]],
+                        ));
+                    }
                     multi.apply_farfield_updates(&self.clients, cfg, alpha, beta, thermal, t, &groups)?;
                 }
                 if any_acc {
+                    multi.ensure_f_field(&self.clients);
                     // owned (interior) cells only: the halo layers of f_field hold no force of their own
                     for sub in &multi.subs {
                         let client = &self.clients[sub.spec.device_slot];
+                        let f_h = sub.f_field.as_ref().expect("f_field allocated");
                         run_kernel("launch_add_uniform_force", || {
-                            launch_add_uniform_force(client, sub.spec.padded, sub.ibox, &sub.f_field, d_acc);
+                            launch_add_uniform_force(client, sub.spec.padded, sub.ibox, f_h, d_acc);
                         })?;
                     }
                     multi.sync_all_clients(&self.clients)?;
                 }
             }
         } else {
+            if any_acc {
+                self.ensure_f_field_gpu()?;
+            }
             let gpu = self.gpu.as_ref().ok_or("STARTUP: missing GPU buffers")?;
             let client = &self.client;
             let mut cells: Vec<u32> = Vec::new();
@@ -763,6 +828,8 @@ impl LbmEngine {
                     u_xyz.extend_from_slice(u_f);
                 }
             }
+            cells.extend_from_slice(&parab_cells);
+            u_xyz.extend_from_slice(&parab_u);
             if !cells.is_empty() {
                 let dc = HostStaging::upload_slice(client, &cells);
                 let du = HostStaging::upload_slice(client, &u_xyz);
@@ -771,12 +838,13 @@ impl LbmEngine {
                 })?;
             }
             if any_acc {
+                let f_h = gpu.f_field.as_ref().expect("f_field allocated");
                 run_kernel("launch_add_uniform_force", || {
                     launch_add_uniform_force(
                         client,
                         [cfg.nx, cfg.ny, cfg.nz],
                         InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
-                        &gpu.f_field,
+                        f_h,
                         d_acc,
                     );
                 })?;
@@ -1005,10 +1073,13 @@ impl LbmEngine {
         }
 
         if !self.started {
-            for (&c, &f) in &delta {
-                self.host_f_field[c] += f[0];
-                self.host_f_field[n_cells + c] += f[1];
-                self.host_f_field[2 * n_cells + c] += f[2];
+            if !delta.is_empty() {
+                let hf = self.ensure_host_f_field();
+                for (&c, &f) in &delta {
+                    hf[c] += f[0];
+                    hf[n_cells + c] += f[1];
+                    hf[2 * n_cells + c] += f[2];
+                }
             }
         } else if let Some(ref mut multi) = self.multi {
             multi.apply_vforce_delta(&self.clients, &delta)?;
@@ -1023,6 +1094,7 @@ impl LbmEngine {
             }
             let m = cells.len();
             if m > 0 {
+                self.ensure_f_field_gpu()?;
                 let client = &self.client;
                 let gpu = self.gpu.as_mut().ok_or("VFORCE: missing GPU buffers")?;
                 if gpu.vf_cap == m && gpu.vf_cells.is_some() && gpu.vf_df.is_some() {
@@ -1036,8 +1108,9 @@ impl LbmEngine {
                 let gpu = self.gpu.as_ref().ok_or("VFORCE: missing GPU buffers")?;
                 let cells_h = gpu.vf_cells.as_ref().unwrap();
                 let df_h = gpu.vf_df.as_ref().unwrap();
+                let f_h = gpu.f_field.as_ref().expect("f_field allocated");
                 run_kernel("launch_vforce_delta", || {
-                    launch_vforce_delta(client, n_cells, cells_h, df_h, m as u32, &gpu.f_field);
+                    launch_vforce_delta(client, n_cells, cells_h, df_h, m as u32, f_h);
                 })?;
             }
         }
@@ -1542,8 +1615,8 @@ impl LbmEngine {
             }
             let th_param = gpu.t_buf.as_ref().map(|h| (h, self.beta));
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_mhd(mean_u)", || {
-                launch_macroscopic_update_mhd(
+            run_kernel("launch_macroscopic_update_mhd_opt(mean_u)", || {
+                launch_macroscopic_update_mhd_opt(
                     client,
                     cfg,
                     t_flow,
@@ -1551,7 +1624,8 @@ impl LbmEngine {
                     &gpu.flags,
                     &gpu.rho,
                     &gpu.u,
-                    &gpu.f_field,
+                    gpu.f_field.as_ref(),
+                    &gpu.dummy_f32,
                     th_param,
                     porous,
                     self.mhd,
@@ -1639,8 +1713,8 @@ impl LbmEngine {
         let client = &self.client;
         let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
         let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-        run_kernel("launch_macroscopic_update_mhd(freeze)", || {
-            launch_macroscopic_update_mhd(
+        run_kernel("launch_macroscopic_update_mhd_opt(freeze)", || {
+            launch_macroscopic_update_mhd_opt(
                 client,
                 cfg,
                 t_flow,
@@ -1648,7 +1722,8 @@ impl LbmEngine {
                 &gpu.flags,
                 &gpu.rho,
                 &gpu.u,
-                &gpu.f_field,
+                gpu.f_field.as_ref(),
+                &gpu.dummy_f32,
                 th_param,
                 porous,
                 self.mhd,

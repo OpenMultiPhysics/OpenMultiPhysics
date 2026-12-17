@@ -47,6 +47,8 @@ pub fn run_cli(args: &[String]) -> std::process::ExitCode {
     use std::io::ErrorKind;
     use std::process::ExitCode;
 
+    crate::gpu::runtime::init_cubecl_cache();
+
     let mut selftest = false;
     let mut require_device = false;
     let mut default_fp16s = false;

@@ -1,0 +1,27 @@
+{
+  "case": "flame_speed",
+  "solvers": ["CHEMKIN-Pro 19.0", "FlameMaster", "OpenSMOKE++", "Cantera"],
+  "date_read": "2026-12-17",
+  "source": "https://re.public.polimi.it/retrieve/e0c31c0e-eab9-4599-e053-1705fe0aef77/41proci2018.VI9_Cuoci_Sorrento.pdf",
+  "reference": "Cuoci, A., Frassoldati, A., Faravelli, T., Ranzi, E. et al. (2018), Joint Meeting of the German and Italian Sections of the Combustion Institute, Sorrento: 5-code comparison (CHEMKIN-Pro 19.0, FlameMaster, OpenSMOKE++, Cantera) on GRI-Mech 3.0 CH4-air premixed laminar flame speed at 1 bar, 300 K",
+  "conditions": {
+    "mechanism": "GRI-Mech 3.0",
+    "fuel": "CH4",
+    "oxidizer": "O2:1, N2:3.76",
+    "pressure_pa": 100000.0,
+    "temperature_k": 300.0,
+    "inter_code_spread_cm_s": 0.2
+  },
+  "points": [
+    { "phi": 0.6, "sl_cm_s": 10.6 },
+    { "phi": 0.8, "sl_cm_s": 26.2 },
+    { "phi": 1.0, "sl_cm_s": 37.8 },
+    { "phi": 1.1, "sl_cm_s": 38.4 },
+    { "phi": 1.2, "sl_cm_s": 34.4 },
+    { "phi": 1.4, "sl_cm_s": 14.2 }
+  ],
+  "performance": {
+    "chemkin_pro_19": "none published",
+    "batch_reactor_2s_gri30": "Cuoci et al. (2018) Xeon E5-2650 v4, GRI 3.0 batch reactor 2 s simulated: Cantera ~155 ms, OpenSMOKE++ ~115 ms, FlameMaster ~115 ms CPU"
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "case": "submarine_cable",
+  "benchmark": "3-core 220 kV 655 A 500 mm^2 XLPE armored submarine power cable: capacitance, 2D inductive losses, single-point screen bonding, and coupled electro-thermal equilibrium (COMSOL gallery 43431)",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.submarine_cable_06_thermal_effects/models.acdc.submarine_cable_06_thermal_effects.pdf",
+  "gallery_url": "https://www.comsol.com/model/cable-tutorial-series-43431",
+  "date_read": "2026-12-17",
+  "performance": {
+    "capacitive_2d": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred), 6 cores, 32.46 GB RAM",
+      "unknowns": 91034,
+      "wall_time_s": 1.403,
+      "memory_gb": 3.17
+    },
+    "inductive_2d": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred), 6 cores, 32.46 GB RAM",
+      "unknowns": 97968,
+      "wall_time_s": 2.201,
+      "memory_gb": 3.42
+    },
+    "bonding_2d": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred), 6 cores, 32.46 GB RAM",
+      "unknowns": 282324,
+      "wall_time_s": 4.389,
+      "memory_gb": 3.53
+    },
+    "thermal_coupled_2d": {
+      "hardware": "Intel Xeon (Cascade Lake, inferred), 12 cores, 65.24 GB RAM",
+      "unknowns": 207558,
+      "wall_time_s": 9.856,
+      "memory_gb": 4.95
+    },
+    "inductive_3d_twist_short_and_full": {
+      "hardware": "Intel Xeon (Cascade Lake, inferred), 12 cores, 65.24 GB RAM",
+      "unknowns_short": 246118,
+      "wall_time_short_s": 29.066,
+      "memory_short_gb": 7.74,
+      "unknowns_full": 3016837,
+      "wall_time_full_s": 1619.599,
+      "memory_full_gb": 36.68
+    }
+  },
+  "model": {
+    "d_con_m": 0.0262,
+    "a_con_m2": 500.0e-6,
+    "t_ins_m": 0.0240,
+    "d_ins_m": 0.0776,
+    "t_pbs_m": 0.0029,
+    "t_pe_m": 0.0029,
+    "d_cab_m": 0.2190,
+    "t_arm_m": 0.0056,
+    "n_arm": 110,
+    "l_cab_m": 10000.0,
+    "freq_hz": 50.0,
+    "v_line_v": 220000.0,
+    "i_rms_a": 655.0,
+    "sigma_cu_20c_s_m": 5.96e7,
+    "sigma_pb_20c_s_m": 4.55e6,
+    "sigma_arm_20c_s_m": 4.03e6,
+    "alpha_cu_1_k": 3.9e-3,
+    "alpha_pb_1_k": 3.86e-3,
+    "alpha_arm_1_k": 5.3e-3,
+    "mu_r_arm_re": 100.0,
+    "eps_r_xlpe": 2.5,
+    "k_xlpe_w_m_k": 0.46,
+    "k_pe_w_m_k": 0.46,
+    "k_pp_w_m_k": 0.25,
+    "k_gravel_w_m_k": 1.0,
+    "t_seabed_c": 20.0
+  },
+  "reference": {
+    "capacitance_comsol_uf_km": 0.138361,
+    "capacitance_analytic_uf_km": 0.138971,
+    "charging_current_comsol_a_km": 5.49976,
+    "plain_2d_solid_bond": {
+      "phase_loss_kw_km": 47.0426,
+      "screen_loss_kw_km": 12.9454,
+      "armor_loss_kw_km": 7.5889,
+      "phase_r_ac_mohm_km": 52.5075,
+      "phase_l_mh_km": 0.419089,
+      "conductor_r_dc_20c_mohm_km": 33.557
+    },
+    "single_point_bond": {
+      "phase_loss_kw_km": 47.1231,
+      "screen_loss_kw_km": 2.9344,
+      "screen_voltage_10km_v": 472.89,
+      "phase_r_ac_mohm_km": 45.3276,
+      "phase_l_mh_km": 0.432515
+    },
+    "coupled_thermal_2d": {
+      "t_conductor_c": 89.404,
+      "t_screen_c": 82.6545,
+      "t_armor_c": 70.1273,
+      "phase_loss_kw_km": 58.1082,
+      "screen_loss_kw_km": 11.2463,
+      "armor_loss_kw_km": 6.7678,
+      "phase_r_ac_mohm_km": 59.146
+    }
+  }
+}

@@ -19,7 +19,13 @@
 //! 2. Bounding-box front channels (`min_x`, `max_x`, `min_y`, `max_y`, `min_z`, `max_z`) finite and
 //!    consistent with initial seeding and domain bounds,
 //! 3. Centre-of-mass slump (`com_z` drops below `0.08 m`) and energy arrest (`KE < 0.05 * PE_0`),
-//! 4. Normalized run-out `(max_x - L_0) / L_0` matches `1.24 * a = 1.24` within 20 %.
+//! 4. Intact top-plateau height (`max_z`) matches Lube et al. (2005) Eq. (3) ($H_\infty = H_0 = 0.20\text{ m}$
+//!    for $a = 1.0 \le 1.15$) within 12 % (measured 0.183 m, −8.5 %),
+//! 5. Normalized run-out `(max_x - L_0) / L_0` matches `1.24 * a = 1.24` within 20 % on `dx = 0.02 m`.
+//!    Note: `max_x` tracks the extreme single-particle bounding-box front rather than a 99th-percentile
+//!    bulk toe; refining `dx` below `0.02 m` keeps bulk `com_x` converged (~0.135–0.138 m) while stray
+//!    leading-edge particles jet further on the `mu = 0.325` bed, so tolerance is not artificially
+//!    tightened pending a bulk-front percentile channel or bed-friction study.
 
 use crate::common::*;
 
@@ -71,6 +77,7 @@ fn mpm_granular_column_runout_matches_lube_scaling() {
     p.study.t_end = 0.75;
     p.study.dt = 5.0e-3;
     p.study.out_dt = 1.0e-2;
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
 
     let r = run(&p, 0);
 
@@ -112,6 +119,14 @@ fn mpm_granular_column_runout_matches_lube_scaling() {
         ke_end < 0.05 * pe0,
         "granular deposit failed to arrest: final KE = {ke_end:.4} J vs 5% PE0 = {:.4} J",
         0.05 * pe0
+    );
+
+    // Lube et al. (2005) Eq. (3): for a = H0/L0 <= 1.15, a central triangular wedge remains intact
+    // at H_inf = H0 = 0.20 m (tolerance 12% covers particle radius offset 0.5*dx/2 = 5 mm and minor slump; measured 0.183 m).
+    let h_final = *max_z.last().unwrap();
+    assert!(
+        rel(h_final, H0) < 0.12,
+        "final deposit peak height max_z = {h_final:.4} m vs Lube et al. (2005) intact plateau H0 = {H0:.4} m"
     );
 
     // Lube et al. (2005) 2D channel scaling: (x_max - L0) / L0 ≈ 1.24 * a for a = 1.0.

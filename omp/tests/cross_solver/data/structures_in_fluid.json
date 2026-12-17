@@ -1,0 +1,73 @@
+{
+  "case": "structures_in_fluid",
+  "benchmark": "Fluid-structure vibroacoustic coupled eigenmodes: submerged ring (MAPDL VM177), piston-fluid column (MAPDL VM282), and thin circular disk on an air cylinder (COMSOL sme.coupled_vibrations_manual)",
+  "date_read": "2026-12-17",
+  "vm177": {
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM177.html",
+    "performance": "none published",
+    "model": {
+      "ring_radius_in": 10.0,
+      "fluid_outer_radius_in": 30.0,
+      "ring_thickness_in": 0.25,
+      "steel_e_psi": 30.0e6,
+      "steel_nu": 0.3,
+      "steel_rho_consistent": 0.0089,
+      "water_rho_consistent": 0.001156,
+      "water_c_in_s": 57480.0
+    },
+    "reference": {
+      "mapdl_f1_min_hz": 10.28,
+      "mapdl_f1_max_hz": 10.65,
+      "analytic_infinite_fluid_f1_hz": 10.20,
+      "analytic_finite_annulus_f1_hz": 10.284
+    }
+  },
+  "vm282": {
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM282.html",
+    "performance": "none published",
+    "model": {
+      "tube_radius_m": 0.125,
+      "tube_length_m": 24.0,
+      "fluid_rho_kg_m3": 1000.0,
+      "fluid_c_m_s": 1000.0,
+      "piston_mass_kg": 589.0,
+      "piston_stiffness_n_m": 2.0453e6
+    },
+    "reference": {
+      "mapdl_modes_hz": [9.877, 24.305, 43.526],
+      "analytic_target_modes_hz": [9.916, 24.583, 43.729]
+    }
+  },
+  "comsol_disk_cylinder": {
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.coupled_vibrations_manual/models.sme.coupled_vibrations_manual.pdf",
+    "gallery_url": "https://www.comsol.com/model/vibrations-of-a-disk-backed-by-an-air-filled-cylinder-188",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred from CPUID), 1 socket, 6 cores, 32.46 GB RAM",
+      "unknowns": 15635,
+      "wall_time_s": 5.056,
+      "solver_step_time_s": 4.0,
+      "memory_gb": 3.71
+    },
+    "model": {
+      "cylinder_radius_m": 0.038,
+      "cylinder_height_m": 0.255,
+      "disk_thickness_m": 0.00038,
+      "steel_e_pa": 2.1e11,
+      "steel_nu": 0.3,
+      "steel_rho_kg_m3": 7800.0,
+      "air_rho_kg_m3": 1.2,
+      "air_c_m_s": 343.0
+    },
+    "reference": {
+      "comsol_modes_hz": [637.1, 707.6, 1347.0, 1396.0, 2018.0, 2623.0, 2697.0, 2730.0, 2968.0],
+      "semi_analytic_modes_hz": [636.9, 707.7, 1347.0, 1394.0, 2018.0, 2607.0, 2697.0, 2730.0, 2968.0],
+      "measured_modes_hz": [630.0, 685.0, 1348.0, 1376.0, 2040.0, 2596.0, 2689.0, 2756.0, 2971.0]
+    }
+  }
+}

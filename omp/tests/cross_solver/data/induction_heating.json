@@ -1,0 +1,49 @@
+{
+  "case": "induction_heating",
+  "benchmark": "2D axisymmetric inductive heating of a copper cylinder embedded in FR4 with a water-cooled hollow copper coil",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.inductive_heating/models.acdc.inductive_heating.pdf",
+  "gallery_url": "https://www.comsol.com/model/inductive-heating-of-a-copper-cylinder-148",
+  "date_read": "2026-12-17",
+  "performance": {
+    "hardware": "Intel 12th-gen Core (Alder Lake, inferred from CPUID), 1 socket, 6 cores, 32.46 GB RAM",
+    "unknowns": 4509,
+    "internal_dofs": 378,
+    "simulated_time_s": 36000.0,
+    "wall_time_s": 2.03,
+    "solver_step_time_s": 1.0,
+    "memory_gb": 3.51
+  },
+  "model": {
+    "frequency_hz": 500.0,
+    "coil_current_peak_a": 2000.0,
+    "duration_s": 36000.0,
+    "t_initial_k": 293.0,
+    "t_outer_wall_k": 293.0,
+    "t_water_inlet_k": 283.15,
+    "water_mass_flow_kg_s": 0.016666666666666666,
+    "water_cp_j_kg_k": 4184.0,
+    "fr4_radius_m": 0.2,
+    "fr4_height_m": 0.5,
+    "fr4_k_w_m_k": 0.3,
+    "fr4_rho_kg_m3": 1900.0,
+    "fr4_cp_j_kg_k": 1369.0,
+    "billet_radius_m": 0.03,
+    "billet_height_m": 0.1,
+    "coil_center_r_m": 0.05,
+    "coil_outer_radius_m": 0.01,
+    "coil_inner_radius_m": 0.005,
+    "copper_rho0_ohm_m": 1.754e-8,
+    "copper_alpha_1_k": 0.0039,
+    "copper_tref_k": 293.0,
+    "copper_k_w_m_k": 400.0,
+    "copper_rho_kg_m3": 8940.0,
+    "copper_cp_j_kg_k": 385.0
+  },
+  "reference": {
+    "t_billet_initial_k": 293.0,
+    "t_billet_10h_k": 346.0,
+    "delta_t_10h_k": 53.0
+  }
+}

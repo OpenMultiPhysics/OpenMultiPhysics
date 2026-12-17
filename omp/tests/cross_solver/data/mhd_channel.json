@@ -1,0 +1,35 @@
+{
+  "case": "mhd_channel",
+  "benchmark": "Steady laminar Hartmann boundary-layer channel flow of a conducting fluid in a transverse magnetic field",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.hartmann_boundary_layer/models.acdc.hartmann_boundary_layer.pdf",
+  "gallery_url": "https://www.comsol.com/model/hartmann-boundary-layer-73451",
+  "date_read": "2026-12-17",
+  "performance": {
+    "hardware": "Intel 12th-gen Core (Alder Lake, inferred from CPUID), 1 socket, 4 cores, 32.46 GB RAM",
+    "unknowns": 28655,
+    "internal_dofs": 1,
+    "wall_time_s": 4.708,
+    "solver_step_time_s": 4.0,
+    "memory_gb": 3.12
+  },
+  "model": {
+    "half_width_m": 0.01,
+    "channel_length_m": 0.80,
+    "rho_kg_m3": 1000.0,
+    "sigma_s_m": 1.0e7,
+    "mu_pa_s": 1.0e-3,
+    "u_mean_m_s": 0.05,
+    "reynolds_number": 1000.0,
+    "hartmann_numbers": [1.0, 10.0, 50.0]
+  },
+  "reference": {
+    "analytic_law": "U(Y)/U0 = (cosh(Ha) - cosh(Ha*Y)) / (cosh(Ha) - sinh(Ha)/Ha), Y = y/d in [-1, 1]",
+    "centerline_ratio_u0_over_umean": [
+      { "ha": 1.0, "ratio": 1.4660195 },
+      { "ha": 10.0, "ratio": 1.1110105 },
+      { "ha": 50.0, "ratio": 1.0204082 }
+    ]
+  }
+}

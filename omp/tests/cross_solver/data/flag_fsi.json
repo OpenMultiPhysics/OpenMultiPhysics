@@ -1,0 +1,64 @@
+{
+  "case": "flag_fsi",
+  "benchmark": "Turek-Hron FSI3 oscillating elastic flag behind a fixed cylinder in 2D laminar channel flow",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.oscillating_fsi/models.sme.oscillating_fsi.pdf",
+  "gallery_url": "https://www.comsol.com/model/vibrating-beam-in-fluid-flow-9408",
+  "date_read": "2026-12-17",
+  "performance": {
+    "hardware": "2 x AMD EPYC 7301 16-Core Processor, 2 sockets, 16 cores, 128.06 GB RAM",
+    "unknowns": null,
+    "wall_time_s": 1088.833,
+    "solver_step_time_s": 1086.0,
+    "memory_gb": 20.93
+  },
+  "model": {
+    "channel_length_m": 2.5,
+    "channel_height_m": 0.41,
+    "cylinder_center_m": [0.2, 0.2],
+    "cylinder_radius_m": 0.05,
+    "flag_length_m": 0.35,
+    "flag_thickness_m": 0.02,
+    "flag_tip_m": [0.6, 0.2],
+    "fluid_rho_kg_m3": 1000.0,
+    "fluid_mu_pa_s": 1.0,
+    "fluid_u_mean_m_s": 2.0,
+    "reynolds_number": 200.0,
+    "solid_rho_kg_m3": 1000.0,
+    "solid_e_pa": 5.6e6,
+    "solid_nu": 0.4,
+    "csm3_gravity_m_s2": 2.0
+  },
+  "reference": {
+    "comsol_fsi3": {
+      "ux_mean_mm": -2.5,
+      "ux_amp_mm": 2.4,
+      "ux_freq_hz": 11.0,
+      "uy_mean_mm": 1.0,
+      "uy_amp_mm": 32.0,
+      "uy_freq_hz": 5.5,
+      "drag_mean_n_per_m": 451.0,
+      "drag_amp_n_per_m": 25.0,
+      "lift_mean_n_per_m": 2.0,
+      "lift_amp_n_per_m": 154.0
+    },
+    "turek_hron_fsi3": {
+      "source": "Turek & Hron (2006), Proposal for Numerical Benchmarking of Fluid-Structure Interaction between an Elastic Object and Laminar Incompressible Flow, LNCSE 53, pp. 371-385",
+      "ux_mean_mm": -2.69,
+      "ux_amp_mm": 2.53,
+      "ux_freq_hz": 10.9,
+      "uy_mean_mm": 1.48,
+      "uy_amp_mm": 34.38,
+      "uy_freq_hz": 5.3,
+      "drag_mean_n_per_m": 457.3,
+      "drag_amp_n_per_m": 22.66,
+      "lift_mean_n_per_m": 2.22,
+      "lift_amp_n_per_m": 149.78
+    },
+    "csm3_static_gravity_check": {
+      "tip_uy_mm_plane_stress_beam": -17.46,
+      "first_bending_mode_hz_plane_stress": 1.973
+    }
+  }
+}

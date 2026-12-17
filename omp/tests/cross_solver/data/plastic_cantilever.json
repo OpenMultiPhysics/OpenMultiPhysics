@@ -1,0 +1,54 @@
+{
+  "case": "plastic_cantilever",
+  "solvers": ["Abaqus 2019", "Code_Aster (Salome-Meca 2019)"],
+  "source": "https://www.scipedia.com/wd/images/1/11/Draft_Content_306359480792_paper.pdf",
+  "reference": "A. Abdelaty, C. Reisinger, W. Kunze, C. Zehetner, COMPLAS 2021, 'A Comparison Between Commercial and Open-Source Software for Finite Element Analysis of Elasto-Plastic Bending'",
+  "date_read": "2026-12-17",
+  "performance": "Abaqus 2019 (Windows 10, up to 12,800 elements, hardware not stated): 97.8 s elastic, 543-555 s plastic; Code_Aster / Salome-Meca 2019 (Windows 10, same mesh): 119.7 s elastic, 1021-1093 s plastic (Fig. 16). Wall times are informational only and never asserted on.",
+  "geometry_mm": {
+    "length_x": 20.0,
+    "width_y": 1.0,
+    "height_z": 1.0
+  },
+  "material": {
+    "E_mpa": 210000.0,
+    "E_note": "Paper prints 2.1e6 MPa as a typo, while its own 17.12 mm elastic tip deflection at 15 MPa requires E = 2.1e5 MPa (Euler-Bernoulli beam theory: q*L^4/(8*E*I) = 17.143 mm).",
+    "nu": 0.3,
+    "ludwik_hollomon_A_mpa": 200.0,
+    "ludwik_hollomon_B_mpa": 600.0,
+    "ludwik_hollomon_n": 0.19
+  },
+  "elastic_case": {
+    "pressure_mpa": 15.0,
+    "kinematics": "small strain (nlgeom=NO / DEFORMATION='PETIT')",
+    "abaqus_code_aster_tip_disp_mm": 17.12,
+    "beam_theory_tip_disp_mm": 17.142857,
+    "abaqus_code_aster_max_vm_mpa": 20280.0,
+    "beam_theory_root_bending_mpa": 18000.0,
+    "inter_solver_disp_dev_pct": [-0.05, 0.03],
+    "inter_solver_vm_dev_pct": [-0.03, 0.02]
+  },
+  "plastic_cases": {
+    "yield_onset_pressure_mpa": 0.2,
+    "moderate_load_0_6_mpa": {
+      "pressure_mpa": 0.6,
+      "code_aster_tip_disp_mm": 1.66,
+      "voce_fit_for_omp": {
+        "sy_mpa": 200.0,
+        "sigma_inf_mpa": 525.0,
+        "voce_delta": 140.0,
+        "h_iso_mpa": 2500.0,
+        "note": "Least-squares Voce + linear fit to sigma = 200 + 600*eps_p^0.19 over eps_p in [0.0005, 0.05]"
+      }
+    },
+    "full_load_1_0_mpa": {
+      "pressure_mpa": 1.0,
+      "kinematics": "small strain (nlgeom=NO / DEFORMATION='PETIT')",
+      "abaqus_code_aster_tip_disp_mm": 65.88,
+      "abaqus_code_aster_max_vm_mpa": 747.9,
+      "inter_solver_disp_dev_pct": [-0.07, 0.03],
+      "inter_solver_vm_dev_pct": [-0.09, 0.29],
+      "status": "archived_gap: Abaqus/Code_Aster used small-strain linearized kinematics (nlgeom=NO), giving 65.88 mm (> 3x the 20 mm beam length) with Ludwik-Hollomon power-law hardening; OMP fe_solid Elastoplastic J2 uses finite-strain Green-Lagrange kinematics with linear/Voce hardening"
+    }
+  }
+}

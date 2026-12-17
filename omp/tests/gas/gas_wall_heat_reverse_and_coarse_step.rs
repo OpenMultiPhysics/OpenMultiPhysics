@@ -1,23 +1,25 @@
-//! Heat exchange between a gas volume or a combustor and a thermal node in both directions and at two step sizes.
-//! The existing wall-heat tests start with hot gas and a cold node at one step; here the mirrored case (node at 900 K, gas
-//! at 300 K, so the gas gains what the node loses) and a step eight times larger are added.
+//! Gas ↔ thermal network coupling through the heat interface of a gas volume and an unfuelled combustor, in both
+//! heat-flow directions and at two fixed step sizes.
 //!
 //! Setup: a closed, otherwise adiabatic vessel (10 L, 20 bar, frozen air; the combustor is unfuelled) exchanges heat
 //! h·A·(T_w − T) with A = 0.05 m², h·A = 2.5 W/K with a Thermal Mass C = 100 J/K. The isolated pair conserves energy:
 //!     m e(T_g) + C T_w = m e(T_g0) + C T_w0 .
-//! Checks, for each vessel kind, direction (hot gas / hot node) and step (dt = 0.025 s and 8 dt = 0.2 s):
+//! Checks, for each vessel kind (`gas_volume`, `gas_combustor`), direction (hot gas 600 K / cold node 300 K and
+//! cold gas 300 K / hot node 900 K) and fixed step (dt = 0.025 s and 8 dt = 0.2 s):
+//! * initial gas mass matches ideal gas law m = p0·V/(R·T_g0) to 10⁻⁹;
 //! * at every output the heat the gas gained, m (e(T_g) − e(T_g0)), is the heat the node lost, C (T_w0 − T_w); the bound
 //!   is 10⁻³ of the total heat exchanged at dt and 2·10⁻³ at 8 dt (the exchange is made once per step with the
 //!   conductance of the step; what the node still owes the gas is paid in the next step, so at most one step of
 //!   exchange h·A·ΔT·dt ≈ 0.2 J … 2 J of the 8 … 17 kJ is outstanding);
 //! * the combustor's channel 'wall heat flow' (heat into the gas) has the sign of T_w − T_g and the size h·A·(T_w − T_g)
 //!   at the start (10 %);
-//! * the common final temperature of the energy balance (time constants 18 s (hot gas) and 25 s (hot node), 200 s run, 1 %), with both parts
-//!   settled to 0.5 K;
-//! * the coarse step reproduces the fine one: the gas temperature of the two runs differs by less than 2 % of the initial
-//!   temperature difference at every common output (first-order coupling lag).
+//! * the common final temperature of the energy balance (time constants 18 s (hot gas) and 25 s (hot node), 200 s run,
+//!   0.3 %), with both parts settled to 0.5 K;
+//! * the coarse step reproduces the fine one: gas and node temperatures of the two runs differ by less than 2 % of the
+//!   initial temperature difference at every common output (first-order coupling lag).
 
 use crate::common::*;
+use omp::model::SteppingMode;
 
 const V: f64 = 0.01;
 const P0: f64 = 2.0e6;
@@ -26,6 +28,7 @@ const HA: f64 = 2.5;
 
 struct Out {
     time: Vec<f64>,
+    mass0: f64,
     tg: Vec<f64>,
     tw: Vec<f64>,
     q_wall: Option<Vec<f64>>,
@@ -77,9 +80,11 @@ fn run_case(kind: &str, tg0: f64, tw0: f64, dt: f64) -> Out {
     s.t_end = 200.0;
     s.dt = dt;
     s.out_dt = 1.0;
+    s.substeps.mode = SteppingMode::Fixed;
     let r = run(&b.p, 0);
     Out {
         time: r.time.clone(),
+        mass0: channel(&r, "Vessel", "mass")[0],
         tg: channel(&r, "Vessel", "temperature"),
         tw: channel(&r, "Wall", "temperature"),
         q_wall: if kind == "gas_combustor" { Some(channel(&r, "Vessel", "wall heat flow")) } else { None },
@@ -90,6 +95,7 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
     let o = run_case(kind, tg0, tw0, dt);
     let mix = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let m = P0 * V / (mix.r * tg0);
+    assert!(rel(o.mass0, m) < 1e-9, "{label}: initial mass {} kg vs ideal gas {m} kg", o.mass0);
     // heat the gas gained against the heat the node lost
     let q_total = (m * (mix.e(tg0) - mix.e(*o.tg.last().unwrap()))).abs();
     assert!(q_total > 5e3, "{label}: only {q_total} J exchanged");

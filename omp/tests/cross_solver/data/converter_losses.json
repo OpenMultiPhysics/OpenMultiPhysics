@@ -1,0 +1,32 @@
+{
+  "case": "converter_losses",
+  "benchmark": "Bidirectional AC switch / inverter bridge per-IGBT conduction and switching losses (IXGT40N60C2D1 at f = 50 Hz, f_sw = 5 kHz, D = 0.5)",
+  "solver": "PSIM Thermal Module",
+  "version": "PSIM (as reported in Frontiers in Electronics, 2025)",
+  "source": "https://doi.org/10.3389/felec.2025.1675666",
+  "date_read": "2026-12-17",
+  "performance": "none published",
+  "model": {
+    "device": "IXGT40N60C2D1",
+    "fundamental_freq_hz": 50.0,
+    "switching_freq_hz": 5000.0,
+    "duty_cycle": 0.5,
+    "ic_peak_a": 33.2,
+    "vce_sat_peak_v": 1.66,
+    "vce_blocking_peak_v": 269.0,
+    "tj_operating_c": 46.4,
+    "td_on_ns": 18.0,
+    "t_rise_ns": 20.0,
+    "td_off_46c_ns": 98.4,
+    "t_fall_46c_ns": 40.0
+  },
+  "reference": {
+    "psim_p_cond_w": 8.62,
+    "theory_p_cond_w": 8.77,
+    "psim_p_sw_w": 0.268,
+    "theory_p_sw_continuous_w": 0.213,
+    "theory_p_sw_discrete_w": 0.224,
+    "psim_p_total_w": 8.888,
+    "theory_p_total_w": 8.983
+  }
+}

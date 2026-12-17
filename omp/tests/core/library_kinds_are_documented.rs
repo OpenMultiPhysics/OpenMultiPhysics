@@ -120,7 +120,6 @@ const KNOWN_WITHOUT_CHANNEL_ANSWER: &[&str] = &[
     "surface_charge",
     "dielectric_region",
     "point_probe",
-    "beam_stress",
     "particle_cloud",
     "slope_clamp",
     "node_face_tie",

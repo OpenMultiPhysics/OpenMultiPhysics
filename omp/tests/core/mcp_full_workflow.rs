@@ -182,6 +182,9 @@ fn build_check_run_edit_save_reopen_rerun() {
     let rerun = export(&fresh, &dir.join("rerun.csv"));
     assert_eq!(rerun.0, second.0);
     for name in &second.0 {
+        if name.contains("wall time") || name.contains("real-time factor") {
+            continue;
+        }
         same(&column(&rerun, name), &column(&second, name), &format!("rerun channel '{name}'"));
     }
     let _ = std::fs::remove_dir_all(&dir);

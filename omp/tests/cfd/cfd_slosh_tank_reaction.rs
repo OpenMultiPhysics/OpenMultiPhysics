@@ -1,0 +1,141 @@
+//! Sloshing liquid tank wall momentum reaction onto a followed rigid body (`follow` interface on
+//! `cfd_domain` with free surface + no-slip walls, `WALL_FORCE 1` / `FWALL`):
+//!
+//! Partially-filled 2D rectangular tank (`0.08 × 0.05 m`, water half-fill, `bc_x = No-slip walls`,
+//! `bc_y = No-slip walls`, `free_surface = true`) attached to a 1-DOF horizontal rigid tank mass
+//! (`M = 0.5 kg`) on a spring-rail ($k = 40\;\mathrm{N/m}$, released with initial x-velocity
+//! $v_0 = 0.25\;\mathrm{m/s}$):
+//! 1. Accelerating / decelerating liquid sloshes inside the moving box and applies a nonzero
+//!    inertial & sloshing restoring wall reaction force (`slosh wall force x`) back onto the
+//!    rigid `Tank` body.
+//! 2. Wet tank motion exhibits added effective fluid inertia and sloshing damping compared against
+//!    the uncoupled dry tank ($x_{\text{dry}}(t) = (v_0/\omega_0)\sin(\omega_0 t)$).
+//! 3. Newton impulse balance holds: change in rigid-tank momentum equals integrated spring impulse
+//!    plus integrated `slosh wall force x` impulse to numerical tolerance (< 3 %).
+//! 4. Step halving ($\Delta t = 2 \to 1\;\mathrm{ms}$) converges cleanly.
+//! Skipped without `omp-lbm` or a compute device.
+
+use crate::common::*;
+
+fn build_slosh_tank(wet: bool, dt: f64) -> Project {
+    let (m_tank, k_spr, v0) = (0.5_f64, 40.0_f64, 0.25_f64);
+    let mut bld = B::new("Slosh tank reaction", "");
+    let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
+    let tank = bld.add(
+        "body",
+        "TankBody",
+        150.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass (scaled inertia)")),
+            ("mass", n(m_tank)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("vel", v3(v0, 0.0, 0.0)),
+        ],
+    );
+    let rail = bld.add("prismatic", "Rail", 150.0, 110.0, &[("axis", v3(1.0, 0.0, 0.0))]);
+    bld.con(rail, "A", tank, "frame");
+    bld.con(rail, "B", gnd, "frame");
+    let spr = bld.add(
+        "tsda",
+        "Spring",
+        0.0,
+        110.0,
+        &[("pa", v3(-0.2, 0.0, 0.0)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k_spr)), ("c", n(0.0)), ("l0", n(0.2))],
+    );
+    bld.con(spr, "A", gnd, "frame");
+    bld.con(spr, "B", tank, "frame");
+
+    if wet {
+        let dom = bld.add(
+            "cfd_domain",
+            "TankFluid",
+            320.0,
+            0.0,
+            &[
+                ("dim", ch("2D (D2Q9, x–y plane)")),
+                ("cells", i(48)),
+                ("depth", n(0.1)),
+                ("fluid", ch("Custom")),
+                ("rho", n(1000.0)),
+                ("nu", n(2.0e-4)),
+                ("gravity", b(true)),
+                ("free_surface", b(true)),
+                ("bc_x", ch("No-slip walls")),
+                ("bc_y", ch("No-slip walls")),
+                ("init_flow", b(false)),
+                ("u_ref", n(0.5)),
+                ("u_lat", n(0.04)),
+                ("frame_px", i(48)),
+            ],
+        );
+        bld.set_geom(dom, rect_asset("TankFluid", [0.0, 0.0], [0.08, 0.05], 0.0));
+        let liq = bld.add(
+            "cfd_liquid",
+            "Water",
+            320.0,
+            110.0,
+            &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.012, 0.0)), ("size", v3(0.074, 0.023, 1.0))],
+        );
+        bld.con(liq, "domain", dom, "objects");
+        bld.con(dom, "follow", tank, "frame");
+    }
+
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.gravity = [0.0, -9.81, 0.0];
+    p.study.t_end = 0.25;
+    p.study.dt = dt;
+    p.study.out_dt = dt;
+    p.study.integrator = Integrator::Hht;
+    p
+}
+
+#[test]
+fn cfd_slosh_tank_wall_momentum_reaction_and_step_halving() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    let r_dry = run(&build_slosh_tank(false, 1e-3), 0);
+    let r_wet_c = run(&build_slosh_tank(true, 4e-3), 0);
+    let r_wet_m = run(&build_slosh_tank(true, 2e-3), 0);
+    let r_wet_f = run(&build_slosh_tank(true, 1e-3), 0);
+
+    let t = &r_wet_f.time;
+    let x_dry = channel(&r_dry, "TankBody", "position x");
+    let x_wet = channel(&r_wet_f, "TankBody", "position x");
+    let vx_wet = channel(&r_wet_f, "TankBody", "velocity x");
+    let fw_x = channel(&r_wet_f, "TankFluid", "slosh wall force x");
+
+    // 1. Sloshing fluid must exert significant wall reaction force on the tank body
+    let f_peak = fw_x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    assert!(f_peak > 0.1, "sloshing wall reaction force too small: peak |F_wall,x| = {f_peak} N");
+
+    // 2. Fluid inertia and sloshing alter tank displacement trajectory relative to dry tank
+    let max_dx = x_dry.iter().zip(&x_wet).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(max_dx > 1e-3, "sloshing fluid loading had negligible effect on tank motion: max|dx| = {max_dx} m");
+
+    // 3. Linear impulse balance of rigid tank: M * (vx(T) - vx(0)) == int(-k*x + F_wall,x) dt
+    let (m_tank, k_spr, v0) = (0.5_f64, 40.0_f64, 0.25_f64);
+    let mut imp_tot = 0.0_f64;
+    for k in 1..t.len() {
+        let dt_k = t[k] - t[k - 1];
+        let f_net_0 = -k_spr * x_wet[k - 1] + fw_x[k - 1];
+        let f_net_1 = -k_spr * x_wet[k] + fw_x[k];
+        imp_tot += 0.5 * (f_net_0 + f_net_1) * dt_k;
+    }
+    let dp_tank = m_tank * (*vx_wet.last().unwrap() - v0);
+    assert!(
+        (dp_tank - imp_tot).abs() < 0.03 * m_tank * v0,
+        "tank impulse conservation: M*dv = {dp_tank:.5} N·s vs int(F_spr + F_wall) dt = {imp_tot:.5} N·s"
+    );
+
+    // 4. Step-halving convergence
+    let xc = *channel(&r_wet_c, "TankBody", "position x").last().unwrap();
+    let xm = *channel(&r_wet_m, "TankBody", "position x").last().unwrap();
+    let xf = *x_wet.last().unwrap();
+    assert!(
+        (xm - xf).abs() <= (xc - xm).abs() + 1e-6 && (xm - xf).abs() < 1e-3,
+        "step-halving divergence on TankBody x: xc={xc:.6}, xm={xm:.6}, xf={xf:.6}"
+    );
+}

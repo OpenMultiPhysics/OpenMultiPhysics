@@ -74,6 +74,7 @@ fn build_ac_circuit(v_mag: f64, r1: f64, rw: f64, l_val: f64, c_val: f64, r_load
         im: [0.0; 2],
         vl0: [0.0; 2],
         r0: [rw, 0.0],
+        r_core: 0.0,
         heat: None,
     };
     let elems = vec![
@@ -96,7 +97,7 @@ fn build_ac_circuit(v_mag: f64, r1: f64, rw: f64, l_val: f64, c_val: f64, r_load
         omp::circuit::engine::Elem::new(
             "C1",
             "",
-            Kind::C { a: 3, b: 0, c: c_val, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 },
+            Kind::C { a: 3, b: 0, c: c_val, esr: 0.0, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0, heat: None },
         ),
         omp::circuit::engine::Elem::new("Rload", "", Kind::R { a: 3, b: 0, r: r_load, r0: r_load, heat: None }),
     ];

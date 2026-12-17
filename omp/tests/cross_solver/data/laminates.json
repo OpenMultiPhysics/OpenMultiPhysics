@@ -1,0 +1,61 @@
+{
+  "case": "laminates",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM82: none published. COMSOL compmat.composite_cylinder_buckling (6.4): 116 s, 20 GB (56,976 DOFs, 2x EPYC 7301, 16 cores); sme.failure_prediction_in_a_layered_shell: 3.2 s; compmat.laminated_shell_material_characteristics: 12.0 s (informational only; never asserted on).",
+  "vm82_simply_supported_laminate": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM82.html",
+    "geometry_m": { "a": 10.0, "h": 0.1, "ply_t": 0.025, "layup": "[0/90/90/0]" },
+    "material": { "E1": 25.0e6, "E2": 1.0e6, "nu12": 0.25, "G12": 0.5e6, "G13": 0.5e6, "G23": 0.2e6 },
+    "pressure_pa": 1.0,
+    "target_deflection_m": 0.0683,
+    "mapdl_shell181_m": 0.0683,
+    "mapdl_shell281_m": 0.0683,
+    "mapdl_solid185_m": 0.0677,
+    "mapdl_solsh190_m": 0.0682
+  },
+  "comsol_composite_cylinder_buckling": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.compmat.composite_cylinder_buckling/models.compmat.composite_cylinder_buckling.pdf",
+    "geometry_m": { "R": 0.15, "L": 0.40, "ply_t": 0.000125, "n_plies": 8 },
+    "material": { "E1": 134.0e9, "E2": 9.2e9, "G12": 4.8e9, "nu12": 0.28, "rho": 1700.0 },
+    "layups_kn": {
+      "[0/0/45/-45]s": 117.0,
+      "[90/90/45/-45]s": 101.52,
+      "[90/0/90/0]s": 92.13,
+      "[45/45/45/45]as": 64.50
+    }
+  },
+  "comsol_failure_prediction_layered_shell": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.failure_prediction_in_a_layered_shell/models.sme.failure_prediction_in_a_layered_shell.pdf",
+    "geometry_m": { "side": 0.01, "ply_t": 5.0e-5, "layup": "[90/-45/45/0]", "edge_load_n": 15.0 },
+    "material": {
+      "E1": 207.0e9, "E2": 7.6e9, "G12": 5.0e9, "nu12": 0.3,
+      "Xt": 500.0e6, "Xc": 350.0e6, "Yt": 5.0e6, "Yc": 75.0e6, "S12": 35.0e6
+    },
+    "ply_stresses_mpa": [
+      { "ply": 1, "angle_deg": 90.0,  "s11": -5.128, "s22": 4.407,  "s12": -1.663 },
+      { "ply": 2, "angle_deg": -45.0, "s11": 12.59,  "s22": 1.983,  "s12": 2.571 },
+      { "ply": 3, "angle_deg": 45.0,  "s11": 8.520,  "s22": 0.1256, "s12": -2.051 },
+      { "ply": 4, "angle_deg": 0.0,   "s11": 9.357,  "s22": -1.859, "s12": -0.5557 }
+    ],
+    "ply1_failure_indices": {
+      "tsai_wu_comsol": 0.8841,
+      "tsai_wu_nafems": 0.8840,
+      "hoffman_comsol": 0.8814,
+      "hoffman_nafems": 0.8811,
+      "tsai_hill_comsol": 0.7796,
+      "tsai_hill_nafems": 0.7795
+    }
+  },
+  "comsol_laminated_shell_characteristics": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.compmat.laminated_shell_material_characteristics/models.compmat.laminated_shell_material_characteristics.pdf",
+    "geometry_m": { "ply_t": 1.0e-4, "layup": "[0/60/-60/0]s" },
+    "material": { "E1": 213.0e9, "E2": 8.2e9, "G12": 3.2e9, "nu12": 0.3 },
+    "flexibility_m_per_n": {
+      "a11": 1.131e-8,
+      "a12": -3.697e-9,
+      "a22": 2.010e-8,
+      "a66": 5.593e-8
+    }
+  }
+}

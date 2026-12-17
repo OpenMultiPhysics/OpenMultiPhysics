@@ -1,0 +1,56 @@
+{
+  "case": "large_deflection_and_buckling",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM26/VM17/VM309: none published. COMSOL sme.postbuckling_shell (6.4): 10 s, 2.07 GB (2,647 DOFs, 6 cores Intel 12th-gen Core). COMSOL sme.truss_tower_buckling (6.4): 24.2 s (informational only; never asserted on).",
+  "vm26_cantilever_moment": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM26.html",
+    "geometry_mm": { "L": 12.0, "b": 1.0, "t": 1.0 },
+    "material": { "E_mpa": 1800.0, "nu": 0.0 },
+    "moment_n_mm": 15.708,
+    "exact_elastica_mm": { "ux": -2.9182, "uz": -6.5982, "roty_rad": 1.25664 },
+    "target_mm": { "ux": -2.90, "uz": -6.50, "roty_rad": 1.26 },
+    "mapdl_shell281_mm": { "ux": -2.91, "uz": -6.60, "roty_rad": 1.26 },
+    "mapdl_shell181_mm": { "ux": -2.77, "uz": -6.71, "roty_rad": 1.26 }
+  },
+  "vm17_and_comsol_postbuckling_shell": {
+    "sources": {
+      "mapdl_vm17": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM17.html",
+      "comsol": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.postbuckling_shell/models.sme.postbuckling_shell.pdf"
+    },
+    "geometry_mm": { "R": 2540.0, "L_half": 254.0, "h": 6.35, "theta_half_rad": 0.1 },
+    "material": { "E_mpa": 3102.75, "nu": 0.3 },
+    "mapdl_vm17_at_1000n_mm": {
+      "target_A": -30.0, "target_B": -26.0,
+      "shell181_A": -31.5, "shell181_B": -26.9,
+      "shell281_A": -31.3, "shell281_B": -26.5
+    },
+    "comsol_path_points": [
+      { "load_n": 155.1,  "target_mm": 1.846,  "comsol_mm": 1.871 },
+      { "load_n": 574.2,  "target_mm": 11.904, "comsol_mm": 12.054 },
+      { "load_n": 485.1,  "target_mm": 15.501, "comsol_mm": 15.56 },
+      { "load_n": 24.9,   "target_mm": 17.008, "comsol_mm": 17.029 },
+      { "load_n": -300.3, "target_mm": 14.520, "comsol_mm": 14.537 },
+      { "load_n": -381.3, "target_mm": 16.961, "comsol_mm": 16.769 },
+      { "load_n": -1.8,   "target_mm": 24.824, "comsol_mm": 24.809 },
+      { "load_n": 1469.4, "target_mm": 33.388, "comsol_mm": 33.341 }
+    ]
+  },
+  "comsol_truss_tower_buckling": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.truss_tower_buckling/models.sme.truss_tower_buckling.pdf",
+    "geometry_m": { "height": 19.0, "depth": 0.40, "width": 0.45, "n_bays": 19, "do1": 0.030, "di1": 0.020, "do2": 0.020, "di2": 0.014 },
+    "material": { "E_pa": 200.0e9, "nu": 0.3, "rho": 7850.0 },
+    "euler_estimate_weak_kn": 85.90,
+    "euler_estimate_strong_kn": 108.72,
+    "comsol_weak_kn": 84.8,
+    "comsol_euler_doc_kn": 86.0
+  },
+  "vm309_cruciform_torsional_buckling": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM309.html",
+    "geometry_cm": { "l": 100.0, "b": 8.0, "t": 0.4, "area": 12.64, "ip": 273.24, "iw_cm6": 3.6297, "j_cm4": 0.69134 },
+    "material": { "E_kn_cm2": 21000.0, "G_kn_cm2": 8077.0 },
+    "target_modes_kn": [261.792, 272.232, 289.633],
+    "mapdl_beam189_modes_kn": [261.798, 272.237, 289.632],
+    "status": "archived_gap: fe_line beam elements do not currently expose open-section Vlasov warping DOF (I_w) or axial-load torsional buckling geometric stiffness"
+  }
+}

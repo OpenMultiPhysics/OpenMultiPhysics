@@ -1,0 +1,71 @@
+{
+  "case": "thermal_contact_and_stress",
+  "benchmark": "Thermal-structural gap closing contact (MAPDL VM23) and Eurocode 3 fire-exposed clamped steel beam thermal stress (COMSOL heat.fire_effects_beam)",
+  "date_read": "2026-12-17",
+  "vm23": {
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM23.html",
+    "performance": "none published",
+    "model": {
+      "t_left_c": 500.0,
+      "r_bar_a_k_w": 0.016,
+      "r_bar_b_k_w": 0.025,
+      "area_m2": 0.1,
+      "length_a_m": 0.08,
+      "k_a_w_m_k": 50.0,
+      "length_b_m": 0.10,
+      "k_b_w_m_k": 40.0,
+      "alpha_1_k": 1.2e-5,
+      "initial_gap_m": 1.0e-4,
+      "t_ref_c": 20.0
+    },
+    "reference": {
+      "case_600c": {
+        "t_right_c": 600.0,
+        "mapdl_t_interface_c": 539.0,
+        "mapdl_heat_flow_w": 2439.0,
+        "analytic_t_interface_c": 539.024,
+        "analytic_heat_flow_w": 2439.024
+      },
+      "case_850c": {
+        "t_right_c": 850.0,
+        "mapdl_t_interface_c": 636.6,
+        "mapdl_heat_flow_w": 8536.6,
+        "analytic_t_interface_c": 636.585,
+        "analytic_heat_flow_w": 8536.585
+      }
+    }
+  },
+  "fire_effects_beam": {
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.fire_effects_beam/models.heat.fire_effects_beam.pdf",
+    "performance": "none published",
+    "model": {
+      "length_m": 1.0,
+      "width_m": 0.01,
+      "height_m": 0.01,
+      "t_ref_c": 20.0,
+      "e0_pa": 210.0e9,
+      "nu": 0.3,
+      "eurocode3_strain_c1": 1.2e-5,
+      "eurocode3_strain_c2": 0.4e-8,
+      "eurocode3_strain_c0": -2.416e-4
+    },
+    "reference": {
+      "case1_uniform_120c": {
+        "t_top_c": 120.0,
+        "t_bottom_c": 120.0,
+        "comsol_sigma_mpa": -261.9,
+        "eurocode3_sigma_mpa": -258.5
+      },
+      "case2_gradient_20_to_220c": {
+        "t_top_c": 20.0,
+        "t_bottom_c": 220.0,
+        "comsol_sigma_mpa": -474.8,
+        "eurocode3_sigma_mpa": -479.0
+      }
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "case": "spark_gap_and_induction",
+  "benchmark": "Multi-solver electromagnetic benchmark (Kiss et al. 2020): (1) 2D axisymmetric electrostatic spark gap with re-entrant cone singularity, (2) 2D axisymmetric induction-heated aluminum rod at 2 kHz",
+  "solver": "Ansys, COMSOL Multiphysics, JMAG, FEMM 4.2, Agros2D",
+  "version": "Agros2D / COMSOL / Ansys / JMAG / FEMM 4.2 (arXiv:2009.04399, Sept 2020)",
+  "source": "https://arxiv.org/pdf/2009.04399",
+  "date_read": "2026-12-17",
+  "performance": {
+    "spark_gap_elements_for_converged_energy": {
+      "agros2d_hp": 1780,
+      "comsol_h": 10391,
+      "femm_manual": "> 178000 (more than 100x Agros2D)"
+    },
+    "spark_gap_elements_for_local_field": {
+      "agros2d_hp": 10345,
+      "comsol_h": 93107
+    },
+    "wall_time": "none published (mesh element counts published instead)"
+  },
+  "spark_gap": {
+    "model": {
+      "outer_center_rz_m": [0.0, 0.5],
+      "outer_radius_m": 1.5,
+      "sphere_center_rz_m": [0.0, 0.0],
+      "sphere_radius_m": 0.25,
+      "cone_tip_rz_m": [0.0, 0.5],
+      "cone_top_rz_m": [0.2, 1.0],
+      "v_cone_v": 1000.0,
+      "v_sphere_v": 0.0,
+      "eps0_f_m": 8.8541878128e-12
+    },
+    "reference": {
+      "converged_energy_j": 7.63e-6,
+      "ansys_diff_pct": 3.5,
+      "local_e_field_r001_z05_v_m": 1.17e7
+    }
+  },
+  "induction_al_rod": {
+    "model": {
+      "freq_hz": 2000.0,
+      "coil_current_a": 3500.0,
+      "sigma_al_s_m": 30.6327e6,
+      "sigma_coil_s_m": 0.0,
+      "rod_radius_m": 0.03,
+      "rod_half_height_m": 0.50,
+      "air_radius_m": 0.20,
+      "air_half_height_m": 0.60,
+      "coil_r_inner_m": 0.045,
+      "coil_w_ext_m": 0.020,
+      "coil_w_int_m": 0.014,
+      "coil_h_ext_m": 0.040,
+      "coil_h_int_m": 0.034,
+      "turns_per_half": 9
+    },
+    "reference": {
+      "converged_half_model_eddy_loss_w": 2980.0
+    }
+  }
+}

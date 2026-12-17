@@ -3,6 +3,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod friction_churchill_haaland_vs_colebrook;
+mod graetz_entry_length;
+mod hx_effectiveness_all_arrangements;
 mod hyd_pipe_user_friction_laminar_turbulent;
 mod hyd_pipe_user_htc_dittus_boelter;
 mod hydraulics_bubbly_mixture_wave_speed;
@@ -30,3 +33,4 @@ mod hydraulics_unsteady_friction_laminar_decay;
 mod hydraulics_validation_wiring;
 mod hydraulics_valve_3way_4way_flow_split;
 mod hydraulics_water_hammer_joukowsky;
+mod unsteady_friction_vardy_brown_decay;

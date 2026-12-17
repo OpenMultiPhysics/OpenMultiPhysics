@@ -1,0 +1,86 @@
+{
+  "case": "thermoelectric_leg",
+  "benchmark": "Thermoelectric Peltier cooling: single Bi2Te3 leg and 10-couple thermoelectric cooler module",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.258)",
+  "date_read": "2026-12-17",
+  "single_leg": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermoelectric_leg/models.heat.thermoelectric_leg.pdf",
+    "gallery_url": "https://www.comsol.com/model/thermoelectric-leg-16365",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred from CPUID), 1 socket, 4 cores, 32.46 GB RAM",
+      "unknowns": 1250,
+      "internal_dofs": 690,
+      "wall_time_s": 1.66,
+      "memory_gb": 3.1
+    },
+    "model": {
+      "area_m2": 1.0e-6,
+      "total_length_m": 6.0e-3,
+      "electrode_thickness_m": 0.1e-3,
+      "bi2te3_length_m": 5.8e-3,
+      "bi2te3_k_w_m_k": 1.6,
+      "bi2te3_sigma_s_m": 1.1e5,
+      "bi2te3_seebeck_v_k": 2.0e-4,
+      "copper_seebeck_v_k": 6.5e-6,
+      "current_a": 0.7,
+      "t_hot_k": 273.15
+    },
+    "reference": {
+      "top_voltage_mv": 49.1,
+      "analytic_1d_voltage_range_mv": [48.24, 49.55]
+    }
+  },
+  "cooler_3d": {
+    "source": "https://www.comsol.com/model/thermoelectric-cooler-30611",
+    "performance": {
+      "hardware": "Intel 13th/14th-gen Core (Raptor Lake, inferred from CPUID), 1 socket, 14 cores, 65.22 GB RAM",
+      "unknowns": 106778,
+      "internal_dofs": 46034,
+      "wall_time_s": 115.62,
+      "memory_gb": 9.08
+    },
+    "model": {
+      "n_couples": 10,
+      "leg_length_m": 1.0e-3,
+      "leg_width_m": 1.2e-3,
+      "leg_height_m": 1.7e-3,
+      "t_hot_k": 323.15,
+      "bi2te3_table_t_k": [200.0, 250.0, 300.0, 350.0, 400.0],
+      "bi2te3_table_seebeck_v_k": [1.68e-4, 1.92e-4, 2.10e-4, 2.25e-4, 2.37e-4],
+      "bi2te3_table_k_w_m_k": [2.4, 1.9, 1.6, 1.6, 1.75],
+      "bi2te3_table_sigma_s_m": [142860.0, 111110.0, 86957.0, 71429.0, 58824.0]
+    },
+    "reference": {
+      "dt_max_k": 73.1712,
+      "i_opt_a": 2.98216,
+      "v_opt_v": 1.40129,
+      "overall_resistance_ohm": 0.469889,
+      "q_max_w": 2.55018,
+      "figure_of_merit_1_k": 0.00237666,
+      "cop_relative_currents": [0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 0.7, 0.9],
+      "best_cop": [
+        { "dt_k": 20.0, "cop_max": 1.63252 },
+        { "dt_k": 40.0, "cop_max": 0.506812 },
+        { "dt_k": 60.0, "cop_max": 0.128416 }
+      ]
+    }
+  },
+  "cooler_lumped": {
+    "source": "https://www.comsol.com/model/thermoelectric-cooler-lumped-thermal-system-75591",
+    "performance": {
+      "hardware": "AMD Ryzen 9000 (Zen 5, inferred from CPUID), 1 socket, 16 cores, 95.80 GB RAM",
+      "unknowns_3d": 155250,
+      "unknowns_lumped_transient": 4,
+      "wall_time_3d_sweep_s": 80.0,
+      "wall_time_3d_transient_s": 23.0,
+      "wall_time_lumped_document_s": 3.0,
+      "memory_gb": 6.73
+    },
+    "model": {
+      "n_couples": 10,
+      "current_a": 3.0,
+      "t_hot_k": 323.15
+    }
+  }
+}

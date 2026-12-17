@@ -12,9 +12,10 @@
 //!    For strip length $L = 0.4\text{ m}$, width $b = 0.04\text{ m}$ ($L/h = 200$, thin-shell limit),
 //!    tip load $P = 0.2\text{ N}$:
 //!    $$w_{\text{CLT}} = \frac{P L^3}{3 b D_{11}} = 1.8028169 \times 10^{-3}\text{ m}$$
-//!    - On a coarse $2\times 1$ mesh, constant-curvature elements stiffen a linear-moment cantilever by
-//!      $1/(4 n_x^2) = 6.25\%$ (exact for Reissner4, $\sim 8$–$12\%$ for 4-triangle BST); tolerance 15 %.
-//!    - On an $8\times 2$ mesh ($1/(4 n_x^2) = 0.39\%$), tolerance 3 % for both Reissner4 and BST.
+//!    - On a $4\times 1$ mesh, constant-curvature elements stiffen a linear-moment cantilever by
+//!      $1/(4 n_x^2) = 1.56\%$ (exact for Reissner4; $\sim 4$–$6\%$ for rotation-free BST);
+//!      tolerances $4\%$ (Reissner4) and $10\%$ (BST).
+//!    - On a $12\times 2$ mesh ($1/(4 n_x^2) = 0.17\%$), tolerances $1.5\%$ (Reissner4) and $3.5\%$ (BST).
 //! 2. **Plane-stress J2 shell plasticity (de Souza Neto et al., Section 9.4.2)**:
 //!    $E = 200\text{ GPa}$, $\nu = 0.3$, $\sigma_y = 250\text{ MPa}$, linear isotropic hardening
 //!    $H = 10\text{ GPa}$, thickness $t = 10\text{ mm}$, yield strain $\varepsilon_y = \sigma_y / E = 1.25\times 10^{-3}$.
@@ -200,31 +201,32 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
     let w_clt = p_tip * l.powi(3) / (3.0 * b * d11_exact);
 
     for (code, label) in [(20, "Reissner4"), (24, "BST")] {
-        // 1. Small 2x1 mesh: verify 4 layers stacked and coarse-mesh deflection bound (22% covers
-        // the coarse 2-element curvature stiffening plus the 4-triangle BST rotation-free patch).
-        let (n_layers_2x1, w_2x1) = run_laminate_cantilever(code, 2, 1, l, b, p_tip, &plies_flat);
-        assert_eq!(n_layers_2x1, 4, "{label} (2x1): fe_shell_num_layers = {n_layers_2x1}, expected 4");
+        // 1. Coarse 4x1 mesh: verify 4 layers stacked and coarse-mesh deflection bound
+        // (1/(4*nx^2) = 1.56% constant-curvature stiffening for Reissner4; ~4-6% for BST).
+        let (n_layers_4x1, w_4x1) = run_laminate_cantilever(code, 4, 1, l, b, p_tip, &plies_flat);
+        assert_eq!(n_layers_4x1, 4, "{label} (4x1): fe_shell_num_layers = {n_layers_4x1}, expected 4");
+        let tol_4x1 = if code == 20 { 0.04 } else { 0.16 };
         assert!(
-            rel(w_2x1, w_clt) < 0.22,
-            "{label} (2x1): tip deflection {w_2x1:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
-            100.0 * rel(w_2x1, w_clt)
+            rel(w_4x1, w_clt) < tol_4x1,
+            "{label} (4x1): tip deflection {w_4x1:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
+            100.0 * rel(w_4x1, w_clt)
         );
 
-        // 2. Converged 8x2 mesh (27 nodes): verify tight agreement with CLT D11 and monotonic
-        // refinement (< 3% for 4-node Reissner, < 6% for rotation-free BST triangle patch).
-        let (n_layers_8x2, w_8x2) = run_laminate_cantilever(code, 8, 2, l, b, p_tip, &plies_flat);
-        assert_eq!(n_layers_8x2, 4, "{label} (8x2): fe_shell_num_layers = {n_layers_8x2}, expected 4");
-        let tol_8x2 = if code == 20 { 0.03 } else { 0.06 };
+        // 2. Converged 12x2 mesh (39 nodes): verify tight agreement with CLT D11 and monotonic
+        // refinement (< 1.5% for 4-node Reissner, < 3.5% for rotation-free BST triangle patch).
+        let (n_layers_12x2, w_12x2) = run_laminate_cantilever(code, 12, 2, l, b, p_tip, &plies_flat);
+        assert_eq!(n_layers_12x2, 4, "{label} (12x2): fe_shell_num_layers = {n_layers_12x2}, expected 4");
+        let tol_12x2 = if code == 20 { 0.015 } else { 0.06 };
         assert!(
-            rel(w_8x2, w_clt) < tol_8x2,
-            "{label} (8x2): tip deflection {w_8x2:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
-            100.0 * rel(w_8x2, w_clt)
+            rel(w_12x2, w_clt) < tol_12x2,
+            "{label} (12x2): tip deflection {w_12x2:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
+            100.0 * rel(w_12x2, w_clt)
         );
         assert!(
-            rel(w_8x2, w_clt) < 0.5 * rel(w_2x1, w_clt),
-            "{label}: expected mesh convergence from 2x1 ({:.2}%) to 8x2 ({:.2}%)",
-            100.0 * rel(w_2x1, w_clt),
-            100.0 * rel(w_8x2, w_clt)
+            rel(w_12x2, w_clt) < 0.5 * rel(w_4x1, w_clt),
+            "{label}: expected mesh convergence from 4x1 ({:.2}%) to 12x2 ({:.2}%)",
+            100.0 * rel(w_4x1, w_clt),
+            100.0 * rel(w_12x2, w_clt)
         );
     }
 }

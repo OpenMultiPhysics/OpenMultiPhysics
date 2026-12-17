@@ -1,0 +1,100 @@
+{
+  "case": "exchangers_and_lines",
+  "solvers": ["COMSOL Multiphysics 6.4", "Ansys Mechanical APDL 2026 R1"],
+  "date_read": "2026-12-17",
+  "cases": {
+    "comsol_concentric_tube_22211": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4.0.312",
+      "source": "https://www.comsol.com/model/22211",
+      "geometry": { "r1_m": 0.025, "r2_m": 0.040, "length_m": 10.0, "area_m2": 1.5708 },
+      "operating_point": {
+        "m_inner_kg_s": 0.10,
+        "t_inner_in_k": 360.0,
+        "m_outer_kg_s": 0.25,
+        "t_outer_in_k": 300.0
+      },
+      "comsol_computed": {
+        "heat_duty_w": 14723.8,
+        "doc_heat_duty_w": 14730.0,
+        "overall_u_w_m2_k": 275.354,
+        "lmtd_k": 34.0415,
+        "effectiveness": 0.58671,
+        "ntu": 1.03411,
+        "dp_inner_pa": 12.8487,
+        "dp_outer_pa": 72.8607
+      },
+      "performance": "COMSOL 6.4.0.312: 2 x Intel Xeon Gold 6132 (14 cores), 10,595 DOFs, 31.65 s total (13 s solve), 12.12 GB RAM"
+    },
+    "comsol_double_pipe_17083": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4.0.258",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.double_pipe_heat_exchanger/models.heat.double_pipe_heat_exchanger.pdf",
+      "gallery_url": "https://www.comsol.com/model/17083",
+      "comsol_computed": {
+        "overall_u_w_m2_k": 42.7973,
+        "t_cold_in_c": 60.0,
+        "t_cold_out_c": 69.6651,
+        "t_hot_in_c": 130.0,
+        "t_hot_out_c": 122.574,
+        "dp_cold_pa": 161.088,
+        "dp_hot_pa": 1353.98
+      },
+      "performance": "COMSOL 6.4.0.258: 2 x Intel Xeon Gold 6132 (14 cores), 559,754 DOFs (+33,972 internal), 130.76 s, 14.09 GB RAM"
+    },
+    "comsol_crossflow_173": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4.0.258",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.crossflow_heat_exchanger/models.heat.crossflow_heat_exchanger.pdf",
+      "gallery_url": "https://www.comsol.com/model/173",
+      "comsol_computed": {
+        "overall_u_w_m2_k": 3142.69,
+        "t_cold_in_k": 300.0,
+        "t_hot_in_k": 330.0,
+        "t_upper_out_c": 40.455,
+        "t_lower_out_c": 43.2434,
+        "max_dp_pa": 91.787
+      },
+      "performance": "COMSOL 6.4.0.258: 2 x Intel Xeon Gold 6132 (14 cores), 127,098 + 36,939 DOFs, 19.98 s, 12.19 GB RAM"
+    },
+    "comsol_shell_and_tube_12685": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4.0.257",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.shell_and_tube_heat_exchanger/models.heat.shell_and_tube_heat_exchanger.pdf",
+      "gallery_url": "https://www.comsol.com/model/12685",
+      "comsol_computed": {
+        "overall_u_w_m2_k": 5.87509,
+        "dp_water_pa": 37.855,
+        "dp_air_pa": 13.0799,
+        "t_water_in_c": 80.0,
+        "t_air_in_c": 5.0
+      },
+      "performance": "COMSOL 6.4.0.257: 2 x Intel Xeon Gold 6132 (14 cores), 716.20 s, 11.04 GB RAM"
+    },
+    "mapdl_vm122_turbulent_pipe_dp": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM122.html",
+      "reference": "Binder, R. C. (1956), Fluid Mechanics, 3rd ed., p. 118, Art. 8-6",
+      "parameters": {
+        "diameter_m": 0.1524,
+        "length_m": 60.96,
+        "friction_factor": 0.016,
+        "density_kg_m3": 899.0,
+        "mass_flow_kg_s": 55.021
+      },
+      "target_dp_psi": 4.69,
+      "solver_dp_psi": 4.69,
+      "performance": "none published"
+    },
+    "mapdl_vm126_heated_pipe_flow": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM126.html",
+      "reference": "Rohsenow, W. M. & Choi, H. Y. (1961), Heat, Mass and Momentum Transfer, Example 7.5, p. 168",
+      "target_t_out_f": 123.0,
+      "solver_t_out_f": 122.55,
+      "performance": "none published"
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "case": "iftomm_mechanisms",
+  "solvers": [
+    "ADAMS/Solver 12",
+    "SolidWorks Motion",
+    "MBDyn",
+    "OpenSim 3.2"
+  ],
+  "source": "https://www.iftomm-multibody.org/benchmark/browse/",
+  "date_read": "2026-12-17",
+  "performance": "Published CPU times (IFToMM library, informational only, never asserted on): flyball governor: ADAMS/Solver 12 (Pentium 4 2 GHz) 0.195 s, MbsLab (i7-4790K) 0.853 s; double four-bar: SolidWorks Motion (Core 2 Duo E8400, dt=0.01 s) 48.77 s, MBDyn (i7-2620M, dt=0.008 s) 0.325 s, OpenSim 3.2 (i5-4570, variable step) 0.455 s; spatial slider-crank: SolidWorks Motion (Core 2 Duo E8400, dt=0.02 s) 14.2 s, MBDyn (i7-2620M) 0.39 s; Andrews squeezer: OpenSim 3.2 (i5-4570, variable step) 0.384 s; Rectangular Bricard: OpenSim 3.2 (i5-4570, variable step) 0.258 s.",
+  "double_four_bar": {
+    "sources": [
+      "https://www.iftomm-multibody.org/benchmark/problem/Double_four_bar_mechanism/",
+      "https://www.iftomm-multibody.org/benchmark/solution/91/",
+      "https://www.iftomm-multibody.org/benchmark/solution/86/",
+      "https://www.iftomm-multibody.org/benchmark/solution/107/"
+    ],
+    "checkpoints": [
+      { "t": 0.0, "x1_opensim": 0.0,         "vx1_opensim": 1.0,         "x1_sw": 0.0,         "vx1_sw": 1.0 },
+      { "t": 1.0, "x1_opensim": -0.1950203,  "vx1_opensim": -6.6766780,  "x1_sw": -0.1931538,  "vx1_sw": -6.6758744 },
+      { "t": 2.0, "x1_opensim": 0.0578158,   "vx1_opensim": 1.0172602,   "x1_sw": 0.0570444,   "vx1_sw": 1.0160935 },
+      { "t": 2.5, "x1_opensim": 0.8072374,   "vx1_opensim": 1.9015666,   "x1_sw": 0.6955552,   "vx1_sw": 1.8980380 }
+    ]
+  },
+  "spatial_slider_crank": {
+    "sources": [
+      "https://www.iftomm-multibody.org/benchmark/problem/Spatial_rigid_slider-crank_mechanism/",
+      "https://www.iftomm-multibody.org/benchmark/solution/93/",
+      "https://www.iftomm-multibody.org/benchmark/solution/105/"
+    ],
+    "checkpoints_mbdyn": [
+      { "t": 0.0, "s_m": 0.2000000 },
+      { "t": 0.5, "s_m": 0.1849586 },
+      { "t": 1.0, "s_m": 0.2124956 },
+      { "t": 1.5, "s_m": 0.2586717 },
+      { "t": 2.0, "s_m": 0.2880209 },
+      { "t": 2.5, "s_m": 0.2541278 }
+    ]
+  },
+  "rectangular_bricard": {
+    "sources": [
+      "https://www.iftomm-multibody.org/benchmark/problem/Rectangular_Bricard_mechanism/",
+      "https://www.iftomm-multibody.org/benchmark/solution/109/"
+    ],
+    "checkpoints_opensim": [
+      { "t": 0.0,  "p2": [1.0,        -1.0,        0.0] },
+      { "t": 0.5,  "p2": [0.7747143,  -0.9798136, -0.1999067] },
+      { "t": 1.0,  "p2": [0.2744808,  -0.8867094, -0.4623263] },
+      { "t": 1.25, "p2": [-0.0023061, -0.8660292, -0.4999934] },
+      { "t": 1.5,  "p2": [-0.2790171, -0.8873629, -0.4610709] },
+      { "t": 2.0,  "p2": [-0.7781319, -0.9803512, -0.1972532] },
+      { "t": 2.5,  "p2": [-0.9999770, -1.0000000, -0.0000230] }
+    ]
+  },
+  "stiff_flyball_governor": {
+    "sources": [
+      "https://www.iftomm-multibody.org/benchmark/problem/Stiff_flyball_governor/",
+      "https://www.iftomm-multibody.org/benchmark/solution/116/"
+    ],
+    "checkpoints_adams": [
+      { "t": 0.0, "s_m": 0.500000 },
+      { "t": 0.5, "s_m": 0.743249 },
+      { "t": 1.0, "s_m": 0.501420 },
+      { "t": 1.5, "s_m": 0.740684 },
+      { "t": 2.0, "s_m": 0.505909 },
+      { "t": 2.5, "s_m": 0.735602 }
+    ]
+  },
+  "andrews_squeezer": {
+    "sources": [
+      "https://www.iftomm-multibody.org/benchmark/problem/Andrews%27_squeezer_mechanism/",
+      "https://www.iftomm-multibody.org/benchmark/solution/108/"
+    ],
+    "checkpoints_opensim": [
+      { "t": 0.0,    "f_xy": [0.00698654, -0.00043381], "ke_j": 0.0,      "pe_j": 1.4357963, "work_j": 0.0 },
+      { "t": 0.0125, "f_xy": [-0.00281909, -0.00640512], "ke_j": 0.882988, "pe_j": 0.6966856, "work_j": 0.1438728 },
+      { "t": 0.025,  "f_xy": [0.00625516, -0.00313768], "ke_j": 0.445374, "pe_j": 1.3918157, "work_j": 0.4013938 },
+      { "t": 0.0375, "f_xy": [-0.00697968, -0.00048356], "ke_j": 1.715505, "pe_j": 0.4503288, "work_j": 0.7300368 },
+      { "t": 0.05,   "f_xy": [-0.00515677,  0.00473368], "ke_j": 1.968314, "pe_j": 0.5854203, "work_j": 1.1179372 }
+    ]
+  }
+}

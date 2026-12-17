@@ -1,0 +1,82 @@
+{
+  "case": "cylinder_3d",
+  "solvers": ["Ansys CFX", "OpenFOAM", "FeatFlow"],
+  "date_read": "2026-12-17",
+  "sources": {
+    "configuration": "https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking/flow/dfg_flow3d/dfg_flow3d_configuration.html",
+    "results_and_times": "https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking/flow/dfg_flow3d/dfg_flow3d_results.html"
+  },
+  "geometry_m": {
+    "channel_length": 2.5,
+    "channel_width": 0.41,
+    "channel_height": 0.41,
+    "cylinder_diameter": 0.10,
+    "cylinder_center_xy": [0.5, 0.2]
+  },
+  "fluid": { "rho": 1.0, "nu": 1e-3 },
+  "steady_re20_3d1z": {
+    "u_max_m_s": 0.45,
+    "u_mean_m_s": 0.20,
+    "reynolds": 20.0,
+    "ref_cd": 6.1853,
+    "ref_cl": 0.009401,
+    "ref_dp_pa": 0.1708
+  },
+  "pulsed_re100_3d3z": {
+    "t_end_s": 8.0,
+    "peak_re": 100.0,
+    "featflow_cd_max": 3.2978,
+    "featflow_cl_min": -0.0110,
+    "cfx_cd_max": 3.3084,
+    "cfx_cl_min": -0.0113
+  },
+  "performance": [
+    {
+      "case": "3D-3Z pulsed (8 s), 393,216 cells",
+      "solver": "Ansys CFX",
+      "hardware": "4 nodes, AMD Opteron 250",
+      "unknowns": 1640000,
+      "wall_s": 61530,
+      "node_hours": 68
+    },
+    {
+      "case": "3D-3Z pulsed (8 s), 393,216 cells",
+      "solver": "OpenFOAM",
+      "hardware": "4 nodes, AMD Opteron 250",
+      "unknowns": 1570000,
+      "wall_s": 76300,
+      "node_hours": 85
+    },
+    {
+      "case": "3D-3Z pulsed (8 s), 49,152 Q2/P1 cells",
+      "solver": "FeatFlow",
+      "hardware": "4 nodes, AMD Opteron 250",
+      "wall_s": 17300,
+      "node_hours": 19
+    },
+    {
+      "case": "3D-3Z pulsed (8 s), 393,216 Q2/P1 cells",
+      "solver": "FeatFlow",
+      "hardware": "24 nodes, AMD Opteron 250",
+      "unknowns": 11400000,
+      "wall_s": 35550,
+      "node_hours": 237
+    },
+    {
+      "case": "3D-3Z pulsed (8 s), 3,145,728 cells",
+      "solver": "Ansys CFX",
+      "hardware": "24 nodes, AMD Opteron 250",
+      "unknowns": 12900000,
+      "wall_s": 115300,
+      "node_hours": 769
+    },
+    {
+      "case": "3D-3Z pulsed (8 s), 3,145,728 cells",
+      "solver": "OpenFOAM",
+      "hardware": "24 nodes, AMD Opteron 250",
+      "unknowns": 12600000,
+      "wall_s": 593500,
+      "node_hours": 3957
+    }
+  ]
+}

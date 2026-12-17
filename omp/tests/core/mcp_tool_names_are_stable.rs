@@ -9,7 +9,7 @@ use omp::mcp::tools::tool_defs;
 use std::collections::BTreeSet;
 
 /// The registered tools, sorted by name.
-const PINNED: [&str; 150] = [
+const PINNED: [&str; 151] = [
     "add_case",
     "add_component",
     "add_geometry_feature",
@@ -127,6 +127,7 @@ const PINNED: [&str; 150] = [
     "render_report",
     "render_view",
     "review_pcb",
+    "rom_compile",
     "run_doe",
     "run_monte_carlo",
     "run_mop",

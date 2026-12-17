@@ -1,0 +1,57 @@
+{
+  "case": "fracture_and_delamination",
+  "solver": "Ansys Mechanical APDL",
+  "version": "2026 R1",
+  "date_read": "2026-12-17",
+  "performance": "none published",
+  "cases": {
+    "vm248_dcb_czm": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM248.html",
+      "reference": "Alfano & Crisfield (2001), Int. J. Numer. Meth. Eng. 50, 1701-1736",
+      "geometry_m": { "L": 0.100, "a0": 0.030, "h_arm": 0.0015, "b": 0.020 },
+      "material": { "E11": 135.3e9, "E22": 9.0e9, "G12": 5.2e9, "nu12": 0.24, "nu23": 0.46 },
+      "interface": { "sigma_max_pa": 25.0e6, "delta_n_m": 4.0e-6, "g_ic_j_m2": 271.8281828 },
+      "peak_at_1mm_n": { "target": 60.00, "mapdl_inter202": 60.069, "mapdl_inter203": 60.063 },
+      "end_at_10mm_n": { "target": 24.00, "mapdl_inter202": 24.294, "mapdl_inter203": 24.299 }
+    },
+    "vm46_enf_err": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM46.html",
+      "reference": "Mandell et al. (2003), J. Solar Energy Eng. 125(4), 522-530",
+      "geometry_m": { "half_span_L": 0.030, "a": 0.010, "h_arm": 0.0006, "b": 0.001 },
+      "material": { "E": 210.0e9, "nu": 0.3 },
+      "load_n": 10.0,
+      "g_ii_n_mm": { "target": 0.11336, "mapdl_vcct": 0.11648 }
+    },
+    "vm178_dcb_err": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM178.html",
+      "reference": "Mandell et al. (2003), J. Solar Energy Eng. 125(4), 522-530",
+      "geometry_m": { "L": 0.100, "a": 0.060, "h_arm": 0.005, "b": 0.001 },
+      "material": { "E": 210.0e9, "nu": 0.3 },
+      "load_n": 10.0,
+      "g_i_n_mm": { "target": 0.201, "mapdl_vcct": 0.192, "cbt_plane_strain": 0.1669 }
+    },
+    "vm143_center_crack_plate": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM143.html",
+      "reference": "Brown & Srawley (1966), ASTM STP-410",
+      "geometry": { "a": 1.0, "b": 5.0, "h": 5.0, "sigma_0": 0.5641895 },
+      "material": { "E": 30.0e6, "nu": 0.3 },
+      "ki": {
+        "target": 1.0249,
+        "mapdl_plane183_j": 1.0561,
+        "mapdl_plane183_kcalc": 1.0587,
+        "mapdl_solid95_j": 1.0458,
+        "mapdl_solid95_kcalc": 1.0620,
+        "mapdl_solid186_j": 1.0493,
+        "mapdl_solid186_kcalc": 1.0595
+      }
+    },
+    "vm262_thermal_crack": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM262.html",
+      "reference": "Wilson & Yu (1979), Int. J. Fracture 15, 377-387",
+      "geometry_m": { "a": 1.0, "L": 4.0, "W": 2.0 },
+      "material": { "E": 1.0e5, "nu": 0.3, "alpha": 1.0e-4, "T0_c": 10.0 },
+      "ki": { "target": 126.604, "mapdl": 128.633 },
+      "status": "not_yet_supported_in_omp_domain_integrals"
+    }
+  }
+}

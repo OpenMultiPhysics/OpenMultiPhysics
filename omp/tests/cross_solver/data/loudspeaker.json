@@ -1,0 +1,63 @@
+{
+  "case": "loudspeaker",
+  "benchmark": "Moving-coil loudspeaker driver force factor Bl, fundamental resonance f_s, and on-axis acoustic SPL (COMSOL aco.loudspeaker_driver and aco.lumped_loudspeaker_driver)",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "date_read": "2026-12-17",
+  "loudspeaker_driver": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.loudspeaker_driver/models.aco.loudspeaker_driver.pdf",
+    "gallery_url": "https://www.comsol.com/model/loudspeaker-driver-frequency-domain-analysis-1369",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 28251,
+      "wall_time_s": 43.0,
+      "memory_gb": 28.26
+    },
+    "model": {
+      "n_turns": 100.0,
+      "v0_peak_v": 3.55,
+      "ferrite_br_t": 0.4,
+      "c0_m_s": 343.0
+    },
+    "reference": {
+      "bl_n_per_a": 10.4869,
+      "spl_octave_band_db": [
+        { "freq_hz": 20.0, "spl_db": 69.92 },
+        { "freq_hz": 100.0, "spl_db": 85.56 },
+        { "freq_hz": 250.0, "spl_db": 88.20 },
+        { "freq_hz": 500.0, "spl_db": 87.99 },
+        { "freq_hz": 1000.0, "spl_db": 87.78 }
+      ]
+    }
+  },
+  "lumped_driver": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.lumped_loudspeaker_driver/models.aco.lumped_loudspeaker_driver.pdf",
+    "gallery_url": "https://www.comsol.com/model/lumped-loudspeaker-driver-12295",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": null,
+      "wall_time_s": 13.949,
+      "memory_gb": 28.22
+    },
+    "model": {
+      "c0_m_s": 343.0,
+      "rho0_kg_m3": 1.2,
+      "m_md_kg": 0.0334,
+      "c_ms_m_n": 1.18e-3,
+      "r_ms_n_s_m": 1.85,
+      "bl_t_m": 11.4,
+      "r_e_ohm": 7.0,
+      "l_e_h": 6.89e-3,
+      "n_e": 0.7,
+      "v0_peak_v": 1.4142135623730951,
+      "piston_radius_m": 0.12
+    },
+    "reference": {
+      "f_s_hz": 22.0,
+      "m_ms_kg": 0.044459,
+      "q_ts": 0.301,
+      "spl_700hz_comsol_db": 85.0133,
+      "spl_700hz_piston_approx_db": 83.271
+    }
+  }
+}

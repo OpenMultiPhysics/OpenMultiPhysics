@@ -1,0 +1,137 @@
+{
+  "case": "battery_discharge",
+  "benchmark": "Doyle-Fuller-Newman (P2D) Li-ion cell constant-current discharge (Marquis et al. 2019 parameter set)",
+  "solver": "COMSOL Multiphysics (reference curves archived in PyBaMM pybamm-data v1.0.2)",
+  "version": "COMSOL (via PyBaMM pybamm-data v1.0.2, BSD-3-Clause)",
+  "source": "https://docs.pybamm.org/en/stable/source/examples/notebooks/models/compare-comsol-discharge-curve.html",
+  "data_source": "https://github.com/pybamm-team/pybamm-data/releases/tag/v1.0.2",
+  "date_read": "2026-12-17",
+  "performance": {
+    "comsol": "none published",
+    "pybamm": "0.08 s set-up, 0.03 s solve for 1 h discharge (hardware not stated; https://docs.pybamm.org/en/latest/source/examples/notebooks/performance/03-pybamm-solvers.html)",
+    "dandeliion": "about 1 s on web server (~10,000 equations, 1C discharge + 2 h rest; arXiv:2102.06534)"
+  },
+  "marquis2019_params": {
+    "i_1c_a_m2": 24.0,
+    "ocv_initial_v": 3.85183,
+    "ocv_mid_v": 3.72076,
+    "t_ref_k": 298.15
+  },
+  "c_rates": [
+    {
+      "label": "0.1C",
+      "c_rate": 0.1,
+      "current_a_m2": 2.4,
+      "t_end_s": 36000.0,
+      "v_initial_v": 3.84178,
+      "eta_initial_v": 0.01005,
+      "t_mid_s": 18090.45,
+      "v_mid_v": 3.70713,
+      "eta_mid_v": 0.01362,
+      "ce_mid_anode_mol_m3": 1017.1,
+      "ce_mid_cathode_mol_m3": 983.2,
+      "v_end_v": 3.44994,
+      "curve_points": [
+        [0.0, 3.84178],
+        [3618.09, 3.79907],
+        [9045.23, 3.75562],
+        [18090.45, 3.70713],
+        [27135.68, 3.67821],
+        [32562.81, 3.66314],
+        [36000.0, 3.44994]
+      ]
+    },
+    {
+      "label": "0.5C",
+      "c_rate": 0.5,
+      "current_a_m2": 12.0,
+      "t_end_s": 7200.0,
+      "v_initial_v": 3.80533,
+      "eta_initial_v": 0.04649,
+      "t_mid_s": 3618.09,
+      "v_mid_v": 3.65757,
+      "eta_mid_v": 0.06319,
+      "ce_mid_anode_mol_m3": 1091.1,
+      "ce_mid_cathode_mol_m3": 916.5,
+      "v_end_v": 3.32204,
+      "curve_points": [
+        [0.0, 3.80533],
+        [723.62, 3.75634],
+        [1809.05, 3.71249],
+        [3618.09, 3.65757],
+        [5427.14, 3.62812],
+        [6512.56, 3.59922],
+        [7200.0, 3.32204]
+      ]
+    },
+    {
+      "label": "1C",
+      "c_rate": 1.0,
+      "current_a_m2": 24.0,
+      "t_end_s": 3600.0,
+      "v_initial_v": 3.77121,
+      "eta_initial_v": 0.08061,
+      "t_mid_s": 1809.05,
+      "v_mid_v": 3.61220,
+      "eta_mid_v": 0.10856,
+      "ce_mid_anode_mol_m3": 1183.0,
+      "ce_mid_cathode_mol_m3": 837.6,
+      "v_end_v": 3.16819,
+      "curve_points": [
+        [0.0, 3.77121],
+        [361.81, 3.71448],
+        [904.52, 3.67013],
+        [1809.05, 3.61220],
+        [2713.57, 3.58321],
+        [3256.28, 3.54076],
+        [3600.0, 3.16819]
+      ]
+    },
+    {
+      "label": "2C",
+      "c_rate": 2.0,
+      "current_a_m2": 48.0,
+      "t_end_s": 1800.0,
+      "v_initial_v": 3.72333,
+      "eta_initial_v": 0.12849,
+      "t_mid_s": 904.52,
+      "v_mid_v": 3.55153,
+      "eta_mid_v": 0.16923,
+      "ce_mid_anode_mol_m3": 1344.3,
+      "ce_mid_cathode_mol_m3": 697.6,
+      "v_end_v": 2.79277,
+      "curve_points": [
+        [0.0, 3.72333],
+        [180.90, 3.65351],
+        [452.26, 3.60769],
+        [904.52, 3.55153],
+        [1356.78, 3.51593],
+        [1628.14, 3.44369],
+        [1800.0, 2.79277]
+      ]
+    },
+    {
+      "label": "3C",
+      "c_rate": 3.0,
+      "current_a_m2": 72.0,
+      "t_end_s": 1200.0,
+      "v_initial_v": 3.69069,
+      "eta_initial_v": 0.16113,
+      "t_mid_s": 603.02,
+      "v_mid_v": 3.50555,
+      "eta_mid_v": 0.21521,
+      "ce_mid_anode_mol_m3": 1502.3,
+      "ce_mid_cathode_mol_m3": 574.0,
+      "v_end_v": 2.25393,
+      "curve_points": [
+        [0.0, 3.69069],
+        [120.60, 3.60619],
+        [301.51, 3.55747],
+        [603.02, 3.50555],
+        [904.52, 3.45311],
+        [1085.43, 3.34672],
+        [1200.0, 2.25393]
+      ]
+    }
+  ]
+}

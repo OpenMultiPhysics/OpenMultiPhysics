@@ -1,0 +1,126 @@
+{
+  "case": "conduction_and_radiation",
+  "solvers": ["COMSOL Multiphysics 6.4", "Ansys Mechanical APDL 2026 R1", "Ansys Fluent 2026 R1"],
+  "date_read": "2026-12-17",
+  "cases": {
+    "comsol_heat_radiation_1d": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mph.heat_radiation_1d/models.mph.heat_radiation_1d.pdf",
+      "gallery_url": "https://www.comsol.com/model/266",
+      "benchmark": "NAFEMS T2 (1D steady conduction with surface radiation)",
+      "target_k": 927.0,
+      "solver_k": 926.967,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 31 DOFs, 0.46 s, 3.49 GB RAM"
+    },
+    "comsol_heat_convection_2d": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mph.heat_convection_2d/models.mph.heat_convection_2d.pdf",
+      "gallery_url": "https://www.comsol.com/model/265",
+      "benchmark": "NAFEMS T4 (2D steady conduction with convection)",
+      "target_c": 18.25,
+      "solver_c": 18.265,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 589 DOFs (9x15 quadratic), 0.88 s, 3.52 GB RAM"
+    },
+    "comsol_cylinder_conduction": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.cylinder_conduction/models.heat.cylinder_conduction.pdf",
+      "gallery_url": "https://www.comsol.com/model/453",
+      "benchmark": "NAFEMS axisymmetric hollow cylinder conduction",
+      "target_k": 332.97,
+      "solver_k": 332.956,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 771 DOFs, 0.72 s, 2.38 GB RAM"
+    },
+    "comsol_heat_transient_axi": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mph.heat_transient_axi/models.mph.heat_transient_axi.pdf",
+      "gallery_url": "https://www.comsol.com/model/267",
+      "benchmark": "NAFEMS axisymmetric transient heat conduction (t = 190 s, r = 0.1 m, z = 0.3 m)",
+      "target_c": 186.5,
+      "solver_c": 186.473,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (6 cores), 909 DOFs, 2.13 s, 2.04 GB RAM"
+    },
+    "comsol_shell_conduction": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.shell_conduction/models.heat.shell_conduction.pdf",
+      "gallery_url": "https://www.comsol.com/model/478",
+      "benchmark": "NAFEMS curved shell conduction (R = 2/pi m, h = 0.6 m, t = 0.01 m)",
+      "target_k": 291.40,
+      "solver_k": 291.405,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 735 DOFs, 1.29 s, 2.42 GB RAM"
+    },
+    "comsol_cavity_radiation": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.cavity_radiation/models.heat.cavity_radiation.pdf",
+      "gallery_url": "https://www.comsol.com/model/447",
+      "benchmark": "3-4-5 triangular diffuse-gray cavity radiation with copper walls",
+      "target_t2_k": 645.0,
+      "solver_t2_k": 645.075,
+      "target_t3_k": 600.0,
+      "solver_t3_k": 601.242,
+      "target_q1_w_m": -11000.0,
+      "solver_q1_w_m": -10999.6,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 6,005 DOFs + 756 radiation DOFs, 2.41 s (doc: a few seconds), 3.12 GB RAM"
+    },
+    "mapdl_vm147_cone_radiation": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM147.html",
+      "reference": "Siegel & Howell (1981), Thermal Radiation Heat Transfer, 2nd ed., p. 277, prob. 9",
+      "target_t1_k": 904.0,
+      "solver_t1_k": 907.0,
+      "performance": "none published"
+    },
+    "mapdl_vm192_billet_cooling": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM192.html",
+      "reference": "Siegel & Howell (1981), Thermal Radiation Heat Transfer, 2nd ed., p. 229, prob. 21",
+      "time_hr": 3.7,
+      "target_tb_rankine": 1000.0,
+      "solver_tb_rankine": 1007.8,
+      "performance": "none published"
+    },
+    "mapdl_vm104_freezing_slab": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM104.html",
+      "reference": "Dantzig (1989), Int. J. Numer. Meth. Eng. 28, p. 1774, prob. I",
+      "target_tf_s": 810.0,
+      "solver_tf_min_s": 787.0,
+      "solver_tf_max_s": 797.0,
+      "target_t_2mm_500s_c": -3.64,
+      "solver_t_2mm_500s_c": -3.71,
+      "target_t_4mm_500s_c": -2.32,
+      "solver_t_4mm_500s_c": -2.46,
+      "performance": "none published"
+    },
+    "fluent_vmfl050_semi_infinite_slab": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL050.html",
+      "reference": "Incropera et al. (2007), Introduction to Heat Transfer, 5th ed., p. 287",
+      "target_wall_k": 393.0,
+      "solver_wall_k": 392.95,
+      "target_150mm_k": 318.4,
+      "solver_150mm_k": 318.41,
+      "performance": "none published"
+    },
+    "fluent_vmfl059_composite_block": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL059.html",
+      "reference": "Incropera & DeWitt (2006), Fundamentals of Heat and Mass Transfer, 5th ed., p. 117",
+      "target_cooled_k": 378.0,
+      "solver_cooled_k": 378.14,
+      "target_adiabatic_k": 413.0,
+      "solver_adiabatic_k": 413.17,
+      "performance": "none published"
+    }
+  }
+}

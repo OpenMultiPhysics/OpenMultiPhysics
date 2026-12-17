@@ -1,0 +1,63 @@
+{
+  "case": "le10_stress_and_cost",
+  "benchmark": "NAFEMS LE10 (Thick Plate Pressure)",
+  "nafems_target_sigma_yy_mpa": -5.38,
+  "feenox_converged_sigma_yy_mpa": -5.3780,
+  "feenox_converged_dofs": 616323,
+  "source": "https://www.seamplex.com/feenox/tests/nafems/le10/",
+  "source_tet": "https://www.seamplex.com/feenox/tests/nafems/le10/report-tet.html",
+  "source_hex": "https://www.seamplex.com/feenox/tests/nafems/le10/report-hex.html",
+  "date_read": "2026-12-17",
+  "hardware": "Intel Xeon Platinum 8259CL @ 2.50 GHz, 1 thread (2 vCPU AWS instance, 16 GB RAM)",
+  "solvers": {
+    "calculix": {
+      "version": "2.11 / 2.21 (Seamplex parametric LE10 study)",
+      "tet10": [
+        { "solver": "cholesky", "dofs": 18824, "sigma_yy_mpa": -5.413, "wall_s": 1.1, "mem_gb": 0.03 },
+        { "solver": "spooles",  "dofs": 18824, "sigma_yy_mpa": -5.416, "wall_s": 1.3, "mem_gb": 0.08 },
+        { "solver": "cholesky", "dofs": 55942, "sigma_yy_mpa": -5.398, "wall_s": 4.5, "mem_gb": 0.07 },
+        { "solver": "cholesky", "dofs": 101014, "sigma_yy_mpa": -5.388, "wall_s": 10.1, "mem_gb": 0.12 },
+        { "solver": "spooles",  "dofs": 101014, "sigma_yy_mpa": -5.388, "wall_s": 21.8, "mem_gb": 0.65 },
+        { "solver": "cholesky", "dofs": 659302, "sigma_yy_mpa": -5.372, "wall_s": 125.4, "mem_gb": 0.78 },
+        { "solver": "spooles",  "dofs": 659302, "sigma_yy_mpa": -5.372, "wall_s": 814.9, "mem_gb": 7.97 },
+        { "solver": "cholesky", "dofs": 892925, "sigma_yy_mpa": -5.365, "wall_s": 186.1, "mem_gb": 1.07 }
+      ],
+      "hexa20": [
+        { "solver": "cholesky", "dofs": 5736,   "sigma_yy_mpa": -5.734, "wall_s": 0.9,   "mem_gb": 0.02 },
+        { "solver": "spooles",  "dofs": 5736,   "sigma_yy_mpa": -5.737, "wall_s": 0.5,   "mem_gb": 0.04 },
+        { "solver": "cholesky", "dofs": 19062,  "sigma_yy_mpa": -5.569, "wall_s": 3.9,   "mem_gb": 0.05 },
+        { "solver": "cholesky", "dofs": 377181, "sigma_yy_mpa": -5.390, "wall_s": 135.3, "mem_gb": 0.80 },
+        { "solver": "spooles",  "dofs": 377181, "sigma_yy_mpa": -5.398, "wall_s": 660.2, "mem_gb": 6.86 }
+      ]
+    },
+    "feenox": {
+      "version": "PETSc 3.17.2 (GAMG / MUMPS)",
+      "tet10": [
+        { "solver": "gamg",  "dofs": 20325,  "sigma_yy_mpa": -5.416, "wall_s": 1.2,  "mem_gb": 0.25 },
+        { "solver": "mumps", "dofs": 20325,  "sigma_yy_mpa": -5.416, "wall_s": 1.3,  "mem_gb": 0.33 },
+        { "solver": "gamg",  "dofs": 59199,  "sigma_yy_mpa": -5.398, "wall_s": 4.1,  "mem_gb": 0.76 },
+        { "solver": "gamg",  "dofs": 106185, "sigma_yy_mpa": -5.388, "wall_s": 10.8, "mem_gb": 0.40 },
+        { "solver": "gamg",  "dofs": 678393, "sigma_yy_mpa": -5.372, "wall_s": 96.3, "mem_gb": 2.85 },
+        { "solver": "gamg",  "dofs": 915996, "sigma_yy_mpa": -5.367, "wall_s": 91.3, "mem_gb": 12.07 }
+      ],
+      "hexa20": [
+        { "solver": "gamg",  "dofs": 6339,   "sigma_yy_mpa": -5.735, "wall_s": 0.7,  "mem_gb": 0.13 },
+        { "solver": "mumps", "dofs": 6339,   "sigma_yy_mpa": -5.735, "wall_s": 0.7,  "mem_gb": 0.18 },
+        { "solver": "mumps", "dofs": 20367,  "sigma_yy_mpa": -5.567, "wall_s": 1.9,  "mem_gb": 0.59 },
+        { "solver": "gamg",  "dofs": 386154, "sigma_yy_mpa": -5.400, "wall_s": 52.1, "mem_gb": 8.55 }
+      ]
+    },
+    "sparselizard": {
+      "version": "MUMPS through PETSc (Seamplex parametric LE10 study)",
+      "tet10": [
+        { "solver": "mumps", "dofs": 20325, "sigma_yy_mpa": -5.411, "wall_s": 1.9, "mem_gb": 0.14 },
+        { "solver": "mumps", "dofs": 59199, "sigma_yy_mpa": -5.395, "wall_s": 7.7, "mem_gb": 0.44 }
+      ],
+      "hexa20": [
+        { "solver": "mumps", "dofs": 11475, "sigma_yy_mpa": -5.767, "wall_s": 1.0, "mem_gb": 0.13 },
+        { "solver": "mumps", "dofs": 38025, "sigma_yy_mpa": -5.564, "wall_s": 6.1, "mem_gb": 0.43 }
+      ]
+    }
+  },
+  "performance": "CalculiX Cholesky Tet10: 10.1 s / 0.12 GB (101,014 DOFs), 125.4 s / 0.78 GB (659,302 DOFs); CalculiX SPOOLES Tet10: 21.8 s / 0.65 GB (101,014 DOFs), 814.9 s / 7.97 GB (659,302 DOFs); FeenoX GAMG Tet10: 10.8 s / 0.40 GB (106,185 DOFs), 96.3 s / 2.85 GB (678,393 DOFs); Xeon 8259CL 1 thread. Wall time is recorded for informational comparison only and is never an assertion criterion."
+}

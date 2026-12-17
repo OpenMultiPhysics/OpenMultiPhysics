@@ -1,0 +1,54 @@
+{
+  "case": "modes_and_random_vibration",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM68: none published. COMSOL sme.rotating_blade (6.4): 148 s, 19 GB (8,412 DOFs, 2x EPYC 7301, 16 cores); sme.random_vibration_deep_beam (6.4): 2.2 s; gallery 153011 AGARD 445.6 (2027): 3,456 s aeroelastic FSI (informational only; never asserted on).",
+  "vm68_two_mass_random_vibration": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM68.html",
+    "parameters_imperial": { "k1_lb_in": 42832.0, "k2_lb_in": 32416.0, "m1_lb_s2_in": 0.5, "m2_lb_s2_in": 1.0, "modal_damping": 0.02 },
+    "target_modes_hz": [20.57, 64.88],
+    "mapdl_modes_hz": [20.572, 64.885],
+    "target_stress_std_m1_m2": [9.059, 10.63],
+    "mapdl_stress_std_m1_m2": [9.059, 10.63]
+  },
+  "comsol_random_vibration_deep_beam": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.random_vibration_deep_beam/models.sme.random_vibration_deep_beam.pdf",
+    "geometry_m": { "L": 10.0, "width": 2.0, "height": 2.0 },
+    "material": { "E_pa": 200.0e9, "nu": 0.3, "rho": 8000.0, "ray_alpha": 5.36, "ray_beta": 7.46e-5 },
+    "load": { "uniform_n_per_m": 1.0e6, "psd_n2_m2_hz": 1.0e12 },
+    "target_freq_hz": 42.65,
+    "comsol_freq_hz": 42.66,
+    "target_peak_disp_psd_mm2_hz": 180.90,
+    "comsol_peak_disp_psd_mm2_hz": 181.04,
+    "target_peak_stress_psd_mpa2_hz": 58516.0,
+    "comsol_peak_stress_psd_mpa2_hz": 56922.0
+  },
+  "comsol_rotating_blade": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.rotating_blade/models.sme.rotating_blade.pdf",
+    "geometry_in": { "L": 5.0, "b": 1.0, "d": 0.0625, "r_hub": 10.0 },
+    "material": { "E_pa": 221.0e9, "nu": 0.0, "rho": 7850.0 },
+    "rpm": 3000.0,
+    "f0_rest_hz": { "analytic": 84.4, "comsol": 84.4 },
+    "f_3000rpm_hz": { "analytic": 123.6, "comsol_no_coriolis": 124.0, "comsol_with_coriolis": 124.0 },
+    "note_3000rpm": "StudyKind::Modal does not assemble a rotating-frame centrifugal body force / spin-softening matrix; 0 rpm fundamental mode and equivalent root-tension modal_preload stiffening are verified, while rotating-frame spin-softening/Coriolis is documented as a gap."
+  },
+  "comsol_frequency_shift_temperature": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.frequency_shift_temperature_changes/models.sme.frequency_shift_temperature_changes.pdf",
+    "geometry_mm": { "L": 10.0, "a": 1.0, "b": 0.5 },
+    "material": { "E_pa": 100.0e9, "nu": 0.0, "rho": 1000.0, "alpha_x": 1.0e-5, "dT_k": 10.0 },
+    "clamped_modes_hz": {
+      "bending_z_unheated": 50713.9,
+      "bending_z_heated_10k": 50425.1,
+      "bending_y_unheated": 97659.6,
+      "bending_y_heated_10k": 97526.2,
+      "buckling_dT_k": 800.0
+    },
+    "note_thermal_prestress": "Direct thermo-elastic-to-modal prestress coupling on fe_solid is not yet wired into StudyKind::Modal; unheated modes and the equivalent axial compressive thermal force N = -E*A*alpha_x*dT (-5.0 N) via modal_preload on fe_line are verified."
+  },
+  "comsol_agard_445_6_wing": {
+    "source": "https://www.comsol.com/model/aeroelastic-simulations-of-an-agard-4456-wing-153011",
+    "reference": "Yates (1987), NASA TM 100492 (AGARD 445.6 weakened model 3)",
+    "comsol_modes_hz": [9.81, 39.94, 47.01, 95.09],
+    "status": "archived_gap: 3D orthotropic solid elasticity (mahogany airfoil wing with variable thickness) is not yet available on fe_solid"
+  }
+}

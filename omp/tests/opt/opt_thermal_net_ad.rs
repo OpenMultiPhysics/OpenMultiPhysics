@@ -100,7 +100,8 @@ fn thermal_network_steady_and_transient_adjoints_match_fd() {
     let eval_steady = |tp: ThermalParams| -> f64 {
         let (_b, mut th) = build_thermal_runtime(tp);
         th.steady().expect("steady FD solve");
-        w_nodes[0] * th.out[0] + w_nodes[1] * th.out[2] + w_nodes[2] * th.out[4]
+        // Each th_mass emits 4 channels: [T_K, T_C, stored_energy, net_heat_input]
+        w_nodes[0] * th.out[0] + w_nodes[1] * th.out[4] + w_nodes[2] * th.out[8]
     };
 
     // --- 2. Transient adjoint (10 backward-Euler steps of dt = 5 s) ---
@@ -116,7 +117,7 @@ fn thermal_network_steady_and_transient_adjoints_match_fd() {
             let t1 = (k as f64) * dt;
             th.after(&mut b.sim, None, t1, dt).expect("transient FD step");
         }
-        w_final[0] * th.out[0] + w_final[1] * th.out[2] + w_final[2] * th.out[4]
+        w_final[0] * th.out[0] + w_final[1] * th.out[4] + w_final[2] * th.out[8]
     };
 
     let rad_factor = RAD_VIEW * SIGMA * RAD_AREA;

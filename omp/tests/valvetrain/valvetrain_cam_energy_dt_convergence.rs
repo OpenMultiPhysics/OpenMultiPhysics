@@ -1,23 +1,19 @@
-//! Step convergence of the cam torque exchange: the energy defect between the camshaft and the valvetrain is first
-//! order in the step and equals half a step of the cam power.
-//!
-//! Model of `valvetrain_cam_torque_flywheel_energy`: a free camshaft (J = 0.5 kg m^2, 600 rpm) drives a cam, roller
-//! lifter, 1.6:1 rocker and valve on a 340 N / 52 N/mm spring. The rigid shaft obeys d/dt (J w^2 / 2) = -T w exactly, so
-//! the energy balance `D(t) = J (w0^2 - w(t)^2) / 2 - integral of T w dt` is zero for the exact solution.
-//! The cam torque is computed from the shaft state at the start of a step and applied over the whole step (one-step
-//! lag), so over the step n the shaft takes `T_n w_n h` while the trapezoid of the recorded samples credits
-//! `(T_n w_n + T_{n+1} w_{n+1}) h / 2`. The difference of a step is `h (T_n w_n - T_{n+1} w_{n+1}) / 2`, which sums to
-//! `D(t) = h P(t) / 2` (the first sample has P = 0: the cam is off its lobe at the start and at the end). Hence:
-//! - the largest defect equals half a step of the peak cam power, `h P_max / 2` (5 % tolerance: the peak of D and the peak
-//!   of P differ by the O(h) variation of P between steps);
-//! - the defect is first order in the step: for the steps 0.4 ms and 0.1 ms (a factor 4) the ratio is 4 +/- 0.5;
-//! - the energy the cam exchanges with the shaft (the largest `J (w0^2 - w^2) / 2`) differs by less than 1 % between the
-//!   steps (the exchange converges, it does not grow with the step).
-//! The samples are written at every step, so the trapezoid error of sampling does not mix with the step error.
-//! Measured: defect 0.1733 J at 0.4 ms and 0.04346 J at 0.1 ms against `h P_max / 2` = 0.1707 and 0.04288 J (P_max =
-//! 855 W, E_max = 6.53 J).
+//! Cam torque on a Chrono camshaft and step-size convergence of the energy exchange:
+//! 1. The kinetic energy the free camshaft (J = 0.5 kg·m², 600 rpm, start angle 90°) loses matches
+//!    the work taken by the valvetrain (cam → roller lifter → 1.6:1 rocker → valve on a 340 N /
+//!    52 N/mm spring, contact stiffnesses 5·10⁵ N/mm, zero lash):
+//!        ½·J·(ω0² − ω(t)²) = ∫ T·ω dt,  E_max ≈ 6.53 J (> 3 J), defect < 3 % of E_max at dt = 0.1 ms.
+//! 2. Because the cam torque is computed from the shaft state at step start and applied over the whole
+//!    step (one-step lag), the defect D(t) = ½·J·(ω0² − ω(t)²) − ∫ T·ω dt (trapezoid of samples at
+//!    every step) is first order in the fixed step h and equals half a step of the cam power:
+//!    * max |D(t)| = h·P_max/2 within 5 % at both h = 0.4 ms and h = 0.1 ms;
+//!    * the ratio of peak defects for the 4× step ratio is 4 ± 0.25;
+//!    * the largest energy exchanged E_max agrees to within 0.5 % between the two steps.
+//! Measured: defect 0.1733 J at 0.4 ms and 0.04346 J at 0.1 ms against h·P_max/2 = 0.1707 and
+//! 0.04288 J (P_max = 855 W, E_max = 6.53 J).
 
 use crate::common::*;
+use omp::model::SteppingMode;
 
 const J: f64 = 0.5;
 
@@ -114,6 +110,7 @@ fn cam_run(dt: f64) -> CaseResult {
     s.t_end = 0.35;
     s.dt = dt;
     s.out_dt = dt;
+    s.substeps.mode = SteppingMode::Fixed;
     run(&b.p, 0)
 }
 
@@ -144,6 +141,8 @@ fn cam_energy_defect_is_half_a_step_of_the_cam_power() {
         assert!(e.abs() > 3.0, "energy exchanged with the valvetrain {e} J");
         assert!(rel(*d, 0.5 * dt * p) < 0.05, "dt = {dt}: energy defect {d} J vs h P_max / 2 = {} J", 0.5 * dt * p);
     }
+    // Flywheel energy conservation at the fine step: |½·J·(ω0² − ω²) − ∫T·ω dt| < 3 % of E_max
+    assert!(m[1].0 < 0.03 * m[1].2, "dt = 0.1 ms: defect {} J vs 3 % of E_max = {} J", m[1].0, 0.03 * m[1].2);
     let ratio = m[0].0 / m[1].0;
     assert!((ratio - 4.0).abs() <= 0.25, "defect ratio for a 4x step: {ratio} (expected 4 for a first-order exchange)");
     assert!(

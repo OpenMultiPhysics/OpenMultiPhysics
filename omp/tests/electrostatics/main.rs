@@ -3,6 +3,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod electro_joule_thermal_coupling;
+mod electro_mems_pullin_instability;
 mod electrostatics_coax_capacitance;
 mod electrostatics_demo_capacitor_electrode_pin;
 mod electrostatics_floating_start;

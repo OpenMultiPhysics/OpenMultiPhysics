@@ -1,0 +1,42 @@
+{
+  "case": "runaway_spread",
+  "benchmark": "Thermal runaway propagation across a 20-cell (5x4) cylindrical 21700 battery pack (COMSOL battery.thermal_runaway_propagation)",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.thermal_runaway_propagation/models.battery.thermal_runaway_propagation.pdf",
+  "gallery_url": "https://www.comsol.com/model/thermal-runaway-propagation-in-a-battery-pack-107571",
+  "date_read": "2026-12-17",
+  "performance": {
+    "hardware": "2 x Intel Xeon (Haswell, inferred from CPUID), 2 sockets, 12 cores, 32.67 GB RAM",
+    "unknowns": null,
+    "wall_time_s": 1399.018,
+    "solver_step_time_s": 1391.0,
+    "memory_gb": 6.54
+  },
+  "model": {
+    "nx_cells": 5,
+    "ny_cells": 4,
+    "n_cells": 20,
+    "cell_diameter_m": 0.021,
+    "cell_height_m": 0.070,
+    "gap_m": 0.002,
+    "rho_kg_m3": 2000.0,
+    "cp_j_kg_k": 1400.0,
+    "t_ext_c": 30.0,
+    "h_conv_w_m2_k": 10.0,
+    "t_trigger_c": 80.0,
+    "t_start_first_cell_s": 60.0,
+    "t_runaway_duration_s": 6.0,
+    "heat_per_cell_doc_j": 22000.0,
+    "heat_per_cell_model_file_j": 32000.0,
+    "discrepancy_note": "The published COMSOL PDF states 22 kJ per cell while the companion parameter file sets W_tr = 32 kJ (the first stored step 30.3 to 47.9 C implies ~24 kJ); both 22 kJ and 32 kJ are simulated and reported."
+  },
+  "reference": {
+    "first_cell_trigger_min": 1.0,
+    "second_cell_trigger_approx_min": 7.64,
+    "voltage_limit_approx_min": 10.2,
+    "all_cells_complete_approx_min": 12.58,
+    "peak_mean_temp_c": 404.9,
+    "peak_mean_temp_time_min": 12.7
+  }
+}

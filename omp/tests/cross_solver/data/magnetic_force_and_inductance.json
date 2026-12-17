@@ -1,0 +1,332 @@
+{
+  "title": "Published cross-solver references for magnetic forces, inductance, eddy currents, and electric machines",
+  "date_read": "2026-12-17",
+  "cases": {
+    "mapdl_vm233_vm241_team20_plunger": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM233.html",
+      "secondary_source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM241.html",
+      "solver": "Ansys Mechanical APDL (SOLID98 / SOLID236)",
+      "version": "2024 R2",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "mmf_at": 5000.0,
+        "x1_m": 0.0635,
+        "x2_m": 0.0125,
+        "y1_m": 0.0125,
+        "y2_m": 0.005,
+        "y3_m": 0.018,
+        "z1_m": 0.025,
+        "z2_m": 0.100,
+        "z3_m": 0.0985,
+        "z4_m": 0.0966
+      },
+      "reference": {
+        "target_force_n": 80.1,
+        "vm233_force_n": 80.2,
+        "vm241_force_n": 79.5,
+        "target_pole_bz_t": 0.46,
+        "vm233_pole_bz_t": 0.474,
+        "vm241_pole_bz_t": 0.451
+      }
+    },
+    "mapdl_vm213_nonlinear_transformer": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM213.html",
+      "solver": "Ansys Mechanical APDL",
+      "version": "2024 R2",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "bs_t": 2.0,
+        "hs_a_m": 100.0,
+        "n1_turns": 10.0,
+        "n2_turns": 20.0,
+        "i1_a": 0.2,
+        "i2_a": 0.025,
+        "core_path_length_m": 0.025,
+        "core_area_m2": 0.01
+      },
+      "reference": {
+        "target_l11_h": 0.4,
+        "target_l22_h": 1.6,
+        "target_m12_h": 0.8,
+        "ansys_l11_h": 0.4002,
+        "ansys_l22_h": 1.6008,
+        "ansys_m12_h": 0.8004,
+        "ansys_energy_j": 0.0167,
+        "ansys_coenergy_j": 0.0333
+      }
+    },
+    "mapdl_vm169_pm_air_gap": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM169.html",
+      "solver": "Ansys Mechanical APDL (SOLID98)",
+      "version": "2024 R2",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "br_t": 1.0,
+        "hc_a_m": 150000.0,
+        "iron_mu_r": 100000.0,
+        "theta_deg": -30.0,
+        "magnet_length_m": 0.03,
+        "gap_length_m": 0.002,
+        "core_width_m": 0.02
+      },
+      "reference": {
+        "target_b_t": 0.7387,
+        "ansys_magnet_b_t": 0.7387,
+        "ansys_gap_b_t": 0.7386
+      }
+    },
+    "mapdl_vm206_stranded_coil": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM206.html",
+      "solver": "Ansys Mechanical APDL",
+      "version": "2024 R2",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "turns": 500.0,
+        "rho_ohm_m": 3.0e-8,
+        "section_side_m": 0.02,
+        "mean_radius_m": 0.03,
+        "v0_v": 12.0,
+        "ac_freq_hz": 60.0
+      },
+      "reference": {
+        "target_dc_current_a": 3.39500,
+        "ansys_dc_current_a": 3.39559
+      }
+    },
+    "mapdl_vm121_lsdyna_emag006_voltage_coil": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM121.html",
+      "secondary_source": "https://lsdyna.ansys.com/electromagnetism-examples/",
+      "solver": "Ansys Mechanical APDL (VM121) & Ansys LS-DYNA (EMAG-006)",
+      "version": "2024 R2 / R14",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "turns": 700.0,
+        "r_inner_m": 0.087,
+        "r_outer_m": 0.116,
+        "coil_height_m": 0.028,
+        "resistance_ohm": 12.4,
+        "v_step_v": 20.0,
+        "plate_width_m": 0.24,
+        "plate_thickness_m": 0.0127,
+        "plate_gap_m": 0.03435,
+        "plate_sigma_s_m": 3.33e7
+      },
+      "reference": {
+        "t_10ms_s": 0.010,
+        "t_40ms_s": 0.040,
+        "vm121_current_with_plate_10ms_a": 1.156,
+        "emag006_current_with_plate_10ms_a": 1.196,
+        "target_current_with_plate_10ms_a": 1.160,
+        "vm121_current_free_space_10ms_a": 0.975,
+        "target_current_free_space_10ms_a": 0.970,
+        "vm121_current_with_plate_40ms_a": 1.512,
+        "target_current_with_plate_40ms_a": 1.510
+      }
+    },
+    "mapdl_vm166_eddy_cylinder": {
+      "source": "https://ansyshelp.ansys.com/public/account/secured?returnurl=/Views/Secured/corp/v242/en/ans_vm/Hlp_V_VM166.html",
+      "solver": "Ansys Mechanical APDL (PLANE13 / PLANE233)",
+      "version": "2024 R2",
+      "date_read": "2026-12-17",
+      "performance": "none published",
+      "model": {
+        "r_inner_m": 0.05715,
+        "r_outer_m": 0.06985,
+        "sigma_s_m": 2.5380711e7,
+        "freq_hz": 60.0,
+        "b0_y_t": 0.1,
+        "outer_radius_m": 0.50
+      },
+      "reference": {
+        "target_center_by_re_t": -0.0018,
+        "target_center_by_im_t": -0.0210,
+        "ansys_center_by_re_t": -0.0018,
+        "ansys_center_by_im_t": -0.0212,
+        "target_loss_w_m": 2288.0,
+        "ansys_loss_w_m": 2341.3
+      }
+    },
+    "comsol_mutual_inductance_coil_group": {
+      "source": "https://www.comsol.com/model/self-inductance-and-mutual-inductance-of-a-single-conductor-and-a-helical-coil-12679",
+      "solver": "COMSOL Multiphysics (AC/DC Module)",
+      "version": "6.4.0.257",
+      "date_read": "2026-12-17",
+      "performance": {
+        "hardware": "Intel 12th-gen Core, 1 socket, 6 cores, 32.46 GB RAM",
+        "problem_size": "20,732 DOFs (2D axisymmetric)",
+        "wall_time_s": 1.046,
+        "peak_memory_gb": 2.19
+      },
+      "model": {
+        "r_wire_m": 0.001,
+        "r1_outer_m": 0.100,
+        "r2_inner_m": 0.010,
+        "n2_turns": 20.0
+      },
+      "reference": {
+        "analytic_m_nh": 39.4784,
+        "comsol_m_nh": 39.9536,
+        "comsol_l1_nh": 619.45,
+        "comsol_l2_nh": 3299.73
+      }
+    },
+    "comsol_magnetized_rods_55871": {
+      "source": "https://www.comsol.com/model/electromagnetic-force-verification-series-55871",
+      "solver": "COMSOL Multiphysics (AC/DC Module, BEM & FEM)",
+      "version": "6.4.0.257",
+      "date_read": "2026-12-17",
+      "performance": {
+        "hardware": "Intel Xeon Cascade Lake, 1 socket, 12 cores, 65.24 GB RAM",
+        "problem_size": "255,522 DOFs (force FEM) / 308,511 DOFs (torque FEM)",
+        "wall_time_s": 88.9,
+        "torque_wall_time_s": 98.2,
+        "peak_memory_gb": 8.58
+      },
+      "model": {
+        "rod_length_m": 1.0,
+        "rod_distance_m": 1.0,
+        "rod_radius_m": 0.05
+      },
+      "reference": {
+        "analytic_force_n": 1.0,
+        "analytic_torque_nm": 1.0,
+        "comsol_fem_probe_force_err_n": 0.00241,
+        "comsol_fem_probe_torque_err_nm": 0.00684
+      }
+    },
+    "comsol_linear_motor_2d": {
+      "source": "https://www.comsol.com/model/surface-mounted-permanent-magnet-linear-motor-in-2d-102731",
+      "solver": "COMSOL Multiphysics (AC/DC Module)",
+      "version": "6.4.0.257",
+      "date_read": "2026-12-17",
+      "performance": {
+        "hardware": "Intel Xeon Cascade Lake, 1 socket, 12 cores, 65.24 GB RAM",
+        "problem_size": "7,214 DOFs (2D planar transient)",
+        "wall_time_s": 56.2,
+        "peak_memory_gb": 7.46
+      },
+      "model": {
+        "poles": 10,
+        "slots": 12,
+        "v_lin_m_s": 0.5,
+        "i_ph_a": 2.5,
+        "n_turn": 120.0,
+        "r_inc_m": 0.025,
+        "l_mag_m": 0.020,
+        "th_rbyoke_m": 0.005,
+        "th_mag_m": 0.003,
+        "th_airgap_m": 0.001,
+        "th_stooth_m": 0.019,
+        "th_coil_m": 0.018,
+        "th_sbyoke_m": 0.005,
+        "w_slot_m": 0.0075,
+        "slot_fill": 0.55,
+        "pm_br_t": 1.28,
+        "pm_mu_rec": 1.05,
+        "sigma_cu_s_m": 5.998e7,
+        "steel_bh": [
+          [0.0, 0.0],
+          [663.146, 1.0],
+          [1067.5, 1.1],
+          [1705.23, 1.2],
+          [2463.11, 1.3],
+          [3841.67, 1.4],
+          [5425.74, 1.5],
+          [7957.75, 1.6],
+          [12298.3, 1.7],
+          [20462.8, 1.8],
+          [32169.6, 1.9],
+          [61213.4, 2.0],
+          [111408.0, 2.1],
+          [188488.0, 2.2],
+          [267930.0, 2.3],
+          [347508.0, 2.4]
+        ]
+      },
+      "reference": {
+        "force_t0_n": 55.0988,
+        "force_min_n": 52.9934,
+        "force_max_n": 56.4414,
+        "winding_loss_w": 9.7,
+        "motion_power_w": 28.3
+      }
+    },
+    "comsol_generator_2d": {
+      "source": "https://www.comsol.com/model/generator-in-2d-2122",
+      "solver": "COMSOL Multiphysics (AC/DC Module)",
+      "version": "6.4.0.257",
+      "date_read": "2026-12-17",
+      "performance": {
+        "hardware": "Intel 12th-gen Core, 1 socket, 4 cores, 32.46 GB RAM",
+        "problem_size": "6,038 DOFs (transient) / 36,910 DOFs (FFT)",
+        "wall_time_s": 3.0,
+        "peak_memory_gb": 3.46
+      },
+      "model": {
+        "length_m": 0.4,
+        "rpm": 60.0,
+        "turns": 100.0,
+        "poles": 8,
+        "slots": 8,
+        "shaft_diam_m": 0.10,
+        "rotor_diam_m": 0.43,
+        "stator_diam_m": 0.80,
+        "magnet_h_m": 0.065,
+        "magnet_w_m": 0.10,
+        "backiron_th_m": 0.06,
+        "tooth_h_m": 0.105,
+        "tooth_w_m": 0.09,
+        "pm_br_t": 1.41,
+        "pm_mu_rec": 1.05
+      },
+      "reference": {
+        "peak_emf_v": 700.0
+      }
+    },
+    "comsol_400kva_transformer_131001": {
+      "source": "https://www.comsol.com/model/transformer-tutorial-series-131001",
+      "solver": "COMSOL Multiphysics (AC/DC Module, 3D IBC)",
+      "version": "2027.0.0.278",
+      "date_read": "2026-12-17",
+      "performance": {
+        "hardware": "Intel Xeon Cascade Lake, 1 socket, 12 cores, 65.24 GB RAM",
+        "problem_size": "265,595 DOFs (IBC) / 687,280 DOFs (domain)",
+        "wall_time_s": 35.2,
+        "peak_memory_gb": 9.91
+      },
+      "model": {
+        "sn_va": 400000.0,
+        "f0_hz": 50.0,
+        "v1_ll_rms_v": 15000.0,
+        "v2_ll_rms_v": 400.0,
+        "coil_n_prm": 693.0,
+        "coil_n_scn": 32.0,
+        "coil_a_prm_m2": 8.51e-6,
+        "coil_a_scn_m2": 1.68e-4,
+        "coil_r_in_m": 0.145,
+        "coil_w_scn_m": 0.028,
+        "coil_r_sp_m": 0.010,
+        "coil_w_prm_m": 0.037,
+        "core_w_leg_m": 0.21,
+        "core_w_window_m": 0.33,
+        "core_h_window_m": 0.60,
+        "core_t_lam_m": 0.025,
+        "sigma_cu_s_m": 5.998e7,
+        "steinmetz_kh": 100.0,
+        "steinmetz_alpha": 1.0,
+        "steinmetz_beta": 1.6
+      },
+      "reference": {
+        "core_loss_kw": 0.489,
+        "coil_loss_kw": 4.53,
+        "frame_loss_kw": 0.142,
+        "efficiency_pct": 98.7
+      }
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "case": "strain_life_and_counting",
+  "solver": "COMSOL Multiphysics (Fatigue Module)",
+  "version": "6.4",
+  "date_read": "2026-12-17",
+  "cases": {
+    "cylinder_with_hole_elastic": {
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.fatigue.cylinder_with_hole_elastic/models.fatigue.cylinder_with_hole_elastic.pdf",
+      "gallery_url": "https://www.comsol.com/model/13497",
+      "geometry_m": { "r_outer": 0.100, "r_inner": 0.090, "height": 0.100, "hole_radius": 0.010 },
+      "load_mpa": { "nominal_amp": 200.0, "nominal_mean": 0.0 },
+      "material": {
+        "E_pa": 210.0e9,
+        "nu": 0.3,
+        "sigma_f_prime_pa": 1323.0e6,
+        "b": -0.097,
+        "epsilon_f_prime": 0.375,
+        "c": -0.60,
+        "k_prime_pa": 1550.0e6,
+        "n_prime": 0.16
+      },
+      "comsol_neuber_swt_cycles": 4957.55,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (6 cores), 31,326 DOFs + 1,881 fatigue internal DOFs, ~1 s structural + ~1 s fatigue, 3.3 GB RAM"
+    },
+    "cylinder_with_hole_plastic": {
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.fatigue.cylinder_with_hole_plastic/models.fatigue.cylinder_with_hole_plastic.pdf",
+      "gallery_url": "https://www.comsol.com/model/2200",
+      "plasticity": { "yield_stress_pa": 380.0e6, "kinematic_tangent_modulus_pa": 75.0e9 },
+      "comsol_elastoplastic_swt_cycles": 7239.18,
+      "performance": "COMSOL 6.4: 2 x AMD EPYC 7301 (16 cores), 25,059 DOFs + 379,163 internal DOFs, 26 s + 24 s + 53 s, 6.75 GB RAM"
+    },
+    "cycle_counting_benchmark": {
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.fatigue.cycle_counting_benchmark/models.fatigue.cycle_counting_benchmark.pdf",
+      "gallery_url": "https://www.comsol.com/model/14519",
+      "unit_stress_mpa": 10.0,
+      "load_history_units": [-2.0, 1.0, -3.0, 5.0, -1.0, 3.0, -4.0, 4.0, -2.0],
+      "blocks": 100000.0,
+      "sn_params": { "a_pa": 94.0e6, "r_ref": -0.36, "r_exp": 1.15, "n_exp": -0.119, "n_cutoff": 1.0e8 },
+      "bin_centers_sa_mpa": [17.1, 21.4, 25.7, 30.0, 34.3, 38.6, 42.9],
+      "bin_centers_sm_mpa": [-8.0, -4.0, 0.0, 4.0, 8.0],
+      "expected_cycles_mpa": [
+        { "sa": 15.0, "sm": -5.0,  "n": 0.5 },
+        { "sa": 20.0, "sm": -10.0, "n": 0.5 },
+        { "sa": 20.0, "sm": 10.0,  "n": 1.0 },
+        { "sa": 30.0, "sm": 10.0,  "n": 0.5 },
+        { "sa": 40.0, "sm": 0.0,   "n": 0.5 },
+        { "sa": 40.0, "sm": 10.0,  "n": 0.5 },
+        { "sa": 45.0, "sm": 5.0,   "n": 0.5 }
+      ],
+      "analytical_binned_damage": 0.184,
+      "comsol_binned_damage": 0.182,
+      "performance": "COMSOL 6.4: Intel 12th-gen Core (4 cores), 846 DOFs + 83 internal DOFs, 0.82 s, 2.77 GB RAM"
+    }
+  }
+}

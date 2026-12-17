@@ -1,0 +1,53 @@
+{
+  "case": "compressible_flow",
+  "solvers": ["Ansys Fluent 2026 R1", "Ansys CFX 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "cases": {
+    "vmfl045_oblique_shock": {
+      "solver": "Ansys Fluent / Ansys CFX",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL045.html",
+      "parameters": { "m1": 2.5, "deflection_deg": 15.0, "gamma": 1.4 },
+      "target_m2": 1.874,
+      "fluent_m2": 1.902,
+      "cfx_m2": 1.871,
+      "performance": "none published"
+    },
+    "vmfl051_comsol_expansion_fan": {
+      "solver": "Ansys Fluent 2026 R1 / COMSOL Multiphysics 6.4",
+      "version": "2026 R1 / 6.4.0.257",
+      "source_fluent": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL051.html",
+      "source_comsol": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.cfd.expansion_fan/models.cfd.expansion_fan.pdf",
+      "gallery_url": "https://www.comsol.com/model/42841",
+      "parameters": {
+        "m1": 2.5,
+        "deflection_deg": 15.0,
+        "gamma": 1.4,
+        "p_tot_in_pa": 82737.09,
+        "t_tot_in_k": 305.556
+      },
+      "target_m2": 3.237,
+      "fluent_m2": 3.232,
+      "comsol_m2": 3.23475,
+      "performance": "COMSOL 6.4.0.257: Intel 12th-gen Core (6 cores), 12,649 DOFs (+49,615 internal), 7.40 s, 3.59 GB RAM; Fluent: none published"
+    },
+    "comsol_supersonic_ejector_driving_nozzle": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4.0.257",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.cfd.supersonic_ejector/models.cfd.supersonic_ejector.pdf",
+      "gallery_url": "https://www.comsol.com/model/43921",
+      "parameters": {
+        "d_throat_m": 0.008,
+        "d_exit_m": 0.012,
+        "p_primary_tot_pa": 506625.0,
+        "t_primary_tot_k": 300.0,
+        "p_outlet_pa": 101325.0,
+        "gamma": 1.41
+      },
+      "comsol_primary_mdot_kg_s": 0.057,
+      "ideal_choked_mdot_kg_s": 0.0594,
+      "comsol_total_mdot_kg_s": 0.094,
+      "performance": "COMSOL 6.4.0.257: 2 x Intel Xeon Gold 6128 (12 cores), 273.6 s, 4.08 GB RAM"
+    }
+  }
+}

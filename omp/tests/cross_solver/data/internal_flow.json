@@ -1,0 +1,69 @@
+{
+  "case": "internal_flow",
+  "solvers": ["Ansys Fluent 2026 R1", "Ansys CFX 2026 R1"],
+  "date_read": "2026-12-17",
+  "cases": {
+    "vmfl005_laminar_pipe": {
+      "solver": "Ansys Fluent / Ansys CFX",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL005.html",
+      "parameters": { "rho": 1.0, "mu": 1e-5, "diameter_m": 0.0025, "length_m": 0.1, "u_avg_m_s": 2.0 },
+      "target_dp_pa": 10.24,
+      "fluent_dp_pa": 10.22,
+      "cfx_dp_pa": 10.49,
+      "performance": "none published"
+    },
+    "vmfl003_turbulent_pipe": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL003.html",
+      "parameters": { "rho": 1.225, "mu": 1.7894e-5, "diameter_m": 0.004, "length_m": 2.0, "u_avg_m_s": 50.0 },
+      "target_dp_pa": 21744.0,
+      "fluent_dp_pa": 21480.0,
+      "performance": "none published"
+    },
+    "vmfl007_non_newtonian_pipe": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL007.html",
+      "target_dp_kpa": 60.52,
+      "fluent_dp_kpa": 60.41,
+      "performance": "none published"
+    },
+    "vmfl010_tee_split": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL010.html",
+      "target_split_ratio": 0.887,
+      "fluent_split_ratio": 0.884,
+      "performance": "none published"
+    },
+    "vmfl064_sudden_expansion": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL064.html",
+      "target_xr_over_h": 5.0,
+      "fluent_xr_over_h": 4.91,
+      "performance": "none published"
+    },
+    "vmfl063_blunt_plate": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL063.html",
+      "target_lr_over_2t": 4.0,
+      "fluent_lr_over_2t": 4.16,
+      "performance": "none published"
+    },
+    "vmfl021_022_cavitating_orifice": {
+      "solver": "Ansys Fluent",
+      "version": "2026 R1",
+      "source_021": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL021.html",
+      "source_022": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL022.html",
+      "vmfl021_high_pin_target_cd": 0.620,
+      "vmfl021_high_pin_fluent_cd": 0.631,
+      "vmfl022_low_pin_target_cd": 0.780,
+      "vmfl022_low_pin_fluent_cd": 0.777,
+      "performance": "none published"
+    }
+  }
+}

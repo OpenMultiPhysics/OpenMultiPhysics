@@ -1,0 +1,115 @@
+{
+  "case": "capacitance_and_circuits",
+  "date_read": "2026-12-17",
+  "vm120": {
+    "benchmark": "Shielded microstrip transmission line capacitance (Beren & Kaires 1983)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM120.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "shield_width_m": 0.10,
+      "substrate_height_m": 0.01,
+      "strip_width_m": 0.01,
+      "eps0_f_m": 8.85e-12,
+      "eps1_f_m": 8.85e-11,
+      "eps_r_substrate": 10.0,
+      "v_strip_v": 1.5,
+      "v_shield_v": 0.5
+    },
+    "reference": {
+      "ansys_c_pf_m": 179.2,
+      "target_c_pf_m": 178.1
+    }
+  },
+  "vm294": {
+    "benchmark": "Half-wave diode rectifier Fourier series coefficients (Sedra & Smith, Microelectronic Circuits)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM294.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "v_peak_v": 135.0,
+      "freq_hz": 60.0,
+      "r_load_ohm": 2500.0,
+      "c1_f": 1.0e-6,
+      "c2_f": 10.0e-6
+    },
+    "reference": {
+      "tau_0": {
+        "tau_s": 0.0,
+        "ansys_a0_half": 42.9823,
+        "target_a0_half": 42.9718,
+        "ansys_a1": 0.0151,
+        "target_a1": 0.0,
+        "ansys_b1": 67.4937,
+        "target_b1": 67.5
+      },
+      "tau_0_0025": {
+        "tau_s": 0.0025,
+        "ansys_a0_half": 51.0394,
+        "target_a0_half": 50.7897,
+        "ansys_a1": 61.5299,
+        "target_a1": 61.7634,
+        "ansys_b1": 10.5730,
+        "target_b1": 10.3468
+      },
+      "tau_0_025": {
+        "tau_s": 0.025,
+        "ansys_a0_half": 105.5013,
+        "target_a0_half": 105.4741,
+        "ansys_a1": 13.8367,
+        "target_a1": 13.8584,
+        "ansys_b1": 16.4712,
+        "target_b1": 16.4932
+      }
+    }
+  },
+  "vm238": {
+    "benchmark": "Wheatstone bridge of <110> p-type silicon piezoresistors under uniaxial stress (Bao, Handbook of Sensors and Actuators)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM238.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "supply_v": 5.0,
+      "pressure_mpa": 1.0,
+      "pi11_per_mpa": 6.5e-5,
+      "pi12_per_mpa": -1.1e-5,
+      "pi44_per_mpa": 138.1e-5,
+      "r_nominal_ohm": 1000.0
+    },
+    "reference": {
+      "ansys_v_out_mv": 3.4524,
+      "target_v_out_mv": 3.4524
+    }
+  },
+  "vm208": {
+    "benchmark": "Harmonic RL circuit with current-controlled current source (Schaum's Outline of Basic Circuit Analysis, Problem 14.23)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM208.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "r1_ohm": 3.0,
+      "r2_ohm": 2.0,
+      "l1_h": 4.0,
+      "cccs_gain": 3.0,
+      "v_mag_v": 15.0,
+      "v_phase_deg": 30.0,
+      "i_mag_a": 5.0,
+      "i_phase_deg": -45.0,
+      "omega_rad_s": 1.0
+    },
+    "reference": {
+      "ansys_v4_re_v": 16.46,
+      "target_v4_re_v": 16.44,
+      "ansys_v4_im_v": -1.41,
+      "target_v4_im_v": -1.41
+    }
+  }
+}

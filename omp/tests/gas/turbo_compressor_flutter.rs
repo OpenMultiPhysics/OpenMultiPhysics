@@ -91,4 +91,69 @@ fn theodorsen_c_limits_vg_pk_flutter_and_divergence_speed() {
     assert!((wf_vg - 33.94).abs() < 0.2, "V-g omega_F={wf_vg}");
     assert!((uf_vg - uf_pk).abs() / uf_vg < 5e-3, "V-g {uf_vg} vs p-k {uf_pk}");
     assert!((wf_vg - wf_pk).abs() / wf_vg < 5e-3, "V-g {wf_vg} vs p-k {wf_pk}");
+
+    // Independent published aeroelastic benchmark: Goland (1945) / Goland & Luke (1948),
+    // "The flutter of a uniform wing with tip weights," J. Aeronaut. Sci. 15(5), 255–260:
+    //   Uniform cantilever wing: span L = 20 ft (6.096 m), semi-chord b = 3 ft (0.9144 m),
+    //   m = 35.71 kg/m, I_alpha = 8.64 kg*m, EI = 9.7728e6 N*m^2, GJ = 9.876e5 N*m^2,
+    //   EA at 33% chord (a = -0.34), CG at 43% chord (x_alpha = 0.20), r_alpha^2 = 0.2894,
+    //   sea-level air rho = 1.225 kg/m^3 -> mu = m / (pi * rho * b^2) = 11.10,
+    //   uncoupled fundamental cantilever frequencies:
+    //     omega_h = 3.5160 * sqrt(EI / (m L^4)) = 49.47 rad/s,
+    //     omega_alpha = (pi / (2 L)) * sqrt(GJ / I_alpha) = 87.09 rad/s.
+    // Exact 2-DOF Theodorsen typical-section root (unit mode overlap):
+    //   U_F,2dof = 132.54 m/s, omega_F,2dof = 71.46 rad/s (k_F = 0.493).
+    // Goland & Luke's continuous cantilever beam has U_F = 137.2 m/s (307 mph), omega_F = 70.7 rad/s;
+    // the -3.4% shift of the 2-DOF typical section comes from omitting the cantilever bending-torsion
+    // mode-shape overlap integral gamma_{h,alpha} = int(phi_1 * sin(pi y / 2L)) / (||phi_1|| ||sin||) = 0.9586
+    // (2-mode Rayleigh-Ritz with gamma_{h,alpha} = 0.9586 gives 136.75 m/s, 70.0 rad/s).
+    let goland = TypicalSectionParams {
+        semi_chord_b_m: 0.9144,
+        mass_ratio_mu: 11.10,
+        elastic_axis_a: -0.34,
+        cg_offset_x_alpha: 0.20,
+        r_alpha_sq: 0.2894,
+        omega_h_rad_s: 49.47,
+        omega_alpha_rad_s: 87.09,
+        g_h: 0.0,
+        g_alpha: 0.0,
+        air_density_kg_m3: 1.225,
+    };
+    let ks_g: Vec<f64> = (15..=300).map(|i| 0.005 * i as f64).collect();
+    let vg_g = solve_flutter_vg(&goland, &ks_g).expect("Goland V-g solve");
+    let us_g: Vec<f64> = (40..=180).step_by(2).map(|v| v as f64).collect();
+    let pk_g = solve_flutter_pk(&goland, &us_g).expect("Goland p-k solve");
+
+    let uf_goland_vg = vg_g.flutter_speed_m_s.expect("Goland V-g flutter speed");
+    let wf_goland_vg = vg_g.flutter_frequency_rad_s.expect("Goland V-g flutter freq");
+    let uf_goland_pk = pk_g.flutter_speed_m_s.expect("Goland p-k flutter speed");
+    let wf_goland_pk = pk_g.flutter_frequency_rad_s.expect("Goland p-k flutter freq");
+
+    // 0.5% check against exact 2-DOF Theodorsen determinant root (covers dk = 0.005 / dU = 2 m/s interpolation).
+    assert!(
+        (uf_goland_vg - 132.54).abs() / 132.54 < 0.005,
+        "Goland section 2-DOF V-g flutter speed {uf_goland_vg:.2} m/s vs exact 2-DOF 132.54 m/s"
+    );
+    assert!(
+        (wf_goland_vg - 71.46).abs() / 71.46 < 0.005,
+        "Goland section 2-DOF V-g flutter freq {wf_goland_vg:.2} rad/s vs exact 2-DOF 71.46 rad/s"
+    );
+    assert!(
+        (uf_goland_pk - 132.54).abs() / 132.54 < 0.005,
+        "Goland section 2-DOF p-k flutter speed {uf_goland_pk:.2} m/s vs exact 2-DOF 132.54 m/s"
+    );
+    assert!(
+        (wf_goland_pk - 71.46).abs() / 71.46 < 0.005,
+        "Goland section 2-DOF p-k flutter freq {wf_goland_pk:.2} rad/s vs exact 2-DOF 71.46 rad/s"
+    );
+    assert!((uf_goland_vg - uf_goland_pk).abs() / uf_goland_vg < 5e-3, "Goland V-g {uf_goland_vg} vs p-k {uf_goland_pk}");
+    // Continuous-beam Goland & Luke (1948) cross-check (5% band covers the exact -3.4% mode-overlap shift).
+    assert!(
+        (uf_goland_vg - 137.2).abs() / 137.2 < 0.05,
+        "Goland-Luke (1948) V-g flutter speed {uf_goland_vg:.2} m/s vs continuous-beam 137.2 m/s"
+    );
+    assert!(
+        (wf_goland_vg - 70.7).abs() / 70.7 < 0.03,
+        "Goland-Luke (1948) V-g flutter freq {wf_goland_vg:.2} rad/s vs continuous-beam 70.7 rad/s"
+    );
 }

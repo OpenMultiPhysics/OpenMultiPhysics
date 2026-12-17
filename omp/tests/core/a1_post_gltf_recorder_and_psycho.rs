@@ -93,6 +93,9 @@ fn synthetic_case(name: &str, values: Vec<f64>, metric_val: f64) -> CaseResult {
         store: None,
         store_key: omp::run::StoreKey::fresh(),
         sections: Default::default(),
+        fatigue_maps: Default::default(),
+        fe_volumes: Default::default(),
+        stress_tensors: Default::default(),
     }
 }
 

@@ -1,0 +1,49 @@
+{
+  "case": "plasticity",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM7/VM80/VM296: none published. COMSOL nsm.bar_necking (6.4): 10 s, 2.8 GB (7,353 DOFs, 6 cores Intel 12th-gen Core; informational only, never asserted on).",
+  "vm7_plastic_pipe_compression": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM7.html",
+    "geometry_in": { "L": 10.0, "A_steel": 7.0, "A_al": 12.0 },
+    "material_psi": { "E_steel": 26875000.0, "sy_steel": 86000.0, "E_al": 11000000.0, "sy_al": 55000.0, "nu": 0.3 },
+    "steps": [
+      { "delta_in": 0.032, "target_lb": 1024400.0, "mapdl_pipe288_lb": 1024400.0, "mapdl_solid185_lb": 1022529.0 },
+      { "delta_in": 0.050, "target_lb": 1262000.0, "mapdl_pipe288_lb": 1262000.0, "mapdl_solid185_lb": 1259695.0 },
+      { "delta_in": 0.100, "target_lb": 1262000.0, "mapdl_pipe288_lb": 1262000.0, "mapdl_solid185_lb": 1259695.0 }
+    ]
+  },
+  "comsol_bar_necking": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.nsm.bar_necking/models.nsm.bar_necking.pdf",
+    "gallery_url": "https://www.comsol.com/model/necking-of-an-elastoplastic-metal-bar-12607",
+    "geometry_mm": { "H0": 53.334, "R0": 6.413 },
+    "material": { "E_pa": 206.9e9, "nu": 0.29, "sy0_pa": 450.0e6, "sigma_inf_pa": 715.0e6, "h_iso_pa": 129.24e6, "voce_delta": 16.93 },
+    "midsection_radius_mm": [
+      { "half_disp_mm": 1.0, "comsol_mm": 6.3, "simo_hughes_mm": 6.3 },
+      { "half_disp_mm": 2.0, "comsol_mm": 6.2, "simo_hughes_mm": 6.1 },
+      { "half_disp_mm": 3.0, "comsol_mm": 6.0, "simo_hughes_mm": 5.9 },
+      { "half_disp_mm": 4.0, "comsol_mm": 5.6, "simo_hughes_mm": 5.3 },
+      { "half_disp_mm": 6.0, "comsol_mm": 4.0, "simo_hughes_mm": 3.7 }
+    ],
+    "tensile_force_kn": [
+      { "half_disp_mm": 2.5, "comsol_kn": 79.2 },
+      { "half_disp_mm": 5.0, "comsol_kn": 66.4 },
+      { "half_disp_mm": 7.5, "comsol_kn": 37.3 },
+      { "half_disp_mm": 10.0, "comsol_kn": 23.9 }
+    ]
+  },
+  "vm80_plastic_spring_mass": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM80.html",
+    "parameters_imperial": { "m_kip_s2_in": 0.0259, "E_ksi": 30000.0, "sy_ksi": 162.9, "L_in": 100.0, "A_in2": 0.278, "F1_kip": 30.0 },
+    "target": { "y_max_in": 0.806, "t_max_s": 0.0669, "y_min_in": 0.438, "t_min_s": 0.122 },
+    "mapdl_link180": { "y_max_in": 0.804, "t_max_s": 0.0680, "y_min_in": 0.438, "t_min_s": 0.122 }
+  },
+  "vm296_plastic_heating": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM296.html",
+    "geometry_m": { "Ri": 0.1, "Re": 0.2, "radial_disp_m": 0.13 },
+    "material": { "E_pa": 70.0e9, "nu": 0.3, "sy_pa": 70.0e6, "h_iso_pa": 210.0e6, "rho": 2700.0, "cp": 900.0, "taylor_quinney": 0.9, "T0_k": 293.0 },
+    "mapdl_plane222": { "dT_min_k": 17.087, "dT_max_k": 57.256, "ep_min": 0.430, "ep_max": 0.914 },
+    "target": { "dT_min_k": 16.500, "dT_max_k": 57.000, "ep_min": 0.426, "ep_max": 0.932 },
+    "status": "partial: 1D adiabatic Taylor-Quinney heating law checked via omp::impact::johnson_cook; 3D coupled thermo-plastic FE solid (J2 dissipation into FE thermal field with thermal yield softening) is not yet implemented"
+  }
+}

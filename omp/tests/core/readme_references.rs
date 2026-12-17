@@ -254,6 +254,7 @@ const NOT_NAMES: &[&str] = &[
     "cfd_text",
     // field of a component record, interface list of a kind family, attribute of a joint clamp
     "mag_regions",
+    "rom_data",
     "fe_part",
     "ref_mass",
 ];

@@ -156,7 +156,7 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
 
     // Simulation parameters
     assert_eq!(reader.read_f64_vec("/simulation_parameters/rho").unwrap(), vec![rho]);
-    assert_eq!(reader.read_f64_vec("/simulation_parameters/g").unwrap(), vec![g]);
+    assert!((reader.read_f64_vec("/simulation_parameters/g").unwrap()[0] - g).abs() < 1e-13);
     assert_eq!(reader.read_f64_vec("/simulation_parameters/wave_dir").unwrap(), vec![0.0]);
     let (wd_dtype, _, wd_bytes, _) = reader.read_dataset_raw("/simulation_parameters/water_depth").unwrap();
     assert!(matches!(wd_dtype, DType::FixedStr { .. }));

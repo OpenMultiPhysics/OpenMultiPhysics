@@ -1,11 +1,11 @@
 //! Strong vs. staggered fluid–structure coupling on a heavy body (mass ratio m_s/(ρπR²) = 10), where both are stable:
-//! a spring-mounted cylinder (D = 10 mm, f_n = 2.5 Hz) in still air in the 2D lattice, detailed coupling, free decay.
-//! The sub-iterations save and restore the lattice and the Chrono system every step; the run must give the same
-//! frequency as the staggered run (within 2 %). The decay differs by a known amount: the staggered load answers the
-//! velocity of the previous step, a lag Δt of the added-mass force −m_a·a(t − Δt) ≈ −m_a·a − m_a·Δt·ω²·v, i.e. an
-//! extra damping rate σ = m_a·Δt·ω²/(2·(m_s + m_a)) (0.077 1/s here, with m_a from the measured frequency; measured
-//! 0.750 against 0.672 1/s, a difference of 0.078 1/s). The strong run has no such lag. Skipped without `omp-lbm`
-//! or a compute device.
+//! a spring-mounted cylinder (D = 10 mm, f_n = 2.5 Hz) in still air in the 2D lattice (640 cells), detailed coupling,
+//! free decay. The sub-iterations save and restore the lattice and the Chrono system every step; the run must give
+//! the same frequency as the staggered run (within 1 %). The decay differs by a known amount: the staggered load
+//! answers the velocity of the previous step, a lag Δt of the added-mass force −m_a·a(t − Δt) ≈ −m_a·a − m_a·Δt·ω²·v,
+//! i.e. an extra damping rate σ = m_a·Δt·ω²/(2·(m_s + m_a)) (0.068 1/s at 640 cells, with m_a from the measured
+//! frequency; measured 0.673 against 0.606 1/s, a difference of 0.067 1/s, within 1.2 % of σ; tolerance 10 %).
+//! The strong run has no such lag. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -21,16 +21,17 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     p.set(fsi, "coupling", ch(omp::cfd::defs::COUPLINGS[1]));
     p.set(dom, "u_inf", f(FnSpec::Const { v: 0.0 }));
     p.set(dom, "u_ref", n(0.15));
-    p.set(dom, "cells", i(320));
+    p.set(dom, "cells", i(640));
     p.set(dom, "frame_px", i(32));
     p.study.t_end = 2.0;
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     let r1 = run(&p, 0);
     p.set(dom, "fsi_iter", i(4));
     p.set(dom, "fsi_tol", n(1e-4));
     let r4 = run(&p, 0);
     let (y1, y4) = (channel(&r1, "Cylinder", "position y"), channel(&r4, "Cylinder", "position y"));
     let (f1, f4) = (1.0 / period(&r1.time, &y1, 0.2), 1.0 / period(&r4.time, &y4, 0.2));
-    assert!(rel(f4, f1) < 0.02, "frequency strong {f4} Hz vs staggered {f1} Hz");
+    assert!(rel(f4, f1) < 0.01, "frequency strong {f4} Hz vs staggered {f1} Hz");
     // decay rates from the peaks of |y − mean| after the start (log-linear fit)
     let decay = |r: &CaseResult, y: &[f64]| {
         let mean = y.iter().sum::<f64>() / y.len() as f64;
@@ -55,8 +56,9 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     let m_tot = m_s * (2.0 * std::f64::consts::PI * 2.5f64).powi(2) / (w * w);
     let sigma = (m_tot - m_s) * p.study.dt * w * w / (2.0 * m_tot);
     assert!(s4 > 0.0 && s1 > s4, "decay rates: strong {s4} 1/s, staggered {s1} 1/s");
+    // 10% tolerance covers finite peak-sampling resolution (out_dt = 0.02 s) and O(dt^2) lag terms (measured 1.2%).
     assert!(
-        rel(s1 - s4, sigma) < 0.35,
+        rel(s1 - s4, sigma) < 0.10,
         "staggered − strong decay rate {} 1/s, expected the one-step lag damping {sigma} 1/s",
         s1 - s4
     );

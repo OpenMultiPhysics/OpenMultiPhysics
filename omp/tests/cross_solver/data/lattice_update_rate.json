@@ -1,0 +1,18 @@
+{
+  "case": "lattice_update_rate",
+  "solvers": ["FluidX3D"],
+  "date_read": "2026-12-17",
+  "source": "https://github.com/ProjectPhysX/FluidX3D",
+  "policy": "Performance reference metadata only (informational; NEVER asserted on). Clean-room omp-lbm verification checks functional correctness and metadata consistency without asserting on execution speed or wall-clock time.",
+  "benchmark_definition": {
+    "domain": "Empty 256^3 cubic box, periodic boundaries",
+    "stencil": "D3Q19",
+    "collision": "Single relaxation time (SRT / BGK)",
+    "metric": "Million lattice updates per second (MLUPS)"
+  },
+  "published_performance": [
+    { "solver": "FluidX3D", "hardware": "Apple M2 Max (38-core GPU)", "grid": "256^3 D3Q19", "mlups": 4641 },
+    { "solver": "FluidX3D", "hardware": "Apple M2 Ultra (76-core GPU)", "grid": "256^3 D3Q19", "mlups": 8769 },
+    { "solver": "FluidX3D", "hardware": "Apple M3 Ultra (60-core GPU)", "grid": "256^3 D3Q19", "mlups": 8174 }
+  ]
+}

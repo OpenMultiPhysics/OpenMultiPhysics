@@ -1,0 +1,82 @@
+{
+  "case": "frictional_heating",
+  "benchmark": "Frictional contact heating: sliding elastic block (Ansys MAPDL VM229) and automotive disc brake panic stop (COMSOL heat.brake_disc)",
+  "date_read": "2026-12-17",
+  "vm229": {
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1 (Verification Manual VM229)",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM229.html",
+    "performance": "none published",
+    "model": {
+      "sliding_width_m": 1.25e-3,
+      "sliding_height_m": 1.25e-3,
+      "fixed_width_m": 5.0e-3,
+      "fixed_height_m": 1.25e-3,
+      "depth_m": 1.0e-3,
+      "young_pa": 7.0e9,
+      "nu": 0.3,
+      "rho_kg_m3": 2700.0,
+      "k_w_m_k": 150.0,
+      "cp_j_kg_k": 900.0,
+      "mu": 0.2,
+      "pressure_pa": 10.0e6,
+      "sliding_distance_m": 3.75e-3,
+      "sliding_time_s": 3.75e-3,
+      "sliding_speed_m_s": 1.0,
+      "t_initial_k": 300.0
+    },
+    "reference": {
+      "mapdl_plane13_dt1_k": 1.2346,
+      "mapdl_plane13_dt2_k": 0.3086,
+      "mapdl_plane223_dt1_k": 1.2349,
+      "analytic_dt1_k": 1.234567901234568,
+      "analytic_dt2_k": 0.308641975308642
+    }
+  },
+  "brake_disc": {
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.258)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.brake_disc/models.heat.brake_disc.pdf",
+    "gallery_url": "https://www.comsol.com/model/heat-generation-in-a-disc-brake-102",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 28970,
+      "internal_dofs": 20154,
+      "simulated_time_s": 10.0,
+      "wall_time_s": 54.32,
+      "solver_step_time_s": 53.0,
+      "memory_gb": 15.92
+    },
+    "model": {
+      "vehicle_mass_kg": 1800.0,
+      "v_initial_m_s": 25.0,
+      "decel_m_s2": -10.0,
+      "wheel_radius_m": 0.25,
+      "t_brake_start_s": 2.0,
+      "t_brake_end_s": 4.0,
+      "t_end_s": 10.0,
+      "n_pads": 8,
+      "mu": 0.3,
+      "t_air_k": 300.0,
+      "disc_radius_m": 0.14,
+      "disc_half_thickness_m": 0.013,
+      "pad_r_inner_m": 0.09,
+      "pad_r_outer_m": 0.135,
+      "pad_area_m2": 0.003544,
+      "pad_thickness_m": 0.0065,
+      "disc_k_w_m_k": 82.0,
+      "disc_rho_kg_m3": 7870.0,
+      "disc_cp_j_kg_k": 449.0,
+      "disc_emissivity": 0.28,
+      "pad_k_w_m_k": 8.7,
+      "pad_rho_kg_m3": 2000.0,
+      "pad_cp_j_kg_k": 935.0,
+      "pad_emissivity": 0.8
+    },
+    "reference": {
+      "hotspot_max_approx_k": 430.0,
+      "peak_time_after_engage_approx_s": 1.0,
+      "total_braking_energy_per_pad_j": 67500.0
+    }
+  }
+}

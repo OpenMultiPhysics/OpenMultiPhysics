@@ -1,0 +1,61 @@
+{
+  "case": "topology_and_uncertainty",
+  "date_read": "2026-12-17",
+  "wb_mech_104": {
+    "benchmark": "2D plane-stress cantilever topology optimization for minimum compliance at 50% volume fraction (Ochoa et al. 2016, Case 7.1 CLC)",
+    "solver": "Ansys Mechanical / Topology Optimizer",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/wbvt_VM-WB-MECH-104.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "length_m": 2.0,
+      "height_m": 1.0,
+      "thickness_m": 0.01,
+      "young_pa": 2.11e11,
+      "poisson": 0.29,
+      "density_kg_m3": 7874.0,
+      "load_n": 86000.0,
+      "load_segment_m": 0.1,
+      "vol_frac": 0.50,
+      "min_member_size_m": 0.05
+    },
+    "reference": {
+      "ansys_strain_energy_j": 114.7,
+      "target_strain_energy_j": 114.7,
+      "ansys_volume_m3": 0.01012,
+      "target_volume_m3": 0.01,
+      "ansys_volume_pct": 50.581,
+      "compliance_convention": "Ansys Mechanical compliance equals total strain energy U = 0.5 * F^T * u [J]"
+    }
+  },
+  "ishigami_uq": {
+    "benchmark": "Global sensitivity (Sobol indices) and uncertainty propagation of the Ishigami function f(x) = sin(x1) + 7*sin^2(x2) + 0.1*x3^4*sin(x1), x_i ~ U(-pi, pi)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.uq.ishigami_function_uncertainty_quantification/models.uq.ishigami_function_uncertainty_quantification.pdf",
+    "gallery_url": "https://www.comsol.com/model/uncertainty-quantification-of-the-ishigami-function-103131",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 4 cores, 32.46 GB RAM",
+      "uq_wall_time_s": 1.154,
+      "direct_mc_wall_time_s": 0.745,
+      "direct_mc_memory_gb": 1.93
+    },
+    "model": {
+      "a": 7.0,
+      "b": 0.1
+    },
+    "reference": {
+      "comsol_pce_mean": 3.51994,
+      "comsol_pce_std": 3.60217,
+      "comsol_sobol_first": [0.302316, 0.443183, 8.89631e-5],
+      "comsol_sobol_total": [0.556693, 0.443321, 0.254421],
+      "analytic_mean": 3.5,
+      "analytic_variance": 13.8445879385,
+      "analytic_std": 3.7208316192,
+      "analytic_sobol_first": [0.313905, 0.442411, 0.0],
+      "analytic_sobol_total": [0.557589, 0.442411, 0.243684]
+    }
+  }
+}

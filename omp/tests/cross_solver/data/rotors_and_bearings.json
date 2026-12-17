@@ -1,0 +1,63 @@
+{
+  "case": "rotors_and_bearings",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM199/VM254/VM261/VM301: none published. COMSOL rotor.dual_rotors (6.4): 312 s; rotor.coupled_rotors (6.4): 68.9 s; rotor.dynamic_coefficients_finite_perturbation (6.4): 23.1 s (informational only; never asserted on).",
+  "vm199_oil_film_bearing": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM199.html",
+    "reference": "Friswell, Penny, Garvey & Lees (2010), Dynamics of Rotating Machines, p. 181",
+    "parameters": { "R_m": 0.05, "L_m": 0.03, "c_m": 1.0e-4, "mu_pa_s": 0.1, "rpm": 1500.0, "load_n": 525.0 },
+    "target_short_bearing": {
+      "eccentricity": 0.266,
+      "k_xx_mn_m": 12.810, "k_yy_mn_m": 8.815, "k_xy_mn_m": 16.390, "k_yx_mn_m": -25.060,
+      "c_xx_kns_m": 232.900, "c_yy_kns_m": 294.900, "c_xy_kns_m": -81.920, "c_yx_kns_m": -81.920
+    },
+    "mapdl_2d": {
+      "eccentricity": 0.275,
+      "k_xx_mn_m": 12.567, "k_yy_mn_m": 8.712, "k_xy_mn_m": 15.818, "k_yx_mn_m": -24.433,
+      "c_xx_kns_m": 225.410, "c_yy_kns_m": 287.068, "c_xy_kns_m": -80.406, "c_yx_kns_m": -80.461
+    },
+    "mapdl_3d": {
+      "k_xx_mn_m": 12.139, "k_yy_mn_m": 8.017, "k_xy_mn_m": 15.910, "k_yx_mn_m": -24.210,
+      "c_xx_kns_m": 224.511, "c_yy_kns_m": 285.459, "c_xy_kns_m": -76.167, "c_yx_kns_m": -84.654
+    }
+  },
+  "comsol_dynamic_coefficients_finite_perturbation": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rotor.dynamic_coefficients_finite_perturbation/models.rotor.dynamic_coefficients_finite_perturbation.pdf",
+    "parameters": { "R_m": 0.10, "W_m": 0.20, "c_m": 1.0e-4, "mu_pa_s": 0.075, "omega_rad_s": 1000.0, "loads_n": [1000.0, 10000.0, 100000.0] }
+  },
+  "vm261_shaft_on_isotropic_bearings": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM261.html",
+    "parameters": { "L_m": 1.27, "D_m": 0.1016, "E_pa": 210.0e9, "rho": 7800.0, "K_bearing_n_m": 17.5e6 },
+    "target_critical_rpm": [4950.0, 10500.0],
+    "mapdl_critical_rpm": [5107.35, 10693.69],
+    "note": "Stationary (0 rpm) bending frequencies of the uniform shaft on isotropic bearings match the critical speeds within ~2%; gyroscopic whirl splitting and internal-damping logarithmic decrement require a complex gyroscopic modal eigensolver (not yet implemented)."
+  },
+  "archived_gyroscopic_whirl_gaps": {
+    "status": "archived_gap: StudyKind::Modal solves symmetric (K, M) real eigenproblems without skew-symmetric gyroscopic matrix G(Omega), rotating internal damping, or spin-stiffened Campbell diagrams",
+    "vm254_100krpm_whirl": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM254.html",
+      "mapdl_bw_fw_rpm": [10808.6, 19610.7, 39186.3, 47690.9],
+      "target_bw_fw_rpm": [10747.0, 19665.0, 39077.0, 47549.0]
+    },
+    "vm301_spinning_disc": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM301.html",
+      "mapdl_vcrit_rpm": [2631.3, 2672.7],
+      "target_vcrit_rpm": 2650.0
+    },
+    "comsol_dual_rotors": {
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rotor.dual_rotors/models.rotor.dual_rotors.pdf",
+      "comsol_critical_rad_s": [658.0, 866.0],
+      "target_critical_rad_s": [660.0, 863.0]
+    },
+    "comsol_coupled_rotors": {
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rotor.coupled_rotors/models.rotor.coupled_rotors.pdf",
+      "comsol_critical_rpm": [7488.0, 8519.0],
+      "target_critical_rpm": [7489.0, 8521.0]
+    },
+    "comsol_campbell_plot_comparison": {
+      "source": "https://www.comsol.com/model/comparison-of-campbell-diagrams-using-different-rotor-interfaces-102611",
+      "comsol_0rpm_modes_hz": [115.0, 155.0, 200.0, 390.0, 910.0]
+    }
+  }
+}

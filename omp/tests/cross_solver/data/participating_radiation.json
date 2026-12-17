@@ -1,0 +1,58 @@
+{
+  "case": "participating_radiation",
+  "solvers": ["COMSOL Multiphysics 6.4 (DOM)", "Gupta, Wall & Truelove (1983) Monte Carlo"],
+  "date_read": "2026-12-17",
+  "unit_note": "Total side-wall radiative heat transfer is in MW (COMSOL gallery tables label the column kW, whereas the physical scale for R = 2 m, T = 1200..1800 K is MW). Pure-scattering (albedo = 1.0) is omitted because end-cap emission bounds total side-wall flux below ~5.1 MW.",
+  "cases": {
+    "long_furnace_benchmark_1": {
+      "solver": "COMSOL Multiphysics (DOM LSE S2) / Gupta, Wall & Truelove (1983) Monte Carlo",
+      "version": "6.4",
+      "source": "https://www.comsol.com/model/119381",
+      "reference": "Gupta, R. P., Wall, T. F. & Truelove, J. S. (1983), Int. J. Heat Mass Transfer 26(11), 1649-1660",
+      "geometry_m": { "radius": 2.0, "height": 12.0 },
+      "temperatures_k": {
+        "wall": 800.0,
+        "inlet_z0": 1500.0,
+        "outlet_z12": 1200.0,
+        "zones_bottom_mid_top_inner_outer": [
+          [1800.0, 1600.0],
+          [1700.0, 1500.0],
+          [1500.0, 1400.0]
+        ]
+      },
+      "extinction_beta_1_m": [0.25, 0.5, 0.75, 1.0, 1.25],
+      "monte_carlo_side_wall_mw": [
+        { "albedo": 0.0, "q_mw": [28.658, 37.280, 40.288, 41.691, 41.992] },
+        { "albedo": 0.2, "q_mw": [25.579, 33.699, 37.608, 39.011, 39.513] },
+        { "albedo": 0.5, "q_mw": [19.356, 27.076, 31.186, 32.891, 33.892] },
+        { "albedo": 0.8, "q_mw": [11.128, 15.740, 19.248, 21.655, 23.660] }
+      ],
+      "performance": "COMSOL 6.4.0.120: Intel 13th/14th-gen Core (12 cores), 1,872 DOFs (S2, 4 directions), 1 s, 3.56 GB RAM"
+    },
+    "short_furnace_benchmark_2": {
+      "solver": "COMSOL Multiphysics (DOM LSH S10) / Gupta, Wall & Truelove (1983) Monte Carlo",
+      "version": "6.4",
+      "source": "https://www.comsol.com/model/119391",
+      "reference": "Gupta, R. P., Wall, T. F. & Truelove, J. S. (1983), Int. J. Heat Mass Transfer 26(11), 1649-1660",
+      "geometry_m": { "radius": 2.0, "height": 2.0 },
+      "temperatures_k": {
+        "wall": 800.0,
+        "inlet_z0": 1500.0,
+        "outlet_z2": 1200.0,
+        "zones_bottom_top_inner_outer": [
+          [1800.0, 1500.0],
+          [1500.0, 1200.0]
+        ]
+      },
+      "extinction_beta_1_m": [0.1, 0.25, 0.5, 0.75, 1.25],
+      "monte_carlo_side_wall_mw": [
+        { "albedo": 0.0, "q_mw": [3.3954, 3.9934, 4.5116, 4.6711, 4.6711] },
+        { "albedo": 0.2, "q_mw": [3.2474, 3.8355, 4.3239, 4.5132, 4.5730] },
+        { "albedo": 0.5, "q_mw": [3.0604, 3.4990, 3.8677, 4.0671, 4.1468] },
+        { "albedo": 0.8, "q_mw": [2.9133, 3.0529, 3.1525, 3.2422, 3.3518] },
+        { "albedo": 0.9, "q_mw": [2.9140, 2.9040, 2.9140, 2.9040, 2.9140] }
+      ],
+      "performance": "COMSOL 6.4.0.120: Intel 13th/14th-gen Core (12 cores), 18,720 DOFs (S10, 60 directions), 13 s, 3.68 GB RAM"
+    }
+  }
+}

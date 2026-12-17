@@ -2,12 +2,36 @@
 //! transducer model: small-signal Thiele-Small resonance & impedance peak, nonlinear Bl(x) THD &
 //! two-tone IMD, baffled circular piston J1(ka sin theta) directivity, LRA active braking, and
 //! psychoacoustic / binaural WAV rendering.
+//!
+//! Independent references:
+//! - L. E. Kinsler, A. R. Frey, A. B. Coppens & J. V. Sanders, *Fundamentals of Acoustics*, 4th ed.,
+//!   Wiley, 2000, Ch. 7 §7.4 (baffled circular piston directivity D(theta) = |2 J_1(ka sin theta)/(ka sin theta)|,
+//!   first sidelobe peak -17.57 dB at ka sin theta = 5.1356, -6 dB angle at ka sin theta = 2.212,
+//!   and exact half-space directivity factor Q_hemi = (ka)^2 / [2 (1 - J_1(2 ka)/(ka))]).
 
 use omp::acoustics1d::transducer::{
     KlippelTransducer, analyze_transducer_psychoacoustics, baffled_piston_directivity, compute_thd,
     compute_two_tone_imd, haptic_burst_metrics, simulate_transducer,
 };
 use std::f64::consts::PI;
+
+/// Independent Bessel function J_1(x) evaluated from its convergent Maclaurin series
+/// (Abramowitz & Stegun 9.1.10): J_1(x) = sum_{m>=0} (-1)^m (x/2)^(2m+1) / (m! (m+1)!).
+fn bessel_j1_series(x: f64) -> f64 {
+    let hx = 0.5 * x;
+    let hx2 = hx * hx;
+    let mut sum = 0.0;
+    let mut term = hx;
+    for m in 0..45 {
+        sum += term;
+        let mf = (m + 1) as f64;
+        term *= -hx2 / (mf * (mf + 1.0));
+        if term.abs() < 1e-16 * sum.abs().max(1.0) {
+            break;
+        }
+    }
+    sum
+}
 
 #[test]
 fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
@@ -73,8 +97,10 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
         imd.imd_total_percent
     );
 
-    // 4. Baffled circular piston directivity D(theta) = 2 J1(ka sin theta) / (ka sin theta)
-    // First Bessel zero j_{1,1} = 3.83170597: choose ka = 3.83170597 / sin(30 deg) = 7.663412
+    // 4. Baffled circular piston directivity D(theta) = |2 J_1(ka sin theta) / (ka sin theta)|
+    //    Validated independently against Bessel series J_1(x) across all 91 polar angles and
+    //    Kinsler, Frey, Coppens & Sanders (Fundamentals of Acoustics, 4th ed., Ch. 7 sec. 7.4):
+    //    First Bessel zero j_{1,1} = 3.83170597: choose ka = 3.83170597 / sin(30 deg) = 7.663412.
     let a = 0.065;
     let c = 343.0;
     let ka_target = 3.831_705_97 / (30.0_f64.to_radians().sin());
@@ -83,6 +109,40 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     let dir_lo = baffled_piston_directivity(a, 200.0, c, 91);
     assert!((dir_hi.magnitude[0] - 1.0).abs() < 1e-12, "on-axis D(0) must be 1.0");
     assert!(dir_hi.magnitude[30] < 1e-5, "first Bessel null at 30 deg must vanish, got {}", dir_hi.magnitude[30]);
+
+    // Pointwise agreement against independent Maclaurin Bessel J_1 series across 0..=90 deg
+    for (&deg, &mag) in dir_hi.angles_deg.iter().zip(&dir_hi.magnitude) {
+        let x = ka_target * deg.to_radians().sin();
+        let exact = if x.abs() < 1e-10 { 1.0 } else { (2.0 * bessel_j1_series(x) / x).abs() };
+        assert!(
+            (mag - exact).abs() < 1e-9,
+            "piston directivity at {deg} deg: got {mag:.12} vs independent Bessel series {exact:.12}"
+        );
+    }
+
+    // Kinsler et al. Ch. 7 landmarks at ka = 7.663412:
+    //  - First sidelobe peak at x = j_{2,1} = 5.135622 (theta = 42.08 deg): |D| = 0.13228 (-17.57 dB)
+    //  - -6 dB beamwidth: 2*arcsin(2.212 / ka) = 33.55 deg (1 deg angular grid gives <= 0.3 deg interp error)
+    //  - Half-space directivity factor closed form: Q_hemi = (ka)^2 / [2 * (1 - J_1(2*ka)/ka)] = 30.092
+    let sidelobe_max = dir_hi.magnitude[31..=65].iter().copied().fold(0.0_f64, f64::max);
+    let sidelobe_db = 20.0 * sidelobe_max.log10();
+    assert!(
+        (sidelobe_db - (-17.57)).abs() < 0.15,
+        "first sidelobe level {sidelobe_db:.2} dB vs Kinsler exact -17.57 dB"
+    );
+    let bw6_exact_deg = 2.0 * (2.212 / ka_target).asin().to_degrees();
+    assert!(
+        (dir_hi.beamwidth_6db_deg - bw6_exact_deg).abs() < 0.5,
+        "-6 dB beamwidth {:.2} deg vs Kinsler exact {bw6_exact_deg:.2} deg",
+        dir_hi.beamwidth_6db_deg
+    );
+    let q_hemi_exact = 0.5 * ka_target * ka_target / (1.0 - bessel_j1_series(2.0 * ka_target) / ka_target);
+    assert!(
+        (dir_hi.directivity_factor_q - q_hemi_exact).abs() / q_hemi_exact < 5e-3,
+        "half-space directivity factor Q = {:.4} vs exact {:.4}",
+        dir_hi.directivity_factor_q,
+        q_hemi_exact
+    );
     assert!(
         dir_hi.beamwidth_6db_deg < dir_lo.beamwidth_6db_deg
             && dir_hi.directivity_index_db > dir_lo.directivity_index_db,

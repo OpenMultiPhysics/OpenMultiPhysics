@@ -1,4 +1,7 @@
-//! all demos are valid: no errors, and no warnings other than the known, intended ones.
+//! Every registered example builds cleanly with a valid title, description and non-empty component
+//! list, passes `omp::subassembly::validate` (which validates both flat models and flattened
+//! hierarchical subassemblies) with zero errors and no unexpected warnings, and keeps the expected
+//! case-table counts on the thermal-management flagship examples.
 
 use crate::common::*;
 
@@ -115,15 +118,53 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("th_fvm_channel_wall_thermal_import_cases", "a heated node has no thermal mass and no heat path"),
     // uniaxial thermo-elastic bars (nu = 0, pure axial expansion / compression, zero bending): 2 x 2 Hexa 8 cross-section has no bending to lock
     ("th_fe_thermoelastic_bars_network_heated", "shear (parasitic bending) locking"),
+    // laminated composite shell strip reports section-equivalent stress in 3D view; ply-by-ply failure is evaluated via post_structural clt_laminate
+    ("fea_laminate_strip", "homogeneous section-equivalent stress"),
+];
+
+/// Thermal-management flagship examples with fixed case-table counts (`cases.len().max(1)`).
+const FLAGSHIP_CASE_COUNTS: &[(&str, usize)] = &[
+    ("ev_battery_pack_runaway_propagation", 2),
+    ("ev_battery_pole_impact_crush", 2),
+    ("ev_multiloop_thermal_wltp", 1),
+    ("r290_monobloc_heat_pump_scop", 4),
+    ("industrial_steam_hp_pcm_tes", 1),
+    ("ai_datacenter_liquid_cooling_pod", 1),
 ];
 
 #[test]
 fn all_demos_are_valid() {
+    let all = demos();
+    let skip_sensor_err = omp::chrono::sensor_available() == 0;
     let mut problems: Vec<String> = vec![];
-    for d in demos() {
+    for d in &all {
         let p = (d.build)();
-        let issues = omp::validate::validate(&p);
-        let errs: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&p)).collect();
+        if p.name.is_empty() || p.name.ends_with('.') {
+            problems.push(format!("{}: invalid demo title '{}'", d.id, p.name));
+        }
+        if p.components.is_empty() {
+            problems.push(format!("{}: empty component list", d.id));
+        }
+        if p.description.trim().len() < 30 {
+            problems.push(format!(
+                "{}: model description too short ({} chars, need >= 30)",
+                d.id,
+                p.description.trim().len()
+            ));
+        }
+        if let Some(&(_, expected_cases)) = FLAGSHIP_CASE_COUNTS.iter().find(|(id, _)| *id == d.id) {
+            let n_cases = p.cases.cases.len().max(1);
+            if n_cases != expected_cases {
+                problems.push(format!("{}: expected {expected_cases} case(s), got {n_cases}", d.id));
+            }
+        }
+        let issues = omp::subassembly::validate(&p);
+        let errs: Vec<String> = issues
+            .iter()
+            .filter(|i| i.error)
+            .map(|i| i.text(&p))
+            .filter(|m| !(skip_sensor_err && m.contains("Chrono::Sensor")))
+            .collect();
         if !errs.is_empty() {
             problems.push(format!("{}: errors {:?}", d.id, errs));
         }
@@ -135,11 +176,17 @@ fn all_demos_are_valid() {
                 !t.contains("no compute device found")
                     && !t.contains("omp-lbm CFD helper")
                     && !t.contains("multithreaded direct solver")
+                    && !(t.contains("disconnected physics groups") && crate::demo_coupling_guard::is_allowlisted(d.id))
             })
             .filter(|t| !EXPECTED_WARNINGS.iter().any(|(id, part)| *id == d.id && t.contains(part)))
             .collect();
         if !unexpected.is_empty() {
             problems.push(format!("{}: unexpected model-check warnings {:?}", d.id, unexpected));
+        }
+    }
+    for &(id, _) in FLAGSHIP_CASE_COUNTS {
+        if !all.iter().any(|d| d.id == id) {
+            problems.push(format!("{id}: flagship demo listed in FLAGSHIP_CASE_COUNTS is not registered"));
         }
     }
     assert!(

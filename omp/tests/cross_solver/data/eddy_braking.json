@@ -1,0 +1,60 @@
+{
+  "case": "eddy_braking",
+  "benchmark": "Motional eddy-current braking of a falling NdFeB magnet in a copper tube (COMSOL acdc.falling_magnet, LS-DYNA EMAG-005) and AC axisymmetric induction repulsion (TEAM 28 / LS-DYNA EMAG-004)",
+  "date_read": "2026-12-17",
+  "falling_magnet": {
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.falling_magnet/models.acdc.falling_magnet.pdf",
+    "gallery_url": "https://www.comsol.com/model/magnet-falling-through-copper-tube-13875",
+    "lsdyna_source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/lsdyna_vm/Hlp_V_VM_L_EMAG005.html",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Alder Lake, inferred from CPUID), 1 socket, 6 cores, 32.46 GB RAM",
+      "unknowns": 2782,
+      "wall_time_s": 1.37,
+      "memory_gb": 3.09,
+      "lsdyna_performance": "none published"
+    },
+    "model": {
+      "magnet_radius_m": 0.005,
+      "magnet_height_m": 0.010,
+      "magnet_rho_kg_m3": 7400.0,
+      "magnet_br_t": 1.41,
+      "magnet_mu_rec": 1.05,
+      "tube_r_inner_m": 0.006,
+      "tube_r_outer_m": 0.008,
+      "tube_sigma_s_m": 5.998e7,
+      "solver_gap_note": "OMP mag_domain_axi solves static, harmonic, and fixed-mesh transient MQS without a motional v_z x B advection term or axisymmetric sliding band; terminal velocity is evaluated from the low-Rm axisymmetric FE radial flux integral c_eddy = int sigma B_r^2 dV."
+    },
+    "reference": {
+      "comsol_terminal_velocity_cm_s": 2.6
+    }
+  },
+  "team28_levitation": {
+    "solver": "Ansys LS-DYNA",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/lsdyna_vm/Hlp_V_VM_L_EMAG004.html",
+    "performance": "none published",
+    "model": {
+      "frequency_hz": 50.0,
+      "plate_radius_m": 0.065,
+      "plate_thickness_m": 0.003,
+      "plate_sigma_s_m": 3.45e7,
+      "plate_rho_kg_m3": 2700.0,
+      "inner_coil_r_in_m": 0.015,
+      "inner_coil_r_out_m": 0.028,
+      "outer_coil_r_in_m": 0.041,
+      "outer_coil_r_out_m": 0.0465,
+      "coil_height_m": 0.041,
+      "coil_turns_inner": 960.0,
+      "coil_turns_outer": 576.0,
+      "coil_current_peak_a": 20.0,
+      "coil_current_rms_a": 20.0,
+      "current_convention_note": "TEAM 28 specifies 20 A peak sinusoidal current (I_rms = 14.142 A); legacy key coil_current_rms_a retains the 20 A peak amplitude for deserialization compatibility."
+    },
+    "reference": {
+      "measured_levitation_height_mm": 11.4,
+      "plate_weight_n": 1.055
+    }
+  }
+}

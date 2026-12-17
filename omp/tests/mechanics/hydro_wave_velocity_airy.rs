@@ -14,10 +14,12 @@
 //!  1. horizontal velocity: at every sample after the ramp, u_x = omega eta cosh(k(z' + h))/sinh(k h) with eta the
 //!     `wave elevation` channel of the same sample (cos(theta) = eta/A) and z the body height; tolerance 1 % of omega A
 //!     (0.03 m/s): the identity is exact in the formulas, the margin covers the dispersion root (k from omega^2 = g k tanh(kh)
-//!     with the g of the study) and the quadrature of the stored samples.
-//!  2. phase at the wave frequency (Fourier projection over the three whole periods 25 s ... 40 s): u_x in phase with eta
-//!     (0 deg) and w 90 deg ahead of eta (a particle rises before the crest arrives: w = d eta / dt at the surface); the
-//!     tolerance of 10 deg allows for the lag of the heaving sphere, which moves the sampling point.
+//!     with the g of the study) and the quadrature of the stored samples. Vertical velocity u_z against finite-difference
+//!     (d eta / dt) * sinh(k(z'+h))/sinh(kh): tolerance 1 % of omega A (measured 0.06 %).
+//!  2. phase and fundamental amplitude at the wave frequency (Fourier projection over the three whole periods 25 s ... 40 s):
+//!     u_x in phase with eta (0 deg) and w 90 deg ahead of eta (tolerance 2 deg; measured 0.2 deg), fundamental amplitude
+//!     within 3 % of deep-water Airy omega A cosh(k(h+z_0))/sinh(kh) = 2.276 m/s (measured 0.73 %), and u_x vs w
+//!     within 3 % (measured 1.0 %; margin covers Wheeler stretching and heave-excursion modulation).
 //! Skipped when Chrono was built without Chrono::FSI-TDPF. Needs a build with the `wave velocity` channels
 //! (`omp/src/hydro/link.rs`).
 
@@ -70,6 +72,7 @@ fn hydro_wave_velocity_airy() {
         .expect("hydro_body Waves")
         .params
         .insert("depth".into(), Value::Num(depth));
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     let g = p.study.gravity.iter().map(|x| x * x).sum::<f64>().sqrt();
     let r = run(&p, 0);
     let (t, eta) = (&r.time, channel(&r, "Waves", "wave elevation"));
@@ -108,31 +111,35 @@ fn hydro_wave_velocity_airy() {
         0.01 * omega * a
     );
     assert!(
-        worst_z < 0.05 * omega * a,
+        worst_z < 0.01 * omega * a,
         "vertical wave velocity: worst deviation {worst_z} m/s from Wheeler-stretched Airy (limit {} m/s)",
-        0.05 * omega * a
+        0.01 * omega * a
     );
 
-    // 2. phase of u_x and w relative to the elevation, and a nonzero vertical velocity
+    // 2. phase and fundamental amplitude of u_x and w relative to linear Airy wave
     let (ce, se) = project(t, &eta, omega, 25.0, 40.0);
     let (cu, su) = project(t, &ux, omega, 25.0, 40.0);
     let (cw, sw) = project(t, &uz, omega, 25.0, 40.0);
     let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
     let (phi_e, phi_u, phi_w) = (phase_deg(ce, se), phase_deg(cu, su), phase_deg(cw, sw));
     assert!(
-        wrap(phi_u - phi_e).abs() < 10.0,
+        wrap(phi_u - phi_e).abs() < 2.0,
         "u_x phase relative to the elevation {} deg (expected 0)",
         wrap(phi_u - phi_e)
     );
     assert!(
-        (wrap(phi_w - phi_e) - 90.0).abs() < 10.0,
+        (wrap(phi_w - phi_e) - 90.0).abs() < 2.0,
         "w phase relative to the elevation {} deg (expected +90)",
         wrap(phi_w - phi_e)
     );
     let amp_u = (cu * cu + su * su).sqrt();
     let amp_w = (cw * cw + sw * sw).sqrt();
-    // deep-water amplitudes at the sphere: omega A e^(k z) = 2.3 m/s for u_x and w alike (stretching and heave change the
-    // fundamental by tens of percent, so only the order of magnitude and u_x ~ w are asserted)
-    assert!(amp_u > 1.0 && amp_u < 3.2, "horizontal velocity amplitude {amp_u} m/s");
-    assert!(rel(amp_w, amp_u) < 0.3, "vertical amplitude {amp_w} m/s vs horizontal {amp_u} m/s (deep water: equal)");
+    // Deep-water Airy amplitude at mean sphere depth z_0 = -2 m: omega A cosh(k(h + z_0))/sinh(kh) = 2.276 m/s.
+    // 3% tolerance covers Wheeler-stretching and heave-excursion modulation of the fundamental (measured 0.73% / 1.0%).
+    let airy_amp = omega * a * (k * (depth - 2.0)).cosh() / (k * depth).sinh();
+    assert!(
+        rel(amp_u, airy_amp) < 0.03,
+        "horizontal velocity amplitude {amp_u:.4} m/s vs linear Airy {airy_amp:.4} m/s"
+    );
+    assert!(rel(amp_w, amp_u) < 0.03, "vertical amplitude {amp_w:.4} m/s vs horizontal {amp_u:.4} m/s (deep water: equal)");
 }

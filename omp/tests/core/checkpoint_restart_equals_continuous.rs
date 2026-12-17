@@ -74,6 +74,7 @@ fn combo() -> Project {
     p.connect((blk, "node"), (wall, "a"));
     p.connect((wall, "b"), (amb, "node"));
     p.connect((rot, "shaft"), (drag, "A"));
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     p.study.t_end = 8.0;
     p.study.dt = 0.005;
     p.study.out_dt = 0.05;

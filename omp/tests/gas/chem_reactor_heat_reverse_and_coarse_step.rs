@@ -1,7 +1,6 @@
-//! Reactor Time History ↔ thermal node in both directions and at two step sizes (the existing
-//! `chem_reactor_heat_interface` runs hot gas, cold shell, one step). A closed constant-volume reactor of air (5 bar,
-//! 1 L; the h2o2 mechanism has no reaction between O2 and N2 at these temperatures, so the composition is frozen)
-//! exchanges heat h·A·(T_w − T) with A = 0.05 m², h·A = 5 W/K with a Thermal Mass of C = 2 J/K.
+//! Reactor Time History ↔ thermal node in both directions and at two fixed step sizes. A closed constant-volume
+//! reactor of air (5 bar, 1 L; the h2o2 mechanism has no reaction between O2 and N2 at these temperatures, so the
+//! composition is frozen) exchanges heat h·A·(T_w − T) with A = 0.05 m², h·A = 5 W/K with a Thermal Mass of C = 2 J/K.
 //!
 //! * Hot gas / cold shell (800 K / 300 K) and the mirrored case, cold gas / hot shell (400 K / 1000 K): the isolated
 //!   pair conserves energy, m u(T_g) + C T_w = m u(T_g0) + C T_w0, so at every output the heat the gas gained,
@@ -10,12 +9,15 @@
 //!   the next step, of which the implicit shell leaves under 1 J outstanding).
 //! * The reactor channel 'wall heat flow' (heat into the gas) has the sign of T_w − T_g and the size h·A·(T_w − T_g)
 //!   at the first output (10 %).
-//! * Both settle at the common temperature of the energy balance (1 %, time constant about 0.1 s, 1.5 s run, 0.5 K).
-//! * The coarse step reproduces the fine one to 2 % of the initial temperature difference (first-order coupling lag of the coarse step).
+//! * Both settle at the common temperature of the energy balance (0.3 %, time constant about 0.1 s, 2.0 s run, 0.5 K).
+//! * Recorded species mass and mole fractions agree: Y_O2 = 32 / (32 + 3.76 · 28.014) and X_O2 = 1 / 4.76.
+//! * The coarse step reproduces the fine one to 2 % of the initial temperature difference (first-order coupling lag of
+//!   the coarse step).
 //!
 //! Skipped without Cantera.
 
 use crate::common::*;
+use omp::model::SteppingMode;
 
 const VOL: f64 = 1e-3;
 const P0: f64 = 5.0e5;
@@ -28,6 +30,8 @@ struct Out {
     tw: Vec<f64>,
     q: Vec<f64>,
     rho0: f64,
+    yo2_end: f64,
+    xo2_end: f64,
 }
 
 fn run_case(tg0: f64, tw0: f64, dt: f64) -> Out {
@@ -58,6 +62,7 @@ fn run_case(tg0: f64, tw0: f64, dt: f64) -> Out {
     s.t_end = 2.0;
     s.dt = dt;
     s.out_dt = 0.01;
+    s.substeps.mode = SteppingMode::Fixed;
     let res = run(&b.p, 0);
     Out {
         time: res.time.clone(),
@@ -65,6 +70,8 @@ fn run_case(tg0: f64, tw0: f64, dt: f64) -> Out {
         tw: channel(&res, "Shell", "temperature"),
         q: channel(&res, "Reactor", "wall heat flow"),
         rho0: channel(&res, "Reactor", "rho")[0],
+        yo2_end: *channel(&res, "Reactor", "Y_O2").last().unwrap(),
+        xo2_end: *channel(&res, "Reactor", "X_O2").last().unwrap(),
     }
 }
 
@@ -105,6 +112,10 @@ fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str
         "{label}: final T gas {tgf} K, shell {twf} K vs energy balance {tf} K"
     );
     assert!((tgf - twf).abs() < 0.5, "{label}: not settled: {tgf} / {twf} K");
+    // mass and mole fractions of the recorded species agree
+    let want_y = 32.0 / (32.0 + 3.76 * 28.014);
+    assert!(rel(o.yo2_end, want_y) < 2e-3, "{label}: Y_O2 = {} vs {want_y}", o.yo2_end);
+    assert!(rel(o.xo2_end, 1.0 / 4.76) < 1e-3, "{label}: X_O2 = {} vs {}", o.xo2_end, 1.0 / 4.76);
     o
 }
 

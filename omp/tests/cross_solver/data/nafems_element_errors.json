@@ -1,0 +1,82 @@
+{
+  "case": "nafems_element_errors",
+  "solvers": [
+    "Ansys Mechanical APDL 2026 R1",
+    "COMSOL Multiphysics 6.4",
+    "Altair OptiStruct"
+  ],
+  "date_read": "2026-12-17",
+  "performance": "none published",
+  "benchmarks": {
+    "le1_elliptic_membrane": {
+      "target_sigma_yy_mpa": 92.7,
+      "sources": {
+        "mapdl_vmc2": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VMC2.html",
+        "comsol": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.elliptic_membrane/models.sme.elliptic_membrane.pdf",
+        "optistruct": "https://help.altair.com/hwsolvers/os/topics/solvers/os/verification_problems_os_r.htm"
+      },
+      "mapdl_vmc2": [
+        { "element": "PLANE182_tri",  "n1": 2,  "n2": 3,  "dofs": 56,   "sy_ratio": 0.489, "energy_err_pct": 31.557 },
+        { "element": "PLANE182_tri",  "n1": 5,  "n2": 7,  "dofs": 256,  "sy_ratio": 0.712, "energy_err_pct": 19.057 },
+        { "element": "PLANE182_tri",  "n1": 10, "n2": 12, "dofs": 806,  "sy_ratio": 0.817, "energy_err_pct": 12.022 },
+        { "element": "PLANE182_quad", "n1": 2,  "n2": 3,  "dofs": 56,   "sy_ratio": 0.861, "energy_err_pct": 26.575 },
+        { "element": "PLANE182_quad", "n1": 5,  "n2": 7,  "dofs": 256,  "sy_ratio": 0.987, "energy_err_pct": 14.197 },
+        { "element": "PLANE182_quad", "n1": 10, "n2": 12, "dofs": 806,  "sy_ratio": 1.012, "energy_err_pct": 8.290 },
+        { "element": "PLANE183_tri",  "n1": 2,  "n2": 3,  "dofs": 182,  "sy_ratio": 0.837, "energy_err_pct": 10.657 },
+        { "element": "PLANE183_tri",  "n1": 5,  "n2": 7,  "dofs": 930,  "sy_ratio": 0.942, "energy_err_pct": 2.665 },
+        { "element": "PLANE183_tri",  "n1": 10, "n2": 12, "dofs": 3050, "sy_ratio": 0.973, "energy_err_pct": 1.159 },
+        { "element": "PLANE183_quad", "n1": 2,  "n2": 3,  "dofs": 146,  "sy_ratio": 0.899, "energy_err_pct": 5.764 },
+        { "element": "PLANE183_quad", "n1": 5,  "n2": 7,  "dofs": 720,  "sy_ratio": 0.963, "energy_err_pct": 0.981 },
+        { "element": "PLANE183_quad", "n1": 10, "n2": 12, "dofs": 2330, "sy_ratio": 0.982, "energy_err_pct": 0.270 }
+      ],
+      "comsol": [
+        { "element": "quad_linear",    "mesh": "coarse", "sigma_yy_mpa": 71.0, "rel_err_pct": -23.3 },
+        { "element": "quad_linear",    "mesh": "fine",   "sigma_yy_mpa": 85.5, "rel_err_pct": -7.7 },
+        { "element": "quad_quadratic", "mesh": "coarse", "sigma_yy_mpa": 89.0, "rel_err_pct": -4.0 },
+        { "element": "quad_quadratic", "mesh": "fine",   "sigma_yy_mpa": 92.7, "rel_err_pct": 0.0 },
+        { "element": "quad_cubic",     "mesh": "coarse", "sigma_yy_mpa": 93.7, "rel_err_pct": 1.1 },
+        { "element": "quad_cubic",     "mesh": "fine",   "sigma_yy_mpa": 92.5, "rel_err_pct": -0.2 },
+        { "element": "tri_linear",     "mesh": "coarse", "sigma_yy_mpa": 33.9, "rel_err_pct": -63.4 },
+        { "element": "tri_linear",     "mesh": "fine",   "sigma_yy_mpa": 54.1, "rel_err_pct": -41.6 }
+      ]
+    },
+    "le10_thick_plate": {
+      "target_sigma_yy_mpa": -5.38,
+      "sources": {
+        "comsol": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.thick_plate/models.sme.thick_plate.pdf",
+        "nafems": "https://www.nafems.org/publications/resource_center/p18/"
+      },
+      "comsol_coarse_sigma_yy_mpa": -5.72,
+      "comsol_rel_err_pct": 6.32
+    },
+    "fv32_tapered_membrane": {
+      "source": "https://help.altair.com/hwsolvers/os/topics/solvers/os/verification_problems_os_r.htm",
+      "geometry_m": { "L": 10.0, "W_root": 5.0, "w_tip": 1.0, "t": 0.05 },
+      "material": { "E_pa": 200.0e9, "nu": 0.3, "rho": 8000.0 },
+      "target_modes_hz": [44.623, 130.03, 162.70, 246.05, 379.90, 391.44]
+    },
+    "fv52_solid_square_plate": {
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VMC5.html",
+      "geometry_m": { "a": 10.0, "t": 1.0 },
+      "material": { "E_pa": 200.0e9, "nu": 0.3, "rho": 8000.0 },
+      "mapdl_target_modes_hz": [45.897, 109.44, 109.44, 167.89, 193.59, 206.19, 206.19],
+      "mapdl_solid185_8x8x3_ratios": [0.987, 1.041, 1.041, 1.032, 1.016, 1.016, 1.016],
+      "mapdl_solid187_6x6x1_ratios": [0.970, 0.992, 0.992, 0.988, 1.000, 1.000, 1.000]
+    },
+    "scordelis_lo_roof": {
+      "sources": {
+        "mapdl_vmc3": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VMC3.html",
+        "comsol": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.scordelis_lo_roof/models.sme.scordelis_lo_roof.pdf"
+      },
+      "shallow_shell_analytic_m": -0.3086,
+      "converged_deep_shell_m": -0.3024,
+      "comsol_tri_176_m": -0.303,
+      "comsol_quad_mapped_m": -0.301,
+      "comsol_fine_m": -0.302,
+      "mapdl_vmc3_nu03_target_m": -0.3016,
+      "mapdl_vmc3_shell281_n8_ratio": 1.000,
+      "mapdl_vmc3_shell181_n8_ratio": 1.008,
+      "mapdl_vmc3_shell181_tri_n8_ratio": 0.903
+    }
+  }
+}

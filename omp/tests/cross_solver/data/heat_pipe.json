@@ -1,0 +1,38 @@
+{
+  "case": "heat_pipe",
+  "benchmark": "Copper-water heat pipe vs dry casing conduction (COMSOL chem.heat_pipe)",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.257)",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.chem.heat_pipe/models.chem.heat_pipe.pdf",
+  "gallery_url": "https://www.comsol.com/model/heat-pipe-with-accurate-liquid-and-gas-properties-90311",
+  "date_read": "2026-12-17",
+  "performance": {
+    "hardware": "2 x Intel Xeon (Haswell, inferred from CPUID), 2 sockets, 4 cores, 32.67 GB RAM",
+    "unknowns": 52634,
+    "internal_dofs": 1354,
+    "wall_time_s": 47.494,
+    "solver_step_time_s": 10.0,
+    "memory_gb": 3.25
+  },
+  "model": {
+    "r_outer_m": 0.010,
+    "w_casing_m": 0.001,
+    "w_wick_m": 0.002,
+    "length_m": 0.150,
+    "wick_porosity": 0.5,
+    "wick_permeability_m2": 1.0e-9,
+    "q_in_w": 30.0,
+    "h_conv_w_m2_k": 1200.0,
+    "l_heatsource_m": 0.010,
+    "l_heatsink_m": 0.010,
+    "w_contact_m": 0.0015,
+    "copper_k_w_m_k": 400.0,
+    "copper_rho_kg_m3": 8960.0,
+    "copper_cp_j_kg_k": 385.0,
+    "t_sink_amb_k": 293.15
+  },
+  "reference": {
+    "delta_t_working_fluid_max_k": 2.0,
+    "delta_t_dry_approx_k": 100.0
+  }
+}

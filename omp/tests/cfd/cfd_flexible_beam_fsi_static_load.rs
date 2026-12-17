@@ -9,12 +9,13 @@
 //! frequency (3.52 sqrt(E I / (m L^4)) ~ 45 rad/s) is far above the shedding frequency (~3 rad/s), so it follows the
 //! load quasi-statically and the mean tip deflection is the deflection under the mean load.
 //!   * clamp: the reaction of the support is the opposite of the mean fluid force F ('drag' of the body); the clamped
-//!     node's own share of the load goes straight into the support without passing the element (one half element of 25
-//!     = 2 %), hence 6 %.
+//!     node's own share of the load goes straight into the support without passing the element (one half element of 40
+//!     = 1.25 %), hence 3 % (measured 0.06 %).
 //!   * tip: for the load q(s) of a flat plate normal to the stream, roughly uniform in s (the two edges separate the
 //!     flow symmetrically), delta = F L^3 / (8 E I) with I = span t^3 / 12. A load concentrated at the tip would give
 //!     F L^3 / (3 E I) (2.7 times more) and one at the root nothing, so the value discriminates a lost moment (loads on
-//!     the wrong nodes, torque lost) from a correct transfer; tolerance 20 % for the shape of the distribution.
+//!     the wrong nodes, torque lost) from a correct transfer; tolerance 10 % for the symmetric pressure-profile shape
+//!     deviation from uniform load (measured −3.1 %).
 //!   * linear range: delta / L ~ 1e-3, so the cantilever formula applies.
 //! Skipped without `omp-lbm` or a compute device.
 
@@ -74,7 +75,7 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
             }],
-            0.0016,
+            0.001,
         ),
     );
     b.fix(plate, "end A", 40.0, 300.0);
@@ -98,6 +99,7 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
     p.study.t_end = 6.0;
     p.study.dt = 2.5e-3;
     p.study.out_dt = 0.02;
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     p.study.integrator = Integrator::Hht;
     p.study.solver_qr = false;
     let support = p.components.iter().find(|c| c.kind == "fixed_support").unwrap().name.clone();
@@ -113,15 +115,15 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
     let tip = mean("Plate flow", "max. displacement");
     // plate across the stream: a drag of order C_d q L span with C_d ~ 2 (0.5 * 1.204 * 0.15^2 * 0.04 * 2 ~ 1e-3 N)
     assert!(f_drag > 3e-4 && f_drag < 4e-3, "mean drag {f_drag} N outside the range of a flat plate across the stream");
-    // the clamp carries the fluid load (action = reaction)
-    assert!((f_clamp + f_drag).abs() < 0.06 * f_drag, "clamp reaction {f_clamp} N vs drag {f_drag} N");
-    // cantilever under that load
+    // the clamp carries the fluid load (action = reaction; half-element root share = 1.25%, measured 0.06%)
+    assert!((f_clamp + f_drag).abs() < 0.03 * f_drag, "clamp reaction {f_clamp} N vs drag {f_drag} N");
+    // cantilever under that load (symmetric pressure profile deviates ~3% from uniform load F L^3 / (8 E I))
     let i_sec = span * thick.powi(3) / 12.0;
     let delta_uniform = f_drag * len.powi(3) / (8.0 * e_mod * i_sec);
     let delta_tip_load = f_drag * len.powi(3) / (3.0 * e_mod * i_sec);
     assert!(tip < delta_tip_load, "tip deflection {tip} m exceeds the limit {delta_tip_load} m of a load at the tip");
     assert!(
-        (tip / delta_uniform - 1.0).abs() < 0.20,
+        (tip / delta_uniform - 1.0).abs() < 0.10,
         "tip deflection {tip} m vs F L^3 / (8 E I) = {delta_uniform} m for the measured drag {f_drag} N"
     );
     assert!(tip / len < 5e-3, "outside the linear range: delta / L = {}", tip / len);

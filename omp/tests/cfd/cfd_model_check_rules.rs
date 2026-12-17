@@ -95,9 +95,14 @@ fn free_surface_excludes_temperature_species_and_strong_coupling() {
     );
     expect(
         "VOF with detailed coupling for every object",
-        &domain_p(&[vof.clone(), ("fsi", ch(FSI_MODES[2]))]),
+        &domain_p(&[vof.clone(), ("fsi", ch("Detailed for every object"))]),
         true,
         "cannot be combined with 'Detailed for every object'",
+    );
+    expect_none(
+        "VOF with simplified coupling for every object and FP16S precision",
+        &domain_p(&[vof.clone(), ("fsi", ch("Simplified for every object")), ("precision", ch("FP16S"))]),
+        "cannot be combined",
     );
     expect(
         "VOF with an impossible contact angle",
@@ -289,4 +294,12 @@ fn strong_coupling_refuses_unsupported_features() {
     let ok = demo_id("cfd_cylinder_2d");
     expect_none("cfd_cylinder_2d", &ok, "cannot be combined");
     expect_none("cfd_cylinder_2d", &ok, "does not support");
+    // 3D duct with parabolic inlet / pressure outlet on z-axis validates cleanly
+    let duct_z = domain_p(&[
+        ("dim", ch("3D (D3Q19)")),
+        ("bc_x", ch("No-slip walls")),
+        ("bc_y", ch("No-slip walls")),
+        ("bc_z", ch("Parabolic inlet / pressure outlet")),
+    ]);
+    expect_none("3D duct with parabolic z faces", &duct_z, "cannot be combined");
 }

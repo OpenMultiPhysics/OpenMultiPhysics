@@ -1,0 +1,127 @@
+{
+  "case": "ducts_and_silencers",
+  "date_read": "2026-12-17",
+  "flow_duct": {
+    "benchmark": "Lined aero-engine duct modal attenuation without mean flow (m = 10, omega = 16, Zw = 2 - i; Rienstra & Eversman)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.flow_duct/models.aco.flow_duct.pdf",
+    "gallery_url": "https://www.comsol.com/model/flow-duct-1371",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 6 cores, 32.46 GB RAM",
+      "unknowns": 100500,
+      "acoustic_unknowns": 50254,
+      "wall_time_s": 3.0,
+      "memory_gb": 3.42
+    },
+    "model": {
+      "azimuthal_mode_m": 10,
+      "omega": 16.0,
+      "c0": 1.0,
+      "rho0": 1.0,
+      "zw_re": 2.0,
+      "zw_im": -1.0,
+      "z_inlet": 1.86393,
+      "r_inlet": 0.91705,
+      "notes": "Curved axisymmetric bellmouth geometry with azimuthal mode m=10 port BC is not yet a native omp component; straight-duct azimuthal-mode complex dispersion is checked as a first-order physical bound."
+    },
+    "reference": {
+      "comsol_m0_lined_tl_db": 51.0,
+      "ref_fem_m0_lined_tl_db": 51.6,
+      "comsol_m_neg0_5_lined_tl_db": 28.3,
+      "ref_fem_m_neg0_5_lined_tl_db": 27.2
+    }
+  },
+  "eigenmodes_in_muffler": {
+    "benchmark": "2D transverse propagation cutoff modes of a stadium-shaped muffler chamber (150 mm square + two r = 75 mm semicircles)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.eigenmodes_in_muffler/models.aco.eigenmodes_in_muffler.pdf",
+    "gallery_url": "https://www.comsol.com/model/eigenmodes-in-a-muffler-8547",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 4 cores, 32.46 GB RAM",
+      "unknowns": 697,
+      "wall_time_s": 0.627,
+      "memory_gb": 3.29
+    },
+    "model": {
+      "square_side_m": 0.15,
+      "end_radius_m": 0.075,
+      "sound_speed_m_s": 343.2
+    },
+    "reference": {
+      "comsol_cutoff_freqs_hz": [635.0, 1210.0, 1240.0, 1467.0]
+    }
+  },
+  "helmholtz_resonator": {
+    "benchmark": "Axisymmetric Helmholtz resonator frequency response and lumped-parameter resonance",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.aco.helmholtz_resonator_solvers/models.aco.helmholtz_resonator_solvers.pdf",
+    "gallery_url": "https://www.comsol.com/model/helmholtz-resonator-analyzed-with-different-frequency-domain-solvers-20263",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 6 cores, 32.46 GB RAM",
+      "unknowns": 12409,
+      "wall_time_s": 2.483,
+      "memory_gb": 2.74
+    },
+    "model": {
+      "neck_radius_m": 0.01,
+      "neck_length_m": 0.05,
+      "cavity_radius_m": 0.05,
+      "sound_speed_m_s": 343.0,
+      "density_kg_m3": 1.2,
+      "end_correction_gamma": 0.82
+    },
+    "reference": {
+      "analytic_helmholtz_f0_hz": 175.28,
+      "comsol_fig6_eval_freq_hz": 1123.1
+    }
+  },
+  "wu2016_intake_resonator": {
+    "benchmark": "Side-branch Helmholtz intake resonator transmission-loss peak (Wu et al., SpringerPlus 2016)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "MAPDL (as reported in Wu et al. 2016)",
+    "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC4991986/",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "neck_radius_m": 0.008,
+      "neck_length_m": 0.020,
+      "cavity_volume_m3": 9.065e-5,
+      "end_correction_gamma": 0.6,
+      "sound_speed_m_s": 343.24
+    },
+    "reference": {
+      "mapdl_tl_peak_hz": 516.0
+    }
+  },
+  "mapdl_vm297": {
+    "benchmark": "Acoustic wave propagation with uniform Mach 0.3 mean flow in an expansion-chamber muffler (Tsuji, Tsuchiya & Kagawa 2002)",
+    "solver": "Ansys Mechanical APDL",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM297.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "sound_speed_m_s": 340.0,
+      "density_kg_m3": 1.2,
+      "duct_radius_m": 0.01,
+      "chamber_radius_m": 0.02,
+      "inlet_length_m": 0.03,
+      "chamber_length_m": 0.06,
+      "outlet_length_m": 0.03,
+      "mach": 0.3,
+      "inlet_velocity_m_s": 1.0
+    },
+    "reference": {
+      "ansys_peak_freq_hz": 2950.0,
+      "target_peak_freq_hz": 3000.0,
+      "ansys_p_2000hz_pa": 1032.024,
+      "target_p_2000hz_pa": 1010.0
+    }
+  }
+}

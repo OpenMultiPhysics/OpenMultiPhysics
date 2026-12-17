@@ -1,0 +1,37 @@
+{
+  "case": "bolt_tightening_sequence",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.bolt_pretension_tutorial/models.sme.bolt_pretension_tutorial.pdf",
+  "gallery_url": "https://www.comsol.com/model/modeling-of-pretensioned-bolts-102371",
+  "date_read": "2026-12-17",
+  "performance": "COMSOL 6.4 (Ryzen 9000, 16 cores): 155 s, 9.8 GB, 114,861 DOFs (full 3D contact + gasket + 10-step tightening sequence; informational only, never asserted on).",
+  "geometry_mm": {
+    "bolt_dia": 10.0,
+    "hole_dia": 11.0,
+    "head_dia": 16.0,
+    "bolt_spacing": 55.0,
+    "upper_plate_t": 10.0,
+    "lower_plate_t": 20.0,
+    "gasket_t": 0.5,
+    "plate_len": 205.0,
+    "plate_width": 150.0
+  },
+  "preload_targets_n": {
+    "pass1": 21000.0,
+    "pass2": 30000.0,
+    "snug_inactive": 300.0
+  },
+  "comsol_table3_bolt_forces_n": {
+    "step_1":  [21000.0,   300.0,   300.0,   300.0,   300.0],
+    "step_2":  [21185.0, 21000.0,   500.0,   300.0,   305.0],
+    "step_3":  [21215.0, 21170.0, 21000.0,   545.0,   325.0],
+    "step_4":  [21215.0, 21165.0, 21110.0, 21000.0,   620.0],
+    "step_5":  [21220.0, 21170.0, 21135.0, 21115.0, 21000.0],
+    "step_6":  [30000.0, 21240.0, 21145.0, 21115.0, 21000.0],
+    "step_7":  [30060.0, 30000.0, 21190.0, 21115.0, 21000.0],
+    "step_8":  [30075.0, 30070.0, 30000.0, 21160.0, 21010.0],
+    "step_9":  [30075.0, 30065.0, 30045.0, 30000.0, 21055.0],
+    "step_10": [30075.0, 30070.0, 30055.0, 30045.0, 30000.0]
+  }
+}

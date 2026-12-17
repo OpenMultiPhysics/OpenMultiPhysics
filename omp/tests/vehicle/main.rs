@@ -3,12 +3,16 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod driveline_ratios_and_grade_hold;
+mod every_wheeled_model_settles_to_its_weight;
 mod hmmwv_double_lane_change;
 mod m113_acceleration;
 mod marder_acceleration;
+mod tire_rig_force_curves;
 mod vehicle_aero_drag;
 mod vehicle_assembled_matches_template;
 mod vehicle_chassis_payload_force_balance;
+mod vehicle_external_shaft_drive;
 mod vehicle_extra_channels;
 mod vehicle_probe_keeps_collision_envelope;
 mod vehicle_roll_pitch_on_slope;

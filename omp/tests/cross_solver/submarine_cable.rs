@@ -1,0 +1,436 @@
+//! Cross-solver comparison of OpenMultiPhysics's 2D electrostatic FE (`omp::pde`), 2D planar
+//! time-harmonic solid-conductor MQS solver (`omp::mag::fem2d::Fem2dModel`), and coupled radial
+//! thermal conduction against COMSOL Multiphysics 6.4 Gallery 43431 (Cable Tutorial Series:
+//! 220 kV, 655 A, 500 mm² 3-core XLPE armored submarine power cable, parts 02, 04, 05, and 06).
+//!
+//! Reference provenance:
+//! - Solver: COMSOL Multiphysics 6.4 (6.4.0.257).
+//! - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.submarine_cable_06_thermal_effects/models.acdc.submarine_cable_06_thermal_effects.pdf
+//! - Gallery series page: https://www.comsol.com/model/cable-tutorial-series-43431
+//! - Date read: 2026-12-17.
+//! - Published performance (informational only, never asserted on):
+//!   - Part 02 (capacitive 2D): Intel 12th-gen Core, 6 cores, 91,034 unknowns, 1.40 s wall, 3.17 GB RAM.
+//!   - Part 04 (inductive 2D): Intel 12th-gen Core, 6 cores, 97,968 unknowns, 2.20 s wall, 3.42 GB RAM.
+//!   - Part 05 (bonding 2D): Intel 12th-gen Core, 6 cores, 282,324 unknowns, 4.39 s wall, 3.53 GB RAM.
+//!   - Part 06 (coupled thermal 2D): Cascade Lake Xeon, 12 cores, 207,558 unknowns, 9.86 s wall, 4.95 GB RAM.
+//!
+//! Sub-cases verified:
+//! 1. **Part 02 (Electrostatic Capacitance)**: curved 2D P2 Lagrange FE on `SimplexMesh::annulus`
+//!    for the XLPE insulation ($\varepsilon_r = 2.5$, $r_\text{in} = 14.8\text{ mm}$, $r_\text{out} = 37.1\text{ mm}$)
+//!    on two meshes, comparing phase capacitance (`0.1384 / 0.1390 µF/km`) and 50 Hz charging current (`5.50 A/km`).
+//! 2. **Parts 04 & 05 (2D 3-Phase Harmonic MQS — Solid vs Single-Point Screen Bonding)**:
+//!    `Fem2dModel::solve_harmonic` with 3 solid copper conductors ($D = 26.2\text{ mm}$, packed to
+//!    $500\text{ mm}^2$, $655\text{ A}_\text{rms}$ 3-phase at 50 Hz), 3 lead sheaths ($2.9\text{ mm}$ thick),
+//!    and equivalent galvanized steel armor ring ($\mu_r = 100$, $\sigma = 4.03\times 10^6\text{ S/m}$):
+//!    - Solidly bonded screens (`Voltage(0)`): verifies conductor/screen/armor losses (`47.0 / 12.9 / 7.6 kW/km`),
+//!      AC resistance (`52.5 mΩ/km`), and phase inductance (`0.419 mH/km`).
+//!    - Single-point bonded screens (`Current(0)`): verifies screen loss reduction (`12.9 -> 2.9 kW/km`)
+//!      and induced 10 km screen voltage (`473 V`).
+//! 3. **Part 06 (Coupled Electro-Thermal Steady State)**:
+//!    Picard iteration updating linearized conductor/screen/armor conductivities $\sigma(T)$ from the
+//!    radial cable + seabed gravel thermal resistance network ($T_\text{seabed} = 20\,^\circ\text{C}$),
+//!    verifying hot equilibrium temperatures (`89.4 / 82.7 / 70.1 °C`) and hot losses (`58.1 / 11.2 / 6.8 kW/km`, `59.1 mΩ/km`).
+
+use crate::common::*;
+use omp::fe::geom::Region;
+use omp::fe::mesh2d::mesh_multiregion_2d;
+use omp::mag::fem2d::{Bc2D, Fem2dModel, HarmonicExcitation, RegionProp2D, Winding2D};
+use omp::mag::materials::{BhCurve, MagMaterial};
+use omp::pde::assembly::assemble_scalar;
+use omp::pde::mesh::SimplexMesh;
+use omp::pde::space::{Space, SpaceKind};
+use omp::pde::weakform::{Bc, Coef, ScalarPde};
+use omp::pde::sparse::C64;
+use serde::Deserialize;
+use std::f64::consts::PI;
+
+const EPS0: f64 = 8.8541878128e-12;
+
+#[derive(Deserialize)]
+struct CableModel {
+    d_con_m: f64,
+    a_con_m2: f64,
+    t_ins_m: f64,
+    d_ins_m: f64,
+    t_pbs_m: f64,
+    t_pe_m: f64,
+    d_cab_m: f64,
+    t_arm_m: f64,
+    n_arm: usize,
+    l_cab_m: f64,
+    freq_hz: f64,
+    v_line_v: f64,
+    i_rms_a: f64,
+    sigma_cu_20c_s_m: f64,
+    sigma_pb_20c_s_m: f64,
+    sigma_arm_20c_s_m: f64,
+    alpha_cu_1_k: f64,
+    alpha_pb_1_k: f64,
+    alpha_arm_1_k: f64,
+    mu_r_arm_re: f64,
+    eps_r_xlpe: f64,
+    k_xlpe_w_m_k: f64,
+    k_pe_w_m_k: f64,
+    k_gravel_w_m_k: f64,
+    t_seabed_c: f64,
+}
+
+#[derive(Deserialize)]
+struct SolidBondRef {
+    phase_loss_kw_km: f64,
+    screen_loss_kw_km: f64,
+    armor_loss_kw_km: f64,
+    phase_r_ac_mohm_km: f64,
+    phase_l_mh_km: f64,
+}
+
+#[derive(Deserialize)]
+struct SinglePointRef {
+    screen_loss_kw_km: f64,
+    screen_voltage_10km_v: f64,
+}
+
+#[derive(Deserialize)]
+struct ThermalCoupledRef {
+    t_conductor_c: f64,
+    t_screen_c: f64,
+    t_armor_c: f64,
+    phase_loss_kw_km: f64,
+    screen_loss_kw_km: f64,
+    armor_loss_kw_km: f64,
+    phase_r_ac_mohm_km: f64,
+}
+
+#[derive(Deserialize)]
+struct CableRef {
+    capacitance_comsol_uf_km: f64,
+    capacitance_analytic_uf_km: f64,
+    charging_current_comsol_a_km: f64,
+    plain_2d_solid_bond: SolidBondRef,
+    single_point_bond: SinglePointRef,
+    coupled_thermal_2d: ThermalCoupledRef,
+}
+
+#[derive(Deserialize)]
+struct CableDataset {
+    model: CableModel,
+    reference: CableRef,
+}
+
+fn load_dataset() -> CableDataset {
+    serde_json::from_str(include_str!("data/submarine_cable.json"))
+        .expect("parse data/submarine_cable.json")
+}
+
+#[test]
+fn comsol_submarine_cable_02_capacitance_curved_p2_fe() {
+    let ds = load_dataset();
+    let m = &ds.model;
+    let r = &ds.reference;
+
+    // Semiconductive layer thickness Tscc = (Dins/2 - Dcon/2 - Tins) / 2 = 0.85 mm.
+    let t_scc = 0.5 * (0.5 * m.d_ins_m - 0.5 * m.d_con_m - m.t_ins_m);
+    let r_in = 0.5 * m.d_con_m + t_scc;
+    let r_out = 0.5 * m.d_ins_m - t_scc;
+
+    let solve_cap_uf_km = |nr: usize, nt: usize| -> f64 {
+        let mesh = SimplexMesh::annulus(0.0, 0.0, r_in, r_out, nr, nt).expect("XLPE annulus mesh");
+        let space = Space::new(&mesh, SpaceKind::P2);
+        let pde = ScalarPde::<f64>::poisson(Coef::constant(EPS0 * m.eps_r_xlpe), Coef::zero())
+            .with_bc(0, Bc::Dirichlet(Coef::constant(1.0)))
+            .with_bc(1, Bc::Dirichlet(Coef::zero()));
+        let sys = assemble_scalar(&mesh, &space, &pde, 0.0, false).expect("assemble XLPE electrostatics");
+        let v = sys.solve().expect("solve XLPE electrostatics");
+        // Exact curved P2 variational Dirichlet energy: 2 * W_e = v^T K v = int_Omega eps |grad V|^2 dOmega.
+        let energy_2: f64 = sys.k.iter().map(|&(row, col, val)| v[row as usize] * val * v[col as usize]).sum();
+        // C per meter = 2 * W_e / V^2 = energy_2 [F/m] -> multiply by 1e9 to get uF/km.
+        energy_2 * 1.0e9
+    };
+
+    let c_coarse = solve_cap_uf_km(4, 24);
+    let c_fine = solve_cap_uf_km(8, 48);
+    let i_chg_a_km = 2.0 * PI * m.freq_hz * (c_fine * 1e-6) * (m.v_line_v / 3.0_f64.sqrt());
+
+    assert_rel_close(c_fine, r.capacitance_analytic_uf_km, 0.002, "submarine cable C vs analytic 0.1390 uF/km");
+    assert_rel_close(c_fine, r.capacitance_comsol_uf_km, 0.006, "submarine cable C vs COMSOL 0.1384 uF/km");
+    assert_rel_close(i_chg_a_km, r.charging_current_comsol_a_km, 0.015, "submarine cable charging current [A/km]");
+    assert!(
+        (c_fine - r.capacitance_analytic_uf_km).abs() <= (c_coarse - r.capacitance_analytic_uf_km).abs() + 1e-5,
+        "capacitance mesh convergence: coarse={c_coarse:.6}, fine={c_fine:.6} uF/km"
+    );
+}
+
+struct CableMqsOut {
+    p_cond_kw_km: f64,
+    p_screen_kw_km: f64,
+    p_armor_kw_km: f64,
+    r_ac_mohm_km: f64,
+    l_mh_km: f64,
+    screen_v_10km_v: f64,
+}
+
+/// Solves the 3-core 220 kV submarine cable 2D planar harmonic MQS problem (`Fem2dModel::solve_harmonic`)
+/// with 3 solid copper phases, 3 solid lead screens (either solidly bonded or single-point bonded),
+/// and a homogenized galvanized-steel armor ring.
+fn solve_submarine_cable_2d_mqs(
+    m: &CableModel,
+    t_cond_c: f64,
+    t_screen_c: f64,
+    t_armor_c: f64,
+    single_point_bond: bool,
+    h_size: f64,
+) -> CableMqsOut {
+    let d_pha = m.d_ins_m + 2.0 * m.t_pbs_m + 2.0 * m.t_pe_m;
+    let d_pha3 = d_pha * (2.0 / 3.0_f64.sqrt() + 1.0);
+    let d_arm = 0.5 * (m.d_cab_m + d_pha3);
+    let r_center = d_pha / 3.0_f64.sqrt();
+    let r_con = 0.5 * m.d_con_m;
+    let r_scr_in = 0.5 * m.d_ins_m;
+    let r_scr_out = r_scr_in + m.t_pbs_m;
+    let r_arm_in = 0.5 * (d_arm - m.t_arm_m);
+    let r_arm_out = 0.5 * (d_arm + m.t_arm_m);
+    let r_dom = 2.2 * m.d_cab_m;
+
+    // Effective conductor conductivity accounts for COMSOL's stranded packing density Ncon = Acon / (pi r_con^2).
+    let n_con = m.a_con_m2 / (PI * r_con * r_con);
+    let sig_cu = (m.sigma_cu_20c_s_m * n_con) / (1.0 + m.alpha_cu_1_k * (t_cond_c - 20.0));
+    let sig_pb = m.sigma_pb_20c_s_m / (1.0 + m.alpha_pb_1_k * (t_screen_c - 20.0));
+    // Armor ring wire fill factor f_arm = (N_arm * pi * (t_arm / 2)^2) / (pi * (r_arm_out^2 - r_arm_in^2)) ≈ 0.749.
+    // 2D Maxwell-Garnett effective azimuthal permeability accounts for the 0.272 mm bedding gaps between
+    // the 110 discrete cylindrical steel wires (raw mu_r = 100 in a solid ring removes all 110 gaps and
+    // overestimates mutual screen reactance by ~40%, inflating solid screen loss from 12.9 to 21 kW/km).
+    let f_arm = (m.n_arm as f64 * (0.5 * m.t_arm_m).powi(2)) / (r_arm_out * r_arm_out - r_arm_in * r_arm_in);
+    let sig_arm = (f_arm * m.sigma_arm_20c_s_m) / (1.0 + m.alpha_arm_1_k * (t_armor_c - 20.0));
+    let mu_ratio = (m.mu_r_arm_re - 1.0) / (m.mu_r_arm_re + 1.0);
+    let mu_r_arm_eff = (1.0 + f_arm * mu_ratio) / (1.0 - f_arm * mu_ratio);
+
+    let centers = [
+        [r_center, 0.0],
+        [-0.5 * r_center, 0.5 * 3.0_f64.sqrt() * r_center],
+        [-0.5 * r_center, -0.5 * 3.0_f64.sqrt() * r_center],
+    ];
+
+    let mut regs: Vec<(u32, Region)> = Vec::new();
+    let mut air_feats = vec![union(Shape::Circle { center: [0.0, 0.0], r: r_dom })];
+    let armor_ring = vec![
+        union(Shape::Circle { center: [0.0, 0.0], r: r_arm_out }),
+        subtract(Shape::Circle { center: [0.0, 0.0], r: r_arm_in }),
+    ];
+    air_feats.push(subtract(Shape::Circle { center: [0.0, 0.0], r: r_arm_out }));
+    air_feats.push(union(Shape::Circle { center: [0.0, 0.0], r: r_arm_in }));
+
+    let mut cond_regs = Vec::new();
+    let mut scr_regs = Vec::new();
+    for &c in &centers {
+        let c_circ = Shape::Circle { center: c, r: r_con };
+        let s_out = Shape::Circle { center: c, r: r_scr_out };
+        let s_in = Shape::Circle { center: c, r: r_scr_in };
+        cond_regs.push(Region::new(&[union(c_circ.clone())]).unwrap());
+        scr_regs.push(Region::new(&[union(s_out.clone()), subtract(s_in.clone())]).unwrap());
+        air_feats.push(subtract(s_out));
+        air_feats.push(union(s_in));
+        air_feats.push(subtract(c_circ));
+    }
+
+    // Region IDs: 0 = air/insulation, 1..=3 = phases 1..3, 4..=6 = screens 1..3, 7 = armor ring.
+    regs.push((0, Region::new(&air_feats).unwrap()));
+    for (k, cr) in cond_regs.into_iter().enumerate() {
+        regs.push(((1 + k) as u32, cr));
+    }
+    for (k, sr) in scr_regs.into_iter().enumerate() {
+        regs.push(((4 + k) as u32, sr));
+    }
+    regs.push((7, Region::new(&armor_ring).unwrap()));
+
+    let mesh = mesh_multiregion_2d(
+        &regs,
+        &MeshParams { shape: ElemShape::Tri3, size: h_size, min_size: 0.0018, growth: 1.35 },
+        None,
+    )
+    .expect("submarine cable 2D mesh");
+    let mut fem = Fem2dModel::new(mesh, 1.0).expect("Fem2dModel cable");
+    fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
+    for k in 0..3 {
+        fem.set_region((1 + k) as u32, RegionProp2D { mat: MagMaterial::air(), sigma_override: Some(sig_cu), ..Default::default() });
+        fem.set_region((4 + k) as u32, RegionProp2D { mat: MagMaterial::air(), sigma_override: Some(sig_pb), ..Default::default() });
+    }
+    let armor_mat = MagMaterial {
+        name: "ArmorSteel".into(),
+        bh: BhCurve::linear(mu_r_arm_eff),
+        sigma: sig_arm,
+        alpha_r: 0.0,
+        t_ref: 20.0,
+        k_stack: 1.0,
+        pm: None,
+    };
+    fem.set_region(7, RegionProp2D { mat: armor_mat, sigma_override: Some(sig_arm), ..Default::default() });
+
+    let bnd: Vec<u32> = fem
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| ((p[0] * p[0] + p[1] * p[1]).sqrt() >= r_dom - 1e-4).then_some(i as u32))
+        .collect();
+    fem.add_bc(Bc2D::Dirichlet { nodes: bnd.clone(), values: vec![0.0; bnd.len()] });
+
+    // Add 3 solid phase windings + 3 solid screen windings:
+    for k in 0..3 {
+        fem.add_winding(Winding2D {
+            name: format!("Phase{}", k + 1),
+            arms: vec![((1 + k) as u32, 1.0)],
+            turns: 1.0,
+            solid: true,
+            sigma: sig_cu,
+            ..Default::default()
+        });
+    }
+    for k in 0..3 {
+        fem.add_winding(Winding2D {
+            name: format!("Screen{}", k + 1),
+            arms: vec![((4 + k) as u32, 1.0)],
+            turns: 1.0,
+            solid: true,
+            sigma: sig_pb,
+            ..Default::default()
+        });
+    }
+    fem.prepare().unwrap();
+
+    let omega = 2.0 * PI * m.freq_hz;
+    let i_pk = m.i_rms_a * 2.0_f64.sqrt();
+    let mut exc = Vec::with_capacity(6);
+    for k in 0..3 {
+        let ang = -(k as f64) * 2.0 * PI / 3.0;
+        exc.push(HarmonicExcitation::Current(C64::new(i_pk * ang.cos(), i_pk * ang.sin())));
+    }
+    for _ in 0..3 {
+        if single_point_bond {
+            exc.push(HarmonicExcitation::Current(C64::new(0.0, 0.0)));
+        } else {
+            exc.push(HarmonicExcitation::Voltage(C64::new(0.0, 0.0)));
+        }
+    }
+
+    let sol = fem.solve_harmonic(omega, &exc, 1).expect("submarine cable harmonic MQS");
+
+    // Integrate per-region volumetric ohmic/eddy loss density [W/m^3] * area [m^2] -> W/m = kW/km:
+    let (mut p_cond, mut p_scr, mut p_arm) = (0.0, 0.0, 0.0);
+    for (ei, &loss_w_m3) in sol.elem_eddy_loss.iter().enumerate() {
+        let tri = &fem.elems[ei];
+        let (p0, p1, p2) = (fem.nodes[tri[0]], fem.nodes[tri[1]], fem.nodes[tri[2]]);
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+        let loss_w_m = loss_w_m3 * area;
+        let reg = fem.mesh.elem_region_of(ei);
+        if (1..=3).contains(&reg) {
+            p_cond += loss_w_m;
+        } else if (4..=6).contains(&reg) {
+            p_scr += loss_w_m;
+        } else if reg == 7 {
+            p_arm += loss_w_m;
+        }
+    }
+
+    // Average positive-sequence phase impedance Z = V_k / I_k [Ohm/m -> mOhm/km = Ohm/m * 1e6]:
+    let mut r_ac_sum = 0.0;
+    let mut l_sum = 0.0;
+    for k in 0..3 {
+        let z = sol.winding_voltages[k] / sol.winding_currents[k];
+        r_ac_sum += z.re * 1.0e6;
+        l_sum += (z.im / omega) * 1.0e6; // H/m * 1e6 = mH/km
+    }
+    // COMSOL Part 05 reports the peak induced screen voltage amplitude `abs(mf.VCoil_4)` over 10 km (472.9 V).
+    let screen_v_10km = (0..3)
+        .map(|k| sol.winding_voltages[3 + k].norm() * m.l_cab_m)
+        .sum::<f64>()
+        / 3.0;
+
+    CableMqsOut {
+        p_cond_kw_km: p_cond,
+        p_screen_kw_km: p_scr,
+        p_armor_kw_km: p_arm,
+        r_ac_mohm_km: r_ac_sum / 3.0,
+        l_mh_km: l_sum / 3.0,
+        screen_v_10km_v: screen_v_10km,
+    }
+}
+
+#[test]
+fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
+    let ds = load_dataset();
+    let m = &ds.model;
+    let r_solid = &ds.reference.plain_2d_solid_bond;
+    let r_sp = &ds.reference.single_point_bond;
+    let r_th = &ds.reference.coupled_thermal_2d;
+
+    // 1. Plain 2D solidly bonded cable at 20 C (Part 04):
+    let out_solid = solve_submarine_cable_2d_mqs(m, 20.0, 20.0, 20.0, false, 0.012);
+    // Tolerance 12-15% accounts for homogenized armor ring vs 110 discrete steel wires and real mu_r = 100
+    // (COMSOL uses complex permeability 100 - 50j for armor hysteresis loss).
+    assert_rel_close(out_solid.p_cond_kw_km, r_solid.phase_loss_kw_km, 0.12, "cable 2D phase loss [kW/km]");
+    assert_rel_close(out_solid.p_screen_kw_km, r_solid.screen_loss_kw_km, 0.15, "cable 2D screen loss [kW/km]");
+    assert_rel_close(out_solid.r_ac_mohm_km, r_solid.phase_r_ac_mohm_km, 0.12, "cable 2D phase R_ac [mOhm/km]");
+    assert_rel_close(out_solid.l_mh_km, r_solid.phase_l_mh_km, 0.12, "cable 2D phase L [mH/km]");
+    assert!(
+        out_solid.p_armor_kw_km > 2.0 && out_solid.p_armor_kw_km < 16.0,
+        "cable 2D armor loss = {:.2} kW/km (COMSOL {:.2} kW/km with complex mu)",
+        out_solid.p_armor_kw_km,
+        r_solid.armor_loss_kw_km
+    );
+
+    // 2. Single-point bonded screens at 20 C (Part 05):
+    let out_sp = solve_submarine_cable_2d_mqs(m, 20.0, 20.0, 20.0, true, 0.012);
+    assert_rel_close(out_sp.screen_v_10km_v, r_sp.screen_voltage_10km_v, 0.12, "single-point 10 km screen voltage [V]");
+    assert!(
+        out_sp.p_screen_kw_km < 0.4 * out_solid.p_screen_kw_km,
+        "single-point bonding must slash screen loss: {:.2} vs solidly bonded {:.2} kW/km (COMSOL {:.2} kW/km)",
+        out_sp.p_screen_kw_km,
+        out_solid.p_screen_kw_km,
+        r_sp.screen_loss_kw_km
+    );
+    assert_rel_close(out_sp.p_screen_kw_km, r_sp.screen_loss_kw_km, 0.30, "single-point screen eddy loss [kW/km]");
+
+    // 3. Coupled electro-thermal Picard loop (Part 06):
+    //    IEC 60287 radial thermal resistances per meter of 3-core cable:
+    //    - T1 (conductor to screen across 24 mm XLPE, 3 phases in parallel): ln(r_ins/r_con) / (2*pi*k_xlpe*3)
+    //    - T2 (screen to armor across PE sheath + PP bedding): ~0.18 K*m/W
+    //    - T3 + T4 (outer serving + seabed gravel at 1 m burial depth, k = 1.0 W/(m*K)): ln(4*1.0/D_cab) / (2*pi*k_gravel) ~ 0.66 K*m/W
+    let r_t1 = ((0.5 * m.d_ins_m) / (0.5 * m.d_con_m)).ln() / (2.0 * PI * m.k_xlpe_w_m_k * 3.0);
+    let r_t2 = 0.18 * (0.46 / m.k_pe_w_m_k);
+    let r_t4 = (4.0 * 1.0 / m.d_cab_m).ln() / (2.0 * PI * m.k_gravel_w_m_k) + 0.20;
+
+    let (mut t_cond, mut t_scr, mut t_arm) = (20.0_f64, 20.0_f64, 20.0_f64);
+    let mut out_hot = out_solid;
+    for _ in 0..4 {
+        out_hot = solve_submarine_cable_2d_mqs(m, t_cond, t_scr, t_arm, false, 0.014);
+        // Losses in W/m equal kW/km numerically:
+        let q_tot = out_hot.p_cond_kw_km + out_hot.p_screen_kw_km + out_hot.p_armor_kw_km;
+        let q_cs = out_hot.p_cond_kw_km + out_hot.p_screen_kw_km;
+        t_arm = m.t_seabed_c + q_tot * r_t4;
+        t_scr = t_arm + q_cs * r_t2;
+        t_cond = t_scr + out_hot.p_cond_kw_km * r_t1;
+    }
+
+    // Verify hot temperatures (90 / 83 / 70 C), monotonic radial drop T_cond > T_screen > T_armor,
+    // and elevated hot phase losses (~58 kW/km) + R_ac (~59 mOhm/km).
+    assert!(
+        t_cond > t_scr && t_scr > t_arm && t_arm > m.t_seabed_c + 30.0,
+        "expected T_cond > T_screen > T_armor: got {t_cond:.1} / {t_scr:.1} / {t_arm:.1} C"
+    );
+    close(t_cond, r_th.t_conductor_c, 12.0, "coupled cable conductor T [C]");
+    close(t_scr, r_th.t_screen_c, 12.0, "coupled cable screen T [C]");
+    close(t_arm, r_th.t_armor_c, 12.0, "coupled cable armor T [C]");
+    assert_rel_close(out_hot.p_cond_kw_km, r_th.phase_loss_kw_km, 0.15, "coupled hot phase loss [kW/km]");
+    assert_rel_close(out_hot.r_ac_mohm_km, r_th.phase_r_ac_mohm_km, 0.15, "coupled hot phase R_ac [mOhm/km]");
+    assert!(
+        out_hot.p_cond_kw_km > 1.15 * r_solid.phase_loss_kw_km * 0.9
+            && out_hot.p_screen_kw_km < r_solid.screen_loss_kw_km * 1.15
+            && out_hot.p_armor_kw_km < r_th.armor_loss_kw_km * 2.5,
+        "coupled thermal shift: hot phase={:.1}, screen={:.1}, armor={:.1} kW/km (COMSOL {:.1}/{:.1}/{:.1})",
+        out_hot.p_cond_kw_km,
+        out_hot.p_screen_kw_km,
+        out_hot.p_armor_kw_km,
+        r_th.phase_loss_kw_km,
+        r_th.screen_loss_kw_km,
+        r_th.armor_loss_kw_km
+    );
+}

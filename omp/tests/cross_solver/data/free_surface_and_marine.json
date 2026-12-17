@@ -1,0 +1,64 @@
+{
+  "case": "free_surface_and_marine",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "Ansys Aqwa 2026 R1", "COMSOL Multiphysics 6.4", "Ansys LS-DYNA 2026 R1"],
+  "date_read": "2026-12-17",
+  "cases": {
+    "mapdl_vm304_sloshing_annular_tank": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM304.html",
+      "reference": "Blevins, R. D., Formulas for Natural Frequency and Mode Shape (annular cylindrical liquid cavity)",
+      "geometry_m": { "r_inner": 0.10, "r_outer": 0.20, "depth_h": 0.10, "g_m_s2": 9.81 },
+      "target_modes_hz": [0.9963, 1.7042, 2.1755],
+      "mapdl_modes_hz": [0.9963, 1.7042, 2.1756],
+      "performance": "none published"
+    },
+    "mapdl_vm158_bobbing_buoy": {
+      "solver": "Ansys Mechanical APDL",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM158.html",
+      "reference": "Brenkert, K. Jr., Elementary Theoretical Fluid Mechanics (cylindrical bobbing buoy)",
+      "parameters": {
+        "radius_m": 1.0,
+        "length_m": 9.0,
+        "wall_thickness_m": 0.03,
+        "rho_buoy": 8000.0,
+        "rho_water": 1000.0,
+        "g_m_s2": 9.807,
+        "initial_offset_m": 1.0,
+        "drag_cd": 0.3
+      },
+      "target_displacement_m": -0.312,
+      "mapdl_displacement_m": -0.312,
+      "performance": "none published"
+    },
+    "aqwa_mech_001_floating_box_stability": {
+      "solver": "Ansys Aqwa",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/vm-aqwa-mech-001.html",
+      "target_bm_m": 9.5677,
+      "aqwa_bm_m": 9.568,
+      "target_gm_m": 4.5677,
+      "aqwa_gm_m": 4.568,
+      "performance": "none published"
+    },
+    "aqwa_mech_004_moonpool_barge": {
+      "solver": "Ansys Aqwa / WAMIT",
+      "version": "2026 R1",
+      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/vm-aqwa-mech-004.html",
+      "geometry_m": { "length": 180.0, "breadth": 60.0, "draft": 7.0, "moonpool_radius": 9.1667 },
+      "target_piston_omega_rad_s": 0.817,
+      "aqwa_piston_omega_rad_s": 0.836,
+      "wamit_piston_omega_rad_s": 0.838,
+      "performance": "none published"
+    },
+    "comsol_dam_break_column_87881": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.cfd.dam_break_column_ls/models.cfd.dam_break_column_ls.pdf",
+      "gallery_url": "https://www.comsol.com/model/87881",
+      "force_peak_times_s": [0.35, 1.5],
+      "performance": "COMSOL 6.4: 2 x Intel Cascade Lake Xeon (36 cores), 653,758 DOFs, 23,510 s, 20 GB RAM"
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "case": "electronics_cooling",
+  "benchmark": "Electronic chip cooling with air gap and radiation (COMSOL heat.chip_cooling) and Cooper-Mikic-Yovanovich package-to-heatsink contact resistance (COMSOL heat.thermal_contact_electronic_package_heat_sink)",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4 (6.4.0.258)",
+  "date_read": "2026-12-17",
+  "chip_cooling": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.chip_cooling/models.heat.chip_cooling.pdf",
+    "gallery_url": "https://www.comsol.com/model/electronic-chip-cooling-47721",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 35627,
+      "internal_dofs": 4245,
+      "wall_time_s": 36.149,
+      "solver_step_time_s": 32.0,
+      "memory_gb": 9.47
+    },
+    "model": {
+      "chip_size_m": 0.04,
+      "chip_height_m": 0.004,
+      "chip_power_w": 10.0,
+      "chip_k_w_m_k": 1.38,
+      "base_size_m": 0.05,
+      "base_thickness_m": 0.004,
+      "n_fins_x": 7,
+      "fin_height_m": 0.038,
+      "al_k_w_m_k": 238.0,
+      "grease_k_w_m_k": 3.0,
+      "air_k_w_m_k": 0.026,
+      "air_gap_m": 50.0e-6,
+      "emissivity_sink": 0.9,
+      "emissivity_wall": 0.85,
+      "t_amb_c": 20.0
+    },
+    "reference": {
+      "t_chip_base_c": 85.0,
+      "t_chip_with_50um_air_gap_c": 95.0,
+      "t_chip_with_radiation_c": 75.0
+    }
+  },
+  "package_contact": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermal_contact_electronic_package_heat_sink/models.heat.thermal_contact_electronic_package_heat_sink.pdf",
+    "gallery_url": "https://www.comsol.com/model/thermal-contact-resistance-between-an-electronic-package-and-a-heat-sink-14659",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 1239,
+      "internal_dofs": 1084,
+      "wall_time_s": 17.848,
+      "solver_step_time_s": 16.0,
+      "memory_gb": 15.9
+    },
+    "model": {
+      "contact_pressure_pa": 25.0e3,
+      "al_microhardness_pa": 0.25e6,
+      "roughness_m": 2.0e-6,
+      "slope": 0.12,
+      "al_k_w_m_k": 238.0,
+      "si_k_w_m_k": 130.0,
+      "sector_contact_radius_m": 0.01,
+      "sector_height_m": 0.05,
+      "sector_fraction": 0.0625
+    },
+    "reference": {
+      "r_constr_nominal_k_w": 0.00359921,
+      "r_constr_s1_m006_k_w": 0.00359921,
+      "r_constr_s3_m012_k_w": 0.00539881,
+      "fin_temp_min_k": 483.0,
+      "fin_temp_max_k": 489.0
+    }
+  }
+}

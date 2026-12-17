@@ -806,6 +806,156 @@ fn rows() -> Vec<Row> {
                 b.add("bolt_pretension", "Bolt", 0.0, 0.0, &[]);
             })
         }),
+        r("gear mesh efficiency out of range", true, "mesh efficiency η", || {
+            with(|b| {
+                b.add("gear", "G", 0.0, 0.0, &[("eta", n(1.2))]);
+            })
+        }),
+        r("psd study without mechanical model", true, "Random Vibration (PSD): requires a mechanical or structural model", || {
+            let mut b = B::new("psd no mech", "");
+            b.add("el_resistor", "R", 0.0, 0.0, &[]);
+            b.p.study.kind = StudyKind::RandomVibration;
+            b.p
+        }),
+        r("psd frequency bounds invalid", true, "Random Vibration (PSD): frequency bounds must satisfy", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_f_min = 100.0;
+                b.p.study.psd_f_max = 10.0;
+            })
+        }),
+        r("psd n_freqs zero", true, "Random Vibration (PSD): baseline grid count psd_n_freqs must be", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_n_freqs = 0;
+            })
+        }),
+        r("psd n_freqs coarse warning", false, "is coarse (resonant peaks are refined automatically", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_f_min = 10.0;
+                b.p.study.psd_f_max = 100.0;
+                b.p.study.psd_n_freqs = 5;
+            })
+        }),
+        r("psd damping non-finite", true, "Random Vibration (PSD): modal damping ratio psd_damping must be finite", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_damping = f64::NAN;
+            })
+        }),
+        r("psd damping non-positive", true, "Random Vibration (PSD): modal damping ratio psd_damping must be positive", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_damping = 0.0;
+                b.p.study.damped_modal = false;
+            })
+        }),
+        r("psd damping overdamped warning", false, "≥ 1 is overdamped (typical structural damping", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_damping = 1.5;
+            })
+        }),
+        r("psd axis zero", true, "Random Vibration (PSD): excitation axis vector psd_axis must be finite and non-zero", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_axis = [0.0, 0.0, 0.0];
+            })
+        }),
+        r("psd empty input curve", true, "Random Vibration (PSD): ", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_points.clear();
+            })
+        }),
+        r("psd bounds outside table warning", false, "extend outside input PSD breakpoints", || {
+            with(|b| {
+                b.p.study.kind = StudyKind::RandomVibration;
+                b.p.study.psd_f_min = 5.0;
+                b.p.study.psd_f_max = 500.0;
+                b.p.study.psd_points = vec![[20.0, 1.0], [200.0, 1.0]];
+            })
+        }),
+        r("psd imposed motion warning", false, "imposed motions are held at their initial state in Random Vibration (PSD)", || {
+            with(|b| {
+                b.add("prescribed_motion", "M", 100.0, 0.0, &[]);
+                b.p.study.kind = StudyKind::RandomVibration;
+            })
+        }),
+        r("psd contact warning", false, "contact is not included in linear modal Random Vibration (PSD)", || {
+            with(|b| {
+                b.add("floor", "Fl", 100.0, 0.0, &[]);
+                b.p.study.kind = StudyKind::RandomVibration;
+            })
+        }),
+        r("psd peridynamics warning", false, "peridynamic matter is not included in modal Random Vibration (PSD)", || {
+            with(|b| {
+                b.add("peri_solid", "Ps", 100.0, 0.0, &[]);
+                b.p.study.kind = StudyKind::RandomVibration;
+            })
+        }),
+        r("psd vehicle warning", false, "vehicles (tires, terrain contact, drivers) are not linearized in Random Vibration (PSD)", || {
+            with(|b| {
+                b.add("vehicle_wheeled", "Car", 100.0, 0.0, &[]);
+                b.p.study.kind = StudyKind::RandomVibration;
+            })
+        }),
+        r("disconnected physics groups warning", false, "disconnected physics groups", || {
+            let mut b = B::new("disconnected", "");
+            let tm = b.add("th_mass", "M1", 0.0, 0.0, &[]);
+            let ta = b.add("th_ambient", "Amb", 0.0, 100.0, &[]);
+            let tc = b.add("th_conduction", "Cond", 100.0, 50.0, &[]);
+            b.con(tm, "heat", tc, "a");
+            b.con(tc, "b", ta, "heat");
+            let r1 = b.add("el_resistor", "R1", 300.0, 0.0, &[]);
+            let v1 = b.add("el_vsource", "V1", 400.0, 0.0, &[]);
+            let g1 = b.add("el_ground", "G1", 350.0, 100.0, &[]);
+            b.con(v1, "p", r1, "p");
+            b.con(r1, "n", g1, "p");
+            b.con(v1, "n", g1, "p");
+            b.p
+        }),
+        r("composite shell von Mises warning", false, "the 3D shell von Mises contour shows homogeneous section-equivalent stress", || {
+            with(|b| {
+                b.add(
+                    "fe_shell",
+                    "Plate",
+                    100.0,
+                    0.0,
+                    &[
+                        ("element", Value::Choice("Reissner shell (4-node)".into())),
+                        ("layup", Value::Text("Carbon/Epoxy 0.2 mm 0\nCarbon/Epoxy 0.2 mm 90".into())),
+                    ],
+                );
+            })
+        }),
+        r("electrode mech without electro_force warning", false, "electrode 'mech' interface is wired, but 'electro_force' is disabled", || {
+            with(|b| {
+                let es = b.add(
+                    "fe_solid",
+                    "Dielec",
+                    100.0,
+                    0.0,
+                    &[
+                        ("physics", Value::Choice("Scalar field: electrostatics".into())),
+                        ("electro_force", Value::Bool(false)),
+                    ],
+                );
+                b.set_fe(
+                    es,
+                    FePart {
+                        dim: PartDim::Solid,
+                        features: vec![u(Shape::Box { center: [0.0; 3], size: [0.1; 3], rot: [0.0; 3] })],
+                        plane: Plane::default(),
+                        areas: vec![plane_area("top", [0.0, 0.0, 0.05], [0.0, 0.0, 1.0])],
+                    },
+                );
+                let vbc = b.add("voltage_bc", "Elec", 200.0, 0.0, &[]);
+                b.con(vbc, "surface", es, "top");
+                b.con(vbc, "mech", 1, "frame");
+            })
+        }),
     ]
 }
 
@@ -1285,6 +1435,7 @@ const COVERED_ELSEWHERE: &[&str] = &[
     "contact is not part of the lin…h linearized springs / joints",
     "peridynamic matter is not line… for linear harmonic response",
     "vehicles (tires, terrain conta… to simulate vehicle dynamics",
+    ": interface 'mech' requires a …, node, or structural FE part",
 ];
 
 #[test]

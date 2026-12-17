@@ -1,0 +1,38 @@
+{
+  "case": "mbb_beam",
+  "solvers": ["top99neo (MATLAB)", "top88 (MATLAB)", "top3D125 (MATLAB)"],
+  "version": "Ferrari & Sigmund (2020), Struct. Multidisc. Optim. 62, 2211-2228",
+  "source": "https://arxiv.org/pdf/2005.05436",
+  "date_read": "2026-12-17",
+  "hardware": "Intel Core i7-5500U (serial MATLAB)",
+  "performance": "2D half-MBB (Table 3, i7-5500U serial, per iteration): 300x100 rmin=4: top99neo 0.231 s vs top88 0.615 s; 600x200 rmin=8: top99neo 1.19 s vs top88 4.57 s; 1200x400 rmin=16: top99neo 5.69 s vs top88 31.3 s. 3D cantilever (Table 4, MG-CG): 48x24x24 rmin=sqrt(3): top3D125 1.79 s/it (direct Cholesky 1741 s / 100 it); 96x48x48 rmin=2*sqrt(3): top3D125 14.2 s/it. Wall times are informational only and never asserted on.",
+  "mbb_2d": {
+    "vol_frac": 0.5,
+    "penal": 3.0,
+    "e0": 1.0,
+    "e_min": 1e-9,
+    "nu": 0.3,
+    "top99neo_300x100_rmin_8_75": {
+      "T1_density_filter_c": 252.7,
+      "T2_density_filter_c": 246.1,
+      "T3_heaviside_c": 199.6,
+      "T4_heaviside_c": 191.8
+    },
+    "standard_density_filter_r_over_ny_0_04_c_band": [190.0, 215.0],
+    "standard_density_filter_r_over_ny_0_0875_c_band": [220.0, 265.0]
+  },
+  "cantilever_3d": {
+    "nelx": 48,
+    "nely": 24,
+    "nelz": 24,
+    "vol_frac": 0.12,
+    "penal": 3.0,
+    "r_min": 1.7320508075688772,
+    "e0": 1.0,
+    "e_min": 1e-9,
+    "nu": 0.3,
+    "load_distribution": "F_z(iy) = -sin(pi * iy / nely) along tip bottom edge (ix = nelx, iz = 0)",
+    "top3D125_neumann_c": 3993.7,
+    "top3D125_dirichlet_c": 4074.3
+  }
+}

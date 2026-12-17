@@ -1,0 +1,22 @@
+{
+  "case": "washing_machine",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4",
+  "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mbd.washing_machine_walk/models.mbd.washing_machine_walk.pdf",
+  "gallery_url": "https://www.comsol.com/model/walking-instability-in-a-washing-machine-19901",
+  "date_read": "2026-12-17",
+  "performance": "COMSOL 6.4 (hardware not logged): 1,580 s, 2.4 GB (informational only; never asserted on).",
+  "parameters": {
+    "m_washer_kg": 15.0,
+    "m_clothes_kg": 3.0,
+    "m_balance_kg": 2.0,
+    "r_clothes_m": 0.10,
+    "r_balance_m": 0.15,
+    "cg_washer_m": [0.30, 0.45, 0.40],
+    "cg_drum_m": [0.30, 0.20, 0.45],
+    "friction_mu": 0.20,
+    "omega_ramp_rad_s2": 1.5707963267948966
+  },
+  "comsol_unbalanced_slip_onset_s": 7.5,
+  "comsol_balanced_stable": true
+}

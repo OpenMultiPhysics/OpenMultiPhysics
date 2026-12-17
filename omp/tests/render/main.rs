@@ -27,6 +27,7 @@ mod gif_writer_valid_stream;
 mod gltf_khr_materials_extensions;
 mod gpu_bvh_vs_brute_force;
 mod gpu_colormap_delta_e;
+mod gpu_cpu_fallback_and_errors;
 mod gpu_crack_watertight;
 mod gpu_default_environment_is_the_key_light;
 mod gpu_determinism;

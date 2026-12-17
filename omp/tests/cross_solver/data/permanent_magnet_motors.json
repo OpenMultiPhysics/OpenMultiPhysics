@@ -1,0 +1,154 @@
+{
+  "case": "permanent_magnet_motors",
+  "date_read": "2026-12-17",
+  "ipm_8p48s_field": {
+    "benchmark": "8-pole, 48-slot V-shape interior permanent magnet motor at 200 A peak, 5000 rpm",
+    "solver": "COMSOL Multiphysics",
+    "version": "2027 (2027.0.0.278)",
+    "source": "https://www.comsol.com/model/interior-permanent-magnet-motor-introduction-148691",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "AMD Ryzen 9000 (inferred), 16 cores",
+      "unknowns": 184320,
+      "wall_time_s": 8.303,
+      "memory_gb": 5.0
+    },
+    "model": {
+      "n_poles": 8,
+      "n_slots": 48,
+      "stator_ro_mm": 120.0,
+      "stator_ri_mm": 84.0,
+      "airgap_mm": 2.0,
+      "rotor_ro_mm": 82.0,
+      "shaft_diam_mm": 40.0,
+      "stack_length_mm": 200.0,
+      "magnet_thickness_mm": 5.0,
+      "v_angle_deg": 20.0,
+      "i_peak_a": 200.0,
+      "speed_rpm": 5000.0
+    },
+    "reference": {
+      "comsol_torque_min_nm": 281.9,
+      "comsol_torque_max_nm": 324.2,
+      "comsol_torque_mid_nm": 303.05
+    }
+  },
+  "ipm_8p48s_dq": {
+    "benchmark": "d-q equivalent circuit parameters of the 8-pole, 48-slot V-IPM motor",
+    "solver": "COMSOL Multiphysics",
+    "version": "2027 (2027.0.0.278)",
+    "source": "https://www.comsol.com/model/dq-parameters-of-an-interior-permanent-magnet-motor-153401",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel Sapphire Rapids Xeon (inferred), 14 cores",
+      "unknowns": 368640,
+      "wall_time_s": 702.0,
+      "memory_gb": 5.1
+    },
+    "model": {
+      "pole_pairs": 4,
+      "psi_f_wb": 0.25023,
+      "ld_h": 1.0571e-3,
+      "lq_h": 1.4783e-3,
+      "rs_ohm": 0.0128,
+      "i_peak_a": 200.0,
+      "speed_rpm": 5000.0
+    },
+    "reference": {
+      "comsol_dq_torque_q_axis_nm": 300.28,
+      "comsol_dq_torque_rounded_nm": 300.0
+    }
+  },
+  "spm_10p12s": {
+    "benchmark": "10-pole, 12-slot surface-mounted permanent magnet motor with concentrated winding at 10 A peak, 600 rpm",
+    "solver": "COMSOL Multiphysics",
+    "version": "2027 (2027.0.0.278)",
+    "source": "https://www.comsol.com/model/surface-mounted-permanent-magnet-motor-with-concentrated-winding-153131",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "AMD Ryzen 9000 (inferred), 16 cores",
+      "unknowns": 7526,
+      "wall_time_s": 5.0,
+      "memory_gb": 4.0
+    },
+    "model": {
+      "n_poles": 10,
+      "n_slots": 12,
+      "stator_diam_mm": 50.0,
+      "rotor_diam_mm": 30.0,
+      "airgap_mm": 0.5,
+      "shaft_diam_mm": 10.0,
+      "magnet_h_mm": 2.5,
+      "magnet_br_t": 1.47,
+      "magnet_mu_rec": 1.05,
+      "stack_length_mm": 200.0,
+      "turns_per_slot": 10,
+      "i_peak_a": 10.0,
+      "speed_rpm": 600.0
+    },
+    "reference": {
+      "comsol_static_torque_nm": 3.713,
+      "comsol_torque_min_nm": 3.61,
+      "comsol_torque_max_nm": 3.81
+    }
+  },
+  "linear_magnetic_gear": {
+    "benchmark": "Axisymmetric 11:4 linear magnetic gear (4 HS pole pairs, 15 steel modulator rings, 11 LS pole pairs)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://www.comsol.com/model/linear-magnetic-gear-35711",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "none stated in summary; last computation time 51.96 s, 3.81 GB RAM",
+      "wall_time_s": 51.958,
+      "memory_gb": 3.81
+    },
+    "model": {
+      "hs_pole_pairs": 4,
+      "s_ring_pole_pairs": 15,
+      "ls_pole_pairs": 11,
+      "hs_yoke_ir_mm": 6.0,
+      "hs_yoke_or_mm": 16.0,
+      "pm_thickness_mm": 4.0,
+      "airgap_ir_mm": 1.0,
+      "s_ring_thickness_mm": 6.0,
+      "airgap_or_mm": 1.0,
+      "ls_yoke_h_mm": 10.0,
+      "hs_pole_pitch_mm": 33.0,
+      "s_ring_pitch_mm": 8.8,
+      "ls_pole_pitch_mm": 12.0,
+      "br_t": 1.4
+    },
+    "reference": {
+      "comsol_hs_peak_force_n": 568.0,
+      "comsol_ls_peak_force_n": 1520.0,
+      "comsol_force_ratio": 2.68,
+      "ideal_pole_pair_ratio": 2.75
+    }
+  },
+  "axial_flux_3d": {
+    "benchmark": "3D 20-pole, 24-slot axial-flux permanent magnet motor at 5000 rpm",
+    "solver": "COMSOL Multiphysics",
+    "version": "2027 (2027.0.0.278)",
+    "source": "https://www.comsol.com/model/axial-flux-electric-motor-in-3d-151521",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "AMD Ryzen 9000 (inferred), 16 cores",
+      "unknowns": 205064,
+      "wall_time_s": 735.0,
+      "memory_gb": 8.0
+    },
+    "model": {
+      "n_poles": 20,
+      "n_slots": 24,
+      "r_inner_mm": 60.0,
+      "r_outer_mm": 145.1,
+      "speed_rpm": 5000.0,
+      "notes": "Full 3D rotating axial-flux sliding-band transient takes 735 s in COMSOL 3D and is not yet natively supported in mag_domain_3d; documented here with mean-radius electromagnetic torque scaling."
+    },
+    "reference": {
+      "comsol_torque_min_nm": 235.2,
+      "comsol_torque_max_nm": 237.6
+    }
+  }
+}

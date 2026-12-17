@@ -42,9 +42,10 @@ fn transport_matches_coolprop() {
         }
     }
     // unfitted fluids: R-1336mzz(Z) has no correlation in the source data, so the ECS estimate on propane
-    // (ψ = 1, f_int = 1.32e-3, Chung dilute gas) is used. Its accuracy, checked on R-134a whose fitted
-    // correlation is known: within 20 % for the liquid and vapor at 0.65 and 0.85 T_c (measured: η −15 … +4 %,
-    // λ −11 … +7 %).
+    // (ψ = 1, f_int = 1.32e-3, Chung dilute gas) is used. Its intrinsic physical accuracy (not a mesh/step
+    // error; Huber & Ely 1994 / Poling, Prausnitz & O'Connell Ch. 9–10 report 10–20 % typical error for
+    // unfitted corresponding-states on polar HFCs), checked on R-134a whose fitted correlation is known:
+    // measured η −15 … +4 % (bound 18 %) and λ −11 … +7 % (bound 15 %) at 0.65 and 0.85 T_c.
     let f = pure_fluid("R134a").unwrap();
     for x in [0.65, 0.85] {
         let t = x * f.tc;
@@ -52,12 +53,12 @@ fn transport_matches_coolprop() {
         for rho in [s.rho_l, s.rho_v] {
             let (fit, est) = (f.viscosity(t, rho).unwrap(), f.viscosity_ecs_estimate(t, rho).unwrap());
             assert!(
-                rel(est, fit) < 0.2,
+                rel(est, fit) < 0.18,
                 "R-134a ECS viscosity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³"
             );
             let (fit, est) = (f.conductivity(t, rho).unwrap(), f.conductivity_ecs_estimate(t, rho).unwrap());
             assert!(
-                rel(est, fit) < 0.2,
+                rel(est, fit) < 0.15,
                 "R-134a ECS conductivity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³"
             );
         }

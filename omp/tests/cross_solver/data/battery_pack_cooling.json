@@ -1,0 +1,130 @@
+{
+  "case": "battery_pack_cooling",
+  "benchmark": "Li-ion battery pack thermal management: 3D liquid-cooled pack, 6s2p air-cooled cylindrical pack, prismatic cell 4C charging, and 20-cell paraffin PCM vs air cooling",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4",
+  "date_read": "2026-12-17",
+  "li_battery_pack_3d": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.li_battery_pack_3d/models.battery.li_battery_pack_3d.pdf",
+    "gallery_url": "https://www.comsol.com/model/liquid-cooled-lithium-ion-battery-pack-10368",
+    "performance": {
+      "hardware": "2 x Intel Xeon (Haswell, inferred from CPUID), 2 sockets, 12 cores, 32.67 GB RAM",
+      "unknowns": 126226,
+      "wall_time_s": 17.341,
+      "solver_step_time_s": 21.0,
+      "memory_gb": 5.34
+    },
+    "model": {
+      "cell_radius_m": 0.009,
+      "cell_height_m": 0.065,
+      "c_rate": 7.5,
+      "coolant_velocity_m_s": 0.2,
+      "fin_flow_m3_s": 0.5e-6,
+      "t_inlet_k": 310.0,
+      "n_fins_model": 3
+    },
+    "reference": {
+      "pack_temperature_spread_approx_k": 3.0
+    }
+  },
+  "battery_pack_6s2p": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.battery_pack_6s2p/models.battery.battery_pack_6s2p.pdf",
+    "gallery_url": "https://www.comsol.com/model/thermal-distribution-in-a-pack-of-cylindrical-batteries-76291",
+    "bess_source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.air_cooled_bess/models.heat.air_cooled_bess.pdf",
+    "bess_gallery_url": "https://www.comsol.com/model/air-cooled-battery-energy-storage-system-121131",
+    "performance": {
+      "hardware_6s2p": "Intel 12th-gen Core (Alder Lake, inferred), 6 cores, 32.46 GB RAM",
+      "unknowns_6s2p": 5237,
+      "wall_time_6s2p_s": 3.869,
+      "memory_6s2p_gb": 3.27,
+      "hardware_bess": "AMD Ryzen 9000 (Zen 5, inferred), 16 cores, 95.80 GB RAM",
+      "unknowns_bess": 1185005,
+      "wall_time_bess_s": 312.108,
+      "memory_bess_gb": 10.58
+    },
+    "model": {
+      "cell_diameter_m": 0.021,
+      "cell_height_m": 0.070,
+      "cell_capacity_ah": 4.0,
+      "c_rate": 4.0,
+      "rho_kg_m3": 2000.0,
+      "cp_j_kg_k": 1400.0,
+      "htc_w_m2_k": 30.0,
+      "t_init_c": 20.0,
+      "duration_s": 600.0
+    },
+    "reference": {
+      "t_cells_10min_c": [34.5014, 35.1656, 35.4163],
+      "v_cells_10min_v": [3.8089, 3.81102, 3.81179],
+      "bess_max_temp_7ms_c": 40.0
+    }
+  },
+  "prismatic_battery_cooling": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.prismatic_battery_cooling/models.battery.prismatic_battery_cooling.pdf",
+    "gallery_url": "https://www.comsol.com/model/cooling-of-a-prismatic-battery-133951",
+    "pack_source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.prismatic_battery_pack_cooling/models.battery.prismatic_battery_pack_cooling.pdf",
+    "performance": {
+      "hardware_single": "Intel 12th-gen Core (Alder Lake, inferred), 6 cores, 32.46 GB RAM",
+      "unknowns_single": 94233,
+      "wall_time_single_s": 42.64,
+      "memory_single_gb": 3.84,
+      "hardware_16cell": "2 x Intel Xeon (Haswell, inferred), 12 cores, 32.67 GB RAM",
+      "unknowns_16cell": 366483,
+      "wall_time_16cell_s": 315.819,
+      "memory_16cell_gb": 6.66
+    },
+    "model": {
+      "can_width_m": 0.30,
+      "can_depth_m": 0.06,
+      "can_height_m": 0.08,
+      "rho_kg_m3": 2000.0,
+      "cp_j_kg_k": 1400.0,
+      "htc_w_m2_k": 10.0,
+      "c_rate": 4.0,
+      "soc_init": 0.1,
+      "soc_end": 0.8,
+      "t_init_c": 35.0
+    },
+    "reference": {
+      "t_single_cell_start_c": 35.0,
+      "t_single_cell_end_approx_c": 42.0,
+      "pack16_coolant_rise_approx_k": 4.0,
+      "pack16_spread_approx_k": 10.0
+    }
+  },
+  "pcm_cooling_115571": {
+    "source": "https://www.comsol.com/model/thermal-management-of-a-battery-pack-using-a-phase-change-material-115571",
+    "performance": {
+      "hardware": "Intel Xeon (Skylake, inferred from CPUID), 1 socket, 6 cores, 32.44 GB RAM",
+      "unknowns": 1313646,
+      "wall_time_s": 1044.201,
+      "solver_step_time_s": 1035.0,
+      "memory_gb": 7.98
+    },
+    "model": {
+      "n_cells": 20,
+      "cell_diameter_m": 0.021,
+      "cell_height_m": 0.070,
+      "cell_capacity_ah": 4.0,
+      "c_rate": 4.0,
+      "rho_batt_kg_m3": 2000.0,
+      "cp_batt_j_kg_k": 1400.0,
+      "htc_w_m2_k": 30.0,
+      "t_init_c": 28.0,
+      "duration_s": 720.0,
+      "pcm_t_melt_c": 38.5,
+      "pcm_dt_mushy_k": 7.0,
+      "pcm_latent_j_kg": 210000.0,
+      "pcm_rho_solid_kg_m3": 800.0,
+      "pcm_cp_j_kg_k": 2500.0
+    },
+    "reference": {
+      "air_max_t_12min_c": 49.4261,
+      "air_avg_t_12min_c": 44.4765,
+      "pcm_max_t_12min_c": 39.5266,
+      "pcm_avg_t_12min_c": 37.7646,
+      "air_spread_approx_k": 7.5,
+      "pcm_spread_approx_k": 3.4
+    }
+  }
+}

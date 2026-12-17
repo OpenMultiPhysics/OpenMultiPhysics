@@ -3,7 +3,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod acoustics_options_coverage;
+mod acoustics_steady_fluid_loading_and_piston;
 mod aero_bpm_and_cryo_slosh;
+mod bpm_nasa_rp1218_points;
 mod duct_area_transitions_expansion_chamber_tl;
 mod duct_examples_reproduce_analytic_transmission_loss;
 mod duct_model_validation_reports_errors;

@@ -3,22 +3,26 @@
 //! the unstructured finite-volume flow solver (omp::pde::fvm), and the small-strain solid toolkit
 //! (omp::pde::solid: contact, fracture, RVE, draping, cure, cyclic symmetry, submodeling).
 
+mod field_and_electrochem_options;
 mod fvm_adjoint_fd_check;
 mod fvm_backward_step_geko;
 mod fvm_backward_step_rsm;
 mod fvm_backward_step_sst;
+mod fvm_cavitation_dilatation;
 mod fvm_cavitation_orifice_trend;
 mod fvm_cavitation_rayleigh_growth;
 mod fvm_cavity_ghia_re100;
 mod fvm_choice_label_migration;
 mod fvm_component_cavity_example;
 mod fvm_ddes_shielding;
+mod fvm_de_vahl_davis_cavity;
 mod fvm_do_gray_slab;
 mod fvm_do_square_enclosure;
 mod fvm_flat_plate_turbulent_cf;
 mod fvm_geko_channel_loglaw;
 mod fvm_heated_channel_nusselt;
 mod fvm_mass_conservation;
+mod fvm_options_and_wall_treatments;
 mod fvm_plates_3d_hex_tet;
 mod fvm_poiseuille_quads;
 mod fvm_poiseuille_triangles;

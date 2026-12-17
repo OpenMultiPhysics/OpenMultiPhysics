@@ -1,0 +1,76 @@
+{
+  "case": "lpbf_distortion",
+  "date_read": "2026-12-17",
+  "am_mech_001": {
+    "benchmark": "L-PBF five-post beam distortion in Inconel 718 (America Makes Project #4026, March 2017)",
+    "solver": "Ansys Additive in Mechanical / Additive Print",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/vm-am-mech-001.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "alloy": "Inconel 718",
+      "layer_thickness_mm": 0.03,
+      "preheat_c": 80.0,
+      "room_temp_c": 22.0,
+      "additive_print_young_gpa": 161.0,
+      "additive_print_yield_mpa": 726.0,
+      "additive_print_strain_scaling_factor": 2.079,
+      "eval_height_z_mm": 5.5,
+      "notes": "Canonical five-post bridge reconstruction; exact proprietary CAD dimensions of Project #4026 are not tabulated in text on the public verification page."
+    },
+    "reference": {
+      "ansys_x_def_z5_5_mm": 0.346,
+      "measured_x_def_z5_5_mm": 0.359,
+      "ansys_x_def_max_mm": 0.676,
+      "measured_x_def_max_mm": 0.694
+    }
+  },
+  "am_mech_003": {
+    "benchmark": "L-PBF 3-inch (76.2 mm) double cantilever with sequential support removal in EOS Ti-6Al-4V",
+    "solver": "Ansys Additive in Mechanical",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/vm-am-mech-003.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "alloy": "EOS Ti-6Al-4V",
+      "total_length_mm": 76.2,
+      "layer_thickness_mm": 0.03,
+      "preheat_c": 35.0,
+      "young_gpa": 114.0,
+      "poisson": 0.34,
+      "notes": "Sequential left-then-right support removal in Ansys produces +X/-X asymmetry via plasticity; linear-elastic inherent strain predicts symmetric springback comparable to the mean tip curl."
+    },
+    "reference": {
+      "ansys_z_pos_x_mm": 0.5224,
+      "measured_z_pos_x_mm": 0.5183,
+      "ansys_z_neg_x_mm": 0.3343,
+      "measured_z_neg_x_mm": 0.330,
+      "ansys_mean_z_mm": 0.42835,
+      "measured_mean_z_mm": 0.42415
+    }
+  },
+  "am_mech_006": {
+    "benchmark": "L-PBF 70-mm cantilever with supports in Inconel 625 (Renishaw plc)",
+    "solver": "Ansys Additive in Mechanical",
+    "version": "2026 R1",
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/wb_vm/vm-am-mech-006.html",
+    "date_read": "2026-12-17",
+    "performance": "none published",
+    "model": {
+      "alloy": "Inconel 625",
+      "total_length_mm": 70.0,
+      "layer_thickness_mm": 0.03,
+      "preheat_c": 80.0,
+      "young_gpa": 207.0,
+      "poisson": 0.28,
+      "yield_mpa": 750.0,
+      "notes": "Canonical 70 mm cantilever with sacrificial overhang supports; exact CAD stem/flange thicknesses are shown only in the schematic."
+    },
+    "reference": {
+      "ansys_z_max_mm": 2.492,
+      "measured_z_max_mm": 2.660
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "case": "mechanisms_and_gears",
+  "solvers": ["Ansys Mechanical APDL 2026 R1", "COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM195/VM239: none published. COMSOL mbd.bevel_gear_pair (6.4): 8.4 s; mbd.helical_gear_pair (6.4): 206.3 s (informational only; never asserted on).",
+  "vm195_toggle_mechanism": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM195.html",
+    "parameters": { "link_length_m": 2.0, "alpha_deg": 36.87, "k_spring_n_m": 166.67, "f_act_n": 100.0 },
+    "target": { "f_max_n": -133.33, "ux_slider_m": 0.80, "uy_knee_m": -2.40 },
+    "mapdl": { "f_max_n": -133.32, "ux_slider_m": 0.80, "uy_knee_m": -2.40 }
+  },
+  "vm239_double_ujoint_slider_crank": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM239.html",
+    "geometry_in": { "ab": 1.0, "cd": 1.0, "de_crank": 0.5, "ef_rod": 1.5, "gh": 1.5 },
+    "checkpoints": [
+      { "angle_deg": 45.0,  "target_x_in": 0.39708, "mapdl_x_in": 0.39708 },
+      { "angle_deg": 90.0,  "target_x_in": 0.58579, "mapdl_x_in": 0.58579 },
+      { "angle_deg": 135.0, "target_x_in": 0.39708, "mapdl_x_in": 0.39708 }
+    ]
+  },
+  "comsol_bevel_gear_pair": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mbd.bevel_gear_pair/models.mbd.bevel_gear_pair.pdf",
+    "parameters": { "n1": 50, "dp1_mm": 100.0, "gamma1_deg": 78.7, "n2": 10, "dp2_mm": 20.0, "gamma2_deg": 11.3, "alpha_deg": 20.0, "torque_n_m": 10.0, "bar_rot_rad": 1.0 },
+    "comsol_forces_n": { "fc": 1064.2, "fx": 600.31, "fy": 356.91, "fz": 802.94 },
+    "target_forces_n": { "fc": 1064.0, "fx": 600.35, "fy": 356.90, "fz": 802.90 },
+    "comsol_moments_n_m": { "mx": -9.642, "my": 50.0, "mz": -15.017 }
+  },
+  "comsol_helical_gear_pair": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.mbd.helical_gear_pair/models.mbd.helical_gear_pair.pdf",
+    "parameters": { "n": 20, "dp_mm": 100.0, "alpha_n_deg": 25.0, "beta_deg": 30.0, "omega_rad_s": 100.0, "torque_n_m": 10.0 },
+    "comsol_rigid_contact_force_n": 254.8
+  }
+}

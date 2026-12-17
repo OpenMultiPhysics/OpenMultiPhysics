@@ -1,0 +1,58 @@
+{
+  "case": "fire_code_conduction",
+  "benchmark": "Transient fire-exposure conduction benchmarks: Bi=1 block cooling and insulated multi-layer square section with radiation",
+  "solver": "COMSOL Multiphysics",
+  "version": "6.4",
+  "date_read": "2026-12-17",
+  "cooling_block": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.fire_effects_cooling/models.heat.fire_effects_cooling.pdf",
+    "performance": "none published",
+    "model": {
+      "side_m": 1.0,
+      "k_w_m_k": 1.0,
+      "rho_kg_m3": 1000.0,
+      "cp_j_kg_k": 1.0,
+      "h_w_m2_k": 1.0,
+      "t_initial_c": 1000.0,
+      "t_ext_c": 0.0,
+      "probe_xy_m": [0.5, 1.0]
+    },
+    "comsol_computed": [
+      { "time_min": 1.0,  "temp_c": 999.3 },
+      { "time_min": 5.0,  "temp_c": 891.8 },
+      { "time_min": 10.0, "temp_c": 717.7 },
+      { "time_min": 15.0, "temp_c": 574.9 },
+      { "time_min": 20.0, "temp_c": 460.4 },
+      { "time_min": 25.0, "temp_c": 368.7 },
+      { "time_min": 30.0, "temp_c": 295.3 }
+    ]
+  },
+  "multiple_layers": {
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.fire_effects_multiple_layers/models.heat.fire_effects_multiple_layers.pdf",
+    "performance": {
+      "hardware": "not stated",
+      "dimension": "2D",
+      "simulated_time_s": 10800.0,
+      "wall_time_document": "about 30 s"
+    },
+    "model": {
+      "filling_side_m": 0.2,
+      "steel_layer_thickness_m": 0.0005,
+      "filling_k_w_m_k": 0.05,
+      "filling_rho_kg_m3": 50.0,
+      "filling_cp_j_kg_k": 1000.0,
+      "h_w_m2_k": 10.0,
+      "emissivity": 0.8,
+      "t_initial_c": 0.0,
+      "t_amb_c": 1000.0
+    },
+    "comsol_computed": [
+      { "time_min": 30.0,  "temp_c": 340.6 },
+      { "time_min": 60.0,  "temp_c": 723.0 },
+      { "time_min": 90.0,  "temp_c": 885.7 },
+      { "time_min": 120.0, "temp_c": 952.9 },
+      { "time_min": 150.0, "temp_c": 980.6 },
+      { "time_min": 180.0, "temp_c": 992.0 }
+    ]
+  }
+}

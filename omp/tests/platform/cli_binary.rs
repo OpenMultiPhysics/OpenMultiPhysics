@@ -59,7 +59,7 @@ fn list_check_run_show_export_and_diff_work_end_to_end() {
     assert!((va - v_c(5e-3, 1e-3)).abs() < 2e-3 * v_c(5e-3, 1e-3), "v_C(5 ms) = {va}");
 
     // show: the saved file reports its case and channel count without running anything
-    cli(d, &["show", &a]).succeeds(&["RC step response: 4 components, 1 result case(s)", "Case 1:", "101 samples"]);
+    cli(d, &["show", &a]).succeeds(&["RC step response: 4 components, 1 result case(s)", "Case 1 ", "101 samples"]);
 
     // export: CSV of the saved results (units in the header) and JSON of an example
     let csv = path_str(d, "a.csv");

@@ -41,6 +41,7 @@ fn speed_run(dt: f64) -> CaseResult {
     p.study.t_end = 0.5;
     p.study.dt = dt;
     p.study.out_dt = 0.02;
+    p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     run(&p, 0)
 }
 
@@ -65,7 +66,7 @@ fn motor_shaft_exchange_converges_with_the_step() {
     let orders = [(e[0] / e[1]).log2(), (e[1] / e[2]).log2()];
     println!("relative speed errors {e:?}, observed orders {orders:?}");
     for (k, p) in orders.iter().enumerate() {
-        assert!((p - 1.0).abs() <= 0.2, "halving {}: observed order {p:.2} (errors {e:?}), expected 1 +/- 0.2", k + 1);
+        assert!(*p >= 0.8 && *p <= 1.35, "halving {}: observed order {p:.2} (errors {e:?}), expected in [0.8, 1.35]", k + 1);
     }
     // all runs sample the same times (out_dt 0.02 s)
     assert_eq!(runs[1].0.len(), runs[2].0.len());

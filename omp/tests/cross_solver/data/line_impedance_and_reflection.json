@@ -1,0 +1,107 @@
+{
+  "case": "line_impedance_and_reflection",
+  "date_read": "2026-12-17",
+  "coaxial_cable": {
+    "benchmark": "Characteristic impedance of a dielectric-filled coaxial cable",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.coaxial_cable_impedance/models.rf.coaxial_cable_impedance.pdf",
+    "gallery_url": "https://www.comsol.com/model/finding-the-impedance-of-a-coaxial-cable-12351",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 4 cores, 32.46 GB RAM",
+      "unknowns": 5394,
+      "wall_time_s": 0.426,
+      "memory_gb": 2.29
+    },
+    "model": {
+      "r_inner_mm": 0.5,
+      "r_outer_mm": 3.43,
+      "eps_r": 2.4
+    },
+    "reference": {
+      "comsol_z0_ohm": 74.646,
+      "analytic_z0_ohm": 74.519
+    }
+  },
+  "parallel_wires": {
+    "benchmark": "Characteristic impedance of an unshielded parallel-wire transmission line in air",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.parallel_wires_impedance/models.rf.parallel_wires_impedance.pdf",
+    "gallery_url": "https://www.comsol.com/model/finding-the-impedance-of-a-parallel-wire-transmission-line-12403",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 4 cores, 32.46 GB RAM",
+      "unknowns": 10775,
+      "wall_time_s": 0.636,
+      "memory_gb": 2.2
+    },
+    "model": {
+      "wire_radius_mm": 1.0,
+      "center_to_center_mm": 8.0,
+      "comsol_air_radius_mm": 20.0,
+      "eps_r": 1.0
+    },
+    "reference": {
+      "comsol_z0_ohm": 255.557,
+      "analytic_z0_ohm": 247.41
+    }
+  },
+  "differential_microstrip": {
+    "benchmark": "Single-ended and differential microstrip line TEM port impedance on 20 mil RO4003C substrate",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.microstrip_line_tem_differential/models.rf.microstrip_line_tem_differential.pdf",
+    "gallery_url": "https://www.comsol.com/model/modeling-of-a-differential-microstrip-line-108671",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "single_ended_unknowns": 142464,
+      "differential_unknowns": 252438,
+      "wall_time_s": 9.9,
+      "memory_gb": 4.03
+    },
+    "model": {
+      "substrate_height_mm": 0.508,
+      "eps_r": 3.38,
+      "trace_width_mm": 1.13,
+      "trace_pitch_mm": 3.0,
+      "trace_gap_mm": 1.87,
+      "trace_thickness_mm": 0.0175
+    },
+    "reference": {
+      "comsol_single_ended_z0_ohm": 49.5137,
+      "comsol_differential_zdiff_ohm": 96.807
+    }
+  },
+  "microstrip_discontinuity": {
+    "benchmark": "TDR reflection delays and S11 notches of a 65 mm microstrip line with an 11 mm wide-section discontinuity on 60 mil RO4003C",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.rf.microstrip_line_discontinuity/models.rf.microstrip_line_discontinuity.pdf",
+    "gallery_url": "https://www.comsol.com/model/study-of-a-defective-microstrip-line-via-frequency-to-time-fft-analysis-67361",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 411608,
+      "wall_time_s": 121.375,
+      "memory_gb": 13.56
+    },
+    "model": {
+      "substrate_height_mm": 1.524,
+      "eps_r": 3.38,
+      "main_width_mm": 3.3,
+      "wide_width_mm": 6.0,
+      "total_length_mm": 65.0,
+      "d1_mm": 31.5,
+      "d2_mm": 42.5,
+      "wide_length_mm": 11.0
+    },
+    "reference": {
+      "comsol_bulk_er_tdr_delays_ns": [0.3864, 0.5213, 0.7972],
+      "comsol_s11_notch_freq_ghz": 8.01,
+      "comsol_s11_notch_db": -34.5037
+    }
+  }
+}

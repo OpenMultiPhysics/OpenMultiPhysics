@@ -1,0 +1,26 @@
+{
+  "case": "r744_heat_pump",
+  "solvers": ["Simcenter Amesim 17"],
+  "date_read": "2026-12-17",
+  "source": "https://www.mdpi.com/1996-1073/14/24/8238",
+  "reference": "Artuso, P., Tosato, G., Rossetti, A., Marinetti, S., Hafner, A., Banasiak, K. & Minetto, S. (2021), Dynamic Modelling and Validation of an Air-to-Water Reversible R744 Heat Pump for High Energy Demand Buildings, Energies 14(24), 8238 (CC BY), Tables 1, 7 and 11",
+  "operating_point": {
+    "refrigerant": "R-744 (CO2, transcritical)",
+    "gas_cooler_pressure_bar": 92.0,
+    "water_inlet_c": 25.0,
+    "air_inlet_c": 7.0
+  },
+  "amesim_17": {
+    "gas_cooler_duty_kw": 169.3,
+    "compressor_power_kw": 45.8,
+    "cop_heating": 3.7,
+    "receiver_pressure_bar": 34.4
+  },
+  "measured": {
+    "gas_cooler_duty_kw": 169.3,
+    "compressor_power_kw": 49.4,
+    "cop_heating": 3.3,
+    "receiver_pressure_bar": 34.5
+  },
+  "performance": "Simcenter Amesim 17: notebook (AMD A8-7410), system model, 24 h simulated in about 100 s (~860x real time)"
+}

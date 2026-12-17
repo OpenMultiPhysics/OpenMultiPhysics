@@ -83,12 +83,22 @@ fn vehicle_metrics_follow_the_run_of_the_assembled_vehicle() {
     assert!(dist > 1.0 && dist < 12.0, "stopping distance {dist} m from 6 m/s at 0.3 pedal");
     close(got("stopping distance"), dist, 1e-9, "stopping distance");
     close(got("stopping time"), t[k1] - t[k0], 1e-9, "stopping time");
-    // the acceleration channel the metrics add: central difference of the forward velocity
+    // the acceleration channel uses Chrono's direct chassis acceleration rather than coarse finite differences
     let along = channel(&r, "Performance", "longitudinal acceleration");
-    for i in 1..n - 1 {
-        let a = (vx[i + 1] - vx[i - 1]) / (t[i + 1] - t[i - 1]);
-        assert!((along[i] - a).abs() < 2e-3, "t = {} s: longitudinal acceleration {} vs d(vx)/dt {a}", t[i], along[i]);
+    let direct_along = ch("longitudinal acceleration");
+    for i in 0..n {
+        close(along[i], direct_along[i], 1e-12, "Performance vs direct Vehicle longitudinal acceleration");
     }
+    // Check kinematic consistency: integrating longitudinal acceleration over braking recovers Δvx
+    let mut dv_int = 0.0;
+    for i in k0..k1 {
+        dv_int += 0.5 * (along[i] + along[i + 1]) * (t[i + 1] - t[i]);
+    }
+    let dv_obs = vx[k1] - vx[k0];
+    assert!(
+        (dv_int - dv_obs).abs() < 0.5,
+        "braking ∫a_x dt = {dv_int:.3} m/s vs Δvx = {dv_obs:.3} m/s"
+    );
     let dec = -along[from..].iter().cloned().fold(f64::INFINITY, f64::min);
     close(got("max. deceleration"), dec, 1e-9, "maximum deceleration");
     assert!(dec > 1.5 && dec < 9.0, "maximum deceleration {dec} m/s2");

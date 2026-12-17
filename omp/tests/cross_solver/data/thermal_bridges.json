@@ -1,0 +1,107 @@
+{
+  "case": "thermal_bridges",
+  "solvers": ["COMSOL Multiphysics 6.4"],
+  "date_read": "2026-12-17",
+  "note": "Comparisons use COMSOL Multiphysics 6.4 publicly computed outputs only; no copyrighted building-standard tables are included.",
+  "cases": {
+    "comsol_thermal_bridge_2d_composite_structure": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermal_bridge_2d_composite_structure/models.heat.thermal_bridge_2d_composite_structure.pdf",
+      "gallery_url": "https://www.comsol.com/model/12571",
+      "geometry_m": {
+        "width": 0.5,
+        "short_width": 0.015,
+        "h_concrete": 0.006,
+        "h_wood": 0.005,
+        "h_insulation": 0.0415,
+        "h_aluminum": 0.0365,
+        "t_aluminum": 0.0015
+      },
+      "conductivities_w_m_k": {
+        "concrete": 1.15,
+        "wood": 0.12,
+        "insulation": 0.029,
+        "aluminum": 230.0
+      },
+      "boundary_conditions": {
+        "bottom_t_c": 20.0,
+        "bottom_r_m2_k_w": 0.11,
+        "top_t_c": 0.0,
+        "top_r_m2_k_w": 0.06
+      },
+      "comsol_computed": {
+        "heat_flux_w_m": 9.49281,
+        "probe_temperatures_c": [
+          { "x_m": 0.0, "y_m": 0.0475, "temp_c": 7.07 },
+          { "x_m": 0.0, "y_m": 0.0415, "temp_c": 7.90 },
+          { "x_m": 0.0, "y_m": 0.0365, "temp_c": 16.41 },
+          { "x_m": 0.0, "y_m": 0.0, "temp_c": 16.77 },
+          { "x_m": 0.015, "y_m": 0.0415, "temp_c": 6.27 },
+          { "x_m": 0.015, "y_m": 0.0365, "temp_c": 16.33 },
+          { "x_m": 0.5, "y_m": 0.0475, "temp_c": 0.76 },
+          { "x_m": 0.5, "y_m": 0.0415, "temp_c": 0.83 },
+          { "x_m": 0.5, "y_m": 0.0, "temp_c": 18.33 }
+        ]
+      },
+      "performance": "COMSOL 6.4.0.258: Intel 12th-gen Core (4 cores), 7,323 DOFs (+2,053 internal), 1.508 s, 2.41 GB RAM"
+    },
+    "comsol_thermal_bridge_3d_two_floors": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermal_bridge_3d_two_floors/models.heat.thermal_bridge_3d_two_floors.pdf",
+      "gallery_url": "https://www.comsol.com/model/12573",
+      "conductivities_w_m_k": {
+        "interior_wall": 0.7,
+        "insulation": 0.04,
+        "exterior_wall": 1.0,
+        "horizontal_structure": 2.5,
+        "floor": 1.0
+      },
+      "boundary_conditions": {
+        "alpha_t_c": 20.0,
+        "alpha_r_m2_k_w": 0.2,
+        "beta_t_c": 15.0,
+        "beta_r_m2_k_w": 0.2,
+        "gamma_t_c": 0.0,
+        "gamma_r_m2_k_w": 0.05
+      },
+      "comsol_computed": {
+        "min_temp_alpha_c": 11.3139,
+        "min_temp_beta_c": 11.0987,
+        "heat_flow_alpha_w": 46.1927,
+        "heat_flow_beta_w": 13.9255,
+        "heat_flow_gamma_w": -60.1182
+      },
+      "performance": "COMSOL 6.4.0.258: Intel 12th-gen Core (6 cores), 19,944 DOFs (+18,918 internal), 1.299 s, 3.24 GB RAM"
+    },
+    "comsol_thermal_bridge_3d_iron_bar": {
+      "solver": "COMSOL Multiphysics",
+      "version": "6.4",
+      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.heat.thermal_bridge_3d_iron_bar/models.heat.thermal_bridge_3d_iron_bar.pdf",
+      "gallery_url": "https://www.comsol.com/model/12575",
+      "geometry_m": {
+        "insulation_w": 1.0,
+        "insulation_d": 0.2,
+        "insulation_h": 1.0,
+        "bar_w": 0.1,
+        "bar_d": 0.6,
+        "bar_h": 0.05
+      },
+      "conductivities_w_m_k": {
+        "insulation": 0.1,
+        "iron": 50.0
+      },
+      "boundary_conditions": {
+        "internal_t_c": 1.0,
+        "external_t_c": 0.0,
+        "surface_r_m2_k_w": 0.10
+      },
+      "comsol_computed": {
+        "max_temp_external_c": 0.801077,
+        "heat_flow_w": 0.541757
+      },
+      "performance": "COMSOL 6.4.0.258: Intel 12th-gen Core (4 cores), 19,073 DOFs (+6,238 internal), 1.472 s, 2.39 GB RAM"
+    }
+  }
+}

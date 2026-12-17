@@ -1,0 +1,157 @@
+{
+  "case": "cells_and_stacks",
+  "date_read": "2026-12-17",
+  "li_battery_1d": {
+    "benchmark": "1D isothermal lithium-ion battery cell discharge capacity at 0.1C (LMO/Graphite)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.li_battery_1d/models.battery.li_battery_1d.pdf",
+    "gallery_url": "https://www.comsol.com/model/1d-isothermal-lithium-ion-battery-686",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core, 6 cores, 32.46 GB RAM",
+      "unknowns": 1287,
+      "wall_time_s": 8.96
+    },
+    "model": {
+      "i_1c_a_m2": 17.5,
+      "l_neg_m": 100.0e-6,
+      "l_sep_m": 52.0e-6,
+      "l_pos_m": 174.0e-6,
+      "eps_e_neg": 0.503,
+      "eps_s_neg": 0.471,
+      "eps_e_pos": 0.63,
+      "eps_s_pos": 0.297,
+      "rp_neg_m": 12.5e-6,
+      "rp_pos_m": 8.0e-6,
+      "ds_neg_m2_s": 3.9e-14,
+      "ds_pos_m2_s": 1.0e-13,
+      "csmax_neg_mol_m3": 26390.0,
+      "csmax_pos_mol_m3": 22860.0,
+      "cs0_neg_mol_m3": 14870.0,
+      "cs0_pos_mol_m3": 3900.0,
+      "cl0_mol_m3": 2000.0,
+      "bruggeman": 3.3,
+      "temp_k": 298.0
+    },
+    "reference": {
+      "comsol_capacity_01c_ah_m2": 17.5
+    }
+  },
+  "sei_formation": {
+    "benchmark": "Capacity fade of a lithium-ion cell over 2000 cycles due to SEI film growth",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.sei_formation/models.battery.sei_formation.pdf",
+    "date_read": "2026-12-17",
+    "performance": {
+      "notes": "about 1 min for 2,000 cycles (1D, hardware not stated)"
+    },
+    "model": {
+      "cycles": 2000,
+      "c_rate": 1.0,
+      "nominal_cell_ah": 5.0,
+      "temp_k": 298.15
+    },
+    "reference": {
+      "comsol_fade_2000_cycles_pct": 20.0
+    }
+  },
+  "sofc_unit_cell": {
+    "benchmark": "Solid oxide fuel cell (SOFC) unit cell peak power density at 800 C (8YSZ electrolyte)",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.fce.sofc_unit_cell/models.fce.sofc_unit_cell.pdf",
+    "gallery_url": "https://www.comsol.com/model/current-density-distribution-in-a-solid-oxide-fuel-cell-514",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 67676,
+      "wall_time_s": 106.3,
+      "memory_gb": 12.35
+    },
+    "model": {
+      "temp_k": 1073.15,
+      "pressure_pa": 101325.0,
+      "h_electrolyte_m": 100.0e-6,
+      "h_gde_m": 100.0e-6,
+      "fergus_8ysz_sigma_800c_s_m": 5.18,
+      "y_o2_in": 0.21,
+      "y_h2_in": 0.95,
+      "y_h2o_in": 0.05,
+      "stoich_h2": 2.0,
+      "stoich_o2": 2.0
+    },
+    "reference": {
+      "comsol_peak_power_density_w_m2": 7500.0
+    }
+  },
+  "soec": {
+    "benchmark": "Solid oxide electrolyzer cell (SOEC) high-temperature steam electrolysis at 800 C",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.fce.soec/models.fce.soec.pdf",
+    "gallery_url": "https://www.comsol.com/model/solid-oxide-electrolyzer-using-thermodynamics-74001",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "2 x Intel Xeon Gold 6132 at 2.60 GHz, 2 sockets, 14 cores, 191.51 GB RAM",
+      "unknowns": 51263,
+      "wall_time_s": 60.88,
+      "memory_gb": 5.13
+    },
+    "model": {
+      "temp_k": 1073.15,
+      "h_electrolyte_m": 100.0e-6,
+      "i_avg_max_a_m2": 10000.0,
+      "inlet_steam_stoich": 1.4,
+      "notes": "omp FuelCellTech currently implements Pemfc, Sofc, and Pemwe (not a dedicated high-T Soec variant); Faraday H2 generation and steam-to-H2 conversion mass balance are verified."
+    },
+    "reference": {
+      "comsol_outlet_h2_mole_frac_min": 0.90
+    }
+  },
+  "lib_single_particle": {
+    "benchmark": "NMC111/Graphite lithium-ion cell comparison across DFN (full P2D), SPMe, SPM, and lumped models",
+    "solver": "COMSOL Multiphysics",
+    "version": "6.4 (6.4.0.257)",
+    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.battery.lib_single_particle/models.battery.lib_single_particle.pdf",
+    "gallery_url": "https://www.comsol.com/model/single-particle-modeling-of-lithium-ion-batteries-14527",
+    "date_read": "2026-12-17",
+    "performance": {
+      "hardware": "Intel 12th-gen Core (Intel64 Family 6 Model 151 Stepping 2), 1 socket, 6 cores, 32.46 GB RAM",
+      "dfn_unknowns": 678,
+      "spme_unknowns": 173,
+      "spm_unknowns": 29,
+      "lumped_unknowns": 27,
+      "wall_time_s": 2.49,
+      "memory_gb": 2.55,
+      "document_times_s": [5.0, 4.0, 3.0, 2.0]
+    },
+    "model": {
+      "l_pos_m": 60.0e-6,
+      "l_sep_m": 20.0e-6,
+      "l_neg_m": 104.9687e-6,
+      "eps_s_neg": 0.6,
+      "eps_s_pos": 0.6,
+      "eps_e_neg": 0.3,
+      "eps_e_sep": 0.4,
+      "eps_e_pos": 0.3,
+      "rp_neg_m": 6.0e-6,
+      "rp_pos_m": 5.0e-6,
+      "csmax_neg_mol_m3": 31507.0,
+      "csmax_pos_mol_m3": 49000.0,
+      "sigmas_neg_s_m": 1.0,
+      "sigmas_pos_s_m": 1.0,
+      "ds_pos_m2_s": 1.0e-14,
+      "soc_init": 0.75,
+      "temp_k": 298.15
+    },
+    "reference": {
+      "comsol_dfn_v0_v": 3.96776,
+      "comsol_spme_v0_v": 3.96715,
+      "comsol_spm_v0_v": 3.94174,
+      "comsol_lumped_v0_v": 3.94174,
+      "comsol_end_rest_v": 3.75414
+    }
+  }
+}

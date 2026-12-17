@@ -1,0 +1,31 @@
+{
+  "case": "backstep_profiles",
+  "solvers": ["NASA CFL3D", "NASA FUN3D"],
+  "date_read": "2026-12-17",
+  "source": "https://tmbwg.github.io/turbmodels/backstep_val_sst.html",
+  "reference": "Driver, D. M. & Seegmiller, H. L. (1985), Features of a reattaching turbulent shear layer in divergent channel flow, AIAA J. 23(2), 163-171; NASA Langley Turbulence Modeling Resource 2DBFS (SST)",
+  "conditions": {
+    "re_h": 36000.0,
+    "expansion_ratio": 1.125,
+    "step_height_h": 1.0,
+    "channel_height_downstream_h": 9.0,
+    "turbulence_model": "Menter k-omega SST"
+  },
+  "reattachment_x_over_h": {
+    "cfl3d_fun3d_sst": 6.50,
+    "driver_seegmiller_exp": 6.26,
+    "exp_uncertainty": 0.10
+  },
+  "floor_cf_key_stations": [
+    { "x_over_h": 2.0, "cf_sign": -1, "cf_sst_approx": -0.0005 },
+    { "x_over_h": 4.0, "cf_sign": -1, "cf_sst_approx": -0.0010 },
+    { "x_over_h": 10.0, "cf_sign": 1, "cf_sst_approx": 0.0013 },
+    { "x_over_h": 16.0, "cf_sign": 1, "cf_sst_approx": 0.0021 }
+  ],
+  "floor_cp_recovery": {
+    "cp_min_trough_region_x_over_h": [1.0, 5.0],
+    "cp_peak_recovery_sst_approx": 0.23
+  },
+  "velocity_profile_stations_x_over_h": [1.0, 4.0, 6.0, 10.0],
+  "performance": "none published"
+}

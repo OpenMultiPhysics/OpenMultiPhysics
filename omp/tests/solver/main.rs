@@ -5,6 +5,7 @@ mod common;
 
 mod case_plan_follows_cores_threads_and_limit;
 mod case_plan_spreads_cfd_cases_over_devices;
+mod cosim_interface_energy_error;
 mod direct_solver_equilibration_rigid_face;
 mod divergence_message_and_partial_results;
 mod frequency_redundant_constraints;
@@ -25,4 +26,5 @@ mod solver_explicit_lumping_axial_bar_period;
 mod sparse_solvers_agree;
 mod static_solver_large_model;
 mod stop_run;
+mod study_adaptive_and_multicore;
 mod threads_match_serial_motor_mag;

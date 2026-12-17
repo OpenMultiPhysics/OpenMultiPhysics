@@ -185,6 +185,9 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
         store: None,
         store_key: omp::run::StoreKey::fresh(),
         sections: Default::default(),
+        stress_tensors: vec![],
+        fe_volumes: vec![],
+        fatigue_maps: vec![],
     };
 
     let mut opts = StopFeOptions::default();

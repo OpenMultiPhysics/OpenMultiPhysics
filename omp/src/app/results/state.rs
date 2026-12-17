@@ -144,7 +144,7 @@ pub struct Contour2dState {
     pub y_param: usize,
     pub z_sel: Option<ContourZ>,
     pub stat: ContourStat,
-    pub cmap: wbm::render::Colormap,
+    pub cmap: omp::colormap::Colormap,
     pub n_levels: usize,
     pub show_markers: bool,
     pub show_labels: bool,
@@ -162,7 +162,7 @@ impl Default for Contour2dState {
             y_param: 1,
             z_sel: None,
             stat: ContourStat::Final,
-            cmap: wbm::render::Colormap::Turbo,
+            cmap: omp::colormap::Colormap::Viridis,
             n_levels: 6,
             show_markers: true,
             show_labels: true,
@@ -183,7 +183,7 @@ pub enum SpecMode {
     Nyquist,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RTab {
     Plots,
     Animation,
@@ -301,7 +301,7 @@ pub struct ResultsView {
     /// flow fields of the CFD domains (lazy-boxed on first open)
     pub(super) cfd: Option<Box<crate::app::cfd_view::CfdView>>,
     /// CFD domains, their objects and flow planes in the Animation tab (lazy-boxed)
-    pub(super) cfd3: Option<Box<crate::app::cfd3d::Cfd3d>>,
+    pub(crate) cfd3: Option<Box<crate::app::cfd3d::Cfd3d>>,
     /// 2D / 3D rocket nozzle fields: the Nozzle tab and the nozzle in the Animation (lazy-boxed)
     pub(super) nozzle: Option<Box<crate::app::nozzle_view::NozzleView>>,
     /// 2D finite-element PDE node fields (`pde_field_2d`): the PDE tab (lazy-boxed)
@@ -312,6 +312,8 @@ pub struct ResultsView {
     pub(super) mag: Option<Box<crate::app::mag_view::MagView>>,
     /// magnetics overlays in the 3D Animation (2D planar, 2D axisymmetric, 3D coils/probes, actuators; lazy-boxed)
     pub(super) mag3: Option<Box<crate::app::mag3d::MagOverlay3d>>,
+    /// complex fields (cut planes, boundary surfaces, slices) drawn in the 3D scene (lazy-boxed)
+    pub(super) fields3: Option<Box<crate::app::fields3d::Fields3d>>,
     /// digital timing / logic analyzer view (lazy-boxed on first open)
     pub(super) timing: Option<Box<crate::app::timing_view::TimingView>>,
     /// IEC 61131-3 PLC Ladder / SFC / I/O monitor (lazy-boxed on first open)
@@ -408,10 +410,102 @@ pub struct ResultsView {
     /// CSV export mode & last I/O status banner `(is_ok, message)`
     pub(super) csv_single_table: bool,
     pub(super) io_status: Option<(bool, String)>,
-    /// Cached FFT spectra keyed by `(case_idx, channel_idx, store_key, sample_len)`
-    pub(super) fft_cache: HashMap<(usize, usize, StoreKey, usize), Vec<[f64; 2]>>,
+    /// Cached FFT spectra keyed by `(case_idx, channel_idx, store_key, sample_len)` with hard byte cap.
+    pub(super) fft_cache: ByteLruCache<(usize, usize, StoreKey, usize), Vec<[f64; 2]>>,
+    /// Cached downsampled plot curve buffers keyed by `(StoreKey, channel, mode, units, x_range, width_px)`.
+    pub(super) plot_curve_cache: ByteLruCache<PlotCurveKey, CachedPlotCurve>,
+    /// Last rendered `(x_min, x_max, width_px)` per subplot index for adaptive zoom downsampling.
+    pub(super) plot_last_view: HashMap<usize, (f64, f64, u32)>,
     /// Cached dominant fundamental frequency for `orders_controls`
     pub(super) fundamental_cache: Option<((String, String, StoreKey, usize), Option<f64>)>,
+    /// True after the user explicitly cleared all selected channels (suppresses auto-reselection until next run)
+    pub(super) user_cleared_selected: bool,
+    /// Pending ribbon filter focus key (`"slices"`, `"iso"`, `"streamlines"`, `"vectors"`, `"particles"`, `"section"`, `"deform"`, `"probe"`)
+    pub(super) pending_filter_focus: Option<String>,
+}
+
+/// Hard byte budget for cached FFT spectra (64 MiB).
+const FFT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Hard byte budget for cached downsampled plot curves (32 MiB).
+const PLOT_CURVE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Byte-budgeted LRU cache keyed by `K` so derived plot/FFT buffers cannot grow RAM without bound.
+pub(super) struct ByteLruCache<K, V> {
+    max_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: HashMap<K, (V, usize, u64)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> ByteLruCache<K, V> {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self { max_bytes: max_bytes.max(1), used_bytes: 0, tick: 0, entries: HashMap::new() }
+    }
+
+    pub(super) fn get_touch(&mut self, key: &K) -> Option<&V> {
+        let e = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        e.2 = self.tick;
+        Some(&e.0)
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: V, bytes: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some((_, old_bytes, _)) = self.entries.insert(key, (value, bytes, t)) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        while self.used_bytes > self.max_bytes && self.entries.len() > 1 {
+            if let Some(evict_key) = self.entries.iter().min_by_key(|(_, (_, _, ts))| *ts).map(|(k, _)| k.clone()) {
+                if let Some((_, removed_bytes, _)) = self.entries.remove(&evict_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Cache key for a downsampled 2D plot curve buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PlotCurveKey {
+    pub(super) store_key: StoreKey,
+    pub(super) case_idx: usize,
+    pub(super) channel_idx: usize,
+    /// `0` = time series, `1` = FFT amplitude spectrum, `2` = arc-length load factor
+    pub(super) mode: u8,
+    pub(super) log_y: bool,
+    pub(super) x_a_bits: u64,
+    pub(super) x_b_bits: u64,
+    pub(super) y_a_bits: u64,
+    pub(super) y_b_bits: u64,
+    pub(super) x_min_bits: u64,
+    pub(super) x_max_bits: u64,
+    pub(super) width_px: u32,
+}
+
+/// Cached downsampled plot points and global displayed X bounds.
+#[derive(Clone)]
+pub(super) struct CachedPlotCurve {
+    pub(super) pts: Vec<[f64; 2]>,
+    pub(super) x_bounds: Option<(f64, f64)>,
 }
 
 /// Judges a (time-stamped) log line: 2 = error, 1 = warning, 3 = progress / time-step line (dimmed),
@@ -477,6 +571,7 @@ pub(super) fn study_kind_label(kind: StudyKind) -> &'static str {
         StudyKind::Modal => "Modal",
         StudyKind::Buckling => "Buckling",
         StudyKind::Frequency => "Frequency Response",
+        StudyKind::RandomVibration => "Random Vibration (PSD)",
         StudyKind::DcSweep => "DC Sweep",
     }
 }
@@ -559,6 +654,7 @@ impl Default for ResultsView {
             arc_lambda_x: true,
             mag: None,
             mag3: None,
+            fields3: None,
             timing: None,
             plc: None,
             circuit: None,
@@ -616,8 +712,12 @@ impl Default for ResultsView {
             log_sev_filter: 0,
             csv_single_table: false,
             io_status: None,
-            fft_cache: HashMap::new(),
+            fft_cache: ByteLruCache::new(FFT_CACHE_MAX_BYTES),
+            plot_curve_cache: ByteLruCache::new(PLOT_CURVE_CACHE_MAX_BYTES),
+            plot_last_view: HashMap::new(),
             fundamental_cache: None,
+            user_cleared_selected: false,
+            pending_filter_focus: None,
         }
     }
 }
@@ -753,7 +853,13 @@ impl ResultsView {
             self.case_on.resize(results.len(), true);
         }
         let Some(r) = results.first() else { return };
-        if r.kind == StudyKind::Frequency && self.spec_sel.is_empty() && results.iter().any(|r| !r.spectra.is_empty()) {
+        if self.selected.is_empty() && !self.user_cleared_selected {
+            self.auto_select_channels(results);
+        }
+        if matches!(r.kind, StudyKind::Frequency | StudyKind::RandomVibration)
+            && self.spec_sel.is_empty()
+            && results.iter().any(|r| !r.spectra.is_empty())
+        {
             self.pick_spectra(results);
             self.spec_mode = if !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
             self.tab = RTab::Spectra;
@@ -761,9 +867,200 @@ impl ResultsView {
         if r.kind == StudyKind::Frequency && !r.harmonics.is_empty() {
             let h = self.harm.get_or_insert_with(Default::default);
             h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
-            h.sync_cmap(&mut self.view.cmap);
+            h.sync_cmap(&mut self.view);
         } else if let Some(h) = &mut self.harm {
             h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
+        }
+    }
+
+    /// Selects up to 4 informative primary channels when `self.selected` is empty so `Results → Plots`
+    /// always opens populated. Prefers non-constant channels across distinct units and components.
+    pub(super) fn auto_select_channels(&mut self, results: &[CaseResult]) {
+        if !self.selected.is_empty() {
+            return;
+        }
+        let Some(r) = results
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| self.case_on.get(*ci).copied().unwrap_or(true))
+            .map(|(_, r)| r)
+            .find(|r| !r.channels.is_empty())
+            .or_else(|| results.iter().find(|r| !r.channels.is_empty()))
+        else {
+            return;
+        };
+
+        let mut varying: Vec<(usize, &str, &str, &str)> = Vec::new();
+        let mut fallback: Vec<(usize, &str, &str, &str)> = Vec::new();
+        for (k, ch) in r.channels.iter().enumerate() {
+            let is_varying = match r.channel_summary(k) {
+                Some(cs) if cs.finite_count > 1 => (cs.max - cs.min).abs() > 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0),
+                Some(cs) if cs.finite_count == 1 => cs.final_val.abs() > 1e-12,
+                _ => {
+                    let n = r.channel_len(k);
+                    if n >= 2 {
+                        let a = r.channel_at(k, 0).unwrap_or(0.0);
+                        let b = r.channel_at(k, n / 2).unwrap_or(a);
+                        let c = r.channel_at(k, n - 1).unwrap_or(a);
+                        let lo = a.min(b).min(c);
+                        let hi = a.max(b).max(c);
+                        (hi - lo).abs() > 1e-12 * hi.abs().max(lo.abs()).max(1.0)
+                    } else {
+                        false
+                    }
+                }
+            };
+            let entry = (k, ch.comp.as_str(), ch.name.as_str(), ch.unit.as_str());
+            if is_varying {
+                varying.push(entry);
+            } else {
+                fallback.push(entry);
+            }
+        }
+
+        const MAX_AUTO: usize = 4;
+        let mut chosen: Vec<(String, String)> = Vec::with_capacity(MAX_AUTO);
+        let mut used_units: Vec<&str> = Vec::new();
+        let mut used_comps: Vec<&str> = Vec::new();
+
+        // Pass 1: non-constant channels with both a new unit and a new component
+        for &(_, comp, name, unit) in &varying {
+            if chosen.len() >= MAX_AUTO {
+                break;
+            }
+            if !used_units.contains(&unit) && !used_comps.contains(&comp) {
+                chosen.push((comp.to_string(), name.to_string()));
+                used_units.push(unit);
+                used_comps.push(comp);
+            }
+        }
+        // Pass 2: non-constant channels with a new unit
+        for &(_, comp, name, unit) in &varying {
+            if chosen.len() >= MAX_AUTO {
+                break;
+            }
+            let key = (comp.to_string(), name.to_string());
+            if !used_units.contains(&unit) && !chosen.contains(&key) {
+                chosen.push(key);
+                used_units.push(unit);
+            }
+        }
+        // Pass 3: non-constant channels with a new component
+        for &(_, comp, name, _) in &varying {
+            if chosen.len() >= MAX_AUTO {
+                break;
+            }
+            let key = (comp.to_string(), name.to_string());
+            if !used_comps.contains(&comp) && !chosen.contains(&key) {
+                chosen.push(key);
+                used_comps.push(comp);
+            }
+        }
+        // Pass 4: remaining non-constant channels, then fallback to first channels if all constant
+        for &(_, comp, name, _) in varying.iter().chain(fallback.iter()) {
+            if chosen.len() >= MAX_AUTO {
+                break;
+            }
+            let key = (comp.to_string(), name.to_string());
+            if !chosen.contains(&key) {
+                chosen.push(key);
+            }
+        }
+        self.selected.extend(chosen);
+    }
+
+    /// Opens the 3D scene for a field key of [`viewkit::in_3d_row`]: Modes for `modes`, otherwise the
+    /// animation with the field as Color by when the shown case has it. Flow, nozzle and acoustic
+    /// fields are overlays of the scene and need no field choice.
+    pub(super) fn open_scene3d(&mut self, key: &str, results: &[CaseResult], has_opt_mc: bool) {
+        let tab = if key == "modes" { RTab::Modes } else { RTab::Animation };
+        if !tab_available_full(tab, results, has_opt_mc) {
+            return;
+        }
+        self.tab = tab;
+        // open the filter card that shows this result, when it has one
+        let focus = match key {
+            "flow" => Some("slices"),
+            "nozzle" => Some("nozzle"),
+            "acoustic" => Some("fields"),
+            "magnetic" => Some("magnetics"),
+            _ => None,
+        };
+        if let Some(f) = focus {
+            self.pending_filter_focus = Some(f.to_string());
+        }
+        // the 3D fields start at the field, frequency and quantity shown in the Fields tab
+        if key == "acoustic"
+            && let Some(fv) = &self.fields
+        {
+            let (fi, fr, q) = fv.selection();
+            self.fields3.get_or_insert_with(|| crate::app::fields3d::Fields3d::boxed(true)).sync_from(fi, fr, q);
+        }
+        let field = match key {
+            "displacement" => Field::Displacement,
+            "stress" => Field::Stress,
+            "temperature" => Field::Temperature,
+            "scalar" => Field::Scalar,
+            "plastic" => Field::Plastic,
+            "efield" => Field::EField,
+            "magnetic" => Field::MagB,
+            _ => return,
+        };
+        let c = self.anim_case.min(results.len().saturating_sub(1));
+        if results.get(c).is_some_and(|r| r_fields(r).iter().any(|(f, _)| *f == field)) {
+            self.view.field = field;
+        }
+    }
+
+    /// Switches the active single-case viewer index and resets per-case view caches.
+    pub(super) fn select_anim_case(&mut self, i: usize, results: &[CaseResult]) {
+        let Some(r) = results.get(i) else { return };
+        self.anim_case = i;
+        self.mode = self.mode.min(r.modes.len().saturating_sub(1));
+        self.view.fitted = false;
+        if let Some(v) = &mut self.flow {
+            v.fitted = false;
+            v.reset_sel(r);
+        }
+        if let Some(v) = &mut self.engine {
+            v.reset(r);
+        }
+        if let Some(v) = &mut self.cfd {
+            v.reset();
+        }
+        if let Some(v) = &mut self.cfd3 {
+            v.reset();
+        }
+        if let Some(v) = &mut self.nozzle {
+            v.reset();
+        }
+        if let Some(v) = &mut self.pde {
+            v.reset();
+        }
+        self.audio.reset();
+        if let Some(v) = &mut self.mag {
+            v.refit();
+        }
+        if let Some(v) = &mut self.timing {
+            v.refit();
+        }
+        if let Some(v) = &mut self.circuit {
+            v.refit();
+        }
+        if let Some(v) = &mut self.motor {
+            v.refit();
+        }
+        if let Some(v) = &mut self.mechanics {
+            v.refit();
+        }
+        if let Some(v) = &mut self.thermal {
+            v.refit();
+        }
+        if let Some(v) = &mut self.vehicle {
+            v.refit();
+        }
+        if let Some(v) = &mut self.sensor {
+            v.reset();
         }
     }
 
@@ -816,6 +1113,7 @@ impl ResultsView {
         self.view.fitted = false;
         // Release all lazy-boxed domain sub-views so unused viewers occupy zero heap memory.
         self.fields = None;
+        self.fields3 = None;
         self.harm = None;
         self.flow = None;
         self.engine = None;
@@ -851,14 +1149,18 @@ impl ResultsView {
         });
         self.hover_part_comp = None;
         self.pending_focus_part = None;
+        self.user_cleared_selected = false;
+        self.view.colormap_manual = false;
+        self.view.set_colormap(omp::colormap::Colormap::Viridis);
 
-        // every plotted quantity starts hidden: the tree on the left (grouped by quantity type) switches
-        // whole groups or single quantities on; a selection of the previous run stays for the channels it still has
+        // Automatically pick up to 4 informative primary channels when nothing is selected yet
+        // so Results → Plots opens populated immediately.
+        self.auto_select_channels(results);
         self.pick_spectra(results);
         if r.kind == StudyKind::Frequency && !r.harmonics.is_empty() {
             let h = self.harm.get_or_insert_with(Default::default);
             h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
-            h.sync_cmap(&mut self.view.cmap);
+            h.sync_cmap(&mut self.view);
             let hf = crate::app::harmonic::fields(r);
             if !hf.iter().any(|x| x.0 == h.field) {
                 h.field = hf.first().map(|x| x.0).unwrap_or(crate::app::harmonic::HField::None);
@@ -923,6 +1225,15 @@ impl ResultsView {
                     schematic(r).unwrap_or(RTab::Spectra)
                 } else {
                     RTab::Spectra
+                }
+            }
+            StudyKind::RandomVibration => {
+                if !r.spectra.is_empty() {
+                    RTab::Spectra
+                } else if !r.modes.is_empty() {
+                    RTab::Modes
+                } else {
+                    RTab::Table
                 }
             }
             StudyKind::Static => {
@@ -1015,6 +1326,8 @@ impl ResultsView {
         self.contour.zoom = 1.0;
         self.contour.selected_case = None;
         self.fft_cache.clear();
+        self.plot_curve_cache.clear();
+        self.plot_last_view.clear();
         self.fundamental_cache = None;
         self.cursor_a = None;
         self.cursor_b = None;
@@ -1133,7 +1446,7 @@ impl ResultsView {
         results.get(self.anim_case).and_then(|r| r.time_at(self.frame))
     }
 
-    /// Cached single-sided amplitude spectrum via radix-2 Cooley-Tukey FFT.
+    /// Cached single-sided amplitude spectrum via radix-2 Cooley-Tukey FFT (byte-budgeted LRU).
     pub(super) fn cached_fft(
         &mut self,
         ci: usize,
@@ -1143,14 +1456,12 @@ impl ResultsView {
         y: &[f64],
     ) -> Vec<[f64; 2]> {
         let key = (ci, ch_idx, store_key, y.len());
-        if let Some(hit) = self.fft_cache.get(&key) {
+        if let Some(hit) = self.fft_cache.get_touch(&key) {
             return hit.clone();
         }
         let spec = amplitude_spectrum(t, y);
-        if self.fft_cache.len() > 256 {
-            self.fft_cache.clear();
-        }
-        self.fft_cache.insert(key, spec.clone());
+        let bytes = spec.len() * std::mem::size_of::<[f64; 2]>() + 64;
+        self.fft_cache.insert(key, spec.clone(), bytes);
         spec
     }
 
@@ -1699,6 +2010,7 @@ pub fn has_animation(r: &CaseResult) -> bool {
     (r.frame_count() > 0
         && (!r.visuals.is_empty() || crate::app::cfd3d::has_data(r) || crate::app::nozzle_view::has_data(r)))
         || omp::mag::viz::has_mag_3d_overlay(&r.mag, &r.mag_3d)
+        || crate::app::fields3d::has_data(r)
 }
 
 /// Whether tab `t` has anything to show for `results` (tabs without are hidden): Animation needs a

@@ -78,8 +78,8 @@ impl OmpApp {
         egui::Panel::left("home_nav")
             .exact_size(236.0)
             .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::sidebar_fill(dark)).inner_margin(Margin {
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(theme::panel_fill(dark)).inner_margin(Margin {
                 left: 12,
                 right: 12,
                 top: 14,
@@ -87,7 +87,7 @@ impl OmpApp {
             }))
             .show(ui, |ui| self.home_sidebar(ui, &mut go));
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin {
+            .frame(egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(Margin {
                 left: 36,
                 right: 28,
                 top: 26,
@@ -335,7 +335,7 @@ impl OmpApp {
             *go = Some(Go::Tab(HomeTab::Examples));
         }
         let featured: Vec<usize> = FEATURED.iter().filter_map(|id| demos.iter().position(|d| d.id == *id)).collect();
-        let ncol = (((w + gap) / (200.0 + gap)).floor() as usize).clamp(2, 5);
+        let ncol = (((w + gap) / (224.0 + gap)).floor() as usize).clamp(2, 5);
         let cw = (w - gap * (ncol - 1) as f32) / ncol as f32;
         let shown = &featured[..featured.len().min(ncol * 2)];
         for row in shown.chunks(ncol) {
@@ -458,10 +458,10 @@ impl OmpApp {
         // title and search (responsive: stacks below on narrow windows so subtitle and search never collide)
         let narrow_hdr = ui.available_width() < 780.0;
         if narrow_hdr {
-            ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
-            ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0)).wrap());
+            ui.label(theme::semibold("Examples").size(26.0).color(theme::ink_primary(dark)));
+            ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").color(theme::ink_muted(dark)).size(13.5)).wrap());
             ui.add_space(theme::SP_SM);
-            ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), 24.0), |ui| {
+            ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), theme::ctl_h()), |ui| {
                 viewkit::search_box(
                     ui,
                     egui::Id::unique("examples_search"),
@@ -476,12 +476,12 @@ impl OmpApp {
                 let title_w = (ui.available_width() - search_w - 16.0).max(200.0);
                 ui.allocate_ui(vec2(title_w, 56.0), |ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Examples").size(28.0).strong().color(ui.visuals().strong_text_color()));
-                        ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0)).wrap());
+                        ui.label(theme::semibold("Examples").size(26.0).color(theme::ink_primary(dark)));
+                        ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").color(theme::ink_muted(dark)).size(13.5)).wrap());
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.allocate_ui(vec2(search_w, 24.0), |ui| {
+                    ui.allocate_ui(vec2(search_w, theme::ctl_h()), |ui| {
                         viewkit::search_box(ui, egui::Id::unique("examples_search"), &mut self.examples.filter, "Search examples…", None);
                     });
                 });
@@ -737,13 +737,13 @@ impl OmpApp {
                 egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
                     let wpx = ui.available_width();
                     let (r, resp) = ui.allocate_exact_size(vec2(wpx, wpx / THUMB_ASPECT), Sense::click());
-                    paint_thumb(ui, &mut self.examples, sel, r, 8);
+                    paint_thumb(ui, &mut self.examples, sel, r, theme::r_md());
                     if resp.on_hover_text("Double-click to open").double_clicked() {
                         load = Some(sel);
                     }
                     ui.add_space(10.0);
-                    ui.label(RichText::new(d.name).size(20.0).strong().color(ui.visuals().strong_text_color()));
-                    ui.label(RichText::new(format!("{} · {} · {}", d.dim, d.topic, d.complexity.name())).weak());
+                    ui.label(theme::semibold(d.name).size(19.0).color(theme::ink_primary(dark)));
+                    ui.label(RichText::new(format!("{} · {} · {}", d.dim, d.topic, d.complexity.name())).color(theme::ink_muted(dark)));
                     if let Some(v) = phys.and_then(|v| v.get(sel)) {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -762,10 +762,10 @@ impl OmpApp {
                             ui.spacing_mut().button_padding = vec2(16.0, 8.0);
                             let b = egui::Button::new((
                                 icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink),
-                                RichText::new("Open example").strong().color(open_ink),
+                                theme::semibold("Open example").color(open_ink),
                             ))
                             .fill(open_bg)
-                            .corner_radius(6);
+                            .corner_radius(theme::r_sm());
                             ui.add(b).on_hover_text("Open the example in a new tab").clicked()
                         })
                         .inner;
@@ -1146,21 +1146,35 @@ fn one_line(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32)
     ui.painter().layout_job(job)
 }
 
+/// Text wrapped cleanly up to two lines on word boundaries (ellipsized only if longer than 2 lines).
+fn two_lines(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(10.0));
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(10.0),
+        max_rows: 2,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
 /// Big page title with a one-line subtitle.
 fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(RichText::new(title).size(28.0).strong().color(ui.visuals().strong_text_color()));
-    ui.label(RichText::new(sub).weak().size(14.0));
-    ui.add_space(20.0);
+    let dark = ui.visuals().dark_mode;
+    ui.label(theme::semibold(title).size(26.0).color(theme::ink_primary(dark)));
+    ui.label(RichText::new(sub).color(theme::ink_muted(dark)).size(13.5));
+    ui.add_space(18.0);
 }
 
 /// Section heading with an optional link on the right; true when the link is clicked.
 fn section(ui: &mut egui::Ui, title: &str, link: Option<&str>) -> bool {
+    let dark = ui.visuals().dark_mode;
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(17.0).strong().color(ui.visuals().strong_text_color()));
+        ui.label(theme::semibold(title).size(16.0).color(theme::ink_primary(dark)));
         if let Some(l) = link {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let col = theme::accent(ui.visuals().dark_mode);
+                let col = theme::accent(dark);
                 clicked = ui
                     .add(
                         egui::Button::new((
@@ -1180,22 +1194,22 @@ fn section(ui: &mut egui::Ui, title: &str, link: Option<&str>) -> bool {
 /// Frame of the recent-model tables.
 fn table_frame(dark: bool) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::card_fill(dark, false))
-        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-        .corner_radius(10)
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
         .inner_margin(Margin::symmetric(6, 4))
 }
 
 /// Full-width clickable row of the sidebar; `paint` draws its contents (with the text color).
 fn nav_row(ui: &mut egui::Ui, h: f32, selected: bool, paint: impl FnOnce(&egui::Ui, Rect, Color32)) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    let v = ui.visuals();
-    let dark = v.dark_mode;
-    let col = if selected { if dark { Color32::WHITE } else { Color32::from_gray(15) } } else { v.text_color() };
+    let dark = ui.visuals().dark_mode;
+    let col = if selected { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
+    let r = theme::r_md() as f32;
     if selected {
-        ui.painter().rect_filled(rect, 7.0, theme::accent(dark).gamma_multiply(if dark { 0.55 } else { 0.28 }));
+        ui.painter().rect(rect, r, theme::sel_bg(dark), Stroke::new(1.0, theme::sel_line(dark)), StrokeKind::Inside);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 7.0, v.widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, r, theme::hover_fill(dark));
     }
     paint(ui, rect, col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1203,17 +1217,19 @@ fn nav_row(ui: &mut egui::Ui, h: f32, selected: bool, paint: impl FnOnce(&egui::
 
 /// Sidebar item: icon, label and a right-aligned note (shortcut or count).
 fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, right: Option<&str>, selected: bool) -> egui::Response {
-    nav_row(ui, 34.0, selected, |ui, rect, col| {
+    let dark = ui.visuals().dark_mode;
+    nav_row(ui, 32.0, selected, |ui, rect, col| {
         let p = ui.painter();
-        icons::paint(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)), icon, col);
-        p.text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.5), col);
+        icons::paint(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(15.0, 15.0)), icon, col);
+        let font = if selected { theme::font_medium(13.5) } else { FontId::proportional(13.5) };
+        p.text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, font, col);
         if let Some(r) = right {
             p.text(
                 pos2(rect.right() - 10.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 r,
-                FontId::proportional(12.5),
-                if selected { col } else { ui.visuals().weak_text_color() },
+                FontId::proportional(12.0),
+                if selected { col } else { theme::ink_muted(dark) },
             );
         }
     })
@@ -1221,10 +1237,11 @@ fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, right: Option<&str>, sel
 
 /// Divider between sidebar groups.
 fn nav_sep(ui: &mut egui::Ui) {
+    let dark = ui.visuals().dark_mode;
     ui.add_space(8.0);
     let y = ui.cursor().top();
     let x = ui.max_rect().x_range().shrink(8.0);
-    ui.painter().hline(x, y, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
+    ui.painter().hline(x, y, Stroke::new(1.0, theme::border_subtle(dark)));
     ui.add_space(9.0);
 }
 
@@ -1242,27 +1259,36 @@ fn action_card(
     let accent = theme::accent(dark);
     let hov = resp.hovered();
     let p = ui.painter();
-    let fill =
-        if primary { accent.gamma_multiply(if dark { 0.16 } else { 0.08 }) } else { theme::card_fill(dark, hov) };
-    let stroke = if primary || hov {
-        Stroke::new(if primary { 1.5 } else { 1.0 }, accent)
+    let fill = if primary {
+        theme::sel_bg(dark)
+    } else if hov {
+        theme::hover_fill(dark)
     } else {
-        Stroke::new(1.0, theme::card_stroke(dark))
+        theme::panel_fill(dark)
     };
-    p.rect(rect, 10.0, fill, stroke, StrokeKind::Inside);
-    let tile = Rect::from_min_size(pos2(rect.left() + 16.0, rect.center().y - 20.0), vec2(40.0, 40.0));
-    p.rect_filled(tile, 8.0, accent.gamma_multiply(if dark { 0.22 } else { 0.12 }));
-    icons::paint(p, tile.shrink(10.0), icon, if primary || dark { accent.gamma_multiply(1.2) } else { accent });
-    let x0 = tile.right() + 14.0;
+    let stroke = if primary {
+        Stroke::new(1.5, theme::sel_line(dark))
+    } else if hov {
+        Stroke::new(1.0, accent)
+    } else {
+        Stroke::new(1.0, theme::border_default(dark))
+    };
+    p.rect(rect, theme::r_lg() as f32, fill, stroke, StrokeKind::Inside);
+    let tile = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 19.0), vec2(38.0, 38.0));
+    let tile_bg = if primary { theme::solid_accent_bg(dark) } else { theme::sel_bg(dark) };
+    let icon_col = if primary { theme::on_solid(tile_bg) } else { accent };
+    p.rect_filled(tile, theme::r_md() as f32, tile_bg);
+    icons::paint(p, tile.shrink(9.0), icon, icon_col);
+    let x0 = tile.right() + 12.0;
     let tw = rect.right() - x0 - 12.0;
-    let tcol = if primary { accent } else { ui.visuals().strong_text_color() };
-    let g1 = one_line(ui, title, FontId::proportional(15.5), tcol, tw);
-    let g2 = one_line(ui, sub, FontId::proportional(12.5), ui.visuals().weak_text_color(), tw);
-    let h = g1.size().y + 4.0 + g2.size().y;
+    let tcol = if primary { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
+    let g1 = one_line(ui, title, theme::font_semibold(14.5), tcol, tw);
+    let g2 = one_line(ui, sub, FontId::proportional(12.0), theme::ink_muted(dark), tw);
+    let h = g1.size().y + 3.0 + g2.size().y;
     let y0 = rect.center().y - h * 0.5;
     let h1 = g1.size().y;
     p.galley(pos2(x0, y0), g1, Color32::PLACEHOLDER);
-    p.galley(pos2(x0, y0 + h1 + 4.0), g2, Color32::PLACEHOLDER);
+    p.galley(pos2(x0, y0 + h1 + 3.0), g2, Color32::PLACEHOLDER);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(sub)
 }
 
@@ -1601,27 +1627,25 @@ fn comp_tree_leaf(
     });
 }
 
-/// Pill-shaped filter toggle of the example library.
+/// Filter toggle chip of the example library.
 fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> egui::Response {
     let dark = ui.visuals().dark_mode;
-    let accent = theme::accent(dark);
-    let font = FontId::proportional(13.0);
-    let col =
-        if selected { if dark { Color32::WHITE } else { Color32::from_gray(10) } } else { ui.visuals().text_color() };
+    let font = if selected { theme::font_medium(12.5) } else { FontId::proportional(12.5) };
+    let col = if selected { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
     let g = ui.painter().layout_no_wrap(text.to_owned(), font, col);
     let iw = if icon.is_some() { 18.0 } else { 0.0 };
-    let size = vec2(g.size().x + iw + 20.0, 26.0);
+    let size = vec2(g.size().x + iw + 18.0, theme::ctl_h());
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let (fill, stroke) = if selected {
-        (accent.gamma_multiply(if dark { 0.5 } else { 0.25 }), Stroke::new(1.0, accent))
+        (theme::sel_bg(dark), Stroke::new(1.0, theme::sel_line(dark)))
     } else if resp.hovered() {
-        (theme::card_fill(dark, true), Stroke::new(1.0, accent.gamma_multiply(0.7)))
+        (theme::hover_fill(dark), Stroke::new(1.0, theme::border_strong(dark)))
     } else {
-        (theme::card_fill(dark, false), Stroke::new(1.0, theme::card_stroke(dark)))
+        (theme::panel_fill(dark), Stroke::new(1.0, theme::border_default(dark)))
     };
-    p.rect(rect, CornerRadius::same(13), fill, stroke, StrokeKind::Inside);
-    let mut x = rect.left() + 10.0;
+    p.rect(rect, CornerRadius::same(theme::r_md()), fill, stroke, StrokeKind::Inside);
+    let mut x = rect.left() + 9.0;
     if let Some(i) = icon {
         icons::paint(p, Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(14.0, 14.0)), i, col);
         x += iw;
@@ -1633,6 +1657,7 @@ fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> eg
 /// Paints the thumbnail of example `i` into `rect`: the 3D rendering, the model-map sketch of a
 /// model without 3D geometry, or a placeholder while it is rendered on demand.
 fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect, radius: u8) {
+    let dark = ui.visuals().dark_mode;
     match (ex.thumbs.get(&i), ex.sketches.get(&i)) {
         (Some(Some(t)), _) => egui::Image::new(t).corner_radius(radius).paint_at(ui, rect),
         (Some(None), Some(sk)) => draw_sketch(ui, sk, rect),
@@ -1640,23 +1665,23 @@ fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect,
             if ui.is_rect_visible(rect) && !ex.thumb_wanted.contains(&i) {
                 ex.thumb_wanted.push(i);
             }
-            ui.painter().rect_filled(rect, radius as f32, ui.visuals().extreme_bg_color);
+            ui.painter().rect_filled(rect, radius as f32, theme::well_fill(dark));
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "…",
                 FontId::proportional((rect.height() * 0.3).min(28.0)),
-                ui.visuals().weak_text_color(),
+                theme::ink_muted(dark),
             );
         }
     }
 }
 
-/// Start page example card: thumbnail, name and kind.
+/// Start page example card: thumbnail, full readable title (up to 2 lines), and kind.
 fn example_card(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, name: &str, sub: &str) -> egui::Response {
     let pad = 8.0;
     let th = (w - 2.0 * pad) / THUMB_ASPECT;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, pad + th + 56.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, pad + th + 68.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -1664,24 +1689,27 @@ fn example_card(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, na
     let hov = resp.hovered();
     ui.painter().rect(
         rect,
-        10.0,
-        theme::card_fill(dark, hov),
-        Stroke::new(1.0, if hov { theme::accent(dark) } else { theme::card_stroke(dark) }),
+        theme::r_lg() as f32,
+        if hov { theme::hover_fill(dark) } else { theme::panel_fill(dark) },
+        Stroke::new(1.0, if hov { theme::accent(dark) } else { theme::border_default(dark) }),
         StrokeKind::Inside,
     );
     let tr = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(w - 2.0 * pad, th));
-    paint_thumb(ui, ex, i, tr, 6);
+    paint_thumb(ui, ex, i, tr, theme::r_sm());
     let tw = w - 2.0 * pad - 4.0;
-    let g1 = one_line(ui, name, FontId::proportional(14.0), ui.visuals().strong_text_color(), tw);
-    let g2 = one_line(ui, sub, FontId::proportional(12.5), ui.visuals().weak_text_color(), tw);
-    let y = tr.bottom() + 10.0;
-    let h1 = g1.size().y;
+    let g1 = two_lines(ui, name, theme::font_semibold(13.5), theme::ink_primary(dark), tw);
+    let g2 = one_line(ui, sub, FontId::proportional(11.5), theme::ink_muted(dark), tw);
+    let y = tr.bottom() + 8.0;
     ui.painter().galley(pos2(rect.left() + pad + 2.0, y), g1, Color32::PLACEHOLDER);
-    ui.painter().galley(pos2(rect.left() + pad + 2.0, y + h1 + 3.0), g2, Color32::PLACEHOLDER);
+    ui.painter().galley(
+        pos2(rect.left() + pad + 2.0, (rect.bottom() - pad - g2.size().y).max(y + 34.0)),
+        g2,
+        Color32::PLACEHOLDER,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name)
 }
 
-/// Example library list row: thumbnail, name and kind.
+/// Example library list row: thumbnail, full readable title (up to 2 lines), and kind.
 fn example_row(
     ui: &mut egui::Ui,
     ex: &mut ExampleBrowser,
@@ -1691,31 +1719,26 @@ fn example_row(
     sub: &str,
     selected: bool,
 ) -> egui::Response {
-    let h = 62.0;
+    let h = 66.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
     }
     let dark = ui.visuals().dark_mode;
-    let accent = theme::accent(dark);
+    let r = theme::r_md() as f32;
     if selected {
-        ui.painter().rect(
-            rect,
-            8.0,
-            accent.gamma_multiply(if dark { 0.28 } else { 0.14 }),
-            Stroke::new(1.0, accent),
-            StrokeKind::Inside,
-        );
+        ui.painter().rect(rect, r, theme::sel_bg(dark), Stroke::new(1.0, theme::sel_line(dark)), StrokeKind::Inside);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, r, theme::hover_fill(dark));
     }
     let th = h - 12.0;
     let tr = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 6.0), vec2(th * THUMB_ASPECT, th));
-    paint_thumb(ui, ex, i, tr, 4);
+    paint_thumb(ui, ex, i, tr, theme::r_sm());
     let x0 = tr.right() + 12.0;
     let tw = rect.right() - x0 - 8.0;
-    let g1 = one_line(ui, name, FontId::proportional(14.0), ui.visuals().strong_text_color(), tw);
-    let g2 = one_line(ui, sub, FontId::proportional(12.5), ui.visuals().weak_text_color(), tw);
+    let title_col = if selected { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
+    let g1 = two_lines(ui, name, theme::font_semibold(13.5), title_col, tw);
+    let g2 = one_line(ui, sub, FontId::proportional(11.5), theme::ink_muted(dark), tw);
     let h1 = g1.size().y;
     let y0 = rect.center().y - (h1 + 3.0 + g2.size().y) * 0.5;
     ui.painter().galley(pos2(x0, y0), g1, Color32::PLACEHOLDER);
@@ -1725,16 +1748,15 @@ fn example_row(
 
 /// One recent-model row; returns (row clicked, "forget" clicked).
 fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool) -> (bool, bool) {
-    let h = 52.0;
+    let h = 50.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let exists = p.exists();
     let dark = ui.visuals().dark_mode;
     let accent = theme::accent(dark);
-    let v = ui.visuals();
-    let (strong, weak) = (v.strong_text_color(), v.weak_text_color());
+    let (strong, weak) = (theme::ink_primary(dark), theme::ink_muted(dark));
     let hov = resp.hovered() && exists;
     if hov {
-        ui.painter().rect_filled(rect.shrink2(vec2(0.0, 2.0)), 7.0, v.widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect.shrink2(vec2(0.0, 2.0)), theme::r_md() as f32, theme::hover_fill(dark));
     }
     // "forget" button (always for missing files, else when hovered)
     let xr = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(26.0, 26.0));
@@ -1743,7 +1765,7 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
         let xresp = ui.interact(xr, ui.scope_id().with(("forget", p)), Sense::click());
         if resp.hovered() || xresp.hovered() || !exists {
             if xresp.hovered() {
-                ui.painter().rect_filled(xr, 5.0, v.widgets.active.weak_bg_fill);
+                ui.painter().rect_filled(xr, theme::r_sm() as f32, theme::press_fill(dark));
             }
             icons::paint(ui.painter(), xr.shrink(6.0), ic::CLOSE, if xresp.hovered() { strong } else { weak });
         }
@@ -1751,10 +1773,10 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
     }
     let ompr = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ompr"));
     // icon tile
-    let tile = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 18.0), vec2(36.0, 36.0));
+    let tile = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 17.0), vec2(34.0, 34.0));
     let pnt = ui.painter();
-    pnt.rect(tile, 7.0, theme::card_fill(dark, true), Stroke::new(1.0, theme::card_stroke(dark)), StrokeKind::Inside);
-    icons::paint(pnt, tile.shrink(9.0), if ompr { ic::CHART } else { ic::MAP }, if exists { accent } else { weak });
+    pnt.rect(tile, theme::r_md() as f32, theme::well_fill(dark), Stroke::new(1.0, theme::border_default(dark)), StrokeKind::Inside);
+    icons::paint(pnt, tile.shrink(8.0), if ompr { ic::CHART } else { ic::MAP }, if exists { accent } else { weak });
     // columns: name | folder (when wide enough) | modified | kind (truncated cleanly so columns never overlap)
     let right = rect.right() - if forget { 40.0 } else { 12.0 };
     let x_name = tile.right() + 14.0;
@@ -1772,11 +1794,11 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
     let x_kind = right - kind_w;
     let cy = rect.center().y;
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-    let g = one_line(ui, &name, FontId::proportional(14.5), if exists { strong } else { weak }, name_w);
+    let g = one_line(ui, &name, theme::font_medium(14.0), if exists { strong } else { weak }, name_w);
     pnt.galley(pos2(x_name, cy - g.size().y * 0.5), g, Color32::PLACEHOLDER);
     if dir_w > 40.0 {
         let dir = p.parent().map(tilde).unwrap_or_default();
-        let g = one_line(ui, &dir, FontId::monospace(12.5), weak, dir_w);
+        let g = one_line(ui, &dir, FontId::monospace(12.0), weak, dir_w);
         pnt.galley(pos2(x_dir, cy - g.size().y * 0.5), g, Color32::PLACEHOLDER);
     }
     if show_date {
@@ -1785,15 +1807,15 @@ fn recent_row(ui: &mut egui::Ui, w: f32, p: &Path, open_now: bool, forget: bool)
         } else if open_now {
             ("Open now".to_string(), accent)
         } else {
-            (std::fs::metadata(p).and_then(|m| m.modified()).map(when).unwrap_or_default(), v.text_color())
+            (std::fs::metadata(p).and_then(|m| m.modified()).map(when).unwrap_or_default(), theme::ink_secondary(dark))
         };
-        let dg = one_line(ui, &date, FontId::proportional(13.0), dcol, (date_w - 8.0).max(40.0));
+        let dg = one_line(ui, &date, FontId::proportional(12.5), dcol, (date_w - 8.0).max(40.0));
         pnt.galley(pos2(x_date, cy - dg.size().y * 0.5), dg, Color32::PLACEHOLDER);
     }
     if show_kind {
         let (kind, kcol) = if ompr { ("Model + results", theme::success(dark)) } else { ("Model", accent) };
         pnt.circle_filled(pos2(x_kind + 4.0, cy), 3.5, kcol);
-        let kg = one_line(ui, kind, FontId::proportional(13.0), v.text_color(), (kind_w - 18.0).max(40.0));
+        let kg = one_line(ui, kind, FontId::proportional(12.5), theme::ink_secondary(dark), (kind_w - 18.0).max(40.0));
         pnt.galley(pos2(x_kind + 14.0, cy - kg.size().y * 0.5), kg, Color32::PLACEHOLDER);
     }
     let clicked = resp.clicked() && !forgot;

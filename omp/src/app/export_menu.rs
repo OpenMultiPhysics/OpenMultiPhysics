@@ -161,6 +161,11 @@ pub fn is_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
 }
 
+pub fn set_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(open_id(), open));
+    ctx.request_repaint();
+}
+
 /// Opens the window on the tab of `kind`.
 pub fn open(ctx: &egui::Context, kind: ExportKind) {
     STATE.with(|s| {
@@ -199,6 +204,22 @@ fn opt(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Renders the Export Center body inline (for modal sheets or embedded containers).
+/// Returns `true` if the user clicked the launcher to open the detached Action Recorder window.
+pub fn show_contents(
+    ui: &mut egui::Ui,
+    project: &Project,
+    results: &Arc<Vec<CaseResult>>,
+    model_path: Option<&Path>,
+    recorded_actions: usize,
+) -> bool {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = s.get_or_insert_with(St::new);
+        body(ui, st, project, results, model_path, recorded_actions)
+    })
+}
+
 /// Draws the Export Center window when open.
 /// Returns `true` if the user clicked the launcher to open the detached Action Recorder window.
 pub fn show(
@@ -213,12 +234,8 @@ pub fn show(
         return false;
     }
     let mut open_recorder = false;
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.get_or_insert_with(St::new);
-        detach::native_window(ctx, "export_window", "Export Center", [620.0, 560.0], &mut open, |ui| {
-            open_recorder |= body(ui, st, project, results, model_path, recorded_actions);
-        });
+    detach::native_window(ctx, "export_window", "Export Center", [620.0, 560.0], &mut open, |ui| {
+        open_recorder |= show_contents(ui, project, results, model_path, recorded_actions);
     });
     if !open {
         close(ctx);
@@ -227,7 +244,7 @@ pub fn show(
 }
 
 fn max_vtu_frame(r: &CaseResult) -> usize {
-    let mut n = r.frames.len();
+    let mut n = r.frame_count();
     if let Some(cfd) = &r.cfd {
         for d in &cfd.domains {
             n = n.max(d.frames.len());
@@ -653,8 +670,9 @@ fn body(
                     if !omp::html3d::has_exportable_3d(res) {
                         viewkit::status_banner(ui, Severity::Warn, "The selected result case has no exportable 3D bodies or FE meshes.");
                     } else {
-                        let has_anim = res.frames.len() > 1;
-                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.gltf_animate, format!("Include keyframe animation ({} frame(s))", res.frames.len())));
+                        let n_frames = res.frame_count();
+                        let has_anim = n_frames > 1;
+                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.gltf_animate, format!("Include keyframe animation ({n_frames} frame(s))")));
                     }
                 }
             }
@@ -665,12 +683,13 @@ fn body(
                     if !omp::html3d::has_exportable_3d(res) {
                         viewkit::status_banner(ui, Severity::Warn, "The selected result case has no exportable 3D bodies or FE meshes.");
                     } else {
-                        let has_anim = res.frames.len() > 1;
-                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.html_animate, format!("Include animation playback ({} frame(s))", res.frames.len())));
+                        let n_frames = res.frame_count();
+                        let has_anim = n_frames > 1;
+                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.html_animate, format!("Include animation playback ({n_frames} frame(s))")));
                         let html_dark = st.html_dark.get_or_insert(dark);
                         ui.checkbox(html_dark, "Dark viewer background");
 
-                        let res_key = (Arc::as_ptr(results) as usize, st.result_ix, res.frames.len(), res.modes.len());
+                        let res_key = (Arc::as_ptr(results) as usize, st.result_ix, n_frames, res.modes.len());
                         if st.html_qty_res_key != Some(res_key) {
                             let avail = omp::html3d::available_quantities(res);
                             let all_keys: HashSet<String> = avail.iter().map(|q| q.key.clone()).collect();
@@ -740,8 +759,9 @@ fn body(
                             }
 
                             egui::Frame::new()
-                                .fill(ui.visuals().faint_bg_color)
-                                .corner_radius(theme::R_SM)
+                                .fill(theme::well_fill(dark))
+                                .stroke(egui::Stroke::new(1.0, theme::border_subtle(dark)))
+                                .corner_radius(theme::r_sm())
                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     egui::ScrollArea::vertical()
@@ -956,7 +976,7 @@ fn start(
             ExportKind::Gltf => {
                 results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
                     let opts = omp::gltf_export::GlbOptions {
-                        animate: gltf_animate && res.frames.len() > 1,
+                        animate: gltf_animate && res.frame_count() > 1,
                         appearances,
                         texture_dir,
                         ..Default::default()
@@ -969,7 +989,7 @@ fn start(
                 results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
                     let opts = omp::html3d::Html3dOptions {
                         mode: omp::html3d::HtmlViewerMode::Interactive,
-                        animate: html_animate && res.frames.len() > 1,
+                        animate: html_animate && res.frame_count() > 1,
                         dark: html_dark,
                         include_quantities: html_include_quantities,
                         appearances,
@@ -1012,7 +1032,7 @@ fn export_vtu_range(
         let opts = VtkOptions { source, frame: Some(f), domain: domain.map(|s| s.to_string()), all_frames: false };
         let s = export::export_vtk(&fpath, res, &opts)?;
         total_bytes += s.bytes;
-        let t = res.time.get(f).copied().unwrap_or(f as f64);
+        let t = res.time_at(f).unwrap_or(f as f64);
         datasets.push((t, fname));
     }
     let pvd_path = dir.join(format!("{stem}.pvd"));

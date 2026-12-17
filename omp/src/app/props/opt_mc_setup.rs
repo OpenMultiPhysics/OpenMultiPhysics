@@ -1,11 +1,11 @@
 //! Optimization, DOE, and Monte Carlo UQ setup sub-tabs inside Case Setup.
 
-use super::super::{numfield, theme};
+use super::super::{icons, numfield, theme, viewkit};
 use super::case_setup::{
     CaseSetupAction, col_resize_handle, expression_overview, load_col_widths, table_cell, table_row_h,
 };
 use super::expr_editor::{num_edit, num_edit_range, open_expr_modal, show_meas_expr_modal, unit_edit_w};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, RichText, Stroke};
 use omp::model::Project;
 use omp::opt::kpi::check_measurement_expr;
 use omp::opt::schema::{
@@ -79,12 +79,13 @@ fn dist_family_name(d: &Distribution) -> &'static str {
 }
 
 fn section(ui: &mut egui::Ui, title: &str, hint: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(RichText::new(title).strong().size(15.0)).default_open(true).show(ui, |ui| {
-        ui.label(RichText::new(hint).small().weak());
-        ui.add_space(2.0);
-        body(ui);
-    });
-    ui.add_space(6.0);
+    viewkit::card(ui, title, Some(hint), body);
+    ui.add_space(theme::SP_SM);
+}
+
+fn table_row_divider(ui: &mut egui::Ui, total_w: f32, dark: bool) {
+    let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
+    ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], Stroke::new(1.0, theme::border_subtle(dark)));
 }
 
 fn project_channel_hints(project: &Project) -> Vec<String> {
@@ -128,19 +129,20 @@ fn meas_expr_edit(
             *last_target = Some(target_idx);
         }
         changed |= te.changed();
-        if ui.small_button("…").on_hover_text("Open Expression Editor").clicked() {
+        if ui.small_button("…").on_hover_text("Open expression editor").clicked() {
             open_expr_modal(ui.ctx(), modal_key.to_string());
         }
         if expr.trim().is_empty() {
-            ui.label(RichText::new("○").weak())
+            icons::show(ui, icons::ui::DOT, 11.0, theme::ink_muted(dark))
                 .on_hover_text("Enter a measurement expression, e.g. max(\"Body.z\") or metric(\"Comp\", \"peak\")");
         } else {
             match check_measurement_expr(expr) {
                 Ok(()) => {
-                    ui.colored_label(theme::success(dark), "✓").on_hover_text("Measurement expression syntax is valid");
+                    icons::show(ui, icons::ui::CHECK, 12.0, theme::success(dark))
+                        .on_hover_text("Measurement expression syntax is valid");
                 }
                 Err(e) => {
-                    ui.colored_label(theme::error(dark), "✕").on_hover_text(e);
+                    icons::show(ui, icons::ui::CLOSE, 12.0, theme::error(dark)).on_hover_text(e);
                 }
             }
         }
@@ -218,9 +220,9 @@ fn constraint_table_ui(
         let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
         let row_h = table_row_h(ui, 28.0);
         let del_w = 24.0;
-        let stripe_bg = ui.visuals().faint_bg_color;
-        let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-        let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let dark = ui.visuals().dark_mode;
+        let header_bg = theme::panel_alt_fill(dark);
+        let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
         let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
         egui::ScrollArea::horizontal().id_salt((salt, "con_scroll")).show(ui, |ui| {
@@ -231,7 +233,7 @@ fn constraint_table_ui(
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (ci, title) in ["Name", "Expression", "Op", "Limit", "Tol"].iter().enumerate() {
                         table_cell(ui, widths[ci], row_h, |ui| {
-                            ui.label(RichText::new(*title).strong());
+                            ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                         });
                         col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                     }
@@ -242,10 +244,12 @@ fn constraint_table_ui(
             ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
             for (i, con) in constraints.iter_mut().enumerate() {
-                let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                if i > 0 {
+                    table_row_divider(ui, total_w, dark);
+                }
                 let mkey = format!("{salt}_con_{i}_{}", con.name);
                 let mtitle = format!("Constraint {}", con.name);
-                egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
                     ui.set_min_width(total_w);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -324,7 +328,7 @@ fn constraint_table_ui(
         constraints.remove(i);
         changed = true;
     }
-    if ui.button("+ Add Constraint").clicked() {
+    if ui.button("+ Add constraint").clicked() {
         constraints.push(Constraint {
             name: format!("g{}", constraints.len() + 1),
             expr: String::new(),
@@ -400,44 +404,78 @@ pub(super) fn opt_setup_ui(
     let target_id = egui::Id::unique(("opt_last_expr_target", &dkey));
     let mut last_target = ui.data(|d| d.get_temp::<Option<usize>>(target_id)).unwrap_or(None);
 
+    let dark = ui.visuals().dark_mode;
     egui::ScrollArea::vertical().id_salt("opt_setup_scroll").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Optimization & DOE Setup");
-            if had_opt && ui.small_button("Clear setup").on_hover_text("Remove optimization setup from the project").clicked() {
-                cleared = true;
-                changed = true;
-            }
-        });
-        ui.label(RichText::new("Define design variables, scalar measurement objectives, constraints, and solver budget. Drag column borders to resize (double-click to reset).").small().weak());
-        ui.add_space(6.0);
+        viewkit::card(
+            ui,
+            "Optimization and DOE setup",
+            Some("Define design variables, scalar measurement objectives, constraints, and solver budget."),
+            |ui| {
+                let busy = opt_running || mc_running;
+                let can_doe = !busy && !opt.vars.is_empty();
+                let can_opt = can_doe && !opt.objectives.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    let doe_tip = if busy {
+                        "A run is already in progress"
+                    } else if opt.vars.is_empty() {
+                        "Add at least one design variable first"
+                    } else {
+                        "Sample design space with DOE"
+                    };
+                    if ui
+                        .add_enabled(can_doe, egui::Button::new("Run DOE"))
+                        .on_hover_text(doe_tip)
+                        .on_disabled_hover_text(doe_tip)
+                        .clicked()
+                    {
+                        action = CaseSetupAction::RunDoe;
+                    }
+                    let opt_tip = if busy {
+                        "A run is already in progress"
+                    } else if opt.vars.is_empty() || opt.objectives.is_empty() {
+                        "Add at least one design variable and one objective"
+                    } else {
+                        "Run parametric optimization"
+                    };
+                    let run_bg = theme::solid_accent_bg(dark);
+                    let run_ink = theme::on_solid(run_bg);
+                    let run_btn = egui::Button::new(theme::semibold("Run optimization").color(run_ink))
+                        .fill(run_bg)
+                        .corner_radius(theme::r_sm());
+                    if ui
+                        .add_enabled(can_opt, run_btn)
+                        .on_hover_text(opt_tip)
+                        .on_disabled_hover_text(opt_tip)
+                        .clicked()
+                    {
+                        action = CaseSetupAction::RunOptimization;
+                    }
+                    if had_opt
+                        && ui
+                            .small_button("Clear setup")
+                            .on_hover_text("Remove optimization setup from the project")
+                            .clicked()
+                    {
+                        cleared = true;
+                        changed = true;
+                    }
+                    if opt_running {
+                        ui.spinner();
+                        if let Some((done, total, stage)) = opt_progress {
+                            let frac = done as f32 / total.max(1) as f32;
+                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                            ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
+                        } else {
+                            ui.label("Running…");
+                        }
+                    }
+                });
+            },
+        );
+        ui.add_space(theme::SP_SM);
 
-        let busy = opt_running || mc_running;
-        let can_doe = !busy && !opt.vars.is_empty();
-        let can_opt = can_doe && !opt.objectives.is_empty();
-        ui.horizontal_wrapped(|ui| {
-            let doe_tip = if busy { "A run is already in progress" } else if opt.vars.is_empty() { "Add at least one DesignVar first" } else { "Sample design space with DOE" };
-            if ui.add_enabled(can_doe, egui::Button::new("Run DOE")).on_hover_text(doe_tip).on_disabled_hover_text(doe_tip).clicked() {
-                action = CaseSetupAction::RunDoe;
-            }
-            let opt_tip = if busy { "A run is already in progress" } else if opt.vars.is_empty() || opt.objectives.is_empty() { "Add at least one DesignVar and one Objective" } else { "Run parametric optimization" };
-            if ui.add_enabled(can_opt, egui::Button::new(RichText::new("Run Optimization").strong())).on_hover_text(opt_tip).on_disabled_hover_text(opt_tip).clicked() {
-                action = CaseSetupAction::RunOptimization;
-            }
-            if opt_running {
-                ui.spinner();
-                if let Some((done, total, stage)) = opt_progress {
-                    let frac = done as f32 / total.max(1) as f32;
-                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
-                    ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
-                } else {
-                    ui.label("Running…");
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        // Design Variables
-        section(ui, &format!("Design Variables ({})", opt.vars.len()), "Continuous, integer, or discrete parameters bound to Case Setup.", |ui| {
+        // Design variables
+        section(ui, &format!("Design variables ({})", opt.vars.len()), "Continuous, integer, or discrete parameters bound to case parameters.", |ui| {
             let mut rem = None;
             if !opt.vars.is_empty() {
                 let defaults = [136.0, 92.0, 100.0, 220.0, 106.0];
@@ -446,9 +484,8 @@ pub(super) fn opt_setup_ui(
                 let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                 let row_h = table_row_h(ui, 28.0);
                 let del_w = 24.0;
-                let stripe_bg = ui.visuals().faint_bg_color;
-                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let header_bg = theme::panel_alt_fill(dark);
+                let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
                 let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
                 egui::ScrollArea::horizontal().id_salt("opt_vars_scroll").show(ui, |ui| {
@@ -460,9 +497,9 @@ pub(super) fn opt_setup_ui(
                             ui.set_min_width(total_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, title) in ["Param", "Unit", "Kind", "Bounds / Values", "Initial"].iter().enumerate() {
+                                for (ci, title) in ["Parameter", "Unit", "Kind", "Bounds / values", "Initial"].iter().enumerate() {
                                     table_cell(ui, widths[ci], row_h, |ui| {
-                                        ui.label(RichText::new(*title).strong());
+                                        ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                                     });
                                     col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                                 }
@@ -473,10 +510,12 @@ pub(super) fn opt_setup_ui(
                     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
                     for (i, dv) in opt.vars.iter_mut().enumerate() {
-                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        if i > 0 {
+                            table_row_divider(ui, total_w, dark);
+                        }
                         let row_key = format!("{dkey}:opt_dv:{}:{i}", dv.param);
                         egui::Frame::new()
-                            .fill(fill)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(4, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(total_w);
@@ -626,7 +665,7 @@ pub(super) fn opt_setup_ui(
                         }
                     });
                 }
-                if ui.button("+ Add DesignVar").clicked() {
+                if ui.button("+ Add design variable").clicked() {
                     let pname = if new_dv.trim().is_empty() {
                         project
                             .cases
@@ -655,7 +694,7 @@ pub(super) fn opt_setup_ui(
         });
 
         // Objectives
-        section(ui, &format!("Objectives ({})", opt.objectives.len()), "Scalar KPIs evaluated from simulation outputs via MeasurementExpr.", |ui| {
+        section(ui, &format!("Objectives ({})", opt.objectives.len()), "Scalar KPIs evaluated from simulation outputs via measurement expressions.", |ui| {
             let mut rem = None;
             if !opt.objectives.is_empty() {
                 let defaults = [110.0, 260.0, 152.0, 80.0, 92.0];
@@ -664,9 +703,8 @@ pub(super) fn opt_setup_ui(
                 let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                 let row_h = table_row_h(ui, 28.0);
                 let del_w = 24.0;
-                let stripe_bg = ui.visuals().faint_bg_color;
-                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let header_bg = theme::panel_alt_fill(dark);
+                let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
                 let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
                 egui::ScrollArea::horizontal().id_salt("opt_obj_scroll").show(ui, |ui| {
@@ -678,9 +716,9 @@ pub(super) fn opt_setup_ui(
                             ui.set_min_width(total_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, title) in ["Name", "Measurement Expression", "Goal", "Weight", "Unit"].iter().enumerate() {
+                                for (ci, title) in ["Name", "Measurement expression", "Goal", "Weight", "Unit"].iter().enumerate() {
                                     table_cell(ui, widths[ci], row_h, |ui| {
-                                        ui.label(RichText::new(*title).strong());
+                                        ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                                     });
                                     col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                                 }
@@ -691,11 +729,13 @@ pub(super) fn opt_setup_ui(
                     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
                     for (i, obj) in opt.objectives.iter_mut().enumerate() {
-                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        if i > 0 {
+                            table_row_divider(ui, total_w, dark);
+                        }
                         let mkey = format!("opt_obj_{i}_{}", obj.name);
                         let mtitle = format!("Objective {}", obj.name);
                         egui::Frame::new()
-                            .fill(fill)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(4, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(total_w);
@@ -784,7 +824,7 @@ pub(super) fn opt_setup_ui(
                 opt.objectives.remove(i);
                 changed = true;
             }
-            if ui.button("+ Add Objective").clicked() {
+            if ui.button("+ Add objective").clicked() {
                 opt.objectives.push(Objective {
                     name: format!("f{}", opt.objectives.len() + 1),
                     expr: String::new(),
@@ -832,8 +872,8 @@ pub(super) fn opt_setup_ui(
         }
         ui.add_space(6.0);
 
-        // Solver & Budget Settings
-        section(ui, "Solver & Budget Settings", "Method selection, DOE sampler, parallelism, gradients, surrogates, and RDO.", |ui| {
+        // Solver & budget settings
+        section(ui, "Solver and budget settings", "Method selection, DOE sampler, parallelism, gradients, surrogates, and RDO.", |ui| {
             egui::Grid::new("opt_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Method");
                 egui::ComboBox::from_id_salt("opt_method")
@@ -942,39 +982,62 @@ pub(super) fn mc_setup_ui(
     let target_id = egui::Id::unique(("mc_last_expr_target", &dkey));
     let mut last_target = ui.data(|d| d.get_temp::<Option<usize>>(target_id)).unwrap_or(None);
 
+    let dark = ui.visuals().dark_mode;
     egui::ScrollArea::vertical().id_salt("mc_setup_scroll").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Monte Carlo Uncertainty Quantification");
-            if had_mc && ui.small_button("Clear setup").on_hover_text("Remove Monte Carlo setup from the project").clicked() {
-                cleared = true;
-                changed = true;
-            }
-        });
-        ui.label(RichText::new("Specify uncertain input distributions, copula correlations, output KPIs, and reliability settings. Drag column borders to resize (double-click to reset).").small().weak());
-        ui.add_space(6.0);
+        viewkit::card(
+            ui,
+            "Monte Carlo uncertainty quantification",
+            Some("Specify uncertain input distributions, copula correlations, output KPIs, and reliability settings."),
+            |ui| {
+                let busy = opt_running || mc_running;
+                let can_mc = !busy && !mc.vars.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    let tip = if busy {
+                        "A run is already in progress"
+                    } else if mc.vars.is_empty() {
+                        "Add at least one uncertain variable first"
+                    } else {
+                        "Run Monte Carlo UQ study"
+                    };
+                    let run_bg = theme::solid_accent_bg(dark);
+                    let run_ink = theme::on_solid(run_bg);
+                    let run_btn = egui::Button::new(theme::semibold("Run Monte Carlo").color(run_ink))
+                        .fill(run_bg)
+                        .corner_radius(theme::r_sm());
+                    if ui
+                        .add_enabled(can_mc, run_btn)
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text(tip)
+                        .clicked()
+                    {
+                        action = CaseSetupAction::RunMonteCarlo;
+                    }
+                    if had_mc
+                        && ui
+                            .small_button("Clear setup")
+                            .on_hover_text("Remove Monte Carlo setup from the project")
+                            .clicked()
+                    {
+                        cleared = true;
+                        changed = true;
+                    }
+                    if mc_running {
+                        ui.spinner();
+                        if let Some((done, total, stage)) = mc_progress {
+                            let frac = done as f32 / total.max(1) as f32;
+                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                            ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
+                        } else {
+                            ui.label("Running…");
+                        }
+                    }
+                });
+            },
+        );
+        ui.add_space(theme::SP_SM);
 
-        let busy = opt_running || mc_running;
-        let can_mc = !busy && !mc.vars.is_empty();
-        ui.horizontal_wrapped(|ui| {
-            let tip = if busy { "A run is already in progress" } else if mc.vars.is_empty() { "Add at least one UncertainVar first" } else { "Run Monte Carlo UQ study" };
-            if ui.add_enabled(can_mc, egui::Button::new(RichText::new("Run Monte Carlo").strong())).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                action = CaseSetupAction::RunMonteCarlo;
-            }
-            if mc_running {
-                ui.spinner();
-                if let Some((done, total, stage)) = mc_progress {
-                    let frac = done as f32 / total.max(1) as f32;
-                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
-                    ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
-                } else {
-                    ui.label("Running…");
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        // Uncertain Variables
-        section(ui, &format!("Uncertain Variables ({})", mc.vars.len()), "Marginal probability distributions over Case Setup parameters.", |ui| {
+        // Uncertain variables
+        section(ui, &format!("Uncertain variables ({})", mc.vars.len()), "Marginal probability distributions over case parameters.", |ui| {
             let mut rem = None;
             if !mc.vars.is_empty() {
                 let defaults = [136.0, 92.0, 144.0, 300.0];
@@ -983,9 +1046,8 @@ pub(super) fn mc_setup_ui(
                 let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                 let row_h = table_row_h(ui, 28.0);
                 let del_w = 24.0;
-                let stripe_bg = ui.visuals().faint_bg_color;
-                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let header_bg = theme::panel_alt_fill(dark);
+                let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
                 let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
                 egui::ScrollArea::horizontal().id_salt("mc_vars_scroll").show(ui, |ui| {
@@ -997,9 +1059,9 @@ pub(super) fn mc_setup_ui(
                             ui.set_min_width(total_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, title) in ["Param", "Unit", "Distribution", "Parameters"].iter().enumerate() {
+                                for (ci, title) in ["Parameter", "Unit", "Distribution", "Parameters"].iter().enumerate() {
                                     table_cell(ui, widths[ci], row_h, |ui| {
-                                        ui.label(RichText::new(*title).strong());
+                                        ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                                     });
                                     col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                                 }
@@ -1010,10 +1072,12 @@ pub(super) fn mc_setup_ui(
                     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
                     for (i, uv) in mc.vars.iter_mut().enumerate() {
-                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        if i > 0 {
+                            table_row_divider(ui, total_w, dark);
+                        }
                         let row_key = format!("{dkey}:mc_uv:{}:{i}", uv.param);
                         egui::Frame::new()
-                            .fill(fill)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(4, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(total_w);
@@ -1183,7 +1247,7 @@ pub(super) fn mc_setup_ui(
                         }
                     });
                 }
-                if ui.button("+ Add UncertainVar").clicked() {
+                if ui.button("+ Add uncertain variable").clicked() {
                     let pname = if new_uv.trim().is_empty() {
                         project
                             .cases
@@ -1220,9 +1284,8 @@ pub(super) fn mc_setup_ui(
                 let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                 let row_h = table_row_h(ui, 28.0);
                 let del_w = 24.0;
-                let stripe_bg = ui.visuals().faint_bg_color;
-                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let header_bg = theme::panel_alt_fill(dark);
+                let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
                 let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
                 egui::ScrollArea::horizontal().id_salt("mc_corr_scroll").show(ui, |ui| {
@@ -1236,7 +1299,7 @@ pub(super) fn mc_setup_ui(
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 for (ci, title) in ["Var A", "Var B", "ρ"].iter().enumerate() {
                                     table_cell(ui, widths[ci], row_h, |ui| {
-                                        ui.label(RichText::new(*title).strong());
+                                        ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                                     });
                                     col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                                 }
@@ -1247,9 +1310,11 @@ pub(super) fn mc_setup_ui(
                     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
                     for (i, (a, b, rho)) in mc.correlations.pairs.iter_mut().enumerate() {
-                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        if i > 0 {
+                            table_row_divider(ui, total_w, dark);
+                        }
                         egui::Frame::new()
-                            .fill(fill)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(4, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(total_w);
@@ -1298,7 +1363,7 @@ pub(super) fn mc_setup_ui(
                 changed = true;
             }
             let can_corr = mc.vars.len() >= 2;
-            if ui.add_enabled(can_corr, egui::Button::new("+ Add Correlation")).clicked() {
+            if ui.add_enabled(can_corr, egui::Button::new("+ Add correlation")).clicked() {
                 mc.correlations.pairs.push((mc.vars[0].param.clone(), mc.vars[1].param.clone(), 0.0));
                 changed = true;
             }
@@ -1314,9 +1379,8 @@ pub(super) fn mc_setup_ui(
                 let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                 let row_h = table_row_h(ui, 28.0);
                 let del_w = 24.0;
-                let stripe_bg = ui.visuals().faint_bg_color;
-                let header_bg = ui.visuals().extreme_bg_color.gamma_multiply(0.45);
-                let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                let header_bg = theme::panel_alt_fill(dark);
+                let sep_stroke = Stroke::new(1.0, theme::border_default(dark));
                 let total_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + del_w + 8.0;
 
                 egui::ScrollArea::horizontal().id_salt("mc_out_scroll").show(ui, |ui| {
@@ -1328,9 +1392,9 @@ pub(super) fn mc_setup_ui(
                             ui.set_min_width(total_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, title) in ["Name", "Measurement Expression", "Unit", "LSL", "USL"].iter().enumerate() {
+                                for (ci, title) in ["Name", "Measurement expression", "Unit", "LSL", "USL"].iter().enumerate() {
                                     table_cell(ui, widths[ci], row_h, |ui| {
-                                        ui.label(RichText::new(*title).strong());
+                                        ui.label(theme::medium(*title).color(theme::ink_secondary(dark)));
                                     });
                                     col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
                                 }
@@ -1341,11 +1405,13 @@ pub(super) fn mc_setup_ui(
                     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
                     for (i, out) in mc.outputs.iter_mut().enumerate() {
-                        let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
+                        if i > 0 {
+                            table_row_divider(ui, total_w, dark);
+                        }
                         let mkey = format!("mc_out_{i}_{}", out.name);
-                        let mtitle = format!("MC Output {}", out.name);
+                        let mtitle = format!("MC output {}", out.name);
                         egui::Frame::new()
-                            .fill(fill)
+                            .fill(Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(4, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(total_w);
@@ -1424,7 +1490,7 @@ pub(super) fn mc_setup_ui(
                 mc.outputs.remove(i);
                 changed = true;
             }
-            if ui.button("+ Add Output").clicked() {
+            if ui.button("+ Add output").clicked() {
                 mc.outputs.push(McOutputSpec {
                     name: format!("y{}", mc.outputs.len() + 1),
                     expr: String::new(),
@@ -1438,7 +1504,7 @@ pub(super) fn mc_setup_ui(
         });
 
         // Constraints (target indices start at 1000)
-        section(ui, &format!("Reliability Constraints ({})", mc.constraints.len()), "Samples violating any constraint count toward failure probability Pf.", |ui| {
+        section(ui, &format!("Reliability constraints ({})", mc.constraints.len()), "Samples violating any constraint count toward failure probability Pf.", |ui| {
             changed |= constraint_table_ui(ui, "mc", &mut mc.constraints, &mut last_target, 1000, &channels, &param_names);
         });
 
@@ -1472,8 +1538,8 @@ pub(super) fn mc_setup_ui(
         }
         ui.add_space(6.0);
 
-        // MC Settings
-        section(ui, "Sampling & Surrogate Settings", "Sampler, sample count, PCE/GP surrogate acceleration, Sobol sensitivity, and waveform envelopes.", |ui| {
+        // MC settings
+        section(ui, "Sampling and surrogate settings", "Sampler, sample count, PCE/GP surrogate acceleration, Sobol sensitivity, and waveform envelopes.", |ui| {
             egui::Grid::new("mc_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Sampler");
                 egui::ComboBox::from_id_salt("mc_sampler")

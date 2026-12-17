@@ -194,14 +194,9 @@ fn user_library_path() -> std::path::PathBuf {
     omp::mcp::config::config_dir().join("user_materials.json")
 }
 
-/// Draws the Materials editor window and handles requests made through [`request_open`] / [`request_new`].
-/// True when the project changed.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut MatUi) -> bool {
     let mut changed = false;
-    let req = ctx.data_mut(|d| d.remove_temp::<Req>(req_id()));
-    let sid = state_id(project);
-    let mut st = ctx.data_mut(|d| d.remove_temp::<MatUi>(sid)).unwrap_or_default();
-    if let Some(r) = req {
+    if let Some(r) = ctx.data_mut(|d| d.remove_temp::<Req>(req_id())) {
         st.tab = Tab::Library;
         st.confirm_delete = None;
         if r.create {
@@ -220,16 +215,34 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
             }
         }
     }
+    changed
+}
+
+/// Renders the Materials editor body inline (for modal sheets or embedded containers) and handles
+/// queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` changed.
+pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
+    let sid = state_id(project);
+    let mut st = ui.ctx().data_mut(|d| d.remove_temp::<MatUi>(sid)).unwrap_or_default();
+    let mut changed = apply_requests(ui.ctx(), project, &mut st);
+    changed |= window_body(ui, &mut st, project);
+    ui.ctx().data_mut(|d| d.insert_temp(sid, st));
+    changed
+}
+
+/// Draws the Materials editor window and handles requests made through [`request_open`] / [`request_new`].
+/// True when the project changed.
+pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     let mut open = is_open(ctx);
-    if open {
-        detach::native_window(ctx, "materials_editor", "Materials editor", [1000.0, 700.0], &mut open, |ui| {
-            changed |= window_body(ui, &mut st, &mut *project);
-        });
-        if open != is_open(ctx) {
-            ctx.data_mut(|d| d.insert_temp(open_id(), open));
-        }
+    if !open {
+        return false;
     }
-    ctx.data_mut(|d| d.insert_temp(sid, st));
+    let mut changed = false;
+    detach::native_window(ctx, "materials_editor", "Materials editor", [1000.0, 700.0], &mut open, |ui| {
+        changed |= show_contents(ui, project);
+    });
+    if open != is_open(ctx) {
+        ctx.data_mut(|d| d.insert_temp(open_id(), open));
+    }
     changed
 }
 
@@ -644,11 +657,7 @@ fn appearance_preview(ui: &mut egui::Ui, app: &MaterialAppearance, size: f32) {
         Some(t) => {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
             let dark = ui.visuals().dark_mode;
-            ui.painter().rect_filled(
-                rect,
-                8.0,
-                if dark { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(236) },
-            );
+            ui.painter().rect_filled(rect, theme::r_md() as f32, theme::well_fill(dark));
             ui.painter().image(
                 t.id(),
                 rect.shrink(1.0),
@@ -788,9 +797,9 @@ fn paint_appearance_sphere(ui: &mut egui::Ui, app: &MaterialAppearance, size: f3
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter();
     let dark = ui.visuals().dark_mode;
-    let bg = if dark { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(236) };
-    let border = if dark { egui::Color32::from_gray(68) } else { egui::Color32::from_gray(185) };
-    painter.rect(rect, 8.0, bg, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let bg = theme::well_fill(dark);
+    let border = theme::border_default(dark);
+    painter.rect(rect, theme::r_md() as f32, bg, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
     let opacity = app.opacity.clamp(0.05, 1.0);
     if opacity < 0.99 {
@@ -913,8 +922,49 @@ fn list_group(
     }
 }
 
+fn first_visible_material(st: &MatUi, project: &Project) -> Sel {
+    if st.source != Source::Presets {
+        for cat in MaterialCategory::ALL {
+            let mut v: Vec<(usize, &MaterialDef)> = project
+                .materials
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.category == cat && passes(st, m))
+                .collect();
+            if !v.is_empty() {
+                v.sort_by_key(|(_, m)| m.name.to_lowercase());
+                return Sel::User(v[0].0);
+            }
+        }
+    }
+    if st.source != Source::Mine {
+        let lib = library();
+        for cat in MaterialCategory::ALL {
+            let mut v: Vec<&MaterialDef> = lib
+                .entries
+                .iter()
+                .map(|e| &e.material)
+                .filter(|m| m.category == cat && passes(st, m))
+                .collect();
+            if !v.is_empty() {
+                v.sort_by_key(|m| m.name.to_lowercase());
+                return Sel::Preset(v[0].id.clone());
+            }
+        }
+    }
+    Sel::None
+}
+
 fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
     let mut changed = false;
+    match &st.sel {
+        Sel::User(i) if *i >= project.materials.len() => st.sel = Sel::None,
+        Sel::Preset(id) if !library().entries.iter().any(|e| e.material.id == *id) => st.sel = Sel::None,
+        _ => {}
+    }
+    if st.sel == Sel::None {
+        st.sel = first_visible_material(st, project);
+    }
     egui::Panel::left("mat_ed_list").default_size(300.0).resizable(true).show(ui, |ui| {
         viewkit::search_box(ui, ui.scope_id().with("mat_ed_search"), &mut st.search, "Search name, id, type…", None);
         ui.horizontal_wrapped(|ui| {
@@ -1113,7 +1163,28 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
             }
         }
         _ => {
-            ui.label(RichText::new("Select a material on the left to see and edit all its properties.").weak());
+            let (icon, headline, detail_msg) = if st.source == Source::Mine && project.materials.is_empty() {
+                (
+                    icons::ui::BRUSH,
+                    "No custom materials yet",
+                    "Create a custom material for this model, or switch the filter to browse library presets.",
+                )
+            } else {
+                (
+                    icons::ui::SEARCH,
+                    "No matching materials",
+                    "Adjust the search or physics filters on the left, or add a new custom material.",
+                )
+            };
+            if viewkit::empty_state_cta(ui, icon, headline, detail_msg, Some("+ Add material")) {
+                let m = materials::new_user_material(&project.materials);
+                project.materials.push(m);
+                st.search.clear();
+                st.cat = None;
+                st.phys = [false; 7];
+                st.sel = Sel::User(project.materials.len() - 1);
+                changed = true;
+            }
         }
     }
     changed

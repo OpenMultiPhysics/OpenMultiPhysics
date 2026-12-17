@@ -10,7 +10,7 @@ use super::viewkit::{self, UnitSel};
 use eframe::egui;
 use omp::assemble::qmul;
 use omp::run::{CaseResult, Harmonic, Snapshot};
-use wbm::render::Colormap;
+use omp::colormap::Colormap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HField {
@@ -74,16 +74,16 @@ impl Default for HarmonicView {
 }
 
 impl HarmonicView {
-    /// Synchronizes `cmap` with `self.quantity.default_cmap()` when `self.auto_cmap` is active.
-    pub fn sync_cmap(&self, cmap: &mut Option<Colormap>) {
+    /// Synchronizes `view` colormap with `self.quantity.default_cmap()` when `self.auto_cmap` is active.
+    pub fn sync_cmap(&self, view: &mut super::view3d::View3D) {
         if self.auto_cmap {
-            *cmap = Some(self.quantity.default_cmap());
+            view.set_colormap(self.quantity.default_cmap());
         }
     }
 
     /// Effective colormap: `self.quantity.default_cmap()` when `auto_cmap` is set, else `manual`.
-    pub fn effective_cmap(&self, manual: Option<Colormap>) -> Option<Colormap> {
-        if self.auto_cmap { Some(self.quantity.default_cmap()) } else { manual }
+    pub fn effective_cmap(&self, manual: Colormap) -> Colormap {
+        if self.auto_cmap { self.quantity.default_cmap() } else { manual }
     }
 
     /// Whether scalar coloring animates instantaneously (false when holding peak `|X|`).
@@ -229,7 +229,7 @@ pub fn disp_max(h: &Harmonic, size: f64) -> f64 {
 /// bodies included), x0 + Re(X e^{jωt}) for temperature, scalar field and stress; vectors show
 /// the dynamic part Re(F e^{jωt}) only.
 pub fn snapshot(r: &CaseResult, h: &Harmonic, phase: f64, s: f64) -> Snapshot {
-    let mut out = r.frames.first().cloned().unwrap_or_default();
+    let mut out = r.frame_at(0).map(|f| f.into_owned()).unwrap_or_default();
     out.t = phase;
     out.contacts.clear();
     let (c, sn) = (phase.cos(), phase.sin());

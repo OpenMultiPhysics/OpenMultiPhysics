@@ -59,8 +59,7 @@ pub(super) fn draw_grid_axes(painter: &egui::Painter, rect: Rect, vc: P, sc: f64
     let dark = vis.dark_mode;
     let step = nice_step(40.0 / sc);
     let major_col = theme::vp_grid_major(dark);
-    // Slightly stronger minor grid contrast in dark mode so fine cells stay legible on dark canvas
-    let minor_col = if dark { Color32::from_gray(44) } else { theme::vp_grid_minor(false) };
+    let minor_col = theme::vp_grid_minor(dark);
     let scrim = theme::scrim_fill(dark);
     let tick_col = vis.weak_text_color();
     let tick_font = FontId::proportional(theme::FONT_MIN);

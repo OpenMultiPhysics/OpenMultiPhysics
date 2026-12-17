@@ -12,7 +12,7 @@
 //! - Component inspector dropdown widget ([`script_field`]) for linking parameters to centralized
 //!   scripts, centralizing inline text, or jumping directly into the editor.
 
-use super::{detach, theme, viewkit};
+use super::{detach, icons, theme, viewkit};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, pos2, vec2};
 use egui::text::{LayoutJob, TextFormat};
 use omp::model::{Component, Project, Value};
@@ -248,15 +248,9 @@ fn cached_usage_map<'a>(st: &'a mut CodeEditorUi, project: &Project) -> &'a Hash
     &st.usage_cache.as_ref().expect("usage_cache initialized").1
 }
 
-/// Draws the PLC / Code editor window (native detached window where supported) and processes any
-/// queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` was mutated.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut CodeEditorUi) -> bool {
     let mut changed = false;
-    let req = ctx.data_mut(|d| d.remove_temp::<Req>(req_id()));
-    let sid = state_id(project);
-    let mut st = ctx.data_mut(|d| d.remove_temp::<CodeEditorUi>(sid)).unwrap_or_default();
-
-    if let Some(r) = req {
+    if let Some(r) = ctx.data_mut(|d| d.remove_temp::<Req>(req_id())) {
         for (name, lang, source) in r.create {
             if find_script(&project.scripts, &name).is_none() {
                 let body = source.unwrap_or_else(|| lang.default_source().to_string());
@@ -273,38 +267,84 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
             st.confirm_delete = None;
         }
     }
+    changed
+}
 
+/// Renders the PLC / Code editor inline (for modal sheets or embedded containers) and processes
+/// any queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` was mutated.
+pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
+    let sid = state_id(project);
+    let mut st = ui.ctx().data_mut(|d| d.remove_temp::<CodeEditorUi>(sid)).unwrap_or_default();
+    let mut changed = apply_requests(ui.ctx(), project, &mut st);
+    changed |= window_body(ui, &mut st, project);
+    ui.ctx().data_mut(|d| d.insert_temp(sid, st));
+    changed
+}
+
+/// Draws the PLC / Code editor window (native detached window where supported) and processes any
+/// queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` was mutated.
+pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     let mut open = is_open(ctx);
-    if open {
-        detach::native_window(
-            ctx,
-            "code_editor",
-            "PLC / Code — scripts, PLC programs and text inputs",
-            [980.0, 660.0],
-            &mut open,
-            |ui| {
-                changed |= window_body(ui, &mut st, project);
-            },
-        );
-        if open != is_open(ctx) {
-            ctx.data_mut(|d| d.insert_temp(open_id(), open));
+    if !open {
+        return false;
+    }
+    let mut changed = false;
+    detach::native_window(
+        ctx,
+        "code_editor",
+        "PLC / Code — scripts, PLC programs and text inputs",
+        [980.0, 660.0],
+        &mut open,
+        |ui| {
+            changed |= show_contents(ui, project);
+        },
+    );
+    if open != is_open(ctx) {
+        ctx.data_mut(|d| d.insert_temp(open_id(), open));
+    }
+    changed
+}
+
+fn ensure_code_selection(st: &mut CodeEditorUi, project: &Project) {
+    match &st.selected {
+        Selection::Asset(i) if *i >= project.scripts.len() => st.selected = Selection::None,
+        Selection::Inline { comp_id, key } => {
+            let exists = inline_script_sites(project).iter().any(|s| s.comp_id == *comp_id && &s.key == key);
+            if !exists {
+                st.selected = Selection::None;
+            }
+        }
+        _ => {}
+    }
+    if st.selected == Selection::None {
+        let sorted = sorted_indices(&project.scripts);
+        if let Some(&first) = sorted.first() {
+            st.selected = Selection::Asset(first);
+            st.name_for = None;
+        } else {
+            let mut sites = inline_script_sites(project);
+            sites.sort_by(|a, b| {
+                a.comp_name
+                    .to_lowercase()
+                    .cmp(&b.comp_name.to_lowercase())
+                    .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            });
+            if let Some(first) = sites.first() {
+                st.selected = Selection::Inline { comp_id: first.comp_id, key: first.key.clone() };
+            }
         }
     }
-    ctx.data_mut(|d| d.insert_temp(sid, st));
-    changed
 }
 
 fn window_body(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -> bool {
     let mut changed = false;
-    if let Selection::Asset(i) = st.selected
-        && i >= project.scripts.len()
-    {
-        st.selected = Selection::None;
-    }
+    ensure_code_selection(st, project);
 
     egui::Panel::left("code_editor_list").default_size(260.0).min_size(210.0).resizable(true).show(ui, |ui| {
         changed |= list_panel(ui, st, project);
     });
+
+    ensure_code_selection(st, project);
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 0, top: 0, bottom: 0 }))
@@ -661,17 +701,22 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project)
     let dark = ui.visuals().dark_mode;
     match st.selected.clone() {
         Selection::None => {
-            ui.vertical_centered(|ui| {
-                ui.add_space(48.0);
-                ui.label(RichText::new("PLC / Code Editor").size(16.0).strong());
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Select a centralized script or inline model script on the left, or create a new one.",
-                    )
-                    .weak(),
-                );
-            });
+            if viewkit::empty_state_cta(
+                ui,
+                icons::ui::EDIT,
+                "No scripts in this model",
+                "Create a Structured Text, Ladder, SFC, JSON, expression, or state machine script, or import one from disk.",
+                Some("+ Add script"),
+            ) {
+                let lang = ScriptLang::StructuredText;
+                let name = unique_script_name(&project.scripts, default_stem(lang));
+                project.scripts.push(ScriptAsset::new(name, lang, lang.default_source()));
+                st.selected = Selection::Asset(project.scripts.len() - 1);
+                st.name_for = None;
+                st.confirm_delete = None;
+                st.usage_cache = None;
+                return true;
+            }
             false
         }
         Selection::Inline { comp_id, key } => {

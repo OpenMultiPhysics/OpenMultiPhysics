@@ -1,27 +1,26 @@
 //! Nozzle view: the fields of the 2D axisymmetric and 3D finite-volume rocket nozzles (`CaseResult::nozzle_fields`,
 //! `omp::gas::nozzle_fv::FieldViz`). Two displays share one selection (nozzle, field, colors):
 //!
-//! * the Nozzle tab: the meridional plane colored by the chosen field (pressure, temperature, Mach number, ...) with
-//!   the wall contour, the throat, the engine base and the external region, a color bar and a read-out under the pointer;
+//! * the Nozzle tab: what has no place on the geometry, the key figures of the nozzle and its axial profiles
+//!   (centerline and wall values along the axis);
 //! * the 3D Animation: the nozzle as a surface of revolution of its wall (colored by the wall pressure) with the
-//!   meridional plane inside, placed on the mount body of the nozzle.
+//!   meridional plane inside (any stored or derived field, the sonic line, the throat) and a cross-section across the
+//!   axis, placed on the mount body of the nozzle. [`NozzleView::card_ui`] holds its controls.
 //!
 //! Cells are indexed as in `FieldViz`: slab `i`, ring `j`, azimuth cell `k`; slabs beyond the exit (external region)
-//! have `nj + nj_ext` rings. The upper half of the meridional plane shows the cells at azimuth 0 (cell 0), the lower half
-//! those at azimuth π (the same cell of an axisymmetric result).
+//! have `nj + nj_ext` rings. The upper half of the meridional plane shows the cells at azimuth `az_deg`, the lower half
+//! those at azimuth `az_deg + π` (the same cell of an axisymmetric result).
 
-use super::icons::{self, ui as ui_icons};
+use super::icons;
 use super::theme;
-use super::viewkit::{self, Cam, ColorScaleCfg, Hover, UnitSel, fmt2};
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-};
+use super::viewkit::{self, Hover, KpiItem, UnitSel, fmt2};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use egui_plot::LineStyle;
 use omp::gas::nozzle_fv::FieldViz;
 use omp::run::{CaseResult, Curve, CurveDomain, Snapshot};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
-use wbm::render::Colormap;
+use omp::colormap::Colormap;
 
 type V3 = [f64; 3];
 /// Triangle surface for the 3D view: vertices, triangles, per-vertex colors, shaded.
@@ -58,11 +57,12 @@ pub fn times(r: &CaseResult) -> Vec<f64> {
     if let Some(f) = r.nozzle_fields.iter().filter(|f| usable(f)).max_by_key(|f| f.frames.len()) {
         return f.frames.iter().map(|x| x.t).collect();
     }
-    if !r.frames.is_empty() {
-        return r.frames.iter().map(|s| s.t).collect();
+    if r.frame_count() > 0 {
+        return r.frame_times();
     }
     if has_curves(r) {
-        return vec![r.time.last().copied().unwrap_or(0.0)];
+        let n = r.sample_count();
+        return vec![n.checked_sub(1).and_then(|i| r.time_at(i)).unwrap_or(0.0)];
     }
     vec![]
 }
@@ -348,23 +348,9 @@ fn field_named(f: &FieldViz, key: &str) -> Option<usize> {
     f.fields.iter().position(|m| m.name.to_lowercase().contains(key))
 }
 
-/// Largest relative radius of the grid times the radius scale: half height of the meridional plane.
-fn half_height(f: &FieldViz) -> f64 {
-    let top = f.eta.last().copied().unwrap_or(1.0).max(1.0) as f64;
-    let ext = f.ni_ext > 0 && f.nj_ext > 0;
-    let rmax = f.r_wall.iter().copied().fold(0.0f32, f32::max) as f64;
-    if ext { top * f.r_wall[f.ni.min(f.r_wall.len() - 1)] as f64 } else { rmax }
-}
-
 /// Body whose frame the nozzle frame refers to; None: the model frame.
 fn mount_body(f: &FieldViz) -> Option<usize> {
     f.body.and_then(|b| usize::try_from(b).ok())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SliceMode {
-    Meridional,
-    CrossSection,
 }
 
 pub struct NozzleView {
@@ -372,21 +358,22 @@ pub struct NozzleView {
     pub field: NField,
     /// color scale over the whole run (else per frame)
     pub fixed: bool,
-    /// equal scale of both axes (else the plane fills the area)
-    pub equal: bool,
     pub log_color: bool,
-    pub cmap: Option<Colormap>,
-    /// 3D azimuth angle [deg] for meridional slice upper half (lower half is +180°)
+    /// azimuth angle [deg] of the upper half of the meridional plane (the lower half is +180°); also the cells of the
+    /// axial profiles
     pub az_deg: f64,
-    slice_mode: SliceMode,
-    /// axial position fraction (0..1) of the (r, θ) cross-section slice
+    /// axial position fraction (0..1) of the (r, θ) cross-section
     pub slice_x: f64,
+    /// 3D animation: show the (r, θ) cross-section of a 3D nozzle at `slice_x`
+    pub cross3: bool,
     /// show 1D axial profiles and performance KPIs below the field
     pub show_profiles: bool,
     /// overlay wall (j = nj - 1) profiles alongside centerline in live 1D axial view
     pub wall_profile: bool,
-    /// show M = 1 sonic line and shock marker on 2D meridional view
+    /// 3D animation: M = 1 sonic line in the meridional plane
     pub show_sonic: bool,
+    /// 3D animation: the throat as a circle
+    pub show_throat: bool,
     /// 3D animation: show the nozzle, color its wall by the pressure, show the meridional plane
     pub show3: bool,
     pub wall_p: bool,
@@ -395,13 +382,14 @@ pub struct NozzleView {
     pub plane_ext: bool,
     /// full minimum-maximum range instead of the 0.5 … 99.5 % quantiles
     pub full: bool,
-    scale: ColorScaleCfg,
     last_dark: bool,
-    cam: Cam,
     ranges: HashMap<(usize, usize, usize, usize, NField, Option<usize>, bool), (f32, f32)>,
     init: Option<(usize, usize, usize, usize, usize)>,
-    cache3: Option<(Key3, Vec<Surf3>)>,
+    cache3: Option<(Key3, Vec<Surf3>, Vec<Line3>)>,
 }
+
+/// A line of the nozzle in its own frame: end points and kind (0: sonic line, 1: throat).
+type Line3 = (V3, V3, u8);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key3 {
@@ -417,8 +405,13 @@ struct Key3 {
     plane_ext: bool,
     full: bool,
     log_color: bool,
-    cmap: Option<Colormap>,
+    /// the scene colormap probed at three points (the colors are cached)
+    cm_probe: [[u8; 4]; 3],
     az_bits: u64,
+    cross3: bool,
+    sonic3: bool,
+    throat3: bool,
+    slice_bits: u64,
 }
 
 impl Default for NozzleView {
@@ -427,23 +420,20 @@ impl Default for NozzleView {
             domain: 0,
             field: NField::Stored(0),
             fixed: true,
-            equal: true,
             log_color: false,
-            cmap: None,
             az_deg: 0.0,
-            slice_mode: SliceMode::Meridional,
             slice_x: 0.85,
+            cross3: false,
             show_profiles: true,
             wall_profile: false,
             show_sonic: true,
+            show_throat: true,
             show3: true,
             wall_p: true,
             plane3: true,
             plane_ext: false,
             full: false,
-            scale: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
             last_dark: true,
-            cam: Cam::default(),
             ranges: Default::default(),
             init: None,
             cache3: None,
@@ -456,7 +446,6 @@ impl NozzleView {
         self.init = None;
         self.cache3 = None;
         self.ranges.clear();
-        self.cam.fitted = false;
         self.domain = 0;
         self.field = NField::Stored(0);
     }
@@ -487,7 +476,6 @@ impl NozzleView {
         self.init = Some(key);
         self.cache3 = None;
         self.ranges.clear();
-        self.cam.fitted = false;
         if let Some(f) = self.dom(r) {
             if let Some(m) = field_named(f, "mach").or_else(|| field_named(f, "pressure")) {
                 self.field = NField::Stored(m);
@@ -541,67 +529,6 @@ impl NozzleView {
         out
     }
 
-    fn field_list(&mut self, ui: &mut egui::Ui, f: &FieldViz) {
-        let mut group = String::new();
-        let mut species: Vec<usize> = vec![];
-        for (i, m) in f.fields.iter().enumerate() {
-            let is_species = m.group.to_lowercase().contains("species")
-                || m.name.starts_with("Y_")
-                || m.name.starts_with("X_")
-                || m.name.starts_with("mass fraction ")
-                || m.name.starts_with("mole fraction ");
-            if is_species {
-                species.push(i);
-                continue;
-            }
-            if m.group != group {
-                group = m.group.clone();
-                if !group.is_empty() {
-                    ui.label(RichText::new(&group).small().weak());
-                }
-            }
-            let u_sel = UnitSel::get(ui.ctx(), &m.unit);
-            let label = if u_sel.shown.is_empty() { m.name.clone() } else { format!("{} [{}]", m.name, u_sel.shown) };
-            if ui.radio(self.field == NField::Stored(i), label).clicked() {
-                self.field = NField::Stored(i);
-                self.scale.manual = false;
-            }
-        }
-        if !species.is_empty() {
-            let selected_in = species.iter().any(|&i| self.field == NField::Stored(i));
-            egui::CollapsingHeader::new(RichText::new(format!("Species ({})", species.len())).small().weak())
-                .id_salt("noz_species_group")
-                .default_open(selected_in || species.len() <= 4)
-                .show(ui, |ui| {
-                    for i in species {
-                        let m = &f.fields[i];
-                        let label = if m.unit.is_empty() { m.name.clone() } else { format!("{} [{}]", m.name, m.unit) };
-                        if ui.radio(self.field == NField::Stored(i), label).clicked() {
-                            self.field = NField::Stored(i);
-                            self.scale.manual = false;
-                        }
-                    }
-                });
-        }
-        let derived: Vec<NField> =
-            [NField::Speed, NField::Ur, NField::Utheta, NField::Schlieren, NField::P0, NField::T0]
-                .into_iter()
-                .filter(|d| d.available(f))
-                .collect();
-        if !derived.is_empty() {
-            ui.label(RichText::new("Derived").small().weak());
-            for d in derived {
-                let u = d.unit(f);
-                let u_sel = UnitSel::get(ui.ctx(), &u);
-                let label = if u_sel.shown.is_empty() { d.name(f) } else { format!("{} [{}]", d.name(f), u_sel.shown) };
-                if ui.radio(self.field == d, label).clicked() {
-                    self.field = d;
-                    self.scale.manual = false;
-                }
-            }
-        }
-    }
-
     fn domain_list(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let ids: Vec<usize> = (0..r.nozzle_fields.len()).filter(|i| usable(&r.nozzle_fields[*i])).collect();
         if ids.len() > 1 {
@@ -621,7 +548,6 @@ impl NozzleView {
                     .clicked()
                 {
                     self.domain = i;
-                    self.cam.fitted = false;
                 }
             }
             ui.separator();
@@ -630,11 +556,12 @@ impl NozzleView {
 
     /// Selector of the Nozzle tab.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        self.last_dark = ui.visuals().dark_mode;
+        let dark = ui.visuals().dark_mode;
+        self.last_dark = dark;
         self.domain_list(ui, r);
-        let Some(f) = self.dom(r).cloned() else {
+        let Some(dim3) = self.dom(r).map(|f| f.dim3) else {
             if has_curves(r) {
-                ui.label(RichText::new("Quasi-1D Nozzle").strong());
+                viewkit::section_header(ui, "Quasi-1D nozzle", None);
                 ui.label(
                     RichText::new(
                         "Showing 1D axial profiles and performance metrics from the steady / quasi-1D nozzle solution.",
@@ -645,146 +572,113 @@ impl NozzleView {
             }
             return;
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Field").strong());
-            icons::tool_button(
-                ui,
-                ui_icons::HELP,
-                14.0,
-                "Drag to pan, scroll / pinch to zoom, double-click to fit.\nHover the meridional or cross-section plane for cell values.\nClick the colorbar to change colormap, range mode, manual bounds or log scale.",
-            );
-        });
-        self.field_list(ui, &f);
-        ui.separator();
-        ui.label(RichText::new("Display").strong());
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Colormap");
-            let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt("noz_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                if ui.selectable_value(&mut self.cmap, None, "Default").clicked() {
-                    self.scale.auto_cmap = true;
-                }
-                for c in Colormap::ALL {
-                    if ui.selectable_value(&mut self.cmap, Some(c), c.name()).clicked() {
-                        self.scale.auto_cmap = false;
-                        self.scale.cmap = c;
-                    }
-                }
-            });
-        });
-        if ui
-            .checkbox(&mut self.log_color, "logarithmic color scale")
-            .on_hover_text("Logarithmic color mapping for positive fields (pressure, density, schlieren)")
-            .changed()
-        {
-            self.scale.log_scale = self.log_color;
-        }
-        if ui.checkbox(&mut self.fixed, "one color scale for the whole run").changed() {
-            self.scale.global_range = self.fixed;
-            self.scale.manual = false;
-        }
-        ui.checkbox(&mut self.full, "full min–max color range").on_hover_text("Off: 0.5 … 99.5 % of the cell values (a few floor-limited cells do not set the scale; values beyond are clamped)");
-        if ui
-            .checkbox(&mut self.equal, "equal scale of x and y")
-            .on_hover_text("Off: the plane fills the area (a long nozzle is stretched across)")
-            .changed()
-        {
-            self.cam.fitted = false;
-        }
-        ui.checkbox(&mut self.show_sonic, "sonic line (M = 1) & shock marker")
-            .on_hover_text("Overlay the Mach = 1 contour and detected normal-shock station on the 2D meridional view");
-        if f.dim3 {
-            ui.separator();
-            ui.label(RichText::new("Slice").strong());
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_value(&mut self.slice_mode, SliceMode::Meridional, "Meridional (x–r)").changed() {
-                    self.cam.fitted = false;
-                }
-                if ui.selectable_value(&mut self.slice_mode, SliceMode::CrossSection, "Cross-section (r–θ)").changed()
-                {
-                    self.cam.fitted = false;
-                }
-            });
-            match self.slice_mode {
-                SliceMode::Meridional => {
-                    ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"))
-                        .on_hover_text("Azimuth angle θ of the upper half (lower half is θ + 180°)");
-                }
-                SliceMode::CrossSection => {
-                    let x0 = f.x[0] as f64;
-                    let x1 = *f.x.last().unwrap() as f64;
-                    let x_phys = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
-                    let u_len = UnitSel::get(ui.ctx(), "m");
-                    ui.add(egui::Slider::new(&mut self.slice_x, 0.0..=1.0).max_decimals(2).text("x station"))
-                        .on_hover_text("Axial station along the nozzle (0: inlet, 1: exit/end)");
-                    ui.label(RichText::new(format!("x = {} {}", fmt2(u_len.v(x_phys)), u_len.shown)).small().weak());
-                }
-            }
-        }
-        ui.separator();
+        viewkit::section_header(ui, "Axial profiles", None);
         ui.checkbox(&mut self.show_profiles, "1D axial profiles & KPIs");
         if self.show_profiles {
-            ui.checkbox(&mut self.wall_profile, "include wall profile in 1D plots")
+            ui.checkbox(&mut self.wall_profile, "Include wall profile in 1D plots")
                 .on_hover_text("Overlay wall-ring (r = r_wall) values alongside centerline values in live 1D profiles");
+            if dim3 {
+                ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"))
+                    .on_hover_text("Azimuth angle θ of the cells of the profiles");
+            }
         }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("The field in the meridional plane is shown on the nozzle in the 3D scene.")
+                .small()
+                .weak(),
+        );
     }
 
-    /// Controls of the nozzle in the 3D Animation tree.
-    pub fn anim_tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+    /// A colormap that suits the field of the plane (diverging for a signed one); the caller applies it only while
+    /// the user has not picked a colormap.
+    pub fn suggested_colormap(&mut self, r: &CaseResult) -> Option<Colormap> {
+        let f = self.dom(r)?;
+        self.field.signed(f).then_some(Colormap::Coolwarm)
+    }
+
+    /// The nozzle card of the 3D scene's filters: the nozzle on or off, its field in the meridional plane (sonic
+    /// line, throat), a cross-section across the axis, the wall pressure and the colors. `force_open` opens it.
+    pub fn card_ui(&mut self, ui: &mut egui::Ui, r: &CaseResult, force_open: bool) {
         self.last_dark = ui.visuals().dark_mode;
         if !has_fields(r) {
             return;
         }
-        ui.separator();
-        egui::CollapsingHeader::new(RichText::new("Rocket nozzle").strong())
-            .id_salt("anim_sec_nozzle")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.checkbox(&mut self.show3, "nozzle wall and field plane");
-                if !self.show3 {
-                    return;
-                }
-                self.domain_list(ui, r);
-                ui.checkbox(&mut self.wall_p, "color the wall by the pressure");
-                ui.checkbox(&mut self.plane3, "meridional plane inside");
-                if self.plane3 {
-                    ui.checkbox(&mut self.plane_ext, "also in the external region (translucent)");
-                    ui.checkbox(&mut self.full, "full min–max color range");
-                    if ui.checkbox(&mut self.log_color, "logarithmic color scale").changed() {
-                        self.scale.log_scale = self.log_color;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Colormap");
-                        let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
-                        egui::ComboBox::from_id_salt("noz3_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut self.cmap, None, "Default").clicked() {
-                                self.scale.auto_cmap = true;
-                            }
-                            for c in Colormap::ALL {
-                                if ui.selectable_value(&mut self.cmap, Some(c), c.name()).clicked() {
-                                    self.scale.auto_cmap = false;
-                                    self.scale.cmap = c;
-                                }
+        let salt = "r3d_card_nozzle";
+        if force_open {
+            let oid = ui.make_persistent_id(salt).with("open");
+            ui.ctx().data_mut(|d| d.insert_temp(oid, true));
+            // a chip asks to see the nozzle: switch the layer on
+            self.show3 = true;
+        }
+        let mut on = self.show3;
+        viewkit::filter_card(ui, salt, icons::views::NOZZLE, "Nozzle flow", &mut on, false, |ui| {
+            self.domain_list(ui, r);
+            let Some(f) = self.dom(r).cloned() else { return };
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Field");
+                egui::ComboBox::from_id_salt("noz3_field").selected_text(self.field.name(&f)).width(170.0).show_ui(
+                    ui,
+                    |ui| {
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for nf in Self::all_fields(&f) {
+                                let u = UnitSel::get(ui.ctx(), &nf.unit(&f));
+                                let lbl = if u.shown.is_empty() || u.shown == "-" {
+                                    nf.name(&f)
+                                } else {
+                                    format!("{} [{}]", nf.name(&f), u.shown)
+                                };
+                                ui.selectable_value(&mut self.field, nf, lbl);
                             }
                         });
-                    });
-                    if let Some(f) = self.dom(r).cloned() {
-                        if f.dim3 {
-                            ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"));
-                        }
-                        egui::ComboBox::from_id_salt("noz3_field")
-                            .selected_text(self.field.name(&f))
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for nf in Self::all_fields(&f) {
-                                    ui.selectable_value(&mut self.field, nf, nf.name(&f));
-                                }
-                            });
-                    }
-                }
+                    },
+                );
             });
+            ui.checkbox(&mut self.plane3, "Meridional plane inside")
+                .on_hover_text("The field on the plane through the axis (upper half at the azimuth, lower half opposite)");
+            if self.plane3 {
+                if f.ni_ext > 0 && f.nj_ext > 0 {
+                    ui.checkbox(&mut self.plane_ext, "Also in the external region (translucent)");
+                }
+                if field_named(&f, "mach").is_some() {
+                    ui.checkbox(&mut self.show_sonic, "Sonic line (M = 1)")
+                        .on_hover_text("The Mach = 1 contour in the meridional plane");
+                }
+            }
+            if f.dim3 {
+                ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("Azimuth"))
+                    .on_hover_text("Azimuth angle θ of the upper half of the plane (the lower half is θ + 180°)");
+            }
+            ui.checkbox(&mut self.show_throat, "Throat circle");
+            if f.dim3 {
+                ui.checkbox(&mut self.cross3, "Cross-section (r–θ)")
+                    .on_hover_text("The field on a plane across the axis, at the axial station below");
+                if self.cross3 {
+                    let x0 = f.x[0] as f64;
+                    let x1 = *f.x.last().unwrap() as f64;
+                    let x_phys = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
+                    let u_len = UnitSel::get(ui.ctx(), "m");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Slider::new(&mut self.slice_x, 0.0..=1.0).max_decimals(2).text("Station"))
+                            .on_hover_text("Axial station along the nozzle (0: inlet, 1: exit or end)");
+                        ui.label(RichText::new(format!("x = {} {}", fmt2(u_len.v(x_phys)), u_len.shown)).small().weak());
+                    });
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.wall_p, "Color the wall by the pressure");
+            ui.checkbox(&mut self.log_color, "Logarithmic color scale")
+                .on_hover_text("Logarithmic color mapping for positive fields (pressure, density, schlieren)");
+            ui.checkbox(&mut self.fixed, "One color scale for the whole run");
+            ui.checkbox(&mut self.full, "Full min–max color range").on_hover_text(
+                "Off: 0.5 … 99.5 % of the cell values (a few floor-limited cells do not set the scale; values beyond are clamped)",
+            );
+        });
+        self.show3 = on;
     }
 
+    /// The Nozzle tab: the key figures and the axial profiles. The field of the meridional plane is shown on the
+    /// nozzle in the 3D scene.
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, t: f64) {
         self.last_dark = ui.visuals().dark_mode;
         self.ensure_init(case, r);
@@ -793,486 +687,61 @@ impl NozzleView {
             return;
         }
         let Some(f) = self.dom(r).cloned() else { return };
-        let field = if self.field.available(&f) { self.field } else { NField::Stored(0) };
         let lay = Layout::new(&f);
         let fi = frame_at(&f, t);
-        let fr = &f.frames[fi];
-        let Some(vals) = eval_field(&f, &lay, fi, field) else {
-            viewkit::empty_state(
-                ui,
-                ui_icons::WARNING,
-                "Nozzle field grid mismatch",
-                "The stored frames for this nozzle do not match its grid dimensions.",
-            );
-            return;
-        };
-        let u_field = UnitSel::get(ui.ctx(), &field.unit(&f));
-        let u_len = UnitSel::get(ui.ctx(), "m");
-        // Keep ColorScaleCfg synchronized with sidebar fields
-        self.scale.global_range = self.fixed;
-        self.scale.log_scale = self.log_color;
-        self.scale.auto_cmap = self.cmap.is_none();
-        if let Some(c) = self.cmap {
-            self.scale.cmap = c;
-        }
-        let (auto_lo, auto_hi) = self.rng(case, &f, field, if self.scale.global_range { None } else { Some(fi) });
-        let (disp_auto_lo, disp_auto_hi) = {
-            let a = u_field.v(auto_lo as f64) as f32;
-            let b = u_field.v(auto_hi as f64) as f32;
-            if a <= b { (a, b) } else { (b, a) }
-        };
-        let (lo_d, hi_d) = if self.scale.manual
-            && self.scale.min.is_finite()
-            && self.scale.max.is_finite()
-            && self.scale.min < self.scale.max
-        {
-            (self.scale.min as f32, self.scale.max as f32)
-        } else {
-            (disp_auto_lo, disp_auto_hi)
-        };
-        let signed = field.signed(&f);
-        let log_scale = self.scale.log_scale && !signed && hi_d > 0.0;
-        let (c_lo, c_hi) = if log_scale {
-            let lhi = hi_d.max(1e-30).log10();
-            let llo = lo_d.max(hi_d * 1e-6).max(1e-30).log10().min(lhi - 0.1);
-            (llo, lhi)
-        } else {
-            (lo_d, hi_d)
-        };
-        let cmap = if self.scale.auto_cmap {
-            if signed { Colormap::Diverging } else { Colormap::Turbo }
-        } else {
-            self.scale.cmap
-        };
-        let map_t_disp = |vd: f32| -> f32 {
-            let mv = if log_scale { vd.max(1e-30).log10() } else { vd };
-            ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0)
-        };
-        let col_disp = |vd: f32| {
-            let c = cmap.eval(map_t_disp(vd) as f64);
-            Color32::from_rgb(c[0], c[1], c[2])
-        };
-        let col = |v_native: f32| col_disp(u_field.v(v_native as f64) as f32);
-
+        let fr_t = f.frames[fi].t;
         let comp_name = f.comp.clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
-                self.cam.fitted = false;
-            }
-            let x_station_m = f.x[0] as f64 + self.slice_x * (*f.x.last().unwrap() as f64 - f.x[0] as f64);
-            ui.label(
-                RichText::new(format!(
-                    "{} — {} [{}], t = {}, throat r = {} {}{}",
-                    f.comp,
-                    field.name(&f),
-                    u_field.shown,
-                    viewkit::fmt_time(fr.t),
-                    fmt2(u_len.v(f.r_throat as f64)),
-                    u_len.shown,
-                    if f.dim3 {
-                        match self.slice_mode {
-                            SliceMode::Meridional => format!(
-                                "  (3D: θ = {}° / {}°)",
-                                fmt2(self.az_deg),
-                                fmt2((self.az_deg + 180.0).rem_euclid(360.0))
-                            ),
-                            SliceMode::CrossSection => {
-                                format!("  (3D: cross-section at x = {} {})", fmt2(u_len.v(x_station_m)), u_len.shown)
-                            }
-                        }
-                    } else {
-                        "  (axisymmetric)".into()
-                    }
-                ))
-                .small()
-                .weak(),
-            );
-        });
-
-        let has_prof = self.show_profiles;
-        let prof_h = if has_prof { (ui.available_height() * 0.36).clamp(170.0, 320.0) } else { 0.0 };
-        let avail_h = (ui.available_height() - prof_h - if has_prof { 6.0 } else { 0.0 }).max(160.0);
         let dark = ui.visuals().dark_mode;
-        let (ground, tc, _) = viewkit::theme(dark);
-        let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), avail_h), Sense::click_and_drag());
-        let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, ground);
-
-        let cross = f.dim3 && self.slice_mode == SliceMode::CrossSection;
-        if cross {
-            // (r, theta) cross-section at axial station slice_x
-            let x0 = f.x[0] as f64;
-            let x1 = *f.x.last().unwrap() as f64;
-            let x_target = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
-            let i = (0..f.ni + f.ni_ext)
-                .min_by(|a, b| {
-                    let ca = 0.5 * (f.x[*a] + f.x[*a + 1]) as f64;
-                    let cb = 0.5 * (f.x[*b] + f.x[*b + 1]) as f64;
-                    (ca - x_target).abs().partial_cmp(&(cb - x_target).abs()).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(0);
-            let nr = Layout::rings(&f, i);
-            let rw = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
-            let r_max = (f.eta[nr] as f64 * rw).max(1e-9);
-            let cw = 420.0_f32;
-            self.cam.handle(ui, &resp, [0.0, 0.0], [cw, cw], 110.0);
-            let cp = painter.with_clip_rect(rect);
-            let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::splat(cw * self.cam.zoom));
-            let center = plane.center();
-            let rad_px = 0.5 * plane.width();
-            let to_pt = |r: f64, th: f64| {
-                Pos2::new(
-                    center.x + (r / r_max * th.cos()) as f32 * rad_px,
-                    center.y - (r / r_max * th.sin()) as f32 * rad_px,
-                )
-            };
-            let mut mesh = egui::Mesh::default();
-            for j in 0..nr {
-                let (ra, rb) = (f.eta[j] as f64 * rw, f.eta[j + 1] as f64 * rw);
-                let nk = lay.nth(j);
-                for k in 0..nk {
-                    let c = col(vals[lay.base[i] + lay.off[j] + k]);
-                    let (ta, tb) = (TAU * k as f64 / nk as f64, TAU * (k + 1) as f64 / nk as f64);
-                    let n = mesh.vertices.len() as u32;
-                    for (r, th) in [(ra, ta), (rb, ta), (rb, tb), (ra, tb)] {
-                        mesh.colored_vertex(to_pt(r, th), c);
-                    }
-                    mesh.add_triangle(n, n + 1, n + 2);
-                    mesh.add_triangle(n, n + 2, n + 3);
+        egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("nozzle_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                viewkit::in_3d_row(ui, &[("Nozzle flow", "nozzle")]);
+                ui.add_space(6.0);
+                self.render_kpi_strip(ui, r, Some((&f, fi, &lay)), &comp_name, fr_t);
+                if self.show_profiles {
+                    ui.add_space(10.0);
+                    self.profiles_grid(ui, r, Some((&f, fi, &lay)), &comp_name);
                 }
-            }
-            cp.add(egui::Shape::mesh(mesh));
-            let wall_c = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
-            let nseg = 72;
-            let ring_pts: Vec<Pos2> = (0..=nseg).map(|s| to_pt(rw, TAU * s as f64 / nseg as f64)).collect();
-            cp.add(egui::Shape::line(ring_pts, Stroke::new(2.0, wall_c)));
-            cp.text(
-                plane.left_bottom() + Vec2::new(0.0, 4.0),
-                Align2::LEFT_TOP,
-                format!("r = {} {} (wall {} {})", fmt2(u_len.v(r_max)), u_len.shown, fmt2(u_len.v(rw)), u_len.shown),
-                FontId::proportional(theme::FONT_MIN),
-                tc,
-            );
-
-            if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p)) {
-                let dx = (p.x - center.x) as f64 / rad_px as f64 * r_max;
-                let dy = (center.y - p.y) as f64 / rad_px as f64 * r_max;
-                let rr = dx.hypot(dy);
-                let th = dy.atan2(dx).rem_euclid(TAU);
-                let eta = rr / rw.max(1e-12);
-                let j = f.eta.partition_point(|e| (*e as f64) <= eta).saturating_sub(1);
-                if j < nr && eta <= f.eta[nr] as f64 {
-                    let nk = lay.nth(j);
-                    let k = ((th / TAU) * nk as f64).floor() as usize % nk;
-                    let c = lay.base[i] + lay.off[j] + k;
-                    let xc = 0.5 * (f.x[i] + f.x[i + 1]) as f64;
-                    let mut text = format!(
-                        "x = {} {}, r = {} {}, θ = {}° (cell {i}, {j}, {k})\n{} = {} {}",
-                        fmt2(u_len.v(xc)),
-                        u_len.shown,
-                        fmt2(u_len.v(rr)),
-                        u_len.shown,
-                        fmt2(th.to_degrees()),
-                        field.name(&f),
-                        fmt2(u_field.v(vals[c] as f64)),
-                        u_field.shown,
-                    );
-                    for (m, q) in f.fields.iter().zip(&fr.v) {
-                        if q.len() == lay.nc {
-                            let um = UnitSel::get(ui.ctx(), &m.unit);
-                            text += &format!("\n{} = {} {}", m.name, fmt2(um.v(q.get(c) as f64)), um.shown);
-                        }
-                    }
-                    viewkit::tip(&painter, rect, p, &text, dark);
-                }
-            }
-        } else {
-            // Meridional (x, r) plane with pan/zoom Cam
-            let (x0, x1) = (f.x[0] as f64, *f.x.last().unwrap() as f64);
-            let hh = half_height(&f);
-            let (wx, wy) = ((x1 - x0).max(1e-9), (2.0 * hh).max(1e-9));
-            let cw = 560.0_f32;
-            let ch = if self.equal { (cw * (wy / wx) as f32).clamp(90.0, 560.0) } else { 320.0 };
-            self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 110.0);
-            let cp = painter.with_clip_rect(rect);
-            let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::new(cw, ch) * self.cam.zoom);
-            let (sx, sy) = (plane.width() as f64 / wx, plane.height() as f64 / wy);
-            let to_screen =
-                |x: f64, y: f64| Pos2::new(plane.left() + ((x - x0) * sx) as f32, plane.center().y - (y * sy) as f32);
-
-            let mut mesh = egui::Mesh::default();
-            for i in 0..f.ni + f.ni_ext {
-                let (xa, xb, ra, rb) = (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
-                for j in 0..Layout::rings(&f, i) {
-                    let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
-                    for upper in [true, false] {
-                        let c = col(vals[lay.cell_az(&f, i, j, self.az_deg, upper)]);
-                        let sgn = if upper { 1.0 } else { -1.0 };
-                        let n = mesh.vertices.len() as u32;
-                        for (x, y) in [(xa, ea * ra), (xb, ea * rb), (xb, eb * rb), (xa, eb * ra)] {
-                            mesh.colored_vertex(to_screen(x, sgn * y), c);
-                        }
-                        mesh.add_triangle(n, n + 1, n + 2);
-                        mesh.add_triangle(n, n + 2, n + 3);
-                    }
-                }
-            }
-            cp.add(egui::Shape::mesh(mesh));
-            cp.rect_stroke(plane, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.4)), StrokeKind::Outside);
-            let wall_c = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
-            for sgn in [1.0, -1.0] {
-                let pts: Vec<Pos2> = (0..=f.ni).map(|i| to_screen(f.x[i] as f64, sgn * f.r_wall[i] as f64)).collect();
-                cp.add(egui::Shape::line(pts, Stroke::new(2.2, wall_c)));
-            }
-            cp.line_segment([to_screen(x0, 0.0), to_screen(x1, 0.0)], Stroke::new(1.0, tc.gamma_multiply(0.35)));
-            let tp = to_screen(f.x_throat as f64, f.r_throat as f64);
-            cp.circle_filled(tp, 3.0, wall_c);
-
-            // Overlay M = 1 sonic-line contour & normal-shock position marker
-            if self.show_sonic
-                && let Some(m_idx) = field_named(&f, "mach")
-                && let Some(mq) = fr.v.get(m_idx).filter(|q| q.len() == lay.nc)
-            {
-                let sonic_halo = if dark { Color32::from_black_alpha(180) } else { Color32::from_white_alpha(200) };
-                let sonic_col = if dark { Color32::WHITE } else { Color32::from_gray(16) };
-                let mut sonic_label_pt: Option<Pos2> = None;
-                let mut shock_x: Option<f64> = None;
-                for upper in [true, false] {
-                    let sgn = if upper { 1.0 } else { -1.0 };
-                    for j in 0..f.nj {
-                        let em = 0.5 * (f.eta[j] + f.eta[j + 1]) as f64;
-                        let mut prev_pt: Option<Pos2> = None;
-                        for i in 0..f.ni.saturating_sub(1) {
-                            let m0 = mq.get(lay.cell_az(&f, i, j, self.az_deg, upper)) as f64;
-                            let m1 = mq.get(lay.cell_az(&f, i + 1, j, self.az_deg, upper)) as f64;
-                            let xc0 = 0.5 * (f.x[i] + f.x[i + 1]) as f64;
-                            let xc1 = 0.5 * (f.x[i + 1] + f.x[i + 2]) as f64;
-                            let rc0 = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64 * em;
-                            let rc1 = 0.5 * (f.r_wall[i + 1] + f.r_wall[i + 2]) as f64 * em;
-                            // Detect shock on centerline (supersonic -> subsonic jump downstream of throat)
-                            if upper && j == 0 && shock_x.is_none() && xc0 > f.x_throat as f64 && m0 > 1.15 && m1 < 0.95
-                            {
-                                let frac = ((1.0 - m0) / (m1 - m0)).clamp(0.0, 1.0);
-                                shock_x = Some(xc0 + frac * (xc1 - xc0));
-                            }
-                            if (m0 - 1.0) * (m1 - 1.0) <= 0.0 && (m1 - m0).abs() > 1e-6 {
-                                let frac = ((1.0 - m0) / (m1 - m0)).clamp(0.0, 1.0);
-                                let xs_p = xc0 + frac * (xc1 - xc0);
-                                let rs_p = rc0 + frac * (rc1 - rc0);
-                                let pt = to_screen(xs_p, sgn * rs_p);
-                                // Only connect sonic points that are spatially close (sonic throat vs shock)
-                                if let Some(pp) = prev_pt
-                                    && pp.distance(pt) < 28.0
-                                {
-                                    cp.line_segment([pp, pt], Stroke::new(3.2, sonic_halo));
-                                    cp.line_segment([pp, pt], Stroke::new(1.6, sonic_col));
-                                } else {
-                                    // Draw a tiny transverse tick across the ring
-                                    let p_lo = to_screen(
-                                        xs_p,
-                                        sgn * (f.eta[j] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6),
-                                    );
-                                    let p_hi = to_screen(
-                                        xs_p,
-                                        sgn * (f.eta[j + 1] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6),
-                                    );
-                                    cp.line_segment([p_lo, p_hi], Stroke::new(3.2, sonic_halo));
-                                    cp.line_segment([p_lo, p_hi], Stroke::new(1.6, sonic_col));
-                                }
-                                if upper && j + 1 == f.nj && sonic_label_pt.is_none() {
-                                    sonic_label_pt = Some(pt);
-                                }
-                                prev_pt = Some(pt);
-                            }
-                        }
-                    }
-                }
-                if let Some(sp) = sonic_label_pt {
-                    let g = cp.layout_no_wrap("M = 1".into(), FontId::proportional(theme::FONT_MIN), tc);
-                    let pos = Pos2::new(sp.x - g.size().x * 0.5, sp.y - g.size().y - 8.0);
-                    let pill = Rect::from_min_size(pos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
-                    cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                    cp.rect_stroke(
-                        pill,
-                        CornerRadius::same(theme::R_SM),
-                        Stroke::new(1.0, theme::popover_stroke(dark)),
-                        StrokeKind::Inside,
-                    );
-                    cp.galley(pos, g, tc);
-                }
-                // Check stored shock position metric/channel fallback
-                let base_comp = f.comp.split(" (").next().unwrap_or(&f.comp);
-                let shock_x = shock_x.or_else(|| {
-                    r.metrics
-                        .iter()
-                        .find(|m| {
-                            (m.0 == f.comp || m.0 == base_comp) && m.1.contains("shock position") && m.2.is_finite()
-                        })
-                        .map(|m| f.x_throat as f64 + m.2)
-                });
-                if let Some(sx_m) = shock_x
-                    && sx_m >= x0
-                    && sx_m <= x1
-                {
-                    let rw_s = {
-                        let i =
-                            f.x.partition_point(|x| (*x as f64) <= sx_m).saturating_sub(1).min(f.ni.saturating_sub(1));
-                        let frac = ((sx_m - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(1e-12) as f64).clamp(0.0, 1.0);
-                        f.r_wall[i] as f64 + frac * (f.r_wall[i + 1] - f.r_wall[i]) as f64
-                    };
-                    let sc = theme::error(dark);
-                    let p_top = to_screen(sx_m, rw_s);
-                    let p_bot = to_screen(sx_m, -rw_s);
-                    cp.line_segment([p_top, p_bot], Stroke::new(2.0, sc));
-                    let g = cp.layout_no_wrap(
-                        format!("shock ({} {})", fmt2(u_len.v(sx_m)), u_len.shown),
-                        FontId::proportional(theme::FONT_MIN),
-                        sc,
-                    );
-                    let pos = Pos2::new(p_bot.x + 4.0, p_bot.y + 4.0);
-                    let pill = Rect::from_min_size(pos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
-                    cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                    cp.rect_stroke(
-                        pill,
-                        CornerRadius::same(theme::R_SM),
-                        Stroke::new(1.0, sc.gamma_multiply(0.6)),
-                        StrokeKind::Inside,
-                    );
-                    cp.galley(pos, g, sc);
-                }
-            }
-
-            if f.ni_ext > 0 && f.nj_ext > 0 {
-                let xe = f.x[f.ni] as f64;
-                let re = f.r_wall[f.ni] as f64;
-                let top = f.eta[f.nj + f.nj_ext] as f64 * re;
-                let base_c = theme::warn(dark);
-                for sgn in [1.0, -1.0] {
-                    cp.line_segment([to_screen(xe, sgn * re), to_screen(xe, sgn * top)], Stroke::new(2.5, base_c));
-                }
-                let g = cp.layout_no_wrap("engine base".into(), FontId::proportional(theme::FONT_MIN), base_c);
-                let lpos = to_screen(xe, top) + Vec2::new(6.0, 4.0);
-                let pill = Rect::from_min_size(lpos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
-                cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                cp.rect_stroke(
-                    pill,
-                    CornerRadius::same(theme::R_SM),
-                    Stroke::new(1.0, theme::popover_stroke(dark)),
-                    StrokeKind::Inside,
-                );
-                cp.galley(lpos, g, base_c);
-            }
-            cp.text(
-                plane.left_bottom() + Vec2::new(0.0, 4.0),
-                Align2::LEFT_TOP,
-                format!("x = {} {}", fmt2(u_len.v(x0)), u_len.shown),
-                FontId::proportional(theme::FONT_MIN),
-                tc,
-            );
-            cp.text(
-                plane.right_bottom() + Vec2::new(0.0, 4.0),
-                Align2::RIGHT_TOP,
-                format!("{} {}", fmt2(u_len.v(x1)), u_len.shown),
-                FontId::proportional(theme::FONT_MIN),
-                tc,
-            );
-            cp.text(
-                plane.left_top() + Vec2::new(-4.0, 0.0),
-                Align2::RIGHT_TOP,
-                format!("r = {} {}", fmt2(u_len.v(hh)), u_len.shown),
-                FontId::proportional(theme::FONT_MIN),
-                tc,
-            );
-
-            if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p) && plane.contains(*p)) {
-                let xw = x0 + ((p.x - plane.left()) as f64) / sx;
-                let yw = ((plane.center().y - p.y) as f64) / sy;
-                let i = (f.x.partition_point(|x| (*x as f64) <= xw)).saturating_sub(1).min(f.ni + f.ni_ext - 1);
-                let t = ((xw - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(1e-12) as f64).clamp(0.0, 1.0);
-                let rw = f.r_wall[i] as f64 + t * (f.r_wall[i + 1] - f.r_wall[i]) as f64;
-                let eta = yw.abs() / rw.max(1e-12);
-                let j = f.eta.partition_point(|e| (*e as f64) <= eta).saturating_sub(1);
-                if j < Layout::rings(&f, i) && eta <= *f.eta.last().unwrap() as f64 {
-                    let c = lay.cell_az(&f, i, j, self.az_deg, yw >= 0.0);
-                    let mut text = format!(
-                        "x = {} {}, r = {} {} (cell {i}, {j})\n{} = {} {}",
-                        fmt2(u_len.v(xw)),
-                        u_len.shown,
-                        fmt2(u_len.v(yw.abs())),
-                        u_len.shown,
-                        field.name(&f),
-                        fmt2(u_field.v(vals[c] as f64)),
-                        u_field.shown,
-                    );
-                    for (m, q) in f.fields.iter().zip(&fr.v) {
-                        if q.len() == lay.nc {
-                            let um = UnitSel::get(ui.ctx(), &m.unit);
-                            text += &format!("\n{} = {} {}", m.name, fmt2(um.v(q.get(c) as f64)), um.shown);
-                        }
-                    }
-                    viewkit::tip(&painter, rect, p, &text, dark);
-                } else if eta < 1.0 + 1e-9 || j >= Layout::rings(&f, i) {
-                    viewkit::tip(&painter, rect, p, "outside the grid (wall or engine base)", dark);
-                }
-            }
-        }
-
-        // Interactive plated colorbar with click-to-configure popover
-        let legend_title = if u_field.shown.is_empty() {
-            if log_scale { format!("{} (log)", field.name(&f)) } else { field.name(&f) }
-        } else if log_scale {
-            format!("{} [{}] (log)", field.name(&f), u_field.shown)
-        } else {
-            format!("{} [{}]", field.name(&f), u_field.shown)
-        };
-        let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
-        if viewkit::legend_interactive(
-            ui,
-            &painter,
-            rect,
-            ui.scope_id().with(("noz_legend", self.domain)),
-            &legend_title,
-            leg_lo,
-            leg_hi,
-            &mut self.scale,
-            &col_disp,
-        ) {
-            self.fixed = self.scale.global_range;
-            self.log_color = self.scale.log_scale;
-            self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap) };
-        }
-
-        if has_prof {
-            ui.add_space(6.0);
-            self.profiles_and_kpis(ui, r, Some((&f, fi, &lay)), &comp_name, fr.t, prof_h);
-        }
+            });
+        });
     }
 
-    /// Quasi-1D nozzle view: KPI summary strip + 1D axial profile plots.
+    /// Quasi-1D nozzle view: KPI summary strip + 2-column 1D axial profile cards.
     fn show_quasi_1d(&mut self, ui: &mut egui::Ui, r: &CaseResult, t: f64) {
+        let dark = ui.visuals().dark_mode;
         let comp =
             r.curves.iter().find(|c| c.domain == CurveDomain::Nozzle).map(|c| c.comp.clone()).unwrap_or_default();
-        self.profiles_and_kpis(ui, r, None, &comp, t, ui.available_height());
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("nozzle_q1d_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.render_kpi_strip(ui, r, None, &comp, t);
+                        self.profiles_grid(ui, r, None, &comp);
+                    });
+            });
     }
 
-    fn profiles_and_kpis(
-        &mut self,
+    /// Equal-width top KPI strip drawn from available nozzle channels, metrics, and field values.
+    fn render_kpi_strip(
+        &self,
         ui: &mut egui::Ui,
         r: &CaseResult,
         fv: Option<(&FieldViz, usize, &Layout)>,
         comp: &str,
         t: f64,
-        h: f32,
     ) {
-        let dark = ui.visuals().dark_mode;
         let base_comp = comp.split(" (").next().unwrap_or(comp);
+        let time = r.time_cow();
         let chan_val = |name: &str| -> Option<(f64, String)> {
             let idx = r.channels.iter().position(|c| (c.comp == comp || c.comp == base_comp) && c.name == name)?;
-            let d = r.data.get(idx)?;
+            let d = r.channel_cow(idx);
             if d.is_empty() {
                 return None;
             }
-            let k = r.time.partition_point(|x| *x < t).min(d.len() - 1);
+            let k = time.partition_point(|x| *x < t).min(d.len() - 1);
             let v = d[k];
             v.is_finite().then(|| (v, r.channels[idx].unit.clone()))
         };
@@ -1286,149 +755,205 @@ impl NozzleView {
             }
             None
         };
-        let kpis = [
+        // Exit Mach from channel, metric, or centerline exit cell of FieldViz
+        let exit_mach = chan_val("exit Mach")
+            .or_else(|| metric_val(&["exit Mach", "Mach (exit)"]))
+            .or_else(|| {
+                let (f, fi, lay) = fv?;
+                let idx = field_named(f, "mach")?;
+                let q = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)?;
+                let v = q.get(lay.cell_az(f, f.ni.saturating_sub(1), 0, self.az_deg, true)) as f64;
+                v.is_finite().then(|| (v, String::new()))
+            });
+        // Chamber / inlet pressure fallback from FieldViz when channel/metric absent
+        let p_ch = chan_val("chamber pressure")
+            .or_else(|| metric_val(&["chamber pressure", "stagnation pressure"]))
+            .or_else(|| {
+                let (f, fi, lay) = fv?;
+                let idx = field_named(f, "pressure")?;
+                let q = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)?;
+                let v = q.get(lay.cell_az(f, 0, 0, self.az_deg, true)) as f64;
+                v.is_finite().then(|| (v, f.fields[idx].unit.clone()))
+            });
+
+        let candidates: [(&str, Option<(f64, String)>); 7] = [
+            ("Exit Mach", exit_mach),
             ("Thrust", chan_val("thrust").or_else(|| metric_val(&["thrust (final", "thrust"]))),
             (
-                "Isp",
+                "Specific impulse",
                 chan_val("specific impulse")
                     .or_else(|| metric_val(&["specific impulse", "Isp (back pressure)", "Isp (vacuum)"])),
             ),
-            ("c*", chan_val("characteristic velocity c*").or_else(|| metric_val(&["characteristic velocity", "c*"]))),
+            ("Mass flow", chan_val("mass flow").or_else(|| metric_val(&["mass flow"]))),
+            ("Chamber pressure", p_ch),
             (
-                "C_F",
+                "Thrust coeff. C_F",
                 chan_val("thrust coefficient")
                     .or_else(|| metric_val(&["thrust coefficient", "C_F (back pressure)", "C_F (vacuum)"])),
             ),
             ("Shock x", chan_val("shock position (from throat)").or_else(|| metric_val(&["shock position"]))),
         ];
-        egui::ScrollArea::vertical().id_salt("nozzle_prof_scroll").max_height(h).auto_shrink([false, false]).show(
-            ui,
-            |ui| {
-                if kpis.iter().any(|(_, v)| v.is_some()) {
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, val) in &kpis {
-                            if let Some((v, u)) = val {
-                                let sel = UnitSel::get(ui.ctx(), u);
-                                let txt = if sel.shown.is_empty() || sel.shown == "-" {
-                                    fmt2(sel.v(*v))
-                                } else {
-                                    format!("{} {}", fmt2(sel.v(*v)), sel.shown)
-                                };
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(*label).small().weak());
-                                        ui.label(RichText::new(txt).strong());
-                                    });
-                                });
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                let mut curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Nozzle).collect();
-                // fallback live axial centerline (and optional wall) profiles from FieldViz if no CurveDomain::Nozzle curves were stored
-                let mut live_curves: Vec<Curve> = vec![];
-                if curves.is_empty()
-                    && let Some((f, fi, lay)) = fv
+
+        // Collect up to 5 populated KPI tiles with owned formatted strings
+        let mut owned: Vec<(&str, String, String)> = Vec::with_capacity(5);
+        for (label, val) in candidates {
+            if owned.len() >= 5 {
+                break;
+            }
+            if let Some((v, u)) = val {
+                let u_nat = if u == "-" { "" } else { u.as_str() };
+                let sel = UnitSel::get(ui.ctx(), u_nat);
+                owned.push((label, fmt2(sel.v(v)), sel.shown));
+            }
+        }
+        if !owned.is_empty() {
+            let items: Vec<KpiItem<'_>> =
+                owned.iter().map(|(l, v, u)| KpiItem::new(l, v.as_str(), u.as_str())).collect();
+            viewkit::kpi_strip(ui, &items);
+            ui.add_space(4.0);
+        }
+    }
+
+    fn profiles_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &CaseResult,
+        fv: Option<(&FieldViz, usize, &Layout)>,
+        comp: &str,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let mut curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Nozzle).collect();
+        let using_live = curves.is_empty() && fv.is_some();
+        // Fallback live axial centerline (and optional wall) profiles from FieldViz if no CurveDomain::Nozzle curves were stored
+        let mut live_curves: Vec<Curve> = vec![];
+        if curves.is_empty()
+            && let Some((f, fi, lay)) = fv
+        {
+            let xs: Vec<f64> =
+                (0..f.ni + f.ni_ext).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
+            let xs_wall: Vec<f64> = (0..f.ni).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
+            for (key, nm, unit, log_y) in [
+                ("mach", "axis Mach number", "-", false),
+                ("pressure", "axis pressure", "Pa", true),
+                ("temperature", "axis temperature", "K", false),
+            ] {
+                if let Some(idx) = field_named(f, key)
+                    && let Some(q) = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)
                 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.wall_profile, "Wall profile")
-                            .on_hover_text("Overlay wall-ring values (r = r_wall) on the 1D axial plots");
+                    let y: Vec<f64> =
+                        (0..f.ni + f.ni_ext).map(|i| q.get(lay.cell_az(f, i, 0, self.az_deg, true)) as f64).collect();
+                    live_curves.push(Curve {
+                        comp: f.comp.clone(),
+                        name: nm.into(),
+                        x_name: "x from nozzle inlet".into(),
+                        x_unit: "m".into(),
+                        unit: unit.into(),
+                        x: xs.clone(),
+                        y,
+                        log_x: false,
+                        log_y,
+                        domain: CurveDomain::Nozzle,
                     });
-                    let xs: Vec<f64> =
-                        (0..f.ni + f.ni_ext).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
-                    let xs_wall: Vec<f64> =
-                        (0..f.ni).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
-                    for (key, nm, unit, log_y) in [
-                        ("mach", "axis Mach number", "-", false),
-                        ("pressure", "axis pressure", "Pa", true),
-                        ("temperature", "axis temperature", "K", false),
-                    ] {
-                        if let Some(idx) = field_named(f, key)
-                            && let Some(q) = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)
-                        {
-                            let y: Vec<f64> = (0..f.ni + f.ni_ext)
-                                .map(|i| q.get(lay.cell_az(f, i, 0, self.az_deg, true)) as f64)
-                                .collect();
-                            live_curves.push(Curve {
-                                comp: f.comp.clone(),
-                                name: nm.into(),
-                                x_name: "x from nozzle inlet".into(),
-                                x_unit: "m".into(),
-                                unit: unit.into(),
-                                x: xs.clone(),
-                                y,
-                                log_x: false,
-                                log_y,
-                                domain: CurveDomain::Nozzle,
-                            });
-                            if self.wall_profile && f.nj > 1 {
-                                let yw: Vec<f64> = (0..f.ni)
-                                    .map(|i| q.get(lay.cell_az(f, i, f.nj - 1, self.az_deg, true)) as f64)
-                                    .collect();
-                                live_curves.push(Curve {
-                                    comp: f.comp.clone(),
-                                    name: nm.replace("axis ", "wall "),
-                                    x_name: "x from nozzle inlet".into(),
-                                    x_unit: "m".into(),
-                                    unit: unit.into(),
-                                    x: xs_wall.clone(),
-                                    y: yw,
-                                    log_x: false,
-                                    log_y,
-                                    domain: CurveDomain::Nozzle,
-                                });
-                            }
-                        }
+                    if self.wall_profile && f.nj > 1 {
+                        let yw: Vec<f64> = (0..f.ni)
+                            .map(|i| q.get(lay.cell_az(f, i, f.nj - 1, self.az_deg, true)) as f64)
+                            .collect();
+                        live_curves.push(Curve {
+                            comp: f.comp.clone(),
+                            name: nm.replace("axis ", "wall "),
+                            x_name: "x from nozzle inlet".into(),
+                            x_unit: "m".into(),
+                            unit: unit.into(),
+                            x: xs_wall.clone(),
+                            y: yw,
+                            log_x: false,
+                            log_y,
+                            domain: CurveDomain::Nozzle,
+                        });
                     }
                 }
-                let src: Vec<&Curve> =
-                    if curves.is_empty() { live_curves.iter().collect() } else { curves.drain(..).collect() };
-                if src.is_empty() {
-                    return;
-                }
-                // group by (y unit, log_y)
-                let mut groups: Vec<(String, bool)> = vec![];
-                for c in &src {
-                    let g = (c.unit.clone(), c.log_y);
-                    if !groups.contains(&g) {
-                        groups.push(g);
-                    }
-                }
-                let avail = (ui.available_width() - 8.0).max(200.0);
-                let cols = ((avail / 300.0).floor() as usize).clamp(1, groups.len().min(3));
-                let gap = ui.spacing().item_spacing.x;
-                let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
-                let ph = if fv.is_some() { 160.0 } else { 240.0 };
-                let link = egui::Id::unique(("noz_axial_link", comp));
-                for row in groups.chunks(cols) {
-                    ui.horizontal_top(|ui| {
-                        for (unit, log_y) in row {
-                            let members: Vec<&Curve> =
-                                src.iter().copied().filter(|c| &c.unit == unit && c.log_y == *log_y).collect();
-                            let ynat = if unit == "-" { "" } else { unit.as_str() };
-                            let (xs, ys) = (UnitSel::get(ui.ctx(), "m"), UnitSel::get(ui.ctx(), ynat));
-                            let ly = *log_y;
-                            let mut plot = viewkit::with_legend(
-                                ui,
-                                viewkit::plot(("noz_prof", unit, ly, &xs.shown, &ys.shown))
-                                    .width(w)
-                                    .height(ph)
-                                    .link_axis(link, [true, false]),
-                            );
-                            if ly {
-                                let spacer = |i: egui_plot::GridInput| {
-                                    if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] }
-                                };
-                                plot = plot
-                                    .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
-                                    .y_axis_formatter(|m, _| viewkit::log_tick(m.value));
-                            }
-                            let resp = plot.show(ui, |pu| {
-                                let mut hv = Hover::begin_scaled(pu, Some(link), [true, !ly]);
-                                for (ci, c) in members.iter().enumerate() {
-                                    let pts: Vec<[f64; 2]> =
-                                        c.x.iter()
+            }
+        }
+        let src: Vec<&Curve> =
+            if curves.is_empty() { live_curves.iter().collect() } else { curves.drain(..).collect() };
+        if src.is_empty() {
+            return;
+        }
+        // Group by (y unit, log_y)
+        let mut groups: Vec<(String, bool)> = vec![];
+        for c in &src {
+            let g = (c.unit.clone(), c.log_y);
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        let avail = ui.available_width().max(220.0);
+        let gap = 10.0;
+        let cols = if avail >= 740.0 { groups.len().min(2) } else { 1 };
+        let col_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(200.0);
+        let ph = if fv.is_some() { 195.0 } else { 240.0 };
+        let link = egui::Id::unique(("noz_axial_link", comp));
+        let mut card_idx = 0usize;
+        for row in groups.chunks(cols) {
+            let row_w = if row.len() == 1 && cols > 1 { avail } else { col_w };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (unit, log_y) in row {
+                    let is_first = card_idx == 0;
+                    card_idx += 1;
+                    let members: Vec<&Curve> =
+                        src.iter().copied().filter(|c| &c.unit == unit && c.log_y == *log_y).collect();
+                    let ynat = if unit == "-" { "" } else { unit.as_str() };
+                    let (xs, ys) = (UnitSel::get(ui.ctx(), "m"), UnitSel::get(ui.ctx(), ynat));
+                    let ly = *log_y;
+                    let card_title = if unit == "-" {
+                        "Axial Mach & ratio"
+                    } else if unit == "Pa" {
+                        if ly { "Axial pressure (log)" } else { "Axial pressure" }
+                    } else if unit == "K" {
+                        "Axial temperature"
+                    } else if ly {
+                        "Axial profile (log)"
+                    } else {
+                        "Axial profile"
+                    };
+                    ui.allocate_ui(Vec2::new(row_w, ph + 44.0), |ui| {
+                        viewkit::chart_card(
+                            ui,
+                            card_title,
+                            Some(&ys.shown),
+                            |ui| {
+                                if is_first && using_live {
+                                    ui.checkbox(&mut self.wall_profile, "Wall profile")
+                                        .on_hover_text("Overlay wall-ring values (r = r_wall) on the axial plots");
+                                }
+                            },
+                            |ui| {
+                                let mut plot = viewkit::with_legend(
+                                    ui,
+                                    viewkit::plot(("noz_prof", unit, ly, &xs.shown, &ys.shown))
+                                        .width((row_w - 22.0).max(160.0))
+                                        .height(ph)
+                                        .link_axis(link, [true, false]),
+                                );
+                                if ly {
+                                    let spacer = |i: egui_plot::GridInput| {
+                                        if i.bounds.1 - i.bounds.0 < 3.0 {
+                                            [0.1, 0.5, 1.0]
+                                        } else {
+                                            [1.0, 2.0, 10.0]
+                                        }
+                                    };
+                                    plot = plot
+                                        .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                                        .y_axis_formatter(|m, _| viewkit::log_tick(m.value));
+                                }
+                                let resp = plot.show(ui, |pu| {
+                                    let mut hv = Hover::begin_scaled(pu, Some(link), [true, !ly]);
+                                    for (ci, c) in members.iter().enumerate() {
+                                        let pts: Vec<[f64; 2]> = c
+                                            .x
+                                            .iter()
                                             .zip(&c.y)
                                             .filter_map(|(x, y)| {
                                                 if !x.is_finite() || !y.is_finite() {
@@ -1441,43 +966,44 @@ impl NozzleView {
                                                 Some([xs.v(*x), if ly { yv.log10() } else { yv }])
                                             })
                                             .collect();
-                                    hv.line(
-                                        pu,
-                                        format!("{} ({})", c.name, c.comp),
-                                        viewkit::pal_for(ci, dark),
-                                        1.8,
-                                        LineStyle::Solid,
-                                        &ys.shown,
-                                        pts,
-                                    );
-                                }
-                                hv
-                            });
-                            resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| {
-                                if ly { 10f64.powf(y) } else { y }
-                            });
-                            viewkit::axis_chips(
-                                ui,
-                                &resp.response,
-                                &resp.transform,
-                                Some(("x from inlet", "m")),
-                                Some((
-                                    if unit == "-" {
-                                        "Mach / ratio"
-                                    } else if ly {
-                                        "log scale"
-                                    } else {
-                                        ""
-                                    },
-                                    ynat,
-                                )),
-                            );
-                        }
+                                        hv.line(
+                                            pu,
+                                            format!("{} ({})", c.name, c.comp),
+                                            viewkit::pal_for(ci, dark),
+                                            1.8,
+                                            LineStyle::Solid,
+                                            &ys.shown,
+                                            pts,
+                                        );
+                                    }
+                                    hv
+                                });
+                                resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| {
+                                    if ly { 10f64.powf(y) } else { y }
+                                });
+                                viewkit::axis_chips(
+                                    ui,
+                                    &resp.response,
+                                    &resp.transform,
+                                    Some(("x from inlet", "m")),
+                                    Some((
+                                        if unit == "-" {
+                                            "Mach / ratio"
+                                        } else if ly {
+                                            "log scale"
+                                        } else {
+                                            ""
+                                        },
+                                        ynat,
+                                    )),
+                                );
+                            },
+                        );
                     });
-                    ui.add_space(4.0);
                 }
-            },
-        );
+            });
+            ui.add_space(gap);
+        }
     }
 
     /// The nozzle for the 3D Animation at the time of `snap`: translucent wall (colored by the wall pressure), the
@@ -1493,8 +1019,8 @@ impl NozzleView {
         let lay = Layout::new(&f);
         let fi = frame_at(&f, snap.t);
         let field = if self.field.available(&f) { self.field } else { NField::Stored(0) };
-        let (plane_ext, full, fixed, log_color, cmap_opt) =
-            (self.plane_ext, self.full, self.fixed, self.log_color, self.cmap);
+        let (plane_ext, full, fixed, log_color) = (self.plane_ext, self.full, self.fixed, self.log_color);
+        let (cross3, sonic3, throat3) = (self.cross3 && f.dim3, self.show_sonic, self.show_throat);
         let key = Key3 {
             case,
             domain,
@@ -1508,30 +1034,35 @@ impl NozzleView {
             plane_ext,
             full,
             log_color,
-            cmap: cmap_opt,
+            cm_probe: [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array()),
             az_bits: self.az_deg.to_bits(),
+            cross3,
+            sonic3,
+            throat3,
+            slice_bits: self.slice_x.to_bits(),
         };
-        if self.cache3.as_ref().is_none_or(|(k, _)| *k != key) {
+        if self.cache3.as_ref().is_none_or(|(k, _, _)| *k != key) {
             let mut surfs: Vec<Surf3> = vec![];
-            let eval_col = |t01: f32| -> Color32 {
-                if let Some(c) = cmap_opt {
-                    let rgb = c.eval(t01.clamp(0.0, 1.0) as f64);
-                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+            let mut lines3: Vec<Line3> = vec![];
+            let eval_col = |t01: f32| -> Color32 { cm(t01.clamp(0.0, 1.0)) };
+            let vals_opt = if plane3 || cross3 { eval_field(&f, &lay, fi, field) } else { None };
+            if let Some(vals) = &vals_opt {
+                let (lo, hi) = self.rng(case, &f, field, if fixed { None } else { Some(fi) });
+                let use_log = log_color && !field.signed(&f) && hi > 0.0;
+                let (c_lo, c_hi) = if use_log {
+                    let lhi = hi.max(1e-30).log10();
+                    let llo = lo.max(hi * 1e-6).max(1e-30).log10().min(lhi - 0.1);
+                    (llo, lhi)
                 } else {
-                    cm(t01.clamp(0.0, 1.0))
-                }
-            };
-            if plane3 {
-                if let Some(vals) = eval_field(&f, &lay, fi, field) {
-                    let (lo, hi) = self.rng(case, &f, field, if fixed { None } else { Some(fi) });
-                    let use_log = log_color && !field.signed(&f) && hi > 0.0;
-                    let (c_lo, c_hi) = if use_log {
-                        let lhi = hi.max(1e-30).log10();
-                        let llo = lo.max(hi * 1e-6).max(1e-30).log10().min(lhi - 0.1);
-                        (llo, lhi)
-                    } else {
-                        (lo, hi)
-                    };
+                    (lo, hi)
+                };
+                let color_of = |raw: f32, ext: bool| -> Color32 {
+                    let mv = if use_log { raw.max(1e-30).log10() } else { raw };
+                    let col = eval_col(((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0));
+                    // the external region (plume) is translucent
+                    if ext { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 80) } else { col }
+                };
+                if plane3 {
                     let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
                     for i in 0..(if plane_ext { f.ni + f.ni_ext } else { f.ni }) {
                         let (xa, xb, ra, rb) =
@@ -1540,14 +1071,7 @@ impl NozzleView {
                             let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
                             for upper in [true, false] {
                                 let raw = vals[lay.cell_az(&f, i, j, self.az_deg, upper)];
-                                let mv = if use_log { raw.max(1e-30).log10() } else { raw };
-                                let col = eval_col(((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0));
-                                // the external region (plume) is translucent
-                                let col = if i >= f.ni {
-                                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 80)
-                                } else {
-                                    col
-                                };
+                                let col = color_of(raw, i >= f.ni);
                                 let sgn = if upper { 1.0 } else { -1.0 };
                                 let n = v.len() as u32;
                                 for (x, y) in [(xa, ea * ra), (xb, ea * rb), (xb, eb * rb), (xa, eb * ra)] {
@@ -1561,6 +1085,80 @@ impl NozzleView {
                     }
                     surfs.push((v, t, c, false));
                 }
+                if cross3 {
+                    // (r, θ) cross-section at the slab nearest to the axial station
+                    let x0 = f.x[0] as f64;
+                    let x1 = *f.x.last().unwrap() as f64;
+                    let x_target = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
+                    let centre = |i: usize| 0.5 * (f.x[i] + f.x[i + 1]) as f64;
+                    let i = (0..f.ni + f.ni_ext)
+                        .min_by(|a, b| {
+                            (centre(*a) - x_target)
+                                .abs()
+                                .partial_cmp(&(centre(*b) - x_target).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .unwrap_or(0);
+                    let rw = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
+                    let xc = centre(i);
+                    let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
+                    for j in 0..Layout::rings(&f, i) {
+                        let (ra, rb) = (f.eta[j] as f64 * rw, f.eta[j + 1] as f64 * rw);
+                        let nk = lay.nth(j);
+                        for k in 0..nk {
+                            let col = color_of(vals[lay.base[i] + lay.off[j] + k], i >= f.ni);
+                            let (ta, tb) = (TAU * k as f64 / nk as f64, TAU * (k + 1) as f64 / nk as f64);
+                            let n = v.len() as u32;
+                            for (rr, th) in [(ra, ta), (rb, ta), (rb, tb), (ra, tb)] {
+                                v.push([xc, rr * th.cos(), rr * th.sin()]);
+                                c.push(col);
+                            }
+                            t.push([n, n + 1, n + 2]);
+                            t.push([n, n + 2, n + 3]);
+                        }
+                    }
+                    surfs.push((v, t, c, false));
+                }
+            }
+            // M = 1 sonic line of the meridional plane: the first crossing along every ring, joined ring to ring
+            if sonic3
+                && plane3
+                && let Some(mi) = field_named(&f, "mach")
+                && let Some(q) = f.frames[fi].v.get(mi).filter(|q| q.len() == lay.nc)
+            {
+                let mut prev: Option<V3> = None;
+                for j in 0..f.nj {
+                    let mut hit: Option<V3> = None;
+                    for i in 0..f.ni.saturating_sub(1) {
+                        let a = q.get(lay.cell_az(&f, i, j, self.az_deg, true)) as f64;
+                        let b = q.get(lay.cell_az(&f, i + 1, j, self.az_deg, true)) as f64;
+                        if (a - 1.0) * (b - 1.0) < 0.0 {
+                            let u = (1.0 - a) / (b - a);
+                            let (xa, xb) = (0.5 * (f.x[i] + f.x[i + 1]) as f64, 0.5 * (f.x[i + 1] + f.x[i + 2]) as f64);
+                            let (wa, wb) = (
+                                0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64,
+                                0.5 * (f.r_wall[i + 1] + f.r_wall[i + 2]) as f64,
+                            );
+                            let eta = 0.5 * (f.eta[j] + f.eta[j + 1]) as f64;
+                            hit = Some([xa + u * (xb - xa), eta * (wa + u * (wb - wa)), 0.0]);
+                            break;
+                        }
+                    }
+                    if let (Some(p0), Some(p1)) = (prev, hit) {
+                        for sgn in [1.0, -1.0] {
+                            lines3.push(([p0[0], sgn * p0[1], 0.0], [p1[0], sgn * p1[1], 0.0], 0));
+                        }
+                    }
+                    prev = hit;
+                }
+            }
+            if throat3 {
+                let (xt, rt) = (f.x_throat as f64, f.r_throat as f64);
+                let n = 48;
+                for a in 0..n {
+                    let (t0, t1) = (TAU * a as f64 / n as f64, TAU * (a + 1) as f64 / n as f64);
+                    lines3.push(([xt, rt * t0.cos(), rt * t0.sin()], [xt, rt * t1.cos(), rt * t1.sin()], 1));
+                }
             }
             // wall: surface of revolution about the nozzle axis
             let naz = 48usize;
@@ -1569,8 +1167,12 @@ impl NozzleView {
             let prange = pfield.map(|p| self.rng(case, &f, p, if fixed { None } else { Some(fi) }));
             let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
             let alpha = if plane3 { 70 } else { 255 };
-            let grey =
-                if wall_p && pf.is_some() { None } else { Some(Color32::from_rgba_unmultiplied(170, 175, 185, alpha)) };
+            let base_solid = theme::geom_solid_preview(self.last_dark);
+            let grey = if wall_p && pf.is_some() {
+                None
+            } else {
+                Some(Color32::from_rgba_unmultiplied(base_solid.r(), base_solid.g(), base_solid.b(), alpha))
+            };
             let jw = f.nj - 1;
             let fr = &f.frames[fi];
             for i in 0..=f.ni {
@@ -1590,10 +1192,10 @@ impl NozzleView {
                                     let cc = cm(((q.get(cell) - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0));
                                     Color32::from_rgba_unmultiplied(cc.r(), cc.g(), cc.b(), alpha)
                                 }
-                                None => Color32::from_gray(150),
+                                None => base_solid,
                             }
                         }
-                        _ => Color32::from_gray(150),
+                        _ => base_solid,
                     };
                     c.push(col);
                 }
@@ -1607,7 +1209,7 @@ impl NozzleView {
                 }
             }
             surfs.push((v, t, c, true));
-            self.cache3 = Some((key, surfs));
+            self.cache3 = Some((key, surfs, lines3));
         }
         // place the nozzle: nozzle frame → body frame → world
         let ax = f.axis.map(|x| x as f64);
@@ -1626,7 +1228,7 @@ impl NozzleView {
         };
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
-        if let Some((_, surfs)) = &self.cache3 {
+        if let Some((_, surfs, _)) = &self.cache3 {
             for (v, t, c, sh) in surfs {
                 let pv: Vec<V3> = v.iter().map(|p| place(*p)).collect();
                 for p in &pv {
@@ -1639,7 +1241,7 @@ impl NozzleView {
             }
         }
         // wall contour in the meridional plane (theme-aware)
-        let line_c = if self.last_dark { Color32::from_gray(215) } else { Color32::from_gray(42) };
+        let line_c = theme::ink_primary(self.last_dark);
         for sgn in [1.0, -1.0] {
             for i in 0..f.ni {
                 out.lines.push((
@@ -1649,6 +1251,12 @@ impl NozzleView {
                 ));
             }
         }
+        if let Some((_, _, lines3)) = &self.cache3 {
+            let sonic_c = theme::warn(self.last_dark);
+            for (a, b, kind) in lines3 {
+                out.lines.push((place(*a), place(*b), if *kind == 0 { sonic_c } else { line_c }));
+            }
+        }
         if lo[0].is_finite() {
             out.bounds = Some((lo, hi));
         }
@@ -1656,7 +1264,7 @@ impl NozzleView {
             let (a, b) = self.rng(case, &f, NField::Stored(p), if fixed { None } else { Some(fi) });
             out.legend = Some((format!("{} [{}]", f.fields[p].name, f.fields[p].unit), a, b));
         }
-        if plane3 && !(wall_p && field_named(&f, "pressure").map(NField::Stored) == Some(field)) {
+        if (plane3 || cross3) && !(wall_p && field_named(&f, "pressure").map(NField::Stored) == Some(field)) {
             let (a, b) = self.rng(case, &f, field, if fixed { None } else { Some(fi) });
             out.legend_plane = Some((format!("{} [{}]", field.name(&f), field.unit(&f)), a, b));
         }

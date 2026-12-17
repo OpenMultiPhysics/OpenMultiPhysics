@@ -26,10 +26,21 @@ pub(crate) fn sync_model_preview_ghost(
     preview: Option<&omp::run::Preview>,
     preview_rev: u64,
 ) {
-    if !st.show_model_preview {
+    sync_model_preview_mode(st, preview, preview_rev, false);
+}
+
+pub(crate) fn sync_model_preview_mode(
+    st: &mut GeomEditorState,
+    preview: Option<&omp::run::Preview>,
+    preview_rev: u64,
+    full_opacity: bool,
+) {
+    let want = full_opacity || st.show_model_preview;
+    if !want {
         if st.preview_ghost_rev.is_some() || !st.view3d.comp_appearances.is_empty() {
             st.view3d.comp_appearances.clear();
             st.preview_ghost_rev = None;
+            st.preview_ghost_full = false;
             st.preview_bounds = None;
         }
         return;
@@ -38,30 +49,34 @@ pub(crate) fn sync_model_preview_ghost(
         if st.preview_ghost_rev.is_some() || !st.view3d.comp_appearances.is_empty() {
             st.view3d.comp_appearances.clear();
             st.preview_ghost_rev = None;
+            st.preview_ghost_full = false;
             st.preview_bounds = None;
         }
         return;
     };
-    if st.preview_ghost_rev == Some(preview_rev) {
+    if st.preview_ghost_rev == Some(preview_rev) && st.preview_ghost_full == full_opacity {
         return;
     }
     st.view3d.comp_appearances.clear();
-    for v in &p.visuals {
-        match v {
-            Visual::Body { comp, color, .. } | Visual::Mesh { comp, color, .. } => {
-                st.view3d.comp_appearances.entry(*comp).or_insert_with(|| omp::materials::MaterialAppearance {
-                    color: [color[0], color[1], color[2], 255],
-                    metallic: 0.0,
-                    roughness: 0.75,
-                    opacity: MODEL_PREVIEW_OPACITY,
-                    ..Default::default()
-                });
+    if !full_opacity {
+        for v in &p.visuals {
+            match v {
+                Visual::Body { comp, color, .. } | Visual::Mesh { comp, color, .. } => {
+                    st.view3d.comp_appearances.entry(*comp).or_insert_with(|| omp::materials::MaterialAppearance {
+                        color: [color[0], color[1], color[2], 255],
+                        metallic: 0.0,
+                        roughness: 0.75,
+                        opacity: MODEL_PREVIEW_OPACITY,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     st.preview_bounds = omp::render::scene::bbox_with(&p.visuals, &p.snap, p.cfd.bounds, None, None);
     st.preview_ghost_rev = Some(preview_rev);
+    st.preview_ghost_full = full_opacity;
 }
 
 pub(crate) fn union_bounds(
@@ -97,6 +112,7 @@ pub(crate) fn append_model_preview_cfd(
     }));
 }
 
+#[allow(dead_code)]
 pub(super) fn viewport_panel(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -311,17 +327,20 @@ pub(super) fn viewport_3d(
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
-    // Contextual viewport controls only (`Fit` / `Persp` / `Ortho` live in `geom_nav`'s overlay bar)
-    let show_ctx_bar = st.step == GeomStep::Setup || st.pick_mode != GeomPickMode::None;
+    // Contextual viewport controls aligned right so they never sit under the floating Model Tree
+    let show_ctx_bar = st.pick_mode != GeomPickMode::None || (st.stage == GeomEditorStage::MeshingInterfaces && st.step == GeomStep::Setup);
     if show_ctx_bar {
-        ui.horizontal_wrapped(|ui| {
-            if st.step == GeomStep::Setup {
-                ui.checkbox(&mut st.show_edges, "Edges");
-                ui.checkbox(&mut st.show_vertices, "Vertices");
-            }
-            if st.pick_mode != GeomPickMode::None && ui.small_button("Done picking (Esc)").clicked() {
-                st.pick_mode = GeomPickMode::None;
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if st.pick_mode != GeomPickMode::None && ui.small_button("Done picking (Esc)").clicked() {
+                    st.pick_mode = GeomPickMode::None;
+                }
+                if st.step == GeomStep::Setup {
+                    ui.checkbox(&mut st.show_vertices, "Vertices");
+                    ui.checkbox(&mut st.show_edges, "Edges");
+                }
+            });
         });
     }
 
@@ -592,6 +611,7 @@ pub(super) fn ensure_mesh_render_cache<'a>(
         } else {
             Vec::new()
         };
+        let bad_lines = compute_bad_elem_lines(mesh);
         let bounds = mesh_bounds(mesh);
         st.mesh_render_cache = Some(MeshRenderCache {
             mesh_key: st.last_mesh_key.clone(),
@@ -601,10 +621,49 @@ pub(super) fn ensure_mesh_render_cache<'a>(
             snap,
             visuals,
             pick_points,
+            bad_lines,
             bounds,
         });
     }
     st.mesh_render_cache.as_ref().unwrap()
+}
+
+fn compute_bad_elem_lines(mesh: &Mesh) -> Vec<([f64; 3], [f64; 3], bool)> {
+    const MAX_SEGS: usize = 2400;
+    let mut out = Vec::new();
+    let Some((kind, qs)) = omp::fe::quality::mesh_elem_qualities(mesh) else {
+        return out;
+    };
+    let edge_pairs: &[(usize, usize)] = match kind {
+        omp::fe::quality::CellKind::Tri => &[(0, 1), (1, 2), (2, 0)],
+        omp::fe::quality::CellKind::Quad => &[(0, 1), (1, 2), (2, 3), (3, 0)],
+        omp::fe::quality::CellKind::Tet => &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+        omp::fe::quality::CellKind::Hex => &[
+            (0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7),
+        ],
+        omp::fe::quality::CellKind::Prism => {
+            &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)]
+        }
+    };
+    for (ei, q) in qs.iter().enumerate() {
+        let inverted = q.scaled_jacobian <= 0.0 || q.measure <= 0.0;
+        let skewed = q.skew_equiangle > 0.9;
+        if !inverted && !skewed {
+            continue;
+        }
+        let Some(elem) = mesh.elems.get(ei) else { continue };
+        for &(ia, ib) in edge_pairs {
+            if let (Some(&na), Some(&nb)) = (elem.get(ia), elem.get(ib))
+                && let (Some(&pa), Some(&pb)) = (mesh.nodes.get(na as usize), mesh.nodes.get(nb as usize))
+            {
+                out.push((pa, pb, inverted));
+                if out.len() >= MAX_SEGS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn ensure_mesh_with_model_cache<'a>(
@@ -708,6 +767,13 @@ pub(super) fn viewport_3d_mesh(
         let _ = ensure_mesh_with_model_cache(st, asset, mesh, mat_tint, p, preview_rev);
     }
     let cache = st.mesh_render_cache.as_ref().unwrap();
+    if st.show_bad_elements {
+        let err_c = theme::error(dark);
+        let warn_c = theme::warn(dark);
+        for &(a, b, inv) in &cache.bad_lines {
+            lines3d.push((a, b, if inv { err_c } else { warn_c }));
+        }
+    }
     let (vis_slice, snap_ref, extra_bounds) = if let Some(p) = active_preview {
         let merged = st.mesh_with_model_cache.as_ref().unwrap();
         (merged.visuals.as_slice(), &merged.snap, p.cfd.bounds)
@@ -958,7 +1024,7 @@ pub(super) fn viewport_2d(
                 painter.rect_stroke(r, 1.0, Stroke::new(1.2, vis.weak_text_color()), egui::StrokeKind::Inside);
             } else {
                 let fill = if on {
-                    Color32::WHITE
+                    theme::vp_select(dark)
                 } else if partial_expr {
                     accent.gamma_multiply(0.55)
                 } else {
@@ -1014,27 +1080,31 @@ pub(super) fn viewport_2d(
 }
 
 pub(super) fn viewport_2d_toolbar(ui: &mut egui::Ui, st: &mut GeomEditorState) {
-    ui.horizontal_wrapped(|ui| {
-        if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit 2D geometry in the canvas").clicked() {
-            st.view2d.fitted = false;
-        }
-        ui.checkbox(&mut st.view2d.snap_on, "Snap");
-        ui.add_enabled_ui(st.view2d.snap_on, |ui| {
-            crate::app::numfield::bounded_drag(ui, &mut st.view2d.snap, 1e-9, 1e6, |dv| {
-                dv.speed(0.001).suffix(" m").max_decimals(5)
-            });
-        });
-        if st.step == GeomStep::Setup {
-            ui.checkbox(&mut st.view2d.add_points, "Click adds points")
-                .on_hover_text("With a 2D Polygon, Polyline, or Sketch selected, clicking adds a vertex");
-            if st.pick_mode != GeomPickMode::None && ui.small_button("Done picking (Esc)").clicked() {
+    // Align right in a single-row horizontal strip so toolbar controls never sit behind the floating Model Tree
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            if st.step == GeomStep::Setup && st.pick_mode != GeomPickMode::None && ui.small_button("Done picking (Esc)").clicked() {
                 st.pick_mode = GeomPickMode::None;
             }
-        }
-        if st.fit_requested {
-            st.view2d.fitted = false;
-            st.fit_requested = false;
-        }
+            if st.step == GeomStep::Setup {
+                ui.checkbox(&mut st.view2d.add_points, "Click adds points")
+                    .on_hover_text("With a 2D Polygon, Polyline, or Sketch selected, clicking adds a vertex");
+            }
+            ui.add_enabled_ui(st.view2d.snap_on, |ui| {
+                crate::app::numfield::bounded_drag(ui, &mut st.view2d.snap, 1e-9, 1e6, |dv| {
+                    dv.speed(0.001).suffix(" m").max_decimals(5)
+                });
+            });
+            ui.checkbox(&mut st.view2d.snap_on, "Snap");
+            if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit 2D geometry in the canvas").clicked() {
+                st.view2d.fitted = false;
+            }
+            if st.fit_requested {
+                st.view2d.fitted = false;
+                st.fit_requested = false;
+            }
+        });
     });
 }
 

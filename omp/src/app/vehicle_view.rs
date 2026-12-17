@@ -135,13 +135,13 @@ impl Default for VehicleView {
 
 pub fn has_data(r: &CaseResult) -> bool {
     !r.vehicles.is_empty()
-        && !r.time.is_empty()
+        && r.sample_count() > 0
         && r.vehicles.iter().any(|v| r.channels.iter().any(|c| c.comp == v.name))
 }
 
 /// Frame times of the plan view.
 pub fn times(r: &CaseResult) -> Vec<f64> {
-    r.time.clone()
+    r.time_cow().into_owned()
 }
 
 fn max_abs(d: &[f64]) -> f64 {
@@ -216,7 +216,9 @@ impl Cache {
                 }
             }
         }
-        let data = |n: &str| idx.get(n).and_then(|i| r.data.get(*i)).map(|d| d.as_slice()).unwrap_or(&[]);
+        let data = |n: &str| -> std::borrow::Cow<'_, [f64]> {
+            idx.get(n).map(|i| r.channel_cow(*i)).unwrap_or(std::borrow::Cow::Borrowed(&[]))
+        };
         let (mut f_max, mut fz_max, mut travel_max, mut torque_max) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let (mut steered, mut driven) = (vec![], vec![]);
         let mut has_friction_circle = false;
@@ -225,17 +227,18 @@ impl Cache {
             if !fx.is_empty() && !fy.is_empty() {
                 has_friction_circle = true;
             }
-            f_max =
-                f_max.max(fx.iter().zip(fy).map(|(a, b)| a.hypot(*b)).filter(|x| x.is_finite()).fold(0.0, f64::max));
-            fz_max = fz_max.max(max_abs(data(&format!("{} tire force Fz", w.label))));
-            travel_max = travel_max.max(max_abs(data(&format!("{} wheel travel", w.label))));
-            let td = max_abs(data(&format!("{} drive torque", w.label)));
-            torque_max = torque_max.max(td).max(max_abs(data(&format!("{} brake torque", w.label))));
-            steered.push(max_abs(data(&format!("{} steer angle", w.label))) > 1e-3);
+            f_max = f_max.max(
+                fx.iter().zip(fy.iter()).map(|(a, b)| a.hypot(*b)).filter(|x| x.is_finite()).fold(0.0, f64::max),
+            );
+            fz_max = fz_max.max(max_abs(&data(&format!("{} tire force Fz", w.label))));
+            travel_max = travel_max.max(max_abs(&data(&format!("{} wheel travel", w.label))));
+            let td = max_abs(&data(&format!("{} drive torque", w.label)));
+            torque_max = torque_max.max(td).max(max_abs(&data(&format!("{} brake torque", w.label))));
+            steered.push(max_abs(&data(&format!("{} steer angle", w.label))) > 1e-3);
             driven.push(td > 1e-6);
         }
         for s in ["sprocket torque L", "sprocket torque R"] {
-            torque_max = torque_max.max(max_abs(data(s)));
+            torque_max = torque_max.max(max_abs(&data(s)));
         }
         Cache {
             key,
@@ -253,7 +256,7 @@ impl Cache {
     }
 
     fn val(&self, r: &CaseResult, name: &str, k: usize) -> Option<f64> {
-        self.idx.get(name).and_then(|i| r.data.get(*i)).and_then(|d| d.get(k)).copied().filter(|v| v.is_finite())
+        self.idx.get(name).and_then(|i| r.channel_at(*i, k)).filter(|v| v.is_finite())
     }
 
     fn unit<'a>(&self, r: &'a CaseResult, name: &str) -> &'a str {
@@ -267,7 +270,7 @@ fn node_qsel_qtys(r: &CaseResult, v: &VehicleViz, c: &Cache, node: Node) -> Vec<
     raw.into_iter()
         .map(|(label, ch)| {
             let unit = c.unit(r, &ch);
-            let nz = c.idx.get(&ch).and_then(|i| r.data.get(*i)).is_some_and(|d| viewkit::is_near_zero_slice(d));
+            let nz = c.idx.get(&ch).is_some_and(|i| viewkit::is_near_zero_slice(&r.channel_cow(*i)));
             let is_primary = ch == "speed"
                 || ch.ends_with(" tire force Fz")
                 || ch.ends_with(" tire force Fx")
@@ -404,7 +407,7 @@ impl VehicleView {
         }
         self.ensure_cache(case, r);
         if r.vehicles.len() > 1 {
-            ui.label(RichText::new("Vehicle").strong());
+            viewkit::section_header(ui, "Vehicle", None);
             let cur = r.vehicles[self.veh].name.clone();
             let cb_w = ui.available_width().clamp(120.0, 220.0);
             ui.horizontal_wrapped(|ui| {
@@ -419,36 +422,26 @@ impl VehicleView {
                 });
             });
             self.ensure_cache(case, r);
-            ui.separator();
+            ui.add_space(4.0);
         }
-        let has_fc = self.cache.as_ref().is_some_and(|c| c.has_friction_circle);
-        ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.forces, "tire forces")
-            .on_hover_text("Horizontal tire force of every wheel (Fx, Fy in the tire frame) as an arrow");
-        ui.checkbox(&mut self.loads, "vertical load")
-            .on_hover_text("Wheels filled by their vertical load Fz (one scale for the whole run)");
-        ui.checkbox(&mut self.gauges, "travel and torque marks").on_hover_text("Suspension travel gauge next to every wheel (up: jounce) and a bar for the drive (green) or brake (red) torque");
-        ui.checkbox(&mut self.path, "path inset")
-            .on_hover_text("The path driven so far, seen from above (x right, y up)");
-        ui.checkbox(&mut self.panel, "plots of the checked quantities");
-        if has_fc {
-            ui.checkbox(&mut self.friction_circle, "tire friction circle (Fx vs Fy)")
-                .on_hover_text("Show lateral vs longitudinal tire force envelope alongside the time plots");
-        }
-        ui.separator();
         let v = r.vehicles[self.veh].clone();
         let Some(c) = self.cache.take() else { return };
         let sel_ci = self.sel.map(|n| node_ci(self.veh, n));
         self.qs.track(sel_ci);
-        self.qs.begin_tree(r.time.len());
+        self.qs.begin_tree(r.sample_count());
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} — {}", v.name, v.model)).strong());
-            if !self.qs.is_empty() && ui.small_button("Clear").on_hover_text("Uncheck all plotted quantities").clicked()
-            {
-                self.qs.clear_all();
-            }
-        });
+        let n_comps = SUBSYSTEMS
+            .iter()
+            .enumerate()
+            .filter(|(s, sub)| **sub != "Wheels & tires" && !node_qtys(&v, &c, Node::Sub(*s)).is_empty())
+            .count()
+            + v.wheels.len()
+            + usize::from(!node_qtys(&v, &c, Node::Terrain).is_empty())
+            + usize::from(!node_qtys(&v, &c, Node::Perf).is_empty());
+        ui.scope(|ui| self.qs.header(ui, "Components", n_comps)).response.on_hover_text(
+            "Click a wheel in the plan view (or open a node) and tick quantities to plot them; hover the plan view for values. Tire forces are in the tire frame at the contact patch; wheel travel is the spindle height in the chassis frame relative to the start of the run.",
+        );
+        ui.label(RichText::new(format!("{} — {}", v.name, v.model)).small().weak());
 
         ui.label(RichText::new("Subsystems").small().weak());
         for (s, sub) in SUBSYSTEMS.iter().enumerate() {
@@ -502,13 +495,15 @@ impl VehicleView {
             }
             if !c.kpis.is_empty() {
                 let ctx = ui.ctx().clone();
-                egui::Grid::new(("veh_kpi_tree", self.veh)).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
-                    for (name, val, unit) in &c.kpis {
-                        let us = UnitSel::get(&ctx, unit);
-                        ui.label(RichText::new(name).small());
-                        ui.label(RichText::new(fmt_unit(us.v(*val), &us.shown)).small().strong());
-                        ui.end_row();
-                    }
+                viewkit::card(ui, "", None, |ui| {
+                    egui::Grid::new(("veh_kpi_tree", self.veh)).spacing([10.0, 3.0]).show(ui, |ui| {
+                        for (name, val, unit) in &c.kpis {
+                            let us = UnitSel::get(&ctx, unit);
+                            ui.label(RichText::new(name).small());
+                            ui.label(RichText::new(fmt_unit(us.v(*val), &us.shown)).small().strong());
+                            ui.end_row();
+                        }
+                    });
                 });
             }
         }
@@ -518,12 +513,6 @@ impl VehicleView {
             self.sel = if self.sel == Some(node) { None } else { Some(node) };
         }
         self.cache = Some(c);
-        ui.separator();
-        ui.label(
-            RichText::new("Click a wheel in the plan view (or open a node) and tick quantities to plot them; hover the plan view for values. Tire forces are in the tire frame at the contact patch; wheel travel is the spindle height in the chassis frame relative to the start of the run.")
-                .small()
-                .weak(),
-        );
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
@@ -537,412 +526,554 @@ impl VehicleView {
             return;
         }
         self.ensure_cache(case, r);
-        let k = k.min(r.time.len() - 1);
+        let n_samples = r.sample_count();
+        let k = k.min(n_samples.saturating_sub(1));
         let v = r.vehicles[self.veh].clone();
         let Some(c) = self.cache.take() else { return };
-        let single = r.kind != StudyKind::Transient || r.time.len() <= 2;
-        let show_bottom = self.panel || (self.friction_circle && c.has_friction_circle);
-        let panel_h = if show_bottom { (ui.available_height() * 0.38).clamp(170.0, 420.0) } else { 0.0 };
-        let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
-        let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(260.0, 200.0)), Sense::click_and_drag());
-        let rect = resp.rect;
-        let painter = painter.with_clip_rect(rect);
+        let single = r.kind != StudyKind::Transient || n_samples <= 2;
+        let show_fc = self.friction_circle && c.has_friction_circle;
+        let show_bottom = self.panel || show_fc;
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = viewkit::theme(dark);
-        painter.rect_filled(rect, 0.0, bg);
-        let pointer = resp.hover_pos();
-        let val = |n: &str| c.val(r, n, k);
         let ctx_ui = ui.ctx().clone();
+        let val = |n: &str| c.val(r, n, k);
 
-        let sel_col = theme::iface_active(dark);
-        let v_col = vel_col(dark);
-        let d_col = drive_col(dark);
-        let b_col = brake_col(dark);
-        let f_col = force_col(dark);
-        let tr_col = travel_col(dark);
+        // Precompute KPI tile strings and units so borrows outlive kpi_strip
+        let u_spd = UnitSel::get(&ctx_ui, c.unit(r, "speed"));
+        let u_alat = UnitSel::get(&ctx_ui, c.unit(r, "lateral acceleration"));
+        let u_along = UnitSel::get(&ctx_ui, c.unit(r, "longitudinal acceleration"));
+        let u_yawr = UnitSel::get(&ctx_ui, c.unit(r, "yaw rate"));
+        let u_roll = UnitSel::get(&ctx_ui, c.unit(r, "roll"));
+        let u_slip = UnitSel::get(&ctx_ui, c.unit(r, "sideslip angle"));
+        let u_dist = UnitSel::get(&ctx_ui, c.unit(r, "distance travelled"));
+        let u_f_fc = UnitSel::get(&ctx_ui, "N");
 
-        // ------------------------------------------------------------ plan view geometry (front up)
-        let [hl, hw, xc] = v.chassis;
-        let has_wheels = !v.wheels.is_empty();
-        let show_forces = self.forces && has_wheels;
-        let show_loads = self.loads && has_wheels;
-        let show_gauges = self.gauges && has_wheels;
-        let legend_h = legend_height(show_forces, show_gauges, show_loads, v.tracked);
-        let dash_w = 190.0_f32.min((rect.width() * 0.36).max(140.0));
-        let max_inset_h = (rect.height() - 42.0 - legend_h).max(0.0);
-        let max_inset_w = (rect.width() - dash_w - 20.0).max(0.0);
-        let max_inset = max_inset_h.min(max_inset_w);
-        let inset =
-            if self.path && max_inset >= 64.0 { (rect.width() * 0.24).clamp(96.0, 210.0).min(max_inset) } else { 0.0 };
-        let mut bx0 = -(hw as f32) - 1.2;
-        let mut bx1 = (hw as f32) + 1.2;
-        let mut by0 = -(hl as f32) - 0.8;
-        let mut by1 = (hl as f32) + 0.8;
-        for w in &v.wheels {
-            let (rw, ww) = (w.radius.max(0.3) as f32, w.width.max(0.2) as f32);
-            let px = -(w.y as f32);
-            let py = -((w.x - xc) as f32);
-            bx0 = bx0.min(px - ww - 0.6);
-            bx1 = bx1.max(px + ww + 0.6);
-            by0 = by0.min(py - rw - 0.5);
-            by1 = by1.max(py + rw + 0.5);
+        let gear_note = val("gear").map(|g| format!("gear {}", g.round() as i64)).unwrap_or_default();
+        let along_note = val("longitudinal acceleration")
+            .map(|a| format!("a_long {}", fmt_unit(u_along.v(a), &u_along.shown)))
+            .unwrap_or_default();
+        let extra_kpi_disp: Vec<(String, String, String)> = c
+            .kpis
+            .iter()
+            .take(2)
+            .map(|(name, val_k, unit)| {
+                let us = UnitSel::get(&ctx_ui, unit);
+                let short = name
+                    .replace("longitudinal acceleration", "a_long")
+                    .replace("lateral acceleration", "a_lat")
+                    .replace("RMS vertical acceleration", "RMS a_z");
+                (short, fmt2(us.v(*val_k)), us.shown)
+            })
+            .collect();
+
+        let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![{
+            let spd_s = val("speed").map(|s| fmt2(u_spd.v(s))).unwrap_or_else(|| "–".into());
+            let item = viewkit::KpiItem::new("Speed", spd_s, &u_spd.shown);
+            if !gear_note.is_empty() { item.with_note(&gear_note, None) } else { item }
+        }];
+        if let Some(a_lat) = val("lateral acceleration") {
+            let item = viewkit::KpiItem::new("Lateral acceleration", fmt2(u_alat.v(a_lat)), &u_alat.shown);
+            kpis.push(if !along_note.is_empty() { item.with_note(&along_note, None) } else { item });
         }
-        let was_fitted = self.cam.fitted;
-        self.cam.handle(
-            ui,
-            &resp,
-            [bx0 * CAM_SCALE, by0 * CAM_SCALE],
-            [bx1 * CAM_SCALE, by1 * CAM_SCALE],
-            inset + dash_w + 16.0,
-        );
-        if !was_fitted {
-            self.cam.pan.x += dash_w;
+        if let Some(yr) = val("yaw rate") {
+            kpis.push(viewkit::KpiItem::new("Yaw rate", fmt2(u_yawr.v(yr)), &u_yawr.shown));
         }
-        let s = self.cam.zoom * CAM_SCALE;
-        let origin = rect.min;
-        let pan = self.cam.pan;
-        // chassis frame (x forward, y left) -> screen
-        let to = move |x: f64, y: f64| -> Pos2 { origin + pan + Vec2::new(-(y as f32), -((x - xc) as f32)) * s };
-        let font = FontId::proportional(theme::FONT_MIN);
-        let mut tips: Vec<(f32, String)> = vec![];
-
-        // chassis
-        let body = Rect::from_two_pos(to(xc + hl, hw), to(xc - hl, -hw));
-        painter.rect_filled(
-            body,
-            CornerRadius::same((0.25 * s).min(30.0) as u8),
-            if dark { Color32::from_gray(57) } else { Color32::from_rgb(222, 226, 232) },
-        );
-        painter.rect_stroke(
-            body,
-            CornerRadius::same((0.25 * s).min(30.0) as u8),
-            Stroke::new(1.5, wall),
-            StrokeKind::Inside,
-        );
-        // front mark
-        let nose = to(xc + hl, 0.0);
-        painter.add(Shape::convex_polygon(
-            vec![nose + Vec2::new(0.0, 4.0), nose + Vec2::new(-9.0, 16.0), nose + Vec2::new(9.0, 16.0)],
-            wall,
-            Stroke::NONE,
-        ));
-        if body.contains(pointer.unwrap_or(Pos2::new(-1e5, -1e5))) {
-            tips.push((50.0, chassis_text(&ctx_ui, r, &c, k)));
+        if let Some(rl) = val("roll") {
+            kpis.push(viewkit::KpiItem::new("Roll", fmt2(u_roll.v(rl)), &u_roll.shown));
         }
-
-        // velocity of the chassis in the chassis frame: direction shows the sideslip
-        let v_sel = UnitSel::get(&ctx_ui, "m/s");
-        if let (Some(vx), Some(vy), Some(yaw)) = (val("velocity x"), val("velocity y"), val("yaw")) {
-            let (u, w) = (vx * yaw.cos() + vy * yaw.sin(), -vx * yaw.sin() + vy * yaw.cos());
-            let sp = u.hypot(w);
-            if sp > 0.05 {
-                let len = (hl * 0.9).min(0.25 * hl * (1.0 + sp / 10.0));
-                let a = to(xc, 0.0);
-                let b = to(xc + len * u / sp, len * w / sp);
-                arrow(&painter, a, b, v_col, 2.2, 10.0);
-                let v_txt = fmt_unit(v_sel.v(sp), &v_sel.shown);
-                let g = painter.layout_no_wrap(v_txt, font.clone(), v_col);
-                let pr = Rect::from_min_size(
-                    Pos2::new(b.x + 4.0, b.y - 0.5 * g.size().y - 2.0),
-                    g.size() + Vec2::new(8.0, 4.0),
-                );
-                painter.rect_filled(pr, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                painter.galley(pr.min + Vec2::new(4.0, 2.0), g, v_col);
-            }
+        if let Some(sl) = val("sideslip angle") {
+            kpis.push(viewkit::KpiItem::new("Sideslip", fmt2(u_slip.v(sl)), &u_slip.shown));
+        } else if let Some(d) = val("distance travelled") {
+            kpis.push(viewkit::KpiItem::new("Distance", fmt2(u_dist.v(d)), &u_dist.shown));
         }
-
-        // tracks of a tracked vehicle
-        let tracks_sub = SUBSYSTEMS.iter().position(|sub| *sub == "Tracks");
-        let mut hit_tracks = false;
-        if v.tracked {
-            let w_sel = UnitSel::get(&ctx_ui, "rad/s");
-            let tq_sel = UnitSel::get(&ctx_ui, "N·m");
-            let n_sel = UnitSel::get(&ctx_ui, "N");
-            let tracks_sel = tracks_sub.is_some_and(|si| self.sel == Some(Node::Sub(si)));
-            for (side, label) in [(1.0, "L"), (-1.0, "R")] {
-                let y = side * (hw + 0.25);
-                let tr = Rect::from_two_pos(to(xc + hl * 0.95, y + 0.25), to(xc - hl * 0.95, y - 0.25));
-                let tq = val(&format!("sprocket torque {label}")).unwrap_or(0.0);
-                let a = (tq.abs() / c.torque_max).min(1.0) as f32;
-                let col = mix(
-                    if dark { Color32::from_gray(73) } else { Color32::from_rgb(120, 122, 128) },
-                    if tq >= 0.0 { d_col } else { b_col },
-                    0.8 * a,
-                );
-                let stroke = if tracks_sel { Stroke::new(2.5, sel_col) } else { Stroke::new(1.0, wall) };
-                painter.rect_filled(tr, CornerRadius::same(6), col);
-                painter.rect_stroke(tr, CornerRadius::same(6), stroke, StrokeKind::Inside);
-                if tr.contains(pointer.unwrap_or(Pos2::new(-1e5, -1e5))) {
-                    hit_tracks = true;
-                    let w = val(&format!("sprocket speed {label}")).unwrap_or(f64::NAN);
-                    let mut txt = format!(
-                        "track {label}\nsprocket speed: {}\nsprocket torque: {}",
-                        fmt_unit(w_sel.v(w), &w_sel.shown),
-                        fmt_unit(tq_sel.v(tq), &tq_sel.shown)
-                    );
-                    if let Some(ten) = val(&format!("max. track shoe tension {label}")) {
-                        txt += &format!("\nmax. shoe tension: {}", fmt_unit(n_sel.v(ten), &n_sel.shown));
-                    }
-                    txt += "\n(click to select Tracks)";
-                    tips.push((10.0, txt));
-                }
-            }
-        }
-
-        // wheels
-        let f_sel = UnitSel::get(&ctx_ui, "N");
-        let mut hit: Option<(usize, f32)> = None;
-        for (wi, w) in v.wheels.iter().enumerate() {
-            let q = |n: &str| val(&format!("{} {n}", w.label));
-            let steer = q("steer angle").unwrap_or(0.0);
-            let (r_w, w_w) = (if w.radius > 0.0 { w.radius } else { 0.4 }, if w.width > 0.0 { w.width } else { 0.25 });
-            let (cs, sn) = (steer.cos(), steer.sin());
-            let corner = |dx: f64, dy: f64| to(w.x + dx * cs - dy * sn, w.y + dx * sn + dy * cs);
-            let pts = vec![
-                corner(r_w, w_w / 2.0),
-                corner(r_w, -w_w / 2.0),
-                corner(-r_w, -w_w / 2.0),
-                corner(-r_w, w_w / 2.0),
-            ];
-            let fz = q("tire force Fz").unwrap_or(0.0);
-            let load = (fz / c.fz_max).clamp(0.0, 1.0) as f32;
-            let base = if dark { Color32::from_gray(41) } else { Color32::from_rgb(70, 72, 78) };
-            let fill = if show_loads { load_color(load, base) } else { base };
-            let stroke =
-                if self.sel == Some(Node::Wheel(wi)) { Stroke::new(2.5, sel_col) } else { Stroke::new(1.0, wall) };
-            painter.add(Shape::convex_polygon(pts.clone(), fill, stroke));
-            let wc = to(w.x, w.y);
-            let outer = if w.y >= 0.0 { -1.0 } else { 1.0 };
-            if show_gauges {
-                let gx = wc.x + outer * ((w_w / 2.0) as f32 * s + 9.0);
-                let gh = (r_w as f32 * s).max(14.0);
-                painter.line_segment(
-                    [Pos2::new(gx, wc.y - gh), Pos2::new(gx, wc.y + gh)],
-                    Stroke::new(1.0, wall.gamma_multiply(0.6)),
-                );
-                painter.line_segment([Pos2::new(gx - 4.0, wc.y), Pos2::new(gx + 4.0, wc.y)], Stroke::new(1.0, wall));
-                if let Some(t) = q("wheel travel") {
-                    let f = (t / c.travel_max).clamp(-1.0, 1.0) as f32;
-                    painter.line_segment([Pos2::new(gx, wc.y), Pos2::new(gx, wc.y - f * gh)], Stroke::new(4.0, tr_col));
-                }
-                let td = q("drive torque").unwrap_or(0.0);
-                let tb = q("brake torque").unwrap_or(0.0).abs();
-                let bx = wc.x - outer * ((w_w / 2.0) as f32 * s + 8.0);
-                for (t, col, sign) in [(td, d_col, -1.0f32), (tb, b_col, 1.0)] {
-                    let f = (t.abs() / c.torque_max).min(1.0) as f32;
-                    if f > 0.01 {
-                        painter.line_segment(
-                            [Pos2::new(bx, wc.y), Pos2::new(bx, wc.y + sign * f * gh)],
-                            Stroke::new(4.0, col),
-                        );
-                    }
-                }
-            }
-            if show_forces && let (Some(fx), Some(fy)) = (q("tire force Fx"), q("tire force Fy")) {
-                let f = fx.hypot(fy);
-                if f > 1e-3 * c.f_max {
-                    let len = 1.4 * hl.max(1.0) * 0.45 * f / c.f_max;
-                    let (gx, gy) = (fx * cs - fy * sn, fx * sn + fy * cs);
-                    arrow(&painter, wc, to(w.x + len * gx / f, w.y + len * gy / f), f_col, 2.4, 9.0);
-                }
-            }
-            // Wheel label with scrim pill
-            let fz_txt = fmt_unit(f_sel.v(fz), &f_sel.shown);
-            let lbl = format!("{}\n{fz_txt}", w.label.trim_start_matches("wheel "));
-            let g = painter.layout_no_wrap(lbl, font.clone(), tc);
-            let anchor_x = wc.x + outer * ((w_w / 2.0) as f32 * s + 18.0);
-            let pill_min_x = if outer < 0.0 { anchor_x - g.size().x - 8.0 } else { anchor_x };
-            let pill = Rect::from_min_size(
-                Pos2::new(pill_min_x, wc.y - 0.5 * g.size().y - 2.0),
-                g.size() + Vec2::new(8.0, 4.0),
-            );
-            painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-            if self.sel == Some(Node::Wheel(wi)) {
-                painter.rect_stroke(
-                    pill,
-                    CornerRadius::same(theme::R_SM),
-                    Stroke::new(1.0, sel_col),
-                    StrokeKind::Inside,
-                );
-            }
-            painter.galley(pill.min + Vec2::new(4.0, 2.0), g, tc);
-            if let Some(p) = pointer {
-                let d = (p - wc).length();
-                if d < (r_w as f32 * s).max(14.0) && hit.is_none_or(|h| d < h.1) {
-                    hit = Some((wi, d));
-                }
-            }
-        }
-        if let Some((wi, _)) = hit {
-            tips.push((0.0, wheel_text(&ctx_ui, r, &c, &v, wi, k)));
-            if resp.clicked() {
-                self.sel = Some(Node::Wheel(wi));
-                let w_ci = node_ci(self.veh, Node::Wheel(wi));
-                let w_qs = node_qsel_qtys(r, &v, &c, Node::Wheel(wi));
-                self.qs.ensure_defaults(w_ci, &w_qs);
-            }
-        } else if hit_tracks && resp.clicked() {
-            if let Some(si) = tracks_sub {
-                self.sel = Some(Node::Sub(si));
-            }
-        } else if resp.clicked() && tips.is_empty() {
-            self.sel = None;
-        }
-
-        // ------------------------------------------------------------ scrollable left dashboard HUD
-        let dash_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 4.0, rect.top() + 30.0),
-            Vec2::new(dash_w - 8.0, (rect.height() - 36.0).max(40.0)),
-        );
-        self.dashboard_ui(ui, dash_rect, r, &c, k, dark);
-
-        // ------------------------------------------------------------ path inset
-        if self.path && inset > 0.0 {
-            let ir = Rect::from_min_size(Pos2::new(rect.right() - inset - 8.0, rect.top() + 30.0), Vec2::splat(inset));
-            path_inset(&ctx_ui, &painter, ir, r, &c, k, tc, wall, dark);
-        }
-
-        // Title clamped so inline "Fit" button ALWAYS remains visible
-        let title = match r.kind {
-            StudyKind::Static => format!("{} · {} · {}", r.case_name, v.name, super::results::static_caption(r, k)),
-            _ => format!("{} · {} · t = {}", r.case_name, v.name, viewkit::fmt_time(r.time[k])),
-        };
-        let title_pos = rect.left_top() + Vec2::new(10.0, 8.0);
-        let right_lim = (rect.right() - inset - 14.0).max(rect.left() + 90.0);
-        let fit_w = 34.0;
-        let max_title_w = (right_lim - title_pos.x - fit_w - 10.0).max(40.0);
-        let mut tg = painter.layout_no_wrap(title.clone(), FontId::proportional(13.0), tc);
-        if tg.size().x > max_title_w {
-            let mut short = title;
-            while !short.is_empty() {
-                short.pop();
-                let cand = painter.layout_no_wrap(format!("{short}…"), FontId::proportional(13.0), tc);
-                if cand.size().x <= max_title_w || short.len() <= 4 {
-                    tg = cand;
+        if kpis.len() < 5 {
+            for (lbl, val_s, unit_s) in &extra_kpi_disp {
+                if kpis.len() >= 6 {
                     break;
                 }
+                kpis.push(viewkit::KpiItem::new(lbl.as_str(), val_s.clone(), unit_s.as_str()));
             }
         }
-        let fit_x = (title_pos.x + tg.size().x + 8.0).min(right_lim - fit_w);
-        painter.galley(title_pos, tg, tc);
-        let fr = Rect::from_min_size(Pos2::new(fit_x, rect.top() + 6.0), Vec2::new(fit_w, 19.0));
-        let f_resp = ui
-            .interact(fr, ui.make_persistent_id(("veh_fit", self.veh)), Sense::click())
-            .on_hover_text("Fit plan view (or double-click)");
-        let f_bg = if f_resp.hovered() { theme::popover_fill(dark) } else { theme::scrim_fill(dark) };
-        painter.rect_filled(fr, CornerRadius::same(theme::R_SM), f_bg);
-        painter.rect_stroke(
-            fr,
-            CornerRadius::same(theme::R_SM),
-            Stroke::new(1.0, theme::popover_stroke(dark)),
-            StrokeKind::Inside,
-        );
-        painter.text(fr.center(), Align2::CENTER_CENTER, "Fit", FontId::proportional(theme::FONT_MIN), tc);
-        if f_resp.clicked() {
-            self.cam.fitted = false;
-        }
 
-        legend(&painter, rect, &font, tc, dark, show_forces, show_gauges, show_loads, v.tracked);
-        if let (Some(p), Some((_, t))) =
-            (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)))
-        {
-            tip(&painter, rect, p, t, dark);
-        }
+        let sub_title = match r.kind {
+            StudyKind::Static => format!("{} · {}", v.name, super::results::static_caption(r, k)),
+            _ => format!("{} · t = {}", v.name, viewkit::fmt_time(r.time_at(k).unwrap_or(0.0))),
+        };
+        let well_r = CornerRadius::same(theme::r_sm());
+        let well_border = theme::border_subtle(dark);
+        let has_wheels = !v.wheels.is_empty();
 
-        // ------------------------------------------------------------ checked quantities & optional friction circle
-        if panel_h > 0.0 {
-            ui.add_space(6.0);
-            let many = r.vehicles.len() > 1;
-            let sel_wheel_prefix = match self.sel {
-                Some(Node::Wheel(wi)) => v.wheels.get(wi).map(|w| format!("{} ", w.label)),
-                _ => None,
-            };
-            // Deduplicate checked channels across nodes of the same vehicle while keeping check order
-            let mut items: Vec<(usize, String)> = vec![];
-            for (ci, ch) in self.qs.items() {
-                let vi = ci / 1000;
-                if vi < r.vehicles.len() && !items.iter().any(|(ev, ec)| *ev == vi && ec == ch) {
-                    items.push((vi, ch.clone()));
-                }
-            }
-            let data = |vi: usize, n: &str| {
-                if vi == self.veh {
-                    c.idx.get(n).copied()
-                } else {
-                    r.channels.iter().position(|ch| ch.comp == r.vehicles[vi].name && ch.name == n)
-                }
-            };
-            let label = |vi: usize, n: &str| {
-                let is_sel_w = vi == self.veh && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p));
-                let base = if many { format!("{}: {n}", r.vehicles[vi].name) } else { n.to_string() };
-                if is_sel_w { format!("★ {base}") } else { base }
-            };
+        let draw_plan_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, canvas_h: f32| {
+            ui.vertical(|ui| {
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
+                viewkit::viz_card_with(
+                    ui,
+                    "Vehicle plan and tire forces",
+                    Some(&sub_title),
+                    this,
+                    |ui, this| {
+                        if ui.small_button("Fit").on_hover_text("Fit plan view (or double-click)").clicked() {
+                            this.cam.fitted = false;
+                        }
+                        ui.checkbox(&mut this.path, "Path");
+                        if has_wheels {
+                            ui.checkbox(&mut this.gauges, "Gauges");
+                            ui.checkbox(&mut this.loads, "Loads");
+                            ui.checkbox(&mut this.forces, "Forces");
+                        }
+                        ui.checkbox(&mut this.panel, "Plots")
+                            .on_hover_text("Plots of the checked quantities next to the plan view");
+                        if c.has_friction_circle {
+                            ui.checkbox(&mut this.friction_circle, "Friction circle")
+                                .on_hover_text("Lateral vs longitudinal tire force envelope (Fx vs Fy) next to the plan view");
+                        }
+                        if r.vehicles.len() > 1 {
+                            egui::ComboBox::from_id_salt("veh_hdr_sel")
+                                .selected_text(&v.name)
+                                .width(108.0)
+                                .show_ui(ui, |ui| {
+                                    for (vi, vh) in r.vehicles.iter().enumerate() {
+                                        if ui.selectable_value(&mut this.veh, vi, &vh.name).clicked() {
+                                            this.cam.fitted = false;
+                                        }
+                                    }
+                                });
+                        }
+                    },
+                    |ui, this| {
+                        let inner_w = ui.available_width().max(240.0);
+                        let (resp, painter) =
+                            ui.allocate_painter(Vec2::new(inner_w, canvas_h.max(260.0)), Sense::click_and_drag());
+                        let rect = resp.rect;
+                        let painter = painter.with_clip_rect(rect);
+                        let (bg, tc, wall) = viewkit::theme(dark);
+                        painter.rect_filled(rect, well_r, bg);
+                        painter.rect_stroke(rect, well_r, Stroke::new(1.0, well_border), StrokeKind::Inside);
+                        let pointer = resp.hover_pos();
 
-            let show_fc = self.friction_circle && c.has_friction_circle;
-            let draw_traces = |ui: &mut egui::Ui, h_use: f32| {
-                if single {
-                    let rows: Vec<StatRow> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, (vi, n))| {
-                            data(*vi, n).map(|i| StatRow {
-                                label: label(*vi, n),
-                                unit: r.channels[i].unit.clone(),
-                                vals: r.data[i].clone(),
-                                color: viewkit::pal_for(j, dark),
-                            })
-                        })
-                        .collect();
-                    let cols: &[&str] =
-                        if r.kind == StudyKind::Static { &["initial", "equilibrium"] } else { &["value"] };
-                    viewkit::static_panel(ui, "veh_static", cols, &rows, h_use);
-                } else {
-                    let traces: Vec<Trace> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, (vi, n))| {
-                            data(*vi, n).map(|i| {
-                                let base_col = viewkit::pal_for(j, dark);
-                                let col = if sel_wheel_prefix.is_some()
-                                    && !(*vi == self.veh && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p)))
-                                {
-                                    base_col.gamma_multiply(0.55)
-                                } else {
-                                    base_col
-                                };
-                                Trace {
-                                    label: label(*vi, n),
-                                    unit: r.channels[i].unit.clone(),
-                                    pts: r.time.iter().zip(&r.data[i]).map(|(t, y)| [*t, *y]).collect(),
-                                    color: col,
+                        let sel_col = theme::iface_active(dark);
+                        let v_col = vel_col(dark);
+                        let d_col = drive_col(dark);
+                        let b_col = brake_col(dark);
+                        let f_col = force_col(dark);
+                        let tr_col = travel_col(dark);
+
+                        // Plan view geometry (front up)
+                        let [hl, hw, xc] = v.chassis;
+                        let show_forces = this.forces && has_wheels;
+                        let show_loads = this.loads && has_wheels;
+                        let show_gauges = this.gauges && has_wheels;
+                        let legend_h = legend_height(show_forces, show_gauges, show_loads, v.tracked);
+                        let dash_w = 186.0_f32.min((rect.width() * 0.36).max(136.0));
+                        let max_inset_h = (rect.height() - 24.0 - legend_h).max(0.0);
+                        let max_inset_w = (rect.width() - dash_w - 20.0).max(0.0);
+                        let max_inset = max_inset_h.min(max_inset_w);
+                        let inset = if this.path && max_inset >= 64.0 {
+                            (rect.width() * 0.24).clamp(96.0, 200.0).min(max_inset)
+                        } else {
+                            0.0
+                        };
+                        let mut bx0 = -(hw as f32) - 1.2;
+                        let mut bx1 = (hw as f32) + 1.2;
+                        let mut by0 = -(hl as f32) - 0.8;
+                        let mut by1 = (hl as f32) + 0.8;
+                        for w in &v.wheels {
+                            let (rw, ww) = (w.radius.max(0.3) as f32, w.width.max(0.2) as f32);
+                            let px = -(w.y as f32);
+                            let py = -((w.x - xc) as f32);
+                            bx0 = bx0.min(px - ww - 0.6);
+                            bx1 = bx1.max(px + ww + 0.6);
+                            by0 = by0.min(py - rw - 0.5);
+                            by1 = by1.max(py + rw + 0.5);
+                        }
+                        let was_fitted = this.cam.fitted;
+                        this.cam.handle(
+                            ui,
+                            &resp,
+                            [bx0 * CAM_SCALE, by0 * CAM_SCALE],
+                            [bx1 * CAM_SCALE, by1 * CAM_SCALE],
+                            inset + dash_w + 16.0,
+                        );
+                        if !was_fitted {
+                            this.cam.pan.x += dash_w;
+                        }
+                        let s = this.cam.zoom * CAM_SCALE;
+                        let origin = rect.min;
+                        let pan = this.cam.pan;
+                        let to =
+                            move |x: f64, y: f64| -> Pos2 { origin + pan + Vec2::new(-(y as f32), -((x - xc) as f32)) * s };
+                        let font = FontId::proportional(theme::FONT_MIN);
+                        let mut tips: Vec<(f32, String)> = vec![];
+
+                        // Chassis
+                        let body = Rect::from_two_pos(to(xc + hl, hw), to(xc - hl, -hw));
+                        painter.rect_filled(
+                            body,
+                            CornerRadius::same((0.25 * s).min(30.0) as u8),
+                            theme::panel_alt_fill(dark),
+                        );
+                        painter.rect_stroke(
+                            body,
+                            CornerRadius::same((0.25 * s).min(30.0) as u8),
+                            Stroke::new(1.5, wall),
+                            StrokeKind::Inside,
+                        );
+                        let nose = to(xc + hl, 0.0);
+                        painter.add(Shape::convex_polygon(
+                            vec![nose + Vec2::new(0.0, 4.0), nose + Vec2::new(-9.0, 16.0), nose + Vec2::new(9.0, 16.0)],
+                            wall,
+                            Stroke::NONE,
+                        ));
+                        if body.contains(pointer.unwrap_or(Pos2::new(-1e5, -1e5))) {
+                            tips.push((50.0, chassis_text(&ctx_ui, r, &c, k)));
+                        }
+
+                        // Velocity vector (sideslip)
+                        let v_sel = UnitSel::get(&ctx_ui, "m/s");
+                        if let (Some(vx), Some(vy), Some(yaw)) = (val("velocity x"), val("velocity y"), val("yaw")) {
+                            let (u, w) = (vx * yaw.cos() + vy * yaw.sin(), -vx * yaw.sin() + vy * yaw.cos());
+                            let sp = u.hypot(w);
+                            if sp > 0.05 {
+                                let len = (hl * 0.9).min(0.25 * hl * (1.0 + sp / 10.0));
+                                let a = to(xc, 0.0);
+                                let b = to(xc + len * u / sp, len * w / sp);
+                                arrow(&painter, a, b, v_col, 2.2, 10.0);
+                                let v_txt = fmt_unit(v_sel.v(sp), &v_sel.shown);
+                                let g = painter.layout_no_wrap(v_txt, font.clone(), v_col);
+                                let pr = Rect::from_min_size(
+                                    Pos2::new(b.x + 4.0, b.y - 0.5 * g.size().y - 2.0),
+                                    g.size() + Vec2::new(8.0, 4.0),
+                                );
+                                painter.rect_filled(pr, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+                                painter.galley(pr.min + Vec2::new(4.0, 2.0), g, v_col);
+                            }
+                        }
+
+                        // Tracks
+                        let tracks_sub = SUBSYSTEMS.iter().position(|sub| *sub == "Tracks");
+                        let mut hit_tracks = false;
+                        if v.tracked {
+                            let w_sel = UnitSel::get(&ctx_ui, "rad/s");
+                            let tq_sel = UnitSel::get(&ctx_ui, "N·m");
+                            let n_sel = UnitSel::get(&ctx_ui, "N");
+                            let tracks_sel = tracks_sub.is_some_and(|si| this.sel == Some(Node::Sub(si)));
+                            for (side, label) in [(1.0, "L"), (-1.0, "R")] {
+                                let y = side * (hw + 0.25);
+                                let tr = Rect::from_two_pos(to(xc + hl * 0.95, y + 0.25), to(xc - hl * 0.95, y - 0.25));
+                                let tq = val(&format!("sprocket torque {label}")).unwrap_or(0.0);
+                                let a = (tq.abs() / c.torque_max).min(1.0) as f32;
+                                let col = mix(
+                                    theme::geom_solid_preview(dark),
+                                    if tq >= 0.0 { d_col } else { b_col },
+                                    0.8 * a,
+                                );
+                                let stroke = if tracks_sel { Stroke::new(2.5, sel_col) } else { Stroke::new(1.0, wall) };
+                                painter.rect_filled(tr, CornerRadius::same(6), col);
+                                painter.rect_stroke(tr, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                                if tr.contains(pointer.unwrap_or(Pos2::new(-1e5, -1e5))) {
+                                    hit_tracks = true;
+                                    let w = val(&format!("sprocket speed {label}")).unwrap_or(f64::NAN);
+                                    let mut txt = format!(
+                                        "track {label}\nsprocket speed: {}\nsprocket torque: {}",
+                                        fmt_unit(w_sel.v(w), &w_sel.shown),
+                                        fmt_unit(tq_sel.v(tq), &tq_sel.shown)
+                                    );
+                                    if let Some(ten) = val(&format!("max. track shoe tension {label}")) {
+                                        txt += &format!("\nmax. shoe tension: {}", fmt_unit(n_sel.v(ten), &n_sel.shown));
+                                    }
+                                    txt += "\n(click to select Tracks)";
+                                    tips.push((10.0, txt));
                                 }
-                            })
-                        })
-                        .collect();
-                    viewkit::trace_plots(ui, "veh_trace", &traces, ("time", "s"), r.time.get(k).copied(), h_use);
-                }
-            };
+                            }
+                        }
 
-            if show_fc && self.panel {
-                let avail_w = ui.available_width();
-                let fc_w = (avail_w * 0.30).clamp(180.0, 280.0);
-                let tr_w = (avail_w - fc_w - 8.0).max(160.0);
-                if avail_w < 440.0 {
-                    draw_traces(ui, (panel_h * 0.55).max(110.0));
-                    ui.add_space(6.0);
-                    draw_friction_circle(ui, case, self.veh, avail_w, 160.0, r, &c, &v, self.sel, k, dark);
+                        // Wheels
+                        let f_sel = UnitSel::get(&ctx_ui, "N");
+                        let mut hit: Option<(usize, f32)> = None;
+                        for (wi, w) in v.wheels.iter().enumerate() {
+                            let q = |n: &str| val(&format!("{} {n}", w.label));
+                            let steer = q("steer angle").unwrap_or(0.0);
+                            let (r_w, w_w) = (
+                                if w.radius > 0.0 { w.radius } else { 0.4 },
+                                if w.width > 0.0 { w.width } else { 0.25 },
+                            );
+                            let (cs, sn) = (steer.cos(), steer.sin());
+                            let corner = |dx: f64, dy: f64| to(w.x + dx * cs - dy * sn, w.y + dx * sn + dy * cs);
+                            let pts = vec![
+                                corner(r_w, w_w / 2.0),
+                                corner(r_w, -w_w / 2.0),
+                                corner(-r_w, -w_w / 2.0),
+                                corner(-r_w, w_w / 2.0),
+                            ];
+                            let fz = q("tire force Fz").unwrap_or(0.0);
+                            let load = (fz / c.fz_max).clamp(0.0, 1.0) as f32;
+                            let base = if dark { theme::well_fill(true) } else { theme::ink_secondary(false) };
+                            let fill = if show_loads { load_color(load, base) } else { base };
+                            let stroke = if this.sel == Some(Node::Wheel(wi)) {
+                                Stroke::new(2.5, sel_col)
+                            } else {
+                                Stroke::new(1.0, wall)
+                            };
+                            painter.add(Shape::convex_polygon(pts.clone(), fill, stroke));
+                            let wc = to(w.x, w.y);
+                            let outer = if w.y >= 0.0 { -1.0 } else { 1.0 };
+                            if show_gauges {
+                                let gx = wc.x + outer * ((w_w / 2.0) as f32 * s + 9.0);
+                                let gh = (r_w as f32 * s).max(14.0);
+                                painter.line_segment(
+                                    [Pos2::new(gx, wc.y - gh), Pos2::new(gx, wc.y + gh)],
+                                    Stroke::new(1.0, wall.gamma_multiply(0.6)),
+                                );
+                                painter.line_segment(
+                                    [Pos2::new(gx - 4.0, wc.y), Pos2::new(gx + 4.0, wc.y)],
+                                    Stroke::new(1.0, wall),
+                                );
+                                if let Some(t) = q("wheel travel") {
+                                    let f = (t / c.travel_max).clamp(-1.0, 1.0) as f32;
+                                    painter.line_segment(
+                                        [Pos2::new(gx, wc.y), Pos2::new(gx, wc.y - f * gh)],
+                                        Stroke::new(4.0, tr_col),
+                                    );
+                                }
+                                let td = q("drive torque").unwrap_or(0.0);
+                                let tb = q("brake torque").unwrap_or(0.0).abs();
+                                let bx = wc.x - outer * ((w_w / 2.0) as f32 * s + 8.0);
+                                for (t, col, sign) in [(td, d_col, -1.0f32), (tb, b_col, 1.0)] {
+                                    let f = (t.abs() / c.torque_max).min(1.0) as f32;
+                                    if f > 0.01 {
+                                        painter.line_segment(
+                                            [Pos2::new(bx, wc.y), Pos2::new(bx, wc.y + sign * f * gh)],
+                                            Stroke::new(4.0, col),
+                                        );
+                                    }
+                                }
+                            }
+                            if show_forces && let (Some(fx), Some(fy)) = (q("tire force Fx"), q("tire force Fy")) {
+                                let f = fx.hypot(fy);
+                                if f > 1e-3 * c.f_max {
+                                    let len = 1.4 * hl.max(1.0) * 0.45 * f / c.f_max;
+                                    let (gx, gy) = (fx * cs - fy * sn, fx * sn + fy * cs);
+                                    arrow(&painter, wc, to(w.x + len * gx / f, w.y + len * gy / f), f_col, 2.4, 9.0);
+                                }
+                            }
+                            let fz_txt = fmt_unit(f_sel.v(fz), &f_sel.shown);
+                            let lbl = format!("{}\n{fz_txt}", w.label.trim_start_matches("wheel "));
+                            let g = painter.layout_no_wrap(lbl, font.clone(), tc);
+                            let anchor_x = wc.x + outer * ((w_w / 2.0) as f32 * s + 18.0);
+                            let pill_min_x = if outer < 0.0 { anchor_x - g.size().x - 8.0 } else { anchor_x };
+                            let pill = Rect::from_min_size(
+                                Pos2::new(pill_min_x, wc.y - 0.5 * g.size().y - 2.0),
+                                g.size() + Vec2::new(8.0, 4.0),
+                            );
+                            painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
+                            if this.sel == Some(Node::Wheel(wi)) {
+                                painter.rect_stroke(
+                                    pill,
+                                    CornerRadius::same(theme::R_SM),
+                                    Stroke::new(1.0, sel_col),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            painter.galley(pill.min + Vec2::new(4.0, 2.0), g, tc);
+                            if let Some(p) = pointer {
+                                let d = (p - wc).length();
+                                if d < (r_w as f32 * s).max(14.0) && hit.is_none_or(|h| d < h.1) {
+                                    hit = Some((wi, d));
+                                }
+                            }
+                        }
+                        if let Some((wi, _)) = hit {
+                            tips.push((0.0, wheel_text(&ctx_ui, r, &c, &v, wi, k)));
+                            if resp.clicked() {
+                                this.sel = Some(Node::Wheel(wi));
+                                let w_ci = node_ci(this.veh, Node::Wheel(wi));
+                                let w_qs = node_qsel_qtys(r, &v, &c, Node::Wheel(wi));
+                                this.qs.ensure_defaults(w_ci, &w_qs);
+                            }
+                        } else if hit_tracks && resp.clicked() {
+                            if let Some(si) = tracks_sub {
+                                this.sel = Some(Node::Sub(si));
+                            }
+                        } else if resp.clicked() && tips.is_empty() {
+                            this.sel = None;
+                        }
+
+                        // Scrollable left driver dashboard HUD
+                        let dash_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+                            Vec2::new(dash_w - 8.0, (rect.height() - 16.0).max(40.0)),
+                        );
+                        this.dashboard_ui(ui, dash_rect, r, &c, k, dark);
+
+                        // Path inset
+                        if this.path && inset > 0.0 {
+                            let ir = Rect::from_min_size(
+                                Pos2::new(rect.right() - inset - 8.0, rect.top() + 8.0),
+                                Vec2::splat(inset),
+                            );
+                            path_inset(&ctx_ui, &painter, ir, r, &c, k, tc, wall, dark);
+                        }
+
+                        legend(&painter, rect, &font, tc, dark, show_forces, show_gauges, show_loads, v.tracked);
+                        if let (Some(p), Some((_, t))) = (
+                            pointer,
+                            tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
+                        ) {
+                            tip(&painter, rect, p, t, dark);
+                        }
+                    },
+                );
+            });
+        };
+
+        let draw_right_charts = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, total_h: f32| {
+            ui.vertical(|ui| {
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
+                let many = r.vehicles.len() > 1;
+                let sel_wheel_prefix = match this.sel {
+                    Some(Node::Wheel(wi)) => v.wheels.get(wi).map(|w| format!("{} ", w.label)),
+                    _ => None,
+                };
+                let sel_ci = this.sel.map(|n| node_ci(this.veh, n));
+                let sel_name: Option<String> = this.sel.map(|n| match n {
+                    Node::Sub(s) => SUBSYSTEMS[s].to_string(),
+                    Node::Wheel(wi) => v.wheels.get(wi).map(|w| w.label.clone()).unwrap_or_default(),
+                    Node::Terrain => "Terrain".to_string(),
+                    Node::Perf => "Performance".to_string(),
+                });
+                let each = this.qs.each;
+                let mut items: Vec<(usize, String)> = vec![];
+                let mut colors: Vec<Color32> = vec![];
+                for (ci, ch) in this.qs.plotted(sel_ci) {
+                    let vi = ci / 1000;
+                    if vi < r.vehicles.len() && !items.iter().any(|(ev, ec)| *ev == vi && *ec == ch) {
+                        colors.push(this.qs.color(ci, &ch, dark));
+                        items.push((vi, ch));
+                    }
+                }
+                let data = |vi: usize, n: &str| {
+                    if vi == this.veh {
+                        c.idx.get(n).copied()
+                    } else {
+                        r.channels.iter().position(|ch| ch.comp == r.vehicles[vi].name && ch.name == n)
+                    }
+                };
+                let label = |vi: usize, n: &str| {
+                    let is_sel_w = vi == this.veh && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p));
+                    let base = if many { format!("{}: {n}", r.vehicles[vi].name) } else { n.to_string() };
+                    if is_sel_w { format!("{base} (selected)") } else { base }
+                };
+
+                let (tr_h, fc_h) = if this.panel && show_fc {
+                    let h1 = ((total_h - 10.0) * 0.52 - 38.0).max(165.0);
+                    let h2 = ((total_h - 10.0) * 0.48 - 38.0).max(165.0);
+                    (h1, h2)
                 } else {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(Vec2::new(tr_w, panel_h), |ui| draw_traces(ui, panel_h));
-                        draw_friction_circle(ui, case, self.veh, fc_w, panel_h, r, &c, &v, self.sel, k, dark);
+                    ((total_h - 38.0).max(220.0), (total_h - 38.0).max(220.0))
+                };
+
+                if this.panel {
+                    let title = if single { "Vehicle state values" } else { "Wheel loads and telemetry" };
+                    viewkit::chart_card_with(ui, title, None, &mut this.qs, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, _| {
+                        if single {
+                            let rows: Vec<StatRow> = items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(j, (vi, n))| {
+                                    data(*vi, n).map(|i| StatRow {
+                                        label: label(*vi, n),
+                                        unit: r.channels[i].unit.clone(),
+                                        vals: r.channel_cow(i).into_owned(),
+                                        color: colors[j],
+                                    })
+                                })
+                                .collect();
+                            let cols: &[&str] =
+                                if r.kind == StudyKind::Static { &["initial", "equilibrium"] } else { &["value"] };
+                            viewkit::static_panel(ui, "veh_static", cols, &rows, tr_h);
+                        } else {
+                            let time = r.time_cow();
+                            let traces: Vec<Trace> = items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(j, (vi, n))| {
+                                    data(*vi, n).map(|i| {
+                                        let base_col = colors[j];
+                                        let col = if sel_wheel_prefix.is_some()
+                                            && !(*vi == this.veh
+                                                && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p)))
+                                        {
+                                            base_col.gamma_multiply(0.55)
+                                        } else {
+                                            base_col
+                                        };
+                                        let vals = r.channel_cow(i);
+                                        Trace {
+                                            label: label(*vi, n),
+                                            unit: r.channels[i].unit.clone(),
+                                            pts: time.iter().zip(vals.iter()).map(|(t, y)| [*t, *y]).collect(),
+                                            color: col,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            viewkit::trace_plots_by(ui, "veh_trace", &traces, ("time", "s"), time.get(k).copied(), tr_h, each);
+                        }
                     });
                 }
-            } else if show_fc {
-                draw_friction_circle(ui, case, self.veh, ui.available_width(), panel_h, r, &c, &v, self.sel, k, dark);
-            } else {
-                draw_traces(ui, panel_h);
-            }
-        }
+
+                if show_fc {
+                    if this.panel {
+                        ui.add_space(10.0);
+                    }
+                    viewkit::chart_card(ui, "Tire friction circle", Some(&u_f_fc.shown), |_| {}, |ui| {
+                        let inner_w = ui.available_width().max(180.0);
+                        draw_friction_circle(ui, case, this.veh, inner_w, fc_h, r, &c, &v, this.sel, k, dark);
+                    });
+                }
+            });
+        };
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt("veh_dash_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = (ui.available_width() - 2.0).max(240.0);
+                        let avail_h = ui.available_height().max(480.0);
+
+                        // Top KPI strip
+                        viewkit::kpi_strip(ui, &kpis);
+                        ui.add_space(4.0);
+
+                        let gap = 10.0;
+                        let wide = avail_w >= 780.0;
+                        let body_h = (avail_h - 90.0).clamp(400.0, 640.0);
+
+                        if !show_bottom {
+                            draw_plan_card(self, ui, avail_w, body_h);
+                        } else if wide {
+                            let w_left = ((avail_w - gap) * 0.54).floor();
+                            let w_right = (avail_w - gap - w_left).max(260.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                draw_plan_card(self, ui, w_left, body_h);
+                                draw_right_charts(self, ui, w_right, body_h + 44.0);
+                            });
+                        } else {
+                            draw_plan_card(self, ui, avail_w, 340.0);
+                            ui.add_space(gap);
+                            let stack_h = if self.panel && show_fc { 460.0 } else { 260.0 };
+                            draw_right_charts(self, ui, avail_w, stack_h);
+                        }
+                    });
+            });
+
         self.cache = Some(c);
     }
 
@@ -967,7 +1098,7 @@ impl VehicleView {
                 egui::Frame::NONE
                     .fill(theme::scrim_fill(dark))
                     .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
-                    .corner_radius(theme::R_MD)
+                    .corner_radius(theme::r_md())
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_max_height((panel.height() - 12.0).max(24.0));
@@ -1061,7 +1192,7 @@ impl VehicleView {
 
                                 if !c.kpis.is_empty() {
                                     ui.add_space(3.0);
-                                    ui.label(RichText::new("metrics").small().weak());
+                                    ui.label(RichText::new("Metrics").small().weak());
                                     for (name, v, unit) in &c.kpis {
                                         let us = UnitSel::get(&ctx, unit);
                                         let short = name
@@ -1129,9 +1260,11 @@ fn draw_friction_circle(
             else {
                 continue;
             };
-            let pts: Vec<[f64; 2]> = r.data[ix]
+            let fx_cow = r.channel_cow(ix);
+            let fy_cow = r.channel_cow(iy);
+            let pts: Vec<[f64; 2]> = fx_cow
                 .iter()
-                .zip(&r.data[iy])
+                .zip(fy_cow.iter())
                 .filter(|(a, b)| a.is_finite() && b.is_finite())
                 .map(|(fx, fy)| [f_sel.v(*fy), f_sel.v(*fx)])
                 .collect();
@@ -1143,7 +1276,7 @@ fn draw_friction_circle(
             let col = if is_sel { base } else { base.gamma_multiply(0.35) };
             let width = if sel_wi == Some(wi) { 2.2 } else { 1.5 };
             hv.line(pu, wh.label.clone(), col, width, LineStyle::Solid, &f_sel.shown, pts);
-            if let (Some(fx), Some(fy)) = (r.data[ix].get(k), r.data[iy].get(k))
+            if let (Some(fx), Some(fy)) = (fx_cow.get(k), fy_cow.get(k))
                 && fx.is_finite()
                 && fy.is_finite()
             {
@@ -1225,7 +1358,7 @@ fn path_inset(
     dark: bool,
 ) {
     let (Some(ix), Some(iy)) = (c.idx.get("position x"), c.idx.get("position y")) else { return };
-    let (px, py) = (&r.data[*ix], &r.data[*iy]);
+    let (px, py) = (r.channel_cow(*ix), r.channel_cow(*iy));
     painter.rect_filled(ir, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
     painter.rect_stroke(
         ir,
@@ -1238,7 +1371,7 @@ fn path_inset(
     ip.text(ir.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "path", f_min.clone(), tc.gamma_multiply(0.8));
     let pts: Vec<(usize, [f64; 2])> = px
         .iter()
-        .zip(py)
+        .zip(py.iter())
         .enumerate()
         .filter(|(_, (x, y))| x.is_finite() && y.is_finite())
         .map(|(i, (x, y))| (i, [*x, *y]))

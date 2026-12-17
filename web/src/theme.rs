@@ -5,71 +5,107 @@
 //! once at start-up using pure neutral greys (`R == G == B`) with >= 4.5:1 body
 //! and weak text contrast on panels and cards, and a minimum 11 pt font floor.
 
-use eframe::egui::{self, Color32, FontId, TextStyle, Theme, ThemePreference, Visuals};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Stroke, TextStyle, Theme, ThemePreference, Visuals, vec2};
 
-// ------------------------------------------------------------------ semantic colors
+// ------------------------------------------------------------------ surface & semantic colors
+
+/// Top application bar fill (`#131313` dark / `#DCDCDC` light).
+#[allow(dead_code)]
+pub fn bar_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(0x13) } else { Color32::from_gray(0xDC) }
+}
+
+/// Page / canvas backdrop fill (`#1D1D1D` dark / `#F5F5F5` light).
+#[allow(dead_code)]
+pub fn page_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(0x1D) } else { Color32::from_gray(0xF5) }
+}
+
+/// Primary panel and card surface fill (`#252525` dark / `#FFFFFF` light).
+#[allow(dead_code)]
+pub fn panel_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(0x25) } else { Color32::WHITE }
+}
+
+/// Secondary / recessed panel surface (`#202020` dark / `#EFEFEF` light).
+#[allow(dead_code)]
+pub fn panel_alt_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(0x20) } else { Color32::from_gray(0xEF) }
+}
+
+/// Recessed control track / code well fill (`#2D2D2D` dark / `#E8E8E8` light).
+#[allow(dead_code)]
+pub fn well_fill(dark: bool) -> Color32 {
+    if dark { Color32::from_gray(0x2D) } else { Color32::from_gray(0xE8) }
+}
+
+/// Solid primary-accent button fill (`#3276CC` dark / `#236EAD` light).
+#[allow(dead_code)]
+pub fn solid_accent_bg(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(0x32, 0x76, 0xCC) } else { Color32::from_rgb(0x23, 0x6E, 0xAD) }
+}
 
 /// Error text, outlines, and badges (>= 4.5:1 on panels and cards).
 pub fn error(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(240, 108, 90) } else { Color32::from_rgb(175, 30, 25) }
+    if dark { Color32::from_rgb(0xF5, 0x90, 0x89) } else { Color32::from_rgb(0xB3, 0x26, 0x1E) }
 }
 
 /// Warning text, dirty markers, and auth badges (>= 4.5:1 on panels and cards).
 pub fn warn(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(235, 175, 70) } else { Color32::from_rgb(138, 78, 0) }
+    if dark { Color32::from_rgb(0xEC, 0xAA, 0x46) } else { Color32::from_rgb(0x8A, 0x52, 0x00) }
 }
 
 /// Positive / connected status color (>= 4.5:1 on panels).
 pub fn success(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(90, 210, 120) } else { Color32::from_rgb(22, 122, 50) }
+    if dark { Color32::from_rgb(0x6F, 0xD0, 0x8C) } else { Color32::from_rgb(0x1B, 0x72, 0x38) }
 }
 
 /// Informational / link / connecting status color (>= 4.5:1 on panels).
 pub fn info(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(130, 185, 250) } else { Color32::from_rgb(24, 82, 170) }
+    accent(dark)
 }
 
-/// Primary accent for active focus, hovered cards, and selected highlights.
+/// Primary accent for active focus, hovered cards, links, and selected highlights (>= 4.5:1 on panels).
 pub fn accent(dark: bool) -> Color32 {
-    if dark { Color32::from_rgb(80, 145, 235) } else { Color32::from_rgb(30, 95, 195) }
+    if dark { Color32::from_rgb(0x56, 0x98, 0xF5) } else { Color32::from_rgb(0x23, 0x6E, 0xAD) }
 }
 
 /// Card surface fill (gallery cards, map boxes, banners).
 pub fn card_fill(dark: bool, hovered: bool) -> Color32 {
     match (dark, hovered) {
-        (true, false) => Color32::from_gray(33),
-        (true, true) => Color32::from_gray(40),
-        (false, false) => Color32::from_gray(252),
-        (false, true) => Color32::WHITE,
+        (true, false) => panel_fill(true),
+        (true, true) => Color32::from_gray(0x2F),
+        (false, false) => panel_fill(false),
+        (false, true) => Color32::from_gray(0xF2),
     }
 }
 
-/// Subtle resting card / box outline stroke.
+/// Subtle resting card / box outline stroke (`#3A3A3A` dark / `#D9D9D9` light).
 pub fn card_stroke(dark: bool) -> Color32 {
-    if dark { Color32::from_gray(56) } else { Color32::from_gray(208) }
+    if dark { Color32::from_gray(0x3A) } else { Color32::from_gray(0xD9) }
 }
 
 /// Plot line color for series index `i` (high contrast on dark or light plot canvas).
 pub fn series_line(i: usize, dark: bool) -> Color32 {
     const DARK: [Color32; 8] = [
-        Color32::from_rgb(86, 156, 236),
-        Color32::from_rgb(236, 128, 72),
-        Color32::from_rgb(110, 200, 110),
-        Color32::from_rgb(214, 108, 210),
-        Color32::from_rgb(232, 198, 72),
-        Color32::from_rgb(80, 204, 204),
-        Color32::from_rgb(232, 98, 108),
-        Color32::from_rgb(164, 156, 240),
+        Color32::from_rgb(0x56, 0x98, 0xF5),
+        Color32::from_rgb(0xE8, 0x92, 0x42),
+        Color32::from_rgb(0x4D, 0xC4, 0x7E),
+        Color32::from_rgb(0xEC, 0x6C, 0x6C),
+        Color32::from_rgb(0xAD, 0x8A, 0xF5),
+        Color32::from_rgb(0x3E, 0xBD, 0xC7),
+        Color32::from_rgb(0xDF, 0xAA, 0x35),
+        Color32::from_rgb(0xE8, 0x7A, 0xB3),
     ];
     const LIGHT: [Color32; 8] = [
-        Color32::from_rgb(26, 102, 196),
-        Color32::from_rgb(196, 78, 24),
-        Color32::from_rgb(28, 132, 54),
-        Color32::from_rgb(148, 42, 152),
-        Color32::from_rgb(154, 112, 0),
-        Color32::from_rgb(14, 128, 138),
-        Color32::from_rgb(184, 38, 52),
-        Color32::from_rgb(88, 74, 178),
+        Color32::from_rgb(0x00, 0x66, 0xBC),
+        Color32::from_rgb(0xC4, 0x5E, 0x00),
+        Color32::from_rgb(0x00, 0x82, 0x5C),
+        Color32::from_rgb(0xC2, 0x34, 0x1C),
+        Color32::from_rgb(0x66, 0x4A, 0xBC),
+        Color32::from_rgb(0x00, 0x7E, 0xA8),
+        Color32::from_rgb(0x94, 0x72, 0x00),
+        Color32::from_rgb(0xAA, 0x38, 0x86),
     ];
     if dark { DARK[i % DARK.len()] } else { LIGHT[i % LIGHT.len()] }
 }
@@ -77,24 +113,24 @@ pub fn series_line(i: usize, dark: bool) -> Color32 {
 /// Series label text color for index `i` (>= 4.5:1 on panels and cards).
 pub fn series_text(i: usize, dark: bool) -> Color32 {
     const DARK: [Color32; 8] = [
-        Color32::from_rgb(118, 178, 246),
-        Color32::from_rgb(245, 148, 96),
-        Color32::from_rgb(120, 210, 124),
-        Color32::from_rgb(228, 134, 224),
-        Color32::from_rgb(236, 204, 84),
-        Color32::from_rgb(96, 212, 212),
-        Color32::from_rgb(244, 122, 130),
-        Color32::from_rgb(180, 174, 248),
+        Color32::from_rgb(0x56, 0x98, 0xF5),
+        Color32::from_rgb(0xE8, 0x92, 0x42),
+        Color32::from_rgb(0x4D, 0xC4, 0x7E),
+        Color32::from_rgb(0xEC, 0x6C, 0x6C),
+        Color32::from_rgb(0xAD, 0x8A, 0xF5),
+        Color32::from_rgb(0x3E, 0xBD, 0xC7),
+        Color32::from_rgb(0xDF, 0xAA, 0x35),
+        Color32::from_rgb(0xE8, 0x7A, 0xB3),
     ];
     const LIGHT: [Color32; 8] = [
-        Color32::from_rgb(22, 86, 168),
-        Color32::from_rgb(166, 62, 16),
-        Color32::from_rgb(20, 112, 44),
-        Color32::from_rgb(130, 34, 134),
-        Color32::from_rgb(126, 90, 0),
-        Color32::from_rgb(12, 108, 118),
-        Color32::from_rgb(164, 28, 40),
-        Color32::from_rgb(76, 62, 156),
+        Color32::from_rgb(0x00, 0x5C, 0xAC),
+        Color32::from_rgb(0xA2, 0x4A, 0x00),
+        Color32::from_rgb(0x00, 0x70, 0x4E),
+        Color32::from_rgb(0xAE, 0x28, 0x14),
+        Color32::from_rgb(0x5C, 0x40, 0xB0),
+        Color32::from_rgb(0x00, 0x6C, 0x92),
+        Color32::from_rgb(0x7C, 0x5E, 0x00),
+        Color32::from_rgb(0x98, 0x2C, 0x76),
     ];
     if dark { DARK[i % DARK.len()] } else { LIGHT[i % LIGHT.len()] }
 }
@@ -103,72 +139,96 @@ pub fn series_text(i: usize, dark: bool) -> Color32 {
 
 fn visuals(dark: bool) -> Visuals {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let r_sm = CornerRadius::same(2);
+    let r_md = CornerRadius::same(4);
     if dark {
-        // Pure neutral greys (R == G == B); body text ~10.8:1, weak text >= 4.8:1 on panels & cards.
-        v.panel_fill = Color32::from_gray(27);
-        v.window_fill = Color32::from_gray(27);
-        v.extreme_bg_color = Color32::from_gray(15);
-        v.faint_bg_color = Color32::from_gray(32);
-        v.code_bg_color = Color32::from_gray(44);
+        // Neutral pure-grey ramp matching desktop Neutral dark palette.
+        v.panel_fill = panel_fill(true);
+        v.window_fill = panel_fill(true);
+        v.extreme_bg_color = page_fill(true);
+        v.faint_bg_color = panel_alt_fill(true);
+        v.code_bg_color = well_fill(true);
+        v.window_stroke = Stroke::new(1.0, card_stroke(true));
 
-        v.widgets.noninteractive.bg_fill = Color32::from_gray(27);
-        v.widgets.noninteractive.weak_bg_fill = Color32::from_gray(27);
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(205);
-        v.widgets.noninteractive.bg_stroke.color = Color32::from_gray(56);
+        v.widgets.noninteractive.bg_fill = panel_fill(true);
+        v.widgets.noninteractive.weak_bg_fill = panel_fill(true);
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(0xEB);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, card_stroke(true));
+        v.widgets.noninteractive.corner_radius = r_sm;
 
-        v.widgets.inactive.bg_fill = Color32::from_gray(44);
-        v.widgets.inactive.weak_bg_fill = Color32::from_gray(44);
-        v.widgets.inactive.fg_stroke.color = Color32::from_gray(195);
+        v.widgets.inactive.bg_fill = well_fill(true);
+        v.widgets.inactive.weak_bg_fill = well_fill(true);
+        v.widgets.inactive.fg_stroke.color = Color32::from_gray(0xEB);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(0x46));
+        v.widgets.inactive.corner_radius = r_sm;
 
-        v.widgets.hovered.bg_fill = Color32::from_gray(62);
-        v.widgets.hovered.weak_bg_fill = Color32::from_gray(62);
-        v.widgets.hovered.fg_stroke.color = Color32::from_gray(235);
+        v.widgets.hovered.bg_fill = Color32::from_gray(0x34);
+        v.widgets.hovered.weak_bg_fill = Color32::from_gray(0x34);
+        v.widgets.hovered.fg_stroke.color = Color32::WHITE;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(0x4E));
+        v.widgets.hovered.corner_radius = r_sm;
 
-        v.widgets.active.bg_fill = Color32::from_gray(74);
-        v.widgets.active.weak_bg_fill = Color32::from_gray(74);
-        v.widgets.active.fg_stroke.color = Color32::from_gray(250);
+        v.widgets.active.bg_fill = Color32::from_gray(0x3E);
+        v.widgets.active.weak_bg_fill = Color32::from_gray(0x3E);
+        v.widgets.active.fg_stroke.color = Color32::WHITE;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, accent(true));
+        v.widgets.active.corner_radius = r_sm;
 
-        v.widgets.open.bg_fill = Color32::from_gray(40);
-        v.widgets.open.weak_bg_fill = Color32::from_gray(40);
-        v.widgets.open.fg_stroke.color = Color32::from_gray(220);
+        v.widgets.open.bg_fill = Color32::from_gray(0x34);
+        v.widgets.open.weak_bg_fill = Color32::from_gray(0x34);
+        v.widgets.open.fg_stroke.color = Color32::from_gray(0xEB);
+        v.widgets.open.bg_stroke = Stroke::new(1.0, card_stroke(true));
+        v.widgets.open.corner_radius = r_sm;
 
-        v.weak_text_color = Some(Color32::from_gray(148));
-        v.selection.bg_fill = Color32::from_rgb(38, 96, 175);
-        v.selection.stroke.color = Color32::from_gray(240);
+        v.weak_text_color = Some(Color32::from_gray(0x8C));
+        v.selection.bg_fill = Color32::from_rgb(0x2A, 0x46, 0x6E);
+        v.selection.stroke = Stroke::new(1.0, accent(true));
     } else {
-        // Pure neutral greys (R == G == B); body text ~14:1, weak text >= 5.1:1 on panels & cards.
-        v.panel_fill = Color32::from_gray(242);
-        v.window_fill = Color32::from_gray(242);
-        v.extreme_bg_color = Color32::from_gray(255);
-        v.faint_bg_color = Color32::from_gray(236);
-        v.code_bg_color = Color32::from_gray(230);
+        // Neutral pure-grey ramp matching desktop Neutral light palette.
+        v.panel_fill = panel_fill(false);
+        v.window_fill = panel_fill(false);
+        v.extreme_bg_color = Color32::WHITE;
+        v.faint_bg_color = panel_alt_fill(false);
+        v.code_bg_color = well_fill(false);
+        v.window_stroke = Stroke::new(1.0, card_stroke(false));
 
-        v.widgets.noninteractive.bg_fill = Color32::from_gray(242);
-        v.widgets.noninteractive.weak_bg_fill = Color32::from_gray(242);
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(35);
-        v.widgets.noninteractive.bg_stroke.color = Color32::from_gray(208);
+        v.widgets.noninteractive.bg_fill = panel_fill(false);
+        v.widgets.noninteractive.weak_bg_fill = panel_fill(false);
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(0x1A);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, card_stroke(false));
+        v.widgets.noninteractive.corner_radius = r_sm;
 
-        v.widgets.inactive.bg_fill = Color32::from_gray(228);
-        v.widgets.inactive.weak_bg_fill = Color32::from_gray(228);
-        v.widgets.inactive.fg_stroke.color = Color32::from_gray(35);
+        v.widgets.inactive.bg_fill = panel_alt_fill(false);
+        v.widgets.inactive.weak_bg_fill = panel_alt_fill(false);
+        v.widgets.inactive.fg_stroke.color = Color32::from_gray(0x1A);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(0xC8));
+        v.widgets.inactive.corner_radius = r_sm;
 
-        v.widgets.hovered.bg_fill = Color32::from_gray(216);
-        v.widgets.hovered.weak_bg_fill = Color32::from_gray(216);
-        v.widgets.hovered.fg_stroke.color = Color32::from_gray(20);
+        v.widgets.hovered.bg_fill = well_fill(false);
+        v.widgets.hovered.weak_bg_fill = well_fill(false);
+        v.widgets.hovered.fg_stroke.color = Color32::from_gray(0x1A);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(0xBE));
+        v.widgets.hovered.corner_radius = r_sm;
 
-        v.widgets.active.bg_fill = Color32::from_gray(204);
-        v.widgets.active.weak_bg_fill = Color32::from_gray(204);
-        v.widgets.active.fg_stroke.color = Color32::from_gray(15);
+        v.widgets.active.bg_fill = Color32::from_gray(0xDC);
+        v.widgets.active.weak_bg_fill = Color32::from_gray(0xDC);
+        v.widgets.active.fg_stroke.color = Color32::from_gray(0x1A);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, accent(false));
+        v.widgets.active.corner_radius = r_sm;
 
-        v.widgets.open.bg_fill = Color32::from_gray(224);
-        v.widgets.open.weak_bg_fill = Color32::from_gray(224);
-        v.widgets.open.fg_stroke.color = Color32::from_gray(25);
+        v.widgets.open.bg_fill = well_fill(false);
+        v.widgets.open.weak_bg_fill = well_fill(false);
+        v.widgets.open.fg_stroke.color = Color32::from_gray(0x1A);
+        v.widgets.open.bg_stroke = Stroke::new(1.0, card_stroke(false));
+        v.widgets.open.corner_radius = r_sm;
 
-        v.weak_text_color = Some(Color32::from_gray(95));
-        v.selection.bg_fill = Color32::from_rgb(200, 224, 252);
-        v.selection.stroke.color = Color32::from_rgb(20, 60, 125);
+        v.weak_text_color = Some(Color32::from_gray(0x6E));
+        v.selection.bg_fill = Color32::from_rgb(0xE3, 0xEE, 0xF9);
+        v.selection.stroke = Stroke::new(1.0, accent(false));
     }
 
+    v.window_corner_radius = r_md;
+    v.menu_corner_radius = r_md;
     v.error_fg_color = error(dark);
     v.warn_fg_color = warn(dark);
     v.hyperlink_color = info(dark);
@@ -181,7 +241,14 @@ pub fn install(ctx: &egui::Context) {
         ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
         ctx.style_mut_of(theme, |s| {
             s.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+            s.text_styles.insert(TextStyle::Body, FontId::proportional(12.5));
+            s.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
+            s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0));
             s.interaction.tooltip_delay = 0.15;
+            s.spacing.window_margin = Margin::same(10);
+            s.spacing.button_padding = vec2(8.0, 3.5);
+            s.spacing.item_spacing = vec2(6.0, 5.0);
+            s.spacing.interact_size.y = 24.0;
         });
     }
 }

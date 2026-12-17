@@ -984,7 +984,7 @@ fn append_runs(job: &mut LayoutJob, ui: &egui::Ui, runs: &Runs, size: f32, color
 }
 
 fn math_color(ui: &egui::Ui) -> Color32 {
-    ui.visuals().text_color()
+    theme::ink_primary(ui.visuals().dark_mode)
 }
 
 fn highlight_colors(ui: &egui::Ui, is_active: bool) -> (Color32, Color32) {
@@ -1093,15 +1093,19 @@ fn show_spans(
     clicked: &mut Option<DocLink>,
     search: &mut SearchHighlight<'_>,
 ) {
+    let dark = ui.visuals().dark_mode;
     let has_link = spans.iter().any(|s| matches!(s, Span::Link { .. }));
-    let text_col = if strong { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-    let strong_col = ui.visuals().strong_text_color();
-    let code_bg = ui.visuals().code_bg_color;
+    let text_col = theme::ink_primary(dark);
+    let strong_col = theme::ink_primary(dark);
+    let code_bg = theme::well_fill(dark);
+    let link_col = theme::accent(dark);
     let make_fmt = |bold: bool, italic: bool, code: bool, strike: bool| -> TextFormat {
         let col = if bold || strong { strong_col } else { text_col };
         TextFormat {
             font_id: if code {
                 FontId::monospace((size * 0.92).max(theme::FONT_MIN))
+            } else if bold || strong {
+                theme::font_semibold(size)
             } else {
                 FontId::proportional(size)
             },
@@ -1141,12 +1145,12 @@ fn show_spans(
                         Span::Link { label, link } => {
                             let mut link_active = false;
                             let r = if search.query_lower.is_empty() {
-                                ui.link(RichText::new(label).size(size))
+                                ui.link(RichText::new(label).size(size).color(link_col))
                             } else {
                                 let mut ljob = LayoutJob::default();
                                 let lfmt = TextFormat {
                                     font_id: FontId::proportional(size),
-                                    color: ui.visuals().hyperlink_color,
+                                    color: link_col,
                                     ..Default::default()
                                 };
                                 append_highlighted(&mut ljob, label, lfmt, ui, search, &mut link_active);
@@ -1238,8 +1242,9 @@ fn render_block(
         }
         Block::Quote(inner) => {
             let resp = egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(theme::R_SM)
+                .fill(theme::panel_alt_fill(dark))
+                .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+                .corner_radius(theme::r_sm())
                 .inner_margin(egui::Margin { left: 12, right: 10, top: 6, bottom: 6 })
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 2.0).max(0.0));
@@ -1249,35 +1254,43 @@ fn render_block(
                 });
             let r = resp.response.rect;
             let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 3.0, r.max.y));
-            ui.painter().rect_filled(bar, theme::R_SM, theme::accent(dark));
+            ui.painter().rect_filled(bar, theme::r_sm(), theme::accent(dark));
             ui.add_space(6.0);
         }
         Block::Table { head, rows } => {
-            egui::ScrollArea::horizontal().id_salt(("md_table_scroll", bi)).show(ui, |ui| {
-                egui::Grid::new(("md_table", bi)).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    for h in head {
-                        show_spans(ui, h, size, true, clicked, search);
-                    }
-                    if !head.is_empty() {
-                        ui.end_row();
-                    }
-                    for r in rows {
-                        for cell in r {
-                            show_spans(ui, cell, size, false, clicked, search);
-                        }
-                        ui.end_row();
-                    }
+            egui::Frame::NONE
+                .fill(theme::panel_fill(dark))
+                .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                .corner_radius(theme::r_sm())
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().id_salt(("md_table_scroll", bi)).show(ui, |ui| {
+                        egui::Grid::new(("md_table", bi)).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                            for h in head {
+                                show_spans(ui, h, size, true, clicked, search);
+                            }
+                            if !head.is_empty() {
+                                ui.end_row();
+                            }
+                            for r in rows {
+                                for cell in r {
+                                    show_spans(ui, cell, size, false, clicked, search);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
                 });
-            });
             ui.add_space(6.0);
         }
         Block::Eq { num, runs } => {
             let w = ui.available_width();
             let num_txt = format!("({num})");
+            let muted = theme::ink_muted(dark);
             let num_galley = ui.painter().layout_no_wrap(
                 num_txt.clone(),
                 FontId::proportional(size),
-                ui.visuals().weak_text_color(),
+                muted,
             );
             let num_reserve = num_galley.size().x + 14.0;
             let mut job = LayoutJob::default();
@@ -1296,7 +1309,7 @@ fn render_block(
                 egui::Align2::RIGHT_CENTER,
                 num_txt,
                 FontId::proportional(size),
-                ui.visuals().weak_text_color(),
+                muted,
             );
             ui.add_space(4.0);
         }
@@ -1306,15 +1319,15 @@ fn render_block(
             let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copy_id));
             let copied = copied_at.is_some_and(|t| now - t < 1.5);
             egui::Frame::NONE
-                .fill(ui.visuals().code_bg_color)
-                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                .corner_radius(theme::R_SM)
+                .fill(theme::well_fill(dark))
+                .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                .corner_radius(theme::r_sm())
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 2.0).max(0.0));
                     ui.horizontal(|ui| {
                         let lang_lbl = if lang.is_empty() { "code" } else { lang.as_str() };
-                        ui.label(RichText::new(lang_lbl).small().monospace().weak());
+                        ui.label(RichText::new(lang_lbl).small().monospace().color(theme::ink_muted(dark)));
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let ic = if copied { icons::ui::COPY_CHECK } else { icons::ui::COPY };
                             let tip = if copied { "Copied" } else { "Copy code" };
@@ -1331,13 +1344,21 @@ fn render_block(
                     let code_size = (size * 0.92).max(theme::FONT_MIN);
                     egui::ScrollArea::horizontal().id_salt(("md_code_scroll", bi)).show(ui, |ui| {
                         if search.query_lower.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(code).monospace().size(code_size)).extend());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(code)
+                                        .monospace()
+                                        .size(code_size)
+                                        .color(theme::ink_primary(dark)),
+                                )
+                                .extend(),
+                            );
                         } else {
                             let mut job = LayoutJob::default();
                             let mut hit_active = false;
                             let fmt = TextFormat {
                                 font_id: FontId::monospace(code_size),
-                                color: ui.visuals().text_color(),
+                                color: theme::ink_primary(dark),
                                 ..Default::default()
                             };
                             append_highlighted(&mut job, code, fmt, ui, search, &mut hit_active);

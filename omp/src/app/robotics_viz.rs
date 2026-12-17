@@ -3,7 +3,7 @@
 //! tendons, mimic joints, hydroelastic contact, contact force sensors, and robotics control blocks.
 
 use super::theme;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 use omp::run::CaseResult;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,12 +58,13 @@ struct AnimOverlayCache {
 static OVERLAY_CACHE: OnceLock<Mutex<AnimOverlayCache>> = OnceLock::new();
 
 fn case_key(r: &CaseResult) -> CaseCacheKey {
+    let sk = r.store_key();
     CaseCacheKey {
-        ptr: r as *const CaseResult as usize,
+        ptr: ((sk.store_id() as usize).wrapping_mul(31)) ^ (sk.generation() as usize) ^ (r as *const CaseResult as usize),
         name: r.case_name.clone(),
         n_channels: r.channels.len(),
-        n_time: r.time.len(),
-        n_frames: r.frames.len(),
+        n_time: r.sample_count(),
+        n_frames: r.frame_count(),
     }
 }
 
@@ -173,22 +174,26 @@ pub fn has_new_components(r: &CaseResult) -> bool {
     })
 }
 
-/// Maps an animation frame index (`r.frames`) to the nearest time-series sample index (`r.time` / `r.data`).
+/// Maps an animation frame index (`r.frame_at`) to the nearest time-series sample index (`r.time_cow()`).
 fn sample_index(r: &CaseResult, frame: usize) -> usize {
-    let n = r.time.len();
+    let n = r.sample_count();
     if n == 0 {
         return 0;
     }
-    if r.frames.len() == n {
+    let nf = r.frame_count();
+    if nf == n {
         return frame.min(n - 1);
     }
-    if let Some(fr) = r.frames.get(frame.min(r.frames.len().saturating_sub(1))) {
-        let idx = r.time.partition_point(|&t| t < fr.t);
+    if nf > 0
+        && let Some(fr) = r.frame_at(frame.min(nf - 1))
+    {
+        let time = r.time_cow();
+        let idx = time.partition_point(|&t| t < fr.t);
         if idx == 0 {
             0
-        } else if idx >= n {
-            n - 1
-        } else if (fr.t - r.time[idx - 1]) <= (r.time[idx] - fr.t) {
+        } else if idx >= time.len() {
+            time.len().saturating_sub(1)
+        } else if (fr.t - time[idx - 1]) <= (time[idx] - fr.t) {
             idx - 1
         } else {
             idx
@@ -201,17 +206,21 @@ fn sample_index(r: &CaseResult, frame: usize) -> usize {
 #[inline]
 fn val_at(r: &CaseResult, ch_idx: Option<usize>, si: usize) -> Option<f64> {
     let k = ch_idx?;
-    let series = r.data.get(k)?;
-    if series.is_empty() {
+    let len = r.channel_len(k);
+    if len == 0 {
         return None;
     }
-    let v = series[si.min(series.len() - 1)];
+    let v = r.channel_at(k, si.min(len - 1))?;
     v.is_finite().then_some(v)
 }
 
 #[inline]
 fn series_nonzero(r: &CaseResult, k: usize) -> bool {
-    r.data.get(k).is_some_and(|s| s.iter().any(|&v| v.is_finite() && v.abs() > 1e-12))
+    if let Some(cs) = r.channel_summary(k) {
+        return cs.finite_count > 0 && (cs.min.abs() > 1e-12 || cs.max.abs() > 1e-12);
+    }
+    let s = r.channel_cow(k);
+    s.iter().any(|&v| v.is_finite() && v.abs() > 1e-12)
 }
 
 /// Resolves `(ix, iy, iz)` channel indices for an actual 3D TCP trace (`tcp_x/y/z` or
@@ -278,20 +287,26 @@ fn sample_polyline(
     fallback: [f64; 3],
     end_idx: usize,
 ) -> Vec<[f64; 3]> {
-    let n_total = r.time.len();
+    let n_total = r.sample_count();
     if n_total == 0 {
         return Vec::new();
     }
+    let sx = chs.0.map(|k| r.channel_cow(k));
+    let sy = chs.1.map(|k| r.channel_cow(k));
+    let sz = chs.2.map(|k| r.channel_cow(k));
+    let get = |s: &Option<std::borrow::Cow<'_, [f64]>>, i: usize, fb: f64| -> f64 {
+        s.as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| v[i.min(v.len() - 1)])
+            .filter(|v| v.is_finite())
+            .unwrap_or(fb)
+    };
     let last = end_idx.min(n_total - 1);
     let stride = ((last + 1) / 600).max(1);
     let mut pts = Vec::with_capacity((last / stride) + 2);
     let mut i = 0;
     loop {
-        let p = [
-            val_at(r, chs.0, i).unwrap_or(fallback[0]),
-            val_at(r, chs.1, i).unwrap_or(fallback[1]),
-            val_at(r, chs.2, i).unwrap_or(fallback[2]),
-        ];
+        let p = [get(&sx, i, fallback[0]), get(&sy, i, fallback[1]), get(&sz, i, fallback[2])];
         if p.iter().all(|v| v.is_finite()) {
             pts.push(p);
         }
@@ -331,7 +346,7 @@ fn build_parsed_case(r: &CaseResult, key: CaseCacheKey) -> ParsedCaseCache {
     let ref_ch = find_ref_channels(&map);
     let n_ref_axes = ref_ch.0.is_some() as u8 + ref_ch.1.is_some() as u8 + ref_ch.2.is_some() as u8;
     let has_ref_trace = n_ref_axes >= 2 || (n_ref_axes >= 1 && tcp_ch.is_some());
-    let n_last = r.time.len().saturating_sub(1);
+    let n_last = r.sample_count().saturating_sub(1);
     let ref_base = tcp_ch
         .map(|c| [val_at(r, c.0, 0).unwrap_or(0.0), val_at(r, c.1, 0).unwrap_or(0.0), val_at(r, c.2, 0).unwrap_or(0.0)])
         .unwrap_or([0.0; 3]);
@@ -350,7 +365,7 @@ fn build_parsed_case(r: &CaseResult, key: CaseCacheKey) -> ParsedCaseCache {
 /// Builds 3D TCP trajectory polylines, current-frame marker dots, and concise live telemetry HUD lines
 /// for `frame` based on `state`. Results are cached per `(case, frame, toggles, theme)`.
 pub fn anim_overlay(r: &CaseResult, frame: usize, state: &RoboticsOverlayState) -> RoboticsAnimOverlay {
-    if r.channels.is_empty() || r.time.is_empty() {
+    if r.channels.is_empty() || r.sample_count() == 0 {
         return RoboticsAnimOverlay::default();
     }
     let dark = VIEWPORT_DARK.load(Ordering::Relaxed);
@@ -637,8 +652,9 @@ pub fn anim_controls(state: &mut RoboticsOverlayState, ui: &mut egui::Ui, r: &Ca
     if !has_new_components(r) {
         return;
     }
+    let dark = ui.visuals().dark_mode;
     ui.separator();
-    egui::CollapsingHeader::new(RichText::new("Robotics & Continuum").strong())
+    egui::CollapsingHeader::new(theme::semibold("Robotics & continuum").color(theme::ink_primary(dark)))
         .id_salt("robotics_continuum_anim_ctrl")
         .default_open(false)
         .show(ui, |ui| {
@@ -647,7 +663,7 @@ pub fn anim_controls(state: &mut RoboticsOverlayState, ui: &mut egui::Ui, r: &Ca
                     "Draw 3D end-effector path and reference target trajectory with current-frame markers",
                 );
             }
-            ui.checkbox(&mut state.show_hud, "live telemetry HUD").on_hover_text(
+            ui.checkbox(&mut state.show_hud, "Live telemetry HUD").on_hover_text(
                 "Show concise MPM, VBD, tendon, hydroelastic, contact, and robotics read-outs in the 3D overlay",
             );
         });
@@ -681,7 +697,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         }
     }
     if !mpm_idx.is_empty() {
-        presets.push(("MPM Continuum", mpm_idx));
+        presets.push(("MPM continuum", mpm_idx));
     }
 
     // 2. VBD Deformable
@@ -701,7 +717,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         }
     }
     if !vbd_idx.is_empty() {
-        presets.push(("VBD Deformable", vbd_idx));
+        presets.push(("VBD deformable", vbd_idx));
     }
 
     // 3. Tendons & Mimic
@@ -721,7 +737,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         }
     }
     if !tm_idx.is_empty() {
-        presets.push(("Tendons & Mimic", tm_idx));
+        presets.push(("Tendons & mimic", tm_idx));
     }
 
     // 4. Hydroelastic Contact
@@ -734,7 +750,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         }
     }
     if !hydro_idx.is_empty() {
-        presets.push(("Hydroelastic Contact", hydro_idx));
+        presets.push(("Hydroelastic contact", hydro_idx));
     }
 
     // 5. Contact Sensors
@@ -747,7 +763,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         }
     }
     if !cs_idx.is_empty() {
-        presets.push(("Contact Sensors", cs_idx));
+        presets.push(("Contact sensors", cs_idx));
     }
 
     // 6. Robotics Control (controllers + TCP probe + RefX/Y/Z)
@@ -782,7 +798,7 @@ pub fn quick_plot_presets(r: &CaseResult) -> Vec<(&'static str, Vec<usize>)> {
         for k in [rx, ry, rz].into_iter().flatten() {
             push_unique(&mut rob_idx, k);
         }
-        presets.push(("Robotics Control", rob_idx));
+        presets.push(("Robotics control", rob_idx));
     }
 
     presets
@@ -795,9 +811,10 @@ pub fn plot_preset_bar(ui: &mut egui::Ui, r: &CaseResult, selected: &mut BTreeSe
     if presets.is_empty() {
         return;
     }
+    let dark = ui.visuals().dark_mode;
     let shift = ui.input(|i| i.modifiers.shift);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Quick presets:").small().strong().weak());
+        ui.label(theme::semibold("Quick presets:").size(11.5).color(theme::ink_muted(dark)));
         for (label, idxs) in presets {
             let all_on = !idxs.is_empty()
                 && idxs.iter().all(|&k| {

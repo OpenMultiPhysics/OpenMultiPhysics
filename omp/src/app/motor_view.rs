@@ -93,10 +93,6 @@ impl MotorView {
         self.reset_ts = true;
     }
 
-    pub fn refit_view(&mut self) {
-        self.reset_ts = true;
-    }
-
     fn est_im_fs(&mut self, case: usize, mi: usize, m: &MotorGeo, st: &[&MState], times: &[f64]) -> f64 {
         if let Some(&fs) = self.im_fs_cache.get(&(case, mi)) {
             return fs;
@@ -116,19 +112,15 @@ impl MotorView {
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(c) = &r.circ else { return };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Machines").strong());
-            if !self.qs.is_empty() && ui.small_button("Clear").on_hover_text("Uncheck all plotted quantities").clicked()
-            {
-                self.qs.clear_all();
-            }
-        });
+        ui.scope(|ui| self.qs.header(ui, "Components", c.machines.len())).response.on_hover_text(
+            "Rotor angle, flux and current vectors turn with the simulated motion. Torque–speed plot supports pan/zoom (double-click or Fit to reset) and overlays torque limits, steady-state IM curve, and efficiency bands.",
+        );
         if let Some(m) = c.machines.get(self.sel) {
             let qs = qtys(c, self.sel, m);
             self.qs.ensure_defaults(self.sel, &qs);
         }
         self.qs.track(Some(self.sel));
-        self.qs.begin_tree(c.frames.len().max(r.time.len()));
+        self.qs.begin_tree(c.frames.len().max(r.sample_count()));
         for (i, m) in c.machines.iter().enumerate() {
             let kind = match m.kind.as_str() {
                 "pmsm" => "PMSM",
@@ -143,25 +135,8 @@ impl MotorView {
         if let Some(ci) = self.qs.zero_section(ui) {
             self.sel = ci;
         }
-        ui.separator();
-        ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.trail, "torque–speed trajectory")
-            .on_hover_text("Operating point history of the whole run (the part up to the shown frame is highlighted)");
-        ui.checkbox(&mut self.eff_bands, "efficiency bands")
-            .on_hover_text("Color torque–speed operating points by efficiency band when power data are present");
-        ui.checkbox(&mut self.vectors, "space vectors");
-        ui.checkbox(&mut self.labels, "labels");
-        if let Some(m) = c.machines.get(self.sel)
-            && r.mag.as_ref().is_some_and(|mag| {
-                mag.domains.iter().any(|d| !d.axisymmetric && !d.frames.is_empty() && domain_matches_motor(d, m))
-            })
-        {
-            ui.checkbox(&mut self.fe_flux, "flux lines (FE)")
-                .on_hover_text("Overlay iso-potential magnetic flux lines from paired 2D FE domain");
-        }
-        ui.separator();
         if let Some(m) = c.machines.get(self.sel) {
-            ui.label(RichText::new("Parameters").strong());
+            viewkit::section_header(ui, "Parameters", None);
             let mut rows: Vec<(String, String)> = vec![];
             match m.kind.as_str() {
                 "pmsm" => {
@@ -195,8 +170,6 @@ impl MotorView {
                 }
             });
         }
-        ui.separator();
-        ui.label(RichText::new("Rotor angle, flux and current vectors turn with the simulated motion. Torque–speed plot supports pan/zoom (double-click or Fit to reset) and overlays torque limits, steady-state IM curve, and efficiency bands.").small().weak());
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
@@ -230,173 +203,6 @@ impl MotorView {
         } else {
             0.0
         };
-        let cur = st[k.min(st.len() - 1)];
-        let ctx = ui.ctx().clone();
-        let dark = ui.visuals().dark_mode;
-        let weak = ui.visuals().weak_text_color();
-        let (bg, tc, wall) = viewkit::theme(dark);
-        let u_rpm = UnitSel::get(&ctx, "rpm");
-        let u_trq = UnitSel::get(&ctx, "N·m");
-        let u_cur = UnitSel::get(&ctx, "A");
-        let u_vol = UnitSel::get(&ctx, "V");
-        let u_flx = UnitSel::get(&ctx, "Wb");
-        let u_pwr = UnitSel::get(&ctx, "W");
-        let u_tmp = UnitSel::get(&ctx, "°C");
-        let rpm_f = 30.0 / PI;
-
-        let header = if r.kind == omp::model::StudyKind::Static {
-            format!(
-                "{} · {} · DC operating point ({})",
-                r.case_name,
-                m.comp,
-                if k == 0 { "initial" } else { "equilibrium" }
-            )
-        } else {
-            format!("{} · {} · t = {}", r.case_name, m.comp, viewkit::fmt_time(times.get(k).copied().unwrap_or(0.0)))
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(header).strong());
-        });
-
-        let avail_h = ui.available_height();
-        let bottom_h = (avail_h * 0.34).clamp(150.0, 260.0);
-        let top_h = (avail_h - bottom_h - 10.0).max(210.0);
-        let avail_w = ui.available_width();
-        let ranges = Ranges::new(m, &st);
-
-        // Compute top-row column widths safely so nothing overflows or collapses on narrow windows
-        let gap = 6.0;
-        let min_ts = 180.0;
-        let mut w_cs = top_h.min(avail_w * 0.30).max(130.0);
-        let mut w_dq = (top_h * 0.95).min(avail_w * 0.26).max(130.0);
-        if w_cs + w_dq + min_ts + 2.0 * gap > avail_w {
-            let rem = (avail_w - min_ts - 2.0 * gap).max(200.0);
-            let sum = (w_cs + w_dq).max(1.0);
-            w_cs = (rem * (w_cs / sum)).max(110.0);
-            w_dq = (rem - w_cs).max(110.0);
-        }
-        let w_ts = (avail_w - w_cs - w_dq - 2.0 * gap).max(150.0);
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            // 1) Cross-section
-            let (resp_cs, p_cs) = ui.allocate_painter(Vec2::new(w_cs, top_h), Sense::hover());
-            p_cs.rect_filled(resp_cs.rect, CornerRadius::same(theme::R_SM), bg);
-            p_cs.rect_stroke(
-                resp_cs.rect,
-                CornerRadius::same(theme::R_SM),
-                Stroke::new(1.0, theme::border_subtle(dark)),
-                StrokeKind::Inside,
-            );
-            let p_cs_clip = p_cs.with_clip_rect(resp_cs.rect);
-            let (cs_center, cs_rad) =
-                self.cross_section(&p_cs_clip, resp_cs.rect, m, cur, &ranges, &u_rpm, tc, weak, wall, dark);
-            if self.fe_flux {
-                draw_fe_flux_overlay(&p_cs_clip, cs_center, cs_rad, m, r, k, dark);
-            }
-            if let Some(pos) = resp_cs.hover_pos() {
-                let mut tip_txt = format!(
-                    "{} · {}\nθ_m = {}°",
-                    m.comp,
-                    fmt_unit(u_rpm.v((cur.w * rpm_f) as f64), &u_rpm.shown),
-                    fmt2(cur.th.to_degrees() as f64)
-                );
-                if m.kind == "dcm" {
-                    tip_txt += &format!(
-                        "\nIa = {}, Va = {}\nEMF = {}",
-                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
-                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown)
-                    );
-                } else {
-                    tip_txt += &format!(
-                        "\nθ_e = {}°\nia = {}, ib = {}, ic = {}\n|i| = {}, |ψ| = {}",
-                        fmt2(cur.th_e.to_degrees() as f64),
-                        fmt_unit(u_cur.v(cur.iabc[0] as f64), &u_cur.shown),
-                        fmt_unit(u_cur.v(cur.iabc[1] as f64), &u_cur.shown),
-                        fmt_unit(u_cur.v(cur.iabc[2] as f64), &u_cur.shown),
-                        fmt_unit(u_cur.v(cur.iab[0].hypot(cur.iab[1]) as f64), &u_cur.shown),
-                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
-                    );
-                }
-                viewkit::tip(&p_cs_clip, resp_cs.rect, pos, &tip_txt, dark);
-            }
-
-            // 2) Vector diagram
-            let (resp_dq, p_dq) = ui.allocate_painter(Vec2::new(w_dq, top_h), Sense::hover());
-            p_dq.rect_filled(resp_dq.rect, CornerRadius::same(theme::R_SM), bg);
-            let p_dq_clip = p_dq.with_clip_rect(resp_dq.rect);
-            self.vector_diagram(
-                &p_dq_clip,
-                resp_dq.rect,
-                m,
-                cur,
-                &ranges,
-                &u_cur,
-                &u_vol,
-                &u_flx,
-                tc,
-                weak,
-                wall,
-                dark,
-            );
-            if let Some(pos) = resp_dq.hover_pos() {
-                let tip_txt = if m.kind == "dcm" {
-                    let ri = m.rs as f32 * cur.idq[0];
-                    let ldi = cur.vdq[0] - cur.vdq[1] - ri;
-                    format!(
-                        "Armature balance\nVa = {}\nEMF = {}\nR·i = {}\nL·di/dt = {}",
-                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(ri as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(ldi as f64), &u_vol.shown),
-                    )
-                } else if m.kind == "pmsm" {
-                    format!(
-                        "Rotor dq frame\nid = {}, iq = {}\nvd = {}, vq = {}\nψd = {}, ψq = {}{}",
-                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
-                        fmt_unit(u_cur.v(cur.idq[1] as f64), &u_cur.shown),
-                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
-                        fmt_unit(u_flx.v(cur.psi[0] as f64), &u_flx.shown),
-                        fmt_unit(u_flx.v(cur.psi[1] as f64), &u_flx.shown),
-                        if !m.ctrl.is_empty() {
-                            format!(
-                                "\nid* = {}, iq* = {}",
-                                fmt_unit(u_cur.v(cur.idq_ref[0] as f64), &u_cur.shown),
-                                fmt_unit(u_cur.v(cur.idq_ref[1] as f64), &u_cur.shown)
-                            )
-                        } else {
-                            String::new()
-                        }
-                    )
-                } else {
-                    format!(
-                        "Stator αβ frame\niα = {}, iβ = {}\nvα = {}, vβ = {}\n|ψ_s| = {}, |ψ_R| = {}",
-                        fmt_unit(u_cur.v(cur.iab[0] as f64), &u_cur.shown),
-                        fmt_unit(u_cur.v(cur.iab[1] as f64), &u_cur.shown),
-                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
-                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
-                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
-                        fmt_unit(u_flx.v(cur.psir[0].hypot(cur.psir[1]) as f64), &u_flx.shown),
-                    )
-                };
-                viewkit::tip(&p_dq_clip, resp_dq.rect, pos, &tip_txt, dark);
-            }
-
-            // 3) Interactive Torque-Speed plane (egui_plot)
-            ui.allocate_ui_with_layout(Vec2::new(w_ts, top_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                self.torque_speed_plot(
-                    ui, case, mi, w_ts, top_h, m, &st, k, cur, im_fs_est, &u_rpm, &u_trq, &u_vol, tc, dark,
-                );
-            });
-        });
-
-        // ------------------------------------------------------------ bottom: checked quantities, duties, power
-        ui.add_space(6.0);
-        let t_now = times.get(k).copied().unwrap_or(0.0);
-        let items: Vec<(usize, String)> =
-            self.qs.items().iter().filter(|(c, _)| *c < circ.machines.len()).cloned().collect();
         let fs_ests: Vec<f64> = circ
             .machines
             .iter()
@@ -410,99 +216,497 @@ impl MotorView {
                 }
             })
             .collect();
+        let cur = st[k.min(st.len() - 1)];
+        let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
+        let weak = ui.visuals().weak_text_color();
+        let (_, tc, wall) = viewkit::theme(dark);
+        let well_bg = theme::canvas_fill(dark);
+        let well_border = theme::border_subtle(dark);
+        let well_r = CornerRadius::same(theme::r_sm());
+        let u_rpm = UnitSel::get(&ctx, "rpm");
+        let u_trq = UnitSel::get(&ctx, "N·m");
+        let u_cur = UnitSel::get(&ctx, "A");
+        let u_vol = UnitSel::get(&ctx, "V");
+        let u_flx = UnitSel::get(&ctx, "Wb");
+        let u_pwr = UnitSel::get(&ctx, "W");
+        let u_tmp = UnitSel::get(&ctx, "°C");
+        let rpm_f = 30.0 / PI;
+        let ranges = Ranges::new(m, &st);
+        let has_fe = r.mag.as_ref().is_some_and(|mag| {
+            mag.domains.iter().any(|d| !d.axisymmetric && !d.frames.is_empty() && domain_matches_motor(d, m))
+        });
 
-        let bottom_avail = ui.available_width();
-        let stacked_bottom = bottom_avail < 440.0;
-        let draw_traces = |ui: &mut egui::Ui, h_use: f32| {
-            if r.kind == omp::model::StudyKind::Static {
-                let rows: Vec<StatRow> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, (ci, key))| {
-                        let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
-                        Some(StatRow {
-                            label: format!("{}: {}", circ.machines[*ci].comp, q.name),
-                            unit: q.unit,
-                            vals: mseries(circ, *ci, key, fs_ests[*ci]).iter().map(|p| p[1]).collect(),
-                            color: viewkit::pal_for(n, dark),
-                        })
-                    })
-                    .collect();
-                viewkit::static_panel(ui, "motor_static", &["initial", "equilibrium"], &rows, h_use);
-            } else {
-                let traces: Vec<Trace> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(n, (ci, key))| {
-                        let q = qtys(circ, *ci, &circ.machines[*ci]).into_iter().find(|q| &q.key == key)?;
-                        Some(Trace {
-                            label: format!("{}: {}", circ.machines[*ci].comp, q.name),
-                            unit: q.unit,
-                            pts: mseries(circ, *ci, key, fs_ests[*ci]),
-                            color: viewkit::pal_for(n, dark),
-                        })
-                    })
-                    .collect();
-                viewkit::trace_plots(ui, "motor_trace", &traces, ("time", "s"), Some(t_now), h_use);
-            }
-        };
-        let draw_duty_card = |ui: &mut egui::Ui, w_card: f32, h_card: f32| {
-            let (resp, p) = ui.allocate_painter(Vec2::new(w_card, h_card), Sense::hover());
-            p.rect_filled(resp.rect, CornerRadius::same(theme::R_SM), bg);
-            p.rect_stroke(
-                resp.rect,
-                CornerRadius::same(theme::R_SM),
-                Stroke::new(1.0, theme::border_subtle(dark)),
-                StrokeKind::Inside,
-            );
-            self.duty_power(&p, resp.rect, m, cur, &ranges, &u_vol, &u_pwr, &u_tmp, tc, weak, wall, dark);
-            if let Some(pos) = resp.hover_pos() {
-                let mut tip_txt = if m.n_legs > 0 {
-                    let ds: Vec<String> =
-                        (0..m.n_legs.min(3)).map(|j| format!("d{} = {}", j + 1, fmt2(cur.duty[j] as f64))).collect();
-                    format!("Inverter (V_dc = {})\n{}", fmt_unit(u_vol.v(cur.vdc as f64), &u_vol.shown), ds.join(", "))
-                } else {
-                    "Inverter: open loop".into()
-                };
-                let eta = if cur.p_el > 1e-6 && cur.p_mech >= 0.0 {
-                    Some((cur.p_mech / cur.p_el).clamp(0.0, 1.0) * 100.0)
-                } else if cur.p_mech < -1e-6 && cur.p_el <= 0.0 {
-                    Some(((-cur.p_el) / (-cur.p_mech)).clamp(0.0, 1.0) * 100.0)
-                } else {
-                    None
-                };
-                tip_txt += &format!(
-                    "\nP_el = {}\nP_mech = {}\nP_cu = {}",
-                    fmt_unit(u_pwr.v(cur.p_el as f64), &u_pwr.shown),
-                    fmt_unit(u_pwr.v(cur.p_mech as f64), &u_pwr.shown),
-                    fmt_unit(u_pwr.v(cur.p_cu as f64), &u_pwr.shown),
-                );
-                if let Some(e) = eta {
-                    tip_txt += &format!("\nη = {} %", fmt2(e as f64));
-                }
-                if let Some(t) = cur.temp {
-                    tip_txt += &format!("\nWinding = {}", fmt_unit(u_tmp.v(t as f64), &u_tmp.shown));
-                }
-                viewkit::tip(&p.with_clip_rect(resp.rect), resp.rect, pos, &tip_txt, dark);
-            }
-        };
-
-        if stacked_bottom {
-            ui.vertical(|ui| {
-                draw_traces(ui, (bottom_h * 0.55).max(110.0));
-                ui.add_space(6.0);
-                draw_duty_card(ui, bottom_avail, 150.0);
-            });
+        let state_sub = if r.kind == omp::model::StudyKind::Static {
+            format!("{} · {}", m.comp, if k == 0 { "initial" } else { "equilibrium" })
         } else {
-            let wl = (bottom_avail * 0.28).clamp(220.0, 340.0).min((bottom_avail - 172.0).max(160.0));
-            let wp = (bottom_avail - wl - 12.0).max(160.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui(Vec2::new(wp, bottom_h - 8.0), |ui| {
-                    draw_traces(ui, bottom_h - 12.0);
-                });
-                draw_duty_card(ui, wl, bottom_h - 8.0);
-            });
+            format!("{} · t = {}", m.comp, viewkit::fmt_time(times.get(k).copied().unwrap_or(0.0)))
+        };
+
+        // Precompute KPI tile strings so borrowed notes outlive kpi_strip
+        let eta_val: Option<f64> = if cur.p_el > 1e-6 && cur.p_mech >= 0.0 {
+            Some(((cur.p_mech / cur.p_el).clamp(0.0, 1.0) * 100.0) as f64)
+        } else if cur.p_mech < -1e-6 && cur.p_el <= 0.0 {
+            Some((((-cur.p_el) / (-cur.p_mech)).clamp(0.0, 1.0) * 100.0) as f64)
+        } else {
+            None
+        };
+        let load_note = format!("load {}", fmt_unit(u_trq.v(cur.tl as f64), &u_trq.shown));
+        let elec_note = format!("elec {}", fmt_unit(u_pwr.v(cur.p_el as f64), &u_pwr.shown));
+        let loss_note = format!("Cu loss {}", fmt_unit(u_pwr.v(cur.p_cu as f64), &u_pwr.shown));
+        let i_peak = if m.kind == "dcm" { cur.idq[0].abs() as f64 } else { cur.iab[0].hypot(cur.iab[1]) as f64 };
+        let i_disp = if m.kind == "dcm" { cur.idq[0] as f64 } else { i_peak / std::f64::consts::SQRT_2 };
+        let cur_label = if m.kind == "dcm" { "Armature current" } else { "Line current (rms)" };
+        let peak_cur_note = format!("peak {}", fmt_unit(u_cur.v(i_peak), &u_cur.shown));
+        let pf_val: Option<f64> = if m.kind != "dcm" {
+            let s_app = 1.5 * (cur.vdq[0].hypot(cur.vdq[1]) as f64) * i_peak;
+            (s_app > 1e-6).then(|| (cur.p_el as f64 / s_app).clamp(-1.0, 1.0))
+        } else {
+            None
+        };
+        let vdc_note = if m.n_legs > 0 {
+            format!("DC link {}", fmt_unit(u_vol.v(cur.vdc as f64), &u_vol.shown))
+        } else {
+            "Open loop".to_string()
+        };
+
+        let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
+            viewkit::KpiItem::new("Torque", fmt2(u_trq.v(cur.te as f64)), &u_trq.shown)
+                .with_note(&load_note, None),
+            viewkit::KpiItem::new("Speed", fmt2(u_rpm.v((cur.w * rpm_f) as f64)), &u_rpm.shown),
+            viewkit::KpiItem::new("Shaft power", fmt2(u_pwr.v(cur.p_mech as f64)), &u_pwr.shown)
+                .with_note(&elec_note, None),
+            match eta_val {
+                Some(e) => {
+                    let col = if e >= 85.0 {
+                        Some(theme::success(dark))
+                    } else if e >= 65.0 {
+                        Some(theme::warn(dark))
+                    } else {
+                        None
+                    };
+                    viewkit::KpiItem::new("Efficiency", fmt2(e), "%").with_note(&loss_note, col)
+                }
+                None => viewkit::KpiItem::new("Efficiency", "–", "%").with_note(&loss_note, None),
+            },
+            {
+                let item = viewkit::KpiItem::new(cur_label, fmt2(u_cur.v(i_disp)), &u_cur.shown);
+                if m.kind != "dcm" { item.with_note(&peak_cur_note, None) } else { item }
+            },
+        ];
+        if let Some(pf) = pf_val {
+            kpis.push(viewkit::KpiItem::new("Power factor", fmt2(pf), ""));
         }
+        if let Some(temp) = cur.temp {
+            kpis.push(viewkit::KpiItem::new("Winding temp", fmt2(u_tmp.v(temp as f64)), &u_tmp.shown));
+        }
+
+        let t_now = times.get(k).copied().unwrap_or(0.0);
+        let items: Vec<(usize, String)> =
+            self.qs.plotted(Some(mi)).into_iter().filter(|(c, _)| *c < circ.machines.len()).collect();
+        let in_3d = omp::mag::viz::has_mag_3d_overlay(&r.mag, &r.mag_3d);
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt("motor_dash_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = (ui.available_width() - 2.0).max(240.0);
+                        let avail_h = ui.available_height().max(480.0);
+
+                        // Top KPI strip
+                        viewkit::kpi_strip(ui, &kpis);
+                        if in_3d {
+                            ui.add_space(4.0);
+                            viewkit::in_3d_row(ui, &[("Magnetic flux density", "magnetic")]);
+                        }
+                        ui.add_space(4.0);
+
+                        // Row 1: Cross-section & space vectors | Torque-speed & efficiency map
+                        let gap = 10.0;
+                        let wide = avail_w >= 760.0;
+                        let top_body_h = if wide { (avail_h * 0.44).clamp(240.0, 380.0) } else { 270.0 };
+                        let (w_left, w_right) = if wide {
+                            let wl = ((avail_w - gap) * 0.52).floor();
+                            (wl, (avail_w - gap - wl).max(200.0))
+                        } else {
+                            (avail_w, avail_w)
+                        };
+
+                        let draw_schematic_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, body_h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                viewkit::viz_card_with(
+                                    ui,
+                                    "Cross-section and vectors",
+                                    Some(&state_sub),
+                                    this,
+                                    |ui, this| {
+                                        ui.checkbox(&mut this.labels, "Labels");
+                                        if m.kind != "dcm" {
+                                            ui.checkbox(&mut this.vectors, "Vectors");
+                                        }
+                                        if has_fe {
+                                            ui.checkbox(&mut this.fe_flux, "FE flux");
+                                        }
+                                        if circ.machines.len() > 1 {
+                                            egui::ComboBox::from_id_salt("motor_hdr_sel")
+                                                .selected_text(&m.comp)
+                                                .width(108.0)
+                                                .show_ui(ui, |ui| {
+                                                    for (i, mc) in circ.machines.iter().enumerate() {
+                                                        ui.selectable_value(&mut this.sel, i, &mc.comp);
+                                                    }
+                                                });
+                                        }
+                                    },
+                                    |ui, this| {
+                                        let inner_w = ui.available_width().max(180.0);
+                                        let sub_gap = 8.0;
+                                        let split = inner_w >= 340.0;
+                                        let (w_cs, w_dq, sub_h) = if split {
+                                            let w1 = ((inner_w - sub_gap) * 0.52).floor();
+                                            (w1, (inner_w - sub_gap - w1).max(120.0), body_h)
+                                        } else {
+                                            (inner_w, inner_w, (body_h * 0.82).max(190.0))
+                                        };
+                                        let paint_cs = |ui: &mut egui::Ui, w: f32, h: f32| {
+                                            let (resp_cs, p_cs) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
+                                            p_cs.rect_filled(resp_cs.rect, well_r, well_bg);
+                                            p_cs.rect_stroke(
+                                                resp_cs.rect,
+                                                well_r,
+                                                Stroke::new(1.0, well_border),
+                                                StrokeKind::Inside,
+                                            );
+                                            let p_cs_clip = p_cs.with_clip_rect(resp_cs.rect);
+                                            let (cs_center, cs_rad) = this.cross_section(
+                                                &p_cs_clip,
+                                                resp_cs.rect,
+                                                m,
+                                                cur,
+                                                &ranges,
+                                                &u_rpm,
+                                                tc,
+                                                weak,
+                                                wall,
+                                                dark,
+                                            );
+                                            if this.fe_flux {
+                                                draw_fe_flux_overlay(&p_cs_clip, cs_center, cs_rad, m, r, k, dark);
+                                            }
+                                            if let Some(pos) = resp_cs.hover_pos() {
+                                                let mut tip_txt = format!(
+                                                    "{} · {}\nθ_m = {}°",
+                                                    m.comp,
+                                                    fmt_unit(u_rpm.v((cur.w * rpm_f) as f64), &u_rpm.shown),
+                                                    fmt2(cur.th.to_degrees() as f64)
+                                                );
+                                                if m.kind == "dcm" {
+                                                    tip_txt += &format!(
+                                                        "\nIa = {}, Va = {}\nEMF = {}",
+                                                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown)
+                                                    );
+                                                } else {
+                                                    tip_txt += &format!(
+                                                        "\nθ_e = {}°\nia = {}, ib = {}, ic = {}\n|i| = {}, |ψ| = {}",
+                                                        fmt2(cur.th_e.to_degrees() as f64),
+                                                        fmt_unit(u_cur.v(cur.iabc[0] as f64), &u_cur.shown),
+                                                        fmt_unit(u_cur.v(cur.iabc[1] as f64), &u_cur.shown),
+                                                        fmt_unit(u_cur.v(cur.iabc[2] as f64), &u_cur.shown),
+                                                        fmt_unit(u_cur.v(cur.iab[0].hypot(cur.iab[1]) as f64), &u_cur.shown),
+                                                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
+                                                    );
+                                                }
+                                                viewkit::tip(&p_cs_clip, resp_cs.rect, pos, &tip_txt, dark);
+                                            }
+                                        };
+                                        let paint_dq = |ui: &mut egui::Ui, w: f32, h: f32| {
+                                            let (resp_dq, p_dq) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
+                                            p_dq.rect_filled(resp_dq.rect, well_r, well_bg);
+                                            p_dq.rect_stroke(
+                                                resp_dq.rect,
+                                                well_r,
+                                                Stroke::new(1.0, well_border),
+                                                StrokeKind::Inside,
+                                            );
+                                            let p_dq_clip = p_dq.with_clip_rect(resp_dq.rect);
+                                            this.vector_diagram(
+                                                &p_dq_clip,
+                                                resp_dq.rect,
+                                                m,
+                                                cur,
+                                                &ranges,
+                                                &u_cur,
+                                                &u_vol,
+                                                &u_flx,
+                                                tc,
+                                                weak,
+                                                wall,
+                                                dark,
+                                            );
+                                            if let Some(pos) = resp_dq.hover_pos() {
+                                                let tip_txt = if m.kind == "dcm" {
+                                                    let ri = m.rs as f32 * cur.idq[0];
+                                                    let ldi = cur.vdq[0] - cur.vdq[1] - ri;
+                                                    format!(
+                                                        "Armature balance\nVa = {}\nEMF = {}\nR·i = {}\nL·di/dt = {}",
+                                                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(ri as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(ldi as f64), &u_vol.shown),
+                                                    )
+                                                } else if m.kind == "pmsm" {
+                                                    format!(
+                                                        "Rotor dq frame\nid = {}, iq = {}\nvd = {}, vq = {}\nψd = {}, ψq = {}{}",
+                                                        fmt_unit(u_cur.v(cur.idq[0] as f64), &u_cur.shown),
+                                                        fmt_unit(u_cur.v(cur.idq[1] as f64), &u_cur.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                                                        fmt_unit(u_flx.v(cur.psi[0] as f64), &u_flx.shown),
+                                                        fmt_unit(u_flx.v(cur.psi[1] as f64), &u_flx.shown),
+                                                        if !m.ctrl.is_empty() {
+                                                            format!(
+                                                                "\nid* = {}, iq* = {}",
+                                                                fmt_unit(u_cur.v(cur.idq_ref[0] as f64), &u_cur.shown),
+                                                                fmt_unit(u_cur.v(cur.idq_ref[1] as f64), &u_cur.shown)
+                                                            )
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Stator αβ frame\niα = {}, iβ = {}\nvα = {}, vβ = {}\n|ψ_s| = {}, |ψ_R| = {}",
+                                                        fmt_unit(u_cur.v(cur.iab[0] as f64), &u_cur.shown),
+                                                        fmt_unit(u_cur.v(cur.iab[1] as f64), &u_cur.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[0] as f64), &u_vol.shown),
+                                                        fmt_unit(u_vol.v(cur.vdq[1] as f64), &u_vol.shown),
+                                                        fmt_unit(u_flx.v(cur.psi[0].hypot(cur.psi[1]) as f64), &u_flx.shown),
+                                                        fmt_unit(u_flx.v(cur.psir[0].hypot(cur.psir[1]) as f64), &u_flx.shown),
+                                                    )
+                                                };
+                                                viewkit::tip(&p_dq_clip, resp_dq.rect, pos, &tip_txt, dark);
+                                            }
+                                        };
+                                        if split {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = sub_gap;
+                                                paint_cs(ui, w_cs, sub_h);
+                                                paint_dq(ui, w_dq, sub_h);
+                                            });
+                                        } else {
+                                            paint_cs(ui, w_cs, sub_h);
+                                            ui.add_space(sub_gap);
+                                            paint_dq(ui, w_dq, sub_h);
+                                        }
+                                    },
+                                );
+                            });
+                        };
+
+                        let draw_ts_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, body_h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                viewkit::viz_card_with(
+                                    ui,
+                                    "Torque–speed and efficiency",
+                                    Some(&u_trq.shown),
+                                    this,
+                                    |ui, this| {
+                                        if ui.small_button("Reset").on_hover_text("Reset torque–speed bounds").clicked()
+                                        {
+                                            this.reset_ts = true;
+                                        }
+                                        ui.checkbox(&mut this.eff_bands, "η bands");
+                                        ui.checkbox(&mut this.trail, "Trail");
+                                    },
+                                    |ui, this| {
+                                        let inner_w = ui.available_width().max(160.0);
+                                        this.torque_speed_plot(
+                                            ui, case, mi, inner_w, body_h, m, &st, k, cur, im_fs_est, &u_rpm, &u_trq,
+                                            &u_vol, tc, dark,
+                                        );
+                                    },
+                                );
+                            });
+                        };
+
+                        if wide {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                draw_schematic_card(self, ui, w_left, top_body_h);
+                                draw_ts_card(self, ui, w_right, top_body_h);
+                            });
+                        } else {
+                            draw_schematic_card(self, ui, w_left, top_body_h);
+                            ui.add_space(gap);
+                            draw_ts_card(self, ui, w_right, top_body_h);
+                        }
+
+                        // Row 2: Checked waveforms / static values | Power balance & inverter duty
+                        ui.add_space(gap);
+                        let bot_body_h = (avail_h * 0.34).clamp(180.0, 260.0);
+                        let mut qsel = std::mem::take(&mut self.qs);
+                        let sel_name = circ.machines.get(mi).map(|mc| mc.comp.clone());
+
+                        let mut draw_traces_card = |ui: &mut egui::Ui, card_w: f32, body_h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                let title = if r.kind == omp::model::StudyKind::Static {
+                                    "Operating point values"
+                                } else {
+                                    "Waveforms"
+                                };
+                                let sub = if items.is_empty() {
+                                    Some("Select quantities in the sidebar")
+                                } else if r.kind == omp::model::StudyKind::Static {
+                                    Some("Initial vs equilibrium")
+                                } else {
+                                    Some("Checked machine quantities")
+                                };
+                                viewkit::viz_card_with(
+                                    ui,
+                                    title,
+                                    sub,
+                                    &mut qsel,
+                                    |ui, qs| qs.plot_controls(ui, sel_name.as_deref()),
+                                    |ui, qs| {
+                                        if r.kind == omp::model::StudyKind::Static {
+                                            let rows: Vec<StatRow> = items
+                                                .iter()
+                                                .filter_map(|(ci, key)| {
+                                                    let q = qtys(circ, *ci, &circ.machines[*ci])
+                                                        .into_iter()
+                                                        .find(|q| &q.key == key)?;
+                                                    Some(StatRow {
+                                                        label: format!("{}: {}", circ.machines[*ci].comp, q.name),
+                                                        unit: q.unit,
+                                                        vals: mseries(circ, *ci, key, fs_ests[*ci])
+                                                            .iter()
+                                                            .map(|p| p[1])
+                                                            .collect(),
+                                                        color: qs.color(*ci, key, dark),
+                                                    })
+                                                })
+                                                .collect();
+                                            viewkit::static_panel(
+                                                ui,
+                                                "motor_static",
+                                                &["initial", "equilibrium"],
+                                                &rows,
+                                                body_h,
+                                            );
+                                        } else {
+                                            let traces: Vec<Trace> = items
+                                                .iter()
+                                                .filter_map(|(ci, key)| {
+                                                    let q = qtys(circ, *ci, &circ.machines[*ci])
+                                                        .into_iter()
+                                                        .find(|q| &q.key == key)?;
+                                                    Some(Trace {
+                                                        label: format!("{}: {}", circ.machines[*ci].comp, q.name),
+                                                        unit: q.unit,
+                                                        pts: mseries(circ, *ci, key, fs_ests[*ci]),
+                                                        color: qs.color(*ci, key, dark),
+                                                    })
+                                                })
+                                                .collect();
+                                            viewkit::trace_plots_by(
+                                                ui,
+                                                "motor_trace",
+                                                &traces,
+                                                ("time", "s"),
+                                                Some(t_now),
+                                                body_h,
+                                                qs.each,
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        };
+
+                        let draw_duty_card = |ui: &mut egui::Ui, card_w: f32, body_h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                viewkit::viz_card(
+                                    ui,
+                                    "Power balance and inverter",
+                                    Some(&vdc_note),
+                                    |_| {},
+                                    |ui| {
+                                        let inner_w = ui.available_width().max(140.0);
+                                        let (resp, p) = ui.allocate_painter(Vec2::new(inner_w, body_h), Sense::hover());
+                                        p.rect_filled(resp.rect, well_r, well_bg);
+                                        p.rect_stroke(
+                                            resp.rect,
+                                            well_r,
+                                            Stroke::new(1.0, well_border),
+                                            StrokeKind::Inside,
+                                        );
+                                        self.duty_power(
+                                            &p, resp.rect, m, cur, &ranges, &u_vol, &u_pwr, &u_tmp, tc, weak, wall,
+                                            dark,
+                                        );
+                                        if let Some(pos) = resp.hover_pos() {
+                                            let mut tip_txt = if m.n_legs > 0 {
+                                                let ds: Vec<String> = (0..m.n_legs.min(3))
+                                                    .map(|j| format!("d{} = {}", j + 1, fmt2(cur.duty[j] as f64)))
+                                                    .collect();
+                                                format!(
+                                                    "Inverter (V_dc = {})\n{}",
+                                                    fmt_unit(u_vol.v(cur.vdc as f64), &u_vol.shown),
+                                                    ds.join(", ")
+                                                )
+                                            } else {
+                                                "Inverter: open loop".into()
+                                            };
+                                            tip_txt += &format!(
+                                                "\nP_el = {}\nP_mech = {}\nP_cu = {}",
+                                                fmt_unit(u_pwr.v(cur.p_el as f64), &u_pwr.shown),
+                                                fmt_unit(u_pwr.v(cur.p_mech as f64), &u_pwr.shown),
+                                                fmt_unit(u_pwr.v(cur.p_cu as f64), &u_pwr.shown),
+                                            );
+                                            if let Some(e) = eta_val {
+                                                tip_txt += &format!("\nη = {} %", fmt2(e));
+                                            }
+                                            if let Some(t) = cur.temp {
+                                                tip_txt += &format!("\nWinding = {}", fmt_unit(u_tmp.v(t as f64), &u_tmp.shown));
+                                            }
+                                            viewkit::tip(&p.with_clip_rect(resp.rect), resp.rect, pos, &tip_txt, dark);
+                                        }
+                                    },
+                                );
+                            });
+                        };
+
+                        if wide {
+                            let w_duty = (avail_w * 0.32).clamp(240.0, 380.0);
+                            let w_traces = (avail_w - gap - w_duty).max(240.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                draw_traces_card(ui, w_traces, bot_body_h);
+                                draw_duty_card(ui, w_duty, bot_body_h);
+                            });
+                        } else {
+                            draw_traces_card(ui, avail_w, bot_body_h);
+                            ui.add_space(gap);
+                            draw_duty_card(ui, avail_w, 180.0);
+                        }
+                        self.qs = qsel;
+                    });
+            });
     }
 
     fn cross_section(
@@ -534,10 +738,10 @@ impl MotorView {
         let rad = (0.5 * (rect.width() - 28.0)).min(0.5 * usable_h).max(20.0);
         let c = Pos2::new(rect.center().x, rect.top() + top_hdr + 4.0 + usable_h * 0.5);
 
-        let iron = if dark { Color32::from_gray(66) } else { Color32::from_rgb(196, 202, 214) };
-        let iron2 = if dark { Color32::from_gray(88) } else { Color32::from_rgb(170, 178, 194) };
+        let iron = mix(theme::panel_alt_fill(dark), theme::border_strong(dark), 0.55);
+        let iron2 = mix(theme::panel_alt_fill(dark), theme::border_strong(dark), 0.85);
         let pt = |a: f32, r: f32| -> Pos2 { c + Vec2::new(a.cos(), -a.sin()) * r };
-        let rotor_mark = if dark { Color32::WHITE } else { Color32::from_rgb(25, 28, 36) };
+        let rotor_mark = theme::ink_primary(dark);
         let pp = m.pp.max(1.0) as f32;
         let pp_n = m.pp.round().max(1.0) as usize;
         // stator ring
@@ -557,18 +761,9 @@ impl MotorView {
             let cur = s.iabc[ph] * sg;
             let col = phase_col(ph, dark);
             let strength = (cur.abs() / imax).clamp(0.0, 1.0);
-            ring(
-                p,
-                c,
-                rad * 0.76,
-                rad * 0.9,
-                a - slot_half,
-                a + slot_half,
-                if dark { Color32::from_gray(34) } else { Color32::from_rgb(230, 233, 240) },
-            );
+            ring(p, c, rad * 0.76, rad * 0.9, a - slot_half, a + slot_half, theme::well_fill(dark));
             let q = pt(a, rad * 0.83);
-            let fill =
-                mix(if dark { Color32::from_gray(70) } else { Color32::from_gray(190) }, col, 0.25 + 0.75 * strength);
+            let fill = mix(theme::border_strong(dark), col, 0.25 + 0.75 * strength);
             p.circle_filled(q, (rad * 0.055 * (12.0 / ns.max(12) as f32).sqrt()).max(2.5), fill);
             if strength > 0.12 {
                 let d_sz = (rad * 0.028 * (12.0 / ns.max(12) as f32).sqrt()).max(1.6);
@@ -647,7 +842,7 @@ impl MotorView {
                     let under_n = a.cos() < 0.0;
                     let cur = s.idq[0] * if under_n { 1.0 } else { -1.0 };
                     let strength = (cur.abs() / imax).clamp(0.0, 1.0);
-                    let fill = mix(Color32::from_gray(90), amb, 0.2 + 0.8 * strength);
+                    let fill = mix(theme::border_strong(dark), amb, 0.2 + 0.8 * strength);
                     p.circle_filled(q, (rad * 0.05).max(2.0), fill);
                     if strength > 0.1 {
                         let sym_ink = theme::contrast_ink(fill);

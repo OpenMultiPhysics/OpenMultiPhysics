@@ -4,6 +4,7 @@
 //! denoising. The job runs on its own thread and reports progress, ETA and the files written; "Cancel" stops it after the image in
 //! progress. The screen-capture export of the playback bar remains the fallback when the renderer reports an error.
 
+use super::detach;
 use super::render_panel;
 use super::theme;
 use super::view3d::View3D;
@@ -11,8 +12,8 @@ use eframe::egui::{self, Align2, RichText, Stroke};
 use omp::assemble::Visual;
 use omp::render::export::{
     AnimationOptions, Aovs, CameraKey, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, ExportReport,
-    FrameSel, ImageFormat, MagDisplay, MagSetting, Ortho, Preset, StillRequest, StillSource, VideoFormat, ffmpeg_path,
-    follow_case_pos, run_export_with_options,
+    FrameSel, ImageFormat, LazyStillSource, MagDisplay, MagSetting, Ortho, Preset, StillRequest, StillSource,
+    VideoFormat, ffmpeg_path, follow_case_pos, run_export_lazy,
 };
 use omp::render::pt::ColorMode;
 use omp::run::CaseResult;
@@ -87,7 +88,7 @@ enum Msg {
 }
 
 enum ExportSrc<'a> {
-    Case(&'a CaseResult),
+    Case(&'a Arc<Vec<CaseResult>>, usize),
     Preview(&'a omp::model::Project),
 }
 
@@ -356,11 +357,12 @@ impl RenderExport {
         }
     }
 
-    /// Draws the dialog (when open) and polls a running job. `case` is the result of the 3D view, `frame` the frame it shows.
+    /// Draws the dialog (when open) and polls a running job. `results[case_idx]` is the result of the 3D view, `frame` the frame it shows.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        case: &CaseResult,
+        results: &Arc<Vec<CaseResult>>,
+        case_idx: usize,
         view: &View3D,
         frame: usize,
         cfd_slices: Option<super::cfd3d::SliceExportCfg>,
@@ -370,9 +372,12 @@ impl RenderExport {
             self.show_background_badge(ctx);
             return Action::None;
         }
-        let n = case.frames.len().max(1);
+        let Some(case) = results.get(case_idx) else {
+            return Action::None;
+        };
+        let n = case.frame_count().max(1);
         if !self.seeded {
-            let frame_t = case.frames.get(frame.min(n - 1)).map(|f| f.t).unwrap_or(0.0);
+            let frame_t = case.frame_at(frame.min(n - 1)).map(|f| f.t).unwrap_or(0.0);
             self.seed(view, n, frame_t);
         }
         if self.job.is_some() {
@@ -380,20 +385,15 @@ impl RenderExport {
         }
         let mut open = self.open;
         let mut action = Action::None;
-        egui::Window::new("Render export")
-            .open(&mut open)
-            .default_width(430.0)
-            .default_height(560.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                let busy = self.job.is_some();
-                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| self.form(ui, case, view, n, frame, cfd_slices.as_ref()));
-                    ui.add_space(6.0);
-                    ui.separator();
-                    action = self.run_panel(ui, case, view, n, frame, cfd_slices.as_ref());
-                });
+        detach::styled_window(ctx, "render_export_win", "Render export", [430.0, 560.0], &mut open, |ui| {
+            let busy = self.job.is_some();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| self.form(ui, case, view, n, frame, cfd_slices.as_ref()));
+                ui.add_space(6.0);
+                ui.separator();
+                action = self.run_panel(ui, results, case_idx, view, n, frame, cfd_slices.as_ref());
             });
+        });
         // a running export keeps running in the background; closing the window hides it behind a compact progress badge
         self.open = open;
         action
@@ -419,22 +419,17 @@ impl RenderExport {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut open = self.open;
-        egui::Window::new("Render export")
-            .open(&mut open)
-            .default_width(430.0)
-            .default_height(560.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                let busy = self.job.is_some();
-                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        self.form_inner(ui, "Geometry Preview", preview_visuals, None, view, 1, 0, None)
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    let _ = self.run_panel_inner(ui, ExportSrc::Preview(project), view, 1, 0, None);
+        detach::styled_window(ctx, "render_export_preview_win", "Render export", [430.0, 560.0], &mut open, |ui| {
+            let busy = self.job.is_some();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    self.form_inner(ui, "Geometry preview", preview_visuals, None, view, 1, 0, None)
                 });
+                ui.add_space(6.0);
+                ui.separator();
+                let _ = self.run_panel_inner(ui, ExportSrc::Preview(project), view, 1, 0, None);
             });
+        });
         self.open = open;
     }
 
@@ -838,13 +833,14 @@ impl RenderExport {
     fn run_panel(
         &mut self,
         ui: &mut egui::Ui,
-        case: &CaseResult,
+        results: &Arc<Vec<CaseResult>>,
+        case_idx: usize,
         view: &View3D,
         n: usize,
         frame: usize,
         cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
     ) -> Action {
-        self.run_panel_inner(ui, ExportSrc::Case(case), view, n, frame, cfd_slices)
+        self.run_panel_inner(ui, ExportSrc::Case(results, case_idx), view, n, frame, cfd_slices)
     }
 
     fn run_panel_inner(
@@ -873,10 +869,18 @@ impl RenderExport {
                 ui.label(RichText::new(f.display().to_string()).small().weak());
             }
             let mut stop = !job.cancelling && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            let dark = ui.visuals().dark_mode;
             ui.horizontal(|ui| {
                 ui.spinner();
+                let stop_btn = if !job.cancelling {
+                    let err_bg = theme::solid_error_bg(dark);
+                    let err_fg = theme::on_solid(err_bg);
+                    egui::Button::new(theme::semibold("Stop export").color(err_fg)).fill(err_bg)
+                } else {
+                    egui::Button::new("Stop export")
+                };
                 if ui
-                    .add_enabled(!job.cancelling, egui::Button::new("Stop export"))
+                    .add_enabled(!job.cancelling, stop_btn)
                     .on_hover_text("Stop the export mid-render (Esc)")
                     .clicked()
                 {
@@ -895,9 +899,17 @@ impl RenderExport {
         let can_start = self.out.is_some()
             && (self.cam != Cam::Keys || !self.keys.is_empty())
             && (self.cam != Cam::Follow || !self.follow_body.is_empty());
+        let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
+            let start_btn = if can_start {
+                let bg = theme::solid_accent_bg(dark);
+                let ink = theme::on_solid(bg);
+                egui::Button::new(theme::semibold("Start export").color(ink)).fill(bg)
+            } else {
+                egui::Button::new("Start export")
+            };
             if ui
-                .add_enabled(can_start, egui::Button::new("Start export"))
+                .add_enabled(can_start, start_btn)
                 .on_disabled_hover_text("Choose the output file first (and add a key or a body for those cameras)")
                 .clicked()
             {
@@ -907,7 +919,6 @@ impl RenderExport {
                 self.open = false;
             }
         });
-        let dark = ui.visuals().dark_mode;
         match &self.report {
             Some(Ok(r)) => {
                 ui.add_space(4.0);
@@ -959,29 +970,33 @@ impl RenderExport {
         self.report = None;
         let Some(out) = self.out.clone() else { return };
         let built = match target {
-            ExportSrc::Case(case) => StillSource::from_result(&case.case_name, case),
-            ExportSrc::Preview(project) => {
-                Ok(StillSource::from_preview("geometry", project).with_materials(project, view.model_dir.as_deref()))
+            ExportSrc::Case(results, case_idx) => {
+                let name = results.get(case_idx).map(|c| c.case_name.as_str()).unwrap_or("case");
+                LazyStillSource::from_results_arc(name, Arc::clone(results), case_idx)
             }
+            ExportSrc::Preview(project) => Ok(LazyStillSource::from_still_source(
+                StillSource::from_preview("geometry", project).with_materials(project, view.model_dir.as_deref()),
+            )),
         };
         let src = match built {
             Ok(mut s) => {
+                let meta = s.meta_mut();
                 // the material appearances of the viewer (transmission, emission, textures)
                 if !view.comp_appearances.is_empty() {
-                    s.appearances = view.comp_appearances.clone();
+                    meta.appearances = view.comp_appearances.clone();
                 }
                 if view.model_dir.is_some() {
-                    s.base_dir = view.model_dir.clone();
+                    meta.base_dir = view.model_dir.clone();
                 }
                 if !view.hidden_parts.is_empty() {
-                    s.visuals.retain(|v| !view.is_part_hidden(v));
+                    meta.visuals.retain(|v| !view.is_part_hidden(v));
                 }
                 if self.export_slices
-                    && let Some(cfd) = s.cfd.clone()
+                    && let Some(cfd) = meta.cfd.clone()
                     && let Some(scfg) = cfd_slices.filter(|c| c.active_count() > 0)
                 {
-                    s.extra_surfaces =
-                        Some(super::cfd3d::build_export_slice_provider(cfd, scfg.clone(), view.cmap, false));
+                    meta.extra_surfaces =
+                        Some(super::cfd3d::build_export_slice_provider(cfd, scfg.clone(), view.effective_colormap(), false));
                 }
                 s
             }
@@ -1065,7 +1080,7 @@ impl RenderExport {
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
             let res =
-                run_export_with_options(&src, &job, &anim_opts, None, Some(flag.clone()), &mut |p: &ExportProgress| {
+                run_export_lazy(&src, &job, &anim_opts, None, Some(flag.clone()), &mut |p: &ExportProgress| {
                     let _ = tx2.send(Msg::Progress(ExportProgress {
                         done: p.done,
                         total: p.total,

@@ -13,25 +13,28 @@
 
 use super::doc::Doc;
 use super::geom_cmd_form::{CmdForm, FormCtx};
-use super::geom_editor::{EditorOut, GeomEditorStage};
+use super::geom_editor::{
+    EditorOut, GeomEditorStage, GeomPickMode, GeomStep, GeomViewTarget, PendingDeleteModal, asset_consumers,
+    default_mesh_spec, eval_assembly_solids, feature_templates, geom_op_name, used_by_and_bind_ui,
+};
 use super::geom_nav::{self, Bounds, NavState};
 use super::icons::{self, ui as ic};
 use super::numfield;
 use super::theme;
-use super::view3d::{CadPreview, DrawOpts, PickEntityKind, View3D};
+use super::view3d::View3D;
 use super::viewkit;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, StrokeKind, pos2, vec2};
 use omp::geom::cad_bridge::{self, ConvertOptions};
 use omp::geom::solidcraft_bridge;
+use omp::geom::{GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeometryAsset, RegionTag};
 use omp::materials::{self, MaterialAppearance, MaterialState};
 use omp::model::Project;
-use omp::run::Snapshot;
 use serde_json::{Value, json};
 use solidcraft_embed::theme::Tokens as ScTokens;
 use solidcraft_embed::ui_kit::{Row as ScTreeRow, tree_row as sc_tree_row};
 use solidcraft_embed::{
     BodyTessSi, M_TO_MM, SolidCraftAction, SolidCraftHost, SolidCraftRibbonState, ViewShortcut, draw_command_palette,
-    draw_timeline_bar, draw_top_ribbon, handle_shortcuts, reorder_position, sync_theme,
+    draw_timeline_bar, draw_top_ribbon, handle_shortcuts, reorder_position,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -214,7 +217,9 @@ pub struct SolidCraftWorkspace {
     /// Step and position the timeline menu was opened for (a new target restarts `menu_seen`).
     pub menu_target: Option<(u64, egui::Pos2)>,
     /// The document of each part as last read from or written to the project (by part name).
-    pub loaded_json: BTreeMap<String, String>,
+    pub loaded_json: BTreeMap<String, std::sync::Arc<str>>,
+    /// Last `(part_name, doc.geom_rev)` reconciled so idle repaints skip string comparison in O(1).
+    reconcile_seen: Option<(String, u64)>,
     /// Parts whose stored document was changed by someone else while this part has unsaved edits.
     pub conflicts: BTreeSet<String>,
     /// Text of the part-name field and the part name it was filled from.
@@ -249,10 +254,15 @@ pub struct SolidCraftWorkspace {
     pub fold_sketches: bool,
     pub fold_construction: bool,
     pub fold_joints: bool,
+    pub fold_regions: bool,
+    pub fold_interfaces: bool,
+    pub fold_mesh: bool,
     pub fold_params_mat: bool,
     pub origin_visible: bool,
     /// Visibility of `[XY, YZ, XZ, X, Y, Z, Origin]`.
     pub origin_vis: [bool; 7],
+    /// Last `(part_name, host.revision)` already synced to `project.geometries`.
+    pub last_synced_asset_rev: Option<(String, u64)>,
     // Named Views (`VIEW / VIEWS`)
     pub saved_views: Vec<SavedNamedView>,
     pub new_view_name: String,
@@ -335,6 +345,7 @@ impl Default for SolidCraftWorkspace {
             menu_seen: false,
             menu_target: None,
             loaded_json: BTreeMap::new(),
+            reconcile_seen: None,
             conflicts: BTreeSet::new(),
             rename_buf: String::new(),
             rename_for: String::new(),
@@ -360,9 +371,13 @@ impl Default for SolidCraftWorkspace {
             fold_sketches: true,
             fold_construction: false,
             fold_joints: false,
+            fold_regions: false,
+            fold_interfaces: true,
+            fold_mesh: false,
             fold_params_mat: true,
             origin_visible: true,
             origin_vis: [true; 7],
+            last_synced_asset_rev: None,
             saved_views: Vec::new(),
             new_view_name: "View 1".to_string(),
             rename_view_idx: None,
@@ -427,9 +442,14 @@ fn merge_visible(
     ranges
 }
 
+/// SolidCraft document stored in the project assembly called `name` (zero-copy borrow).
+fn stored_json_ref<'a>(project: &'a Project, name: &str) -> Option<&'a str> {
+    project.assemblies.iter().find(|a| a.name == name).and_then(|a| a.solidcraft_json.as_deref())
+}
+
 /// SolidCraft document stored in the project assembly called `name`.
 fn stored_json(project: &Project, name: &str) -> Option<String> {
-    project.assemblies.iter().find(|a| a.name == name).and_then(|a| a.solidcraft_json.clone())
+    stored_json_ref(project, name).map(str::to_owned)
 }
 
 /// Names used by project assemblies and geometry assets.
@@ -523,7 +543,7 @@ impl SolidCraftWorkspace {
         self.part_name = name.clone();
         match json {
             Some(j) => {
-                self.loaded_json.insert(name.clone(), j);
+                self.loaded_json.insert(name.clone(), std::sync::Arc::<str>::from(j));
             }
             None => {
                 self.loaded_json.remove(&name);
@@ -531,12 +551,13 @@ impl SolidCraftWorkspace {
         }
         self.saved_rev.insert(name.clone(), self.host.revision);
         self.conflicts.remove(&name);
+        self.reconcile_seen = None;
         self.reset_after_part_change();
     }
 
-    /// Chooses the first part: the stored document of the starter's name when the project has one,
-    /// else a new starter under a name no assembly or geometry asset uses.
-    pub fn init_starter(&mut self, project: &Project) {
+    /// Initializes the CAD host cleanly from actual geometric objects in `project` (never creating
+    /// a synthetic `ParametricBracket` fallback).
+    pub fn init_from_model(&mut self, project: &Project, selected_asset: Option<u32>, selected_asm: usize) {
         if !self.starter_pending {
             return;
         }
@@ -544,20 +565,64 @@ impl SolidCraftWorkspace {
         if !self.parked.is_empty() || !self.host.features().is_empty() {
             return;
         }
-        const BASE: &str = "ParametricBracket";
-        if let Some(json) = stored_json(project, BASE) {
-            match SolidCraftHost::from_design_json(&json) {
-                Ok(host) => {
-                    self.adopt(BASE.to_string(), host, Some(json));
-                    return;
+        // 1. Prefer the selected GeometryAsset (or the first project GeometryAsset).
+        if let Some(asset) = selected_asset.and_then(|id| project.geometry(id)).or_else(|| project.geometries.first()) {
+            let name = asset.name.clone();
+            let id = asset.id;
+            if let Some(json) = stored_json(project, &name) {
+                match SolidCraftHost::from_design_json(&json) {
+                    Ok(host) => {
+                        self.adopt(name, host, Some(json));
+                        self.bound_init = true;
+                        self.bound_seen = Some(id);
+                        return;
+                    }
+                    Err(e) => {
+                        let alt = unique_name(&project_names(project), &format!("{name} (new)"));
+                        self.adopt(alt.clone(), SolidCraftHost::new(&alt), None);
+                        self.set_status(format!("The stored document of '{name}' could not be read: {e}"), true);
+                        self.bound_init = true;
+                        self.bound_seen = Some(id);
+                        return;
+                    }
                 }
-                Err(e) => self.set_status(format!("The stored document of '{BASE}' could not be read: {e}"), true),
             }
+            // Parametric/imported OMP GeometryAsset without a SolidCraft B-rep doc: keep host empty!
+            self.adopt(name.clone(), SolidCraftHost::new(&name), None);
+            self.bound_init = true;
+            self.bound_seen = Some(id);
+            return;
         }
-        let name = unique_name(&project_names(project), BASE);
-        let host =
-            solidcraft_bridge::create_starter_parametric_part(&name).unwrap_or_else(|_| SolidCraftHost::new(&name));
-        self.adopt(name, host, None);
+        // 2. Otherwise check project.assemblies.
+        if !project.assemblies.is_empty() {
+            let ai = selected_asm.min(project.assemblies.len() - 1);
+            let asm = &project.assemblies[ai];
+            let name = asm.name.clone();
+            if let Some(json) = asm.solidcraft_json.clone() {
+                match SolidCraftHost::from_design_json(&json) {
+                    Ok(host) => {
+                        self.adopt(name, host, Some(json));
+                        return;
+                    }
+                    Err(e) => {
+                        let alt = unique_name(&project_names(project), &format!("{name} (new)"));
+                        self.adopt(alt.clone(), SolidCraftHost::new(&alt), None);
+                        self.set_status(format!("The stored document of '{name}' could not be read: {e}"), true);
+                        return;
+                    }
+                }
+            }
+            self.adopt(name.clone(), SolidCraftHost::new(&name), None);
+            return;
+        }
+        // 3. Blank model (or Chrono component-body demo): stay completely empty (no fake bracket).
+        let name = unique_name(&project_names(project), "Part1");
+        self.adopt(name.clone(), SolidCraftHost::new(&name), None);
+    }
+
+    /// Chooses the initial part from actual project geometries/assemblies (empty when model has none).
+    pub fn init_starter(&mut self, project: &Project) {
+        self.init_from_model(project, project.geometries.first().map(|g| g.id), 0);
     }
 
     /// Makes the open part `name` the one being edited (its timeline comes with it).
@@ -591,6 +656,13 @@ impl SolidCraftWorkspace {
         self.loaded_json.remove(name);
     }
 
+    /// Drops the active part (without parking) and resets to an empty untouched host.
+    pub(crate) fn clear_to_empty(&mut self, name: &str) {
+        self.parked.retain(|(n, _)| n != &self.part_name);
+        self.last_synced_asset_rev = None;
+        self.adopt(name.to_string(), SolidCraftHost::new(name), None);
+    }
+
     /// Opens the CAD document of a project assembly as a part of its own.
     pub fn open_part_json(&mut self, name: &str, json: &str) -> Result<(), String> {
         if self.part_names().iter().any(|n| n == name) {
@@ -600,15 +672,35 @@ impl SolidCraftWorkspace {
         let host = SolidCraftHost::from_design_json(json)?;
         self.make_current(name.to_string(), host);
         self.saved_rev.insert(name.to_string(), self.host.revision);
-        self.loaded_json.insert(name.to_string(), json.to_string());
+        self.loaded_json.insert(name.to_string(), std::sync::Arc::<str>::from(json));
+        self.reconcile_seen = None;
         Ok(())
     }
 
     /// Edits of the part that were not written to the project yet (and could be).
     pub fn has_pending_persist(&self) -> bool {
-        !self.starter_pending
-            && !self.conflicts.contains(&self.part_name)
-            && self.saved_rev.get(&self.part_name) != Some(&self.host.revision)
+        if self.starter_pending || self.conflicts.contains(&self.part_name) {
+            return false;
+        }
+        if self.saved_rev.get(&self.part_name) == Some(&self.host.revision) {
+            return false;
+        }
+        // Never treat an empty untouched host as needing persistence.
+        !self.host.features().is_empty() || self.loaded_json.contains_key(&self.part_name)
+    }
+
+    /// O(1) revision-gated wrapper around [`Self::reconcile`]: skips embedded JSON comparison
+    /// whenever `(self.part_name, project_rev)` matches the last reconciled revision.
+    pub fn reconcile_rev(&mut self, project: &Project, project_rev: u64) -> bool {
+        if self.starter_pending {
+            return false;
+        }
+        if self.reconcile_seen.as_ref().is_some_and(|(n, rev)| *rev == project_rev && n == &self.part_name) {
+            return false;
+        }
+        let reloaded = self.reconcile(project);
+        self.reconcile_seen = Some((self.part_name.clone(), project_rev));
+        reloaded
     }
 
     /// Follows the project: when the stored document of the part is no longer the one this part was
@@ -618,19 +710,19 @@ impl SolidCraftWorkspace {
         if self.starter_pending {
             return false;
         }
-        let name = self.part_name.clone();
-        let stored = stored_json(project, &name);
-        if stored.as_ref() == self.loaded_json.get(&name) {
-            self.conflicts.remove(&name);
+        let stored = stored_json_ref(project, &self.part_name);
+        if stored == self.loaded_json.get(&self.part_name).map(std::sync::Arc::as_ref) {
+            self.conflicts.remove(&self.part_name);
             return false;
         }
+        let name = self.part_name.clone();
         if self.saved_rev.get(&name) != Some(&self.host.revision) {
             if stored.is_some() {
                 self.conflicts.insert(name);
             }
             return false;
         }
-        match stored {
+        match stored.map(str::to_owned) {
             Some(json) => match SolidCraftHost::from_design_json(&json) {
                 Ok(host) => {
                     self.adopt(name.clone(), host, Some(json));
@@ -672,12 +764,13 @@ impl SolidCraftWorkspace {
     /// Conflict: keep this part's edits and overwrite the stored document with them.
     pub fn resolve_keep(&mut self, project: &Project) {
         let name = self.part_name.clone();
-        match stored_json(project, &name) {
-            Some(j) => self.loaded_json.insert(name.clone(), j),
+        match stored_json_ref(project, &name) {
+            Some(j) => self.loaded_json.insert(name.clone(), std::sync::Arc::<str>::from(j)),
             None => self.loaded_json.remove(&name),
         };
         self.saved_rev.remove(&name);
         self.conflicts.remove(&name);
+        self.reconcile_seen = None;
     }
 
     /// Conflict: keep this part's edits under a new name, leaving the stored document alone.
@@ -764,7 +857,7 @@ impl SolidCraftWorkspace {
     }
 
     /// Runs a CAD command and reports the outcome in the status line.
-    fn run(&mut self, cmd: &str, params: Value, ok_msg: impl Into<String>) -> bool {
+    pub(crate) fn run(&mut self, cmd: &str, params: Value, ok_msg: impl Into<String>) -> bool {
         match self.host.execute(cmd, params) {
             Ok(_) => {
                 self.refresh_cache();
@@ -804,13 +897,16 @@ impl SolidCraftWorkspace {
 // Public Geometry Editor Titlebar Helpers
 // =================================================================================================
 
-/// Render the CAD part selector ComboBox in the Geometry Editor window's custom titlebar.
-/// Calls `init_starter` if needed, persists the current part before switching, and fits the view.
-pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
-    let Doc { project, geom_editor, .. } = d;
-    let sc = &mut geom_editor.solidcraft;
-    let view3d = &mut geom_editor.view3d;
-
+fn draw_part_selector_inner(
+    ui: &mut egui::Ui,
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    view3d: &mut View3D,
+    selected_asset: &mut Option<u32>,
+    project_rev: u64,
+    out: &mut EditorOut,
+    id_salt: &str,
+) {
     sc.init_starter(project);
 
     let part_names = sc.part_names();
@@ -830,7 +926,7 @@ pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
     let mut open_asset: Option<String> = None;
     let mut new_part = false;
 
-    egui::ComboBox::from_id_salt("sc_part_combo")
+    egui::ComboBox::from_id_salt(id_salt)
         .width(120.0)
         .selected_text(RichText::new(&cur_part).small())
         .show_ui(ui, |ui| {
@@ -846,7 +942,7 @@ pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
             if !openable.is_empty() {
                 ui.separator();
                 ui.label(RichText::new("Open project asset").small().weak());
-                egui::ScrollArea::vertical().max_height(180.0).id_salt("sc_open_asset_scroll").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(180.0).id_salt((id_salt, "open_scroll")).show(ui, |ui| {
                     for n in &openable {
                         if ui.button(n).clicked() {
                             open_asset = Some(n.clone());
@@ -865,7 +961,7 @@ pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
     if let Some(n) = open_asset {
         let opened = open_asset_part(sc, project, &n);
         if let Some(gid) = project.geometries.iter().find(|g| g.name == n).map(|g| g.id) {
-            geom_editor.selected_asset = Some(gid);
+            *selected_asset = Some(gid);
             sc.bound_seen = Some(gid);
         }
         view3d.fitted = false;
@@ -885,9 +981,25 @@ pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
             sc.set_status(format!("Editing part '{n}'"), false);
         }
     }
-    if sc.reconcile(project) {
+    if sc.reconcile_rev(project, project_rev) {
         view3d.fitted = false;
     }
+}
+
+/// Render the CAD part selector ComboBox in the Geometry Editor window's custom titlebar.
+/// Calls `init_starter` if needed, persists the current part before switching, and fits the view.
+pub fn draw_part_selector(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
+    let Doc { project, geom_editor, geom_rev, .. } = d;
+    draw_part_selector_inner(
+        ui,
+        &mut geom_editor.solidcraft,
+        project,
+        &mut geom_editor.view3d,
+        &mut geom_editor.selected_asset,
+        *geom_rev,
+        out,
+        "sc_part_combo",
+    );
 }
 
 /// Whether the active CAD document has an undo step available.
@@ -943,320 +1055,492 @@ pub fn trigger_convert_to_omp(d: &mut Doc) {
     d.geom_editor.solidcraft.confirm_convert = true;
 }
 
-/// Render the embedded CAD editor inside OMP's Geometry Editor window.
-pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
-    let dark = ui.visuals().dark_mode;
-    sync_theme(dark);
-
-    let Doc { project, geom_editor, preview: model_preview, .. } = d;
-    let show_model_preview = geom_editor.show_model_preview;
-    let preview_bounds = geom_editor.preview_bounds;
+/// Enters or finishes 2D sketch mode in the active CAD host when the workflow ribbon toggles `GeomSubView::Sketch`.
+pub fn ensure_sketch_mode(d: &mut Doc, enter: bool, out: &mut EditorOut) {
+    let Doc { project, geom_editor, .. } = d;
     let sc = &mut geom_editor.solidcraft;
     let view3d = &mut geom_editor.view3d;
-    view3d.ext_nav = true;
-
-    sc.init_starter(project);
-    if sc.reconcile(project) {
-        view3d.fitted = false;
-    }
+    sc.init_from_model(project, geom_editor.selected_asset, geom_editor.cad.selected_asm);
     sc.refresh_cache();
-    let had_bodies = !sc.cached_bodies.is_empty();
-
-    // The part follows the geometry asset selected in the editor: the previous part is written back
-    // to its asset and parked, the new asset's stored document (or an empty part) takes over.
-    let cur_asset = geom_editor.selected_asset;
-    if !sc.bound_init {
-        sc.bound_init = true;
-        sc.bound_seen = cur_asset;
-    } else if sc.bound_seen != cur_asset {
-        sc.bound_seen = cur_asset;
-        if let Some(id) = cur_asset
-            && let Some(name) = project.geometry(id).map(|g| g.name.clone())
-        {
-            if persist_part(sc, project) {
-                out.changed = true;
-                out.discrete_commit = true;
-            }
-            match open_asset_part(sc, project, &name) {
-                Ok(()) => sc.set_status(format!("Editing the CAD part of '{name}'"), false),
-                Err(e) => sc.set_status(e, true),
-            }
-            view3d.fitted = false;
-        }
+    let mut jump = None;
+    if enter && sc.host.active_sketch().is_none() {
+        dispatch_action(SolidCraftAction::Command("sketch.create".into()), sc, project, view3d, out, &mut jump);
+    } else if !enter && sc.host.active_sketch().is_some() {
+        dispatch_action(SolidCraftAction::Command("sketch.finish".into()), sc, project, view3d, out, &mut jump);
     }
+    sc.ribbon.active_tab = if sc.host.active_sketch().is_some() { "SKETCH".into() } else { "MODEL".into() };
+    sc.refresh_cache();
+}
 
-    // 1. Process CAD keyboard shortcuts + command palette
-    let mut pending_actions = handle_shortcuts(ui.ctx(), &sc.host, &mut sc.ribbon);
-    if let Some(cmd) = draw_command_palette(ui.ctx(), &sc.host, &mut sc.ribbon) {
-        pending_actions.push(SolidCraftAction::Command(cmd));
-    }
-
-    // 2. Clean CAD top ribbon (tabs + responsive tool groups + expandable section menus)
-    egui::Panel::top("omp_solidcraft_ribbon").frame(egui::Frame::NONE).show(ui, |ui| {
-        let rib_acts = draw_top_ribbon(ui, &sc.host, &mut sc.ribbon);
-        pending_actions.extend(rib_acts);
-    });
+/// Dispatches an app workflow ribbon `omp_cad_cmd` string into the embedded SolidCraft CAD editor.
+pub fn dispatch_ribbon_cad_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) -> Option<GeomEditorStage> {
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
+    sc.init_from_model(project, geom_editor.selected_asset, geom_editor.cad.selected_asm);
+    sc.refresh_cache();
 
     let mut jump_to_stage: Option<GeomEditorStage> = None;
 
-    // Execute queued ribbon / shortcut / palette actions
-    for act in pending_actions {
-        dispatch_action(act, sc, project, view3d, out, &mut jump_to_stage);
-    }
-
-    // 3. Bottom feature timeline of the part being edited (`solidcraft-ui-kit::history_bar`)
-    egui::Panel::bottom("omp_solidcraft_timeline").exact_size(36.0).show(ui, |ui| {
-        let tl_acts = draw_timeline_bar(ui, &sc.host, &mut sc.ribbon);
-        for act in tl_acts {
-            dispatch_action(act, sc, project, view3d, out, &mut jump_to_stage);
-        }
-    });
-    show_timeline_menu(ui.ctx(), sc);
-
-    sc.refresh_cache();
-
-    // 3b. Right-hand docked CAD Inspector panel (Tool form & Edit Feature form; never overlaps 3D HUD/gizmo)
-    let has_tool = sc.ribbon.active_tool.is_some();
-    let has_edit = sc.edit_feature.is_some();
-    if has_tool || has_edit {
-        if has_tool && !has_edit {
-            sc.inspector_tab = 0;
-        } else if !has_tool && has_edit {
-            sc.inspector_tab = 1;
-        }
-        let max_insp_w = (ui.ctx().content_rect().width() * 0.42).clamp(260.0, 420.0);
-        egui::Panel::right("omp_solidcraft_inspector")
-            .default_size(316.0)
-            .min_size(250.0)
-            .max_size(max_insp_w)
-            .resizable(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if has_tool && has_edit {
-                        if ui.selectable_label(sc.inspector_tab == 0, RichText::new("Tool").strong()).clicked() {
-                            sc.inspector_tab = 0;
-                        }
-                        if ui.selectable_label(sc.inspector_tab == 1, RichText::new("Edit Feature").strong()).clicked()
-                        {
-                            sc.inspector_tab = 1;
-                        }
-                    } else if let Some(tid) = &sc.ribbon.active_tool {
-                        ui.label(RichText::new(format!("Tool · {tid}")).strong());
-                    } else if let Some(eid) = sc.edit_feature {
-                        let title = sc
-                            .host
-                            .features()
-                            .into_iter()
-                            .find(|f| f.id == eid)
-                            .map(|f| format!("Edit · {} ({})", f.name, f.kind))
-                            .unwrap_or_else(|| "Edit Feature".into());
-                        ui.label(RichText::new(title).strong());
+    if cmd == "file.import" {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("CAD / Mesh / Assembly", &["step", "stp", "stl", "obj", "3mf", "urdf", "xml"])
+            .pick_file()
+        {
+            let pstr = path.to_string_lossy().to_string();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            match ext.as_str() {
+                "step" | "stp" => match sc.host.import_step(&pstr) {
+                    Ok(_) => {
+                        sc.refresh_cache();
+                        view3d.fitted = false;
+                        sc.set_status(format!("Imported STEP: {}", path.display()), false);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::tool_button(ui, ic::CLOSE, 13.0, "Close inspector").clicked() {
-                            if sc.inspector_tab == 0 && has_tool {
-                                sc.ribbon.active_tool = None;
-                            } else {
-                                sc.edit_feature = None;
-                            }
-                        }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt("omp_sc_inspector_scroll").auto_shrink([false, false]).show(
-                    ui,
-                    |ui| {
-                        if sc.inspector_tab == 0
-                            && let Some(tool_id) = sc.ribbon.active_tool.clone()
-                        {
-                            draw_active_tool_form(ui, &tool_id, sc, project, view3d, out, dark);
-                        } else if let Some(id) = sc.edit_feature {
-                            if let Some(f) = sc.host.features().into_iter().find(|f| f.id == id) {
-                                draw_edit_feature_contents(ui, sc, &f, dark);
-                            } else {
-                                sc.edit_feature = None;
-                            }
-                        }
-                    },
-                );
-            });
+                    Err(e) => sc.set_status(format!("STEP import failed: {e}"), true),
+                },
+                "stl" | "obj" | "3mf" => {
+                    if sc.run("file.insert_mesh", json!({ "path": pstr }), format!("Inserted mesh: {}", path.display())) {
+                        view3d.fitted = false;
+                    }
+                }
+                "urdf" | "xml" => match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|txt| omp_cad::import_urdf(&txt))
+                {
+                    Ok(asm) => {
+                        let name = asm.name.clone();
+                        project.assemblies.push(asm);
+                        geom_editor.cad.selected_asm = project.assemblies.len() - 1;
+                        geom_editor.cad.clear_asm_cache();
+                        view3d.fitted = false;
+                        out.changed = true;
+                        out.discrete_commit = true;
+                        sc.set_status(format!("Imported URDF assembly '{name}'"), false);
+                        jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                    }
+                    Err(e) => sc.set_status(format!("URDF import failed: {e}"), true),
+                },
+                _ => sc.set_status(format!("Unsupported CAD import extension '.{ext}'"), true),
+            }
+        }
+        return jump_to_stage;
     }
 
-    // 4. Full-width 3D viewport with OMP MaterialAppearance tinting + floating Part Tree
-    let mut viewport_rect = ui.available_rect_before_wrap();
-    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-        viewport_rect = geom_nav::viewport_rect(ui);
-        let active_preview = show_model_preview.then_some(model_preview.as_ref()).flatten();
-        let has_preview_geom = active_preview.is_some_and(|p| !p.visuals.is_empty() || !p.cfd.edges.is_empty());
-        if sc.cached_preview.is_none() && !has_preview_geom {
-            ui.centered_and_justified(|ui| {
-                ui.label("Create a Sketch (S) or Solid primitive from the ribbon above.");
-            });
-            return;
-        }
-        if !had_bodies && !sc.cached_bodies.is_empty() {
-            view3d.fitted = false;
-        }
-        let nav_bounds = if active_preview.is_some() {
-            super::geom_editor::union_bounds(sc.bounds, preview_bounds)
-        } else {
-            sc.bounds
-        };
-        if !view3d.fitted
-            && let Some(b) = nav_bounds
-        {
-            geom_nav::fit(view3d, b);
-        }
-        let sel_faces: Vec<u32> =
-            sc.body_faces.get(sc.selected_body).map(|&(a, b)| (a..b).collect()).unwrap_or_default();
-        let rect = viewport_rect;
-        let sel_bounds = sc.cached_bodies.get(sc.selected_body).map(|b| (b.bbox_min_m, b.bbox_max_m));
-        geom_nav::begin(ui, view3d, &mut sc.nav, rect, nav_bounds, false);
-        let gizmo_hit = if sc.gizmo_on
-            && let Some((gname, gc)) = sc.cached_bodies.get(sc.selected_body).map(|b| (b.name.clone(), b.centroid_m))
-            && !sc.hidden_bodies.contains(&gname)
-        {
-            geom_nav::gizmo_update(ui, view3d, &mut sc.nav, rect, gc).map(|hit| (gname, hit))
-        } else {
-            None
-        };
+    let mapped = match cmd {
+        "sketch.arc" => "sketch.arc.three_point",
+        "sketch.spline" => "sketch.spline.fit_point",
+        "sketch.constrain.hv" => "sketch.constraint.horizontal_vertical",
+        "sketch.constrain.coincident" => "sketch.constraint.coincident",
+        "sketch.constrain.equal" => "sketch.constraint.equal",
+        "sketch.constrain.tangent" => "sketch.constraint.tangent",
+        "sketch.constrain.fix" => "sketch.constraint.fix",
+        "solid.pattern" => "solid.pattern.rectangular",
+        "prep.defeature" => "omp.prep_defeature",
+        "prep.midsurface" => "omp.prep_midsurface",
+        "prep.enclosure" => "omp.prep_fluid",
+        "manage.parameters" => "parameters.change",
+        other => other,
+    };
 
-        // Tint CAD bodies using the assigned OMP material's MaterialAppearance
-        let app = materials::resolve_appearance(&project.materials, &sc.material_id);
-        let alpha = (app.opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
-        let base_color = Color32::from_rgba_unmultiplied(app.color[0], app.color[1], app.color[2], alpha);
+    dispatch_action(SolidCraftAction::Command(mapped.to_string()), sc, project, view3d, out, &mut jump_to_stage);
+    sc.ribbon.active_tab = if sc.host.active_sketch().is_some() { "SKETCH".into() } else { "MODEL".into() };
+    sc.refresh_cache();
+    jump_to_stage
+}
 
-        let sf = sc.ribbon.select_filters;
-        let pick_mode = if sf.faces || sf.bodies {
-            Some(PickEntityKind::Face)
-        } else if sf.edges {
-            Some(PickEntityKind::Edge)
-        } else if sf.vertices {
-            Some(PickEntityKind::Vertex)
+/// Whether the named asset currently has a SolidCraft B-rep document (stored or live).
+pub(crate) fn asset_has_solidcraft(sc: &SolidCraftWorkspace, project: &Project, asset_name: &str) -> bool {
+    stored_json_ref(project, asset_name).is_some()
+        || (sc.part_name == asset_name && (!sc.host.features().is_empty() || sc.host.active_sketch().is_some()))
+}
+
+/// Switches the active SolidCraft host to follow `asset_name` (loading its stored JSON if present,
+/// or adopting an empty host without fabricating starter bodies or parking empty hosts).
+pub(crate) fn switch_to_asset_part(
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    asset_name: &str,
+    asset_id: Option<u32>,
+    out: &mut EditorOut,
+) {
+    if persist_part(sc, project) {
+        out.changed = true;
+        out.discrete_commit = true;
+    }
+    if sc.part_name == asset_name {
+        sc.bound_init = true;
+        sc.bound_seen = asset_id;
+        return;
+    }
+    // Park previous part only if it actually has content or stored JSON.
+    let had_content = !sc.host.features().is_empty() || sc.loaded_json.contains_key(&sc.part_name);
+    if had_content {
+        let old_host = std::mem::replace(&mut sc.host, SolidCraftHost::new(asset_name));
+        let old_name = std::mem::replace(&mut sc.part_name, asset_name.to_string());
+        if let Some(pos) = sc.parked.iter().position(|(n, _)| n == &old_name) {
+            sc.parked[pos].1 = old_host;
         } else {
-            None
-        };
-
-        let mut ev = {
-            let cad_prev = sc.cached_preview.as_ref().map(|preview| CadPreview {
-                mesh: preview,
-                base_color,
-                face_colors: &[],
-                highlight_faces: &sel_faces,
-                highlight_edges: &[],
-                highlight_vertices: &[],
-                pick_mode,
-                show_edges: sf.edges,
-                show_vertices: sf.vertices,
-            });
-            let mut lines3d = Vec::new();
-            let mut surfaces = Vec::new();
-            let mut points = Vec::new();
-            if sc.origin_visible {
-                append_origin_guides(sc, nav_bounds, dark, &mut lines3d, &mut points);
+            sc.parked.push((old_name, old_host));
+        }
+    }
+    if let Some(pos) = sc.parked.iter().position(|(n, _)| n == asset_name) {
+        let (n, h) = sc.parked.remove(pos);
+        let loaded = sc.loaded_json.get(&n).map(|s| s.to_string());
+        sc.adopt(n, h, loaded);
+    } else if let Some(json) = stored_json(project, asset_name) {
+        match SolidCraftHost::from_design_json(&json) {
+            Ok(host) => sc.adopt(asset_name.to_string(), host, Some(json)),
+            Err(e) => {
+                let alt = sc.unique_part_name(project, &format!("{asset_name} (new)"));
+                sc.adopt(alt.clone(), SolidCraftHost::new(&alt), None);
+                sc.set_status(format!("Stored CAD document of '{asset_name}' could not be read: {e}"), true);
             }
-            if let Some(p) = active_preview {
-                super::geom_editor::append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
-            }
-            let empty_snap = Snapshot::default();
-            let (vis_slice, snap_ref, extra_bounds) = if let Some(p) = active_preview {
-                (p.visuals.as_slice(), &p.snap, p.cfd.bounds)
-            } else {
-                (&[][..], &empty_snap, None)
-            };
-            let opts = DrawOpts {
-                cad_preview: cad_prev.as_ref(),
-                lines3d,
-                surfaces,
-                points,
-                bounds: extra_bounds,
-                hint: Some(String::new()),
-                ..Default::default()
-            };
-            view3d.apply_project_materials(project);
-            view3d.show(ui, vis_slice, snap_ref, &opts)
+        }
+    } else {
+        sc.adopt(asset_name.to_string(), SolidCraftHost::new(asset_name), None);
+    }
+    sc.bound_init = true;
+    sc.bound_seen = asset_id;
+}
+
+/// Creates a new empty 3D `GeometryAsset` + matching empty SolidCraft part, selects it, and returns `(id, name)`.
+pub(crate) fn create_new_3d_cad_part(
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    selected_asset: &mut Option<u32>,
+    out: &mut EditorOut,
+) -> (u32, String) {
+    if persist_part(sc, project) {
+        out.changed = true;
+        out.discrete_commit = true;
+    }
+    let name = sc.unique_part_name(project, "Part");
+    let asset = GeometryAsset {
+        id: 1,
+        name: name.clone(),
+        dim: GeomDim::D3,
+        mesh_spec: Some(default_mesh_spec(GeomDim::D3)),
+        ..GeometryAsset::default()
+    };
+    let id = project.add_geometry(asset);
+    *selected_asset = Some(id);
+    switch_to_asset_part(sc, project, &name, Some(id), out);
+    out.changed = true;
+    out.discrete_commit = true;
+    (id, name)
+}
+
+/// Automatically links/updates a project 3D `GeometryAsset` whenever SolidCraft B-rep bodies exist,
+/// so SolidCraft parts immediately appear in the Geometry switcher and can be meshed / bound to
+/// components without a manual push step.
+pub(crate) fn sync_solidcraft_to_asset(
+    sc: &mut SolidCraftWorkspace,
+    project: &mut Project,
+    selected_asset: &mut Option<u32>,
+) -> bool {
+    if sc.cached_bodies.is_empty() {
+        return false;
+    }
+    if sc.last_synced_asset_rev.as_ref().is_some_and(|(n, r)| n == &sc.part_name && *r == sc.host.revision) {
+        return false;
+    }
+    let mut feats: Vec<GeomFeature> = Vec::with_capacity(sc.cached_bodies.len());
+    let mut next_fid = 1u32;
+    for b in &sc.cached_bodies {
+        let one = solidcraft_bridge::body_to_geometry_asset(b, Some(&sc.material_id));
+        for mut f in one.features {
+            f.id = next_fid;
+            next_fid += 1;
+            feats.push(f);
+        }
+    }
+    if feats.is_empty() {
+        return false;
+    }
+    if let Some(g) = project.geometries.iter_mut().find(|g| g.name == sc.part_name) {
+        g.dim = GeomDim::D3;
+        g.features = feats;
+        g.next_feature_id = next_fid;
+        if g.mesh_spec.is_none() {
+            g.mesh_spec = Some(default_mesh_spec(GeomDim::D3));
+        }
+        *selected_asset = Some(g.id);
+        sc.bound_seen = Some(g.id);
+    } else {
+        let asset = GeometryAsset {
+            id: 1,
+            name: sc.part_name.clone(),
+            dim: GeomDim::D3,
+            features: feats,
+            next_feature_id: next_fid,
+            mesh_spec: Some(default_mesh_spec(GeomDim::D3)),
+            ..GeometryAsset::default()
         };
-        geom_nav::gizmo_draw(ui, &mut sc.nav, rect);
-        geom_nav::finish(ui, view3d, &mut sc.nav, rect, nav_bounds, sel_bounds.or(sc.bounds));
-        if sc.nav.claimed() {
-            ev.clicked = None;
-            ev.clicked_sub = None;
-            ev.clicked_empty = false;
-        }
-        // Click a face: select the body it belongs to (when Bodies or Faces filter is active)
-        if (sf.bodies || sf.faces)
-            && let Some(sub) = ev.clicked_sub
-            && sub.kind == PickEntityKind::Face
-            && let Some(bi) = sc.body_faces.iter().position(|&(a, b)| sub.index >= a && sub.index < b)
-        {
-            sc.selected_body = bi;
-        }
-        if let Some((gname, (axis, dm))) = gizmo_hit {
-            let mut t = [0.0f64; 3];
-            t[axis] = dm * M_TO_MM;
-            sc.run(
-                "solid.move",
-                json!({ "bodies": [gname.clone()], "translate": t, "copy": false }),
-                format!("Moved '{gname}' by {:.2} mm along {}", t[axis], ["X", "Y", "Z"][axis]),
-            );
-        }
+        let id = project.add_geometry(asset);
+        *selected_asset = Some(id);
+        sc.bound_seen = Some(id);
+    }
+    sc.last_synced_asset_rev = Some((sc.part_name.clone(), sc.host.revision));
+    true
+}
 
-        // Bottom status & shortcut hint pills with translucent scrims and collision avoidance
-        let col = if sc.status_is_err { theme::error(dark) } else { theme::success(dark) };
-        let scrim = theme::scrim_fill(dark);
-        let scrim_stroke = Stroke::new(1.0, theme::popover_stroke(dark));
-        let p = ui.painter().with_clip_rect(rect);
-        let pad = vec2(7.0, 3.0);
+/// Processes CAD keyboard shortcuts (when in CAD stage on 3D/SolidCraft) and the global `Shift+K` command palette.
+pub(crate) fn process_cad_shortcuts_and_palette(
+    ctx: &egui::Context,
+    d: &mut Doc,
+    out: &mut EditorOut,
+    allow_cad_shortcuts: bool,
+    jump_to_stage: &mut Option<GeomEditorStage>,
+) {
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
+    let mut pending_actions = if allow_cad_shortcuts {
+        handle_shortcuts(ctx, &sc.host, &mut sc.ribbon)
+    } else {
+        Vec::new()
+    };
+    if let Some(cmd) = draw_command_palette(ctx, &sc.host, &mut sc.ribbon) {
+        pending_actions.push(SolidCraftAction::Command(cmd));
+    }
+    for act in pending_actions {
+        dispatch_action(act, sc, project, view3d, out, jump_to_stage);
+    }
+    sc.refresh_cache();
+    if sync_solidcraft_to_asset(sc, project, &mut geom_editor.selected_asset) {
+        geom_editor.view_target = GeomViewTarget::Asset;
+        out.changed = true;
+    }
+}
 
-        let mut right_edge_for_status = rect.right() - 10.0;
-        if rect.width() >= 420.0 {
-            let hint = match &sc.ribbon.last_shortcut {
-                Some(last) => format!("Key: {last}"),
-                None if rect.width() < 780.0 => "S sketch · E extrude · Shift+K".to_string(),
-                None => "drag orbit · shift+drag pan · wheel zoom · S sketch · E extrude · Shift+K".to_string(),
-            };
-            let hint_col = ui.visuals().weak_text_color();
-            let hg = p.layout_no_wrap(hint, egui::FontId::proportional(theme::FONT_MIN), hint_col);
-            let hsz = hg.size() + pad * 2.0;
-            let h_rect = egui::Rect::from_min_size(pos2(rect.right() - 8.0 - hsz.x, rect.bottom() - 8.0 - hsz.y), hsz);
-            p.rect_filled(h_rect, CornerRadius::same(theme::R_SM), scrim);
-            p.rect_stroke(h_rect, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
-            p.galley(h_rect.min + pad, hg, hint_col);
-            right_edge_for_status = h_rect.left() - 8.0;
-        }
-        if !sc.status_msg.is_empty() {
-            let max_sw = (right_edge_for_status - (rect.left() + 8.0) - pad.x * 2.0).max(80.0);
-            let sg = p.layout(sc.status_msg.clone(), egui::FontId::proportional(theme::FONT_MIN), col, max_sw);
-            let ssz = sg.size() + pad * 2.0;
-            let s_rect = egui::Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - ssz.y), ssz);
-            p.rect_filled(s_rect, CornerRadius::same(theme::R_SM), scrim);
-            p.rect_stroke(s_rect, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
-            p.galley(s_rect.min + pad, sg, col);
-        }
+/// Draws the SolidCraft top ribbon inside the detached Geometry Editor window (`!embedded`).
+pub(crate) fn draw_detached_cad_ribbon(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    out: &mut EditorOut,
+    jump_to_stage: &mut Option<GeomEditorStage>,
+) {
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
+    let mut rib_acts = Vec::new();
+    egui::Panel::top("omp_solidcraft_ribbon").frame(egui::Frame::NONE).show(ui, |ui| {
+        rib_acts = draw_top_ribbon(ui, &sc.host, &mut sc.ribbon);
     });
-
-    // 5. CAD-style Floating Part Tree overlay card (strictly below `geom_nav`'s top-left view bar)
-    let mut tree_tool_clicks: Vec<String> = Vec::new();
-    draw_floating_part_tree(
-        ui.ctx(),
-        viewport_rect,
-        sc,
-        project,
-        view3d,
-        &mut geom_editor.selected_asset,
-        out,
-        &mut jump_to_stage,
-        &mut tree_tool_clicks,
-        dark,
-    );
-    for id in tree_tool_clicks {
-        dispatch_action(SolidCraftAction::Command(id), sc, project, view3d, out, &mut jump_to_stage);
+    for act in rib_acts {
+        dispatch_action(act, sc, project, view3d, out, jump_to_stage);
     }
+    sc.refresh_cache();
+    if sync_solidcraft_to_asset(sc, project, &mut geom_editor.selected_asset) {
+        geom_editor.view_target = GeomViewTarget::Asset;
+        out.changed = true;
+    }
+}
 
-    show_convert_dialog(ui.ctx(), sc, project, &mut geom_editor.selected_asset, out);
+/// Draws the bottom feature history timeline bar (without the redundant part selector, since the
+/// Geometry switcher now lives prominently at the top of the floating Model Tree).
+pub(crate) fn draw_bottom_timeline_bar(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    out: &mut EditorOut,
+    embedded: bool,
+    jump_to_stage: &mut Option<GeomEditorStage>,
+) {
+    let dark = ui.visuals().dark_mode;
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
 
+    sc.ribbon.active_tab = if sc.host.active_sketch().is_some() {
+        "SKETCH".to_string()
+    } else if embedded || sc.ribbon.active_tab == "SKETCH" {
+        "MODEL".to_string()
+    } else {
+        sc.ribbon.active_tab.clone()
+    };
+
+    let tl_id = if embedded { "omp_solidcraft_timeline_emb" } else { "omp_solidcraft_timeline" };
+    let tl_h = if embedded { 34.0 } else { 36.0 };
+    egui::Panel::bottom(tl_id)
+        .exact_size(tl_h)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(theme::panel_alt_fill(dark)).inner_margin(egui::Margin::symmetric(6, 2)))
+        .show(ui, |ui| {
+            let bar = ui.max_rect();
+            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, theme::border_subtle(dark)));
+            let free_left = if embedded {
+                ui.ctx()
+                    .data(|m| m.get_temp::<egui::Rect>(egui::Id::unique("omp_free_canvas_rect")))
+                    .map(|fr| (fr.left() - bar.left()).max(6.0))
+                    .unwrap_or(6.0)
+            } else {
+                0.0
+            };
+            ui.horizontal(|ui| {
+                if free_left > 0.0 {
+                    ui.add_space(free_left);
+                }
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icons::tool_button(ui, ic::SEARCH, 14.0, "Open CAD command palette (Shift+K)").clicked() {
+                    sc.ribbon.palette_open = !sc.ribbon.palette_open;
+                }
+                ui.separator();
+                let tl_acts = draw_timeline_bar(ui, &sc.host, &mut sc.ribbon);
+                for act in tl_acts {
+                    dispatch_action(act, sc, project, view3d, out, jump_to_stage);
+                }
+            });
+        });
+    show_timeline_menu(ui.ctx(), sc);
+    sc.refresh_cache();
+    if sync_solidcraft_to_asset(sc, project, &mut geom_editor.selected_asset) {
+        geom_editor.view_target = GeomViewTarget::Asset;
+        out.changed = true;
+    }
+}
+
+/// Renders the SolidCraft Tool or Edit-Feature body inside the unified right-docked CAD inspector.
+pub(crate) fn draw_cad_inspector_body(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut, dark: bool) {
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
+    if sc.inspector_tab == 0
+        && let Some(tool_id) = sc.ribbon.active_tool.clone()
+    {
+        draw_active_tool_form(ui, &tool_id, sc, project, view3d, out, dark);
+    } else if let Some(id) = sc.edit_feature {
+        if let Some(f) = sc.host.features().into_iter().find(|f| f.id == id) {
+            draw_edit_feature_contents(ui, sc, &f, dark);
+        } else {
+            sc.edit_feature = None;
+        }
+    }
+    sc.refresh_cache();
+    if sync_solidcraft_to_asset(sc, project, &mut geom_editor.selected_asset) {
+        geom_editor.view_target = GeomViewTarget::Asset;
+        out.changed = true;
+    }
+}
+
+/// Dispatches a CAD action triggered from the unified floating Model Tree.
+pub(crate) fn run_tree_cad_command(
+    cmd: String,
+    d: &mut Doc,
+    out: &mut EditorOut,
+    jump_to_stage: &mut Option<GeomEditorStage>,
+) {
+    let Doc { project, geom_editor, .. } = d;
+    let sc = &mut geom_editor.solidcraft;
+    let view3d = &mut geom_editor.view3d;
+    dispatch_action(SolidCraftAction::Command(cmd), sc, project, view3d, out, jump_to_stage);
+    sc.refresh_cache();
+    if sync_solidcraft_to_asset(sc, project, &mut geom_editor.selected_asset) {
+        geom_editor.view_target = GeomViewTarget::Asset;
+        out.changed = true;
+    }
+}
+
+/// Public wrapper to show the Stage 1 Convert-to-OMP modal on `Doc`.
+pub(crate) fn show_convert_dialog_for_doc(ctx: &egui::Context, d: &mut Doc, out: &mut EditorOut) {
+    let Doc { project, geom_editor, .. } = d;
+    show_convert_dialog(ctx, &mut geom_editor.solidcraft, project, &mut geom_editor.selected_asset, out);
+}
+
+/// Public wrapper for emitting 3D origin plane/axis guides into the unified 3D viewport.
+pub(crate) fn append_origin_guides_pub(
+    sc: &SolidCraftWorkspace,
+    bounds: Option<Bounds>,
+    dark: bool,
+    lines3d: &mut Vec<([f64; 3], [f64; 3], Color32)>,
+    points: &mut Vec<([f64; 3], Color32, f32)>,
+) {
+    append_origin_guides(sc, bounds, dark, lines3d, points);
+}
+
+/// Draws bottom-left status and bottom-right shortcut scrim pills inside the unified 3D viewport.
+pub(crate) fn draw_viewport_status_pills(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    free_left: Option<f32>,
+    status_text: &str,
+    status_is_err: bool,
+    last_shortcut: Option<&str>,
+    perf_rect: Option<egui::Rect>,
+    dark: bool,
+) {
+    let col = if status_is_err { theme::error(dark) } else { theme::success(dark) };
+    let scrim = theme::scrim_fill(dark);
+    let scrim_stroke = Stroke::new(1.0, theme::popover_stroke(dark));
+    let p = ui.painter().with_clip_rect(rect);
+    let pad = vec2(7.0, 3.0);
+
+    let status_left = free_left.unwrap_or(rect.left()).max(rect.left()) + 8.0;
+    let mut right_edge_for_status = rect.right() - 10.0;
+    if rect.width() >= 420.0 {
+        let hint = match last_shortcut {
+            Some(last) => format!("Key: {last}"),
+            None if rect.width() < 780.0 => "S sketch · E extrude · Shift+K".to_string(),
+            None => "drag orbit · shift+drag pan · wheel zoom · S sketch · E extrude · Shift+K".to_string(),
+        };
+        let hint_col = ui.visuals().weak_text_color();
+        let hg = p.layout_no_wrap(hint, egui::FontId::proportional(theme::FONT_MIN), hint_col);
+        let hsz = hg.size() + pad * 2.0;
+        let mut h_rect = egui::Rect::from_min_size(pos2(rect.right() - 8.0 - hsz.x, rect.bottom() - 8.0 - hsz.y), hsz);
+        if let Some(pr) = perf_rect
+            && pr.intersects(h_rect)
+        {
+            h_rect = h_rect.translate(vec2(0.0, pr.top() - 6.0 - h_rect.bottom()));
+        }
+        p.rect_filled(h_rect, CornerRadius::same(theme::r_sm()), scrim);
+        p.rect_stroke(h_rect, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
+        p.galley(h_rect.min + pad, hg, hint_col);
+        right_edge_for_status = h_rect.left() - 8.0;
+    }
+    if !status_text.is_empty() && right_edge_for_status > status_left + 96.0 {
+        let max_sw = (right_edge_for_status - status_left - pad.x * 2.0).max(80.0);
+        let sg = p.layout(status_text.to_string(), egui::FontId::proportional(theme::FONT_MIN), col, max_sw);
+        let ssz = sg.size() + pad * 2.0;
+        let s_rect = egui::Rect::from_min_size(pos2(status_left, rect.bottom() - 8.0 - ssz.y), ssz);
+        p.rect_filled(s_rect, CornerRadius::same(theme::r_sm()), scrim);
+        p.rect_stroke(s_rect, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
+        p.galley(s_rect.min + pad, sg, col);
+    }
+}
+
+/// Render the embedded CAD editor inside OMP's Geometry Editor window (detached mode with internal ribbon).
+#[allow(dead_code)]
+pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut) {
+    show_solidcraft_cad_ui_mode(ui, d, out, false);
+}
+
+/// Legacy entrypoint kept compiling cleanly; unified Geometry workspace now orchestrates all
+/// stages directly via `geom_editor::show_embedded` / `editor_contents_impl`.
+#[allow(dead_code)]
+pub fn show_solidcraft_cad_ui_mode(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOut, embedded: bool) {
+    let dark = ui.visuals().dark_mode;
+    let mut jump_to_stage = None;
+    process_cad_shortcuts_and_palette(ui.ctx(), d, out, true, &mut jump_to_stage);
+    if !embedded {
+        draw_detached_cad_ribbon(ui, d, out, &mut jump_to_stage);
+    }
+    draw_bottom_timeline_bar(ui, d, out, embedded, &mut jump_to_stage);
+    let rect = ui.available_rect_before_wrap();
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+        viewkit::empty_state(
+            ui,
+            ic::CUBE,
+            "No geometry in this model yet",
+            "Start a sketch (S), add a primitive from Create, or import CAD/mesh.",
+        );
+    });
+    let mut pending_cmds = Vec::new();
+    draw_unified_floating_tree(ui.ctx(), rect, None, embedded, d, out, &mut jump_to_stage, &mut pending_cmds, dark);
+    for cmd in pending_cmds {
+        run_tree_cad_command(cmd, d, out, &mut jump_to_stage);
+    }
+    show_convert_dialog_for_doc(ui.ctx(), d, out);
     if let Some(st) = jump_to_stage {
-        geom_editor.stage = st;
+        d.geom_editor.stage = st;
     }
 }
 
@@ -1321,66 +1605,257 @@ fn append_origin_guides(
     }
 }
 
-/// Frosted floating card frame matching `solidcraft_theme::Tokens`.
-fn floating_card_frame(t: &ScTokens) -> egui::Frame {
-    let fill = Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 234);
+/// Frosted floating card frame using OMP theme surface, border, radius, and shadow tokens.
+fn floating_card_frame(dark: bool) -> egui::Frame {
     egui::Frame::NONE
-        .corner_radius(t.radius_lg)
-        .fill(fill)
-        .stroke(t.container_border(t.dialog_border))
-        .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(36) })
+        .corner_radius(theme::r_md())
+        .fill(theme::popover_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .shadow(theme::shadow_card(dark))
         .inner_margin(egui::Margin::same(8))
 }
 
-/// CAD-style Floating Part Tree rendered over the top-left of the 3D viewport.
-fn draw_floating_part_tree(
+/// Unified Floating Model Tree rendered over the top-left of the viewport across all three
+/// Geometry stages (`CAD`, `Assembly`, `Mesh and interfaces`) and for 3D, 2D, 1D, Assembly, and
+/// Model Preview targets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_unified_floating_tree(
     ctx: &egui::Context,
     viewport_rect: egui::Rect,
-    sc: &mut SolidCraftWorkspace,
-    project: &mut Project,
-    view3d: &mut View3D,
-    selected_asset: &mut Option<u32>,
+    free_left: Option<f32>,
+    embedded: bool,
+    d: &mut Doc,
     out: &mut EditorOut,
     jump_to_stage: &mut Option<GeomEditorStage>,
-    tool_clicks: &mut Vec<String>,
+    pending_cmds: &mut Vec<String>,
     dark: bool,
 ) {
     let t = ScTokens::get();
-    let card_w = sc.browser_width.clamp(220.0, (viewport_rect.width() * 0.42).max(220.0));
-    let top_offset = 42.0; // strictly below `geom_nav`'s top-left Fit / Zoom sel / View / Persp bar
+    let has_floating_proj_tree = embedded && free_left.is_some_and(|fl| fl > viewport_rect.left() + 20.0);
+    let anchor_x = free_left.unwrap_or(viewport_rect.left()).max(viewport_rect.left()) + theme::FLOAT_MARGIN;
+    let top_offset = if embedded {
+        if has_floating_proj_tree { theme::FLOAT_MARGIN } else { 46.0 }
+    } else {
+        42.0
+    };
+    let avail_w = (viewport_rect.right() - anchor_x - 132.0).max(196.0);
+    let card_w = d.geom_editor.solidcraft.browser_width.clamp(196.0, (viewport_rect.width() * 0.42).max(196.0).min(avail_w));
     let max_h = (viewport_rect.height() - top_offset - 58.0).max(120.0);
-    let anchor_pos = viewport_rect.left_top() + vec2(10.0, top_offset);
+    let anchor_pos = pos2(anchor_x, viewport_rect.top() + top_offset);
 
-    egui::Area::new(egui::Id::unique("omp_solidcraft_floating_browser"))
+    // Precompute snapshot lists for the Geometry Switcher dropdown
+    let mut geom_list: Vec<(u32, String, GeomDim, usize)> = d
+        .project
+        .geometries
+        .iter()
+        .map(|g| {
+            let n_uses = asset_consumers(&d.project, g.id).len();
+            (g.id, g.name.clone(), g.dim, n_uses)
+        })
+        .collect();
+    geom_list.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+
+    let geom_names: BTreeSet<String> = d.project.geometries.iter().map(|g| g.name.clone()).collect();
+    let standalone_asms: Vec<(usize, String, usize)> = d
+        .project
+        .assemblies
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !geom_names.contains(&a.name))
+        .map(|(i, a)| (i, a.name.clone(), a.instances.len().max(a.parts.len())))
+        .collect();
+
+    let preview_body_count = d
+        .preview
+        .as_ref()
+        .map(|p| p.visuals.len() + usize::from(!p.cfd.edges.is_empty()))
+        .unwrap_or(0);
+    let has_model_preview = preview_body_count > 0 || !d.project.components.is_empty();
+
+    let view_target = d.geom_editor.view_target;
+    let sel_asset_id = d.geom_editor.selected_asset;
+    let sel_asset_meta: Option<(u32, String, GeomDim)> =
+        sel_asset_id.and_then(|id| d.project.geometry(id).map(|g| (g.id, g.name.clone(), g.dim)));
+
+    let switcher_label = match view_target {
+        GeomViewTarget::ModelPreview => {
+            if preview_body_count > 0 {
+                format!("Model bodies ({preview_body_count})")
+            } else {
+                "All model geometry".to_string()
+            }
+        }
+        GeomViewTarget::Assembly => d
+            .project
+            .assemblies
+            .get(d.geom_editor.cad.selected_asm)
+            .map(|a| format!("[ASM] {}", a.name))
+            .unwrap_or_else(|| "Assembly".to_string()),
+        GeomViewTarget::Asset => {
+            if let Some((_, ref name, dim)) = sel_asset_meta {
+                let (tag, _) = theme::dim_badge(dim, dark);
+                format!("[{tag}] {name}")
+            } else if !d.geom_editor.solidcraft.host.features().is_empty() {
+                format!("[3D] {}", d.geom_editor.solidcraft.part_name)
+            } else if preview_body_count > 0 {
+                format!("Model bodies ({preview_body_count})")
+            } else {
+                "No geometry".to_string()
+            }
+        }
+    };
+
+    let mut pick_asset: Option<u32> = None;
+    let mut pick_asm: Option<usize> = None;
+    let mut pick_model_preview = false;
+    let mut dup_asset: Option<u32> = None;
+    let mut req_delete_asset: Option<u32> = None;
+    let mut quick_cmd: Option<&'static str> = None;
+    let mut toggle_model_preview_overlay = false;
+
+    let area_id = if embedded { "omp_solidcraft_floating_browser_emb" } else { "omp_solidcraft_floating_browser" };
+    egui::Area::new(egui::Id::unique(area_id))
         .order(egui::Order::Middle)
         .fixed_pos(anchor_pos)
         .show(ctx, |ui| {
-            floating_card_frame(&t).show(ui, |ui| {
+            floating_card_frame(dark).show(ui, |ui| {
                 ui.set_width(card_w);
 
-                // Collapsible card header: chevron + part name + body count pill
+                // ---- Top Header: Collapse chevron + prominent Geometry Switcher Dropdown ----
                 ui.horizontal(|ui| {
-                    let chev = if sc.browser_collapsed { "▸" } else { "▾" };
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let collapsed = d.geom_editor.solidcraft.browser_collapsed;
+                    let chev = if collapsed { "▸" } else { "▾" };
                     if ui
                         .add(egui::Button::new(RichText::new(chev).strong()).frame(false))
-                        .on_hover_text(if sc.browser_collapsed { "Expand browser" } else { "Collapse browser" })
+                        .on_hover_text(if collapsed { "Expand model tree" } else { "Collapse model tree" })
                         .clicked()
                     {
-                        sc.browser_collapsed = !sc.browser_collapsed;
+                        d.geom_editor.solidcraft.browser_collapsed = !collapsed;
                     }
-                    ui.label(RichText::new(&sc.part_name).strong().color(t.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let nb = sc.cached_bodies.len();
-                        ui.label(
-                            RichText::new(format!("{nb} {}", if nb == 1 { "body" } else { "bodies" }))
-                                .small()
-                                .color(t.text_dim),
-                        );
+                    let combo_w = (card_w - 26.0).max(130.0);
+                    egui::ComboBox::from_id_salt(if embedded {
+                        "omp_geom_switcher_emb"
+                    } else {
+                        "omp_geom_switcher"
+                    })
+                    .width(combo_w)
+                    .selected_text(RichText::new(&switcher_label).strong().color(t.text))
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(combo_w.max(220.0));
+                        if !geom_list.is_empty() {
+                            ui.label(RichText::new("Model geometries").small().weak());
+                            for (gid, gname, dim, n_uses) in &geom_list {
+                                let is_sel =
+                                    view_target == GeomViewTarget::Asset && sel_asset_id == Some(*gid);
+                                let (tag, col) = theme::dim_badge(*dim, dark);
+                                let uses = if *n_uses == 0 {
+                                    "unused".to_string()
+                                } else if *n_uses == 1 {
+                                    "1 use".to_string()
+                                } else {
+                                    format!("{n_uses} uses")
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(tag).monospace().small().color(col));
+                                    if ui
+                                        .selectable_label(is_sel, format!("{gname}  ({uses})"))
+                                        .clicked()
+                                    {
+                                        pick_asset = Some(*gid);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                        if !standalone_asms.is_empty() {
+                            if !geom_list.is_empty() {
+                                ui.separator();
+                            }
+                            ui.label(RichText::new("Assemblies").small().weak());
+                            for (ai, aname, n_parts) in &standalone_asms {
+                                let is_sel = view_target == GeomViewTarget::Assembly
+                                    && d.geom_editor.cad.selected_asm == *ai;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("ASM").monospace().small().color(theme::accent(dark)),
+                                    );
+                                    if ui
+                                        .selectable_label(is_sel, format!("{aname}  ({n_parts} parts)"))
+                                        .clicked()
+                                    {
+                                        pick_asm = Some(*ai);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                        if has_model_preview {
+                            if !geom_list.is_empty() || !standalone_asms.is_empty() {
+                                ui.separator();
+                            }
+                            let is_sel = view_target == GeomViewTarget::ModelPreview;
+                            let lbl = if preview_body_count > 0 {
+                                format!("Model bodies ({preview_body_count})")
+                            } else {
+                                "All model geometry".to_string()
+                            };
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                pick_model_preview = true;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("+ New 3D CAD part").clicked() {
+                            quick_cmd = Some("geom.new_3d");
+                            ui.close();
+                        }
+                        if ui.button("+ New 2D sketch").clicked() {
+                            quick_cmd = Some("geom.new_2d");
+                            ui.close();
+                        }
+                        if ui.button("+ New 1D curve").clicked() {
+                            quick_cmd = Some("geom.new_1d");
+                            ui.close();
+                        }
+                        if ui.button("Import CAD / mesh…").clicked() {
+                            quick_cmd = Some("file.import");
+                            ui.close();
+                        }
                     });
                 });
 
-                if sc.browser_collapsed {
+                if d.geom_editor.solidcraft.browser_collapsed {
                     return;
+                }
+
+                // Compact quick-action strip for active asset (Duplicate / Delete / Ghost Model Preview)
+                if let Some((aid, _, _)) = sel_asset_meta
+                    && view_target == GeomViewTarget::Asset
+                {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icons::tool_button(ui, ic::COPY, 13.0, "Duplicate geometry asset").clicked() {
+                            dup_asset = Some(aid);
+                        }
+                        if icons::tool_button(ui, ic::TRASH, 13.0, "Delete geometry asset").clicked() {
+                            req_delete_asset = Some(aid);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let on = d.geom_editor.show_model_preview;
+                            if ui
+                                .add(
+                                    egui::Button::selectable(on, RichText::new("Model ghost").small())
+                                        .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Overlay translucent 3D bodies from the model map")
+                                .clicked()
+                            {
+                                toggle_model_preview_overlay = true;
+                            }
+                        });
+                    });
                 }
 
                 ui.add_space(2.0);
@@ -1390,636 +1865,1305 @@ fn draw_floating_part_tree(
                     .id_salt("omp_sc_floating_tree_scroll")
                     .max_height(max_h)
                     .show(ui, |ui| {
-                        draw_conflict_banner(ui, sc, project, view3d, dark);
+                        // Case A: Viewing Model Preview (no geometry asset / explicit Model bodies selection)
+                        if view_target == GeomViewTarget::ModelPreview
+                            || (view_target == GeomViewTarget::Asset
+                                && sel_asset_meta.is_none()
+                                && d.geom_editor.solidcraft.host.features().is_empty())
+                        {
+                            if let Some(p) = d.preview.as_ref()
+                                && (!p.visuals.is_empty() || !p.cfd.edges.is_empty())
+                            {
+                                ui.label(
+                                    RichText::new(format!("Model 3D preview ({} visual(s))", p.visuals.len()))
+                                        .small()
+                                        .strong(),
+                                );
+                                for (vi, v) in p.visuals.iter().take(24).enumerate() {
+                                    let name = match v {
+                                        omp::assemble::Visual::Body { name, .. }
+                                        | omp::assemble::Visual::Mesh { name, .. } => name.as_str(),
+                                        _ => "Visual",
+                                    };
+                                    sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_prev_vis", vi)),
+                                        &ScTreeRow { depth: 1, icon: "box", label: name, name: true, ..Default::default() },
+                                    );
+                                }
+                                if p.visuals.len() > 24 {
+                                    ui.label(
+                                        RichText::new(format!("+{} more bodies", p.visuals.len() - 24)).small().weak(),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "These bodies come from model components. Use Create or the switcher above to add a CAD part.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("No geometry in this model yet. Use Create or the switcher above.")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            return;
+                        }
 
-                        let feats = sc.host.features();
-                        let params = sc.host.parameters();
-                        let comps = sc.host.components();
-                        let joints = sc.host.joints_si();
-                        let density = sc.resolve_density(project);
+                        // Case B: Viewing a standalone Assembly
+                        if view_target == GeomViewTarget::Assembly {
+                            let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len().saturating_sub(1));
+                            if let Some(asm) = d.project.assemblies.get(ai) {
+                                let n_inst = asm.instances.len();
+                                let n_j = asm.joints.len();
+                                let p_cnt = n_inst.to_string();
+                                let p_hdr = sc_tree_row(
+                                    ui,
+                                    egui::Id::unique(("asm_tree_parts", ai)),
+                                    &ScTreeRow {
+                                        depth: 0,
+                                        fold: Some(d.geom_editor.solidcraft.fold_bodies),
+                                        icon: "component",
+                                        label: "Parts & instances",
+                                        count: &p_cnt,
+                                        ..Default::default()
+                                    },
+                                );
+                                if p_hdr.fold || p_hdr.clicked {
+                                    d.geom_editor.solidcraft.fold_bodies = !d.geom_editor.solidcraft.fold_bodies;
+                                }
+                                if d.geom_editor.solidcraft.fold_bodies {
+                                    let mut click_inst = None;
+                                    for (ii, inst) in asm.instances.iter().enumerate() {
+                                        let sel = d.geom_editor.cad.selected_inst == Some(ii);
+                                        let tag = if inst.fixed { "fixed" } else { "" };
+                                        let r = sc_tree_row(
+                                            ui,
+                                            egui::Id::unique(("asm_tree_inst", ai, ii)),
+                                            &ScTreeRow {
+                                                depth: 1,
+                                                icon: "box",
+                                                label: &inst.name,
+                                                name: true,
+                                                selected: sel,
+                                                secondary: tag,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if r.clicked {
+                                            click_inst = Some(ii);
+                                        }
+                                    }
+                                    if let Some(ii) = click_inst {
+                                        d.geom_editor.cad.selected_inst = Some(ii);
+                                        *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                    }
+                                }
+                                let j_cnt = n_j.to_string();
+                                let j_hdr = sc_tree_row(
+                                    ui,
+                                    egui::Id::unique(("asm_tree_joints", ai)),
+                                    &ScTreeRow {
+                                        depth: 0,
+                                        fold: Some(d.geom_editor.solidcraft.fold_joints),
+                                        icon: "joint",
+                                        label: "Joints & mates",
+                                        count: &j_cnt,
+                                        ..Default::default()
+                                    },
+                                );
+                                if j_hdr.fold || j_hdr.clicked {
+                                    d.geom_editor.solidcraft.fold_joints = !d.geom_editor.solidcraft.fold_joints;
+                                    *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                }
+                                if d.geom_editor.solidcraft.fold_joints {
+                                    for (ji, j) in asm.joints.iter().enumerate() {
+                                        let r = sc_tree_row(
+                                            ui,
+                                            egui::Id::unique(("asm_tree_j", ai, ji)),
+                                            &ScTreeRow {
+                                                depth: 1,
+                                                icon: "joint",
+                                                label: &j.name,
+                                                name: true,
+                                                secondary: j.kind.omp_kind(),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if r.clicked {
+                                            *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                        }
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                if ui.small_button("Open assembly inspector").clicked() {
+                                    *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                }
+                            }
+                            return;
+                        }
 
-                        // ---- 1. Document Settings ----
-                        let units_str = sc.host.session.doc.units.clone();
+                        // Case C: Active GeometryAsset / SolidCraft CAD part
+                        let is_solidcraft_backed = sel_asset_meta
+                            .as_ref()
+                            .map(|(_, name, dim)| {
+                                *dim == GeomDim::D3 && asset_has_solidcraft(&d.geom_editor.solidcraft, &d.project, name)
+                            })
+                            .unwrap_or(true);
+                        let active_dim = sel_asset_meta.as_ref().map(|(_, _, dim)| *dim).unwrap_or(GeomDim::D3);
+
+                        {
+                            let Doc { project, geom_editor, .. } = d;
+                            draw_conflict_banner(
+                                ui,
+                                &mut geom_editor.solidcraft,
+                                project,
+                                &mut geom_editor.view3d,
+                                dark,
+                            );
+                        }
+
+                        // ---- 1. Document / Geometry Settings (rename, units, Used-by & Bind) ----
+                        let units_str = if is_solidcraft_backed {
+                            d.geom_editor.solidcraft.host.session.doc.units.clone()
+                        } else {
+                            "m (SI)".to_string()
+                        };
                         let ds_resp = sc_tree_row(
                             ui,
                             egui::Id::unique("sc_tree_doc_settings"),
                             &ScTreeRow {
                                 depth: 0,
-                                fold: Some(sc.fold_doc_settings),
+                                fold: Some(d.geom_editor.solidcraft.fold_doc_settings),
                                 icon: "table",
-                                label: "Document Settings",
+                                label: "Geometry settings",
                                 secondary: &units_str,
                                 ..Default::default()
                             },
                         );
                         if ds_resp.fold || ds_resp.clicked {
-                            sc.fold_doc_settings = !sc.fold_doc_settings;
+                            d.geom_editor.solidcraft.fold_doc_settings = !d.geom_editor.solidcraft.fold_doc_settings;
                         }
-                        if sc.fold_doc_settings {
-                            if sc.rename_for != sc.part_name {
-                                sc.rename_for = sc.part_name.clone();
-                                sc.rename_buf = sc.part_name.clone();
+                        if d.geom_editor.solidcraft.fold_doc_settings {
+                            let cur_name = sel_asset_meta
+                                .as_ref()
+                                .map(|(_, n, _)| n.clone())
+                                .unwrap_or_else(|| d.geom_editor.solidcraft.part_name.clone());
+                            if d.geom_editor.solidcraft.rename_for != cur_name {
+                                d.geom_editor.solidcraft.rename_for = cur_name.clone();
+                                d.geom_editor.solidcraft.rename_buf = cur_name.clone();
                             }
                             ui.indent("sc_doc_settings_indent", |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Part").small().color(t.text_dim));
+                                    ui.label(RichText::new("Name").small().color(t.text_dim));
                                     let r = ui.add(
-                                        egui::TextEdit::singleline(&mut sc.rename_buf)
-                                            .desired_width(card_w - 86.0),
+                                        egui::TextEdit::singleline(&mut d.geom_editor.solidcraft.rename_buf)
+                                            .desired_width((card_w - 86.0).max(90.0)),
                                     );
                                     if r.lost_focus() {
                                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                            sc.rename_buf = sc.part_name.clone();
+                                            d.geom_editor.solidcraft.rename_buf = cur_name.clone();
                                         } else {
-                                            let want = sc.rename_buf.clone();
-                                            match sc.rename_part(project, &want) {
-                                                Ok(true) => {
+                                            let want = d.geom_editor.solidcraft.rename_buf.trim().to_string();
+                                            if !want.is_empty() && want != cur_name {
+                                                if is_solidcraft_backed {
+                                                    let Doc { project, geom_editor, .. } = d;
+                                                    match geom_editor.solidcraft.rename_part(project, &want) {
+                                                        Ok(true) => {
+                                                            out.changed = true;
+                                                            out.discrete_commit = true;
+                                                            geom_editor.solidcraft.set_status(
+                                                                format!("Renamed to '{want}'"),
+                                                                false,
+                                                            );
+                                                        }
+                                                        Ok(false) => {}
+                                                        Err(e) => geom_editor.solidcraft.set_status(e, true),
+                                                    }
+                                                } else if let Some(aid) = sel_asset_id
+                                                    && let Some(g) = d.project.geometry_mut(aid)
+                                                {
+                                                    g.name = want.clone();
+                                                    d.geom_editor.solidcraft.part_name = want.clone();
                                                     out.changed = true;
                                                     out.discrete_commit = true;
-                                                    sc.set_status(format!("Renamed the part to '{}'", sc.part_name), false);
                                                 }
-                                                Ok(false) => {}
-                                                Err(e) => sc.set_status(e, true),
                                             }
-                                            sc.rename_for.clear();
+                                            d.geom_editor.solidcraft.rename_for.clear();
                                         }
                                     }
                                 });
-                                ui.label(RichText::new(format!("Units: {units_str} (OMP SI bridge)")).small().weak());
+                                if let Some(aid) = sel_asset_id {
+                                    let Doc { project, geom_editor, .. } = d;
+                                    let (ch, dc, sel_c) = used_by_and_bind_ui(ui, project, geom_editor, aid);
+                                    out.changed |= ch;
+                                    out.discrete_commit |= dc;
+                                    if sel_c.is_some() {
+                                        out.select_comp = sel_c;
+                                    }
+                                }
                             });
                         }
 
-                        // ---- 2. Named Views ----
-                        let nv_count = (7 + sc.saved_views.len()).to_string();
-                        let nv_resp = sc_tree_row(
-                            ui,
-                            egui::Id::unique("sc_tree_named_views"),
-                            &ScTreeRow {
-                                depth: 0,
-                                fold: Some(sc.fold_named_views),
-                                icon: "view",
-                                label: "Named Views",
-                                count: &nv_count,
-                                ..Default::default()
-                            },
-                        );
-                        if nv_resp.fold || nv_resp.clicked {
-                            sc.fold_named_views = !sc.fold_named_views;
+                        // ---- 2. Named Views (3D / 1D only) ----
+                        if active_dim != GeomDim::D2 {
+                            let nv_count = (7 + d.geom_editor.solidcraft.saved_views.len()).to_string();
+                            let nv_resp = sc_tree_row(
+                                ui,
+                                egui::Id::unique("sc_tree_named_views"),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(d.geom_editor.solidcraft.fold_named_views),
+                                    icon: "view",
+                                    label: "Named views",
+                                    count: &nv_count,
+                                    ..Default::default()
+                                },
+                            );
+                            if nv_resp.fold || nv_resp.clicked {
+                                d.geom_editor.solidcraft.fold_named_views = !d.geom_editor.solidcraft.fold_named_views;
+                            }
+                            if d.geom_editor.solidcraft.fold_named_views {
+                                let sc_bounds = d.geom_editor.solidcraft.bounds.or(d.geom_editor.eval_bounds);
+                                for (key, lbl) in [
+                                    ("iso", "Home (Iso)"),
+                                    ("front", "Front"),
+                                    ("back", "Back"),
+                                    ("right", "Right"),
+                                    ("left", "Left"),
+                                    ("top", "Top"),
+                                    ("bottom", "Bottom"),
+                                ] {
+                                    let r = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_nv_std", key)),
+                                        &ScTreeRow { depth: 1, icon: "view", label: lbl, ..Default::default() },
+                                    );
+                                    if r.clicked {
+                                        geom_nav::standard_view(&mut d.geom_editor.view3d, key);
+                                        if key == "iso"
+                                            && let Some(b) = sc_bounds
+                                        {
+                                            geom_nav::fit(&mut d.geom_editor.view3d, b);
+                                        }
+                                    }
+                                }
+                                let mut apply_saved: Option<usize> = None;
+                                for (vi, sv) in d.geom_editor.solidcraft.saved_views.iter().enumerate() {
+                                    let r = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_nv_usr", vi)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            icon: "view",
+                                            label: &sv.name,
+                                            name: true,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if r.clicked {
+                                        apply_saved = Some(vi);
+                                    }
+                                }
+                                if let Some(vi) = apply_saved
+                                    && let Some(sv) = d.geom_editor.solidcraft.saved_views.get(vi).cloned()
+                                {
+                                    d.geom_editor.view3d.yaw = sv.yaw;
+                                    d.geom_editor.view3d.pitch = sv.pitch;
+                                    d.geom_editor.view3d.dist = sv.dist;
+                                    d.geom_editor.view3d.target = sv.target;
+                                    d.geom_editor.view3d.ortho = sv.ortho;
+                                    d.geom_editor.solidcraft.set_status(format!("Applied named view '{}'", sv.name), false);
+                                }
+                            }
                         }
-                        if sc.fold_named_views {
-                            for (key, lbl) in [
-                                ("iso", "Home (Iso)"),
-                                ("front", "Front"),
-                                ("back", "Back"),
-                                ("right", "Right"),
-                                ("left", "Left"),
-                                ("top", "Top"),
-                                ("bottom", "Bottom"),
-                            ] {
-                                let r = sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_nv_std", key)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        icon: "view",
-                                        label: lbl,
-                                        ..Default::default()
-                                    },
-                                );
-                                if r.clicked {
-                                    geom_nav::standard_view(view3d, key);
-                                    if key == "iso"
-                                        && let Some(b) = sc.bounds
+
+                        // ---- 3. Origin (3D SolidCraft only) ----
+                        if is_solidcraft_backed {
+                            let sc = &mut d.geom_editor.solidcraft;
+                            let orig_resp = sc_tree_row(
+                                ui,
+                                egui::Id::unique("sc_tree_origin"),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(sc.fold_origin),
+                                    eye: Some(sc.origin_visible),
+                                    icon: "origin",
+                                    label: "Origin",
+                                    ..Default::default()
+                                },
+                            );
+                            if orig_resp.fold || orig_resp.clicked {
+                                sc.fold_origin = !sc.fold_origin;
+                            }
+                            if orig_resp.eye {
+                                sc.origin_visible = !sc.origin_visible;
+                                sc.origin_vis.fill(sc.origin_visible);
+                            }
+                            if sc.fold_origin {
+                                let origin_items: [(&str, &str, Option<&str>); 7] = [
+                                    ("XY Plane", "plane", Some("xy")),
+                                    ("YZ Plane", "plane", Some("yz")),
+                                    ("XZ Plane", "plane", Some("xz")),
+                                    ("X Axis", "axis", None),
+                                    ("Y Axis", "axis", None),
+                                    ("Z Axis", "axis", None),
+                                    ("Origin Point", "point", None),
+                                ];
+                                for (oi, (lbl, icon, plane_opt)) in origin_items.iter().enumerate() {
+                                    let vis = sc.origin_visible && sc.origin_vis[oi];
+                                    let r = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_origin_item", oi)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            eye: Some(vis),
+                                            icon,
+                                            label: lbl,
+                                            dim: !vis,
+                                            selected: plane_opt.is_some_and(|pl| sc.sketch_plane == pl),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if r.eye {
+                                        sc.origin_vis[oi] = !sc.origin_vis[oi];
+                                        if sc.origin_vis[oi] {
+                                            sc.origin_visible = true;
+                                        }
+                                    }
+                                    if r.clicked
+                                        && let Some(pl) = plane_opt
                                     {
-                                        geom_nav::fit(view3d, b);
+                                        sc.sketch_plane = (*pl).to_string();
+                                        sc.set_status(
+                                            format!("Selected {lbl} (double-click or click 'New sketch' to sketch)"),
+                                            false,
+                                        );
                                     }
-                                }
-                            }
-                            let mut apply_saved: Option<usize> = None;
-                            for (vi, sv) in sc.saved_views.iter().enumerate() {
-                                let r = sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_nv_usr", vi)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        icon: "view",
-                                        label: &sv.name,
-                                        name: true,
-                                        ..Default::default()
-                                    },
-                                );
-                                if r.clicked {
-                                    apply_saved = Some(vi);
-                                }
-                            }
-                            if let Some(vi) = apply_saved
-                                && let Some(sv) = sc.saved_views.get(vi)
-                            {
-                                view3d.yaw = sv.yaw;
-                                view3d.pitch = sv.pitch;
-                                view3d.dist = sv.dist;
-                                view3d.target = sv.target;
-                                view3d.ortho = sv.ortho;
-                                sc.set_status(format!("Applied named view '{}'", sv.name), false);
-                            }
-                        }
-
-                        // ---- 3. Origin (XY/YZ/XZ planes, X/Y/Z axes, Origin point) ----
-                        let orig_resp = sc_tree_row(
-                            ui,
-                            egui::Id::unique("sc_tree_origin"),
-                            &ScTreeRow {
-                                depth: 0,
-                                fold: Some(sc.fold_origin),
-                                eye: Some(sc.origin_visible),
-                                icon: "origin",
-                                label: "Origin",
-                                ..Default::default()
-                            },
-                        );
-                        if orig_resp.fold || orig_resp.clicked {
-                            sc.fold_origin = !sc.fold_origin;
-                        }
-                        if orig_resp.eye {
-                            sc.origin_visible = !sc.origin_visible;
-                            sc.origin_vis.fill(sc.origin_visible);
-                        }
-                        if sc.fold_origin {
-                            let origin_items: [(&str, &str, Option<&str>); 7] = [
-                                ("XY Plane", "plane", Some("xy")),
-                                ("YZ Plane", "plane", Some("yz")),
-                                ("XZ Plane", "plane", Some("xz")),
-                                ("X Axis", "axis", None),
-                                ("Y Axis", "axis", None),
-                                ("Z Axis", "axis", None),
-                                ("Origin Point", "point", None),
-                            ];
-                            for (oi, (lbl, icon, plane_opt)) in origin_items.iter().enumerate() {
-                                let vis = sc.origin_visible && sc.origin_vis[oi];
-                                let r = sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_origin_item", oi)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        eye: Some(vis),
-                                        icon,
-                                        label: lbl,
-                                        dim: !vis,
-                                        selected: plane_opt.is_some_and(|pl| sc.sketch_plane == pl),
-                                        ..Default::default()
-                                    },
-                                );
-                                if r.eye {
-                                    sc.origin_vis[oi] = !sc.origin_vis[oi];
-                                    if sc.origin_vis[oi] {
-                                        sc.origin_visible = true;
-                                    }
-                                }
-                                if r.clicked
-                                    && let Some(pl) = plane_opt
-                                {
-                                    sc.sketch_plane = (*pl).to_string();
-                                    sc.set_status(format!("Selected {lbl} (double-click or click 'New sketch' to sketch)"), false);
-                                }
-                                if r.double
-                                    && let Some(pl) = plane_opt
-                                {
-                                    sc.sketch_plane = (*pl).to_string();
-                                    match sc.host.execute("sketch.create", json!({ "plane": pl })) {
-                                        Ok(_) => {
-                                            sc.ribbon.active_tab = "SKETCH".to_string();
-                                            sc.ribbon.active_tool = Some("sketch.rect".to_string());
-                                            sc.inspector_tab = 0;
-                                            sc.set_status(format!("Created sketch on {lbl}"), false);
+                                    if r.double
+                                        && let Some(pl) = plane_opt
+                                    {
+                                        sc.sketch_plane = (*pl).to_string();
+                                        match sc.host.execute("sketch.create", json!({ "plane": pl })) {
+                                            Ok(_) => {
+                                                sc.ribbon.active_tab = "SKETCH".to_string();
+                                                sc.ribbon.active_tool = Some("sketch.rect".to_string());
+                                                sc.inspector_tab = 0;
+                                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                                sc.set_status(format!("Created sketch on {lbl}"), false);
+                                            }
+                                            Err(e) => sc.set_status(e, true),
                                         }
-                                        Err(e) => sc.set_status(e, true),
                                     }
                                 }
-                            }
-                            ui.indent("sc_origin_sketch_btn", |ui| {
-                                if ui
-                                    .small_button(format!("New sketch on {}", sc.sketch_plane.to_uppercase()))
-                                    .on_hover_text("Start a 2D sketch on the selected construction plane")
-                                    .clicked()
-                                {
-                                    tool_clicks.push("sketch.create".into());
-                                }
-                            });
-                        }
-
-                        // ---- 4. Bodies ----
-                        let bodies_count = sc.cached_bodies.len().to_string();
-                        let any_body_vis = sc.cached_bodies.iter().any(|b| !sc.hidden_bodies.contains(&b.name));
-                        let b_hdr = sc_tree_row(
-                            ui,
-                            egui::Id::unique("sc_tree_bodies"),
-                            &ScTreeRow {
-                                depth: 0,
-                                fold: Some(sc.fold_bodies),
-                                eye: (!sc.cached_bodies.is_empty()).then_some(any_body_vis),
-                                icon: "folder",
-                                label: "Bodies",
-                                count: &bodies_count,
-                                ..Default::default()
-                            },
-                        );
-                        if b_hdr.fold || b_hdr.clicked {
-                            sc.fold_bodies = !sc.fold_bodies;
-                        }
-                        if b_hdr.eye {
-                            if any_body_vis {
-                                for b in &sc.cached_bodies {
-                                    sc.hidden_bodies.insert(b.name.clone());
-                                }
-                            } else {
-                                sc.hidden_bodies.clear();
-                            }
-                            sc.invalidate_preview();
-                        }
-                        if sc.fold_bodies {
-                            if sc.cached_bodies.is_empty() {
-                                ui.indent("sc_no_bodies", |ui| {
-                                    ui.label(RichText::new("No bodies yet").small().weak());
+                                ui.indent("sc_origin_sketch_btn", |ui| {
+                                    if ui
+                                        .small_button(format!("New sketch on {}", sc.sketch_plane.to_uppercase()))
+                                        .on_hover_text("Start a 2D sketch on the selected construction plane")
+                                        .clicked()
+                                    {
+                                        *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                        pending_cmds.push("sketch.create".into());
+                                    }
                                 });
                             }
-                            let rows: Vec<(String, f64, bool)> = sc
-                                .cached_bodies
-                                .iter()
-                                .map(|b| (b.name.clone(), b.volume_m3 * density, b.is_surface))
-                                .collect();
-                            let mut toggled = false;
-                            let mut isolate: Option<usize> = None;
-                            let mut zoom: Option<usize> = None;
-                            let mut show_all = false;
-                            let mut delete: Option<String> = None;
-                            let mut push_body: Option<usize> = None;
-                            for (bi, (name, mass, is_surf)) in rows.iter().enumerate() {
-                                let sel = sc.selected_body == bi;
-                                let vis = !sc.hidden_bodies.contains(name);
-                                let mass_str = format!("{mass:.3} kg");
-                                let rr = sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_body", bi, name.as_str())),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        eye: Some(vis),
-                                        icon: if *is_surf { "surface" } else { "box" },
-                                        label: name,
-                                        name: true,
-                                        selected: sel,
-                                        dim: !vis,
-                                        secondary: &mass_str,
-                                        ..Default::default()
-                                    },
-                                );
-                                if rr.eye {
-                                    if vis {
-                                        sc.hidden_bodies.insert(name.clone());
-                                    } else {
-                                        sc.hidden_bodies.remove(name);
+                        }
+
+                        // ---- 4. Bodies / Features ----
+                        if is_solidcraft_backed {
+                            let Doc { project, geom_editor, .. } = d;
+                            let sc = &mut geom_editor.solidcraft;
+                            let view3d = &mut geom_editor.view3d;
+                            let density = sc.resolve_density(project);
+                            let feats = sc.host.features();
+
+                            // 4a. SolidCraft Bodies
+                            let bodies_count = sc.cached_bodies.len().to_string();
+                            let any_body_vis = sc.cached_bodies.iter().any(|b| !sc.hidden_bodies.contains(&b.name));
+                            let b_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique("sc_tree_bodies"),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(sc.fold_bodies),
+                                    eye: (!sc.cached_bodies.is_empty()).then_some(any_body_vis),
+                                    icon: "folder",
+                                    label: "Bodies",
+                                    count: &bodies_count,
+                                    ..Default::default()
+                                },
+                            );
+                            if b_hdr.fold || b_hdr.clicked {
+                                sc.fold_bodies = !sc.fold_bodies;
+                            }
+                            if b_hdr.eye {
+                                if any_body_vis {
+                                    for b in &sc.cached_bodies {
+                                        sc.hidden_bodies.insert(b.name.clone());
                                     }
-                                    toggled = true;
+                                } else {
+                                    sc.hidden_bodies.clear();
                                 }
-                                if rr.clicked {
-                                    sc.selected_body = bi;
-                                }
-                                if rr.double {
-                                    zoom = Some(bi);
-                                }
-                                if let Some(resp) = rr.resp {
-                                    resp.context_menu(|ui| {
-                                        if ui.button("Zoom to").clicked() {
-                                            zoom = Some(bi);
-                                            ui.close();
-                                        }
-                                        if ui.button("Isolate").clicked() {
-                                            isolate = Some(bi);
-                                            ui.close();
-                                        }
-                                        if ui.button("Show all").clicked() {
-                                            show_all = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("Move…").clicked() {
-                                            sc.selected_body = bi;
-                                            sc.ribbon.active_tool = Some("solid.move".into());
-                                            ui.close();
-                                        }
-                                        if ui.button("Push to OMP Meshing →").clicked() {
-                                            push_body = Some(bi);
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Delete body").clicked() {
-                                            delete = Some(name.clone());
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                            }
-                            if let Some(bi) = isolate {
-                                sc.hidden_bodies = rows
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| *i != bi)
-                                    .map(|(_, r)| r.0.clone())
-                                    .collect();
-                                sc.selected_body = bi;
-                                toggled = true;
-                            }
-                            if show_all {
-                                sc.hidden_bodies.clear();
-                                toggled = true;
-                            }
-                            if let Some(bi) = zoom
-                                && let Some(b) = sc.cached_bodies.get(bi)
-                            {
-                                let bb = (b.bbox_min_m, b.bbox_max_m);
-                                sc.selected_body = bi;
-                                geom_nav::fit(view3d, bb);
-                            }
-                            if toggled {
                                 sc.invalidate_preview();
                             }
-                            if let Some(bi) = push_body
-                                && let Some(b) = sc.cached_bodies.get(bi).cloned()
-                            {
-                                let bname = b.name.clone();
-                                let asset = solidcraft_bridge::body_to_geometry_asset(&b, Some(&sc.material_id));
-                                let next_id = project.add_geometry(asset);
-                                *selected_asset = Some(next_id);
-                                sc.bound_seen = Some(next_id);
-                                *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
-                                out.changed = true;
-                                out.discrete_commit = true;
-                                sc.set_status(format!("Pushed '{bname}' to GeometryAsset #{next_id}"), false);
-                            }
-                            if let Some(nm) = delete {
-                                sc.run("solid.remove", json!({ "bodies": [nm.clone()] }), format!("Removed body '{nm}'"));
-                            }
-                            if let Some((faces_count, edges_count, volume_m3)) =
-                                sc.cached_bodies.get(sc.selected_body).map(|b| (b.faces_count, b.edges_count, b.volume_m3))
-                            {
-                                let mass = volume_m3 * density;
-                                ui.indent("sc_body_props_indent", |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{faces_count}F {edges_count}E · V={volume_m3:.3e} m³ · m={mass:.3} kg"
-                                        ))
-                                        .small()
-                                        .color(t.text_dim),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.checkbox(&mut sc.gizmo_on, RichText::new("Gizmo").small());
-                                        if ui.small_button("Sync Asm").on_hover_text("Replace project assembly from CAD").clicked() {
-                                            store_assembly(sc, project, true);
-                                            out.changed = true;
-                                            out.discrete_commit = true;
-                                            sc.set_status("Replaced project assembly with the design file", false);
-                                        }
-                                        if ui
-                                            .small_button("Push to Meshing →")
-                                            .on_hover_text("Send selected CAD body to Stage 3 GeometryAsset for FE meshing and interfaces")
-                                            .clicked()
-                                            && let Some(b) = sc.cached_bodies.get(sc.selected_body).cloned()
-                                        {
-                                            let bname = b.name.clone();
-                                            let asset = solidcraft_bridge::body_to_geometry_asset(&b, Some(&sc.material_id));
-                                            let next_id = project.add_geometry(asset);
-                                            *selected_asset = Some(next_id);
-                                            sc.bound_seen = Some(next_id);
-                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
-                                            out.changed = true;
-                                            out.discrete_commit = true;
-                                            sc.set_status(format!("Pushed '{bname}' to GeometryAsset #{next_id}"), false);
-                                        }
+                            if sc.fold_bodies {
+                                if sc.cached_bodies.is_empty() {
+                                    ui.indent("sc_no_bodies", |ui| {
+                                        ui.label(RichText::new("No bodies yet").small().weak());
                                     });
-                                });
-                            }
-                        }
-
-                        // ---- 5. Sketches ----
-                        let sketches: Vec<_> = feats.iter().filter(|f| f.kind.contains("Sketch")).collect();
-                        let sk_count = sketches.len().to_string();
-                        let sk_hdr = sc_tree_row(
-                            ui,
-                            egui::Id::unique("sc_tree_sketches"),
-                            &ScTreeRow {
-                                depth: 0,
-                                fold: Some(sc.fold_sketches),
-                                icon: "sketch",
-                                label: "Sketches",
-                                count: &sk_count,
-                                ..Default::default()
-                            },
-                        );
-                        if sk_hdr.fold || sk_hdr.clicked {
-                            sc.fold_sketches = !sc.fold_sketches;
-                        }
-                        if sc.fold_sketches {
-                            if sc.host.active_sketch().is_some() {
-                                ui.indent("sc_active_sk_ind", |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Sketch active").small().color(theme::accent(dark)));
-                                        if ui.small_button("Finish").clicked() {
-                                            tool_clicks.push("sketch.finish".into());
-                                        }
-                                    });
-                                });
-                            }
-                            for f in &sketches {
-                                let sel = sc.ribbon.selected_feature == Some(f.id);
-                                let rr = sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_sk", f.id)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        eye: Some(!f.suppressed),
-                                        icon: "sketch",
-                                        label: &f.name,
-                                        name: true,
-                                        selected: sel,
-                                        dim: f.suppressed || f.rolled_back,
-                                        ..Default::default()
-                                    },
-                                );
-                                if rr.eye {
-                                    sc.run(
-                                        "timeline.suppress",
-                                        json!({ "feature": f.id, "suppressed": !f.suppressed }),
-                                        format!("{} '{}'", if f.suppressed { "Unsuppressed" } else { "Suppressed" }, f.name),
+                                }
+                                let rows: Vec<(String, f64, bool)> = sc
+                                    .cached_bodies
+                                    .iter()
+                                    .map(|b| (b.name.clone(), b.volume_m3 * density, b.is_surface))
+                                    .collect();
+                                let mut toggled = false;
+                                let mut isolate: Option<usize> = None;
+                                let mut zoom: Option<usize> = None;
+                                let mut show_all = false;
+                                let mut delete: Option<String> = None;
+                                for (bi, (name, mass, is_surf)) in rows.iter().enumerate() {
+                                    let sel = sc.selected_body == bi;
+                                    let vis = !sc.hidden_bodies.contains(name);
+                                    let mass_str = format!("{mass:.3} kg");
+                                    let rr = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_body", bi, name.as_str())),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            eye: Some(vis),
+                                            icon: if *is_surf { "surface" } else { "box" },
+                                            label: name,
+                                            name: true,
+                                            selected: sel,
+                                            dim: !vis,
+                                            secondary: &mass_str,
+                                            ..Default::default()
+                                        },
                                     );
-                                }
-                                if rr.clicked {
-                                    sc.ribbon.selected_feature = Some(f.id);
-                                }
-                                if rr.double {
-                                    match sc.host.execute("sketch.edit", json!({ "sketch": f.id })) {
-                                        Ok(_) => {
-                                            sc.ribbon.active_tab = "SKETCH".to_string();
-                                            sc.set_status(format!("Editing sketch '{}'", f.name), false);
+                                    if rr.eye {
+                                        if vis {
+                                            sc.hidden_bodies.insert(name.clone());
+                                        } else {
+                                            sc.hidden_bodies.remove(name);
                                         }
-                                        Err(e) => sc.set_status(format!("sketch.edit: {e}"), true),
+                                        toggled = true;
+                                    }
+                                    if rr.clicked {
+                                        sc.selected_body = bi;
+                                    }
+                                    if rr.double {
+                                        zoom = Some(bi);
+                                    }
+                                    if let Some(resp) = rr.resp {
+                                        resp.context_menu(|ui| {
+                                            if ui.button("Zoom to").clicked() {
+                                                zoom = Some(bi);
+                                                ui.close();
+                                            }
+                                            if ui.button("Isolate").clicked() {
+                                                isolate = Some(bi);
+                                                ui.close();
+                                            }
+                                            if ui.button("Show all").clicked() {
+                                                show_all = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Move…").clicked() {
+                                                sc.selected_body = bi;
+                                                sc.ribbon.active_tool = Some("solid.move".into());
+                                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Delete body").clicked() {
+                                                delete = Some(name.clone());
+                                                ui.close();
+                                            }
+                                        });
                                     }
                                 }
-                                if let Some(pos) = rr.secondary {
-                                    sc.ribbon.selected_feature = Some(f.id);
-                                    sc.ribbon.timeline_menu = Some((f.id, pos));
-                                    sc.menu_seen = false;
+                                if let Some(bi) = isolate {
+                                    sc.hidden_bodies = rows
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| *i != bi)
+                                        .map(|(_, r)| r.0.clone())
+                                        .collect();
+                                    sc.selected_body = bi;
+                                    toggled = true;
+                                }
+                                if show_all {
+                                    sc.hidden_bodies.clear();
+                                    toggled = true;
+                                }
+                                if let Some(bi) = zoom
+                                    && let Some(b) = sc.cached_bodies.get(bi)
+                                {
+                                    let bb = (b.bbox_min_m, b.bbox_max_m);
+                                    sc.selected_body = bi;
+                                    geom_nav::fit(view3d, bb);
+                                }
+                                if toggled {
+                                    sc.invalidate_preview();
+                                }
+                                if let Some(nm) = delete {
+                                    sc.run("solid.remove", json!({ "bodies": [nm.clone()] }), format!("Removed body '{nm}'"));
+                                }
+                                if let Some((faces_count, edges_count, volume_m3)) =
+                                    sc.cached_bodies.get(sc.selected_body).map(|b| (b.faces_count, b.edges_count, b.volume_m3))
+                                {
+                                    let mass = volume_m3 * density;
+                                    ui.indent("sc_body_props_indent", |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{faces_count}F {edges_count}E · V={volume_m3:.3e} m³ · m={mass:.3} kg"
+                                            ))
+                                            .small()
+                                            .color(t.text_dim),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(&mut sc.gizmo_on, RichText::new("Gizmo").small());
+                                        });
+                                    });
                                 }
                             }
-                        }
 
-                        // ---- 6. Construction ----
-                        let constr: Vec<_> = feats
-                            .iter()
-                            .filter(|f| {
-                                f.kind.contains("Plane")
-                                    || f.kind.contains("Axis")
-                                    || f.kind.contains("Point")
-                                    || f.kind.contains("Construct")
-                            })
-                            .collect();
-                        let cn_count = constr.len().to_string();
-                        let cn_hdr = sc_tree_row(
-                            ui,
-                            egui::Id::unique("sc_tree_construction"),
-                            &ScTreeRow {
-                                depth: 0,
-                                fold: Some(sc.fold_construction),
-                                icon: "plane",
-                                label: "Construction",
-                                count: &cn_count,
-                                ..Default::default()
-                            },
-                        );
-                        if cn_hdr.fold || cn_hdr.clicked {
-                            sc.fold_construction = !sc.fold_construction;
-                        }
-                        if sc.fold_construction {
-                            if constr.is_empty() {
-                                ui.indent("sc_no_constr", |ui| {
-                                    ui.label(RichText::new("No construction geometry").small().weak());
-                                });
+                            // 4b. SolidCraft Sketches
+                            let sketches: Vec<_> = feats.iter().filter(|f| f.kind.contains("Sketch")).collect();
+                            let sk_count = sketches.len().to_string();
+                            let sk_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique("sc_tree_sketches"),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(sc.fold_sketches),
+                                    icon: "sketch",
+                                    label: "Sketches",
+                                    count: &sk_count,
+                                    ..Default::default()
+                                },
+                            );
+                            if sk_hdr.fold || sk_hdr.clicked {
+                                sc.fold_sketches = !sc.fold_sketches;
                             }
-                            for f in &constr {
-                                let sel = sc.ribbon.selected_feature == Some(f.id);
-                                let icon = if f.kind.contains("Axis") {
-                                    "axis"
-                                } else if f.kind.contains("Point") {
-                                    "point"
-                                } else {
-                                    "plane"
-                                };
-                                let rr = sc_tree_row(
+                            if sc.fold_sketches {
+                                if sc.host.active_sketch().is_some() {
+                                    ui.indent("sc_active_sk_ind", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Sketch active").small().color(theme::accent(dark)));
+                                            if ui.small_button("Finish").clicked() {
+                                                pending_cmds.push("sketch.finish".into());
+                                            }
+                                        });
+                                    });
+                                }
+                                for f in &sketches {
+                                    let sel = sc.ribbon.selected_feature == Some(f.id);
+                                    let rr = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_sk", f.id)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            eye: Some(!f.suppressed),
+                                            icon: "sketch",
+                                            label: &f.name,
+                                            name: true,
+                                            selected: sel,
+                                            dim: f.suppressed || f.rolled_back,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if rr.eye {
+                                        sc.run(
+                                            "timeline.suppress",
+                                            json!({ "feature": f.id, "suppressed": !f.suppressed }),
+                                            format!("{} '{}'", if f.suppressed { "Unsuppressed" } else { "Suppressed" }, f.name),
+                                        );
+                                    }
+                                    if rr.clicked {
+                                        sc.ribbon.selected_feature = Some(f.id);
+                                    }
+                                    if rr.double {
+                                        match sc.host.execute("sketch.edit", json!({ "sketch": f.id })) {
+                                            Ok(_) => {
+                                                sc.ribbon.active_tab = "SKETCH".to_string();
+                                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                                sc.set_status(format!("Editing sketch '{}'", f.name), false);
+                                            }
+                                            Err(e) => sc.set_status(format!("sketch.edit: {e}"), true),
+                                        }
+                                    }
+                                    if let Some(pos) = rr.secondary {
+                                        sc.ribbon.selected_feature = Some(f.id);
+                                        sc.ribbon.timeline_menu = Some((f.id, pos));
+                                        sc.menu_seen = false;
+                                    }
+                                }
+                            }
+
+                            // 4c. SolidCraft Construction
+                            let constr: Vec<_> = feats
+                                .iter()
+                                .filter(|f| {
+                                    f.kind.contains("Plane")
+                                        || f.kind.contains("Axis")
+                                        || f.kind.contains("Point")
+                                        || f.kind.contains("Construct")
+                                })
+                                .collect();
+                            if !constr.is_empty() {
+                                let cn_count = constr.len().to_string();
+                                let cn_hdr = sc_tree_row(
                                     ui,
-                                    egui::Id::unique(("sc_tree_cn", f.id)),
+                                    egui::Id::unique("sc_tree_construction"),
                                     &ScTreeRow {
-                                        depth: 1,
-                                        eye: Some(!f.suppressed),
-                                        icon,
-                                        label: &f.name,
-                                        name: true,
-                                        selected: sel,
-                                        dim: f.suppressed || f.rolled_back,
+                                        depth: 0,
+                                        fold: Some(sc.fold_construction),
+                                        icon: "plane",
+                                        label: "Construction",
+                                        count: &cn_count,
                                         ..Default::default()
                                     },
                                 );
-                                if rr.eye {
-                                    sc.run(
-                                        "timeline.suppress",
-                                        json!({ "feature": f.id, "suppressed": !f.suppressed }),
-                                        format!("{} '{}'", if f.suppressed { "Unsuppressed" } else { "Suppressed" }, f.name),
+                                if cn_hdr.fold || cn_hdr.clicked {
+                                    sc.fold_construction = !sc.fold_construction;
+                                }
+                                if sc.fold_construction {
+                                    for f in &constr {
+                                        let sel = sc.ribbon.selected_feature == Some(f.id);
+                                        let icon = if f.kind.contains("Axis") {
+                                            "axis"
+                                        } else if f.kind.contains("Point") {
+                                            "point"
+                                        } else {
+                                            "plane"
+                                        };
+                                        let rr = sc_tree_row(
+                                            ui,
+                                            egui::Id::unique(("sc_tree_cn", f.id)),
+                                            &ScTreeRow {
+                                                depth: 1,
+                                                eye: Some(!f.suppressed),
+                                                icon,
+                                                label: &f.name,
+                                                name: true,
+                                                selected: sel,
+                                                dim: f.suppressed || f.rolled_back,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if rr.eye {
+                                            sc.run(
+                                                "timeline.suppress",
+                                                json!({ "feature": f.id, "suppressed": !f.suppressed }),
+                                                format!("{} '{}'", if f.suppressed { "Unsuppressed" } else { "Suppressed" }, f.name),
+                                            );
+                                        }
+                                        if rr.clicked {
+                                            sc.ribbon.selected_feature = Some(f.id);
+                                        }
+                                        if rr.double {
+                                            sc.begin_edit(f.id);
+                                            *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(aid) = sel_asset_id {
+                            // 4-OMP: Parametric / Imported GeometryAsset Features directly in the Model Tree!
+                            let mut feat_rows: Vec<(usize, u32, String, &'static str, bool)> = d
+                                .project
+                                .geometry(aid)
+                                .map(|g| {
+                                    g.features
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, f)| {
+                                            let lbl = if f.name.trim().is_empty() {
+                                                geom_op_name(&f.shape).to_string()
+                                            } else {
+                                                f.name.clone()
+                                            };
+                                            (i, f.id, lbl, geom_op_name(&f.shape), f.enabled)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let f_cnt = feat_rows.len().to_string();
+                            let f_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique(("omp_tree_features", aid)),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(d.geom_editor.solidcraft.fold_bodies),
+                                    icon: if active_dim == GeomDim::D2 { "sketch" } else { "folder" },
+                                    label: "Features",
+                                    count: &f_cnt,
+                                    ..Default::default()
+                                },
+                            );
+                            if f_hdr.fold || f_hdr.clicked {
+                                d.geom_editor.solidcraft.fold_bodies = !d.geom_editor.solidcraft.fold_bodies;
+                            }
+                            if d.geom_editor.solidcraft.fold_bodies {
+                                let n_feats = feat_rows.len();
+                                let mut toggle_eye: Option<usize> = None;
+                                let mut mv_feat: Option<(usize, isize)> = None;
+                                let mut dup_feat: Option<usize> = None;
+                                let mut del_feat: Option<usize> = None;
+                                let mut add_tpl: Option<(&'static str, omp::geom::GeomOp, omp::geom::BoolOpOrMod)> = None;
+
+                                if feat_rows.is_empty() {
+                                    ui.indent(("omp_no_feats", aid), |ui| {
+                                        ui.label(RichText::new("No features yet").small().weak());
+                                    });
+                                }
+                                for (i, fid, lbl, op_lbl, enabled) in feat_rows.drain(..) {
+                                    let sel = d.geom_editor.selected_feature == Some(i);
+                                    let icon = if active_dim == GeomDim::D2 {
+                                        "sketch"
+                                    } else if active_dim == GeomDim::D1 {
+                                        "axis"
+                                    } else {
+                                        "box"
+                                    };
+                                    let rr = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("omp_tree_feat", aid, fid)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            eye: Some(enabled),
+                                            icon,
+                                            label: &lbl,
+                                            name: true,
+                                            selected: sel,
+                                            dim: !enabled,
+                                            secondary: op_lbl,
+                                            ..Default::default()
+                                        },
                                     );
+                                    if rr.eye {
+                                        toggle_eye = Some(i);
+                                    }
+                                    if rr.clicked || rr.double {
+                                        d.geom_editor.selected_feature = Some(i);
+                                        d.geom_editor.cad_feature_inspector_open = true;
+                                        d.geom_editor.solidcraft.ribbon.active_tool = None;
+                                        d.geom_editor.solidcraft.edit_feature = None;
+                                        *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                    }
+                                    if let Some(resp) = rr.resp {
+                                        resp.context_menu(|ui| {
+                                            if ui.button("Edit feature").clicked() {
+                                                d.geom_editor.selected_feature = Some(i);
+                                                d.geom_editor.cad_feature_inspector_open = true;
+                                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                                ui.close();
+                                            }
+                                            if i > 0 && ui.button("Move up").clicked() {
+                                                mv_feat = Some((i, -1));
+                                                ui.close();
+                                            }
+                                            if i + 1 < n_feats && ui.button("Move down").clicked() {
+                                                mv_feat = Some((i, 1));
+                                                ui.close();
+                                            }
+                                            if ui.button("Duplicate").clicked() {
+                                                dup_feat = Some(i);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Delete").clicked() {
+                                                del_feat = Some(i);
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                 }
-                                if rr.clicked {
-                                    sc.ribbon.selected_feature = Some(f.id);
-                                }
-                                if rr.double {
-                                    sc.begin_edit(f.id);
+                                ui.indent(("omp_add_feat_btn", aid), |ui| {
+                                    ui.menu_button(RichText::new("+ Add feature").small(), |ui| {
+                                        for (label, shape, op) in feature_templates(active_dim) {
+                                            if ui.button(label).clicked() {
+                                                add_tpl = Some((label, shape, op));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                                if let Some(g) = d.project.geometry_mut(aid) {
+                                    if let Some(i) = toggle_eye
+                                        && let Some(f) = g.features.get_mut(i)
+                                    {
+                                        f.enabled = !f.enabled;
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                    if let Some((i, dir)) = mv_feat {
+                                        let j = (i as isize + dir) as usize;
+                                        if j < g.features.len() {
+                                            g.features.swap(i, j);
+                                            d.geom_editor.selected_feature = Some(j);
+                                            out.changed = true;
+                                            out.discrete_commit = true;
+                                        }
+                                    }
+                                    if let Some(i) = dup_feat
+                                        && i < g.features.len()
+                                    {
+                                        let mut copy = g.features[i].clone();
+                                        let nid = g.alloc_feature_id();
+                                        copy.id = nid;
+                                        copy.name = format!("{} copy", copy.name);
+                                        g.features.insert(i + 1, copy);
+                                        d.geom_editor.selected_feature = Some(i + 1);
+                                        d.geom_editor.cad_feature_inspector_open = true;
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                    if let Some(i) = del_feat
+                                        && i < g.features.len()
+                                    {
+                                        let removed_id = g.features[i].id;
+                                        g.features.remove(i);
+                                        if d.geom_editor.pick_mode == GeomPickMode::PickFeatureEdges(removed_id) {
+                                            d.geom_editor.pick_mode = GeomPickMode::None;
+                                        }
+                                        d.geom_editor.selected_feature =
+                                            (!g.features.is_empty()).then(|| i.min(g.features.len() - 1));
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                    if let Some((label, shape, op)) = add_tpl {
+                                        let nid = g.alloc_feature_id();
+                                        let name = format!("{label}{nid}");
+                                        g.features.push(GeomFeature {
+                                            id: nid,
+                                            name,
+                                            enabled: true,
+                                            op,
+                                            region: None,
+                                            shape,
+                                        });
+                                        d.geom_editor.selected_feature = Some(g.features.len() - 1);
+                                        d.geom_editor.cad_feature_inspector_open = true;
+                                        *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
                                 }
                             }
                         }
 
-                        // ---- 7. Joints & Components ----
-                        let j_count = joints.len().to_string();
+                        // ---- 5. Assembly & Joints ----
+                        let sc_joints = d.geom_editor.solidcraft.host.joints_si();
+                        let sc_comps = d.geom_editor.solidcraft.host.components();
+                        let matching_asm_idx = sel_asset_meta
+                            .as_ref()
+                            .and_then(|(_, nm, _)| d.project.assemblies.iter().position(|a| &a.name == nm))
+                            .or_else(|| (!d.project.assemblies.is_empty()).then_some(d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1)));
+                        let asm_j_count = matching_asm_idx
+                            .and_then(|i| d.project.assemblies.get(i))
+                            .map(|a| a.joints.len())
+                            .unwrap_or(0)
+                            .max(sc_joints.len());
+                        let j_count = asm_j_count.to_string();
                         let j_hdr = sc_tree_row(
                             ui,
                             egui::Id::unique("sc_tree_joints"),
                             &ScTreeRow {
                                 depth: 0,
-                                fold: Some(sc.fold_joints),
+                                fold: Some(d.geom_editor.solidcraft.fold_joints),
                                 icon: "joint",
-                                label: "Joints",
+                                label: "Assembly & joints",
                                 count: &j_count,
+                                selected: d.geom_editor.stage == GeomEditorStage::AssemblyMaterials,
                                 ..Default::default()
                             },
                         );
-                        if j_hdr.fold || j_hdr.clicked {
-                            sc.fold_joints = !sc.fold_joints;
+                        if j_hdr.fold {
+                            d.geom_editor.solidcraft.fold_joints = !d.geom_editor.solidcraft.fold_joints;
+                        } else if j_hdr.clicked {
+                            d.geom_editor.solidcraft.fold_joints = !d.geom_editor.solidcraft.fold_joints;
+                            if let Some(ai) = matching_asm_idx {
+                                d.geom_editor.cad.selected_asm = ai;
+                            }
+                            *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
                         }
-                        if sc.fold_joints {
-                            for c in &comps {
-                                sc_tree_row(
+                        if d.geom_editor.solidcraft.fold_joints {
+                            for c in &sc_comps {
+                                let r = sc_tree_row(
                                     ui,
                                     egui::Id::unique(("sc_tree_comp", c.id)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        icon: "component",
-                                        label: &c.name,
-                                        name: true,
-                                        ..Default::default()
-                                    },
+                                    &ScTreeRow { depth: 1, icon: "component", label: &c.name, name: true, ..Default::default() },
                                 );
+                                if r.clicked {
+                                    *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                }
                             }
-                            for j in &joints {
-                                sc_tree_row(
-                                    ui,
-                                    egui::Id::unique(("sc_tree_jnt", j.id)),
-                                    &ScTreeRow {
-                                        depth: 1,
-                                        icon: "joint",
-                                        label: &j.name,
-                                        name: true,
-                                        secondary: &j.kind,
-                                        dim: j.suppressed,
-                                        ..Default::default()
-                                    },
-                                );
+                            if let Some(ai) = matching_asm_idx
+                                && let Some(asm) = d.project.assemblies.get(ai)
+                            {
+                                for (ji, j) in asm.joints.iter().enumerate() {
+                                    let r = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_asm_jnt", ai, ji)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            icon: "joint",
+                                            label: &j.name,
+                                            name: true,
+                                            secondary: j.kind.omp_kind(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if r.clicked {
+                                        d.geom_editor.cad.selected_asm = ai;
+                                        *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                    }
+                                }
+                            } else {
+                                for j in &sc_joints {
+                                    let r = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("sc_tree_jnt", j.id)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            icon: "joint",
+                                            label: &j.name,
+                                            name: true,
+                                            secondary: &j.kind,
+                                            dim: j.suppressed,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if r.clicked {
+                                        *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
+                                    }
+                                }
                             }
                             ui.indent("sc_joints_btn", |ui| {
-                                if ui.small_button("Open Assembly Stage →").clicked() {
-                                    store_assembly(sc, project, false);
+                                if ui.small_button("Edit assembly & joints").clicked() {
+                                    if is_solidcraft_backed && !d.geom_editor.solidcraft.cached_bodies.is_empty() {
+                                        let Doc { project, geom_editor, .. } = d;
+                                        let idx = store_assembly(&mut geom_editor.solidcraft, project, false);
+                                        geom_editor.cad.selected_asm = idx;
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
                                     *jump_to_stage = Some(GeomEditorStage::AssemblyMaterials);
-                                    out.changed = true;
-                                    out.discrete_commit = true;
                                 }
                             });
                         }
 
-                        // ---- 8. Parameters & OMP Material summary ----
+                        // ---- 6. Regions (GeometryAsset) ----
+                        if let Some(aid) = sel_asset_id {
+                            let reg_rows: Vec<(String, Option<[u8; 3]>)> = d
+                                .project
+                                .geometry(aid)
+                                .map(|g| g.regions.iter().map(|r| (r.name.clone(), r.color)).collect())
+                                .unwrap_or_default();
+                            let r_cnt = reg_rows.len().to_string();
+                            let r_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique(("omp_tree_regions", aid)),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(d.geom_editor.solidcraft.fold_regions),
+                                    icon: "material",
+                                    label: "Regions",
+                                    count: &r_cnt,
+                                    ..Default::default()
+                                },
+                            );
+                            if r_hdr.fold {
+                                d.geom_editor.solidcraft.fold_regions = !d.geom_editor.solidcraft.fold_regions;
+                            } else if r_hdr.clicked {
+                                d.geom_editor.solidcraft.fold_regions = !d.geom_editor.solidcraft.fold_regions;
+                                d.geom_editor.step = GeomStep::Setup;
+                                *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                            }
+                            if d.geom_editor.solidcraft.fold_regions {
+                                for (ri, (rname, rcol)) in reg_rows.iter().enumerate() {
+                                    let sw = rcol.map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+                                    let rr = sc_tree_row(
+                                        ui,
+                                        egui::Id::unique(("omp_tree_reg", aid, ri)),
+                                        &ScTreeRow {
+                                            depth: 1,
+                                            icon: "material",
+                                            label: if rname.is_empty() { "(unnamed)" } else { rname },
+                                            name: true,
+                                            swatch: sw,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if rr.clicked {
+                                        d.geom_editor.step = GeomStep::Setup;
+                                        *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                    }
+                                }
+                                ui.indent(("omp_add_reg_btn", aid), |ui| {
+                                    if ui.small_button("+ Add region").clicked()
+                                        && let Some(g) = d.project.geometry_mut(aid)
+                                    {
+                                        let mut n = g.regions.len() + 1;
+                                        while g.regions.iter().any(|r| r.name == format!("region_{n}")) {
+                                            n += 1;
+                                        }
+                                        let palette = [[110, 175, 240], [235, 145, 85], [110, 210, 140], [210, 130, 225]];
+                                        g.regions.push(RegionTag {
+                                            name: format!("region_{n}"),
+                                            color: Some(palette[(n - 1) % palette.len()]),
+                                            note: String::new(),
+                                        });
+                                        d.geom_editor.step = GeomStep::Setup;
+                                        *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                });
+                            }
+
+                            // ---- 7. Interfaces (GeometryAsset, with inline pick trigger) ----
+                            let iface_rows: Vec<(String, GeomEntityKind, usize, Option<usize>)> = d
+                                .project
+                                .geometry(aid)
+                                .map(|g| {
+                                    g.interfaces
+                                        .iter()
+                                        .map(|iface| {
+                                            let res_n = d
+                                                .geom_editor
+                                                .resolved_ifaces
+                                                .iter()
+                                                .find(|r| r.name == iface.name)
+                                                .map(|r| r.nodes.len());
+                                            (iface.name.clone(), iface.entity_kind, iface.selectors.len(), res_n)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let i_cnt = iface_rows.len().to_string();
+                            let i_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique(("omp_tree_ifaces", aid)),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(d.geom_editor.solidcraft.fold_interfaces),
+                                    icon: "surface",
+                                    label: "Interfaces",
+                                    count: &i_cnt,
+                                    selected: d.geom_editor.stage == GeomEditorStage::MeshingInterfaces
+                                        && d.geom_editor.step == GeomStep::Setup,
+                                    ..Default::default()
+                                },
+                            );
+                            if i_hdr.fold {
+                                d.geom_editor.solidcraft.fold_interfaces = !d.geom_editor.solidcraft.fold_interfaces;
+                            } else if i_hdr.clicked {
+                                d.geom_editor.solidcraft.fold_interfaces = !d.geom_editor.solidcraft.fold_interfaces;
+                                d.geom_editor.step = GeomStep::Setup;
+                                *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                            }
+                            if d.geom_editor.solidcraft.fold_interfaces {
+                                for (ii, (iname, ekind, n_sel, res_n)) in iface_rows.iter().enumerate() {
+                                    let is_sel = d.geom_editor.selected_iface.as_deref() == Some(iname.as_str());
+                                    let badge = if let Some(rn) = res_n {
+                                        format!("{rn} nodes")
+                                    } else {
+                                        format!("{n_sel} rule{}", if *n_sel == 1 { "" } else { "s" })
+                                    };
+                                    let pick_for_kind = match (active_dim, *ekind) {
+                                        (GeomDim::D1, _) | (_, GeomEntityKind::Point) => GeomPickMode::PickPoint,
+                                        (GeomDim::D2, _) | (_, GeomEntityKind::Line) => GeomPickMode::PickEdge,
+                                        _ => GeomPickMode::PickFace,
+                                    };
+                                    let picking_this = is_sel && d.geom_editor.pick_mode == pick_for_kind;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        let row_w = (ui.available_width() - 24.0).max(110.0);
+                                        let rr = ui
+                                            .allocate_ui(vec2(row_w, 22.0), |ui| {
+                                                sc_tree_row(
+                                                    ui,
+                                                    egui::Id::unique(("omp_tree_iface", aid, ii)),
+                                                    &ScTreeRow {
+                                                        depth: 1,
+                                                        icon: match ekind {
+                                                            GeomEntityKind::Point => "point",
+                                                            GeomEntityKind::Line => "axis",
+                                                            _ => "surface",
+                                                        },
+                                                        label: if iname.is_empty() { "(unnamed)" } else { iname },
+                                                        name: true,
+                                                        selected: is_sel,
+                                                        secondary: &badge,
+                                                        ..Default::default()
+                                                    },
+                                                )
+                                            })
+                                            .inner;
+                                        if rr.clicked {
+                                            d.geom_editor.selected_iface = Some(iname.clone());
+                                            d.geom_editor.step = GeomStep::Setup;
+                                            d.geom_editor.node_edit = false;
+                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        }
+                                        let pick_tip = match pick_for_kind {
+                                            GeomPickMode::PickFace => "Pick faces in viewport",
+                                            GeomPickMode::PickEdge => "Pick edges in viewport",
+                                            _ => "Pick points in viewport",
+                                        };
+                                        let pick_btn = egui::Button::selectable(
+                                            picking_this,
+                                            icons::atom_sized(icons::views::TARGET, 12.0),
+                                        )
+                                        .frame_when_inactive(false);
+                                        if ui.add(pick_btn).on_hover_text(pick_tip).clicked() {
+                                            d.geom_editor.selected_iface = Some(iname.clone());
+                                            d.geom_editor.step = GeomStep::Setup;
+                                            d.geom_editor.node_edit = false;
+                                            d.geom_editor.pick_mode =
+                                                if picking_this { GeomPickMode::None } else { pick_for_kind };
+                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        }
+                                    });
+                                }
+                                ui.indent(("omp_add_iface_btn", aid), |ui| {
+                                    if ui.small_button("+ Add interface").clicked()
+                                        && let Some(g) = d.project.geometry_mut(aid)
+                                    {
+                                        let mut n = g.interfaces.len() + 1;
+                                        while g.interfaces.iter().any(|i| i.name == format!("iface_{n}")) {
+                                            n += 1;
+                                        }
+                                        let name = format!("iface_{n}");
+                                        let (ekind, pmode) = match g.dim {
+                                            GeomDim::D1 => (GeomEntityKind::Point, GeomPickMode::PickPoint),
+                                            GeomDim::D2 => (GeomEntityKind::Line, GeomPickMode::PickEdge),
+                                            GeomDim::D3 => (GeomEntityKind::Face, GeomPickMode::PickFace),
+                                        };
+                                        g.interfaces.push(GeomInterfaceDef {
+                                            name: name.clone(),
+                                            entity_kind: ekind,
+                                            selectors: Vec::new(),
+                                            surface_only: true,
+                                            frame_axis: None,
+                                            default_domain: None,
+                                        });
+                                        d.geom_editor.selected_iface = Some(name);
+                                        d.geom_editor.step = GeomStep::Setup;
+                                        d.geom_editor.pick_mode = pmode;
+                                        *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        out.changed = true;
+                                        out.discrete_commit = true;
+                                    }
+                                });
+                            }
+
+                            // ---- 8. Mesh (status + quick Generate mesh) ----
+                            let mesh_status = if d.geom_editor.mesh_job.is_some() {
+                                "Meshing…".to_string()
+                            } else if let Some(q) = d.geom_editor.last_quality.as_ref() {
+                                format!("{}n · {}e", q.n_nodes, q.n_elems)
+                            } else if d.geom_editor.mesh_failed.is_some() {
+                                "Failed".to_string()
+                            } else if d.project.geometry(aid).is_some_and(|g| g.mesh_spec.as_ref().is_some_and(|s| s.enabled)) {
+                                "Ready".to_string()
+                            } else {
+                                "Off".to_string()
+                            };
+                            let m_hdr = sc_tree_row(
+                                ui,
+                                egui::Id::unique(("omp_tree_mesh", aid)),
+                                &ScTreeRow {
+                                    depth: 0,
+                                    fold: Some(d.geom_editor.solidcraft.fold_mesh),
+                                    icon: "table",
+                                    label: "Mesh",
+                                    secondary: &mesh_status,
+                                    selected: d.geom_editor.stage == GeomEditorStage::MeshingInterfaces
+                                        && d.geom_editor.step == GeomStep::Meshing,
+                                    ..Default::default()
+                                },
+                            );
+                            if m_hdr.fold {
+                                d.geom_editor.solidcraft.fold_mesh = !d.geom_editor.solidcraft.fold_mesh;
+                            } else if m_hdr.clicked {
+                                d.geom_editor.solidcraft.fold_mesh = !d.geom_editor.solidcraft.fold_mesh;
+                                d.geom_editor.step = GeomStep::Meshing;
+                                d.geom_editor.pick_mode = GeomPickMode::None;
+                                *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                            }
+                            if d.geom_editor.solidcraft.fold_mesh {
+                                ui.indent(("omp_tree_mesh_ind", aid), |ui| {
+                                    if let Some(q) = d.geom_editor.last_quality.as_ref() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} nodes · {} elems · min J {:.3}",
+                                                q.n_nodes, q.n_elems, q.min_jacobian
+                                            ))
+                                            .small()
+                                            .color(t.text_dim),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("Generate mesh").clicked() {
+                                            if let Some(g) = d.project.geometry_mut(aid) {
+                                                let sp = g.mesh_spec.get_or_insert_with(|| default_mesh_spec(g.dim));
+                                                sp.enabled = true;
+                                                out.changed = true;
+                                                out.discrete_commit = true;
+                                            }
+                                            d.geom_editor.step = GeomStep::Meshing;
+                                            d.geom_editor.pick_mode = GeomPickMode::None;
+                                            d.geom_editor.last_mesh_key.clear();
+                                            d.geom_editor.mesh_failed = None;
+                                            d.geom_editor.mesh_now = true;
+                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        }
+                                        if ui.small_button("Settings…").clicked() {
+                                            d.geom_editor.step = GeomStep::Meshing;
+                                            d.geom_editor.pick_mode = GeomPickMode::None;
+                                            *jump_to_stage = Some(GeomEditorStage::MeshingInterfaces);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        // ---- 9. Parameters & OMP Material summary ----
+                        let params = d.geom_editor.solidcraft.host.parameters();
+                        let density = d.geom_editor.solidcraft.resolve_density(&d.project);
                         let pm_hdr = sc_tree_row(
                             ui,
                             egui::Id::unique("sc_tree_params_mat"),
                             &ScTreeRow {
                                 depth: 0,
-                                fold: Some(sc.fold_params_mat),
+                                fold: Some(d.geom_editor.solidcraft.fold_params_mat),
                                 icon: "material",
-                                label: "Parameters & Material",
+                                label: "Parameters & material",
                                 ..Default::default()
                             },
                         );
                         if pm_hdr.fold || pm_hdr.clicked {
-                            sc.fold_params_mat = !sc.fold_params_mat;
+                            d.geom_editor.solidcraft.fold_params_mat = !d.geom_editor.solidcraft.fold_params_mat;
                         }
-                        if sc.fold_params_mat {
-                            let app = materials::resolve_appearance(&project.materials, &sc.material_id);
+                        if d.geom_editor.solidcraft.fold_params_mat {
+                            let mat_id = d.geom_editor.solidcraft.material_id.clone();
+                            let app = materials::resolve_appearance(&d.project.materials, &mat_id);
                             let swatch = Color32::from_rgb(app.color[0], app.color[1], app.color[2]);
-                            let mat_label = project
-                                .material(&sc.material_id)
+                            let mat_label = d
+                                .project
+                                .material(&mat_id)
                                 .map(|m| m.name.clone())
-                                .or_else(|| materials::find_builtin_material(&sc.material_id).map(|m| m.name))
-                                .unwrap_or_else(|| sc.material_id.clone());
+                                .or_else(|| materials::find_builtin_material(&mat_id).map(|m| m.name))
+                                .unwrap_or(mat_id);
                             let rho_str = format!("{density:.0} kg/m³");
                             let mat_r = sc_tree_row(
                                 ui,
@@ -2035,7 +3179,8 @@ fn draw_floating_part_tree(
                                 },
                             );
                             if mat_r.clicked {
-                                tool_clicks.push("material.assign".into());
+                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                pending_cmds.push("material.assign".into());
                             }
                             let p_cnt = format!("{} param(s)", params.len());
                             let par_r = sc_tree_row(
@@ -2050,17 +3195,87 @@ fn draw_floating_part_tree(
                                 },
                             );
                             if par_r.clicked {
-                                tool_clicks.push("parameters.change".into());
+                                *jump_to_stage = Some(GeomEditorStage::SketchCad);
+                                pending_cmds.push("parameters.change".into());
                             }
                         }
 
-                        if !sc.prep_log.is_empty() {
+                        if !d.geom_editor.solidcraft.prep_log.is_empty() {
                             ui.separator();
-                            ui.label(RichText::new(&sc.prep_log).small().color(theme::accent(dark)));
+                            ui.label(
+                                RichText::new(&d.geom_editor.solidcraft.prep_log)
+                                    .small()
+                                    .color(theme::accent(dark)),
+                            );
                         }
                     });
             });
         });
+
+    // Apply deferred switcher / asset actions cleanly outside the Area closure
+    if toggle_model_preview_overlay {
+        d.geom_editor.show_model_preview = !d.geom_editor.show_model_preview;
+        if d.geom_editor.show_model_preview {
+            d.ensure_preview();
+        }
+    }
+    if let Some(gid) = pick_asset {
+        d.geom_editor.view_target = GeomViewTarget::Asset;
+        d.geom_editor.selected_asset = Some(gid);
+        d.geom_editor.reset_for_asset_switch();
+        if let Some(gname) = d.project.geometry(gid).map(|g| g.name.clone()) {
+            let Doc { project, geom_editor, .. } = d;
+            switch_to_asset_part(&mut geom_editor.solidcraft, project, &gname, Some(gid), out);
+            geom_editor.solidcraft.set_status(format!("Selected geometry '{gname}'"), false);
+        }
+        d.geom_editor.view3d.fitted = false;
+        d.geom_editor.view2d.fitted = false;
+        d.geom_editor.fit_requested = true;
+    }
+    if let Some(ai) = pick_asm {
+        d.geom_editor.view_target = GeomViewTarget::Assembly;
+        d.geom_editor.cad.selected_asm = ai;
+        let asm_info = d.project.assemblies.get(ai).map(|asm| (asm.name.clone(), eval_assembly_solids(asm)));
+        if let Some((aname, solids)) = asm_info {
+            d.geom_editor.cad.asm_eval_cache = solids;
+            d.geom_editor.cad.asm_mesh_cache = None;
+            d.geom_editor.cad.interference.clear();
+            d.geom_editor.cad.mate_report = None;
+            let Doc { project, geom_editor, .. } = d;
+            switch_to_asset_part(&mut geom_editor.solidcraft, project, &aname, None, out);
+            geom_editor.solidcraft.set_status(format!("Selected assembly '{aname}'"), false);
+        }
+        d.geom_editor.view3d.fitted = false;
+        d.geom_editor.fit_requested = true;
+    }
+    if pick_model_preview {
+        d.geom_editor.view_target = GeomViewTarget::ModelPreview;
+        d.ensure_preview();
+        d.geom_editor.view3d.fitted = false;
+        d.geom_editor.fit_requested = true;
+    }
+    if let Some(aid) = dup_asset
+        && let Some(mut copy) = d.project.geometry(aid).cloned()
+    {
+        copy.name = d.project.unique_geometry_name(&format!("{} Copy", copy.name));
+        let cname = copy.name.clone();
+        let new_id = d.project.add_geometry(copy);
+        d.geom_editor.selected_asset = Some(new_id);
+        d.geom_editor.view_target = GeomViewTarget::Asset;
+        d.geom_editor.reset_for_asset_switch();
+        let Doc { project, geom_editor, .. } = d;
+        switch_to_asset_part(&mut geom_editor.solidcraft, project, &cname, Some(new_id), out);
+        out.changed = true;
+        out.discrete_commit = true;
+    }
+    if let Some(aid) = req_delete_asset {
+        let name = d.project.geometry(aid).map(|g| g.name.clone()).unwrap_or_else(|| format!("Geometry-{aid}"));
+        let usage = d.project.geometry_usage(aid);
+        d.geom_editor.pending_delete = Some(PendingDeleteModal { asset_id: aid, name, usage });
+    }
+    if let Some(cmd) = quick_cmd {
+        pending_cmds.push(cmd.to_string());
+    }
 }
 
 /// The right-click menu of a timeline step (or model-tree feature row), clamped inside viewport bounds
@@ -3537,8 +4752,9 @@ fn draw_active_tool_form(
                     source_mate: format!("solidcraft:{}", sc.joint_kind),
                 });
                 if let Some(j) = &asm.solidcraft_json {
-                    sc.loaded_json.insert(doc_name.clone(), j.clone());
+                    sc.loaded_json.insert(doc_name.clone(), std::sync::Arc::<str>::from(j.as_str()));
                 }
+                sc.reconcile_seen = None;
                 sc.saved_rev.insert(doc_name.clone(), sc.host.revision);
                 sc.conflicts.remove(&doc_name);
                 merge_project_assembly(project, asm);
@@ -3610,11 +4826,19 @@ pub fn persist_part(sc: &mut SolidCraftWorkspace, project: &mut Project) -> bool
     if sc.saved_rev.get(&name) == Some(&rev) || sc.conflicts.contains(&name) {
         return false;
     }
+    // Never silently persist an empty untouched SolidCraft host into project.assemblies.
+    if sc.host.features().is_empty()
+        && !sc.loaded_json.contains_key(&name)
+        && stored_json_ref(project, &name).is_none()
+    {
+        sc.saved_rev.insert(name, rev);
+        return false;
+    }
     let Ok(json) = sc.host.to_design_json() else { return false };
-    let stored = stored_json(project, &name);
-    if let Some(st) = &stored
-        && *st != json
-        && sc.loaded_json.get(&name) != Some(st)
+    let stored = stored_json_ref(project, &name);
+    if let Some(st) = stored
+        && st != json
+        && sc.loaded_json.get(&name).map(std::sync::Arc::as_ref) != Some(st)
     {
         sc.conflicts.insert(name);
         return false;
@@ -3631,8 +4855,9 @@ pub fn persist_part(sc: &mut SolidCraftWorkspace, project: &mut Project) -> bool
         upsert_project_assembly(project, asm);
         true
     };
-    sc.loaded_json.insert(name.clone(), json);
+    sc.loaded_json.insert(name.clone(), std::sync::Arc::<str>::from(json));
     sc.saved_rev.insert(name, rev);
+    sc.reconcile_seen = None;
     changed
 }
 
@@ -3831,8 +5056,9 @@ fn store_assembly(sc: &mut SolidCraftWorkspace, project: &mut Project, replace: 
     let name = sc.part_name.clone();
     let asm = solidcraft_bridge::host_to_assembly_asset(&mut sc.host, &name, Some(&sc.material_id));
     if let Some(j) = &asm.solidcraft_json {
-        sc.loaded_json.insert(name.clone(), j.clone());
+        sc.loaded_json.insert(name.clone(), std::sync::Arc::<str>::from(j.as_str()));
     }
+    sc.reconcile_seen = None;
     sc.saved_rev.insert(name.clone(), sc.host.revision);
     sc.conflicts.remove(&name);
     if replace { upsert_project_assembly(project, asm) } else { merge_project_assembly(project, asm) }
@@ -3891,53 +5117,56 @@ pub fn show_unified_convert_modal(
     let dark = ctx.theme() == egui::Theme::Dark;
     let accent_bg = theme::solid_accent_bg(dark);
     let accent_fg = theme::on_solid(accent_bg);
-    egui::Modal::new(egui::Id::unique(("omp_unified_convert_modal", id_salt))).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.heading("Convert to OMP Model");
-        ui.add_space(4.0);
-        ui.label(format!(
-            "Source: '{}' → {n_bodies} body(s), {n_joints} joint(s), {n_motors} motor(s).",
-            source_name
-        ));
-        ui.add_space(6.0);
-        ui.label(RichText::new("Target action:").strong().small());
-        ui.radio_value(mode, ConvertMode::Replace, "Replace current project contents");
-        ui.label(
-            RichText::new(format!(
-                "Replaces the existing {} component(s), {} connection(s), {} geometry asset(s) and cases.",
-                project.components.len(),
-                project.connections.len(),
-                project.geometries.len()
-            ))
-            .small()
-            .weak(),
-        );
-        ui.add_space(4.0);
-        ui.radio_value(mode, ConvertMode::Append, "Append to current project");
-        ui.label(
-            RichText::new("Keeps existing model components and places converted bodies/joints cleanly below them on the Model Map.")
+    let closed = super::detach::styled_modal(
+        ctx,
+        ("omp_unified_convert_modal", id_salt),
+        "Convert to OMP model",
+        440.0,
+        |ui| {
+            ui.label(format!(
+                "Source: '{}' → {n_bodies} body(s), {n_joints} joint(s), {n_motors} motor(s).",
+                source_name
+            ));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Target action:").strong().small());
+            ui.radio_value(mode, ConvertMode::Replace, "Replace current project contents");
+            ui.label(
+                RichText::new(format!(
+                    "Replaces the existing {} component(s), {} connection(s), {} geometry asset(s) and cases.",
+                    project.components.len(),
+                    project.connections.len(),
+                    project.geometries.len()
+                ))
                 .small()
                 .weak(),
-        );
-        ui.add_space(6.0);
-        ui.label(RichText::new("Edit > Undo restores the previous model.").small().weak());
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let btn_lbl = match *mode {
-                ConvertMode::Replace => "Replace & Convert",
-                ConvertMode::Append => "Append to Model",
-            };
-            if ui
-                .add(egui::Button::new(RichText::new(btn_lbl).strong().color(accent_fg)).fill(accent_bg))
-                .clicked()
-            {
-                decision = Some(Some(*mode));
-            }
-            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                decision = Some(None);
-            }
-        });
-    });
+            );
+            ui.add_space(4.0);
+            ui.radio_value(mode, ConvertMode::Append, "Append to current project");
+            ui.label(
+                RichText::new("Keeps existing model components and places converted bodies/joints cleanly below them on the model map.")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new("Edit > Undo restores the previous model.").small().weak());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let btn_lbl = match *mode {
+                    ConvertMode::Replace => "Replace and convert",
+                    ConvertMode::Append => "Append to model",
+                };
+                if ui.add(egui::Button::new(theme::semibold(btn_lbl).color(accent_fg)).fill(accent_bg)).clicked() {
+                    decision = Some(Some(*mode));
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    decision = Some(None);
+                }
+            });
+        },
+    );
+    if closed && decision.is_none() {
+        decision = Some(None);
+    }
     decision
 }
 
@@ -4135,37 +5364,46 @@ mod tests {
     #[test]
     fn starter_never_overwrites_a_stored_document() {
         let mut project = Project::default();
-        // the project already has a document called like the starter
-        let mut other = SolidCraftHost::new("ParametricBracket");
+        // the project already has a stored assembly document
+        let mut other = SolidCraftHost::new("MyBracket");
         other.execute("solid.box", json!({ "length": 10, "width": 10, "height": 10, "operation": "new" })).unwrap();
         let stored = other.to_design_json().unwrap();
-        let mut asm = omp_cad::AssemblyAsset::new("ParametricBracket");
+        let mut asm = omp_cad::AssemblyAsset::new("MyBracket");
         asm.solidcraft_json = Some(stored.clone());
         project.assemblies.push(asm);
 
         let mut sc = ws_with_part(&mut project);
-        assert_eq!(sc.part_name, "ParametricBracket", "the stored document is loaded");
-        assert_eq!(sc.loaded_json.get("ParametricBracket"), Some(&stored));
+        assert_eq!(sc.part_name, "MyBracket", "the stored document is loaded");
+        assert_eq!(sc.loaded_json.get("MyBracket").map(std::sync::Arc::as_ref), Some(stored.as_str()));
         assert!(!persist_part(&mut sc, &mut project), "loading writes nothing");
         assert_eq!(project.assemblies[0].solidcraft_json.as_deref(), Some(stored.as_str()));
     }
 
     #[test]
+    fn blank_project_starts_empty_without_synthetic_bracket() {
+        let mut project = Project::default();
+        let mut sc = ws_with_part(&mut project);
+        assert!(sc.host.features().is_empty(), "blank project has no fabricated starter features");
+        assert!(!persist_part(&mut sc, &mut project), "empty host is never persisted");
+        assert!(project.assemblies.is_empty());
+    }
+
+    #[test]
     fn starter_name_avoids_assets_that_cannot_be_read_and_geometry_names() {
         let mut project = Project::default();
-        let mut asm = omp_cad::AssemblyAsset::new("ParametricBracket");
+        let mut asm = omp_cad::AssemblyAsset::new("BrokenPart");
         asm.solidcraft_json = Some("not a document".into());
         project.assemblies.push(asm);
         let mut sc = ws_with_part(&mut project);
-        assert_eq!(sc.part_name, "ParametricBracket 2");
+        assert_eq!(sc.part_name, "BrokenPart (new)");
         assert!(sc.status_is_err, "the unreadable document is reported");
         edit(&mut sc);
         assert!(persist_part(&mut sc, &mut project));
         assert_eq!(
-            project.assemblies.iter().find(|a| a.name == "ParametricBracket").unwrap().solidcraft_json.as_deref(),
+            project.assemblies.iter().find(|a| a.name == "BrokenPart").unwrap().solidcraft_json.as_deref(),
             Some("not a document")
         );
-        assert!(project.assemblies.iter().any(|a| a.name == "ParametricBracket 2"));
+        assert!(project.assemblies.iter().any(|a| a.name == "BrokenPart (new)"));
     }
 
     #[test]

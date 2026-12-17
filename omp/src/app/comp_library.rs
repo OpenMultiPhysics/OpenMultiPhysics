@@ -351,6 +351,60 @@ pub(super) fn index() -> &'static [Entry] {
     })
 }
 
+fn comp_category(d: &CompDef) -> theme::Category {
+    match d.cat {
+        Cat::Rigid | Cat::Vehicle => theme::Category::Body,
+        Cat::Flexible => theme::Category::Flexible,
+        Cat::Connection => theme::Category::Constraint,
+        Cat::Boundary => theme::Category::Boundary,
+        Cat::Analysis => theme::Category::Analysis,
+        _ => match comp_type(d) {
+            CompType::Body => theme::Category::Body,
+            CompType::Connection => theme::Category::Constraint,
+            CompType::Source | CompType::Device => theme::Category::Drive,
+            CompType::Boundary => theme::Category::Boundary,
+            CompType::Control | CompType::Sensor => theme::Category::Control,
+            CompType::Analysis => theme::Category::Analysis,
+        },
+    }
+}
+
+fn lib_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: Option<icons::Icon>,
+    text: &str,
+    fg_override: Option<egui::Color32>,
+) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let fg = if selected {
+        theme::tree_sel_fg(dark)
+    } else {
+        fg_override.unwrap_or_else(|| theme::ink_primary(dark))
+    };
+    let font = if selected { theme::font_medium(11.5) } else { egui::FontId::proportional(11.5) };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let iw = if icon.is_some() { 15.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + iw + 12.0, (theme::ctl_h() - 2.0).max(20.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (fill, stroke) = if selected {
+        (theme::sel_bg(dark), egui::Stroke::new(1.0, theme::sel_line(dark)))
+    } else if resp.hovered() {
+        (theme::hover_fill(dark), egui::Stroke::new(1.0, theme::border_strong(dark)))
+    } else {
+        (theme::panel_fill(dark), egui::Stroke::new(1.0, theme::border_default(dark)))
+    };
+    ui.painter().rect(rect, theme::r_sm() as f32, fill, stroke, egui::StrokeKind::Inside);
+    let mut x = rect.left() + 6.0;
+    if let Some(ic) = icon {
+        let ir = egui::Rect::from_center_size(egui::pos2(x + 6.0, rect.center().y), egui::vec2(12.0, 12.0));
+        icons::paint(ui.painter(), ir, ic, fg);
+        x += iw;
+    }
+    ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Tree organization mode of the Component Library sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum TreeMode {
@@ -497,10 +551,42 @@ impl OmpApp {
     /// workflow or module groups (especially when search or filters expand every branch) so their
     /// drag-source IDs never collide.
     fn library_item(ui: &mut egui::Ui, doc: &mut Doc, branch: &str, d: &'static CompDef) {
+        let dark = ui.visuals().dark_mode;
         let sel = doc.canvas.placing == Some(d.kind);
+        let icon_col = theme::category_color(comp_category(d), dark);
         let dnd_id = ui.make_persistent_id(("lib_dnd", branch, d.kind));
-        let dnd = ui
-            .dnd_drag_source(dnd_id, d.kind, |ui| ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name)));
+        let dnd = ui.dnd_drag_source(dnd_id, d.kind, |ui| {
+            let h = theme::row_h();
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+            if sel {
+                ui.painter().rect(
+                    rect,
+                    theme::r_sm() as f32,
+                    theme::sel_bg(dark),
+                    egui::Stroke::new(1.0, theme::sel_line(dark)),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, theme::r_sm() as f32, theme::hover_fill(dark));
+            }
+            let ic_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 11.0, rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            icons::paint(ui.painter(), ic_rect, icons::kind(d.kind), icon_col);
+            let fg = if sel { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
+            let text_x = rect.left() + 23.0;
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                d.name.to_owned(),
+                if sel { theme::font_medium(theme::body_size()) } else { egui::FontId::proportional(theme::body_size()) },
+                fg,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - text_x - 4.0).max(24.0));
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(text_x, rect.center().y - galley.size().y * 0.5), galley, fg);
+            resp
+        });
         let clicked = dnd.inner.clicked();
         dnd.response.on_hover_text(format!(
             "{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.",
@@ -555,8 +641,11 @@ impl OmpApp {
     /// Dimension filter chip row (`All`, `0D`, `1D`, `2D`, `3D`).
     fn dim_filter_chips(ui: &mut egui::Ui, idx: &[Entry], dims: &mut u8, dark: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.selectable_label(*dims == 0, "All").on_hover_text("Show components of every dimension").clicked() {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            if lib_chip(ui, *dims == 0, None, "All", None)
+                .on_hover_text("Show components of every dimension")
+                .clicked()
+            {
                 *dims = 0;
             }
             for (i, dim) in Dim::ALL.into_iter().enumerate() {
@@ -564,8 +653,7 @@ impl OmpApp {
                 let on = *dims & bit != 0;
                 let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
                 let col = theme::dim_color(dim, dark);
-                if ui
-                    .selectable_label(on, RichText::new(dim.short()).color(col).strong())
+                if lib_chip(ui, on, None, dim.short(), Some(col))
                     .on_hover_text(format!(
                         "{}: {n} components; click to toggle (several dimensions can be combined)",
                         dim.name()
@@ -581,9 +669,8 @@ impl OmpApp {
     /// Physics filter chip row (`All`, `Acou`, `LBM`, `Chem`, `Elec`, `Flu`, `Mag`, `Mech`, `Ther`).
     fn physics_filter_chips(ui: &mut egui::Ui, idx: &[Entry], lib_physics: &mut BTreeSet<Physics>) {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .selectable_label(lib_physics.is_empty(), "All")
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            if lib_chip(ui, lib_physics.is_empty(), None, "All", None)
                 .on_hover_text("Show components of every physics type")
                 .clicked()
             {
@@ -592,8 +679,7 @@ impl OmpApp {
             for ph in Physics::ALL {
                 let on = lib_physics.contains(&ph);
                 let n = idx.iter().filter(|e| e.phys.contains(&ph)).count();
-                if ui
-                    .selectable_label(on, (icons::atom(icons::physics(ph)), ph.short()))
+                if lib_chip(ui, on, Some(icons::physics(ph)), ph.short(), None)
                     .on_hover_text(format!(
                         "{}: {n} components; click to toggle (several types can be combined)",
                         ph.name()
@@ -620,13 +706,13 @@ impl OmpApp {
         let dark = ui.visuals().dark_mode;
         let state_id = egui::Id::unique("comp_library_state");
         let mut st: LibState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Component Library").strong());
+            ui.label(theme::semibold("Component library").size(13.0).color(theme::ink_primary(dark)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false))
-                    .on_hover_text("Collapse Component Library")
+                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame_when_inactive(false))
+                    .on_hover_text("Close component library")
                     .clicked()
                 {
                     *lib_open = false;
@@ -646,16 +732,43 @@ impl OmpApp {
             "Search components…",
             match_label.as_deref(),
         );
-        // 3-way tree organization selector: Physics | Dimension | Workflow
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("Tree:").small().weak());
-            for mode in TreeMode::ALL {
-                if ui.selectable_label(st.mode == mode, mode.label()).on_hover_text(mode.tooltip()).clicked() {
-                    st.mode = mode;
-                }
-            }
-        });
+        // 3-way segmented tree organization selector: Physics | Dimension | Workflow
+        egui::Frame::new()
+            .fill(theme::well_fill(dark))
+            .stroke(egui::Stroke::new(1.0, theme::border_subtle(dark)))
+            .corner_radius(theme::r_sm())
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let seg_w = ((ui.available_width() - 4.0) / TreeMode::ALL.len() as f32).max(52.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for mode in TreeMode::ALL {
+                        let on = st.mode == mode;
+                        let (r, resp) = ui.allocate_exact_size(
+                            egui::vec2(seg_w, (theme::ctl_h() - 4.0).max(19.0)),
+                            egui::Sense::click(),
+                        );
+                        if on {
+                            ui.painter().rect(
+                                r,
+                                theme::r_sm() as f32,
+                                theme::panel_fill(dark),
+                                egui::Stroke::new(1.0, theme::border_default(dark)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, theme::r_sm() as f32, theme::hover_fill(dark));
+                        }
+                        let fg = if on { theme::ink_primary(dark) } else { theme::ink_muted(dark) };
+                        let font = if on { theme::font_medium(11.5) } else { egui::FontId::proportional(11.5) };
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, mode.label(), font, fg);
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mode.tooltip()).clicked() {
+                            st.mode = mode;
+                        }
+                    }
+                });
+            });
         let mode = st.mode;
         // Filter chips (several can be on, none = all)
         match mode {
@@ -666,7 +779,9 @@ impl OmpApp {
                 Self::physics_filter_chips(ui, idx, lib_physics);
             }
         }
-        ui.add_space(4.0);
+        let sep_r = ui.available_rect_before_wrap();
+        ui.painter().hline(sep_r.x_range(), sep_r.top() + 2.0, egui::Stroke::new(1.0, theme::border_subtle(dark)));
+        ui.add_space(5.0);
         let f = lib_filter.trim().to_lowercase();
         let phys: BTreeSet<Physics> = match mode {
             TreeMode::Dimension | TreeMode::Workflow => lib_physics.clone(),

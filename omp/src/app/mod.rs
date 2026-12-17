@@ -21,6 +21,7 @@ mod engine_view;
 mod export_menu;
 mod fatigue_window;
 mod fields;
+mod fields3d;
 mod flow;
 mod geom2d_editor;
 mod geom_cmd_form;
@@ -49,6 +50,7 @@ mod reliability_window;
 mod render_export;
 mod render_panel;
 mod results;
+mod ribbon;
 mod robotics_viz;
 mod rom_explorer;
 mod scene_baseline;
@@ -89,10 +91,11 @@ enum View {
     Realtime,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BottomTab {
     Messages,
     Checks,
+    Jobs,
     AllModels,
 }
 
@@ -683,6 +686,16 @@ pub struct OmpApp {
     assistant: assistant::Assistant,
     /// Copied components and their internal connections (shared across open model tabs)
     clipboard: Option<canvas::ComponentClipboard>,
+    /// Active content shown in the single right-hand inspector (`None`, `Selection`, `Library`, `Assistant`, `ModelInfo`).
+    pub(super) inspector: ribbon::InspectorPage,
+    /// Active full-height sheet covering the workspace beside the Project Tree (`Esc` closes).
+    pub(super) sheet: ribbon::ActiveSheet,
+    /// Whether the left unified Project Tree is expanded.
+    pub(super) project_tree_open: bool,
+    /// Tracks whether the Project Tree was automatically collapsed below 1240 px width.
+    tree_auto_closed: bool,
+    /// Concise hardware summary shown on the right end of the status bar.
+    hw_label: String,
 }
 
 /// Summary of the active GUI/3D GPU adapter and graphics backend (`wgpu` or `glow` OpenGL), shown in the info panels.
@@ -722,6 +735,8 @@ fn active_gpu_line(cc: &eframe::CreationContext<'_>) -> Option<String> {
 impl OmpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        icons::register_all_kit_icons();
+        theme::sync_solidcraft(cc.egui_ctx.global_style().visuals.dark_mode);
         // Share the GUI's single wgpu adapter/device/queue with omp-render (pde_gpu, sph_gpu,
         // export, material previews) so background compute/render work never creates a competing device.
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
@@ -729,6 +744,15 @@ impl OmpApp {
         }
         // the 3D views render on the GPU through wgpu (software rasterizer otherwise)
         view3d_gpu::init(cc.wgpu_render_state.as_ref());
+        let gpu_line = active_gpu_line(cc);
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let hw_label = match &gpu_line {
+            Some(g) => {
+                let short_gpu = g.split('(').next().unwrap_or(g).trim();
+                format!("{cores} cores · {short_gpu}")
+            }
+            None => format!("{cores} cores"),
+        };
         let demos = omp::demos::demos();
         // OMP_DEMO=<n|id> opens a demo at start-up; OMP_AUTORUN=1 runs it (scripted checks)
         let demo_env = std::env::var("OMP_DEMO").ok();
@@ -747,13 +771,58 @@ impl OmpApp {
                 doc.canvas.props_open = true;
             }
         }
-        // OMP_VIEW=run|cases|results: start in that view (scripted checks)
-        doc.view = match std::env::var("OMP_VIEW").as_deref() {
-            Ok("run") => View::RunSetup,
-            Ok("cases") => View::Cases,
-            Ok("results") => View::Results,
-            _ => View::Map,
-        };
+        // OMP_VIEW=geometry|model|study|optimize|results|live|run|cases (and optional OMP_SUBVIEW)
+        match std::env::var("OMP_VIEW").as_deref() {
+            Ok("geometry") | Ok("geom") | Ok("cad") => doc.set_workspace(ribbon::Workspace::Geometry),
+            Ok("model") | Ok("map") => doc.set_workspace(ribbon::Workspace::Model),
+            Ok("study") | Ok("run") => {
+                doc.set_workspace(ribbon::Workspace::Study);
+                doc.study_sub = ribbon::StudySubView::Run;
+                doc.view = View::RunSetup;
+            }
+            Ok("cases") => {
+                doc.set_workspace(ribbon::Workspace::Study);
+                doc.study_sub = ribbon::StudySubView::Cases;
+                doc.view = View::Cases;
+            }
+            Ok("optimize") | Ok("opt") => doc.set_workspace(ribbon::Workspace::Optimize),
+            Ok("results") => doc.set_workspace(ribbon::Workspace::Results),
+            Ok("live") | Ok("realtime") => doc.set_workspace(ribbon::Workspace::Live),
+            _ => {
+                doc.workspace = ribbon::Workspace::Model;
+                doc.view = View::Map;
+            }
+        }
+        if let Ok(sub) = std::env::var("OMP_SUBVIEW") {
+            match sub.to_ascii_lowercase().as_str() {
+                "cad" => doc.geom_sub = ribbon::GeomSubView::Cad,
+                "sketch" => doc.geom_sub = ribbon::GeomSubView::Sketch,
+                "assembly" => doc.geom_sub = ribbon::GeomSubView::Assembly,
+                "mesh" => doc.geom_sub = ribbon::GeomSubView::Mesh,
+                "map" => doc.model_sub = ribbon::ModelSubView::Map,
+                "split" => doc.model_sub = ribbon::ModelSubView::Split,
+                "3d" | "view3d" => doc.model_sub = ribbon::ModelSubView::View3d,
+                "run" => {
+                    doc.study_sub = ribbon::StudySubView::Run;
+                    doc.view = View::RunSetup;
+                }
+                "cases" => {
+                    doc.study_sub = ribbon::StudySubView::Cases;
+                    doc.view = View::Cases;
+                }
+                "outputs" => doc.study_sub = ribbon::StudySubView::Outputs,
+                "problem" => doc.opt_sub = ribbon::OptSubView::Problem,
+                "designs" => doc.opt_sub = ribbon::OptSubView::Designs,
+                "compare" => doc.opt_sub = ribbon::OptSubView::Compare,
+                "surface" => doc.opt_sub = ribbon::OptSubView::Surface,
+                "topology" => doc.opt_sub = ribbon::OptSubView::Topology,
+                "convergence" => doc.opt_sub = ribbon::OptSubView::Convergence,
+                "sensitivity" => doc.opt_sub = ribbon::OptSubView::Sensitivity,
+                "matrix" => doc.opt_sub = ribbon::OptSubView::Matrix,
+                "uncertainty" => doc.opt_sub = ribbon::OptSubView::Uncertainty,
+                _ => {}
+            }
+        }
         let mut app = OmpApp {
             docs: vec![doc],
             active: 0,
@@ -776,7 +845,7 @@ impl OmpApp {
             lib_open: false,
             lib_physics: Default::default(),
             new_param: String::new(),
-            version_lines: omp::versions::lines_with_gpu(active_gpu_line(cc)),
+            version_lines: omp::versions::lines_with_gpu(gpu_line),
             autorun: std::env::var("OMP_AUTORUN").is_ok(),
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
@@ -821,6 +890,11 @@ impl OmpApp {
             manual_scroll_to_match: false,
             assistant: assistant::Assistant::new(&cc.egui_ctx),
             clipboard: None,
+            inspector: ribbon::InspectorPage::None,
+            sheet: ribbon::ActiveSheet::None,
+            project_tree_open: true,
+            tree_auto_closed: false,
+            hw_label,
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
@@ -848,7 +922,7 @@ impl OmpApp {
                     d.rview.set_tab_named(&t);
                 }
                 if std::env::var("OMP_VIEW").as_deref() == Ok("results") {
-                    d.view = View::Results;
+                    d.set_workspace(ribbon::Workspace::Results);
                 }
             }
             app.docs[0] = d;
@@ -865,17 +939,29 @@ impl OmpApp {
         // OMP_OPEN_PANEL=prefs|export|materials|tables|diagnostics|cmd_palette|library|manual (scripted checks)
         if let Ok(panel) = std::env::var("OMP_OPEN_PANEL") {
             match panel.to_ascii_lowercase().as_str() {
-                "prefs" | "preferences" => app.show_prefs = true,
-                "export" => export_menu::open(&cc.egui_ctx, export_menu::ExportKind::Vtu),
-                "materials" => materials_editor::set_open(&cc.egui_ctx, true),
-                "tables" => tables_window::set_open(&cc.egui_ctx, true),
-                "code" | "plc" => code_editor::set_open(&cc.egui_ctx, true),
+                "prefs" | "preferences" => app.sheet = ribbon::ActiveSheet::Preferences,
+                "export" => app.sheet = ribbon::ActiveSheet::Export,
+                "materials" => app.sheet = ribbon::ActiveSheet::Materials,
+                "tables" => app.sheet = ribbon::ActiveSheet::Tables,
+                "code" | "plc" => app.sheet = ribbon::ActiveSheet::Code,
                 "diagnostics" | "messages" => app.msgs_open = true,
                 "cmd_palette" | "palette" => app.cmd_palette_open = true,
-                "library" => app.lib_open = true,
-                "manual" | "docs" => app.manual = Some((0, None)),
+                "library" => {
+                    app.lib_open = true;
+                    app.inspector = ribbon::InspectorPage::Library;
+                }
+                "manual" | "docs" => {
+                    app.manual = Some((0, None));
+                    app.sheet = ribbon::ActiveSheet::Manual;
+                }
                 _ => {}
             }
+        }
+        if app.docs[0].canvas.selected.is_some() {
+            app.inspector = ribbon::InspectorPage::Selection;
+        }
+        if app.show_geom_editor {
+            app.docs[0].set_workspace(ribbon::Workspace::Geometry);
         }
         app
     }
@@ -905,10 +991,391 @@ impl OmpApp {
         }
     }
 
-    /// Opens the centralized Preferences window on `tab`.
+    /// Opens the centralized Preferences sheet on `tab`.
     pub(super) fn open_prefs(&mut self, tab: PrefsTab) {
         self.prefs_tab = tab;
-        self.show_prefs = true;
+        self.sheet = ribbon::ActiveSheet::Preferences;
+        self.show_prefs = false;
+    }
+
+    /// Closes the currently open full-height sheet and syncs legacy window flags.
+    pub(super) fn close_active_sheet(&mut self, ctx: &egui::Context) {
+        match self.sheet {
+            ribbon::ActiveSheet::None => {}
+            ribbon::ActiveSheet::Materials => materials_editor::set_open(ctx, false),
+            ribbon::ActiveSheet::Tables => tables_window::set_open(ctx, false),
+            ribbon::ActiveSheet::Code => code_editor::set_open(ctx, false),
+            ribbon::ActiveSheet::Export => export_menu::set_open(ctx, false),
+            ribbon::ActiveSheet::Preferences => self.show_prefs = false,
+            ribbon::ActiveSheet::Manual => self.manual = None,
+        }
+        self.sheet = ribbon::ActiveSheet::None;
+    }
+
+    /// Applies actions emitted by the workflow ribbon, status bar, or command palette.
+    fn dispatch_ribbon_actions(&mut self, ctx: &egui::Context, actions: Vec<ribbon::RibbonAction>) {
+        use ribbon::{ActiveSheet, GeomSubView, InspectorPage, ModelSubView, RibbonAction, StudySubView, Workspace};
+        for act in actions {
+            match act {
+                RibbonAction::SwitchWorkspace(ws) => {
+                    self.close_active_sheet(ctx);
+                    self.home = false;
+                    self.docs[self.active].set_workspace(ws);
+                }
+                RibbonAction::SetGeomSub(sub) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Geometry);
+                    d.geom_sub = sub;
+                    d.geom_editor.stage = match sub {
+                        GeomSubView::Cad | GeomSubView::Sketch => geom_editor::GeomEditorStage::SketchCad,
+                        GeomSubView::Assembly => geom_editor::GeomEditorStage::AssemblyMaterials,
+                        GeomSubView::Mesh => geom_editor::GeomEditorStage::MeshingInterfaces,
+                    };
+                }
+                RibbonAction::SetModelSub(sub) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Model);
+                    d.model_sub = sub;
+                    d.view = View::Map;
+                }
+                RibbonAction::SetStudySub(sub) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Study);
+                    d.study_sub = sub;
+                    d.view = match sub {
+                        StudySubView::Cases => View::Cases,
+                        StudySubView::Run | StudySubView::Outputs => View::RunSetup,
+                    };
+                }
+                RibbonAction::SetOptSub(sub) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Optimize);
+                    d.opt_sub = sub;
+                }
+                RibbonAction::SetResultsTab(tab) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Results);
+                    d.rview.tab = tab;
+                }
+                RibbonAction::SetStudyKind(k) => {
+                    let d = &mut self.docs[self.active];
+                    if d.project.study.kind != k {
+                        d.project.study.kind = k;
+                        d.touch();
+                    }
+                }
+                RibbonAction::OpenSheet(s) => {
+                    if self.sheet == s {
+                        self.close_active_sheet(ctx);
+                    } else {
+                        self.close_active_sheet(ctx);
+                        self.sheet = s;
+                        if s == ActiveSheet::Manual {
+                            self.manual = Some((0, None));
+                        }
+                    }
+                }
+                RibbonAction::ToggleInspector(page) => {
+                    if self.inspector == page {
+                        self.inspector = InspectorPage::None;
+                        if page == InspectorPage::Library {
+                            self.lib_open = false;
+                        } else if page == InspectorPage::ModelInfo {
+                            self.docs[self.active].canvas.show_info = false;
+                        } else if page == InspectorPage::Selection {
+                            self.docs[self.active].canvas.props_open = false;
+                        }
+                    } else {
+                        self.inspector = page;
+                        self.lib_open = page == InspectorPage::Library;
+                        let d = &mut self.docs[self.active];
+                        d.canvas.show_info = page == InspectorPage::ModelInfo;
+                        if page == InspectorPage::Selection {
+                            d.canvas.props_open = true;
+                        }
+                        if page == InspectorPage::Assistant {
+                            self.assistant.open = false;
+                        }
+                    }
+                }
+                RibbonAction::OpenCommandPalette => {
+                    self.cmd_palette_open = !self.cmd_palette_open;
+                    if self.cmd_palette_open {
+                        self.cmd_palette_query.clear();
+                        self.cmd_palette_idx = 0;
+                    }
+                }
+                RibbonAction::ToggleDrawer(tab) => {
+                    if self.msgs_open && self.bottom == tab {
+                        self.msgs_open = false;
+                    } else {
+                        self.open_msgs(tab);
+                    }
+                }
+                RibbonAction::RunStudy => self.run_clicked(),
+                RibbonAction::RunLive => self.realtime_clicked(ctx),
+                RibbonAction::RunOptimization => self.request_run(doc::RunKind::Optimization),
+                RibbonAction::RunMonteCarlo => self.request_run(doc::RunKind::MonteCarlo),
+                RibbonAction::StopRun => self.docs[self.active].stop_run(),
+                RibbonAction::ToggleConnectMode => {
+                    let d = &mut self.docs[self.active];
+                    d.canvas.edit_conn = false;
+                    d.canvas.pick = None;
+                }
+                RibbonAction::ToggleEditRoutes => {
+                    let d = &mut self.docs[self.active];
+                    d.canvas.edit_conn = !d.canvas.edit_conn;
+                    d.canvas.pick = None;
+                }
+                RibbonAction::AutoConnect => {
+                    let d = &mut self.docs[self.active];
+                    let next = !d.canvas.tidy_lines;
+                    if d.canvas.set_tidy_lines(&mut d.project, next) {
+                        d.touch();
+                    }
+                }
+                RibbonAction::DisconnectSelected => {
+                    let d = &mut self.docs[self.active];
+                    if matches!(d.canvas.selected, Some(Selection::Conn(_)))
+                        && d.canvas.delete_selected(&mut d.project)
+                    {
+                        d.touch();
+                    }
+                }
+                RibbonAction::TidyMap => {
+                    let d = &mut self.docs[self.active];
+                    omp::layout_flow::route(&mut d.project);
+                    omp::layout_flow::simplify(&mut d.project);
+                    d.canvas.fit_request = true;
+                    d.touch();
+                }
+                RibbonAction::AlignSelected => {
+                    let d = &mut self.docs[self.active];
+                    if d.canvas.multi.len() > 1 {
+                        let ys: Vec<f32> = d
+                            .project
+                            .components
+                            .iter()
+                            .filter(|c| d.canvas.multi.contains(&c.id))
+                            .map(|c| c.pos[1])
+                            .collect();
+                        if !ys.is_empty() {
+                            let avg_y = (ys.iter().sum::<f32>() / ys.len() as f32 / 10.0).round() * 10.0;
+                            for c in &mut d.project.components {
+                                if d.canvas.multi.contains(&c.id) {
+                                    c.pos[1] = avg_y;
+                                }
+                            }
+                            d.touch();
+                        }
+                    }
+                }
+                RibbonAction::ZoomFitMap => {
+                    self.docs[self.active].canvas.fit_request = true;
+                }
+                RibbonAction::ToggleSnap => {
+                    let d = &mut self.docs[self.active];
+                    d.canvas.snap = !d.canvas.snap;
+                }
+                RibbonAction::AddNote => {
+                    let d = &mut self.docs[self.active];
+                    let pos = Self::stdcell_place_pos(d);
+                    d.project.notes.push(omp::model::Note { pos, text: "Note".into() });
+                    let idx = d.project.notes.len() - 1;
+                    d.canvas.selected = Some(Selection::Note(idx));
+                    d.canvas.props_open = true;
+                    self.inspector = InspectorPage::Selection;
+                    d.touch();
+                }
+                RibbonAction::EnterSubassembly => {
+                    let d = &mut self.docs[self.active];
+                    if d.canvas.multi.len() > 1 {
+                        if d.canvas.group_selected(&mut d.project) {
+                            d.touch();
+                        }
+                    } else if let Some(Selection::Comp(id)) = d.canvas.selected
+                        && d.canvas.enter_instance(&mut d.project, id)
+                    {
+                        d.model_sub = ModelSubView::Subassembly;
+                        d.touch();
+                    }
+                }
+                RibbonAction::FinishSubassembly => {
+                    let d = &mut self.docs[self.active];
+                    if !d.project.nav.is_empty() && d.canvas.leave_to(&mut d.project, 0) {
+                        d.model_sub = ModelSubView::Map;
+                        d.touch();
+                    } else {
+                        d.model_sub = ModelSubView::Map;
+                    }
+                }
+                RibbonAction::SetMapColorMode(mode) => {
+                    self.docs[self.active].canvas.color_mode = mode;
+                }
+                RibbonAction::AddCase => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Study);
+                    d.study_sub = StudySubView::Cases;
+                    d.view = View::Cases;
+                    let idx = d.project.cases.cases.len() + 1;
+                    let c = omp::model::Case { name: format!("Case {idx}"), active: true };
+                    d.project.cases.cases.push(c);
+                    d.touch();
+                }
+                RibbonAction::AddParameter => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Study);
+                    d.study_sub = StudySubView::Cases;
+                    d.view = View::Cases;
+                }
+                RibbonAction::ToggleRecordScript => {
+                    let d = &mut self.docs[self.active];
+                    if d.recorder.recording {
+                        d.recorder.stop();
+                    } else {
+                        d.recorder.start();
+                    }
+                }
+                RibbonAction::OpenScriptDialog => {
+                    self.show_script_window = !self.show_script_window;
+                }
+                RibbonAction::OpenRemoteWorkers => {
+                    worker_status::set_open(ctx, !worker_status::is_open(ctx));
+                }
+                RibbonAction::CadCommand(cmd) => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Geometry);
+                    if cmd.starts_with("sketch.") {
+                        d.geom_sub = GeomSubView::Sketch;
+                        d.geom_editor.stage = geom_editor::GeomEditorStage::SketchCad;
+                    } else if cmd.starts_with("asm.") {
+                        d.geom_sub = GeomSubView::Assembly;
+                        d.geom_editor.stage = geom_editor::GeomEditorStage::AssemblyMaterials;
+                    } else if cmd.starts_with("mesh.") {
+                        d.geom_sub = GeomSubView::Mesh;
+                        d.geom_editor.stage = geom_editor::GeomEditorStage::MeshingInterfaces;
+                    }
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), cmd.to_string()));
+                }
+                RibbonAction::ImportGeometry => {
+                    self.docs[self.active].set_workspace(Workspace::Geometry);
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), "file.import".to_string()));
+                }
+                RibbonAction::GenerateMesh => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Geometry);
+                    d.geom_sub = GeomSubView::Mesh;
+                    d.geom_editor.stage = geom_editor::GeomEditorStage::MeshingInterfaces;
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), "mesh.generate".to_string()));
+                }
+                RibbonAction::AddGeomInterface => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Geometry);
+                    d.geom_sub = GeomSubView::Mesh;
+                    d.geom_editor.stage = geom_editor::GeomEditorStage::MeshingInterfaces;
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), "mesh.add_interface".to_string()));
+                }
+                RibbonAction::AddGeomToMap => {
+                    self.docs[self.active].set_workspace(Workspace::Model);
+                }
+                RibbonAction::ToggleResultFilter(filter) => {
+                    let d = &mut self.docs[self.active];
+                    if let Some(cfd) = d.rview.cfd3.as_deref_mut() {
+                        match filter {
+                            "slices" => {
+                                if cfd.cfg.slices.is_empty() {
+                                    cfd.cfg.slices.push(cfd3d::SliceCfg {
+                                        on: true,
+                                        axis: cfd3d::SliceAxis::Y,
+                                        pos: 0.5,
+                                        field: cfd3d::VField::Speed,
+                                    });
+                                } else {
+                                    cfd.cfg.slices.clear();
+                                }
+                            }
+                            "iso" => {
+                                cfd.cfg.vol_mode = if cfd.cfg.vol_mode == cfd3d::VolMode::Iso {
+                                    cfd3d::VolMode::None
+                                } else {
+                                    cfd3d::VolMode::Iso
+                                };
+                            }
+                            "vectors" => {
+                                cfd.cfg.arrows = !cfd.cfg.arrows;
+                            }
+                            "streamlines" => {
+                                cfd.cfg.streams = !cfd.cfg.streams;
+                            }
+                            "particles" => {
+                                let on = !(cfd.cfg.particles || cfd.cfg.lag_particles);
+                                cfd.cfg.particles = on;
+                            }
+                            _ => {}
+                        }
+                    } else if filter == "vectors" {
+                        let any = d.rview.forces.forces || d.rview.forces.moments || d.rview.forces.contacts;
+                        d.rview.forces.forces = !any;
+                    }
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_result_filter_focus"), filter.to_string()));
+                    self.inspector = InspectorPage::Selection;
+                }
+                RibbonAction::OpenRenderExport => {
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Results);
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_open_render_export"), true));
+                }
+                RibbonAction::CopyScreenshot => {
+                    ctx.request_screenshot(|_| {});
+                }
+                RibbonAction::ExportReport => {
+                    self.close_active_sheet(ctx);
+                    export_menu::open(ctx, export_menu::ExportKind::Vtu);
+                    self.sheet = ActiveSheet::Export;
+                }
+                RibbonAction::OpenCalibration => {
+                    cal_window::set_open(ctx, !cal_window::is_open(ctx));
+                }
+                RibbonAction::OpenFatigue => {
+                    fatigue_window::set_open(ctx, !fatigue_window::is_open(ctx));
+                }
+                RibbonAction::OpenReliability => {
+                    reliability_window::set_open(ctx, !reliability_window::is_open(ctx));
+                }
+                RibbonAction::OpenStructuralCodes => {
+                    fatigue_window::set_open(ctx, true);
+                }
+                RibbonAction::OpenRobotImport => {
+                    self.import_robot_dialog();
+                }
+                RibbonAction::LiveTogglePause => {
+                    let d = &mut self.docs[self.active];
+                    if d.rt.has_session() {
+                        d.rt.toggle_pause();
+                    }
+                }
+                RibbonAction::LiveReset => {
+                    let d = &mut self.docs[self.active];
+                    if d.rt.has_session() {
+                        d.rt.trigger_reset();
+                    }
+                }
+                RibbonAction::LiveToggleRecord => {
+                    let d = &mut self.docs[self.active];
+                    if d.rt.has_session() {
+                        d.rt.toggle_recording();
+                    }
+                }
+                RibbonAction::LiveToggleOption(opt) => {
+                    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_live_toggle"), opt.to_string()));
+                }
+            }
+        }
     }
 
     /// An empty model in a new tab (auto-opens the Component Library so building can start immediately).
@@ -954,13 +1421,8 @@ impl OmpApp {
     fn robot_import_modal(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.robot_import.take() else { return };
         let mut action: Option<bool> = None;
-        egui::Modal::new(egui::Id::unique("robot_import_modal")).show(ctx, |ui| {
+        let closed = detach::styled_modal(ctx, "robot_import_modal", "Import robot model", 460.0, |ui| {
             let dark = ui.visuals().dark_mode;
-            ui.set_width(450.0);
-            ui.horizontal(|ui| {
-                icons::show(ui, ic::IMPORT, 18.0, theme::accent(dark));
-                ui.heading("Import Robot Model");
-            });
             let fname = dlg.path.file_name().and_then(|s| s.to_str()).unwrap_or("robot");
             let ext = dlg.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
             let fmt_lbl = match ext.as_str() {
@@ -1035,6 +1497,9 @@ impl OmpApp {
                 }
             });
         });
+        if closed && action.is_none() {
+            action = Some(false);
+        }
 
         match action {
             Some(true) => {
@@ -1217,9 +1682,7 @@ impl OmpApp {
     /// The first-save dialog. Neither choice is a default: the user has to click one.
     fn save_choice_dialog(ctx: &egui::Context, d: &Doc) -> Option<Option<bool>> {
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("save_choice")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading("Save model");
+        let closed = detach::styled_modal(ctx, "save_choice", "Save model", 420.0, |ui| {
             ui.label(format!("Choose what to store in the file of '{}'.", d.title()));
             ui.add_space(10.0);
             let has_res = d.has_saveable_results();
@@ -1258,6 +1721,9 @@ impl OmpApp {
                 choice = Some(None);
             }
         });
+        if closed && choice.is_none() {
+            choice = Some(None);
+        }
         choice
     }
 
@@ -1441,8 +1907,23 @@ impl OmpApp {
                 i.consume_shortcut(&K::new(M::COMMAND, Key::S)),
             )
         });
-        if self.home && self.doc_kind.is_none() && !kb_busy && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
-            self.home = false;
+        // Esc precedence: Palette -> Dialog -> Sheet -> Home -> active tool
+        if !kb_busy && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.doc_kind.is_some() {
+                ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape));
+                self.doc_kind = None;
+                return;
+            }
+            if self.sheet != ribbon::ActiveSheet::None {
+                ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape));
+                self.close_active_sheet(ctx);
+                return;
+            }
+            if self.home {
+                ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape));
+                self.home = false;
+                return;
+            }
         }
         if new {
             self.new_tab();
@@ -1474,23 +1955,35 @@ impl OmpApp {
         if run {
             self.run_clicked();
         }
-        // View switching: Cmd/Ctrl+1..4
-        let (v1, v2, v3, v4) = ctx.input_mut(|i| {
+        // Workspace switching: Cmd/Ctrl+1..6 follow the six ribbon tabs in workflow order
+        let (w1, w2, w3, w4, w5, w6) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Num1)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Num2)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Num3)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Num4)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num5)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Num6)),
             )
         });
-        if v1 {
-            self.docs[self.active].view = View::Map;
-        } else if v2 {
-            self.docs[self.active].view = View::Cases;
-        } else if v3 {
-            self.docs[self.active].view = View::RunSetup;
-        } else if v4 {
-            self.docs[self.active].view = View::Results;
+        let ws_target = if w1 {
+            Some(ribbon::Workspace::Geometry)
+        } else if w2 {
+            Some(ribbon::Workspace::Model)
+        } else if w3 {
+            Some(ribbon::Workspace::Study)
+        } else if w4 {
+            Some(ribbon::Workspace::Optimize)
+        } else if w5 {
+            Some(ribbon::Workspace::Results)
+        } else if w6 {
+            Some(ribbon::Workspace::Live)
+        } else {
+            None
+        };
+        if let Some(ws) = ws_target {
+            self.close_active_sheet(ctx);
+            self.docs[self.active].set_workspace(ws);
         }
 
         // Undo / redo (text fields keep their own undo while they have focus)
@@ -1573,15 +2066,19 @@ impl OmpApp {
     /// Answer to one dialog; the last button is "Cancel" (also Escape).
     fn modal_choice(ctx: &egui::Context, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique(("confirm", title))).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading(title);
+        let closed = detach::styled_modal(ctx, ("confirm", title), title, 420.0, |ui| {
+            let dark = ui.visuals().dark_mode;
             ui.label(text);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 for (k, b) in buttons.iter().enumerate() {
-                    let t = if k == 0 { RichText::new(*b).strong() } else { RichText::new(*b) };
-                    if ui.button(t).clicked() {
+                    if k == 0 {
+                        let bg = theme::solid_accent_bg(dark);
+                        let ink = theme::on_solid(bg);
+                        if ui.add(egui::Button::new(theme::semibold(*b).color(ink)).fill(bg)).clicked() {
+                            choice = Some(k);
+                        }
+                    } else if ui.button(*b).clicked() {
                         choice = Some(k);
                     }
                 }
@@ -1590,6 +2087,9 @@ impl OmpApp {
                 choice = Some(buttons.len() - 1);
             }
         });
+        if closed && choice.is_none() {
+            choice = Some(buttons.len() - 1);
+        }
         choice
     }
 
@@ -1681,14 +2181,9 @@ impl OmpApp {
                     Cancel,
                 }
                 let mut choice: Option<RerunChoice> = None;
-                egui::Modal::new(egui::Id::unique("rerun_cases_confirm")).show(ctx, |ui| {
-                    ui.set_width(470.0);
+                let rerun_title = format!("Overwrite existing {} results?", kind.label());
+                let closed = detach::styled_modal(ctx, "rerun_cases_confirm", &rerun_title, 480.0, |ui| {
                     let dark = ui.visuals().dark_mode;
-                    ui.horizontal(|ui| {
-                        icons::show(ui, ic::WARNING, 20.0, theme::warn(dark));
-                        ui.heading(format!("Overwrite existing {} results?", kind.label()));
-                    });
-                    ui.add_space(6.0);
                     let up_names: Vec<&str> = plan.up_to_date.iter().map(|(_, n)| n.as_str()).collect();
                     let pend_names: Vec<&str> = plan.pending.iter().map(|(_, n)| n.as_str()).collect();
                     ui.label(format!(
@@ -1760,6 +2255,9 @@ impl OmpApp {
                         }
                     });
                 });
+                if closed && choice.is_none() {
+                    choice = Some(RerunChoice::Cancel);
+                }
                 match choice {
                     Some(RerunChoice::RunPendingOnly) => {
                         self.activate(i);
@@ -1789,27 +2287,16 @@ impl OmpApp {
                     Cancel,
                 }
                 let mut choice: Option<ResourceChoice> = None;
-                egui::Modal::new(egui::Id::unique("preflight_resource_warning")).show(ctx, |ui| {
-                    ui.set_width(520.0);
+                let is_high_hdr = matches!(assessment.severity, omp::preflight::PreflightSeverity::HighRisk);
+                let res_title = if is_high_hdr { "High system resource demand" } else { "System performance warning" };
+                let closed = detach::styled_modal(ctx, "preflight_resource_warning", res_title, 540.0, |ui| {
                     let dark = ui.visuals().dark_mode;
-                    let is_high = matches!(assessment.severity, omp::preflight::PreflightSeverity::HighRisk);
+                    let is_high = is_high_hdr;
                     let col = if is_high { theme::error(dark) } else { theme::warn(dark) };
-                    let hdr_icon = if is_high { ic::ERROR } else { ic::WARNING };
-                    let title = if is_high {
-                        "High System Resource Demand"
-                    } else {
-                        "System Performance Warning"
-                    };
-
-                    ui.horizontal(|ui| {
-                        icons::show(ui, hdr_icon, 20.0, col);
-                        ui.heading(RichText::new(title).color(col));
-                    });
                     if !assessment.summary.is_empty() {
-                        ui.add_space(4.0);
                         ui.label(&assessment.summary);
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(8.0);
 
                     // Hardware vs. estimated footprint comparison table
                     egui::Frame::new()
@@ -1977,6 +2464,9 @@ impl OmpApp {
                         }
                     });
                 });
+                if closed && choice.is_none() {
+                    choice = Some(ResourceChoice::Cancel);
+                }
 
                 match choice {
                     Some(ResourceChoice::RunAnyway) => {
@@ -1995,23 +2485,16 @@ impl OmpApp {
             }
             Pending::RealtimeUnsupported(msg) => {
                 let mut close = false;
-                egui::Modal::new(egui::Id::unique("rt_unsupported")).show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    let dark = ui.visuals().dark_mode;
-                    ui.horizontal(|ui| {
-                        icons::show(ui, ic::WARNING, 20.0, theme::error(dark));
-                        ui.heading("Real-Time Mode Unavailable");
-                    });
-                    ui.add_space(6.0);
+                let hdr_close = detach::styled_modal(ctx, "rt_unsupported", "Live mode unavailable", 450.0, |ui| {
                     ui.label(&msg);
                     ui.add_space(12.0);
-                    if ui.button(RichText::new("OK").strong()).clicked()
+                    if ui.button(theme::semibold("OK")).clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
                         close = true;
                     }
                 });
-                if !close {
+                if !close && !hdr_close {
                     self.pending = Some(Pending::RealtimeUnsupported(msg));
                 }
             }
@@ -2020,20 +2503,14 @@ impl OmpApp {
                     return;
                 };
                 let mut choice: Option<bool> = None;
-                egui::Modal::new(egui::Id::unique("rt_warning")).show(ctx, |ui| {
-                    ui.set_width(480.0);
+                let is_high = matches!(assessment.risk, omp::realtime::RtRisk::High);
+                let rt_title = if is_high {
+                    "High complexity — live mode may lag"
+                } else {
+                    "Moderate complexity — live mode notice"
+                };
+                let closed = detach::styled_modal(ctx, "rt_warning", rt_title, 490.0, |ui| {
                     let dark = ui.visuals().dark_mode;
-                    let is_high = matches!(assessment.risk, omp::realtime::RtRisk::High);
-                    let col = if is_high { theme::error(dark) } else { theme::warn(dark) };
-                    ui.horizontal(|ui| {
-                        icons::show(ui, ic::WARNING, 20.0, col);
-                        ui.heading(if is_high {
-                            "High Complexity — Real-Time May Lag"
-                        } else {
-                            "Moderate Complexity — Real-Time Notice"
-                        });
-                    });
-                    ui.add_space(4.0);
                     ui.label(&assessment.summary);
                     if !assessment.warnings.is_empty() {
                         ui.add_space(8.0);
@@ -2069,6 +2546,9 @@ impl OmpApp {
                         }
                     });
                 });
+                if closed && choice.is_none() {
+                    choice = Some(false);
+                }
                 match choice {
                     Some(true) => {
                         self.activate(i);
@@ -2310,7 +2790,9 @@ impl OmpApp {
         if let Some(asset_id) = open_geom {
             d.geom_editor.selected_asset = Some(asset_id);
             d.geom_editor.fit_requested = true;
-            *show_geom_editor = true;
+            d.set_workspace(ribbon::Workspace::Geometry);
+            d.geom_sub = ribbon::GeomSubView::Cad;
+            *show_geom_editor = false;
         }
     }
 
@@ -2336,9 +2818,6 @@ impl OmpApp {
             ui.checkbox(&mut d.preview_view.show_axes, "Joint axes").on_hover_text("Show each joint's axis direction");
             ui.checkbox(&mut d.preview_view.show_glyphs, "Joint / drive glyphs")
                 .on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
-            if let Some(p) = &d.preview {
-                d.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
-            }
             if ui.small_button("Fit").clicked() {
                 d.preview_view.fitted = false;
             }
@@ -2634,10 +3113,9 @@ impl OmpApp {
         let mut close = false;
         let mut nav = None;
         let mut comp_act = None;
-        egui::Modal::new(egui::Id::unique("comp_doc")).show(ctx, |ui| {
-            ui.set_width(620.0);
+        let close = detach::styled_modal(ctx, "comp_doc", d.name, 640.0, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.75)
+                .max_height(ctx.content_rect().height() * 0.72)
                 .show(ui, |ui| nav = Self::doc_page(ui, d, &mut comp_act));
             ui.separator();
             ui.horizontal(|ui| {
@@ -2672,7 +3150,7 @@ impl OmpApp {
             "omp_3d_exportable",
             std::sync::Arc::as_ptr(&d.results) as usize,
             ci,
-            r.frames.len(),
+            r.frame_count(),
             r.modes.len(),
         ));
         if let Some(ok) = ctx.data(|m| m.get_temp::<bool>(key)) {
@@ -2865,16 +3343,21 @@ impl OmpApp {
         self.show_script_window = open;
     }
 
-    /// Centralized detached Preferences window: Appearance & Zoom, Canvas defaults, Keyboard shortcuts,
-    /// and editable Remote Workers configuration.
+    /// Centralized detached Preferences window (used when popped out of the inline sheet).
     fn prefs_window(&mut self, ctx: &egui::Context) {
         if !self.show_prefs {
             return;
         }
         let mut open = self.show_prefs;
         detach::native_window(ctx, "preferences", "Preferences", [680.0, 500.0], &mut open, |ui| {
-            let m = if titlebar::MAC { "⌘" } else { "Ctrl+" };
-            egui::Panel::left("prefs_nav").exact_size(164.0).resizable(false).show(ui, |ui| {
+            self.prefs_contents(ui);
+        });
+        self.show_prefs = open;
+    }
+
+    fn prefs_contents(&mut self, ui: &mut egui::Ui) {
+        let m = if titlebar::MAC { "⌘" } else { "Ctrl+" };
+        egui::Panel::left("prefs_nav").exact_size(164.0).resizable(false).show(ui, |ui| {
                 ui.add_space(theme::SP_XS);
                 for (tab, icon, label) in [
                     (PrefsTab::Appearance, ic::SUN, "Appearance"),
@@ -2898,16 +3381,14 @@ impl OmpApp {
                 match self.prefs_tab {
                     PrefsTab::Appearance => {
                         egui::ScrollArea::vertical().id_salt("prefs_appearance").show(ui, |ui| {
-                            ui.heading("Appearance & Zoom");
+                            ui.heading("Appearance");
                             ui.add_space(theme::SP_SM);
-                            ui.label(RichText::new("Theme").strong());
+                            ui.label(theme::semibold("Theme"));
                             ui.horizontal_wrapped(|ui| {
                                 theme::picker(ui);
                             });
-                            ui.add_space(theme::SP_MD);
-                            ui.separator();
                             ui.add_space(theme::SP_SM);
-                            ui.label(RichText::new("Interface scale").strong());
+                            ui.label(theme::semibold("Interface scale"));
                             ui.label(
                                 RichText::new(format!("Current zoom: {:.0}%", ui.ctx().zoom_factor() * 100.0))
                                     .small()
@@ -2917,6 +3398,152 @@ impl OmpApp {
                             ui.horizontal_wrapped(|ui| {
                                 egui::gui_zoom::zoom_menu_buttons(ui);
                             });
+                            ui.add_space(theme::SP_MD);
+                            ui.separator();
+                            ui.add_space(theme::SP_SM);
+
+                            let cur = theme::prefs();
+                            let ctx_ref = ui.ctx().clone();
+
+                            ui.label(theme::semibold("Ribbon mode"));
+                            ui.horizontal_wrapped(|ui| {
+                                for (mode, lbl) in [
+                                    (theme::RibbonMode::Full, "Full"),
+                                    (theme::RibbonMode::Compact, "Compact"),
+                                    (theme::RibbonMode::TabsOnly, "Tabs only"),
+                                ] {
+                                    if ui.selectable_label(cur.ribbon == mode, lbl).clicked() {
+                                        theme::update_prefs(&ctx_ref, |p| p.ribbon = mode);
+                                    }
+                                }
+                            });
+                            ui.add_space(theme::SP_SM);
+
+                            ui.label(theme::semibold("Density"));
+                            ui.horizontal_wrapped(|ui| {
+                                for (den, lbl) in [
+                                    (theme::Density::Compact, "Compact"),
+                                    (theme::Density::Regular, "Regular"),
+                                    (theme::Density::Roomy, "Roomy"),
+                                ] {
+                                    if ui.selectable_label(cur.density == den, lbl).clicked() {
+                                        theme::update_prefs(&ctx_ref, |p| p.density = den);
+                                    }
+                                }
+                            });
+                            ui.add_space(theme::SP_MD);
+                            ui.separator();
+                            ui.add_space(theme::SP_SM);
+
+                            egui::CollapsingHeader::new(theme::semibold("Advanced appearance…"))
+                                .id_salt("prefs_advanced_appearance")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Chrome palette"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (ch, lbl) in [
+                                            (theme::ChromeStyle::Neutral, "Neutral grey"),
+                                            (theme::ChromeStyle::Slate, "Slate (dark app bar)"),
+                                        ] {
+                                            if ui.selectable_label(cur.chrome == ch, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.chrome = ch);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Accent"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (ac, lbl) in [
+                                            (theme::AccentStyle::Blue, "Blue"),
+                                            (theme::AccentStyle::Current, "Cobalt"),
+                                            (theme::AccentStyle::Teal, "Teal"),
+                                        ] {
+                                            if ui.selectable_label(cur.accent == ac, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.accent = ac);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Corner radius"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (cr, lbl) in [
+                                            (theme::CornerStyle::Tight, "Tight"),
+                                            (theme::CornerStyle::Regular, "Regular"),
+                                            (theme::CornerStyle::Round, "Round"),
+                                        ] {
+                                            if ui.selectable_label(cur.corners == cr, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.corners = cr);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Project tree"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (pl, lbl) in [
+                                            (theme::PanelLayout::Floating, "Floating over canvas"),
+                                            (theme::PanelLayout::Docked, "Docked"),
+                                        ] {
+                                            if ui.selectable_label(cur.tree_layout == pl, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.tree_layout = pl);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Inspector placement"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (ip, lbl) in [
+                                            (theme::InspectorPlacement::Right, "Right (floating)"),
+                                            (theme::InspectorPlacement::ByTree, "Beside tree"),
+                                            (theme::InspectorPlacement::Docked, "Docked"),
+                                        ] {
+                                            if ui.selectable_label(cur.inspector == ip, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.inspector = ip);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Model map node style"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (ns, lbl) in [
+                                            (theme::MapNodeStyle::Band, "Category band"),
+                                            (theme::MapNodeStyle::Tile, "Icon tile"),
+                                            (theme::MapNodeStyle::Outline, "Outline"),
+                                        ] {
+                                            if ui.selectable_label(cur.map_node == ns, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.map_node = ns);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("Colorbar legend position"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (lp, lbl) in [
+                                            (theme::LegendPos::Bottom, "Bottom center"),
+                                            (theme::LegendPos::Right, "Right vertical"),
+                                        ] {
+                                            if ui.selectable_label(cur.legend_pos == lp, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.legend_pos = lp);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_XS);
+                                    ui.label(theme::medium("3D viewport backdrop"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (vp, lbl) in [
+                                            (theme::VpBackdrop::Gradient, "Studio gradient"),
+                                            (theme::VpBackdrop::Flat, "Flat"),
+                                        ] {
+                                            if ui.selectable_label(cur.vp_backdrop == vp, lbl).clicked() {
+                                                theme::update_prefs(&ctx_ref, |p| p.vp_backdrop = vp);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(theme::SP_SM);
+                                    if ui.button("Reset appearance to defaults").clicked() {
+                                        theme::update_prefs(&ctx_ref, |p| *p = theme::AppearancePrefs::default());
+                                    }
+                                });
                         });
                     }
                     PrefsTab::Canvas => {
@@ -2970,8 +3597,8 @@ impl OmpApp {
                                 ("Next / Previous tab", "Ctrl+Tab / Ctrl+⇧Tab".into()),
                                 ("Undo / Redo", format!("{m}Z / {m}⇧Z or {m}Y")),
                                 ("Run active study", "F5".into()),
-                                ("Switch view (Map / Cases / Run / Results)", format!("{m}1 … {m}4")),
-                                ("Search Model Tree", format!("{m}F")),
+                                ("Switch workspace (Geometry / Model / Study / Optimize / Results / Live)", format!("{m}1 … {m}6")),
+                                ("Filter Project Tree", format!("{m}F")),
                                 ("Fit Model Map to view", "F".into()),
                                 ("Copy selected component(s)", format!("{m}C")),
                                 ("Paste copied component(s)", format!("{m}V")),
@@ -2984,11 +3611,10 @@ impl OmpApp {
                             ];
                             egui::Grid::new("prefs_shortcuts_grid")
                                 .num_columns(2)
-                                .striped(true)
                                 .spacing([24.0, 6.0])
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("Action").strong());
-                                    ui.label(RichText::new("Shortcut").strong());
+                                    ui.label(theme::semibold("Action"));
+                                    ui.label(theme::semibold("Shortcut"));
                                     ui.end_row();
                                     for (act, key) in rows {
                                         ui.label(act);
@@ -3003,8 +3629,6 @@ impl OmpApp {
                     }
                 }
             });
-        });
-        self.show_prefs = open;
     }
 
     /// `Cmd/Ctrl+K` Command Palette & Quick Insert modal: launch views/tools, jump to placed
@@ -3015,7 +3639,7 @@ impl OmpApp {
         }
         #[derive(Clone)]
         enum Cmd {
-            View(View),
+            Workspace(ribbon::Workspace),
             RunStudy,
             FitMap,
             CopySelected,
@@ -3053,12 +3677,14 @@ impl OmpApp {
         let q = self.cmd_palette_query.trim().to_lowercase();
         let mut entries: Vec<Entry> = Vec::new();
 
-        // 1. Views, actions & tools
+        // 1. Workspaces, actions & tools
         let builtin: &[(&str, icons::Icon, &str, String, Cmd)] = &[
-            ("View", ic::MAP, "Model Map", format!("{m}1"), Cmd::View(View::Map)),
-            ("View", ic::CASES, "Case Setup", format!("{m}2"), Cmd::View(View::Cases)),
-            ("View", ic::SETTINGS, "Run Setup", format!("{m}3"), Cmd::View(View::RunSetup)),
-            ("View", ic::CHART, "Results", format!("{m}4"), Cmd::View(View::Results)),
+            ("Workspace", icons::GEOM, "Geometry", format!("{m}1"), Cmd::Workspace(ribbon::Workspace::Geometry)),
+            ("Workspace", ic::MAP, "Model", format!("{m}2"), Cmd::Workspace(ribbon::Workspace::Model)),
+            ("Workspace", ic::SLIDERS, "Study", format!("{m}3"), Cmd::Workspace(ribbon::Workspace::Study)),
+            ("Workspace", icons::views::OPTIMIZE, "Optimize", format!("{m}4"), Cmd::Workspace(ribbon::Workspace::Optimize)),
+            ("Workspace", ic::CHART, "Results", format!("{m}5"), Cmd::Workspace(ribbon::Workspace::Results)),
+            ("Workspace", ic::VEHICLE, "Live", format!("{m}6"), Cmd::Workspace(ribbon::Workspace::Live)),
             ("Action", ic::PLAY, "Run Study", "F5".into(), Cmd::RunStudy),
             ("Action", ic::FIT, "Fit Model Map", "F".into(), Cmd::FitMap),
             ("Action", ic::COPY, "Copy Selected Component(s)", format!("{m}C"), Cmd::CopySelected),
@@ -3191,7 +3817,17 @@ impl OmpApp {
         let mut close = false;
         let mut chosen: Option<Cmd> = None;
 
-        egui::Modal::new(egui::Id::unique("cmd_palette_modal")).show(ctx, |ui| {
+        let dark_pal = ctx.global_style().visuals.dark_mode;
+        let pal_frame = egui::Frame::new()
+            .fill(theme::panel_fill(dark_pal))
+            .stroke(egui::Stroke::new(1.0, theme::border_default(dark_pal)))
+            .corner_radius(theme::r_lg())
+            .shadow(theme::shadow_sheet(dark_pal))
+            .inner_margin(egui::Margin::same(12));
+        egui::Modal::new(egui::Id::unique("cmd_palette_modal"))
+            .frame(pal_frame)
+            .backdrop_color(Color32::from_black_alpha(if dark_pal { 112 } else { 64 }))
+            .show(ctx, |ui| {
             let dark = ui.visuals().dark_mode;
             ui.set_width(520.0);
             let input_id = egui::Id::unique("cmd_palette_input");
@@ -3261,9 +3897,10 @@ impl OmpApp {
         }
         if let Some(cmd) = chosen {
             match cmd {
-                Cmd::View(v) => {
+                Cmd::Workspace(ws) => {
                     self.home = false;
-                    self.docs[self.active].view = v;
+                    self.close_active_sheet(ctx);
+                    self.docs[self.active].set_workspace(ws);
                 }
                 Cmd::RunStudy => {
                     self.home = false;
@@ -3306,7 +3943,16 @@ impl OmpApp {
                     self.lib_open = !self.lib_open;
                 }
                 Cmd::TogglePreview => self.show_preview = !self.show_preview,
-                Cmd::ToggleGeom => self.show_geom_editor = !self.show_geom_editor,
+                Cmd::ToggleGeom => {
+                    self.home = false;
+                    let d = &mut self.docs[self.active];
+                    if d.workspace == ribbon::Workspace::Geometry {
+                        d.set_workspace(ribbon::Workspace::Model);
+                    } else {
+                        d.set_workspace(ribbon::Workspace::Geometry);
+                    }
+                    self.show_geom_editor = false;
+                }
                 Cmd::ToggleMaterials => {
                     let on = materials_editor::is_open(ctx);
                     materials_editor::set_open(ctx, !on);
@@ -3886,13 +4532,22 @@ impl eframe::App for OmpApp {
         {
             self.pending_after_save = None;
         }
-        for job in self.assistant.take_jobs() {
-            self.docs[self.active].run_job(job);
+        if !self.docs[self.active].saving() {
+            for job in self.assistant.take_jobs() {
+                self.docs[self.active].run_job(job);
+            }
         }
         {
+            let may_have_edited = ctx.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.any_pressed()
+                    || i.pointer.any_released()
+                    || i.events
+                        .iter()
+                        .any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. }))
+            });
             let d = &mut self.docs[self.active];
-            let df = d.dirty();
-            d.dirty_flag = df;
+            d.refresh_flags(may_have_edited);
         }
         if !self.home
             && self.docs[self.active].view == View::Realtime
@@ -3906,7 +4561,9 @@ impl eframe::App for OmpApp {
                 || d.saving()
                 || d.preview_rx.is_some()
                 || (i == self.active
-                    && (d.changed_at.is_some() || (self.show_geom_editor && d.geom_editor.has_active_job())))
+                    && (d.changed_at.is_some()
+                        || ((self.show_geom_editor || d.workspace == ribbon::Workspace::Geometry)
+                            && d.geom_editor.has_active_job())))
         }) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -3918,8 +4575,22 @@ impl eframe::App for OmpApp {
             self.pending = Some(Pending::Quit);
         }
         self.screenshot_step(&ctx);
-        // title bar, view bar, panels
+        // 1) Top 38 px application bar (brand, File, Save/Undo/Redo, tabs, +, Assistant, Prefs, Help)
         self.title_bar(ui);
+        let mut ribbon_actions: Vec<ribbon::RibbonAction> = Vec::new();
+        // 2) Bottom 26 px status bar (always visible at the very bottom)
+        {
+            let d = &self.docs[self.active];
+            ribbon::show_status_bar(
+                ui,
+                d,
+                self.home,
+                self.msgs_open,
+                self.bottom,
+                &self.hw_label,
+                &mut ribbon_actions,
+            );
+        }
         if self.home {
             self.home_page(ui);
         } else {
@@ -3928,10 +4599,12 @@ impl eframe::App for OmpApp {
             }
             {
                 let d = &mut self.docs[self.active];
+                d.sync_workspace_from_view();
                 let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
                 if self.msgs_seen.0 == d.id {
                     if d.canvas.selected.is_some() && d.canvas.selected != self.msgs_seen.2 && !d.canvas.props_decided {
                         d.canvas.props_open = true;
+                        self.inspector = ribbon::InspectorPage::Selection;
                     }
                     if nerr_msgs > self.msgs_seen.1
                         && !(self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels))
@@ -3949,7 +4622,8 @@ impl eframe::App for OmpApp {
                 d.canvas.props_decided = false;
                 self.msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             }
-            self.view_bar(ui);
+            // 3) Workflow ribbon (Study block | Tabs + Groups | Run block)
+            ribbon::show_ribbon(ui, &self.docs[self.active], self.inspector, &mut ribbon_actions);
             let modal_open = self.pending.is_some()
                 || self.doc_kind.is_some()
                 || self.cmd_palette_open
@@ -3966,19 +4640,22 @@ impl eframe::App for OmpApp {
                 doc_kind,
                 new_param,
                 msgs_open,
-                unseen_err_msgs,
                 show_geom_editor,
                 clipboard,
+                inspector,
+                project_tree_open,
+                tree_auto_closed,
+                assistant,
                 ..
             } = self;
-            // Persistent collapsible bottom Diagnostics & Console drawer (minimized to a slim bar by default)
+            // 4) Collapsible 216 px bottom drawer above the status bar (Model check / Log / Jobs / Open models)
             if *msgs_open {
                 let max_h = (ctx.content_rect().height() * 0.45).max(160.0);
                 let mut close = false;
                 let mut goto = None;
                 egui::Panel::bottom("diagnostics_drawer")
-                    .default_size(195.0_f32.min(max_h))
-                    .min_size(110.0)
+                    .default_size(theme::H_DRAWER.min(max_h))
+                    .min_size(120.0)
                     .max_size(max_h)
                     .resizable(true)
                     .show(ui, |ui| {
@@ -3990,203 +4667,375 @@ impl eframe::App for OmpApp {
                 if close {
                     *msgs_open = false;
                 }
-            } else {
-                let fill = ui.visuals().panel_fill;
-                let mut expand = false;
-                egui::Panel::bottom("diagnostics_bar_minimized")
-                    .exact_size(24.0)
-                    .resizable(false)
-                    .show_separator_line(true)
-                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 2)))
-                    .show(ui, |ui| {
-                        expand = model_info::minimized_bar(ui, docs, *active, bottom, *unseen_err_msgs);
-                    });
-                if expand {
-                    *msgs_open = true;
-                    if matches!(*bottom, BottomTab::Messages | BottomTab::AllModels) {
-                        *unseen_err_msgs = 0;
-                    }
-                }
             }
             let d = &mut docs[*active];
-            match d.view {
-                View::Map => {
-                    if *lib_open {
+            let is_canvas = d.is_canvas_view();
+            let show_tree = d.workspace == ribbon::Workspace::Model;
+            // 5) Project Tree on the left (only accessible when the Model tab is active).
+            if show_tree {
+                let tree_out = model_tree::show_project_tree(
+                    ui,
+                    d,
+                    project_tree_open,
+                    tree_auto_closed,
+                    is_canvas,
+                    &mut ribbon_actions,
+                );
+                if let Some(aid) = tree_out.open_geom {
+                    d.geom_editor.selected_asset = Some(aid);
+                    d.geom_editor.fit_requested = true;
+                    d.set_workspace(ribbon::Workspace::Geometry);
+                }
+                if let Some(sub_id) = tree_out.enter_sub
+                    && d.canvas.enter_instance(&mut d.project, sub_id)
+                {
+                    d.model_sub = ribbon::ModelSubView::Subassembly;
+                    d.touch();
+                }
+                if tree_out.open_model_info {
+                    d.canvas.selected = None;
+                    d.canvas.multi.clear();
+                    d.canvas.show_info = true;
+                    *inspector = ribbon::InspectorPage::ModelInfo;
+                }
+            }
+            // Compute unobstructed free canvas rectangle for camera/map fitting.
+            let insp_active = *lib_open
+                || d.canvas.props_showing()
+                || d.canvas.show_info
+                || *inspector != ribbon::InspectorPage::None;
+            let stage_avail = ui.available_rect_before_wrap();
+            let free_rect = viewkit::free_canvas_rect(stage_avail, show_tree && *project_tree_open, insp_active);
+            ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_free_canvas_rect"), free_rect));
+            // 6) Inline AI Assistant inside the single right-hand inspector (available across all workspaces).
+            if *inspector == ribbon::InspectorPage::Assistant {
+                let max_w = (ctx.content_rect().width() * 0.45).max(300.0);
+                let active_ctx = assistant::ActiveModelCtx {
+                    doc_id: d.id,
+                    geom_rev: d.geom_rev,
+                    project: &d.project,
+                    path: d.path.as_deref(),
+                    design_log: d.design_log.as_slice(),
+                };
+                egui::Panel::right(egui::Id::unique("assistant_inspector_panel"))
+                    .default_size(theme::W_INSPECTOR.min(max_w))
+                    .min_size(280.0)
+                    .max_size(max_w)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold("Assistant").size(13.0).color(theme::ink_primary(ui.visuals().dark_mode)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame_when_inactive(false))
+                                    .on_hover_text("Close assistant")
+                                    .clicked()
+                                {
+                                    *inspector = ribbon::InspectorPage::None;
+                                }
+                                if ui
+                                    .add(egui::Button::new(icons::atom_sized(ic::POP_OUT, 12.0)).frame_when_inactive(false))
+                                    .on_hover_text("Pop out into a separate window")
+                                    .clicked()
+                                {
+                                    *inspector = ribbon::InspectorPage::None;
+                                    assistant.open = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        assistant.show_contents(ui, Some(&active_ctx));
+                    });
+            }
+            match d.workspace {
+                ribbon::Workspace::Geometry => {
+                    geom_editor::show_embedded(ui, d);
+                }
+                ribbon::Workspace::Model => {
+                    if *lib_open || *inspector == ribbon::InspectorPage::Library {
                         let lib_max = (ctx.content_rect().width() * 0.40).max(260.0);
-                        egui::Panel::left("library")
-                            .default_size(270.0_f32.min(lib_max))
-                            .min_size(210.0)
+                        let mut open_flag = true;
+                        egui::Panel::right(egui::Id::unique("library_inspector_panel"))
+                            .default_size(theme::W_INSPECTOR.min(lib_max))
+                            .min_size(240.0)
                             .max_size(lib_max)
                             .resizable(true)
-                            .show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics, lib_open));
-                    }
-                    // opened properties take over the right panel; dismissing them does not bring model info back
-                    if d.canvas.props_showing() {
-                        d.canvas.show_info = false;
-                    }
-                    if d.canvas.props_showing() || d.canvas.show_info {
+                            .show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics, &mut open_flag));
+                        if !open_flag {
+                            *lib_open = false;
+                            if *inspector == ribbon::InspectorPage::Library {
+                                *inspector = ribbon::InspectorPage::None;
+                            }
+                        }
+                    } else if d.canvas.props_showing()
+                        || d.canvas.show_info
+                        || matches!(*inspector, ribbon::InspectorPage::Selection | ribbon::InspectorPage::ModelInfo)
+                    {
+                        if d.canvas.props_showing() {
+                            d.canvas.show_info = false;
+                        }
                         let max_w = (ctx.content_rect().width() * 0.45).max(280.0);
-                        // Stable panel ID so user-resized width persists across component selections
                         egui::Panel::right(egui::Id::unique("props_side_panel"))
-                            .default_size(420.0_f32.min(max_w))
+                            .default_size(theme::W_INSPECTOR.min(max_w))
                             .min_size(240.0)
                             .max_size(max_w)
                             .resizable(true)
                             .show(ui, |ui| Self::props_panel(ui, d, doc_kind, show_geom_editor, bottom, msgs_open));
+                        if !d.canvas.props_showing() && !d.canvas.show_info {
+                            if matches!(*inspector, ribbon::InspectorPage::Selection | ribbon::InspectorPage::ModelInfo) {
+                                *inspector = ribbon::InspectorPage::None;
+                            }
+                        }
                     }
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.toggle_value(lib_open, (icons::atom(ic::LIBRARY), "Component library"))
-                                .on_hover_text("Show or hide the Component Library panel");
-                            ui.separator();
-                            let r = ui.toggle_value(&mut d.canvas.edit_conn, (icons::atom(ic::LINK), "Edit connections")).on_hover_text(
-                                "Connect components, add/move/delete wire control points, and right-click segments to allow free-angle (non-orthogonal) alignment or snap back to horizontal/vertical.",
-                            );
-                            if r.changed() {
-                                d.canvas.pick = None;
-                            }
-                            ui.separator();
-                            if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit the model map in the window (F)").clicked() {
-                                d.canvas.fit_request = true;
-                            }
-                            let mut tidy = d.canvas.tidy_lines;
-                            if ui
-                                .toggle_value(&mut tidy, "Tidy lines")
-                                .on_hover_text("Automatically attach connection lines to the facing sides of their two boxes (shortest lines). Toggle off to keep manual attachment sides when moving components.")
-                                .changed()
-                                && d.canvas.set_tidy_lines(&mut d.project, tidy)
-                            {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::canvas_fill(ui.visuals().dark_mode)))
+                        .show(ui, |ui| {
+                            if subasm::breadcrumb(ui, d) {
                                 d.touch();
                             }
-                            ui.toggle_value(&mut d.canvas.snap, "Snap")
-                                .on_hover_text("Snap component edges and centers (left, middle, right, top, bottom) to nearby parts when moving, resizing, or placing. Hold Alt while dragging to temporarily bypass.");
-                            ui.separator();
-                            ui.label(RichText::new("Color:").small().weak());
-                            egui::ComboBox::from_id_salt("map_color_mode")
-                                .selected_text(d.canvas.color_mode.name())
-                                .width(116.0)
-                                .show_ui(ui, |ui| {
-                                    for mode in canvas::MapColorMode::ALL {
-                                        ui.selectable_value(&mut d.canvas.color_mode, mode, mode.name())
-                                            .on_hover_text(mode.tip());
-                                    }
-                                });
-                            // subassemblies: group the selection, edit / ungroup a block, insert one
-                            if subasm::buttons(ui, d) {
-                                d.touch();
+                            if !d.results.is_empty() {
+                                d.canvas.rlt_toolbar(ui, &d.results);
                             }
-                            d.canvas.rlt_toolbar(ui, &d.results);
-                        });
-                        if subasm::breadcrumb(ui, d) {
-                            d.touch();
-                        }
-                        let issues = d.issues.clone();
-                        d.canvas.set_rlt_data(&d.results);
-                        if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
-                            d.touch();
-                        }
-                        let tree_out = model_tree::show(ui.ctx(), d.id, &mut d.canvas, &d.project, &issues);
-                        if let Some(aid) = tree_out.open_geom {
-                            d.geom_editor.selected_asset = Some(aid);
-                            d.geom_editor.fit_requested = true;
-                            *show_geom_editor = true;
-                        }
-                        if let Some(sub_id) = tree_out.enter_sub
-                            && d.canvas.enter_instance(&mut d.project, sub_id)
-                        {
-                            d.touch();
-                        }
-                        if tree_out.open_model_info {
-                            d.canvas.selected = None;
-                            d.canvas.multi.clear();
-                            d.canvas.show_info = true;
-                        }
-                    });
-                }
-                View::Cases => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let opt_running = d.opt_rx.is_some();
-                        let mc_running = d.mc_rx.is_some();
-                        let opt_prog = d.opt_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                        let mc_prog = d.mc_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                        let (changed, action) = props::case_setup_with_actions(
-                            ui,
-                            &mut d.project,
-                            new_param,
-                            opt_running,
-                            mc_running,
-                            opt_prog,
-                            mc_prog,
-                        );
-                        if changed {
-                            d.touch();
-                        }
-                        match action {
-                            props::CaseSetupAction::None => {}
-                            props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
-                            props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
-                            props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
-                        }
-                    });
-                }
-                View::RunSetup => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(1040.0));
-                        let completed = d.completed_cases();
-                        if props::run_setup_with_status(ui, &mut d.project, &completed) {
-                            d.touch();
-                        }
-                    });
-                }
-                View::Results => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        // an optimization / DOE in progress: its progress and best point so far above the
-                        // Design Space view, which shows the candidates evaluated so far
-                        let opt_running = d.opt_rx.is_some();
-                        if opt_running {
-                            Self::opt_live_banner(ui, d);
-                        }
-                        let opt_shown_vec = d.shown_opt_results();
-                        if opt_running && opt_shown_vec.is_empty() && d.results.is_empty() && d.mc_results.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("Waiting for the first evaluation — the Design Space plots fill in as candidates finish.").weak());
-                            });
-                            return;
-                        }
-                        let running = if opt_running { d.rx.is_some() } else { d.running() };
-                        d.rview.set_cases(&d.project.cases);
-                        d.rview.view.apply_project_materials(&d.project);
-                        d.rview.view.model_dir = d.path.as_ref().and_then(|p| omp::render::export::model_dir(p));
-                        let results_arc = d.results.clone();
-                        let topopt_shown = results_arc
-                            .get(d.rview.anim_case)
-                            .and_then(|r| r.topopt.as_ref())
-                            .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
-                        if let Some(action) = d.rview.show(ui, &results_arc, running, &opt_shown_vec, &d.mc_results, topopt_shown) {
-                            match action {
-                                opt_view::DesignSpaceAction::ApplyToModel { case, cand } => d.apply_candidate(case, cand),
-                                opt_view::DesignSpaceAction::AddAsCase { case, cand } => d.add_candidate_as_case(case, cand),
-                                opt_view::DesignSpaceAction::InspectFull { case, cand } => d.inspect_candidate_full(case, cand),
-                                opt_view::DesignSpaceAction::TopOpt(act) => {
-                                    let (err, msg, mutated_project) = handle_topopt_action(
-                                        &results_arc,
-                                        d.rview.anim_case,
-                                        d.path.as_deref(),
-                                        &mut d.project,
-                                        act,
+                            match d.model_sub {
+                                ribbon::ModelSubView::View3d => {
+                                    Self::preview_panel(ui, d);
+                                }
+                                ribbon::ModelSubView::Split => {
+                                    let dark_s = ui.visuals().dark_mode;
+                                    let avail = ui.available_rect_before_wrap();
+                                    let w = avail.width().max(1.0);
+                                    d.model_split = d.model_split.clamp(0.18, 0.82);
+                                    let split_x = (avail.left() + w * d.model_split).round();
+                                    let left_r = egui::Rect::from_min_max(avail.min, egui::pos2((split_x - 2.0).max(avail.left() + 60.0), avail.max.y));
+                                    let right_r = egui::Rect::from_min_max(egui::pos2((split_x + 2.0).min(avail.right() - 60.0), avail.min.y), avail.max);
+                                    let issues = d.issues.clone();
+                                    d.canvas.set_rlt_data(&d.results);
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(left_r), |ui| {
+                                        if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
+                                            d.touch();
+                                        }
+                                    });
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(right_r), |ui| {
+                                        Self::preview_panel(ui, d);
+                                    });
+                                    // Interactive draggable vertical split divider with hover grip handle
+                                    let sep_rect = egui::Rect::from_min_max(
+                                        egui::pos2(split_x - 4.0, avail.top()),
+                                        egui::pos2(split_x + 4.0, avail.bottom()),
                                     );
-                                    if mutated_project {
+                                    let sep_resp = ui.interact(
+                                        sep_rect,
+                                        egui::Id::unique(("model_split_handle", d.id)),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    let active_sep = sep_resp.hovered() || sep_resp.dragged();
+                                    if active_sep {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    }
+                                    if sep_resp.double_clicked() {
+                                        d.model_split = 0.5;
+                                    } else if sep_resp.dragged()
+                                        && let Some(pos) = ui.ctx().pointer_interact_pos()
+                                    {
+                                        d.model_split = ((pos.x - avail.left()) / w).clamp(0.18, 0.82);
+                                    }
+                                    let line_col = if active_sep {
+                                        theme::accent(dark_s)
+                                    } else {
+                                        theme::border_default(dark_s)
+                                    };
+                                    let line_w = if active_sep { 2.0 } else { 1.0 };
+                                    ui.painter().vline(split_x, avail.y_range(), egui::Stroke::new(line_w, line_col));
+                                    if active_sep {
+                                        let pill = egui::Rect::from_center_size(
+                                            egui::pos2(split_x, avail.center().y),
+                                            egui::vec2(10.0, 40.0),
+                                        );
+                                        ui.painter().rect(
+                                            pill,
+                                            theme::r_md() as f32,
+                                            theme::panel_fill(dark_s),
+                                            egui::Stroke::new(1.0, theme::accent(dark_s)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        for dy in [-7.0_f32, 0.0, 7.0] {
+                                            ui.painter().circle_filled(
+                                                egui::pos2(split_x, pill.center().y + dy),
+                                                1.3,
+                                                theme::accent(dark_s),
+                                            );
+                                        }
+                                    }
+                                    let _ = sep_resp.on_hover_text("Drag to resize split · Double-click to reset");
+                                }
+                                ribbon::ModelSubView::Map | ribbon::ModelSubView::Subassembly => {
+                                    let issues = d.issues.clone();
+                                    d.canvas.set_rlt_data(&d.results);
+                                    if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
                                         d.touch();
                                     }
-                                    d.messages.push((err, msg));
                                 }
                             }
-                        }
-                    });
+                        });
                 }
-                View::Realtime => match d.rt.show(ui, modal_open) {
+                ribbon::Workspace::Study => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
+                        .show(ui, |ui| match d.study_sub {
+                            ribbon::StudySubView::Cases => {
+                                let opt_running = d.opt_rx.is_some();
+                                let mc_running = d.mc_rx.is_some();
+                                let opt_prog = d.opt_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
+                                let mc_prog = d.mc_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
+                                let (changed, action) = props::case_setup_with_actions(
+                                    ui,
+                                    &mut d.project,
+                                    new_param,
+                                    opt_running,
+                                    mc_running,
+                                    opt_prog,
+                                    mc_prog,
+                                );
+                                if changed {
+                                    d.touch();
+                                }
+                                match action {
+                                    props::CaseSetupAction::None => {}
+                                    props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
+                                    props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
+                                    props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
+                                }
+                            }
+                            ribbon::StudySubView::Run => {
+                                ui.set_max_width(ui.available_width().min(1080.0));
+                                let completed = d.completed_cases();
+                                if props::run_setup_with_status(ui, &mut d.project, &completed) {
+                                    d.touch();
+                                }
+                            }
+                            ribbon::StudySubView::Outputs => {
+                                ui.set_max_width(ui.available_width().min(1080.0));
+                                if props::outputs_setup(ui, &mut d.project) {
+                                    d.touch();
+                                }
+                            }
+                        });
+                }
+                ribbon::Workspace::Optimize => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
+                        .show(ui, |ui| {
+                            let opt_running = d.opt_rx.is_some();
+                            let mc_running = d.mc_rx.is_some();
+                            if opt_running {
+                                Self::opt_live_banner(ui, d);
+                            }
+                            match d.opt_sub {
+                                ribbon::OptSubView::Problem => {
+                                    let opt_prog = d.opt_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
+                                    let mc_prog = d.mc_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
+                                    let (changed, action) = props::case_setup_with_actions(
+                                        ui,
+                                        &mut d.project,
+                                        new_param,
+                                        opt_running,
+                                        mc_running,
+                                        opt_prog,
+                                        mc_prog,
+                                    );
+                                    if changed {
+                                        d.touch();
+                                    }
+                                    match action {
+                                        props::CaseSetupAction::None => {}
+                                        props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
+                                        props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
+                                        props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
+                                    }
+                                }
+                                ribbon::OptSubView::Surface => {
+                                    rom_explorer::show_embedded_contents(ui);
+                                }
+                                sub => {
+                                    let opt_shown_vec = d.shown_opt_results();
+                                    let results_arc = d.results.clone();
+                                    let topopt_shown = results_arc
+                                        .get(d.rview.anim_case)
+                                        .and_then(|r| r.topopt.as_ref())
+                                        .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
+                                    d.rview.opt_view.set_preferred_subview(sub);
+                                    if let Some(action) = d.rview.opt_view.show(ui, &opt_shown_vec, &d.mc_results, topopt_shown) {
+                                        match action {
+                                            opt_view::DesignSpaceAction::ApplyToModel { case, cand } => d.apply_candidate(case, cand),
+                                            opt_view::DesignSpaceAction::AddAsCase { case, cand } => d.add_candidate_as_case(case, cand),
+                                            opt_view::DesignSpaceAction::InspectFull { case, cand } => d.inspect_candidate_full(case, cand),
+                                            opt_view::DesignSpaceAction::TopOpt(act) => {
+                                                let (err, msg, mutated_project) = handle_topopt_action(
+                                                    &results_arc,
+                                                    d.rview.anim_case,
+                                                    d.path.as_deref(),
+                                                    &mut d.project,
+                                                    act,
+                                                );
+                                                if mutated_project {
+                                                    d.touch();
+                                                }
+                                                d.messages.push((err, msg));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+                ribbon::Workspace::Results => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)))
+                        .show(ui, |ui| {
+                            let opt_running = d.opt_rx.is_some();
+                            if opt_running {
+                                Self::opt_live_banner(ui, d);
+                            }
+                            let opt_shown_vec = d.shown_opt_results();
+                            if opt_running && opt_shown_vec.is_empty() && d.results.is_empty() && d.mc_results.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("Waiting for the first evaluation — designs appear as candidates finish.").weak());
+                                });
+                                return;
+                            }
+                            let running = if opt_running { d.rx.is_some() } else { d.running() };
+                            d.rview.set_cases(&d.project.cases);
+                            d.rview.view.apply_project_materials(&d.project);
+                            d.rview.view.model_dir = d.path.as_ref().and_then(|p| omp::render::export::model_dir(p));
+                            let results_arc = d.results.clone();
+                            let topopt_shown = results_arc
+                                .get(d.rview.anim_case)
+                                .and_then(|r| r.topopt.as_ref())
+                                .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
+                            if let Some(action) = d.rview.show(ui, &results_arc, running, &opt_shown_vec, &d.mc_results, topopt_shown) {
+                                match action {
+                                    opt_view::DesignSpaceAction::ApplyToModel { case, cand } => d.apply_candidate(case, cand),
+                                    opt_view::DesignSpaceAction::AddAsCase { case, cand } => d.add_candidate_as_case(case, cand),
+                                    opt_view::DesignSpaceAction::InspectFull { case, cand } => d.inspect_candidate_full(case, cand),
+                                    opt_view::DesignSpaceAction::TopOpt(act) => {
+                                        let (err, msg, mutated_project) = handle_topopt_action(
+                                            &results_arc,
+                                            d.rview.anim_case,
+                                            d.path.as_deref(),
+                                            &mut d.project,
+                                            act,
+                                        );
+                                        if mutated_project {
+                                            d.touch();
+                                        }
+                                        d.messages.push((err, msg));
+                                    }
+                                }
+                            }
+                        });
+                }
+                ribbon::Workspace::Live => match d.rt.show(ui, modal_open) {
                     realtime_view::RtUiAction::None => {}
                     realtime_view::RtUiAction::LaunchRequested => rt_launch = true,
                     realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
@@ -4201,13 +5050,106 @@ impl eframe::App for OmpApp {
                 self.request_run(kind);
             }
         }
+        if !ribbon_actions.is_empty() {
+            self.dispatch_ribbon_actions(&ctx, ribbon_actions);
+        }
+        // Inline modal sheets (with Pop-Out button to detach into a native OS window).
+        match self.sheet {
+            ribbon::ActiveSheet::None => {}
+            ribbon::ActiveSheet::Materials => {
+                materials_editor::set_model_dir(
+                    &ctx,
+                    self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()),
+                );
+                let mut changed = false;
+                let act = detach::modal_sheet(&ctx, "sheet_materials", "Materials", [1000.0, 680.0], |ui| {
+                    changed = materials_editor::show_contents(ui, &mut self.docs[self.active].project);
+                });
+                if changed {
+                    self.docs[self.active].touch();
+                }
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    materials_editor::set_open(&ctx, true);
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::Tables => {
+                let mut changed = false;
+                let act = detach::modal_sheet(&ctx, "sheet_tables", "Tables", [940.0, 640.0], |ui| {
+                    changed = tables_window::show_contents(ui, &mut self.docs[self.active].project);
+                });
+                if changed {
+                    self.docs[self.active].touch();
+                }
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    tables_window::set_open(&ctx, true);
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::Code => {
+                let mut changed = false;
+                let act = detach::modal_sheet(&ctx, "sheet_code", "PLC and code", [980.0, 660.0], |ui| {
+                    changed = code_editor::show_contents(ui, &mut self.docs[self.active].project);
+                });
+                if changed {
+                    self.docs[self.active].touch();
+                }
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    code_editor::set_open(&ctx, true);
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::Export => {
+                let mut open_rec = false;
+                let act = detach::modal_sheet(&ctx, "sheet_export", "Export center", [660.0, 560.0], |ui| {
+                    let d = &self.docs[self.active];
+                    open_rec =
+                        export_menu::show_contents(ui, &d.project, &d.results, d.path.as_deref(), d.recorder.actions.len());
+                });
+                if open_rec {
+                    self.show_script_window = true;
+                }
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    export_menu::open(&ctx, export_menu::ExportKind::Vtu);
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::Preferences => {
+                let act = detach::modal_sheet(&ctx, "sheet_prefs", "Preferences", [720.0, 560.0], |ui| {
+                    self.prefs_contents(ui);
+                });
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    self.show_prefs = true;
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::Manual => {
+                // Manual renders via manual_window when open; clear sheet flag if closed.
+                if self.manual.is_none() {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+        }
         // Windows of their own (native OS windows where the backend allows, or embedded windows)
         // and modals: called after main panels + map overlays so embedded windows open cleanly on top.
         if !self.home {
-            if !self.show_geom_editor && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active]) {
+            let geom_embedded = self.docs[self.active].workspace == ribbon::Workspace::Geometry;
+            if !self.show_geom_editor && !geom_embedded && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active]) {
                 self.docs[self.active].commit();
             }
-            geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
+            if !geom_embedded || self.show_geom_editor {
+                geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
+            }
             Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
             materials_editor::set_model_dir(
                 &ctx,

@@ -1,8 +1,10 @@
 //! Windows that can be dragged outside the main window: a native OS window (egui immediate
 //! viewport) where the backend supports it, an embedded `egui::Window` otherwise.
 
+use super::{icons, theme};
 use eframe::egui::{
-    self, Rect, Sense, Stroke, StrokeKind, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, pos2, vec2,
+    self, Color32, Margin, Rect, Sense, Stroke, StrokeKind, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
+    pos2, vec2,
 };
 
 const NATIVE_CUSTOM_TITLEBAR_KEY: &str = "omp_native_custom_titlebar";
@@ -116,21 +118,8 @@ pub fn native_window(
         let cr = ctx.content_rect();
         let max_sz = vec2((cr.width() - 24.0).max(260.0), (cr.height() - 48.0).max(200.0));
         let clamped = vec2(size[0].min(max_sz.x), size[1].min(max_sz.y));
-        let def_pos = pos2(
-            (cr.center().x - clamped.x * 0.5).max(cr.left() + 12.0),
-            (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
-        );
         let mut o = true;
-        egui::Window::new(title)
-            .id(egui::Id::unique(("detached", id)))
-            .open(&mut o)
-            .fade_in(false)
-            .default_pos(def_pos)
-            .default_size(clamped)
-            .max_size(max_sz)
-            .constrain_to(cr)
-            .resizable(true)
-            .show(ctx, |ui| add_contents(ui));
+        styled_window(ctx, ("detached", id), title, clamped, &mut o, |ui| add_contents(ui));
         *open = o;
         return;
     }
@@ -182,25 +171,12 @@ pub fn native_window_custom_titlebar(
         let cr = ctx.content_rect();
         let max_sz = vec2((cr.width() - 24.0).max(260.0), (cr.height() - 48.0).max(200.0));
         let clamped = vec2(size[0].min(max_sz.x), size[1].min(max_sz.y));
-        let def_pos = pos2(
-            (cr.center().x - clamped.x * 0.5).max(cr.left() + 12.0),
-            (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
-        );
         let mut o = true;
-        egui::Window::new(title)
-            .id(egui::Id::unique(("detached", id)))
-            .open(&mut o)
-            .fade_in(false)
-            .default_pos(def_pos)
-            .default_size(clamped)
-            .max_size(max_sz)
-            .constrain_to(cr)
-            .resizable(true)
-            .show(ctx, |ui| {
-                let flag_id = egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
-                ui.ctx().data_mut(|d| d.insert_temp(flag_id, false));
-                add_contents(ui);
-            });
+        styled_window(ctx, ("detached", id), title, clamped, &mut o, |ui| {
+            let flag_id = egui::Id::unique((NATIVE_CUSTOM_TITLEBAR_KEY, ui.ctx().viewport_id()));
+            ui.ctx().data_mut(|d| d.insert_temp(flag_id, false));
+            add_contents(ui);
+        });
         *open = o;
         return;
     }
@@ -228,4 +204,258 @@ pub fn native_window_custom_titlebar(
     if close {
         *open = false;
     }
+}
+
+/// Result returned by [`modal_sheet`] for the current frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SheetAction {
+    /// User closed the sheet (close button, backdrop click, or Escape).
+    pub closed: bool,
+    /// User clicked "Pop out" to detach the sheet into a native OS window.
+    pub popped_out: bool,
+}
+
+/// Renders an inline centered modal Sheet with a header bar (title, "Pop out" button, close button)
+/// and a dismissible backdrop scrim. Used for `Materials`, `Tables`, `Code`, `Export`,
+/// `Preferences`, and `Manual` before the user optionally pops them out into a native window.
+pub fn modal_sheet(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    size: [f32; 2],
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> SheetAction {
+    let mut act = SheetAction::default();
+    let dark = ctx.global_style().visuals.dark_mode;
+    let cr = ctx.content_rect();
+
+    // Backdrop scrim
+    egui::Area::new(egui::Id::unique(("sheet_scrim", id)))
+        .order(egui::Order::Middle)
+        .fixed_pos(cr.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(cr.size(), Sense::click());
+            ui.painter().rect_filled(cr, 0.0, Color32::from_black_alpha(if dark { 112 } else { 64 }));
+            if resp.clicked() {
+                act.closed = true;
+            }
+        });
+
+    let max_w = (cr.width() - 48.0).max(360.0);
+    let max_h = (cr.height() - 64.0).max(260.0);
+    let sheet_w = size[0].min(max_w);
+    let sheet_h = size[1].min(max_h);
+    let pos = pos2(cr.center().x - sheet_w * 0.5, cr.center().y - sheet_h * 0.5);
+
+    egui::Area::new(egui::Id::unique(("sheet_body", id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme::panel_fill(dark))
+                .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                .corner_radius(theme::r_lg())
+                .shadow(theme::shadow_sheet(dark))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(sheet_w, sheet_h));
+                    ui.set_max_size(vec2(sheet_w, sheet_h));
+                    // Sheet header bar
+                    egui::Frame::new()
+                        .fill(theme::panel_alt_fill(dark))
+                        .corner_radius(egui::CornerRadius { nw: theme::r_lg(), ne: theme::r_lg(), sw: 0, se: 0 })
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(sheet_w - 24.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::semibold(title).size(13.5).color(theme::ink_primary(dark)));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 13.0))
+                                                .frame_when_inactive(false),
+                                        )
+                                        .on_hover_text("Close sheet (Esc)")
+                                        .clicked()
+                                    {
+                                        act.closed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new((
+                                                icons::atom_sized(icons::ui::POP_OUT, 13.0),
+                                                egui::RichText::new("Pop out").size(12.0),
+                                            ))
+                                            .frame_when_inactive(false),
+                                        )
+                                        .on_hover_text("Open in a separate window")
+                                        .clicked()
+                                    {
+                                        act.popped_out = true;
+                                    }
+                                });
+                            });
+                        });
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+                    egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                        let body_h = (sheet_h - 46.0).max(160.0);
+                        ui.set_min_size(vec2(sheet_w - 20.0, body_h));
+                        ui.set_max_size(vec2(sheet_w - 20.0, body_h));
+                        add_contents(ui);
+                    });
+                });
+        });
+
+    if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        act.closed = true;
+    }
+    act
+}
+
+/// Floating resizable dialog window using the unified OpenMultiPhysics header bar (`panel_alt_fill`,
+/// semibold title, crisp close button, draggable header, no egui collapse circle, `panel_fill` body,
+/// `border_default`, `r_lg()` radius, and `shadow_sheet`).
+pub fn styled_window(
+    ctx: &egui::Context,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    default_size: impl Into<egui::Vec2>,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    if !*open {
+        return;
+    }
+    let dark = ctx.global_style().visuals.dark_mode;
+    let cr = ctx.content_rect();
+    let sz: egui::Vec2 = default_size.into();
+    let max_sz = vec2((cr.width() - 24.0).max(260.0), (cr.height() - 48.0).max(200.0));
+    let clamped = vec2(sz.x.min(max_sz.x), sz.y.min(max_sz.y));
+    let def_pos = pos2(
+        (cr.center().x - clamped.x * 0.5).max(cr.left() + 12.0),
+        (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
+    );
+    let mut keep_open = true;
+    let frame = egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
+        .shadow(theme::shadow_sheet(dark))
+        .inner_margin(Margin::ZERO);
+    let wid = egui::Id::unique(id_salt);
+    let mut header_drag = egui::Vec2::ZERO;
+    egui::Window::new(title)
+        .id(wid)
+        .title_bar(false)
+        .frame(frame)
+        .fade_in(false)
+        .default_pos(def_pos)
+        .default_size(clamped)
+        .max_size(max_sz)
+        .constrain_to(cr)
+        .resizable(true)
+        .show(ctx, |ui| {
+            // Custom themed header bar (draggable to move the window)
+            let hdr_resp = egui::Frame::new()
+                .fill(theme::panel_alt_fill(dark))
+                .corner_radius(egui::CornerRadius { nw: theme::r_lg(), ne: theme::r_lg(), sw: 0, se: 0 })
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let title_r = ui.label(theme::semibold(title).size(13.0).color(theme::ink_primary(dark)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 13.0))
+                                        .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Close")
+                                .clicked()
+                            {
+                                keep_open = false;
+                            }
+                        });
+                        title_r
+                    })
+                })
+                .response;
+            let drag = ui.interact(hdr_resp.rect.shrink2(vec2(30.0, 0.0)), wid.with("hdr_drag"), Sense::drag());
+            if drag.dragged() {
+                header_drag = drag.drag_delta();
+            }
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+            egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                add_contents(ui);
+            });
+        });
+    if header_drag != egui::Vec2::ZERO {
+        if let Some(mut st) = egui::AreaState::load(ctx, wid) {
+            let p = st.left_top_pos() + header_drag;
+            st.set_left_top_pos(p);
+            ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, wid), st));
+        }
+    }
+    if !keep_open {
+        *open = false;
+    }
+}
+
+/// Centered modal dialog framed with the unified OpenMultiPhysics header bar (`panel_alt_fill`,
+/// semibold title, `panel_fill` body, `border_default`, `r_lg()` radius, and `shadow_sheet`).
+/// Returns `true` if the user clicked the top-right close button.
+pub fn styled_modal(
+    ctx: &egui::Context,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let dark = ctx.global_style().visuals.dark_mode;
+    let mut closed = false;
+    let frame = egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
+        .shadow(theme::shadow_sheet(dark))
+        .inner_margin(Margin::ZERO);
+    egui::Modal::new(egui::Id::unique(id_salt))
+        .frame(frame)
+        .backdrop_color(Color32::from_black_alpha(if dark { 112 } else { 64 }))
+        .show(ctx, |ui| {
+            let w = width.min((ctx.content_rect().width() - 48.0).max(280.0));
+            ui.set_width(w);
+            egui::Frame::new()
+                .fill(theme::panel_alt_fill(dark))
+                .corner_radius(egui::CornerRadius { nw: theme::r_lg(), ne: theme::r_lg(), sw: 0, se: 0 })
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(w - 24.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::semibold(title).size(13.5).color(theme::ink_primary(dark)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 13.0))
+                                        .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Close (Esc)")
+                                .clicked()
+                            {
+                                closed = true;
+                            }
+                        });
+                    });
+                });
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(w - 24.0);
+                add_contents(ui);
+            });
+        });
+    closed
 }

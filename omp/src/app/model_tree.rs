@@ -78,12 +78,12 @@ fn tree_row(
     tooltip: Option<&str>,
 ) -> RowRes {
     let dark = ui.visuals().dark_mode;
-    let h = 21.0;
+    let h = theme::row_h();
     let avail_w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::click());
     let hovered = resp.hovered();
 
-    let indent = indent_level as f32 * 13.0;
+    let indent = indent_level as f32 * 14.0;
     let tri_center = Pos2::new(rect.left() + indent + 7.0, rect.center().y);
     let tri_rect = Rect::from_center_size(tri_center, Vec2::splat(16.0));
     let pill_left = rect.left() + indent + 15.0;
@@ -98,32 +98,24 @@ fn tree_row(
 
     let painter = ui.painter();
 
-    // Selection pill / soft hover pill / subtle leaf card
-    let sel_bg = theme::tree_sel_bg_for(dark);
-    let sel_fg = theme::tree_sel_fg(dark);
-    let pill_bg = if selected {
-        Some(sel_bg)
+    // Flat row with crisp selection fill + border or soft hover fill (no noisy boxed cards per leaf).
+    let sel_bg = theme::sel_bg(dark);
+    let sel_fg = theme::accent(dark);
+    let _ = leaf_pill;
+    if selected {
+        painter.rect(
+            pill_rect,
+            theme::r_sm() as f32,
+            sel_bg,
+            Stroke::new(1.0, theme::sel_line(dark)),
+            StrokeKind::Inside,
+        );
     } else if hovered {
-        Some(if dark {
-            Color32::from_rgba_unmultiplied(120, 150, 200, 42)
-        } else {
-            Color32::from_rgba_unmultiplied(50, 110, 200, 28)
-        })
-    } else if leaf_pill {
-        Some(if dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-        } else {
-            Color32::from_rgba_unmultiplied(20, 30, 50, 12)
-        })
-    } else {
-        None
-    };
-    if let Some(bg) = pill_bg {
-        painter.rect_filled(pill_rect, CornerRadius::same(3), bg);
+        painter.rect_filled(pill_rect, theme::r_sm() as f32, theme::hover_fill(dark));
     }
 
-    let text_col = if selected { sel_fg } else { ui.visuals().text_color() };
-    let tri_col = ui.visuals().weak_text_color();
+    let text_col = if selected { theme::ink_primary(dark) } else { theme::ink_primary(dark) };
+    let tri_col = theme::ink_muted(dark);
 
     if let Some(open) = expandable {
         paint_disclosure(painter, tri_center, open, tri_col);
@@ -226,18 +218,12 @@ fn toggle_folder(ctx: &egui::Context, id: egui::Id, cur: bool) {
 }
 
 fn floating_panel_frame(dark: bool) -> egui::Frame {
-    let shadow = egui::Shadow {
-        offset: [0, 3],
-        blur: 10,
-        spread: 0,
-        color: Color32::from_black_alpha(if dark { 90 } else { 32 }),
-    };
     egui::Frame::new()
-        .fill(theme::popover_fill(dark))
-        .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
-        .corner_radius(CornerRadius::same(theme::R_MD))
-        .shadow(shadow)
-        .inner_margin(egui::Margin::symmetric(7, 6))
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
+        .shadow(theme::shadow_card(dark))
+        .inner_margin(egui::Margin::symmetric(8, 7))
 }
 
 /// Draws the floating Navigator (minimap) overlay above the Model Tree in the same visual style.
@@ -1037,6 +1023,670 @@ pub fn show(ctx: &egui::Context, doc_id: u64, canvas: &mut Canvas, project: &Pro
                     });
             });
         });
+
+    out
+}
+
+/// Maps a component definition's category to our unified visual [`theme::Category`].
+fn map_category(cat: Cat) -> theme::Category {
+    match cat {
+        Cat::Rigid | Cat::Vehicle => theme::Category::Body,
+        Cat::Flexible => theme::Category::Flexible,
+        Cat::Connection | Cat::Valvetrain => theme::Category::Constraint,
+        Cat::Boundary => theme::Category::Boundary,
+        Cat::Analysis => theme::Category::Analysis,
+        Cat::Cfd | Cat::Gas | Cat::Refrigeration | Cat::Hydraulics | Cat::Thermal | Cat::Chemistry => {
+            theme::Category::Drive
+        }
+        Cat::Electric | Cat::Magnetic => theme::Category::Control,
+    }
+}
+
+fn cat_group_name(cat: theme::Category) -> &'static str {
+    match cat {
+        theme::Category::Body => "Bodies & parts",
+        theme::Category::Flexible => "Flexible / FEA",
+        theme::Category::Constraint => "Joints & constraints",
+        theme::Category::Drive => "Thermal, fluids & drives",
+        theme::Category::Boundary => "Loads & boundaries",
+        theme::Category::Analysis => "Probes & analysis",
+        theme::Category::Control => "Electrical & control",
+    }
+}
+
+/// Unified persistent Project Tree (`264 px`) shown on the left across all 6 workspaces.
+///
+/// - Over canvas views (`Geometry`, `Model`, `Results 3D`, `Live`) with `PanelLayout::Floating`:
+///   floats inside `stage_rect` with a subtle card shadow (so canvases bleed to the window edge).
+/// - Beside page views (`Study`, `Optimize`, `Results` plots/tables) or when `PanelLayout::Docked`:
+///   docks flush along the left edge (`egui::Panel::left`).
+/// - Automatically collapses when viewport width `< 1240 px`, leaving a floating `"Project"` toggle
+///   pill over canvases or a `40 px` rail beside pages.
+pub fn show_project_tree(
+    ui: &mut egui::Ui,
+    d: &mut super::doc::Doc,
+    open: &mut bool,
+    auto_closed: &mut bool,
+    is_canvas: bool,
+    actions: &mut Vec<super::ribbon::RibbonAction>,
+) -> TreeOut {
+    use super::ribbon::{ActiveSheet, GeomSubView, InspectorPage, ModelSubView, OptSubView, RibbonAction, StudySubView, Workspace};
+    let mut out = TreeOut::default();
+    let ctx = ui.ctx().clone();
+    let dark = ui.visuals().dark_mode;
+    let win_w = ctx.content_rect().width();
+
+    // Auto-collapse below 1240 px; restore automatically when widened back.
+    if win_w < 1240.0 {
+        if *open {
+            *open = false;
+            *auto_closed = true;
+        }
+    } else if *auto_closed {
+        *open = true;
+        *auto_closed = false;
+    }
+
+    let floating = is_canvas && theme::prefs().tree_layout == theme::PanelLayout::Floating;
+    let search_id = egui::Id::unique(("proj_tree_search", d.id));
+    if !ctx.egui_wants_keyboard_input()
+        && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F)))
+    {
+        *open = true;
+        *auto_closed = false;
+        ctx.memory_mut(|m| m.request_focus(search_id));
+    }
+
+    if !*open {
+        if floating {
+            // Compact floating "Project" toggle pill at top-left of workspace stage.
+            let stage_top = ui.available_rect_before_wrap().top();
+            egui::Area::new(egui::Id::unique(("proj_tree_pill", d.id)))
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::new(10.0, stage_top + 10.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::panel_fill(dark))
+                        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                        .corner_radius(theme::r_md())
+                        .shadow(theme::shadow_ctl(dark))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new((
+                                        icons::atom_colored(ic::MAP, 14.0, theme::accent(dark)),
+                                        theme::medium("Project").size(12.0),
+                                    ))
+                                    .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Expand Project Tree (⌘/Ctrl+F)")
+                                .clicked()
+                            {
+                                *open = true;
+                                *auto_closed = false;
+                            }
+                        });
+                });
+        } else {
+            // 40 px docked collapse rail beside page views.
+            egui::Panel::left(egui::Id::unique("proj_tree_rail"))
+                .exact_size(40.0)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(egui::Frame::new().fill(theme::panel_fill(dark)).inner_margin(egui::Margin::symmetric(4, 8)))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(icons::atom_colored(ic::MAP, 16.0, theme::accent(dark)))
+                                    .frame_when_inactive(false)
+                                    .min_size(Vec2::splat(28.0)),
+                            )
+                            .on_hover_text("Expand Project Tree (⌘/Ctrl+F)")
+                            .clicked()
+                        {
+                            *open = true;
+                            *auto_closed = false;
+                        }
+                    });
+                });
+        }
+        return out;
+    }
+
+    let mut body = |ui: &mut egui::Ui| {
+        // Header row: "Project" + `+` quick-add menu + collapse chevron
+        ui.horizontal(|ui| {
+            ui.label(theme::semibold("Project").size(12.5).color(theme::ink_primary(dark)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0))
+                            .frame_when_inactive(false)
+                            .min_size(Vec2::splat(22.0)),
+                    )
+                    .on_hover_text("Collapse Project Tree")
+                    .clicked()
+                {
+                    *open = false;
+                    *auto_closed = false;
+                }
+                let add_btn = ui
+                    .add(
+                        egui::Button::new(icons::atom_sized(ic::PLUS, 13.0))
+                            .frame_when_inactive(false)
+                            .min_size(Vec2::splat(22.0)),
+                    )
+                    .on_hover_text("Quick add to project");
+                egui::Popup::menu(&add_btn).show(|ui| {
+                    if ui.add(icons::button(ic::LIBRARY, "Add component…")).clicked() {
+                        actions.push(RibbonAction::SwitchWorkspace(Workspace::Model));
+                        actions.push(RibbonAction::ToggleInspector(InspectorPage::Library));
+                        ui.close();
+                    }
+                    if ui.add(icons::button(super::icons::GEOM, "New / edit geometry…")).clicked() {
+                        actions.push(RibbonAction::SwitchWorkspace(Workspace::Geometry));
+                        ui.close();
+                    }
+                    if ui.add(icons::button(ic::BRUSH, "Materials…")).clicked() {
+                        actions.push(RibbonAction::OpenSheet(ActiveSheet::Materials));
+                        ui.close();
+                    }
+                    if ui.add(icons::button(ic::CASES, "Add study case")).clicked() {
+                        actions.push(RibbonAction::AddCase);
+                        ui.close();
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+
+        // Filter bar (Cmd/Ctrl+F)
+        ui.horizontal(|ui| {
+            let te_w = (ui.available_width() - if d.canvas.search.is_empty() { 0.0 } else { 22.0 }).max(80.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut d.canvas.search)
+                    .id(search_id)
+                    .hint_text("Filter project…")
+                    .desired_width(te_w),
+            );
+            if !d.canvas.search.is_empty()
+                && ui
+                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 11.0)).frame_when_inactive(false))
+                    .on_hover_text("Clear filter")
+                    .clicked()
+            {
+                d.canvas.search.clear();
+            }
+        });
+        ui.add_space(4.0);
+
+        let query_lc = d.canvas.search.trim().to_lowercase();
+        let searching = !query_lc.is_empty();
+        let issues = &d.issues;
+        let mut comp_issue: HashMap<u32, bool> = HashMap::new();
+        for iss in issues {
+            if let Some(cid) = iss.comp {
+                let e = comp_issue.entry(cid).or_insert(false);
+                if iss.error {
+                    *e = true;
+                }
+            }
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt(("proj_tree_scroll", d.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+
+                // 1) Geometry
+                let geom_count = d.project.geometries.len() + d.project.assemblies.len();
+                let fid_g = egui::Id::unique(("pt_geom", d.id));
+                let g_open = folder_open_state(&ctx, fid_g, geom_count > 0 && d.workspace == Workspace::Geometry, searching);
+                let g_cnt = format!("{geom_count}");
+                let gr = tree_row(
+                    ui,
+                    0,
+                    Some(g_open),
+                    super::icons::GEOM,
+                    theme::category_color(theme::Category::Body, dark),
+                    "Geometry",
+                    Some(&g_cnt),
+                    d.workspace == Workspace::Geometry && d.geom_editor.selected_asset.is_none(),
+                    false,
+                    None,
+                    false,
+                    Some("CAD parts, assemblies, and finite-element meshes"),
+                );
+                if gr.toggled {
+                    toggle_folder(&ctx, fid_g, g_open);
+                } else if gr.clicked {
+                    actions.push(RibbonAction::SwitchWorkspace(Workspace::Geometry));
+                }
+                if g_open {
+                    for g in &d.project.geometries {
+                        if searching && !g.name.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let dim_s = match g.dim {
+                            GeomDim::D1 => "1D",
+                            GeomDim::D2 => "2D",
+                            GeomDim::D3 => "3D",
+                        };
+                        let sel = d.workspace == Workspace::Geometry && d.geom_editor.selected_asset == Some(g.id);
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::CUBE,
+                            theme::category_color(theme::Category::Body, dark),
+                            &g.name,
+                            Some(dim_s),
+                            sel,
+                            false,
+                            None,
+                            false,
+                            Some("Open in Geometry workspace"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            out.open_geom = Some(g.id);
+                            actions.push(RibbonAction::SetGeomSub(GeomSubView::Cad));
+                        }
+                    }
+                    for asm in &d.project.assemblies {
+                        if searching && !asm.name.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::ASSEMBLY,
+                            theme::category_color(theme::Category::Body, dark),
+                            &asm.name,
+                            Some("Asm"),
+                            false,
+                            false,
+                            None,
+                            false,
+                            Some("Open CAD assembly"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            actions.push(RibbonAction::SetGeomSub(GeomSubView::Assembly));
+                        }
+                    }
+                }
+
+                // 2) Materials
+                let mat_cnt = format!("{}", d.project.materials.len());
+                let fid_m = egui::Id::unique(("pt_mats", d.id));
+                let m_open = folder_open_state(&ctx, fid_m, false, searching);
+                let mr = tree_row(
+                    ui,
+                    0,
+                    Some(m_open),
+                    ic::BRUSH,
+                    theme::category_color(theme::Category::Drive, dark),
+                    "Materials",
+                    Some(&mat_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Project materials and properties"),
+                );
+                if mr.toggled {
+                    toggle_folder(&ctx, fid_m, m_open);
+                } else if mr.clicked {
+                    actions.push(RibbonAction::OpenSheet(ActiveSheet::Materials));
+                }
+                if m_open {
+                    for mat in &d.project.materials {
+                        if searching && !mat.name.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::BRUSH,
+                            theme::ink_secondary(dark),
+                            &mat.name,
+                            None,
+                            false,
+                            false,
+                            None,
+                            false,
+                            Some("Edit material in Materials sheet"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            actions.push(RibbonAction::OpenSheet(ActiveSheet::Materials));
+                        }
+                    }
+                }
+
+                // 3) Components grouped by visual Category
+                let mut by_cat: std::collections::BTreeMap<u8, (theme::Category, Vec<u32>)> = std::collections::BTreeMap::new();
+                for c in &d.project.components {
+                    if searching && !comp_matches_search(c, &d.project, &query_lc) {
+                        continue;
+                    }
+                    let vc = library::def(&c.kind).map(|def| map_category(def.cat)).unwrap_or(theme::Category::Body);
+                    by_cat.entry(vc as u8).or_insert_with(|| (vc, Vec::new())).1.push(c.id);
+                }
+                let comp_total: usize = by_cat.values().map(|(_, v)| v.len()).sum();
+                let fid_c = egui::Id::unique(("pt_comps", d.id));
+                let c_open = folder_open_state(&ctx, fid_c, true, searching);
+                let c_cnt = format!("{comp_total}");
+                let cr = tree_row(
+                    ui,
+                    0,
+                    Some(c_open),
+                    ic::MAP,
+                    theme::accent(dark),
+                    "Components",
+                    Some(&c_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Model components grouped by role"),
+                );
+                if cr.toggled || cr.clicked {
+                    toggle_folder(&ctx, fid_c, c_open);
+                }
+                if c_open {
+                    for (cat_key, (vcat, ids)) in by_cat {
+                        let cat_col = theme::category_color(vcat, dark);
+                        let cat_fid = egui::Id::unique(("pt_cat", d.id, cat_key));
+                        let cat_open = folder_open_state(&ctx, cat_fid, true, searching);
+                        let g_cnt = format!("{}", ids.len());
+                        let g_err = ids.iter().filter_map(|id| comp_issue.get(id)).fold(None, |acc, &e| {
+                            Some(acc.unwrap_or(false) || e)
+                        });
+                        let cat_r = tree_row(
+                            ui,
+                            1,
+                            Some(cat_open),
+                            ic::CUBE,
+                            cat_col,
+                            cat_group_name(vcat),
+                            Some(&g_cnt),
+                            false,
+                            false,
+                            g_err,
+                            false,
+                            None,
+                        );
+                        if cat_r.toggled || cat_r.clicked {
+                            toggle_folder(&ctx, cat_fid, cat_open);
+                        }
+                        if cat_open {
+                            for cid in ids {
+                                let Some(c) = d.project.comp(cid) else { continue };
+                                let sel = d.canvas.selected == Some(Selection::Comp(cid));
+                                let has_geom = c.geom.is_some();
+                                let row = tree_row(
+                                    ui,
+                                    2,
+                                    None,
+                                    super::icons::kind(&c.kind),
+                                    cat_col,
+                                    &c.name,
+                                    None,
+                                    sel,
+                                    false,
+                                    comp_issue.get(&cid).copied(),
+                                    has_geom,
+                                    library::def(&c.kind).map(|def| def.name),
+                                );
+                                if row.geom_clicked {
+                                    if let Some(g) = &c.geom {
+                                        out.open_geom = Some(g.asset_id);
+                                    }
+                                } else if row.double_clicked && c.sub.is_some() {
+                                    out.enter_sub = Some(cid);
+                                } else if row.clicked || row.double_clicked {
+                                    d.canvas.selected = Some(Selection::Comp(cid));
+                                    d.canvas.multi.clear();
+                                    d.canvas.props_open = true;
+                                    d.canvas.focus_comp = Some(cid);
+                                    d.canvas.focus_if_offscreen = true;
+                                    if d.workspace != Workspace::Model {
+                                        actions.push(RibbonAction::SetModelSub(ModelSubView::Map));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4) Connections (collapsed by default unless searching)
+                let conn_cnt = format!("{}", d.project.connections.len());
+                let fid_cn = egui::Id::unique(("pt_conns", d.id));
+                let cn_open = folder_open_state(&ctx, fid_cn, false, searching);
+                let cnr = tree_row(
+                    ui,
+                    0,
+                    Some(cn_open),
+                    ic::WIRE,
+                    theme::ink_muted(dark),
+                    "Connections",
+                    Some(&conn_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Physical and signal connections"),
+                );
+                if cnr.toggled || cnr.clicked {
+                    toggle_folder(&ctx, fid_cn, cn_open);
+                }
+                if cn_open {
+                    for (ci, conn) in d.project.connections.iter().enumerate() {
+                        let na = d.project.comp(conn.a.comp).map(|c| c.name.as_str()).unwrap_or("?");
+                        let nb = d.project.comp(conn.b.comp).map(|c| c.name.as_str()).unwrap_or("?");
+                        let lbl = format!("{na} — {nb}");
+                        if searching && !lbl.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let sel = d.canvas.selected == Some(Selection::Conn(ci));
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::LINK,
+                            theme::ink_secondary(dark),
+                            &lbl,
+                            None,
+                            sel,
+                            false,
+                            None,
+                            false,
+                            None,
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            d.canvas.selected = Some(Selection::Conn(ci));
+                            d.canvas.props_open = true;
+                            if d.workspace != Workspace::Model {
+                                actions.push(RibbonAction::SetModelSub(ModelSubView::Map));
+                            }
+                        }
+                    }
+                }
+
+                // 5) Study & Cases
+                let cases_n = d.project.cases.cases.len().max(1);
+                let st_cnt = format!("{cases_n}");
+                let fid_st = egui::Id::unique(("pt_study", d.id));
+                let st_open = folder_open_state(&ctx, fid_st, d.workspace == Workspace::Study, false);
+                let str_row = tree_row(
+                    ui,
+                    0,
+                    Some(st_open),
+                    ic::SLIDERS,
+                    theme::accent(dark),
+                    "Study",
+                    Some(&st_cnt),
+                    d.workspace == Workspace::Study,
+                    false,
+                    None,
+                    false,
+                    Some("Solver, time span, and parametric cases"),
+                );
+                if str_row.toggled {
+                    toggle_folder(&ctx, fid_st, st_open);
+                } else if str_row.clicked {
+                    actions.push(RibbonAction::SetStudySub(StudySubView::Run));
+                }
+                if st_open {
+                    let s1 = tree_row(
+                        ui,
+                        1,
+                        None,
+                        ic::SLIDERS,
+                        theme::ink_secondary(dark),
+                        d.project.study.kind.name(),
+                        None,
+                        d.workspace == Workspace::Study && d.study_sub == StudySubView::Run,
+                        false,
+                        None,
+                        false,
+                        None,
+                    );
+                    if s1.clicked {
+                        actions.push(RibbonAction::SetStudySub(StudySubView::Run));
+                    }
+                    for (ci, case) in d.project.cases.cases.iter().enumerate() {
+                        let done = d.results.get(ci).is_some();
+                        let tag = if done { "✓" } else if case.active { "○" } else { "–" };
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::CASES,
+                            if done { theme::success(dark) } else { theme::ink_secondary(dark) },
+                            &case.name,
+                            Some(tag),
+                            d.workspace == Workspace::Study && d.study_sub == StudySubView::Cases,
+                            false,
+                            None,
+                            false,
+                            None,
+                        );
+                        if rr.clicked {
+                            actions.push(RibbonAction::SetStudySub(StudySubView::Cases));
+                        }
+                    }
+                }
+
+                // 6) Optimization
+                let has_opt = d.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty());
+                let opt_badge = if has_opt { Some("Ready") } else { None };
+                let opt_r = tree_row(
+                    ui,
+                    0,
+                    None,
+                    super::icons::views::OPTIMIZE,
+                    theme::category_color(theme::Category::Control, dark),
+                    "Optimization",
+                    opt_badge,
+                    d.workspace == Workspace::Optimize,
+                    false,
+                    None,
+                    false,
+                    Some("Design exploration, optimization, and uncertainty"),
+                );
+                if opt_r.clicked {
+                    actions.push(RibbonAction::SetOptSub(if d.opt_result.is_some() || !d.opt_results.is_empty() {
+                        OptSubView::Designs
+                    } else {
+                        OptSubView::Problem
+                    }));
+                }
+
+                // 7) Runs / Results
+                let run_cnt = format!("{}", d.results.len());
+                let fid_r = egui::Id::unique(("pt_runs", d.id));
+                let r_open = folder_open_state(&ctx, fid_r, !d.results.is_empty() && d.workspace == Workspace::Results, false);
+                let rr = tree_row(
+                    ui,
+                    0,
+                    Some(r_open),
+                    ic::CHART,
+                    if d.results.is_empty() { theme::ink_muted(dark) } else { theme::success(dark) },
+                    "Runs",
+                    Some(&run_cnt),
+                    d.workspace == Workspace::Results,
+                    false,
+                    None,
+                    false,
+                    Some("Completed simulation runs and result sets"),
+                );
+                if rr.toggled {
+                    toggle_folder(&ctx, fid_r, r_open);
+                } else if rr.clicked {
+                    actions.push(RibbonAction::SwitchWorkspace(Workspace::Results));
+                }
+                if r_open {
+                    for (ri, res) in d.results.iter().enumerate() {
+                        let name = d
+                            .project
+                            .cases
+                            .cases
+                            .get(ri)
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("Run");
+                        let row = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::CHECK,
+                            theme::success(dark),
+                            name,
+                            Some(if res.error.is_some() { "err" } else { "ok" }),
+                            d.workspace == Workspace::Results && d.rview.anim_case == ri,
+                            false,
+                            res.error.as_ref().map(|_| true),
+                            false,
+                            None,
+                        );
+                        if row.clicked {
+                            d.rview.anim_case = ri;
+                            actions.push(RibbonAction::SwitchWorkspace(Workspace::Results));
+                        }
+                    }
+                }
+            });
+    };
+
+    if floating {
+        let stage_rect = ui.available_rect_before_wrap();
+        let max_h = (stage_rect.height() - 24.0).max(180.0);
+        egui::Area::new(egui::Id::unique(("proj_tree_float", d.id)))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::new(stage_rect.left() + 10.0, stage_rect.top() + 10.0))
+            .show(&ctx, |ui| {
+                floating_panel_frame(dark).show(ui, |ui| {
+                    ui.set_width(theme::W_TREE - 16.0);
+                    ui.set_max_height(max_h);
+                    body(ui);
+                });
+            });
+    } else {
+        egui::Panel::left(egui::Id::unique("project_tree_docked"))
+            .default_size(theme::W_TREE)
+            .min_size(210.0)
+            .max_size(340.0)
+            .resizable(true)
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(theme::panel_fill(dark)).inner_margin(egui::Margin::symmetric(8, 8)))
+            .show(ui, |ui| {
+                body(ui);
+            });
+    }
 
     out
 }

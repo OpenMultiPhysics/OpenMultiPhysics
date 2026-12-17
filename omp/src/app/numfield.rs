@@ -111,7 +111,7 @@ pub(super) fn mark_invalid(ui: &egui::Ui, r: &egui::Response, what: &str) -> egu
     let col: Color32 = theme::error(dark);
     let ink: Color32 = theme::on_solid(col);
     let painter = ui.painter();
-    painter.rect_stroke(r.rect.expand(1.0), 3.0, Stroke::new(1.5, col), egui::StrokeKind::Outside);
+    painter.rect_stroke(r.rect.expand(1.0), theme::r_sm() as f32, Stroke::new(1.5, col), egui::StrokeKind::Outside);
     // High-contrast `!` badge on the top-right corner (non-color-only indicator for accessibility)
     let center = Pos2::new(r.rect.right() - 1.0, r.rect.top() + 1.0);
     let radius = 5.5;
@@ -142,7 +142,12 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
         None => *v,
     };
     let mut bad: Option<f64> = refused.map(|p| p.bad);
-    let mut r = ui.add(cfg(egui::DragValue::new(&mut d).update_while_editing(false)));
+    let mut r = ui
+        .scope(|ui| {
+            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+            ui.add(cfg(egui::DragValue::new(&mut d).update_while_editing(false)))
+        })
+        .inner;
     if r.changed() {
         let mut x = d.to_f64();
         if r.dragged() {
@@ -197,13 +202,18 @@ pub(super) fn checked_aff_unit(
     let stored = bad.unwrap_or(before);
     let mut d = to_display(stored, a, b);
     let speed = (d.abs() * 0.01).max(min_speed * a.abs());
-    let mut r = ui.add(
-        egui::DragValue::new(&mut d)
-            .speed(speed)
-            .update_while_editing(false)
-            .custom_formatter(|n, _| omp::model::fmt_sci(n))
-            .custom_parser(omp::model::parse_sci),
-    );
+    let mut r = ui
+        .scope(|ui| {
+            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+            ui.add(
+                egui::DragValue::new(&mut d)
+                    .speed(speed)
+                    .update_while_editing(false)
+                    .custom_formatter(|n, _| omp::model::fmt_sci(n))
+                    .custom_parser(omp::model::parse_sci),
+            )
+        })
+        .inner;
     if r.changed() {
         let mut x = from_display(d, a, b);
         if r.dragged() {
@@ -275,6 +285,7 @@ pub(super) fn bounded_range_pair(
     let eff_speed = speed.max(1e-12);
 
     ui.horizontal(|ui| {
+        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
         let r_lo = ui.add(
             egui::DragValue::new(&mut d_lo)
                 .speed(eff_speed)

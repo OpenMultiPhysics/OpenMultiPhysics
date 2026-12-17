@@ -6,11 +6,15 @@
 
 use super::icons::{self, ui};
 use super::theme;
-use super::viewkit;
-use eframe::egui::{self, RichText};
+use super::viewkit::{self, KpiItem};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::audio::{self, Clip, Excitation, Settings, Source};
-use omp::psychoacoustics::{self, AirProperties, FieldType, HrtfModel, ListenerPose, TonalityResult, Weighting};
+use omp::colormap::Colormap;
+use omp::psychoacoustics::{
+    self, AirProperties, FieldType, HrtfModel, ListenerPose, StftConfig, StftResult, ThirdOctaveResult, TonalityResult,
+    Weighting, WindowKind,
+};
 use omp::run::CaseResult;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -23,10 +27,15 @@ struct CachedClip {
     env_hi: Vec<[f64; 2]>,
     env_lo: Vec<[f64; 2]>,
     spec_hz: Vec<[f64; 2]>,
+    dom_freq_hz: Option<f64>,
+    peak_spl_db: f64,
+    third_oct: Option<ThirdOctaveResult>,
+    stft: Option<StftResult>,
+    stft_db_range: (f64, f64),
 }
 
 impl CachedClip {
-    fn build(key: ClipKey, clip: Clip) -> Self {
+    fn build(key: ClipKey, clip: Clip, calibrated_pa: bool, full_scale: f64) -> Self {
         let n = clip.samples.len();
         let rate = clip.rate.max(1) as f64;
         let cols = 1600.min(n.max(1));
@@ -45,8 +54,9 @@ impl CachedClip {
                 env_lo.push([t, lo as f64]);
             }
         }
-        // averaged spectrum of the clip (Hann-windowed segments), cached once per rendered clip
+        // Averaged narrowband spectrum of the clip (Hann-windowed segments), cached once per rendered clip
         let mut spec_hz = vec![];
+        let mut dom_freq_hz = None;
         if n >= 256 {
             let seg = 8192.min(n.next_power_of_two() / 2).max(256);
             let mut acc = vec![0.0f64; seg / 2];
@@ -74,10 +84,81 @@ impl CachedClip {
                     .skip(1)
                     .map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()])
                     .collect();
+                if let Some(best) = spec_hz.iter().max_by(|a, b| a[1].total_cmp(&b[1]))
+                    && best[0].is_finite()
+                    && best[0] > 0.0
+                {
+                    dom_freq_hz = Some(best[0]);
+                }
             }
         }
-        CachedClip { key, clip, env_hi, env_lo, spec_hz }
+
+        // Compute Pa-scaled analysis buffer (capped to 8 s so rendering stays responsive)
+        let max_n = ((clip.rate as usize) * 8).min(n);
+        let scale = if calibrated_pa {
+            full_scale
+        } else if clip.peak > 0.0 && clip.peak.is_finite() {
+            clip.peak
+        } else {
+            1.0
+        };
+        let pa: Vec<f64> = clip.samples[..max_n].iter().map(|&v| v as f64 * scale).collect();
+        let pa_peak = pa.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+        let peak_spl_db = psychoacoustics::pa_to_db_spl(pa_peak);
+
+        let third_oct = if pa.len() >= 256 {
+            Some(psychoacoustics::third_octave_spectrum(&pa, rate))
+        } else {
+            None
+        };
+
+        let (stft, stft_db_range) = if pa.len() >= 512 {
+            let win_len = if pa.len() >= 1024 { 1024 } else { 512 };
+            let hop = ((pa.len().saturating_sub(win_len)) / 180).max(win_len / 4).max(64);
+            let cfg = StftConfig { window: WindowKind::Hann, win_len, hop, nfft: win_len };
+            match psychoacoustics::compute_stft(&pa, rate, &cfg) {
+                Ok(res) if !res.mag_db_spl.is_empty() && !res.freq_hz.is_empty() => {
+                    let mut db_max = f64::NEG_INFINITY;
+                    for frame in &res.mag_db_spl {
+                        for &v in frame {
+                            if v.is_finite() {
+                                db_max = db_max.max(v);
+                            }
+                        }
+                    }
+                    let hi = if db_max.is_finite() { db_max } else { 0.0 };
+                    let lo = hi - 60.0;
+                    (Some(res), (lo, hi))
+                }
+                _ => (None, (0.0, 60.0)),
+            }
+        } else {
+            (None, (0.0, 60.0))
+        };
+
+        CachedClip {
+            key,
+            clip,
+            env_hi,
+            env_lo,
+            spec_hz,
+            dom_freq_hz,
+            peak_spl_db,
+            third_oct,
+            stft,
+            stft_db_range,
+        }
     }
+}
+
+/// Cached GPU texture for the STFT spectrogram card.
+struct SpecTexCache {
+    key: ClipKey,
+    cmap: Colormap,
+    tex: egui::TextureHandle,
+    n_frames: usize,
+    n_bins: usize,
+    f_max_hz: f64,
 }
 
 struct CachedPsycho {
@@ -168,6 +249,11 @@ pub struct AudioView {
     /// set by caller to reset waveform and spectrum plot bounds
     pub reset_plots: bool,
     pub message: String,
+    /// colormap for the STFT spectrogram heatmap card
+    spec_cmap: Colormap,
+    spec_tex: Option<SpecTexCache>,
+    /// show A-weighted dB(A) vs unweighted dB SPL in the third-octave band chart
+    oct_a_weighted: bool,
 }
 
 impl Default for AudioView {
@@ -198,6 +284,9 @@ impl Default for AudioView {
             drawer_tab: AudioDrawerTab::Synthesis,
             reset_plots: false,
             message: String::new(),
+            spec_cmap: Colormap::Plasma,
+            spec_tex: None,
+            oct_a_weighted: true,
         }
     }
 }
@@ -226,7 +315,11 @@ fn source_fingerprint(r: &CaseResult, src: &Source) -> (usize, usize) {
         audio::SourceKind::Track(i) => {
             r.audio.get(i).map(|t| (t.data.as_ptr() as usize, t.data.len())).unwrap_or((0, 0))
         }
-        audio::SourceKind::Channel(i) => r.data.get(i).map(|d| (d.as_ptr() as usize, d.len())).unwrap_or((0, 0)),
+        audio::SourceKind::Channel(i) => {
+            let sk = r.store_key();
+            let id = (sk.store_id() as usize).wrapping_mul(31).wrapping_add(sk.generation() as usize).wrapping_add(i);
+            (id, r.channel_len(i))
+        }
         audio::SourceKind::Spectrum { amp, .. } => {
             r.spectra.get(amp).map(|s| (s.data.as_ptr() as usize, s.data.len())).unwrap_or((0, 0))
         }
@@ -261,6 +354,7 @@ impl AudioView {
         self.play_offset_s = 0.0;
         self.playing_binaural = false;
         self.message.clear();
+        self.spec_tex = None;
     }
 
     pub fn stop(&mut self) {
@@ -398,7 +492,10 @@ impl AudioView {
             Ok(clip) => {
                 self.error = None;
                 self.failed_key = None;
-                self.clip = Some(CachedClip::build(key, clip.clone()));
+                let calibrated_pa = !self.set.normalize && !src.is_spectrum();
+                let full_scale = self.set.full_scale;
+                self.clip = Some(CachedClip::build(key, clip.clone(), calibrated_pa, full_scale));
+                self.spec_tex = None;
                 Some(clip)
             }
             Err(e) => {
@@ -582,477 +679,1055 @@ impl AudioView {
         }
 
         let Some((c, r, src)) = self.current(results, case) else {
-            viewkit::empty_state(
-                ui,
-                ui::PHYS_ACOUSTICS,
-                "No Acoustic Source Selected",
-                "Select a recorded signal, pressure channel, or frequency response in the list on the left to listen and inspect its spectrum.",
-            );
+            egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                viewkit::empty_state(
+                    ui,
+                    ui::PHYS_ACOUSTICS,
+                    "No acoustic source selected",
+                    "Select a recorded signal, pressure channel, or frequency response in the list on the left to listen and inspect its spectrum.",
+                );
+            });
             return;
         };
+        let all_srcs = audio::sources(r);
         let fp = source_fingerprint(r, &src);
         let playing = self.playing();
         if playing {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
-        egui::ScrollArea::vertical().id_salt("audio_main_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            // Header + transport toolbar
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(src.label()).strong().size(15.0));
-                ui.label(RichText::new(src.detail()).weak());
-            });
-            ui.add_space(theme::SP_XS);
+        // Auto-render preview when switching to a source (or when underlying data changes)
+        let need_preview = self.clip.as_ref().is_none_or(|cc| cc.key.0 != c || cc.key.1 != src.label() || cc.key.2 != fp);
+        if need_preview && self.failed_key.as_ref() != Some(&(c, src.label(), fp)) {
+            self.render(results, case);
+        }
 
-            ui.horizontal_wrapped(|ui| {
-                let space = viewkit::playback_space_pressed(ui);
-                if playing {
-                    if ui.add(icons::button(ui::STOP, "Stop")).on_hover_text("Stop playback (Space)").clicked() || space {
-                        self.stop();
-                    }
-                } else if (ui.add(icons::button(ui::PLAY, "Play")).on_hover_text("Render the clip and play it with the system audio player (Space)").clicked() || space)
-                    && let Some(clip) = self.render(results, case)
-                {
-                    let start = self.seek_s;
-                    self.start_clip_playback(&clip, start);
-                }
-                if ui.button("Render").on_hover_text("Render the clip for the preview below").clicked() {
-                    self.render(results, case);
-                }
-                if ui.add(icons::button(ui::SAVE, "Save WAV…")).clicked()
-                    && let Some(clip) = self.render(results, case)
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("WAV audio", &["wav"])
-                        .set_file_name(format!("{}.wav", audio::file_stem(&src)))
-                        .save_file()
-                {
-                    match audio::write_wav(&path, &clip) {
-                        Ok(()) => {
-                            self.message = format!("Saved {}", path.display());
-                            self.error = None;
-                        }
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                if ui
-                    .button("Save All…")
-                    .on_hover_text("Save every source of this case as WAV files into a folder")
-                    .clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    let r = &results[c];
-                    let (mut n, mut errs) = (0, vec![]);
-                    for s in audio::sources(r) {
-                        let set = self.per_source.get(&(c, s.label())).cloned().unwrap_or_else(|| {
-                            let mut set = self.set.clone();
-                            if s.is_spectrum() {
-                                if set.seconds <= 0.0 {
-                                    set.seconds = 3.0;
-                                }
-                                if set.excitation == Excitation::Impulse && s.name.contains("transmission loss") {
-                                    set.excitation = Excitation::WhiteNoise;
-                                }
-                            } else {
-                                if s.duration > 0.0 {
-                                    set.seconds = s.duration.min(120.0);
-                                }
-                                if set.t_from > s.duration {
-                                    set.t_from = 0.0;
-                                }
-                            }
-                            set
-                        });
-                        match audio::render(r, &s, &set).and_then(|clip| audio::write_wav(&dir.join(format!("{}.wav", audio::file_stem(&s))), &clip)) {
-                            Ok(()) => n += 1,
-                            Err(e) => errs.push(format!("{}: {e}", s.label())),
-                        }
-                    }
-                    self.message = format!("{n} WAV file(s) written to {}", dir.display());
-                    self.error = (!errs.is_empty()).then(|| errs.join("\n"));
-                }
-                ui.separator();
-                let settings_btn = ui
-                    .add(icons::selectable(self.drawer_open, ui::SLIDERS, "Settings & Analysis"))
-                    .on_hover_text("Toggle Synthesis Settings, Realism, Psychoacoustics (ISO 532-1), and Binaural HRTF");
-                if settings_btn.clicked() {
-                    self.drawer_open = !self.drawer_open;
-                }
-                if self.seek_s > 1e-6 && ui.small_button("Seek 0 s").on_hover_text("Reset waveform seek cursor to start").clicked() {
-                    self.seek_s = 0.0;
-                }
-            });
-
-            // Auto-render preview when switching to a source (or when underlying data changes)
-            let need_preview = self.clip.as_ref().is_none_or(|cc| cc.key.0 != c || cc.key.1 != src.label() || cc.key.2 != fp);
-            if need_preview && self.failed_key.as_ref() != Some(&(c, src.label(), fp)) {
-                self.render(results, case);
+        // Ensure STFT spectrogram GPU texture is cached before painting
+        if let Some(cached) = &self.clip
+            && cached.key.0 == c
+            && cached.key.1 == src.label()
+            && cached.key.2 == fp
+            && let Some(stft) = &cached.stft
+        {
+            let stale_tex = self.spec_tex.as_ref().is_none_or(|st| st.key != cached.key || st.cmap != self.spec_cmap);
+            if stale_tex {
+                self.spec_tex = build_spectrogram_tex(ui.ctx(), cached.key.clone(), stft, cached.stft_db_range, self.spec_cmap);
             }
+        }
 
-            // Collapsible Settings & Analysis drawer (tabs keep plots visible and prevent clipping)
-            if self.drawer_open {
-                ui.add_space(theme::SP_XS);
-                egui::Frame::NONE
-                    .fill(theme::card_fill(dark, false))
-                    .stroke(egui::Stroke::new(1.0, theme::card_stroke(dark)))
-                    .corner_radius(theme::R_MD)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Synthesis, "Synthesis");
-                            ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Realism, "Realism");
-                            ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Psychoacoustics, "Psychoacoustics");
-                            ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Binaural, "Binaural HRTF");
-                        });
-                        ui.separator();
-
-                        let before_set = self.set.clone();
-                        match self.drawer_tab {
-                            AudioDrawerTab::Synthesis => {
-                                let s = &mut self.set;
-                                egui::Grid::new("audio_settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                                    ui.label("Sample Rate");
-                                    egui::ComboBox::from_id_salt("audio_rate").selected_text(format!("{} Hz", s.rate)).show_ui(ui, |ui| {
-                                        for r in [22_050u32, 44_100, 48_000, 96_000] {
-                                            ui.selectable_value(&mut s.rate, r, format!("{r} Hz"));
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("Playback Speed").on_hover_text("1 = real time. Below 1 plays slower and lower (e.g. 0.05 brings 20 kHz detonation waves down to 1 kHz); above 1 faster and higher.");
-                                    ui.horizontal_wrapped(|ui| {
-                                        super::numfield::bounded_drag(ui, &mut s.speed, 1e-4_f64, 1e4_f64, |dv| dv.speed(0.01).max_decimals(4).suffix(" ×"));
-                                        for v in [1.0, 0.5, 0.1, 0.01] {
-                                            if ui.small_button(format!("{}×", viewkit::fmt2(v))).clicked() {
-                                                s.speed = v;
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("Length");
-                                    ui.horizontal_wrapped(|ui| {
-                                        super::numfield::bounded_drag(ui, &mut s.seconds, 0.0_f64, 120.0_f64, |dv| dv.speed(0.1).suffix(" s"));
-                                        ui.checkbox(&mut s.looped, "Loop").on_hover_text("Play the clip over and over (seamless) until Stop; a periodic time signal shorter than the length is also continued with cross-faded cycles up to it.");
-                                    });
-                                    ui.end_row();
-                                    if src.is_spectrum() {
-                                        ui.label("Excitation");
-                                        ui.horizontal_wrapped(|ui| {
-                                            egui::ComboBox::from_id_salt("audio_exc").selected_text(s.excitation.name()).show_ui(ui, |ui| {
-                                                for e in Excitation::ALL {
-                                                    ui.selectable_value(&mut s.excitation, e, e.name());
-                                                }
-                                            });
-                                            if s.excitation == Excitation::Harmonic {
-                                                super::numfield::bounded_drag(ui, &mut s.f0, 1.0_f64, 10_000.0_f64, |dv| dv.speed(1.0).prefix("f₀ ").suffix(" Hz"))
-                                                    .on_hover_text("Fundamental of the tone: harmonics up to the response's range, weighted by it");
-                                            }
-                                        });
-                                        ui.end_row();
-                                    } else {
-                                        ui.label("Start At").on_hover_text("Skip the start-up transient of the simulation");
-                                        super::numfield::bounded_drag(ui, &mut s.t_from, 0.0_f64, src.duration.max(0.0), |dv| dv.speed(src.duration.max(1e-6) * 0.005).suffix(" s").max_decimals(6));
-                                        ui.end_row();
-                                        ui.label("Level");
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.radio_value(&mut s.normalize, true, "Normalized (−1 dBFS)");
-                                            ui.radio_value(&mut s.normalize, false, "Calibrated");
-                                            if !s.normalize {
-                                                super::numfield::bounded_drag(ui, &mut s.full_scale, 1e-3_f64, 1e7_f64, |dv| dv.speed(0.5).prefix("full scale ").suffix(" Pa"))
-                                                    .on_hover_text(format!("This pressure plays at full scale ({} dB SPL peak)", viewkit::fmt2(20.0 * (s.full_scale / 2e-5).log10())));
-                                            }
-                                        });
-                                        ui.end_row();
-                                    }
-                                    ui.label("High-Pass");
-                                    super::numfield::bounded_drag(ui, &mut s.highpass, 0.0_f64, 2000.0_f64, |dv| dv.speed(1.0).suffix(" Hz"))
-                                        .on_hover_text("Removes the mean pressure and slow drift of the clip");
-                                    ui.end_row();
-                                    ui.label("Low-Pass");
-                                    super::numfield::bounded_drag(ui, &mut s.lowpass, 1000.0_f64, audio::MAX_AUDIO_HZ, |dv| dv.speed(50.0).suffix(" Hz"))
-                                        .on_hover_text("Limits the preview to the audible band (at most 20 kHz)");
-                                    ui.end_row();
-                                });
-                                if let Some(res_hz) = src.resolved {
-                                    ui.add_space(theme::SP_XS);
-                                    ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", viewkit::fmt2(res_hz * 1e-3))).small().weak());
-                                }
-                            }
-                            AudioDrawerTab::Realism => {
-                                let s = &mut self.set;
-                                ui.checkbox(&mut s.realism, "Enable additional postprocessing").on_hover_text(
-                                    "Adds synthesized cycle-to-cycle variation, broadband turbulent flow noise and room reflections. Off: simulated signal only.",
-                                );
-                                if s.realism {
-                                    ui.add_space(theme::SP_XS);
-                                    egui::Grid::new("audio_realism_grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                                        let periodic = !src.is_spectrum() || s.excitation == Excitation::Harmonic;
-                                        if periodic {
-                                            ui.label("Cycle Variation");
-                                            let mut pct = s.variation * 100.0;
-                                            if super::numfield::bounded_drag(ui, &mut pct, 0.0_f64, 20.0_f64, |dv| dv.speed(0.1).suffix(" %"))
-                                                .on_hover_text("Strength and duration differences between successive cycles (engines: 1–5 %)")
-                                                .changed()
-                                            {
-                                                s.variation = pct / 100.0;
-                                            }
-                                            ui.end_row();
-                                            ui.label("Flow Noise");
-                                            ui.horizontal_wrapped(|ui| {
-                                                super::numfield::bounded_drag(ui, &mut s.noise_db, -60.0_f64, 6.0_f64, |dv| dv.speed(0.5).suffix(" dB"))
-                                                    .on_hover_text("Broadband turbulence noise (250 Hz – 4 kHz) relative to the signal; −60 dB: none");
-                                                ui.label(RichText::new("re signal").weak());
-                                            });
-                                            ui.end_row();
-                                        }
-                                        ui.label("Room Reflections");
-                                        let mut pct = s.room * 100.0;
-                                        if super::numfield::bounded_drag(ui, &mut pct, 0.0_f64, 100.0_f64, |dv| dv.speed(1.0).suffix(" %"))
-                                            .on_hover_text("Reflections of a small room / surroundings (0 %: anechoic)")
-                                            .changed()
-                                        {
-                                            s.room = pct / 100.0;
-                                        }
-                                        ui.end_row();
-                                    });
-                                }
-                            }
-                            AudioDrawerTab::Psychoacoustics => {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Field Incidence");
-                                    ui.radio_value(&mut self.psycho_field, FieldType::Free, "Free");
-                                    ui.radio_value(&mut self.psycho_field, FieldType::Diffuse, "Diffuse");
-                                });
-                                if let Some(cached) = &self.clip {
-                                    let key_clone = cached.key.clone();
-                                    let calibrated_pa = !cached.key.3.normalize && !src.is_spectrum();
-                                    let full_scale = cached.key.3.full_scale;
-                                    let target = (key_clone.clone(), self.psycho_field);
-                                    let up_to_date = self.psycho.as_ref().is_some_and(|p| p.key == target);
-                                    let already_pending = self.psycho_pending.as_ref() == Some(&target);
-                                    if !up_to_date && !already_pending {
-                                        let clip_bg = cached.clip.clone();
-                                        let field = self.psycho_field;
-                                        let (tx, rx) = mpsc::channel();
-                                        self.psycho_pending = Some(target);
-                                        self.psycho_rx = Some(rx);
-                                        std::thread::spawn(move || {
-                                            let res = CachedPsycho::compute(key_clone, &clip_bg, field, calibrated_pa, full_scale);
-                                            let _ = tx.send(res);
-                                        });
-                                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                                    }
-                                    if !up_to_date {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label(RichText::new("Computing ISO 532-1 psychoacoustic metrics…").weak());
-                                        });
-                                    } else if let Some(p) = &self.psycho {
-                                        egui::Grid::new("audio_psycho_grid")
-                                            .num_columns(4)
-                                            .spacing([14.0, 4.0])
-                                            .striped(true)
-                                            .show(ui, |ui| {
-                                                ui.label(RichText::new("Zwicker Loudness").weak());
-                                                ui.label(RichText::new(format!("{} sone ({} phon)", viewkit::fmt2(p.loudness_sone), viewkit::fmt2(p.loudness_phon))).strong());
-                                                ui.label(RichText::new("A-Weighted SPL").weak());
-                                                ui.label(RichText::new(format!("{} dBA", viewkit::fmt2(p.spl_dba))).strong());
-                                                ui.end_row();
-
-                                                ui.label(RichText::new("Sharpness").weak());
-                                                ui.label(format!("{} acum", viewkit::fmt2(p.sharpness_acum)));
-                                                ui.label(RichText::new("Roughness").weak());
-                                                ui.label(format!("{} asper", viewkit::fmt2(p.roughness_asper)));
-                                                ui.end_row();
-
-                                                ui.label(RichText::new("Fluctuation Strength").weak());
-                                                ui.label(format!("{} vacil", viewkit::fmt2(p.fluctuation_vacil)));
-                                                ui.label(RichText::new("Tonal Audibility ΔL_ta / Aures").weak());
-                                                ui.label(format!("{} dB ({} tu)", viewkit::fmt2(p.tonality.delta_l_ta_db), viewkit::fmt2(p.tonality.aures_tu)));
-                                                ui.end_row();
-
-                                                ui.label(RichText::new("ECMA-74 TNR / PR").weak());
-                                                ui.label(format!("{} dB / {} dB", viewkit::fmt2(p.tonality.tnr_db), viewkit::fmt2(p.tonality.pr_db)));
-                                                ui.label(RichText::new("Dominant Tone").weak());
-                                                if p.tonality.prominent {
-                                                    ui.colored_label(
-                                                        theme::warn(dark),
-                                                        format!("{} Hz (prominent)", viewkit::fmt2(p.tonality.tone_freq_hz)),
-                                                    );
-                                                } else if p.tonality.tone_freq_hz > 0.0 {
-                                                    ui.label(format!("{} Hz (non-prominent)", viewkit::fmt2(p.tonality.tone_freq_hz)));
-                                                } else {
-                                                    ui.label(RichText::new("None").weak());
-                                                }
-                                                ui.end_row();
-                                            });
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical().id_salt("audio_main_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    // Top action bar: primary accent Listen/Stop button, source selector, actions, and right-aligned readout chips
+                    let mut picked_src: Option<Source> = None;
+                    let mut save_wav_req = false;
+                    egui::Frame::new()
+                        .fill(theme::panel_fill(dark))
+                        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                        .corner_radius(theme::r_md())
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let space = viewkit::playback_space_pressed(ui);
+                                if playing {
+                                    let bg = theme::solid_error_bg(dark);
+                                    let ink = theme::on_solid(bg);
+                                    let stop_btn = egui::Button::new((
+                                        icons::atom_colored(ui::STOP, 14.0, ink),
+                                        theme::semibold("Stop").size(12.5).color(ink),
+                                    ))
+                                    .fill(bg)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(theme::r_sm())
+                                    .min_size(Vec2::new(76.0, theme::ctl_h() + 2.0));
+                                    if ui.add(stop_btn).on_hover_text("Stop playback (Space)").clicked() || space {
+                                        self.stop();
                                     }
                                 } else {
-                                    ui.label(RichText::new("Render a clip first to compute psychoacoustics.").weak());
+                                    let bg = theme::solid_accent_bg(dark);
+                                    let ink = theme::on_solid(bg);
+                                    let listen_btn = egui::Button::new((
+                                        icons::atom_colored(ui::PLAY, 14.0, ink),
+                                        theme::semibold("Listen").size(12.5).color(ink),
+                                    ))
+                                    .fill(bg)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(theme::r_sm())
+                                    .min_size(Vec2::new(82.0, theme::ctl_h() + 2.0));
+                                    if (ui
+                                        .add(listen_btn)
+                                        .on_hover_text("Render the clip and play it with the system audio player (Space)")
+                                        .clicked()
+                                        || space)
+                                        && let Some(clip) = self.render(results, case)
+                                    {
+                                        let start = self.seek_s;
+                                        self.start_clip_playback(&clip, start);
+                                    }
                                 }
-                            }
-                            AudioDrawerTab::Binaural => {
-                                let busy = self.binaural_rx.is_some();
-                                let file_stem = audio::file_stem(&src);
-                                let clip_opt = self.clip.as_ref().map(|cc| cc.clip.clone());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Azimuth");
-                                    ui.add(egui::Slider::new(&mut self.binaural_az_deg, -180.0..=180.0).suffix("°").max_decimals(0));
-                                    ui.label("Elevation");
-                                    ui.add(egui::Slider::new(&mut self.binaural_el_deg, -45.0..=90.0).suffix("°").max_decimals(0));
-                                    ui.label("Distance");
-                                    super::numfield::bounded_drag(ui, &mut self.binaural_dist_m, 0.3_f64, 100.0_f64, |dv| dv.speed(0.1).suffix(" m"));
-                                });
-                                ui.add_space(theme::SP_XS);
-                                ui.horizontal_wrapped(|ui| {
-                                    if busy {
-                                        ui.spinner();
-                                        ui.label(RichText::new("Rendering KEMAR spherical HRTF stereo audio…").weak());
-                                    } else {
-                                        if ui
-                                            .add_enabled(clip_opt.is_some(), icons::button(ui::PLAY, "Audition Binaural"))
-                                            .on_hover_text("Spatialize the active clip with KEMAR HRTF + ISO 9613-1 air absorption in the background and play stereo preview")
-                                            .clicked()
-                                            && let Some(clip) = clip_opt.clone()
-                                        {
-                                            self.spawn_binaural(clip, None);
+
+                                // Microphone / source selector right beside Listen
+                                egui::ComboBox::from_id_salt("audio_top_source_sel")
+                                    .selected_text(src.label())
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        for s in &all_srcs {
+                                            let on = s.label() == src.label();
+                                            if ui.selectable_label(on, s.label()).on_hover_text(s.detail()).clicked() && !on {
+                                                picked_src = Some(s.clone());
+                                            }
                                         }
-                                        if ui
-                                            .add_enabled(clip_opt.is_some(), icons::button(ui::SAVE, "Save Binaural WAV…"))
-                                            .on_hover_text("Spatialize and save as 16-bit stereo WAV")
-                                            .clicked()
-                                            && let Some(clip) = clip_opt
-                                            && let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("Stereo WAV audio", &["wav"])
-                                                .set_file_name(format!("{file_stem}_binaural.wav"))
-                                                .save_file()
+                                    });
+
+                                if ui.button("Render").on_hover_text("Render the clip for the preview below").clicked() {
+                                    self.render(results, case);
+                                }
+                                if ui.add(icons::button(ui::SAVE, "Save WAV…")).clicked() {
+                                    save_wav_req = true;
+                                }
+                                if ui
+                                    .button("Save all…")
+                                    .on_hover_text("Save every source of this case as WAV files into a folder")
+                                    .clicked()
+                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    let r = &results[c];
+                                    let (mut n, mut errs) = (0, vec![]);
+                                    for s in audio::sources(r) {
+                                        let set = self.per_source.get(&(c, s.label())).cloned().unwrap_or_else(|| {
+                                            let mut set = self.set.clone();
+                                            if s.is_spectrum() {
+                                                if set.seconds <= 0.0 {
+                                                    set.seconds = 3.0;
+                                                }
+                                                if set.excitation == Excitation::Impulse && s.name.contains("transmission loss") {
+                                                    set.excitation = Excitation::WhiteNoise;
+                                                }
+                                            } else {
+                                                if s.duration > 0.0 {
+                                                    set.seconds = s.duration.min(120.0);
+                                                }
+                                                if set.t_from > s.duration {
+                                                    set.t_from = 0.0;
+                                                }
+                                            }
+                                            set
+                                        });
+                                        match audio::render(r, &s, &set)
+                                            .and_then(|clip| audio::write_wav(&dir.join(format!("{}.wav", audio::file_stem(&s))), &clip))
                                         {
-                                            self.spawn_binaural(clip, Some(path));
+                                            Ok(()) => n += 1,
+                                            Err(e) => errs.push(format!("{}: {e}", s.label())),
                                         }
                                     }
+                                    self.message = format!("{n} WAV file(s) written to {}", dir.display());
+                                    self.error = (!errs.is_empty()).then(|| errs.join("\n"));
+                                }
+                                ui.separator();
+                                let settings_btn = ui
+                                    .add(icons::selectable(self.drawer_open, ui::SLIDERS, "Settings & analysis"))
+                                    .on_hover_text("Toggle synthesis settings, realism, psychoacoustics (ISO 532-1), and binaural HRTF");
+                                if settings_btn.clicked() {
+                                    self.drawer_open = !self.drawer_open;
+                                }
+                                if self.seek_s > 1e-6
+                                    && ui.small_button("Seek 0 s").on_hover_text("Reset waveform seek cursor to start").clicked()
+                                {
+                                    self.seek_s = 0.0;
+                                }
+                            });
+                        });
+
+                    if let Some(next_src) = picked_src {
+                        self.select_source(c, &next_src);
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+
+                    // Collapsible Settings & analysis drawer (tabs keep plots visible and prevent clipping)
+                    if self.drawer_open {
+                        ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(theme::panel_fill(dark))
+                            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                            .corner_radius(theme::r_md())
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Synthesis, "Synthesis");
+                                    ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Realism, "Realism");
+                                    ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Psychoacoustics, "Psychoacoustics");
+                                    ui.selectable_value(&mut self.drawer_tab, AudioDrawerTab::Binaural, "Binaural HRTF");
                                 });
+                                ui.separator();
+
+                                let before_set = self.set.clone();
+                                match self.drawer_tab {
+                                    AudioDrawerTab::Synthesis => {
+                                        let s = &mut self.set;
+                                        egui::Grid::new("audio_settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                                            ui.label("Sample rate");
+                                            egui::ComboBox::from_id_salt("audio_rate")
+                                                .selected_text(format!("{} Hz", s.rate))
+                                                .show_ui(ui, |ui| {
+                                                    for r in [22_050u32, 44_100, 48_000, 96_000] {
+                                                        ui.selectable_value(&mut s.rate, r, format!("{r} Hz"));
+                                                    }
+                                                });
+                                            ui.end_row();
+                                            ui.label("Playback speed").on_hover_text("1 = real time. Below 1 plays slower and lower (e.g. 0.05 brings 20 kHz detonation waves down to 1 kHz); above 1 faster and higher.");
+                                            ui.horizontal_wrapped(|ui| {
+                                                super::numfield::bounded_drag(ui, &mut s.speed, 1e-4_f64, 1e4_f64, |dv| dv.speed(0.01).max_decimals(4).suffix(" ×"));
+                                                for v in [1.0, 0.5, 0.1, 0.01] {
+                                                    if ui.small_button(format!("{}×", viewkit::fmt2(v))).clicked() {
+                                                        s.speed = v;
+                                                    }
+                                                }
+                                            });
+                                            ui.end_row();
+                                            ui.label("Length");
+                                            ui.horizontal_wrapped(|ui| {
+                                                super::numfield::bounded_drag(ui, &mut s.seconds, 0.0_f64, 120.0_f64, |dv| dv.speed(0.1).suffix(" s"));
+                                                ui.checkbox(&mut s.looped, "Loop").on_hover_text("Play the clip over and over (seamless) until Stop; a periodic time signal shorter than the length is also continued with cross-faded cycles up to it.");
+                                            });
+                                            ui.end_row();
+                                            if src.is_spectrum() {
+                                                ui.label("Excitation");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    egui::ComboBox::from_id_salt("audio_exc")
+                                                        .selected_text(s.excitation.name())
+                                                        .show_ui(ui, |ui| {
+                                                            for e in Excitation::ALL {
+                                                                ui.selectable_value(&mut s.excitation, e, e.name());
+                                                            }
+                                                        });
+                                                    if s.excitation == Excitation::Harmonic {
+                                                        super::numfield::bounded_drag(ui, &mut s.f0, 1.0_f64, 10_000.0_f64, |dv| dv.speed(1.0).prefix("f₀ ").suffix(" Hz"))
+                                                            .on_hover_text("Fundamental of the tone: harmonics up to the response's range, weighted by it");
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            } else {
+                                                ui.label("Start at").on_hover_text("Skip the start-up transient of the simulation");
+                                                super::numfield::bounded_drag(ui, &mut s.t_from, 0.0_f64, src.duration.max(0.0), |dv| dv.speed(src.duration.max(1e-6) * 0.005).suffix(" s").max_decimals(6));
+                                                ui.end_row();
+                                                ui.label("Level");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.radio_value(&mut s.normalize, true, "Normalized (−1 dBFS)");
+                                                    ui.radio_value(&mut s.normalize, false, "Calibrated");
+                                                    if !s.normalize {
+                                                        super::numfield::bounded_drag(ui, &mut s.full_scale, 1e-3_f64, 1e7_f64, |dv| dv.speed(0.5).prefix("full scale ").suffix(" Pa"))
+                                                            .on_hover_text(format!("This pressure plays at full scale ({} dB SPL peak)", viewkit::fmt2(20.0 * (s.full_scale / 2e-5).log10())));
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                            ui.label("High-pass");
+                                            super::numfield::bounded_drag(ui, &mut s.highpass, 0.0_f64, 2000.0_f64, |dv| dv.speed(1.0).suffix(" Hz"))
+                                                .on_hover_text("Removes the mean pressure and slow drift of the clip");
+                                            ui.end_row();
+                                            ui.label("Low-pass");
+                                            super::numfield::bounded_drag(ui, &mut s.lowpass, 1000.0_f64, audio::MAX_AUDIO_HZ, |dv| dv.speed(50.0).suffix(" Hz"))
+                                                .on_hover_text("Limits the preview to the audible band (at most 20 kHz)");
+                                            ui.end_row();
+                                        });
+                                        if let Some(res_hz) = src.resolved {
+                                            ui.add_space(theme::SP_XS);
+                                            ui.label(RichText::new(format!("The gas grid resolves sound up to ≈ {} kHz (ten cells per wavelength); finer pipe cells give more high-frequency content.", viewkit::fmt2(res_hz * 1e-3))).small().weak());
+                                        }
+                                    }
+                                    AudioDrawerTab::Realism => {
+                                        let s = &mut self.set;
+                                        ui.checkbox(&mut s.realism, "Enable additional postprocessing").on_hover_text(
+                                            "Adds synthesized cycle-to-cycle variation, broadband turbulent flow noise and room reflections. Off: simulated signal only.",
+                                        );
+                                        if s.realism {
+                                            ui.add_space(theme::SP_XS);
+                                            egui::Grid::new("audio_realism_grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                                                let periodic = !src.is_spectrum() || s.excitation == Excitation::Harmonic;
+                                                if periodic {
+                                                    ui.label("Cycle variation");
+                                                    let mut pct = s.variation * 100.0;
+                                                    if super::numfield::bounded_drag(ui, &mut pct, 0.0_f64, 20.0_f64, |dv| dv.speed(0.1).suffix(" %"))
+                                                        .on_hover_text("Strength and duration differences between successive cycles (engines: 1–5 %)")
+                                                        .changed()
+                                                    {
+                                                        s.variation = pct / 100.0;
+                                                    }
+                                                    ui.end_row();
+                                                    ui.label("Flow noise");
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        super::numfield::bounded_drag(ui, &mut s.noise_db, -60.0_f64, 6.0_f64, |dv| dv.speed(0.5).suffix(" dB"))
+                                                            .on_hover_text("Broadband turbulence noise (250 Hz – 4 kHz) relative to the signal; −60 dB: none");
+                                                        ui.label(RichText::new("re signal").weak());
+                                                    });
+                                                    ui.end_row();
+                                                }
+                                                ui.label("Room reflections");
+                                                let mut pct = s.room * 100.0;
+                                                if super::numfield::bounded_drag(ui, &mut pct, 0.0_f64, 100.0_f64, |dv| dv.speed(1.0).suffix(" %"))
+                                                    .on_hover_text("Reflections of a small room / surroundings (0 %: anechoic)")
+                                                    .changed()
+                                                {
+                                                    s.room = pct / 100.0;
+                                                }
+                                                ui.end_row();
+                                            });
+                                        }
+                                    }
+                                    AudioDrawerTab::Psychoacoustics => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Field incidence");
+                                            ui.radio_value(&mut self.psycho_field, FieldType::Free, "Free");
+                                            ui.radio_value(&mut self.psycho_field, FieldType::Diffuse, "Diffuse");
+                                        });
+                                        if let Some(cached) = &self.clip {
+                                            let key_clone = cached.key.clone();
+                                            let calibrated_pa = !cached.key.3.normalize && !src.is_spectrum();
+                                            let full_scale = cached.key.3.full_scale;
+                                            let target = (key_clone.clone(), self.psycho_field);
+                                            let up_to_date = self.psycho.as_ref().is_some_and(|p| p.key == target);
+                                            let already_pending = self.psycho_pending.as_ref() == Some(&target);
+                                            if !up_to_date && !already_pending {
+                                                let clip_bg = cached.clip.clone();
+                                                let field = self.psycho_field;
+                                                let (tx, rx) = mpsc::channel();
+                                                self.psycho_pending = Some(target);
+                                                self.psycho_rx = Some(rx);
+                                                std::thread::spawn(move || {
+                                                    let res = CachedPsycho::compute(key_clone, &clip_bg, field, calibrated_pa, full_scale);
+                                                    let _ = tx.send(res);
+                                                });
+                                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                                            }
+                                            if !up_to_date {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(RichText::new("Computing ISO 532-1 psychoacoustic metrics…").weak());
+                                                });
+                                            } else if let Some(p) = &self.psycho {
+                                                egui::Grid::new("audio_psycho_grid")
+                                                    .num_columns(4)
+                                                    .spacing([14.0, 5.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label(RichText::new("Zwicker loudness").weak());
+                                                        ui.label(RichText::new(format!("{} sone ({} phon)", viewkit::fmt2(p.loudness_sone), viewkit::fmt2(p.loudness_phon))).strong());
+                                                        ui.label(RichText::new("A-weighted SPL").weak());
+                                                        ui.label(RichText::new(format!("{} dBA", viewkit::fmt2(p.spl_dba))).strong());
+                                                        ui.end_row();
+
+                                                        ui.label(RichText::new("Sharpness").weak());
+                                                        ui.label(format!("{} acum", viewkit::fmt2(p.sharpness_acum)));
+                                                        ui.label(RichText::new("Roughness").weak());
+                                                        ui.label(format!("{} asper", viewkit::fmt2(p.roughness_asper)));
+                                                        ui.end_row();
+
+                                                        ui.label(RichText::new("Fluctuation strength").weak());
+                                                        ui.label(format!("{} vacil", viewkit::fmt2(p.fluctuation_vacil)));
+                                                        ui.label(RichText::new("Tonal audibility ΔL_ta / Aures").weak());
+                                                        ui.label(format!("{} dB ({} tu)", viewkit::fmt2(p.tonality.delta_l_ta_db), viewkit::fmt2(p.tonality.aures_tu)));
+                                                        ui.end_row();
+
+                                                        ui.label(RichText::new("ECMA-74 TNR / PR").weak());
+                                                        ui.label(format!("{} dB / {} dB", viewkit::fmt2(p.tonality.tnr_db), viewkit::fmt2(p.tonality.pr_db)));
+                                                        ui.label(RichText::new("Dominant tone").weak());
+                                                        if p.tonality.prominent {
+                                                            ui.colored_label(
+                                                                theme::warn(dark),
+                                                                format!("{} Hz (prominent)", viewkit::fmt2(p.tonality.tone_freq_hz)),
+                                                            );
+                                                        } else if p.tonality.tone_freq_hz > 0.0 {
+                                                            ui.label(format!("{} Hz (non-prominent)", viewkit::fmt2(p.tonality.tone_freq_hz)));
+                                                        } else {
+                                                            ui.label(RichText::new("None").weak());
+                                                        }
+                                                        ui.end_row();
+                                                    });
+                                            }
+                                        } else {
+                                            ui.label(RichText::new("Render a clip first to compute psychoacoustics.").weak());
+                                        }
+                                    }
+                                    AudioDrawerTab::Binaural => {
+                                        let busy = self.binaural_rx.is_some();
+                                        let file_stem = audio::file_stem(&src);
+                                        let clip_opt = self.clip.as_ref().map(|cc| cc.clip.clone());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Azimuth");
+                                            ui.add(egui::Slider::new(&mut self.binaural_az_deg, -180.0..=180.0).suffix("°").max_decimals(0));
+                                            ui.label("Elevation");
+                                            ui.add(egui::Slider::new(&mut self.binaural_el_deg, -45.0..=90.0).suffix("°").max_decimals(0));
+                                            ui.label("Distance");
+                                            super::numfield::bounded_drag(ui, &mut self.binaural_dist_m, 0.3_f64, 100.0_f64, |dv| dv.speed(0.1).suffix(" m"));
+                                        });
+                                        ui.add_space(theme::SP_XS);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if busy {
+                                                ui.spinner();
+                                                ui.label(RichText::new("Rendering KEMAR spherical HRTF stereo audio…").weak());
+                                            } else {
+                                                if ui
+                                                    .add_enabled(clip_opt.is_some(), icons::button(ui::PLAY, "Audition binaural"))
+                                                    .on_hover_text("Spatialize the active clip with KEMAR HRTF + ISO 9613-1 air absorption in the background and play stereo preview")
+                                                    .clicked()
+                                                    && let Some(clip) = clip_opt.clone()
+                                                {
+                                                    self.spawn_binaural(clip, None);
+                                                }
+                                                if ui
+                                                    .add_enabled(clip_opt.is_some(), icons::button(ui::SAVE, "Save binaural WAV…"))
+                                                    .on_hover_text("Spatialize and save as 16-bit stereo WAV")
+                                                    .clicked()
+                                                    && let Some(clip) = clip_opt
+                                                    && let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter("Stereo WAV audio", &["wav"])
+                                                        .set_file_name(format!("{file_stem}_binaural.wav"))
+                                                        .save_file()
+                                                {
+                                                    self.spawn_binaural(clip, Some(path));
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                if self.set != before_set {
+                                    self.per_source.insert((c, src.label()), self.set.clone());
+                                    self.failed_key = None;
+                                }
+                            });
+                    }
+
+                    if let Some(e) = &self.error {
+                        ui.add_space(theme::SP_XS);
+                        viewkit::status_banner(ui, viewkit::Severity::Error, e);
+                    }
+                    if !self.message.is_empty() {
+                        ui.add_space(theme::SP_XS);
+                        viewkit::status_banner(ui, viewkit::Severity::Success, &self.message);
+                    }
+
+                    // Preview of the last rendered clip of this selection
+                    let clip_matches = self
+                        .clip
+                        .as_ref()
+                        .is_some_and(|cc| cc.key.0 == c && cc.key.1 == src.label() && cc.key.2 == fp);
+                    if !clip_matches {
+                        ui.add_space(10.0);
+                        viewkit::empty_state(
+                            ui,
+                            ui::PLAY,
+                            "Ready to preview",
+                            "Press Listen or Render to generate the audio clip and inspect its waveform, spectrogram, and third-octave bands.",
+                        );
+                        return;
+                    }
+
+                    // Snapshot clip metadata so dashboard cards never contend on &mut self
+                    let cached = self.clip.as_ref().unwrap();
+                    let clip_note = cached.clip.note.clone();
+                    let clip_secs = cached.clip.seconds();
+                    let clip_rate = cached.clip.rate;
+                    let clip_peak = cached.clip.peak;
+                    let clip_clipped = cached.clip.clipped;
+                    let clip_len = cached.clip.samples.len();
+                    let set = cached.key.3.clone();
+                    let dom_freq_hz = cached.dom_freq_hz;
+                    let peak_spl_db = cached.peak_spl_db;
+                    let stft_db_range = cached.stft_db_range;
+                    let overall_dba = cached.third_oct.as_ref().map(|t| t.overall_dba);
+                    let overall_spl = cached.third_oct.as_ref().map(|t| t.overall_db_spl);
+                    let psycho_ready = self.psycho.as_ref().filter(|p| p.key.0 == cached.key);
+                    let psycho_loud = psycho_ready.map(|p| (p.loudness_sone, p.loudness_phon));
+                    let psycho_rough = psycho_ready.map(|p| (p.roughness_asper, p.sharpness_acum));
+                    let stale = set != self.set;
+
+                    ui.add_space(10.0);
+
+                    // Acoustic KPI strip
+                    let dba_val = overall_dba.map(viewkit::fmt2).unwrap_or_else(|| "–".into());
+                    let spl_note = overall_spl.map(|v| format!("{} dB SPL", viewkit::fmt2(v)));
+                    let pk_val = if peak_spl_db.is_finite() { viewkit::fmt2(peak_spl_db) } else { "–".into() };
+                    let pk_note = if !set.normalize && !src.is_spectrum() {
+                        format!("{} Pa peak", viewkit::fmt2(clip_peak))
+                    } else {
+                        "Normalized (−1 dBFS)".into()
+                    };
+                    let dom_val = dom_freq_hz.map(viewkit::fmt2).unwrap_or_else(|| "–".into());
+                    let dom_unit = if dom_freq_hz.is_some() { "Hz" } else { "" };
+                    let dur_val = viewkit::fmt_time(clip_secs);
+                    let rate_note = format!("{clip_rate} Hz");
+                    let loud_val = psycho_loud.map(|(s, _)| viewkit::fmt2(s)).unwrap_or_default();
+                    let loud_note = psycho_loud.map(|(_, ph)| format!("{} phon", viewkit::fmt2(ph))).unwrap_or_default();
+                    let rough_val = psycho_rough.map(|(r, _)| viewkit::fmt2(r)).unwrap_or_default();
+                    let rough_note = psycho_rough.map(|(_, sh)| format!("{} acum", viewkit::fmt2(sh))).unwrap_or_default();
+
+                    let mut kpis: Vec<KpiItem<'_>> = Vec::with_capacity(5);
+                    let mut item_dba = KpiItem::new("Overall level", dba_val.as_str(), "dB(A)");
+                    if let Some(nt) = spl_note.as_deref() {
+                        item_dba = item_dba.with_note(nt, None);
+                    }
+                    kpis.push(item_dba);
+                    kpis.push(KpiItem::new("Peak SPL", pk_val.as_str(), "dB").with_note(pk_note.as_str(), None));
+                    kpis.push(KpiItem::new("Dominant freq", dom_val.as_str(), dom_unit));
+                    if psycho_loud.is_some() {
+                        kpis.push(KpiItem::new("Loudness", loud_val.as_str(), "sone").with_note(loud_note.as_str(), None));
+                        kpis.push(KpiItem::new("Roughness", rough_val.as_str(), "asper").with_note(rough_note.as_str(), None));
+                    } else {
+                        kpis.push(KpiItem::new("Duration", dur_val.as_str(), "").with_note(rate_note.as_str(), None));
+                    }
+                    viewkit::kpi_strip(ui, &kpis);
+
+                    if clip_clipped {
+                        ui.add_space(4.0);
+                        viewkit::status_banner(
+                            ui,
+                            viewkit::Severity::Warn,
+                            "The calibrated level exceeds full scale: samples are clipped — raise Full scale in Settings.",
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let gap = 10.0_f32;
+                    let reset_now = std::mem::take(&mut self.reset_plots);
+                    let mut req_reset = false;
+                    let mut clicked_seek: Option<f64> = None;
+
+                    let cur_play_t = if playing && let Some(t0) = self.play_start {
+                        let dur = clip_secs.max(1e-6);
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        Some(if self.looping {
+                            (self.play_offset_s + elapsed) % dur
+                        } else {
+                            (self.play_offset_s + elapsed).min(dur)
+                        })
+                    } else if self.seek_s > 1e-6 {
+                        Some(self.seek_s.min(clip_secs))
+                    } else {
+                        None
+                    };
+
+                    // Card 1: Sound pressure waveform
+                    let wave_sub = format!(
+                        "{clip_note} · {} at {clip_rate} Hz{}",
+                        viewkit::fmt_time(clip_secs),
+                        if stale { " · settings changed, press Render" } else { "" }
+                    );
+                    let t_sel = viewkit::UnitSel::get(ui.ctx(), "s");
+                    let wave_col = theme::series_line(0, dark);
+                    let spec_col = theme::series_line(1, dark);
+                    {
+                        let cached = self.clip.as_ref().unwrap();
+                        let wave_id = ("audio_wave", c, src.label(), clip_len, clip_rate, t_sel.shown.as_str());
+                        let env_hi: Vec<[f64; 2]> = cached.env_hi.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
+                        let env_lo: Vec<[f64; 2]> = cached.env_lo.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
+                        viewkit::viz_card(
+                            ui,
+                            "Sound pressure",
+                            Some(&wave_sub),
+                            |ui| {
+                                if ui.small_button("Fit").on_hover_text("Fit waveform bounds to clip").clicked() {
+                                    req_reset = true;
+                                }
+                                ui.label(RichText::new("Click waveform to seek").size(theme::FONT_MIN).color(theme::ink_muted(dark)));
+                            },
+                            |ui| {
+                                let mut w_plot = viewkit::with_legend(
+                                    ui,
+                                    viewkit::plot(wave_id).height(170.0).include_y(-1.0).include_y(1.0),
+                                );
+                                if reset_now {
+                                    w_plot = w_plot.reset();
+                                }
+                                let w_resp = w_plot.show(ui, |pu| {
+                                    let mut hv = viewkit::Hover::begin(pu, None);
+                                    hv.line(pu, "max", wave_col, 1.4, LineStyle::Solid, "", env_hi);
+                                    hv.line(pu, "min", wave_col, 1.4, LineStyle::Solid, "", env_lo);
+                                    hv
+                                });
+                                if w_resp.response.clicked()
+                                    && let Some(pos) = w_resp.response.interact_pointer_pos()
+                                    && w_resp.transform.frame().contains(pos)
+                                {
+                                    let x_disp = w_resp.transform.value_from_position(pos).x;
+                                    let t_s = if t_sel.a.abs() > 1e-30 { (x_disp - t_sel.b) / t_sel.a } else { x_disp };
+                                    clicked_seek = Some(t_s.clamp(0.0, clip_secs.max(0.0)));
+                                }
+                                if let Some(ct) = cur_play_t {
+                                    viewkit::now_line_themed(ui, &w_resp.transform, t_sel.v(ct));
+                                }
+                                w_resp.inner.paint(ui, &w_resp.transform, "t", &t_sel.shown);
+                                viewkit::axis_chips(
+                                    ui,
+                                    &w_resp.response,
+                                    &w_resp.transform,
+                                    Some(("clip time", "s")),
+                                    Some(("amplitude", "")),
+                                );
+                            },
+                        );
+                    }
+                    ui.add_space(gap);
+
+                    // Card 2: Spectrogram (STFT time-frequency heatmap)
+                    let mut next_cmap = self.spec_cmap;
+                    {
+                        let cached = self.clip.as_ref().unwrap();
+                        let stft_ref = cached.stft.as_ref();
+                        let tex_ref = self.spec_tex.as_ref();
+                        viewkit::viz_card(
+                            ui,
+                            "Spectrogram",
+                            Some("Time–frequency magnitude [dB SPL]"),
+                            |ui| {
+                                egui::ComboBox::from_id_salt("audio_spec_cmap")
+                                    .selected_text(next_cmap.label())
+                                    .width(88.0)
+                                    .show_ui(ui, |ui| {
+                                        for cm in [Colormap::Plasma, Colormap::Viridis, Colormap::Turbo, Colormap::Coolwarm] {
+                                            ui.selectable_value(&mut next_cmap, cm, cm.label());
+                                        }
+                                    });
+                            },
+                            |ui| {
+                                if let (Some(stft), Some(stex)) = (stft_ref, tex_ref) {
+                                    paint_spectrogram_canvas(
+                                        ui,
+                                        stft,
+                                        stex,
+                                        stft_db_range,
+                                        cur_play_t,
+                                        210.0,
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Clip is too short for STFT spectrogram analysis.")
+                                            .size(theme::FONT_MIN)
+                                            .color(theme::ink_muted(dark)),
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    self.spec_cmap = next_cmap;
+                    ui.add_space(gap);
+
+                    // Row 3: Third-octave bands + Narrowband spectrum (2-column on wide viewports, stacked on narrow)
+                    let avail_w = ui.available_width();
+                    let has_narrow = !self.clip.as_ref().unwrap().spec_hz.is_empty();
+                    let has_oct = self.clip.as_ref().unwrap().third_oct.is_some();
+                    let cols = if has_oct && has_narrow && avail_w >= 820.0 { 2 } else { 1 };
+                    let col_w = if cols == 2 { ((avail_w - gap) * 0.5).floor().max(340.0) } else { avail_w };
+                    let cur_a_wt = self.oct_a_weighted;
+                    let mut next_a_wt = cur_a_wt;
+
+                    let render_third_oct = |ui: &mut egui::Ui, oct: &ThirdOctaveResult, next_wt: &mut bool| {
+                        let sub = if cur_a_wt { "dB(A) · IEC 61260" } else { "dB SPL · IEC 61260" };
+                        viewkit::viz_card(
+                            ui,
+                            "Third-octave bands",
+                            Some(sub),
+                            |ui| {
+                                ui.selectable_value(next_wt, false, "dB SPL");
+                                ui.selectable_value(next_wt, true, "dB(A)");
+                            },
+                            |ui| {
+                                paint_third_octave_canvas(ui, oct, cur_a_wt, 210.0);
+                            },
+                        );
+                    };
+
+                    let render_narrowband = |ui: &mut egui::Ui, spec_hz: &[[f64; 2]], req_rst: &mut bool| {
+                        let ord = viewkit::Orders::get(ui.ctx());
+                        let hz_sel = viewkit::UnitSel::get(ui.ctx(), "Hz");
+                        let xs = ord.x_sel(&hz_sel);
+                        let pts: Vec<[f64; 2]> = spec_hz.iter().map(|p| [xs.v(p[0]), p[1]]).collect();
+                        let x_axis = if ord.on_axis() { ("order (f / f₀)", "order") } else { ("frequency", "Hz") };
+                        let spec_id = (
+                            "audio_spec",
+                            c,
+                            src.label(),
+                            clip_len,
+                            clip_rate,
+                            ord.on_axis(),
+                            ord.f0.to_bits(),
+                            xs.shown.as_str(),
+                        );
+                        viewkit::chart_card(
+                            ui,
+                            "Narrowband spectrum",
+                            Some("dB"),
+                            |ui| {
+                                if ui.small_button("Fit").on_hover_text("Fit spectrum plot bounds").clicked() {
+                                    *req_rst = true;
+                                }
+                            },
+                            |ui| {
+                                let mut s_plot = viewkit::with_legend(ui, viewkit::plot(spec_id).height(210.0));
+                                if reset_now {
+                                    s_plot = s_plot.reset();
+                                }
+                                let resp = s_plot.show(ui, |pu| {
+                                    let mut hv = viewkit::Hover::begin(pu, None);
+                                    hv.line(pu, "clip spectrum", spec_col, 1.6, LineStyle::Solid, "dB", pts);
+                                    hv
+                                });
+                                viewkit::order_lines(ui, &resp.transform, &ord, &xs);
+                                resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { "f" }, &xs.shown);
+                                viewkit::axis_chips(
+                                    ui,
+                                    &resp.response,
+                                    &resp.transform,
+                                    Some(x_axis),
+                                    Some(("level (rel.)", "dB")),
+                                );
+                            },
+                        );
+                    };
+
+                    {
+                        let cached = self.clip.as_ref().unwrap();
+                        if cols == 2 {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                if let Some(oct) = &cached.third_oct {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_min_width(col_w);
+                                            ui.set_max_width(col_w);
+                                            render_third_oct(ui, oct, &mut next_a_wt);
+                                        },
+                                    );
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        render_narrowband(ui, &cached.spec_hz, &mut req_reset);
+                                    },
+                                );
+                            });
+                        } else {
+                            if let Some(oct) = &cached.third_oct {
+                                render_third_oct(ui, oct, &mut next_a_wt);
+                                if has_narrow {
+                                    ui.add_space(gap);
+                                }
+                            }
+                            if has_narrow {
+                                render_narrowband(ui, &cached.spec_hz, &mut req_reset);
                             }
                         }
-                        if self.set != before_set {
-                            self.per_source.insert((c, src.label()), self.set.clone());
-                            self.failed_key = None;
+                    }
+
+                    self.oct_a_weighted = next_a_wt;
+                    if req_reset {
+                        self.reset_plots = true;
+                    }
+                    if save_wav_req
+                        && let Some(clip) = self.render(results, case)
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("WAV audio", &["wav"])
+                            .set_file_name(format!("{}.wav", audio::file_stem(&src)))
+                            .save_file()
+                    {
+                        match audio::write_wav(&path, &clip) {
+                            Ok(()) => {
+                                self.message = format!("Saved {}", path.display());
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(e),
                         }
-                    });
-            }
-
-            if let Some(e) = &self.error {
-                ui.add_space(theme::SP_XS);
-                viewkit::status_banner(ui, viewkit::Severity::Error, e);
-            }
-            if !self.message.is_empty() {
-                ui.add_space(theme::SP_XS);
-                viewkit::status_banner(ui, viewkit::Severity::Success, &self.message);
-            }
-
-            // Preview of the last rendered clip of this selection
-            let Some(cached) = &self.clip else {
-                ui.add_space(theme::SP_SM);
-                viewkit::empty_state(ui, ui::PLAY, "Ready to Preview", "Press Play or Render to generate the audio clip and inspect its waveform and spectrum.");
-                return;
-            };
-            if cached.key.0 != c || cached.key.1 != src.label() || cached.key.2 != fp {
-                ui.add_space(theme::SP_SM);
-                viewkit::empty_state(ui, ui::PLAY, "Ready to Preview", "Press Play or Render to generate the audio clip for this source.");
-                return;
-            }
-            let clip_note = cached.clip.note.clone();
-            let clip_secs = cached.clip.seconds();
-            let clip_rate = cached.clip.rate;
-            let clip_peak = cached.clip.peak;
-            let clip_clipped = cached.clip.clipped;
-            let clip_len = cached.clip.samples.len();
-            let set = cached.key.3.clone();
-            ui.add_space(theme::SP_XS);
-            ui.separator();
-            let stale = set != self.set;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!(
-                    "{}: {} at {} Hz{}{}",
-                    clip_note,
-                    viewkit::fmt_time(clip_secs),
-                    clip_rate,
-                    if !set.normalize && !src.is_spectrum() { format!(", peak {} Pa", viewkit::fmt2(clip_peak)) } else { String::new() },
-                    if stale { " — settings changed, press Render" } else { "" }
-                )).small());
-                ui.label(RichText::new("Click waveform to seek").small().weak());
-            });
-            if clip_clipped {
-                viewkit::status_banner(
-                    ui,
-                    viewkit::Severity::Warn,
-                    "The calibrated level exceeds full scale: samples are clipped — raise Full Scale in Settings.",
-                );
-            }
-
-            let reset_now = std::mem::take(&mut self.reset_plots);
-            let h = ((ui.available_height() - 16.0) * 0.5).max(160.0);
-            let t_sel = viewkit::UnitSel::get(ui.ctx(), "s");
-            let wave_id = ("audio_wave", c, src.label(), clip_len, clip_rate, t_sel.shown.as_str());
-            let env_hi: Vec<[f64; 2]> = cached.env_hi.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
-            let env_lo: Vec<[f64; 2]> = cached.env_lo.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
-            let wave_col = theme::series_line(0, dark);
-            let spec_col = theme::series_line(1, dark);
-            let mut w_plot = viewkit::with_legend(ui, viewkit::plot(wave_id).height(h).include_y(-1.0).include_y(1.0));
-            if reset_now {
-                w_plot = w_plot.reset();
-            }
-            let w_resp = w_plot.show(ui, |pu| {
-                let mut hv = viewkit::Hover::begin(pu, None);
-                hv.line(pu, "max", wave_col, 1.4, LineStyle::Solid, "", env_hi);
-                hv.line(pu, "min", wave_col, 1.4, LineStyle::Solid, "", env_lo);
-                hv
-            });
-            // Interactive waveform click-to-seek
-            let mut clicked_seek: Option<f64> = None;
-            if w_resp.response.clicked()
-                && let Some(pos) = w_resp.response.interact_pointer_pos()
-                && w_resp.transform.frame().contains(pos)
-            {
-                let x_disp = w_resp.transform.value_from_position(pos).x;
-                let t_s = if t_sel.a.abs() > 1e-30 { (x_disp - t_sel.b) / t_sel.a } else { x_disp };
-                clicked_seek = Some(t_s.clamp(0.0, clip_secs.max(0.0)));
-            }
-            if playing && let Some(t0) = self.play_start {
-                let dur = clip_secs.max(1e-6);
-                let elapsed = t0.elapsed().as_secs_f64();
-                let cur_t = if self.looping { (self.play_offset_s + elapsed) % dur } else { (self.play_offset_s + elapsed).min(dur) };
-                viewkit::now_line_themed(ui, &w_resp.transform, t_sel.v(cur_t));
-            } else if self.seek_s > 1e-6 {
-                viewkit::now_line_themed(ui, &w_resp.transform, t_sel.v(self.seek_s.min(clip_secs)));
-            }
-            w_resp.inner.paint(ui, &w_resp.transform, "t", &t_sel.shown);
-            viewkit::axis_chips(ui, &w_resp.response, &w_resp.transform, Some(("clip time", "s")), Some(("amplitude", "")));
-
-            if !cached.spec_hz.is_empty() {
-                let ord = viewkit::Orders::get(ui.ctx());
-                let hz_sel = viewkit::UnitSel::get(ui.ctx(), "Hz");
-                let xs = ord.x_sel(&hz_sel);
-                let pts: Vec<[f64; 2]> = cached.spec_hz.iter().map(|p| [xs.v(p[0]), p[1]]).collect();
-                let x_axis = if ord.on_axis() { ("order (f / f₀)", "order") } else { ("frequency", "Hz") };
-                let spec_id = ("audio_spec", c, src.label(), clip_len, clip_rate, ord.on_axis(), ord.f0.to_bits(), xs.shown.as_str());
-                let mut s_plot = viewkit::with_legend(ui, viewkit::plot(spec_id).height(h));
-                if reset_now {
-                    s_plot = s_plot.reset();
-                }
-                let resp = s_plot.show(ui, |pu| {
-                    let mut hv = viewkit::Hover::begin(pu, None);
-                    hv.line(pu, "clip spectrum", spec_col, 1.6, LineStyle::Solid, "dB", pts);
-                    hv
+                    }
+                    if let Some(t_seek) = clicked_seek {
+                        self.seek_s = t_seek;
+                        if playing
+                            && !self.playing_binaural
+                            && let Some(clip) = self.clip.as_ref().map(|cc| cc.clip.clone())
+                        {
+                            self.start_clip_playback(&clip, t_seek);
+                        }
+                    }
                 });
-                viewkit::order_lines(ui, &resp.transform, &ord, &xs);
-                resp.inner.paint(ui, &resp.transform, if ord.on_axis() { "order" } else { "f" }, &xs.shown);
-                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(x_axis), Some(("level (rel.)", "dB")));
-            }
+            });
+    }
+}
 
-            if let Some(t_seek) = clicked_seek {
-                self.seek_s = t_seek;
-                if playing && !self.playing_binaural && let Some(clip) = self.clip.as_ref().map(|cc| cc.clip.clone()) {
-                    self.start_clip_playback(&clip, t_seek);
-                }
-            }
-        });
+/// Builds a cached GPU heatmap texture from STFT frames (capped to 16 kHz for acoustic clarity).
+fn build_spectrogram_tex(
+    ctx: &egui::Context,
+    key: ClipKey,
+    stft: &StftResult,
+    db_range: (f64, f64),
+    cmap: Colormap,
+) -> Option<SpecTexCache> {
+    let n_frames = stft.mag_db_spl.len();
+    if n_frames == 0 || stft.freq_hz.is_empty() {
+        return None;
+    }
+    let f_cap = 16_000.0_f64;
+    let n_bins = stft
+        .freq_hz
+        .iter()
+        .position(|&f| f > f_cap)
+        .unwrap_or(stft.freq_hz.len())
+        .max(2)
+        .min(stft.freq_hz.len());
+    let f_max_hz = stft.freq_hz[n_bins - 1];
+    let (lo, hi) = db_range;
+    let span = (hi - lo).max(1e-6);
+
+    let mut rgba = vec![0u8; n_frames * n_bins * 4];
+    for row in 0..n_bins {
+        let bin = (n_bins - 1) - row;
+        for col in 0..n_frames {
+            let db = stft.mag_db_spl[col].get(bin).copied().unwrap_or(lo);
+            let t = if db.is_finite() { ((db - lo) / span).clamp(0.0, 1.0) } else { 0.0 };
+            let rgb = omp::colormap::eval_rgb(cmap, t);
+            let off = (row * n_frames + col) * 4;
+            rgba[off] = rgb[0];
+            rgba[off + 1] = rgb[1];
+            rgba[off + 2] = rgb[2];
+            rgba[off + 3] = 255;
+        }
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([n_frames, n_bins], &rgba);
+    let tex = ctx.load_texture("omp_audio_spectrogram", img, egui::TextureOptions::LINEAR);
+    Some(SpecTexCache { key, cmap, tex, n_frames, n_bins, f_max_hz })
+}
+
+/// Paints the cached STFT spectrogram heatmap with time/frequency axes, playhead, colorbar, and hover tooltip.
+fn paint_spectrogram_canvas(
+    ui: &mut egui::Ui,
+    stft: &StftResult,
+    stex: &SpecTexCache,
+    db_range: (f64, f64),
+    play_t: Option<f64>,
+    height: f32,
+) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, tc, wall) = viewkit::theme(dark);
+    let w = ui.available_width().max(240.0);
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(outer, CornerRadius::same(theme::r_sm()), bg);
+
+    let left_m = 54.0_f32;
+    let right_m = 66.0_f32;
+    let top_m = 10.0_f32;
+    let bot_m = 32.0_f32;
+    let plot_rect = Rect::from_min_max(
+        Pos2::new(outer.left() + left_m, outer.top() + top_m),
+        Pos2::new(
+            (outer.right() - right_m).max(outer.left() + left_m + 40.0),
+            (outer.bottom() - bot_m).max(outer.top() + top_m + 30.0),
+        ),
+    );
+    painter.image(
+        stex.tex.id(),
+        plot_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
+
+    let t_lo = stft.time_s.first().copied().unwrap_or(0.0);
+    let t_hi = stft.time_s.last().copied().unwrap_or(1.0).max(t_lo + 1e-6);
+    let tick_font = FontId::proportional(theme::FONT_MIN);
+
+    // X ticks (time)
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let sx = plot_rect.left() + frac * plot_rect.width();
+        let tv = t_lo + frac as f64 * (t_hi - t_lo);
+        painter.line_segment(
+            [Pos2::new(sx, plot_rect.bottom()), Pos2::new(sx, plot_rect.bottom() + 4.0)],
+            Stroke::new(1.0, wall),
+        );
+        painter.text(Pos2::new(sx, plot_rect.bottom() + 5.0), Align2::CENTER_TOP, viewkit::fmt2(tv), tick_font.clone(), tc);
+    }
+    painter.text(
+        Pos2::new(plot_rect.center().x, outer.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        "Time [s]",
+        tick_font.clone(),
+        theme::ink_muted(dark),
+    );
+
+    // Y ticks (frequency in kHz if >= 2000 Hz, else Hz)
+    let use_khz = stex.f_max_hz >= 2000.0;
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let sy = plot_rect.bottom() - frac * plot_rect.height();
+        let fv = frac as f64 * stex.f_max_hz;
+        let lbl = if use_khz { viewkit::fmt2(fv * 1e-3) } else { viewkit::fmt2(fv) };
+        painter.line_segment(
+            [Pos2::new(plot_rect.left() - 4.0, sy), Pos2::new(plot_rect.left(), sy)],
+            Stroke::new(1.0, wall),
+        );
+        painter.text(Pos2::new(plot_rect.left() - 6.0, sy), Align2::RIGHT_CENTER, lbl, tick_font.clone(), tc);
+    }
+    painter.text(
+        Pos2::new(outer.left() + 4.0, plot_rect.top()),
+        Align2::LEFT_TOP,
+        if use_khz { "kHz" } else { "Hz" },
+        tick_font.clone(),
+        theme::ink_muted(dark),
+    );
+
+    // Playhead cursor on spectrogram
+    if let Some(pt) = play_t {
+        let u = ((pt - t_lo) / (t_hi - t_lo)) as f32;
+        if (0.0..=1.0).contains(&u) {
+            let sx = plot_rect.left() + u * plot_rect.width();
+            painter.line_segment(
+                [Pos2::new(sx, plot_rect.top()), Pos2::new(sx, plot_rect.bottom())],
+                Stroke::new(1.5, theme::cursor_now(dark)),
+            );
+        }
+    }
+
+    // Vertical colorbar
+    let bar = Rect::from_min_max(
+        Pos2::new(plot_rect.right() + 10.0, plot_rect.top()),
+        Pos2::new(plot_rect.right() + 22.0, plot_rect.bottom()),
+    );
+    let segs = 32usize;
+    for i in 0..segs {
+        let t0 = i as f32 / segs as f32;
+        let t1 = (i + 1) as f32 / segs as f32;
+        let y1 = bar.bottom() - t0 * bar.height();
+        let y0 = bar.bottom() - t1 * bar.height();
+        let rgb = omp::colormap::eval_rgb(stex.cmap, (0.5 * (t0 + t1)) as f64);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
+            0.0,
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+        );
+    }
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
+    painter.text(Pos2::new(bar.right() + 4.0, bar.top()), Align2::LEFT_TOP, viewkit::fmt2(db_range.1), tick_font.clone(), tc);
+    painter.text(Pos2::new(bar.right() + 4.0, bar.bottom()), Align2::LEFT_BOTTOM, viewkit::fmt2(db_range.0), tick_font, tc);
+
+    // Hover readout
+    if let Some(hp) = resp.hover_pos().filter(|p| plot_rect.contains(*p)) {
+        let u = ((hp.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0);
+        let v = ((plot_rect.bottom() - hp.y) / plot_rect.height()).clamp(0.0, 1.0);
+        let col = ((u * (stex.n_frames.saturating_sub(1)) as f32).round() as usize).min(stex.n_frames.saturating_sub(1));
+        let bin = ((v * (stex.n_bins.saturating_sub(1)) as f32).round() as usize).min(stex.n_bins.saturating_sub(1));
+        let tv = stft.time_s.get(col).copied().unwrap_or(0.0);
+        let fv = stft.freq_hz.get(bin).copied().unwrap_or(0.0);
+        let db = stft.mag_db_spl.get(col).and_then(|r| r.get(bin)).copied().unwrap_or(f64::NAN);
+        let txt = format!(
+            "t = {}\nf = {} Hz\nLevel = {} dB SPL",
+            viewkit::fmt_time(tv),
+            viewkit::fmt2(fv),
+            viewkit::fmt2(db),
+        );
+        viewkit::tip(&painter, outer, hp, &txt, dark);
+    }
+}
+
+/// Paints an interactive IEC 61260 third-octave band bar chart with hover tooltips.
+fn paint_third_octave_canvas(ui: &mut egui::Ui, oct: &ThirdOctaveResult, a_weighted: bool, height: f32) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, tc, wall) = viewkit::theme(dark);
+    let levels = if a_weighted { &oct.band_dba } else { &oct.band_db_spl };
+    let n = oct.nominal_hz.len().min(levels.len());
+    let w = ui.available_width().max(220.0);
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(outer, CornerRadius::same(theme::r_sm()), bg);
+    if n == 0 {
+        return;
+    }
+
+    let mut db_max = f64::NEG_INFINITY;
+    for &v in &levels[..n] {
+        if v.is_finite() {
+            db_max = db_max.max(v);
+        }
+    }
+    let y_hi = if db_max.is_finite() { (db_max / 10.0).ceil() * 10.0 } else { 80.0 };
+    let y_lo = (y_hi - 70.0).min(0.0);
+    let y_span = (y_hi - y_lo).max(10.0);
+
+    let left_m = 42.0_f32;
+    let right_m = 12.0_f32;
+    let top_m = 10.0_f32;
+    let bot_m = 28.0_f32;
+    let plot_rect = Rect::from_min_max(
+        Pos2::new(outer.left() + left_m, outer.top() + top_m),
+        Pos2::new((outer.right() - right_m).max(outer.left() + left_m + 40.0), (outer.bottom() - bot_m).max(outer.top() + top_m + 30.0)),
+    );
+
+    let tick_font = FontId::proportional(theme::FONT_MIN);
+    let grid_col = theme::vp_grid_minor(dark);
+    for i in 0..=3 {
+        let frac = i as f32 / 3.0;
+        let sy = plot_rect.bottom() - frac * plot_rect.height();
+        let val = y_lo + frac as f64 * y_span;
+        painter.hline(plot_rect.x_range(), sy, Stroke::new(1.0, grid_col));
+        painter.text(Pos2::new(plot_rect.left() - 6.0, sy), Align2::RIGHT_CENTER, viewkit::fmt2(val), tick_font.clone(), tc);
+    }
+
+    let cw = plot_rect.width() / n as f32;
+    let bar_col = theme::series_line(0, dark);
+    let hi_col = theme::accent(dark);
+    let hp = resp.hover_pos().filter(|p| plot_rect.contains(*p));
+    let mut hovered_band: Option<usize> = None;
+
+    for i in 0..n {
+        let lv = levels[i];
+        let norm = if lv.is_finite() { ((lv - y_lo) / y_span).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let bh = norm * plot_rect.height();
+        let x0 = plot_rect.left() + i as f32 * cw + 1.0;
+        let x1 = (plot_rect.left() + (i + 1) as f32 * cw - 1.0).max(x0 + 1.5);
+        let col_rect = Rect::from_min_max(Pos2::new(x0, plot_rect.top()), Pos2::new(x1, plot_rect.bottom()));
+        let is_hov = hp.is_some_and(|p| col_rect.contains(p));
+        if is_hov {
+            hovered_band = Some(i);
+        }
+        if bh > 0.5 {
+            let br = Rect::from_min_max(Pos2::new(x0, plot_rect.bottom() - bh), Pos2::new(x1, plot_rect.bottom()));
+            painter.rect_filled(br, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, if is_hov { hi_col } else { bar_col });
+        }
+        // Label every 3rd band (full octave steps) so ticks stay crisp and legible
+        let step = if cw < 18.0 { 3 } else if cw < 28.0 { 2 } else { 1 };
+        if i % step == 0 {
+            let f = oct.nominal_hz[i];
+            let lbl = if f >= 1000.0 {
+                let k = f / 1000.0;
+                if (k - k.round()).abs() < 0.05 { format!("{}k", k.round() as u32) } else { format!("{k:.1}k") }
+            } else {
+                format!("{}", f.round() as u32)
+            };
+            painter.text(
+                Pos2::new(0.5 * (x0 + x1), plot_rect.bottom() + 4.0),
+                Align2::CENTER_TOP,
+                lbl,
+                tick_font.clone(),
+                theme::ink_muted(dark),
+            );
+        }
+    }
+    painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
+
+    if let (Some(hp), Some(idx)) = (hp, hovered_band) {
+        let f = oct.nominal_hz[idx];
+        let f_lbl = if f >= 1000.0 { format!("{} kHz", viewkit::fmt2(f * 1e-3)) } else { format!("{} Hz", viewkit::fmt2(f)) };
+        let unit_lbl = if a_weighted { "dB(A)" } else { "dB SPL" };
+        let txt = format!("{f_lbl} band\nLevel = {} {unit_lbl}", viewkit::fmt2(levels[idx]));
+        viewkit::tip(&painter, outer, hp, &txt, dark);
     }
 }

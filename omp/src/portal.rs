@@ -740,18 +740,21 @@ fn case_endpoint(r: &CaseResult, rest: &[&str], req: &Request, max_points: usize
                 }),
             ))
         }
-        ["frames"] => Ok(Response::json(
-            200,
-            &json!({
-                "count": r.frames.len(), "t": r.frames.iter().map(|f| f.t).collect::<Vec<_>>(),
-                "bodies": r.frames.first().map(|f| f.bodies.len()).unwrap_or(0), "nodes": r.frames.first().map(|f| f.nodes.len()).unwrap_or(0),
-                "field_name": r.field_name,
-            }),
-        )),
+        ["frames"] => {
+            let f0 = r.frame_at(0);
+            Ok(Response::json(
+                200,
+                &json!({
+                    "count": r.frame_count(), "t": r.frame_times(),
+                    "bodies": f0.as_ref().map(|f| f.bodies.len()).unwrap_or(0), "nodes": f0.as_ref().map(|f| f.nodes.len()).unwrap_or(0),
+                    "field_name": r.field_name,
+                }),
+            ))
+        }
         ["frames", k] => {
             let k: usize = k.parse().map_err(|_| bad("the frame is a number"))?;
             let f =
-                r.frames.get(k).ok_or_else(|| not_found("no such frame (empty when the run dropped its frames)"))?;
+                r.frame_at(k).ok_or_else(|| not_found("no such frame (empty when the run dropped its frames)"))?;
             Ok(Response::json(
                 200,
                 &json!({"index": k, "t": f.t, "bodies": f.bodies, "nodes": f.nodes, "field": f.field, "field_name": r.field_name, "stress": f.stress}),
@@ -876,10 +879,12 @@ fn num_label(v: f64) -> String {
 pub fn plot_svg(r: &CaseResult, idx: &[usize], w: f64, h: f64, title: &str, max_points: usize) -> String {
     const COLORS: [&str; 8] = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"];
     let (ml, mr, mt, mb) = (72.0, 20.0, 34.0, 44.0);
+    let time = r.time_cow();
     let series: Vec<(usize, Vec<f64>, Vec<f64>)> = idx
         .iter()
         .map(|&i| {
-            let (x, y) = summary::decimate(&r.time, &r.data[i], max_points);
+            let ch = r.channel_cow(i);
+            let (x, y) = summary::decimate(&time, &ch, max_points);
             (i, x, y)
         })
         .collect();

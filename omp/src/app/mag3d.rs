@@ -12,13 +12,17 @@
 //! * **3D-anchored lumped magnetic actuators** (`el_solenoid`, `el_voice_coil`): live plunger/body
 //!   tracking from `Visual::Body` + `Snapshot::bodies`, glowing excitation coil rings, 3D schematic
 //!   flux loops colored by `|B|`, and electromagnetic force arrows.
+//! * **Panel cards**: `field_card_ui` (quantity, range, log scale, harmonic animation) and
+//!   `filters_cards_ui` (field plane, flux lines, regions and mesh, vectors, streamlines, iso-surface,
+//!   coils / probes / actuators, rendered volume) are drawn in the Results 3D scene panel.
 //! * **3D hover field readout**: point-in-tet lookup for 3D FE domains and projected point-in-triangle
 //!   lookup for 2D planar & axisymmetric domains.
 
 use super::render_panel::{self, MediaInput, VolumeUi};
 use super::theme;
 use super::view3d::{Mag3dField, Mag3dOpts};
-use super::viewkit::{FieldVis, UnitSel, fmt_unit, fmt2};
+use super::icons::views;
+use super::viewkit::{self, UnitSel, fmt_unit, fmt2};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::Visual;
 use omp::cfd::viz::QField;
@@ -369,6 +373,18 @@ pub struct MagOverlay3d {
     pub n_contours: usize,
     pub show_vectors: bool,
     pub vector_h: bool,
+    /// arrows across the longer side of a 2D domain (6 to 40)
+    pub vector_density: usize,
+    /// colour the field on a logarithmic scale (not for signed fields)
+    pub log_scale: bool,
+    /// fixed colour range in native units instead of the automatic one
+    pub range_manual: bool,
+    pub range_min: f64,
+    pub range_max: f64,
+    /// outlines of the regions of 2D domains
+    pub show_outlines: bool,
+    /// triangle edges of 2D domains
+    pub show_mesh: bool,
     pub show_3d_geom: bool,
     pub animate_harmonic: bool,
     pub show_3d_coils: bool,
@@ -377,7 +393,6 @@ pub struct MagOverlay3d {
     /// quantity of the volume drawn by the Enhanced and Path traced presets, and its transfer function
     pub live_q: MagQuantity,
     pub volume: VolumeUi,
-    field_vis: FieldVis,
 
     media_cache: Option<(u64, Option<MediaInput>)>,
     range_cache: Option<((usize, usize, Mag2dField3d), (f32, f32))>,
@@ -403,6 +418,13 @@ impl Default for MagOverlay3d {
             n_contours: 14,
             show_vectors: true,
             vector_h: false,
+            vector_density: 14,
+            log_scale: false,
+            range_manual: false,
+            range_min: 0.0,
+            range_max: 1.0,
+            show_outlines: true,
+            show_mesh: false,
             show_3d_geom: true,
             animate_harmonic: false,
             show_3d_coils: true,
@@ -410,7 +432,6 @@ impl Default for MagOverlay3d {
             show_devices: true,
             live_q: MagQuantity::BMag,
             volume: VolumeUi::default(),
-            field_vis: FieldVis { primary: true, slice_alpha: 0.85 },
             media_cache: None,
             range_cache: None,
             pot_range_cache: None,
@@ -499,40 +520,42 @@ impl MagOverlay3d {
         }
     }
 
-    /// Unified sidebar / menu controls for the 3D Animation magnetics layer, featuring a
-    /// component-nested dropdown menu listing only nonzero magnetic quantities per component.
-    pub fn tree_with_3d(
+    /// Main magnetics card of the 3D scene panel: the layer switch, the quantity (component and
+    /// field), harmonic animation and the color scale of the 2D domains (range, log scale).
+    /// `salt` is the card's id; `open` (the panel's pending focus) opens the card.
+    pub fn field_card_ui(
         &mut self,
         ui: &mut egui::Ui,
         mag: Option<&MagViz>,
         mag_3d: Option<&Mag3dViz>,
         m3d_opts: &mut Mag3dOpts,
+        salt: &str,
+        open: bool,
     ) {
         if !Self::has_data(mag, mag_3d) {
             return;
         }
+        if open {
+            self.enabled = true;
+            let oid = ui.make_persistent_id(salt).with("open");
+            ui.ctx().data_mut(|d| d.insert_temp(oid, true));
+        }
         self.sync_catalog(mag, mag_3d, Some(m3d_opts));
-        egui::CollapsingHeader::new(RichText::new("Magnetics").strong())
-            .id_salt("anim_sec_mag3d")
-            .default_open(false)
-            .show(ui, |ui| {
-                self.tree_with_3d_body(ui, mag, mag_3d, m3d_opts);
-            });
+        let mut on = self.enabled;
+        viewkit::filter_card(ui, salt, views::MAGNET, "Magnetic field", &mut on, true, |ui| {
+            self.field_card_body(ui, mag, mag_3d, m3d_opts);
+        });
+        self.enabled = on;
     }
 
-    fn tree_with_3d_body(
+    fn field_card_body(
         &mut self,
         ui: &mut egui::Ui,
         mag: Option<&MagViz>,
         mag_3d: Option<&Mag3dViz>,
         m3d_opts: &mut Mag3dOpts,
     ) {
-        ui.checkbox(&mut self.enabled, "show magnetics layer");
-        if !self.enabled {
-            return;
-        }
-
-        // Nested dropdown menu: Component -> nonzero magnetic quantities
+        // Nested menu: component, then its nonzero quantities
         let comps = self.catalog_cache.as_ref().map(|c| c.comps.clone()).unwrap_or_default();
         if !comps.is_empty() {
             let btn_text = self
@@ -543,7 +566,7 @@ impl MagOverlay3d {
             let mut picked: Option<Mag3dSelection> = None;
             let ctx = ui.ctx().clone();
             ui.horizontal_wrapped(|ui| {
-                ui.label("Quantity");
+                ui.label("Color by");
                 ui.menu_button(btn_text, |ui| {
                     ui.set_min_width(190.0);
                     for comp in &comps {
@@ -574,12 +597,11 @@ impl MagOverlay3d {
                         m3d_opts.field = *field;
                         m3d_opts.active_domain = Some(*dom_idx);
                     }
-                    Mag3dSelection::Domain2d { field, .. } => {
-                        self.field = *field;
-                    }
-                    Mag3dSelection::Device { qty, .. } => {
-                        self.device_qty = *qty;
-                    }
+                    Mag3dSelection::Domain2d { field, .. } => self.field = *field,
+                    Mag3dSelection::Device { qty, .. } => self.device_qty = *qty,
+                }
+                if self.selection.as_ref() != Some(&sel) {
+                    self.range_manual = false;
                 }
                 self.selection = Some(sel);
             }
@@ -587,186 +609,247 @@ impl MagOverlay3d {
 
         let has_3d = mag_3d.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
         let has_2d = mag.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
-        let has_devs = mag.is_some_and(|m| m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty()));
+        if !(has_3d || has_2d) {
+            return;
+        }
 
-        // Shared range & harmonic animation controls (never duplicated between 2D and 3D)
-        if has_3d || has_2d {
-            if ui
-                .checkbox(&mut self.global_range, "global color range")
-                .on_hover_text("Fix the field color scale across all frames instead of auto-ranging per frame")
-                .changed()
+        ui.checkbox(&mut self.global_range, "Global color range")
+            .on_hover_text("Fix the field color scale across all frames instead of auto-ranging per frame");
+        m3d_opts.global_range = self.global_range;
+
+        let fr0_3d = mag_3d
+            .and_then(|m| m3d_opts.active_domain.and_then(|i| m.domains.get(i)).or_else(|| m.domains.first()))
+            .and_then(|d| d.frames.first());
+        let has_harm_3d = fr0_3d.is_some_and(|fr| {
+            fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())
+        });
+        if has_harm_3d || mag.is_some_and(has_harmonic_2d) {
+            ui.checkbox(&mut self.animate_harmonic, "Animate harmonic phase (AC)");
+        }
+        m3d_opts.animate_harmonic = self.animate_harmonic;
+
+        // Color scale of the 2D domains: logarithmic and fixed range
+        let sel_2d = match &self.selection {
+            Some(Mag3dSelection::Domain2d { field, axi, .. }) => Some((*field, *axi)),
+            _ => None,
+        };
+        if let Some((field, axi)) = sel_2d {
+            if !field.signed() {
+                ui.checkbox(&mut self.log_scale, "Logarithmic scale")
+                    .on_hover_text("Color the field on a logarithmic scale, from 1e-4 of the maximum");
+            }
+            let peak = self
+                .catalog_cache
+                .as_ref()
+                .and_then(|c| c.comps.iter().flat_map(|c| c.items.iter()).find(|it| Some(&it.sel) == self.selection.as_ref()))
+                .map(|it| it.peak)
+                .unwrap_or(1.0);
+            if ui.checkbox(&mut self.range_manual, "Fixed color range").changed()
+                && self.range_manual
+                && self.range_max <= self.range_min
             {
-                m3d_opts.global_range = self.global_range;
-            } else {
-                m3d_opts.global_range = self.global_range;
+                self.range_min = if field.signed() { -peak } else { 0.0 };
+                self.range_max = peak;
             }
-
-            let fr0_3d = mag_3d
-                .and_then(|m| m3d_opts.active_domain.and_then(|i| m.domains.get(i)).or_else(|| m.domains.first()))
-                .and_then(|d| d.frames.first());
-            let has_harm_3d = fr0_3d.is_some_and(|fr| {
-                fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())
-            });
-            let has_harm_2d = mag.is_some_and(has_harmonic_2d);
-            if has_harm_3d || has_harm_2d {
-                if ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)").changed() {
-                    m3d_opts.animate_harmonic = self.animate_harmonic;
-                } else {
-                    m3d_opts.animate_harmonic = self.animate_harmonic;
-                }
-            }
-
-            // Primary field & slice opacity unified via viewkit::FieldVis
-            self.field_vis.primary = if has_3d { m3d_opts.show_surface } else { self.show_plane };
-            self.field_vis.slice_alpha = if has_3d { m3d_opts.slice_alpha } else { self.plane_alpha };
-            let primary_lbl = if has_3d && has_2d {
-                "surface heatmap / 2D plane"
-            } else if has_3d {
-                "surface heatmap"
-            } else {
-                "field slice plane"
-            };
-            let slices_active = (has_3d && m3d_opts.show_slice) || (has_2d && self.show_plane);
-            self.field_vis.controls(ui, primary_lbl, slices_active);
-            if has_3d {
-                m3d_opts.show_surface = self.field_vis.primary;
-                m3d_opts.slice_alpha = self.field_vis.slice_alpha;
-            }
-            if has_2d {
-                self.show_plane = self.field_vis.primary;
-                self.plane_alpha = self.field_vis.slice_alpha;
-            }
-            if has_3d && m3d_opts.show_surface {
-                ui.checkbox(&mut m3d_opts.skip_air_surface, "hide outer air boundary");
-            }
-            if has_2d && self.show_plane {
-                ui.checkbox(&mut self.hide_air, "hide air region (2D)");
-            }
-        }
-
-        // Section 1: Slice, Contours & Geometry
-        if has_3d || has_2d {
-            egui::CollapsingHeader::new("Slice, contours & geometry")
-                .id_salt("mag3d_hdr_slice")
-                .default_open(true)
-                .show(ui, |ui| {
-                    if has_3d {
-                        ui.checkbox(&mut m3d_opts.show_slice, "cut slice plane");
-                        if m3d_opts.show_slice {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Axis");
-                                ui.selectable_value(&mut m3d_opts.slice_axis, 0, "X");
-                                ui.selectable_value(&mut m3d_opts.slice_axis, 1, "Y");
-                                ui.selectable_value(&mut m3d_opts.slice_axis, 2, "Z");
-                            });
-                            ui.add(egui::Slider::new(&mut m3d_opts.slice_pos, 0.02..=0.98).text("slice pos").max_decimals(2));
-                        }
-                    }
-                    if has_2d {
-                        ui.checkbox(&mut self.show_contours, "iso-flux contours");
-                        if self.show_contours {
-                            ui.add(egui::Slider::new(&mut self.n_contours, 4..=40).text("contour levels"));
-                        }
-                        ui.checkbox(&mut self.show_3d_geom, "3D region geometry").on_hover_text(
-                            "Extrude 2D planar regions along depth, or revolve axisymmetric regions into a 270° cutaway shell",
-                        );
-                    }
+            if self.range_manual {
+                let us = UnitSel::get(ui.ctx(), field.unit(axi));
+                let scale = us.v(1.0);
+                let scale = if scale.is_finite() && scale.abs() > 1e-30 { scale } else { 1.0 };
+                let (mut lo, mut hi) = (self.range_min * scale, self.range_max * scale);
+                let speed = (hi - lo).abs().max(1e-9) * 0.01;
+                ui.horizontal(|ui| {
+                    ui.label("Min");
+                    ui.add(egui::DragValue::new(&mut lo).speed(speed));
+                    ui.label("Max");
+                    ui.add(egui::DragValue::new(&mut hi).speed(speed));
+                    ui.label(RichText::new(&us.shown).weak());
                 });
-        }
-
-        // Section 2: Vectors, Streamlines & Isosurface (single unified B/H toggle)
-        if has_3d || has_2d {
-            egui::CollapsingHeader::new("Vectors & streamlines")
-                .id_salt("mag3d_hdr_vec")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let mut show_v = if has_3d { m3d_opts.show_vectors } else { self.show_vectors };
-                    if ui.checkbox(&mut show_v, "B / H vector glyphs").changed() {
-                        self.show_vectors = show_v;
-                        m3d_opts.show_vectors = show_v;
-                    }
-                    if show_v {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Vector");
-                            let mut vh = if has_3d { m3d_opts.vector_h } else { self.vector_h };
-                            let changed = ui.selectable_value(&mut vh, false, "B").changed()
-                                | ui.selectable_value(&mut vh, true, "H").changed();
-                            if changed {
-                                self.vector_h = vh;
-                                m3d_opts.vector_h = vh;
-                            }
-                        });
-                    }
-                    if has_3d {
-                        ui.checkbox(&mut m3d_opts.show_streamlines, "B-field streamlines (RK4)")
-                            .on_hover_text("Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones");
-                        if m3d_opts.show_streamlines {
-                            ui.add(egui::Slider::new(&mut m3d_opts.n_streamlines, 6..=96).text("seeds"));
-                        }
-                        ui.checkbox(&mut m3d_opts.show_isosurface, "|B| isosurface")
-                            .on_hover_text("Marching-tetrahedra constant-|B| contour surface at a fraction of peak |B|");
-                        if m3d_opts.show_isosurface {
-                            ui.add(egui::Slider::new(&mut m3d_opts.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
-                            ui.add(egui::Slider::new(&mut m3d_opts.iso_alpha, 0.1..=1.0).text("iso opacity").max_decimals(2));
-                        }
-                    }
-                });
-        }
-
-        // Section 3: Coils, Probes & Actuators
-        let has_coils = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.coils.is_empty()));
-        let has_probes = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.probes.is_empty()));
-        if has_coils || has_probes || has_devs {
-            egui::CollapsingHeader::new("Coils, probes & actuators").id_salt("mag3d_hdr_devs").default_open(true).show(
-                ui,
-                |ui| {
-                    if has_coils {
-                        ui.checkbox(&mut self.show_3d_coils, "show 3D coils");
-                    }
-                    if has_probes {
-                        ui.checkbox(&mut self.show_3d_probes, "show 3D field probes");
-                    }
-                    if has_devs {
-                        ui.checkbox(&mut self.show_devices, "show magnetic actuators (coil / flux / force)");
-                    }
-                },
-            );
-        }
-
-        // Section 4: Rendered Volume (Enhanced / Path-traced presets)
-        if has_3d {
-            egui::CollapsingHeader::new("Rendered volume").id_salt("mag3d_hdr_vol").default_open(false).show(
-                ui,
-                |ui| {
-                    ui.label(RichText::new("Translucent volume for Enhanced / Path traced presets.").small().weak());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Volume field");
-                        egui::ComboBox::from_id_salt("mag3d_live_q")
-                            .selected_text(self.live_q.label())
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for q in [MagQuantity::BMag, MagQuantity::HMag, MagQuantity::JMag] {
-                                    ui.selectable_value(&mut self.live_q, q, q.label());
-                                }
-                            });
-                    });
-                    let unit = self
-                        .live_q
-                        .label()
-                        .split_once('[')
-                        .map(|(_, u)| u.trim_end_matches(']').to_string())
-                        .unwrap_or_default();
-                    self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
-                },
-            );
+                self.range_min = lo / scale;
+                self.range_max = hi / scale;
+            }
         }
     }
 
-    /// Sidebar / tree controls without external 3D tet options.
-    #[allow(dead_code)]
-    pub fn tree(&mut self, ui: &mut egui::Ui, mag: Option<&MagViz>, mag_3d: Option<&Mag3dViz>) {
-        let mut dummy = Mag3dOpts::default();
-        self.tree_with_3d(ui, mag, mag_3d, &mut dummy);
+    /// Section cut card for 3D FE domains (slice plane axis, position and opacity); shown only
+    /// when the case has 3D magnetics frames. `open` opens the card.
+    pub fn section_card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        _mag: Option<&MagViz>,
+        mag_3d: Option<&Mag3dViz>,
+        m3d_opts: &mut Mag3dOpts,
+        open: bool,
+    ) {
+        if !mag_3d.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty())) {
+            return;
+        }
+        let salt = "r3d_card_section";
+        if open {
+            let oid = ui.make_persistent_id(salt).with("open");
+            ui.ctx().data_mut(|d| d.insert_temp(oid, true));
+        }
+        let mut on = m3d_opts.show_slice;
+        viewkit::filter_card(ui, salt, views::SECTION, "Section cut", &mut on, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Axis");
+                ui.selectable_value(&mut m3d_opts.slice_axis, 0, "X");
+                ui.selectable_value(&mut m3d_opts.slice_axis, 1, "Y");
+                ui.selectable_value(&mut m3d_opts.slice_axis, 2, "Z");
+            });
+            ui.add(egui::Slider::new(&mut m3d_opts.slice_pos, 0.02..=0.98).text("Position").max_decimals(2));
+            ui.add(egui::Slider::new(&mut m3d_opts.slice_alpha, 0.1..=1.0).text("Opacity").max_decimals(2));
+        });
+        m3d_opts.show_slice = on;
+    }
+
+    /// Filter cards for the magnetics layer of the 3D scene panel: field plane or surface, flux
+    /// lines, vectors, region outlines and mesh, streamlines, iso-surface, coils, probes and
+    /// actuators, and the rendered volume. The slice plane of 3D domains is the panel's section cut.
+    pub fn filters_cards_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        mag: Option<&MagViz>,
+        mag_3d: Option<&Mag3dViz>,
+        m3d_opts: &mut Mag3dOpts,
+        card_gap: f32,
+    ) {
+        if !Self::has_data(mag, mag_3d) || !self.enabled {
+            return;
+        }
+        let has_3d = mag_3d.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
+        let has_2d = mag.is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
+        let has_devs = mag.is_some_and(|m| m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty()));
+        let has_coils = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.coils.is_empty()));
+        let has_probes = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.probes.is_empty()))
+            || mag.is_some_and(|m| m.domains.iter().any(|d| !d.probes.is_empty()));
+
+        if has_2d {
+            let mut on = self.show_plane;
+            viewkit::filter_card(ui, "r3d_mag_plane", views::SLICE_SQUARE, "Field plane", &mut on, false, |ui| {
+                ui.add(egui::Slider::new(&mut self.plane_alpha, 0.05..=1.0).text("Opacity").max_decimals(2));
+                ui.checkbox(&mut self.hide_air, "Hide air region");
+                ui.checkbox(&mut self.show_3d_geom, "3D region geometry").on_hover_text(
+                    "Extrude 2D planar regions along depth, or revolve axisymmetric regions into a 270° cutaway shell",
+                );
+            });
+            self.show_plane = on;
+            ui.add_space(card_gap);
+
+            let mut on = self.show_contours;
+            viewkit::filter_card(ui, "r3d_mag_flux", views::ISO, "Flux lines", &mut on, false, |ui| {
+                ui.add(egui::Slider::new(&mut self.n_contours, 4..=48).text("Levels"));
+            });
+            self.show_contours = on;
+            ui.add_space(card_gap);
+
+            let mut on = self.show_outlines || self.show_mesh;
+            if viewkit::filter_card(ui, "r3d_mag_outline", views::SURFACE, "Regions and mesh", &mut on, false, |ui| {
+                ui.checkbox(&mut self.show_outlines, "Region outlines");
+                ui.checkbox(&mut self.show_mesh, "Triangle mesh");
+            }) {
+                self.show_outlines = on;
+                self.show_mesh = false;
+            }
+            ui.add_space(card_gap);
+        }
+
+        if has_3d {
+            let mut on = m3d_opts.show_surface;
+            viewkit::filter_card(ui, "r3d_mag_surface", views::SURFACE, "Surface heatmap", &mut on, false, |ui| {
+                ui.checkbox(&mut m3d_opts.skip_air_surface, "Hide outer air boundary");
+            });
+            m3d_opts.show_surface = on;
+            ui.add_space(card_gap);
+        }
+
+        if has_2d || has_3d {
+            let mut on = if has_3d { m3d_opts.show_vectors } else { self.show_vectors };
+            viewkit::filter_card(ui, "r3d_mag_vectors", views::VECTOR, "Magnetic vectors", &mut on, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Vector");
+                    ui.selectable_value(&mut self.vector_h, false, "B");
+                    ui.selectable_value(&mut self.vector_h, true, "H");
+                });
+                if has_2d {
+                    ui.add(egui::Slider::new(&mut self.vector_density, 6..=40).text("Density (2D)"));
+                }
+                if has_3d {
+                    ui.add(egui::Slider::new(&mut m3d_opts.max_vectors, 10..=400).text("Arrows (3D)"));
+                }
+            });
+            self.show_vectors = on;
+            m3d_opts.show_vectors = self.show_vectors;
+            m3d_opts.vector_h = self.vector_h;
+            ui.add_space(card_gap);
+        }
+
+        if has_3d {
+            let mut on = m3d_opts.show_streamlines;
+            viewkit::filter_card(ui, "r3d_mag_stream", views::STREAM, "Flux streamlines", &mut on, false, |ui| {
+                ui.add(egui::Slider::new(&mut m3d_opts.n_streamlines, 6..=96).text("Seeds"));
+            });
+            m3d_opts.show_streamlines = on;
+            ui.add_space(card_gap);
+
+            let mut on = m3d_opts.show_isosurface;
+            viewkit::filter_card(ui, "r3d_mag_iso", views::ISO, "Iso-surface |B|", &mut on, false, |ui| {
+                ui.add(egui::Slider::new(&mut m3d_opts.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
+                ui.add(egui::Slider::new(&mut m3d_opts.iso_alpha, 0.1..=1.0).text("Opacity").max_decimals(2));
+            });
+            m3d_opts.show_isosurface = on;
+            ui.add_space(card_gap);
+        }
+
+        if has_coils || has_probes || has_devs {
+            let mut on = (has_coils && self.show_3d_coils)
+                || (has_probes && self.show_3d_probes)
+                || (has_devs && self.show_devices);
+            if viewkit::filter_card(ui, "r3d_mag_devs", views::TARGET, "Coils, probes and actuators", &mut on, false, |ui| {
+                if has_coils {
+                    ui.checkbox(&mut self.show_3d_coils, "Coils");
+                }
+                if has_probes {
+                    ui.checkbox(&mut self.show_3d_probes, "Field probes");
+                }
+                if has_devs {
+                    ui.checkbox(&mut self.show_devices, "Actuators (coil, flux, force)");
+                }
+            }) {
+                self.show_3d_coils = on;
+                self.show_3d_probes = on;
+                self.show_devices = on;
+            }
+            ui.add_space(card_gap);
+        }
+
+        if has_3d {
+            let mut on = self.volume.on;
+            let toggled = viewkit::filter_card(ui, "r3d_mag_volume", views::FIELD, "Rendered volume", &mut on, false, |ui| {
+                ui.label(RichText::new("Translucent volume for the Enhanced and Path traced presets.").small().weak());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Field");
+                    egui::ComboBox::from_id_salt("mag3d_live_q")
+                        .selected_text(self.live_q.label())
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for q in [MagQuantity::BMag, MagQuantity::HMag, MagQuantity::JMag] {
+                                ui.selectable_value(&mut self.live_q, q, q.label());
+                            }
+                        });
+                });
+                let unit = self
+                    .live_q
+                    .label()
+                    .split_once('[')
+                    .map(|(_, u)| u.trim_end_matches(']').to_string())
+                    .unwrap_or_default();
+                self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
+            });
+            if toggled {
+                self.volume.on = on;
+            }
+            ui.add_space(card_gap);
+        }
     }
 
     /// Generates all 3D magnetics surfaces, revolved meshes, contours, vectors, coils, probes,
@@ -804,6 +887,12 @@ impl MagOverlay3d {
                 .map(|fr| if self.field.available(fr) { self.field } else { Mag2dField3d::BMag })
                 .unwrap_or(Mag2dField3d::BMag);
             let (lo, hi) = self.domain_range(m, active_field, frame_idx);
+            let sel_is_2d = matches!(self.selection, Some(Mag3dSelection::Domain2d { .. }));
+            let (lo, hi) = if sel_is_2d && self.range_manual && self.range_max > self.range_min {
+                (self.range_min as f32, self.range_max as f32)
+            } else {
+                (lo, hi)
+            };
             let (p_lo, p_hi) = self.potential_range(m, frame_idx);
             let any_axi = m.domains.iter().any(|d| d.axisymmetric && !d.frames.is_empty());
 
@@ -1149,10 +1238,10 @@ impl MagOverlay3d {
             }
         }
 
-        let inv_span = 1.0 / (hi - lo).max(1e-30);
+        let log_on = self.log_scale && !field.signed();
         let alpha_u8 = (self.plane_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
         let cm_a = |val: f32, a: u8| -> Color32 {
-            let t = if val.is_finite() { ((val - lo) * inv_span).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if val.is_finite() { scale_t(val, lo, hi, log_on) } else { 0.0 };
             with_alpha(cm(t), a)
         };
 
@@ -1202,11 +1291,7 @@ impl MagOverlay3d {
             let levels = contour_levels(p_lo, p_hi, self.n_contours);
             let segs = iso_contour_segments(d, fr, mdir, &levels, phase);
             let chains = chain_segments_2d(&segs, (ext as f32) * 1e-4);
-            let col = if dark {
-                Color32::from_rgba_unmultiplied(245, 248, 255, 195)
-            } else {
-                Color32::from_rgba_unmultiplied(20, 24, 34, 190)
-            };
+            let col = with_alpha(theme::ink_primary(dark), if dark { 195 } else { 190 });
             for ch in chains {
                 if ch.len() >= 2 {
                     let pts: Vec<[f64; 3]> = ch.into_iter().map(|p| map_p(p, line_z)).collect();
@@ -1217,18 +1302,15 @@ impl MagOverlay3d {
 
         // 3. Subsampled B / H vector arrows
         if self.show_vectors {
-            emit_2d_vectors_planar(out, d, fr, mdir, (dlo, dhi), self.vector_h, self.hide_air, phase, dark, &|p| {
+            emit_2d_vectors_planar(out, d, fr, mdir, (dlo, dhi), self.vector_h, self.vector_density, self.hide_air, phase, dark, &|p| {
                 map_p(p, line_z)
             });
         }
 
         // 4. Region boundary outlines on the mid-plane
-        let outline_col = if dark {
-            Color32::from_rgba_unmultiplied(215, 222, 235, 200)
-        } else {
-            Color32::from_rgba_unmultiplied(38, 44, 56, 205)
-        };
-        if has_motion && let Some(g) = gc {
+        let outline_col = with_alpha(theme::ink_secondary(dark), if dark { 200 } else { 205 });
+        if !self.show_outlines {
+        } else if has_motion && let Some(g) = gc {
             for &(n0, n1, ei) in &g.all_boundary_edges {
                 let moving = is_moving_elem(d, ei);
                 let p0 = transform_pt_2d(d.nodes[n0 as usize], fr, moving, mdir);
@@ -1244,10 +1326,27 @@ impl MagOverlay3d {
             }
         }
 
+        // Triangle edges
+        if self.show_mesh {
+            let mesh_col = with_alpha(theme::ink_secondary(dark), 80);
+            let stride = (d.tris.len() / 40_000).max(1);
+            for (ei, tri) in d.tris.iter().enumerate().step_by(stride) {
+                let n = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                if n.iter().any(|&i| i >= d.nodes.len()) {
+                    continue;
+                }
+                let moving = has_motion && is_moving_elem(d, ei);
+                let q = n.map(|i| map_p(transform_pt_2d(d.nodes[i], fr, moving, mdir), line_z));
+                out.lines3d.push((q[0], q[1], mesh_col));
+                out.lines3d.push((q[1], q[2], mesh_col));
+                out.lines3d.push((q[2], q[0], mesh_col));
+            }
+        }
+
         // 5. Probe markers
         let probe_dot = theme::vp_select(dark);
         let ps = (0.018 * ext).clamp(5e-4, 0.05) as f32;
-        for pr in &d.probes {
+        for pr in d.probes.iter().filter(|_| self.show_3d_probes) {
             let p = [pr.pos[0] as f32, pr.pos[1] as f32];
             out.dots.push((map_p(p, line_z), probe_dot, 7.0));
             out.lines3d.push((map_p([p[0] - ps, p[1]], line_z), map_p([p[0] + ps, p[1]], line_z), probe_dot));
@@ -1355,10 +1454,10 @@ impl MagOverlay3d {
             }
         }
 
-        let inv_span = 1.0 / (hi - lo).max(1e-30);
+        let log_on = self.log_scale && !field.signed();
         let alpha_u8 = (self.plane_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
         let cm_a = |val: f32, a: u8| -> Color32 {
-            let t = if val.is_finite() { ((val - lo) * inv_span).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if val.is_finite() { scale_t(val, lo, hi, log_on) } else { 0.0 };
             with_alpha(cm(t), a)
         };
 
@@ -1415,11 +1514,7 @@ impl MagOverlay3d {
             let levels = contour_levels(p_lo, p_hi, self.n_contours);
             let segs = iso_contour_segments(d, fr, [1.0, 0.0], &levels, phase);
             let chains = chain_segments_2d(&segs, (ext as f32) * 1e-4);
-            let col = if dark {
-                Color32::from_rgba_unmultiplied(245, 248, 255, 195)
-            } else {
-                Color32::from_rgba_unmultiplied(20, 24, 34, 190)
-            };
+            let col = with_alpha(theme::ink_primary(dark), if dark { 195 } else { 190 });
             for ch in chains {
                 if ch.len() >= 2 {
                     for sgn in [1.0f64, -1.0f64] {
@@ -1432,16 +1527,12 @@ impl MagOverlay3d {
 
         // 3. Meridional B / H vector arrows (mirrored on +r and -r)
         if self.show_vectors {
-            emit_2d_vectors_axi(out, d, fr, (dlo, dhi), self.vector_h, self.hide_air, phase, dark, &map_plane);
+            emit_2d_vectors_axi(out, d, fr, (dlo, dhi), self.vector_h, self.vector_density, self.hide_air, phase, dark, &map_plane);
         }
 
         // 4. Meridional region outlines & symmetry axis
-        let outline_col = if dark {
-            Color32::from_rgba_unmultiplied(210, 218, 232, 185)
-        } else {
-            Color32::from_rgba_unmultiplied(40, 46, 58, 190)
-        };
-        for e in &d.boundary_edges {
+        let outline_col = with_alpha(theme::ink_secondary(dark), if dark { 185 } else { 190 });
+        for e in d.boundary_edges.iter().filter(|_| self.show_outlines) {
             for sgn in [1.0f64, -1.0f64] {
                 let a = map_plane(e[0][0] as f64, e[0][1] as f64, sgn);
                 let b = map_plane(e[1][0] as f64, e[1][1] as f64, sgn);
@@ -1449,17 +1540,31 @@ impl MagOverlay3d {
             }
         }
         // Subtle symmetry axis line
-        let axis_col = if dark {
-            Color32::from_rgba_unmultiplied(150, 175, 210, 130)
-        } else {
-            Color32::from_rgba_unmultiplied(80, 100, 135, 140)
-        };
+        let axis_col = with_alpha(theme::accent(dark), if dark { 130 } else { 140 });
         out.lines3d.push((map_plane(0.0, z_lo, 1.0), map_plane(0.0, z_hi, 1.0), axis_col));
+
+        // Triangle edges
+        if self.show_mesh {
+            let mesh_col = with_alpha(theme::ink_secondary(dark), 80);
+            let stride = (d.tris.len() / 20_000).max(1);
+            for tri in d.tris.iter().step_by(stride) {
+                let n = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                if n.iter().any(|&i| i >= d.nodes.len()) {
+                    continue;
+                }
+                for sgn in [1.0f64, -1.0f64] {
+                    let q = n.map(|i| map_plane(d.nodes[i][0] as f64, d.nodes[i][1] as f64, sgn));
+                    out.lines3d.push((q[0], q[1], mesh_col));
+                    out.lines3d.push((q[1], q[2], mesh_col));
+                    out.lines3d.push((q[2], q[0], mesh_col));
+                }
+            }
+        }
 
         // 5. Probe markers
         let probe_dot = theme::vp_select(dark);
         let ps = (0.018 * ext).clamp(5e-4, 0.05);
-        for pr in &d.probes {
+        for pr in d.probes.iter().filter(|_| self.show_3d_probes) {
             let (r, z) = (pr.pos[0], pr.pos[1]);
             let p3 = map_plane(r, z, 1.0);
             out.dots.push((p3, probe_dot, 7.0));
@@ -1488,11 +1593,7 @@ impl MagOverlay3d {
             let mut cols: Vec<Color32> = Vec::with_capacity(verts.capacity());
             let mut nrms: Vec<[f64; 3]> = Vec::with_capacity(verts.capacity());
 
-            let cut_col = if dark {
-                Color32::from_rgba_unmultiplied(235, 240, 250, 210)
-            } else {
-                Color32::from_rgba_unmultiplied(30, 35, 45, 210)
-            };
+            let cut_col = with_alpha(theme::ink_primary(dark), 210);
 
             for edge in &g.non_air_edges {
                 let p0 = d.nodes[edge.n0 as usize];
@@ -1849,7 +1950,7 @@ fn emit_anchored_device(
     };
     let flux_alpha = if ex > 0.02 || q_val.abs() > qty.tol() { (130.0 + 110.0 * ex.max(q_t)) as u8 } else { 85 };
     let flux_rgb = if qty.signed() {
-        let rgb = wbm::render::Colormap::Diverging.eval(0.08 + 0.84 * q_t as f64);
+        let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Coolwarm, 0.08 + 0.84 * q_t as f64);
         Color32::from_rgb(rgb[0], rgb[1], rgb[2])
     } else {
         cm(q_t)
@@ -1910,7 +2011,7 @@ fn emit_anchored_device(
         let f_norm = if max_f > 1e-9 { (fr.force_n.abs() / max_f).clamp(0.15, 1.0) } else { 0.5 };
         let arrow_len = coil_len * (0.45 + 0.75 * f_norm);
         let f_vec = scale(w, fr.force_n.signum() * arrow_len);
-        let f_col = if dark { Color32::from_rgb(255, 96, 58) } else { Color32::from_rgb(220, 48, 24) };
+        let f_col = theme::error(dark);
         out.arrows.push((plunger, f_vec, f_col, false));
         expand_bounds(&mut out.bounds, plunger);
         expand_bounds(&mut out.bounds, add(plunger, f_vec));
@@ -2809,6 +2910,7 @@ fn emit_2d_vectors_planar(
     mdir: [f32; 2],
     (dlo, dhi): ([f32; 2], [f32; 2]),
     use_h: bool,
+    density: usize,
     hide_air: bool,
     phase: Option<(f32, f32)>,
     dark: bool,
@@ -2822,8 +2924,8 @@ fn emit_2d_vectors_planar(
 
     let w = (dhi[0] - dlo[0]).max(1e-6);
     let h = (dhi[1] - dlo[1]).max(1e-6);
-    let nx = 14usize;
-    let ny = ((14.0 * (h / w)).round() as usize).clamp(6, 20);
+    let nx = density.clamp(6, 40);
+    let ny = ((nx as f32 * (h / w)).round() as usize).clamp(6, 60);
     let cell = (w / nx as f32).min(h / ny as f32);
     let has_motion = fr.rotor_angle.abs() > 1e-12 || fr.translation.abs() > 1e-12;
 
@@ -2868,11 +2970,7 @@ fn emit_2d_vectors_planar(
     if v_max < 1e-18 {
         return;
     }
-    let col = if dark {
-        Color32::from_rgba_unmultiplied(248, 250, 255, 225)
-    } else {
-        Color32::from_rgba_unmultiplied(18, 22, 32, 225)
-    };
+    let col = with_alpha(theme::ink_primary(dark), 225);
     for entry in best.into_iter().flatten() {
         let (_, _, c, vec) = entry;
         let vm = vec[0].hypot(vec[1]);
@@ -2903,6 +3001,7 @@ fn emit_2d_vectors_axi(
     fr: &MagFrame,
     (dlo, dhi): ([f32; 2], [f32; 2]),
     use_h: bool,
+    density: usize,
     hide_air: bool,
     phase: Option<(f32, f32)>,
     dark: bool,
@@ -2916,8 +3015,8 @@ fn emit_2d_vectors_axi(
 
     let w = (dhi[0] - dlo[0]).max(1e-6);
     let h = (dhi[1] - dlo[1]).max(1e-6);
-    let nr = 10usize;
-    let nz = ((10.0 * (h / w)).round() as usize).clamp(6, 18);
+    let nr = (density * 5 / 7).clamp(5, 30);
+    let nz = ((nr as f32 * (h / w)).round() as usize).clamp(6, 45);
     let cell = (w / nr as f32).min(h / nz as f32);
 
     let mut best: Vec<Option<(f32, [f32; 2], [f32; 2])>> = vec![None; nr * nz];
@@ -2957,11 +3056,7 @@ fn emit_2d_vectors_axi(
     if v_max < 1e-18 {
         return;
     }
-    let col = if dark {
-        Color32::from_rgba_unmultiplied(248, 250, 255, 220)
-    } else {
-        Color32::from_rgba_unmultiplied(18, 22, 32, 220)
-    };
+    let col = with_alpha(theme::ink_primary(dark), 220);
     for (_, c, vec) in best.into_iter().flatten() {
         let vm = vec[0].hypot(vec[1]);
         if !vm.is_finite() || vm < 1e-3 * v_max {
@@ -3061,13 +3156,7 @@ fn region_edge_color(kind: MagRegionKind, dark: bool) -> Color32 {
                 Color32::from_rgb(126, 114, 68)
             }
         }
-        MagRegionKind::Air => {
-            if dark {
-                Color32::from_gray(150)
-            } else {
-                Color32::from_gray(90)
-            }
-        }
+        MagRegionKind::Air => theme::ink_muted(dark),
     }
 }
 
@@ -3091,6 +3180,19 @@ fn region_tint(
         MagRegionKind::Air => Color32::from_rgb(150, 160, 175),
     };
     mix_rgb(base, field_col, field_weight, 255)
+}
+
+/// Position of `val` on the colour bar `[lo, hi]`, linear or logarithmic (floor at 1e-4 of the maximum).
+#[inline]
+fn scale_t(val: f32, lo: f32, hi: f32, log: bool) -> f32 {
+    if log && hi > 0.0 {
+        let floor = (hi * 1e-4).max(lo.max(1e-12));
+        let l0 = floor.log10();
+        let l1 = hi.max(floor * 1.01).log10();
+        ((val.max(floor).log10() - l0) / (l1 - l0).max(1e-12)).clamp(0.0, 1.0)
+    } else {
+        ((val - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0)
+    }
 }
 
 #[inline]

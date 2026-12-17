@@ -5,8 +5,8 @@
 #![recursion_limit = "256"]
 
 pub use omp_core::{
-    VERSION, acoustics1d, am, apps, assemble, assimilate, attest, audio, audit, bearing, biomed, cfd, chem, chrono,
-    circuit, colormap, comp, control, control_blocks, cosim, daq, delphi_dc, demo_registry, docs, drivetrain,
+    VERSION, acoustics1d, aero, am, apps, assemble, assimilate, attest, audio, audit, bearing, biomed, cfd, chem, chrono,
+    circuit, colormap, comp, control, control_blocks, cosim, cosim_energy, daq, delphi_dc, demo_registry, docs, drivetrain,
     electrochem, export, expr, fe, fluids, fmu_export, fmu_import, gas, gears, geom, geom2d, gltf_export, hash, hdf5,
     html3d, hyd, hydro, hydroelastic, impact, layout_flow, library, life, mag, materials, mechviz, mhd, migrate, model,
     mpm, opt, optics, pcb, pcm, pkg, plc, post, post3d, preflight, psychoacoustics, psychro, radiation, realtime,

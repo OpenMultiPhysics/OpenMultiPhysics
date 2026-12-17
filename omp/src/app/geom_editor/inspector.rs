@@ -23,6 +23,7 @@ use std::sync::Arc;
 // Inspector panel (Step 1: Setup, Step 2: Meshing & Node Overrides)
 // ============================================================================
 
+#[allow(dead_code)]
 pub(super) fn inspector_panel(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -131,6 +132,262 @@ pub(super) fn migrate_collapse_id(ctx: &egui::Context, old_id: egui::Id, new_id:
     new_cs.store(ctx);
 }
 
+/// Right-docked CAD Inspector contents for editing features of an OMP parametric / imported
+/// `GeometryAsset` (1D, 2D, or 3D) directly inside the unified CAD workspace.
+pub(crate) fn cad_feature_inspector_contents(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    ex: &ExprCtx,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+) -> (bool, Vec<PendingRename>, Vec<InspectorAction>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let mut actions = Vec::new();
+    let asset_id = asset.id;
+    let asset_dim = asset.dim;
+
+    step1_eval_summary(ui, asset, st, eval_res);
+
+    if asset_dim == GeomDim::D2 {
+        egui::CollapsingHeader::new(RichText::new("Sketch plane (3D placement)").strong().small())
+            .id_salt(("geom_plane_cad", asset_id))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("origin [m]").small());
+                    for val in &mut asset.plane.origin {
+                        num_edit(ui, val);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("rot [deg]").small());
+                    for val in &mut asset.plane.rot {
+                        num_edit(ui, val);
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    let reg_names: Vec<String> = asset.regions.iter().map(|r| r.name.clone()).collect();
+    let feat_choices: Vec<(u32, String)> = asset
+        .features
+        .iter()
+        .map(|f| {
+            let lbl = if f.name.trim().is_empty() { geom_op_name(&f.shape).to_string() } else { f.name.clone() };
+            (f.id, lbl)
+        })
+        .collect();
+    let n_feats = asset.features.len();
+    let mut mv: Option<(usize, isize)> = None;
+    let mut del: Option<usize> = None;
+    let mut dup: Option<usize> = None;
+
+    if let Some(i) = st.selected_feature.filter(|&i| i < n_feats) {
+        let feat = &mut asset.features[i];
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut feat.enabled, "Enabled").changed() {
+                discrete = true;
+            }
+            ui.label(RichText::new(geom_op_name(&feat.shape)).small().weak());
+            if i > 0 && icons::tool_button(ui, ic::ARROW_UP, 13.0, "Move feature up").clicked() {
+                mv = Some((i, -1));
+            }
+            if i + 1 < n_feats && icons::tool_button(ui, ic::CHEVRON_DOWN, 13.0, "Move feature down").clicked() {
+                mv = Some((i, 1));
+            }
+            if icons::tool_button(ui, ic::COPY, 13.0, "Duplicate feature").clicked() {
+                dup = Some(i);
+            }
+            if icons::tool_button(ui, ic::TRASH, 13.0, "Delete feature").clicked() {
+                del = Some(i);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            if let Some(new) = buffered_rename_edit(ui, ("cad_feat_rename", asset_id, feat.id), &feat.name, 160.0) {
+                renames.push(PendingRename::Feature { old: feat.name.clone(), new });
+                discrete = true;
+            }
+        });
+        if !is_modifier(&feat.shape) && asset_dim != GeomDim::D1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Op");
+                egui::ComboBox::from_id_salt(("cad_feat_op", feat.id))
+                    .selected_text(feat.op.name())
+                    .width(105.0)
+                    .show_ui(ui, |ui| {
+                        for op in [
+                            BoolOpOrMod::Union,
+                            BoolOpOrMod::Subtract,
+                            BoolOpOrMod::Intersect,
+                            BoolOpOrMod::Partition,
+                        ] {
+                            if ui.selectable_value(&mut feat.op, op, op.name()).changed() {
+                                discrete = true;
+                            }
+                        }
+                    });
+                if !reg_names.is_empty() {
+                    ui.label("Region");
+                    let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
+                    egui::ComboBox::from_id_salt(("cad_feat_reg", feat.id))
+                        .selected_text(cur_r)
+                        .width(95.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
+                                feat.region = None;
+                                discrete = true;
+                            }
+                            for rn in &reg_names {
+                                if ui.selectable_label(feat.region.as_deref() == Some(rn.as_str()), rn).clicked() {
+                                    feat.region = Some(rn.clone());
+                                    discrete = true;
+                                }
+                            }
+                        });
+                }
+            });
+        } else if !reg_names.is_empty() && !is_modifier(&feat.shape) {
+            ui.horizontal(|ui| {
+                ui.label("Region");
+                let cur_r = feat.region.clone().unwrap_or_else(|| "(default)".into());
+                egui::ComboBox::from_id_salt(("cad_feat_reg1", feat.id)).selected_text(cur_r).show_ui(ui, |ui| {
+                    if ui.selectable_label(feat.region.is_none(), "(default)").clicked() {
+                        feat.region = None;
+                        discrete = true;
+                    }
+                    for rn in &reg_names {
+                        if ui.selectable_label(feat.region.as_deref() == Some(rn.as_str()), rn).clicked() {
+                            feat.region = Some(rn.clone());
+                            discrete = true;
+                        }
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        let fid = feat.id;
+        let (dc, acts) = geom_op_editor(ui, &mut feat.shape, fid, all_assets, asset_id, &feat_choices, st, ex);
+        discrete |= dc;
+        actions.extend(acts);
+    } else if asset.features.is_empty() {
+        ui.label(RichText::new("No features yet. Add a primitive or profile below.").small().weak());
+    } else {
+        ui.label(RichText::new("Select a feature in the model tree to edit its parameters.").small().weak());
+    }
+
+    ui.separator();
+    ui.menu_button("+ Add feature", |ui| {
+        for (label, shape, op) in feature_templates(asset_dim) {
+            if ui.button(label).clicked() {
+                let nid = asset.alloc_feature_id();
+                let name = format!("{label}{nid}");
+                asset.features.push(GeomFeature { id: nid, name, enabled: true, op, region: None, shape });
+                st.selected_feature = Some(asset.features.len() - 1);
+                discrete = true;
+                ui.close();
+            }
+        }
+    });
+
+    if let Some((i, d)) = mv {
+        let j = (i as isize + d) as usize;
+        asset.features.swap(i, j);
+        st.selected_feature = Some(j);
+        discrete = true;
+    }
+    if let Some(i) = dup {
+        let mut copy = asset.features[i].clone();
+        let nid = asset.alloc_feature_id();
+        copy.id = nid;
+        copy.name = format!("{} copy", copy.name);
+        asset.features.insert(i + 1, copy);
+        st.selected_feature = Some(i + 1);
+        discrete = true;
+    }
+    if let Some(i) = del {
+        let removed_id = asset.features[i].id;
+        asset.features.remove(i);
+        if st.pick_mode == GeomPickMode::PickFeatureEdges(removed_id) {
+            st.pick_mode = GeomPickMode::None;
+        }
+        st.selected_feature = (!asset.features.is_empty()).then(|| i.min(asset.features.len() - 1));
+        discrete = true;
+    }
+
+    (discrete, renames, actions)
+}
+
+/// Right-docked Mesh & Interfaces Inspector contents (focused strictly on Regions, Interfaces,
+/// Meshing, Quality Diagnostics, and Node Overrides — feature editing lives in CAD).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mesh_interfaces_inspector_contents(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    needs_mesh: bool,
+    consumer_names: &[String],
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> (bool, Vec<PendingRename>) {
+    let mut discrete = false;
+    let mut renames = Vec::new();
+    let dark = ui.visuals().dark_mode;
+
+    // Clean segmented switcher: Interfaces & Regions vs Meshing
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(st.step == GeomStep::Setup, RichText::new("Interfaces & regions").strong())
+            .clicked()
+        {
+            st.step = GeomStep::Setup;
+            st.node_edit = false;
+            st.last_brush_pt = None;
+        }
+        let mesh_lbl = if needs_mesh { "Meshing (required)" } else { "Meshing" };
+        if ui.selectable_label(st.step == GeomStep::Meshing, RichText::new(mesh_lbl).strong()).clicked() {
+            st.step = GeomStep::Meshing;
+            st.pick_mode = GeomPickMode::None;
+        }
+    });
+    ui.separator();
+
+    match st.step {
+        GeomStep::Setup => {
+            step1_eval_summary(ui, asset, st, eval_res);
+            let (dc_r, rens_r) = step1_regions_section(ui, asset);
+            discrete |= dc_r;
+            renames.extend(rens_r);
+            let (dc_i, rens_i) = step1_interfaces_section(ui, asset, st, consumer_names);
+            discrete |= dc_i;
+            renames.extend(rens_i);
+        }
+        GeomStep::Meshing => {
+            discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
+        }
+    }
+
+    if !st.status.is_empty() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&st.status).small().color(theme::info(dark)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::tool_button(ui, ic::CLOSE, 11.0, "Dismiss message").clicked() {
+                    st.clear_status();
+                }
+            });
+        });
+    }
+
+    (discrete, renames)
+}
+
+#[allow(dead_code)]
 pub(super) fn step1_setup(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -567,10 +824,10 @@ pub(super) fn step1_interfaces_section(
         .default_open(true)
         .show(ui, |ui| {
             let usage_note = if consumer_names.is_empty() {
-                "Not bound to a component yet — use '+ Bind to component…' on the left rail to expose these interfaces as connection ports.".to_string()
+                "Not bound to a component yet — bind this geometry to a component to expose these interfaces on the model map.".to_string()
             } else {
                 format!(
-                    "Exposed as connection ports on: {}.",
+                    "Exposed as interfaces on: {}.",
                     consumer_names.join(", ")
                 )
             };
@@ -1342,6 +1599,9 @@ pub(super) fn step2_meshing(
                         theme::error(dark),
                         format!("{} inverted or degenerate element(s)", rep.n_inverted),
                     );
+                }
+                if rep.n_inverted + rep.n_skewed > 0 {
+                    ui.checkbox(&mut st.show_bad_elements, "Highlight bad elements in viewport");
                 }
                 egui::CollapsingHeader::new(RichText::new("Quality histograms").small()).default_open(false).show(
                     ui,

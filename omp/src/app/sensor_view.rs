@@ -17,10 +17,11 @@
 use super::icons;
 use super::theme;
 use super::view3d;
-use super::viewkit::{self, ColorScaleCfg, PlaybackState, Severity, UnitSel, fmt_time, fmt_unit, fmt2};
+use super::viewkit::{self, ColorScaleCfg, Hover, PlaybackState, Severity, Trace, UnitSel, fmt_time, fmt_unit, fmt2};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
+use egui_plot::LineStyle;
 use omp::run::CaseResult;
 use omp::sensors::{CameraDepthFrame, CameraRgbaFrame, LidarPointCloud, SensorRawCapture, SensorRawData};
 use wbm::render::Colormap;
@@ -200,6 +201,8 @@ pub struct SensorView {
     /// Camera RGBA/Depth interactive zoom (`1.0` = fit) and pan offset [px].
     img_zoom: f32,
     img_pan: Vec2,
+    /// When both Camera RGBA and Camera Depth captures exist, prefer Depth inside the Camera card.
+    cam_prefer_depth: bool,
     /// Show the nearest-in-time LiDAR point cloud inside the 3D Animation viewer.
     pub show_lidar_in_3d: bool,
     /// Show a Picture-in-Picture camera preview inside the 3D Animation viewer.
@@ -251,6 +254,7 @@ impl Default for SensorView {
             pan: Vec2::ZERO,
             img_zoom: 1.0,
             img_pan: Vec2::ZERO,
+            cam_prefer_depth: false,
             show_lidar_in_3d: true,
             show_camera_pip: true,
             pip_corner: PipCorner::BottomRight,
@@ -313,7 +317,7 @@ impl SensorView {
 
     /// Left-sidebar sensor selector rendered inside `ResultsView::tree` when `RTab::Sensors` is open.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        ui.label(RichText::new("Raw Sensors").strong());
+        viewkit::section_header(ui, "Raw sensors", None);
         if r.sensor_raw.is_empty() {
             ui.label(
                 RichText::new("No raw sensor buffers stored. Enable 'Store raw frames' / 'Store raw point clouds' on a camera or LiDAR.")
@@ -340,6 +344,11 @@ impl SensorView {
                     self.playing = false;
                     self.status_msg = None;
                     self.reset_img_cam();
+                    match &cap.data {
+                        SensorRawData::CameraDepth(_) => self.cam_prefer_depth = true,
+                        SensorRawData::CameraRgba(_) => self.cam_prefer_depth = false,
+                        SensorRawData::Lidar(_) => {}
+                    }
                 }
                 ui.label(RichText::new(badge).small().color(badge_col));
                 ui.label(RichText::new(format!("({} {unit})", cap.len())).small().weak());
@@ -362,7 +371,7 @@ impl SensorView {
         );
     }
 
-    /// Renders the dedicated Sensors tab for `results[case_idx]`.
+    /// Renders the dedicated Sensors dashboard for `results[case_idx]`.
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case_idx: usize) {
         let Some(r) = results.get(case_idx) else {
             viewkit::empty_state(
@@ -411,32 +420,270 @@ impl SensorView {
             self.frame_idx = near;
         }
         self.frame_idx = self.frame_idx.min(n_frames - 1);
+
+        // Pinned 42 px bottom transport bar (MUST be called BEFORE the central scrollable body)
+        let (t_cur, t_total) = capture_time_bounds(cap, self.frame_idx);
+        self.bottom_transport(ui, n_frames, t_cur, t_total);
+
+        let fi_primary = self.frame_idx.min(n_frames - 1);
+        let (t_now, _) = capture_time_bounds(cap, fi_primary);
         let raw_ptr = r.sensor_raw.as_ptr() as usize;
 
-        // Compact header strip showing active sensor badge (sensor list stays in sidebar — no duplication)
-        let (badge, badge_col) = capture_badge(&cap.data, dark);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&cap.comp).strong());
-            ui.label(RichText::new(format!("[{badge}]")).small().color(badge_col));
-            if self.sync_to_anim && self.last_anim_time.is_some() {
-                ui.label(RichText::new("· synced to animation").small().weak());
-            }
-        });
+        // Resolve active LiDAR, Camera RGBA, Camera Depth captures & telemetry traces
+        let lidar_idx: Option<usize> = if matches!(cap.data, SensorRawData::Lidar(_)) {
+            Some(sensor_idx)
+        } else {
+            order.iter().copied().find(|&i| {
+                matches!(&r.sensor_raw[i].data, SensorRawData::Lidar(s) if !s.is_empty())
+            })
+        };
+        let cam_rgba_idx: Option<usize> = if matches!(cap.data, SensorRawData::CameraRgba(_)) {
+            Some(sensor_idx)
+        } else {
+            order.iter().copied().find(|&i| {
+                matches!(&r.sensor_raw[i].data, SensorRawData::CameraRgba(v) if !v.is_empty())
+            })
+        };
+        let cam_depth_idx: Option<usize> = if matches!(cap.data, SensorRawData::CameraDepth(_)) {
+            Some(sensor_idx)
+        } else {
+            order.iter().copied().find(|&i| {
+                matches!(&r.sensor_raw[i].data, SensorRawData::CameraDepth(v) if !v.is_empty())
+            })
+        };
+        let has_both_cam = cam_rgba_idx.is_some() && cam_depth_idx.is_some();
+        let active_cam_idx: Option<usize> = if self.cam_prefer_depth {
+            cam_depth_idx.or(cam_rgba_idx)
+        } else {
+            cam_rgba_idx.or(cam_depth_idx)
+        };
+        let telemetry = collect_sensor_traces(r, dark);
+        let has_telemetry = !telemetry.traces.is_empty();
 
-        match &cap.data {
-            SensorRawData::CameraRgba(frames) => {
-                self.show_camera_rgba(ui, case_idx, sensor_idx, raw_ptr, &cap.comp, frames);
-            }
-            SensorRawData::CameraDepth(frames) => {
-                self.show_camera_depth(ui, case_idx, sensor_idx, raw_ptr, &cap.comp, frames);
-            }
-            SensorRawData::Lidar(scans) => {
-                self.show_lidar(ui, case_idx, sensor_idx, raw_ptr, &cap.comp, scans);
-            }
-        }
+        let page_h = ui.available_height();
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("sensor_dash_scroll").show(ui, |ui| {
+                    self.draw_status_banner(ui);
+
+                    let avail_w = ui.available_width().max(260.0);
+                    let gap = 10.0;
+                    let has_right_col =
+                        (lidar_idx.is_some() && (active_cam_idx.is_some() || has_telemetry))
+                        || (lidar_idx.is_none() && active_cam_idx.is_some() && has_telemetry);
+                    let wide = avail_w >= 780.0 && has_right_col;
+                    let left_w = if wide { ((avail_w - gap) * 0.58).max(380.0) } else { avail_w };
+                    let right_w = if wide { (avail_w - left_w - gap).max(280.0) } else { avail_w };
+                    let tall_h = (page_h - 48.0).clamp(400.0, 680.0);
+
+                    let paint_lidar_card = |this: &mut Self, ui: &mut egui::Ui, w: f32, h: f32, lidx: usize| {
+                        let lcap = &r.sensor_raw[lidx];
+                        let SensorRawData::Lidar(scans) = &lcap.data else { return };
+                        let lfi = if lidx == sensor_idx {
+                            fi_primary.min(scans.len() - 1)
+                        } else {
+                            nearest_lidar_scan(scans, t_now).unwrap_or(0)
+                        };
+                        let scan = &scans[lfi];
+                        let sync_tag = if this.sync_to_anim && this.last_anim_time.is_some() {
+                            " · synced"
+                        } else {
+                            ""
+                        };
+                        let sub = format!(
+                            "{} points · {} · t = {}{sync_tag}",
+                            scan.points.len(),
+                            this.lidar_color.label(),
+                            fmt_time(scan.t)
+                        );
+                        let title = format!("LiDAR · {}", lcap.comp);
+                        let mut next_color = this.lidar_color;
+                        ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
+                            viewkit::viz_card(
+                                ui,
+                                &title,
+                                Some(&sub),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.selectable_value(&mut next_color, LidarColorMode::Range, "Range");
+                                    ui.selectable_value(&mut next_color, LidarColorMode::Intensity, "Intensity");
+                                    ui.selectable_value(&mut next_color, LidarColorMode::HeightZ, "Height");
+                                },
+                                |ui| {
+                                    let canvas_h = (h - 92.0).max(240.0);
+                                    this.show_lidar(ui, case_idx, lidx, raw_ptr, &lcap.comp, scans, lfi, canvas_h);
+                                },
+                            );
+                        });
+                        this.lidar_color = next_color;
+                    };
+
+                    let paint_camera_card = |this: &mut Self, ui: &mut egui::Ui, w: f32, h: f32, cidx: usize| {
+                        let ccap = &r.sensor_raw[cidx];
+                        let (sub, cfi) = match &ccap.data {
+                            SensorRawData::CameraRgba(frames) => {
+                                let fi = if cidx == sensor_idx {
+                                    fi_primary.min(frames.len() - 1)
+                                } else {
+                                    nearest_rgba_frame(frames, t_now).unwrap_or(0)
+                                };
+                                let fr = &frames[fi];
+                                (format!("{} × {} · t = {}", fr.width, fr.height, fmt_time(fr.t)), fi)
+                            }
+                            SensorRawData::CameraDepth(frames) => {
+                                let fi = if cidx == sensor_idx {
+                                    fi_primary.min(frames.len() - 1)
+                                } else {
+                                    nearest_depth_frame(frames, t_now).unwrap_or(0)
+                                };
+                                let fr = &frames[fi];
+                                (format!("{} × {} depth · t = {}", fr.width, fr.height, fmt_time(fr.t)), fi)
+                            }
+                            SensorRawData::Lidar(_) => return,
+                        };
+                        let title = format!("Camera · {}", ccap.comp);
+                        let mut next_pref_depth = this.cam_prefer_depth;
+                        ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
+                            viewkit::viz_card(
+                                ui,
+                                &title,
+                                Some(&sub),
+                                |ui| {
+                                    if has_both_cam {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if ui.selectable_label(next_pref_depth, "Depth").clicked() {
+                                            next_pref_depth = true;
+                                        }
+                                        if ui.selectable_label(!next_pref_depth, "Image").clicked() {
+                                            next_pref_depth = false;
+                                        }
+                                    } else {
+                                        let (badge, badge_col) = capture_badge(&ccap.data, dark);
+                                        ui.label(RichText::new(badge).small().color(badge_col));
+                                    }
+                                },
+                                |ui| {
+                                    let canvas_h = (h - 82.0).max(180.0);
+                                    match &ccap.data {
+                                        SensorRawData::CameraRgba(frames) => {
+                                            this.show_camera_rgba(
+                                                ui, case_idx, cidx, raw_ptr, &ccap.comp, frames, cfi, canvas_h,
+                                            );
+                                        }
+                                        SensorRawData::CameraDepth(frames) => {
+                                            this.show_camera_depth(
+                                                ui, case_idx, cidx, raw_ptr, &ccap.comp, frames, cfi, canvas_h,
+                                            );
+                                        }
+                                        SensorRawData::Lidar(_) => {}
+                                    }
+                                },
+                            );
+                        });
+                        this.cam_prefer_depth = next_pref_depth;
+                    };
+
+                    let paint_telemetry_card = |ui: &mut egui::Ui, w: f32, h: f32| {
+                        let ctx = ui.ctx().clone();
+                        let xs = UnitSel::get(&ctx, "s");
+                        let ys = UnitSel::get(&ctx, &telemetry.unit);
+                        let plot_h = (h - 46.0).max(140.0);
+                        ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
+                            viewkit::chart_card(ui, telemetry.title, Some(&ys.shown), |_| {}, |ui| {
+                                let pw = ui.available_width().max(160.0);
+                                let resp = viewkit::with_legend(
+                                    ui,
+                                    viewkit::plot(("sensor_telemetry", telemetry.title, &xs.shown, &ys.shown))
+                                        .width(pw)
+                                        .height(plot_h),
+                                )
+                                .show(ui, |pu| {
+                                    let mut hv = Hover::begin(pu, None);
+                                    for tr in &telemetry.traces {
+                                        let col = theme::adapt_for_theme(tr.color, dark);
+                                        hv.line(
+                                            pu,
+                                            tr.label.clone(),
+                                            col,
+                                            1.8,
+                                            LineStyle::Solid,
+                                            &ys.shown,
+                                            ys.xy(&xs, tr.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))),
+                                        );
+                                    }
+                                    hv
+                                });
+                                viewkit::now_line(ui, &resp.transform, xs.v(t_now), theme::cursor_now(dark));
+                                resp.inner.paint(ui, &resp.transform, "time", &xs.shown);
+                                viewkit::axis_chips(
+                                    ui,
+                                    &resp.response,
+                                    &resp.transform,
+                                    Some(("time", "s")),
+                                    Some(("", telemetry.unit.as_str())),
+                                );
+                            });
+                        });
+                    };
+
+                    if let Some(lidx) = lidar_idx {
+                        if wide {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                paint_lidar_card(self, ui, left_w, tall_h, lidx);
+                                ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
+                                    ui.vertical(|ui| {
+                                        if let Some(cidx) = active_cam_idx {
+                                            let cam_h = if has_telemetry {
+                                                ((tall_h - gap) * 0.54).max(220.0)
+                                            } else {
+                                                tall_h
+                                            };
+                                            paint_camera_card(self, ui, right_w, cam_h, cidx);
+                                            if has_telemetry {
+                                                ui.add_space(gap);
+                                                let tel_h = (tall_h - cam_h - gap).max(180.0);
+                                                paint_telemetry_card(ui, right_w, tel_h);
+                                            }
+                                        } else if has_telemetry {
+                                            paint_telemetry_card(ui, right_w, tall_h);
+                                        }
+                                    });
+                                });
+                            });
+                        } else {
+                            paint_lidar_card(self, ui, avail_w, tall_h.min(460.0), lidx);
+                            if let Some(cidx) = active_cam_idx {
+                                ui.add_space(gap);
+                                paint_camera_card(self, ui, avail_w, 320.0, cidx);
+                            }
+                            if has_telemetry {
+                                ui.add_space(gap);
+                                paint_telemetry_card(ui, avail_w, 240.0);
+                            }
+                        }
+                    } else if let Some(cidx) = active_cam_idx {
+                        if wide && has_telemetry {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                paint_camera_card(self, ui, left_w, tall_h, cidx);
+                                paint_telemetry_card(ui, right_w, tall_h);
+                            });
+                        } else {
+                            paint_camera_card(self, ui, avail_w, tall_h.min(480.0), cidx);
+                            if has_telemetry {
+                                ui.add_space(gap);
+                                paint_telemetry_card(ui, avail_w, 240.0);
+                            }
+                        }
+                    }
+                });
+            });
     }
 
-    fn frame_scrubber(&mut self, ui: &mut egui::Ui, n_frames: usize, t: f64, t_total: Option<f64>) {
+    fn bottom_transport(&mut self, ui: &mut egui::Ui, n_frames: usize, t: f64, t_total: Option<f64>) {
         // Advance playback timer while playing
         if self.playing && n_frames > 1 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
@@ -466,7 +713,7 @@ impl SensorView {
             time_s: Some(t),
             total_s: t_total,
         };
-        if viewkit::playback_bar(ui, &mut st) {
+        if viewkit::bottom_transport_bar(ui, "sensor_transport", &mut st) {
             self.sync_to_anim = false;
         }
     }
@@ -521,6 +768,7 @@ impl SensorView {
         Rect::from_center_size(base_rect.center() + self.img_pan, base_rect.size() * self.img_zoom)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_camera_rgba(
         &mut self,
         ui: &mut egui::Ui,
@@ -529,13 +777,13 @@ impl SensorView {
         raw_ptr: usize,
         comp: &str,
         frames: &[CameraRgbaFrame],
+        fi: usize,
+        canvas_h: f32,
     ) {
-        let fi = self.frame_idx.min(frames.len() - 1);
+        let fi = fi.min(frames.len() - 1);
         let frame = &frames[fi];
         let w = frame.width as usize;
         let h = frame.height as usize;
-
-        self.frame_scrubber(ui, frames.len(), frame.t, frames.last().map(|f| f.t));
 
         let stats_key = (case_idx, sensor_idx, fi, raw_ptr);
         let stats = match self.rgba_stats {
@@ -583,7 +831,6 @@ impl SensorView {
                 self.save_rgba_png(comp, fi, frame.width, frame.height, &frame.rgba);
             }
         });
-        self.draw_status_banner(ui);
 
         if !valid_buf {
             viewkit::empty_state(
@@ -600,7 +847,7 @@ impl SensorView {
 
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = viewkit::theme(dark);
-        let avail = ui.available_size().max(Vec2::new(160.0, 140.0));
+        let avail = Vec2::new(ui.available_width().max(160.0), canvas_h.max(140.0));
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
@@ -644,6 +891,7 @@ impl SensorView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_camera_depth(
         &mut self,
         ui: &mut egui::Ui,
@@ -652,13 +900,13 @@ impl SensorView {
         raw_ptr: usize,
         comp: &str,
         frames: &[CameraDepthFrame],
+        fi: usize,
+        canvas_h: f32,
     ) {
-        let fi = self.frame_idx.min(frames.len() - 1);
+        let fi = fi.min(frames.len() - 1);
         let frame = &frames[fi];
         let w = frame.width as usize;
         let h = frame.height as usize;
-
-        self.frame_scrubber(ui, frames.len(), frame.t, frames.last().map(|f| f.t));
 
         let stats_key = (case_idx, sensor_idx, fi, raw_ptr);
         let stats = match self.depth_stats {
@@ -713,7 +961,7 @@ impl SensorView {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(220.0);
-                    ui.label(RichText::new("Depth Display").strong());
+                    ui.label(theme::semibold("Depth display"));
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Colormap:");
@@ -774,7 +1022,6 @@ impl SensorView {
                 self.save_rgba_png(comp, fi, frame.width, frame.height, &rgba);
             }
         });
-        self.draw_status_banner(ui);
 
         if !valid_buf {
             viewkit::empty_state(
@@ -791,7 +1038,7 @@ impl SensorView {
 
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = viewkit::theme(dark);
-        let avail = ui.available_size().max(Vec2::new(180.0, 140.0));
+        let avail = Vec2::new(ui.available_width().max(180.0), canvas_h.max(140.0));
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
@@ -858,6 +1105,7 @@ impl SensorView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_lidar(
         &mut self,
         ui: &mut egui::Ui,
@@ -866,11 +1114,11 @@ impl SensorView {
         raw_ptr: usize,
         comp: &str,
         scans: &[LidarPointCloud],
+        fi: usize,
+        canvas_h: f32,
     ) {
-        let fi = self.frame_idx.min(scans.len() - 1);
+        let fi = fi.min(scans.len() - 1);
         let scan = &scans[fi];
-
-        self.frame_scrubber(ui, scans.len(), scan.t, scans.last().map(|s| s.t));
 
         let stats_key = (case_idx, sensor_idx, fi, raw_ptr);
         let stats = match self.lidar_stats {
@@ -901,7 +1149,7 @@ impl SensorView {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(225.0);
-                    ui.label(RichText::new("LiDAR Display").strong());
+                    ui.label(theme::semibold("LiDAR display"));
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Color:");
@@ -939,7 +1187,6 @@ impl SensorView {
                 self.save_lidar_ply(comp, fi, scan);
             }
         });
-        self.draw_status_banner(ui);
 
         ui.horizontal_wrapped(|ui| {
             if stats.count > 0 {
@@ -963,15 +1210,15 @@ impl SensorView {
         });
 
         let dark = ui.visuals().dark_mode;
-        let weak = ui.visuals().weak_text_color();
-        let (bg, tc, wall) = viewkit::theme(dark);
-        let avail = ui.available_size().max(Vec2::new(200.0, 180.0));
+        let weak = theme::ink_muted(dark);
+        let (_bg, tc, wall) = viewkit::theme(dark);
+        let avail = Vec2::new(ui.available_width().max(200.0), canvas_h.max(180.0));
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
+        viewkit::paint_viewport_backdrop(&painter, rect, dark);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(theme::R_SM),
+            CornerRadius::same(theme::r_sm()),
             Stroke::new(1.0, wall.gamma_multiply(0.45)),
             StrokeKind::Inside,
         );
@@ -1929,16 +2176,8 @@ fn nice_grid_step(radius: f32) -> f32 {
 fn draw_lidar_grid(painter: &egui::Painter, proj: &LidarProj, center: [f32; 3], radius: f32, dark: bool) {
     let step = nice_grid_step(radius);
     let half = 6_i32;
-    let grid_col = if dark {
-        Color32::from_rgba_unmultiplied(150, 160, 178, 34)
-    } else {
-        Color32::from_rgba_unmultiplied(80, 92, 110, 38)
-    };
-    let axis_col = if dark {
-        Color32::from_rgba_unmultiplied(180, 192, 210, 75)
-    } else {
-        Color32::from_rgba_unmultiplied(70, 82, 100, 80)
-    };
+    let grid_col = theme::vp_grid_minor(dark);
+    let axis_col = theme::vp_grid_major(dark);
 
     let cx = (center[0] / step).round() * step;
     let cy = (center[1] / step).round() * step;
@@ -1993,5 +2232,105 @@ fn draw_axes_triad(painter: &egui::Painter, origin: Pos2, proj: &LidarProj, dark
         painter.line_segment([origin, tip], Stroke::new(1.8, col));
         painter.text(tip + v.normalized() * 8.0, Align2::CENTER_CENTER, label, FontId::monospace(theme::FONT_MIN), col);
     }
-    painter.circle_filled(origin, 2.0, if dark { Color32::from_gray(200) } else { Color32::from_gray(70) });
+    painter.circle_filled(origin, 2.0, theme::ink_primary(dark));
+}
+
+fn capture_time_bounds(cap: &SensorRawCapture, fi: usize) -> (f64, Option<f64>) {
+    match &cap.data {
+        SensorRawData::CameraRgba(v) => {
+            let t = v.get(fi.min(v.len().saturating_sub(1))).map_or(0.0, |f| f.t);
+            (t, v.last().map(|f| f.t))
+        }
+        SensorRawData::CameraDepth(v) => {
+            let t = v.get(fi.min(v.len().saturating_sub(1))).map_or(0.0, |f| f.t);
+            (t, v.last().map(|f| f.t))
+        }
+        SensorRawData::Lidar(v) => {
+            let t = v.get(fi.min(v.len().saturating_sub(1))).map_or(0.0, |s| s.t);
+            (t, v.last().map(|s| s.t))
+        }
+    }
+}
+
+struct SensorTelemetry {
+    title: &'static str,
+    unit: String,
+    traces: Vec<Trace>,
+}
+
+fn collect_sensor_traces(r: &CaseResult, dark: bool) -> SensorTelemetry {
+    if r.sample_count() < 2 {
+        return SensorTelemetry { title: "Sensor telemetry", unit: String::new(), traces: Vec::new() };
+    }
+    let time = r.time_cow();
+    let is_imu_or_gps = |comp: &str, name: &str| -> bool {
+        let lc = comp.to_ascii_lowercase();
+        let ln = name.to_ascii_lowercase();
+        lc.contains("imu")
+            || lc.contains("gps")
+            || lc.contains("sens")
+            || lc.contains("lidar")
+            || lc.contains("radar")
+            || lc.contains("camera")
+            || ln.contains("accel")
+            || ln.contains("gyro")
+            || ln.starts_with("a_")
+            || ln.starts_with("w_")
+            || matches!(ln.as_str(), "ax" | "ay" | "az" | "wx" | "wy" | "wz" | "yaw_rate" | "lat" | "lon")
+    };
+
+    let mut pri: Vec<usize> = Vec::new();
+    let mut fallback: Vec<usize> = Vec::new();
+    for (ci, ch) in r.channels.iter().enumerate() {
+        let non_zero = if let Some(cs) = r.channel_summary(ci) {
+            cs.finite_count > 0 && (cs.min.abs() > viewkit::NEAR_ZERO_TOL || cs.max.abs() > viewkit::NEAR_ZERO_TOL)
+        } else {
+            let v = r.channel_cow(ci);
+            !v.is_empty() && !viewkit::is_near_zero_slice(&v)
+        };
+        if !non_zero {
+            continue;
+        }
+        if is_imu_or_gps(&ch.comp, &ch.name) {
+            pri.push(ci);
+        } else if matches!(ch.unit.as_str(), "m/s²" | "rad/s" | "deg/s" | "m/s" | "m") {
+            fallback.push(ci);
+        }
+    }
+    let picked = if !pri.is_empty() { pri } else { fallback };
+    let Some(&first_ci) = picked.first() else {
+        return SensorTelemetry { title: "Sensor telemetry", unit: String::new(), traces: Vec::new() };
+    };
+    let unit = r.channels[first_ci].unit.clone();
+    let mut traces = Vec::new();
+    for ci in picked {
+        if r.channels[ci].unit != unit {
+            continue;
+        }
+        let vals = r.channel_cow(ci);
+        if vals.is_empty() {
+            continue;
+        }
+        let pts: Vec<[f64; 2]> = time.iter().zip(vals.iter()).map(|(&t, &y)| [t, y]).collect();
+        let ch = &r.channels[ci];
+        let col = viewkit::pal_for(traces.len(), dark);
+        traces.push(Trace { label: format!("{}: {}", ch.comp, ch.name), unit: ch.unit.clone(), pts, color: col });
+        if traces.len() >= 4 {
+            break;
+        }
+    }
+    let is_imu = traces.iter().any(|t| {
+        let l = t.label.to_ascii_lowercase();
+        l.contains("imu") || l.contains("accel") || l.contains("gyro") || l.contains("a_x") || l.contains("a_y")
+    });
+    let title = if is_imu {
+        "IMU"
+    } else if unit == "m/s²" {
+        "Acceleration"
+    } else if matches!(unit.as_str(), "rad/s" | "deg/s") {
+        "Angular rate"
+    } else {
+        "Sensor telemetry"
+    };
+    SensorTelemetry { title, unit, traces }
 }

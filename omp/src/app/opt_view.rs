@@ -2,6 +2,7 @@
 //! and Monte Carlo uncertainty quantification (`RTab::DesignSpace`).
 
 use super::icons;
+use super::ribbon::OptSubView;
 use super::theme;
 use super::topopt_view::{TopOptInspectorView, TopOptViewAction};
 use super::viewkit::{self, fmt_time, fmt_unit, fmt2};
@@ -54,13 +55,13 @@ impl DsTab {
     fn label(self) -> &'static str {
         match self {
             DsTab::Convergence => "Convergence",
-            DsTab::Pareto => "Pareto Front",
-            DsTab::Parallel => "Parallel Coords",
-            DsTab::PairMatrix => "Pair Matrix",
+            DsTab::Pareto => "Pareto front",
+            DsTab::Parallel => "Parallel coordinates",
+            DsTab::PairMatrix => "Pair matrix",
             DsTab::Sensitivity => "Sensitivity",
-            DsTab::ResponseSurface => "Response Surface",
+            DsTab::ResponseSurface => "Response surface",
             DsTab::MonteCarlo => "Monte Carlo",
-            DsTab::TopologyMorph => "Topology Morph",
+            DsTab::TopologyMorph => "Topology morph",
         }
     }
 }
@@ -111,6 +112,13 @@ pub struct DesignSpaceView {
     cand_search: String,
     table_pareto_only: bool,
     export_status: Option<(bool, String)>,
+    /// One-frame sub-view override set by the Optimize workspace ribbon (`set_preferred_subview`),
+    /// hiding the duplicate inner tab bar while dispatching directly to the requested sub-view.
+    preferred_subview: Option<OptSubView>,
+    /// Candidate indices pinned for side-by-side comparison in `OptSubView::Compare`.
+    compare_cands: Vec<usize>,
+    /// Selected objective index for optimization-only sensitivity correlation ranking.
+    opt_sens_obj: usize,
     pub topopt: TopOptInspectorView,
 }
 
@@ -141,12 +149,45 @@ impl Default for DesignSpaceView {
             cand_search: String::new(),
             table_pareto_only: false,
             export_status: None,
+            preferred_subview: None,
+            compare_cands: Vec::new(),
+            opt_sens_obj: 0,
             topopt: TopOptInspectorView::default(),
         }
     }
 }
 
 impl DesignSpaceView {
+    /// Drives the active optimization sub-view directly from the Optimize workspace ribbon
+    /// (`OptSubView`) for the upcoming frame, suppressing the duplicate inner tab bar.
+    pub fn set_preferred_subview(&mut self, sub: OptSubView) {
+        self.preferred_subview = Some(sub);
+        self.tab = match sub {
+            OptSubView::Problem => self.tab,
+            OptSubView::Designs | OptSubView::Compare => DsTab::Pareto,
+            OptSubView::Surface => DsTab::ResponseSurface,
+            OptSubView::Topology => DsTab::TopologyMorph,
+            OptSubView::Convergence => DsTab::Convergence,
+            OptSubView::Sensitivity => DsTab::Sensitivity,
+            OptSubView::Matrix => DsTab::PairMatrix,
+            OptSubView::Uncertainty => DsTab::MonteCarlo,
+        };
+    }
+
+    /// Convenience helper to render a specific Optimize ribbon sub-view directly.
+    #[allow(dead_code)]
+    pub fn show_subview(
+        &mut self,
+        ui: &mut egui::Ui,
+        sub: OptSubView,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
+        topopt: Option<&TopOptStudyResult>,
+    ) -> Option<DesignSpaceAction> {
+        self.set_preferred_subview(sub);
+        self.show(ui, opt_results, mc_results, topopt)
+    }
+
     /// Resets the bounds of all Design Space plots back to their data.
     pub fn reset_views(&mut self) {
         self.reset = true;
@@ -162,6 +203,8 @@ impl DesignSpaceView {
 
     pub fn sync_opt(&mut self, opt: Option<&OptimizationResult>) {
         self.gp_cache = None;
+        self.compare_cands.clear();
+        self.opt_sens_obj = 0;
         let Some(opt) = opt else {
             self.selected_cand = None;
             self.opt_case_sel = None;
@@ -457,14 +500,39 @@ impl DesignSpaceView {
         mc_results: &[Arc<MonteCarloResult>],
         topopt: Option<&TopOptStudyResult>,
     ) -> Option<DesignSpaceAction> {
+        let ribbon_sub = self.preferred_subview.take();
+        if ribbon_sub == Some(OptSubView::Surface) {
+            super::rom_explorer::show_embedded_contents(ui);
+            self.reset = false;
+            return None;
+        }
+
         let mut action = None;
         if opt_results.is_empty() && mc_results.is_empty() && topopt.is_none() {
-            viewkit::empty_state(
-                ui,
-                icons::ui::CHART,
-                "No Design Space Results",
-                "Run an Optimization, DOE, Topology Optimization, or Monte Carlo study from Cases to explore trade-offs here.",
-            );
+            let (icon, title, hint) = match ribbon_sub {
+                Some(OptSubView::Topology) => (
+                    icons::views::TOPOLOGY,
+                    "No topology optimization results",
+                    "Run a topology optimization study to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
+                ),
+                Some(OptSubView::Uncertainty) => (
+                    icons::views::HIST,
+                    "No Monte Carlo uncertainty results",
+                    "Configure uncertain variables in Optimize → Problem (Monte Carlo) and run a study to inspect distributions and quantiles.",
+                ),
+                Some(OptSubView::Compare) => (
+                    icons::views::COMPARE,
+                    "No candidates to compare",
+                    "Run an optimization or DOE study from Optimize → Problem to compare design candidates side by side.",
+                ),
+                _ => (
+                    icons::ui::CHART,
+                    "No design space results",
+                    "Run an optimization, DOE, topology optimization, or Monte Carlo study from Optimize → Problem to explore trade-offs here.",
+                ),
+            };
+            viewkit::empty_state(ui, icon, title, hint);
+            self.reset = false;
             return None;
         }
 
@@ -480,7 +548,7 @@ impl DesignSpaceView {
             self.mc_case_sel = mc_results[0].case;
         }
 
-        // Auto-switch away from unavailable sub-tabs
+        // Auto-switch away from unavailable sub-tabs only when using the standalone Results tab bar
         let has_opt = !opt_results.is_empty();
         let has_mc = !mc_results.is_empty();
         let tab_ok = |t: DsTab| match t {
@@ -490,7 +558,7 @@ impl DesignSpaceView {
             DsTab::Sensitivity | DsTab::MonteCarlo => has_mc,
             DsTab::TopologyMorph => topopt.is_some(),
         };
-        if !tab_ok(self.tab) {
+        if ribbon_sub.is_none() && !tab_ok(self.tab) {
             self.tab = if has_opt {
                 DsTab::Convergence
             } else if topopt.is_some() {
@@ -503,18 +571,22 @@ impl DesignSpaceView {
         let dark = ui.visuals().dark_mode;
 
         // Multi-case pill bar for Optimization / DOE results
-        if opt_results.len() > 1
-            && matches!(
+        let is_opt_view = match ribbon_sub {
+            Some(OptSubView::Designs | OptSubView::Compare | OptSubView::Convergence | OptSubView::Matrix) => true,
+            Some(OptSubView::Sensitivity) => !has_mc && has_opt,
+            Some(_) => false,
+            None => matches!(
                 self.tab,
                 DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface
-            )
-        {
+            ),
+        };
+        if opt_results.len() > 1 && is_opt_view {
             let mut pick_case: Option<Option<usize>> = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Case:").small().strong().weak());
+                ui.label(RichText::new("Case:").small().strong().color(theme::ink_muted(dark)));
                 let all_sel = self.opt_case_sel.is_none();
                 if ui
-                    .selectable_label(all_sel, format!("All Cases ({})", opt_results.len()))
+                    .selectable_label(all_sel, format!("All cases ({})", opt_results.len()))
                     .on_hover_text("Compare all optimization cases side by side with overlaid plots")
                     .clicked()
                     && !all_sel
@@ -554,10 +626,16 @@ impl DesignSpaceView {
         }
 
         // Multi-case pill bar for Monte Carlo UQ results
-        if mc_results.len() > 1 && matches!(self.tab, DsTab::MonteCarlo | DsTab::Sensitivity) {
+        let is_mc_view = match ribbon_sub {
+            Some(OptSubView::Uncertainty) => true,
+            Some(OptSubView::Sensitivity) => has_mc,
+            Some(_) => false,
+            None => matches!(self.tab, DsTab::MonteCarlo | DsTab::Sensitivity),
+        };
+        if mc_results.len() > 1 && is_mc_view {
             let mut pick_mc: Option<usize> = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("MC Case:").small().strong().weak());
+                ui.label(RichText::new("MC case:").small().strong().color(theme::ink_muted(dark)));
                 for (i, m) in mc_results.iter().enumerate() {
                     let sel = self.mc_case_sel == m.case;
                     let col = theme::series_line(i, dark);
@@ -597,85 +675,106 @@ impl DesignSpaceView {
         let active_mc: Option<&MonteCarloResult> =
             mc_results.iter().find(|m| m.case == self.mc_case_sel).or_else(|| mc_results.first()).map(|m| m.as_ref());
 
-        let single_case_opt_tab = matches!(self.tab, DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface);
-        let show_single_opt_controls = !compare_opt || single_case_opt_tab;
+        let single_case_opt_tab = match ribbon_sub {
+            Some(OptSubView::Designs | OptSubView::Compare | OptSubView::Matrix) => true,
+            Some(_) => false,
+            None => matches!(self.tab, DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface),
+        };
+        let show_single_opt_controls = (!compare_opt || single_case_opt_tab) && is_opt_view;
 
-        ui.horizontal_wrapped(|ui| {
-            for t in DsTab::ALL {
-                if !tab_ok(t) {
-                    continue;
-                }
-                if ui.selectable_label(self.tab == t, t.label()).clicked() {
-                    self.tab = t;
-                }
-            }
-            if show_single_opt_controls && let Some(opt) = active_opt {
-                ui.separator();
-                if ui
-                    .add(icons::button(icons::ui::CUBE, "3D Explorer"))
-                    .on_hover_text("Open the live Design-Space Explorer window with a 3D GP response surface, interactive parameter sliders, and uncertainty overlay")
-                    .clicked()
-                {
-                    super::rom_explorer::load_from_opt(opt);
-                    super::rom_explorer::set_open(ui.ctx(), true);
-                }
-                ui.separator();
-                ui.label(RichText::new("Jump #").small().weak());
-                let jump_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.cand_search)
-                        .id(ui.make_persistent_id("ds_cand_jump"))
-                        .hint_text("ID…")
-                        .desired_width(64.0),
-                );
-                if (jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || (!self.cand_search.trim().is_empty() && ui.small_button("Go").clicked())
-                {
-                    let q = self.cand_search.trim().trim_start_matches('#');
-                    if let Ok(id) = q.parse::<usize>() {
-                        if let Some(pos) = opt.candidates.iter().position(|c| c.id == id) {
-                            self.selected_cand = Some(pos);
-                            self.export_status = None;
-                        } else {
-                            self.export_status = Some((false, format!("Candidate #{id} not found.")));
+        // Top toolbar: suppress duplicate inner DsTab bar when driven by the Optimize workspace ribbon
+        let show_toolbar = ribbon_sub.is_none() || (show_single_opt_controls && active_opt.is_some());
+        if show_toolbar {
+            ui.horizontal_wrapped(|ui| {
+                if ribbon_sub.is_none() {
+                    for t in DsTab::ALL {
+                        if !tab_ok(t) {
+                            continue;
+                        }
+                        if ui.selectable_label(self.tab == t, t.label()).clicked() {
+                            self.tab = t;
                         }
                     }
                 }
-                if ui
-                    .add(icons::button(icons::ui::EXPORT, "Export CSV…"))
-                    .on_hover_text("Save candidates table (all or Pareto) as CSV")
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("CSV", &["csv"])
-                        .set_file_name(if self.tab == DsTab::Pareto { "pareto_candidates.csv" } else { "design_space_candidates.csv" })
-                        .save_file()
-                {
-                    let csv = build_candidates_csv(opt, self.tab == DsTab::Pareto && !opt.pareto_indices.is_empty());
-                    self.export_status = Some(match std::fs::write(&path, csv) {
-                        Ok(()) => (true, format!("Exported CSV to {}", path.display())),
-                        Err(e) => (false, format!("Failed to export CSV: {e}")),
-                    });
+                if show_single_opt_controls && let Some(opt) = active_opt {
+                    if ribbon_sub.is_none() {
+                        ui.separator();
+                    }
+                    if ui
+                        .add(icons::button(icons::ui::CUBE, "3D explorer"))
+                        .on_hover_text("Open the live Design-Space Explorer window with a 3D GP response surface, interactive parameter sliders, and uncertainty overlay")
+                        .clicked()
+                    {
+                        super::rom_explorer::load_from_opt(opt);
+                        super::rom_explorer::set_open(ui.ctx(), true);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Jump #").small().color(theme::ink_muted(dark)));
+                    let jump_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.cand_search)
+                            .id(ui.make_persistent_id("ds_cand_jump"))
+                            .hint_text("ID…")
+                            .desired_width(64.0),
+                    );
+                    if (jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || (!self.cand_search.trim().is_empty() && ui.small_button("Go").clicked())
+                    {
+                        let q = self.cand_search.trim().trim_start_matches('#');
+                        if let Ok(id) = q.parse::<usize>() {
+                            if let Some(pos) = opt.candidates.iter().position(|c| c.id == id) {
+                                self.selected_cand = Some(pos);
+                                self.export_status = None;
+                            } else {
+                                self.export_status = Some((false, format!("Candidate #{id} not found.")));
+                            }
+                        }
+                    }
+                    if ui
+                        .add(icons::button(icons::ui::EXPORT, "Export CSV…"))
+                        .on_hover_text("Save candidates table (all or Pareto) as CSV")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .set_file_name(if self.tab == DsTab::Pareto {
+                                "pareto_candidates.csv"
+                            } else {
+                                "design_space_candidates.csv"
+                            })
+                            .save_file()
+                    {
+                        let csv = build_candidates_csv(opt, self.tab == DsTab::Pareto && !opt.pareto_indices.is_empty());
+                        self.export_status = Some(match std::fs::write(&path, csv) {
+                            Ok(()) => (true, format!("Exported CSV to {}", path.display())),
+                            Err(e) => (false, format!("Failed to export CSV: {e}")),
+                        });
+                    }
                 }
+            });
+            if let Some((ok, msg)) = &self.export_status {
+                viewkit::status_banner(ui, if *ok { viewkit::Severity::Success } else { viewkit::Severity::Error }, msg);
             }
-        });
-        if let Some((ok, msg)) = &self.export_status {
-            viewkit::status_banner(ui, if *ok { viewkit::Severity::Success } else { viewkit::Severity::Error }, msg);
+            ui.separator();
         }
-        ui.separator();
 
-        // Helper banner on single-case optimization tabs when "All Cases" is active
+        // Helper banner on single-case optimization tabs when "All cases" is active
         if compare_opt
             && single_case_opt_tab
+            && ribbon_sub != Some(OptSubView::Compare)
             && let Some(opt) = active_opt
         {
             ui.label(
-                RichText::new(format!("Showing {} — pick a case above to switch.", opt_case_label(opt))).small().weak(),
+                RichText::new(format!("Showing {} — pick a case above to switch.", opt_case_label(opt)))
+                    .small()
+                    .color(theme::ink_muted(dark)),
             );
             ui.add_space(2.0);
         }
 
-        // Direct Action Bar when a candidate is selected in the active opt_result
-        if show_single_opt_controls
-            && !matches!(self.tab, DsTab::TopologyMorph | DsTab::MonteCarlo | DsTab::Sensitivity)
+        // Direct action bar when a candidate is selected (omitted on Designs/Compare which have inline candidate cards)
+        let show_action_bar = show_single_opt_controls
+            && !matches!(ribbon_sub, Some(OptSubView::Designs | OptSubView::Compare | OptSubView::Topology | OptSubView::Uncertainty | OptSubView::Sensitivity))
+            && !matches!(self.tab, DsTab::TopologyMorph | DsTab::MonteCarlo | DsTab::Sensitivity);
+        if show_action_bar
             && let Some(opt) = active_opt
             && let Some(idx) = self.selected_cand
             && let Some(cand) = opt.candidates.get(idx)
@@ -684,8 +783,39 @@ impl DesignSpaceView {
             ui.separator();
         }
 
-        match self.tab {
-            DsTab::Convergence => {
+        match ribbon_sub {
+            Some(OptSubView::Designs) => {
+                if let Some(opt) = active_opt {
+                    if let Some(a) = self.show_designs_linked(ui, opt) {
+                        action = Some(a);
+                    }
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::views::PARETO,
+                        "No optimization or DOE results",
+                        "Run an optimization or DOE study from Optimize → Problem to explore the Pareto scatter, candidate preview, and parallel coordinates.",
+                    );
+                }
+            }
+            Some(OptSubView::Compare) => {
+                if let Some(a) = self.show_compare(ui, opt_results, active_opt) {
+                    action = Some(a);
+                }
+            }
+            Some(OptSubView::Topology) => {
+                if let Some(study) = topopt {
+                    action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::views::TOPOLOGY,
+                        "No topology optimization results",
+                        "Run a topology optimization study to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
+                    );
+                }
+            }
+            Some(OptSubView::Convergence) => {
                 if compare_opt {
                     self.show_convergence_compare(ui, opt_results);
                 } else if let Some(opt) = active_opt {
@@ -695,53 +825,121 @@ impl DesignSpaceView {
                         .map(|m| m.as_ref())
                         .or_else(|| mc_results.first().filter(|_| mc_results.len() == 1).map(|m| m.as_ref()));
                     self.show_convergence(ui, opt, matching_mc);
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::views::CURVES,
+                        "No convergence history",
+                        "Run an optimization study from Optimize → Problem to inspect objective convergence.",
+                    );
                 }
             }
-            DsTab::Pareto => {
-                if compare_opt {
-                    self.show_pareto_compare(ui, opt_results);
-                } else if let Some(opt) = active_opt {
-                    self.show_pareto(ui, opt);
-                }
-            }
-            DsTab::Parallel => {
-                if let Some(opt) = active_opt {
-                    self.show_parallel(ui, opt);
-                }
-            }
-            DsTab::PairMatrix => {
-                if let Some(opt) = active_opt {
-                    self.show_pair_matrix(ui, opt);
-                }
-            }
-            DsTab::Sensitivity => {
+            Some(OptSubView::Sensitivity) => {
                 if let Some(mc) = active_mc {
                     if mc_results.len() > 1 {
                         ui.label(
                             RichText::new(format!("Showing {} — pick an MC case above to switch.", mc_case_label(mc)))
                                 .small()
-                                .weak(),
+                                .color(theme::ink_muted(dark)),
                         );
                         ui.add_space(2.0);
                     }
                     self.show_sensitivity(ui, mc);
+                } else if let Some(opt) = active_opt {
+                    self.show_opt_sensitivity(ui, opt);
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::views::PARALLEL,
+                        "No sensitivity results",
+                        "Run a Monte Carlo or optimization study to rank parameter sensitivities.",
+                    );
                 }
             }
-            DsTab::ResponseSurface => {
+            Some(OptSubView::Matrix) => {
                 if let Some(opt) = active_opt {
-                    self.show_response_surface(ui, opt);
+                    self.show_pair_matrix(ui, opt);
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::ui::PATTERN,
+                        "No pair matrix data",
+                        "Run an optimization or DOE study from Optimize → Problem to inspect correlations across design variables and objectives.",
+                    );
                 }
             }
-            DsTab::TopologyMorph => {
-                if let Some(study) = topopt {
-                    action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
-                }
-            }
-            DsTab::MonteCarlo => {
+            Some(OptSubView::Uncertainty) => {
                 if let Some(mc) = active_mc {
                     self.show_monte_carlo(ui, mc_results, mc);
+                } else {
+                    viewkit::empty_state(
+                        ui,
+                        icons::views::HIST,
+                        "No Monte Carlo uncertainty results",
+                        "Configure uncertain variables in Optimize → Problem (Monte Carlo) and run a study to inspect distributions and quantiles.",
+                    );
                 }
             }
+            Some(OptSubView::Surface) => {}
+            None | Some(OptSubView::Problem) => match self.tab {
+                DsTab::Convergence => {
+                    if compare_opt {
+                        self.show_convergence_compare(ui, opt_results);
+                    } else if let Some(opt) = active_opt {
+                        let matching_mc = mc_results
+                            .iter()
+                            .find(|m| m.case == opt.case)
+                            .map(|m| m.as_ref())
+                            .or_else(|| mc_results.first().filter(|_| mc_results.len() == 1).map(|m| m.as_ref()));
+                        self.show_convergence(ui, opt, matching_mc);
+                    }
+                }
+                DsTab::Pareto => {
+                    if compare_opt {
+                        self.show_pareto_compare(ui, opt_results);
+                    } else if let Some(opt) = active_opt {
+                        self.show_pareto(ui, opt);
+                    }
+                }
+                DsTab::Parallel => {
+                    if let Some(opt) = active_opt {
+                        self.show_parallel(ui, opt);
+                    }
+                }
+                DsTab::PairMatrix => {
+                    if let Some(opt) = active_opt {
+                        self.show_pair_matrix(ui, opt);
+                    }
+                }
+                DsTab::Sensitivity => {
+                    if let Some(mc) = active_mc {
+                        if mc_results.len() > 1 {
+                            ui.label(
+                                RichText::new(format!("Showing {} — pick an MC case above to switch.", mc_case_label(mc)))
+                                    .small()
+                                    .color(theme::ink_muted(dark)),
+                            );
+                            ui.add_space(2.0);
+                        }
+                        self.show_sensitivity(ui, mc);
+                    }
+                }
+                DsTab::ResponseSurface => {
+                    if let Some(opt) = active_opt {
+                        self.show_response_surface(ui, opt);
+                    }
+                }
+                DsTab::TopologyMorph => {
+                    if let Some(study) = topopt {
+                        action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
+                    }
+                }
+                DsTab::MonteCarlo => {
+                    if let Some(mc) = active_mc {
+                        self.show_monte_carlo(ui, mc_results, mc);
+                    }
+                }
+            },
         }
         self.reset = false;
 
@@ -758,28 +956,27 @@ impl DesignSpaceView {
         let mut action = None;
         let dark = ui.visuals().dark_mode;
         let ok = matches!(cand.status, EvalStatus::Ok);
-        let fill = theme::card_fill(dark, false);
-        let stroke = theme::card_stroke(dark);
         egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(6))
+            .fill(theme::panel_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(CornerRadius::same(theme::r_md()))
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Selected Candidate #{}", cand.id)).strong());
+                    ui.label(theme::semibold(format!("Selected candidate #{}", cand.id)).color(theme::ink_primary(dark)));
                     if !ok {
-                        ui.colored_label(theme::error(dark), "Failed");
+                        ui.colored_label(theme::error(dark), "Eval error");
                     } else if cand.feasible {
-                        ui.colored_label(theme::success(dark), "Feasible");
+                        ui.colored_label(theme::success(dark), "Meets criteria");
                     } else {
                         ui.colored_label(
                             theme::warn(dark),
-                            format!("Infeasible (viol = {})", fmt2(cand.max_violation)),
+                            format!("Review (viol = {})", fmt2(cand.max_violation)),
                         );
                     }
                     if opt.pareto_indices.contains(&idx) {
-                        ui.colored_label(theme::accent(dark), "★ Pareto");
+                        ui.colored_label(theme::accent(dark), theme::semibold("Pareto"));
                     }
                     ui.separator();
                     let params_summary: Vec<String> = opt
@@ -793,7 +990,7 @@ impl DesignSpaceView {
                             })
                         })
                         .collect();
-                    ui.label(RichText::new(params_summary.join(", ")).small());
+                    ui.label(RichText::new(params_summary.join(", ")).small().color(theme::ink_secondary(dark)));
                     if !cand.objectives.is_empty() {
                         ui.separator();
                         let objs_summary: Vec<String> = opt
@@ -811,21 +1008,21 @@ impl DesignSpaceView {
                     }
                     ui.separator();
                     if ui
-                        .button("Apply Design to Model")
-                        .on_hover_text("Write this candidate's design variables into Case Setup (undoable)")
+                        .button("Apply design to model")
+                        .on_hover_text("Write this candidate's design variables into case parameters (undoable)")
                         .clicked()
                     {
                         action = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: idx });
                     }
                     if ui
-                        .button("Add as Case")
-                        .on_hover_text("Append a new case in Case Setup with these design parameters")
+                        .button("Add as case")
+                        .on_hover_text("Append a new case with these design parameters")
                         .clicked()
                     {
                         action = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: idx });
                     }
                     if ui
-                        .button("Inspect Full 3D/CFD Results")
+                        .button("Inspect full 3D/CFD results")
                         .on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs")
                         .clicked()
                     {
@@ -1010,7 +1207,7 @@ impl DesignSpaceView {
 
         let mut inspect_idx: Option<usize> = None;
         egui::ScrollArea::horizontal().id_salt("ds_opt_cmp_table_scroll").show(ui, |ui| {
-            egui::Grid::new("ds_opt_cmp_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+            egui::Grid::new("ds_opt_cmp_grid").spacing([12.0, 5.0]).show(ui, |ui| {
                 ui.label(RichText::new("Case").strong());
                 ui.label(RichText::new("Method").strong());
                 ui.label(RichText::new("Candidates").strong());
@@ -1381,33 +1578,35 @@ impl DesignSpaceView {
             }
 
             if !opt.log.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(format!("Design Log ({})", opt.log.len())).strong())
-                    .id_salt("ds_opt_log")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::Grid::new("ds_log_grid").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                            for entry in &opt.log {
-                                ui.label(RichText::new(&entry.timestamp).monospace().small().weak());
-                                ui.label(RichText::new(&entry.stage).strong().small());
-                                ui.label(RichText::new(&entry.summary).small());
-                                ui.label(if entry.verified { "✓" } else { "○" });
-                                ui.end_row();
+                viewkit::card(ui, &format!("Design log ({})", opt.log.len()), None, |ui| {
+                    egui::Grid::new("ds_log_grid").spacing([12.0, 4.0]).show(ui, |ui| {
+                        for entry in &opt.log {
+                            ui.label(RichText::new(&entry.timestamp).monospace().small().color(theme::ink_muted(dark)));
+                            ui.label(theme::semibold(&entry.stage).size(11.5).color(theme::ink_primary(dark)));
+                            ui.label(RichText::new(&entry.summary).small());
+                            if entry.verified {
+                                ui.colored_label(theme::success(dark), RichText::new("Verified").small());
+                            } else {
+                                ui.label(RichText::new("Unverified").small().color(theme::ink_muted(dark)));
                             }
-                        });
+                            ui.end_row();
+                        }
                     });
+                });
             }
 
             // Searchable Candidate & Pareto Table with CSV Copy/Export
             if !opt.candidates.is_empty() {
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("Candidates & Pareto Table ({})", opt.candidates.len())).strong(),
+                    theme::semibold(format!("Candidates and Pareto table ({})", opt.candidates.len()))
+                        .color(theme::ink_primary(dark)),
                 )
                 .id_salt("ds_cand_table_hdr")
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.table_pareto_only, format!("Pareto Only ({})", opt.pareto_indices.len()));
+                        ui.checkbox(&mut self.table_pareto_only, format!("Pareto only ({})", opt.pareto_indices.len()));
                         viewkit::search_box(
                             ui,
                             ui.make_persistent_id("ds_cand_table_search"),
@@ -1438,18 +1637,18 @@ impl DesignSpaceView {
                     });
                     let q = self.cand_search.trim().trim_start_matches('#').to_ascii_lowercase();
                     egui::ScrollArea::both().id_salt("ds_cand_table_scroll").max_height(260.0).show(ui, |ui| {
-                        egui::Grid::new("ds_cand_table_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
-                            ui.label(RichText::new("ID").strong());
-                            ui.label(RichText::new("Status").strong());
+                        egui::Grid::new("ds_cand_table_grid").spacing([10.0, 4.0]).show(ui, |ui| {
+                            ui.label(theme::medium("ID").color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Status").color(theme::ink_secondary(dark)));
                             for (j, n) in opt.var_names.iter().enumerate() {
                                 let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
                                 let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
-                                ui.label(RichText::new(hdr).strong());
+                                ui.label(theme::medium(hdr).color(theme::ink_secondary(dark)));
                             }
                             for (k, n) in opt.obj_names.iter().enumerate() {
                                 let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
                                 let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
-                                ui.label(RichText::new(hdr).strong());
+                                ui.label(theme::medium(hdr).color(theme::ink_secondary(dark)));
                             }
                             ui.end_row();
                             let mut shown = 0usize;
@@ -1459,13 +1658,13 @@ impl DesignSpaceView {
                                     continue;
                                 }
                                 let status_str = if !matches!(c.status, EvalStatus::Ok) {
-                                    "Failed"
+                                    "Eval error"
                                 } else if is_p {
-                                    "★ Pareto"
+                                    "Pareto"
                                 } else if c.feasible {
-                                    "Feasible"
+                                    "Meets criteria"
                                 } else {
-                                    "Infeasible"
+                                    "Review"
                                 };
                                 if !q.is_empty()
                                     && !c.id.to_string().contains(&q)
@@ -1540,12 +1739,18 @@ impl DesignSpaceView {
     }
 
     fn show_pareto(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        egui::ScrollArea::vertical().id_salt("ds_pareto_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            self.show_pareto_contents(ui, opt, None);
+        });
+    }
+
+    fn show_pareto_contents(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult, forced_h: Option<f32>) {
         let n_axes = Self::axis_count(opt);
         if n_axes == 0 || opt.candidates.is_empty() {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "No Pareto Candidates",
+                "No Pareto candidates",
                 "Evaluate designs to inspect the Pareto front.",
             );
             return;
@@ -1554,7 +1759,7 @@ impl DesignSpaceView {
         self.pareto_y = self.pareto_y.min(n_axes - 1);
         self.pareto_color = self.pareto_color.min(n_axes - 1);
 
-        egui::ScrollArea::vertical().id_salt("ds_pareto_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        {
             ui.horizontal_wrapped(|ui| {
                 let axis_text = |i: usize| {
                     let (n, u) = Self::axis_label(opt, i);
@@ -1581,12 +1786,12 @@ impl DesignSpaceView {
                         }
                     },
                 );
-                ui.checkbox(&mut self.pareto_show_infeasible, "Show Infeasible");
+                ui.checkbox(&mut self.pareto_show_infeasible, "Show infeasible");
                 if ui.add(icons::button(icons::ui::COPY, "Copy Pareto CSV")).clicked() {
                     ui.ctx().copy_text(build_candidates_csv(opt, !opt.pareto_indices.is_empty()));
                     self.export_status = Some((true, "Copied Pareto table CSV to clipboard.".into()));
                 }
-                ui.label(RichText::new("Click a point to select candidate").small().weak());
+                ui.label(RichText::new("Click a point to select candidate").small().color(theme::ink_muted(ui.visuals().dark_mode)));
             });
 
             let (x_name, x_unit) = Self::axis_label(opt, self.pareto_x);
@@ -1624,7 +1829,7 @@ impl DesignSpaceView {
             }
 
             let dark = ui.visuals().dark_mode;
-            let h = ui.available_height().max(260.0);
+            let h = forced_h.unwrap_or_else(|| ui.available_height().max(260.0));
             let mut pareto_line: Vec<[f64; 2]> = opt
                 .pareto_indices
                 .iter()
@@ -1647,7 +1852,7 @@ impl DesignSpaceView {
 
             let pareto_col = theme::order_line(dark);
             let feas_col = theme::accent(dark);
-            let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
+            let infeas_col = theme::ink_muted(dark);
             let sel_col = theme::error(dark);
 
             let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
@@ -1761,12 +1966,18 @@ impl DesignSpaceView {
                 Some((&x_name, &x_unit)),
                 Some((&y_name, &y_unit)),
             );
-        });
+        }
     }
 
     // ------------------------------------------------------------------------ Parallel Coordinates
 
     fn show_parallel(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        egui::ScrollArea::vertical().id_salt("ds_parallel_outer_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            self.show_parallel_contents(ui, opt, None);
+        });
+    }
+
+    fn show_parallel_contents(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult, forced_h: Option<f32>) {
         let nv = opt.var_names.len();
         let no = opt.obj_names.len();
         let nc = opt.con_names.len();
@@ -1775,7 +1986,7 @@ impl DesignSpaceView {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "No Variables or Objectives",
+                "No variables or objectives",
                 "Run an optimization or DOE study to inspect parallel coordinates.",
             );
             return;
@@ -1784,13 +1995,17 @@ impl DesignSpaceView {
             self.pc_filters = vec![[0.0, 1.0]; m];
         }
 
-        egui::ScrollArea::vertical().id_salt("ds_parallel_outer_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        {
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.pc_include_infeasible, "Include Infeasible");
-            if ui.add(icons::button(icons::ui::RESET, "Reset Axis Filters")).clicked() {
+            ui.checkbox(&mut self.pc_include_infeasible, "Include infeasible");
+            if ui.add(icons::button(icons::ui::RESET, "Reset axis filters")).clicked() {
                 self.pc_filters.fill([0.0, 1.0]);
             }
-            ui.label(RichText::new("Adjust physical range filters below each axis to brush trade-offs; click a line to select candidate").small().weak());
+            ui.label(
+                RichText::new("Adjust physical range filters below each axis to brush trade-offs; click a line to select candidate")
+                    .small()
+                    .color(theme::ink_muted(ui.visuals().dark_mode)),
+            );
         });
 
         let get_val = |c: &Candidate, a: usize| -> f64 {
@@ -1866,7 +2081,7 @@ impl DesignSpaceView {
         let (bg, tc, wall) = viewkit::theme(dark);
         let sel_col = theme::error(dark);
         let pareto_col = theme::order_line(dark);
-        let plot_h = (ui.available_height() - 108.0).max(210.0);
+        let plot_h = forced_h.unwrap_or_else(|| (ui.available_height() - 108.0).max(210.0));
         let avail_w = ui.available_width();
         let canvas_w = if m >= 6 { avail_w.max(m as f32 * 116.0) } else { avail_w };
         let mut matching_count = 0usize;
@@ -2016,6 +2231,645 @@ impl DesignSpaceView {
                 }
             });
         });
+        }
+    }
+
+    // ------------------------------------------------------------------------ Linked Designs & Compare
+
+    fn show_designs_linked(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) -> Option<DesignSpaceAction> {
+        let mut action = None;
+        if self.selected_cand.is_none_or(|i| i >= opt.candidates.len()) {
+            self.selected_cand = opt
+                .best_index
+                .or_else(|| opt.pareto_indices.first().copied())
+                .or_else(|| opt.candidates.iter().position(|c| matches!(c.status, EvalStatus::Ok)));
+        }
+
+        egui::ScrollArea::vertical().id_salt("ds_designs_linked_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let avail_w = ui.available_width();
+            let gap = theme::SP_SM;
+            if avail_w >= 820.0 {
+                let left_w = ((avail_w - gap) * 0.63).max(360.0);
+                let right_w = (avail_w - gap - left_w).max(260.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(Vec2::new(left_w, 340.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        viewkit::chart_card(ui, "Pareto scatter", None, |_| {}, |ui| {
+                            self.show_pareto_contents(ui, opt, Some(265.0));
+                        });
+                    });
+                    ui.allocate_ui_with_layout(Vec2::new(right_w, 340.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        if let Some(a) = self.show_candidate_preview_card(ui, opt) {
+                            action = Some(a);
+                        }
+                    });
+                });
+            } else {
+                viewkit::chart_card(ui, "Pareto scatter", None, |_| {}, |ui| {
+                    self.show_pareto_contents(ui, opt, Some(250.0));
+                });
+                ui.add_space(theme::SP_SM);
+                if let Some(a) = self.show_candidate_preview_card(ui, opt) {
+                    action = Some(a);
+                }
+            }
+
+            ui.add_space(theme::SP_SM);
+            viewkit::chart_card(
+                ui,
+                "Parallel coordinates",
+                Some("Linked selection and brushing"),
+                |_| {},
+                |ui| {
+                    self.show_parallel_contents(ui, opt, Some(220.0));
+                },
+            );
+        });
+        action
+    }
+
+    fn show_candidate_preview_card(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) -> Option<DesignSpaceAction> {
+        let dark = ui.visuals().dark_mode;
+        let mut action = None;
+        let Some(idx) = self.selected_cand.filter(|&i| i < opt.candidates.len()) else {
+            viewkit::card(ui, "Candidate preview", None, |ui| {
+                ui.label(
+                    RichText::new("Select any point in the Pareto scatter or line in parallel coordinates to inspect its parameters and KPIs.")
+                        .small()
+                        .color(theme::ink_muted(dark)),
+                );
+            });
+            return None;
+        };
+        let cand = &opt.candidates[idx];
+        let ok = matches!(cand.status, EvalStatus::Ok);
+        let is_pareto = opt.pareto_indices.contains(&idx);
+        let is_pinned = self.compare_cands.contains(&idx);
+        let subtitle = if !ok {
+            "Eval error"
+        } else if is_pareto {
+            "Meets criteria · Pareto"
+        } else if cand.feasible {
+            "Meets criteria"
+        } else {
+            "Review constraints"
+        };
+
+        // Compute objective ranges across Ok candidates for normalized progress bars
+        let obj_ranges: Vec<(f64, f64)> = (0..opt.obj_names.len())
+            .map(|k| {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for c in &opt.candidates {
+                    if matches!(c.status, EvalStatus::Ok)
+                        && let Some(&v) = c.objectives.get(k)
+                        && v.is_finite()
+                    {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 1.0) }
+            })
+            .collect();
+
+        viewkit::card(ui, &format!("Candidate #{}", cand.id), Some(subtitle), |ui| {
+            // Status pills
+            ui.horizontal_wrapped(|ui| {
+                let (st_txt, st_col) = if !ok {
+                    ("Eval error".to_string(), theme::error(dark))
+                } else if cand.feasible {
+                    ("Meets criteria".to_string(), theme::success(dark))
+                } else {
+                    (format!("Review (viol {})", fmt2(cand.max_violation)), theme::warn(dark))
+                };
+                ui.colored_label(st_col, theme::semibold(st_txt).size(11.5));
+                if is_pareto {
+                    ui.colored_label(theme::accent(dark), theme::semibold("Pareto").size(11.5));
+                }
+                if opt.best_index == Some(idx) {
+                    ui.colored_label(theme::success(dark), theme::semibold("Best").size(11.5));
+                }
+            });
+            ui.add_space(theme::SP_XS);
+
+            // Objectives with relative bars
+            if !opt.obj_names.is_empty() {
+                ui.label(theme::semibold("Objectives").size(11.5).color(theme::ink_secondary(dark)));
+                for (k, name) in opt.obj_names.iter().enumerate() {
+                    let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                    if let Some(&v) = cand.objectives.get(k) {
+                        let (lo, hi) = obj_ranges[k];
+                        let frac = if (hi - lo).abs() > 1e-12 && v.is_finite() {
+                            ((v - lo) / (hi - lo)).clamp(0.04, 1.0) as f32
+                        } else {
+                            0.5
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(name).small().color(theme::ink_secondary(dark)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(fmt_unit(v, u)).small().monospace().strong());
+                            });
+                        });
+                        let (bar_r, _) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 5.0), egui::Sense::hover());
+                        let p = ui.painter_at(bar_r);
+                        p.rect_filled(bar_r, CornerRadius::same(2), theme::well_fill(dark));
+                        let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(bar_r.width() * frac, bar_r.height()));
+                        p.rect_filled(fill_r, CornerRadius::same(2), theme::series_line(k, dark));
+                    }
+                }
+                ui.add_space(theme::SP_XS);
+            }
+
+            // Design variables
+            if !opt.var_names.is_empty() {
+                ui.label(theme::semibold("Design variables").size(11.5).color(theme::ink_secondary(dark)));
+                egui::Grid::new(("ds_prev_vars", cand.id)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                    for (j, name) in opt.var_names.iter().enumerate() {
+                        let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                        ui.label(RichText::new(name).small().color(theme::ink_muted(dark)));
+                        let val_s = cand.params.get(j).map(|&v| fmt_unit(v, u)).unwrap_or_else(|| "–".into());
+                        ui.label(RichText::new(val_s).small().monospace().color(theme::ink_primary(dark)));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(theme::SP_XS);
+            }
+
+            // Action buttons
+            ui.horizontal_wrapped(|ui| {
+                let pin_lbl = if is_pinned { "Pinned in compare" } else { "Pin to compare" };
+                if ui.selectable_label(is_pinned, pin_lbl).clicked() {
+                    if is_pinned {
+                        self.compare_cands.retain(|&x| x != idx);
+                    } else {
+                        if self.compare_cands.len() >= 4 {
+                            self.compare_cands.remove(0);
+                        }
+                        self.compare_cands.push(idx);
+                    }
+                }
+                if ui.small_button("Apply to model").clicked() {
+                    action = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: idx });
+                }
+                if ui.small_button("Add as case").clicked() {
+                    action = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: idx });
+                }
+                if ui.small_button("Inspect 3D").clicked() {
+                    action = Some(DesignSpaceAction::InspectFull { case: opt.case, cand: idx });
+                }
+            });
+        });
+        action
+    }
+
+    fn show_compare(
+        &mut self,
+        ui: &mut egui::Ui,
+        opt_results: &[Arc<OptimizationResult>],
+        active_opt: Option<&OptimizationResult>,
+    ) -> Option<DesignSpaceAction> {
+        let dark = ui.visuals().dark_mode;
+        let mut action = None;
+        let Some(opt) = active_opt else {
+            viewkit::empty_state(
+                ui,
+                icons::views::COMPARE,
+                "No candidates to compare",
+                "Run an optimization or DOE study from Optimize → Problem to compare candidates side by side.",
+            );
+            return None;
+        };
+
+        self.compare_cands.retain(|&i| i < opt.candidates.len());
+        if self.compare_cands.is_empty() && !opt.candidates.is_empty() {
+            if let Some(bi) = opt.best_index.filter(|&i| i < opt.candidates.len()) {
+                self.compare_cands.push(bi);
+            }
+            for &pi in &opt.pareto_indices {
+                if self.compare_cands.len() >= 3 {
+                    break;
+                }
+                if pi < opt.candidates.len() && !self.compare_cands.contains(&pi) {
+                    self.compare_cands.push(pi);
+                }
+            }
+            for (i, c) in opt.candidates.iter().enumerate() {
+                if self.compare_cands.len() >= 3 {
+                    break;
+                }
+                if matches!(c.status, EvalStatus::Ok) && !self.compare_cands.contains(&i) {
+                    self.compare_cands.push(i);
+                }
+            }
+        }
+
+        egui::ScrollArea::vertical().id_salt("ds_compare_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if opt_results.len() > 1 {
+                viewkit::card(ui, "Multi-case summary", None, |ui| {
+                    self.show_opt_comparison_table(ui, opt_results);
+                });
+                ui.add_space(theme::SP_SM);
+            }
+
+            // Pinning toolbar
+            viewkit::card(
+                ui,
+                "Side-by-side candidate comparison",
+                Some("Pin up to 4 candidates to compare variables, objectives, and constraint margins"),
+                |ui| {
+                    let mut remove_idx: Option<usize> = None;
+                    let mut add_idx: Option<usize> = None;
+                    let mut pick_top_pareto = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for (slot, &ci) in self.compare_cands.iter().enumerate() {
+                            let c = &opt.candidates[ci];
+                            let col = theme::series_line(slot, dark);
+                            let label = if slot == 0 {
+                                format!("#{} (baseline) ×", c.id)
+                            } else {
+                                format!("#{} ×", c.id)
+                            };
+                            if ui
+                                .add(egui::Button::new(RichText::new(label).small().color(col)))
+                                .on_hover_text("Remove candidate from comparison")
+                                .clicked()
+                            {
+                                remove_idx = Some(ci);
+                            }
+                        }
+                        if let Some(sel) = self.selected_cand.filter(|&i| i < opt.candidates.len() && !self.compare_cands.contains(&i))
+                            && self.compare_cands.len() < 4
+                            && ui.small_button(format!("+ Pin selected (#{})", opt.candidates[sel].id)).clicked()
+                        {
+                            add_idx = Some(sel);
+                        }
+                        if self.compare_cands.len() < 4 {
+                            egui::ComboBox::from_id_salt("ds_cmp_add_cand")
+                                .selected_text("+ Add candidate…")
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, c) in opt.candidates.iter().enumerate().take(80) {
+                                        if self.compare_cands.contains(&i) {
+                                            continue;
+                                        }
+                                        let tag = if opt.pareto_indices.contains(&i) { " (Pareto)" } else { "" };
+                                        if ui.selectable_label(false, format!("#{}{tag}", c.id)).clicked() {
+                                            add_idx = Some(i);
+                                        }
+                                    }
+                                });
+                        }
+                        if !opt.pareto_indices.is_empty()
+                            && ui.small_button("Top Pareto").on_hover_text("Compare up to 3 spread Pareto candidates").clicked()
+                        {
+                            pick_top_pareto = true;
+                        }
+                    });
+                    if let Some(ci) = remove_idx {
+                        self.compare_cands.retain(|&x| x != ci);
+                    }
+                    if let Some(ci) = add_idx && !self.compare_cands.contains(&ci) && self.compare_cands.len() < 4 {
+                        self.compare_cands.push(ci);
+                    }
+                    if pick_top_pareto {
+                        self.compare_cands.clear();
+                        let p = &opt.pareto_indices;
+                        let picks: Vec<usize> = if p.len() <= 3 {
+                            p.clone()
+                        } else {
+                            vec![p[0], p[p.len() / 2], p[p.len() - 1]]
+                        };
+                        for ci in picks {
+                            if ci < opt.candidates.len() && !self.compare_cands.contains(&ci) {
+                                self.compare_cands.push(ci);
+                            }
+                        }
+                    }
+                },
+            );
+            ui.add_space(theme::SP_SM);
+
+            if self.compare_cands.is_empty() {
+                viewkit::empty_state(
+                    ui,
+                    icons::views::COMPARE,
+                    "No candidates pinned",
+                    "Use '+ Add candidate…' above or pin designs from Optimize → Designs.",
+                );
+                return;
+            }
+
+            let pinned: Vec<usize> = self.compare_cands.clone();
+            let base_cand = &opt.candidates[pinned[0]];
+
+            // Side-by-side candidate cards
+            let n_cols = pinned.len().min(4);
+            let avail_w = ui.available_width();
+            let gap = theme::SP_SM;
+            let draw_card = |ui: &mut egui::Ui, slot: usize, ci: usize, act: &mut Option<DesignSpaceAction>| {
+                let c = &opt.candidates[ci];
+                let ok = matches!(c.status, EvalStatus::Ok);
+                let is_p = opt.pareto_indices.contains(&ci);
+                let col = theme::series_line(slot, dark);
+                let sub = if slot == 0 {
+                    "Baseline reference"
+                } else if is_p {
+                    "Pareto candidate"
+                } else if c.feasible {
+                    "Meets criteria"
+                } else {
+                    "Review constraints"
+                };
+                viewkit::card(ui, &format!("Candidate #{}", c.id), Some(sub), |ui| {
+                    // Accent bar for candidate color identity
+                    let (sw_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 3.0), egui::Sense::hover());
+                    ui.painter().rect_filled(sw_r, CornerRadius::same(1), col);
+                    ui.add_space(theme::SP_XS);
+
+                    ui.horizontal_wrapped(|ui| {
+                        if !ok {
+                            ui.colored_label(theme::error(dark), RichText::new("Eval error").small().strong());
+                        } else if c.feasible {
+                            ui.colored_label(theme::success(dark), RichText::new("Meets criteria").small().strong());
+                        } else {
+                            ui.colored_label(
+                                theme::warn(dark),
+                                RichText::new(format!("Viol {}", fmt2(c.max_violation))).small().strong(),
+                            );
+                        }
+                        if is_p {
+                            ui.colored_label(theme::accent(dark), RichText::new("Pareto").small().strong());
+                        }
+                    });
+                    ui.add_space(theme::SP_XS);
+
+                    if !opt.obj_names.is_empty() {
+                        ui.label(theme::semibold("Objectives").size(11.5).color(theme::ink_secondary(dark)));
+                        egui::Grid::new(("ds_cmp_obj", slot, c.id)).num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
+                            for (k, name) in opt.obj_names.iter().enumerate() {
+                                let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                                ui.label(RichText::new(name).small().color(theme::ink_muted(dark)));
+                                if let Some(&v) = c.objectives.get(k) {
+                                    let delta_s = if slot > 0
+                                        && let Some(&bv) = base_cand.objectives.get(k)
+                                        && bv.is_finite()
+                                        && v.is_finite()
+                                        && bv.abs() > 1e-12
+                                    {
+                                        let pct = 100.0 * (v - bv) / bv.abs();
+                                        format!(" ({pct:+.1}%)")
+                                    } else {
+                                        String::new()
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{}{delta_s}", fmt_unit(v, u)))
+                                            .small()
+                                            .monospace()
+                                            .color(theme::ink_primary(dark)),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("–").small().color(theme::ink_muted(dark)));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(theme::SP_XS);
+                    }
+
+                    if !opt.var_names.is_empty() {
+                        ui.label(theme::semibold("Design variables").size(11.5).color(theme::ink_secondary(dark)));
+                        egui::Grid::new(("ds_cmp_var", slot, c.id)).num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
+                            for (j, name) in opt.var_names.iter().enumerate() {
+                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                ui.label(RichText::new(name).small().color(theme::ink_muted(dark)));
+                                let txt = c.params.get(j).map(|&v| fmt_unit(v, u)).unwrap_or_else(|| "–".into());
+                                ui.label(RichText::new(txt).small().monospace().color(theme::ink_primary(dark)));
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(theme::SP_XS);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Apply").on_hover_text("Apply variables to model").clicked() {
+                            *act = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: ci });
+                        }
+                        if ui.small_button("Add case").on_hover_text("Add as a new case").clicked() {
+                            *act = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: ci });
+                        }
+                        if ui.small_button("Inspect 3D").on_hover_text("Run full 3D/CFD verification").clicked() {
+                            *act = Some(DesignSpaceAction::InspectFull { case: opt.case, cand: ci });
+                        }
+                    });
+                });
+            };
+
+            if avail_w >= 560.0 && n_cols > 1 {
+                let col_w = ((avail_w - gap * (n_cols - 1) as f32) / n_cols as f32).max(200.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (slot, &ci) in pinned.iter().take(4).enumerate() {
+                        ui.allocate_ui_with_layout(Vec2::new(col_w, 10.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            draw_card(ui, slot, ci, &mut action);
+                        });
+                    }
+                });
+            } else {
+                for (slot, &ci) in pinned.iter().take(4).enumerate() {
+                    draw_card(ui, slot, ci, &mut action);
+                    ui.add_space(theme::SP_SM);
+                }
+            }
+
+            // Normalized objective profile comparison bar chart
+            if !opt.obj_names.is_empty() && pinned.len() >= 2 {
+                ui.add_space(theme::SP_SM);
+                viewkit::chart_card(
+                    ui,
+                    "Normalized objective profile",
+                    Some("0 = observed min, 1 = observed max"),
+                    |_| {},
+                    |ui| {
+                        let m = opt.obj_names.len();
+                        let ranges: Vec<(f64, f64)> = (0..m)
+                            .map(|k| {
+                                let mut lo = f64::INFINITY;
+                                let mut hi = f64::NEG_INFINITY;
+                                for c in &opt.candidates {
+                                    if matches!(c.status, EvalStatus::Ok)
+                                        && let Some(&v) = c.objectives.get(k)
+                                        && v.is_finite()
+                                    {
+                                        lo = lo.min(v);
+                                        hi = hi.max(v);
+                                    }
+                                }
+                                if lo.is_finite() && hi.is_finite() && (hi - lo).abs() > 1e-12 {
+                                    (lo, hi)
+                                } else {
+                                    (0.0, 1.0)
+                                }
+                            })
+                            .collect();
+                        let names_x = opt.obj_names.clone();
+                        let mut plot = viewkit::with_legend(
+                            ui,
+                            viewkit::plot(("ds_cmp_profile", opt.case, pinned.len()))
+                                .height(220.0)
+                                .x_axis_formatter(move |mark, _| {
+                                    let idx = mark.value.round();
+                                    if (mark.value - idx).abs() < 1e-6 && idx >= 0.0 {
+                                        names_x.get(idx as usize).cloned().unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .x_grid_spacer(move |_| {
+                                    (0..m).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect()
+                                }),
+                        );
+                        if self.reset {
+                            plot = plot.reset();
+                        }
+                        let bw = (0.72 / pinned.len().max(1) as f64).min(0.28);
+                        plot.show(ui, |pu| {
+                            viewkit::axis_input(pu, [true, true]);
+                            for (slot, &ci) in pinned.iter().enumerate() {
+                                let c = &opt.candidates[ci];
+                                let offset = (slot as f64 - 0.5 * (pinned.len() - 1) as f64) * bw;
+                                let col = theme::series_line(slot, dark);
+                                let bars: Vec<Bar> = (0..m)
+                                    .filter_map(|k| {
+                                        let v = *c.objectives.get(k)?;
+                                        let (lo, hi) = ranges[k];
+                                        let norm = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                                        Some(Bar::new(k as f64 + offset, norm).width(bw * 0.88).fill(col))
+                                    })
+                                    .collect();
+                                pu.bar_chart(BarChart::new(format!("#{}", c.id), bars));
+                            }
+                        });
+                    },
+                );
+            }
+        });
+        action
+    }
+
+    fn show_opt_sensitivity(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let dark = ui.visuals().dark_mode;
+        if opt.var_names.is_empty() || opt.obj_names.is_empty() {
+            viewkit::empty_state(
+                ui,
+                icons::views::PARALLEL,
+                "No sensitivity data",
+                "At least one design variable and one objective are needed to rank parameter correlations.",
+            );
+            return;
+        }
+        self.opt_sens_obj = self.opt_sens_obj.min(opt.obj_names.len() - 1);
+
+        egui::ScrollArea::vertical().id_salt("ds_opt_sens_scroll").show(ui, |ui| {
+            viewkit::status_banner(
+                ui,
+                viewkit::Severity::Info,
+                "Showing Pearson correlations from optimization evaluations. Run a Monte Carlo study for variance-based Sobol indices.",
+            );
+            ui.add_space(theme::SP_SM);
+            ui.horizontal(|ui| {
+                ui.label("Objective:");
+                egui::ComboBox::from_id_salt("opt_sens_obj")
+                    .selected_text(&opt.obj_names[self.opt_sens_obj])
+                    .show_ui(ui, |ui| {
+                        for (k, n) in opt.obj_names.iter().enumerate() {
+                            ui.selectable_value(&mut self.opt_sens_obj, k, n);
+                        }
+                    });
+            });
+            ui.add_space(theme::SP_XS);
+
+            let ok_cands: Vec<&Candidate> = opt
+                .candidates
+                .iter()
+                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.objectives.get(self.opt_sens_obj).is_some_and(|v| v.is_finite()))
+                .collect();
+            let ys: Vec<f64> = ok_cands.iter().map(|c| c.objectives[self.opt_sens_obj]).collect();
+            let mut rows: Vec<(String, f64)> = opt
+                .var_names
+                .iter()
+                .enumerate()
+                .map(|(j, name)| {
+                    let xs: Vec<f64> = ok_cands.iter().map(|c| c.params.get(j).copied().unwrap_or(f64::NAN)).collect();
+                    let r = pearson_r(&xs, &ys);
+                    (name.clone(), if r.is_finite() { r } else { 0.0 })
+                })
+                .collect();
+            rows.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+
+            viewkit::chart_card(
+                ui,
+                "Parameter correlation ranking",
+                Some(&opt.obj_names[self.opt_sens_obj]),
+                |_| {},
+                |ui| {
+                    let (bg, tc, wall) = viewkit::theme(dark);
+                    let row_h = 24.0_f32;
+                    let content_h = (rows.len() as f32 * row_h + 36.0).max(160.0);
+                    let w = ui.available_width().max(220.0);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, content_h), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(theme::R_SM),
+                        Stroke::new(1.0, wall.gamma_multiply(0.3)),
+                        StrokeKind::Inside,
+                    );
+                    let label_w = 128.0_f32.min(w * 0.34);
+                    let right_pad = 48.0;
+                    let bar_left = rect.left() + label_w;
+                    let bar_right = (rect.right() - right_pad).max(bar_left + 20.0);
+                    let zero_x = 0.5 * (bar_left + bar_right);
+                    let half_span = 0.5 * (bar_right - bar_left);
+                    painter.line_segment(
+                        [Pos2::new(zero_x, rect.top() + 8.0), Pos2::new(zero_x, rect.bottom() - 22.0)],
+                        Stroke::new(1.2, wall.gamma_multiply(0.7)),
+                    );
+                    let font_min = FontId::proportional(theme::FONT_MIN);
+                    painter.text(Pos2::new(bar_left, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, "-1", font_min.clone(), theme::ink_muted(dark));
+                    painter.text(Pos2::new(zero_x, rect.bottom() - 4.0), Align2::CENTER_BOTTOM, "0", font_min.clone(), theme::ink_muted(dark));
+                    painter.text(Pos2::new(bar_right, rect.bottom() - 4.0), Align2::RIGHT_BOTTOM, "+1", font_min.clone(), theme::ink_muted(dark));
+                    let pos_col = theme::series_line(0, dark);
+                    let neg_col = theme::series_line(6, dark);
+                    for (i, (name, r)) in rows.iter().enumerate() {
+                        let yc = rect.top() + 10.0 + (i as f32 + 0.5) * row_h;
+                        painter.text(Pos2::new(bar_left - 6.0, yc), Align2::RIGHT_CENTER, name, font_min.clone(), tc);
+                        let dx = (r.clamp(-1.0, 1.0) as f32) * half_span;
+                        let (x0, x1, col) = if dx >= 0.0 { (zero_x, zero_x + dx, pos_col) } else { (zero_x + dx, zero_x, neg_col) };
+                        let bh = (row_h * 0.62).max(10.0);
+                        let br = Rect::from_min_max(Pos2::new(x0, yc - 0.5 * bh), Pos2::new(x1.max(x0 + 1.0), yc + 0.5 * bh));
+                        painter.rect_filled(br, 2.0, col);
+                        painter.text(Pos2::new(bar_right + 4.0, yc), Align2::LEFT_CENTER, format!("{r:+.2}"), font_min.clone(), tc);
+                    }
+                },
+            );
+            ui.add_space(theme::SP_SM);
+            viewkit::card(ui, "Correlation table", None, |ui| {
+                egui::Grid::new("ds_opt_sens_table").spacing([16.0, 4.0]).show(ui, |ui| {
+                    ui.label(theme::medium("Design variable").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("Pearson r").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("|r| rank").color(theme::ink_secondary(dark)));
+                    ui.end_row();
+                    for (rank, (name, r)) in rows.iter().enumerate() {
+                        ui.label(name);
+                        ui.label(RichText::new(format!("{r:+.3}")).monospace());
+                        ui.label(RichText::new(format!("#{}", rank + 1)).monospace().color(theme::ink_muted(dark)));
+                        ui.end_row();
+                    }
+                });
+            });
         });
     }
 
@@ -2087,7 +2941,7 @@ impl DesignSpaceView {
         let dark = ui.visuals().dark_mode;
         let pareto_col = theme::order_line(dark);
         let feas_col = theme::accent(dark);
-        let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
+        let infeas_col = theme::ink_muted(dark);
 
         let cell_sz = ((ui.available_width() - 24.0) / k as f32)
             .min((ui.available_height() - 40.0) / k as f32)
@@ -2431,23 +3285,25 @@ impl DesignSpaceView {
             }
 
             ui.add_space(10.0);
-            egui::Grid::new("ds_sens_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                ui.label(RichText::new("Variable").strong());
-                ui.label(RichText::new("Sobol S_i").strong());
-                ui.label(RichText::new("Sobol S_Ti").strong());
-                ui.label(RichText::new("Pearson r").strong());
-                ui.label(RichText::new("Spearman ρ").strong());
-                ui.label(RichText::new("PRCC").strong());
-                ui.end_row();
-                for s in &stat.sensitivities {
-                    ui.label(&s.var_name);
-                    ui.label(format!("{:.3}", s.sobol_first));
-                    ui.label(format!("{:.3}", s.sobol_total));
-                    ui.label(format!("{:+.3}", s.pearson_r));
-                    ui.label(format!("{:+.3}", s.spearman_rho));
-                    ui.label(format!("{:+.3}", s.prcc));
+            viewkit::card(ui, "Sensitivity indices", None, |ui| {
+                egui::Grid::new("ds_sens_table").spacing([14.0, 4.0]).show(ui, |ui| {
+                    ui.label(theme::medium("Variable").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("Sobol S_i").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("Sobol S_Ti").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("Pearson r").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("Spearman ρ").color(theme::ink_secondary(dark)));
+                    ui.label(theme::medium("PRCC").color(theme::ink_secondary(dark)));
                     ui.end_row();
-                }
+                    for s in &stat.sensitivities {
+                        ui.label(&s.var_name);
+                        ui.label(RichText::new(format!("{:.3}", s.sobol_first)).monospace());
+                        ui.label(RichText::new(format!("{:.3}", s.sobol_total)).monospace());
+                        ui.label(RichText::new(format!("{:+.3}", s.pearson_r)).monospace());
+                        ui.label(RichText::new(format!("{:+.3}", s.spearman_rho)).monospace());
+                        ui.label(RichText::new(format!("{:+.3}", s.prcc)).monospace());
+                        ui.end_row();
+                    }
+                });
             });
         });
     }
@@ -2738,7 +3594,7 @@ impl DesignSpaceView {
                             Points::new("Observed (infeasible)", obs_inf)
                                 .shape(MarkerShape::Cross)
                                 .radius(3.8)
-                                .color(Color32::from_gray(if dark { 115 } else { 135 })),
+                                .color(theme::ink_muted(dark)),
                         );
                     }
                     hv
@@ -2836,14 +3692,14 @@ impl DesignSpaceView {
                         painter.circle_filled(
                             s,
                             if is_sel { 5.5 } else { 3.5 },
-                            if c.feasible { Color32::WHITE } else { Color32::from_gray(140) },
+                            if c.feasible { theme::panel_fill(false) } else { theme::ink_muted(dark) },
                         );
                         painter.circle_stroke(
                             s,
                             if is_sel { 6.5 } else { 3.5 },
                             Stroke::new(
                                 if is_sel { 2.0 } else { 1.0 },
-                                if is_sel { theme::error(dark) } else { Color32::from_gray(24) },
+                                if is_sel { theme::error(dark) } else { theme::vp_edge(dark) },
                             ),
                         );
                     }
@@ -2943,7 +3799,7 @@ impl DesignSpaceView {
         .default_open(true)
         .show(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("ds_mc_cmp_scroll").show(ui, |ui| {
-                egui::Grid::new("ds_mc_cmp_grid").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                egui::Grid::new("ds_mc_cmp_grid").spacing([12.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Case").strong());
                     ui.label(RichText::new("Samples").strong());
                     ui.label(RichText::new("Pf").strong());
@@ -3351,36 +4207,33 @@ fn axis_value_matched(opt: &OptimizationResult, cand: &Candidate, ref_idx: usize
 }
 
 fn draw_surrogate_diag(ui: &mut egui::Ui, grid_id: &str, diag: &[&SurrogateDiagnostics], dark: bool) {
-    egui::CollapsingHeader::new(RichText::new("Surrogate LOO Diagnostics").strong())
-        .id_salt((grid_id, "hdr"))
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new(grid_id).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                ui.label(RichText::new("Output").strong());
-                ui.label(RichText::new("Surrogate").strong());
-                ui.label(RichText::new("LOO Q²").strong());
-                ui.label(RichText::new("NRMSE").strong());
-                ui.label(RichText::new("N train").strong());
-                ui.label(RichText::new("Status").strong());
+    viewkit::card(ui, "Surrogate LOO diagnostics", None, |ui| {
+        egui::Grid::new(grid_id).spacing([14.0, 4.0]).show(ui, |ui| {
+            ui.label(theme::medium("Output").color(theme::ink_secondary(dark)));
+            ui.label(theme::medium("Surrogate").color(theme::ink_secondary(dark)));
+            ui.label(theme::medium("LOO Q²").color(theme::ink_secondary(dark)));
+            ui.label(theme::medium("NRMSE").color(theme::ink_secondary(dark)));
+            ui.label(theme::medium("N train").color(theme::ink_secondary(dark)));
+            ui.label(theme::medium("Status").color(theme::ink_secondary(dark)));
+            ui.end_row();
+            for d in diag {
+                ui.label(&d.output_name);
+                ui.label(surrogate_kind_label(d.kind));
+                let qcol = if d.q2_loo >= 0.95 {
+                    theme::success(dark)
+                } else if d.q2_loo >= 0.8 {
+                    theme::warn(dark)
+                } else {
+                    theme::error(dark)
+                };
+                ui.colored_label(qcol, RichText::new(format!("{:.3}", d.q2_loo)).monospace());
+                ui.label(RichText::new(format!("{:.4}", d.nrmse)).monospace());
+                ui.label(RichText::new(d.n_train.to_string()).monospace());
+                ui.label(d.warning.as_deref().unwrap_or("Meets criterion"));
                 ui.end_row();
-                for d in diag {
-                    ui.label(&d.output_name);
-                    ui.label(surrogate_kind_label(d.kind));
-                    let qcol = if d.q2_loo >= 0.95 {
-                        theme::success(dark)
-                    } else if d.q2_loo >= 0.8 {
-                        theme::warn(dark)
-                    } else {
-                        theme::error(dark)
-                    };
-                    ui.colored_label(qcol, format!("{:.3}", d.q2_loo));
-                    ui.label(format!("{:.4}", d.nrmse));
-                    ui.label(d.n_train.to_string());
-                    ui.label(d.warning.as_deref().unwrap_or("OK"));
-                    ui.end_row();
-                }
-            });
+            }
         });
+    });
 }
 
 fn surrogate_kind_label(kind: SurrogateKind) -> &'static str {
@@ -3489,23 +4342,23 @@ fn paint_spec_markers(ui: &egui::Ui, tr: &egui_plot::PlotTransform, stat: &KpiSt
 fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str) {
     let dark = ui.visuals().dark_mode;
     egui::Frame::NONE
-        .fill(theme::card_fill(dark, false))
-        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-        .corner_radius(CornerRadius::same(6))
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(CornerRadius::same(theme::r_md()))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(140.0);
-            ui.label(RichText::new(title).small().weak());
-            ui.label(RichText::new(value).strong());
+            ui.label(RichText::new(title).small().color(theme::ink_muted(dark)));
+            ui.label(theme::semibold(value).color(theme::ink_primary(dark)));
             if !sub.is_empty() {
-                ui.label(RichText::new(sub).small().weak());
+                ui.label(RichText::new(sub).small().color(theme::ink_muted(dark)));
             }
         });
 }
 
 fn format_candidate_tooltip(ctx: &egui::Context, opt: &OptimizationResult, idx: usize, c: &Candidate) -> String {
     let mut lines = Vec::new();
-    let tag = if opt.pareto_indices.contains(&idx) { " ★ Pareto" } else { "" };
+    let tag = if opt.pareto_indices.contains(&idx) { " · Pareto" } else { "" };
     let feas = if c.feasible { "feasible" } else { "infeasible" };
     lines.push(format!("Candidate #{} ({feas}{tag})", c.id));
     for (j, n) in opt.var_names.iter().enumerate() {

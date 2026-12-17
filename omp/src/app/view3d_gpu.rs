@@ -122,6 +122,10 @@ struct Uniforms {
     pad0: f32,
     pad1: f32,
     pad2: f32,
+    /// studio backdrop top color (normalized sRGB)
+    bg_top: [f32; 4],
+    /// studio backdrop bottom color (normalized sRGB)
+    bg_bot: [f32; 4],
 }
 
 /// Triangle vertex: position (points, from the view's corner), camera depth, color, component.
@@ -409,6 +413,8 @@ struct U {
     pad0: f32,
     pad1: f32,
     pad2: f32,
+    bg_top: vec4<f32>,
+    bg_bot: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -604,6 +610,28 @@ fn z_to_depth(z: f32) -> f32 {
 fn corner(k: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0));
     return c[k];
+}
+
+// ---- fullscreen vertical studio backdrop gradient (drawn before scene geometry)
+struct BgOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) v: f32,
+};
+
+@vertex
+fn bg_vs(@builtin(vertex_index) vi: u32) -> BgOut {
+    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, 1.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, -3.0));
+    var uv_y = array<f32, 3>(0.0, 0.0, 2.0);
+    var o: BgOut;
+    o.pos = vec4<f32>(pos[vi], 0.0, 1.0);
+    o.v = uv_y[vi];
+    return o;
+}
+
+@fragment
+fn bg_fs(i: BgOut) -> @location(0) vec4<f32> {
+    let t = clamp(i.v, 0.0, 1.0);
+    return vec4<f32>(mix(u.bg_top.rgb, u.bg_bot.rgb, t), 1.0);
 }
 
 // ---- triangles: clip w = camera depth (perspective-correct), depth = near / z (reversed), or linear in ortho
@@ -1191,6 +1219,7 @@ impl RetainedPipes {
 struct Pipes {
     layout: wgpu::BindGroupLayout,
     samples: u32,
+    bg: wgpu::RenderPipeline,
     tri: wgpu::RenderPipeline,
     tri_a: wgpu::RenderPipeline,
     tri_id: wgpu::RenderPipeline,
@@ -1391,11 +1420,42 @@ impl Pipes {
             write: false,
             cmp: GreaterEqual,
         });
+        let bg = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bg_fs"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("bg_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("bg_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         if let Some(e) = block_on(scope.pop()).flatten() {
             return Err(e.to_string());
         }
         let retained = RetainedPipes::new(dev, samples);
-        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg, seg_id, liq, retained })
+        Ok(Pipes { layout, samples, bg, tri, tri_a, tri_id, sph, sph_id, seg, seg_id, liq, retained })
     }
 }
 
@@ -1754,7 +1814,8 @@ impl GpuView {
         w: u32,
         h: u32,
         px: f32,
-        bg: Color32,
+        bg_top: Color32,
+        bg_bot: Color32,
     ) -> Result<egui::TextureId, String> {
         let g = gpu().ok_or("no GPU")?;
         let (dev, q) = (&g.rs.device, &g.rs.queue);
@@ -1918,6 +1979,8 @@ impl GpuView {
             pad0: 0.0,
             pad1: 0.0,
             pad2: 0.0,
+            bg_top: [bg_top.r() as f32 / 255.0, bg_top.g() as f32 / 255.0, bg_top.b() as f32 / 255.0, 1.0],
+            bg_bot: [bg_bot.r() as f32 / 255.0, bg_bot.g() as f32 / 255.0, bg_bot.b() as f32 / 255.0, 1.0],
         };
         q.write_buffer(&res.ubuf, 0, bytes(std::slice::from_ref(&un)));
 
@@ -2023,8 +2086,12 @@ impl GpuView {
                 Some(ms) => (ms, Some(&t.color)),
                 None => (&t.color, None),
             };
-            let clear =
-                wgpu::Color { r: bg.r() as f64 / 255.0, g: bg.g() as f64 / 255.0, b: bg.b() as f64 / 255.0, a: 1.0 };
+            let clear = wgpu::Color {
+                r: bg_top.r() as f64 / 255.0,
+                g: bg_top.g() as f64 / 255.0,
+                b: bg_top.b() as f64 / 255.0,
+                a: 1.0,
+            };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("view3d"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2042,6 +2109,11 @@ impl GpuView {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if bg_top != bg_bot {
+                pass.set_bind_group(0, &res.bind, &[]);
+                pass.set_pipeline(&g.p.bg);
+                pass.draw(0..3, 0..1);
+            }
             if let (Some(rp), Some(ret_bind)) = (&g.p.retained, &res.ret_bind)
                 && !self.retained_opaque.is_empty()
             {

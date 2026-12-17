@@ -2,7 +2,7 @@
 //! (used by component attributes, Vec3 expressions, and optimization/MC measurement expressions).
 
 use super::super::icons::{self, ui as ic};
-use super::super::{numfield, theme, viewkit};
+use super::super::{detach, numfield, theme, viewkit};
 use eframe::egui::{self, Color32, RichText};
 use omp::expr::{self, Check, Tok, Verdict};
 use omp::model::{CaseSetup, FnSpec, Project};
@@ -203,7 +203,7 @@ pub(super) fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &
     let mut changed = false;
     let tip = if help.is_empty() { "Path to the selected file" } else { help };
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 30.0).clamp(90.0, 220.0);
+        let w = (ui.available_width() - 28.0).clamp(72.0, 220.0);
         let r = ui.add(egui::TextEdit::singleline(path).desired_width(w).hint_text("file path"));
         changed |= attach_help(r, tip).changed();
         if ui
@@ -339,7 +339,7 @@ fn layout_expr(
             }
         }
     }
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut i = 0;
@@ -371,6 +371,61 @@ pub(in crate::app) fn expr_edit(
     expr_edit_help(ui, text, ex, unit, width, hint, "")
 }
 
+/// Evaluates an attribute expression for inline preview beneath an expression field.
+/// Returns `(formatted_text, color, is_valid_numeric)` where valid numeric results omit the leading `= `.
+pub(super) fn expr_eval_summary(
+    ex: &ExprCtx,
+    text: &str,
+    unit: &str,
+    is_vec3: bool,
+    dark: bool,
+) -> Option<(String, Color32, bool)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(("empty expression".to_string(), verdict_color(dark, Verdict::Syntax), false));
+    }
+    let checks = ex.cases.check_attr(trimmed, ex.case, unit);
+    let worst = worst_verdict(&checks);
+    let u = unit.trim();
+    let us = if u.is_empty() || u == "-" { String::new() } else { format!(" {u}") };
+    let ok_verdict = matches!(worst, Verdict::Ok | Verdict::Unchecked);
+    let col = if ok_verdict { theme::ctx_expr(dark) } else { verdict_color(dark, worst) };
+
+    if !is_vec3 {
+        if let Ok(v) = ex.cases.eval_attr(trimmed, ex.case, unit)
+            && v.is_finite()
+        {
+            return Some((format!("{}{us}", omp::model::fmt_sci(v)), col, ok_verdict));
+        }
+    } else {
+        let parts: Vec<&str> = trimmed.split(';').map(str::trim).collect();
+        if parts.len() == 3 {
+            let vals: Option<Vec<f64>> = parts
+                .iter()
+                .map(|p| ex.cases.eval_attr(p, ex.case, unit).ok().filter(|v| v.is_finite()))
+                .collect();
+            if let Some(vs) = vals {
+                return Some((
+                    format!(
+                        "({}, {}, {}){us}",
+                        omp::model::fmt_sci(vs[0]),
+                        omp::model::fmt_sci(vs[1]),
+                        omp::model::fmt_sci(vs[2])
+                    ),
+                    col,
+                    ok_verdict,
+                ));
+            }
+        }
+    }
+    let msg = checks
+        .iter()
+        .find(|c| !matches!(c.verdict, Verdict::Ok | Verdict::Unchecked))
+        .map(|c| c.message.clone())
+        .unwrap_or_else(|| verdict_title(worst).to_string());
+    Some((msg, verdict_color(dark, worst), false))
+}
+
 /// [`expr_edit`] that also displays the attribute's `help` text above the expression check verdict tooltip.
 pub(super) fn expr_edit_help(
     ui: &mut egui::Ui,
@@ -384,16 +439,29 @@ pub(super) fn expr_edit_help(
     let dark = ui.visuals().dark_mode;
     let checks = ex.cases.check_attr(text, ex.case, unit);
     let worst = worst_verdict(&checks);
+    let ok_verdict = matches!(worst, Verdict::Ok | Verdict::Unchecked);
+    let accent = if ok_verdict { theme::ctx_expr(dark) } else { verdict_color(dark, worst) };
     let mut layouter =
         |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout_expr(ui, buf.as_str(), wrap, ex, unit, dark);
-    let resp = ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).layouter(&mut layouter));
-    let oc = verdict_color(dark, worst);
-    ui.painter().rect_stroke(
-        resp.rect.expand(1.0),
-        3.0,
-        egui::Stroke::new(if worst == Verdict::Unchecked { 1.0 } else { 1.5 }, oc),
-        egui::StrokeKind::Outside,
-    );
+    let resp = ui
+        .scope(|ui| {
+            let v = ui.visuals_mut();
+            v.extreme_bg_color = theme::ctx_expr_bg(dark);
+            v.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.0, if ok_verdict { accent.gamma_multiply(0.65) } else { accent });
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, accent);
+            v.widgets.active.bg_stroke = egui::Stroke::new(1.4, accent);
+            ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).layouter(&mut layouter))
+        })
+        .inner;
+    if !ok_verdict {
+        ui.painter().rect_stroke(
+            resp.rect.expand(0.5),
+            theme::r_sm() as f32,
+            egui::Stroke::new(1.4, accent),
+            egui::StrokeKind::Outside,
+        );
+    }
     let changed = resp.changed();
     resp.on_hover_ui(|ui| {
         ui.set_max_width(420.0);
@@ -467,13 +535,8 @@ pub(super) fn show_attr_expr_modal_help(
     let mut changed = false;
     let dark = ctx.theme() == egui::Theme::Dark;
 
-    egui::Window::new(format!("Expression Editor — {title}"))
-        .id(egui::Id::unique(("omp_attr_expr_win", modal_key)))
-        .open(&mut open)
-        .resizable(true)
-        .default_width(540.0)
-        .min_width(360.0)
-        .show(ctx, |ui| {
+    let win_title = format!("Expression editor — {title}");
+    detach::styled_window(ctx, ("omp_attr_expr_win", modal_key), &win_title, [540.0, 480.0], &mut open, |ui| {
             let checks = ex.cases.check_attr(text, ex.case, unit);
             let worst = worst_verdict(&checks);
 
@@ -501,25 +564,37 @@ pub(super) fn show_attr_expr_modal_help(
             });
             ui.add_space(4.0);
 
+            let ok_verdict = matches!(worst, Verdict::Ok | Verdict::Unchecked);
+            let oc = if ok_verdict { theme::ctx_expr(dark) } else { verdict_color(dark, worst) };
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                 layout_expr(ui, buf.as_str(), wrap, ex, unit, dark)
             };
-            let te_resp = ui.add(
-                egui::TextEdit::multiline(text)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(if is_vec3 { "x_expr; y_expr; z_expr" } else { "e.g. 2*L + 5[mm]" })
-                    .layouter(&mut layouter),
-            );
-            let oc = verdict_color(dark, worst);
-            ui.painter().rect_stroke(
-                te_resp.rect.expand(1.0),
-                3.0,
-                egui::Stroke::new(1.5, oc),
-                egui::StrokeKind::Outside,
-            );
+            let te_resp = ui
+                .scope(|ui| {
+                    let v = ui.visuals_mut();
+                    v.extreme_bg_color = theme::ctx_expr_bg(dark);
+                    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, oc.gamma_multiply(0.75));
+                    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, oc);
+                    v.widgets.active.bg_stroke = egui::Stroke::new(1.5, oc);
+                    ui.add(
+                        egui::TextEdit::multiline(text)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(if is_vec3 { "x_expr; y_expr; z_expr" } else { "e.g. 2*L + 5[mm]" })
+                            .layouter(&mut layouter),
+                    )
+                })
+                .inner;
+            if !ok_verdict {
+                ui.painter().rect_stroke(
+                    te_resp.rect.expand(0.5),
+                    theme::r_sm() as f32,
+                    egui::Stroke::new(1.5, oc),
+                    egui::StrokeKind::Outside,
+                );
+            }
             let te_tip = if help.is_empty() {
-                "Mathematical expression over Case Setup parameters, constants, functions, and optional [unit] tags."
+                "Mathematical expression over Case setup parameters, constants, functions, and optional [unit] tags."
             } else {
                 help
             };
@@ -528,9 +603,9 @@ pub(super) fn show_attr_expr_modal_help(
             ui.add_space(6.0);
             // Live evaluation preview
             egui::Frame::group(ui.style())
-                .fill(theme::card_fill(dark, false))
-                .stroke(egui::Stroke::new(1.0, theme::card_stroke(dark)))
-                .corner_radius(theme::R_MD)
+                .fill(theme::panel_alt_fill(dark))
+                .stroke(egui::Stroke::new(1.0, theme::border_default(dark)))
+                .corner_radius(theme::r_md())
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     let case_name = ex.cases.cases.get(ex.case).map(|c| c.name.as_str()).unwrap_or("Case 1");
@@ -545,16 +620,8 @@ pub(super) fn show_attr_expr_modal_help(
                             ui.label(RichText::new(&c.message).small());
                         });
                     }
-                    if !is_vec3 {
-                        if let Ok(v) = ex.cases.eval_attr(text, ex.case, unit) {
-                            let u = if unit.trim().is_empty() || unit.trim() == "-" { "" } else { unit.trim() };
-                            ui.label(
-                                RichText::new(format!("= {} {u}", omp::model::fmt_sci(v)))
-                                    .monospace()
-                                    .strong()
-                                    .color(theme::success(dark)),
-                            );
-                        }
+                    if let Some((ev, col, true)) = expr_eval_summary(ex, text, unit, is_vec3, dark) {
+                        ui.label(RichText::new(format!("= {ev}")).monospace().strong().color(col));
                     }
                 });
 
@@ -616,7 +683,9 @@ pub(super) fn show_attr_expr_modal_help(
             ui.label(RichText::new(expr_help(unit)).small().weak());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Done").clicked() {
+                let bg = theme::solid_accent_bg(dark);
+                let ink = theme::on_solid(bg);
+                if ui.add(egui::Button::new(theme::semibold("Done").color(ink)).fill(bg)).clicked() {
                     close_clicked = true;
                 }
             });
@@ -646,13 +715,8 @@ pub(super) fn show_meas_expr_modal(
     let mut changed = false;
     let dark = ctx.theme() == egui::Theme::Dark;
 
-    egui::Window::new(format!("Measurement Expression Editor — {title}"))
-        .id(egui::Id::unique(("omp_meas_expr_win", modal_key)))
-        .open(&mut open)
-        .resizable(true)
-        .default_width(540.0)
-        .min_width(360.0)
-        .show(ctx, |ui| {
+    let win_title = format!("Measurement expression editor — {title}");
+    detach::styled_window(ctx, ("omp_meas_expr_win", modal_key), &win_title, [540.0, 460.0], &mut open, |ui| {
             ui.label(
                 RichText::new("Combine channel reductions (peak, rms, mean, min, max, last, integral, t_peak) with arithmetic and case parameters.")
                     .small()
@@ -752,7 +816,9 @@ pub(super) fn show_meas_expr_modal(
             }
 
             ui.add_space(8.0);
-            if ui.button("Done").clicked() {
+            let bg = theme::solid_accent_bg(dark);
+            let ink = theme::on_solid(bg);
+            if ui.add(egui::Button::new(theme::semibold("Done").color(ink)).fill(bg)).clicked() {
                 close_clicked = true;
             }
         });
@@ -821,13 +887,14 @@ fn layout_meas_expr(ui: &egui::Ui, t: &str, wrap: f32, dark: bool) -> std::sync:
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
-/// Width-filling number input that shows `unit` as a suffix (Case Setup values); true when the value changed.
+/// Width-filling right-aligned monospace number input showing `unit` as a suffix (Case setup values).
 pub(super) fn num_edit_unit_w(ui: &mut egui::Ui, v: &mut f64, unit: &str, width: f32) -> bool {
     let speed = (v.abs() * 0.01).max(1e-4);
     let suffix =
         if !unit.trim().is_empty() && unit.trim() != "-" { format!(" {}", unit.trim()) } else { String::new() };
-    let w = (width - 4.0).max(40.0);
-    ui.scope(|ui| {
+    let w = (width - 6.0).max(40.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
         ui.style_mut().spacing.interact_size.x = w;
         numfield::bounded_drag(ui, v, f64::NEG_INFINITY, f64::INFINITY, |mut dv| {
             dv = dv.speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci);

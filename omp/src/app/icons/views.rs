@@ -55,6 +55,20 @@ pub const RADIATION: Icon = Icon("radiation");
 pub const HEAT_SOURCE: Icon = Icon("heat_source");
 pub const WAVE: Icon = Icon("wave");
 
+// Optimization, 3D filter, and comparison icons.
+pub const COMPARE: Icon = Icon("x_compare");
+pub const PARETO: Icon = Icon("x_pareto");
+pub const PARALLEL: Icon = Icon("x_parallel");
+pub const HIST: Icon = Icon("x_hist");
+pub const SURFACE: Icon = Icon("x_surface");
+pub const TOPOLOGY: Icon = Icon("x_topology");
+pub const OPTIMIZE: Icon = Icon("x_optimize");
+pub const CALIB: Icon = Icon("x_calib");
+pub const ISO: Icon = Icon("x_iso");
+pub const SECTION: Icon = Icon("x_section");
+pub const STREAM: Icon = Icon("x_stream");
+pub const DEFORM: Icon = Icon("x_deform");
+
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
     PLOT,
@@ -83,6 +97,18 @@ pub const ALL: &[Icon] = &[
     RADIATION,
     HEAT_SOURCE,
     WAVE,
+    COMPARE,
+    PARETO,
+    PARALLEL,
+    HIST,
+    SURFACE,
+    TOPOLOGY,
+    OPTIMIZE,
+    CALIB,
+    ISO,
+    SECTION,
+    STREAM,
+    DEFORM,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -228,6 +254,78 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             ]);
             p.poly(&[[3.0, 14.5], [9.0, 14.5], [10.5, 18.5], [15.5, 18.5], [17.0, 14.5], [21.0, 14.5]]);
             p.poly(&[[3.0, 18.5], [9.0, 18.5], [10.5, 14.5], [15.5, 14.5], [17.0, 18.5], [21.0, 18.5]]);
+        }
+        "x_compare" => {
+            p.rect(3.0, 5.0, 10.0, 19.0, 0.5);
+            p.rect(14.0, 5.0, 21.0, 19.0, 0.5);
+            p.line([12.0, 2.5], [12.0, 21.5]);
+        }
+        "x_pareto" => {
+            p.poly(&[[4.0, 3.0], [4.0, 20.0], [21.0, 20.0]]);
+            p.bezier([7.0, 6.0], [8.0, 13.0], [11.0, 16.0], [19.0, 17.0]);
+            for q in [[7.0, 6.0], [9.5, 12.4], [19.0, 17.0], [15.0, 9.0], [18.0, 6.0]] {
+                p.dot(q, 1.5);
+            }
+        }
+        "x_parallel" => {
+            p.line([4.0, 3.0], [4.0, 21.0]);
+            p.line([12.0, 3.0], [12.0, 21.0]);
+            p.line([20.0, 3.0], [20.0, 21.0]);
+            p.thin(|p| {
+                p.poly(&[[4.0, 7.0], [12.0, 15.0], [20.0, 6.0]]);
+                p.poly(&[[4.0, 16.0], [12.0, 8.0], [20.0, 17.0]]);
+            });
+        }
+        "x_hist" => {
+            p.line([3.0, 20.0], [21.0, 20.0]);
+            p.rect(5.0, 14.0, 8.0, 20.0, 0.0);
+            p.rect(10.5, 6.0, 13.5, 20.0, 0.0);
+            p.rect(16.0, 11.0, 19.0, 20.0, 0.0);
+        }
+        "x_surface" => {
+            p.closed(&[[2.5, 14.0], [7.5, 9.0], [12.0, 12.0], [17.0, 14.0], [21.5, 9.0], [19.0, 18.0], [14.0, 19.5], [9.5, 17.0], [4.0, 20.0]]);
+            p.thin(|p| {
+                p.line([7.0, 10.0], [8.0, 17.0]);
+                p.line([14.0, 13.5], [14.5, 19.0]);
+            });
+        }
+        "x_topology" => {
+            p.rect(3.0, 4.0, 7.0, 20.0, 0.0);
+            p.poly(&[[7.0, 6.0], [20.0, 12.0], [7.0, 18.0]]);
+            p.line([7.0, 18.0], [13.0, 8.8]);
+            p.line([7.0, 6.0], [13.0, 15.2]);
+        }
+        "x_optimize" => {
+            p.circle([12.0, 12.0], 8.5);
+            p.line([12.0, 2.0], [12.0, 6.0]);
+            p.line([12.0, 18.0], [12.0, 22.0]);
+            p.line([2.0, 12.0], [6.0, 12.0]);
+            p.line([18.0, 12.0], [22.0, 12.0]);
+            p.dot([12.0, 12.0], 2.0);
+        }
+        "x_calib" => {
+            p.poly(&[[4.0, 4.0], [4.0, 20.0], [21.0, 20.0]]);
+            p.bezier([6.0, 17.0], [10.0, 16.0], [13.0, 6.0], [20.0, 5.0]);
+            for q in [[8.0, 14.0], [12.0, 12.0], [15.0, 6.0]] {
+                p.dot(q, 1.5);
+            }
+        }
+        "x_iso" => {
+            p.ellipse([12.0, 12.5], 8.0, 7.0);
+            p.thin(|p| p.ellipse([12.0, 12.5], 4.0, 3.5));
+        }
+        "x_section" => {
+            p.closed(&[[4.0, 8.0], [12.0, 4.0], [20.0, 8.0], [20.0, 16.0], [12.0, 20.0], [4.0, 16.0]]);
+            p.line([12.0, 2.0], [12.0, 22.0]);
+        }
+        "x_stream" => {
+            p.bezier([2.5, 7.0], [8.0, 3.0], [16.0, 8.5], [21.5, 7.0]);
+            p.bezier([2.5, 13.0], [8.5, 10.0], [16.0, 14.5], [21.5, 13.0]);
+            p.bezier([2.5, 19.0], [8.5, 17.0], [16.0, 20.5], [21.5, 19.0]);
+        }
+        "x_deform" => {
+            p.thin(|p| p.line([3.0, 8.0], [21.0, 8.0]));
+            p.closed(&[[3.0, 11.0], [10.0, 11.5], [16.0, 13.5], [21.0, 18.0], [21.0, 21.0], [16.0, 16.5], [10.0, 14.5], [3.0, 14.0]]);
         }
         _ => return false,
     }

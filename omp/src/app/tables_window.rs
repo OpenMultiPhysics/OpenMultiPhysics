@@ -4,7 +4,7 @@
 //! the attribute editor ([`table_field`]); other code reaches it through [`request_open`] / [`request_new`]
 //! (egui memory), so no window state has to be threaded through the app.
 
-use super::{detach, numfield, theme, viewkit};
+use super::{detach, icons, numfield, theme, viewkit};
 use eframe::egui::{self, RichText};
 use egui_plot::{Line, PlotPoints, Points};
 use omp::library::{self, ParamKind};
@@ -1014,15 +1014,9 @@ fn rename_table(project: &mut Project, old: &str, new: &str) {
     }
 }
 
-/// Draws the Tables window (a window of its own where the backend allows) and handles requests made through
-/// [`request_open`] / [`request_new`] / [`request_new_with_data`]. True when the project changed.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut TablesUi) -> bool {
     let mut changed = false;
-    // requests from the attribute editor
-    let req = ctx.data_mut(|d| d.remove_temp::<Req>(req_id()));
-    let sid = state_id(project);
-    let mut st = ctx.data_mut(|d| d.remove_temp::<TablesUi>(sid)).unwrap_or_default();
-    if let Some(r) = req {
+    if let Some(r) = ctx.data_mut(|d| d.remove_temp::<Req>(req_id())) {
         for (name, ndim) in r.create {
             if omp::materials::find_table(&project.tables, &name).is_none() {
                 project.tables.push(default_table(&name, ndim));
@@ -1048,36 +1042,78 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
             st.confirm_delete = None;
         }
     }
-    let mut open = is_open(ctx);
-    if open {
-        detach::native_window(
-            ctx,
-            "tables_window",
-            "Tables — lookup tables and tabular inputs",
-            [940.0, 640.0],
-            &mut open,
-            |ui| {
-                changed |= window_body(ui, &mut st, &mut *project);
-            },
-        );
-        if open != is_open(ctx) {
-            ctx.data_mut(|d| d.insert_temp(open_id(), open));
-        }
-    }
-    ctx.data_mut(|d| d.insert_temp(sid, st));
     changed
 }
 
-fn window_body(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bool {
+/// Renders the Tables editor inline (for modal sheets or embedded containers) and handles queued
+/// [`request_open`] / [`request_new`] / [`request_new_with_data`] calls. True when the project changed.
+pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
+    let sid = state_id(project);
+    let mut st = ui.ctx().data_mut(|d| d.remove_temp::<TablesUi>(sid)).unwrap_or_default();
+    let mut changed = apply_requests(ui.ctx(), project, &mut st);
+    changed |= window_body(ui, &mut st, project);
+    ui.ctx().data_mut(|d| d.insert_temp(sid, st));
+    changed
+}
+
+/// Draws the Tables window (a window of its own where the backend allows) and handles requests made through
+/// [`request_open`] / [`request_new`] / [`request_new_with_data`]. True when the project changed.
+pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+    let mut open = is_open(ctx);
+    if !open {
+        return false;
+    }
     let mut changed = false;
+    detach::native_window(
+        ctx,
+        "tables_window",
+        "Tables — lookup tables and tabular inputs",
+        [940.0, 640.0],
+        &mut open,
+        |ui| {
+            changed |= show_contents(ui, project);
+        },
+    );
+    if open != is_open(ctx) {
+        ctx.data_mut(|d| d.insert_temp(open_id(), open));
+    }
+    changed
+}
+
+fn ensure_table_selection(st: &mut TablesUi, project: &Project) {
     if let Some(i) = st.selected
         && i >= project.tables.len()
     {
         st.selected = None;
     }
+    if let Some((cid, key)) = st.selected_inline.clone() {
+        let sites = cached_inline_sites(st, project);
+        if !sites.iter().any(|s| s.comp_id == cid && s.key == key) {
+            st.selected_inline = None;
+        }
+    }
+    if st.selected.is_none() && st.selected_inline.is_none() {
+        let sorted = sorted_indices(&project.tables);
+        if let Some(&first) = sorted.first() {
+            st.selected = Some(first);
+            st.name_for = None;
+        } else {
+            let sites = cached_inline_sites(st, project);
+            if let Some(first) = sites.first() {
+                st.selected_inline = Some((first.comp_id, first.key.clone()));
+                st.slice = 0;
+            }
+        }
+    }
+}
+
+fn window_body(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bool {
+    let mut changed = false;
+    ensure_table_selection(st, project);
     egui::Panel::left("tables_win_list").default_size(270.0).resizable(true).show(ui, |ui| {
         changed |= list_panel(ui, st, project);
     });
+    ensure_table_selection(st, project);
     egui::ScrollArea::vertical().id_salt("tables_win_editor").show(ui, |ui| {
         changed |= editor_panel(ui, st, project);
     });
@@ -1341,13 +1377,22 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
             }
             st.selected_inline = None;
         }
-        let has_inline = !cached_inline_sites(st, project).is_empty();
-        let hint = if has_inline {
-            "Select a table or an inline model table on the left, or create a new one."
-        } else {
-            "Select a table on the left, or create one."
-        };
-        ui.label(RichText::new(hint).weak());
+        if viewkit::empty_state_cta(
+            ui,
+            icons::views::TABLE,
+            "No tables in this model",
+            "Create a 1D, 2D, or 3D lookup table or import CSV data to share across components and materials.",
+            Some("+ Add 1D table"),
+        ) {
+            let name = omp::materials::unique_table_name(&project.tables, "table_1d");
+            project.tables.push(default_table(&name, 1));
+            st.selected = Some(project.tables.len() - 1);
+            st.selected_inline = None;
+            st.name_for = None;
+            st.confirm_delete = None;
+            st.inline_cache = None;
+            return true;
+        }
         return false;
     };
     let dark = ui.visuals().dark_mode;

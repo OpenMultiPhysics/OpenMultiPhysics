@@ -63,11 +63,11 @@ impl BusRadix {
 }
 
 pub fn has_data(r: &CaseResult) -> bool {
-    if r.kind != omp::model::StudyKind::Transient || r.time.len() < 2 {
+    if r.kind != omp::model::StudyKind::Transient || r.sample_count() < 2 {
         return false;
     }
     let has_meta =
-        r.circ.as_ref().is_some_and(|c| c.logic_meta.is_some() && (!r.time.is_empty() || !c.frames.is_empty()));
+        r.circ.as_ref().is_some_and(|c| c.logic_meta.is_some() && (r.sample_count() > 0 || !c.frames.is_empty()));
     let has_logic_comp_ch = r.circ.as_ref().is_some_and(|c| {
         let logic_names: BTreeSet<&str> = c
             .layout
@@ -309,16 +309,22 @@ struct BusSeg {
 }
 
 fn decode_bus(r: &CaseResult, bus: &LogicBusMeta, v_il: f64, v_ih: f64) -> Vec<BusSeg> {
-    let t = &r.time;
+    let t = r.time_cow();
     if t.len() < 2 || bus.bits.is_empty() {
         return Vec::new();
     }
     // Look up bit channels `comp.b0`, `comp.b1`, ...
-    let bit_chans: Vec<Option<usize>> =
-        bus.bits.iter().map(|b| r.channels.iter().position(|ch| ch.comp == bus.comp && ch.name == *b)).collect();
+    let bit_chans: Vec<Option<std::borrow::Cow<'_, [f64]>>> = bus
+        .bits
+        .iter()
+        .map(|b| r.channels.iter().position(|ch| ch.comp == bus.comp && ch.name == *b).map(|ci| r.channel_cow(ci)))
+        .collect();
     let has_bits = bit_chans.iter().any(|c| c.is_some());
-    let fallback_bus =
-        r.channels.iter().position(|ch| ch.comp == bus.comp && matches!(ch.name.as_str(), "bus" | "code"));
+    let fallback_bus = r
+        .channels
+        .iter()
+        .position(|ch| ch.comp == bus.comp && matches!(ch.name.as_str(), "bus" | "code"))
+        .map(|ci| r.channel_cow(ci));
 
     let mut segs: Vec<BusSeg> = Vec::new();
     let mut cur_word: Option<BusWord> = None;
@@ -332,8 +338,8 @@ fn decode_bus(r: &CaseResult, bus: &LogicBusMeta, v_il: f64, v_ih: f64) -> Vec<B
                 if bi >= 64 {
                     break;
                 }
-                if let Some(ci) = ch_opt {
-                    let v = r.data.get(*ci).and_then(|d| d.get(si)).copied().unwrap_or(0.0);
+                if let Some(d) = ch_opt {
+                    let v = d.get(si).copied().unwrap_or(0.0);
                     if !v.is_finite() || (v >= v_il && v <= v_ih) {
                         unk = true;
                         break;
@@ -343,8 +349,8 @@ fn decode_bus(r: &CaseResult, bus: &LogicBusMeta, v_il: f64, v_ih: f64) -> Vec<B
                 }
             }
             if unk { BusWord::Unknown } else { BusWord::Known(val) }
-        } else if let Some(ci) = fallback_bus {
-            let v = r.data.get(ci).and_then(|d| d.get(si)).copied().unwrap_or(0.0);
+        } else if let Some(d) = &fallback_bus {
+            let v = d.get(si).copied().unwrap_or(0.0);
             if v.is_finite() && v >= 0.0 { BusWord::Known(v.round() as u64) } else { BusWord::Unknown }
         } else {
             BusWord::Unknown
@@ -379,6 +385,14 @@ struct EdgeSummary {
     duty: Option<f64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TimingLaneMode {
+    #[default]
+    All,
+    Bus,
+    Bits,
+}
+
 pub struct TimingView {
     /// Selected signal indices into `r.channels`.
     pub sel_sigs: BTreeSet<usize>,
@@ -402,6 +416,14 @@ pub struct TimingView {
     pub delay_out: Option<usize>,
     /// Snap cursor clicks/drags to nearest logic threshold crossing on the hovered signal.
     pub snap_edges: bool,
+    /// Lane display mode (`All`, `Bus`, `Bits`).
+    lane_mode: TimingLaneMode,
+    /// Playhead transport state driving `cursor_a`.
+    playing: bool,
+    looping: bool,
+    play_speed: f32,
+    play_accum: f32,
+    play_frame: usize,
     /// Sidebar filter query for buses and signals.
     tree_search: String,
     /// Visible time window `[t_lo, t_hi]`.
@@ -430,6 +452,12 @@ impl Default for TimingView {
             delay_in: None,
             delay_out: None,
             snap_edges: false,
+            lane_mode: TimingLaneMode::All,
+            playing: false,
+            looping: true,
+            play_speed: 1.0,
+            play_accum: 0.0,
+            play_frame: 0,
             tree_search: String::new(),
             t_view: (0.0, 1.0),
             init: None,
@@ -456,7 +484,9 @@ impl TimingView {
     }
 
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
-        let key = (case, r.channels.len(), r.time.len(), r.time.as_ptr() as usize);
+        let sk = r.store_key();
+        let sk_hash = (sk.store_id() as usize).wrapping_mul(31) ^ (sk.generation() as usize);
+        let key = (case, r.channels.len(), r.sample_count(), sk_hash);
         if self.init == Some(key) {
             return;
         }
@@ -489,7 +519,14 @@ impl TimingView {
         }
 
         let sigs = collect_signals(r);
-        let is_zero = |idx: usize| r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d));
+        let is_zero = |idx: usize| {
+            if let Some(cs) = r.channel_summary(idx) {
+                return cs.finite_count == 0
+                    || (cs.min.abs() <= viewkit::NEAR_ZERO_TOL && cs.max.abs() <= viewkit::NEAR_ZERO_TOL);
+            }
+            let d = r.channel_cow(idx);
+            !d.is_empty() && viewkit::is_near_zero_slice(&d)
+        };
         for s in &sigs {
             if s.is_logic && s.is_voltage && !is_zero(s.idx) && self.sel_sigs.len() < 12 {
                 self.sel_sigs.insert(s.idx);
@@ -520,8 +557,9 @@ impl TimingView {
         self.delay_in = logic_v.first().copied();
         self.delay_out = logic_v.get(1).copied().or(self.delay_in);
 
-        let t0 = r.time.first().copied().unwrap_or(0.0);
-        let t1 = r.time.last().copied().unwrap_or(1.0);
+        let n_samples = r.sample_count();
+        let t0 = r.time_at(0).unwrap_or(0.0);
+        let t1 = n_samples.checked_sub(1).and_then(|i| r.time_at(i)).unwrap_or(1.0);
         let span = (t1 - t0).max(1e-18);
         self.t_view = (t0, t0 + span);
         self.cursor_a = t0 + 0.25 * span;
@@ -565,7 +603,7 @@ impl TimingView {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(210.0);
-                    ui.label(RichText::new("Logic Thresholds").strong());
+                    ui.label(app_theme::semibold("Logic thresholds"));
                     ui.separator();
                     egui::Grid::new("timing_thresh").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                         ui.label("V_DD [V]");
@@ -590,7 +628,7 @@ impl TimingView {
                     let (v_il, v_ih) = self.thresholds();
                     ui.label(RichText::new(format!("V_IL = {} V, V_IH = {} V", fmt2(v_il), fmt2(v_ih))).small().weak());
                     ui.add_space(app_theme::SP_XS);
-                    if ui.add(icons::button(icons::ui::RESET, "Reset to Defaults")).clicked() {
+                    if ui.add(icons::button(icons::ui::RESET, "Reset to defaults")).clicked() {
                         self.reset_thresholds(meta);
                     }
                 });
@@ -599,8 +637,8 @@ impl TimingView {
                 .on_hover_text("Current V_IL / V_IH thresholds");
         });
         ui.checkbox(&mut self.shade_indeterminate, "Shade V_IL..V_IH (X)");
-        ui.checkbox(&mut self.show_violations, "Setup/Hold Markers");
-        ui.checkbox(&mut self.show_analog, "Include Analog Channels");
+        ui.checkbox(&mut self.show_violations, "Setup/hold markers");
+        ui.checkbox(&mut self.show_analog, "Include analog channels");
         ui.separator();
 
         // Filter search box for buses & signals
@@ -637,7 +675,7 @@ impl TimingView {
                 .filter(|(_, b)| q.is_empty() || b.name.to_ascii_lowercase().contains(&q))
                 .collect();
             if !matching_buses.is_empty() {
-                ui.label(RichText::new("Buses").strong());
+                viewkit::section_header(ui, "Buses", None);
                 for (bi, b) in matching_buses {
                     ui.horizontal_wrapped(|ui| {
                         let mut on = self.sel_buses.contains(&bi);
@@ -665,9 +703,16 @@ impl TimingView {
             }
         }
 
-        let is_zero = |idx: usize| r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d));
+        let is_zero = |idx: usize| {
+            if let Some(cs) = r.channel_summary(idx) {
+                return cs.finite_count == 0
+                    || (cs.min.abs() <= viewkit::NEAR_ZERO_TOL && cs.max.abs() <= viewkit::NEAR_ZERO_TOL);
+            }
+            let d = r.channel_cow(idx);
+            !d.is_empty() && viewkit::is_near_zero_slice(&d)
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Signals").strong());
+            ui.label(app_theme::semibold("Signals"));
             if ui.small_button("Logic").on_hover_text("Select logic voltage signals").clicked() {
                 self.sel_sigs.clear();
                 for s in &sigs {
@@ -705,9 +750,9 @@ impl TimingView {
             let z_total = zero_sigs.len();
             let z_nsel = zero_sigs.iter().filter(|s| self.sel_sigs.contains(&s.idx)).count();
             let hdr = if z_nsel > 0 {
-                format!("Zero Value  ({z_nsel}/{z_total})")
+                format!("Zero value  ({z_nsel}/{z_total})")
             } else {
-                format!("Zero Value  ({z_total})")
+                format!("Zero value  ({z_total})")
             };
             ui.add_space(4.0);
             let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
@@ -736,7 +781,7 @@ impl TimingView {
         {
             ui.separator();
             let err_col = app_theme::error(dark);
-            ui.label(RichText::new(format!("Timing Violations ({})", m.violations.len())).strong().color(err_col));
+            ui.label(app_theme::semibold(format!("Timing violations ({})", m.violations.len())).color(err_col));
             for v in &m.violations {
                 ui.label(
                     RichText::new(format!("{} ({}) @ {} ×{}", v.comp, v.kind, fmt_time(v.t), v.count))
@@ -773,19 +818,20 @@ impl TimingView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, _case: usize, r: &CaseResult) {
         self.ensure_init(r.case, r);
-        if r.time.len() < 2 {
+        let r_time = r.time_cow();
+        if r_time.len() < 2 {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "No Transient Time History",
+                "No transient time history",
                 "Run a transient study with digital or logic components to inspect timing waveforms and decoded buses.",
             );
             return;
         }
         let meta = r.circ.as_ref().and_then(|c| c.logic_meta.as_ref());
         let sigs = collect_signals(r);
-        let t_min = r.time[0];
-        let t_max = *r.time.last().unwrap_or(&1.0);
+        let t_min = r_time[0];
+        let t_max = *r_time.last().unwrap_or(&1.0);
         let t_span = (t_max - t_min).max(1e-18);
         let (v_il, v_ih) = self.thresholds();
         let v_mid = 0.5 * (v_il + v_ih);
@@ -795,186 +841,118 @@ impl TimingView {
         let col_hi = app_theme::success(dark);
         let col_x = app_theme::warn(dark);
         let col_bus = app_theme::series_line(2, dark);
-        let col_cur_a = app_theme::series_text(5, dark);
+        let col_cur_a = app_theme::accent(dark);
         let col_cur_b = app_theme::series_text(1, dark);
         let col_analog = app_theme::series_line(7, dark);
         let t_sel = viewkit::UnitSel::get(ui.ctx(), "s");
 
-        // Top toolbar: fit, numeric cursors, edge snap, delay pair & readout
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Fit")
-                .on_hover_text("Reset time zoom to full simulation window (or double-click canvas)")
-                .clicked()
-            {
-                self.t_view = (t_min, t_max);
-            }
-            ui.checkbox(&mut self.snap_edges, "Edge Snap")
-                .on_hover_text("Snap Cursor A/B clicks and drags to the nearest logic threshold crossing");
-            ui.separator();
-            let dt_ab = self.cursor_b - self.cursor_a;
-            let f_ab = if dt_ab.abs() > 1e-18 { format!(" ({} Hz)", fmt2(1.0 / dt_ab.abs())) } else { String::new() };
-            ui.label(RichText::new("A:").strong().color(col_cur_a));
-            super::numfield::checked_aff_unit(
-                ui,
-                &mut self.cursor_a,
-                t_sel.a,
-                t_sel.b,
-                t_span * 1e-4,
-                t_min,
-                t_max,
-                false,
-                &t_sel.shown,
-            )
-            .on_hover_text(format!("Cursor A ({})", fmt_time(self.cursor_a)));
-            ui.label(RichText::new(&t_sel.shown).small().weak());
-            ui.label(RichText::new("B:").strong().color(col_cur_b));
-            super::numfield::checked_aff_unit(
-                ui,
-                &mut self.cursor_b,
-                t_sel.a,
-                t_sel.b,
-                t_span * 1e-4,
-                t_min,
-                t_max,
-                false,
-                &t_sel.shown,
-            )
-            .on_hover_text(format!("Cursor B ({})", fmt_time(self.cursor_b)));
-            ui.label(RichText::new(&t_sel.shown).small().weak());
-            ui.label(RichText::new(format!("Δt = {}{f_ab}", fmt_time(dt_ab))).strong());
-            ui.separator();
-
-            let label_of = |idx: Option<usize>| -> String {
-                idx.and_then(|i| sigs.iter().find(|s| s.idx == i))
-                    .map(|s| s.label.clone())
-                    .unwrap_or_else(|| "(none)".into())
-            };
-            let (plotted_v, other_v): (Vec<&SigInfo>, Vec<&SigInfo>) =
-                sigs.iter().filter(|s| s.is_voltage).partition(|s| self.sel_sigs.contains(&s.idx));
-            ui.label("Ref:");
-            egui::ComboBox::from_id_salt("timing_ref").selected_text(label_of(self.delay_in)).width(120.0).show_ui(
-                ui,
-                |ui| {
-                    if !plotted_v.is_empty() {
-                        ui.label(RichText::new("Plotted").small().weak());
-                        for s in &plotted_v {
-                            ui.selectable_value(&mut self.delay_in, Some(s.idx), RichText::new(&s.label).strong());
-                        }
-                        if !other_v.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new("Other Voltage Channels").small().weak());
-                        }
-                    }
-                    for s in &other_v {
-                        ui.selectable_value(&mut self.delay_in, Some(s.idx), &s.label);
-                    }
-                },
-            );
-            ui.label("Out:");
-            egui::ComboBox::from_id_salt("timing_out").selected_text(label_of(self.delay_out)).width(120.0).show_ui(
-                ui,
-                |ui| {
-                    if !plotted_v.is_empty() {
-                        ui.label(RichText::new("Plotted").small().weak());
-                        for s in &plotted_v {
-                            ui.selectable_value(&mut self.delay_out, Some(s.idx), RichText::new(&s.label).strong());
-                        }
-                        if !other_v.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new("Other Voltage Channels").small().weak());
-                        }
-                    }
-                    for s in &other_v {
-                        ui.selectable_value(&mut self.delay_out, Some(s.idx), &s.label);
-                    }
-                },
-            );
-            if let (Some(i_in), Some(i_out)) = (self.delay_in, self.delay_out)
-                && let (Some(yin), Some(yout)) = (r.data.get(i_in), r.data.get(i_out))
-            {
-                let (w0, w1) =
-                    if (self.t_view.1 - self.t_view.0) < t_span * 0.999 { self.t_view } else { (t_min, t_max) };
-                let ekey = (
-                    r.case,
-                    r.time.len(),
-                    Some(i_in),
-                    Some(i_out),
-                    w0.to_bits(),
-                    w1.to_bits(),
-                    v_il.to_bits(),
-                    v_ih.to_bits(),
-                );
-                let summary = if let Some((k0, s)) = &self.edge_cache
-                    && *k0 == ekey
-                {
-                    s.clone()
+        // Pinned 42 px bottom transport bar driving Cursor A playhead (MUST be called BEFORE body)
+        let n_play = r_time.len().clamp(2, 600);
+        let t_of_frame = |f: usize| -> f64 { t_min + (f as f64 / (n_play - 1) as f64) * t_span };
+        let frame_of_t = |t: f64| -> usize {
+            (((t - t_min) / t_span).clamp(0.0, 1.0) * (n_play - 1) as f64).round() as usize
+        };
+        if self.playing {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            self.play_accum += dt * 45.0 * self.play_speed.max(0.05);
+            let steps = self.play_accum.floor() as usize;
+            if steps > 0 {
+                self.play_accum -= steps as f32;
+                let last = n_play - 1;
+                if self.play_frame + steps <= last {
+                    self.play_frame += steps;
+                } else if self.looping {
+                    self.play_frame = (self.play_frame + steps) % n_play;
                 } else {
-                    let i0 = r.time.partition_point(|&t| t < w0);
-                    let i1 = r.time.partition_point(|&t| t <= w1).min(r.time.len()).min(yin.len()).min(yout.len());
-                    let s = if i1 > i0 + 1 {
-                        let ts = &r.time[i0..i1];
-                        let yis = &yin[i0..i1];
-                        let yos = &yout[i0..i1];
-                        let stats = compute_edge_stats(ts, yos, self.vss, self.vdd);
-                        EdgeSummary {
-                            tplh: prop_delay(ts, yis, yos, v_mid, true),
-                            tphl: prop_delay(ts, yis, yos, v_mid, false),
-                            tr: stats.tr,
-                            tf: stats.tf,
-                            freq: stats.freq,
-                            duty: stats.duty,
-                        }
-                    } else {
-                        EdgeSummary { tplh: None, tphl: None, tr: None, tf: None, freq: None, duty: None }
-                    };
-                    self.edge_cache = Some((ekey, s.clone()));
-                    s
-                };
-                let mut parts = Vec::new();
-                if let Some(v) = summary.tplh {
-                    parts.push(format!("t_pLH={}", fmt_time(v)));
+                    self.play_frame = last;
+                    self.playing = false;
                 }
-                if let Some(v) = summary.tphl {
-                    parts.push(format!("t_pHL={}", fmt_time(v)));
-                }
-                if let Some(v) = summary.tr {
-                    parts.push(format!("t_r={}", fmt_time(v)));
-                }
-                if let Some(v) = summary.tf {
-                    parts.push(format!("t_f={}", fmt_time(v)));
-                }
-                if let Some(f) = summary.freq {
-                    parts.push(format!("f={} Hz", fmt2(f)));
-                }
-                if let Some(d) = summary.duty {
-                    parts.push(format!("D={}%", fmt2(d * 100.0)));
-                }
-                if !parts.is_empty() {
-                    ui.label(RichText::new(parts.join("  ·  ")).small().strong());
-                }
+                self.cursor_a = t_of_frame(self.play_frame);
             }
-        });
-        ui.label(RichText::new("Click/drag: Cursor A · Right-drag or Shift+drag: Cursor B · Ctrl/Cmd+scroll or pinch: zoom · Middle/Alt+drag or Horiz scroll: pan · Double-click: fit").small().weak());
-
-        let buses: Vec<(usize, &LogicBusMeta)> = meta
-            .map(|m| m.buses.iter().enumerate().filter(|(i, _)| self.sel_buses.contains(i)).collect())
-            .unwrap_or_default();
-        let active_sigs: Vec<&SigInfo> = sigs.iter().filter(|s| self.sel_sigs.contains(&s.idx)).collect();
-        let total_lanes = buses.len() + active_sigs.len();
-
-        if total_lanes == 0 {
-            viewkit::empty_state(
-                ui,
-                icons::ui::CHART,
-                "No Signals Selected",
-                "Select one or more buses or signals in the sidebar to view logic waveforms and timing measurements.",
-            );
-            return;
+            ui.ctx().request_repaint();
+        } else {
+            self.play_frame = frame_of_t(self.cursor_a).min(n_play - 1);
+        }
+        {
+            let mut pb = viewkit::PlaybackState {
+                playing: &mut self.playing,
+                looping: &mut self.looping,
+                frame: &mut self.play_frame,
+                n_frames: n_play,
+                speed: &mut self.play_speed,
+                time_s: Some(self.cursor_a),
+                total_s: Some(t_max),
+            };
+            if viewkit::bottom_transport_bar(ui, "timing_transport", &mut pb) {
+                self.cursor_a = t_of_frame(self.play_frame);
+            }
         }
 
+        // Compute / cache edge & propagation delay summary once for both measurement strip and bottom KPI strip
+        let edge_summary: Option<EdgeSummary> = if let (Some(i_in), Some(i_out)) = (self.delay_in, self.delay_out)
+            && r.channel_len(i_in) > 0
+            && r.channel_len(i_out) > 0
+        {
+            let (w0, w1) =
+                if (self.t_view.1 - self.t_view.0) < t_span * 0.999 { self.t_view } else { (t_min, t_max) };
+            let ekey = (
+                r.case,
+                r_time.len(),
+                Some(i_in),
+                Some(i_out),
+                w0.to_bits(),
+                w1.to_bits(),
+                v_il.to_bits(),
+                v_ih.to_bits(),
+            );
+            if let Some((k0, s)) = &self.edge_cache
+                && *k0 == ekey
+            {
+                Some(s.clone())
+            } else {
+                let yin = r.channel_cow(i_in);
+                let yout = r.channel_cow(i_out);
+                let i0 = r_time.partition_point(|&t| t < w0);
+                let i1 = r_time.partition_point(|&t| t <= w1).min(r_time.len()).min(yin.len()).min(yout.len());
+                let s = if i1 > i0 + 1 {
+                    let ts = &r_time[i0..i1];
+                    let yis = &yin[i0..i1];
+                    let yos = &yout[i0..i1];
+                    let stats = compute_edge_stats(ts, yos, self.vss, self.vdd);
+                    EdgeSummary {
+                        tplh: prop_delay(ts, yis, yos, v_mid, true),
+                        tphl: prop_delay(ts, yis, yos, v_mid, false),
+                        tr: stats.tr,
+                        tf: stats.tf,
+                        freq: stats.freq,
+                        duty: stats.duty,
+                    }
+                } else {
+                    EdgeSummary { tplh: None, tphl: None, tr: None, tf: None, freq: None, duty: None }
+                };
+                self.edge_cache = Some((ekey, s.clone()));
+                Some(s)
+            }
+        } else {
+            None
+        };
+
+        let has_any_buses = meta.is_some_and(|m| !m.buses.is_empty());
+        if !has_any_buses {
+            self.lane_mode = TimingLaneMode::All;
+        }
+        let all_buses: Vec<(usize, &LogicBusMeta)> = meta
+            .map(|m| m.buses.iter().enumerate().filter(|(i, _)| self.sel_buses.contains(i)).collect())
+            .unwrap_or_default();
+        let all_active_sigs: Vec<&SigInfo> = sigs.iter().filter(|s| self.sel_sigs.contains(&s.idx)).collect();
+        let buses: Vec<(usize, &LogicBusMeta)> =
+            if self.lane_mode == TimingLaneMode::Bits { vec![] } else { all_buses.clone() };
+        let active_sigs: Vec<&SigInfo> =
+            if self.lane_mode == TimingLaneMode::Bus && !all_buses.is_empty() { vec![] } else { all_active_sigs.clone() };
+        let total_lanes = buses.len() + active_sigs.len();
+
         // Refresh bus decode cache once per threshold/case change
-        let bkey = (r.case, r.time.len(), v_il.to_bits(), v_ih.to_bits());
+        let bkey = (r.case, r_time.len(), v_il.to_bits(), v_ih.to_bits());
         if self.bus_cache_key != Some(bkey) {
             self.bus_cache.clear();
             if let Some(m) = meta {
@@ -985,646 +963,980 @@ impl TimingView {
             self.bus_cache_key = Some(bkey);
         }
 
-        // Stacked lane layout constants
-        let lane_h_bus = 36.0f32;
-        let lane_h_sig = 54.0f32;
-        let ruler_h = 26.0f32;
-        let gutter_w = 185.0f32;
-        let total_w = ui.available_width().max(gutter_w + 80.0);
-        let scroll_bar_pad = 12.0f32;
-        let grid_col = wall.gamma_multiply(0.18);
+        let card_sub = format!("window {} – {}  ({})", fmt_time(self.t_view.0), fmt_time(self.t_view.1), t_sel.shown);
+        let page_h = ui.available_height();
+        let mut fit_req = false;
+        let mut next_lane_mode = self.lane_mode;
+        let mut next_snap = self.snap_edges;
+        let mut next_analog = self.show_analog;
 
-        // Pinned time ruler ABOVE ScrollArea::vertical so it stays visible while scrolling
-        {
-            let (r_resp, r_painter) = ui.allocate_painter(Vec2::new(total_w, ruler_h), Sense::click_and_drag());
-            let r_rect = r_resp.rect;
-            r_painter.rect_filled(r_rect, 0.0, app_theme::card_fill(dark, false));
-            let r_wave = Rect::from_min_max(
-                Pos2::new(r_rect.left() + gutter_w, r_rect.top()),
-                Pos2::new(r_rect.right() - scroll_bar_pad, r_rect.bottom()),
-            );
-            if r_resp.double_clicked() {
-                self.t_view = (t_min, t_max);
-            }
-            let (mods, sec_down) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
-            if (r_resp.clicked()
-                || r_resp.secondary_clicked()
-                || r_resp.dragged()
-                || r_resp.dragged_by(egui::PointerButton::Secondary))
-                && let Some(pos) = r_resp.interact_pointer_pos()
-                && r_wave.contains(pos)
-            {
-                let frac = ((pos.x - r_wave.left()) / r_wave.width().max(1.0)) as f64;
-                let mut t_hit = self.t_view.0 + frac.clamp(0.0, 1.0) * (self.t_view.1 - self.t_view.0);
-                if self.snap_edges
-                    && let Some(ys) = self.delay_out.or(self.delay_in).and_then(|ci| r.data.get(ci))
-                {
-                    t_hit = Self::snap_to_edge(&r.time, ys, v_mid, t_hit, (self.t_view.1 - self.t_view.0) * 0.05);
-                }
-                if mods.shift
-                    || r_resp.secondary_clicked()
-                    || r_resp.dragged_by(egui::PointerButton::Secondary)
-                    || sec_down
-                {
-                    self.cursor_b = t_hit;
-                } else {
-                    self.cursor_a = t_hit;
-                }
-            }
-            let (tv0, tv1) = self.t_view;
-            let tv_span = (tv1 - tv0).max(1e-18);
-            let x_of_r = |t: f64| -> f32 { r_wave.left() + (((t - tv0) / tv_span) as f32) * r_wave.width() };
-            r_painter.text(
-                Pos2::new(r_rect.left() + 8.0, r_rect.center().y),
-                Align2::LEFT_CENTER,
-                "Signal / Bus",
-                FontId::proportional(app_theme::FONT_MIN),
-                tc.gamma_multiply(0.75),
-            );
-            let r_clip = r_painter.with_clip_rect(r_wave);
-            let n_ticks = ((r_wave.width() / 110.0).floor() as usize).clamp(3, 12);
-            for i in 0..=n_ticks {
-                let f = i as f64 / n_ticks as f64;
-                let t_tick = tv0 + f * tv_span;
-                let x = r_wave.left() + (f as f32) * r_wave.width();
-                r_clip.line_segment(
-                    [Pos2::new(x, r_rect.bottom() - 6.0), Pos2::new(x, r_rect.bottom())],
-                    Stroke::new(1.0, wall.gamma_multiply(0.5)),
-                );
-                let align = if i == 0 {
-                    Align2::LEFT_TOP
-                } else if i == n_ticks {
-                    Align2::RIGHT_TOP
-                } else {
-                    Align2::CENTER_TOP
-                };
-                r_clip.text(
-                    Pos2::new(x, r_rect.top() + 5.0),
-                    align,
-                    fmt_time(t_tick),
-                    FontId::proportional(app_theme::FONT_MIN),
-                    tc.gamma_multiply(0.8),
-                );
-            }
-            // Cursor A/B badges pinned in the ruler
-            for (t_c, col, tag) in [(self.cursor_a, col_cur_a, "A"), (self.cursor_b, col_cur_b, "B")] {
-                if t_c >= tv0 && t_c <= tv1 {
-                    let cx = x_of_r(t_c);
-                    let badge = Rect::from_center_size(Pos2::new(cx, r_rect.bottom() - 8.0), Vec2::new(16.0, 14.0));
-                    r_clip.rect_filled(badge, CornerRadius::same(3), col);
-                    r_clip.text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        tag,
-                        FontId::proportional(app_theme::FONT_MIN),
-                        app_theme::on_solid(col),
-                    );
-                }
-            }
-            r_painter.line_segment(
-                [Pos2::new(r_rect.left(), r_rect.bottom()), Pos2::new(r_rect.right(), r_rect.bottom())],
-                Stroke::new(1.0, wall.gamma_multiply(0.5)),
-            );
-            r_painter.line_segment(
-                [Pos2::new(r_wave.left(), r_rect.top()), Pos2::new(r_wave.left(), r_rect.bottom())],
-                Stroke::new(1.0, wall.gamma_multiply(0.5)),
-            );
-        }
+        egui::Frame::new()
+            .fill(app_theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                // 1. Main full-width Digital signals viz_card
+                let kpi_reserve = 94.0;
+                let card_body_max_h = (page_h - kpi_reserve - 64.0).max(200.0);
 
-        let content_h = buses.len() as f32 * lane_h_bus + active_sigs.len() as f32 * lane_h_sig + 16.0;
-        let avail_h = ui.available_height().max(180.0);
-
-        egui::ScrollArea::vertical().id_salt("timing_lanes_scroll").show(ui, |ui| {
-            let sz = Vec2::new(total_w, content_h.max(avail_h - 4.0));
-            let (resp, painter) = ui.allocate_painter(sz, Sense::click_and_drag());
-            let rect = resp.rect;
-            let viewport = ui.clip_rect().intersect(rect);
-            painter.rect_filled(rect, 0.0, bg);
-            let painter = painter.with_clip_rect(rect);
-
-            let wave_rect = Rect::from_min_max(
-                Pos2::new(rect.left() + gutter_w, rect.top()),
-                Pos2::new(rect.right() - scroll_bar_pad, rect.bottom()),
-            );
-
-            // Pan / Zoom on time axis
-            if resp.double_clicked() {
-                self.t_view = (t_min, t_max);
-            }
-            let (mods, sec_down) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
-            if resp.dragged_by(egui::PointerButton::Middle)
-                || (resp.dragged() && (mods.alt || mods.ctrl || mods.command))
-            {
-                let dt = -(resp.drag_delta().x as f64) / (wave_rect.width().max(1.0) as f64)
-                    * (self.t_view.1 - self.t_view.0);
-                let w = self.t_view.1 - self.t_view.0;
-                let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
-                self.t_view = (nl, nl + w);
-            } else if resp.clicked()
-                || resp.secondary_clicked()
-                || resp.dragged()
-                || resp.dragged_by(egui::PointerButton::Secondary)
-            {
-                if let Some(pos) = resp.interact_pointer_pos()
-                    && wave_rect.contains(pos)
-                {
-                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
-                    let mut t_hit = self.t_view.0 + frac.clamp(0.0, 1.0) * (self.t_view.1 - self.t_view.0);
-                    if self.snap_edges {
-                        let y_off = pos.y - rect.top() - buses.len() as f32 * lane_h_bus;
-                        let sig_idx = if y_off >= 0.0 {
-                            let si = (y_off / lane_h_sig) as usize;
-                            active_sigs.get(si).map(|s| s.idx)
-                        } else {
-                            None
+                viewkit::viz_card(
+                    ui,
+                    "Digital signals",
+                    Some(&card_sub),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .small_button("Fit")
+                            .on_hover_text("Reset time zoom to full simulation window (or double-click canvas)")
+                            .clicked()
+                        {
+                            fit_req = true;
                         }
-                        .or(self.delay_out)
-                        .or(self.delay_in);
-                        if let Some(ys) = sig_idx.and_then(|ci| r.data.get(ci)) {
-                            t_hit =
-                                Self::snap_to_edge(&r.time, ys, v_mid, t_hit, (self.t_view.1 - self.t_view.0) * 0.05);
+                        if ui
+                            .selectable_label(next_snap, "Edge snap")
+                            .on_hover_text("Snap Cursor A/B clicks and drags to the nearest logic threshold crossing")
+                            .clicked()
+                        {
+                            next_snap = !next_snap;
                         }
-                    }
-                    if mods.shift
-                        || resp.secondary_clicked()
-                        || resp.dragged_by(egui::PointerButton::Secondary)
-                        || sec_down
-                    {
-                        self.cursor_b = t_hit;
-                    } else {
-                        self.cursor_a = t_hit;
-                    }
-                }
-            }
-            if resp.hovered() {
-                let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-                let ctrl_zoom = mods.ctrl || mods.command;
-                let zoom_f = if (zd - 1.0).abs() > 1e-4 {
-                    zd as f64
-                } else if ctrl_zoom && scroll.y.abs() > 0.0 {
-                    (scroll.y as f64 * 0.0025).exp()
-                } else {
-                    1.0
-                };
-                if (zoom_f - 1.0).abs() > 1e-4
-                    && let Some(pos) = resp.hover_pos()
-                {
-                    let frac = (((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64).clamp(0.0, 1.0);
-                    let t_piv = self.t_view.0 + frac * (self.t_view.1 - self.t_view.0);
-                    let w = ((self.t_view.1 - self.t_view.0) / zoom_f).clamp(t_span * 1e-6, t_span);
-                    let nl = (t_piv - frac * w).clamp(t_min, (t_max - w).max(t_min));
-                    self.t_view = (nl, nl + w);
-                    if ctrl_zoom {
-                        ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
-                    }
-                } else if scroll.x.abs() > 0.0 {
-                    let w = self.t_view.1 - self.t_view.0;
-                    let dt = -(scroll.x as f64) / (wave_rect.width().max(1.0) as f64) * w;
-                    let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
-                    self.t_view = (nl, nl + w);
-                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
-                }
-            }
+                        if has_any_buses {
+                            ui.separator();
+                            ui.selectable_value(&mut next_lane_mode, TimingLaneMode::Bits, "Bits");
+                            ui.selectable_value(&mut next_lane_mode, TimingLaneMode::Bus, "Bus");
+                            ui.selectable_value(&mut next_lane_mode, TimingLaneMode::All, "All");
+                        } else if ui
+                            .selectable_label(next_analog, "Analog")
+                            .on_hover_text("Include analog channels in the signal list")
+                            .clicked()
+                        {
+                            next_analog = !next_analog;
+                        }
+                    },
+                    |ui| {
+                        // Compact cursor & propagation delay measurement strip inside card header area
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let dt_ab = self.cursor_b - self.cursor_a;
+                            let f_ab = if dt_ab.abs() > 1e-18 {
+                                format!(" ({} Hz)", fmt2(1.0 / dt_ab.abs()))
+                            } else {
+                                String::new()
+                            };
+                            ui.label(RichText::new("A:").strong().color(col_cur_a));
+                            if super::numfield::checked_aff_unit(
+                                ui,
+                                &mut self.cursor_a,
+                                t_sel.a,
+                                t_sel.b,
+                                t_span * 1e-4,
+                                t_min,
+                                t_max,
+                                false,
+                                &t_sel.shown,
+                            )
+                            .on_hover_text(format!("Cursor A ({})", fmt_time(self.cursor_a)))
+                            .changed()
+                            {
+                                self.playing = false;
+                                self.play_frame = frame_of_t(self.cursor_a);
+                            }
+                            ui.label(RichText::new(&t_sel.shown).small().color(app_theme::ink_muted(dark)));
+                            ui.label(RichText::new("B:").strong().color(col_cur_b));
+                            super::numfield::checked_aff_unit(
+                                ui,
+                                &mut self.cursor_b,
+                                t_sel.a,
+                                t_sel.b,
+                                t_span * 1e-4,
+                                t_min,
+                                t_max,
+                                false,
+                                &t_sel.shown,
+                            )
+                            .on_hover_text(format!("Cursor B ({})", fmt_time(self.cursor_b)));
+                            ui.label(RichText::new(&t_sel.shown).small().color(app_theme::ink_muted(dark)));
+                            ui.label(RichText::new(format!("Δt = {}{f_ab}", fmt_time(dt_ab))).monospace().strong());
+                            ui.separator();
 
-            let (tv0, tv1) = self.t_view;
-            let tv_span = (tv1 - tv0).max(1e-18);
-            let x_of = |t: f64| -> f32 { wave_rect.left() + (((t - tv0) / tv_span) as f32) * wave_rect.width() };
+                            let label_of = |idx: Option<usize>| -> String {
+                                idx.and_then(|i| sigs.iter().find(|s| s.idx == i))
+                                    .map(|s| s.label.clone())
+                                    .unwrap_or_else(|| "(none)".into())
+                            };
+                            let (plotted_v, other_v): (Vec<&SigInfo>, Vec<&SigInfo>) =
+                                sigs.iter().filter(|s| s.is_voltage).partition(|s| self.sel_sigs.contains(&s.idx));
+                            ui.label(RichText::new("Ref:").small().color(app_theme::ink_muted(dark)));
+                            egui::ComboBox::from_id_salt("timing_ref")
+                                .selected_text(label_of(self.delay_in))
+                                .width(116.0)
+                                .show_ui(ui, |ui| {
+                                    if !plotted_v.is_empty() {
+                                        ui.label(RichText::new("Plotted").small().weak());
+                                        for s in &plotted_v {
+                                            ui.selectable_value(
+                                                &mut self.delay_in,
+                                                Some(s.idx),
+                                                RichText::new(&s.label).strong(),
+                                            );
+                                        }
+                                        if !other_v.is_empty() {
+                                            ui.separator();
+                                            ui.label(RichText::new("Other voltage channels").small().weak());
+                                        }
+                                    }
+                                    for s in &other_v {
+                                        ui.selectable_value(&mut self.delay_in, Some(s.idx), &s.label);
+                                    }
+                                });
+                            ui.label(RichText::new("Out:").small().color(app_theme::ink_muted(dark)));
+                            egui::ComboBox::from_id_salt("timing_out")
+                                .selected_text(label_of(self.delay_out))
+                                .width(116.0)
+                                .show_ui(ui, |ui| {
+                                    if !plotted_v.is_empty() {
+                                        ui.label(RichText::new("Plotted").small().weak());
+                                        for s in &plotted_v {
+                                            ui.selectable_value(
+                                                &mut self.delay_out,
+                                                Some(s.idx),
+                                                RichText::new(&s.label).strong(),
+                                            );
+                                        }
+                                        if !other_v.is_empty() {
+                                            ui.separator();
+                                            ui.label(RichText::new("Other voltage channels").small().weak());
+                                        }
+                                    }
+                                    for s in &other_v {
+                                        ui.selectable_value(&mut self.delay_out, Some(s.idx), &s.label);
+                                    }
+                                });
+                        });
+                        ui.label(
+                            RichText::new("Click/drag: playhead A · Right-drag or Shift+drag: Cursor B · Ctrl/Cmd+scroll or pinch: zoom · Alt+drag or horizontal scroll: pan · Double-click: fit")
+                                .size(app_theme::FONT_MIN)
+                                .color(app_theme::ink_muted(dark)),
+                        );
+                        ui.add_space(4.0);
 
-            // Vertical grid lines aligned with pinned ruler
-            let wave_clip = painter.with_clip_rect(wave_rect);
-            let n_ticks = ((wave_rect.width() / 110.0).floor() as usize).clamp(3, 12);
-            for i in 0..=n_ticks {
-                let f = i as f64 / n_ticks as f64;
-                let x = wave_rect.left() + (f as f32) * wave_rect.width();
-                wave_clip
-                    .line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, grid_col));
-            }
-            painter.line_segment(
-                [Pos2::new(wave_rect.left(), rect.top()), Pos2::new(wave_rect.left(), rect.bottom())],
-                Stroke::new(1.0, wall.gamma_multiply(0.45)),
-            );
-
-            let mut y_cur = rect.top();
-            let font_gutter_lbl = FontId::proportional(11.5);
-            let font_mono_min = FontId::monospace(app_theme::FONT_MIN);
-            let font_prop_min = FontId::proportional(app_theme::FONT_MIN);
-
-            // 1. Bus lanes
-            for (bi, bus) in &buses {
-                let lane =
-                    Rect::from_min_max(Pos2::new(rect.left(), y_cur), Pos2::new(rect.right(), y_cur + lane_h_bus));
-                let gutter_rect = Rect::from_min_max(
-                    Pos2::new(lane.left(), lane.top()),
-                    Pos2::new(wave_rect.left() - 4.0, lane.bottom()),
-                );
-                let gutter_clip = painter.with_clip_rect(gutter_rect);
-                let wlane = Rect::from_min_max(
-                    Pos2::new(wave_rect.left(), y_cur + 4.0),
-                    Pos2::new(wave_rect.right(), y_cur + lane_h_bus - 4.0),
-                );
-                y_cur += lane_h_bus;
-
-                painter.line_segment(
-                    [Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())],
-                    Stroke::new(1.0, grid_col),
-                );
-                let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
-                let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
-                let val_a = segs
-                    .iter()
-                    .find(|s| self.cursor_a >= s.t0 && self.cursor_a <= s.t1)
-                    .map(|s| match s.word {
-                        BusWord::Known(w) => radix.format(w, bus.bits.len()),
-                        BusWord::Unknown => "X".into(),
-                    })
-                    .unwrap_or_else(|| "–".into());
-
-                gutter_clip.text(
-                    Pos2::new(lane.left() + 8.0, lane.center().y - 7.0),
-                    Align2::LEFT_CENTER,
-                    &bus.name,
-                    font_gutter_lbl.clone(),
-                    tc,
-                );
-                gutter_clip.text(
-                    Pos2::new(lane.left() + 8.0, lane.center().y + 8.0),
-                    Align2::LEFT_CENTER,
-                    format!("{} ({})", val_a, radix.name()),
-                    font_mono_min.clone(),
-                    col_hi,
-                );
-
-                let ym = wlane.center().y;
-                let yt = wlane.top();
-                let yb = wlane.bottom();
-                for seg in segs {
-                    if seg.t1 < tv0 || seg.t0 > tv1 {
-                        continue;
-                    }
-                    let x0 = x_of(seg.t0).max(wave_rect.left());
-                    let x1 = x_of(seg.t1).min(wave_rect.right());
-                    let w = x1 - x0;
-                    if w < 1.0 {
-                        continue;
-                    }
-                    let bevel = (w * 0.2).min(5.0);
-                    let stroke_col = match seg.word {
-                        BusWord::Known(_) => col_bus,
-                        BusWord::Unknown => col_x,
-                    };
-                    let fill_col = stroke_col.gamma_multiply(0.16);
-                    let pts = vec![
-                        Pos2::new(x0, ym),
-                        Pos2::new(x0 + bevel, yt),
-                        Pos2::new(x1 - bevel, yt),
-                        Pos2::new(x1, ym),
-                        Pos2::new(x1 - bevel, yb),
-                        Pos2::new(x0 + bevel, yb),
-                    ];
-                    wave_clip.add(Shape::convex_polygon(pts, fill_col, Stroke::new(1.3, stroke_col)));
-                    let inner_w = w - 2.0 * bevel - 6.0;
-                    if inner_w >= 14.0 {
-                        let full = match seg.word {
-                            BusWord::Known(v) => radix.format(v, bus.bits.len()),
-                            BusWord::Unknown => "X".into(),
-                        };
-                        let g_full = wave_clip.layout_no_wrap(full.clone(), font_mono_min.clone(), tc);
-                        if g_full.size().x <= inner_w {
-                            wave_clip.galley(
-                                Pos2::new(0.5 * (x0 + x1) - 0.5 * g_full.size().x, ym - 0.5 * g_full.size().y),
-                                g_full,
-                                tc,
+                        if total_lanes == 0 {
+                            viewkit::empty_state(
+                                ui,
+                                icons::ui::CHART,
+                                "No signals selected",
+                                "Select one or more buses or signals in the sidebar to view logic waveforms and timing measurements.",
                             );
-                        } else {
-                            // Elide to fit the segment width cleanly
-                            let chars: Vec<char> = full.chars().collect();
-                            let mut keep = chars.len().saturating_sub(1);
-                            while keep >= 1 {
-                                let mut cand: String = chars[..keep].iter().collect();
-                                cand.push('…');
-                                let g = wave_clip.layout_no_wrap(cand, font_mono_min.clone(), tc);
-                                if g.size().x <= inner_w {
-                                    wave_clip.galley(
-                                        Pos2::new(0.5 * (x0 + x1) - 0.5 * g.size().x, ym - 0.5 * g.size().y),
-                                        g,
+                            return;
+                        }
+
+                        // Stacked lane layout constants
+                        let lane_h_bus = 36.0f32;
+                        let lane_h_sig = 52.0f32;
+                        let ruler_h = 26.0f32;
+                        let gutter_w = 185.0f32;
+                        let total_w = ui.available_width().max(gutter_w + 80.0);
+                        let scroll_bar_pad = 12.0f32;
+                        let grid_col = app_theme::border_subtle(dark);
+
+                        // Pinned time ruler ABOVE ScrollArea::vertical so it stays visible while scrolling
+                        {
+                            let (r_resp, r_painter) =
+                                ui.allocate_painter(Vec2::new(total_w, ruler_h), Sense::click_and_drag());
+                            let r_rect = r_resp.rect;
+                            r_painter.rect_filled(r_rect, 0.0, app_theme::panel_alt_fill(dark));
+                            let r_wave = Rect::from_min_max(
+                                Pos2::new(r_rect.left() + gutter_w, r_rect.top()),
+                                Pos2::new(r_rect.right() - scroll_bar_pad, r_rect.bottom()),
+                            );
+                            if r_resp.double_clicked() {
+                                self.t_view = (t_min, t_max);
+                            }
+                            let (mods, sec_down) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
+                            if (r_resp.clicked()
+                                || r_resp.secondary_clicked()
+                                || r_resp.dragged()
+                                || r_resp.dragged_by(egui::PointerButton::Secondary))
+                                && let Some(pos) = r_resp.interact_pointer_pos()
+                                && r_wave.contains(pos)
+                            {
+                                let frac = ((pos.x - r_wave.left()) / r_wave.width().max(1.0)) as f64;
+                                let mut t_hit = self.t_view.0 + frac.clamp(0.0, 1.0) * (self.t_view.1 - self.t_view.0);
+                                if self.snap_edges
+                                    && let Some(ci) = self.delay_out.or(self.delay_in)
+                                {
+                                    let ys = r.channel_cow(ci);
+                                    if !ys.is_empty() {
+                                        t_hit = Self::snap_to_edge(
+                                            &r_time,
+                                            &ys,
+                                            v_mid,
+                                            t_hit,
+                                            (self.t_view.1 - self.t_view.0) * 0.05,
+                                        );
+                                    }
+                                }
+                                if mods.shift
+                                    || r_resp.secondary_clicked()
+                                    || r_resp.dragged_by(egui::PointerButton::Secondary)
+                                    || sec_down
+                                {
+                                    self.cursor_b = t_hit;
+                                } else {
+                                    self.cursor_a = t_hit;
+                                    self.playing = false;
+                                    self.play_frame = frame_of_t(t_hit);
+                                }
+                            }
+                            let (tv0, tv1) = self.t_view;
+                            let tv_span = (tv1 - tv0).max(1e-18);
+                            let x_of_r =
+                                |t: f64| -> f32 { r_wave.left() + (((t - tv0) / tv_span) as f32) * r_wave.width() };
+                            r_painter.text(
+                                Pos2::new(r_rect.left() + 8.0, r_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "Signal / Bus",
+                                FontId::proportional(app_theme::FONT_MIN),
+                                app_theme::ink_secondary(dark),
+                            );
+                            let r_clip = r_painter.with_clip_rect(r_wave);
+                            let n_ticks = ((r_wave.width() / 110.0).floor() as usize).clamp(3, 12);
+                            for i in 0..=n_ticks {
+                                let f = i as f64 / n_ticks as f64;
+                                let t_tick = tv0 + f * tv_span;
+                                let x = r_wave.left() + (f as f32) * r_wave.width();
+                                r_clip.line_segment(
+                                    [Pos2::new(x, r_rect.bottom() - 6.0), Pos2::new(x, r_rect.bottom())],
+                                    Stroke::new(1.0, app_theme::border_strong(dark)),
+                                );
+                                let align = if i == 0 {
+                                    Align2::LEFT_TOP
+                                } else if i == n_ticks {
+                                    Align2::RIGHT_TOP
+                                } else {
+                                    Align2::CENTER_TOP
+                                };
+                                r_clip.text(
+                                    Pos2::new(x, r_rect.top() + 5.0),
+                                    align,
+                                    fmt_time(t_tick),
+                                    FontId::monospace(app_theme::FONT_MIN),
+                                    app_theme::ink_secondary(dark),
+                                );
+                            }
+                            // Cursor A/B badges pinned in the ruler
+                            for (t_c, col, tag) in [(self.cursor_a, col_cur_a, "A"), (self.cursor_b, col_cur_b, "B")] {
+                                if t_c >= tv0 && t_c <= tv1 {
+                                    let cx = x_of_r(t_c);
+                                    let badge = Rect::from_center_size(
+                                        Pos2::new(cx, r_rect.bottom() - 8.0),
+                                        Vec2::new(16.0, 14.0),
+                                    );
+                                    r_clip.rect_filled(badge, CornerRadius::same(3), col);
+                                    r_clip.text(
+                                        badge.center(),
+                                        Align2::CENTER_CENTER,
+                                        tag,
+                                        FontId::proportional(app_theme::FONT_MIN),
+                                        app_theme::on_solid(col),
+                                    );
+                                }
+                            }
+                            r_painter.line_segment(
+                                [Pos2::new(r_rect.left(), r_rect.bottom()), Pos2::new(r_rect.right(), r_rect.bottom())],
+                                Stroke::new(1.0, app_theme::border_default(dark)),
+                            );
+                            r_painter.line_segment(
+                                [Pos2::new(r_wave.left(), r_rect.top()), Pos2::new(r_wave.left(), r_rect.bottom())],
+                                Stroke::new(1.0, app_theme::border_default(dark)),
+                            );
+                        }
+
+                        let content_h = buses.len() as f32 * lane_h_bus + active_sigs.len() as f32 * lane_h_sig + 12.0;
+                        let scroll_h = (card_body_max_h - 68.0).max(160.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("timing_lanes_scroll")
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                let sz = Vec2::new(total_w, content_h.max(scroll_h - 4.0));
+                                let (resp, painter) = ui.allocate_painter(sz, Sense::click_and_drag());
+                                let rect = resp.rect;
+                                let viewport = ui.clip_rect().intersect(rect);
+                                painter.rect_filled(rect, 0.0, bg);
+                                let painter = painter.with_clip_rect(rect);
+
+                                let wave_rect = Rect::from_min_max(
+                                    Pos2::new(rect.left() + gutter_w, rect.top()),
+                                    Pos2::new(rect.right() - scroll_bar_pad, rect.bottom()),
+                                );
+
+                                // Pan / Zoom on time axis
+                                if resp.double_clicked() {
+                                    self.t_view = (t_min, t_max);
+                                }
+                                let (mods, sec_down) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
+                                if resp.dragged_by(egui::PointerButton::Middle)
+                                    || (resp.dragged() && (mods.alt || mods.ctrl || mods.command))
+                                {
+                                    let dt = -(resp.drag_delta().x as f64) / (wave_rect.width().max(1.0) as f64)
+                                        * (self.t_view.1 - self.t_view.0);
+                                    let w = self.t_view.1 - self.t_view.0;
+                                    let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
+                                    self.t_view = (nl, nl + w);
+                                } else if resp.clicked()
+                                    || resp.secondary_clicked()
+                                    || resp.dragged()
+                                    || resp.dragged_by(egui::PointerButton::Secondary)
+                                {
+                                    if let Some(pos) = resp.interact_pointer_pos()
+                                        && wave_rect.contains(pos)
+                                    {
+                                        let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                                        let mut t_hit =
+                                            self.t_view.0 + frac.clamp(0.0, 1.0) * (self.t_view.1 - self.t_view.0);
+                                        if self.snap_edges {
+                                            let y_off = pos.y - rect.top() - buses.len() as f32 * lane_h_bus;
+                                            let sig_idx = if y_off >= 0.0 {
+                                                let si = (y_off / lane_h_sig) as usize;
+                                                active_sigs.get(si).map(|s| s.idx)
+                                            } else {
+                                                None
+                                            }
+                                            .or(self.delay_out)
+                                            .or(self.delay_in);
+                                            if let Some(ci) = sig_idx {
+                                                let ys = r.channel_cow(ci);
+                                                if !ys.is_empty() {
+                                                    t_hit = Self::snap_to_edge(
+                                                        &r_time,
+                                                        &ys,
+                                                        v_mid,
+                                                        t_hit,
+                                                        (self.t_view.1 - self.t_view.0) * 0.05,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if mods.shift
+                                            || resp.secondary_clicked()
+                                            || resp.dragged_by(egui::PointerButton::Secondary)
+                                            || sec_down
+                                        {
+                                            self.cursor_b = t_hit;
+                                        } else {
+                                            self.cursor_a = t_hit;
+                                            self.playing = false;
+                                            self.play_frame = frame_of_t(t_hit);
+                                        }
+                                    }
+                                }
+                                if resp.hovered() {
+                                    let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+                                    let ctrl_zoom = mods.ctrl || mods.command;
+                                    let zoom_f = if (zd - 1.0).abs() > 1e-4 {
+                                        zd as f64
+                                    } else if ctrl_zoom && scroll.y.abs() > 0.0 {
+                                        (scroll.y as f64 * 0.0025).exp()
+                                    } else {
+                                        1.0
+                                    };
+                                    if (zoom_f - 1.0).abs() > 1e-4
+                                        && let Some(pos) = resp.hover_pos()
+                                    {
+                                        let frac = (((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64)
+                                            .clamp(0.0, 1.0);
+                                        let t_piv = self.t_view.0 + frac * (self.t_view.1 - self.t_view.0);
+                                        let w = ((self.t_view.1 - self.t_view.0) / zoom_f).clamp(t_span * 1e-6, t_span);
+                                        let nl = (t_piv - frac * w).clamp(t_min, (t_max - w).max(t_min));
+                                        self.t_view = (nl, nl + w);
+                                        if ctrl_zoom {
+                                            ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                                        }
+                                    } else if scroll.x.abs() > 0.0 {
+                                        let w = self.t_view.1 - self.t_view.0;
+                                        let dt = -(scroll.x as f64) / (wave_rect.width().max(1.0) as f64) * w;
+                                        let nl = (self.t_view.0 + dt).clamp(t_min, (t_max - w).max(t_min));
+                                        self.t_view = (nl, nl + w);
+                                        ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+                                    }
+                                }
+
+                                let (tv0, tv1) = self.t_view;
+                                let tv_span = (tv1 - tv0).max(1e-18);
+                                let x_of = |t: f64| -> f32 {
+                                    wave_rect.left() + (((t - tv0) / tv_span) as f32) * wave_rect.width()
+                                };
+
+                                // Vertical grid lines aligned with pinned ruler
+                                let wave_clip = painter.with_clip_rect(wave_rect);
+                                let n_ticks = ((wave_rect.width() / 110.0).floor() as usize).clamp(3, 12);
+                                for i in 0..=n_ticks {
+                                    let f = i as f64 / n_ticks as f64;
+                                    let x = wave_rect.left() + (f as f32) * wave_rect.width();
+                                    wave_clip.line_segment(
+                                        [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                                        Stroke::new(1.0, grid_col),
+                                    );
+                                }
+                                painter.line_segment(
+                                    [Pos2::new(wave_rect.left(), rect.top()), Pos2::new(wave_rect.left(), rect.bottom())],
+                                    Stroke::new(1.0, wall.gamma_multiply(0.5)),
+                                );
+
+                                let mut y_cur = rect.top();
+                                let font_gutter_lbl = FontId::monospace(11.5);
+                                let font_mono_min = FontId::monospace(app_theme::FONT_MIN);
+                                let font_prop_min = FontId::proportional(app_theme::FONT_MIN);
+
+                                // 1. Bus lanes
+                                for (bi, bus) in &buses {
+                                    let lane = Rect::from_min_max(
+                                        Pos2::new(rect.left(), y_cur),
+                                        Pos2::new(rect.right(), y_cur + lane_h_bus),
+                                    );
+                                    let gutter_rect = Rect::from_min_max(
+                                        Pos2::new(lane.left(), lane.top()),
+                                        Pos2::new(wave_rect.left() - 4.0, lane.bottom()),
+                                    );
+                                    let gutter_clip = painter.with_clip_rect(gutter_rect);
+                                    let wlane = Rect::from_min_max(
+                                        Pos2::new(wave_rect.left(), y_cur + 4.0),
+                                        Pos2::new(wave_rect.right(), y_cur + lane_h_bus - 4.0),
+                                    );
+                                    y_cur += lane_h_bus;
+
+                                    painter.line_segment(
+                                        [Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())],
+                                        Stroke::new(1.0, grid_col),
+                                    );
+                                    let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
+                                    let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
+                                    let val_a = segs
+                                        .iter()
+                                        .find(|s| self.cursor_a >= s.t0 && self.cursor_a <= s.t1)
+                                        .map(|s| match s.word {
+                                            BusWord::Known(w) => radix.format(w, bus.bits.len()),
+                                            BusWord::Unknown => "X".into(),
+                                        })
+                                        .unwrap_or_else(|| "–".into());
+
+                                    gutter_clip.text(
+                                        Pos2::new(lane.left() + 8.0, lane.center().y - 7.0),
+                                        Align2::LEFT_CENTER,
+                                        &bus.name,
+                                        font_gutter_lbl.clone(),
                                         tc,
                                     );
-                                    break;
+                                    gutter_clip.text(
+                                        Pos2::new(lane.left() + 8.0, lane.center().y + 8.0),
+                                        Align2::LEFT_CENTER,
+                                        format!("{} ({})", val_a, radix.name()),
+                                        font_mono_min.clone(),
+                                        col_hi,
+                                    );
+
+                                    let ym = wlane.center().y;
+                                    let yt = wlane.top();
+                                    let yb = wlane.bottom();
+                                    for seg in segs {
+                                        if seg.t1 < tv0 || seg.t0 > tv1 {
+                                            continue;
+                                        }
+                                        let x0 = x_of(seg.t0).max(wave_rect.left());
+                                        let x1 = x_of(seg.t1).min(wave_rect.right());
+                                        let w = x1 - x0;
+                                        if w < 1.0 {
+                                            continue;
+                                        }
+                                        let bevel = (w * 0.2).min(5.0);
+                                        let stroke_col = match seg.word {
+                                            BusWord::Known(_) => col_bus,
+                                            BusWord::Unknown => col_x,
+                                        };
+                                        let fill_col = stroke_col.gamma_multiply(0.16);
+                                        let pts = vec![
+                                            Pos2::new(x0, ym),
+                                            Pos2::new(x0 + bevel, yt),
+                                            Pos2::new(x1 - bevel, yt),
+                                            Pos2::new(x1, ym),
+                                            Pos2::new(x1 - bevel, yb),
+                                            Pos2::new(x0 + bevel, yb),
+                                        ];
+                                        wave_clip.add(Shape::convex_polygon(pts, fill_col, Stroke::new(1.3, stroke_col)));
+                                        let inner_w = w - 2.0 * bevel - 6.0;
+                                        if inner_w >= 14.0 {
+                                            let full = match seg.word {
+                                                BusWord::Known(v) => radix.format(v, bus.bits.len()),
+                                                BusWord::Unknown => "X".into(),
+                                            };
+                                            let g_full = wave_clip.layout_no_wrap(full.clone(), font_mono_min.clone(), tc);
+                                            if g_full.size().x <= inner_w {
+                                                wave_clip.galley(
+                                                    Pos2::new(
+                                                        0.5 * (x0 + x1) - 0.5 * g_full.size().x,
+                                                        ym - 0.5 * g_full.size().y,
+                                                    ),
+                                                    g_full,
+                                                    tc,
+                                                );
+                                            } else {
+                                                let chars: Vec<char> = full.chars().collect();
+                                                let mut keep = chars.len().saturating_sub(1);
+                                                while keep >= 1 {
+                                                    let mut cand: String = chars[..keep].iter().collect();
+                                                    cand.push('…');
+                                                    let g = wave_clip.layout_no_wrap(cand, font_mono_min.clone(), tc);
+                                                    if g.size().x <= inner_w {
+                                                        wave_clip.galley(
+                                                            Pos2::new(
+                                                                0.5 * (x0 + x1) - 0.5 * g.size().x,
+                                                                ym - 0.5 * g.size().y,
+                                                            ),
+                                                            g,
+                                                            tc,
+                                                        );
+                                                        break;
+                                                    }
+                                                    keep -= 1;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                keep -= 1;
-                            }
-                        }
-                    }
+
+                                // 2. Signal lanes
+                                for s in &active_sigs {
+                                    let lane = Rect::from_min_max(
+                                        Pos2::new(rect.left(), y_cur),
+                                        Pos2::new(rect.right(), y_cur + lane_h_sig),
+                                    );
+                                    let gutter_rect = Rect::from_min_max(
+                                        Pos2::new(lane.left(), lane.top()),
+                                        Pos2::new(wave_rect.left() - 4.0, lane.bottom()),
+                                    );
+                                    let gutter_clip = painter.with_clip_rect(gutter_rect);
+                                    let wlane = Rect::from_min_max(
+                                        Pos2::new(wave_rect.left(), y_cur + 6.0),
+                                        Pos2::new(wave_rect.right(), y_cur + lane_h_sig - 6.0),
+                                    );
+                                    y_cur += lane_h_sig;
+
+                                    painter.line_segment(
+                                        [Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())],
+                                        Stroke::new(1.0, grid_col),
+                                    );
+                                    let ys = r.channel_cow(s.idx);
+                                    if ys.is_empty() {
+                                        continue;
+                                    }
+                                    let val_a = sample_at(&r_time, &ys, self.cursor_a);
+
+                                    let (y_lo, y_hi) = if s.is_voltage {
+                                        (self.vss.min(self.vdd), self.vdd.max(self.vss + 1e-6))
+                                    } else {
+                                        let mut lo = f64::INFINITY;
+                                        let mut hi = f64::NEG_INFINITY;
+                                        for &v in ys.iter() {
+                                            if v.is_finite() {
+                                                lo = lo.min(v);
+                                                hi = hi.max(v);
+                                            }
+                                        }
+                                        if !lo.is_finite() || hi - lo < 1e-9 { (0.0, 1.0) } else { (lo, hi) }
+                                    };
+                                    let y_px = |v: f64| -> f32 {
+                                        let f = ((v - y_lo) / (y_hi - y_lo).max(1e-12)).clamp(-0.15, 1.15) as f32;
+                                        wlane.bottom() - f * wlane.height()
+                                    };
+
+                                    let state_col = if s.is_voltage {
+                                        if val_a < v_il {
+                                            col_lo
+                                        } else if val_a > v_ih {
+                                            col_hi
+                                        } else {
+                                            col_x
+                                        }
+                                    } else {
+                                        col_analog
+                                    };
+                                    let state_tag = if s.is_voltage {
+                                        if val_a < v_il {
+                                            "0"
+                                        } else if val_a > v_ih {
+                                            "1"
+                                        } else {
+                                            "X"
+                                        }
+                                    } else {
+                                        ""
+                                    };
+
+                                    gutter_clip.text(
+                                        Pos2::new(lane.left() + 8.0, lane.center().y - 7.0),
+                                        Align2::LEFT_CENTER,
+                                        &s.label,
+                                        font_gutter_lbl.clone(),
+                                        tc,
+                                    );
+                                    let val_txt = if state_tag.is_empty() {
+                                        viewkit::fmt_unit(val_a, &s.unit)
+                                    } else {
+                                        format!("{}  [{state_tag}]", viewkit::fmt_unit(val_a, &s.unit))
+                                    };
+                                    gutter_clip.text(
+                                        Pos2::new(lane.left() + 8.0, lane.center().y + 8.0),
+                                        Align2::LEFT_CENTER,
+                                        val_txt,
+                                        font_mono_min.clone(),
+                                        state_col,
+                                    );
+
+                                    // V_IL..V_IH threshold band shading
+                                    if s.is_voltage && self.shade_indeterminate {
+                                        let y_ih = y_px(v_ih);
+                                        let y_il = y_px(v_il);
+                                        let band = Rect::from_min_max(
+                                            Pos2::new(wave_rect.left(), y_ih.min(y_il)),
+                                            Pos2::new(wave_rect.right(), y_ih.max(y_il)),
+                                        );
+                                        wave_clip.rect_filled(band, 0.0, col_x.gamma_multiply(0.08));
+                                        let dash_col = col_x.gamma_multiply(0.35);
+                                        wave_clip.line_segment(
+                                            [Pos2::new(wave_rect.left(), y_ih), Pos2::new(wave_rect.right(), y_ih)],
+                                            Stroke::new(0.8, dash_col),
+                                        );
+                                        wave_clip.line_segment(
+                                            [Pos2::new(wave_rect.left(), y_il), Pos2::new(wave_rect.right(), y_il)],
+                                            Stroke::new(0.8, dash_col),
+                                        );
+                                    }
+
+                                    // Draw waveform segments inside [tv0, tv1] using min/max pixel envelopes when dense
+                                    let i_start = r_time.partition_point(|&t| t < tv0).saturating_sub(1);
+                                    let i_end =
+                                        (r_time.partition_point(|&t| t <= tv1) + 1).min(r_time.len()).min(ys.len());
+                                    let n_vis = i_end.saturating_sub(i_start);
+                                    let n_pix = wave_rect.width().ceil().max(1.0) as usize;
+                                    let color_of = |v: f64| -> Color32 {
+                                        if s.is_voltage {
+                                            if v < v_il {
+                                                col_lo
+                                            } else if v > v_ih {
+                                                col_hi
+                                            } else {
+                                                col_x
+                                            }
+                                        } else {
+                                            col_analog
+                                        }
+                                    };
+                                    if n_vis <= (n_pix * 2).max(2000) {
+                                        let mut prev: Option<(Pos2, f64)> = None;
+                                        for i in i_start..i_end {
+                                            let ti = r_time[i];
+                                            let vi = ys[i];
+                                            if !vi.is_finite() {
+                                                prev = None;
+                                                continue;
+                                            }
+                                            let pt = Pos2::new(x_of(ti), y_px(vi));
+                                            if let Some((p0, v0)) = prev {
+                                                let vavg = 0.5 * (v0 + vi);
+                                                let seg_col = color_of(vavg);
+                                                let in_x = (v0 >= v_il && v0 <= v_ih) || (vi >= v_il && vi <= v_ih);
+                                                if s.is_voltage && self.shade_indeterminate && in_x {
+                                                    let xr = Rect::from_min_max(
+                                                        Pos2::new(p0.x, wlane.top()),
+                                                        Pos2::new(pt.x.max(p0.x + 1.0), wlane.bottom()),
+                                                    );
+                                                    wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
+                                                }
+                                                wave_clip.line_segment([p0, pt], Stroke::new(1.75, seg_col));
+                                            }
+                                            prev = Some((pt, vi));
+                                        }
+                                    } else {
+                                        #[derive(Clone, Copy)]
+                                        struct Bucket {
+                                            first: f64,
+                                            last: f64,
+                                            vmin: f64,
+                                            vmax: f64,
+                                            has_x: bool,
+                                        }
+                                        let mut buckets: Vec<Option<Bucket>> = vec![None; n_pix];
+                                        let w_px = n_pix as f64;
+                                        for i in i_start..i_end {
+                                            let vi = ys[i];
+                                            if !vi.is_finite() {
+                                                continue;
+                                            }
+                                            let frac = ((r_time[i] - tv0) / tv_span).clamp(0.0, 0.999999);
+                                            let b = (frac * w_px) as usize;
+                                            let in_x = s.is_voltage && vi >= v_il && vi <= v_ih;
+                                            match &mut buckets[b] {
+                                                Some(bk) => {
+                                                    bk.last = vi;
+                                                    bk.vmin = bk.vmin.min(vi);
+                                                    bk.vmax = bk.vmax.max(vi);
+                                                    bk.has_x |= in_x;
+                                                }
+                                                slot @ None => {
+                                                    *slot = Some(Bucket {
+                                                        first: vi,
+                                                        last: vi,
+                                                        vmin: vi,
+                                                        vmax: vi,
+                                                        has_x: in_x,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        let mut prev_pt: Option<(Pos2, f64)> = None;
+                                        for (b, slot) in buckets.into_iter().enumerate() {
+                                            let Some(bk) = slot else { continue };
+                                            let x = wave_rect.left()
+                                                + (b as f32 + 0.5) * (wave_rect.width() / n_pix as f32);
+                                            let y0 = y_px(bk.vmin);
+                                            let y1 = y_px(bk.vmax);
+                                            let pf = Pos2::new(x, y_px(bk.first));
+                                            let pl = Pos2::new(x, y_px(bk.last));
+                                            if let Some((p0, v0)) = prev_pt {
+                                                wave_clip.line_segment(
+                                                    [p0, pf],
+                                                    Stroke::new(1.75, color_of(0.5 * (v0 + bk.first))),
+                                                );
+                                            }
+                                            if s.is_voltage && self.shade_indeterminate && bk.has_x {
+                                                let xr = Rect::from_min_max(
+                                                    Pos2::new(x - 0.5, wlane.top()),
+                                                    Pos2::new(x + 0.5, wlane.bottom()),
+                                                );
+                                                wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
+                                            }
+                                            if (y0 - y1).abs() > 0.5 {
+                                                wave_clip.line_segment(
+                                                    [Pos2::new(x, y0), Pos2::new(x, y1)],
+                                                    Stroke::new(1.75, color_of(0.5 * (bk.vmin + bk.vmax))),
+                                                );
+                                            }
+                                            prev_pt = Some((pl, bk.last));
+                                        }
+                                    }
+                                }
+
+                                // 3. Setup/Hold violation markers
+                                if self.show_violations
+                                    && let Some(m) = meta
+                                {
+                                    let vcol = app_theme::error(dark);
+                                    let mut row_ends: Vec<f32> = Vec::new();
+                                    let row_step = 15.0f32;
+                                    let max_rows = ((wave_rect.height() - 16.0) / row_step).floor().max(1.0) as usize;
+                                    for v in &m.violations {
+                                        if v.t < tv0 || v.t > tv1 {
+                                            continue;
+                                        }
+                                        let vx = x_of(v.t);
+                                        let txt = format!("{} {}", v.comp, v.kind);
+                                        let g = wave_clip.layout_no_wrap(txt, font_prop_min.clone(), vcol);
+                                        let lw = g.size().x + 14.0;
+                                        let row = row_ends.iter().position(|&rx| vx > rx + 4.0).unwrap_or_else(|| {
+                                            row_ends.push(f32::NEG_INFINITY);
+                                            row_ends.len() - 1
+                                        });
+                                        row_ends[row] = vx + lw;
+                                        let fy = wave_rect.top() + 3.0 + ((row % max_rows) as f32) * row_step;
+                                        wave_clip.line_segment(
+                                            [Pos2::new(vx, wave_rect.top()), Pos2::new(vx, wave_rect.bottom())],
+                                            Stroke::new(1.5, vcol),
+                                        );
+                                        let flag = vec![
+                                            Pos2::new(vx, fy),
+                                            Pos2::new(vx + 8.0, fy + 5.0),
+                                            Pos2::new(vx, fy + 10.0),
+                                        ];
+                                        wave_clip.add(Shape::convex_polygon(flag, vcol, Stroke::NONE));
+                                        wave_clip.galley(Pos2::new(vx + 10.0, fy - 1.0), g, vcol);
+                                    }
+                                }
+
+                                // 4. Accent playhead (Cursor A) and secondary Cursor B lines
+                                if self.cursor_b >= tv0 && self.cursor_b <= tv1 {
+                                    let cx = x_of(self.cursor_b);
+                                    wave_clip.line_segment(
+                                        [Pos2::new(cx, wave_rect.top()), Pos2::new(cx, wave_rect.bottom())],
+                                        Stroke::new(1.4, col_cur_b),
+                                    );
+                                }
+                                if self.cursor_a >= tv0 && self.cursor_a <= tv1 {
+                                    let cx = x_of(self.cursor_a);
+                                    wave_clip.line_segment(
+                                        [Pos2::new(cx, wave_rect.top()), Pos2::new(cx, wave_rect.bottom())],
+                                        Stroke::new(1.8, col_cur_a),
+                                    );
+                                }
+
+                                // 5. Hover time tooltip (buses + signals, viewport clamped, +N more)
+                                if let Some(pos) = resp.hover_pos()
+                                    && wave_rect.contains(pos)
+                                {
+                                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                                    let th = tv0 + frac * tv_span;
+                                    let mut rows: Vec<String> = Vec::new();
+                                    for (bi, bus) in &buses {
+                                        let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
+                                        let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
+                                        let vtxt = segs
+                                            .iter()
+                                            .find(|s| th >= s.t0 && th <= s.t1)
+                                            .map(|s| match s.word {
+                                                BusWord::Known(w) => radix.format(w, bus.bits.len()),
+                                                BusWord::Unknown => "X".into(),
+                                            })
+                                            .unwrap_or_else(|| "–".into());
+                                        rows.push(format!("{}: {vtxt}", bus.name));
+                                    }
+                                    for s in &active_sigs {
+                                        let ys = r.channel_cow(s.idx);
+                                        if !ys.is_empty() {
+                                            let v = sample_at(&r_time, &ys, th);
+                                            rows.push(format!("{}: {}", s.label, viewkit::fmt_unit(v, &s.unit)));
+                                        }
+                                    }
+                                    const MAX_TIP_ROWS: usize = 8;
+                                    let mut lines = vec![format!("t = {}", fmt_time(th))];
+                                    let total_rows = rows.len();
+                                    lines.extend(rows.into_iter().take(MAX_TIP_ROWS));
+                                    if total_rows > MAX_TIP_ROWS {
+                                        lines.push(format!("+{} more", total_rows - MAX_TIP_ROWS));
+                                    }
+                                    let text = lines.join("\n");
+                                    let g = painter.layout_no_wrap(text, FontId::proportional(12.0), tc);
+                                    let mut tr =
+                                        Rect::from_min_size(pos + Vec2::new(16.0, 12.0), g.size() + Vec2::splat(12.0));
+                                    if tr.right() > viewport.right() {
+                                        tr = tr.translate(Vec2::new(
+                                            (viewport.right() - tr.right())
+                                                .min(-tr.width() - 28.0)
+                                                .max(viewport.left() - tr.left()),
+                                            0.0,
+                                        ));
+                                    }
+                                    if tr.left() < viewport.left() {
+                                        tr = tr.translate(Vec2::new(viewport.left() - tr.left() + 2.0, 0.0));
+                                    }
+                                    if tr.bottom() > viewport.bottom() {
+                                        tr = tr.translate(Vec2::new(0.0, viewport.bottom() - tr.bottom() - 2.0));
+                                    }
+                                    if tr.top() < viewport.top() {
+                                        tr = tr.translate(Vec2::new(0.0, viewport.top() - tr.top() + 2.0));
+                                    }
+                                    painter.rect_filled(
+                                        tr,
+                                        CornerRadius::same(app_theme::R_SM),
+                                        app_theme::popover_fill(dark),
+                                    );
+                                    painter.rect_stroke(
+                                        tr,
+                                        CornerRadius::same(app_theme::R_SM),
+                                        Stroke::new(1.0, app_theme::popover_stroke(dark)),
+                                        StrokeKind::Inside,
+                                    );
+                                    painter.galley(tr.min + Vec2::splat(6.0), g, tc);
+                                }
+                            });
+                    },
+                );
+
+                if fit_req {
+                    self.t_view = (t_min, t_max);
                 }
-            }
+                self.lane_mode = next_lane_mode;
+                self.snap_edges = next_snap;
+                self.show_analog = next_analog;
 
-            // 2. Signal lanes
-            for s in &active_sigs {
-                let lane =
-                    Rect::from_min_max(Pos2::new(rect.left(), y_cur), Pos2::new(rect.right(), y_cur + lane_h_sig));
-                let gutter_rect = Rect::from_min_max(
-                    Pos2::new(lane.left(), lane.top()),
-                    Pos2::new(wave_rect.left() - 4.0, lane.bottom()),
-                );
-                let gutter_clip = painter.with_clip_rect(gutter_rect);
-                let wlane = Rect::from_min_max(
-                    Pos2::new(wave_rect.left(), y_cur + 6.0),
-                    Pos2::new(wave_rect.right(), y_cur + lane_h_sig - 6.0),
-                );
-                y_cur += lane_h_sig;
+                ui.add_space(10.0);
 
-                painter.line_segment(
-                    [Pos2::new(lane.left(), lane.bottom()), Pos2::new(lane.right(), lane.bottom())],
-                    Stroke::new(1.0, grid_col),
-                );
-                let Some(ys) = r.data.get(s.idx) else { continue };
-                let val_a = sample_at(&r.time, ys, self.cursor_a);
-
-                let (y_lo, y_hi) = if s.is_voltage {
-                    (self.vss.min(self.vdd), self.vdd.max(self.vss + 1e-6))
+                // 2. Bottom timing KPI strip
+                let avg_dt = t_span / (r_time.len().saturating_sub(1).max(1) as f64);
+                let dt_ab = (self.cursor_b - self.cursor_a).abs();
+                let cursor_note = if dt_ab > 1e-18 {
+                    format!("Δt = {}", fmt_time(dt_ab))
                 } else {
-                    let mut lo = f64::INFINITY;
-                    let mut hi = f64::NEG_INFINITY;
-                    for &v in ys {
-                        if v.is_finite() {
-                            lo = lo.min(v);
-                            hi = hi.max(v);
-                        }
-                    }
-                    if !lo.is_finite() || hi - lo < 1e-9 { (0.0, 1.0) } else { (lo, hi) }
+                    format!("span {}", fmt_time(t_span))
                 };
-                let y_px = |v: f64| -> f32 {
-                    let f = ((v - y_lo) / (y_hi - y_lo).max(1e-12)).clamp(-0.15, 1.15) as f32;
-                    wlane.bottom() - f * wlane.height()
+                let freq_val: String;
+                let freq_unit: &str;
+                let freq_note: String;
+                if let Some(f) = edge_summary.as_ref().and_then(|s| s.freq) {
+                    let u_hz = viewkit::UnitSel::get(ui.ctx(), "Hz");
+                    freq_val = fmt2(u_hz.v(f));
+                    freq_unit = match u_hz.shown.as_str() {
+                        "kHz" => "kHz",
+                        "MHz" => "MHz",
+                        "GHz" => "GHz",
+                        _ => "Hz",
+                    };
+                    freq_note = edge_summary
+                        .as_ref()
+                        .and_then(|s| s.duty)
+                        .map(|d| format!("duty {}%", fmt2(d * 100.0)))
+                        .unwrap_or_else(|| format!("avg step {}", fmt_time(avg_dt)));
+                } else {
+                    freq_val = fmt_time(avg_dt);
+                    freq_unit = "";
+                    freq_note = format!("{} samples", r_time.len());
+                }
+                let freq_lbl = if edge_summary.as_ref().and_then(|s| s.freq).is_some() {
+                    "Frequency"
+                } else {
+                    "Sample step"
                 };
 
-                let state_col = if s.is_voltage {
-                    if val_a < v_il {
-                        col_lo
-                    } else if val_a > v_ih {
-                        col_hi
+                let (edge_lbl, edge_val, edge_note) = if let Some(s) = &edge_summary {
+                    if let Some(tplh) = s.tplh {
+                        let note = s.tphl.map(|v| format!("t_pHL = {}", fmt_time(v))).unwrap_or_else(|| {
+                            s.tr.map(|v| format!("t_r = {}", fmt_time(v))).unwrap_or_default()
+                        });
+                        ("Propagation t_pLH", fmt_time(tplh), note)
+                    } else if let Some(tr) = s.tr {
+                        let note = s.tf.map(|v| format!("t_f = {}", fmt_time(v))).unwrap_or_default();
+                        ("Rise time t_r", fmt_time(tr), note)
                     } else {
-                        col_x
+                        ("Active signals", format!("{}", all_active_sigs.len()), format!("{} buses", all_buses.len()))
                     }
                 } else {
-                    col_analog
+                    ("Active signals", format!("{}", all_active_sigs.len()), format!("{} buses", all_buses.len()))
                 };
-                let state_tag = if s.is_voltage {
-                    if val_a < v_il {
-                        "0"
-                    } else if val_a > v_ih {
-                        "1"
-                    } else {
-                        "X"
-                    }
+
+                let n_viol: u64 = meta.map(|m| m.violations.iter().map(|v| v.count.max(1)).sum()).unwrap_or(0);
+                let (viol_note, viol_col) = if n_viol == 0 {
+                    ("Meets criterion".to_string(), Some(app_theme::success(dark)))
                 } else {
-                    ""
+                    let first_t = meta
+                        .and_then(|m| m.violations.first())
+                        .map(|v| format!("first @ {}", fmt_time(v.t)))
+                        .unwrap_or_else(|| "setup/hold violation".into());
+                    (first_t, Some(app_theme::error(dark)))
                 };
 
-                gutter_clip.text(
-                    Pos2::new(lane.left() + 8.0, lane.center().y - 7.0),
-                    Align2::LEFT_CENTER,
-                    &s.label,
-                    font_gutter_lbl.clone(),
-                    tc,
-                );
-                let val_txt = if state_tag.is_empty() {
-                    viewkit::fmt_unit(val_a, &s.unit)
+                let sigs_note = if !all_buses.is_empty() {
+                    format!("{} decoded buses", all_buses.len())
                 } else {
-                    format!("{}  [{state_tag}]", viewkit::fmt_unit(val_a, &s.unit))
+                    format!("V_IL {} / V_IH {} V", fmt2(v_il), fmt2(v_ih))
                 };
-                gutter_clip.text(
-                    Pos2::new(lane.left() + 8.0, lane.center().y + 8.0),
-                    Align2::LEFT_CENTER,
-                    val_txt,
-                    font_mono_min.clone(),
-                    state_col,
-                );
 
-                // V_IL..V_IH threshold band shading
-                if s.is_voltage && self.shade_indeterminate {
-                    let y_ih = y_px(v_ih);
-                    let y_il = y_px(v_il);
-                    let band = Rect::from_min_max(
-                        Pos2::new(wave_rect.left(), y_ih.min(y_il)),
-                        Pos2::new(wave_rect.right(), y_ih.max(y_il)),
-                    );
-                    wave_clip.rect_filled(band, 0.0, col_x.gamma_multiply(0.08));
-                    let dash_col = col_x.gamma_multiply(0.35);
-                    wave_clip.line_segment(
-                        [Pos2::new(wave_rect.left(), y_ih), Pos2::new(wave_rect.right(), y_ih)],
-                        Stroke::new(0.8, dash_col),
-                    );
-                    wave_clip.line_segment(
-                        [Pos2::new(wave_rect.left(), y_il), Pos2::new(wave_rect.right(), y_il)],
-                        Stroke::new(0.8, dash_col),
-                    );
-                }
-
-                // Draw waveform segments inside [tv0, tv1] using min/max pixel envelopes when dense
-                let i_start = r.time.partition_point(|&t| t < tv0).saturating_sub(1);
-                let i_end = (r.time.partition_point(|&t| t <= tv1) + 1).min(r.time.len()).min(ys.len());
-                let n_vis = i_end.saturating_sub(i_start);
-                let n_pix = wave_rect.width().ceil().max(1.0) as usize;
-                let color_of = |v: f64| -> Color32 {
-                    if s.is_voltage {
-                        if v < v_il {
-                            col_lo
-                        } else if v > v_ih {
-                            col_hi
-                        } else {
-                            col_x
-                        }
-                    } else {
-                        col_analog
-                    }
-                };
-                if n_vis <= (n_pix * 2).max(2000) {
-                    let mut prev: Option<(Pos2, f64)> = None;
-                    for i in i_start..i_end {
-                        let ti = r.time[i];
-                        let vi = ys[i];
-                        if !vi.is_finite() {
-                            prev = None;
-                            continue;
-                        }
-                        let pt = Pos2::new(x_of(ti), y_px(vi));
-                        if let Some((p0, v0)) = prev {
-                            let vavg = 0.5 * (v0 + vi);
-                            let seg_col = color_of(vavg);
-                            let in_x = (v0 >= v_il && v0 <= v_ih) || (vi >= v_il && vi <= v_ih);
-                            if s.is_voltage && self.shade_indeterminate && in_x {
-                                let xr = Rect::from_min_max(
-                                    Pos2::new(p0.x, wlane.top()),
-                                    Pos2::new(pt.x.max(p0.x + 1.0), wlane.bottom()),
-                                );
-                                wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
-                            }
-                            wave_clip.line_segment([p0, pt], Stroke::new(1.7, seg_col));
-                        }
-                        prev = Some((pt, vi));
-                    }
-                } else {
-                    #[derive(Clone, Copy)]
-                    struct Bucket {
-                        first: f64,
-                        last: f64,
-                        vmin: f64,
-                        vmax: f64,
-                        has_x: bool,
-                    }
-                    let mut buckets: Vec<Option<Bucket>> = vec![None; n_pix];
-                    let w_px = n_pix as f64;
-                    for i in i_start..i_end {
-                        let vi = ys[i];
-                        if !vi.is_finite() {
-                            continue;
-                        }
-                        let frac = ((r.time[i] - tv0) / tv_span).clamp(0.0, 0.999999);
-                        let b = (frac * w_px) as usize;
-                        let in_x = s.is_voltage && vi >= v_il && vi <= v_ih;
-                        match &mut buckets[b] {
-                            Some(bk) => {
-                                bk.last = vi;
-                                bk.vmin = bk.vmin.min(vi);
-                                bk.vmax = bk.vmax.max(vi);
-                                bk.has_x |= in_x;
-                            }
-                            slot @ None => {
-                                *slot = Some(Bucket { first: vi, last: vi, vmin: vi, vmax: vi, has_x: in_x });
-                            }
-                        }
-                    }
-                    let mut prev_pt: Option<(Pos2, f64)> = None;
-                    for (b, slot) in buckets.into_iter().enumerate() {
-                        let Some(bk) = slot else { continue };
-                        let x = wave_rect.left() + (b as f32 + 0.5) * (wave_rect.width() / n_pix as f32);
-                        let y0 = y_px(bk.vmin);
-                        let y1 = y_px(bk.vmax);
-                        let pf = Pos2::new(x, y_px(bk.first));
-                        let pl = Pos2::new(x, y_px(bk.last));
-                        if let Some((p0, v0)) = prev_pt {
-                            wave_clip.line_segment([p0, pf], Stroke::new(1.7, color_of(0.5 * (v0 + bk.first))));
-                        }
-                        if s.is_voltage && self.shade_indeterminate && bk.has_x {
-                            let xr =
-                                Rect::from_min_max(Pos2::new(x - 0.5, wlane.top()), Pos2::new(x + 0.5, wlane.bottom()));
-                            wave_clip.rect_filled(xr, 0.0, col_x.gamma_multiply(0.22));
-                        }
-                        if (y0 - y1).abs() > 0.5 {
-                            wave_clip.line_segment(
-                                [Pos2::new(x, y0), Pos2::new(x, y1)],
-                                Stroke::new(1.7, color_of(0.5 * (bk.vmin + bk.vmax))),
-                            );
-                        }
-                        prev_pt = Some((pl, bk.last));
-                    }
-                }
-            }
-
-            // 3. Setup/Hold violation markers (unlimited stagger rows within canvas height)
-            if self.show_violations
-                && let Some(m) = meta
-            {
-                let vcol = app_theme::error(dark);
-                let mut row_ends: Vec<f32> = Vec::new();
-                let row_step = 15.0f32;
-                let max_rows = ((wave_rect.height() - 16.0) / row_step).floor().max(1.0) as usize;
-                for v in &m.violations {
-                    if v.t < tv0 || v.t > tv1 {
-                        continue;
-                    }
-                    let vx = x_of(v.t);
-                    let txt = format!("{} {}", v.comp, v.kind);
-                    let g = wave_clip.layout_no_wrap(txt, font_prop_min.clone(), vcol);
-                    let lw = g.size().x + 14.0;
-                    let row = row_ends.iter().position(|&rx| vx > rx + 4.0).unwrap_or_else(|| {
-                        row_ends.push(f32::NEG_INFINITY);
-                        row_ends.len() - 1
-                    });
-                    row_ends[row] = vx + lw;
-                    let fy = wave_rect.top() + 3.0 + ((row % max_rows) as f32) * row_step;
-                    wave_clip.line_segment(
-                        [Pos2::new(vx, wave_rect.top()), Pos2::new(vx, wave_rect.bottom())],
-                        Stroke::new(1.5, vcol),
-                    );
-                    let flag = vec![Pos2::new(vx, fy), Pos2::new(vx + 8.0, fy + 5.0), Pos2::new(vx, fy + 10.0)];
-                    wave_clip.add(Shape::convex_polygon(flag, vcol, Stroke::NONE));
-                    wave_clip.galley(Pos2::new(vx + 10.0, fy - 1.0), g, vcol);
-                }
-            }
-
-            // 4. Dual cursors A and B lines (badges live in the pinned ruler above)
-            for (t_c, col) in [(self.cursor_a, col_cur_a), (self.cursor_b, col_cur_b)] {
-                if t_c >= tv0 && t_c <= tv1 {
-                    let cx = x_of(t_c);
-                    wave_clip.line_segment(
-                        [Pos2::new(cx, wave_rect.top()), Pos2::new(cx, wave_rect.bottom())],
-                        Stroke::new(1.4, col),
-                    );
-                }
-            }
-
-            // 5. Hover time tooltip (buses + signals, viewport clamped, +N more)
-            if let Some(pos) = resp.hover_pos()
-                && wave_rect.contains(pos)
-            {
-                let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
-                let th = tv0 + frac * tv_span;
-                let mut rows: Vec<String> = Vec::new();
-                for (bi, bus) in &buses {
-                    let radix = self.bus_radix.get(bi).copied().unwrap_or(BusRadix::Hex);
-                    let segs = self.bus_cache.get(bi).map(|v| v.as_slice()).unwrap_or(&[]);
-                    let vtxt = segs
-                        .iter()
-                        .find(|s| th >= s.t0 && th <= s.t1)
-                        .map(|s| match s.word {
-                            BusWord::Known(w) => radix.format(w, bus.bits.len()),
-                            BusWord::Unknown => "X".into(),
-                        })
-                        .unwrap_or_else(|| "–".into());
-                    rows.push(format!("{}: {vtxt}", bus.name));
-                }
-                for s in &active_sigs {
-                    if let Some(ys) = r.data.get(s.idx) {
-                        let v = sample_at(&r.time, ys, th);
-                        rows.push(format!("{}: {}", s.label, viewkit::fmt_unit(v, &s.unit)));
-                    }
-                }
-                const MAX_TIP_ROWS: usize = 8;
-                let mut lines = vec![format!("t = {}", fmt_time(th))];
-                let total_rows = rows.len();
-                lines.extend(rows.into_iter().take(MAX_TIP_ROWS));
-                if total_rows > MAX_TIP_ROWS {
-                    lines.push(format!("+{} more", total_rows - MAX_TIP_ROWS));
-                }
-                let text = lines.join("\n");
-                let g = painter.layout_no_wrap(text, FontId::proportional(12.0), tc);
-                let mut tr = Rect::from_min_size(pos + Vec2::new(16.0, 12.0), g.size() + Vec2::splat(12.0));
-                if tr.right() > viewport.right() {
-                    tr = tr.translate(Vec2::new(
-                        (viewport.right() - tr.right()).min(-tr.width() - 28.0).max(viewport.left() - tr.left()),
-                        0.0,
-                    ));
-                }
-                if tr.left() < viewport.left() {
-                    tr = tr.translate(Vec2::new(viewport.left() - tr.left() + 2.0, 0.0));
-                }
-                if tr.bottom() > viewport.bottom() {
-                    tr = tr.translate(Vec2::new(0.0, viewport.bottom() - tr.bottom() - 2.0));
-                }
-                if tr.top() < viewport.top() {
-                    tr = tr.translate(Vec2::new(0.0, viewport.top() - tr.top() + 2.0));
-                }
-                painter.rect_filled(tr, CornerRadius::same(app_theme::R_SM), app_theme::popover_fill(dark));
-                painter.rect_stroke(
-                    tr,
-                    CornerRadius::same(app_theme::R_SM),
-                    Stroke::new(1.0, app_theme::popover_stroke(dark)),
-                    StrokeKind::Inside,
-                );
-                painter.galley(tr.min + Vec2::splat(6.0), g, tc);
-            }
-        });
+                let kpis = [
+                    viewkit::KpiItem::new("Playhead A", fmt_time(self.cursor_a), "").with_note(&cursor_note, None),
+                    viewkit::KpiItem::new(freq_lbl, freq_val, freq_unit).with_note(&freq_note, None),
+                    viewkit::KpiItem::new(edge_lbl, edge_val, "").with_note(&edge_note, None),
+                    viewkit::KpiItem::new("Timing violations", format!("{n_viol}"), "events")
+                        .with_note(&viol_note, viol_col),
+                    viewkit::KpiItem::new("Signals", format!("{}", all_active_sigs.len()), "")
+                        .with_note(&sigs_note, None),
+                ];
+                viewkit::kpi_strip(ui, &kpis);
+            });
     }
 }

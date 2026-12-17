@@ -1,7 +1,8 @@
 //! Pure magnetics viewer state, caches, field/slice math, and KPI builders.
 
+use crate::app::theme as app_theme;
 use crate::app::viewkit::{self, Cam, ColorScaleCfg, QSel, Qty, UnitSel};
-use eframe::egui::{Color32, Rect, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect};
 use omp::cfd::viz::QField;
 use omp::mag::link::{MagCaseFieldSummary, summarize_case_result};
 use omp::mag::viz::{
@@ -11,126 +12,7 @@ use omp::mag::viz::{
 use omp::model::StudyKind;
 use omp::run::CaseResult;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
-use wbm::render::Colormap;
-
-pub(super) const MU0: f64 = 4.0 * PI * 1e-7;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum MagField {
-    BMag,
-    Bx,
-    By,
-    HMag,
-    Hx,
-    Hy,
-    Az,
-    JMag,
-    Loss,
-    Energy,
-}
-
-impl MagField {
-    pub const ALL: [MagField; 10] = [
-        MagField::BMag,
-        MagField::Bx,
-        MagField::By,
-        MagField::HMag,
-        MagField::Hx,
-        MagField::Hy,
-        MagField::Az,
-        MagField::JMag,
-        MagField::Loss,
-        MagField::Energy,
-    ];
-
-    pub fn name(self, axi: bool) -> &'static str {
-        match self {
-            MagField::BMag => "flux density |B|",
-            MagField::Bx => {
-                if axi {
-                    "radial B_r"
-                } else {
-                    "flux density B_x"
-                }
-            }
-            MagField::By => {
-                if axi {
-                    "axial B_z"
-                } else {
-                    "flux density B_y"
-                }
-            }
-            MagField::HMag => "magnetic field |H|",
-            MagField::Hx => {
-                if axi {
-                    "radial H_r"
-                } else {
-                    "magnetic field H_x"
-                }
-            }
-            MagField::Hy => {
-                if axi {
-                    "axial H_z"
-                } else {
-                    "magnetic field H_y"
-                }
-            }
-            MagField::Az => {
-                if axi {
-                    "flux function r·A_φ"
-                } else {
-                    "vector potential A_z"
-                }
-            }
-            MagField::JMag => {
-                if axi {
-                    "current density |J_φ|"
-                } else {
-                    "current density |J_z|"
-                }
-            }
-            MagField::Loss => "eddy / core loss density",
-            MagField::Energy => "magnetic energy density",
-        }
-    }
-
-    pub fn unit(self, axi: bool) -> &'static str {
-        match self {
-            MagField::BMag | MagField::Bx | MagField::By => "T",
-            MagField::HMag | MagField::Hx | MagField::Hy => "A/m",
-            MagField::Az => {
-                if axi {
-                    "Wb/(2π)"
-                } else {
-                    "Wb/m"
-                }
-            }
-            MagField::JMag => "A/m²",
-            MagField::Loss => "W/m³",
-            MagField::Energy => "J/m³",
-        }
-    }
-
-    pub fn signed(self) -> bool {
-        matches!(self, MagField::Bx | MagField::By | MagField::Hx | MagField::Hy | MagField::Az)
-    }
-
-    pub fn available(self, fr: &MagFrame) -> bool {
-        match self {
-            MagField::BMag => !fr.b_mag.is_empty() || (!fr.bx.is_empty() && !fr.by.is_empty()),
-            MagField::Bx => !fr.bx.is_empty(),
-            MagField::By => !fr.by.is_empty(),
-            MagField::HMag => !fr.hx.is_empty() && !fr.hy.is_empty(),
-            MagField::Hx => !fr.hx.is_empty(),
-            MagField::Hy => !fr.hy.is_empty(),
-            MagField::Az => !fr.potential.is_empty(),
-            MagField::JMag => !fr.j_mag.is_empty(),
-            MagField::Loss => !fr.loss_density.is_empty(),
-            MagField::Energy => !fr.energy_density.is_empty(),
-        }
-    }
-}
+use omp::colormap::{self, Colormap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum Mag3dSliceField {
@@ -181,17 +63,6 @@ impl Mag3dSliceField {
         }
     }
 
-    pub(super) fn unit(self) -> &'static str {
-        match self {
-            Mag3dSliceField::BMag | Mag3dSliceField::Bx | Mag3dSliceField::By | Mag3dSliceField::Bz => "T",
-            Mag3dSliceField::HMag | Mag3dSliceField::Hx | Mag3dSliceField::Hy | Mag3dSliceField::Hz => "A/m",
-            Mag3dSliceField::JMag => "A/m²",
-            Mag3dSliceField::Loss => "W/m³",
-            Mag3dSliceField::Energy => "J/m³",
-            Mag3dSliceField::Phi => "A",
-        }
-    }
-
     pub(super) fn signed(self) -> bool {
         matches!(
             self,
@@ -237,6 +108,7 @@ pub(super) enum CanvasMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SubPanel {
+    Dashboard,
     Traces,
     Quantities,
     BhPsi,
@@ -310,12 +182,6 @@ pub(super) fn build_groups(mag: &MagViz) -> Vec<DomainGroup<'_>> {
     out
 }
 
-/// Cached world-space contour segments `[[x0, y0], [x1, y1]]` per domain member at one frame.
-pub(super) struct ContourCache {
-    pub(super) key: (usize, usize, usize, usize),
-    pub(super) per_member: Vec<Vec<[[f32; 2]; 2]>>,
-}
-
 /// Cached triangle bounding boxes & centroids for fast hover & air-gap sampling.
 pub(super) struct GeomCache {
     pub(super) key: (usize, usize),
@@ -386,58 +252,38 @@ pub(super) struct PsiISeries {
 }
 
 pub struct MagView {
-    // Active canvas mode & selections
+    // Data mode (which field domains the plots read) and the schematic card shown (0D network or devices)
     pub(super) mode: CanvasMode,
+    pub(super) sch: CanvasMode,
     pub domain: usize,
     pub(super) domain_3d: usize,
     pub(super) device_idx: usize,
     pub(super) selected_comp: Option<String>,
 
-    // 2D field display controls
-    pub field: MagField,
+    // Colormap of the 0D schematic
     pub cmap: Option<Colormap>,
-    pub fixed_range: bool,
-    pub(super) log_scale: bool,
-    pub(super) scale_2d: ColorScaleCfg,
-    pub contours: bool,
-    pub n_contours: usize,
-    pub vectors: bool,
-    pub vector_h: bool,
-    pub vector_density: usize,
-    pub animate_harmonic: bool,
-    pub wireframe: bool,
-    pub boundaries: bool,
-    pub probes: bool,
 
-    // 3D slice display controls
+    // Plane the 3D line profile is cut from
     pub(super) slice_axis: usize,
     pub(super) slice_pos: f32,
     pub(super) slice_field: Mag3dSliceField,
-    pub(super) slice_vectors: bool,
-    pub(super) slice_vector_h: bool,
-    pub(super) slice_vector_density: usize,
-    pub(super) slice_coils: bool,
-    pub(super) slice_probes: bool,
-    pub(super) slice_fixed_range: bool,
-    pub(super) slice_log_scale: bool,
-    pub(super) scale_3d: ColorScaleCfg,
 
     // 0D schematic controls
     pub(super) net_color_by: NetColorBy,
     pub(super) net_dots: bool,
     pub(super) net_labels: bool,
     pub(super) net_values: bool,
+    /// animate the AC phase of the flux dots of the schematic
+    pub(super) animate_harmonic: bool,
     pub(super) scale_0d: ColorScaleCfg,
     pub(super) cam_0d: Cam,
 
     // Interactive line profile cut (shared 2D / 3D)
-    pub(super) cut_on: bool,
     pub(super) cut_orient: CutOrientation,
     pub(super) cut_frac: f32,
     pub(super) cut_start: [f32; 2],
     pub(super) cut_end: [f32; 2],
     pub(super) cut_init: Option<(usize, usize)>,
-    pub(super) cut_dragging: Option<u8>, // 0 = start, 1 = end
     pub(super) profile_mode: ProfileSubMode,
     pub(super) profile_qty: ProfileQty,
     pub(super) cut3d_horiz: bool,
@@ -445,7 +291,6 @@ pub struct MagView {
     pub(super) cut3d_custom: bool,
     pub(super) cut3d_start: [f32; 2],
     pub(super) cut3d_end: [f32; 2],
-    pub(super) cut3d_dragging: Option<u8>,
 
     // Bottom sub-panels & pop-out window
     pub(super) sub_panel: SubPanel,
@@ -457,20 +302,9 @@ pub struct MagView {
     pub gap_radius_init: Option<(usize, usize)>,
     pub gap_n_pts: usize,
 
-    // Cameras (2D world y-up & 3D slice world y-up)
-    pub(super) pan: Vec2,
-    pub(super) zoom: f32,
-    pub(super) fitted: bool,
-    pub(super) pan_3d: Vec2,
-    pub(super) zoom_3d: f32,
-    pub(super) fitted_3d: bool,
-
     // Tree selection & caches
     pub(super) qs: QSel,
     pub(super) init: Option<(usize, usize)>,
-    pub(super) range_cache: Option<((usize, usize, MagField), (f32, f32))>,
-    pub(super) range3d_cache: Option<((usize, usize, Mag3dSliceField), (f32, f32))>,
-    pub(super) contour_cache: Option<ContourCache>,
     pub(super) geom_cache: Option<GeomCache>,
     pub(super) slice3d_cache: Option<Slice3dCache>,
     pub(super) summary_cache: Option<SummaryCache>,
@@ -480,48 +314,27 @@ impl Default for MagView {
     fn default() -> Self {
         Self {
             mode: CanvasMode::Field2d,
+            sch: CanvasMode::Net0d,
             domain: 0,
             domain_3d: 0,
             device_idx: 0,
             selected_comp: None,
-            field: MagField::BMag,
             cmap: None,
-            fixed_range: true,
-            log_scale: false,
-            scale_2d: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
-            contours: true,
-            n_contours: 16,
-            vectors: true,
-            vector_h: false,
-            vector_density: 18,
-            animate_harmonic: false,
-            wireframe: false,
-            boundaries: true,
-            probes: true,
             slice_axis: 1, // Y-cut (X-Z plane) shows axial Z & radial X nicely (e.g. Helmholtz/solenoids)
             slice_pos: 0.5,
             slice_field: Mag3dSliceField::BMag,
-            slice_vectors: true,
-            slice_vector_h: false,
-            slice_vector_density: 16,
-            slice_coils: true,
-            slice_probes: true,
-            slice_fixed_range: true,
-            slice_log_scale: false,
-            scale_3d: ColorScaleCfg { global_range: true, ..ColorScaleCfg::default() },
             net_color_by: NetColorBy::BField,
             net_dots: true,
             net_labels: true,
             net_values: true,
+            animate_harmonic: false,
             scale_0d: ColorScaleCfg::default(),
             cam_0d: Cam::default(),
-            cut_on: false,
             cut_orient: CutOrientation::Horizontal,
             cut_frac: 0.5,
             cut_start: [-0.02, 0.0],
             cut_end: [0.02, 0.0],
             cut_init: None,
-            cut_dragging: None,
             profile_mode: ProfileSubMode::AirGap,
             profile_qty: ProfileQty::BComp,
             cut3d_horiz: false, // Vertical on X-Z plane = Z-axis centerline
@@ -529,8 +342,7 @@ impl Default for MagView {
             cut3d_custom: false,
             cut3d_start: [-0.02, 0.0],
             cut3d_end: [0.02, 0.0],
-            cut3d_dragging: None,
-            sub_panel: SubPanel::Traces,
+            sub_panel: SubPanel::Dashboard,
             quantities_popout: false,
             core_idx: 0,
             psi_idx: 0,
@@ -538,17 +350,8 @@ impl Default for MagView {
             gap_radius: 0.03,
             gap_radius_init: None,
             gap_n_pts: 180,
-            pan: Vec2::ZERO,
-            zoom: 1.0,
-            fitted: false,
-            pan_3d: Vec2::ZERO,
-            zoom_3d: 1.0,
-            fitted_3d: false,
             qs: QSel::default(),
             init: None,
-            range_cache: None,
-            range3d_cache: None,
-            contour_cache: None,
             geom_cache: None,
             slice3d_cache: None,
             summary_cache: None,
@@ -595,7 +398,7 @@ pub fn times(r: &CaseResult) -> Vec<f64> {
     {
         return frame_axis_times(d.frames.iter().map(|f| (f.t, f.freq)).collect());
     }
-    r.time.clone()
+    r.time_cow().into_owned()
 }
 
 pub(super) fn sweep_axis(r: &CaseResult) -> Option<(String, String)> {
@@ -761,7 +564,10 @@ pub(super) fn mag_comp_groups(r: &CaseResult) -> Vec<(String, Vec<Qty>)> {
         }
         for (i, ch) in r.channels.iter().enumerate() {
             if comps.contains(&ch.comp) || is_mag_channel(&ch.comp, &ch.name) {
-                let nz = r.data.get(i).is_some_and(|d| viewkit::is_near_zero_slice(d));
+                let nz = {
+                    let d = r.channel_cow(i);
+                    !d.is_empty() && viewkit::is_near_zero_slice(&d)
+                };
                 let mut q = Qty::new(format!("ch:{i}"), ch.name.clone(), ch.unit.clone()).near_zero(nz);
                 if is_primary_qty_name(&ch.name) {
                     q = q.primary();
@@ -800,7 +606,10 @@ pub(super) fn mag_comp_groups(r: &CaseResult) -> Vec<(String, Vec<Qty>)> {
         }
         if map.is_empty() {
             for (i, ch) in r.channels.iter().enumerate() {
-                let nz = r.data.get(i).is_some_and(|d| viewkit::is_near_zero_slice(d));
+                let nz = {
+                    let d = r.channel_cow(i);
+                    !d.is_empty() && viewkit::is_near_zero_slice(&d)
+                };
                 let mut q = Qty::new(format!("ch:{i}"), ch.name.clone(), ch.unit.clone()).near_zero(nz);
                 if is_primary_qty_name(&ch.name) {
                     q = q.primary();
@@ -858,6 +667,38 @@ pub(super) fn qget(qf: &QField, i: usize) -> f32 {
     if i < qf.len() { qf.get(i) } else { 0.0 }
 }
 
+/// Renders a clean summary grid (no zebra stripes) with a `panel_alt_fill` header band and subtle row dividers.
+pub(super) fn clean_grid(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    hdrs: &[&str],
+    dark: bool,
+    add_rows: impl FnOnce(&mut egui::Ui, &mut Vec<f32>),
+) {
+    let hdr_bg = ui.painter().add(egui::Shape::Noop);
+    let mut hdr_y = (0.0f32, 0.0f32);
+    let mut row_ys: Vec<f32> = Vec::new();
+    let grid_resp = egui::Grid::new(id).spacing([10.0, 4.0]).show(ui, |ui| {
+        hdr_y.0 = ui.cursor().top() - 2.0;
+        for &hdr in hdrs {
+            ui.label(app_theme::semibold(hdr).size(11.0).color(app_theme::ink_secondary(dark)));
+        }
+        ui.end_row();
+        hdr_y.1 = ui.cursor().top() - 2.0;
+        add_rows(ui, &mut row_ys);
+    });
+    let gr = grid_resp.response.rect;
+    let hdr_rect = Rect::from_min_max(Pos2::new(gr.left() - 4.0, hdr_y.0), Pos2::new(gr.right() + 4.0, hdr_y.1));
+    ui.painter().set(
+        hdr_bg,
+        egui::Shape::rect_filled(hdr_rect, egui::CornerRadius::same(app_theme::r_sm()), app_theme::panel_alt_fill(dark)),
+    );
+    ui.painter().hline(hdr_rect.x_range(), hdr_y.1, egui::Stroke::new(1.0, app_theme::border_default(dark)));
+    for y in row_ys {
+        ui.painter().hline(hdr_rect.x_range(), y, egui::Stroke::new(1.0, app_theme::border_subtle(dark)));
+    }
+}
+
 pub(super) fn map_color(cmap: Colormap, val: f32, lo: f32, hi: f32, log_scale: bool, signed: bool) -> Color32 {
     let t = if log_scale && !signed && hi > 0.0 {
         let floor = (hi * 1e-4).max(lo.max(1e-12));
@@ -867,47 +708,8 @@ pub(super) fn map_color(cmap: Colormap, val: f32, lo: f32, hi: f32, log_scale: b
     } else {
         ((val - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0)
     };
-    let rgb = cmap.eval(t as f64);
+    let rgb = colormap::eval_rgb(cmap, t as f64);
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-}
-
-/// Place a label rectangle inside `bounds`, nudging vertically if it overlaps any already-placed label.
-pub(super) fn place_label_rect(desired: Rect, bounds: Rect, placed: &mut Vec<Rect>) -> Rect {
-    let mut r = desired;
-    let pad = 4.0;
-    if r.right() > bounds.right() - pad {
-        r = r.translate(Vec2::new((bounds.right() - pad) - r.right(), 0.0));
-    }
-    if r.left() < bounds.left() + pad {
-        r = r.translate(Vec2::new((bounds.left() + pad) - r.left(), 0.0));
-    }
-    if r.bottom() > bounds.bottom() - pad {
-        r = r.translate(Vec2::new(0.0, (bounds.bottom() - pad) - r.bottom()));
-    }
-    if r.top() < bounds.top() + pad {
-        r = r.translate(Vec2::new(0.0, (bounds.top() + pad) - r.top()));
-    }
-    let step = (r.height() + 4.0).max(15.0);
-    for attempt in 0..8 {
-        if !placed.iter().any(|p| p.expand(2.0).intersects(r)) {
-            break;
-        }
-        let dir = if attempt % 2 == 0 { 1.0 } else { -1.0 };
-        let mag = ((attempt / 2) + 1) as f32 * step;
-        let cand = desired.translate(Vec2::new(0.0, dir * mag));
-        let mut clamped = cand;
-        if clamped.right() > bounds.right() - pad {
-            clamped = clamped.translate(Vec2::new((bounds.right() - pad) - clamped.right(), 0.0));
-        }
-        if clamped.left() < bounds.left() + pad {
-            clamped = clamped.translate(Vec2::new((bounds.left() + pad) - clamped.left(), 0.0));
-        }
-        if clamped.top() >= bounds.top() + pad && clamped.bottom() <= bounds.bottom() - pad {
-            r = clamped;
-        }
-    }
-    placed.push(r);
-    r
 }
 
 /// Apply manual `[min, max]` override from `ColorScaleCfg` (in native units) if enabled.
@@ -936,23 +738,6 @@ pub(super) fn is_moving_elem(d: &MagDomainViz, ei: usize, is_sliding_rotor: bool
     })
 }
 
-pub(super) fn transform_pt(p: [f32; 2], fr: &MagFrame, moving: bool) -> [f32; 2] {
-    if !moving {
-        return p;
-    }
-    let ang = fr.rotor_angle as f32;
-    let dx = fr.translation as f32;
-    if ang == 0.0 && dx == 0.0 {
-        return p;
-    }
-    if ang.abs() > 1e-12 {
-        let (s, c) = ang.sin_cos();
-        [p[0] * c - p[1] * s + dx, p[0] * s + p[1] * c]
-    } else {
-        [p[0] + dx, p[1]]
-    }
-}
-
 pub(super) fn transform_vec(v: [f32; 2], fr: &MagFrame, moving: bool) -> [f32; 2] {
     if !moving {
         return v;
@@ -975,146 +760,6 @@ pub(super) fn phasor_eval(re: &[f32], im: &[f32], idx: usize, phase: Option<(f32
     } else {
         r
     }
-}
-
-pub(super) fn elem_val(f: MagField, fr: &MagFrame, ei: usize, phase: Option<(f32, f32)>) -> f32 {
-    match f {
-        MagField::BMag => {
-            if phase.is_none() && !fr.b_mag.is_empty() {
-                fr.b_mag.get(ei).copied().unwrap_or(0.0)
-            } else {
-                let bx = phasor_eval(&fr.bx, &fr.bx_im, ei, phase);
-                let by = phasor_eval(&fr.by, &fr.by_im, ei, phase);
-                bx.hypot(by)
-            }
-        }
-        MagField::Bx => phasor_eval(&fr.bx, &fr.bx_im, ei, phase),
-        MagField::By => phasor_eval(&fr.by, &fr.by_im, ei, phase),
-        MagField::HMag => {
-            let hx = phasor_eval(&fr.hx, &fr.hx_im, ei, phase);
-            let hy = phasor_eval(&fr.hy, &fr.hy_im, ei, phase);
-            hx.hypot(hy)
-        }
-        MagField::Hx => phasor_eval(&fr.hx, &fr.hx_im, ei, phase),
-        MagField::Hy => phasor_eval(&fr.hy, &fr.hy_im, ei, phase),
-        MagField::JMag => fr.j_mag.get(ei).copied().unwrap_or(0.0),
-        MagField::Loss => fr.loss_density.get(ei).copied().unwrap_or(0.0),
-        MagField::Energy => fr.energy_density.get(ei).copied().unwrap_or(0.0),
-        MagField::Az => 0.0,
-    }
-}
-
-pub(super) fn frame_range(d: &MagDomainViz, fr: &MagFrame, f: MagField) -> (f32, f32) {
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    if f == MagField::Az {
-        for (ni, &v) in fr.potential.iter().enumerate() {
-            let im = fr.potential_im.get(ni).copied().unwrap_or(0.0);
-            let amp = if im != 0.0 { v.hypot(im) } else { v };
-            if amp.is_finite() {
-                lo = lo.min(if im != 0.0 { -amp } else { amp });
-                hi = hi.max(amp);
-            }
-        }
-    } else if f == MagField::BMag && !fr.b_mag.is_empty() {
-        for &v in &fr.b_mag {
-            if v.is_finite() {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-    } else if matches!(f, MagField::Bx | MagField::By | MagField::Hx | MagField::Hy)
-        && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.hx_im.is_empty() || !fr.hy_im.is_empty())
-    {
-        let (re, im) = match f {
-            MagField::Bx => (&fr.bx, &fr.bx_im),
-            MagField::By => (&fr.by, &fr.by_im),
-            MagField::Hx => (&fr.hx, &fr.hx_im),
-            _ => (&fr.hy, &fr.hy_im),
-        };
-        for ei in 0..d.tris.len() {
-            let amp = re.get(ei).copied().unwrap_or(0.0).hypot(im.get(ei).copied().unwrap_or(0.0));
-            if amp.is_finite() {
-                lo = lo.min(-amp);
-                hi = hi.max(amp);
-            }
-        }
-    } else {
-        for ei in 0..d.tris.len() {
-            let v = elem_val(f, fr, ei, None);
-            if v.is_finite() {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-    }
-    if !lo.is_finite() {
-        return (0.0, 1.0);
-    }
-    if f.signed() {
-        let m = lo.abs().max(hi.abs()).max(1e-12);
-        (-m, m)
-    } else if hi - lo < 1e-12 {
-        (lo, lo + 1.0)
-    } else {
-        (lo, hi)
-    }
-}
-
-/// Exact marching-triangles iso-contour segments on nodal `potential`.
-pub(super) fn iso_contours(
-    d: &MagDomainViz,
-    fr: &MagFrame,
-    is_sliding_rotor: bool,
-    levels: &[f32],
-    phase: Option<(f32, f32)>,
-) -> Vec<[[f32; 2]; 2]> {
-    let mut segs = Vec::new();
-    if fr.potential.len() < d.nodes.len() || levels.is_empty() {
-        return segs;
-    }
-    for (ei, tri) in d.tris.iter().enumerate() {
-        let moving = is_moving_elem(d, ei, is_sliding_rotor);
-        let n = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let p = [
-            transform_pt(d.nodes[n[0]], fr, moving),
-            transform_pt(d.nodes[n[1]], fr, moving),
-            transform_pt(d.nodes[n[2]], fr, moving),
-        ];
-        let v = [
-            phasor_eval(&fr.potential, &fr.potential_im, n[0], phase),
-            phasor_eval(&fr.potential, &fr.potential_im, n[1], phase),
-            phasor_eval(&fr.potential, &fr.potential_im, n[2], phase),
-        ];
-        let vmin = v[0].min(v[1]).min(v[2]);
-        let vmax = v[0].max(v[1]).max(v[2]);
-        if vmax - vmin < 1e-20 {
-            continue;
-        }
-        let i0 = levels.partition_point(|&lv| lv < vmin);
-        let i1 = levels.partition_point(|&lv| lv <= vmax);
-        for &lv in &levels[i0..i1] {
-            let mut hits = [[0.0f32; 2]; 2];
-            let mut nh = 0usize;
-            for &(a, b) in &[(0usize, 1usize), (1, 2), (2, 0)] {
-                let va = v[a] - lv;
-                let vb = v[b] - lv;
-                if (va <= 0.0 && vb > 0.0) || (va > 0.0 && vb <= 0.0) {
-                    let denom = v[b] - v[a];
-                    if denom.abs() > 1e-30 {
-                        let t = ((lv - v[a]) / denom).clamp(0.0, 1.0);
-                        if nh < 2 {
-                            hits[nh] = [p[a][0] + t * (p[b][0] - p[a][0]), p[a][1] + t * (p[b][1] - p[a][1])];
-                            nh += 1;
-                        }
-                    }
-                }
-            }
-            if nh == 2 {
-                segs.push([hits[0], hits[1]]);
-            }
-        }
-    }
-    segs
 }
 
 /// Point-in-triangle check with barycentric coordinates `(w0, w1, w2)`.
@@ -1655,17 +1300,19 @@ pub(super) fn collect_psi_i_series(r: &CaseResult, mag: &MagViz) -> Vec<PsiISeri
             continue;
         }
         let Some(&pi) = comp_psi.get(&comp) else { continue };
-        let (Some(iv), Some(pv)) = (r.data.get(ii), r.data.get(pi)) else { continue };
-        let n = iv.len().min(pv.len()).min(r.time.len());
+        let iv = r.channel_cow(ii);
+        let pv = r.channel_cow(pi);
+        let time = r.time_cow();
+        let n = iv.len().min(pv.len()).min(time.len());
         if n < 2 {
             continue;
         }
         let i = iv[..n].to_vec();
         let psi = pv[..n].to_vec();
-        let t = r.time[..n].to_vec();
+        let t = time[..n].to_vec();
         let l_diff = comp_l
             .get(&comp)
-            .and_then(|&li| r.data.get(li))
+            .map(|&li| r.channel_cow(li))
             .filter(|lv| lv.len() >= n && lv.iter().any(|&v| v.abs() > 1e-15))
             .map(|lv| lv[..n].to_vec())
             .unwrap_or_else(|| diff_inductance(&i, &psi));
@@ -1805,29 +1452,16 @@ pub(super) fn compute_kpi(
 
 impl MagView {
     pub fn refit(&mut self) {
-        self.fitted = false;
-        self.fitted_3d = false;
         self.cam_0d.fitted = false;
         self.init = None;
-        self.range_cache = None;
-        self.range3d_cache = None;
-        self.contour_cache = None;
         self.geom_cache = None;
         self.slice3d_cache = None;
         self.summary_cache = None;
         self.gap_radius_init = None;
         self.cut_init = None;
         self.cut3d_custom = false;
-        self.cut3d_dragging = None;
         self.selected_comp = None;
         self.qs.reset();
-    }
-
-    #[allow(dead_code)]
-    pub fn refit_view(&mut self) {
-        self.fitted = false;
-        self.fitted_3d = false;
-        self.cam_0d.fitted = false;
     }
 
     pub(super) fn available_modes(r: &CaseResult) -> (bool, bool, bool, bool) {
@@ -1836,6 +1470,17 @@ impl MagView {
         let has_0d = r.mag.as_ref().is_some_and(|m| m.layout.is_some() || !m.islands.is_empty());
         let has_dev = r.mag.as_ref().is_some_and(|m| m.devices.iter().any(|d| !d.frames.is_empty()));
         (has_2d, has_3d, has_0d, has_dev)
+    }
+
+    /// The schematic the left card shows: the 0D reluctance network or the devices, none when the case has neither.
+    pub(super) fn sch_mode(&self, r: &CaseResult) -> Option<CanvasMode> {
+        let (_, _, has_0d, has_dev) = Self::available_modes(r);
+        match (has_0d, has_dev) {
+            (true, true) => Some(if self.sch == CanvasMode::Devices { CanvasMode::Devices } else { CanvasMode::Net0d }),
+            (true, false) => Some(CanvasMode::Net0d),
+            (false, true) => Some(CanvasMode::Devices),
+            _ => None,
+        }
     }
 
     pub(super) fn validate_mode_and_panel(&mut self, r: &CaseResult) {
@@ -1897,18 +1542,12 @@ impl MagView {
         self.core_idx = 0;
         self.psi_idx = 0;
         self.selected_comp = None;
-        self.fitted = false;
-        self.fitted_3d = false;
         self.cam_0d.fitted = false;
-        self.range_cache = None;
-        self.range3d_cache = None;
-        self.contour_cache = None;
         self.geom_cache = None;
         self.slice3d_cache = None;
         self.summary_cache = None;
         self.cut_init = None;
         self.cut3d_custom = false;
-        self.cut3d_dragging = None;
         self.qs.reset();
 
         let (has_2d, has_3d, has_0d, has_dev) = Self::available_modes(r);
@@ -1946,16 +1585,16 @@ impl MagView {
             if !has_2d && !has_3d && !has_0d && !has_dev && !m.cores.is_empty() {
                 self.sub_panel = SubPanel::BhPsi;
             } else {
-                self.sub_panel = SubPanel::Traces;
+                self.sub_panel = SubPanel::Dashboard;
             }
         } else {
-            self.sub_panel = SubPanel::Traces;
+            self.sub_panel = SubPanel::Dashboard;
         }
         self.validate_mode_and_panel(r);
     }
 
     pub(super) fn ensure_summary_cache(&mut self, r: &CaseResult, k: usize) {
-        let fp = r.time.len() ^ (r.spectra.len() << 8) ^ (r.channels.len() << 16) ^ (r.metrics.len() << 24);
+        let fp = r.sample_count() ^ (r.spectra.len() << 8) ^ (r.channels.len() << 16) ^ (r.metrics.len() << 24);
         let key = (r.case, k, fp, r.curves.len());
         if self.summary_cache.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -2053,94 +1692,6 @@ impl MagView {
         }
     }
 
-    pub(super) fn group_range(
-        &mut self,
-        case: usize,
-        group_idx: usize,
-        members: &[&MagDomainViz],
-        fi: usize,
-    ) -> (f32, f32) {
-        if self.fixed_range {
-            let key = (case, group_idx, self.field);
-            if let Some((k, r)) = self.range_cache
-                && k == key
-            {
-                return r;
-            }
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            for &d in members {
-                for fr in &d.frames {
-                    let (a, b) = frame_range(d, fr, self.field);
-                    lo = lo.min(a);
-                    hi = hi.max(b);
-                }
-            }
-            let r = if !lo.is_finite() {
-                (0.0, 1.0)
-            } else if self.field.signed() {
-                let m = lo.abs().max(hi.abs()).max(1e-12);
-                (-m, m)
-            } else if hi - lo < 1e-12 {
-                (lo, lo + 1.0)
-            } else {
-                (lo, hi)
-            };
-            self.range_cache = Some((key, r));
-            r
-        } else {
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            for &d in members {
-                if let Some(fr) = d.frames.get(fi).or_else(|| d.frames.last()) {
-                    let (a, b) = frame_range(d, fr, self.field);
-                    lo = lo.min(a);
-                    hi = hi.max(b);
-                }
-            }
-            if !lo.is_finite() {
-                (0.0, 1.0)
-            } else if self.field.signed() {
-                let m = lo.abs().max(hi.abs()).max(1e-12);
-                (-m, m)
-            } else if hi - lo < 1e-12 {
-                (lo, lo + 1.0)
-            } else {
-                (lo, hi)
-            }
-        }
-    }
-
-    pub(super) fn range_3d(&mut self, case: usize, dom_idx: usize, dom: &Mag3dDomainViz) -> (f32, f32) {
-        let key = (case, dom_idx, self.slice_field);
-        if let Some((k, r)) = self.range3d_cache
-            && k == key
-        {
-            return r;
-        }
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for fr in &dom.frames {
-            let qf = self.slice_field.qfield(fr);
-            if !qf.is_empty() {
-                lo = lo.min(qf.lo);
-                hi = hi.max(qf.hi);
-            }
-        }
-        let r = if !lo.is_finite() {
-            (0.0, 1.0)
-        } else if self.slice_field.signed() {
-            let m = lo.abs().max(hi.abs()).max(1e-12);
-            (-m, m)
-        } else if hi - lo < 1e-12 {
-            (lo, lo + 1.0)
-        } else {
-            (lo, hi)
-        };
-        self.range3d_cache = Some((key, r));
-        r
-    }
-
     pub(super) fn ensure_slice3d_cache(&mut self, case: usize, dom_idx: usize, dom: &Mag3dDomainViz, k: usize) {
         let fi = k.min(dom.frames.len().saturating_sub(1));
         let Some(fr) = dom.frames.get(fi) else { return };
@@ -2218,6 +1769,6 @@ impl MagView {
         {
             return (fr.t, fr.freq);
         }
-        (r.time.get(k).copied().unwrap_or(0.0), None)
+        (r.time_at(k).unwrap_or(0.0), None)
     }
 }

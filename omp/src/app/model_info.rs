@@ -202,38 +202,50 @@ pub(super) fn bottom_drawer(
         } else {
             ic::CHECK
         };
-        let chk_lbl = format!("Model Check ({nerr} errors, {nwarn} warnings)");
+        let chk_lbl = format!("Model check ({nerr} errors, {nwarn} warnings)");
         if ui
             .selectable_label(
                 *tab == BottomTab::Checks,
-                (icons::atom_colored(chk_icon, 14.0, chk_col), RichText::new(chk_lbl).strong().color(chk_col)),
+                (icons::atom_colored(chk_icon, 14.0, chk_col), theme::medium(chk_lbl).color(chk_col)),
             )
             .clicked()
         {
             *tab = BottomTab::Checks;
         }
-        let log_lbl = if nmsg > 0 { format!("Run Log ({nmsg})") } else { "Run Log".to_string() };
+        let log_lbl = if nmsg > 0 { format!("Log ({nmsg})") } else { "Log".to_string() };
         if ui
             .selectable_label(
                 *tab == BottomTab::Messages,
-                (icons::atom_sized(super::icons::views::LOG, 14.0), RichText::new(log_lbl).strong()),
+                (icons::atom_sized(super::icons::views::LOG, 14.0), theme::medium(log_lbl)),
             )
             .clicked()
         {
             *tab = BottomTab::Messages;
         }
+        let jobs_active = docs.iter().filter(|d| d.running() || d.rt_running()).count();
+        let jobs_lbl = if jobs_active > 0 { format!("Jobs ({jobs_active} active)") } else { "Jobs".to_string() };
+        if ui
+            .selectable_label(
+                *tab == BottomTab::Jobs,
+                (icons::atom_sized(super::icons::views::TIMING, 14.0), theme::medium(jobs_lbl)),
+            )
+            .on_hover_text("Running and recent simulation, optimization, and Monte Carlo jobs")
+            .clicked()
+        {
+            *tab = BottomTab::Jobs;
+        }
         let all_lbl = if total_all_issues > 0 {
-            format!("All Models ({total_all_issues} err · {total_all_msgs})")
+            format!("Open models ({total_all_issues} err · {total_all_msgs})")
         } else if total_all_msgs > 0 {
-            format!("All Models ({total_all_msgs})")
+            format!("Open models ({total_all_msgs})")
         } else {
-            "All Models".to_string()
+            "Open models".to_string()
         };
         let all_col = if total_all_issues > 0 { theme::error(dark) } else { ui.visuals().text_color() };
         if ui
             .selectable_label(
                 *tab == BottomTab::AllModels,
-                (icons::atom_colored(ic::CASES, 14.0, all_col), RichText::new(all_lbl).strong().color(all_col)),
+                (icons::atom_colored(ic::CUBE, 14.0, all_col), theme::medium(all_lbl).color(all_col)),
             )
             .on_hover_text("Run logs and model checks across every open model tab")
             .clicked()
@@ -256,7 +268,7 @@ pub(super) fn bottom_drawer(
                         }
                     }
                 }
-                BottomTab::Checks => {}
+                BottomTab::Checks | BottomTab::Jobs => {}
             }
         });
     });
@@ -289,6 +301,11 @@ pub(super) fn bottom_drawer(
                         }
                     }
                 });
+        }
+        BottomTab::Jobs => {
+            egui::ScrollArea::vertical().id_salt("drawer_jobs_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                jobs_body(ui, docs, active, &mut goto);
+            });
         }
         BottomTab::AllModels => {
             goto = all_models_body(ui, docs, active);
@@ -430,6 +447,85 @@ pub(super) fn minimized_bar(
     });
 
     expand
+}
+
+/// Renders the Jobs tab inside the bottom drawer (running and completed jobs across open models).
+fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Option<usize>) {
+    let dark = ui.visuals().dark_mode;
+    let mut any = false;
+    egui::Grid::new("drawer_jobs_grid")
+        .num_columns(5)
+        .spacing(egui::vec2(14.0, 6.0))
+        .min_col_width(80.0)
+        .show(ui, |ui| {
+            for h in ["Job", "Model", "Status / Progress", "Wall time", "Action"] {
+                ui.label(theme::semibold(h).size(11.0).color(theme::ink_muted(dark)));
+            }
+            ui.end_row();
+            for (i, d) in docs.iter_mut().enumerate() {
+                let title = d.title();
+                if d.running() {
+                    any = true;
+                    let kind = if d.opt_rx.is_some() {
+                        "Optimization"
+                    } else if d.mc_rx.is_some() {
+                        "Monte Carlo"
+                    } else {
+                        d.project.study.kind.name()
+                    };
+                    ui.label(theme::medium(kind));
+                    ui.label(&title);
+                    if let Some(frac) = d.run_progress_fraction() {
+                        ui.add(egui::ProgressBar::new(frac).desired_width(140.0).show_percentage());
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Running…");
+                        });
+                    }
+                    ui.label(RichText::new("In progress").weak());
+                    if ui.small_button("Stop").clicked() {
+                        d.stop_run();
+                    }
+                    ui.end_row();
+                }
+                if d.rt_running() {
+                    any = true;
+                    ui.label(theme::medium("Live session"));
+                    ui.label(&title);
+                    ui.label(RichText::new("Active").color(theme::success(dark)));
+                    ui.label(RichText::new("Real-time").weak());
+                    if ui.small_button("Open").clicked() {
+                        *goto = Some(i);
+                        d.set_workspace(super::ribbon::Workspace::Live);
+                    }
+                    ui.end_row();
+                }
+                if !d.results.is_empty() {
+                    any = true;
+                    let ncases = d.results.len();
+                    let wall: f64 = d.results.iter().map(|r| r.wall_time).sum();
+                    let errs = d.results.iter().filter(|r| r.error.is_some()).count();
+                    ui.label(theme::medium(format!("{} ({ncases} {})", d.project.study.kind.name(), if ncases == 1 { "case" } else { "cases" })));
+                    ui.label(&title);
+                    if errs > 0 {
+                        ui.label(RichText::new(format!("{errs} failed")).color(theme::error(dark)));
+                    } else {
+                        ui.label(RichText::new("Finished").color(theme::success(dark)));
+                    }
+                    ui.label(RichText::new(format!("{wall:.2} s")).monospace().size(11.5));
+                    if ui.small_button(if i == active { "Results" } else { "Switch" }).clicked() {
+                        *goto = Some(i);
+                        d.set_workspace(super::ribbon::Workspace::Results);
+                    }
+                    ui.end_row();
+                }
+            }
+        });
+    if !any {
+        ui.add_space(6.0);
+        ui.label(RichText::new("No active or completed jobs yet. Click Run (F5) to start.").weak());
+    }
 }
 
 fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option<usize> {
@@ -608,7 +704,10 @@ impl super::OmpApp {
                     if super::geom_editor::import_geometry_file(&mut d.project, &mut d.geom_editor, &path) {
                         d.touch();
                         d.messages.push((false, format!("Imported geometry '{}'", path.display())));
-                        self.show_geom_editor = true;
+                        self.home = false;
+                        d.set_workspace(super::ribbon::Workspace::Geometry);
+                        d.geom_sub = super::ribbon::GeomSubView::Cad;
+                        self.show_geom_editor = false;
                     }
                 }
                 // images dropped on an open assistant chat are attachments, not files to open

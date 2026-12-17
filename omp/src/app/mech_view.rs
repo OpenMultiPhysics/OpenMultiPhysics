@@ -42,6 +42,45 @@ struct Cache {
     defl_max: Vec<f32>,
     w_max: Vec<f32>,
     f_max: f32,
+    /// fields of the run that have a place on the geometry (chips of the "in the 3D scene" row)
+    scene: Vec<(&'static str, &'static str)>,
+}
+
+/// Fields of the shown run that can be opened in the 3D scene: (label, key) pairs for
+/// [`viewkit::in_3d_row`], restricted to the keys in `want`. Presence is read from the stored frames
+/// (or the store statistics of a spilled run) and the modes; nothing is recomputed.
+pub(super) fn scene_fields(r: &CaseResult, want: &[&str]) -> Vec<(&'static str, &'static str)> {
+    let thermal_mp = r.visuals.iter().any(|v| {
+        matches!(v, omp::assemble::Visual::Mesh { src: omp::assemble::NodeSrc::Mp(_), scalar: false, .. })
+    });
+    let (mut disp, mut stress, mut temp, mut plastic) = (false, false, false, false);
+    if r.frames.is_empty() {
+        if let Some(st) = r.store_stats() {
+            disp = r.frame_at(0).is_some_and(|f| !f.nodes.is_empty() || !f.mp.is_empty());
+            stress = st.has_stress && st.stress_range.is_some_and(|(lo, hi)| lo != 0.0 || hi != 0.0);
+            temp = thermal_mp && st.temp_range.is_some_and(|(lo, hi)| lo.is_finite() && (hi - lo) > 1e-5);
+            plastic = st.plastic_range.is_some_and(|(_, hi)| hi > 0.0);
+        }
+    } else {
+        disp = r.frames.iter().any(|f| !f.nodes.is_empty() || !f.mp.is_empty());
+        stress = r.frames.iter().any(|f| f.stress.iter().any(|s| s.iter().any(|x| *x != 0.0)));
+        temp = thermal_mp && r.frames.iter().any(|f| f.mp.iter().any(|m| !m.is_empty()));
+        plastic = r.frames.iter().any(|f| f.plastic.iter().any(|e| e.iter().any(|x| *x > 0.0)));
+    }
+    let magnetic = omp::mag::viz::has_mag3d_frames(&r.mag_3d);
+    let modes = r.kind == omp::model::StudyKind::Modal && !r.modes.is_empty();
+    [
+        ("Displacement", "displacement", disp),
+        ("Stress", "stress", stress),
+        ("Temperature", "temperature", temp),
+        ("Plastic strain", "plastic", plastic),
+        ("Magnetic flux density", "magnetic", magnetic),
+        ("Modes", "modes", modes),
+    ]
+    .into_iter()
+    .filter(|(_, k, on)| *on && want.contains(k))
+    .map(|(l, k, _)| (l, k))
+    .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,8 +144,8 @@ pub fn has_data(r: &CaseResult) -> bool {
 /// Frame times of the schematic states; of a frequency response the swept frequencies.
 pub fn times(r: &CaseResult) -> Vec<f64> {
     match (r.kind, &r.mech) {
-        (omp::model::StudyKind::Frequency, Some(mv)) => freqs(r, mv).unwrap_or_else(|| r.time.clone()),
-        _ => r.time.clone(),
+        (omp::model::StudyKind::Frequency, Some(mv)) => freqs(r, mv).unwrap_or_else(|| r.time_cow().into_owned()),
+        _ => r.time_cow().into_owned(),
     }
 }
 
@@ -130,15 +169,18 @@ fn freq_series(r: &CaseResult, g: &MechGeo, key: &str) -> Option<(Vec<f64>, Vec<
 
 fn ch(r: &CaseResult, g: &MechGeo, name: &str, k: usize) -> Option<f32> {
     let i = g.ch.iter().find(|x| x.0 == name)?.1;
-    r.data.get(i).and_then(|d| d.get(k)).map(|v| *v as f32).filter(|v| v.is_finite())
+    r.channel_at(i, k).map(|v| v as f32).filter(|v| v.is_finite())
 }
 
 fn ch_max(r: &CaseResult, g: &MechGeo, name: &str) -> f32 {
     let Some(i) = g.ch.iter().find(|x| x.0 == name).map(|x| x.1) else { return 0.0 };
-    r.data
-        .get(i)
-        .map(|d| d.iter().fold(0.0f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m }) as f32)
-        .unwrap_or(0.0)
+    if let Some(cs) = r.channel_summary(i)
+        && cs.finite_count > 0
+    {
+        return cs.min.abs().max(cs.max.abs()) as f32;
+    }
+    let d = r.channel_cow(i);
+    d.iter().fold(0.0f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m }) as f32
 }
 
 impl MechView {
@@ -149,10 +191,6 @@ impl MechView {
         self.ref_sel = None;
         self.ptab = PTab::Quantities;
         self.cache = None;
-    }
-
-    pub fn refit_view(&mut self) {
-        self.cam.fitted = false;
     }
 
     fn ensure_cache(&mut self, case: usize, r: &CaseResult, mv: &MechViz) {
@@ -167,8 +205,9 @@ impl MechView {
             .fold(0.0f32, |m, x| m.max(x.abs()))
             .max(mv.power.iter().flat_map(|f| f.iter()).fold(0.0f32, |m, x| m.max(x.abs())))
             .max(1e-9);
+        let time = r.time_cow();
         let nl = mv.layout.links.len();
-        let span = (r.time.last().copied().unwrap_or(1.0) - r.time[0]).max(1e-12) as f32;
+        let span = (time.last().copied().unwrap_or(1.0) - time.first().copied().unwrap_or(0.0)).max(1e-12) as f32;
         let a = |p: f32| p.signum() * (p.abs() / p_max).sqrt();
         let mut phase: Vec<Vec<f32>> = Vec::with_capacity(mv.flow.len());
         for (k, f) in mv.flow.iter().enumerate() {
@@ -176,7 +215,7 @@ impl MechView {
                 phase.push(vec![0.0; nl]);
                 continue;
             }
-            let dt = (r.time[k] - r.time[k - 1]) as f32;
+            let dt = (time.get(k).copied().unwrap_or(0.0) - time.get(k - 1).copied().unwrap_or(0.0)) as f32;
             let row: Vec<f32> = (0..nl)
                 .map(|l| {
                     phase[k - 1][l]
@@ -227,33 +266,22 @@ impl MechView {
             self.sel =
                 best.filter(|c| peak(*c) > 1e-12).or_else(|| (0..nc).find(|c| mv.layout.comps[*c].role != "ground"));
         }
-        self.cache = Some(Cache { key, p_max, phase, defl_max, w_max, f_max });
+        let scene = scene_fields(r, &["displacement", "stress", "plastic", "modes"]);
+        self.cache = Some(Cache { key, p_max, phase, defl_max, w_max, f_max, scene });
     }
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(m) = &r.mech else { return };
-        ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.flows, "power flow on the connections")
-            .on_hover_text("Line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
-        ui.checkbox(&mut self.dots, "energy dots").on_hover_text("Dots moving with the power flow (speed ∝ √|P|)");
-        ui.checkbox(&mut self.labels, "labels");
-        ui.checkbox(&mut self.values, "values").on_hover_text("Angle / deflection / speed next to the parts");
-        ui.checkbox(&mut self.panel, "plots of the checked quantities");
-        ui.checkbox(&mut self.detail, "drivetrain detail").on_hover_text("Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Components").strong());
-            if !self.qs.is_empty() && ui.small_button("Clear").on_hover_text("Uncheck all plotted quantities").clicked()
-            {
-                self.qs.clear_all();
-            }
-        });
+        let n_comps = m.layout.comps.iter().filter(|g| g.role != "ground").count();
+        ui.scope(|ui| self.qs.header(ui, "Components", n_comps)).response.on_hover_text(
+            "Each part absorbs power (inertias J·ω·ω̇, springs −F·v̇, dampers and clutches their dissipation) or delivers it (sources); the rest goes to the rigid bodies. The power is routed along a spanning tree of the connections. Click a part (or open its node) and tick quantities to plot them, hover for values.",
+        );
         let freq = r.kind == omp::model::StudyKind::Frequency && freqs(r, m).is_some();
         if let Some(ci) = self.sel.filter(|c| *c < m.layout.comps.len()) {
             self.qs.ensure_defaults(ci, &qtys(r, m, ci, freq));
         }
         self.qs.track(self.sel);
-        self.qs.begin_tree(m.energy.len().max(r.time.len()).max(r.spectra.first().map_or(0, |s| s.data.len())));
+        self.qs.begin_tree(m.energy.len().max(r.sample_count()).max(r.spectra.first().map_or(0, |s| s.data.len())));
         for (i, g) in m.layout.comps.iter().enumerate().filter(|(_, g)| g.role != "ground") {
             if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, m, i, freq))
             {
@@ -263,14 +291,6 @@ impl MechView {
         if let Some(ci) = self.qs.zero_section(ui) {
             self.sel = Some(ci);
         }
-        ui.separator();
-        ui.label(
-            RichText::new(
-                "Each part absorbs power (inertias J·ω·ω̇, springs −F·v̇, dampers and clutches their dissipation) or delivers it (sources); the rest goes to the rigid bodies. The power is routed along a spanning tree of the connections. Click a part (or open its node) and tick quantities to plot them, hover for values.",
-            )
-            .small()
-            .weak(),
-        );
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
@@ -292,282 +312,452 @@ impl MechView {
         if let Some(ci) = self.sel.filter(|c| *c < mv.layout.comps.len()) {
             self.qs.ensure_defaults(ci, &qtys(r, mv, ci, kf.is_some()));
         }
-        let lay = &mv.layout;
-        let cache = self.cache.as_ref().unwrap();
-        let panel_h = if self.panel {
-            (ui.available_height() * if self.ftab_active(r) { 0.5 } else { 0.36 }).clamp(170.0, 440.0)
-        } else {
-            0.0
-        };
-        let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
-        let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
-        let rect = resp.rect;
+        let Some(cache) = self.cache.take() else { return };
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = viewkit::theme(dark);
-        painter.rect_filled(rect, 0.0, bg);
-        self.cam.handle(ui, &resp, lay.lo, lay.hi, if kf.is_some() { 110.0 } else { 20.0 });
-        let (zoom, pan, origin) = (self.cam.zoom, self.cam.pan, rect.min);
-        let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
-        let painter = painter.with_clip_rect(rect);
-        let pointer = resp.hover_pos();
-        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
-        let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 15.0));
-        let mut tips: Vec<(f32, String)> = vec![];
-        let flow = mv.flow.get(k).cloned().unwrap_or_default();
-        let power = mv.power.get(k).cloned().unwrap_or_default();
         let ui_ctx = ui.ctx().clone();
         let p_sel = UnitSel::get(&ui_ctx, "W");
-        let shaft_col = theme::warn(dark);
-        let frame_col = theme::accent(dark);
-        let deliver_col = theme::error(dark);
-        let absorb_col = theme::accent(dark);
-        let sel_col = theme::iface_active(dark);
-
-        // ------------------------------------------------------------ connections with power flow
-        for (li, l) in lay.links.iter().enumerate() {
-            let pts: Vec<Pos2> = l.pts.iter().map(|p| to(*p)).collect();
-            let p = flow.get(li).copied().unwrap_or(0.0);
-            let a = (p.abs() / cache.p_max).sqrt().min(1.0);
-            let base = if l.shaft { shaft_col } else { frame_col };
-            let (wd, col) = if self.flows && a > 0.02 {
-                ((1.6 + 7.0 * a) * zoom.sqrt().min(1.6), mix(wall, base, 0.35 + 0.65 * a))
-            } else {
-                ((1.4 * zoom.sqrt()).max(1.0), wall.gamma_multiply(0.55))
-            };
-            painter.add(Shape::line(pts.clone(), Stroke::new(wd, col)));
-            if self.flows && a > 0.02 && pts.len() >= 2 {
-                let len = poly_len(&pts);
-                // direction mark at the middle
-                let (mid, t) = along(&pts, len * 0.5);
-                let dir = if p >= 0.0 { t } else { -t };
-                arrow(
-                    &painter,
-                    mid - dir * 7.0 * zoom.sqrt(),
-                    mid + dir * 7.0 * zoom.sqrt(),
-                    if dark { Color32::WHITE } else { Color32::BLACK },
-                    1.6,
-                    8.0 * zoom.sqrt(),
-                );
-                if self.dots {
-                    let gap = (DOT_GAP * zoom).max(10.0);
-                    let n = (len / gap).floor() as i32;
-                    let off = cache.phase.get(k).and_then(|f| f.get(li)).copied().unwrap_or(0.0).rem_euclid(1.0);
-                    for j in 0..=n {
-                        let s = (j as f32 + off) * gap;
-                        if s <= len {
-                            let (q, _) = along(&pts, s);
-                            painter.circle_filled(
-                                q,
-                                (1.3 + 1.5 * a) * zoom.sqrt(),
-                                if dark { Color32::WHITE } else { Color32::from_gray(30) },
-                            );
-                        }
-                    }
-                }
-            }
-            let d = poly_dist(pointer.unwrap_or(Pos2::new(-1e5, -1e5)), &pts);
-            if d < 6.0 {
-                let (na, nb) = (&lay.comps[l.a.0].name, &lay.comps[l.b.0].name);
-                let (from, tow) = if p >= 0.0 { (na, nb) } else { (nb, na) };
-                tips.push((
-                    d + 4.0,
-                    format!(
-                        "{na}.{} – {nb}.{}\npower {}  {from} → {tow}\n{}",
-                        lay.comps[l.a.0].pins[l.a.1].name,
-                        lay.comps[l.b.0].pins[l.b.1].name,
-                        fmt_unit(p_sel.v(p.abs() as f64), &p_sel.shown),
-                        if l.shaft { "rotational (shaft) connection" } else { "frame connection" }
-                    ),
-                ));
-            }
-        }
-
-        // ------------------------------------------------------------ components
-        let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone() };
-        let angles = lay.comps.iter().any(|g| g.role == "gear").then(|| derive_angles(r, mv, k));
-        let mut hit: Option<(usize, f32)> = None;
-        for (ci, g) in lay.comps.iter().enumerate() {
-            self.draw_comp(&ctx, r, mv, cache, ci, g, k, angles.as_deref(), &to);
-            let c = to(g.pos);
-            let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
-            if self.sel == Some(ci) {
-                painter.rect_stroke(
-                    box_.expand(2.0),
-                    CornerRadius::same(6),
-                    Stroke::new(1.8, sel_col),
-                    StrokeKind::Outside,
-                );
-            }
-            // frequency response: ring colored by the amplitude of the checked quantities at this frequency
-            if let Some(f) = kf
-                && let Some(a) = self.response_level(r, g, ci, f)
-            {
-                painter.rect_stroke(
-                    box_.expand(5.0),
-                    CornerRadius::same(8),
-                    Stroke::new(2.0 + 4.0 * a, mix(theme::accent(dark), theme::error(dark), a)),
-                    StrokeKind::Outside,
-                );
-            }
-            if let Some(p) = pointer
-                && box_.contains(p)
-            {
-                let d = (p - c).length();
-                if hit.is_none_or(|h| d < h.1) {
-                    hit = Some((ci, d));
-                }
-            }
-            // power badge: delivering (red) or absorbing (blue) as a dot growing with √|P|
-            let pw = power.get(ci).copied().unwrap_or(0.0);
-            let a = (pw.abs() / cache.p_max).sqrt().min(1.0);
-            if self.flows && a > 0.03 && g.role != "ground" {
-                let col = if pw < 0.0 { deliver_col } else { absorb_col };
-                painter.circle_filled(
-                    box_.right_top() + Vec2::new(-4.0, 4.0),
-                    (3.0 + 5.0 * a) * zoom.sqrt(),
-                    col.gamma_multiply(0.9),
-                );
-            }
-            if self.labels {
-                let mut t = g.name.clone();
-                if self.values {
-                    t += &value_text(&ui_ctx, r, g, k);
-                }
-                let gl = painter.layout_no_wrap(t, small.clone(), tc);
-                let pos = Pos2::new(c.x, box_.top() - 2.0);
-                let rr = Align2::CENTER_BOTTOM.anchor_size(pos, gl.size());
-                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), theme::scrim_fill(dark));
-                painter.galley(rr.min, gl, tc);
-            }
-        }
-        if let Some((ci, _)) = hit {
-            let g = &lay.comps[ci];
-            let mut s = format!("{}  ({})", g.name, g.kind);
-            let pw = power.get(ci).copied().unwrap_or(0.0);
-            if !matches!(g.role.as_str(), "ground" | "joint" | "other") || pw != 0.0 {
-                s += &format!(
-                    "\npower {} ({})",
-                    fmt_unit(p_sel.v(pw.abs() as f64), &p_sel.shown),
-                    if pw < 0.0 { "delivers" } else { "absorbs" }
-                );
-            }
-            let mut base_lines = vec![];
-            for (n, i) in g.ch.iter().take(14) {
-                if let Some(v) = r.data.get(*i).and_then(|d| d.get(k)) {
-                    let us = UnitSel::get(&ui_ctx, &r.channels[*i].unit);
-                    base_lines.push(format!("{n}: {}", fmt_unit(us.v(*v), &us.shown)));
-                }
-            }
-            if kf.is_some() && !base_lines.is_empty() {
-                s += "\nbase state:";
-            }
-            for line in base_lines {
-                s += &format!("\n  {line}");
-            }
-            if let Some(f) = kf {
-                let mut ph_lines = vec![];
-                for (n, _) in g.ch.iter().take(14) {
-                    if let Some((_, z)) = freq_series(r, g, n)
-                        && let Some(zf) = z.get(f)
-                    {
-                        let u = unit_of(r, g, n);
-                        let us = UnitSel::get(&ui_ctx, &u);
-                        ph_lines.push(format!(
-                            "{n}: {}",
-                            viewkit::phasor_text([(zf[0] * us.a) as f32, (zf[1] * us.a) as f32], &us.shown)
-                        ));
-                    }
-                }
-                if !ph_lines.is_empty() {
-                    s += "\nharmonic phasor:";
-                    for line in ph_lines {
-                        s += &format!("\n  {line}");
-                    }
-                }
-            }
-            tips.push((0.0, s));
-            if resp.clicked() {
-                self.sel = Some(ci);
-            }
-        } else if resp.clicked() && tips.is_empty() {
-            self.sel = None;
-        }
+        let j_sel = UnitSel::get(&ui_ctx, "J");
+        let w_sel = UnitSel::get(&ui_ctx, "rad/s");
+        let n_sel = UnitSel::get(&ui_ctx, "N");
         let hz_sel = UnitSel::get(&ui_ctx, "Hz");
-        let title = match (r.kind, kf) {
+
+        let flow = mv.flow.get(k).cloned().unwrap_or_default();
+        let power = mv.power.get(k).cloned().unwrap_or_default();
+        let peak_flow_now = flow.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let peak_w_run = cache.w_max.iter().copied().fold(0.0_f32, f32::max);
+        let energy_now = mv.energy.get(k).copied().unwrap_or([0.0; 7]);
+        let ke_now = (energy_now[0] + energy_now[1]) as f64;
+        let pe_now = (energy_now[2] + energy_now[3]) as f64;
+        let work_now = energy_now[4] as f64;
+        let diss_now = energy_now[5] as f64;
+        let contacts_now = energy_now[6];
+
+        let run_peak_p_note = format!("run peak {}", fmt_unit(p_sel.v(cache.p_max as f64), &p_sel.shown));
+        let diss_note = format!("dissipated {}", fmt_unit(j_sel.v(diss_now), &j_sel.shown));
+        let parts_note = format!("{} components", mv.layout.comps.len());
+
+        let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
+            viewkit::KpiItem::new("Peak power flow", fmt2(p_sel.v(peak_flow_now as f64)), &p_sel.shown)
+                .with_note(&run_peak_p_note, None),
+            viewkit::KpiItem::new("Kinetic energy", fmt2(j_sel.v(ke_now)), &j_sel.shown)
+                .with_note("body + shaft", None),
+            viewkit::KpiItem::new("Potential and elastic", fmt2(j_sel.v(pe_now)), &j_sel.shown),
+            viewkit::KpiItem::new("Source work", fmt2(j_sel.v(work_now)), &j_sel.shown)
+                .with_note(&diss_note, None),
+        ];
+        if peak_w_run > 1e-6 {
+            kpis.push(viewkit::KpiItem::new("Peak angular speed", fmt2(w_sel.v(peak_w_run as f64)), &w_sel.shown));
+        }
+        if cache.f_max > 1e-6 {
+            kpis.push(
+                viewkit::KpiItem::new("Peak force / torque", fmt2(n_sel.v(cache.f_max as f64)), &n_sel.shown)
+                    .with_note(&parts_note, None),
+            );
+        }
+        if contacts_now > 0.5 {
+            kpis.push(viewkit::KpiItem::new("Active contacts", format!("{}", contacts_now.round() as i64), ""));
+        }
+
+        let sub_title = match (r.kind, kf) {
             (_, Some(f)) => {
                 let fv = fr.as_ref().and_then(|x| x.get(f).copied()).unwrap_or(0.0);
                 format!(
-                    "{} · f = {} (base state shown; ring = response amplitude)",
+                    "{} · f = {} (ring = response amplitude)",
                     r.case_name,
                     fmt_unit(hz_sel.v(fv), &hz_sel.shown)
                 )
             }
-            (omp::model::StudyKind::Static, _) => format!("{} · {}", r.case_name, super::results::static_caption(r, k)),
-            (omp::model::StudyKind::Modal, _) => {
-                format!("{} · base state (modal study, mode shapes in the Modes tab)", r.case_name)
+            (omp::model::StudyKind::Static, _) => {
+                format!("{} · {}", r.case_name, super::results::static_caption(r, k))
             }
-            _ => format!("{} · t = {}", r.case_name, r.time.get(k).copied().map(viewkit::fmt_time).unwrap_or_default()),
+            (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study)", r.case_name),
+            _ => format!("{} · t = {}", r.case_name, r.time_at(k).map(viewkit::fmt_time).unwrap_or_default()),
         };
-        // Clamp title away from top-right response colorbar when present
-        let title_pos = rect.left_top() + Vec2::new(10.0, 8.0);
-        let right_reserve = if kf.is_some() { 132.0 } else { 16.0 };
-        let max_tw = (rect.width() - right_reserve - 14.0).max(60.0);
-        let title_font = FontId::proportional(13.0);
-        let mut title_g = painter.layout_no_wrap(title.clone(), title_font.clone(), tc);
-        if title_g.size().x > max_tw {
-            let mut short = title;
-            while !short.is_empty() {
-                short.pop();
-                let cand = painter.layout_no_wrap(format!("{short}…"), title_font.clone(), tc);
-                if cand.size().x <= max_tw || short.len() <= 6 {
-                    title_g = cand;
-                    break;
-                }
-            }
-        }
-        painter.galley(title_pos, title_g, tc);
-        if kf.is_some() {
-            legend(&painter, rect, "norm. |resp|", 0.0, 1.0, tc, &|a| mix(theme::accent(dark), theme::error(dark), a));
-        }
-        // Legend of the power marks inside a scrim pill, hidden when power flow overlay is off
-        if self.flows {
-            let leg_font = FontId::proportional(theme::FONT_MIN);
-            let rows =
-                [(deliver_col, "delivers power (source)"), (absorb_col, "absorbs power (storage / dissipation)")];
-            let max_lw = rows
-                .iter()
-                .map(|(_, t)| painter.layout_no_wrap((*t).to_string(), leg_font.clone(), tc).size().x)
-                .fold(0.0_f32, f32::max);
-            let pill_w = (max_lw + 28.0).min(rect.width() - 16.0);
-            let pill_h = 40.0;
-            let pill = Rect::from_min_size(
-                Pos2::new(rect.left() + 8.0, rect.bottom() - pill_h - 8.0),
-                Vec2::new(pill_w, pill_h),
-            );
-            painter.rect_filled(pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-            painter.rect_stroke(
-                pill,
-                CornerRadius::same(theme::R_MD),
-                Stroke::new(1.0, theme::popover_stroke(dark)),
-                StrokeKind::Inside,
-            );
-            for (i, (col, text)) in rows.iter().enumerate() {
-                let cy = pill.top() + 12.0 + 16.0 * i as f32;
-                painter.circle_filled(Pos2::new(pill.left() + 12.0, cy), 4.5, *col);
-                painter.text(Pos2::new(pill.left() + 22.0, cy), Align2::LEFT_CENTER, *text, leg_font.clone(), tc);
-            }
-        }
-        if let (Some(p), Some((_, t))) =
-            (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)))
-        {
-            tip(&painter, rect, p, t, dark);
-        }
 
-        // ------------------------------------------------------------ quantities of the selected part
-        if panel_h > 0.0 {
-            ui.add_space(6.0);
-            self.bottom_panel(ui, r, mv, k, kf, fr.as_deref(), panel_h);
-        }
+        let is_freq = self.ftab_active(r);
+        let well_r = CornerRadius::same(theme::r_sm());
+        let well_border = theme::border_subtle(dark);
+
+        let draw_schematic = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, canvas_h: f32| {
+            ui.vertical(|ui| {
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
+                viewkit::viz_card_with(
+                    ui,
+                    "Mechanical schematic",
+                    Some(&sub_title),
+                    this,
+                    |ui, this| {
+                        if ui.small_button("Fit").on_hover_text("Fit schematic to view (or double-click)").clicked() {
+                            this.cam.fitted = false;
+                        }
+                        ui.checkbox(&mut this.labels, "Labels");
+                        ui.add_enabled(this.labels, egui::Checkbox::new(&mut this.values, "Values"))
+                            .on_hover_text("Angle / deflection / speed next to the parts");
+                        ui.checkbox(&mut this.detail, "Detail").on_hover_text("Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
+                        ui.checkbox(&mut this.flows, "Power flow").on_hover_text("Line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
+                        ui.add_enabled(this.flows, egui::Checkbox::new(&mut this.dots, "Dots"))
+                            .on_hover_text("Dots moving with the power flow (speed ∝ √|P|)");
+                        ui.checkbox(&mut this.panel, "Plots").on_hover_text("Show the plots of the checked quantities next to the schematic");
+                    },
+                    |ui, this| {
+                        let lay = &mv.layout;
+                        let inner_w = ui.available_width().max(200.0);
+                        let (resp, painter) =
+                            ui.allocate_painter(Vec2::new(inner_w, canvas_h.max(220.0)), Sense::click_and_drag());
+                        let rect = resp.rect;
+                        let (bg, tc, wall) = viewkit::theme(dark);
+                        painter.rect_filled(rect, well_r, bg);
+                        painter.rect_stroke(rect, well_r, Stroke::new(1.0, well_border), StrokeKind::Inside);
+                        this.cam.handle(ui, &resp, lay.lo, lay.hi, if kf.is_some() { 110.0 } else { 20.0 });
+                        let (zoom, pan, origin) = (this.cam.zoom, this.cam.pan, rect.min);
+                        let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
+                        let painter = painter.with_clip_rect(rect);
+                        let pointer = resp.hover_pos();
+                        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+                        let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 15.0));
+                        let mut tips: Vec<(f32, String)> = vec![];
+                        let shaft_col = theme::warn(dark);
+                        let frame_col = theme::accent(dark);
+                        let deliver_col = theme::error(dark);
+                        let absorb_col = theme::accent(dark);
+                        let sel_col = theme::iface_active(dark);
+
+                        // Connections with power flow
+                        for (li, l) in lay.links.iter().enumerate() {
+                            let pts: Vec<Pos2> = l.pts.iter().map(|p| to(*p)).collect();
+                            let p = flow.get(li).copied().unwrap_or(0.0);
+                            let a = (p.abs() / cache.p_max).sqrt().min(1.0);
+                            let base = if l.shaft { shaft_col } else { frame_col };
+                            let (wd, col) = if this.flows && a > 0.02 {
+                                ((1.6 + 7.0 * a) * zoom.sqrt().min(1.6), mix(wall, base, 0.35 + 0.65 * a))
+                            } else {
+                                ((1.4 * zoom.sqrt()).max(1.0), wall.gamma_multiply(0.55))
+                            };
+                            painter.add(Shape::line(pts.clone(), Stroke::new(wd, col)));
+                            if this.flows && a > 0.02 && pts.len() >= 2 {
+                                let len = poly_len(&pts);
+                                let (mid, t) = along(&pts, len * 0.5);
+                                let dir = if p >= 0.0 { t } else { -t };
+                                arrow(
+                                    &painter,
+                                    mid - dir * 7.0 * zoom.sqrt(),
+                                    mid + dir * 7.0 * zoom.sqrt(),
+                                    theme::ink_primary(dark),
+                                    1.6,
+                                    8.0 * zoom.sqrt(),
+                                );
+                                if this.dots {
+                                    let gap = (DOT_GAP * zoom).max(10.0);
+                                    let n = (len / gap).floor() as i32;
+                                    let off = cache
+                                        .phase
+                                        .get(k)
+                                        .and_then(|f| f.get(li))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        .rem_euclid(1.0);
+                                    for j in 0..=n {
+                                        let s = (j as f32 + off) * gap;
+                                        if s <= len {
+                                            let (q, _) = along(&pts, s);
+                                            painter.circle_filled(
+                                                q,
+                                                (1.3 + 1.5 * a) * zoom.sqrt(),
+                                                theme::ink_primary(dark),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let d = poly_dist(pointer.unwrap_or(Pos2::new(-1e5, -1e5)), &pts);
+                            if d < 6.0 {
+                                let (na, nb) = (&lay.comps[l.a.0].name, &lay.comps[l.b.0].name);
+                                let (from, tow) = if p >= 0.0 { (na, nb) } else { (nb, na) };
+                                tips.push((
+                                    d + 4.0,
+                                    format!(
+                                        "{na}.{} – {nb}.{}\npower {}  {from} → {tow}\n{}",
+                                        lay.comps[l.a.0].pins[l.a.1].name,
+                                        lay.comps[l.b.0].pins[l.b.1].name,
+                                        fmt_unit(p_sel.v(p.abs() as f64), &p_sel.shown),
+                                        if l.shaft { "rotational (shaft) connection" } else { "frame connection" }
+                                    ),
+                                ));
+                            }
+                        }
+
+                        // Components
+                        let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone() };
+                        let angles = lay.comps.iter().any(|g| g.role == "gear").then(|| derive_angles(r, mv, k));
+                        let mut hit: Option<(usize, f32)> = None;
+                        for (ci, g) in lay.comps.iter().enumerate() {
+                            this.draw_comp(&ctx, r, mv, &cache, ci, g, k, angles.as_deref(), &to);
+                            let c = to(g.pos);
+                            let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
+                            if this.sel == Some(ci) {
+                                painter.rect_stroke(
+                                    box_.expand(2.0),
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.8, sel_col),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if let Some(f) = kf
+                                && let Some(a) = this.response_level(r, g, ci, f)
+                            {
+                                painter.rect_stroke(
+                                    box_.expand(5.0),
+                                    CornerRadius::same(8),
+                                    Stroke::new(2.0 + 4.0 * a, mix(theme::accent(dark), theme::error(dark), a)),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if let Some(p) = pointer
+                                && box_.contains(p)
+                            {
+                                let d = (p - c).length();
+                                if hit.is_none_or(|h| d < h.1) {
+                                    hit = Some((ci, d));
+                                }
+                            }
+                            let pw = power.get(ci).copied().unwrap_or(0.0);
+                            let a = (pw.abs() / cache.p_max).sqrt().min(1.0);
+                            if this.flows && a > 0.03 && g.role != "ground" {
+                                let col = if pw < 0.0 { deliver_col } else { absorb_col };
+                                painter.circle_filled(
+                                    box_.right_top() + Vec2::new(-4.0, 4.0),
+                                    (3.0 + 5.0 * a) * zoom.sqrt(),
+                                    col.gamma_multiply(0.9),
+                                );
+                            }
+                            if this.labels {
+                                let mut t = g.name.clone();
+                                if this.values {
+                                    t += &value_text(&ui_ctx, r, g, k);
+                                }
+                                let gl = painter.layout_no_wrap(t, small.clone(), tc);
+                                let pos = Pos2::new(c.x, box_.top() - 2.0);
+                                let rr = Align2::CENTER_BOTTOM.anchor_size(pos, gl.size());
+                                painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), theme::scrim_fill(dark));
+                                painter.galley(rr.min, gl, tc);
+                            }
+                        }
+                        if let Some((ci, _)) = hit {
+                            let g = &lay.comps[ci];
+                            let mut s = format!("{}  ({})", g.name, g.kind);
+                            let pw = power.get(ci).copied().unwrap_or(0.0);
+                            if !matches!(g.role.as_str(), "ground" | "joint" | "other") || pw != 0.0 {
+                                s += &format!(
+                                    "\npower {} ({})",
+                                    fmt_unit(p_sel.v(pw.abs() as f64), &p_sel.shown),
+                                    if pw < 0.0 { "delivers" } else { "absorbs" }
+                                );
+                            }
+                            let mut base_lines = vec![];
+                            for (n, i) in g.ch.iter().take(14) {
+                                if let Some(v) = r.channel_at(*i, k) {
+                                    let us = UnitSel::get(&ui_ctx, &r.channels[*i].unit);
+                                    base_lines.push(format!("{n}: {}", fmt_unit(us.v(v), &us.shown)));
+                                }
+                            }
+                            if kf.is_some() && !base_lines.is_empty() {
+                                s += "\nbase state:";
+                            }
+                            for line in base_lines {
+                                s += &format!("\n  {line}");
+                            }
+                            if let Some(f) = kf {
+                                let mut ph_lines = vec![];
+                                for (n, _) in g.ch.iter().take(14) {
+                                    if let Some((_, z)) = freq_series(r, g, n)
+                                        && let Some(zf) = z.get(f)
+                                    {
+                                        let u = unit_of(r, g, n);
+                                        let us = UnitSel::get(&ui_ctx, &u);
+                                        ph_lines.push(format!(
+                                            "{n}: {}",
+                                            viewkit::phasor_text(
+                                                [(zf[0] * us.a) as f32, (zf[1] * us.a) as f32],
+                                                &us.shown
+                                            )
+                                        ));
+                                    }
+                                }
+                                if !ph_lines.is_empty() {
+                                    s += "\nharmonic phasor:";
+                                    for line in ph_lines {
+                                        s += &format!("\n  {line}");
+                                    }
+                                }
+                            }
+                            tips.push((0.0, s));
+                            if resp.clicked() {
+                                this.sel = Some(ci);
+                            }
+                        } else if resp.clicked() && tips.is_empty() {
+                            this.sel = None;
+                        }
+                        if kf.is_some() {
+                            legend(&painter, rect, "norm. |resp|", 0.0, 1.0, tc, &|a| {
+                                mix(theme::accent(dark), theme::error(dark), a)
+                            });
+                        }
+                        if this.flows {
+                            let leg_font = FontId::proportional(theme::FONT_MIN);
+                            let rows = [
+                                (deliver_col, "delivers power (source)"),
+                                (absorb_col, "absorbs power (storage / dissipation)"),
+                            ];
+                            let max_lw = rows
+                                .iter()
+                                .map(|(_, t)| painter.layout_no_wrap((*t).to_string(), leg_font.clone(), tc).size().x)
+                                .fold(0.0_f32, f32::max);
+                            let pill_w = (max_lw + 28.0).min(rect.width() - 16.0);
+                            let pill_h = 40.0;
+                            let pill = Rect::from_min_size(
+                                Pos2::new(rect.left() + 8.0, rect.bottom() - pill_h - 8.0),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
+                            painter.rect_stroke(
+                                pill,
+                                CornerRadius::same(theme::R_MD),
+                                Stroke::new(1.0, theme::popover_stroke(dark)),
+                                StrokeKind::Inside,
+                            );
+                            for (i, (col, text)) in rows.iter().enumerate() {
+                                let cy = pill.top() + 12.0 + 16.0 * i as f32;
+                                painter.circle_filled(Pos2::new(pill.left() + 12.0, cy), 4.5, *col);
+                                painter.text(
+                                    Pos2::new(pill.left() + 22.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    *text,
+                                    leg_font.clone(),
+                                    tc,
+                                );
+                            }
+                        }
+                        if let (Some(p), Some((_, t))) = (
+                            pointer,
+                            tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
+                        ) {
+                            tip(&painter, rect, p, t, dark);
+                        }
+                    },
+                );
+            });
+        };
+
+        let draw_right_cards = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, total_h: f32, split_energy: bool| {
+            ui.vertical(|ui| {
+                ui.set_width(card_w);
+                ui.set_max_width(card_w);
+                if kf.is_some() {
+                    let sel_name = this.sel.and_then(|c| mv.layout.comps.get(c)).map(|g| g.name.clone());
+                    viewkit::viz_card_with(
+                        ui,
+                        "Frequency response",
+                        Some("Bode / Nyquist"),
+                        this,
+                        |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
+                        |ui, this| {
+                            this.bottom_panel(ui, r, mv, k, kf, fr.as_deref(), (total_h - 40.0).max(200.0));
+                        },
+                    );
+                } else if split_energy && this.ptab == PTab::Quantities {
+                    let top_h = ((total_h - 10.0) * 0.54).max(170.0);
+                    let bot_h = (total_h - 10.0 - top_h).max(150.0);
+                    let sel_name = this.sel.and_then(|c| mv.layout.comps.get(c)).map(|g| g.name.clone());
+                    viewkit::viz_card_with(
+                        ui,
+                        "Checked quantities",
+                        Some("Select parts in the sidebar"),
+                        this,
+                        |ui, this| {
+                            ui.selectable_value(&mut this.ptab, PTab::Energy, "Energy only");
+                            ui.selectable_value(&mut this.ptab, PTab::Quantities, "Split");
+                            ui.separator();
+                            this.qs.plot_controls(ui, sel_name.as_deref());
+                        },
+                        |ui, this| {
+                            this.bottom_panel_body(ui, r, mv, k, kf, fr.as_deref(), (top_h - 40.0).max(120.0));
+                        },
+                    );
+                    ui.add_space(10.0);
+                    viewkit::viz_card(ui, "System energy", Some("Cumulative balance"), |_| {}, |ui| {
+                        this.energy_panel(ui, r, mv, k, (bot_h - 40.0).max(110.0));
+                    });
+                } else {
+                    let title = if this.ptab == PTab::Energy { "System energy" } else { "Checked quantities" };
+                    let sel_name = this.sel.and_then(|c| mv.layout.comps.get(c)).map(|g| g.name.clone());
+                    viewkit::viz_card_with(
+                        ui,
+                        title,
+                        None,
+                        this,
+                        |ui, this| {
+                            ui.selectable_value(&mut this.ptab, PTab::Energy, "System energy");
+                            ui.selectable_value(&mut this.ptab, PTab::Quantities, "Quantities");
+                            if this.ptab == PTab::Quantities {
+                                ui.separator();
+                                this.qs.plot_controls(ui, sel_name.as_deref());
+                            }
+                        },
+                        |ui, this| {
+                            this.bottom_panel_body(ui, r, mv, k, kf, fr.as_deref(), (total_h - 40.0).max(170.0));
+                        },
+                    );
+                }
+            });
+        };
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt("mech_dash_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = (ui.available_width() - 2.0).max(240.0);
+                        let avail_h = ui.available_height().max(480.0);
+
+                        // Top KPI strip
+                        viewkit::kpi_strip(ui, &kpis);
+                        if !cache.scene.is_empty() {
+                            ui.add_space(4.0);
+                            viewkit::in_3d_row(ui, &cache.scene);
+                        }
+                        ui.add_space(4.0);
+
+                        let gap = 10.0;
+                        let wide = avail_w >= 820.0;
+                        let body_h = (avail_h - 90.0).clamp(380.0, 620.0);
+
+                        if !self.panel {
+                            draw_schematic(self, ui, avail_w, body_h);
+                        } else if wide {
+                            let w_left = ((avail_w - gap) * if is_freq { 0.48 } else { 0.52 }).floor();
+                            let w_right = (avail_w - gap - w_left).max(260.0);
+                            let split_energy = r.kind == omp::model::StudyKind::Transient && body_h >= 420.0;
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                draw_schematic(self, ui, w_left, body_h);
+                                draw_right_cards(self, ui, w_right, body_h + 44.0, split_energy);
+                            });
+                        } else {
+                            let schem_h = (avail_h * 0.46).clamp(240.0, 380.0);
+                            draw_schematic(self, ui, avail_w, schem_h);
+                            ui.add_space(gap);
+                            let panel_h = if is_freq { 360.0 } else { 280.0 };
+                            draw_right_cards(self, ui, avail_w, panel_h, false);
+                        }
+                    });
+            });
+
+        self.cache = Some(cache);
     }
 
     fn ftab_active(&self, r: &CaseResult) -> bool {
@@ -603,7 +793,7 @@ impl MechView {
         h: f32,
     ) {
         let nc = mv.layout.comps.len();
-        let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
+        let items: Vec<(usize, String)> = self.qs.plotted(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
         let info = |ci: usize, key: &str| -> (String, Qty) {
             let q = qtys(r, mv, ci, kf.is_some())
                 .into_iter()
@@ -650,7 +840,7 @@ impl MechView {
                 .filter(|(c, k)| items.iter().any(|(ic, ik)| ic == c && ik == k))
                 .and_then(|(c, k)| freq_series(r, &mv.layout.comps[*c], k));
             let mut curves = vec![];
-            for (n, (ci, key)) in items.iter().enumerate() {
+            for (ci, key) in items.iter() {
                 if self.ref_sel.as_ref() == Some(&(*ci, key.clone())) && refz.is_some() {
                     continue;
                 }
@@ -679,7 +869,7 @@ impl MechView {
                     .filter(|(_, z)| z[0].is_finite() && z[1].is_finite())
                     .map(|(f, z)| (*f, *z))
                     .unzip();
-                curves.push(FreqCurve { label: l, f: f2, z: z2, color: viewkit::pal_for(n, dark) });
+                curves.push(FreqCurve { label: l, f: f2, z: z2, color: self.qs.color(*ci, key, dark) });
             }
             let body = (h - 34.0).max(80.0);
             match self.ftab {
@@ -696,11 +886,30 @@ impl MechView {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.ptab, PTab::Quantities, "Quantities");
-            ui.selectable_value(&mut self.ptab, PTab::Energy, "System Energy");
-        });
-        let body = (h - 28.0).max(80.0);
+        self.bottom_panel_body(ui, r, mv, k, kf, fr, h);
+    }
+
+    fn bottom_panel_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &CaseResult,
+        mv: &MechViz,
+        k: usize,
+        kf: Option<usize>,
+        _fr: Option<&[f64]>,
+        h: f32,
+    ) {
+        let nc = mv.layout.comps.len();
+        let items: Vec<(usize, String)> = self.qs.plotted(self.sel).into_iter().filter(|(c, _)| *c < nc).collect();
+        let info = |ci: usize, key: &str| -> (String, Qty) {
+            let q = qtys(r, mv, ci, kf.is_some())
+                .into_iter()
+                .find(|q| q.key == key)
+                .unwrap_or_else(|| Qty::new(key, key, ""));
+            (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)
+        };
+        let dark = ui.visuals().dark_mode;
+        let body = h.max(80.0);
         if self.ptab == PTab::Energy {
             self.energy_panel(ui, r, mv, k, body);
             return;
@@ -711,14 +920,13 @@ impl MechView {
                     if r.kind == omp::model::StudyKind::Static { &["initial", "equilibrium"] } else { &["base state"] };
                 let rows: Vec<StatRow> = items
                     .iter()
-                    .enumerate()
-                    .map(|(n, (ci, key))| {
+                    .map(|(ci, key)| {
                         let (l, q) = info(*ci, key);
                         StatRow {
                             label: l,
                             unit: q.unit,
                             vals: series(r, mv, *ci, key).iter().map(|p| p[1]).collect(),
-                            color: viewkit::pal_for(n, dark),
+                            color: self.qs.color(*ci, key, dark),
                         }
                     })
                     .collect();
@@ -726,29 +934,36 @@ impl MechView {
                     let hz = UnitSel::get(ui.ctx(), "Hz");
                     let kg = UnitSel::get(ui.ctx(), "kg");
                     let draw_modes = |ui: &mut egui::Ui, mh: f32| {
-                        egui::ScrollArea::both().id_salt("mech_modes").max_height(mh).show(ui, |ui| {
-                            egui::Grid::new("mech_mode_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
-                                for hd in [
-                                    "mode".to_string(),
-                                    format!("f [{}]", hz.shown),
-                                    "ζ".to_string(),
-                                    format!("m_eff x [{}]", kg.shown),
-                                    format!("m_eff y [{}]", kg.shown),
-                                    format!("m_eff z [{}]", kg.shown),
-                                ] {
-                                    ui.label(RichText::new(hd).strong());
-                                }
-                                ui.end_row();
-                                for (i, m) in r.modes.iter().enumerate() {
-                                    ui.label(format!("{}", i + 1));
-                                    ui.label(fmt2(hz.v(m.freq)));
-                                    ui.label(fmt2(m.damping));
-                                    for c in m.eff_mass {
-                                        ui.label(fmt2(kg.v(c)));
-                                    }
-                                    ui.end_row();
-                                }
-                            });
+                        viewkit::card(ui, "Modes", None, |ui| {
+                            egui::ScrollArea::both().id_salt("mech_modes").max_height((mh - 42.0).max(60.0)).show(
+                                ui,
+                                |ui| {
+                                    egui::Grid::new("mech_mode_grid").spacing([10.0, 4.0]).show(ui, |ui| {
+                                        for hd in [
+                                            "Mode".to_string(),
+                                            format!("f [{}]", hz.shown),
+                                            "ζ".to_string(),
+                                            format!("m_eff x [{}]", kg.shown),
+                                            format!("m_eff y [{}]", kg.shown),
+                                            format!("m_eff z [{}]", kg.shown),
+                                        ] {
+                                            ui.label(
+                                                theme::semibold(hd).size(11.5).color(theme::ink_secondary(dark)),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        for (i, m) in r.modes.iter().enumerate() {
+                                            ui.label(format!("{}", i + 1));
+                                            ui.label(fmt2(hz.v(m.freq)));
+                                            ui.label(fmt2(m.damping));
+                                            for c in m.eff_mass {
+                                                ui.label(fmt2(kg.v(c)));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                },
+                            );
                         });
                     };
                     if ui.available_width() < 560.0 {
@@ -770,13 +985,12 @@ impl MechView {
             _ => {
                 let traces: Vec<Trace> = items
                     .iter()
-                    .enumerate()
-                    .map(|(n, (ci, key))| {
+                    .map(|(ci, key)| {
                         let (l, q) = info(*ci, key);
-                        Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: viewkit::pal_for(n, dark) }
+                        Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: self.qs.color(*ci, key, dark) }
                     })
                     .collect();
-                viewkit::trace_plots(ui, "mech_trace", &traces, ("time", "s"), r.time.get(k).copied(), body - 4.0);
+                viewkit::trace_plots_by(ui, "mech_trace", &traces, ("time", "s"), r.time_at(k), body - 4.0, self.qs.each);
             }
         }
     }
@@ -811,7 +1025,7 @@ impl MechView {
             });
         }
         let body = (h - 24.0).max(70.0);
-        let single = r.kind != omp::model::StudyKind::Transient || mv.energy.len() <= 2 || r.time.len() <= 2;
+        let single = r.kind != omp::model::StudyKind::Transient || mv.energy.len() <= 2 || r.sample_count() <= 2;
         if single {
             let cols: &[&str] = if r.kind == omp::model::StudyKind::Static && mv.energy.len() >= 2 {
                 &["initial", "equilibrium"]
@@ -830,18 +1044,19 @@ impl MechView {
                 .collect();
             viewkit::static_panel(ui, "mech_energy_static", cols, &rows, body);
         } else {
-            let n = mv.energy.len().min(r.time.len());
+            let time = r.time_cow();
+            let n = mv.energy.len().min(time.len());
             let traces: Vec<Trace> = LABELS
                 .iter()
                 .enumerate()
                 .map(|(j, (name, unit))| Trace {
                     label: (*name).to_string(),
                     unit: (*unit).to_string(),
-                    pts: (0..n).map(|i| [r.time[i], mv.energy[i][j] as f64]).collect(),
+                    pts: (0..n).map(|i| [time[i], mv.energy[i][j] as f64]).collect(),
                     color: viewkit::pal_for(j, dark),
                 })
                 .collect();
-            viewkit::trace_plots(ui, "mech_energy", &traces, ("time", "s"), r.time.get(k).copied(), body);
+            viewkit::trace_plots(ui, "mech_energy", &traces, ("time", "s"), time.get(k).copied(), body);
         }
     }
 
@@ -863,7 +1078,7 @@ impl MechView {
         let stroke = Stroke::new((1.8 * z.sqrt()).clamp(1.2, 3.4), ctx.tc);
         let v = |n: &str| ch(r, g, n, k);
         let pin_pos = |name: &str| g.pins.iter().find(|x| x.name == name).map(|x| to(x.pos));
-        let fill = if ctx.dark { Color32::from_gray(44) } else { Color32::from_rgb(228, 232, 242) };
+        let fill = theme::panel_alt_fill(ctx.dark);
         let w_max = cache.w_max.get(ci).copied().unwrap_or(0.0);
         let defl_max = cache.defl_max.get(ci).copied().unwrap_or(0.0);
         let w_frac = |n: &str| -> f32 { (v(n).unwrap_or(0.0).abs() / w_max.max(1e-9)).clamp(0.0, 1.0) };
@@ -1363,7 +1578,7 @@ impl MechView {
                         p.rect(
                             r_,
                             CornerRadius::same(3),
-                            mix(fill, Color32::from_rgb(110, 180, 230), lift_f * 0.5),
+                            mix(fill, theme::accent(ctx.dark), lift_f * 0.5),
                             stroke,
                             StrokeKind::Inside,
                         );
@@ -1371,7 +1586,7 @@ impl MechView {
                     }
                     "vt_pushrod" => {
                         let load = v("load to buckling load").unwrap_or(0.0).clamp(0.0, 1.0);
-                        let col = mix(ctx.tc, Color32::from_rgb(235, 90, 70), load);
+                        let col = mix(ctx.tc, theme::error(ctx.dark), load);
                         p.line_segment(
                             [c - Vec2::new(14.0 * z, 0.0), c + Vec2::new(14.0 * z, 0.0)],
                             Stroke::new(stroke.width + 1.0, col),
@@ -1392,7 +1607,7 @@ impl MechView {
                         p.rect(
                             r_,
                             CornerRadius::same(3),
-                            mix(fill, Color32::from_rgb(90, 160, 240), 0.15 + 0.65 * pf),
+                            mix(fill, theme::series_line(0, ctx.dark), 0.15 + 0.65 * pf),
                             stroke,
                             StrokeKind::Inside,
                         );
@@ -1949,10 +2164,11 @@ fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
                 .is_some_and(|(_, z)| viewkit::is_near_zero_iter(z.iter().map(|p| p[0].hypot(p[1]))))
         } else if q.key == "@power" {
             viewkit::is_near_zero_iter(
-                mv.power.iter().take(r.time.len()).map(|row| row.get(ci).copied().unwrap_or(0.0) as f64),
+                mv.power.iter().take(r.sample_count()).map(|row| row.get(ci).copied().unwrap_or(0.0) as f64),
             )
         } else if let Some(idx) = g.ch.iter().find(|x| x.0 == q.key).map(|x| x.1) {
-            r.data.get(idx).is_some_and(|d| viewkit::is_near_zero_slice(d))
+            let d = r.channel_cow(idx);
+            !d.is_empty() && viewkit::is_near_zero_slice(&d)
         } else {
             false
         };
@@ -1962,12 +2178,14 @@ fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
 
 /// Samples `[t, value]` of quantity `key` of part `ci`.
 fn series(r: &CaseResult, mv: &MechViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
+    let time = r.time_cow();
     if key == "@power" {
-        return (0..mv.power.len().min(r.time.len()))
-            .map(|i| [r.time[i], mv.power[i].get(ci).copied().unwrap_or(0.0) as f64])
+        return (0..mv.power.len().min(time.len()))
+            .map(|i| [time[i], mv.power[i].get(ci).copied().unwrap_or(0.0) as f64])
             .collect();
     }
     let g = &mv.layout.comps[ci];
     let Some(i) = g.ch.iter().find(|x| x.0 == key).map(|x| x.1) else { return vec![] };
-    r.time.iter().zip(r.data.get(i).map(|d| d.as_slice()).unwrap_or(&[])).map(|(t, y)| [*t, *y]).collect()
+    let vals = r.channel_cow(i);
+    time.iter().zip(vals.iter()).map(|(t, y)| [*t, *y]).collect()
 }

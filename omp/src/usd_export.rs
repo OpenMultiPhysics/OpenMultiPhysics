@@ -84,7 +84,88 @@ use ecolor::Color32;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const USD_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+static USD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Buffered atomic streaming writer for `.usda` files: writes through a 64 KiB `BufWriter<File>`
+/// to a sibling temporary path and renames onto `dest` on [`Self::finish`], removing the temporary
+/// file automatically if an error occurs before commit.
+struct AtomicTextWriter {
+    dest: PathBuf,
+    tmp: PathBuf,
+    inner: Option<std::io::BufWriter<std::fs::File>>,
+    bytes: usize,
+    err: Option<std::io::Error>,
+    committed: bool,
+}
+
+impl AtomicTextWriter {
+    fn create(dest: &Path) -> Result<Self, String> {
+        let dir = dest
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = dest.file_name().and_then(|s| s.to_str()).unwrap_or("scene.usda");
+        let seq = USD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        Ok(Self {
+            dest: dest.to_path_buf(),
+            tmp,
+            inner: Some(std::io::BufWriter::with_capacity(USD_STREAM_BUF_CAPACITY, file)),
+            bytes: 0,
+            err: None,
+            committed: false,
+        })
+    }
+
+    fn bytes_written(&self) -> usize {
+        self.bytes
+    }
+
+    fn finish(mut self) -> Result<usize, String> {
+        if let Some(e) = self.err.take() {
+            return Err(format!("cannot write {}: {e}", self.dest.display()));
+        }
+        if let Some(mut w) = self.inner.take() {
+            w.flush().map_err(|e| format!("cannot flush {}: {e}", self.dest.display()))?;
+        }
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&self.dest);
+        std::fs::rename(&self.tmp, &self.dest).map_err(|e| format!("cannot rename to {}: {e}", self.dest.display()))?;
+        self.committed = true;
+        Ok(self.bytes)
+    }
+}
+
+impl std::fmt::Write for AtomicTextWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.err.is_some() {
+            return Err(std::fmt::Error);
+        }
+        if let Some(w) = self.inner.as_mut() {
+            if let Err(e) = w.write_all(s.as_bytes()) {
+                self.err = Some(e);
+                return Err(std::fmt::Error);
+            }
+            self.bytes += s.len();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AtomicTextWriter {
+    fn drop(&mut self) {
+        self.inner.take();
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
 
 /// Size above which the export warns (estimated bytes of the `.usda`).
 const WARN_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
@@ -391,13 +472,13 @@ impl Series {
     }
 
     /// Writes `decl` (type and name, e.g. `point3f[] points`) with its metadata lines; returns the time samples written.
-    fn emit(&self, out: &mut String, ind: &str, decl: &str, meta: &[&str]) -> usize {
+    fn emit<W: std::fmt::Write>(&self, out: &mut W, ind: &str, decl: &str, meta: &[&str]) -> usize {
         if self.n == 0 {
             return 0;
         }
-        let meta_text = |out: &mut String| {
+        let meta_text = |out: &mut W| {
             if !meta.is_empty() {
-                out.push_str(" (\n");
+                let _ = out.write_str(" (\n");
                 for m in meta {
                     let _ = writeln!(out, "{ind}    {m}");
                 }
@@ -407,13 +488,13 @@ impl Series {
         if self.same {
             let _ = write!(out, "{ind}{decl} = {}", self.first);
             meta_text(out);
-            out.push('\n');
+            let _ = out.write_char('\n');
             return 0;
         }
         if !meta.is_empty() {
             let _ = write!(out, "{ind}{decl}");
             meta_text(out);
-            out.push('\n');
+            let _ = out.write_char('\n');
         }
         let _ = writeln!(out, "{ind}{decl}.timeSamples = {{");
         for (k, v) in self.frames.iter().enumerate() {
@@ -884,7 +965,7 @@ impl MatDesc {
             || self.tex.opacity.is_some()
     }
 
-    fn write(&self, out: &mut String, prims: &mut usize) {
+    fn write<W: std::fmt::Write>(&self, out: &mut W, prims: &mut usize) {
         let p = format!("/World/Looks/{}", self.name);
         let _ = writeln!(out, "        def Material \"{}\"", self.name);
         *prims += 1;
@@ -898,7 +979,7 @@ impl MatDesc {
                 "        (\n            customData = {{\n                double transmission = {t}\n                double ior = {i}\n            }}\n        )"
             );
         }
-        out.push_str("        {\n");
+        let _ = out.write_str("        {\n");
         let _ = writeln!(out, "            token outputs:surface.connect = <{p}/Surface.outputs:surface>");
         let ind = "            ";
         let _ = writeln!(out, "{ind}def Shader \"Surface\"\n{ind}{{");
@@ -966,7 +1047,7 @@ impl MatDesc {
             );
             *prims += 1;
         }
-        let tex_shader = |out: &mut String,
+        let tex_shader = |out: &mut W,
                           prims: &mut usize,
                           name: &str,
                           file: &str,
@@ -980,8 +1061,8 @@ impl MatDesc {
                 out,
                 "{i2}token inputs:sourceColorSpace = \"{space}\"\n{i2}token inputs:wrapS = \"repeat\"\n{i2}token inputs:wrapT = \"repeat\""
             );
-            out.push_str(extra);
-            out.push_str(outs);
+            let _ = out.write_str(extra);
+            let _ = out.write_str(outs);
             let _ = writeln!(out, "{ind}}}");
             *prims += 1;
         };
@@ -1006,7 +1087,7 @@ impl MatDesc {
         if let Some(f) = &self.tex.opacity {
             tex_shader(out, prims, "OpacityTex", f, "raw", "", &format!("{i2}float outputs:r\n"));
         }
-        out.push_str("        }\n");
+        let _ = out.write_str("        }\n");
     }
 }
 
@@ -1598,22 +1679,23 @@ pub fn export_usda_with(
         return Err(cancelled());
     }
 
-    // ---- write
+    // ---- write (streamed directly to a buffered sibling temp file, then atomically renamed)
     let mut samples = 0usize;
     let mut prims = 0usize;
-    let mut text = String::with_capacity(1 << 20);
-    text.push_str("#usda 1.0\n(\n");
-    text.push_str("    defaultPrim = \"World\"\n    metersPerUnit = 1\n");
+    let far = cam_far(&cam0, &meshes).max(100.0);
+    let mut text = AtomicTextWriter::create(out)?;
+    let _ = text.write_str("#usda 1.0\n(\n");
+    let _ = text.write_str("    defaultPrim = \"World\"\n    metersPerUnit = 1\n");
     if opts.physics_project.is_some() {
-        text.push_str("    kilogramsPerUnit = 1\n");
+        let _ = text.write_str("    kilogramsPerUnit = 1\n");
     }
-    text.push_str("    upAxis = \"Z\"\n");
+    let _ = text.write_str("    upAxis = \"Z\"\n");
     let mut f = String::new();
     push_f64(&mut f, fps);
     let _ = writeln!(text, "    timeCodesPerSecond = {f}\n    framesPerSecond = {f}");
     let _ = writeln!(text, "    startTimeCode = 0\n    endTimeCode = {}", nf.saturating_sub(1));
     let _ = writeln!(text, "    doc = {}", usd_str(&format!("OpenMultiPhysics scene '{}': {} frame(s)", src.name, nf)));
-    text.push_str("    customLayerData = {\n");
+    let _ = text.write_str("    customLayerData = {\n");
     let _ = writeln!(text, "        string generator = {}", usd_str(&format!("OpenMultiPhysics {}", crate::VERSION)));
     let _ = writeln!(text, "        string source = {}", usd_str(&src.name));
     let mut ft = String::from("[");
@@ -1625,12 +1707,12 @@ pub fn export_usda_with(
     }
     ft.push(']');
     let _ = writeln!(text, "        double[] frameTimes = {ft}");
-    text.push_str("    }\n)\n\n");
-    text.push_str("def Xform \"World\"\n{\n");
+    let _ = text.write_str("    }\n)\n\n");
+    let _ = text.write_str("def Xform \"World\"\n{\n");
     prims += 1;
 
     // materials
-    text.push_str("    def Scope \"Looks\"\n    {\n");
+    let _ = text.write_str("    def Scope \"Looks\"\n    {\n");
     prims += 1;
     for ms in &meshes {
         if let Some(m) = &ms.mat {
@@ -1647,14 +1729,14 @@ pub fn export_usda_with(
             m.write(&mut text, &mut prims);
         }
     }
-    text.push_str("    }\n\n");
+    let _ = text.write_str("    }\n\n");
 
-    // geometry
-    text.push_str("    def Xform \"Geometry\"\n    {\n");
+    // geometry (consumed per prim so large time-sampled attribute buffers are freed as soon as streamed)
+    let _ = text.write_str("    def Xform \"Geometry\"\n    {\n");
     prims += 1;
     let i1 = "        ";
     let i2 = "            ";
-    for ms in &meshes {
+    for ms in meshes {
         let Some(mat) = &ms.mat else { continue };
         let _ = writeln!(text, "{i1}def Mesh \"{}\" (", ms.name);
         if let Some(label) = &ms.field_label {
@@ -1694,7 +1776,7 @@ pub fn export_usda_with(
         let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
         let _ = writeln!(text, "{i1}}}");
     }
-    for ss in &spheres {
+    for ss in spheres {
         let Some(mat) = &ss.mat else { continue };
         let col = c3(lin3(ss.col));
         if ss.as_prims {
@@ -1730,7 +1812,7 @@ pub fn export_usda_with(
             let _ = writeln!(text, "{i1}}}");
         }
     }
-    for ps in &particles {
+    for ps in particles {
         let Some(mat) = &ps.mat else { continue };
         let col = c3(lin3(ps.col));
         let _ = writeln!(
@@ -1751,7 +1833,7 @@ pub fn export_usda_with(
         let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
         let _ = writeln!(text, "{i1}}}");
     }
-    for sg in &segs {
+    for sg in segs {
         let _ = writeln!(text, "{i1}def BasisCurves \"{}\"\n{i1}{{", sg.name);
         prims += 1;
         let _ = writeln!(text, "{i2}uniform token type = \"linear\"\n{i2}uniform token wrap = \"nonperiodic\"");
@@ -1767,7 +1849,7 @@ pub fn export_usda_with(
         );
         let _ = writeln!(text, "{i1}}}");
     }
-    text.push_str("    }\n\n");
+    let _ = text.write_str("    }\n\n");
 
     // camera
     {
@@ -1801,7 +1883,6 @@ pub fn export_usda_with(
                 "{i1}token projection = \"perspective\"\n{i1}float focalLength = {focal}\n{i1}float horizontalAperture = {a}\n{i1}float verticalAperture = {b}"
             );
         }
-        let far = cam_far(&cam0, &meshes).max(100.0);
         let mut fz = String::new();
         push_f64(&mut fz, far);
         let _ = writeln!(text, "{i1}float2 clippingRange = (0.01, {fz})");
@@ -1833,19 +1914,19 @@ pub fn export_usda_with(
             matrix_text(&m)
         );
         prims += 2;
-        text.push_str("    }\n");
+        let _ = text.write_str("    }\n");
     }
     if let Some(ref proj) = opts.physics_project {
-        text.push('\n');
+        let _ = text.write_char('\n');
         append_usd_physics_prims(proj, &mut text, &mut prims, &mut report.warnings)?;
     }
-    text.push_str("}\n");
+    let _ = text.write_str("}\n");
 
-    if (text.len() as f64) > WARN_BYTES {
-        report.warnings.push(format!("the .usda is {:.1} GB", text.len() as f64 / 1e9));
+    let written_bytes = text.bytes_written();
+    if (written_bytes as f64) > WARN_BYTES {
+        report.warnings.push(format!("the .usda is {:.1} GB", written_bytes as f64 / 1e9));
     }
-    // written under a temporary name and renamed, so a failed write leaves no half file (the textures go with it)
-    crate::gltf_export::write_atomic(out, text.as_bytes())?;
+    text.finish()?;
     tex.keep = true;
     report.files.push(out.to_path_buf());
     report.files.extend(std::mem::take(&mut tex.files));
@@ -2398,12 +2479,13 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
 ///   `PhysicsSphericalJoint`, `PhysicsFixedJoint`, `PhysicsDistanceJoint` with optional
 ///   `PhysicsDriveAPI:angular` / `PhysicsDriveAPI:linear`.
 pub fn write_usd_physics_usda(project: &crate::model::Project) -> Result<String, String> {
-    let (text, _report) = build_usd_physics_usda(project)?;
+    let mut text = String::with_capacity(8192);
+    let _report = write_usd_physics_to(&mut text, project)?;
     Ok(text)
 }
 
 /// Exports an OMP [`crate::model::Project`] directly to an ASCII `.usda` file carrying the
-/// OpenUSD `UsdPhysics` scene description (atomic write via temporary sibling file).
+/// OpenUSD `UsdPhysics` scene description (streamed through a buffered sibling temp file, then atomically renamed).
 pub fn export_usd_physics_project(project: &crate::model::Project, out: &Path) -> Result<UsdReport, String> {
     if out.as_os_str().is_empty() {
         return Err("no output file".to_string());
@@ -2414,27 +2496,27 @@ pub fn export_usd_physics_project(project: &crate::model::Project, out: &Path) -
         .map(|d| d.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-    let (text, mut report) = build_usd_physics_usda(project)?;
-    crate::gltf_export::write_atomic(out, text.as_bytes())?;
+    let mut w = AtomicTextWriter::create(out)?;
+    let mut report = write_usd_physics_to(&mut w, project)?;
+    w.finish()?;
     report.files.push(out.to_path_buf());
     Ok(report)
 }
 
-fn build_usd_physics_usda(project: &crate::model::Project) -> Result<(String, UsdReport), String> {
+fn write_usd_physics_to<W: std::fmt::Write>(text: &mut W, project: &crate::model::Project) -> Result<UsdReport, String> {
     let mut report = UsdReport::default();
-    let mut text = String::with_capacity(8192);
-    text.push_str("#usda 1.0\n(\n");
-    text.push_str("    defaultPrim = \"World\"\n    metersPerUnit = 1\n    kilogramsPerUnit = 1\n    upAxis = \"Z\"\n");
+    let _ = text.write_str("#usda 1.0\n(\n");
+    let _ = text.write_str("    defaultPrim = \"World\"\n    metersPerUnit = 1\n    kilogramsPerUnit = 1\n    upAxis = \"Z\"\n");
     let _ = writeln!(text, "    doc = {}", usd_str(&format!("OpenMultiPhysics UsdPhysics scene '{}'", project.name)));
-    text.push_str("    customLayerData = {\n");
+    let _ = text.write_str("    customLayerData = {\n");
     let _ = writeln!(text, "        string generator = {}", usd_str(&format!("OpenMultiPhysics {}", crate::VERSION)));
     let _ = writeln!(text, "        string source = {}", usd_str(&project.name));
-    text.push_str("    }\n)\n\n");
-    text.push_str("def Xform \"World\"\n{\n");
+    let _ = text.write_str("    }\n)\n\n");
+    let _ = text.write_str("def Xform \"World\"\n{\n");
     report.prims += 1;
-    append_usd_physics_prims(project, &mut text, &mut report.prims, &mut report.warnings)?;
-    text.push_str("}\n");
-    Ok((text, report))
+    append_usd_physics_prims(project, text, &mut report.prims, &mut report.warnings)?;
+    let _ = text.write_str("}\n");
+    Ok(report)
 }
 
 fn qconj(q: [f64; 4]) -> [f64; 4] {
@@ -2784,8 +2866,8 @@ fn collider_world_aabb(pos: [f64; 3], quat: [f64; 4], shape: Option<&ColliderSha
     }
 }
 
-fn write_collider_prim(
-    out: &mut String,
+fn write_collider_prim<W: std::fmt::Write>(
+    out: &mut W,
     ind: &str,
     shape: &ColliderShape,
     collide: bool,
@@ -2984,9 +3066,9 @@ fn joint_axis_frame(u_w: [f64; 3]) -> (&'static str, [f64; 4]) {
 }
 
 /// Appends `/World/PhysicsScene` and `/World/Physics/{Bodies, Joints}` inside an open `/World` prim.
-fn append_usd_physics_prims(
+fn append_usd_physics_prims<W: std::fmt::Write>(
     project: &crate::model::Project,
-    out: &mut String,
+    out: &mut W,
     prims: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {

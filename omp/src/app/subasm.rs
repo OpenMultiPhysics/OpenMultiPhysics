@@ -20,23 +20,41 @@ pub fn breadcrumb(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     let dark = ui.visuals().dark_mode;
     let sub_col = theme::subassembly(dark);
     let mut goto: Option<usize> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Editing inside").small().weak());
-        for (i, name) in crumbs.iter().enumerate() {
-            if i > 0 {
-                icons::show(ui, ic::CHEVRON_RIGHT, 11.0, ui.visuals().weak_text_color());
-            }
-            if i + 1 == crumbs.len() {
-                ui.label(RichText::new(name).strong().color(sub_col));
-            } else if ui.link(name).on_hover_text("Go back to this level").clicked() {
-                goto = Some(i);
-            }
-        }
-        ui.separator();
-        if ui.add(icons::button(ic::CHEVRON_LEFT, "Back to parent")).clicked() {
-            goto = Some(crumbs.len() - 2);
-        }
-    });
+    let resp = egui::Frame::new()
+        .fill(theme::panel_alt_fill(dark))
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                icons::show(ui, ic::FOLDER_OPEN, 14.0, sub_col);
+                ui.label(RichText::new("Editing subassembly").small().color(theme::ink_muted(dark)));
+                for (i, name) in crumbs.iter().enumerate() {
+                    if i > 0 {
+                        icons::show(ui, ic::CHEVRON_RIGHT, 11.0, theme::ink_muted(dark));
+                    }
+                    if i + 1 == crumbs.len() {
+                        ui.label(theme::semibold(name).color(sub_col));
+                    } else if ui
+                        .add(
+                            egui::Button::new(RichText::new(name).color(theme::ink_primary(dark)))
+                                .frame_when_inactive(false),
+                        )
+                        .on_hover_text("Go back to this level")
+                        .clicked()
+                    {
+                        goto = Some(i);
+                    }
+                }
+                ui.separator();
+                if ui.add(icons::button(ic::CHEVRON_LEFT, "Back to parent")).clicked() {
+                    goto = Some(crumbs.len() - 2);
+                }
+            });
+        });
+    let br = resp.response.rect;
+    ui.painter().hline(br.x_range(), br.bottom() - 0.5, egui::Stroke::new(1.0, theme::border_default(dark)));
+    ui.painter().vline(br.left() + 1.5, br.y_range(), egui::Stroke::new(3.0, sub_col));
     match goto {
         Some(depth) => {
             let depth_changed = d.canvas.leave_to(&mut d.project, depth);
@@ -73,7 +91,7 @@ pub fn buttons(ui: &mut egui::Ui, d: &mut Doc) -> bool {
         ui.set_min_width(185.0);
         if ui
             .add_enabled(!group_ids.is_empty(), egui::Button::new("Create subassembly"))
-            .on_hover_text("Group the selected components (shift+click or shift+drag to select several) into one block. The connections that leave the group become its ports. Double-click the block to edit its inside.")
+            .on_hover_text("Group the selected components (shift+click or shift+drag to select several) into one block. The connections that leave the group become its interfaces. Double-click the block to edit its inside.")
             .clicked()
         {
             changed |= d.canvas.group(&mut d.project, &group_ids);
@@ -269,7 +287,7 @@ pub fn multi_panel(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     ui.label(RichText::new("Drag one of them to move them all.").small().weak());
     if ui
         .button("Create subassembly from the selection")
-        .on_hover_text("The connections that leave the group become ports of the new block")
+        .on_hover_text("The connections that leave the group become interfaces of the new block")
         .clicked()
     {
         let ids = d.canvas.multi.clone();

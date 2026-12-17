@@ -20,7 +20,7 @@
 use crate::demos::demos;
 use crate::export::{
     self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions,
-    TouchstoneParam, VtkOptions, VtkSource,
+    TouchstoneParam, VtkExtendedOptions, VtkExtendedSource, VtkOptions,
 };
 use crate::model::{Project, StudyKind};
 use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
@@ -72,13 +72,23 @@ fn load(arg: &str) -> Result<Project, String> {
 
 /// Runs `cases` of `p` (at the same time where the cores allow, see `crate::run::CasePlan`), handing the log
 /// lines of every case to `log` while they run; the results come back in case order.
-fn run_cases_collect(p: &Project, cases: &[usize], mut log: impl FnMut(usize, &str)) -> Vec<crate::run::CaseResult> {
+fn run_cases_collect(p: &Project, cases: &[usize], log: impl FnMut(usize, &str)) -> Vec<crate::run::CaseResult> {
+    run_cases_collect_with_mode(p, cases, crate::run::EvalMode::Full, log)
+}
+
+/// Like [`run_cases_collect`], selecting `EvalMode::Full` or `EvalMode::KpiOnly`.
+fn run_cases_collect_with_mode(
+    p: &Project,
+    cases: &[usize],
+    mode: crate::run::EvalMode,
+    mut log: impl FnMut(usize, &str),
+) -> Vec<crate::run::CaseResult> {
     let cancel = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut all = vec![];
     std::thread::scope(|s| {
         let cancel = &cancel;
-        s.spawn(move || crate::run::run_cases(p, cases, cancel, &tx, false));
+        s.spawn(move || crate::run::run_cases_with_mode(p, cases, mode, cancel, &tx, false));
         // the loop ends when the runner has returned and dropped its sender
         for m in rx {
             match m {
@@ -90,6 +100,42 @@ fn run_cases_collect(p: &Project, cases: &[usize], mut log: impl FnMut(usize, &s
     });
     all.sort_by_key(|r| r.case);
     all
+}
+
+/// Returns `true` when post-run physics analysis (`STOP` optics or FE stress-tensor fatigue)
+/// requires 3D snapshots even when no `--save` / `--export` / `--render` flag was passed.
+fn project_needs_full_frames(p: &Project) -> bool {
+    if p.study.store_stress_tensor == Some(true) {
+        return true;
+    }
+    let text = format!("{} {}", p.name, p.description).to_ascii_lowercase();
+    let proj_opt = (text.contains("stop")
+        && (text.contains("optical")
+            || text.contains("lidar")
+            || text.contains("telescope")
+            || text.contains("athermal")))
+        || text.contains("lidar optical barrel")
+        || text.contains("optical_prescription");
+    let has_stop_fe = |comps: &[crate::model::Component]| {
+        comps.iter().any(|c| {
+            if !matches!(c.kind.as_str(), "fe_solid" | "fe_shell" | "fe_plate") {
+                return false;
+            }
+            let nl = c.name.to_ascii_lowercase();
+            let note = c.note.to_ascii_lowercase();
+            note.contains("stop_optics")
+                || note.contains("optical_prescription")
+                || nl.contains("opticalbarrel")
+                || nl.contains("optical_barrel")
+                || nl.contains("telescopemirror")
+                || (proj_opt
+                    && (nl.contains("optical")
+                        || nl.contains("mirror")
+                        || nl.contains("lens")
+                        || nl.contains("barrel")))
+        })
+    };
+    has_stop_fe(&p.components) || p.subs.iter().any(|s| has_stop_fe(&s.components))
 }
 
 const USAGE: &str = "\
@@ -204,7 +250,7 @@ usage: omp-cli <command> [arguments]
   cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--json]
                                          CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion
   daq <file.tdms|mf4|h5|csv>             list the channels of a measurement file (format detected from the content)
-  rom train|info|export ...              train a field / dynamic ROM from a saved .ompr, show an .omprom, export it to C99 or ONNX (omp-cli rom -h)
+  rom train|info|export|inspect|compile ...  train/show/export .omprom ROMs, or inspect/compile slow FE/CFD/gas models for real-time (omp-cli rom -h)
   calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--apply <out.ompr>] [--json]
                                          fit case parameters to measured channels (95 % confidence intervals)
   efficiency-map <model> [--speed-max-rpm N] [--n-speed N] [--n-torque N] [--out dir] [--json]
@@ -273,7 +319,9 @@ struct ExportCliArgs {
     force_run: bool,
     no_run: bool,
     csv: CsvOptions,
-    vtk: VtkOptions,
+    vtk_ext: VtkExtendedOptions,
+    all_domains: bool,
+    glb_all_scalars: bool,
     touchstone: TouchstoneOptions,
     spice: SpiceOptions,
     viewer_mode: crate::html3d::HtmlViewerMode,
@@ -290,18 +338,23 @@ fn export_usage() -> &'static str {
        --format <csv|vtu|hdf5|touchstone|spice|glb|html3d|json>  export format (inferred from --output extension when omitted)\n\
        --input <path|demo>                        model .json, saved .ompr, or example id/number\n\
        --output <path>                            destination file path\n\
-       --case <N>                                 case index (CSV default: all cases; VTU/HDF5/Touchstone/SPICE/GLB/HTML3D default: 0)\n\
+       --case <N>                                 case index (CSV/multi-case HDF5 default: all cases; VTU/Touchstone/SPICE/GLB/HTML3D default: 0)\n\
        --run / --no-run                           force running study / forbid auto-run when input has no stored results\n\
      CSV options:\n\
        --channels <a,b,...>                       comma-separated channel/curve/spectrum filter (repeatable)\n\
+       --circuit-nets                             append named circuit net voltage sections\n\
+       --pipe-profiles                            append gas pipe spatial pressure/Mach profile sections\n\
        --no-metrics --no-modes --no-curves --no-spectra --no-comments\n\
      VTK (.vtu) / VTKHDF (.vtkhdf, .h5, .hdf5) options:\n\
-       --source <auto|fe|mag3d|mag2d|cfd|field|pde>   spatial field source (default: auto)\n\
+       --source <auto|fe|mag3d|mag2d|cfd|field|pde|particles|nozzle|harmonics>  spatial field source (default: auto)\n\
        --frame <N>                                frame / frequency index (default: last frame for .vtu, or all frames for .vtkhdf)\n\
+       --mode <N>                                 0-based modal shape index for modal VTU / VTKHDF / GLB export (default: 0)\n\
        --domain <name>                            filter by component/domain name\n\
        --all-frames                               export all frames (.vtu + ParaView .pvd collection; .vtkhdf embeds /VTKHDF/Steps)\n\
+       --all-domains                              export every available physics domain (.vtu per domain + .vtm/.pvd; .vtkhdf /omp_domains/*)\n\
      glTF 2.0 (.glb) / Interactive Three.js + MuTracer 3D HTML Viewer (.html):\n\
        --format glb | html3d                      exports 3D meshes, rigid bodies, CFD, magnetics, acoustics, modes, and harmonics\n\
+       --all-scalars                              GLB: attach all available FE scalar fields as custom _OMP_SCALAR_* vertex attributes\n\
        --viewer-mode <interactive|raytraced|offline>  HTML3D engine: Three.js + lazy MuTracer (default), auto-start MuTracer, or offline WebGL2\n\
        --quantities <k1,k2,...> (alias --fields)  HTML3D: comma-separated result quantities to include (e.g. fe:stress,cfd:speed, stress,speed, cfd:*, or none for geometry only; repeatable)\n\
        --initial-field <key>                      HTML3D: optional initial scalar field key to activate on load\n\
@@ -327,6 +380,10 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
     let mut no_run = false;
     let mut csv = CsvOptions::default();
     let mut vtk = VtkOptions::default();
+    let mut source_ext: Option<VtkExtendedSource> = None;
+    let mut mode_index: Option<usize> = None;
+    let mut all_domains = false;
+    let mut glb_all_scalars = false;
     let mut touchstone = TouchstoneOptions::default();
     let mut spice = SpiceOptions::default();
     let mut viewer_mode = crate::html3d::HtmlViewerMode::Interactive;
@@ -377,6 +434,8 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
                 }
                 i += 1;
             }
+            "--circuit-nets" => csv.include_circuit_nets = true,
+            "--pipe-profiles" => csv.include_pipe_profiles = true,
             "--no-metrics" => csv.include_metrics = false,
             "--no-modes" => csv.include_modes = false,
             "--no-curves" => csv.include_curves = false,
@@ -384,10 +443,13 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
             "--no-comments" => csv.include_header_comments = false,
             "--source" => {
                 let v = need_val(args, i, a);
-                vtk.source = VtkSource::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field, pde)");
+                let parsed = VtkExtendedSource::parse(&v).unwrap_or_else(|| {
+                    eprintln!(
+                        "error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field, pde, particles, nozzle, harmonics)"
+                    );
                     std::process::exit(1);
                 });
+                source_ext = Some(parsed);
                 i += 1;
             }
             "--frame" => {
@@ -398,11 +460,21 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
                 }));
                 i += 1;
             }
+            "--mode" => {
+                let v = need_val(args, i, a);
+                mode_index = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: --mode expects a non-negative integer (got '{v}')");
+                    std::process::exit(1);
+                }));
+                i += 1;
+            }
             "--domain" => {
                 vtk.domain = Some(need_val(args, i, a));
                 i += 1;
             }
             "--all-frames" => vtk.all_frames = true,
+            "--all-domains" => all_domains = true,
+            "--all-scalars" => glb_all_scalars = true,
             "--z0" => {
                 let v = need_val(args, i, a);
                 touchstone.z0 = v.parse::<f64>().unwrap_or_else(|_| {
@@ -523,7 +595,9 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
         force_run,
         no_run,
         csv,
-        vtk,
+        vtk_ext: VtkExtendedOptions { vtk, source_ext, mode_index },
+        all_domains,
+        glb_all_scalars,
         touchstone,
         spice,
         viewer_mode,
@@ -539,7 +613,9 @@ fn run_export_dispatch(
     results: &[crate::run::CaseResult],
     case: Option<usize>,
     csv: &CsvOptions,
-    vtk: &VtkOptions,
+    vtk_ext: &VtkExtendedOptions,
+    all_domains: bool,
+    glb_all_scalars: bool,
     touchstone: &TouchstoneOptions,
     spice: &SpiceOptions,
     viewer_mode: crate::html3d::HtmlViewerMode,
@@ -556,18 +632,45 @@ fn run_export_dispatch(
         ExportFormat::Csv => export::export_csv(out_path, results, case, csv),
         ExportFormat::Vtu => {
             let r = export::select_case(results, case)?;
-            export::export_vtk(out_path, r, vtk)
+            if all_domains {
+                export::export_vtk_all_domains(out_path, r, &vtk_ext.vtk)
+            } else {
+                export::export_vtk_ext(out_path, r, vtk_ext)
+            }
         }
         ExportFormat::VtkHdf => {
-            let r = export::select_case(results, case)?;
-            export::export_vtkhdf(out_path, r, vtk)
+            if all_domains {
+                let r = export::select_case(results, case)?;
+                export::export_vtkhdf_all_domains(out_path, r, &vtk_ext.vtk)
+            } else if case.is_none()
+                && results.len() > 1
+                && vtk_ext.source_ext.is_none()
+                && vtk_ext.mode_index.is_none()
+            {
+                export::export_vtkhdf_cases(out_path, results, &vtk_ext.vtk)
+            } else {
+                let r = export::select_case(results, case)?;
+                export::export_vtkhdf_ext(out_path, r, vtk_ext)
+            }
         }
         ExportFormat::Touchstone => {
             let r = export::select_case(results, case)?;
             export::export_touchstone(out_path, r, touchstone)
         }
         ExportFormat::Spice => export::export_spice(out_path, project, spice),
-        ExportFormat::Glb => export::export_glb(out_path, results, case, &glb()),
+        ExportFormat::Glb => {
+            if vtk_ext.mode_index.is_some() || glb_all_scalars {
+                let g_ext = crate::gltf_export::GlbExtendedOptions {
+                    base: glb(),
+                    mode_index: vtk_ext.mode_index,
+                    attach_all_scalars: glb_all_scalars,
+                    ..Default::default()
+                };
+                export::export_glb_ext(out_path, results, case, &g_ext)
+            } else {
+                export::export_glb(out_path, results, case, &glb())
+            }
+        }
         ExportFormat::Html3d => {
             let include_quantities = match quantities {
                 None => None,
@@ -682,6 +785,211 @@ fn run_mc_study(p: &Project, json_mode: bool) -> MonteCarloResult {
         eprintln!("error: {e}");
         std::process::exit(1);
     })
+}
+
+fn fmt_compact(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    let a = v.abs();
+    if a == 0.0 || (1e-3..1e5).contains(&a) {
+        let s = format!("{v:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".to_string() } else { s.to_string() }
+    } else {
+        format!("{v:.4e}")
+    }
+}
+
+fn show_spectrum_peaks(freq: &[f64], data: &[f64], max_peaks: usize) -> Vec<(f64, f64)> {
+    let n = freq.len().min(data.len());
+    if n == 0 || max_peaks == 0 {
+        return Vec::new();
+    }
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    for i in 0..n {
+        let v = data[i];
+        if !v.is_finite() || !freq[i].is_finite() {
+            continue;
+        }
+        let left_ok = i == 0 || !data[i - 1].is_finite() || v >= data[i - 1];
+        let right_ok = i + 1 == n || !data[i + 1].is_finite() || v >= data[i + 1];
+        if left_ok && right_ok {
+            peaks.push((freq[i], v));
+        }
+    }
+    if peaks.is_empty()
+        && let Some((idx, &v)) = data[..n]
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1))
+    {
+        peaks.push((freq[idx], v));
+    }
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    peaks.truncate(max_peaks);
+    peaks
+}
+
+fn print_show_case(p: &Project, c: &crate::run::CaseResult) {
+    println!(
+        "  {} [{}]: {} channels, {} samples, {} frames, {} modes, {} spectra, {} curves, {} visuals ({:.2} s wall)",
+        c.case_name,
+        c.kind.name(),
+        c.channels.len(),
+        c.sample_count(),
+        c.frame_count(),
+        c.modes.len(),
+        c.spectra.len(),
+        c.curves.len(),
+        c.visuals.len(),
+        c.wall_time,
+    );
+    if let Some(err) = &c.error {
+        println!("    error: {err}");
+    }
+    if !c.metrics.is_empty() {
+        println!("    metrics ({}):", c.metrics.len());
+        for (comp, name, val, unit) in &c.metrics {
+            let u = if unit.is_empty() { String::new() } else { format!(" [{unit}]") };
+            println!("      {comp} | {name}: {}{u}", fmt_compact(*val));
+        }
+    }
+    if !c.modes.is_empty() {
+        let buck = c.kind == StudyKind::Buckling;
+        let mut tot = [0.0f64; 3];
+        if !buck {
+            for m in &c.modes {
+                for k in 0..3 {
+                    if m.eff_mass[k].is_finite() {
+                        tot[k] += m.eff_mass[k];
+                    }
+                }
+            }
+        }
+        let has_eff = !buck && tot.iter().any(|&v| v > 1e-12);
+        println!("    {} ({}):", if buck { "buckling modes" } else { "modes" }, c.modes.len());
+        if buck {
+            for (i, m) in c.modes.iter().enumerate() {
+                println!("      #{:>2}  lambda = {:.6e}", i + 1, m.freq);
+            }
+        } else if has_eff {
+            println!(
+                "      {:>4}  {:>12}  {:>9}  {:>11}  {:>11}  {:>11}  {:>7}  {:>7}  {:>7}",
+                "mode", "freq [Hz]", "damping", "M_eff,x", "M_eff,y", "M_eff,z", "fx [%]", "fy [%]", "fz [%]"
+            );
+            for (i, m) in c.modes.iter().enumerate() {
+                let fx = if tot[0] > 1e-12 { 100.0 * m.eff_mass[0] / tot[0] } else { 0.0 };
+                let fy = if tot[1] > 1e-12 { 100.0 * m.eff_mass[1] / tot[1] } else { 0.0 };
+                let fz = if tot[2] > 1e-12 { 100.0 * m.eff_mass[2] / tot[2] } else { 0.0 };
+                println!(
+                    "      {:>4}  {:>12.4}  {:>9.5}  {:>11.4e}  {:>11.4e}  {:>11.4e}  {:>7.1}  {:>7.1}  {:>7.1}",
+                    i + 1,
+                    m.freq,
+                    m.damping,
+                    m.eff_mass[0],
+                    m.eff_mass[1],
+                    m.eff_mass[2],
+                    fx,
+                    fy,
+                    fz,
+                );
+            }
+            println!(
+                "      {:>4}  {:>12}  {:>9}  {:>11.4e}  {:>11.4e}  {:>11.4e}  {:>7}  {:>7}  {:>7}",
+                "sum", "", "", tot[0], tot[1], tot[2], "100.0", "100.0", "100.0"
+            );
+        } else {
+            for (i, m) in c.modes.iter().enumerate() {
+                println!("      #{:>2}  {:10.4} Hz   zeta = {:.5}", i + 1, m.freq, m.damping);
+            }
+        }
+    }
+    if !c.spectra.is_empty() {
+        println!("    spectra ({}):", c.spectra.len());
+        for sp in &c.spectra {
+            let pks = show_spectrum_peaks(&sp.freq, &sp.data, 3);
+            let f0 = sp.freq.first().copied().unwrap_or(0.0);
+            let f1 = sp.freq.last().copied().unwrap_or(0.0);
+            let pk_str = if pks.is_empty() {
+                "none".to_string()
+            } else {
+                pks.iter().map(|(f, v)| format!("{} Hz: {}", fmt_compact(*f), fmt_compact(*v))).collect::<Vec<_>>().join(", ")
+            };
+            let u = if sp.unit.is_empty() { String::new() } else { format!(" [{}]", sp.unit) };
+            println!(
+                "      {} | {}{u}: {} pts ({}..{} Hz); peaks: {pk_str}",
+                sp.comp,
+                sp.name,
+                sp.freq.len(),
+                fmt_compact(f0),
+                fmt_compact(f1),
+            );
+        }
+    }
+    if !c.curves.is_empty() {
+        println!("    curves ({}):", c.curves.len());
+        for cv in &c.curves {
+            let x_lo = cv.x.iter().copied().filter(|v| v.is_finite()).fold(f64::INFINITY, f64::min);
+            let x_hi = cv.x.iter().copied().filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
+            let y_lo = cv.y.iter().copied().filter(|v| v.is_finite()).fold(f64::INFINITY, f64::min);
+            let y_hi = cv.y.iter().copied().filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
+            let yu = if cv.unit.is_empty() { String::new() } else { format!(" [{}]", cv.unit) };
+            let xu = if cv.x_unit.is_empty() { String::new() } else { format!(" [{}]", cv.x_unit) };
+            if x_lo.is_finite() && y_lo.is_finite() {
+                println!(
+                    "      {} | {}{yu} vs {}{xu}: {} pts, x={}..{}, y={}..{}",
+                    cv.comp,
+                    cv.name,
+                    cv.x_name,
+                    cv.x.len().min(cv.y.len()),
+                    fmt_compact(x_lo),
+                    fmt_compact(x_hi),
+                    fmt_compact(y_lo),
+                    fmt_compact(y_hi),
+                );
+            } else {
+                println!(
+                    "      {} | {}{yu} vs {}{xu}: {} pts",
+                    cv.comp,
+                    cv.name,
+                    cv.x_name,
+                    cv.x.len().min(cv.y.len()),
+                );
+            }
+        }
+    }
+    let computed_audit;
+    let audit = match c.audit.as_ref() {
+        Some(a) => Some(a),
+        None if c.error.is_none() => {
+            computed_audit = crate::audit::audit_case(p, c);
+            Some(&computed_audit)
+        }
+        None => None,
+    };
+    if let Some(a) = audit {
+        let overall = match a.status {
+            crate::audit::AuditStatus::Pass => "meets criteria",
+            crate::audit::AuditStatus::Warn => "warning",
+            crate::audit::AuditStatus::Fail => "exceeds tolerance",
+        };
+        println!("    physics audit [{overall}]: {}", a.summary);
+        for chk in &a.checks {
+            let st = match chk.status {
+                crate::audit::AuditStatus::Pass => "meets criterion",
+                crate::audit::AuditStatus::Warn => "warning",
+                crate::audit::AuditStatus::Fail => "exceeds tolerance",
+            };
+            if let Some(res) = chk.residual {
+                println!("      [{}] {} / {}: {} (residual={res:.3e})", st, chk.category, chk.name, chk.detail);
+            } else {
+                println!("      [{}] {} / {}: {}", st, chk.category, chk.name, chk.detail);
+            }
+        }
+        println!("    note: {}", crate::attest::DISCLAIMER);
+    }
 }
 
 fn print_opt_summary(title: &str, res: &OptimizationResult) {
@@ -1464,6 +1772,11 @@ pub fn main() {
             for l in crate::versions::lines() {
                 println!("{l}");
             }
+            println!(
+                "Build: profile={}, omp-core opt-level={}",
+                crate::run::BUILD_PROFILE,
+                crate::run::CORE_OPT_LEVEL
+            );
             println!("Chrono data: {}", crate::chrono::data_dir());
             if ct {
                 println!("Cantera mechanisms: {}", crate::gas::cantera::data_dir());
@@ -2064,7 +2377,9 @@ pub fn main() {
                 &results,
                 cli.case,
                 &cli.csv,
-                &cli.vtk,
+                &cli.vtk_ext,
+                cli.all_domains,
+                cli.glb_all_scalars,
                 &cli.touchstone,
                 &cli.spice,
                 cli.viewer_mode,
@@ -2075,7 +2390,10 @@ pub fn main() {
                 Ok(sum) => {
                     println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
                     if !sum.extra_files.is_empty() {
-                        println!("  + {} frame file(s)", sum.extra_files.len());
+                        println!("  + {} companion file(s)", sum.extra_files.len());
+                    }
+                    for w in &sum.warnings {
+                        eprintln!("warning: {w}");
                     }
                 }
                 Err(e) => {
@@ -2120,8 +2438,21 @@ pub fn main() {
             println!("== {} ({:?})", p.name, p.study.kind);
             let mut failed = false;
             // cases run at the same time as the application's (same plan and environment variables: OMP_MAX_PARALLEL_CASES limits
-            // it, OMP_CFD_DEVICES picks the compute devices CFD cases are spread over); the first case's log starts with the plan
-            let all = run_cases_collect(&p, &cases, |case, l| {
+            // it, OMP_CFD_DEVICES picks the compute devices CFD cases are spread over); the first case's log starts with the plan.
+            // Without `--save` / `--export` / `--render` (and unless STOP optics or FE stress-tensor fatigue needs 3D frames),
+            // run in `EvalMode::KpiOnly` so unused 3D snapshots are skipped while metrics, channels, and audits stay identical.
+            let needs_visual_output = args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--save" | "--export" | "--render" | "--quantities" | "--fields" | "--initial-field"
+                )
+            });
+            let run_mode = if needs_visual_output || project_needs_full_frames(&p) {
+                crate::run::EvalMode::Full
+            } else {
+                crate::run::EvalMode::KpiOnly
+            };
+            let all = run_cases_collect_with_mode(&p, &cases, run_mode, |case, l| {
                 if cases.len() > 1 {
                     println!("   log [{}]: {l}", p.cases.cases.get(case).map(|c| c.name.as_str()).unwrap_or("?"));
                 } else {
@@ -2280,7 +2611,9 @@ pub fn main() {
                         &all,
                         run_case_opt,
                         &CsvOptions::default(),
-                        &VtkOptions::default(),
+                        &VtkExtendedOptions::default(),
+                        false,
+                        false,
                         &TouchstoneOptions::default(),
                         &spice_opts,
                         crate::html3d::HtmlViewerMode::Interactive,
@@ -2289,7 +2622,12 @@ pub fn main() {
                         crate::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0")))
                             .as_deref(),
                     ) {
-                        Ok(sum) => println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note),
+                        Ok(sum) => {
+                            println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
+                            for w in &sum.warnings {
+                                eprintln!("warning: {w}");
+                            }
+                        }
                         Err(e) => {
                             eprintln!("export failed ({}): {e}", out_path.display());
                             failed = true;
@@ -2505,27 +2843,157 @@ pub fn main() {
                 std::process::exit(2);
             }
         }
-        Some("rom") => match crate::rom::cli::cli(&args[2..]) {
-            Ok(t) => println!("{t}"),
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1);
+        Some("rom") => match args.get(2).map(|s| s.as_str()) {
+            Some("inspect") => {
+                let mut target: Option<String> = None;
+                let mut json_out = false;
+                for a in &args[3..] {
+                    match a.as_str() {
+                        "--json" => json_out = true,
+                        "-h" | "--help" => {
+                            println!("usage: omp-cli rom inspect <model.json|demo_id> [--json]");
+                            return;
+                        }
+                        x if x.starts_with('-') => {
+                            eprintln!("error: unknown option '{x}' for `rom inspect`");
+                            std::process::exit(1);
+                        }
+                        pos if target.is_none() => target = Some(pos.to_string()),
+                        pos => {
+                            eprintln!("error: unexpected argument '{pos}'");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                let Some(target) = target else {
+                    eprintln!("usage: omp-cli rom inspect <model.json|demo_id> [--json]");
+                    std::process::exit(1);
+                };
+                let project = load_or_exit(Some(&target));
+                let candidates = crate::rom::rt_compile::inspect_rt_compile_candidates(&project);
+                if json_out {
+                    let payload = serde_json::json!({
+                        "model": project.name,
+                        "candidate_count": candidates.len(),
+                        "candidates": candidates,
+                        "disclaimer": crate::attest::DISCLAIMER,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                } else {
+                    print!("{}", crate::rom::rt_compile::format_candidates_text(&candidates));
+                }
             }
+            Some("compile") => {
+                let mut target: Option<String> = None;
+                let mut out_path: Option<String> = None;
+                let mut json_out = false;
+                let mut cfg = crate::rom::rt_compile::RtCompileConfig::default();
+                let mut i = 3;
+                while i < args.len() {
+                    let a = args[i].as_str();
+                    match a {
+                        "--out" | "-o" => {
+                            out_path = Some(args.get(i + 1).cloned().unwrap_or_else(|| {
+                                eprintln!("error: {a} requires an output file path");
+                                std::process::exit(1);
+                            }));
+                            i += 1;
+                        }
+                        "--json" => json_out = true,
+                        "--allow-mvem-gas" => cfg.allow_mvem_gas = true,
+                        "--no-motor" => cfg.bake_motor_lut = false,
+                        "--no-thermal" => cfg.bake_thermal_rom = false,
+                        "--no-cfd" => cfg.bake_cfd_surrogate = false,
+                        "--no-passivity" => cfg.verify_passivity = false,
+                        "--id-points" | "--iq-points" | "--theta-points" | "--rom-rank" => {
+                            let raw = args.get(i + 1).cloned().unwrap_or_else(|| {
+                                eprintln!("error: {a} requires an integer value");
+                                std::process::exit(1);
+                            });
+                            let val: usize = raw.parse().unwrap_or_else(|_| {
+                                eprintln!("error: {a} expects a positive integer (got '{raw}')");
+                                std::process::exit(1);
+                            });
+                            match a {
+                                "--id-points" => cfg.id_points = val.max(3),
+                                "--iq-points" => cfg.iq_points = val.max(3),
+                                "--theta-points" => cfg.theta_points = val.max(3),
+                                "--rom-rank" => cfg.rom_rank = val.max(2),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        "--max-rel-error" => {
+                            let raw = args.get(i + 1).cloned().unwrap_or_else(|| {
+                                eprintln!("error: --max-rel-error requires a number");
+                                std::process::exit(1);
+                            });
+                            cfg.max_rel_error = raw.parse::<f64>().unwrap_or_else(|_| {
+                                eprintln!("error: --max-rel-error expects a positive number (got '{raw}')");
+                                std::process::exit(1);
+                            });
+                            i += 1;
+                        }
+                        "-h" | "--help" => {
+                            println!(
+                                "usage: omp-cli rom compile <model.json|demo_id> --out <compiled.json> [--json] [--allow-mvem-gas] [--no-motor] [--no-thermal] [--no-cfd] [--id-points N] [--iq-points N] [--theta-points N] [--rom-rank R] [--max-rel-error E] [--no-passivity]"
+                            );
+                            return;
+                        }
+                        x if x.starts_with('-') => {
+                            eprintln!("error: unknown option '{x}' for `rom compile`");
+                            std::process::exit(1);
+                        }
+                        pos if target.is_none() => target = Some(pos.to_string()),
+                        pos => {
+                            eprintln!("error: unexpected argument '{pos}'");
+                            std::process::exit(1);
+                        }
+                    }
+                    i += 1;
+                }
+                let (Some(target), Some(out_path)) = (target, out_path) else {
+                    eprintln!(
+                        "usage: omp-cli rom compile <model.json|demo_id> --out <compiled.json> [--json] [--allow-mvem-gas] [--no-motor] [--no-thermal] [--no-cfd] [--id-points N] [--iq-points N] [--theta-points N] [--rom-rank R] [--max-rel-error E] [--no-passivity]"
+                    );
+                    std::process::exit(1);
+                };
+                let project = load_or_exit(Some(&target));
+                let compiled = crate::rom::rt_compile::compile_for_realtime(&project, &cfg).unwrap_or_else(|e| {
+                    eprintln!("error: real-time compilation failed: {e}");
+                    std::process::exit(1);
+                });
+                let report = compiled.report(cfg.max_rel_error);
+                crate::run::save_file(Path::new(&out_path), &compiled.project, None).unwrap_or_else(|e| {
+                    eprintln!("error: cannot write '{out_path}': {e}");
+                    std::process::exit(1);
+                });
+                if json_out {
+                    let payload = serde_json::json!({
+                        "model": compiled.project.name,
+                        "output_path": out_path,
+                        "report": report,
+                        "disclaimer": crate::attest::DISCLAIMER,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                } else {
+                    print!("{}", report.format_text());
+                    println!("written: {out_path}");
+                }
+            }
+            _ => match crate::rom::cli::cli(&args[2..]) {
+                Ok(t) => println!("{t}"),
+                Err(e) => {
+                    eprintln!("error: {e}\n       omp-cli rom inspect <model.json|demo_id> [--json]\n       omp-cli rom compile <model.json|demo_id> --out <compiled.json> [--json] [--allow-mvem-gas]");
+                    std::process::exit(1);
+                }
+            },
         },
         Some("show") => match crate::run::load_file_paged(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
             Ok((p, r, opt_res, mc_res)) => {
                 println!("{}: {} components, {} result case(s)", p.name, p.components.len(), r.len());
                 for c in &r {
-                    println!(
-                        "  {}: {} channels, {} samples, {} frames, {} modes, {} spectra, {} visuals",
-                        c.case_name,
-                        c.channels.len(),
-                        c.sample_count(),
-                        c.frame_count(),
-                        c.modes.len(),
-                        c.spectra.len(),
-                        c.visuals.len()
-                    );
+                    print_show_case(&p, c);
                 }
                 if let Some(opt) = &opt_res {
                     print_opt_summary("optimization/DOE", opt);

@@ -1554,12 +1554,26 @@ pub struct QSel {
     cache_len: usize,
     /// near-zero quantities collected during the current frame's `node()` calls, rendered by `zero_section()`
     pending_zero: Vec<(usize, String, bool, Vec<Qty>)>,
+    /// series slot of every checked quantity: assigned when it is checked (lowest free slot), released
+    /// when it is unchecked, so the other traces keep their colors
+    slots: HashMap<(usize, String), usize>,
+    /// text of the filter field of [`QSel::header`]: components and quantities whose names contain it
+    pub filter: String,
+    /// the checked-quantities plots show one plot per quantity instead of one per unit
+    pub each: bool,
+    /// the checked-quantities plots show only the quantities of the selected component
+    pub sel_only: bool,
+    /// filter text of the previous frame: nodes open when the filter changes, and may be closed after
+    filter_seen: String,
+    filter_changed: bool,
 }
 
 impl QSel {
-    /// Forgets everything (new results: component indices change).
+    /// Forgets the checked quantities (new results: component indices change). The filter text and
+    /// the plot choices stay.
     pub fn reset(&mut self) {
-        *self = QSel::default();
+        let (filter, each, sel_only) = (std::mem::take(&mut self.filter), self.each, self.sel_only);
+        *self = QSel { filter, each, sel_only, ..QSel::default() };
     }
 
     /// Call before iterating component `node()`s for a frame. Invalidates cached `near_zero` flags if
@@ -1570,6 +1584,10 @@ impl QSel {
             self.cache_len = n_samples;
         }
         self.pending_zero.clear();
+        self.filter_changed = self.filter != self.filter_seen;
+        if self.filter_changed {
+            self.filter_seen = self.filter.clone();
+        }
     }
 
     pub fn is_on(&self, ci: usize, key: &str) -> bool {
@@ -1579,12 +1597,32 @@ impl QSel {
     pub fn set(&mut self, ci: usize, key: &str, on: bool) {
         let at = self.on.iter().position(|(c, k)| *c == ci && k == key);
         match (on, at) {
-            (true, None) => self.on.push((ci, key.to_string())),
+            (true, None) => self.push(ci, key.to_string()),
             (false, Some(i)) => {
                 self.on.remove(i);
+                self.slots.remove(&(ci, key.to_string()));
             }
             _ => {}
         }
+    }
+
+    fn push(&mut self, ci: usize, key: String) {
+        let mut n = 0;
+        while self.slots.values().any(|s| *s == n) {
+            n += 1;
+        }
+        self.slots.insert((ci, key.clone()), n);
+        self.on.push((ci, key));
+    }
+
+    /// Series slot of a checked quantity (stable while it stays checked); 0 when it is not checked.
+    pub fn slot(&self, ci: usize, key: &str) -> usize {
+        self.slots.get(&(ci, key.to_string())).copied().unwrap_or(0)
+    }
+
+    /// Trace color of a checked quantity: follows the quantity, not its position in the list.
+    pub fn color(&self, ci: usize, key: &str, dark: bool) -> Color32 {
+        pal_for(self.slot(ci, key), dark)
     }
 
     /// Number of checked quantities of component `ci`.
@@ -1602,6 +1640,52 @@ impl QSel {
         self.on.iter().filter(|(c, _)| sel.is_none_or(|s| s == *c)).cloned().collect()
     }
 
+    /// The checked pairs the plots show: all of them, or those of `sel` when [`QSel::sel_only`] is set.
+    pub fn plotted(&self, sel: Option<usize>) -> Vec<(usize, String)> {
+        if self.sel_only { self.items_for(sel) } else { self.on.clone() }
+    }
+
+    /// Header of the component list: title, number of components, Clear and the filter field.
+    /// Draw it once above the nodes.
+    pub fn header(&mut self, ui: &mut egui::Ui, title: &str, n_comps: usize) {
+        ui.horizontal(|ui| {
+            ui.label(super::theme::semibold(title));
+            ui.label(egui::RichText::new(n_comps.to_string()).small().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.on.is_empty()
+                    && ui.small_button("Clear").on_hover_text("Uncheck every plotted quantity").clicked()
+                {
+                    self.clear_all();
+                }
+            });
+        });
+        let id = ui.make_persistent_id("qsel_filter");
+        search_box(ui, id, &mut self.filter, "Filter components and quantities", None);
+        ui.add_space(2.0);
+    }
+
+    /// Controls of the checked-quantities card: one plot per unit or per quantity, and (when a component
+    /// is selected) only its quantities or all checked ones. Put it in the card header.
+    pub fn plot_controls(&mut self, ui: &mut egui::Ui, sel_name: Option<&str>) {
+        if let Some(n) = sel_name {
+            let mut only = self.sel_only;
+            if ui.selectable_label(!only, "All checked").clicked() {
+                only = false;
+            }
+            if ui.selectable_label(only, format!("{n} only")).clicked() {
+                only = true;
+            }
+            self.sel_only = only;
+            ui.separator();
+        }
+        if ui.selectable_label(!self.each, "By unit").on_hover_text("One plot per unit: quantities of the same unit share an axis").clicked() {
+            self.each = false;
+        }
+        if ui.selectable_label(self.each, "Each").on_hover_text("One plot per quantity").clicked() {
+            self.each = true;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.on.is_empty()
     }
@@ -1609,6 +1693,7 @@ impl QSel {
     /// Unchecks every quantity while keeping component default-tracking and caches intact.
     pub fn clear_all(&mut self) {
         self.on.clear();
+        self.slots.clear();
     }
 
     /// Checks the primary quantities (at most two, preferring non-zero ones) of component `ci` the first time it is selected.
@@ -1620,12 +1705,12 @@ impl QSel {
         if self.count(ci) == 0 {
             let mut picked = 0;
             for q in qs.iter().filter(|q| q.primary && !q.near_zero).take(2) {
-                self.on.push((ci, q.key.clone()));
+                self.push(ci, q.key.clone());
                 picked += 1;
             }
             if picked == 0 {
                 for q in qs.iter().filter(|q| q.primary).take(2) {
-                    self.on.push((ci, q.key.clone()));
+                    self.push(ci, q.key.clone());
                 }
             }
         }
@@ -1650,6 +1735,14 @@ impl QSel {
         qty: &dyn Fn() -> Vec<Qty>,
     ) -> bool {
         let qs = self.qty_cache.entry(ci).or_insert_with(qty).clone();
+        let f = self.filter.trim().to_lowercase();
+        let filtering = !f.is_empty();
+        let title_hit = !filtering || title.to_lowercase().contains(&f);
+        let qs: Vec<Qty> =
+            qs.into_iter().filter(|q| title_hit || q.name.to_lowercase().contains(&f)).collect();
+        if filtering && qs.is_empty() {
+            return false;
+        }
         let (zero, nonzero): (Vec<Qty>, Vec<Qty>) = qs.into_iter().partition(|q| q.near_zero);
         let has_zero = !zero.is_empty();
         if has_zero {
@@ -1665,6 +1758,9 @@ impl QSel {
         if self.refocus {
             st.set_open(selected);
         }
+        if filtering && self.filter_changed {
+            st.set_open(true);
+        }
         let mut clicked = false;
         let text = if n > 0 { format!("{title}  ({n})") } else { title.to_string() };
         st.show_header(ui, |ui| {
@@ -1674,6 +1770,7 @@ impl QSel {
                 .clicked();
         })
         .body(|ui| {
+            let dark = ui.visuals().dark_mode;
             for q in &nonzero {
                 let mut on = self.is_on(ci, &q.key);
                 let label = if q.unit.is_empty() || q.unit == "-" {
@@ -1681,9 +1778,16 @@ impl QSel {
                 } else {
                     format!("{} [{}]", q.name, q.unit)
                 };
-                if ui.checkbox(&mut on, label).changed() {
-                    self.set(ci, &q.key, on);
-                }
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut on, label).changed() {
+                        self.set(ci, &q.key, on);
+                    }
+                    if on {
+                        // the color of its trace, so the tree and the plots read together
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, self.color(ci, &q.key, dark));
+                    }
+                });
             }
         });
         if clicked {
@@ -1765,15 +1869,43 @@ pub struct Trace {
 /// [`with_legend`], unit chips on the axes). `x` is (axis name, native unit) of the x axis and `now` the
 /// shown time (cursor line).
 pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &str), now: Option<f64>, h: f32) {
-    let mut units: Vec<&str> = vec![];
+    trace_plots_by(ui, salt, traces, x, now, h, false);
+}
+
+/// [`trace_plots`] with a choice of grouping: one plot per unit (`each == false`, quantities of the same
+/// unit share an axis, so no plot needs a second y scale) or one plot per trace (`each == true`, see
+/// [`QSel::each`]). Up to three plots share a row (fewer when the panel is narrow, two for four
+/// plots); more wrap onto further rows, which scroll when they do not fit in `h`.
+pub fn trace_plots_by(
+    ui: &mut egui::Ui,
+    salt: &str,
+    traces: &[Trace],
+    x: (&str, &str),
+    now: Option<f64>,
+    h: f32,
+    each: bool,
+) {
+    // groups: (key, unit, traces)
+    let mut groups: Vec<(String, &str, Vec<&Trace>)> = vec![];
+    // in `each` mode the key is the label (plus a count for repeated labels), so a plot keeps its
+    // zoom when another quantity is unchecked
+    let mut seen: HashMap<&str, usize> = HashMap::new();
     for t in traces {
-        if !units.contains(&t.unit.as_str()) {
-            units.push(&t.unit);
+        let key = if each {
+            let k = seen.entry(t.label.as_str()).or_insert(0);
+            *k += 1;
+            format!("{}#{}", t.label, k)
+        } else {
+            t.unit.clone()
+        };
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.2.push(t),
+            None => groups.push((key, t.unit.as_str(), vec![t])),
         }
     }
-    if units.is_empty() {
+    if groups.is_empty() {
         ui.label(
-            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+            egui::RichText::new("Check quantities in the list on the left (click a component, tick its quantities).")
                 .weak(),
         );
         return;
@@ -1782,49 +1914,86 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
     let dark = ui.visuals().dark_mode;
     let xs = UnitSel::get(&ctx, x.1);
     let gap = ui.spacing().item_spacing.x;
-    let min_w = if units.len() >= 4 { 200.0 } else { 150.0 };
-    let w = ((ui.available_width() - gap * (units.len() as f32 - 1.0)) / units.len() as f32).max(min_w);
+    let vgap = ui.spacing().item_spacing.y;
+    let n = groups.len();
+    // up to three plots in a row (as many as fit at 220 px); more wrap onto further rows
+    let fit = (((ui.available_width() + gap) / (220.0 + gap)).floor() as usize).clamp(1, 3);
+    let per_row = (if n == 4 { 2 } else { n.min(3) }).min(fit).max(1);
+    let rows = n.div_ceil(per_row);
+    let ph = if rows > 1 { ((h - vgap * (rows as f32 - 1.0)) / rows as f32).max(110.0) } else { h };
+    let w = ((ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32).max(150.0);
     let axis = egui::Id::unique((salt, "trace_axis", &xs.shown));
-    let draw_row = |ui: &mut egui::Ui| {
-        ui.horizontal(|ui| {
-            for unit in &units {
-                let ys = UnitSel::get(&ctx, unit);
-                let resp = with_legend(
-                    ui,
-                    plot((salt, "trace", *unit, &xs.shown, &ys.shown))
-                        .width(w)
-                        .height(h)
-                        .link_axis(axis, [true, false]),
-                )
-                .show(ui, |pu| {
-                    let mut hv = Hover::begin(pu, Some(axis));
-                    for t in traces.iter().filter(|t| t.unit == *unit) {
-                        let col = super::theme::adapt_for_theme(t.color, dark);
-                        hv.line(
-                            pu,
-                            t.label.clone(),
-                            col,
-                            1.8,
-                            LineStyle::Solid,
-                            &ys.shown,
-                            ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))),
-                        );
+    let draw = |ui: &mut egui::Ui| {
+        for row in groups.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for (key, unit, ts) in row {
+                    let ys = UnitSel::get(&ctx, unit);
+                    let resp = with_legend(
+                        ui,
+                        plot((salt, "trace", key.as_str(), &xs.shown, &ys.shown))
+                            .width(w)
+                            .height(ph)
+                            .link_axis(axis, [true, false]),
+                    )
+                    .show(ui, |pu| {
+                        let mut hv = Hover::begin(pu, Some(axis));
+                        for t in ts {
+                            let col = super::theme::adapt_for_theme(t.color, dark);
+                            hv.line(
+                                pu,
+                                t.label.clone(),
+                                col,
+                                1.8,
+                                LineStyle::Solid,
+                                &ys.shown,
+                                ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))),
+                            );
+                        }
+                        hv
+                    });
+                    if let Some(t) = now {
+                        now_line(ui, &resp.transform, xs.v(t), super::theme::cursor_now(dark));
                     }
-                    hv
-                });
-                if let Some(t) = now {
-                    now_line(ui, &resp.transform, xs.v(t), super::theme::cursor_now(dark));
+                    resp.inner.paint(ui, &resp.transform, x.0, &xs.shown);
+                    axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
                 }
-                resp.inner.paint(ui, &resp.transform, x.0, &xs.shown);
-                axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
-            }
-        });
+            });
+        }
     };
-    if units.len() >= 4 {
-        egui::ScrollArea::horizontal().id_salt((salt, "trace_scroll")).show(ui, draw_row);
+    if rows > 1 && ph * rows as f32 + vgap * (rows as f32 - 1.0) > h + 1.0 {
+        egui::ScrollArea::vertical().id_salt((salt, "trace_scroll")).max_height(h).show(ui, draw);
     } else {
-        draw_row(ui);
+        draw(ui);
     }
+}
+
+/// The row "On the geometry, in the 3D scene:" with one chip per field of the shown results that has a
+/// place on the model. A click asks the Results workspace to open the 3D scene with that field (see
+/// [`take_scene3d_request`]). `fields` are (label, key) pairs; keys: `displacement`, `stress`,
+/// `temperature`, `scalar`, `plastic`, `efield`, `magnetic`, `flow`, `nozzle`, `acoustic`, `modes`.
+pub fn in_3d_row(ui: &mut egui::Ui, fields: &[(&str, &str)]) {
+    if fields.is_empty() {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal_wrapped(|ui| {
+        icons::show(ui, ui::CUBE, 14.0, super::theme::accent(dark));
+        ui.label(egui::RichText::new("On the geometry, in the 3D scene:").weak());
+        for (label, key) in fields {
+            if ui
+                .add(egui::Button::new(egui::RichText::new(*label).small()).corner_radius(10.0))
+                .on_hover_text("Open the 3D scene colored by this field")
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_scene3d_request"), key.to_string()));
+            }
+        }
+    });
+}
+
+/// The field key a viewer asked for with [`in_3d_row`] since the last call, if any.
+pub fn take_scene3d_request(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("omp_scene3d_request")))
 }
 
 /// A row of the value table of a single state: one value per column.
@@ -2773,6 +2942,18 @@ pub struct PlaybackState<'a> {
     pub total_s: Option<f64>,
 }
 
+/// Frame scrubber of the playback bars: a 4 px rail in the control outline color (the default rail
+/// color is too close to the panel fill to see), filled up to a round thumb.
+pub fn scrubber(ui: &mut egui::Ui, value: &mut usize, max: usize) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_fill = super::theme::border_strong(dark);
+        ui.spacing_mut().slider_rail_height = 4.0;
+        ui.add(egui::Slider::new(value, 0..=max).show_value(false))
+    })
+    .inner
+}
+
 /// Unified wrapping playback toolbar: Skip Start, Step -1, Play/Pause (with Spacebar shortcut),
 /// Step +1, Loop toggle, Speed selector, frame scrubber and tabular time readout.
 /// Returns `true` when the user changed the frame or toggled playback.
@@ -2851,10 +3032,7 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
 
         if st.n_frames > 1 {
             let mut f_idx = *st.frame;
-            if ui
-                .add(egui::Slider::new(&mut f_idx, 0..=last).show_value(false))
-                .on_hover_text("Scrub animation frame")
-                .changed()
+            if scrubber(ui, &mut f_idx, last).on_hover_text("Scrub animation frame").changed()
             {
                 *st.frame = f_idx;
                 changed = true;
@@ -2869,6 +3047,746 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
         ui.label(egui::RichText::new(readout).monospace());
     });
 
+    changed
+}
+
+/// Status icon+color glyph used in the Project Tree, Study cards, and tables (never color alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusGlyph {
+    Ok,
+    Running,
+    Stale,
+    Warning,
+    Error,
+    Inactive,
+}
+
+/// Paints a small 12 px status glyph (check, spinning/active ring, amber triangle, red cross, or hollow ring).
+pub fn paint_status_glyph(painter: &egui::Painter, center: Pos2, status: StatusGlyph, dark: bool) {
+    use super::theme;
+    let r = Rect::from_center_size(center, Vec2::splat(12.0));
+    match status {
+        StatusGlyph::Ok => icons::paint(painter, r, ui::CHECK, theme::success(dark)),
+        StatusGlyph::Running => {
+            painter.circle_stroke(center, 4.5, Stroke::new(1.5, theme::accent(dark)));
+            painter.circle_filled(center, 1.8, theme::accent(dark));
+        }
+        StatusGlyph::Stale => {
+            painter.circle_stroke(center, 4.2, Stroke::new(1.3, theme::warn(dark)));
+        }
+        StatusGlyph::Warning => icons::paint(painter, r, ui::WARNING, theme::warn(dark)),
+        StatusGlyph::Error => icons::paint(painter, r, ui::ERROR, theme::error(dark)),
+        StatusGlyph::Inactive => {
+            painter.circle_stroke(center, 3.8, Stroke::new(1.1, theme::ink_muted(dark)));
+        }
+    }
+}
+
+/// Computes the unobstructed free rectangle inside a canvas `stage_rect` after accounting for a
+/// floating left Project Tree (`W_TREE + 20`) and/or floating right Inspector (`W_INSPECTOR + 20`).
+pub fn free_canvas_rect(stage_rect: Rect, floating_tree_open: bool, floating_inspector_open: bool) -> Rect {
+    use super::theme;
+    let prefs = theme::prefs();
+    let left_pad = if floating_tree_open && prefs.tree_layout == theme::PanelLayout::Floating {
+        theme::W_TREE + 20.0
+    } else {
+        12.0
+    };
+    let right_pad = if floating_inspector_open && prefs.inspector == theme::InspectorPlacement::Right {
+        theme::W_INSPECTOR + 20.0
+    } else {
+        12.0
+    };
+    let left_extra = if floating_inspector_open && prefs.inspector == theme::InspectorPlacement::ByTree {
+        theme::W_INSPECTOR + 12.0
+    } else {
+        0.0
+    };
+    let min_x = (stage_rect.left() + left_pad + left_extra).min(stage_rect.center().x);
+    let max_x = (stage_rect.right() - right_pad).max(min_x + 80.0);
+    Rect::from_min_max(
+        Pos2::new(min_x, stage_rect.top() + 12.0),
+        Pos2::new(max_x, (stage_rect.bottom() - 12.0).max(stage_rect.top() + 60.0)),
+    )
+}
+
+/// Bordered card container used on Study, Optimize, Home, and Results pages (`panel_fill`, 1 px
+/// border, `theme::r_lg()` radius, 14 px semibold header).
+pub fn card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let pad = (theme::pad() + 2.0).round() as i8;
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
+        .inner_margin(egui::Margin::same(pad))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if !title.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(theme::semibold(title).size(14.0).color(theme::ink_primary(dark)));
+                    if let Some(sub) = subtitle {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(sub).size(11.5).color(theme::ink_muted(dark)));
+                    }
+                });
+                ui.add_space(theme::gap());
+            }
+            add_contents(ui)
+        })
+}
+
+/// Compact inspector/page section title with optional right-aligned count/badge and subtle rule.
+pub fn section_header(ui: &mut egui::Ui, title: &str, badge: Option<&str>) {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(theme::semibold(title).size(12.0).color(theme::ink_primary(dark)));
+        if let Some(b) = badge {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(b).size(11.0).monospace().color(theme::ink_muted(dark)));
+            });
+        }
+    });
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+    ui.add_space(4.0);
+}
+
+/// Centered one-sentence empty state with a primary action button (`true` if clicked).
+pub fn empty_state_cta(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    headline: &str,
+    detail: &str,
+    cta_label: Option<&str>,
+) -> bool {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(28.0);
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+        icons::paint_duotone(ui.painter(), ir, icon, theme::accent(dark));
+        ui.add_space(8.0);
+        ui.label(theme::semibold(headline).size(14.0).color(theme::ink_primary(dark)));
+        if !detail.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(detail).size(12.5).color(theme::ink_muted(dark)));
+        }
+        if let Some(cta) = cta_label {
+            ui.add_space(12.0);
+            let bg = theme::solid_accent_bg(dark);
+            let ink = theme::on_solid(bg);
+            if ui
+                .add(
+                    egui::Button::new(theme::semibold(cta).size(12.5).color(ink))
+                        .fill(bg)
+                        .corner_radius(theme::r_sm())
+                        .min_size(Vec2::new(110.0, theme::ctl_h() + 4.0)),
+                )
+                .clicked()
+            {
+                clicked = true;
+            }
+        }
+    });
+    clicked
+}
+
+/// Options for [`field_row`]: 118 px label, tooltip on hover (no inline info icon), 5 px blue
+/// modified dot, violet expression accent + evaluated value below, and optional hover/focus `⋯` menu.
+pub struct FieldRowOpts<'a> {
+    pub label: &'a str,
+    pub tooltip: Option<&'a str>,
+    pub modified: bool,
+    pub is_expr: bool,
+    pub eval_preview: Option<&'a str>,
+}
+
+/// Renders one aligned inspector/form field row (`118 px` label column, flexible input widget,
+/// optional `⋯` action menu).
+pub fn field_row<R>(
+    ui: &mut egui::Ui,
+    opts: FieldRowOpts<'_>,
+    add_widget: impl FnOnce(&mut egui::Ui) -> R,
+    add_menu: Option<Box<dyn FnOnce(&mut egui::Ui) + '_>>,
+) -> R {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let row_h = theme::ctl_h();
+    let has_menu = add_menu.is_some();
+    let out = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Fixed 118 px label column with optional 5 px blue modified dot.
+            let (lrect, lresp) = ui.allocate_exact_size(Vec2::new(118.0, row_h), egui::Sense::hover());
+            let mut text_x = lrect.left();
+            if opts.modified {
+                ui.painter().circle_filled(Pos2::new(text_x + 3.0, lrect.center().y), 2.5, theme::accent(dark));
+                text_x += 9.0;
+            }
+            let lcol = if opts.is_expr { theme::ctx_expr(dark) } else { theme::ink_secondary(dark) };
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                opts.label.to_string(),
+                FontId::proportional(theme::body_size() - 0.5),
+                lcol,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width((lrect.right() - text_x).max(20.0));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(Pos2::new(text_x, lrect.center().y - g.size().y * 0.5), g, lcol);
+            if let Some(tip) = opts.tooltip {
+                lresp.on_hover_text(tip);
+            }
+
+            let menu_w = if has_menu { 20.0 } else { 0.0 };
+            let widget_w = (ui.available_width() - menu_w - 4.0).max(60.0);
+            let res = ui
+                .scope(|ui| {
+                    ui.set_width(widget_w);
+                    if opts.is_expr {
+                        ui.visuals_mut().extreme_bg_color = theme::ctx_expr_bg(dark);
+                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::ctx_expr(dark).gamma_multiply(0.55));
+                        ui.visuals_mut().widgets.active.bg_stroke = Stroke::new(1.2, theme::ctx_expr(dark));
+                    }
+                    add_widget(ui)
+                })
+                .inner;
+
+            if let Some(menu_fn) = add_menu {
+                let btn = ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("⋯").size(12.0).color(theme::ink_muted(dark)))
+                            .frame_when_inactive(false)
+                            .min_size(Vec2::new(18.0, row_h)),
+                    )
+                    .on_hover_text("Field options: parameter, expression, variable, or reset");
+                egui::Popup::menu(&btn).show(|ui| menu_fn(ui));
+            }
+            res
+        })
+        .inner;
+
+    if let Some(ev) = opts.eval_preview {
+        ui.horizontal(|ui| {
+            ui.add_space(124.0);
+            ui.label(egui::RichText::new(format!("= {ev}")).monospace().size(11.0).color(theme::ctx_expr(dark)));
+        });
+    }
+    out
+}
+
+/// Collapsible Results 3D filter card (`Slices`, `Iso-surface`, `Streamlines`, `Vectors`,
+/// `Particles`, `Section`, `Deformation`, `Render mode`, `Parts tree`).
+/// Returns `true` if the toggle switch changed.
+pub fn filter_card(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    icon: icons::Icon,
+    title: &str,
+    enabled: &mut bool,
+    default_open: bool,
+    add_body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let id = ui.make_persistent_id(id_salt);
+    let open_id = id.with("open");
+    let mut open = ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(default_open);
+    let mut toggled = false;
+
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, if *enabled { theme::sel_line(dark) } else { theme::border_subtle(dark) }))
+        .corner_radius(theme::r_md())
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // Disclosure + icon + title (clicking toggles collapse)
+                let chev = if open { ui::CHEVRON_DOWN } else { ui::CHEVRON_RIGHT };
+                let ic_col = if *enabled { theme::accent(dark) } else { theme::ink_muted(dark) };
+                let hdr_resp = ui
+                    .horizontal(|ui| {
+                        icons::show(ui, chev, 11.0, theme::ink_muted(dark));
+                        icons::show(ui, icon, 14.0, ic_col);
+                        ui.label(
+                            theme::semibold(title)
+                                .size(12.5)
+                                .color(if *enabled { theme::ink_primary(dark) } else { theme::ink_secondary(dark) }),
+                        );
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if hdr_resp.clicked() {
+                    open = !open;
+                    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+                }
+
+                // Right-aligned pill switch
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(28.0, 15.0), egui::Sense::click());
+                    let bg = if *enabled { theme::solid_accent_bg(dark) } else { theme::well_fill(dark) };
+                    ui.painter().rect(
+                        sw_rect,
+                        7.5,
+                        bg,
+                        Stroke::new(1.0, if *enabled { bg } else { theme::border_default(dark) }),
+                        StrokeKind::Inside,
+                    );
+                    let knob_x = if *enabled { sw_rect.right() - 7.5 } else { sw_rect.left() + 7.5 };
+                    let knob_c = if *enabled { theme::on_solid(bg) } else { theme::ink_muted(dark) };
+                    ui.painter().circle_filled(Pos2::new(knob_x, sw_rect.center().y), 5.0, knob_c);
+                    if sw_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        *enabled = !*enabled;
+                        toggled = true;
+                        if *enabled {
+                            open = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+                        }
+                    }
+                });
+            });
+
+            if open {
+                ui.add_space(5.0);
+                let r = ui.available_rect_before_wrap();
+                ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+                ui.add_space(5.0);
+                add_body(ui);
+            }
+        });
+    toggled
+}
+
+/// Clean chart card container used across Results Plots, Optimization, and Domain Viewers.
+pub fn chart_card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    unit: Option<&str>,
+    add_header_right: impl FnOnce(&mut egui::Ui),
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    chart_card_with(ui, title, unit, &mut (), |ui, _| add_header_right(ui), |ui, _| add_body(ui))
+}
+
+/// [`chart_card`] whose header controls and body both edit `state` (they run one after the other,
+/// so both may borrow it mutably).
+pub fn chart_card_with<S: ?Sized, R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    unit: Option<&str>,
+    state: &mut S,
+    add_header_right: impl FnOnce(&mut egui::Ui, &mut S),
+    add_body: impl FnOnce(&mut egui::Ui, &mut S) -> R,
+) -> egui::InnerResponse<R> {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_md())
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                card_header(
+                    ui,
+                    title,
+                    |ui| {
+                        ui.label(theme::semibold(title).size(12.5).color(theme::ink_primary(dark)));
+                        if let Some(u) = unit.filter(|u| !u.is_empty()) {
+                            ui.label(egui::RichText::new(u).monospace().size(11.0).color(theme::ink_muted(dark)));
+                        }
+                    },
+                    state,
+                    add_header_right,
+                );
+                ui.add_space(4.0);
+                add_body(ui, state)
+            })
+            .inner
+        })
+}
+
+/// Header row of a card: the title on the left and the controls right-aligned beside it. When the
+/// controls would not fit beside the title (their width is the one measured on the previous
+/// frame), they go on a row of their own under the title, so they never paint over it.
+fn card_header<S: ?Sized>(
+    ui: &mut egui::Ui,
+    title: &str,
+    add_title: impl FnOnce(&mut egui::Ui),
+    state: &mut S,
+    add_right: impl FnOnce(&mut egui::Ui, &mut S),
+) {
+    let id = ui.make_persistent_id(("card_header_w", title));
+    let prev_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let avail = ui.available_width();
+    let mut right = Some(add_right);
+    ui.horizontal(|ui| {
+        add_title(ui);
+        let title_w = ui.min_rect().width();
+        if title_w + 16.0 + prev_w <= avail
+            && let Some(f) = right.take()
+        {
+            let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| f(ui, state)).response.rect;
+            let w = w.width();
+            if (w - prev_w).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(id, w));
+                ui.ctx().request_discard("card header width");
+            }
+        }
+    });
+    if let Some(f) = right.take() {
+        let w = ui.horizontal_wrapped(|ui| f(ui, state)).response.rect.width();
+        if (w - prev_w).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(id, w));
+        }
+    }
+}
+
+/// Clean table header row (`panel_alt_fill` background, 1 px bottom rule, no zebra stripes).
+pub fn clean_table_header(ui: &mut egui::Ui, cols: &[(&str, f32, bool)]) {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let h = theme::row_h();
+    let total_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), egui::Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius { nw: theme::r_sm(), ne: theme::r_sm(), sw: 0, se: 0 }, theme::panel_alt_fill(dark));
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::border_default(dark)));
+    let mut x = rect.left() + 8.0;
+    for &(label, w, right_align) in cols {
+        let g = ui.painter().layout_no_wrap(label.into(), theme::font_medium(11.5), theme::ink_secondary(dark));
+        let tx = if right_align { (x + w - g.size().x - 6.0).max(x) } else { x };
+        ui.painter().galley(Pos2::new(tx, rect.center().y - g.size().y * 0.5), g, theme::ink_secondary(dark));
+        x += w;
+    }
+}
+
+/// Paints a studio vertical backdrop gradient (`vp_bg` -> `vp_bg_bottom`) or flat backdrop according
+/// to `theme::prefs().vp_backdrop`.
+pub fn paint_viewport_backdrop(painter: &egui::Painter, rect: Rect, dark: bool) {
+    use super::theme;
+    let top = theme::vp_bg(dark);
+    if theme::prefs().vp_backdrop == theme::VpBackdrop::Flat {
+        painter.rect_filled(rect, 0.0, top);
+        return;
+    }
+    let bot = theme::vp_bg_bottom(dark);
+    let mut mesh = egui::Mesh::default();
+    let tl = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bot);
+    mesh.colored_vertex(rect.left_bottom(), bot);
+    mesh.add_triangle(tl, tl + 1, tl + 2);
+    mesh.add_triangle(tl, tl + 2, tl + 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Interactive floating colorbar legend for 3D and 2D field viewports.
+/// Places a compact horizontal bar at bottom-center (default) or vertical bar on the right edge
+/// according to `theme::prefs().legend_pos`.
+pub fn paint_floating_legend(
+    ui: &mut egui::Ui,
+    viewport_rect: Rect,
+    title: &str,
+    unit: &str,
+    lo: f64,
+    hi: f64,
+    cmap: omp::colormap::Colormap,
+) {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let pos = theme::prefs().legend_pos;
+    let bg = theme::panel_fill(dark).gamma_multiply(0.92);
+    let border = theme::border_default(dark);
+    let ink = theme::ink_primary(dark);
+    let muted = theme::ink_muted(dark);
+    let lo_s = fmt2(lo);
+    let hi_s = fmt2(hi);
+    let hdr = if unit.is_empty() { title.to_string() } else { format!("{title} [{unit}]") };
+
+    match pos {
+        theme::LegendPos::Bottom => {
+            let w = 264.0_f32.min((viewport_rect.width() - 32.0).max(150.0));
+            let h = 44.0;
+            let rect = Rect::from_center_size(
+                Pos2::new(viewport_rect.center().x, viewport_rect.bottom() - h * 0.5 - 12.0),
+                Vec2::new(w, h),
+            );
+            let p = ui.painter();
+            p.rect(rect, theme::r_md() as f32, bg, Stroke::new(1.0, border), StrokeKind::Inside);
+            let g_hdr = p.layout_no_wrap(hdr, theme::font_medium(11.0), ink);
+            p.galley(Pos2::new(rect.left() + 8.0, rect.top() + 5.0), g_hdr, ink);
+
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.left() + 8.0, rect.top() + 21.0),
+                Pos2::new(rect.right() - 8.0, rect.top() + 29.0),
+            );
+            let steps = 24usize;
+            for i in 0..steps {
+                let t0 = i as f32 / steps as f32;
+                let t1 = (i + 1) as f32 / steps as f32;
+                let [r, g, b] = omp::colormap::eval_rgb(cmap, ((t0 + t1) * 0.5) as f64);
+                let sr = Rect::from_min_max(
+                    Pos2::new(egui::lerp(bar.left()..=bar.right(), t0), bar.top()),
+                    Pos2::new(egui::lerp(bar.left()..=bar.right(), t1) + 0.5, bar.bottom()),
+                );
+                p.rect_filled(sr, 0.0, Color32::from_rgb(r, g, b));
+            }
+            p.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
+
+            let g_lo = p.layout_no_wrap(lo_s, FontId::monospace(10.5), muted);
+            let g_hi = p.layout_no_wrap(hi_s, FontId::monospace(10.5), muted);
+            p.galley(Pos2::new(bar.left(), bar.bottom() + 2.0), g_lo, muted);
+            p.galley(Pos2::new(bar.right() - g_hi.size().x, bar.bottom() + 2.0), g_hi, muted);
+        }
+        theme::LegendPos::Right => {
+            let w = 72.0;
+            let h = 186.0_f32.min((viewport_rect.height() - 40.0).max(100.0));
+            let rect = Rect::from_min_size(
+                Pos2::new(viewport_rect.right() - w - 12.0, viewport_rect.center().y - h * 0.5),
+                Vec2::new(w, h),
+            );
+            let p = ui.painter();
+            p.rect(rect, theme::r_md() as f32, bg, Stroke::new(1.0, border), StrokeKind::Inside);
+            let g_hi = p.layout_no_wrap(hi_s, FontId::monospace(10.5), ink);
+            let g_lo = p.layout_no_wrap(lo_s, FontId::monospace(10.5), ink);
+            p.galley(Pos2::new(rect.left() + 8.0, rect.top() + 6.0), g_hi, ink);
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.left() + 10.0, rect.top() + 22.0),
+                Pos2::new(rect.left() + 22.0, rect.bottom() - 22.0),
+            );
+            let steps = 24usize;
+            for i in 0..steps {
+                let t0 = i as f32 / steps as f32;
+                let t1 = (i + 1) as f32 / steps as f32;
+                let [r, g, b] = omp::colormap::eval_rgb(cmap, (1.0 - (t0 + t1) * 0.5) as f64);
+                let sr = Rect::from_min_max(
+                    Pos2::new(bar.left(), egui::lerp(bar.top()..=bar.bottom(), t0)),
+                    Pos2::new(bar.right(), egui::lerp(bar.top()..=bar.bottom(), t1) + 0.5),
+                );
+                p.rect_filled(sr, 0.0, Color32::from_rgb(r, g, b));
+            }
+            p.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
+            p.galley(Pos2::new(rect.left() + 8.0, rect.bottom() - 18.0), g_lo, ink);
+        }
+    }
+}
+
+/// One KPI tile rendered by [`kpi_strip`].
+pub struct KpiItem<'a> {
+    pub label: &'a str,
+    pub value: String,
+    pub unit: &'a str,
+    pub note: Option<(&'a str, Option<Color32>)>,
+}
+
+impl<'a> KpiItem<'a> {
+    pub fn new(label: &'a str, value: impl Into<String>, unit: &'a str) -> Self {
+        Self { label, value: value.into(), unit, note: None }
+    }
+
+    pub fn with_note(mut self, note: &'a str, color: Option<Color32>) -> Self {
+        self.note = Some((note, color));
+        self
+    }
+}
+
+/// Renders an equal-width horizontal row of KPI metric tiles (`panel_fill`, 1 px border, `r_md()`,
+/// muted uppercase/sentence label, bold tabular value + unit, optional status/limit caption).
+pub fn kpi_strip(ui: &mut egui::Ui, items: &[KpiItem<'_>]) {
+    use super::theme;
+    if items.is_empty() {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let gap = 8.0;
+    let avail = ui.available_width();
+    let cols = items.len().min(((avail / 132.0).floor() as usize).max(1));
+    let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(110.0);
+
+    for row in items.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in row {
+                egui::Frame::new()
+                    .fill(theme::panel_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                    .corner_radius(theme::r_md())
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width((tile_w - 20.0).max(80.0));
+                        ui.set_max_width((tile_w - 20.0).max(80.0));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                egui::RichText::new(item.label)
+                                    .size(11.0)
+                                    .color(theme::ink_muted(dark)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(&item.value)
+                                        .font(theme::font_semibold(17.5))
+                                        .color(theme::ink_primary(dark)),
+                                );
+                                if !item.unit.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(item.unit)
+                                            .size(11.5)
+                                            .color(theme::ink_muted(dark)),
+                                    );
+                                }
+                            });
+                            if let Some((note, col)) = item.note {
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(10.5)
+                                        .color(col.unwrap_or_else(|| theme::ink_muted(dark))),
+                                );
+                            }
+                        });
+                    });
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+/// Bordered visualization card with a subtle `panel_alt_fill` header bar (title, optional muted
+/// subtitle, right-aligned header controls) and a crisp bordered body for schematics, 2D maps,
+/// waveforms, or 3D canvases.
+pub fn viz_card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    add_header_right: impl FnOnce(&mut egui::Ui),
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    viz_card_with(ui, title, subtitle, &mut (), |ui, _| add_header_right(ui), |ui, _| add_body(ui))
+}
+
+/// [`viz_card`] whose header controls and body both edit `state` (they run one after the other,
+/// so both may borrow it mutably).
+pub fn viz_card_with<S: ?Sized, R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    state: &mut S,
+    add_header_right: impl FnOnce(&mut egui::Ui, &mut S),
+    add_body: impl FnOnce(&mut egui::Ui, &mut S) -> R,
+) -> egui::InnerResponse<R> {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_md())
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                egui::Frame::new()
+                    .fill(theme::panel_alt_fill(dark))
+                    .corner_radius(CornerRadius { nw: theme::r_md(), ne: theme::r_md(), sw: 0, se: 0 })
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        card_header(
+                            ui,
+                            title,
+                            |ui| {
+                                ui.label(theme::semibold(title).size(12.5).color(theme::ink_primary(dark)));
+                                if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+                                    ui.label(egui::RichText::new(sub).size(11.0).color(theme::ink_muted(dark)));
+                                }
+                            },
+                            state,
+                            add_header_right,
+                        );
+                    });
+                let sep = ui.available_rect_before_wrap();
+                ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+                egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| add_body(ui, state)).inner
+            })
+            .inner
+        })
+}
+
+/// Compact inline trend sparkline (e.g. for Summary table rows).
+pub fn sparkline(ui: &mut egui::Ui, values: &[f64], width: f32, height: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if values.len() < 2 {
+        return;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in values {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return;
+    }
+    let span = (hi - lo).abs();
+    let max_pts = 48usize;
+    let stride = (values.len() / max_pts).max(1);
+    let mut pts: Vec<Pos2> = Vec::with_capacity(max_pts + 2);
+    let inner = rect.shrink2(Vec2::new(2.0, 2.0));
+    let n_last = (values.len() - 1).max(1) as f32;
+    let mut i = 0usize;
+    while i < values.len() {
+        let v = values[i];
+        if v.is_finite() {
+            let x = inner.left() + (i as f32 / n_last) * inner.width();
+            let norm = if span > 1e-18 { ((v - lo) / span) as f32 } else { 0.5 };
+            let y = inner.bottom() - norm * inner.height();
+            pts.push(Pos2::new(x, y));
+        }
+        if i + stride >= values.len() && i + 1 < values.len() {
+            i = values.len() - 1;
+        } else {
+            i += stride;
+        }
+    }
+    if pts.len() >= 2 {
+        ui.painter().add(Shape::line(pts, Stroke::new(1.5, color)));
+    }
+}
+
+/// Shared 42 px bottom transport bar (`theme::H_TRANSPORT`) wrapping [`playback_bar`] cleanly at
+/// the bottom of any dedicated time-varying result viewer.
+///
+/// Call this **before** the viewer's main body / `ScrollArea` (matching `egui::Panel::bottom`
+/// ordering) so the bar stays pinned cleanly along the bottom edge of the viewer.
+pub fn bottom_transport_bar(ui: &mut egui::Ui, id_salt: &str, st: &mut PlaybackState<'_>) -> bool {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+    egui::Panel::bottom(egui::Id::unique(("vk_transport", id_salt)))
+        .exact_size(theme::H_TRANSPORT)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(theme::panel_fill(dark)))
+        .show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, theme::border_default(dark)));
+            ui.horizontal_centered(|ui| {
+                ui.add_space(8.0);
+                changed = playback_bar(ui, st);
+            });
+        });
     changed
 }
 

@@ -27,7 +27,7 @@ pub use omp::render::scene::{
     PickSubId, anchor_point, bbox, colormap,
 };
 use omp::render::scene::{
-    RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris, apply_cmap,
+    RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris,
     bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub,
 };
 use omp::run::Snapshot;
@@ -184,8 +184,14 @@ pub struct View3D {
     pub follow: bool,
     /// component the camera follows (None: the whole model); used while `follow` is on
     pub track: Option<u32>,
-    /// color map of field coloring (None: the default blue–red map)
+    /// color map of field coloring (`wbm` subset for render scene compatibility)
     pub cmap: Option<wbm::render::Colormap>,
+    /// full 7-colormap selection (Default, Diverging, Viridis, Turbo, Phase, Coolwarm, Plasma)
+    pub colormap: omp::colormap::Colormap,
+    /// true once the user manually picked a colormap (suppresses auto Viridis/Coolwarm switching)
+    pub colormap_manual: bool,
+    /// last `cmap` value written by [`Self::set_colormap`] so external writes to `self.cmap` are respected
+    pub(super) last_wbm_cmap: Option<wbm::render::Colormap>,
     /// image of the software renderer
     pub tex: Option<egui::TextureHandle>,
     /// draw floors and vehicle terrains
@@ -249,6 +255,8 @@ pub struct View3D {
     pub(super) legend_collapsed: HashMap<String, bool>,
     /// screen rects of rendered legend cards / collapsed side tabs on the last frame (for input exclusion)
     pub(super) legend_rects: Vec<Rect>,
+    /// screen rect of the bottom-right render status readout on the last frame (overlays keep clear of it)
+    pub(super) perf_rect: Option<Rect>,
     /// persistent GPU-retained static rigid-body mesh & incremental soil tile cache
     pub(super) retained: RetainedState,
     /// cached content hashes of immutable `TriSurf` buffers (avoids re-hashing megabytes per frame in `frame_key`)
@@ -310,7 +318,10 @@ impl Default for View3D {
             fitted: false,
             follow: false,
             track: None,
-            cmap: None,
+            cmap: Some(wbm::render::Colormap::Viridis),
+            colormap: omp::colormap::Colormap::Viridis,
+            colormap_manual: false,
+            last_wbm_cmap: Some(wbm::render::Colormap::Viridis),
             tex: None,
             show_ground: true,
             show_axes: false,
@@ -342,6 +353,7 @@ impl Default for View3D {
             label_cache: None,
             legend_collapsed: HashMap::new(),
             legend_rects: Vec::new(),
+            perf_rect: None,
             retained: RetainedState::default(),
             surf_hashes: HashMap::new(),
             soil_hashes: HashMap::new(),
@@ -769,6 +781,43 @@ impl KeyHasher {
 }
 
 impl View3D {
+    /// Evaluates any of the 7 built-in scientific colormaps at normalized `t in [0, 1]`.
+    pub fn eval_colormap(c: omp::colormap::Colormap, t: f32) -> Color32 {
+        let [r, g, b] = omp::colormap::eval_rgb(c, t as f64);
+        Color32::from_rgb(r, g, b)
+    }
+
+    /// Maps a 7-variant [`omp::colormap::Colormap`] to the closest [`wbm::render::Colormap`] for
+    /// downstream renderers that accept `Option<wbm::render::Colormap>`.
+    pub fn map_to_wbm(c: omp::colormap::Colormap) -> Option<wbm::render::Colormap> {
+        match c {
+            omp::colormap::Colormap::Default => None,
+            omp::colormap::Colormap::Diverging | omp::colormap::Colormap::Coolwarm => {
+                Some(wbm::render::Colormap::Diverging)
+            }
+            omp::colormap::Colormap::Viridis | omp::colormap::Colormap::Plasma => Some(wbm::render::Colormap::Viridis),
+            omp::colormap::Colormap::Turbo => Some(wbm::render::Colormap::Turbo),
+            omp::colormap::Colormap::Phase => Some(wbm::render::Colormap::Phase),
+        }
+    }
+
+    /// Sets the active colormap across all 7 built-in scientific colormaps and synchronizes `self.cmap`.
+    pub fn set_colormap(&mut self, c: omp::colormap::Colormap) {
+        self.colormap = c;
+        let w = Self::map_to_wbm(c);
+        self.cmap = w;
+        self.last_wbm_cmap = w;
+    }
+
+    /// Effective 7-variant colormap (honors external callers that write directly to `self.cmap`).
+    pub fn effective_colormap(&self) -> omp::colormap::Colormap {
+        if self.cmap != self.last_wbm_cmap {
+            omp::colormap::Colormap::from(self.cmap)
+        } else {
+            self.colormap
+        }
+    }
+
     /// Populates per-component material appearances from `project.components` and
     /// `project.materials` (falling back to built-in material presets).
     ///
@@ -807,7 +856,7 @@ impl View3D {
     /// Screen rectangle occupied by the top-left render preset + View/Persp controls bar, or `None` when hidden.
     pub fn live_ui_rect(&self, rect: Rect) -> Option<Rect> {
         let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
-        let show_nav_vp = self.ext_nav || (rect.width() > 260.0 && rect.height() > 180.0);
+        let show_nav_vp = self.ext_nav;
         if !show_render && !show_nav_vp {
             return None;
         }
@@ -919,7 +968,8 @@ impl View3D {
                 parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into())
             }
         };
-        egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(130.0).show_ui(ui, |ui| {
+        let combo_w = ui.available_width().clamp(72.0, 130.0);
+        egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(combo_w).show_ui(ui, |ui| {
             if ui.selectable_label(!self.follow, "fixed").on_hover_text("The camera stays where it is").clicked() {
                 self.follow = false;
             }
@@ -1063,7 +1113,8 @@ impl View3D {
         so.bounds = full_bounds;
         let mut rs = RenderScene::extract(&pass_visuals, snap, &so, cam, true, &self.scene_cache);
 
-        let cm = |t: f32| apply_cmap(self.cmap, t);
+        let eff_cm = self.effective_colormap();
+        let cm = |t: f32| Self::eval_colormap(eff_cm, t);
         let tc = if dark { Color32::WHITE } else { Color32::BLACK };
         let highlight: HashSet<u32> = o.highlight.iter().copied().collect();
         let fixed: HashMap<u32, Color32> = o.comp_colors.iter().copied().collect();
@@ -2105,7 +2156,8 @@ impl View3D {
                 | (self.show_glyphs as u64) << 5
                 | (self.ortho as u64) << 6,
         );
-        k.str(self.cmap.map(|c| c.name()).unwrap_or(""));
+        k.str(self.effective_colormap().name());
+        k.u64(theme::prefs().vp_backdrop as u64);
         k.u64(visuals.len() as u64);
         for v in visuals {
             k.visual(v, &mut self.surf_hashes);
@@ -2368,8 +2420,13 @@ impl View3D {
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
         robotics_viz::set_viewport_dark(dark);
-        let bg = theme::vp_bg(dark);
-        painter.rect_filled(rect, 0.0, bg);
+        super::viewkit::paint_viewport_backdrop(&painter, rect, dark);
+        let bg_top = theme::vp_bg(dark);
+        let bg_bot = if theme::prefs().vp_backdrop == theme::VpBackdrop::Flat {
+            bg_top
+        } else {
+            theme::vp_bg_bottom(dark)
+        };
 
         let nav_bounds = self.bbox_opts_valid_fast(visuals, snap, o);
         let (min_dist, max_dist) = geom_nav::limits(nav_bounds);
@@ -2544,7 +2601,8 @@ impl View3D {
                         wpx as u32,
                         hpx as u32,
                         px_scale,
-                        bg,
+                        bg_top,
+                        bg_bot,
                     ) {
                         Ok(id) => (sc_ret, legend, Some((id, true))),
                         Err(e) => {
@@ -2561,7 +2619,7 @@ impl View3D {
                     if use_gpu {
                         let liquid_tris = project_liquids(&o.liquids, &cam);
                         let gv = self.gpu.get_or_insert_with(GpuView::default);
-                        match gv.render(&sc_cpu, None, &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
+                        match gv.render(&sc_cpu, None, &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg_top, bg_bot) {
                             Ok(id) => shown = Some((id, true)),
                             Err(e) => {
                                 eprintln!("3D view: GPU rendering failed, switching to the software renderer: {e}");
@@ -2579,7 +2637,7 @@ impl View3D {
                             append_liquid_cpu_tris(&mut sc, &o.liquids, &cam);
                         }
                         // z-buffered software rasterization, shown as a texture
-                        let (img, pick) = zbuffer_image(&sc, rect.min, wpx, hpx, px_scale, bg, true);
+                        let (img, pick) = zbuffer_image(&sc, rect.min, wpx, hpx, px_scale, bg_top, bg_bot, true);
                         self.cpu_pick = pick;
                         let id = match &mut self.tex {
                             Some(t) => {
@@ -2833,17 +2891,23 @@ impl View3D {
             results_bar_rect = Some(bar_r);
         }
 
-        // Top-left bar: Render preset/settings controls with View & Persp immediately to their right
+        // Top-left bar: Render preset/settings controls (for CAD / external-nav views or when `live_ui` is on)
         let right_nav_bottom = results_bar_rect
             .map(|r| r.bottom())
             .or_else(|| results_gizmo_rect.map(|r| r.bottom()))
             .or_else(|| self.ext_nav.then(|| geom_nav::gizmo_overlay_rect(rect, None).bottom()));
         self.live_ui_rect = None;
-        let mut perf_rect: Option<Rect> = None;
+        self.legend_rects.clear();
+        let gizmo_rect =
+            results_gizmo_rect.or_else(|| self.ext_nav.then(|| geom_nav::gizmo_overlay_rect(rect, None)));
+        let show_follow_pill = gizmo_rect.is_some() && !visuals.is_empty() && rect.width() > 340.0;
         let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
-        let show_vp = show_results_nav || self.ext_nav;
-        if show_render || show_vp {
-            let max_w = (rect.right() - rect.left() - 132.0).max(160.0);
+        let show_vp_top = self.ext_nav;
+        if show_render || show_vp_top {
+            let right_guard = gizmo_rect
+                .map(|g| g.left() - if show_follow_pill { 176.0 } else { 8.0 })
+                .unwrap_or(rect.right() - 8.0);
+            let max_w = (right_guard - (rect.left() + 8.0)).max(150.0);
             let bar = Rect::from_min_max(
                 Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
                 Pos2::new((rect.left() + 8.0 + max_w).min(rect.right() - 8.0), rect.top() + 48.0),
@@ -2856,7 +2920,7 @@ impl View3D {
                     egui::Frame::NONE
                         .fill(scrim)
                         .stroke(scrim_stroke)
-                        .corner_radius(theme::R_MD)
+                        .corner_radius(theme::r_md())
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -2866,10 +2930,10 @@ impl View3D {
                                         PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
                                     changed |= render_panel::overlay(ui, &mut self.live, info, &salt);
                                 }
-                                if show_render && show_vp {
+                                if show_render && show_vp_top {
                                     ui.separator();
                                 }
-                                if show_vp {
+                                if show_vp_top {
                                     changed |= geom_nav::draw_view_persp(ui, self);
                                 }
                             });
@@ -2880,24 +2944,64 @@ impl View3D {
             if changed {
                 ui.ctx().request_repaint();
             }
+        }
 
-            // Bottom-right rendering performance readout in fixed monospace columns (zero horizontal jitter)
-            if show_render {
-                let info_status = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-                if let Some((status_txt, status_col)) = render_panel::status_text(&self.live, info_status, dark) {
-                    let max_perf_w = (rect.width() - 24.0).max(120.0);
-                    let g = painter.layout(status_txt, FontId::monospace(theme::FONT_MIN), status_col, max_perf_w);
-                    let pad = Vec2::new(7.0, 3.0);
-                    let sz = g.size() + pad * 2.0;
-                    let pill =
-                        Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
-                    painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
-                    painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
-                    painter.galley(pill.min + pad, g, status_col);
-                    perf_rect = Some(pill);
+        // Top-right camera tracking/following pill immediately to the left of the orbit compass
+        if let Some(gz) = gizmo_rect
+            && !visuals.is_empty()
+            && rect.width() > 340.0
+        {
+            let pill_right = gz.left() - 8.0;
+            let min_left = self.live_ui_rect.map_or(rect.left() + 8.0, |r| r.right() + 8.0);
+            let avail_w = pill_right - min_left;
+            if avail_w >= 88.0 {
+                let area = Rect::from_min_max(
+                    Pos2::new((pill_right - 196.0).max(min_left), gz.top() + 4.0),
+                    Pos2::new(pill_right, gz.top() + 40.0),
+                );
+                let follow_salt = format!("v3d_follow_{:p}", self as *const Self);
+                let prev_follow = (self.follow, self.track);
+                let resp = ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(area).layout(egui::Layout::right_to_left(egui::Align::Min)),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(theme::panel_fill(dark).gamma_multiply(0.92))
+                            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                            .corner_radius(theme::r_md())
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.follow_menu(ui, &follow_salt, visuals);
+                                });
+                            })
+                    },
+                );
+                self.legend_rects.push(resp.inner.response.rect);
+                if (self.follow, self.track) != prev_follow {
+                    self.last_motion = now;
+                    ui.ctx().request_repaint();
                 }
             }
         }
+
+        // Bottom-right rendering performance readout
+        let mut perf_rect: Option<Rect> = None;
+        if view3d_gpu::available() && rect.width() > 220.0 {
+            let info_status = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+            if let Some((status_txt, status_col)) = render_panel::status_text(&self.live, info_status, dark) {
+                let max_perf_w = (rect.width() - 24.0).max(120.0);
+                let g = painter.layout(status_txt, FontId::monospace(theme::FONT_MIN), status_col, max_perf_w);
+                let pad = Vec2::new(7.0, 3.0);
+                let sz = g.size() + pad * 2.0;
+                let bot_y = rect.bottom() - 10.0;
+                let pill = Rect::from_min_size(Pos2::new(rect.right() - 10.0 - sz.x, bot_y - sz.y), sz);
+                painter.rect_filled(pill, CornerRadius::same(theme::r_sm()), scrim);
+                painter.rect_stroke(pill, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
+                painter.galley(pill.min + pad, g, status_col);
+                perf_rect = Some(pill);
+            }
+        }
+        self.perf_rect = perf_rect;
 
         // Top-left overlay readout (multi-line safe, plated with themed scrim, positioned below render controls if shown)
         let mut left_y = self.live_ui_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 6.0);
@@ -2967,19 +3071,10 @@ impl View3D {
             painter.galley(r.min + pad, galley, *col);
         }
 
-        // Colorbar legends: stacked vertically along the right edge below render settings & gizmo,
-        // minimizable to compact side tabs and auto-collapsed to fit the available viewport height.
-        self.legend_rects.clear();
-        let cmap = self.cmap;
-        let cm = move |t: f32| -> Color32 {
-            match cmap {
-                Some(c) => {
-                    let x = c.eval(t as f64);
-                    Color32::from_rgb(x[0], x[1], x[2])
-                }
-                None => colormap(t),
-            }
-        };
+        // Colorbar legends: respect `theme::prefs().legend_pos` (Bottom horizontal centered bar vs Right vertical bar)
+        // with interactive colormap & placement editing on click, never overlapping view tools or orientation gizmo.
+        let eff_cmap = self.effective_colormap();
+        let cm = move |t: f32| -> Color32 { Self::eval_colormap(eff_cmap, t) };
         let mut all_legends: Vec<(String, f32, f32)> = Vec::new();
         if let Some((lab, lo, hi)) = &o.legend {
             all_legends.push((lab.clone(), *lo, *hi));
@@ -2994,191 +3089,407 @@ impl View3D {
         for (lab, lo, hi) in &o.legends {
             all_legends.push((lab.clone(), *lo, *hi));
         }
+        let mut bottom_legend_rect: Option<Rect> = None;
         if !all_legends.is_empty() {
-            let top_guard = right_nav_bottom.map_or(rect.top() + 8.0, |b| b + 8.0);
-            let bottom_guard = perf_rect.map_or(rect.bottom() - 34.0, |p| p.top() - 8.0);
-            let avail_h = (bottom_guard - top_guard).max(0.0);
-
-            let card_w = 112.0_f32.min((rect.right() - (left_right + 14.0)).max(84.0));
-            let tab_h = 24.0_f32;
-            let gap = 6.0_f32;
-            let title_px = 6.0_f32;
-            let title_py = 3.0_f32;
-            let bar_pad = 3.0_f32;
-            let gap_x = 5.0_f32;
-            let gap_y = 4.0_f32;
-            let btn_h = 18.0_f32;
-            let bar_h = if all_legends.len() > 1 { 112.0_f32 } else { 136.0_f32 };
-
-            let galleys: Vec<Arc<egui::Galley>> = all_legends
-                .iter()
-                .map(|(lab, _, _)| {
-                    painter.layout(
-                        lab.clone(),
-                        FontId::proportional(theme::FONT_MIN),
-                        tc,
-                        (card_w - 2.0 * title_px).max(52.0),
-                    )
-                })
-                .collect();
-            let exp_heights: Vec<f32> = galleys
-                .iter()
-                .map(|g| (g.size().y.max(13.0) + 2.0 * title_py) + gap_y + (bar_h + 2.0 * bar_pad) + gap_y + btn_h)
-                .collect();
-
-            // Auto-collapse to fit the most expanded legends that fit vertically on the screen,
-            // while honoring manual expand/collapse toggles.
-            let n = all_legends.len();
-            let mut expanded = vec![false; n];
-            let mut used_h = (n as f32) * tab_h + (n.saturating_sub(1) as f32) * gap;
-            // Pass 1: honor explicitly expanded legends first (as long as they fit)
-            for i in 0..n {
-                if self.legend_collapsed.get(&all_legends[i].0) == Some(&false) {
-                    let extra = (exp_heights[i] - tab_h).max(0.0);
-                    if used_h + extra <= avail_h + 1.0 {
-                        expanded[i] = true;
-                        used_h += extra;
-                    }
-                }
-            }
-            // Pass 2: auto-expand remaining non-manually-collapsed legends while space permits
-            for i in 0..n {
-                if !expanded[i] && self.legend_collapsed.get(&all_legends[i].0) != Some(&true) {
-                    let extra = (exp_heights[i] - tab_h).max(0.0);
-                    if used_h + extra <= avail_h + 1.0 {
-                        expanded[i] = true;
-                        used_h += extra;
-                    }
-                }
-            }
-
-            let right_x = rect.right() - 8.0;
-            let mut cur_y = top_guard;
             let view_salt = format!("v3d_leg_{:p}", self as *const Self);
-            for (i, ((lab, lo, hi), g)) in all_legends.into_iter().zip(galleys).enumerate() {
-                if cur_y + tab_h > bottom_guard + 2.0 {
-                    break;
-                }
-                if expanded[i] {
-                    let h_card = exp_heights[i].min((bottom_guard - cur_y).max(tab_h));
-                    let title_box_h = g.size().y.max(13.0) + 2.0 * title_py;
-                    let actual_bar_h = (h_card - title_box_h - gap_y - 2.0 * bar_pad - gap_y - btn_h).max(36.0);
-                    let bar_box = draw_legend(
-                        &painter,
-                        rect,
-                        right_x,
-                        cur_y,
-                        actual_bar_h,
-                        g,
-                        lo,
-                        hi,
-                        tc,
-                        dark,
-                        &cm,
-                        &mut self.legend_rects,
-                    );
+            let bottom_right_top = perf_rect.map_or(rect.bottom() - 10.0, |p| p.top());
+            let legend_pos = theme::prefs().legend_pos;
 
-                    // Collapse button placed in its own compact pill UNDER the tick text (not in the top corner or bar box)
-                    let btn_font = FontId::proportional(theme::FONT_MIN);
-                    let btn_col_base = ui.visuals().weak_text_color();
-                    let g_btn_measure = painter.layout_no_wrap("▸ Hide".to_string(), btn_font.clone(), tc);
-                    let btn_w = g_btn_measure.size().x + 10.0;
-                    let btn_right = (bar_box.left() - gap_x).max(rect.left() + 4.0 + btn_w).min(right_x);
-                    let btn_rect = Rect::from_min_size(
-                        Pos2::new((btn_right - btn_w).max(rect.left() + 4.0), bar_box.bottom() + gap_y),
-                        Vec2::new(btn_w, btn_h),
-                    );
-                    let btn_resp = ui.interact(btn_rect, egui::Id::unique((&view_salt, "min", i)), Sense::click());
-                    let btn_fill =
-                        if btn_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
-                    let btn_stroke =
-                        if btn_resp.hovered() { Stroke::new(1.0, theme::accent(dark)) } else { scrim_stroke };
-                    painter.rect_filled(btn_rect, CornerRadius::same(theme::R_SM), btn_fill);
-                    painter.rect_stroke(btn_rect, CornerRadius::same(theme::R_SM), btn_stroke, StrokeKind::Inside);
-                    let btn_col = if btn_resp.hovered() { tc } else { btn_col_base };
-                    painter.text(btn_rect.center(), Align2::CENTER_CENTER, "▸ Hide", btn_font, btn_col);
-                    if btn_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if btn_resp.on_hover_text(format!("Collapse '{lab}' legend")).clicked() {
-                        self.legend_collapsed.insert(lab, true);
-                        ui.ctx().request_repaint();
-                    }
-                    self.legend_rects.push(btn_rect);
-                    cur_y = btn_rect.bottom() + gap;
+            let right_legends: Vec<(String, f32, f32)> = if legend_pos == theme::LegendPos::Bottom {
+                let (lab, lo, hi) = all_legends[0].clone();
+                let collapsed = self.legend_collapsed.get(&lab).copied().unwrap_or(false);
+                let perf_left = perf_rect.map_or(rect.right() - 10.0, |p| p.left() - 10.0);
+                let w = if collapsed {
+                    156.0_f32.min((rect.width() - 24.0).max(96.0))
                 } else {
-                    // Minimized side tab docked to the right edge with label + mini gradient swatch
-                    let max_lbl_w = (rect.right() - (left_right + 48.0)).clamp(56.0, 168.0);
-                    let tg = painter.layout_no_wrap(lab.clone(), FontId::proportional(theme::FONT_MIN), tc);
-                    let lbl_w = tg.size().x.min(max_lbl_w);
-                    let tab_w = (lbl_w + 34.0).min(rect.width() - 16.0);
-                    let tab = Rect::from_min_max(
-                        Pos2::new((rect.right() - 8.0 - tab_w).max(rect.left() + 4.0), cur_y),
-                        Pos2::new(rect.right() - 8.0, cur_y + tab_h),
-                    );
-                    let tab_resp = ui.interact(tab, egui::Id::unique((&view_salt, "tab", i)), Sense::click());
-                    let fill = if tab_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
-                    painter.rect_filled(tab, CornerRadius::same(theme::R_SM), fill);
-                    painter.rect_stroke(tab, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+                    276.0_f32.min((rect.width() - 24.0).max(160.0))
+                };
+                let h = if collapsed { 26.0 } else { 48.0 };
+                let center_x = rect.center().x;
+                let overlaps_perf = center_x + w * 0.5 > perf_left;
+                let bot_y = if overlaps_perf { bottom_right_top - 8.0 } else { rect.bottom() - 10.0 };
+                let leg_rect = Rect::from_center_size(Pos2::new(center_x, bot_y - h * 0.5), Vec2::new(w, h));
+                let bg = theme::panel_fill(dark).gamma_multiply(0.92);
+                let border = theme::border_default(dark);
+                let ink = theme::ink_primary(dark);
+                let muted = theme::ink_muted(dark);
+                let leg_resp = ui
+                    .interact(leg_rect, egui::Id::unique((&view_salt, "bot_leg")), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to configure colormap and legend placement");
+                let popup = egui::Popup::from_toggle_button_response(&leg_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .align(egui::RectAlign::TOP);
+                let pop_open = popup.is_open();
+                let stroke = if leg_resp.hovered() || pop_open {
+                    Stroke::new(1.5, theme::accent(dark))
+                } else {
+                    Stroke::new(1.0, border)
+                };
+                painter.rect(leg_rect, theme::r_md() as f32, bg, stroke, StrokeKind::Inside);
 
-                    // Left chevron + mini vertical colormap swatch + label
-                    painter.text(
-                        Pos2::new(tab.left() + 8.0, tab.center().y),
-                        Align2::CENTER_CENTER,
-                        "◂",
-                        FontId::proportional(11.0),
-                        tc,
-                    );
-                    let sw = Rect::from_center_size(Pos2::new(tab.left() + 19.0, tab.center().y), Vec2::new(6.0, 14.0));
-                    for s in 0..7 {
-                        let t0 = s as f32 / 7.0;
-                        let y1 = sw.bottom() - t0 * sw.height();
-                        let y0 = sw.bottom() - (s + 1) as f32 / 7.0 * sw.height();
+                if collapsed {
+                    let sw = Rect::from_min_size(Pos2::new(leg_rect.left() + 8.0, leg_rect.center().y - 4.0), Vec2::new(28.0, 8.0));
+                    for s in 0..12 {
+                        let t0 = s as f32 / 12.0;
+                        let t1 = (s + 1) as f32 / 12.0;
                         painter.rect_filled(
-                            Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)),
+                            Rect::from_min_max(
+                                Pos2::new(egui::lerp(sw.left()..=sw.right(), t0), sw.top()),
+                                Pos2::new(egui::lerp(sw.left()..=sw.right(), t1) + 0.5, sw.bottom()),
+                            ),
                             0.0,
-                            cm(t0 + 0.5 / 7.0),
+                            cm((t0 + t1) * 0.5),
                         );
                     }
-                    painter.rect_stroke(sw, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
-                    let clip_lbl = Rect::from_min_max(
-                        Pos2::new(sw.right() + 5.0, tab.top()),
-                        Pos2::new(tab.right() - 6.0, tab.bottom()),
+                    painter.rect_stroke(sw, 1.0, Stroke::new(1.0, border), StrokeKind::Inside);
+                    let g_hdr = painter.layout_no_wrap(lab.clone(), theme::font_medium(11.0), ink);
+                    let clip = Rect::from_min_max(Pos2::new(sw.right() + 6.0, leg_rect.top()), Pos2::new(leg_rect.right() - 8.0, leg_rect.bottom()));
+                    painter.with_clip_rect(clip).galley(Pos2::new(clip.left(), leg_rect.center().y - g_hdr.size().y * 0.5), g_hdr, ink);
+                } else {
+                    let g_hdr = painter.layout_no_wrap(lab.clone(), theme::font_medium(11.0), ink);
+                    let hdr_clip = Rect::from_min_max(
+                        Pos2::new(leg_rect.left() + 8.0, leg_rect.top()),
+                        Pos2::new(leg_rect.right() - 22.0, leg_rect.top() + 20.0),
                     );
-                    painter.with_clip_rect(clip_lbl).galley(
-                        Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5),
-                        tg,
-                        tc,
+                    painter.with_clip_rect(hdr_clip).galley(Pos2::new(hdr_clip.left(), leg_rect.top() + 4.0), g_hdr, ink);
+                    painter.text(
+                        Pos2::new(leg_rect.right() - 12.0, leg_rect.top() + 10.0),
+                        Align2::CENTER_CENTER,
+                        "▾",
+                        FontId::proportional(10.5),
+                        muted,
                     );
+                    let bar = Rect::from_min_max(
+                        Pos2::new(leg_rect.left() + 8.0, leg_rect.top() + 21.0),
+                        Pos2::new(leg_rect.right() - 8.0, leg_rect.top() + 30.0),
+                    );
+                    let steps = 32usize;
+                    for s in 0..steps {
+                        let t0 = s as f32 / steps as f32;
+                        let t1 = (s + 1) as f32 / steps as f32;
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(egui::lerp(bar.left()..=bar.right(), t0), bar.top()),
+                                Pos2::new(egui::lerp(bar.left()..=bar.right(), t1) + 0.5, bar.bottom()),
+                            ),
+                            0.0,
+                            cm((t0 + t1) * 0.5),
+                        );
+                    }
+                    painter.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
+                    let g_lo = painter.layout_no_wrap(super::viewkit::fmt2(lo as f64), FontId::monospace(10.5), muted);
+                    let g_mid = painter.layout_no_wrap(
+                        super::viewkit::fmt2(0.5 * (lo as f64 + hi as f64)),
+                        FontId::monospace(10.5),
+                        muted,
+                    );
+                    let g_hi = painter.layout_no_wrap(super::viewkit::fmt2(hi as f64), FontId::monospace(10.5), muted);
+                    painter.galley(Pos2::new(bar.left(), bar.bottom() + 2.0), g_lo, muted);
+                    if bar.width() > 140.0 {
+                        painter.galley(Pos2::new(bar.center().x - g_mid.size().x * 0.5, bar.bottom() + 2.0), g_mid, muted);
+                    }
+                    painter.galley(Pos2::new(bar.right() - g_hi.size().x, bar.bottom() + 2.0), g_hi, muted);
+                }
+                let mut picked_cm: Option<omp::colormap::Colormap> = None;
+                let mut toggle_collapse = false;
+                let mut next_pos: Option<theme::LegendPos> = None;
+                popup.show(|ui| {
+                    ui.set_min_width(184.0);
+                    ui.label(theme::semibold("Field legend").size(12.0));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Colormap");
+                        egui::ComboBox::from_id_salt((&view_salt, "bot_cm"))
+                            .selected_text(eff_cmap.label())
+                            .width(116.0)
+                            .show_ui(ui, |ui| {
+                                for c in omp::colormap::Colormap::ALL {
+                                    if ui.selectable_label(eff_cmap == c, c.label()).clicked() {
+                                        picked_cm = Some(c);
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Position");
+                        if ui.selectable_label(true, "Bottom").clicked() {
+                            next_pos = Some(theme::LegendPos::Bottom);
+                        }
+                        if ui.selectable_label(false, "Right").clicked() {
+                            next_pos = Some(theme::LegendPos::Right);
+                        }
+                    });
+                    ui.separator();
+                    let col_lbl = if collapsed { "Expand legend" } else { "Minimize legend" };
+                    if ui.button(col_lbl).clicked() {
+                        toggle_collapse = true;
+                        ui.close();
+                    }
+                });
+                if let Some(c) = picked_cm {
+                    self.set_colormap(c);
+                    self.colormap_manual = true;
+                    ui.ctx().request_repaint();
+                }
+                if toggle_collapse {
+                    self.legend_collapsed.insert(lab, !collapsed);
+                    ui.ctx().request_repaint();
+                }
+                if let Some(np) = next_pos {
+                    theme::update_prefs(ui.ctx(), |p| p.legend_pos = np);
+                }
+                self.legend_rects.push(leg_rect);
+                bottom_legend_rect = Some(leg_rect);
+                all_legends.into_iter().skip(1).collect()
+            } else {
+                all_legends
+            };
 
-                    if tab_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if !right_legends.is_empty() {
+                let top_guard = right_nav_bottom.map_or(rect.top() + 8.0, |b| b + 8.0);
+                let bottom_guard = bottom_right_top - 8.0;
+                let avail_h = (bottom_guard - top_guard).max(0.0);
+
+                let card_w = 112.0_f32.min((rect.right() - (left_right + 14.0)).max(84.0));
+                let tab_h = 24.0_f32;
+                let gap = 6.0_f32;
+                let title_px = 6.0_f32;
+                let title_py = 3.0_f32;
+                let bar_pad = 3.0_f32;
+                let gap_x = 5.0_f32;
+                let gap_y = 4.0_f32;
+                let btn_h = 18.0_f32;
+                let bar_h = if right_legends.len() > 1 { 112.0_f32 } else { 136.0_f32 };
+
+                let galleys: Vec<Arc<egui::Galley>> = right_legends
+                    .iter()
+                    .map(|(lab, _, _)| {
+                        painter.layout(
+                            lab.clone(),
+                            FontId::proportional(theme::FONT_MIN),
+                            tc,
+                            (card_w - 2.0 * title_px).max(52.0),
+                        )
+                    })
+                    .collect();
+                let exp_heights: Vec<f32> = galleys
+                    .iter()
+                    .map(|g| (g.size().y.max(13.0) + 2.0 * title_py) + gap_y + (bar_h + 2.0 * bar_pad) + gap_y + btn_h)
+                    .collect();
+
+                let n = right_legends.len();
+                let mut expanded = vec![false; n];
+                let mut used_h = (n as f32) * tab_h + (n.saturating_sub(1) as f32) * gap;
+                for i in 0..n {
+                    if self.legend_collapsed.get(&right_legends[i].0) == Some(&false) {
+                        let extra = (exp_heights[i] - tab_h).max(0.0);
+                        if used_h + extra <= avail_h + 1.0 {
+                            expanded[i] = true;
+                            used_h += extra;
+                        }
                     }
-                    if tab_resp.on_hover_text(format!("Expand '{lab}' legend")).clicked() {
-                        self.legend_collapsed.insert(lab, false);
-                        ui.ctx().request_repaint();
+                }
+                for i in 0..n {
+                    if !expanded[i] && self.legend_collapsed.get(&right_legends[i].0) != Some(&true) {
+                        let extra = (exp_heights[i] - tab_h).max(0.0);
+                        if used_h + extra <= avail_h + 1.0 {
+                            expanded[i] = true;
+                            used_h += extra;
+                        }
                     }
-                    self.legend_rects.push(tab);
-                    cur_y = tab.bottom() + gap;
+                }
+
+                let right_x = rect.right() - 10.0;
+                let mut cur_y = top_guard;
+                for (i, ((lab, lo, hi), g)) in right_legends.into_iter().zip(galleys).enumerate() {
+                    if cur_y + tab_h > bottom_guard + 2.0 {
+                        break;
+                    }
+                    if expanded[i] {
+                        let h_card = exp_heights[i].min((bottom_guard - cur_y).max(tab_h));
+                        let title_box_h = g.size().y.max(13.0) + 2.0 * title_py;
+                        let actual_bar_h = (h_card - title_box_h - gap_y - 2.0 * bar_pad - gap_y - btn_h).max(36.0);
+                        let (title_box, bar_box) = draw_legend(
+                            &painter,
+                            rect,
+                            right_x,
+                            cur_y,
+                            actual_bar_h,
+                            g,
+                            lo,
+                            hi,
+                            tc,
+                            dark,
+                            &cm,
+                            &mut self.legend_rects,
+                        );
+                        let cfg_resp = ui
+                            .interact(title_box.union(bar_box), egui::Id::unique((&view_salt, "rcfg", i)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to configure colormap and legend placement");
+                        let rpop = egui::Popup::from_toggle_button_response(&cfg_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .align(egui::RectAlign::LEFT_START);
+                        if cfg_resp.hovered() || rpop.is_open() {
+                            painter.rect_stroke(
+                                title_box,
+                                CornerRadius::same(theme::r_sm()),
+                                Stroke::new(1.5, theme::accent(dark)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let mut picked_cm: Option<omp::colormap::Colormap> = None;
+                        let mut next_pos: Option<theme::LegendPos> = None;
+                        rpop.show(|ui| {
+                            ui.set_min_width(184.0);
+                            ui.label(theme::semibold("Field legend").size(12.0));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Colormap");
+                                egui::ComboBox::from_id_salt((&view_salt, "rcm", i))
+                                    .selected_text(eff_cmap.label())
+                                    .width(116.0)
+                                    .show_ui(ui, |ui| {
+                                        for c in omp::colormap::Colormap::ALL {
+                                            if ui.selectable_label(eff_cmap == c, c.label()).clicked() {
+                                                picked_cm = Some(c);
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Position");
+                                if ui.selectable_label(legend_pos == theme::LegendPos::Bottom, "Bottom").clicked() {
+                                    next_pos = Some(theme::LegendPos::Bottom);
+                                }
+                                if ui.selectable_label(legend_pos == theme::LegendPos::Right, "Right").clicked() {
+                                    next_pos = Some(theme::LegendPos::Right);
+                                }
+                            });
+                        });
+                        if let Some(c) = picked_cm {
+                            self.set_colormap(c);
+                            self.colormap_manual = true;
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(np) = next_pos {
+                            theme::update_prefs(ui.ctx(), |p| p.legend_pos = np);
+                        }
+
+                        // Collapse button placed cleanly below the tick text
+                        let btn_font = FontId::proportional(theme::FONT_MIN);
+                        let btn_col_base = ui.visuals().weak_text_color();
+                        let g_btn_measure = painter.layout_no_wrap("▸ Hide".to_string(), btn_font.clone(), tc);
+                        let btn_w = g_btn_measure.size().x + 10.0;
+                        let btn_right = (bar_box.left() - gap_x).max(rect.left() + 4.0 + btn_w).min(right_x);
+                        let btn_rect = Rect::from_min_size(
+                            Pos2::new((btn_right - btn_w).max(rect.left() + 4.0), bar_box.bottom() + gap_y),
+                            Vec2::new(btn_w, btn_h),
+                        );
+                        let btn_resp = ui.interact(btn_rect, egui::Id::unique((&view_salt, "min", i)), Sense::click());
+                        let btn_fill =
+                            if btn_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
+                        let btn_stroke =
+                            if btn_resp.hovered() { Stroke::new(1.0, theme::accent(dark)) } else { scrim_stroke };
+                        painter.rect_filled(btn_rect, CornerRadius::same(theme::r_sm()), btn_fill);
+                        painter.rect_stroke(btn_rect, CornerRadius::same(theme::r_sm()), btn_stroke, StrokeKind::Inside);
+                        let btn_col = if btn_resp.hovered() { tc } else { btn_col_base };
+                        painter.text(btn_rect.center(), Align2::CENTER_CENTER, "▸ Hide", btn_font, btn_col);
+                        if btn_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if btn_resp.on_hover_text(format!("Collapse '{lab}' legend")).clicked() {
+                            self.legend_collapsed.insert(lab, true);
+                            ui.ctx().request_repaint();
+                        }
+                        self.legend_rects.push(btn_rect);
+                        cur_y = btn_rect.bottom() + gap;
+                    } else {
+                        let max_lbl_w = (rect.right() - (left_right + 48.0)).clamp(56.0, 168.0);
+                        let tg = painter.layout_no_wrap(lab.clone(), FontId::proportional(theme::FONT_MIN), tc);
+                        let lbl_w = tg.size().x.min(max_lbl_w);
+                        let tab_w = (lbl_w + 34.0).min(rect.width() - 16.0);
+                        let tab = Rect::from_min_max(
+                            Pos2::new((right_x - tab_w).max(rect.left() + 4.0), cur_y),
+                            Pos2::new(right_x, cur_y + tab_h),
+                        );
+                        let tab_resp = ui.interact(tab, egui::Id::unique((&view_salt, "tab", i)), Sense::click());
+                        let fill = if tab_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
+                        painter.rect_filled(tab, CornerRadius::same(theme::r_sm()), fill);
+                        painter.rect_stroke(tab, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
+
+                        painter.text(
+                            Pos2::new(tab.left() + 8.0, tab.center().y),
+                            Align2::CENTER_CENTER,
+                            "◂",
+                            FontId::proportional(11.0),
+                            tc,
+                        );
+                        let sw = Rect::from_center_size(Pos2::new(tab.left() + 19.0, tab.center().y), Vec2::new(6.0, 14.0));
+                        for s in 0..7 {
+                            let t0 = s as f32 / 7.0;
+                            let y1 = sw.bottom() - t0 * sw.height();
+                            let y0 = sw.bottom() - (s + 1) as f32 / 7.0 * sw.height();
+                            painter.rect_filled(
+                                Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)),
+                                0.0,
+                                cm(t0 + 0.5 / 7.0),
+                            );
+                        }
+                        painter.rect_stroke(sw, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
+                        let clip_lbl = Rect::from_min_max(
+                            Pos2::new(sw.right() + 5.0, tab.top()),
+                            Pos2::new(tab.right() - 6.0, tab.bottom()),
+                        );
+                        painter.with_clip_rect(clip_lbl).galley(
+                            Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5),
+                            tg,
+                            tc,
+                        );
+
+                        if tab_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if tab_resp.on_hover_text(format!("Expand '{lab}' legend")).clicked() {
+                            self.legend_collapsed.insert(lab, false);
+                            ui.ctx().request_repaint();
+                        }
+                        self.legend_rects.push(tab);
+                        cur_y = tab.bottom() + gap;
+                    }
                 }
             }
         }
 
-        // Bottom-left shortcut hint pill (clamped so it never overlaps the bottom-right performance pill)
+        // Bottom-left shortcut hint pill (clamped so it never overlaps the bottom legend or performance pill)
         let hint = o.hint.clone().unwrap_or_else(|| {
-            "drag: orbit · middle: orbit · shift/right: pan · wheel: zoom · double-click: fit".into()
+            "Drag: orbit · Shift/Right: pan · Wheel: zoom · Double-click: fit".into()
         });
-        let hint_max_right = perf_rect.map_or(rect.right() - 8.0, |p| p.left() - 10.0);
-        let hint_avail_w = hint_max_right - (rect.left() + 8.0);
-        if !hint.is_empty() && hint_avail_w > 110.0 {
-            let hint_col = ui.visuals().weak_text_color();
+        let mut hint_max_right = rect.right() - 10.0;
+        if let Some(p) = perf_rect {
+            hint_max_right = hint_max_right.min(p.left() - 10.0);
+        }
+        if let Some(bl) = bottom_legend_rect
+            && bl.bottom() > rect.bottom() - 62.0
+        {
+            hint_max_right = hint_max_right.min(bl.left() - 10.0);
+        }
+        let hint_left = ui
+            .ctx()
+            .data(|m| m.get_temp::<egui::Rect>(egui::Id::unique("omp_free_canvas_rect")))
+            .map(|fr| fr.left().max(rect.left() + 10.0))
+            .unwrap_or(rect.left() + 10.0);
+        let hint_avail_w = hint_max_right - hint_left;
+        if !hint.is_empty() && hint_avail_w > 130.0 {
+            let hint_col = theme::ink_muted(dark);
             let g =
                 painter.layout(hint, FontId::proportional(theme::FONT_MIN), hint_col, (hint_avail_w - 14.0).max(80.0));
             let pad = Vec2::new(7.0, 3.0);
             let sz = g.size() + pad * 2.0;
-            let pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - 8.0 - sz.y), sz);
-            painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
-            painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+            let pill = Rect::from_min_size(Pos2::new(hint_left, rect.bottom() - 10.0 - sz.y), sz);
+            painter.rect_filled(pill, CornerRadius::same(theme::r_sm()), scrim);
+            painter.rect_stroke(pill, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
             painter.galley(pill.min + pad, g, hint_col);
         }
         ev
@@ -3322,7 +3633,7 @@ fn draw_legend(
     dark: bool,
     cm: &dyn Fn(f32) -> Color32,
     legend_rects: &mut Vec<Rect>,
-) -> Rect {
+) -> (Rect, Rect) {
     let title_px = 6.0;
     let title_py = 3.0;
     let bar_w = 14.0;
@@ -3398,7 +3709,7 @@ fn draw_legend(
     }
     draw_tick(bar.bottom() - lo_h, g_lo);
 
-    bar_box
+    (title_box, bar_box)
 }
 
 /// Renders `visuals` at `snap` into an image (software rasterizer; used for thumbnails).
@@ -3423,7 +3734,7 @@ pub fn render_image(visuals: &[Visual], snap: &Snapshot, w: usize, h: usize, dar
     let o = DrawOpts::default();
     let (sc, _) = v.build_scene(&cam, visuals, snap, snap, &o, dark);
     let bg = theme::vp_bg(dark);
-    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0
+    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, bg, false).0
 }
 
 /// Software z-buffer rendering of a projected scene as an egui image (see [`cpu_raster::rasterize`]).
@@ -3433,10 +3744,24 @@ fn zbuffer_image(
     w: usize,
     h: usize,
     scale: f32,
-    bg: Color32,
+    bg_top: Color32,
+    bg_bot: Color32,
     pick: bool,
 ) -> (egui::ColorImage, Option<CpuPick>) {
-    let r = cpu_raster::rasterize(sc, origin, w, h, scale, bg, pick);
+    let mut r = cpu_raster::rasterize(sc, origin, w, h, scale, bg_top, pick);
+    if bg_top != bg_bot && h > 1 && w > 0 {
+        let inv_h = 1.0 / (h - 1) as f32;
+        for y in 0..h {
+            let t = y as f32 * inv_h;
+            let row_bg = super::viewkit::mix(bg_top, bg_bot, t);
+            let row = &mut r.pixels[y * w..(y + 1) * w];
+            for px in row.iter_mut() {
+                if *px == bg_top {
+                    *px = row_bg;
+                }
+            }
+        }
+    }
     (egui::ColorImage { size: [w, h], pixels: r.pixels, source_size: Vec2::new(w as f32, h as f32) }, r.pick)
 }
 
@@ -3673,7 +3998,7 @@ pub(super) fn baseline_frame(
     };
     let sc = project(&b.scene, &b.cam);
     hash(&sc);
-    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0
+    zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, bg, false).0
 }
 
 /// [`baseline_frame`] for one 3D magnetics case of the scene check ([`omp::render::baseline::mag_cases`]).
@@ -3699,7 +4024,7 @@ pub(super) fn baseline_mag_frame(
     };
     let sc = project(&b.scene, &b.cam);
     hash(&sc);
-    Some(zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0)
+    Some(zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, bg, false).0)
 }
 
 // ---- GPU-retained static rigid-body & incremental soil-tile builders ------------------------------------------------

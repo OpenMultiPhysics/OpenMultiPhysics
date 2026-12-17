@@ -1,9 +1,10 @@
 //! Summary table, live view, run log panel, log formatting helpers, and CSV export.
 
 use super::state::*;
-use crate::app::icons::views;
-use crate::app::viewkit::{self, UnitSel};
-use eframe::egui::{self, Color32, RichText};
+use crate::app::icons::{self, ui as ic, views};
+use crate::app::theme;
+use crate::app::viewkit::{self, KpiItem, UnitSel};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use omp::model::StudyKind;
 use omp::run::CaseResult;
 use std::collections::BTreeSet;
@@ -13,11 +14,11 @@ use std::collections::BTreeSet;
 pub fn log_color(kind: u8, ui: &egui::Ui) -> Option<Color32> {
     let dark = ui.visuals().dark_mode;
     match kind {
-        2 => Some(crate::app::theme::error(dark)),
-        1 => Some(crate::app::theme::warn(dark)),
+        2 => Some(theme::error(dark)),
+        1 => Some(theme::warn(dark)),
         3 => Some(ui.visuals().weak_text_color()),
-        4 => Some(crate::app::theme::accent(dark)),
-        5 => Some(crate::app::theme::success(dark)),
+        4 => Some(theme::accent(dark)),
+        5 => Some(theme::success(dark)),
         _ => None,
     }
 }
@@ -28,7 +29,7 @@ pub fn log_label(ui: &mut egui::Ui, l: &str) {
     use egui::text::{LayoutJob, TextFormat};
     let kind = log_kind(l);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let font = egui::FontId::monospace((font.size * 0.9).max(crate::app::theme::FONT_MIN));
+    let font = egui::FontId::monospace((font.size * 0.9).max(theme::FONT_MIN));
     let weak = ui.visuals().weak_text_color();
     let base = ui.visuals().text_color();
     let (stamp, text) = match l.split_once("] ") {
@@ -52,11 +53,120 @@ pub fn log_label(ui: &mut egui::Ui, l: &str) {
     }
 }
 
+/// Full-width log line with subtle semantic background tint for warnings (`warn_bg`) and errors (`error_bg`).
+fn log_row(ui: &mut egui::Ui, l: &str) {
+    let dark = ui.visuals().dark_mode;
+    let kind = log_kind(l);
+    let bg = match kind {
+        1 => theme::warn_bg(dark),
+        2 => theme::error_bg(dark),
+        _ => Color32::TRANSPARENT,
+    };
+    egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(14, 2)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        log_label(ui, l);
+    });
+}
+
+/// Full-width tinted error row for case-level failure messages.
+fn log_error_row(ui: &mut egui::Ui, msg: &str) {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(theme::error_bg(dark))
+        .inner_margin(egui::Margin::symmetric(14, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(msg).monospace().size(11.5).color(theme::error(dark)));
+        });
+}
+
+/// Compact pill-style segmented control on a `well_fill` track.
+fn segmented_toggle<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(theme::well_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(opt, label) in options {
+                    let active = *value == opt;
+                    let fill = if active { theme::panel_fill(dark) } else { Color32::TRANSPARENT };
+                    let stroke = if active {
+                        Stroke::new(1.0, theme::border_default(dark))
+                    } else {
+                        Stroke::NONE
+                    };
+                    let text = if active {
+                        theme::medium(label).size(12.0).color(theme::ink_primary(dark))
+                    } else {
+                        RichText::new(label).size(12.0).color(theme::ink_secondary(dark))
+                    };
+                    let btn = egui::Button::new(text)
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(theme::r_sm())
+                        .min_size(Vec2::new(0.0, (theme::ctl_h() - 4.0).max(18.0)));
+                    if ui.add(btn).clicked() && !active {
+                        *value = opt;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Samples up to 48 evenly spaced points from channel `k` for an inline sparkline without loading full series.
+fn sample_sparkline(r: &CaseResult, k: usize, n_ch: usize) -> Vec<f64> {
+    if n_ch < 2 {
+        return Vec::new();
+    }
+    const MAX_PTS: usize = 48;
+    let count = n_ch.min(MAX_PTS);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = if count == 1 { 0 } else { i * (n_ch - 1) / (count - 1) };
+        if let Some(v) = r.channel_at(k, idx)
+            && v.is_finite()
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Right-aligned tabular monospace numeric table cell.
+fn mono_cell(ui: &mut egui::Ui, text: impl Into<String>, color: Option<Color32>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let mut rt = RichText::new(text).monospace().size(12.0);
+        if let Some(c) = color {
+            rt = rt.color(c);
+        }
+        ui.label(rt);
+    });
+}
+
 impl ResultsView {
     pub(super) fn table(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        let enabled: Vec<&CaseResult> =
-            results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).map(|(_, r)| r).collect();
-        if enabled.is_empty() {
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.table_inner(ui, results);
+            });
+    }
+
+    fn table_inner(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let dark = ui.visuals().dark_mode;
+        let enabled_pairs: Vec<(usize, &CaseResult)> =
+            results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).collect();
+        if enabled_pairs.is_empty() {
             viewkit::empty_state(
                 ui,
                 views::TABLE,
@@ -65,7 +175,18 @@ impl ResultsView {
             );
             return;
         }
-        let static_mode = enabled.iter().any(|r| r.kind == StudyKind::Static);
+        let enabled: Vec<&CaseResult> = enabled_pairs.iter().map(|(_, r)| *r).collect();
+        let cmp_id = egui::Id::new("res_summary_compare_all");
+        let mut compare_all = if enabled.len() > 1 {
+            ui.ctx().data_mut(|d| d.get_temp::<bool>(cmp_id)).unwrap_or(false)
+        } else {
+            false
+        };
+        let active_pos = enabled_pairs.iter().position(|(ci, _)| *ci == self.anim_case).unwrap_or(0);
+        let active_case = enabled[active_pos];
+        let shown_cases: Vec<&CaseResult> = if compare_all { enabled.clone() } else { vec![active_case] };
+
+        let static_mode = shown_cases.iter().any(|r| r.kind == StudyKind::Static);
         let f = self.filter_summary.clone();
         let ctx = ui.ctx().clone();
 
@@ -75,7 +196,7 @@ impl ResultsView {
         let mut unique_spectra: Vec<(&str, &str, &str)> = vec![];
         let mut n_modes_all = 0usize;
         let mut n_modes_hit = 0usize;
-        for r in &enabled {
+        for r in &shown_cases {
             for (c, n, _, u) in &r.metrics {
                 if !unique_metrics.iter().any(|m| m.0 == c && m.1 == n) {
                     unique_metrics.push((c, n, u));
@@ -118,7 +239,7 @@ impl ResultsView {
         // Sort metrics & channels by selected column
         let sort_col = self.summary_sort_col;
         let sort_asc = self.summary_sort_asc;
-        let r0 = enabled[0];
+        let r0 = shown_cases[0];
         metric_hits.sort_by(|a, b| {
             let ord = match sort_col {
                 1 => a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)),
@@ -159,33 +280,73 @@ impl ResultsView {
         let match_lbl =
             if f.trim().is_empty() { format!("{n_all} quantities") } else { format!("{n_hit} of {n_all} quantities") };
 
+        // Top header row: Summary title, search filter, One case | Compare cases toggle, Copy & Export CSV
         let mut copy_csv = false;
+        let mut do_export_csv = false;
         ui.horizontal_wrapped(|ui| {
-            viewkit::search_box(
-                ui,
-                ui.make_persistent_id("summary_search"),
-                &mut self.filter_summary,
-                "Quantity, component or unit…",
-                Some(&match_lbl),
-            );
-            if ui
-                .small_button("Copy CSV")
-                .on_hover_text("Copy the filtered summary table as CSV to clipboard")
-                .clicked()
-            {
-                copy_csv = true;
-            }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(theme::semibold("Summary").size(16.0).color(theme::ink_primary(dark)));
+            ui.label(RichText::new(&match_lbl).size(11.5).color(theme::ink_muted(dark)));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add(icons::button(ic::EXPORT, "Export CSV"))
+                    .on_hover_text("Export summary and simulation results to a CSV file")
+                    .clicked()
+                {
+                    do_export_csv = true;
+                }
+                if ui
+                    .add(icons::button(ic::COPY, "Copy CSV"))
+                    .on_hover_text("Copy the filtered summary table as CSV to clipboard")
+                    .clicked()
+                {
+                    copy_csv = true;
+                }
+                if enabled.len() > 1 {
+                    if !compare_all {
+                        egui::ComboBox::from_id_salt("summary_active_case")
+                            .selected_text(&active_case.case_name)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for &(ci, cr) in &enabled_pairs {
+                                    if ui.selectable_label(self.anim_case == ci, &cr.case_name).clicked() {
+                                        self.anim_case = ci;
+                                    }
+                                }
+                            });
+                    }
+                    if segmented_toggle(ui, &mut compare_all, &[(false, "One case"), (true, "Compare cases")]) {
+                        ui.ctx().data_mut(|d| d.insert_temp(cmp_id, compare_all));
+                    }
+                }
+                let search_w = ui.available_width().clamp(140.0, 220.0);
+                ui.allocate_ui(Vec2::new(search_w, theme::ctl_h()), |ui| {
+                    viewkit::search_box(
+                        ui,
+                        ui.make_persistent_id("summary_search"),
+                        &mut self.filter_summary,
+                        "Filter channels…",
+                        None,
+                    );
+                });
+            });
         });
+
+        if do_export_csv {
+            self.export_csv(&ctx, results);
+        }
         if copy_csv {
             let mut csv = String::from("section,component,name,unit");
-            for r in &enabled {
+            for r in &shown_cases {
                 csv.push_str(&format!(",{}", r.case_name.replace(',', ";")));
             }
             csv.push('\n');
             for (c, n, u) in &metric_hits {
                 let us = UnitSel::get(&ctx, u);
                 csv.push_str(&format!("metric,{c},{n},{}", us.shown));
-                for r in &enabled {
+                for r in &shown_cases {
                     let v = r
                         .metrics
                         .iter()
@@ -199,7 +360,7 @@ impl ResultsView {
             for (comp, name, unit) in &channel_hits {
                 let us = UnitSel::get(&ctx, unit);
                 csv.push_str(&format!("channel_final,{comp},{name},{}", us.shown));
-                for r in &enabled {
+                for r in &shown_cases {
                     let v = r
                         .channels
                         .iter()
@@ -216,13 +377,95 @@ impl ResultsView {
             self.io_status = Some((true, format!("Copied {n_hit} summary rows to clipboard as CSV.")));
         }
 
+        ui.add_space(10.0);
+
+        // KPI strip: top run metrics or primary channels + study duration / samples / cases
+        let mut kpi_storage: Vec<(String, String, String, Option<String>)> = Vec::with_capacity(5);
+        for (c, n, v, u) in active_case.metrics.iter().filter(|m| m.2.is_finite()).take(3) {
+            let us = UnitSel::get(&ctx, u);
+            let lbl = if c.is_empty() { n.clone() } else { format!("{c} · {n}") };
+            kpi_storage.push((lbl, viewkit::fmt2(us.v(*v)), us.shown.clone(), None));
+        }
+        if kpi_storage.len() < 3 {
+            let need = 3 - kpi_storage.len();
+            let mut picked_ch = 0usize;
+            for (k, ch) in active_case.channels.iter().enumerate() {
+                if picked_ch >= need {
+                    break;
+                }
+                let Some(cs) = active_case.channel_summary(k).filter(|cs| cs.finite_count > 0) else {
+                    continue;
+                };
+                if (cs.max - cs.min).abs() <= 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0)
+                    && active_case.channels.len() > need
+                {
+                    continue;
+                }
+                let us = UnitSel::get(&ctx, &ch.unit);
+                let lbl = format!("{} · {}", ch.comp, ch.name);
+                let note = Some(format!("{} .. {}", viewkit::fmt2(us.v(cs.min)), viewkit::fmt2(us.v(cs.max))));
+                kpi_storage.push((lbl, viewkit::fmt2(us.v(cs.final_val)), us.shown.clone(), note));
+                picked_ch += 1;
+            }
+        }
+        let n_samples = active_case.sample_count();
+        if active_case.kind == StudyKind::Transient && n_samples > 1 {
+            let t_span = active_case
+                .store_stats()
+                .map(|st| (st.t_max - st.t_min).max(0.0))
+                .unwrap_or_else(|| {
+                    let t = active_case.time_cow();
+                    if t.len() >= 2 { (t[t.len() - 1] - t[0]).max(0.0) } else { 0.0 }
+                });
+            kpi_storage.push((
+                "Simulated span".into(),
+                viewkit::fmt_time(t_span),
+                String::new(),
+                Some(format!("{n_samples} samples")),
+            ));
+        } else {
+            kpi_storage.push((
+                "Study".into(),
+                study_kind_label(active_case.kind).into(),
+                String::new(),
+                (n_samples > 0).then(|| format!("{n_samples} samples")),
+            ));
+        }
+        kpi_storage.push((
+            if results.len() > 1 { "Cases".into() } else { "Wall time".into() },
+            if results.len() > 1 {
+                format!("{} / {}", enabled.len(), results.len())
+            } else {
+                viewkit::fmt_time(active_case.wall_time)
+            },
+            String::new(),
+            if results.len() > 1 {
+                Some(format!("{} wall time", viewkit::fmt_time(active_case.wall_time)))
+            } else {
+                Some(format!("{} channels", active_case.channels.len()))
+            },
+        ));
+
+        let kpi_items: Vec<KpiItem<'_>> = kpi_storage
+            .iter()
+            .map(|(lbl, val, unit, note)| {
+                let mut item = KpiItem::new(lbl.as_str(), val.as_str(), unit.as_str());
+                if let Some(nt) = note.as_deref() {
+                    item = item.with_note(nt, None);
+                }
+                item
+            })
+            .collect();
+        viewkit::kpi_strip(ui, &kpi_items);
+        ui.add_space(4.0);
+
         let sort_hdr = |ui: &mut egui::Ui, cur_col: &mut usize, cur_asc: &mut bool, col: usize, title: &str| {
             let arrow = if *cur_col == col { if *cur_asc { " ▲" } else { " ▼" } } else { "" };
-            if ui
-                .selectable_label(*cur_col == col, RichText::new(format!("{title}{arrow}")).strong())
-                .on_hover_text("Click to sort by this column")
-                .clicked()
-            {
+            let active = *cur_col == col;
+            let txt = theme::medium(format!("{title}{arrow}"))
+                .size(11.5)
+                .color(if active { theme::accent(dark) } else { theme::ink_secondary(dark) });
+            if ui.add(egui::Button::new(txt).frame(false)).on_hover_text("Click to sort by this column").clicked() {
                 if *cur_col == col {
                     *cur_asc = !*cur_asc;
                 } else {
@@ -232,311 +475,488 @@ impl ResultsView {
             }
         };
 
-        ui.separator();
-        egui::ScrollArea::both().id_salt("summary_table_scroll").show(ui, |ui| {
+        let gap = 10.0_f32;
+        egui::ScrollArea::both().id_salt("summary_table_scroll").auto_shrink([false, false]).show(ui, |ui| {
             if n_hit == 0 && !f.trim().is_empty() {
-                ui.label(RichText::new("Nothing matches the search.").weak());
+                viewkit::empty_state(
+                    ui,
+                    views::TABLE,
+                    "No matching quantities",
+                    "Clear or broaden the search filter to show channels, metrics, curves, or modes.",
+                );
+                return;
             }
-            if !metric_hits.is_empty() {
-                ui.label(RichText::new("Metrics").strong());
-                egui::Grid::new("metrics").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Component");
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 1, "Metric");
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
-                    for (ri, r) in enabled.iter().enumerate() {
-                        if ri == 0 {
-                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &r.case_name);
-                        } else {
-                            ui.label(RichText::new(&r.case_name).strong());
-                        }
-                    }
-                    ui.end_row();
-                    for (c, n, u) in &metric_hits {
-                        let us = UnitSel::get(&ctx, u);
-                        ui.label(*c);
-                        ui.label(*n);
-                        ui.label(RichText::new(&us.shown).weak());
-                        for r in &enabled {
-                            let v = r
-                                .metrics
-                                .iter()
-                                .find(|m| m.0 == *c && m.1 == *n)
-                                .map(|m| viewkit::fmt2(us.v(m.2)))
-                                .unwrap_or("–".into());
-                            ui.label(v);
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(10.0);
-            }
+
+            // Primary bordered card: Channel summary table (Channel | Unit | Minimum | Maximum | Mean | Final | Trend)
             if !channel_hits.is_empty() {
-                ui.label(RichText::new("Channels").strong());
-                egui::Grid::new("summary").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Component");
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 1, "Channel");
-                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
-                    for (ri, r) in enabled.iter().enumerate() {
-                        if static_mode {
-                            ui.label(RichText::new(format!("{} initial", r.case_name)).strong());
-                            if ri == 0 {
-                                sort_hdr(
-                                    ui,
-                                    &mut self.summary_sort_col,
-                                    &mut self.summary_sort_asc,
-                                    3,
-                                    &format!("{} equilibrium", r.case_name),
-                                );
-                            } else {
-                                ui.label(RichText::new(format!("{} equilibrium", r.case_name)).strong());
-                            }
-                        } else {
-                            if ri == 0 {
-                                sort_hdr(
-                                    ui,
-                                    &mut self.summary_sort_col,
-                                    &mut self.summary_sort_asc,
-                                    3,
-                                    &format!("{} final", r.case_name),
-                                );
-                            } else {
-                                ui.label(RichText::new(format!("{} final", r.case_name)).strong());
-                            }
-                            ui.label(RichText::new("min").strong());
-                            ui.label(RichText::new("max").strong());
-                        }
-                    }
-                    ui.end_row();
-                    for (comp, name, unit) in &channel_hits {
-                        let us = UnitSel::get(&ctx, unit);
-                        ui.label(*comp);
-                        ui.label(*name);
-                        ui.label(RichText::new(&us.shown).weak());
-                        for r in &enabled {
-                            let k_opt = r.channels.iter().position(|ch| ch.comp == *comp && ch.name == *name);
-                            let n_ch = k_opt.map_or(0, |k| r.channel_len(k));
-                            let Some(k) = k_opt.filter(|_| n_ch > 0) else {
-                                ui.label("–");
-                                ui.label("–");
-                                if !static_mode {
-                                    ui.label("–");
-                                }
-                                continue;
-                            };
-                            let fm = |v: f64| viewkit::fmt2(us.v(v));
-                            if static_mode {
-                                ui.label(fm(r.channel_at(k, 0).unwrap_or(f64::NAN)));
-                                ui.label(fm(r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN)));
-                            } else {
-                                let (fin_v, lo, hi) = match r.channel_summary(k) {
-                                    Some(cs) if cs.finite_count > 0 => (cs.final_val, cs.min, cs.max),
-                                    _ => (
-                                        r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN),
-                                        f64::INFINITY,
-                                        f64::NEG_INFINITY,
-                                    ),
-                                };
-                                ui.label(fm(fin_v));
-                                ui.label(if lo.is_finite() { fm(lo) } else { "–".into() });
-                                ui.label(if hi.is_finite() { fm(hi) } else { "–".into() });
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(10.0);
-            }
-            if !curve_hits.is_empty() {
-                ui.label(RichText::new("Curves").strong());
-                egui::Grid::new("summary_curves").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Component").strong());
-                    ui.label(RichText::new("Curve").strong());
-                    ui.label(RichText::new("X axis").strong());
-                    ui.label(RichText::new("Y unit").strong());
-                    for r in &enabled {
-                        ui.label(RichText::new(format!("{} X range", r.case_name)).strong());
-                        ui.label(RichText::new("start").strong());
-                        ui.label(RichText::new("end").strong());
-                        ui.label(RichText::new("min").strong());
-                        ui.label(RichText::new("max").strong());
-                    }
-                    ui.end_row();
-                    for (comp, name, x_name, x_unit, unit) in &curve_hits {
-                        let xnat = if *x_unit == "-" { "" } else { *x_unit };
-                        let ynat = if *unit == "-" { "" } else { *unit };
-                        let xs = UnitSel::get(&ctx, xnat);
-                        let ys = UnitSel::get(&ctx, ynat);
-                        ui.label(*comp);
-                        ui.label(*name);
-                        ui.label(if xs.shown.is_empty() {
-                            (*x_name).to_string()
-                        } else {
-                            format!("{x_name} [{}]", xs.shown)
-                        });
-                        ui.label(RichText::new(if ys.shown.is_empty() { "–" } else { &ys.shown }).weak());
-                        for r in &enabled {
-                            let cv = r.curves.iter().find(|cv| {
-                                cv.comp == *comp && cv.name == *name && cv.x_unit == *x_unit && cv.unit == *unit
-                            });
-                            let pts: Vec<(f64, f64)> = cv
-                                .map(|cv| {
-                                    cv.x.iter()
-                                        .zip(&cv.y)
-                                        .filter_map(|(x, y)| {
-                                            let (xv, yv) = (xs.v(*x), ys.v(*y));
-                                            (xv.is_finite() && yv.is_finite()).then_some((xv, yv))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if pts.is_empty() {
-                                for _ in 0..5 {
-                                    ui.label("–");
-                                }
-                            } else {
-                                let x_lo = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-                                let x_hi = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-                                let y_lo = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                                let y_hi = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                                ui.label(format!("{} .. {}", viewkit::fmt2(x_lo), viewkit::fmt2(x_hi)));
-                                ui.label(viewkit::fmt2(pts.first().unwrap().1));
-                                ui.label(viewkit::fmt2(pts.last().unwrap().1));
-                                ui.label(viewkit::fmt2(y_lo));
-                                ui.label(viewkit::fmt2(y_hi));
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(10.0);
-            }
-            if !spec_hits.is_empty() {
-                ui.label(RichText::new("Spectra").strong());
-                let fs = UnitSel::get(&ctx, "Hz");
-                egui::Grid::new("summary_spectra").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Component").strong());
-                    ui.label(RichText::new("Spectrum").strong());
-                    ui.label(RichText::new("Unit").strong());
-                    for r in &enabled {
-                        ui.label(RichText::new(format!("{} freq range", r.case_name)).strong());
-                        ui.label(RichText::new("peak").strong());
-                        ui.label(RichText::new("peak freq").strong());
-                    }
-                    ui.end_row();
-                    for (comp, name, unit) in &spec_hits {
-                        let ys = UnitSel::get(&ctx, unit);
-                        ui.label(*comp);
-                        ui.label(*name);
-                        ui.label(RichText::new(&ys.shown).weak());
-                        for r in &enabled {
-                            let sp = r.spectra.iter().find(|sp| sp.comp == *comp && sp.name == *name);
-                            let pts: Vec<(f64, f64)> = sp
-                                .map(|sp| {
-                                    sp.freq
-                                        .iter()
-                                        .zip(&sp.data)
-                                        .filter_map(|(fr, val)| {
-                                            let (fv, yv) = (fs.v(*fr), ys.v(*val));
-                                            (fv.is_finite() && yv.is_finite()).then_some((fv, yv))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if pts.is_empty() {
-                                ui.label("–");
-                                ui.label("–");
-                                ui.label("–");
-                            } else {
-                                let f_lo = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-                                let f_hi = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-                                let peak = pts.iter().copied().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
-                                ui.label(format!("{} .. {} {}", viewkit::fmt2(f_lo), viewkit::fmt2(f_hi), fs.shown));
-                                ui.label(viewkit::fmt2(peak.1));
-                                ui.label(viewkit::fmt_unit(peak.0, &fs.shown));
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(10.0);
-            }
-            if n_modes_hit > 0 {
-                ui.label(RichText::new("Modes").strong());
-                let fs = UnitSel::get(&ctx, "Hz");
-                let has_eff = enabled.iter().any(|r| {
-                    r.kind != StudyKind::Buckling && r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0))
-                });
-                // buckling modes hold the load factor λ (dimensionless) instead of a frequency
-                let with_modes: Vec<&&CaseResult> = enabled.iter().filter(|r| !r.modes.is_empty()).collect();
-                let all_buck = !with_modes.is_empty() && with_modes.iter().all(|r| r.kind == StudyKind::Buckling);
-                let any_buck = with_modes.iter().any(|r| r.kind == StudyKind::Buckling);
-                egui::Grid::new("summary_modes").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Case").strong());
-                    ui.label(RichText::new("Mode").strong());
-                    ui.label(
-                        RichText::new(if all_buck {
-                            "Load factor λ".to_string()
-                        } else if any_buck {
-                            format!("Frequency [{}] / load factor λ", fs.shown)
-                        } else {
-                            format!("Frequency [{}]", fs.shown)
-                        })
-                        .strong(),
-                    );
-                    if !all_buck {
-                        ui.label(RichText::new("Damping ζ").strong());
-                    }
-                    if has_eff {
-                        ui.label(RichText::new("Eff. mass x/y/z [kg]").strong());
-                    }
-                    ui.end_row();
-                    for r in &enabled {
-                        for (i, m) in r.modes.iter().enumerate() {
-                            let mode_lbl = format!("mode {}", i + 1);
-                            if !matches_filter(&f, &[&r.case_name, &mode_lbl, "hz"]) {
-                                continue;
-                            }
-                            ui.label(&r.case_name);
-                            ui.label(format!("{}", i + 1));
-                            let buck = r.kind == StudyKind::Buckling;
-                            ui.label(viewkit::fmt2(if buck { m.freq } else { fs.v(m.freq) }));
-                            if !all_buck {
-                                ui.label(if buck { "–".to_string() } else { viewkit::fmt2(m.damping) });
-                            }
-                            if has_eff {
-                                if m.eff_mass.iter().any(|&v| v.abs() > 0.0) {
-                                    ui.label(format!(
-                                        "{} / {} / {}",
-                                        viewkit::fmt2(m.eff_mass[0]),
-                                        viewkit::fmt2(m.eff_mass[1]),
-                                        viewkit::fmt2(m.eff_mass[2])
-                                    ));
+                let sub = if compare_all {
+                    format!("{} channels across {} cases", channel_hits.len(), shown_cases.len())
+                } else {
+                    format!("{} channels · {}", channel_hits.len(), active_case.case_name)
+                };
+                let prev_sort = (self.summary_sort_col, self.summary_sort_asc);
+                let (mut hdr_sort_col, mut hdr_sort_asc) = prev_sort;
+                viewkit::viz_card(
+                    ui,
+                    "Channels",
+                    Some(&sub),
+                    |ui| {
+                        sort_hdr(ui, &mut hdr_sort_col, &mut hdr_sort_asc, 3, "Value");
+                        sort_hdr(ui, &mut hdr_sort_col, &mut hdr_sort_asc, 1, "Name");
+                        sort_hdr(ui, &mut hdr_sort_col, &mut hdr_sort_asc, 0, "Component");
+                        ui.label(RichText::new("Sort:").size(11.0).color(theme::ink_muted(dark)));
+                    },
+                    |ui| {
+                        egui::Grid::new(("summary_channels", compare_all, static_mode))
+                            .spacing([16.0, 6.0])
+                            .min_col_width(56.0)
+                            .show(ui, |ui| {
+                                sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Channel");
+                                sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
+                                if !compare_all {
+                                    if static_mode {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(theme::medium("Initial").size(11.5).color(theme::ink_secondary(dark)));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, "Equilibrium");
+                                        });
+                                    } else {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(theme::medium("Minimum").size(11.5).color(theme::ink_secondary(dark)));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(theme::medium("Maximum").size(11.5).color(theme::ink_secondary(dark)));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(theme::medium("Mean").size(11.5).color(theme::ink_secondary(dark)));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, "Final");
+                                        });
+                                    }
+                                    ui.label(theme::medium("Trend").size(11.5).color(theme::ink_secondary(dark)));
                                 } else {
-                                    ui.label("–");
+                                    for (ri, r) in shown_cases.iter().enumerate() {
+                                        if static_mode {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(theme::medium(format!("{} init", r.case_name)).size(11.5).color(theme::ink_secondary(dark)));
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ri == 0 {
+                                                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &format!("{} eq.", r.case_name));
+                                                } else {
+                                                    ui.label(theme::medium(format!("{} eq.", r.case_name)).size(11.5).color(theme::ink_secondary(dark)));
+                                                }
+                                            });
+                                        } else {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ri == 0 {
+                                                    sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &format!("{} final", r.case_name));
+                                                } else {
+                                                    ui.label(theme::medium(format!("{} final", r.case_name)).size(11.5).color(theme::ink_secondary(dark)));
+                                                }
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(theme::medium("Min").size(11.5).color(theme::ink_secondary(dark)));
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(theme::medium("Max").size(11.5).color(theme::ink_secondary(dark)));
+                                            });
+                                        }
+                                    }
+                                    ui.label(theme::medium("Trend").size(11.5).color(theme::ink_secondary(dark)));
                                 }
+                                ui.end_row();
+
+                                for (row_idx, (comp, name, unit)) in channel_hits.iter().enumerate() {
+                                    let us = UnitSel::get(&ctx, unit);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.label(RichText::new(format!("{comp} · ")).color(theme::ink_muted(dark)));
+                                        ui.label(RichText::new(*name).color(theme::ink_primary(dark)));
+                                    });
+                                    ui.label(
+                                        RichText::new(if us.shown.is_empty() { "–" } else { us.shown.as_str() })
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::ink_muted(dark)),
+                                    );
+                                    let fm = |v: f64| viewkit::fmt2(us.v(v));
+                                    if !compare_all {
+                                        let r = shown_cases[0];
+                                        let k_opt = r.channels.iter().position(|ch| ch.comp == *comp && ch.name == *name);
+                                        let n_ch = k_opt.map_or(0, |k| r.channel_len(k));
+                                        if let Some(k) = k_opt.filter(|_| n_ch > 0) {
+                                            if static_mode {
+                                                mono_cell(ui, fm(r.channel_at(k, 0).unwrap_or(f64::NAN)), None);
+                                                mono_cell(ui, fm(r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN)), None);
+                                            } else {
+                                                let (lo, hi, mean_v, fin_v) = match r.channel_summary(k) {
+                                                    Some(cs) if cs.finite_count > 0 => {
+                                                        (cs.min, cs.max, cs.mean().unwrap_or(f64::NAN), cs.final_val)
+                                                    }
+                                                    _ => (
+                                                        f64::NAN,
+                                                        f64::NAN,
+                                                        f64::NAN,
+                                                        r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN),
+                                                    ),
+                                                };
+                                                mono_cell(ui, if lo.is_finite() { fm(lo) } else { "–".into() }, None);
+                                                mono_cell(ui, if hi.is_finite() { fm(hi) } else { "–".into() }, None);
+                                                mono_cell(ui, if mean_v.is_finite() { fm(mean_v) } else { "–".into() }, None);
+                                                mono_cell(ui, if fin_v.is_finite() { fm(fin_v) } else { "–".into() }, None);
+                                            }
+                                            let vals = sample_sparkline(r, k, n_ch);
+                                            viewkit::sparkline(ui, &vals, 68.0, 18.0, theme::series_line(row_idx, dark));
+                                        } else {
+                                            let dashes = if static_mode { 2 } else { 4 };
+                                            for _ in 0..dashes {
+                                                mono_cell(ui, "–", Some(theme::ink_muted(dark)));
+                                            }
+                                            ui.label(RichText::new("–").color(theme::ink_muted(dark)));
+                                        }
+                                    } else {
+                                        for r in &shown_cases {
+                                            let k_opt = r.channels.iter().position(|ch| ch.comp == *comp && ch.name == *name);
+                                            let n_ch = k_opt.map_or(0, |k| r.channel_len(k));
+                                            let Some(k) = k_opt.filter(|_| n_ch > 0) else {
+                                                let dashes = if static_mode { 2 } else { 3 };
+                                                for _ in 0..dashes {
+                                                    mono_cell(ui, "–", Some(theme::ink_muted(dark)));
+                                                }
+                                                continue;
+                                            };
+                                            if static_mode {
+                                                mono_cell(ui, fm(r.channel_at(k, 0).unwrap_or(f64::NAN)), None);
+                                                mono_cell(ui, fm(r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN)), None);
+                                            } else {
+                                                let (fin_v, lo, hi) = match r.channel_summary(k) {
+                                                    Some(cs) if cs.finite_count > 0 => (cs.final_val, cs.min, cs.max),
+                                                    _ => (
+                                                        r.channel_at(k, n_ch - 1).unwrap_or(f64::NAN),
+                                                        f64::INFINITY,
+                                                        f64::NEG_INFINITY,
+                                                    ),
+                                                };
+                                                mono_cell(ui, fm(fin_v), None);
+                                                mono_cell(ui, if lo.is_finite() { fm(lo) } else { "–".into() }, None);
+                                                mono_cell(ui, if hi.is_finite() { fm(hi) } else { "–".into() }, None);
+                                            }
+                                        }
+                                        // Sparkline from primary shown case
+                                        let r_sp = shown_cases[0];
+                                        if let Some(k) = r_sp.channels.iter().position(|ch| ch.comp == *comp && ch.name == *name) {
+                                            let vals = sample_sparkline(r_sp, k, r_sp.channel_len(k));
+                                            viewkit::sparkline(ui, &vals, 68.0, 18.0, theme::series_line(row_idx, dark));
+                                        } else {
+                                            ui.label(RichText::new("–").color(theme::ink_muted(dark)));
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+                if (hdr_sort_col, hdr_sort_asc) != prev_sort {
+                    self.summary_sort_col = hdr_sort_col;
+                    self.summary_sort_asc = hdr_sort_asc;
+                }
+                ui.add_space(gap);
+            }
+
+            if !metric_hits.is_empty() {
+                let sub = format!("{} metrics", metric_hits.len());
+                viewkit::viz_card(
+                    ui,
+                    "Metrics",
+                    Some(&sub),
+                    |_| {},
+                    |ui| {
+                        egui::Grid::new("metrics").spacing([16.0, 6.0]).show(ui, |ui| {
+                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 0, "Component");
+                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 1, "Metric");
+                            sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 2, "Unit");
+                            for (ri, r) in shown_cases.iter().enumerate() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ri == 0 {
+                                        sort_hdr(ui, &mut self.summary_sort_col, &mut self.summary_sort_asc, 3, &r.case_name);
+                                    } else {
+                                        ui.label(theme::medium(&r.case_name).size(11.5).color(theme::ink_secondary(dark)));
+                                    }
+                                });
                             }
                             ui.end_row();
-                        }
-                    }
+                            for (c, n, u) in &metric_hits {
+                                let us = UnitSel::get(&ctx, u);
+                                ui.label(RichText::new(*c).color(theme::ink_muted(dark)));
+                                ui.label(*n);
+                                ui.label(RichText::new(&us.shown).monospace().size(11.5).color(theme::ink_muted(dark)));
+                                for r in &shown_cases {
+                                    let v = r
+                                        .metrics
+                                        .iter()
+                                        .find(|m| m.0 == *c && m.1 == *n)
+                                        .map(|m| viewkit::fmt2(us.v(m.2)))
+                                        .unwrap_or_else(|| "–".into());
+                                    mono_cell(ui, v, None);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    },
+                );
+                ui.add_space(gap);
+            }
+
+            if !curve_hits.is_empty() {
+                let sub = format!("{} curves", curve_hits.len());
+                viewkit::viz_card(
+                    ui,
+                    "Curves",
+                    Some(&sub),
+                    |_| {},
+                    |ui| {
+                        egui::Grid::new("summary_curves").spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label(theme::medium("Component").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Curve").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("X axis").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Y unit").size(11.5).color(theme::ink_secondary(dark)));
+                            for r in &shown_cases {
+                                ui.label(theme::medium(format!("{} X range", r.case_name)).size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("Start").size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("End").size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("Min").size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("Max").size(11.5).color(theme::ink_secondary(dark)));
+                            }
+                            ui.end_row();
+                            for (comp, name, x_name, x_unit, unit) in &curve_hits {
+                                let xnat = if *x_unit == "-" { "" } else { *x_unit };
+                                let ynat = if *unit == "-" { "" } else { *unit };
+                                let xs = UnitSel::get(&ctx, xnat);
+                                let ys = UnitSel::get(&ctx, ynat);
+                                ui.label(RichText::new(*comp).color(theme::ink_muted(dark)));
+                                ui.label(*name);
+                                ui.label(if xs.shown.is_empty() {
+                                    (*x_name).to_string()
+                                } else {
+                                    format!("{x_name} [{}]", xs.shown)
+                                });
+                                ui.label(
+                                    RichText::new(if ys.shown.is_empty() { "–" } else { &ys.shown })
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::ink_muted(dark)),
+                                );
+                                for r in &shown_cases {
+                                    let cv = r.curves.iter().find(|cv| {
+                                        cv.comp == *comp && cv.name == *name && cv.x_unit == *x_unit && cv.unit == *unit
+                                    });
+                                    let pts: Vec<(f64, f64)> = cv
+                                        .map(|cv| {
+                                            cv.x.iter()
+                                                .zip(&cv.y)
+                                                .filter_map(|(x, y)| {
+                                                    let (xv, yv) = (xs.v(*x), ys.v(*y));
+                                                    (xv.is_finite() && yv.is_finite()).then_some((xv, yv))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if pts.is_empty() {
+                                        for _ in 0..5 {
+                                            mono_cell(ui, "–", Some(theme::ink_muted(dark)));
+                                        }
+                                    } else {
+                                        let x_lo = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                                        let x_hi = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                                        let y_lo = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                                        let y_hi = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                                        mono_cell(ui, format!("{} .. {}", viewkit::fmt2(x_lo), viewkit::fmt2(x_hi)), None);
+                                        mono_cell(ui, viewkit::fmt2(pts.first().unwrap().1), None);
+                                        mono_cell(ui, viewkit::fmt2(pts.last().unwrap().1), None);
+                                        mono_cell(ui, viewkit::fmt2(y_lo), None);
+                                        mono_cell(ui, viewkit::fmt2(y_hi), None);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    },
+                );
+                ui.add_space(gap);
+            }
+
+            if !spec_hits.is_empty() {
+                let fs = UnitSel::get(&ctx, "Hz");
+                let sub = format!("{} spectra", spec_hits.len());
+                viewkit::viz_card(
+                    ui,
+                    "Spectra",
+                    Some(&sub),
+                    |_| {},
+                    |ui| {
+                        egui::Grid::new("summary_spectra").spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label(theme::medium("Component").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Spectrum").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Unit").size(11.5).color(theme::ink_secondary(dark)));
+                            for r in &shown_cases {
+                                ui.label(theme::medium(format!("{} freq range", r.case_name)).size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("Peak").size(11.5).color(theme::ink_secondary(dark)));
+                                ui.label(theme::medium("Peak freq").size(11.5).color(theme::ink_secondary(dark)));
+                            }
+                            ui.end_row();
+                            for (comp, name, unit) in &spec_hits {
+                                let ys = UnitSel::get(&ctx, unit);
+                                ui.label(RichText::new(*comp).color(theme::ink_muted(dark)));
+                                ui.label(*name);
+                                ui.label(RichText::new(&ys.shown).monospace().size(11.5).color(theme::ink_muted(dark)));
+                                for r in &shown_cases {
+                                    let sp = r.spectra.iter().find(|sp| sp.comp == *comp && sp.name == *name);
+                                    let pts: Vec<(f64, f64)> = sp
+                                        .map(|sp| {
+                                            sp.freq
+                                                .iter()
+                                                .zip(&sp.data)
+                                                .filter_map(|(fr, val)| {
+                                                    let (fv, yv) = (fs.v(*fr), ys.v(*val));
+                                                    (fv.is_finite() && yv.is_finite()).then_some((fv, yv))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if pts.is_empty() {
+                                        for _ in 0..3 {
+                                            mono_cell(ui, "–", Some(theme::ink_muted(dark)));
+                                        }
+                                    } else {
+                                        let f_lo = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                                        let f_hi = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                                        let peak = pts.iter().copied().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+                                        mono_cell(ui, format!("{} .. {} {}", viewkit::fmt2(f_lo), viewkit::fmt2(f_hi), fs.shown), None);
+                                        mono_cell(ui, viewkit::fmt2(peak.1), None);
+                                        mono_cell(ui, viewkit::fmt_unit(peak.0, &fs.shown), None);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    },
+                );
+                ui.add_space(gap);
+            }
+
+            if n_modes_hit > 0 {
+                let fs = UnitSel::get(&ctx, "Hz");
+                let has_eff = shown_cases.iter().any(|r| {
+                    r.kind != StudyKind::Buckling && r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0))
                 });
+                let with_modes: Vec<&&CaseResult> = shown_cases.iter().filter(|r| !r.modes.is_empty()).collect();
+                let all_buck = !with_modes.is_empty() && with_modes.iter().all(|r| r.kind == StudyKind::Buckling);
+                let any_buck = with_modes.iter().any(|r| r.kind == StudyKind::Buckling);
+                let sub = format!("{n_modes_hit} modes");
+                viewkit::viz_card(
+                    ui,
+                    "Modes",
+                    Some(&sub),
+                    |_| {},
+                    |ui| {
+                        egui::Grid::new("summary_modes").spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label(theme::medium("Case").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(theme::medium("Mode").size(11.5).color(theme::ink_secondary(dark)));
+                            ui.label(
+                                theme::medium(if all_buck {
+                                    "Load factor λ".to_string()
+                                } else if any_buck {
+                                    format!("Frequency [{}] / load factor λ", fs.shown)
+                                } else {
+                                    format!("Frequency [{}]", fs.shown)
+                                })
+                                .size(11.5)
+                                .color(theme::ink_secondary(dark)),
+                            );
+                            if !all_buck {
+                                ui.label(theme::medium("Damping ζ").size(11.5).color(theme::ink_secondary(dark)));
+                            }
+                            if has_eff {
+                                ui.label(theme::medium("Eff. mass x/y/z [kg]").size(11.5).color(theme::ink_secondary(dark)));
+                            }
+                            ui.end_row();
+                            for r in &shown_cases {
+                                for (i, m) in r.modes.iter().enumerate() {
+                                    let mode_lbl = format!("mode {}", i + 1);
+                                    if !matches_filter(&f, &[&r.case_name, &mode_lbl, "hz"]) {
+                                        continue;
+                                    }
+                                    ui.label(&r.case_name);
+                                    mono_cell(ui, format!("{}", i + 1), None);
+                                    let buck = r.kind == StudyKind::Buckling;
+                                    mono_cell(ui, viewkit::fmt2(if buck { m.freq } else { fs.v(m.freq) }), None);
+                                    if !all_buck {
+                                        mono_cell(ui, if buck { "–".to_string() } else { viewkit::fmt2(m.damping) }, None);
+                                    }
+                                    if has_eff {
+                                        if m.eff_mass.iter().any(|&v| v.abs() > 0.0) {
+                                            mono_cell(
+                                                ui,
+                                                format!(
+                                                    "{} / {} / {}",
+                                                    viewkit::fmt2(m.eff_mass[0]),
+                                                    viewkit::fmt2(m.eff_mass[1]),
+                                                    viewkit::fmt2(m.eff_mass[2])
+                                                ),
+                                                None,
+                                            );
+                                        } else {
+                                            mono_cell(ui, "–", Some(theme::ink_muted(dark)));
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    },
+                );
             }
         });
     }
 
     /// Progress and log of the run in progress (shown until the results are available).
     pub(super) fn live_view(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Simulation running — results appear here when it finishes").strong());
-        });
-        for (name, f) in &self.live_progress {
-            ui.horizontal(|ui| {
-                ui.label(name);
-                ui.add(egui::ProgressBar::new(*f).desired_width(240.0).show_percentage());
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::Frame::new()
+                    .fill(theme::panel_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                    .corner_radius(theme::r_md())
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                theme::semibold("Simulation running — results appear here when it finishes")
+                                    .color(theme::ink_primary(dark)),
+                            );
+                        });
+                        if !self.live_progress.is_empty() {
+                            ui.add_space(6.0);
+                            for (name, f) in &self.live_progress {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).color(theme::ink_secondary(dark)));
+                                    ui.add(egui::ProgressBar::new(*f).desired_width(240.0).show_percentage());
+                                });
+                            }
+                        }
+                    });
+                ui.add_space(10.0);
+                self.log_panel_body(ui, &[]);
             });
-        }
-        ui.separator();
-        self.log_panel(ui, &[]);
     }
 
     pub(super) fn log(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -546,6 +966,17 @@ impl ResultsView {
     /// The run log: plain with one case, else tabs "All" and one per case, each with its warning / error
     /// counts. A running study shows the streamed lines (`live`), a finished one the logs of `results`.
     pub(super) fn log_panel(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.log_panel_body(ui, results);
+            });
+    }
+
+    fn log_panel_body(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         let running = self.running;
         // (case name, its lines, error of the case)
         let groups: Vec<(&str, Vec<&str>, Option<&str>)> = if running {
@@ -563,92 +994,8 @@ impl ResultsView {
         };
         let dark = ui.visuals().dark_mode;
 
-        // Log search, severity filter & Copy Log toolbar
-        let mut copy_log = false;
-        ui.horizontal_wrapped(|ui| {
-            viewkit::search_box(
-                ui,
-                ui.make_persistent_id("log_search"),
-                &mut self.filter_log,
-                "Search log lines…",
-                None,
-            );
-            ui.selectable_value(&mut self.log_sev_filter, 0, "All");
-            ui.selectable_value(&mut self.log_sev_filter, 1, "Warnings & Errors");
-            ui.selectable_value(&mut self.log_sev_filter, 2, "Errors Only");
-            if ui.small_button("Copy Log").on_hover_text("Copy visible filtered log lines to clipboard").clicked() {
-                copy_log = true;
-            }
-        });
-        let lf = self.filter_log.clone();
-        let sev = self.log_sev_filter;
-        let line_ok = |l: &str| -> bool {
-            let k = log_kind(l);
-            let sev_ok = match sev {
-                1 => k == 1 || k == 2,
-                2 => k == 2,
-                _ => true,
-            };
-            sev_ok && (lf.trim().is_empty() || matches_filter(&lf, &[l]))
-        };
-
-        if groups.len() <= 1 {
-            ui.separator();
-            let mut copied: Vec<String> = vec![];
-            egui::ScrollArea::vertical()
-                .id_salt("log_plain")
-                .auto_shrink([false, false])
-                .stick_to_bottom(running)
-                .show(ui, |ui| {
-                    if running {
-                        for (_, l) in &self.live {
-                            if line_ok(l) {
-                                if copy_log {
-                                    copied.push(l.clone());
-                                }
-                                log_label(ui, l);
-                            }
-                        }
-                    }
-                    for (name, lines, err) in &groups {
-                        if !running && let Some(r) = results.first() {
-                            let hdr = format!(
-                                "{name} — {}, {} wall time",
-                                study_kind_label(r.kind),
-                                viewkit::fmt_time(r.wall_time)
-                            );
-                            ui.label(RichText::new(&hdr).strong());
-                            if copy_log {
-                                copied.push(hdr);
-                            }
-                            for l in lines {
-                                if line_ok(l) {
-                                    if copy_log {
-                                        copied.push((*l).to_string());
-                                    }
-                                    log_label(ui, l);
-                                }
-                            }
-                        }
-                        if let Some(e) = err {
-                            let em = format!("error: {e}");
-                            if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
-                                if copy_log {
-                                    copied.push(em.clone());
-                                }
-                                ui.colored_label(crate::app::theme::error(dark), em);
-                            }
-                        }
-                    }
-                });
-            if copy_log {
-                ui.ctx().copy_text(copied.join("\n"));
-                self.io_status = Some((true, format!("Copied {} log lines to clipboard.", copied.len())));
-            }
-            return;
-        }
-        // warning / error counts, recounted only when the number of lines changes
-        let total: usize = groups.iter().map(|g| g.1.len()).sum::<usize>() + groups.len();
+        // Warning / error counts across all groups, recounted only when total line count changes
+        let total: usize = groups.iter().map(|g| g.1.len()).sum::<usize>() + groups.len() + if running { self.live.len() } else { 0 };
         if self.log_counts.0 != total || self.log_counts.1.len() != groups.len() {
             let per: Vec<(u32, u32)> = groups
                 .iter()
@@ -666,87 +1013,261 @@ impl ResultsView {
                 .collect();
             self.log_counts = (total, per);
         }
-        if let Some(sel) = &self.log_tab
-            && !groups.iter().any(|g| g.0 == sel.as_str())
-        {
-            self.log_tab = None;
-        }
         let counts = self.log_counts.1.clone();
-        let (aw, ae) = counts.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        let (aw, ae) = if running && groups.is_empty() {
+            self.live.iter().fold((0u32, 0u32), |(w, e), (_, l)| match log_kind(l) {
+                1 => (w + 1, e),
+                2 => (w, e + 1),
+                _ => (w, e),
+            })
+        } else {
+            counts.iter().fold((0u32, 0u32), |a, c| (a.0 + c.0, a.1 + c.1))
+        };
+
+        // Top header row: Run log title, semantic status pill, search, All | Warnings | Errors toggle, Copy
+        let mut copy_log = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(theme::semibold("Run log").size(16.0).color(theme::ink_primary(dark)));
+
+            let (pill_bg, pill_fg, pill_icon, pill_txt) = if running {
+                (theme::info_bg(dark), theme::accent(dark), None, "Running".to_string())
+            } else if ae > 0 {
+                (
+                    theme::error_bg(dark),
+                    theme::error(dark),
+                    Some(ic::ERROR),
+                    format!("{ae} error{}", if ae == 1 { "" } else { "s" }),
+                )
+            } else if aw > 0 {
+                (
+                    theme::warn_bg(dark),
+                    theme::warn(dark),
+                    Some(ic::WARNING),
+                    format!("{aw} warning{}", if aw == 1 { "" } else { "s" }),
+                )
+            } else {
+                (theme::success_bg(dark), theme::success(dark), Some(ic::CHECK), "Finished".to_string())
+            };
+            egui::Frame::new()
+                .fill(pill_bg)
+                .stroke(Stroke::new(1.0, pill_fg.gamma_multiply(0.35)))
+                .corner_radius(theme::r_sm())
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if let Some(icon) = pill_icon {
+                            icons::show(ui, icon, 12.0, pill_fg);
+                        } else {
+                            ui.spinner();
+                        }
+                        ui.label(theme::medium(pill_txt).size(11.5).color(pill_fg));
+                    });
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add(icons::button(ic::COPY, "Copy"))
+                    .on_hover_text("Copy visible filtered log lines to clipboard")
+                    .clicked()
+                {
+                    copy_log = true;
+                }
+                segmented_toggle(
+                    ui,
+                    &mut self.log_sev_filter,
+                    &[(0u8, "All"), (1u8, "Warnings"), (2u8, "Errors")],
+                );
+                let search_w = ui.available_width().clamp(130.0, 210.0);
+                ui.allocate_ui(Vec2::new(search_w, theme::ctl_h()), |ui| {
+                    viewkit::search_box(
+                        ui,
+                        ui.make_persistent_id("log_search"),
+                        &mut self.filter_log,
+                        "Filter log lines…",
+                        None,
+                    );
+                });
+            });
+        });
+
+        let lf = self.filter_log.clone();
+        let sev = self.log_sev_filter;
+        let line_ok = |l: &str| -> bool {
+            let k = log_kind(l);
+            let sev_ok = match sev {
+                1 => k == 1 || k == 2,
+                2 => k == 2,
+                _ => true,
+            };
+            sev_ok && (lf.trim().is_empty() || matches_filter(&lf, &[l]))
+        };
+
         let mut pick = self.log_tab.clone();
-        let tab = |ui: &mut egui::Ui, pick: &mut Option<String>, name: Option<&str>, w: u32, e: u32| {
-            if ui.selectable_label(pick.as_deref() == name, name.unwrap_or("All")).clicked() {
-                *pick = name.map(str::to_string);
-            }
-            if e > 0 {
-                ui.label(RichText::new(format!("{e} err")).small().color(crate::app::theme::error(dark)));
-            }
-            if w > 0 {
-                ui.label(RichText::new(format!("{w} warn")).small().color(crate::app::theme::warn(dark)));
+        if groups.len() > 1 {
+            if let Some(sel) = &pick
+                && !groups.iter().any(|g| g.0 == sel.as_str())
+            {
+                pick = None;
             }
             ui.add_space(6.0);
-        };
-        ui.horizontal_wrapped(|ui| {
-            tab(ui, &mut pick, None, aw, ae);
-            for (g, c) in groups.iter().zip(&counts) {
-                tab(ui, &mut pick, Some(g.0), c.0, c.1);
-            }
-        });
-        ui.separator();
-        let mut copied: Vec<String> = vec![];
-        egui::ScrollArea::vertical()
-            .id_salt(("log_tabs", running))
-            .auto_shrink([false, false])
-            .stick_to_bottom(running)
-            .show(ui, |ui| match &pick {
-                Some(name) => {
-                    if let Some((_, lines, err)) = groups.iter().find(|g| g.0 == name.as_str()) {
-                        for l in lines {
-                            if line_ok(l) {
-                                if copy_log {
-                                    copied.push((*l).to_string());
-                                }
-                                log_label(ui, l);
-                            }
-                        }
-                        if let Some(e) = err {
-                            let em = format!("error: {e}");
-                            if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
-                                if copy_log {
-                                    copied.push(em.clone());
-                                }
-                                ui.colored_label(crate::app::theme::error(dark), em);
-                            }
-                        }
-                    }
+            let case_tab = |ui: &mut egui::Ui, pick: &mut Option<String>, name: Option<&str>, w: u32, e: u32| {
+                let active = pick.as_deref() == name;
+                let lbl = name.unwrap_or("All cases");
+                let fill = if active { theme::panel_fill(dark) } else { Color32::TRANSPARENT };
+                let stroke = if active {
+                    Stroke::new(1.0, theme::border_default(dark))
+                } else {
+                    Stroke::NONE
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(lbl)
+                                .size(12.0)
+                                .color(if active { theme::ink_primary(dark) } else { theme::ink_secondary(dark) }),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(theme::r_sm()),
+                    )
+                    .clicked()
+                {
+                    *pick = name.map(str::to_string);
                 }
-                None => {
-                    // every case's lines in the order they happened (the wall-clock stamps), tagged with the case
-                    let mut all: Vec<(&str, &str)> =
-                        groups.iter().flat_map(|g| g.1.iter().map(move |l| (g.0, *l))).collect();
-                    all.sort_by(|a, b| wall_stamp(a.1).cmp(wall_stamp(b.1)));
-                    for (name, l) in all {
-                        let tagged = tag_case(l, name);
-                        if line_ok(&tagged) {
-                            if copy_log {
-                                copied.push(tagged.clone());
-                            }
-                            log_label(ui, &tagged);
-                        }
-                    }
-                    for (name, _, err) in &groups {
-                        if let Some(e) = err {
-                            let em = format!("{name}: error: {e}");
-                            if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
-                                if copy_log {
-                                    copied.push(em.clone());
-                                }
-                                ui.colored_label(crate::app::theme::error(dark), em);
-                            }
-                        }
-                    }
+                if e > 0 {
+                    ui.label(RichText::new(format!("{e} err")).size(theme::FONT_MIN).color(theme::error(dark)));
+                }
+                if w > 0 {
+                    ui.label(RichText::new(format!("{w} warn")).size(theme::FONT_MIN).color(theme::warn(dark)));
+                }
+                ui.add_space(4.0);
+            };
+            ui.horizontal_wrapped(|ui| {
+                case_tab(ui, &mut pick, None, aw, ae);
+                for (g, c) in groups.iter().zip(&counts) {
+                    case_tab(ui, &mut pick, Some(g.0), c.0, c.1);
                 }
             });
+        }
+
+        ui.add_space(10.0);
+
+        // Monospace bordered log card
+        let mut copied: Vec<String> = vec![];
+        egui::Frame::new()
+            .fill(theme::panel_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(theme::r_md())
+            .inner_margin(egui::Margin::symmetric(0, 6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt(("log_card_scroll", running, groups.len() > 1))
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(running)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if groups.len() <= 1 {
+                            if running {
+                                for (_, l) in &self.live {
+                                    if line_ok(l) {
+                                        if copy_log {
+                                            copied.push(l.clone());
+                                        }
+                                        log_row(ui, l);
+                                    }
+                                }
+                            }
+                            for (name, lines, err) in &groups {
+                                if !running
+                                    && let Some(r) = results.first()
+                                {
+                                    let hdr = format!(
+                                        "{name} — {}, {} wall time",
+                                        study_kind_label(r.kind),
+                                        viewkit::fmt_time(r.wall_time)
+                                    );
+                                    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4)).show(ui, |ui| {
+                                        ui.label(theme::semibold(&hdr).size(12.0).color(theme::ink_primary(dark)));
+                                    });
+                                    if copy_log {
+                                        copied.push(hdr);
+                                    }
+                                    for l in lines {
+                                        if line_ok(l) {
+                                            if copy_log {
+                                                copied.push((*l).to_string());
+                                            }
+                                            log_row(ui, l);
+                                        }
+                                    }
+                                }
+                                if let Some(e) = err {
+                                    let em = format!("error: {e}");
+                                    if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                                        if copy_log {
+                                            copied.push(em.clone());
+                                        }
+                                        log_error_row(ui, &em);
+                                    }
+                                }
+                            }
+                        } else {
+                            match &pick {
+                                Some(name) => {
+                                    if let Some((_, lines, err)) = groups.iter().find(|g| g.0 == name.as_str()) {
+                                        for l in lines {
+                                            if line_ok(l) {
+                                                if copy_log {
+                                                    copied.push((*l).to_string());
+                                                }
+                                                log_row(ui, l);
+                                            }
+                                        }
+                                        if let Some(e) = err {
+                                            let em = format!("error: {e}");
+                                            if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                                                if copy_log {
+                                                    copied.push(em.clone());
+                                                }
+                                                log_error_row(ui, &em);
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let mut all: Vec<(&str, &str)> =
+                                        groups.iter().flat_map(|g| g.1.iter().map(move |l| (g.0, *l))).collect();
+                                    all.sort_by(|a, b| wall_stamp(a.1).cmp(wall_stamp(b.1)));
+                                    for (name, l) in all {
+                                        let tagged = tag_case(l, name);
+                                        if line_ok(&tagged) {
+                                            if copy_log {
+                                                copied.push(tagged.clone());
+                                            }
+                                            log_row(ui, &tagged);
+                                        }
+                                    }
+                                    for (name, _, err) in &groups {
+                                        if let Some(e) = err {
+                                            let em = format!("{name}: error: {e}");
+                                            if lf.trim().is_empty() || matches_filter(&lf, &[&em]) {
+                                                if copy_log {
+                                                    copied.push(em.clone());
+                                                }
+                                                log_error_row(ui, &em);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
         if copy_log {
             ui.ctx().copy_text(copied.join("\n"));
             self.io_status = Some((true, format!("Copied {} log lines to clipboard.", copied.len())));

@@ -3,8 +3,8 @@
 //! The guided setup maps measured channels to model channels of the same name and fits every case
 //! parameter within a factor `span` around its value (as the MCP tool `calibrate_model` does).
 
-use super::{detach, icons, numfield, viewkit};
-use eframe::egui::{self, RichText};
+use super::{detach, icons, numfield, theme, viewkit};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use omp::daq::DaqFile;
 use omp::model::Project;
 use omp::opt::calibrate::{self, CalChannel, CalMethod, CalParam, CalResult, CalSetup, MEASURED_TABLE_PREFIX};
@@ -142,149 +142,193 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
     }
     let running = st.job.is_some();
 
-    ui.label(RichText::new("1. Measurement").strong());
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Open measurement file…").on_hover_text("TDMS, MDF4, HDF5 or CSV").clicked()
-            && let Some(p) = rfd::FileDialog::new()
-                .add_filter("Measurement", &["tdms", "mf4", "mdf", "h5", "hdf5", "csv"])
-                .pick_file()
-        {
-            match omp::daq::read_daq_file(&p) {
-                Ok(d) => {
-                    st.data_label = p.display().to_string();
-                    st.data = Some(d);
-                    st.error = None;
+    egui::ScrollArea::vertical().id_salt("cal_window_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        viewkit::card(
+            ui,
+            "1. Measurement",
+            Some("Load a DAQ file or model measurement tables"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open measurement file…").on_hover_text("TDMS, MDF4, HDF5 or CSV").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Measurement", &["tdms", "mf4", "mdf", "h5", "hdf5", "csv"])
+                            .pick_file()
+                    {
+                        match omp::daq::read_daq_file(&p) {
+                            Ok(d) => {
+                                st.data_label = p.display().to_string();
+                                st.data = Some(d);
+                                st.error = None;
+                            }
+                            Err(e) => st.error = Some(e),
+                        }
+                    }
+                    if ui
+                        .button(format!("Use model tables ({MEASURED_TABLE_PREFIX}*)"))
+                        .on_hover_text("Measurement stored as lookup tables in the model (see the Tables sheet)")
+                        .clicked()
+                    {
+                        match calibrate::daq_from_tables(project, MEASURED_TABLE_PREFIX) {
+                            Ok(d) => {
+                                st.data_label = "model tables".into();
+                                st.data = Some(d);
+                                st.error = None;
+                            }
+                            Err(e) => st.error = Some(e),
+                        }
+                    }
+                });
+                match &st.data {
+                    Some(d) => {
+                        ui.add_space(theme::SP_XS);
+                        ui.label(
+                            RichText::new(format!("{}: {} channel(s)", st.data_label, d.channels().len()))
+                                .small()
+                                .color(theme::ink_secondary(dark)),
+                        );
+                        egui::CollapsingHeader::new(RichText::new("Channels").small()).default_open(false).show(ui, |ui| {
+                            for (g, c) in d.channels() {
+                                let (mn, mx) = c
+                                    .values
+                                    .iter()
+                                    .filter(|v| v.is_finite())
+                                    .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}/{} [{}]  n={}  {mn:.4e} .. {mx:.4e}",
+                                        g.name,
+                                        c.name,
+                                        c.unit,
+                                        c.len()
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(theme::ink_secondary(dark)),
+                                );
+                            }
+                        });
+                    }
+                    None => {
+                        ui.add_space(theme::SP_XS);
+                        ui.label(RichText::new("No measurement loaded.").small().color(theme::ink_muted(dark)));
+                    }
                 }
-                Err(e) => st.error = Some(e),
-            }
-        }
-        if ui
-            .button(format!("Use model tables ({MEASURED_TABLE_PREFIX}*)"))
-            .on_hover_text("Measurement stored as lookup tables in the model (see the Tables window)")
-            .clicked()
-        {
-            match calibrate::daq_from_tables(project, MEASURED_TABLE_PREFIX) {
-                Ok(d) => {
-                    st.data_label = "model tables".into();
-                    st.data = Some(d);
-                    st.error = None;
+            },
+        );
+        ui.add_space(theme::SP_SM);
+
+        viewkit::card(
+            ui,
+            "2. Parameters and channels",
+            Some("Map measured signals and configure parameter bounds"),
+            |ui| {
+                ui.checkbox(&mut st.guided, "Guided setup").on_hover_text(
+                    "Maps measured channels to model channels of the same name and fits every case parameter within a factor around its value (needs one model run)",
+                );
+                if st.guided {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Span (factor around the current value)");
+                        numfield::bounded_drag(ui, &mut st.span, 1.01, 1000.0, |dv| dv.speed(0.1));
+                    });
+                    if project.cases.params.is_empty() {
+                        viewkit::status_banner(
+                            ui,
+                            viewkit::Severity::Warn,
+                            "The model has no case parameters: bind attributes to [name] first.",
+                        );
+                    }
+                } else {
+                    manual_setup(ui, st, project);
                 }
-                Err(e) => st.error = Some(e),
-            }
-        }
-    });
-    match &st.data {
-        Some(d) => {
-            ui.label(RichText::new(format!("{}: {} channel(s)", st.data_label, d.channels().len())).small());
-            egui::CollapsingHeader::new(RichText::new("Channels").small()).default_open(false).show(ui, |ui| {
-                for (g, c) in d.channels() {
-                    let (mn, mx) = c
-                        .values
-                        .iter()
-                        .filter(|v| v.is_finite())
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-                    ui.label(
-                        RichText::new(format!(
-                            "{}/{} [{}]  n={}  {mn:.4e} .. {mx:.4e}",
-                            g.name,
-                            c.name,
-                            c.unit,
-                            c.len()
-                        ))
-                        .small()
-                        .monospace(),
-                    );
+                ui.add_space(theme::SP_XS);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Method");
+                    egui::ComboBox::from_id_salt("cal_method").selected_text(cal_method_label(st.method)).show_ui(ui, |ui| {
+                        for m in [
+                            CalMethod::Auto,
+                            CalMethod::LbfgsB,
+                            CalMethod::NelderMead,
+                            CalMethod::BayesOpt,
+                            CalMethod::Adjoint,
+                            CalMethod::LevenbergMarquardt,
+                        ] {
+                            ui.selectable_value(&mut st.method, m, cal_method_label(m));
+                        }
+                    });
+                    ui.label("Max evaluations");
+                    numfield::bounded_drag(ui, &mut st.max_evals, 1.0, MAX_EVALS as f64, |dv| dv.speed(5.0));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut st.shift_on, "Fit a time shift within ±");
+                    ui.add_enabled_ui(st.shift_on, |ui| {
+                        numfield::bounded_sci(ui, &mut st.max_shift, 1e-6, 1e6, 0.01);
+                    });
+                    ui.label("s");
+                });
+            },
+        );
+        ui.add_space(theme::SP_SM);
+
+        viewkit::card(ui, "3. Run and apply", None, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let can = st.data.is_some() && !running;
+                let bg = theme::solid_accent_bg(dark);
+                let ink = theme::on_solid(bg);
+                let cal_btn = egui::Button::new(theme::semibold("Calibrate").color(ink))
+                    .fill(bg)
+                    .corner_radius(theme::r_sm());
+                if ui.add_enabled(can, cal_btn).clicked() {
+                    start(ui.ctx(), st, project);
+                }
+                if running {
+                    if ui.button("Stop").clicked()
+                        && let Some((_, c)) = &st.job
+                    {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    ui.spinner();
+                }
+                let can_apply = st.result.is_some() && !running;
+                if ui.add_enabled(can_apply, egui::Button::new("Apply fitted values to case parameters")).clicked()
+                    && let Some(r) = &st.result
+                {
+                    r.apply_to_project(project);
+                    st.status = "Fitted values written to the case parameters.".into();
+                    changed = true;
                 }
             });
-        }
-        None => {
-            ui.label(RichText::new("No measurement loaded.").small().weak());
-        }
-    }
+            if let Some(e) = &st.error {
+                ui.add_space(theme::SP_XS);
+                viewkit::status_banner(ui, viewkit::Severity::Error, e);
+            }
+            if !st.status.is_empty() {
+                ui.add_space(theme::SP_XS);
+                viewkit::status_banner(ui, viewkit::Severity::Success, &st.status);
+            }
+        });
 
-    ui.separator();
-    ui.label(RichText::new("2. Parameters and channels").strong());
-    ui.checkbox(&mut st.guided, "Guided setup").on_hover_text("Maps measured channels to model channels of the same name and fits every case parameter within a factor around its value (needs one model run)");
-    if st.guided {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Span (factor around the current value)");
-            numfield::bounded_drag(ui, &mut st.span, 1.01, 1000.0, |dv| dv.speed(0.1));
-        });
-        if project.cases.params.is_empty() {
-            viewkit::status_banner(
-                ui,
-                viewkit::Severity::Warn,
-                "The model has no case parameters: bind attributes to [name] first.",
-            );
-        }
-    } else {
-        manual_setup(ui, st, project);
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Method");
-        egui::ComboBox::from_id_salt("cal_method").selected_text(cal_method_label(st.method)).show_ui(ui, |ui| {
-            for m in [
-                CalMethod::Auto,
-                CalMethod::LbfgsB,
-                CalMethod::NelderMead,
-                CalMethod::BayesOpt,
-                CalMethod::Adjoint,
-                CalMethod::LevenbergMarquardt,
-            ] {
-                ui.selectable_value(&mut st.method, m, cal_method_label(m));
-            }
-        });
-        ui.label("Max evaluations");
-        numfield::bounded_drag(ui, &mut st.max_evals, 1.0, MAX_EVALS as f64, |dv| dv.speed(5.0));
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut st.shift_on, "Fit a time shift within ±");
-        ui.add_enabled_ui(st.shift_on, |ui| {
-            numfield::bounded_sci(ui, &mut st.max_shift, 1e-6, 1e6, 0.01);
-        });
-        ui.label("s");
-    });
-
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        let can = st.data.is_some() && !running;
-        if ui.add_enabled(can, egui::Button::new(RichText::new("Calibrate").strong())).clicked() {
-            start(ui.ctx(), st, project);
-        }
-        if running {
-            if ui.button("Stop").clicked()
-                && let Some((_, c)) = &st.job
-            {
-                c.store(true, Ordering::Relaxed);
-            }
-            ui.spinner();
-        }
-        let can_apply = st.result.is_some() && !running;
-        if ui.add_enabled(can_apply, egui::Button::new("Apply fitted values to the case parameters")).clicked()
-            && let Some(r) = &st.result
-        {
-            r.apply_to_project(project);
-            st.status = "Fitted values written to the case parameters.".into();
-            changed = true;
-        }
-    });
-    if let Some(e) = &st.error {
-        viewkit::status_banner(ui, viewkit::Severity::Error, e);
-    }
-    if !st.status.is_empty() {
-        viewkit::status_banner(ui, viewkit::Severity::Success, &st.status);
-    }
-    let _ = dark;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if let Some(r) = &st.result {
-            ui.label(RichText::new("Result").strong());
-            ui.label(RichText::new(r.summary()).monospace().small());
-        }
-        if !st.log.is_empty() {
-            ui.label(RichText::new("Guided setup").strong());
-            for l in &st.log {
-                ui.label(RichText::new(l).small());
-            }
+        if st.result.is_some() || !st.log.is_empty() {
+            ui.add_space(theme::SP_SM);
+            viewkit::card(ui, "Calibration output", None, |ui| {
+                if let Some(r) = &st.result {
+                    egui::Frame::new()
+                        .fill(theme::well_fill(dark))
+                        .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+                        .corner_radius(CornerRadius::same(theme::r_sm()))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(r.summary()).monospace().small().color(theme::ink_primary(dark)));
+                        });
+                }
+                if !st.log.is_empty() {
+                    ui.add_space(theme::SP_XS);
+                    ui.label(theme::semibold("Guided setup log").size(12.0).color(theme::ink_primary(dark)));
+                    for l in &st.log {
+                        ui.label(RichText::new(l).small().color(theme::ink_secondary(dark)));
+                    }
+                }
+            });
         }
     });
     changed

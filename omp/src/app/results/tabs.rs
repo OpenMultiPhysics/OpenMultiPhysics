@@ -1,89 +1,125 @@
 //! Domain-specific result tab wrappers (flow, engine, CFD, nozzle, PDE, magnetics, timing, schematics, vehicle).
 
 use super::state::*;
+use crate::app::icons::views;
+use crate::app::theme;
 use crate::app::viewkit;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, RichText, Stroke};
 use omp::model::StudyKind;
 use omp::run::CaseResult;
 
+/// Subtle compact top action bar for viewer-level quick actions (e.g. Fit, static state toggle, notes).
+fn tab_action_strip(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(add_contents);
+        });
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
+}
+
 impl ResultsView {
-    /// Gas network flow view with playback.
+    /// Gas network flow view with pinned bottom transport bar.
     pub(super) fn flow_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if r.flow.is_none() || r.flow_frames.is_empty() {
-            ui.label(RichText::new("This case has no gas network.").weak());
+            viewkit::empty_state(
+                ui,
+                views::FLOW,
+                "No gas network in this case",
+                "Add gas network components (tubes, vessels, cylinders) and run a study to inspect flow results.",
+            );
             return;
         }
         let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
-        if r.kind == StudyKind::Static && times.len() == 2 {
-            ui.horizontal(|ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
-                    && let Some(v) = &mut self.flow
-                {
-                    v.fitted = false;
-                }
-                ui.separator();
-                self.state_toggle_inline(ui);
-            });
-        } else if times.len() > 1 {
-            self.playback_with(ui, &times, true, |this, ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
-                    && let Some(v) = &mut this.flow
-                {
-                    v.fitted = false;
-                }
-                ui.separator();
-            });
-            if r.kind == StudyKind::Frequency {
-                ui.label(RichText::new("state the acoustic network is linearized about").weak());
+        let kind = r.kind;
+        let is_static_pair = kind == StudyKind::Static && times.len() == 2;
+        if !is_static_pair && times.len() > 1 {
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
             }
-        } else {
-            ui.horizontal(|ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
-                    && let Some(v) = &mut self.flow
-                {
-                    v.fitted = false;
+        }
+        // Fit lives in the viewer's card header; the strip only carries the state toggle or note
+        if is_static_pair || kind == StudyKind::Frequency {
+            tab_action_strip(ui, |ui| {
+                if is_static_pair {
+                    self.state_toggle_inline(ui);
                 }
-                if r.kind == StudyKind::Frequency {
-                    ui.label(RichText::new("state the acoustic network is linearized about").weak());
+                if kind == StudyKind::Frequency {
+                    if is_static_pair {
+                        ui.separator();
+                    }
+                    ui.label(RichText::new("State the acoustic network is linearized about").small().weak());
                 }
             });
         }
-        let k = self.frame.min(times.len() - 1);
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let k = self.frame.min(r.flow_frames.len().saturating_sub(1));
         self.flow_for_mut(r).show(ui, case, r, k);
     }
 
-    /// Engine view (cylinder indicators of the gas network) with playback.
+    /// Engine view (cylinder indicators of the gas network) with pinned bottom transport bar.
     pub(super) fn engine_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::engine_view::has_data(r) {
-            ui.label(RichText::new("This case has no engine cylinders with stored states (a transient run with Engine Cylinder components).").weak());
+            viewkit::empty_state(
+                ui,
+                views::ENGINE,
+                "No engine cylinder results",
+                "Run a transient study with Engine Cylinder components to inspect p–V diagrams and crank-angle traces.",
+            );
             return;
         }
         let times = crate::app::engine_view::times(r);
-        self.playback(ui, &times, true);
-        let k = self.frame.min(times.len() - 1);
-        let case = self.anim_case;
+        if times.len() > 1
+            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
+        {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
+        }
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let k = self.frame.min(crate::app::engine_view::times(r).len().saturating_sub(1));
         self.engine_for_mut(r).show(ui, case, r, k);
     }
 
-    /// CFD view (flow field of a CFD domain) with playback.
+    /// CFD view (flow field of a CFD domain) with pinned bottom transport bar.
     pub(super) fn cfd_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::cfd_view::has_data(r) {
-            ui.label(RichText::new("This case has no CFD flow-field frames to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::FLOW,
+                "No CFD flow-field frames",
+                "This case has no stored CFD domain frames to inspect.",
+            );
             return;
         }
         let times = crate::app::cfd_view::times(r);
-        if times.len() > 1 {
-            self.playback(ui, &times, true);
+        if times.len() > 1
+            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
+        {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
         }
-        let k = self.frame.min(times.len().saturating_sub(1));
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let k = self.frame.min(crate::app::cfd_view::times(r).len().saturating_sub(1));
         self.cfd_mut().show(ui, case, r, k);
     }
 
@@ -91,46 +127,74 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::nozzle_view::has_data(r) {
-            ui.label(RichText::new("This case has no nozzle field frames to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::NOZZLE,
+                "No nozzle field frames",
+                "This case has no rocket nozzle field frames to inspect.",
+            );
             return;
         }
         let times = crate::app::nozzle_view::times(r);
-        if times.len() > 1 {
-            self.playback(ui, &times, true);
+        if times.len() > 1
+            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
+        {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
         }
-        let k = self.frame.min(times.len().saturating_sub(1));
-        let case = self.anim_case;
-        self.nozzle_mut().show(ui, case, r, times[k]);
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let cur_times = crate::app::nozzle_view::times(r);
+        let k = self.frame.min(cur_times.len().saturating_sub(1));
+        let t = cur_times.get(k).copied().unwrap_or(0.0);
+        self.nozzle_mut().show(ui, case, r, t);
     }
 
     pub(super) fn pde_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::pde_view::has_data(r) {
-            ui.label(RichText::new("This case has no PDE field frames to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::FIELD,
+                "No PDE field frames",
+                "This case has no 2D finite-element PDE field frames to inspect.",
+            );
             return;
         }
         let axis = self.pde_mut().frame_axis(r);
         let kind = self.pde_mut().dom(r).map(|f| f.axis.clone()).unwrap_or_default();
         if axis.len() > 1 {
             if kind == "t" {
-                self.playback(ui, &axis, true);
+                if let Some(new_case) = self.bottom_transport_bar(ui, &axis, true, results) {
+                    self.select_anim_case(new_case, results);
+                    ui.ctx().request_repaint();
+                    return;
+                }
             } else {
-                // modes and frequencies are not a time line: a plain frame slider
+                // Modes and frequencies are not a time line: compact top selector strip
                 self.frame = self.frame.min(axis.len() - 1);
-                ui.horizontal(|ui| {
+                tab_action_strip(ui, |ui| {
                     ui.label(if kind == "mode" { "Mode" } else { "Frequency" });
-                    ui.add(egui::Slider::new(&mut self.frame, 0..=axis.len() - 1).show_value(false));
-                    ui.label(if kind == "mode" {
-                        format!("{} of {}", self.frame + 1, axis.len())
-                    } else {
-                        format!("{} Hz", viewkit::fmt2(axis[self.frame]))
-                    });
+                    viewkit::scrubber(ui, &mut self.frame, axis.len() - 1);
+                    ui.label(
+                        RichText::new(if kind == "mode" {
+                            format!("{} of {}", self.frame + 1, axis.len())
+                        } else {
+                            format!("{} Hz", viewkit::fmt2(axis[self.frame]))
+                        })
+                        .monospace(),
+                    );
                 });
             }
         }
-        let k = self.frame.min(axis.len().saturating_sub(1));
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let cur_axis = self.pde_mut().frame_axis(r);
+        let k = self.frame.min(cur_axis.len().saturating_sub(1));
         self.pde_mut().show(ui, case, r, k);
     }
 
@@ -138,17 +202,28 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::mag_view::has_data(r) {
-            ui.label(RichText::new("This case has no magnetics field or B-H trajectory data to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::MAGNET,
+                "No magnetics field data",
+                "This case has no magnetics field or B–H trajectory data to inspect.",
+            );
             return;
         }
         let times = crate::app::mag_view::times(r);
         if r.kind == StudyKind::Static && times.len() == 2 {
-            self.state_toggle(ui);
-        } else if times.len() > 1 {
-            self.playback(ui, &times, true);
+            tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
+        } else if times.len() > 1
+            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
+        {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
         }
-        let k = self.frame.min(times.len().saturating_sub(1));
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let k = self.frame.min(crate::app::mag_view::times(r).len().saturating_sub(1));
         self.mag_mut().show(ui, case, r, k);
     }
 
@@ -156,113 +231,97 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::timing_view::has_data(r) {
-            ui.label(RichText::new("This case has no digital timing or logic signals to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::TIMING,
+                "No digital timing signals",
+                "This case has no digital timing or logic signals to inspect.",
+            );
             return;
         }
         let case = self.anim_case;
         self.timing_for_mut(results).show(ui, case, r);
     }
 
-    /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with playback.
+    /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with bottom transport bar.
     pub(super) fn schematic_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
-        let (ok, times, what) = match self.tab {
-            RTab::Circuit => {
-                (crate::app::circuit_view::has_data(r), crate::app::circuit_view::times(r), "an electrical circuit")
-            }
-            RTab::Motor => {
-                (crate::app::motor_view::has_data(r), crate::app::motor_view::times(r), "an electric machine")
-            }
-            RTab::Thermal => {
-                (crate::app::thermal_view::has_data(r), crate::app::thermal_view::times(r), "a heat transfer network")
-            }
-            _ => (crate::app::mech_view::has_data(r), crate::app::mech_view::times(r), "a mechanical system"),
+        let (ok, times, icon, what) = match self.tab {
+            RTab::Circuit => (
+                crate::app::circuit_view::has_data(r),
+                crate::app::circuit_view::times(r),
+                views::BOLT,
+                "an electrical circuit",
+            ),
+            RTab::Motor => (
+                crate::app::motor_view::has_data(r),
+                crate::app::motor_view::times(r),
+                views::MOTOR,
+                "an electric machine",
+            ),
+            RTab::Thermal => (
+                crate::app::thermal_view::has_data(r),
+                crate::app::thermal_view::times(r),
+                views::THERMOMETER,
+                "a heat transfer network",
+            ),
+            _ => (
+                crate::app::mech_view::has_data(r),
+                crate::app::mech_view::times(r),
+                views::MECHANICS,
+                "a mechanical system",
+            ),
         };
         if !ok {
-            ui.label(RichText::new(format!("This case has no {what} with results to show.")).weak());
+            viewkit::empty_state(
+                ui,
+                icon,
+                "No viewer data for this case",
+                &format!("This case has no {what} with results to show."),
+            );
             return;
         }
-        let fit_label = if self.tab == RTab::Motor { "Reset Plot" } else { "Fit" };
-        let fit_tip = if self.tab == RTab::Motor {
-            "Reset the torque-speed plot bounds"
-        } else {
-            "Fit the view (or double-click it)"
-        };
-        let freq_note = if self.tab == RTab::Circuit && r.kind == StudyKind::Frequency {
-            Some(
-                "AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate",
-            )
-        } else if self.tab == RTab::Mechanics && r.kind == StudyKind::Frequency && times.len() > 1 {
-            Some(
-                "frequency response: the frame slider sweeps the frequency (rings: response amplitude of the checked quantities)",
-            )
+        let kind = r.kind;
+        let is_static_pair = kind == StudyKind::Static && times.len() == 2;
+        if !is_static_pair && times.len() > 1 {
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
+        let freq_note = if self.tab == RTab::Circuit && kind == StudyKind::Frequency {
+            Some("AC steady state: the frame slider sweeps the frequency; amplitudes oscillate at a slow animation rate")
+        } else if self.tab == RTab::Mechanics && kind == StudyKind::Frequency && times.len() > 1 {
+            Some("Frequency response: the frame slider sweeps the frequency (rings show response amplitude of checked quantities)")
         } else {
             None
         };
-        if r.kind == StudyKind::Static && times.len() == 2 {
-            ui.horizontal(|ui| {
-                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    if let Some(v) = &mut self.circuit {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.motor {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.mechanics {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.thermal {
-                        v.refit_view();
-                    }
-                }
-                ui.separator();
-                self.state_toggle_inline(ui);
-            });
-        } else if times.len() > 1 {
-            self.playback_with(ui, &times, true, |this, ui| {
-                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    if let Some(v) = &mut this.circuit {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut this.motor {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut this.mechanics {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut this.thermal {
-                        v.refit_view();
-                    }
-                }
-                ui.separator();
-            });
-            if let Some(note) = freq_note {
-                ui.label(RichText::new(note).small().weak());
-            }
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    if let Some(v) = &mut self.circuit {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.motor {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.mechanics {
-                        v.refit_view();
-                    }
-                    if let Some(v) = &mut self.thermal {
-                        v.refit_view();
-                    }
+        // Fit / reset live in each viewer's card header; the strip only carries the state toggle or note
+        if is_static_pair || freq_note.is_some() {
+            tab_action_strip(ui, |ui| {
+                if is_static_pair {
+                    self.state_toggle_inline(ui);
                 }
                 if let Some(note) = freq_note {
-                    ui.label(RichText::new(note).weak());
+                    if is_static_pair {
+                        ui.separator();
+                    }
+                    ui.label(RichText::new(note).small().weak());
                 }
             });
         }
-        let k = self.frame.min(times.len() - 1);
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let cur_n = match self.tab {
+            RTab::Circuit => crate::app::circuit_view::times(r).len(),
+            RTab::Motor => crate::app::motor_view::times(r).len(),
+            RTab::Thermal => crate::app::thermal_view::times(r).len(),
+            _ => crate::app::mech_view::times(r).len(),
+        };
+        let k = self.frame.min(cur_n.saturating_sub(1));
         match self.tab {
             RTab::Circuit => self.circuit_mut().show(ui, case, r, k),
             RTab::Motor => self.motor_mut().show(ui, case, r, k),
@@ -271,22 +330,33 @@ impl ResultsView {
         }
     }
 
-    /// Vehicle view (plan view of a vehicle by subsystem) with playback.
+    /// Vehicle view (plan view of a vehicle by subsystem) with pinned bottom transport bar.
     pub(super) fn vehicle_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::vehicle_view::has_data(r) {
-            ui.label(RichText::new("This case has no vehicle with results to show.").weak());
+            viewkit::empty_state(
+                ui,
+                views::VEHICLE,
+                "No vehicle results",
+                "This case has no vehicle subsystem data to inspect.",
+            );
             return;
         }
         let times = crate::app::vehicle_view::times(r);
         if r.kind == StudyKind::Static && times.len() == 2 {
-            self.state_toggle(ui);
-        } else if times.len() > 1 {
-            self.playback(ui, &times, false);
+            tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
+        } else if times.len() > 1
+            && let Some(new_case) = self.bottom_transport_bar(ui, &times, false, results)
+        {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
         }
-        let k = self.frame.min(times.len() - 1);
-        let case = self.anim_case;
+        self.export.set_area(ui);
+        let case = self.anim_case.min(results.len() - 1);
+        let r = &results[case];
+        let k = self.frame.min(crate::app::vehicle_view::times(r).len().saturating_sub(1));
         self.vehicle_mut().show(ui, case, r, k);
     }
 }

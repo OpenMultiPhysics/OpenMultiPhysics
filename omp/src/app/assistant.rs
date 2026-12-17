@@ -960,37 +960,46 @@ impl Assistant {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, active_doc: Option<ActiveModelCtx<'_>>) {
-        self.poll(active_doc.as_ref());
+    /// Renders the Assistant contents inline (for hosting inside the right Inspector or a detached
+    /// window). Polls worker events, syncs traces and agent configuration, and saves settings.
+    pub fn show_contents(&mut self, ui: &mut egui::Ui, active_doc: Option<&ActiveModelCtx<'_>>) {
+        let ctx = ui.ctx().clone();
+        self.poll(active_doc);
         if self.chats.iter().any(|c| c.busy) {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        self.traces.sync_count();
+        self.check_manual_edits(active_doc);
+        let design_log = active_doc.map(|d| d.design_log).unwrap_or(&[]);
+        self.top_bar(ui, design_log.len(), self.traces.total_count);
+        ui.separator();
+        match self.view {
+            View::Chat => self.chat(ui, &ctx, active_doc),
+            View::Traces => self.traces_tab(ui, &ctx, active_doc),
+            View::DesignLog => self.design_log_tab(ui, design_log),
+            View::Settings => self.settings_tab(ui),
+            View::Info => self.info_tab(ui, &ctx),
+        }
+        // mode / agent changes made on any tab take effect with the next message and are saved
+        self.sync_agent();
+        self.save_settings();
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, active_doc: Option<ActiveModelCtx<'_>>) {
         if !self.open {
+            self.poll(active_doc.as_ref());
+            if self.chats.iter().any(|c| c.busy) {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
             return;
         }
-        self.traces.sync_count();
-        self.check_manual_edits(active_doc.as_ref());
-        let design_log = active_doc.as_ref().map(|d| d.design_log).unwrap_or(&[]);
         let mut open = true;
         // a native OS window (an egui window when viewports are embedded); repaints go through the
         // window's own context
         super::detach::native_window(ctx, "assistant", "Assistant", [540.0, 680.0], &mut open, |ui| {
-            let ctx = ui.ctx().clone();
-            let ctx = &ctx;
-            self.top_bar(ui, design_log.len(), self.traces.total_count);
-            ui.separator();
-            match self.view {
-                View::Chat => self.chat(ui, ctx, active_doc.as_ref()),
-                View::Traces => self.traces_tab(ui, ctx, active_doc.as_ref()),
-                View::DesignLog => self.design_log_tab(ui, design_log),
-                View::Settings => self.settings_tab(ui),
-                View::Info => self.info_tab(ui, ctx),
-            }
+            self.show_contents(ui, active_doc.as_ref());
         });
         self.open = open;
-        // mode / agent changes made on any tab take effect with the next message and are saved
-        self.sync_agent();
-        self.save_settings();
     }
 
     /// Top bar: chat tabs (scrollable with left/right arrows when overflowing) and `+` on the left;
@@ -1677,14 +1686,15 @@ impl Assistant {
                 match t {
                     Turn::User { text, attachments } => {
                         egui::Frame::NONE
-                            .fill(theme::bubble_fill(dark))
-                            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                            .corner_radius(theme::R_MD)
-                            .inner_margin(8.0)
+                            .fill(theme::well_fill(dark))
+                            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                            .corner_radius(theme::r_md())
+                            .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_width((ui.available_width() - 2.0).max(0.0));
-                                ui.label(RichText::new("You").small().weak());
+                                ui.label(theme::semibold("You").size(11.5).color(theme::accent(dark)));
                                 if !attachments.is_empty() {
+                                    ui.add_space(3.0);
                                     ui.horizontal_wrapped(|ui| {
                                         for a in attachments {
                                             match a {
@@ -1698,32 +1708,48 @@ impl Assistant {
                                         }
                                     });
                                 }
-                                ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(RichText::new(text.as_str()).color(theme::ink_primary(dark)))
+                                        .wrap()
+                                        .selectable(true),
+                                );
                             });
                     }
                     Turn::Assistant { text, calls, .. } => {
                         if !text.is_empty() {
-                            ui.label(RichText::new("Assistant").small().weak());
-                            if let Some(link) = markdown::show(ui, ("chat_md", chat_id, i), text) {
-                                match link {
-                                    markdown::DocLink::Url(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
-                                    other => {
-                                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), other));
+                            egui::Frame::NONE
+                                .fill(theme::panel_alt_fill(dark))
+                                .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                                .corner_radius(theme::r_md())
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 2.0).max(0.0));
+                                    ui.label(theme::semibold("Assistant").size(11.5).color(theme::ink_muted(dark)));
+                                    ui.add_space(2.0);
+                                    if let Some(link) = markdown::show(ui, ("chat_md", chat_id, i), text) {
+                                        match link {
+                                            markdown::DocLink::Url(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+                                            other => {
+                                                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), other));
+                                            }
+                                        }
                                     }
-                                }
-                            }
+                                });
                         }
                         if calls.len() == 1 {
+                            ui.add_space(3.0);
                             let c = &calls[0];
                             tool_step(ui, chat_id, i, c, results.get(c.id.as_str()).copied(), chat.busy);
                         } else if calls.len() > 1 {
+                            ui.add_space(3.0);
                             tool_group(ui, chat_id, i, calls, &results, chat.busy);
                         }
                     }
                     Turn::Tool { .. } => {}
                     Turn::Note(n) => {
                         let err = n.starts_with("error");
-                        let col = if err { theme::error(dark) } else { ui.visuals().weak_text_color() };
+                        let col = if err { theme::error(dark) } else { theme::ink_muted(dark) };
                         ui.colored_label(col, n);
                     }
                 }
@@ -2692,39 +2718,30 @@ impl Assistant {
                     ui.end_row();
                     for entry in log.iter().rev() {
                         ui.label(RichText::new(&entry.timestamp).monospace().small().weak());
-                        let stage_bg = if dark { Color32::from_gray(56) } else { Color32::from_rgb(228, 234, 244) };
+                        let stage_bg = theme::well_fill(dark);
                         egui::Frame::new()
                             .fill(stage_bg)
-                            .corner_radius(4.0)
+                            .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+                            .corner_radius(theme::r_sm())
                             .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(&entry.stage).small().strong());
+                                ui.label(theme::semibold(&entry.stage).size(11.0).color(theme::ink_primary(dark)));
                             });
                         let (badge_txt, badge_fg, badge_bg) = if entry.verified {
-                            if dark {
-                                ("✓ Verified", Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36))
-                            } else {
-                                ("✓ Verified", Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224))
-                            }
+                            ("Verified", theme::success(dark), theme::success_bg(dark))
                         } else if entry.stage.eq_ignore_ascii_case("Surrogate")
                             || entry.stage.eq_ignore_ascii_case("Screen")
                         {
-                            if dark {
-                                ("~ Surrogate", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22))
-                            } else {
-                                ("~ Surrogate", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206))
-                            }
-                        } else if dark {
-                            ("○ Setup", Color32::from_rgb(180, 195, 220), Color32::from_rgb(44, 50, 64))
+                            ("Surrogate", theme::warn(dark), theme::warn_bg(dark))
                         } else {
-                            ("○ Setup", Color32::from_rgb(70, 82, 104), Color32::from_rgb(232, 236, 244))
+                            ("Setup", theme::ink_muted(dark), theme::well_fill(dark))
                         };
                         egui::Frame::new()
                             .fill(badge_bg)
-                            .corner_radius(4.0)
+                            .corner_radius(theme::r_sm())
                             .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(badge_txt).small().strong().color(badge_fg));
+                                ui.label(theme::semibold(badge_txt).size(11.0).color(badge_fg));
                             });
                         ui.add(egui::Label::new(RichText::new(&entry.summary).small()).wrap().selectable(true));
                         ui.end_row();
@@ -2903,22 +2920,30 @@ fn tool_group(
     let head = (
         icons::atom_colored(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, col),
         icons::atom_colored(mark, 13.0, col),
-        RichText::new(summary).small().color(col),
+        theme::medium(summary).size(11.5).color(col),
     );
-    if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
-        open = !open;
-        ui.data_mut(|d| d.insert_temp(id, open));
-    }
-    if open {
-        ui.indent(id, |ui| {
-            for c in calls {
-                tool_step(ui, chat_id, turn, c, results.get(c.id.as_str()).copied(), busy);
+    egui::Frame::NONE
+        .fill(theme::panel_alt_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(0.0));
+            if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            if open {
+                ui.add_space(4.0);
+                for c in calls {
+                    tool_step(ui, chat_id, turn, c, results.get(c.id.as_str()).copied(), busy);
+                    ui.add_space(2.0);
+                }
             }
         });
-    }
 }
 
-/// One tool call of the assistant: a collapsed line with the outcome, details + Copy buttons on demand.
+/// One tool call of the assistant: a compact themed tool card with expandable Args and Output wells.
 fn tool_step(
     ui: &mut egui::Ui,
     chat_id: u64,
@@ -2928,54 +2953,83 @@ fn tool_step(
     busy: bool,
 ) {
     let dark = ui.visuals().dark_mode;
-    let weak = ui.visuals().weak_text_color();
+    let weak = theme::ink_muted(dark);
     let (mark, col, msize) = match result {
         Some((_, false)) => (ic::CHECK, theme::success(dark), 13.0),
         Some((_, true)) => (ic::ERROR, theme::error(dark), 13.0),
-        None if busy => (ic::BUSY, weak, 13.0),
+        None if busy => (ic::BUSY, theme::accent(dark), 13.0),
         None => (ic::DOT, weak, 10.0),
     };
     let brief = brief_args(&c.args);
     let id = ui.make_persistent_id(("tool_step", chat_id, turn, &c.id));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let head = (
-        icons::atom_colored(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, col),
+        icons::atom_colored(if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 11.0, col),
         icons::atom_colored(mark, msize, col),
-        RichText::new(format!("{} {}", c.name, brief)).small().color(col),
+        theme::medium(format!("{} {}", c.name, brief)).size(11.5).color(theme::ink_primary(dark)),
     );
-    if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
-        open = !open;
-        ui.data_mut(|d| d.insert_temp(id, open));
-    }
-    if open {
-        ui.indent(id, |ui| {
-            let args = serde_json::to_string_pretty(&c.args).unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Args").small().strong().weak());
-                if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool arguments").clicked() {
-                    ui.ctx().copy_text(args.clone());
-                }
-            });
-            ui.add(egui::Label::new(RichText::new(clip(&args, 1500)).monospace().small()).wrap().selectable(true));
-            if let Some((r, _)) = result {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Output").small().strong().weak());
-                    if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool output").clicked() {
-                        ui.ctx().copy_text(r.to_string());
-                    }
-                });
-                egui::ScrollArea::vertical().id_salt(("tool_res", chat_id, turn, &c.id)).max_height(220.0).show(
-                    ui,
-                    |ui| {
+    egui::Frame::NONE
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(0.0));
+            if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            if open {
+                ui.add_space(4.0);
+                let args = serde_json::to_string_pretty(&c.args).unwrap_or_default();
+                egui::Frame::NONE
+                    .fill(theme::well_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+                    .corner_radius(theme::r_sm())
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold("Args").size(11.0).color(theme::ink_muted(dark)));
+                            if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool arguments").clicked() {
+                                ui.ctx().copy_text(args.clone());
+                            }
+                        });
                         ui.add(
-                            egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).wrap().selectable(true),
+                            egui::Label::new(
+                                RichText::new(clip(&args, 1500)).monospace().small().color(theme::ink_primary(dark)),
+                            )
+                            .wrap()
+                            .selectable(true),
                         );
-                    },
-                );
+                        if let Some((r, _)) = result {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(theme::semibold("Output").size(11.0).color(theme::ink_muted(dark)));
+                                if icons::tool_button(ui, ic::COPY, 12.0, "Copy tool output").clicked() {
+                                    ui.ctx().copy_text(r.to_string());
+                                }
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt(("tool_res", chat_id, turn, &c.id))
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(clip(r, 6000))
+                                                .monospace()
+                                                .small()
+                                                .color(theme::ink_primary(dark)),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        }
+                    });
             }
         });
-    }
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -3004,10 +3058,10 @@ fn brief_args(a: &serde_json::Value) -> String {
 fn file_chip(ui: &mut egui::Ui, f: &File) {
     let dark = ui.visuals().dark_mode;
     egui::Frame::NONE
-        .fill(theme::bubble_fill(dark))
-        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-        .corner_radius(theme::R_MD)
-        .inner_margin(6.0)
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             let short: String = if f.name.chars().count() > 26 {
                 format!("{}…", f.name.chars().take(25).collect::<String>())
@@ -3092,65 +3146,43 @@ fn relative_time(created_unix: u64, created_utc: &str) -> String {
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    egui::Frame::new().fill(bg).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
-        ui.label(RichText::new(text).small().strong().color(fg));
-    });
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(theme::r_sm())
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(theme::semibold(text).size(11.0).color(fg));
+        });
 }
 
 fn status_colors(status: TraceStatus, dark: bool) -> (Color32, Color32) {
-    match (status, dark) {
-        (TraceStatus::Active, true) => (Color32::from_rgb(145, 200, 255), Color32::from_rgb(28, 52, 82)),
-        (TraceStatus::Active, false) => (Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
-        (TraceStatus::Completed, true) => (Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
-        (TraceStatus::Completed, false) => (Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
-        (TraceStatus::Failed, true) => (Color32::from_rgb(245, 130, 115), Color32::from_rgb(76, 32, 28)),
-        (TraceStatus::Failed, false) => (Color32::from_rgb(168, 32, 24), Color32::from_rgb(252, 224, 220)),
-        (TraceStatus::Stopped, true) => (Color32::from_gray(185), Color32::from_gray(54)),
-        (TraceStatus::Stopped, false) => (Color32::from_gray(85), Color32::from_gray(232)),
+    match status {
+        TraceStatus::Active => (theme::accent(dark), theme::info_bg(dark)),
+        TraceStatus::Completed => (theme::success(dark), theme::success_bg(dark)),
+        TraceStatus::Failed => (theme::error(dark), theme::error_bg(dark)),
+        TraceStatus::Stopped => (theme::ink_muted(dark), theme::well_fill(dark)),
     }
 }
 
 fn role_colors(role: ModelLinkRole, dark: bool) -> (Color32, Color32) {
-    match (role, dark) {
-        (ModelLinkRole::Initial, true) => (Color32::from_gray(200), Color32::from_gray(56)),
-        (ModelLinkRole::Initial, false) => (Color32::from_gray(72), Color32::from_gray(230)),
-        (ModelLinkRole::Modified, true) => (Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
-        (ModelLinkRole::Modified, false) => (Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
-        (ModelLinkRole::Run, true) => (Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
-        (ModelLinkRole::Run, false) => (Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
-        (ModelLinkRole::Saved, true) => (Color32::from_rgb(145, 200, 255), Color32::from_rgb(28, 52, 82)),
-        (ModelLinkRole::Saved, false) => (Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
-        (ModelLinkRole::Loaded, true) => (Color32::from_rgb(195, 165, 245), Color32::from_rgb(54, 40, 82)),
-        (ModelLinkRole::Loaded, false) => (Color32::from_rgb(98, 54, 165), Color32::from_rgb(236, 228, 252)),
+    match role {
+        ModelLinkRole::Initial => (theme::ink_muted(dark), theme::well_fill(dark)),
+        ModelLinkRole::Modified => (theme::warn(dark), theme::warn_bg(dark)),
+        ModelLinkRole::Run => (theme::success(dark), theme::success_bg(dark)),
+        ModelLinkRole::Saved => (theme::accent(dark), theme::info_bg(dark)),
+        ModelLinkRole::Loaded => (theme::ctx_expr(dark), theme::ctx_expr_bg(dark)),
     }
 }
 
 fn step_kind_badge(kind: TraceStepKind, dark: bool) -> (&'static str, Color32, Color32) {
-    match (kind, dark) {
-        (TraceStepKind::Prompt, true) => ("Prompt", Color32::from_rgb(155, 205, 255), Color32::from_rgb(30, 52, 82)),
-        (TraceStepKind::Prompt, false) => ("Prompt", Color32::from_rgb(22, 88, 172), Color32::from_rgb(222, 236, 254)),
-        (TraceStepKind::Reasoning, true) => {
-            ("Reasoning", Color32::from_rgb(198, 168, 248), Color32::from_rgb(54, 40, 82))
-        }
-        (TraceStepKind::Reasoning, false) => {
-            ("Reasoning", Color32::from_rgb(102, 56, 168), Color32::from_rgb(238, 230, 252))
-        }
-        (TraceStepKind::ToolCall, true) => ("Tool", Color32::from_gray(205), Color32::from_gray(54)),
-        (TraceStepKind::ToolCall, false) => ("Tool", Color32::from_gray(70), Color32::from_gray(232)),
-        (TraceStepKind::AssistantReply, true) => {
-            ("Reply", Color32::from_rgb(135, 220, 155), Color32::from_rgb(28, 60, 38))
-        }
-        (TraceStepKind::AssistantReply, false) => {
-            ("Reply", Color32::from_rgb(22, 118, 50), Color32::from_rgb(220, 244, 226))
-        }
-        (TraceStepKind::Run, true) => ("Run", Color32::from_rgb(125, 215, 225), Color32::from_rgb(24, 58, 66)),
-        (TraceStepKind::Run, false) => ("Run", Color32::from_rgb(16, 108, 122), Color32::from_rgb(216, 242, 246)),
-        (TraceStepKind::EngineerEdit, true) => ("Edit", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
-        (TraceStepKind::EngineerEdit, false) => {
-            ("Edit", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206))
-        }
-        (TraceStepKind::Note, true) => ("Note", Color32::from_gray(190), Color32::from_gray(50)),
-        (TraceStepKind::Note, false) => ("Note", Color32::from_gray(85), Color32::from_gray(235)),
+    match kind {
+        TraceStepKind::Prompt => ("Prompt", theme::accent(dark), theme::info_bg(dark)),
+        TraceStepKind::Reasoning => ("Reasoning", theme::ctx_expr(dark), theme::ctx_expr_bg(dark)),
+        TraceStepKind::ToolCall => ("Tool", theme::ink_primary(dark), theme::well_fill(dark)),
+        TraceStepKind::AssistantReply => ("Reply", theme::success(dark), theme::success_bg(dark)),
+        TraceStepKind::Run => ("Run", theme::ctx_sketch(dark), theme::ctx_sketch_bg(dark)),
+        TraceStepKind::EngineerEdit => ("Edit", theme::warn(dark), theme::warn_bg(dark)),
+        TraceStepKind::Note => ("Note", theme::ink_muted(dark), theme::well_fill(dark)),
     }
 }
 
@@ -3227,9 +3259,9 @@ fn render_trace_list(
         return;
     }
 
-    let tag_bg = if dark { Color32::from_gray(48) } else { Color32::from_gray(234) };
-    let tag_fg = if dark { Color32::from_gray(205) } else { Color32::from_gray(70) };
-    let warn_bg = if dark { Color32::from_rgb(72, 46, 24) } else { Color32::from_rgb(252, 232, 206) };
+    let tag_bg = theme::well_fill(dark);
+    let tag_fg = theme::ink_muted(dark);
+    let warn_bg = theme::warn_bg(dark);
     let warn_fg = theme::warn(dark);
 
     let list_h = ui.available_height().max(80.0);
@@ -3240,20 +3272,22 @@ fn render_trace_list(
             let card_id = ui.scope_id().with(("trace_card", &s.id));
             let hovered = ui.data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
             let fill = if is_selected {
-                if dark { Color32::from_rgb(36, 52, 76) } else { Color32::from_rgb(228, 238, 252) }
+                theme::sel_bg(dark)
+            } else if hovered {
+                theme::hover_fill(dark)
             } else {
-                theme::card_fill(dark, hovered)
+                theme::panel_fill(dark)
             };
             let stroke = if is_selected {
-                Stroke::new(1.5, theme::accent(dark))
+                Stroke::new(1.5, theme::sel_line(dark))
             } else {
-                Stroke::new(1.0, theme::card_stroke(dark))
+                Stroke::new(1.0, theme::border_default(dark))
             };
 
             let resp = egui::Frame::new()
                 .fill(fill)
                 .stroke(stroke)
-                .corner_radius(6.0)
+                .corner_radius(theme::r_md())
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -3304,7 +3338,7 @@ fn render_trace_list(
                                     if s.decision_count == 1 { "" } else { "s" }
                                 ),
                                 theme::info(dark),
-                                if dark { Color32::from_rgb(28, 46, 70) } else { Color32::from_rgb(224, 236, 252) },
+                                theme::info_bg(dark),
                             );
                         }
                         if s.problem_count > 0 {
@@ -3338,7 +3372,7 @@ fn render_trace_list(
                                 ui,
                                 &format!("{} run{}", s.run_count, if s.run_count == 1 { "" } else { "s" }),
                                 theme::success(dark),
-                                if dark { Color32::from_rgb(28, 56, 36) } else { Color32::from_rgb(220, 244, 226) },
+                                theme::success_bg(dark),
                             );
                         }
                         for tag in s.tags.iter().take(4) {
@@ -3383,9 +3417,9 @@ fn render_trace_detail(
     action: &mut Option<TraceAction>,
 ) {
     let tid = &trace.id;
-    let tag_bg = if dark { Color32::from_gray(50) } else { Color32::from_gray(232) };
-    let tag_fg = if dark { Color32::from_gray(210) } else { Color32::from_gray(64) };
-    let sub_card_bg = if dark { Color32::from_gray(30) } else { Color32::from_rgb(247, 249, 252) };
+    let tag_bg = theme::well_fill(dark);
+    let tag_fg = theme::ink_muted(dark);
+    let sub_card_bg = theme::panel_alt_fill(dark);
 
     // Header
     ui.horizontal_wrapped(|ui| {
@@ -3625,25 +3659,9 @@ fn render_trace_detail(
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     let (st_txt, fg, bg) = if p.resolved {
-                                        (
-                                            "Resolved",
-                                            theme::success(dark),
-                                            if dark {
-                                                Color32::from_rgb(28, 60, 36)
-                                            } else {
-                                                Color32::from_rgb(218, 244, 224)
-                                            },
-                                        )
+                                        ("Resolved", theme::success(dark), theme::success_bg(dark))
                                     } else {
-                                        (
-                                            "Open",
-                                            theme::error(dark),
-                                            if dark {
-                                                Color32::from_rgb(76, 32, 28)
-                                            } else {
-                                                Color32::from_rgb(252, 224, 220)
-                                            },
-                                        )
+                                        ("Open", theme::error(dark), theme::error_bg(dark))
                                     };
                                     pill(ui, st_txt, fg, bg);
                                     if !p.source.is_empty() {
@@ -3741,37 +3759,16 @@ fn render_trace_detail(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                let (src_txt, fg, bg) = match (c.source, dark) {
-                                    (CorrectionSource::AutoDetected, true) => (
-                                        "Auto-detected",
-                                        Color32::from_rgb(245, 195, 95),
-                                        Color32::from_rgb(72, 52, 22),
-                                    ),
-                                    (CorrectionSource::AutoDetected, false) => (
-                                        "Auto-detected",
-                                        Color32::from_rgb(156, 94, 12),
-                                        Color32::from_rgb(252, 236, 206),
-                                    ),
-                                    (CorrectionSource::EngineerNote, true) => (
-                                        "Engineer note",
-                                        Color32::from_rgb(130, 220, 145),
-                                        Color32::from_rgb(28, 62, 36),
-                                    ),
-                                    (CorrectionSource::EngineerNote, false) => (
-                                        "Engineer note",
-                                        Color32::from_rgb(22, 118, 46),
-                                        Color32::from_rgb(218, 244, 224),
-                                    ),
-                                    (CorrectionSource::AgentLogged, true) => (
-                                        "Agent logged",
-                                        Color32::from_rgb(155, 205, 255),
-                                        Color32::from_rgb(28, 52, 82),
-                                    ),
-                                    (CorrectionSource::AgentLogged, false) => (
-                                        "Agent logged",
-                                        Color32::from_rgb(20, 88, 175),
-                                        Color32::from_rgb(220, 236, 255),
-                                    ),
+                                let (src_txt, fg, bg) = match c.source {
+                                    CorrectionSource::AutoDetected => {
+                                        ("Auto-detected", theme::warn(dark), theme::warn_bg(dark))
+                                    }
+                                    CorrectionSource::EngineerNote => {
+                                        ("Engineer note", theme::success(dark), theme::success_bg(dark))
+                                    }
+                                    CorrectionSource::AgentLogged => {
+                                        ("Agent logged", theme::accent(dark), theme::info_bg(dark))
+                                    }
                                 };
                                 pill(ui, src_txt, fg, bg);
                                 if !c.timestamp.is_empty() {
@@ -3797,8 +3794,9 @@ fn render_trace_detail(
                             if !c.diff_lines.is_empty() {
                                 ui.add_space(2.0);
                                 egui::Frame::new()
-                                    .fill(if dark { Color32::from_gray(22) } else { Color32::from_gray(242) })
-                                    .corner_radius(4.0)
+                                    .fill(theme::well_fill(dark))
+                                    .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+                                    .corner_radius(theme::r_sm())
                                     .inner_margin(egui::Margin::symmetric(6, 4))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -3965,23 +3963,9 @@ fn render_trace_detail(
                                         let failed = r.status.eq_ignore_ascii_case("failed")
                                             || r.status.eq_ignore_ascii_case("error");
                                         let (fg, bg) = if failed {
-                                            (
-                                                theme::error(dark),
-                                                if dark {
-                                                    Color32::from_rgb(76, 32, 28)
-                                                } else {
-                                                    Color32::from_rgb(252, 224, 220)
-                                                },
-                                            )
+                                            (theme::error(dark), theme::error_bg(dark))
                                         } else {
-                                            (
-                                                theme::success(dark),
-                                                if dark {
-                                                    Color32::from_rgb(28, 60, 36)
-                                                } else {
-                                                    Color32::from_rgb(218, 244, 224)
-                                                },
-                                            )
+                                            (theme::success(dark), theme::success_bg(dark))
                                         };
                                         pill(ui, &r.status, fg, bg);
                                         ui.label(RichText::new(&r.tool_name).monospace().small().strong());

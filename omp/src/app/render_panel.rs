@@ -200,7 +200,7 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
         let menu = egui::containers::menu::MenuButton::new(icons::atom(icons::ui::SETTINGS)).config(
             egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
         );
-        let (btn, _) = menu.ui(ui, |ui| settings(ui, st));
+        let (btn, _) = menu.ui(ui, |ui| settings(ui, st, salt));
         btn.on_hover_text("Render settings");
     });
     let changed = *st != before;
@@ -211,57 +211,62 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
     changed
 }
 
-fn settings(ui: &mut egui::Ui, st: &mut LiveSettings) {
+fn settings(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
     ui.set_min_width(268.0);
     let traced = st.preset != LivePreset::Raster;
     egui::ScrollArea::vertical()
-        .id_salt("live_render_settings_scroll")
+        .id_salt((salt, "live_render_settings_scroll"))
         .max_height(460.0)
         .show(ui, |ui| {
             ui.label(RichText::new("Render settings").strong());
             if !traced {
                 ui.label(RichText::new("Raster uses standard shaded rendering; choose Enhanced or Path traced to enable raytracing controls.").small().weak());
             }
-            ui.add_enabled_ui(traced, |ui| {
-                ui.checkbox(&mut st.adaptive, "adaptive quality").on_hover_text("Hold the target frame time while the camera moves: the resolution and the samples follow, then refine at rest");
-                if st.adaptive {
-                    ui.horizontal(|ui| {
-                        ui.label("target frame time");
-                        numfield::bounded_drag(ui, &mut st.target_frame_ms, 4.0, 200.0, |dv| dv.speed(0.5).suffix(" ms"));
-                    });
-                }
-                ui.add(egui::Slider::new(&mut st.resolution_scale, 0.25..=1.0).text("resolution scale").max_decimals(2)).on_hover_text("Fraction of the window resolution the image is traced at (the adaptive mode lowers it while moving)");
-                ui.add(egui::Slider::new(&mut st.max_spp, 1..=4096).logarithmic(true).text("max samples / px")).on_hover_text("The image stops refining here");
-                ui.checkbox(&mut st.denoise, "denoise");
-                ui.horizontal(|ui| {
-                    ui.label("colors");
-                    egui::ComboBox::from_id_salt("live_color_mode").selected_text(color_mode_label(st.color_mode)).width(175.0).show_ui(ui, |ui| {
-                        for m in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
-                            ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
-                        }
-                    });
-                });
-                if st.color_mode == ColorMode::Cinematic {
-                    ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("exposure (EV)").max_decimals(1));
-                } else {
-                    ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
-                }
-                ui.separator();
-                ui.checkbox(&mut st.shadows, "shadows");
-                ui.checkbox(&mut st.ao, "ambient occlusion");
-                ui.checkbox(&mut st.reflections, "reflections");
-            });
-            ui.separator();
-            if !traced {
-                ui.label(RichText::new("Environment (HDRI, sun, ground) applies to the Enhanced and Path traced presets.").small().weak());
-            } else {
-                egui::CollapsingHeader::new(RichText::new("Environment").strong()).id_salt("live_env").default_open(false).show(ui, |ui| {
-                    env_controls(ui, &mut st.env, "live_env");
-                });
-            }
+            ui.add_enabled_ui(traced, |ui| settings_body(ui, st, salt));
             ui.separator();
             ui.label(RichText::new("Volumes and liquid optical clarity are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
         });
+}
+
+fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
+    let traced = st.preset != LivePreset::Raster;
+    ui.checkbox(&mut st.adaptive, "Adaptive quality").on_hover_text("Hold the target frame time while the camera moves: the resolution and the samples follow, then refine at rest");
+    if st.adaptive {
+        ui.horizontal(|ui| {
+            ui.label("Target frame time");
+            numfield::bounded_drag(ui, &mut st.target_frame_ms, 4.0, 200.0, |dv| dv.speed(0.5).suffix(" ms"));
+        });
+    }
+    ui.add(egui::Slider::new(&mut st.resolution_scale, 0.25..=1.0).text("Resolution scale").max_decimals(2))
+        .on_hover_text("Fraction of the window resolution the image is traced at (the adaptive mode lowers it while moving)");
+    ui.add(egui::Slider::new(&mut st.max_spp, 1..=4096).logarithmic(true).text("Max samples / px"))
+        .on_hover_text("The image stops refining here");
+    ui.checkbox(&mut st.denoise, "Denoise");
+    ui.horizontal(|ui| {
+        ui.label("Colors");
+        egui::ComboBox::from_id_salt((salt, "color_mode")).selected_text(color_mode_label(st.color_mode)).width(165.0).show_ui(ui, |ui| {
+            for m in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
+                ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
+            }
+        });
+    });
+    if st.color_mode == ColorMode::Cinematic {
+        ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("Exposure (EV)").max_decimals(1));
+    } else {
+        ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
+    }
+    ui.separator();
+    ui.checkbox(&mut st.shadows, "Shadows");
+    ui.checkbox(&mut st.ao, "Ambient occlusion");
+    ui.checkbox(&mut st.reflections, "Reflections");
+    ui.separator();
+    if !traced {
+        ui.label(RichText::new("Environment (HDRI, sun, ground) applies to the Enhanced and Path traced presets.").small().weak());
+    } else {
+        egui::CollapsingHeader::new(RichText::new("Environment").strong()).id_salt((salt, "env")).default_open(false).show(ui, |ui| {
+            env_controls(ui, &mut st.env, salt);
+        });
+    }
 }
 
 fn env_label(p: &EnvPreset) -> String {

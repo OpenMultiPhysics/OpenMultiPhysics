@@ -1,11 +1,9 @@
-//! Custom title bar (replaces the OS title bar, the menu bar and the tool bar): logo, home,
-//! File menu, save / undo / redo, one tab per open model, then command palette, examples,
-//! assistant, settings, help and (on Windows / Linux) window controls.
-//! Below it: the view bar with the Model Map / Case Setup / Run Setup / Results switcher,
-//! responsive workspace tools, Run split-button, and Diagnostics & Console drawer toggles.
+//! Custom 38 px application bar (replaces the OS title bar and menu bar): brand/Home button,
+//! File menu, Save / Undo / Redo, model document tabs, `+`, Assistant toggle, Preferences,
+//! Help menu, and (on Windows / Linux) native-style window controls.
 
 use super::icons::{self, Icon, ui as ic};
-use super::{BottomTab, OmpApp, PrefsTab, View, theme};
+use super::{OmpApp, PrefsTab, theme};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Painter, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2,
     ViewportCommand, pos2, vec2,
@@ -15,15 +13,6 @@ pub const BAR_H: f32 = 38.0;
 /// macOS keeps its native window buttons (traffic lights) at the left of the bar.
 pub const MAC: bool = cfg!(target_os = "macos");
 const MAC_PAD: f32 = 76.0;
-
-#[derive(Clone, Copy)]
-enum RunAction {
-    Regular,
-    Realtime,
-    Optimization,
-    MonteCarlo,
-    StopRealtime,
-}
 
 /// App logo: a small model map (three wired components) on a rounded square.
 pub fn paint_logo(p: &Painter, r: Rect) {
@@ -56,23 +45,29 @@ pub fn paint_logo(p: &Painter, r: Rect) {
     }
 }
 
-/// Flat, borderless icon button.
+/// Flat, borderless icon button on the top app bar.
 fn icon_button(ui: &mut egui::Ui, size: Vec2, enabled: bool, selected: bool, tip: &str, icon: Icon) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let v = ui.visuals();
+    let dark = ui.visuals().dark_mode;
+    let ink = theme::bar_ink(dark);
+    let dim = theme::bar_dim(dark);
     let col = if !enabled {
-        v.weak_text_color().gamma_multiply(0.6)
+        dim.gamma_multiply(0.55)
     } else if resp.hovered() || selected {
-        v.strong_text_color()
+        ink
     } else {
-        v.text_color()
+        ink.gamma_multiply(0.88)
     };
     if enabled && (resp.hovered() || selected) {
         let bg = Rect::from_center_size(rect.center(), vec2(size.x.min(30.0), 26.0));
-        let f = if resp.is_pointer_button_down_on() { v.widgets.active.bg_fill } else { v.widgets.hovered.bg_fill };
-        ui.painter().rect_filled(bg, 5.0, f.gamma_multiply(if selected && !resp.hovered() { 0.6 } else { 0.9 }));
+        let f = if selected && !resp.hovered() {
+            theme::bar_tab(dark)
+        } else {
+            theme::bar_hover(dark)
+        };
+        ui.painter().rect_filled(bg, theme::r_sm() as f32, f);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, col);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, col);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
     } else {
@@ -87,11 +82,11 @@ fn window_button(ui: &mut egui::Ui, danger: bool, tip: &str, icon: Icon) -> egui
     let hov = resp.hovered();
     let err_bg = theme::solid_error_bg(dark);
     if hov {
-        let bg = if danger { err_bg } else { ui.visuals().widgets.hovered.bg_fill };
+        let bg = if danger { err_bg } else { theme::bar_hover(dark) };
         ui.painter().rect_filled(rect, 0.0, bg);
     }
-    let col = if hov && danger { theme::on_solid(err_bg) } else { ui.visuals().text_color() };
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(20.0)), icon, col);
+    let col = if hov && danger { theme::on_solid(err_bg) } else { theme::bar_ink(dark) };
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, col);
     resp.on_hover_text(tip)
 }
 
@@ -164,43 +159,43 @@ fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> boo
     resp.on_hover_text(tip).clicked()
 }
 
-/// One model tab. `rect` spans from the top margin of the bar to its bottom edge so the active
-/// tab merges with the view bar below. Long tab names truncate cleanly with an ellipsis.
+/// One model tab on the top app bar. Long tab names truncate cleanly with an ellipsis.
 fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct {
     let resp = ui.interact(rect, egui::Id::unique(("tab", t.id)), Sense::click());
-    let close_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y + 1.0), vec2(18.0, 18.0));
+    let close_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y + 1.0), vec2(17.0, 17.0));
     let cresp = ui.interact(close_rect, egui::Id::unique(("tab_close", t.id)), Sense::click());
     let hov = resp.hovered() || cresp.hovered();
-    let v = ui.visuals().clone();
-    let radius = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
+    let dark = ui.visuals().dark_mode;
+    let r = theme::r_md();
+    let radius = CornerRadius { nw: r, ne: r, sw: 0, se: 0 };
     if active {
-        ui.painter().rect_filled(rect, radius, v.panel_fill);
-        let top = Rect::from_min_size(rect.min + vec2(7.0, 0.0), vec2((rect.width() - 14.0).max(0.0), 2.0));
-        ui.painter().rect_filled(top, 1.0, theme::accent(v.dark_mode));
+        ui.painter().rect_filled(rect, radius, theme::bar_tab(dark));
+        let top = Rect::from_min_size(rect.min + vec2(4.0, 0.0), vec2((rect.width() - 8.0).max(0.0), 2.0));
+        ui.painter().rect_filled(top, 1.0, theme::accent(dark));
     } else if hov {
-        ui.painter().rect_filled(rect, radius, v.widgets.hovered.bg_fill.gamma_multiply(0.45));
+        ui.painter().rect_filled(rect, radius, theme::bar_hover(dark));
     }
     let col = if active {
-        v.strong_text_color()
+        theme::bar_ink(dark)
     } else if hov {
-        v.text_color()
+        theme::bar_ink(dark).gamma_multiply(0.92)
     } else {
-        v.weak_text_color()
+        theme::bar_dim(dark)
     };
     let mut x = rect.left() + 10.0;
     if t.running {
-        let r = Rect::from_center_size(pos2(x + 6.0, rect.center().y + 1.0), vec2(13.0, 13.0));
-        egui::Spinner::new().size(13.0).color(theme::accent(v.dark_mode)).paint_at(ui, r);
-        x += 18.0;
+        let r = Rect::from_center_size(pos2(x + 6.0, rect.center().y + 1.0), vec2(12.0, 12.0));
+        egui::Spinner::new().size(12.0).color(theme::accent(dark)).paint_at(ui, r);
+        x += 17.0;
     }
-    // unsaved marker left of the name
     if t.dirty {
-        ui.painter().circle_filled(pos2(x + 3.5, rect.center().y + 1.0), 3.2, theme::unsaved(v.dark_mode));
-        x += 11.0;
+        ui.painter().circle_filled(pos2(x + 3.5, rect.center().y + 1.0), 3.0, theme::unsaved(dark));
+        x += 10.0;
     }
     let text_right = (close_rect.left() - 3.0).max(x + 10.0);
     let text_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(text_right, rect.bottom()));
-    let mut job = egui::text::LayoutJob::simple_singleline(t.title.clone(), egui::FontId::proportional(13.0), col);
+    let font = if active { theme::font_medium(12.5) } else { egui::FontId::proportional(12.5) };
+    let mut job = egui::text::LayoutJob::simple_singleline(t.title.clone(), font, col);
     job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(12.0));
     let galley = ui.painter().layout_job(job);
     ui.painter().with_clip_rect(text_rect).galley(
@@ -208,13 +203,12 @@ fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct 
         galley,
         col,
     );
-    // close button (shown on the active tab and on hover)
     if hov || active {
         if cresp.hovered() {
-            ui.painter().circle_filled(close_rect.center(), 8.5, v.widgets.hovered.bg_fill);
+            ui.painter().circle_filled(close_rect.center(), 8.0, theme::bar_hover(dark));
         }
-        let xcol = if cresp.hovered() { v.strong_text_color() } else { col };
-        icons::paint(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)), ic::CLOSE, xcol);
+        let xcol = if cresp.hovered() { theme::bar_ink(dark) } else { col };
+        icons::paint(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)), ic::CLOSE, xcol);
     }
     let _ = resp.clone().on_hover_text(&t.tip);
     if cresp.clicked() || resp.middle_clicked() {
@@ -267,57 +261,42 @@ impl OmpApp {
             });
     }
 
-    fn title_left(&mut self, ui: &mut egui::Ui, _compact: bool) {
+    fn title_left(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let dark = ui.visuals().dark_mode;
+        let bar_ink = theme::bar_ink(dark);
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.add_space(if MAC { MAC_PAD } else { 10.0 });
-        // logo
-        let (lr, lresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-        paint_logo(ui.painter(), lr);
-        if lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("OpenMultiPhysics: Home page").clicked()
-        {
-            self.home = true;
+        // Brand button (logo + name -> Home)
+        let brand_w = if compact { 32.0 } else { 146.0 };
+        let (br, bresp) = ui.allocate_exact_size(vec2(brand_w, 28.0), Sense::click());
+        if self.home || bresp.hovered() {
+            ui.painter().rect_filled(br, theme::r_sm() as f32, if self.home { theme::bar_tab(dark) } else { theme::bar_hover(dark) });
         }
-        ui.add_space(6.0);
-        if icon_button(
-            ui,
-            vec2(32.0, BAR_H),
-            true,
-            self.home,
-            "Home: new / open / recent models and examples",
-            ic::HOME,
-        )
-        .clicked()
-        {
+        let lr = Rect::from_center_size(pos2(br.left() + 15.0, br.center().y), vec2(20.0, 20.0));
+        paint_logo(ui.painter(), lr);
+        if !compact {
+            let g = ui.painter().layout_no_wrap("OpenMultiPhysics".into(), theme::font_semibold(12.5), bar_ink);
+            ui.painter().galley(pos2(lr.right() + 7.0, br.center().y - g.size().y * 0.5), g, bar_ink);
+        }
+        if bresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Home: start, recent models, and example library").clicked() {
             self.home = !self.home;
         }
-        bar_menu(ui, 44.0, RichText::new("File").size(14.0), "File actions: new, open, save, import, export", |ui| {
-            self.file_menu(ui)
-        });
-        let recording = self.docs[self.active].recorder.recording;
-        let dark = ui.visuals().dark_mode;
-        if recording {
-            bar_menu(
-                ui,
-                92.0,
-                (icons::atom_colored(ic::DOT, 10.0, theme::error(dark)), RichText::new("Scripting").size(14.0)),
-                "pyomp action recorder and script export (recording active)",
-                |ui| self.scripting_menu(ui),
-            );
-        } else {
-            bar_menu(
-                ui,
-                76.0,
-                RichText::new("Scripting").size(14.0),
-                "pyomp action recorder and script export",
-                |ui| self.scripting_menu(ui),
-            );
-        }
-        vsep(ui);
-        let (can_undo, can_redo) = {
+        ui.add_space(4.0);
+        bar_menu(
+            ui,
+            40.0,
+            theme::medium("File").size(12.5).color(bar_ink),
+            "File actions: new, open, save, import, export",
+            |ui| self.file_menu(ui),
+        );
+        let (can_undo, can_redo, saving) = {
             let d = &self.docs[self.active];
-            (d.can_undo(), !d.redo.is_empty())
+            (d.can_undo_flag, !d.redo.is_empty(), d.saving())
         };
         let m = if MAC { "⌘" } else { "Ctrl+" };
+        if icon_button(ui, vec2(28.0, BAR_H), !saving, false, &format!("Save ({m}S)"), ic::SAVE).clicked() {
+            self.save_active(false, false);
+        }
         if icon_button(ui, vec2(28.0, BAR_H), can_undo, false, &format!("Undo ({m}Z)"), ic::UNDO).clicked() {
             self.docs[self.active].undo();
         }
@@ -421,8 +400,9 @@ impl OmpApp {
     }
 
     fn title_right(&mut self, ui: &mut egui::Ui, compact: bool) {
-        // window controls (macOS keeps the native traffic lights at the left)
         let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
+        let bar_ink = theme::bar_ink(dark);
         if MAC {
             ui.add_space(10.0);
         } else {
@@ -445,15 +425,15 @@ impl OmpApp {
             }
             ui.add_space(4.0);
         }
-        // help
         let m = if MAC { "⌘" } else { "Ctrl+" };
         bar_menu(
             ui,
             30.0,
-            icons::atom_sized(ic::HELP, 18.0),
+            icons::atom_colored(ic::HELP, 16.0, bar_ink),
             "Help, documentation, keyboard shortcuts, and version info",
             |ui| {
-                if ui.button("Documentation").clicked() {
+                if ui.add(icons::button(ic::BOOK, "Documentation")).clicked() {
+                    self.sheet = super::ribbon::ActiveSheet::Manual;
                     self.manual = Some((0, None));
                     ui.close();
                 }
@@ -463,6 +443,7 @@ impl OmpApp {
                 }
                 if ui.button("Licenses and acknowledgements").clicked() {
                     let section = omp::docs::manual().iter().position(|(t, _)| *t == omp::docs::LICENSES_SECTION);
+                    self.sheet = super::ribbon::ActiveSheet::Manual;
                     self.manual = Some((section.unwrap_or(0), None));
                     ui.close();
                 }
@@ -472,81 +453,64 @@ impl OmpApp {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new(format!("{m}K Command Palette · {m}N New · {m}W Close · F5 Run")).small().weak(),
+                    RichText::new(format!("{m}K Command Palette · {m}1–6 Workspaces · F5 Run")).small().weak(),
                 );
                 for l in &self.version_lines {
                     ui.label(RichText::new(l).small().weak());
                 }
             },
         );
-        // settings (quick theme + zoom + full Preferences window)
-        bar_menu(
-            ui,
-            30.0,
-            icons::atom_sized(ic::SETTINGS, 18.0),
-            "Settings: theme, zoom, canvas defaults, shortcuts, and remote workers",
-            |ui| {
-                ui.label(RichText::new("Appearance").strong());
-                theme::picker(ui);
-                ui.separator();
-                egui::gui_zoom::zoom_menu_buttons(ui);
-                ui.separator();
-                if ui
-                    .add(icons::button(ic::SLIDERS, "Preferences…"))
-                    .on_hover_text(
-                        "Open Preferences: Appearance, Canvas defaults, Keyboard shortcuts, and Remote workers",
-                    )
-                    .clicked()
-                {
-                    self.open_prefs(PrefsTab::Appearance);
-                    ui.close();
-                }
-                if ui
-                    .button("Remote workers…")
-                    .on_hover_text("Configure and monitor remote omp-worker daemons")
-                    .clicked()
-                {
-                    self.open_prefs(PrefsTab::RemoteWorkers);
-                    ui.close();
-                }
-            },
-        );
-        // Command Palette / Quick Insert
+        // Preferences gear (opens Preferences sheet)
+        let prefs_on = self.sheet == super::ribbon::ActiveSheet::Preferences || self.show_prefs;
         if icon_button(
             ui,
             vec2(30.0, BAR_H),
             true,
-            self.cmd_palette_open,
-            &format!("Command Palette & Quick Insert ({m}K)"),
-            ic::SEARCH,
+            prefs_on,
+            "Preferences: theme, density, ribbon, shortcuts, and remote workers",
+            ic::SETTINGS,
         )
         .clicked()
         {
-            self.cmd_palette_open = !self.cmd_palette_open;
-            self.cmd_palette_query.clear();
-            self.cmd_palette_idx = 0;
+            if prefs_on {
+                self.sheet = super::ribbon::ActiveSheet::None;
+                self.show_prefs = false;
+            } else {
+                self.open_prefs(PrefsTab::Appearance);
+            }
         }
-        // assistant, examples
-        let b = egui::Button::new(icon_atoms(ic::ASSISTANT, "Assistant", compact))
-            .selected(self.assistant.open)
-            .frame_when_inactive(false);
-        if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Antigravity / Cursor").clicked() {
-            self.assistant.open = !self.assistant.open;
+        // Assistant toggle (opens inside the right-hand inspector)
+        let chat_on = self.inspector == super::ribbon::InspectorPage::Assistant || self.assistant.open;
+        let chat_w = if compact { 30.0 } else { 92.0 };
+        let (cr, cresp) = ui.allocate_exact_size(vec2(chat_w, 26.0), Sense::click());
+        if chat_on || cresp.hovered() {
+            ui.painter().rect_filled(cr, theme::r_sm() as f32, if chat_on { theme::bar_tab(dark) } else { theme::bar_hover(dark) });
         }
-        let ex_shown = self.home && self.home_tab == super::home::HomeTab::Examples;
-        if ui
-            .add(
-                egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact))
-                    .selected(ex_shown)
-                    .frame_when_inactive(false),
-            )
-            .on_hover_text("Example library (Home page)")
+        let icon_c = if chat_on { theme::accent(dark) } else { bar_ink };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(cr.left() + 14.0, cr.center().y), Vec2::splat(15.0)), ic::ASSISTANT, icon_c);
+        if !compact {
+            let g = ui.painter().layout_no_wrap("Assistant".into(), theme::font_medium(12.5), bar_ink);
+            ui.painter().galley(pos2(cr.left() + 26.0, cr.center().y - g.size().y * 0.5), g, bar_ink);
+        }
+        if cresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Toggle AI assistant in the right inspector")
             .clicked()
         {
-            if ex_shown {
-                self.home = false;
+            if chat_on {
+                self.inspector = super::ribbon::InspectorPage::None;
+                self.assistant.open = false;
             } else {
-                self.show_home(super::home::HomeTab::Examples);
+                self.home = false;
+                self.inspector = super::ribbon::InspectorPage::Assistant;
+                self.assistant.open = false;
+            }
+        }
+        if self.docs[self.active].recorder.recording {
+            let (rr, rresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+            ui.painter().circle_filled(rr.center(), 4.5, theme::error(theme::bar_is_dark(dark)));
+            if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Recording pyomp script — click to inspect or stop").clicked() {
+                self.show_script_window = true;
             }
         }
     }
@@ -617,6 +581,7 @@ impl OmpApp {
             for k in super::export_menu::ExportKind::ALL {
                 if ui.button(format!("{}…", k.label())).clicked() {
                     super::export_menu::open(ui.ctx(), k);
+                    self.sheet = super::ribbon::ActiveSheet::Export;
                     ui.close();
                 }
             }
@@ -629,505 +594,6 @@ impl OmpApp {
         if ui.button("Quit").clicked() {
             ui.close();
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-        }
-    }
-
-    fn scripting_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(220.0);
-        let dark = ui.visuals().dark_mode;
-        let d = &mut self.docs[self.active];
-        let n_act = d.recorder.actions.len();
-        if d.recorder.recording {
-            if ui
-                .button((icons::atom_colored(ic::STOP, 13.0, theme::error(dark)), format!("Stop Recording ({n_act})")))
-                .on_hover_text("Stop recording GUI actions to pyomp script")
-                .clicked()
-            {
-                d.recorder.stop();
-                ui.close();
-            }
-        } else if ui
-            .button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record pyomp"))
-            .on_hover_text("Record subsequent model edits, runs, and exports into a reproducible pyomp Python script")
-            .clicked()
-        {
-            d.recorder.start();
-            ui.close();
-        }
-        let script_lbl =
-            if n_act > 0 { format!("View & Save Script ({n_act})…") } else { "View & Save Script…".to_string() };
-        if ui
-            .selectable_label(self.show_script_window, script_lbl)
-            .on_hover_text("Inspect, copy, or save the recorded pyomp Python or omp-cli script")
-            .clicked()
-        {
-            self.show_script_window = !self.show_script_window;
-            ui.close();
-        }
-        if n_act > 0 && ui.button("Clear Recorded Actions").clicked() {
-            d.recorder.clear();
-            ui.close();
-        }
-        ui.separator();
-        if ui
-            .button("Export pyomp / CLI Script…")
-            .on_hover_text("Open Export Center on the pyomp / CLI Script tab")
-            .clicked()
-        {
-            super::export_menu::open(ui.ctx(), super::export_menu::ExportKind::Pyomp);
-            ui.close();
-        }
-    }
-
-    /// Slim second bar: the four views of the active model, responsive workspace tools,
-    /// Run split-button, study type link, and Diagnostics & Console toggles.
-    pub(super) fn view_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let dark = ui.visuals().dark_mode;
-        let width = ctx.content_rect().width();
-        let compact = width < 1360.0;
-        let narrow = width < 1080.0;
-        let tiny = width < 1180.0;
-        let mut run_action: Option<RunAction> = None;
-        let mut open_tab = None;
-        let msgs_open = self.msgs_open;
-        let bottom = self.bottom;
-        let unseen_err = self.unseen_err_msgs;
-        let other_errors: usize = self
-            .docs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != self.active)
-            .map(|(_, d)| d.issues.iter().filter(|x| x.error).count() + d.messages.iter().filter(|m| m.0).count())
-            .sum();
-
-        egui::Panel::top("viewbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let d = &mut self.docs[self.active];
-                let m = if MAC { "⌘" } else { "Ctrl+" };
-                egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(7).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (v, icon, name, num) in [
-                        (View::Map, ic::MAP, "Model Map", "1"),
-                        (View::Cases, ic::CASES, "Case Setup", "2"),
-                        (View::RunSetup, ic::SETTINGS, "Run Setup", "3"),
-                        (View::Results, ic::CHART, "Results", "4"),
-                    ] {
-                        let sel = d.view == v;
-                        let r = ui
-                            .add(egui::Button::selectable(sel, (icons::atom(icon), RichText::new(name).size(14.0))).min_size(vec2(0.0, 24.0)).frame_when_inactive(false))
-                            .on_hover_text(format!("{name} ({m}{num})"));
-                        if r.clicked() {
-                            d.view = v;
-                        }
-                    }
-                    if d.rt.has_session() || d.view == View::Realtime {
-                        let sel = d.view == View::Realtime;
-                        let dot_col = if d.rt_running() { theme::success(dark) } else { ui.visuals().weak_text_color() };
-                        let r = ui.add(egui::Button::selectable(sel, (icons::atom_colored(ic::DOT, 12.0, dot_col), RichText::new("Real-Time").size(14.0))).min_size(vec2(0.0, 24.0)).frame_when_inactive(false));
-                        if r.clicked() {
-                            d.view = View::Realtime;
-                        }
-                    }
-                });
-                ui.separator();
-                let results_view = d.view == View::Results;
-                let (mat_open, tbl_open, code_open) = (
-                    super::materials_editor::is_open(ui.ctx()),
-                    super::tables_window::is_open(ui.ctx()),
-                    super::code_editor::is_open(ui.ctx()),
-                );
-                if results_view {
-                    if !compact && OmpApp::results_3d_export_toolbar(ui, d) {
-                        ui.separator();
-                    }
-                    let rom_open = super::rom_explorer::is_open(ui.ctx());
-                    if ui.selectable_label(rom_open, RichText::new("Explorer").size(14.0)).on_hover_text("Open the design-space explorer of this model: sliders for the design parameters of its optimization run or of a trained surrogate re-color the 3D response live, with an uncertainty overlay").clicked() {
-                        super::rom_explorer::set_open(ui.ctx(), !rom_open);
-                    }
-                    if compact {
-                        if ui.add(icons::button(ic::EXPORT, "Export")).on_hover_text("Open Export Center (VTU, Touchstone, SPICE, FMU, glTF, HTML 3D, pyomp)").clicked() {
-                            super::export_menu::open(ui.ctx(), super::export_menu::ExportKind::Vtu);
-                        }
-                    }
-                } else if !narrow {
-                    if d.view == View::Map
-                        && ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), RichText::new(if compact { "3D" } else { "3D preview" }).size(14.0))).on_hover_text("Show the assembled model in 3D (parts, joints, boundary conditions) in a window of its own").clicked()
-                    {
-                        self.show_preview = !self.show_preview;
-                    }
-                    if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), RichText::new("Geometry").size(14.0))).on_hover_text("Open the Geometry Editor window to build, import, partition, and mesh 1D / 2D / 3D geometries").clicked() {
-                        self.show_geom_editor = !self.show_geom_editor;
-                    }
-                    if !compact {
-                        if ui.selectable_label(mat_open, RichText::new("Materials").size(14.0)).on_hover_text("Open the Materials editor: all materials, properties, assignment to components, import / export and backup").clicked() {
-                            super::materials_editor::set_open(ui.ctx(), !mat_open);
-                        }
-                        if ui.selectable_label(tbl_open, RichText::new("Tables").size(14.0)).on_hover_text("Open the Tables window: lookup tables and tabular inputs of this model").clicked() {
-                            super::tables_window::set_open(ui.ctx(), !tbl_open);
-                        }
-                        if ui.selectable_label(code_open, RichText::new("PLC/Code").size(14.0)).on_hover_text("Open the PLC/Code editor: centralized PLC programs, scripts, JSON configs, and expressions").clicked() {
-                            super::code_editor::set_open(ui.ctx(), !code_open);
-                        }
-                    }
-                }
-                ui.menu_button((RichText::new("Tools").size(14.0), icons::atom_sized(ic::CHEVRON_DOWN, 11.0)), |ui| {
-                    if !results_view && (compact || narrow) {
-                        if narrow {
-                            if ui.selectable_label(self.show_preview, (icons::atom(ic::CUBE), "3D preview")).clicked() {
-                                self.show_preview = !self.show_preview;
-                                ui.close();
-                            }
-                            if ui.selectable_label(self.show_geom_editor, (icons::atom(icons::GEOM), "Geometry Editor")).clicked() {
-                                self.show_geom_editor = !self.show_geom_editor;
-                                ui.close();
-                            }
-                        }
-                        if ui.selectable_label(mat_open, "Materials…").clicked() {
-                            super::materials_editor::set_open(ui.ctx(), !mat_open);
-                            ui.close();
-                        }
-                        if ui.selectable_label(tbl_open, "Tables…").clicked() {
-                            super::tables_window::set_open(ui.ctx(), !tbl_open);
-                            ui.close();
-                        }
-                        if ui.selectable_label(code_open, "PLC/Code…").clicked() {
-                            super::code_editor::set_open(ui.ctx(), !code_open);
-                            ui.close();
-                        }
-                        ui.separator();
-                    }
-                    for (label, tip, f, is_open) in [
-                        ("Calibration…", "Fit case parameters to measurement data", super::cal_window::set_open as fn(&egui::Context, bool), super::cal_window::is_open(ui.ctx())),
-                        ("Fatigue and life…", "Fatigue damage of result channels, bearing, thermal-cycling and aging life", super::fatigue_window::set_open, super::fatigue_window::is_open(ui.ctx())),
-                        ("Reliability and surrogates…", "FORM / SORM and the surrogate tournament (cross-validated R²) of the Monte Carlo setup", super::reliability_window::set_open, super::reliability_window::is_open(ui.ctx())),
-                        ("Remote workers…", "Status and configuration of the remote worker pool", super::worker_status::set_open, super::worker_status::is_open(ui.ctx())),
-                    ] {
-                        if ui.selectable_label(is_open, label).on_hover_text(tip).clicked() {
-                            f(ui.ctx(), !is_open);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.add(icons::button(ic::EXPORT, "Export Center…")).on_hover_text("Export VTU, Touchstone, SPICE, FMU, glTF, HTML 3D, or pyomp script").clicked() {
-                        super::export_menu::open(ui.ctx(), super::export_menu::ExportKind::Vtu);
-                        ui.close();
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if results_view {
-                        ui.add_space(4.0);
-                        Self::run_controls(ui, d, tiny, false, msgs_open, bottom, unseen_err, other_errors, &mut run_action, &mut open_tab);
-                        if !d.results.is_empty() && !d.results_belong_to_doc() {
-                            vsep(ui);
-                            ui.add(egui::Label::new(RichText::new(format!("Results of '{}'", d.results_name)).weak()).truncate())
-                                .on_hover_text("These results were computed for another model");
-                        }
-                        return;
-                    }
-                    // right-to-left: Model info ends up at the far right
-                    let open = d.view == View::Map && !d.canvas.props_showing() && d.canvas.show_info;
-                    let info_atoms = if narrow {
-                        egui::Atoms::new(icons::atom(ic::INFO))
-                    } else {
-                        let mut a = egui::Atoms::new(icons::atom(ic::INFO));
-                        a.push_right(RichText::new("Model info").size(14.0));
-                        a
-                    };
-                    if ui
-                        .add(egui::Button::selectable(open, info_atoms).frame_when_inactive(false))
-                        .on_hover_text("Show the model's name, description, size, and summary in the right panel")
-                        .clicked()
-                    {
-                        d.view = View::Map;
-                        d.canvas.props_open = false;
-                        d.canvas.show_info = !open;
-                    }
-                    // Clickable study type badge -> jumps directly to Run Setup
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(d.project.study.kind.name()).small().color(theme::accent(dark)))
-                                .frame_when_inactive(false),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Study type — click to configure in Run Setup")
-                        .clicked()
-                    {
-                        d.view = View::RunSetup;
-                    }
-                    vsep(ui);
-                    Self::run_controls(ui, d, tiny, true, msgs_open, bottom, unseen_err, other_errors, &mut run_action, &mut open_tab);
-                });
-            });
-        });
-        if let Some(t) = open_tab {
-            if self.msgs_open && self.bottom == t {
-                self.msgs_open = false;
-            } else {
-                self.open_msgs(t);
-            }
-        }
-        match run_action {
-            Some(RunAction::Regular) => self.request_run(super::doc::RunKind::Regular),
-            Some(RunAction::Realtime) => self.realtime_clicked(&ctx),
-            Some(RunAction::Optimization) => self.request_run(super::doc::RunKind::Optimization),
-            Some(RunAction::MonteCarlo) => self.request_run(super::doc::RunKind::MonteCarlo),
-            Some(RunAction::StopRealtime) => self.docs[self.active].stop_realtime(false),
-            None => {}
-        }
-    }
-
-    /// Model check badge (`check_badge`), Console drawer toggle, run progress and Run split-button / Stop
-    /// (laid out right to left).
-    fn run_controls(
-        ui: &mut egui::Ui,
-        d: &mut super::doc::Doc,
-        tiny: bool,
-        check_badge: bool,
-        msgs_open: bool,
-        bottom: BottomTab,
-        unseen_err: usize,
-        other_errors: usize,
-        run_action: &mut Option<RunAction>,
-        open_tab: &mut Option<BottomTab>,
-    ) {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let nerr = d.issues.iter().filter(|i| i.error).count();
-        let nwarn = d.issues.len() - nerr;
-        let (running, stopping, rt_running) =
-            (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed), d.rt_running());
-        let frac = if let Some((done, total, _)) = d.opt_progress.as_ref().filter(|_| d.opt_rx.is_some()) {
-            *done as f32 / (*total).max(1) as f32
-        } else if let Some((done, total, _)) = d.mc_progress.as_ref().filter(|_| d.mc_rx.is_some()) {
-            *done as f32 / (*total).max(1) as f32
-        } else {
-            d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32
-        };
-        let dark = ui.visuals().dark_mode;
-        let col = if nerr > 0 {
-            theme::error(dark)
-        } else if nwarn > 0 {
-            theme::warn(dark)
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        if check_badge
-            && ui
-                .add(
-                    egui::Button::selectable(
-                        msgs_open && bottom == BottomTab::Checks,
-                        (
-                            icons::atom_colored(ic::ERROR, 15.0, col),
-                            RichText::new(format!("{nerr}  ")).color(col),
-                            icons::atom_colored(ic::WARNING, 15.0, col),
-                            RichText::new(nwarn.to_string()).color(col),
-                        ),
-                    )
-                    .frame_when_inactive(false),
-                )
-                .on_hover_text("Model Check: errors and warnings (click to toggle Diagnostics drawer)")
-                .clicked()
-        {
-            *open_tab = Some(BottomTab::Checks);
-        }
-        let has_log_alert = unseen_err > 0 || other_errors > 0;
-        let log_col = if has_log_alert { theme::error(dark) } else { ui.visuals().text_color() };
-        let log_tip = match (unseen_err > 0, other_errors > 0) {
-            (true, true) => format!(
-                "Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s) · {other_errors} error(s) in other open tabs)"
-            ),
-            (true, false) => format!("Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s))"),
-            (false, true) => format!(
-                "Diagnostics & Console drawer (Run Log · All Models: {other_errors} error(s) in other open tabs)"
-            ),
-            (false, false) => "Diagnostics & Console drawer (Run Log, Model Check, and All Models)".to_string(),
-        };
-        let log_btn = if unseen_err > 0 {
-            egui::Button::selectable(
-                msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
-                (
-                    icons::atom_colored(icons::views::LOG, 16.0, log_col),
-                    RichText::new(unseen_err.to_string()).small().strong().color(log_col),
-                ),
-            )
-            .frame_when_inactive(false)
-        } else {
-            egui::Button::selectable(
-                msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
-                icons::atom_colored(icons::views::LOG, 16.0, log_col),
-            )
-            .frame_when_inactive(false)
-        };
-        if ui.add(log_btn).on_hover_text(log_tip).clicked() {
-            *open_tab = Some(BottomTab::Messages);
-        }
-        if d.saving() {
-            ui.add_enabled(false, icons::button(ic::BUSY, "Saving…"))
-                .on_disabled_hover_text("Compressing and writing .ompr file in the background");
-        }
-        if rt_running {
-            let err_bg = theme::solid_error_bg(dark);
-            let err_ink = theme::on_solid(err_bg);
-            if ui
-                .add(
-                    egui::Button::new((
-                        icons::atom_colored(ic::STOP, 14.0, err_ink),
-                        RichText::new("Stop Live").color(err_ink).strong(),
-                    ))
-                    .fill(err_bg),
-                )
-                .on_hover_text("Stop the active real-time simulation")
-                .clicked()
-            {
-                *run_action = Some(RunAction::StopRealtime);
-            }
-            let dis_col = ui.visuals().weak_text_color();
-            ui.add_enabled(
-                false,
-                egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, dis_col), RichText::new("Run").color(dis_col))),
-            )
-            .on_disabled_hover_text("Stop the live real-time simulation before starting another run");
-        } else if running {
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width(if tiny { 70.0 } else { 120.0 })
-                    .desired_height(14.0)
-                    .show_percentage(),
-            );
-            if stopping {
-                ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…"))
-                    .on_disabled_hover_text("Waiting for the running solver step / factorization to return");
-            } else {
-                let err_bg = theme::solid_error_bg(dark);
-                let err_ink = theme::on_solid(err_bg);
-                if ui
-                    .add(
-                        egui::Button::new((
-                            icons::atom_colored(ic::STOP, 14.0, err_ink),
-                            RichText::new("Stop").color(err_ink).strong(),
-                        ))
-                        .fill(err_bg),
-                    )
-                    .on_hover_text("Stop the running study")
-                    .clicked()
-                {
-                    d.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        } else {
-            // Split Run button (RTL layout: add right chevron button FIRST, primary Run button SECOND -> visually `[ ▶ Run ][ ▾ ]`)
-            let (fill, txt, stroke) = if nerr == 0 {
-                let bg = theme::solid_success_bg(dark);
-                (bg, theme::on_solid(bg), Stroke::NONE)
-            } else {
-                (theme::error_bg(dark), theme::error(dark), Stroke::new(1.0, theme::error(dark)))
-            };
-            let chev_btn = ui
-                .scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 1.0;
-                    let chev = ui
-                        .add(
-                            egui::Button::new(icons::atom_colored(ic::CHEVRON_DOWN, 12.0, txt))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius { nw: 0, sw: 0, ne: theme::R_SM, se: theme::R_SM })
-                                .min_size(vec2(22.0, 24.0)),
-                        )
-                        .on_hover_text("More run modes: Real-Time, Optimization, Monte Carlo");
-
-                    let run_tip = if nerr == 0 {
-                        "Run all active cases (F5)".to_string()
-                    } else {
-                        format!("{nerr} error(s) must be fixed first — click to open Model Check")
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new((
-                                icons::atom_colored(ic::PLAY, 14.0, txt),
-                                RichText::new("Run").color(txt).strong(),
-                            ))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius { nw: theme::R_SM, sw: theme::R_SM, ne: 0, se: 0 })
-                            .min_size(vec2(58.0, 24.0)),
-                        )
-                        .on_hover_text(run_tip)
-                        .clicked()
-                    {
-                        *run_action = Some(RunAction::Regular);
-                    }
-                    chev
-                })
-                .inner;
-
-            let opt_ready = d.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty() && !o.objectives.is_empty());
-            let mc_ready = d.project.mc.as_ref().is_some_and(|m| !m.vars.is_empty());
-
-            egui::Popup::menu(&chev_btn).show(|ui| {
-                ui.set_min_width(205.0);
-                let reg_tip = if nerr == 0 {
-                    "Run all active cases (F5)".to_string()
-                } else {
-                    format!("{nerr} error(s) must be fixed first")
-                };
-                if ui.button((icons::atom(ic::PLAY), "Regular Run (F5)")).on_hover_text(reg_tip).clicked() {
-                    *run_action = Some(RunAction::Regular);
-                    ui.close();
-                }
-
-                let rt_tip = if nerr == 0 {
-                    "Launch interactive real-time physics simulation".to_string()
-                } else {
-                    format!("{nerr} error(s) must be fixed first")
-                };
-                if ui
-                    .add_enabled(nerr == 0, egui::Button::new((icons::atom(ic::PLAY), "Real-Time Run")))
-                    .on_hover_text(&rt_tip)
-                    .on_disabled_hover_text(&rt_tip)
-                    .clicked()
-                {
-                    *run_action = Some(RunAction::Realtime);
-                    ui.close();
-                }
-
-                ui.separator();
-
-                let opt_ok = nerr == 0 && opt_ready;
-                let opt_tip = if nerr > 0 {
-                    format!("{nerr} error(s) must be fixed first")
-                } else if !opt_ready {
-                    "Configure at least one DesignVar and Objective in Case Setup → Optimization".to_string()
-                } else {
-                    "Run parametric optimization".to_string()
-                };
-                if ui
-                    .add_enabled(opt_ok, egui::Button::new((icons::atom(ic::PLAY), "Optimization Run")))
-                    .on_hover_text(&opt_tip)
-                    .on_disabled_hover_text(&opt_tip)
-                    .clicked()
-                {
-                    *run_action = Some(RunAction::Optimization);
-                    ui.close();
-                }
-
-                let mc_ok = nerr == 0 && mc_ready;
-                let mc_tip = if nerr > 0 {
-                    format!("{nerr} error(s) must be fixed first")
-                } else if !mc_ready {
-                    "Configure at least one UncertainVar in Case Setup → Monte Carlo".to_string()
-                } else {
-                    "Run Monte Carlo uncertainty quantification".to_string()
-                };
-                if ui
-                    .add_enabled(mc_ok, egui::Button::new((icons::atom(ic::PLAY), "Monte Carlo Run")))
-                    .on_hover_text(&mc_tip)
-                    .on_disabled_hover_text(&mc_tip)
-                    .clicked()
-                {
-                    *run_action = Some(RunAction::MonteCarlo);
-                    ui.close();
-                }
-            });
         }
     }
 

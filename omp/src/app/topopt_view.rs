@@ -456,8 +456,8 @@ impl TopOptInspectorView {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "No Topology Optimization Candidates",
-                "Run a Topology Optimization study to inspect morph evolution, Pareto trade-offs, and constraint margins.",
+                "No topology optimization candidates",
+                "Run a topology optimization study to inspect morph evolution, Pareto trade-offs, and constraint margins.",
             );
             return None;
         }
@@ -599,8 +599,6 @@ impl TopOptInspectorView {
 
     fn show_kpi_strip(&self, ui: &mut egui::Ui, study: &TopOptStudyResult) {
         let dark = ui.visuals().dark_mode;
-        let fill = theme::card_fill(dark, false);
-        let stroke = theme::card_stroke(dark);
 
         let n_total = study.total_evals.max(study.candidates.len());
         let n_feas = study.candidates.iter().filter(|c| c.feasible).count();
@@ -619,19 +617,20 @@ impl TopOptInspectorView {
         };
 
         egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(6))
+            .fill(theme::panel_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(CornerRadius::same(theme::r_md()))
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let title = if study.problem_name.trim().is_empty() {
-                        "Topology Optimization Study"
+                        "Topology optimization study"
                     } else {
                         study.problem_name.as_str()
                     };
-                    ui.label(RichText::new(title).strong());
+                    ui.label(theme::semibold(title).size(13.0).color(theme::ink_primary(dark)));
                     ui.separator();
 
                     // Evaluations, feasible count, Pareto count.
@@ -776,9 +775,9 @@ impl TopOptInspectorView {
         // Viewport toolbar: [3D Geometry | 2D Slice] toggle (when 3D mesh exists), view controls, candidate badge.
         ui.horizontal_wrapped(|ui| {
             if has_mesh_3d {
-                ui.selectable_value(&mut self.view_3d, true, "3D Geometry")
+                ui.selectable_value(&mut self.view_3d, true, "3D geometry")
                     .on_hover_text("Interactive 3D shaded orbit view of the optimized surface mesh");
-                ui.selectable_value(&mut self.view_3d, false, "2D Slice")
+                ui.selectable_value(&mut self.view_3d, false, "2D slice")
                     .on_hover_text("2D scalar field slice and extracted contour preview");
                 ui.separator();
             }
@@ -841,7 +840,7 @@ impl TopOptInspectorView {
                 ui.spacing_mut().slider_width = prev_sw;
 
                 if ui
-                    .button("Reset Cam")
+                    .button("Reset camera")
                     .on_hover_text("Reset 3D orbit orientation, zoom, clip plane, and iso-threshold")
                     .clicked()
                 {
@@ -919,7 +918,7 @@ impl TopOptInspectorView {
                     );
                 if has_annotations {
                     ui.checkbox(&mut self.show_annotations, "Annotations")
-                        .on_hover_text("Overlay engineering fixtures, loads, pin holes, symmetry axes, and ports");
+                        .on_hover_text("Overlay engineering fixtures, loads, pin holes, symmetry axes, and interfaces");
                 }
                 ui.checkbox(&mut self.smooth_texture, "Smooth")
                     .on_hover_text("Bilinear field smoothing (uncheck for crisp cell-by-cell grid)");
@@ -942,7 +941,7 @@ impl TopOptInspectorView {
                 );
             }
             if is_pareto {
-                ui.colored_label(theme::order_line(dark), RichText::new("★ Pareto").small());
+                ui.colored_label(theme::order_line(dark), RichText::new("Pareto").small().strong());
             }
             ui.label(
                 RichText::new(format!("Stage {}", cand.highest_stage_reached))
@@ -1269,11 +1268,7 @@ impl TopOptInspectorView {
         clip_painter.add(Shape::mesh(render_mesh));
 
         if self.show_wireframe {
-            let wire_col = if dark {
-                Color32::from_rgba_unmultiplied(18, 22, 30, 85)
-            } else {
-                Color32::from_rgba_unmultiplied(24, 30, 42, 80)
-            };
+            let wire_col = theme::vp_edge(dark).gamma_multiply(0.35);
             let wire = Stroke::new(0.55, wire_col);
             for &[ia, ib] in &bounds_cache.unique_edges {
                 if clip_active {
@@ -1622,7 +1617,7 @@ impl TopOptInspectorView {
             }
         }
 
-        // 2b. Overlay 2D engineering context annotations (fixtures, loads, pin holes, symmetry axes, ports).
+        // 2b. Overlay 2D engineering context annotations (fixtures, loads, pin holes, symmetry axes, interfaces).
         if self.show_annotations && !snap.annotations_2d.is_empty() {
             for ann in &snap.annotations_2d {
                 paint_annotation_2d(&slice_clip, ann, draw_rect, scale, wx, wy, dark, &world_to_screen);
@@ -1754,15 +1749,14 @@ impl TopOptInspectorView {
 
     fn show_timeline_bar(&mut self, ui: &mut egui::Ui, study: &TopOptStudyResult, active_idx: usize, seq: &[usize]) {
         let dark = ui.visuals().dark_mode;
-        let fill = theme::card_fill(dark, false);
-        let stroke = theme::card_stroke(dark);
 
         egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(6))
+            .fill(theme::panel_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(CornerRadius::same(theme::r_md()))
             .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let seq_len = seq.len().max(1);
                 let mut pos = seq.iter().position(|&idx| idx == active_idx).unwrap_or(0);
 
@@ -1844,7 +1838,7 @@ impl TopOptInspectorView {
                     // Pareto-only timeline filter toggle.
                     let has_pareto = !study.pareto_indices.is_empty();
                     let pareto_cb = ui
-                        .add_enabled(has_pareto, egui::Checkbox::new(&mut self.show_only_pareto, "Pareto Only"))
+                        .add_enabled(has_pareto, egui::Checkbox::new(&mut self.show_only_pareto, "Pareto only"))
                         .on_hover_text("Scrub and animate strictly along the non-dominated Pareto front")
                         .on_disabled_hover_text("No feasible Pareto candidates available");
                     if pareto_cb.changed()
@@ -1899,15 +1893,26 @@ impl TopOptInspectorView {
             if idx < n_obj { c.objectives.get(idx).copied().unwrap_or(f64::NAN) } else { c.max_violation }
         };
 
-        // Compact header & axis selectors.
+        // Compact header & axis selectors inside chart card.
+        let mut reset_req = false;
+        viewkit::chart_card(
+            ui,
+            "Pareto front",
+            None,
+            |ui| {
+                if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset Pareto plot zoom").clicked() {
+                    reset_req = true;
+                }
+                ui.label(RichText::new("Click point to morph").small().color(theme::ink_muted(dark)));
+            },
+            |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Pareto Front").strong());
             if n_obj >= 2 {
                 let axis_lbl = |i: usize| {
                     let (n, u) = axis_info(i);
                     if u.is_empty() { n.to_string() } else { format!("{n} [{u}]") }
                 };
-                ui.label(RichText::new("X:").small().weak());
+                ui.label(RichText::new("X:").small().color(theme::ink_muted(dark)));
                 egui::ComboBox::from_id_salt("topopt_pareto_x")
                     .selected_text(axis_lbl(self.x_obj))
                     .width(115.0)
@@ -1916,7 +1921,7 @@ impl TopOptInspectorView {
                             ui.selectable_value(&mut self.x_obj, i, axis_lbl(i));
                         }
                     });
-                ui.label(RichText::new("Y:").small().weak());
+                ui.label(RichText::new("Y:").small().color(theme::ink_muted(dark)));
                 egui::ComboBox::from_id_salt("topopt_pareto_y")
                     .selected_text(axis_lbl(self.y_obj))
                     .width(115.0)
@@ -1927,11 +1932,7 @@ impl TopOptInspectorView {
                     });
             }
             ui.checkbox(&mut self.show_infeasible, "Infeasible")
-                .on_hover_text("Show infeasible candidates as muted gray points");
-            if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset Pareto plot zoom").clicked() {
-                self.reset_pareto = true;
-            }
-            ui.label(RichText::new("Click point to morph").small().weak());
+                .on_hover_text("Show infeasible candidates as muted points");
         });
 
         let (x_name, x_unit) = axis_info(self.x_obj);
@@ -1995,7 +1996,7 @@ impl TopOptInspectorView {
             .unwrap_or_default();
 
         // Theme-aware marker colors unified with DesignSpaceView::show_pareto.
-        let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
+        let infeas_col = theme::ink_muted(dark);
         let feas_dom_col = theme::accent(dark);
         let pareto_line_col = theme::order_line(dark);
         let pareto_dot_col = theme::order_line(dark);
@@ -2085,6 +2086,12 @@ impl TopOptInspectorView {
         }
 
         viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some((y_name, y_unit)));
+            },
+        );
+        if reset_req {
+            self.reset_pareto = true;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_convergence_plot(&mut self, ui: &mut egui::Ui, study: &TopOptStudyResult, active_idx: usize, plot_h: f32) {
@@ -2095,13 +2102,17 @@ impl TopOptInspectorView {
             .map(|(n, _, u)| (n.as_str(), u.as_str()))
             .unwrap_or(("Primary objective", ""));
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Optimization Convergence").strong());
-            ui.label(RichText::new(format!("({obj0_name})")).small().weak());
-            if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset convergence plot zoom").clicked() {
-                self.reset_conv = true;
-            }
-        });
+        let mut reset_req = false;
+        viewkit::chart_card(
+            ui,
+            "Optimization convergence",
+            Some(obj0_name),
+            |ui| {
+                if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset convergence plot zoom").clicked() {
+                    reset_req = true;
+                }
+            },
+            |ui| {
 
         let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
         let pts: Vec<[f64; 2]> = study
@@ -2166,6 +2177,12 @@ impl TopOptInspectorView {
             Some(("Evaluation", "")),
             Some((obj0_name, obj0_unit)),
         );
+            },
+        );
+        if reset_req {
+            self.reset_conv = true;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_constraints_and_actions(
@@ -2179,33 +2196,22 @@ impl TopOptInspectorView {
         let mut action: Option<TopOptViewAction> = None;
 
         let n_viol = cand.constraints.iter().filter(|c| !c.is_feasible()).count();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Constraint Margins (Candidate #{})", cand.id)).strong());
-            if cand.constraints.is_empty() {
-                ui.label(RichText::new("unconstrained").small().weak());
-            } else if n_viol == 0 {
-                ui.colored_label(
-                    theme::success(dark),
-                    RichText::new(format!("all {} satisfied", cand.constraints.len())).small(),
-                );
-            } else {
-                ui.colored_label(
-                    theme::error(dark),
-                    RichText::new(format!("{n_viol} / {} violated", cand.constraints.len())).small(),
-                );
-            }
-        });
-
         let order = sorted_constraint_indices(&cand.constraints);
         let max_scroll_h = (ui.available_height() - 42.0).clamp(64.0, 155.0);
-        egui::Frame::NONE
-            .fill(theme::card_fill(dark, false))
-            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
+        let status_summary = if cand.constraints.is_empty() {
+            "unconstrained".to_string()
+        } else if n_viol == 0 {
+            format!("all {} satisfied", cand.constraints.len())
+        } else {
+            format!("{n_viol} / {} violated", cand.constraints.len())
+        };
+        viewkit::card(
+            ui,
+            &format!("Constraint margins (candidate #{})", cand.id),
+            Some(&status_summary),
+            |ui| {
                 if order.is_empty() {
-                    ui.label(RichText::new("No scalar constraints recorded for this candidate.").small().weak());
+                    ui.label(RichText::new("No scalar constraints recorded for this candidate.").small().color(theme::ink_muted(dark)));
                 } else {
                     egui::ScrollArea::vertical().id_salt("topopt_constraint_scroll").max_height(max_scroll_h).show(
                         ui,
@@ -2216,7 +2222,8 @@ impl TopOptInspectorView {
                         },
                     );
                 }
-            });
+            },
+        );
 
         ui.add_space(6.0);
 
@@ -2331,11 +2338,7 @@ fn paint_contour_poly(
     // Contrast halo behind thin contour lines when drawn over bright heatmaps.
     // Paint halo segments directly to avoid cloning `screen_pts` per contour every frame.
     if has_grid {
-        let halo_col = if dark {
-            Color32::from_rgba_unmultiplied(10, 12, 16, 150)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 165)
-        };
+        let halo_col = theme::canvas_fill(dark).gamma_multiply(0.75);
         let halo_stroke = Stroke::new(style.width + 1.8, halo_col);
         for seg in screen_pts.windows(2) {
             painter.line_segment([seg[0], seg[1]], halo_stroke);
@@ -2363,11 +2366,7 @@ fn paint_annotation_2d(
     world_to_screen: &impl Fn(f64, f64) -> Pos2,
 ) {
     let (_, tc, _) = viewkit::theme(dark);
-    let halo_col = if dark {
-        Color32::from_rgba_unmultiplied(12, 15, 20, 175)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 190)
-    };
+    let halo_col = theme::scrim_fill(dark);
     let paint_label_pill = |pos: Pos2, align: Align2, text: &str, col: Color32| {
         if text.trim().is_empty() {
             return;
@@ -2399,7 +2398,7 @@ fn paint_annotation_2d(
             if len < 1.0 {
                 return;
             }
-            let col = if dark { Color32::from_rgb(80, 165, 245) } else { Color32::from_rgb(24, 92, 185) };
+            let col = theme::series_line(0, dark);
             painter.line_segment([pa, pb], Stroke::new(4.4, halo_col));
             painter.line_segment([pa, pb], Stroke::new(2.6, col));
 
@@ -2434,7 +2433,7 @@ fn paint_annotation_2d(
             let u = s_vec / s_len;
             let arrow_len = s_len.clamp(28.0, 48.0);
             let tip = p0 + u * arrow_len;
-            let col = if dark { Color32::from_rgb(255, 108, 66) } else { Color32::from_rgb(208, 52, 22) };
+            let col = theme::series_line(6, dark);
             painter.circle_filled(p0, 3.4, halo_col);
             painter.circle_filled(p0, 2.3, col);
             painter.line_segment([p0, tip - u * 5.0], Stroke::new(4.2, halo_col));
@@ -2469,7 +2468,7 @@ fn paint_annotation_2d(
             }
             let pa = world_to_screen(a[0], a[1]);
             let pb = world_to_screen(b[0], b[1]);
-            let col = if dark { Color32::from_rgb(125, 208, 238) } else { Color32::from_rgb(32, 112, 148) };
+            let col = theme::series_line(5, dark);
             paint_dash_dot_line(painter, pa, pb, Stroke::new(1.5, col));
             let mid = pa + (pb - pa) * 0.5;
             paint_label_pill(mid + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, label, col);
@@ -2718,11 +2717,7 @@ fn paint_annotations_3d(
 ) {
     let font = FontId::proportional(theme::FONT_MIN);
     let scrim = theme::scrim_fill(dark);
-    let halo_col = if dark {
-        Color32::from_rgba_unmultiplied(12, 14, 18, 170)
-    } else {
-        Color32::from_rgba_unmultiplied(250, 250, 252, 195)
-    };
+    let halo_col = theme::scrim_fill(dark);
     let paint_label = |pos: Pos2, label: &str, col: Color32| {
         if label.trim().is_empty() || !pos.x.is_finite() || !pos.y.is_finite() {
             return;
@@ -2751,7 +2746,7 @@ fn paint_annotations_3d(
                 if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
                     continue;
                 }
-                let col = if dark { Color32::from_rgb(252, 92, 82) } else { Color32::from_rgb(208, 36, 28) };
+                let col = theme::series_line(6, dark);
                 painter.circle_filled(a, 3.4, halo_col);
                 painter.circle_filled(a, 2.3, col);
                 painter.line_segment([a, b], Stroke::new(4.0, halo_col));
@@ -2760,18 +2755,16 @@ fn paint_annotations_3d(
                 paint_label(b + u * 12.0, label, col);
             }
             TopOptAnnotation3D::FixedSupport { center, half_extents, label } => {
-                let col = if dark { Color32::from_rgb(86, 172, 255) } else { Color32::from_rgb(24, 98, 210) };
+                let col = theme::series_line(0, dark);
                 if let Some(top) = paint_wire_box_3d(painter, proj, *center, *half_extents, Stroke::new(1.5, col)) {
                     paint_label(top + Vec2::new(0.0, -10.0), label, col);
                 }
             }
             TopOptAnnotation3D::KeepZone { center, half_extents, is_void, label } => {
                 let col = if *is_void {
-                    if dark { Color32::from_rgb(248, 178, 64) } else { Color32::from_rgb(186, 108, 12) }
-                } else if dark {
-                    Color32::from_rgb(84, 218, 132)
+                    theme::warn(dark)
                 } else {
-                    Color32::from_rgb(24, 142, 68)
+                    theme::success(dark)
                 };
                 if let Some(top) = paint_wire_box_3d(painter, proj, *center, *half_extents, Stroke::new(1.4, col)) {
                     paint_label(top + Vec2::new(0.0, -10.0), label, col);
@@ -2786,7 +2779,7 @@ fn paint_annotations_3d(
                 let pb_p = proj.project_clamped(b_w, 0.25);
                 let pa = Pos2::new(pa_p[0], pa_p[1]);
                 let pb = Pos2::new(pb_p[0], pb_p[1]);
-                let col = if dark { Color32::from_rgb(72, 224, 240) } else { Color32::from_rgb(10, 144, 168) };
+                let col = theme::series_line(5, dark);
                 if pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite() {
                     paint_dash_dot_line(painter, pa, pb, Stroke::new(1.6, col));
                 }
@@ -3224,12 +3217,12 @@ fn default_candidate_index(study: &TopOptStudyResult) -> Option<usize> {
 }
 
 fn kpi_pill(ui: &mut egui::Ui, dark: bool, text: &str, color: Option<Color32>, hover: &str) {
-    let base_fill = if dark { Color32::from_gray(42) } else { Color32::from_gray(238) };
-    let stroke_col = color.map(|c| c.gamma_multiply(0.55)).unwrap_or_else(|| theme::card_stroke(dark));
+    let base_fill = theme::panel_alt_fill(dark);
+    let stroke_col = color.map(|c| c.gamma_multiply(0.55)).unwrap_or_else(|| theme::border_default(dark));
     let resp = egui::Frame::NONE
         .fill(base_fill)
         .stroke(Stroke::new(1.0, stroke_col))
-        .corner_radius(CornerRadius::same(4))
+        .corner_radius(CornerRadius::same(theme::r_sm()))
         .inner_margin(egui::Margin::symmetric(7, 3))
         .show(ui, |ui| {
             let mut rt = RichText::new(text).small();
@@ -3266,12 +3259,12 @@ fn draw_constraint_margin_row(ui: &mut egui::Ui, c: &ConstraintMargin, dark: boo
         let bar_w = (avail_w - name_w - 155.0).clamp(56.0, 160.0);
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), egui::Sense::hover());
         let p = ui.painter_at(bar_rect);
-        let track_col = if dark { Color32::from_gray(46) } else { Color32::from_gray(225) };
+        let track_col = theme::well_fill(dark);
         p.rect_filled(bar_rect, CornerRadius::same(3), track_col);
         let fill_w = (bar_rect.width() * frac).clamp(3.0, bar_rect.width());
         let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
         p.rect_filled(fill_rect, CornerRadius::same(3), bar_col);
-        p.rect_stroke(bar_rect, CornerRadius::same(3), Stroke::new(0.8, theme::card_stroke(dark)), StrokeKind::Inside);
+        p.rect_stroke(bar_rect, CornerRadius::same(3), Stroke::new(0.8, theme::border_default(dark)), StrokeKind::Inside);
 
         let status_txt = if feasible {
             format!(
@@ -3445,7 +3438,7 @@ fn format_candidate_tooltip(
     c: &TopOptCandidate,
 ) -> String {
     let mut lines = Vec::new();
-    let tag = if is_pareto { " ★ Pareto" } else { "" };
+    let tag = if is_pareto { " · Pareto" } else { "" };
     let feas = if c.feasible { "feasible" } else { "infeasible" };
     lines.push(format!("Candidate #{} ({feas}{tag}, Stage {})", c.id, c.highest_stage_reached));
     for (k, (name, _, unit)) in study.objective_specs.iter().enumerate() {

@@ -186,12 +186,14 @@ impl ResultsView {
         let has_m3d = omp::mag::viz::has_mag3d_frames(&r.mag_3d);
         let has_mag_ov = crate::app::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref());
         let n_frames = r.frame_count();
-        if (n_frames == 0 && !has_m3d && !has_mag_ov)
+        let has_fields3 = crate::app::fields3d::has_data(r);
+        if (n_frames == 0 && !has_m3d && !has_mag_ov && !has_fields3)
             || (r.visuals.is_empty()
                 && !crate::app::cfd3d::has_data(r)
                 && !crate::app::nozzle_view::has_data(r)
                 && !has_m3d
-                && !has_mag_ov)
+                && !has_mag_ov
+                && !has_fields3)
         {
             ui.label(RichText::new("This model has no 3D geometry (0D power-train models are shown as plots).").weak());
             return;
@@ -202,6 +204,7 @@ impl ResultsView {
         }
         self.export.render_ok = true;
         self.export.view_3d = true;
+        self.view.live_ui = true;
         let mag_times = if has_m3d || has_mag_ov { crate::app::mag_view::times(r) } else { vec![] };
         let times: Vec<f64> = if n_frames > 1 || (n_frames == 1 && mag_times.len() <= 1) {
             r.frame_times()
@@ -210,15 +213,15 @@ impl ResultsView {
         } else {
             vec![0.0]
         };
-        if times.len() > 1 {
-            let short = n_frames <= 1 && (has_m3d || has_mag_ov);
-            self.playback_with(ui, &times, short, |this, ui| {
-                this.anim_controls_inline(ui, results);
-                ui.separator();
-            });
-        } else {
-            self.anim_controls(ui, results);
+        let short = n_frames <= 1 && (has_m3d || has_mag_ov || has_fields3);
+        if let Some(new_case) = self.bottom_transport_bar(ui, &times, short, results) {
+            self.select_anim_case(new_case, results);
+            ui.ctx().request_repaint();
+            return;
         }
+        let r = &results[self.anim_case.min(results.len() - 1)];
+        let n_frames = r.frame_count();
+        self.export.set_area(ui);
         let dummy_snap = Snapshot::default();
         let mut snap_ref = None;
         let mut ref_snap_ref = None;
@@ -287,18 +290,51 @@ impl ResultsView {
         let has_cfd3 = crate::app::cfd3d::has_data(r);
         let anim_case = self.anim_case;
         if has_cfd3 {
-            self.cfd3.get_or_insert_with(Default::default).prepare(anim_case, r);
-        }
-        let cmap = self.view.cmap;
-        let cm = move |t: f32| -> Color32 {
-            match cmap {
-                Some(c) => {
-                    let x = c.eval(t as f64);
-                    Color32::from_rgb(x[0], x[1], x[2])
+            let c3 = self.cfd3.get_or_insert_with(Default::default);
+            c3.prepare(anim_case, r);
+            if !self.view.colormap_manual {
+                let target_cm = if c3.primary_field_signed() {
+                    omp::colormap::Colormap::Coolwarm
+                } else {
+                    omp::colormap::Colormap::Viridis
+                };
+                if self.view.colormap != target_cm {
+                    self.view.set_colormap(target_cm);
                 }
-                None => crate::app::view3d::colormap(t),
             }
+        }
+        // overlays draw with the scene colormap; until the user picks one, the shown field suggests it
+        // (a flow domain sets its own above)
+        if !has_cfd3 && !self.view.colormap_manual {
+            let suggested = if has_fields3 {
+                self.fields3.as_ref().map(|f| f.quantity.default_cmap())
+            } else if !r.nozzle_fields.is_empty() {
+                self.nozzle.get_or_insert_with(Default::default).suggested_colormap(r)
+            } else {
+                None
+            };
+            if let Some(c) = suggested
+                && self.view.colormap != c
+            {
+                self.view.set_colormap(c);
+            }
+        }
+        // complex fields (cut planes, boundary surfaces, slices)
+        let mut fld = if has_fields3 {
+            let cmap = self.view.effective_colormap();
+            self.fields3.get_or_insert_with(|| crate::app::fields3d::Fields3d::boxed(!has_mag_ov)).frame(
+                ui.ctx(),
+                anim_case,
+                r,
+                dark,
+                !self.export.active(),
+                cmap,
+            )
+        } else {
+            Default::default()
         };
+        let eff_cmap = self.view.effective_colormap();
+        let cm = move |t: f32| -> Color32 { crate::app::view3d::View3D::eval_colormap(eff_cmap, t) };
         let ui_time = ui.input(|i| i.time);
         let hide_primary = has_cfd3 && !self.cfd3.get_or_insert_with(Default::default).cfg.vis.primary;
         let live_on = self.view.live_active();
@@ -352,6 +388,10 @@ impl ResultsView {
         let rob_ov = crate::app::robotics_viz::anim_overlay(r, self.frame, &self.robotics_ov);
         let overlay =
             if rob_ov.hud_lines.is_empty() { overlay } else { format!("{overlay}\n{}", rob_ov.hud_lines.join("\n")) };
+        let overlay = match fld.overlay.take() {
+            Some(t) => format!("{overlay}\n{t}"),
+            None => overlay,
+        };
         let sensor_ov = if crate::app::sensor_view::has_data(r) {
             self.sensor.get_or_insert_with(Default::default).anim_overlay(r, t_now, &cm)
         } else {
@@ -360,6 +400,8 @@ impl ResultsView {
         let base_legend = cfd.legend.take().or(noz.legend.clone());
         let had_base_legend = base_legend.is_some();
         let main_legend = base_legend.or(mag_out.legend.clone()).or(sensor_ov.legend.clone());
+        let fld_stacked = main_legend.is_some();
+        let main_legend = main_legend.or(fld.legend.clone());
         let had_mag_or_base = had_base_legend || mag_out.legend.is_some();
         let highlight: Vec<u32> =
             if !self.view.live_active() { self.hover_part_comp.into_iter().collect() } else { Vec::new() };
@@ -376,8 +418,15 @@ impl ResultsView {
                 .into_iter()
                 .chain(noz.surfaces)
                 .chain(mag_out.surfaces)
+                .chain(fld.surfaces)
                 .collect(),
-            lines3d: std::mem::take(&mut cfd.lines).into_iter().chain(noz.lines).chain(mag_out.lines3d).collect(),
+            lines3d: std::mem::take(&mut cfd.lines)
+                .into_iter()
+                .chain(noz.lines)
+                .chain(mag_out.lines3d)
+                .chain(fld.lines)
+                .collect(),
+            points: fld.points,
             polylines: mag_out.polylines.into_iter().chain(rob_ov.polylines).collect(),
             legend: main_legend,
             legends: std::mem::take(&mut cfd.legends)
@@ -386,6 +435,7 @@ impl ResultsView {
                 .chain(noz.legend_plane)
                 .chain(if had_base_legend { mag_out.legend } else { None })
                 .chain(if had_mag_or_base { sensor_ov.legend } else { None })
+                .chain(if fld_stacked { fld.legend } else { None })
                 .collect(),
             meshes: std::mem::take(&mut cfd.meshes).into_iter().chain(mag_out.meshes).collect(),
             liquids: std::mem::take(&mut cfd.liquids),
@@ -399,7 +449,10 @@ impl ResultsView {
             sphere_batches: std::mem::take(&mut cfd.sphere_batches),
             values: if hide_primary { None } else { cfd.values.as_ref() },
             paint: if hide_primary { None } else { cfd.paint.as_ref() },
-            bounds: merge_bounds(merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds), sensor_ov.bounds),
+            bounds: merge_bounds(
+                merge_bounds(merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds), sensor_ov.bounds),
+                fld.bounds.filter(|_| r.visuals.is_empty()),
+            ),
             mag_3d: self.mag3.as_ref().map_or(true, |m| m.enabled).then_some(r.mag_3d.as_ref()).flatten(),
             mag_3d_frame: self.frame,
             mag_3d_phase,
@@ -445,9 +498,239 @@ impl ResultsView {
                         })
                         .flatten()
                 })
+                .or_else(|| self.fields3.as_ref().and_then(|f| f.readout(p)))
         {
             crate::app::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
         }
+    }
+
+    /// Compact 42 px bottom transport bar for the 3D Animation viewport:
+    /// start, step back, play/pause, step forward, current/end time readout, scrubber slider,
+    /// speed, loop, case selector, and frame export menu. Returns `Some(new_case)` if the user
+    /// switched cases.
+    pub(super) fn bottom_transport_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        times: &[f64],
+        short: bool,
+        results: &[CaseResult],
+    ) -> Option<usize> {
+        let dark = ui.visuals().dark_mode;
+        let n = times.len();
+        let mut picked_case: Option<usize> = None;
+
+        if n > 1 {
+            self.export.touched = true;
+            self.export.cyclic = false;
+            let live_state = self.export.view_3d.then(|| self.view.live_export_state());
+            match self.export.pre(ui.ctx(), live_state) {
+                anim_export::Step::Frame(k) => {
+                    self.frame = k.min(n - 1);
+                    self.playing = false;
+                }
+                anim_export::Step::Done(f, p) => {
+                    self.frame = f.min(n - 1);
+                    self.playing = p;
+                    self.play_t = times[self.frame];
+                }
+                anim_export::Step::Idle => {}
+            }
+        }
+        let exporting = self.export.active();
+        let locked_frame = self.frame;
+        if n > 0 {
+            self.frame = self.frame.min(n - 1);
+        }
+        let span = if n > 1 { times[n - 1] - times[0] } else { 0.0 };
+        let uniform_idx = !(span > 0.0);
+        let idx_time = |k: usize| -> f64 { if uniform_idx { k as f64 } else { times[k] } };
+        let rate = if uniform_idx {
+            if n <= 6 { 1.0 } else { ((n - 1) as f64 / 6.0).max(0.5) }
+        } else if span > 20.0 || (short && span < 3.0) {
+            span / if short { 6.0 } else { 10.0 }
+        } else {
+            1.0
+        };
+
+        egui::Panel::bottom("res_3d_transport")
+            .exact_size(crate::app::theme::H_TRANSPORT)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(crate::app::theme::panel_fill(dark)))
+            .show(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.top() + 0.5,
+                    egui::Stroke::new(1.0, crate::app::theme::border_default(dark)),
+                );
+                let clip_r = ui.clip_rect().right();
+                let row_right = if clip_r.is_finite() { r.right().min(clip_r) } else { r.right() };
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if n > 1 {
+                        if ui
+                            .button(icons::atom(views::SKIP_START))
+                            .on_hover_text("Jump to start (frame 0)")
+                            .clicked()
+                        {
+                            self.frame = 0;
+                            self.play_t = idx_time(0);
+                            self.playing = false;
+                        }
+                        if ui
+                            .add_enabled(self.frame > 0, egui::Button::new(icons::atom(ui::CHEVRON_LEFT)))
+                            .on_hover_text("Step back one frame")
+                            .clicked()
+                        {
+                            self.frame = self.frame.saturating_sub(1);
+                            self.play_t = idx_time(self.frame);
+                            self.playing = false;
+                        }
+                        if ui
+                            .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
+                            .on_hover_text("Play / Pause (Space)")
+                            .clicked()
+                            || (!exporting && viewkit::playback_space_pressed(ui))
+                        {
+                            self.playing = !self.playing;
+                            if self.frame + 1 >= n {
+                                self.frame = 0;
+                            }
+                            self.play_t = idx_time(self.frame);
+                        }
+                        if ui
+                            .add_enabled(self.frame + 1 < n, egui::Button::new(icons::atom(ui::CHEVRON_RIGHT)))
+                            .on_hover_text("Step forward one frame")
+                            .clicked()
+                        {
+                            self.frame = (self.frame + 1).min(n - 1);
+                            self.play_t = idx_time(self.frame);
+                            self.playing = false;
+                        }
+
+                        // Current time / end time readout
+                        let t_lbl = if uniform_idx {
+                            format!("{} / {}", self.frame + 1, n)
+                        } else {
+                            format!("{} / {}", viewkit::fmt_time(times[self.frame]), viewkit::fmt_time(times[n - 1]))
+                        };
+                        ui.label(
+                            RichText::new(t_lbl)
+                                .monospace()
+                                .size(crate::app::theme::FONT_MIN)
+                                .color(crate::app::theme::ink_primary(dark)),
+                        );
+
+                        // Scrubber slider fills remaining space cleanly
+                        let case_reserve = if results.len() > 1 { 124.0 } else { 0.0 };
+                        let export_reserve = if self.export.full_quality_active() {
+                            220.0
+                        } else if self.export.active() || self.export.is_encoding() {
+                            170.0
+                        } else {
+                            82.0
+                        };
+                        let right_controls_w = 136.0 + case_reserve + export_reserve;
+                        let rem = row_right - ui.cursor().min.x;
+                        let mut f = self.frame;
+                        ui.spacing_mut().slider_width = (rem - right_controls_w).max(56.0);
+                        if viewkit::scrubber(ui, &mut f, n - 1).changed() {
+                            self.frame = f;
+                            self.play_t = idx_time(f);
+                            self.playing = false;
+                        }
+
+                        // Speed + loop
+                        ui.spacing_mut().slider_width = 52.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.speed, 0.05..=20.0)
+                                .logarithmic(true)
+                                .suffix("×")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text(if uniform_idx {
+                            format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
+                        } else if (rate - 1.0).abs() > 1e-12 {
+                            format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
+                        } else {
+                            "Playback speed (1× = real time)".into()
+                        });
+                        viewkit::loop_toggle(ui, &mut self.loop_play);
+
+                        // Case selector
+                        if results.len() > 1 {
+                            let cur_case = self.anim_case.min(results.len() - 1);
+                            egui::ComboBox::from_id_salt("r3d_case_sel")
+                                .selected_text(&results[cur_case].case_name)
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for (ci, cr) in results.iter().enumerate() {
+                                        if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
+                                            picked_case = Some(ci);
+                                        }
+                                    }
+                                });
+                        }
+                        if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
+                            self.frame = f.min(n - 1);
+                            self.playing = p;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Single frame")
+                                .size(crate::app::theme::FONT_MIN)
+                                .color(crate::app::theme::ink_muted(dark)),
+                        );
+                        if results.len() > 1 {
+                            ui.separator();
+                            let cur_case = self.anim_case.min(results.len() - 1);
+                            ui.label("Case");
+                            egui::ComboBox::from_id_salt("r3d_case_sel_single")
+                                .selected_text(&results[cur_case].case_name)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for (ci, cr) in results.iter().enumerate() {
+                                        if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
+                                            picked_case = Some(ci);
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                    ui.add_space(6.0);
+                });
+            });
+
+        if n > 1 {
+            if exporting && self.export.active() {
+                self.frame = locked_frame.min(n - 1);
+                self.playing = false;
+            }
+            if self.playing {
+                let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+                self.play_t += dt * self.speed as f64 * rate;
+                if uniform_idx {
+                    self.frame = (self.play_t.floor().max(0.0) as usize).min(n - 1);
+                } else {
+                    while self.frame + 1 < n && times[self.frame + 1] <= self.play_t {
+                        self.frame += 1;
+                    }
+                }
+                if self.frame + 1 >= n && !self.export.active() {
+                    if self.loop_play && n > 1 {
+                        self.frame = 0;
+                        self.play_t = idx_time(0);
+                    } else {
+                        self.playing = false;
+                    }
+                } else if self.frame + 1 >= n {
+                    self.playing = false;
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        picked_case
     }
 
     /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
@@ -603,6 +886,7 @@ impl ResultsView {
         use crate::app::harmonic::{self, HField};
         let r = &results[self.anim_case];
         self.export.view_3d = true;
+        self.view.live_ui = true;
         let nf = r.harmonics.len();
         {
             let h = self.harm.get_or_insert_with(Default::default);
@@ -614,29 +898,64 @@ impl ResultsView {
             self.harm.get_or_insert_with(Default::default).phase = f * std::f64::consts::TAU;
         }
         let exporting = self.export.active();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            self.anim_controls_inline(ui, results);
-            ui.separator();
-            let h = self.harm.get_or_insert_with(Default::default);
-            harmonic::freq_slider(ui, h, &r.harmonics);
-            if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period (Space): the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked()
-                || (!exporting && viewkit::playback_space_pressed(ui))
-            {
-                h.animate = !h.animate;
-            }
-            ui.spacing_mut().slider_width = 56.0;
-            ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).text("cyc/s").max_decimals(2))
-                .on_hover_text("Harmonic animation speed in cycles per second");
-            let mut deg = h.phase.to_degrees();
-            if crate::app::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
-                h.phase = deg.to_radians();
-                h.animate = false;
-            }
-            if let Some(f) = self.export.cycle_controls(ui, h.phase / std::f64::consts::TAU) {
-                h.phase = f * std::f64::consts::TAU;
-            }
-        });
+        let dark_bar = ui.visuals().dark_mode;
+        let mut picked_case: Option<usize> = None;
+        egui::Panel::bottom("res_3d_harm_transport")
+            .exact_size(crate::app::theme::H_TRANSPORT)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(crate::app::theme::panel_fill(dark_bar)))
+            .show(ui, |ui| {
+                let br = ui.max_rect();
+                ui.painter().hline(
+                    br.x_range(),
+                    br.top() + 0.5,
+                    egui::Stroke::new(1.0, crate::app::theme::border_default(dark_bar)),
+                );
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let h = self.harm.get_or_insert_with(Default::default);
+                    if ui
+                        .button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY }))
+                        .on_hover_text("Time-harmonic animation over one period (Space)")
+                        .clicked()
+                        || (!exporting && viewkit::playback_space_pressed(ui))
+                    {
+                        h.animate = !h.animate;
+                    }
+                    harmonic::freq_slider(ui, h, &r.harmonics);
+                    ui.spacing_mut().slider_width = 52.0;
+                    ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).suffix(" cyc/s").max_decimals(2))
+                        .on_hover_text("Harmonic animation speed in cycles per second");
+                    let mut deg = h.phase.to_degrees();
+                    if crate::app::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
+                        h.phase = deg.to_radians();
+                        h.animate = false;
+                    }
+                    if results.len() > 1 {
+                        let cur_case = self.anim_case.min(results.len() - 1);
+                        egui::ComboBox::from_id_salt("r3d_harm_case")
+                            .selected_text(&results[cur_case].case_name)
+                            .width(104.0)
+                            .show_ui(ui, |ui| {
+                                for (ci, cr) in results.iter().enumerate() {
+                                    if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
+                                        picked_case = Some(ci);
+                                    }
+                                }
+                            });
+                    }
+                    if let Some(f) = self.export.cycle_controls(ui, h.phase / std::f64::consts::TAU) {
+                        h.phase = f * std::f64::consts::TAU;
+                    }
+                    ui.add_space(6.0);
+                });
+            });
+        if let Some(ci) = picked_case {
+            self.select_anim_case(ci, results);
+            ui.ctx().request_repaint();
+            return;
+        }
         self.export.set_area(ui);
         let export_active = self.export.active();
         let (freq_idx, phase, s, nv, body_vals) = {
@@ -660,17 +979,11 @@ impl ResultsView {
         let dmax = harmonic::disp_max(hk, r.size);
         let snap = harmonic::snapshot(r, hk, phase, s);
         let h = self.harm.as_deref().expect("harmonic view initialized above");
-        let cmap = h.effective_cmap(self.view.cmap);
+        let eff_cmap = h.effective_cmap(self.view.effective_colormap());
         let (lo, hi) = h.range;
         let cm = |x: f64| -> Color32 {
             let t = ((x - lo) / (hi - lo).max(1e-300)).clamp(0.0, 1.0);
-            match cmap {
-                Some(c) => {
-                    let v = c.eval(t);
-                    Color32::from_rgb(v[0], v[1], v[2])
-                }
-                None => crate::app::view3d::colormap(t as f32),
-            }
+            crate::app::view3d::View3D::eval_colormap(eff_cmap, t as f32)
         };
         let mut comp_colors = vec![];
         if h.field == HField::Displacement {
@@ -762,31 +1075,72 @@ impl ResultsView {
             return;
         }
         self.export.view_3d = true;
+        self.view.live_ui = true;
         // an export of one cycle steps the phase
         let live_state = Some(self.view.live_export_state());
         if let Some(f) = self.export.cycle_pre(ui.ctx(), live_state) {
             self.mode_phase = f;
         }
         let exporting = self.export.active();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            self.anim_controls_inline(ui, results);
-            ui.separator();
-            if ui
-                .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
-                .on_hover_text("Play / Pause (Space)")
-                .clicked()
-                || (!exporting && viewkit::playback_space_pressed(ui))
-            {
-                self.playing = !self.playing;
-            }
-            ui.spacing_mut().slider_width = 72.0;
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).text("×").max_decimals(2))
-                .on_hover_text("Mode animation speed");
-            if let Some(f) = self.export.cycle_controls(ui, self.mode_phase) {
-                self.mode_phase = f;
-            }
-        });
+        let dark_bar = ui.visuals().dark_mode;
+        let mut picked_case: Option<usize> = None;
+        egui::Panel::bottom("res_3d_mode_transport")
+            .exact_size(crate::app::theme::H_TRANSPORT)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(crate::app::theme::panel_fill(dark_bar)))
+            .show(ui, |ui| {
+                let br = ui.max_rect();
+                ui.painter().hline(
+                    br.x_range(),
+                    br.top() + 0.5,
+                    egui::Stroke::new(1.0, crate::app::theme::border_default(dark_bar)),
+                );
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if ui
+                        .button(icons::atom(views::SKIP_START))
+                        .on_hover_text("Reset phase to 0")
+                        .clicked()
+                    {
+                        self.mode_phase = 0.0;
+                        self.playing = false;
+                    }
+                    if ui
+                        .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
+                        .on_hover_text("Play / Pause (Space)")
+                        .clicked()
+                        || (!exporting && viewkit::playback_space_pressed(ui))
+                    {
+                        self.playing = !self.playing;
+                    }
+                    ui.spacing_mut().slider_width = 72.0;
+                    ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).suffix("×").max_decimals(2))
+                        .on_hover_text("Mode animation speed");
+                    if results.len() > 1 {
+                        let cur_case = self.anim_case.min(results.len() - 1);
+                        egui::ComboBox::from_id_salt("r3d_mode_case")
+                            .selected_text(&results[cur_case].case_name)
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for (ci, cr) in results.iter().enumerate() {
+                                    if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
+                                        picked_case = Some(ci);
+                                    }
+                                }
+                            });
+                    }
+                    if let Some(f) = self.export.cycle_controls(ui, self.mode_phase) {
+                        self.mode_phase = f;
+                    }
+                    ui.add_space(6.0);
+                });
+            });
+        if let Some(ci) = picked_case {
+            self.select_anim_case(ci, results);
+            ui.ctx().request_repaint();
+            return;
+        }
         self.export.set_area(ui);
         if self.playing && !self.export.active() {
             let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;

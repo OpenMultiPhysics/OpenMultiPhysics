@@ -2,9 +2,10 @@
 //! circuit DC sweeps, refrigerant cycles, nozzle axial profiles, valvetrain kinematics, ...),
 //! grouped in one plot per (x quantity, x unit, y unit), cases overlaid, with logarithmic axes per plot.
 
+use super::icons::views;
 use super::theme;
 use super::viewkit::{self, Hover, UnitSel};
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, RichText, Stroke, Vec2};
 use egui_plot::{LineStyle, Points};
 use omp::model::StudyKind;
 use omp::run::{CaseResult, Curve};
@@ -402,10 +403,28 @@ impl CurveView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case_on: &[bool]) {
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.show_inner(ui, results, case_on);
+            });
+    }
+
+    fn show_inner(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case_on: &[bool]) {
+        let dark = ui.visuals().dark_mode;
         let reset = std::mem::take(&mut self.reset);
         let enabled = |ci: usize| case_on.get(ci).copied().unwrap_or(true);
-        if !results.iter().enumerate().any(|(ci, _)| enabled(ci)) {
-            ui.label(RichText::new("No case is enabled in the Cases list on the left.").weak());
+        let ncases = results.iter().enumerate().filter(|(ci, _)| enabled(*ci)).count();
+        if ncases == 0 {
+            viewkit::empty_state(
+                ui,
+                views::CURVES,
+                "No case enabled",
+                "Enable at least one case in the Cases list on the left.",
+            );
             return;
         }
         let has_vtc = results.first().is_some_and(|r| r.kind == StudyKind::DcSweep)
@@ -414,36 +433,81 @@ impl CurveView {
                 .enumerate()
                 .filter(|(ci, _)| enabled(*ci))
                 .any(|(_, r)| r.curves.iter().any(|c| c.x_unit == "V" && c.unit == "V"));
-        if has_vtc {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.butterfly, "Butterfly / SNM overlay").on_hover_text(
-                    "Plot VTC alongside its mirrored curve V_1(V_2) & V_2(V_1) and compute Static Noise Margin",
-                );
-            });
-        }
-        if has_vtc && self.butterfly {
-            self.show_butterfly(ui, results, case_on, reset);
-        }
-        let on = |c: &Curve| self.sel.contains(&key(c));
-        if !results.iter().enumerate().filter(|(ci, _)| enabled(*ci)).flat_map(|(_, r)| r.curves.iter()).any(on) {
-            ui.label(RichText::new("Select curves in the tree on the left.").weak());
-            return;
-        }
-        // plots: (x name, x unit, unit) in order of appearance
+
+        // Collect visible curve groups: (x name, x unit, unit) in order of appearance
         let mut groups: Vec<(String, String, String)> = vec![];
+        let mut visible_curve_count = 0usize;
         for c in results
             .iter()
             .enumerate()
             .filter(|(ci, _)| enabled(*ci))
             .flat_map(|(_, r)| r.curves.iter())
-            .filter(|c| on(c))
+            .filter(|c| self.sel.contains(&key(c)))
         {
+            visible_curve_count += 1;
             let g = (c.x_name.clone(), c.x_unit.clone(), c.unit.clone());
             if !groups.contains(&g) {
                 groups.push(g);
             }
         }
-        // default log axes from the hints of the curves in a plot
+
+        // Compact dashboard header bar
+        let mut fit_all = false;
+        egui::Frame::new()
+            .fill(theme::panel_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(theme::r_md())
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(theme::semibold("Characteristic curves").size(13.0).color(theme::ink_primary(dark)));
+                    let case_tag = if ncases > 1 {
+                        format!("{ncases} cases")
+                    } else {
+                        results
+                            .iter()
+                            .enumerate()
+                            .find(|(ci, _)| enabled(*ci))
+                            .map(|(_, r)| r.case_name.clone())
+                            .unwrap_or_default()
+                    };
+                    let meta = format!(
+                        "{} plot{} · {case_tag}",
+                        groups.len(),
+                        if groups.len() == 1 { "" } else { "s" }
+                    );
+                    ui.label(RichText::new(meta).size(11.5).color(theme::ink_muted(dark)));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Fit all").on_hover_text("Fit every curve plot back to its data").clicked() {
+                            fit_all = true;
+                        }
+                        if has_vtc {
+                            ui.checkbox(&mut self.butterfly, "Butterfly / SNM overlay").on_hover_text(
+                                "Plot VTC alongside its mirrored curve V_1(V_2) & V_2(V_1) and compute Static Noise Margin",
+                            );
+                        }
+                    });
+                });
+            });
+        if fit_all {
+            self.reset = true;
+        }
+        ui.add_space(10.0);
+
+        if visible_curve_count == 0 && !(has_vtc && self.butterfly) {
+            viewkit::empty_state(
+                ui,
+                views::CURVES,
+                "No curves selected",
+                "Select one or more characteristic curves in the tree on the left.",
+            );
+            return;
+        }
+
+        // Default log axes from the hints of the curves in each plot
         for g in &groups {
             let k = format!("{}|{}|{}", g.0, g.1, g.2);
             self.log.entry(k).or_insert_with(|| {
@@ -452,128 +516,228 @@ impl CurveView {
                     .enumerate()
                     .filter(|(ci, _)| enabled(*ci))
                     .flat_map(|(_, r)| r.curves.iter())
-                    .filter(|c| c.x_name == g.0 && c.x_unit == g.1 && c.unit == g.2 && on(c))
+                    .filter(|c| c.x_name == g.0 && c.x_unit == g.1 && c.unit == g.2 && self.sel.contains(&key(c)))
                     .collect();
                 (cs.iter().any(|c| c.log_x), cs.iter().any(|c| c.log_y))
             });
         }
-        let ncases = case_on.iter().filter(|b| **b).count();
-        let on = |c: &Curve| self.sel.contains(&key(c));
+
         let ctx = ui.ctx().clone();
-        let dark = ui.visuals().dark_mode;
-        let h = ((ui.available_height() - 40.0 * groups.len() as f32) / groups.len().max(1) as f32).max(170.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (xn, xu, unit) in &groups {
+        let gap = 10.0_f32;
+        let avail_w = ui.available_width();
+        let cols: usize = if groups.len() > 1 && avail_w >= 760.0 { 2 } else { 1 };
+        let rows = groups.len().div_ceil(cols);
+        let h = ((ui.available_height() - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32) / rows.max(1) as f32)
+            .clamp(200.0, if cols == 2 { 380.0 } else { 460.0 });
+
+        let mut any_reset = false;
+        egui::ScrollArea::vertical().id_salt("curves_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if has_vtc && self.butterfly {
+                self.show_butterfly(ui, results, case_on, reset);
+                ui.add_space(gap);
+            }
+            if groups.is_empty() {
+                return;
+            }
+            let inner_w = ui.available_width();
+            let col_w = if cols == 2 { ((inner_w - gap) * 0.5).floor().max(320.0) } else { inner_w };
+
+            let mut draw_group = |ui: &mut egui::Ui, xn: &str, xu: &str, unit: &str| {
                 let gk = format!("{xn}|{xu}|{unit}");
-                // units shown on the axes (click the axis chip to change; "-" = dimensionless)
-                let (xnat, ynat) =
-                    (if xu == "-" { "" } else { xu.as_str() }, if unit == "-" { "" } else { unit.as_str() });
+                let (xnat, ynat) = (if xu == "-" { "" } else { xu }, if unit == "-" { "" } else { unit });
                 let (xs, ys) = (UnitSel::get(&ctx, xnat), UnitSel::get(&ctx, ynat));
-                let (mut lx, mut ly) = self.log.get(&gk).copied().unwrap_or((false, false));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if unit == "-" { "dimensionless".to_string() } else { ys.shown.clone() })
-                            .strong(),
-                    );
-                    ui.checkbox(&mut lx, "log x");
-                    ui.checkbox(&mut ly, "log y");
-                });
-                self.log.insert(gk.clone(), (lx, ly));
-                let mut plot =
-                    viewkit::with_legend(ui, viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h));
-                if reset {
-                    plot = plot.reset();
-                }
-                let spacer = |i: egui_plot::GridInput| {
-                    if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] }
-                };
-                if lx {
-                    plot = plot
-                        .x_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
-                        .x_axis_formatter(|m, _| log_label(m.value));
-                }
-                if ly {
-                    plot = plot
-                        .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
-                        .y_axis_formatter(|m, _| log_label(m.value));
-                }
-                let resp = plot.show(ui, |pu| {
-                    let mut hv = Hover::begin_scaled(pu, None, [!lx, !ly]);
-                    let mut seen: Vec<(String, String)> = vec![];
-                    for (ci, r) in results.iter().enumerate() {
-                        if !enabled(ci) {
-                            continue;
-                        }
-                        for c in
-                            r.curves.iter().filter(|c| &c.x_name == xn && &c.x_unit == xu && &c.unit == unit && on(c))
-                        {
-                            let k = key(c);
-                            if !seen.contains(&k) {
-                                seen.push(k.clone());
-                            }
-                            let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
-                            let tx = |v: f64| if lx { v.log10() } else { v };
-                            let ty = |v: f64| if ly { v.log10() } else { v };
-                            let pts: Vec<[f64; 2]> =
-                                c.x.iter()
-                                    .zip(&c.y)
-                                    .filter_map(|(x, y)| {
-                                        let (xv, yv) = (xs.v(*x), ys.v(*y));
-                                        (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0))
-                                            .then(|| [tx(xv), ty(yv)])
-                                    })
-                                    .collect();
-                            let label = if ncases > 1 {
-                                format!("{}: {} — {}", c.comp, c.name, r.case_name)
-                            } else {
-                                format!("{}: {}", c.comp, c.name)
-                            };
-                            let col =
-                                if ncases > 1 { theme::series_line(ci, dark) } else { theme::series_line(idx, dark) };
-                            if pts.len() == 1 {
-                                pu.points(Points::new(label, pts).radius(4.0).color(col));
-                            } else {
-                                let style = if ncases > 1 {
-                                    match idx % 3 {
-                                        0 => LineStyle::Solid,
-                                        1 => LineStyle::dashed_dense(),
-                                        _ => LineStyle::dotted_dense(),
-                                    }
-                                } else {
-                                    LineStyle::Solid
-                                };
-                                hv.line(pu, label, col, 2.0, style, &ys.shown, pts);
-                            }
+                let (cur_lx, cur_ly) = self.log.get(&gk).copied().unwrap_or((false, false));
+                let (mut lx, mut ly) = (cur_lx, cur_ly);
+
+                // Collect unique curve names in this group for a descriptive card title
+                let mut group_names: Vec<(String, String)> = vec![];
+                for (ci, r) in results.iter().enumerate() {
+                    if !enabled(ci) {
+                        continue;
+                    }
+                    for c in r.curves.iter().filter(|c| {
+                        c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
+                    }) {
+                        let k = key(c);
+                        if !group_names.contains(&k) {
+                            group_names.push(k);
                         }
                     }
-                    hv
-                });
-                let (ux, uy) = (lx, ly);
-                resp.inner.paint_with(
+                }
+                let card_title = if group_names.len() == 1 {
+                    format!("{} · {}", group_names[0].0, group_names[0].1)
+                } else {
+                    let bases: Vec<&str> = {
+                        let mut b = vec![];
+                        for (_, n) in &group_names {
+                            let base = family_base(n).0;
+                            if !b.contains(&base) {
+                                b.push(base);
+                            }
+                        }
+                        b
+                    };
+                    if bases.len() == 1 {
+                        format!("{} vs {xn}", bases[0])
+                    } else if bases.len() == 2 {
+                        format!("{}, {} vs {xn}", bases[0], bases[1])
+                    } else {
+                        format!("Curves vs {xn}")
+                    }
+                };
+                let card_unit = if unit == "-" || ys.shown.is_empty() { None } else { Some(ys.shown.as_str()) };
+                let mut card_reset = false;
+                viewkit::chart_card(
                     ui,
-                    &resp.transform,
-                    xn,
-                    &xs.shown,
-                    &move |x| if ux { 10f64.powf(x) } else { x },
-                    &move |y| if uy { 10f64.powf(y) } else { y },
+                    &card_title,
+                    card_unit,
+                    |ui| {
+                        if ui.small_button("Fit").on_hover_text("Fit plot bounds to data").clicked() {
+                            card_reset = true;
+                        }
+                        ui.checkbox(&mut ly, "Log Y");
+                        ui.checkbox(&mut lx, "Log X");
+                    },
+                    |ui| {
+                        let (lx, ly) = (cur_lx, cur_ly);
+                        let mut plot = viewkit::with_legend(
+                            ui,
+                            viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h),
+                        );
+                        if reset {
+                            plot = plot.reset();
+                        }
+                        let spacer = |i: egui_plot::GridInput| {
+                            if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] }
+                        };
+                        if lx {
+                            plot = plot
+                                .x_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                                .x_axis_formatter(|m, _| log_label(m.value));
+                        }
+                        if ly {
+                            plot = plot
+                                .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                                .y_axis_formatter(|m, _| log_label(m.value));
+                        }
+                        let resp = plot.show(ui, |pu| {
+                            let mut hv = Hover::begin_scaled(pu, None, [!lx, !ly]);
+                            let mut seen: Vec<(String, String)> = vec![];
+                            for (ci, r) in results.iter().enumerate() {
+                                if !enabled(ci) {
+                                    continue;
+                                }
+                                for c in r.curves.iter().filter(|c| {
+                                    c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
+                                }) {
+                                    let k = key(c);
+                                    if !seen.contains(&k) {
+                                        seen.push(k.clone());
+                                    }
+                                    let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
+                                    let tx = |v: f64| if lx { v.log10() } else { v };
+                                    let ty = |v: f64| if ly { v.log10() } else { v };
+                                    let pts: Vec<[f64; 2]> = c
+                                        .x
+                                        .iter()
+                                        .zip(&c.y)
+                                        .filter_map(|(x, y)| {
+                                            let (xv, yv) = (xs.v(*x), ys.v(*y));
+                                            (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0))
+                                                .then(|| [tx(xv), ty(yv)])
+                                        })
+                                        .collect();
+                                    let label = if ncases > 1 {
+                                        format!("{}: {} — {}", c.comp, c.name, r.case_name)
+                                    } else {
+                                        format!("{}: {}", c.comp, c.name)
+                                    };
+                                    let col = if ncases > 1 {
+                                        theme::series_line(ci, dark)
+                                    } else {
+                                        theme::series_line(idx, dark)
+                                    };
+                                    if pts.len() == 1 {
+                                        pu.points(Points::new(label, pts).radius(4.0).color(col));
+                                    } else {
+                                        let style = if ncases > 1 {
+                                            match idx % 3 {
+                                                0 => LineStyle::Solid,
+                                                1 => LineStyle::dashed_dense(),
+                                                _ => LineStyle::dotted_dense(),
+                                            }
+                                        } else {
+                                            LineStyle::Solid
+                                        };
+                                        hv.line(pu, label, col, 1.8, style, &ys.shown, pts);
+                                    }
+                                }
+                            }
+                            hv
+                        });
+                        let (ux, uy) = (lx, ly);
+                        resp.inner.paint_with(
+                            ui,
+                            &resp.transform,
+                            xn,
+                            &xs.shown,
+                            &move |x| if ux { 10f64.powf(x) } else { x },
+                            &move |y| if uy { 10f64.powf(y) } else { y },
+                        );
+                        let (xname, yname) = (
+                            if lx { format!("{xn} (log scale)") } else { xn.to_string() },
+                            if ly { "log scale".to_string() } else { String::new() },
+                        );
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some((xname.as_str(), xnat)),
+                            Some((yname.as_str(), ynat)),
+                        );
+                    },
                 );
-                let (xname, yname) = (
-                    if lx { format!("{xn} (log scale)") } else { xn.clone() },
-                    if ly { "log scale".to_string() } else { String::new() },
-                );
-                viewkit::axis_chips(
-                    ui,
-                    &resp.response,
-                    &resp.transform,
-                    Some((xname.as_str(), xnat)),
-                    Some((yname.as_str(), ynat)),
-                );
-                ui.add_space(10.0);
+                self.log.insert(gk, (lx, ly));
+                if card_reset {
+                    any_reset = true;
+                }
+            };
+
+            for row_start in (0..groups.len()).step_by(cols) {
+                if cols == 2 {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..cols {
+                            let idx = row_start + col;
+                            if idx >= groups.len() {
+                                break;
+                            }
+                            let (xn, xu, unit) = &groups[idx];
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_width(col_w);
+                                    ui.set_max_width(col_w);
+                                    draw_group(ui, xn, xu, unit);
+                                },
+                            );
+                        }
+                    });
+                } else {
+                    let (xn, xu, unit) = &groups[row_start];
+                    draw_group(ui, xn, xu, unit);
+                }
+                ui.add_space(gap);
             }
         });
+        if any_reset {
+            self.reset = true;
+        }
     }
 
     fn show_butterfly(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case_on: &[bool], reset: bool) {
+        let dark = ui.visuals().dark_mode;
         let mut v_curves: Vec<&Curve> = vec![];
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         for (ci, r) in results.iter().enumerate() {
@@ -598,123 +762,137 @@ impl CurveView {
         let label_of = |k: &Option<(String, String)>| {
             k.as_ref().map(|(c, n)| format!("{c}: {n}")).unwrap_or_else(|| "(none)".into())
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label("VTC A:");
-            egui::ComboBox::from_id_salt("snm_a").selected_text(label_of(&self.snm_curve_a)).width(160.0).show_ui(
-                ui,
-                |ui| {
-                    for c in &v_curves {
-                        let k = key(c);
-                        ui.selectable_value(&mut self.snm_curve_a, Some(k), format!("{}: {}", c.comp, c.name));
-                    }
-                },
-            );
-            ui.label("VTC B (mirrored):");
-            egui::ComboBox::from_id_salt("snm_b").selected_text(label_of(&self.snm_curve_b)).width(160.0).show_ui(
-                ui,
-                |ui| {
-                    for c in &v_curves {
-                        let k = key(c);
-                        ui.selectable_value(&mut self.snm_curve_b, Some(k), format!("{}: {}", c.comp, c.name));
-                    }
-                },
-            );
-        });
         let find =
             |k: &Option<(String, String)>| k.as_ref().and_then(|k| v_curves.iter().find(|c| key(c) == *k).copied());
-        if let (Some(ca), Some(cb)) = (find(&self.snm_curve_a), find(&self.snm_curve_b)) {
-            let dark = ui.visuals().dark_mode;
+        let snm = if let (Some(ca), Some(cb)) = (find(&self.snm_curve_a), find(&self.snm_curve_b)) {
             let fp = snm_fingerprint(ca, cb);
-            let snm = match self.snm_cache {
+            match self.snm_cache {
                 Some((k, res)) if k == fp => res,
                 _ => {
                     let res = compute_snm(ca, cb);
                     self.snm_cache = Some((fp, res));
                     res
                 }
-            };
-            if let Some((val, best_l, _, best_r, _)) = snm {
-                ui.label(
-                    RichText::new(format!(
-                        "Static Noise Margin (SNM) = {} V ({} mV)  [left {} mV, right {} mV]",
-                        viewkit::fmt2(val),
-                        viewkit::fmt2(val * 1e3),
-                        viewkit::fmt2(best_l * 1e3),
-                        viewkit::fmt2(best_r * 1e3),
-                    ))
-                    .strong()
-                    .color(theme::success(dark)),
-                );
             }
-            let vs = UnitSel::get(ui.ctx(), "V");
-            let mut plot = viewkit::with_legend(
-                ui,
-                viewkit::plot(("butterfly", &ca.comp, &ca.name, &cb.comp, &cb.name, &vs.shown))
-                    .height(240.0)
-                    .data_aspect(1.0),
-            );
-            if reset {
-                plot = plot.reset();
-            }
-            let resp = plot.show(ui, |pu| {
-                let mut hv = Hover::begin(pu, None);
-                let pts_a: Vec<[f64; 2]> =
-                    ca.x.iter()
-                        .copied()
-                        .zip(ca.y.iter().copied())
-                        .filter(|(x, y)| x.is_finite() && y.is_finite())
-                        .map(|(x, y)| [vs.v(x), vs.v(y)])
-                        .collect();
-                let pts_b: Vec<[f64; 2]> =
-                    cb.y.iter()
-                        .copied()
-                        .zip(cb.x.iter().copied())
-                        .filter(|(x, y)| x.is_finite() && y.is_finite())
-                        .map(|(x, y)| [vs.v(x), vs.v(y)])
-                        .collect();
-                hv.line(
-                    pu,
-                    format!("{}: {}", ca.comp, ca.name),
-                    theme::series_line(0, dark),
-                    2.0,
-                    LineStyle::Solid,
-                    &vs.shown,
-                    pts_a,
-                );
-                hv.line(
-                    pu,
-                    format!("{}: {} (mirrored)", cb.comp, cb.name),
-                    theme::series_line(1, dark),
-                    2.0,
-                    LineStyle::Solid,
-                    &vs.shown,
-                    pts_b,
-                );
-                if let Some((_, best_l, sq_l, best_r, sq_r)) = snm {
-                    for (idx, (side, sq)) in [(best_l, sq_l), (best_r, sq_r)].into_iter().enumerate() {
-                        if side <= 0.0 {
-                            continue;
+        } else {
+            None
+        };
+        let snm_sub = snm.map(|(val, best_l, _, best_r, _)| {
+            format!(
+                "SNM = {} V ({} mV · left {} mV, right {} mV)",
+                viewkit::fmt2(val),
+                viewkit::fmt2(val * 1e3),
+                viewkit::fmt2(best_l * 1e3),
+                viewkit::fmt2(best_r * 1e3),
+            )
+        });
+        let cur_a = self.snm_curve_a.clone();
+        let cur_b = self.snm_curve_b.clone();
+        let mut next_a = cur_a.clone();
+        let mut next_b = cur_b.clone();
+        viewkit::viz_card(
+            ui,
+            "Voltage transfer butterfly",
+            snm_sub.as_deref(),
+            |ui| {
+                egui::ComboBox::from_id_salt("snm_b")
+                    .selected_text(label_of(&next_b))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for c in &v_curves {
+                            let k = key(c);
+                            ui.selectable_value(&mut next_b, Some(k), format!("{}: {}", c.comp, c.name));
                         }
-                        let x0 = vs.v(sq[0]);
-                        let y0 = vs.v(sq[1]);
-                        let s = vs.a * side;
-                        let poly = vec![[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s], [x0, y0]];
-                        pu.line(
-                            egui_plot::Line::new(
-                                if idx == 0 { "SNM square" } else { "" },
-                                egui_plot::PlotPoints::from(poly),
-                            )
-                            .color(theme::success(dark))
-                            .style(LineStyle::dashed_dense())
-                            .width(1.6)
-                            .allow_hover(false),
-                        );
+                    });
+                ui.label(RichText::new("B:").size(11.5).color(theme::ink_muted(dark)));
+                egui::ComboBox::from_id_salt("snm_a")
+                    .selected_text(label_of(&next_a))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for c in &v_curves {
+                            let k = key(c);
+                            ui.selectable_value(&mut next_a, Some(k), format!("{}: {}", c.comp, c.name));
+                        }
+                    });
+                ui.label(RichText::new("A:").size(11.5).color(theme::ink_muted(dark)));
+            },
+            |ui| {
+                if let (Some(ca), Some(cb)) = (find(&cur_a), find(&cur_b)) {
+                    let vs = UnitSel::get(ui.ctx(), "V");
+                    let mut plot = viewkit::with_legend(
+                        ui,
+                        viewkit::plot(("butterfly", &ca.comp, &ca.name, &cb.comp, &cb.name, &vs.shown))
+                            .height(250.0)
+                            .data_aspect(1.0),
+                    );
+                    if reset {
+                        plot = plot.reset();
                     }
+                    let resp = plot.show(ui, |pu| {
+                        let mut hv = Hover::begin(pu, None);
+                        let pts_a: Vec<[f64; 2]> = ca
+                            .x
+                            .iter()
+                            .copied()
+                            .zip(ca.y.iter().copied())
+                            .filter(|(x, y)| x.is_finite() && y.is_finite())
+                            .map(|(x, y)| [vs.v(x), vs.v(y)])
+                            .collect();
+                        let pts_b: Vec<[f64; 2]> = cb
+                            .y
+                            .iter()
+                            .copied()
+                            .zip(cb.x.iter().copied())
+                            .filter(|(x, y)| x.is_finite() && y.is_finite())
+                            .map(|(x, y)| [vs.v(x), vs.v(y)])
+                            .collect();
+                        hv.line(
+                            pu,
+                            format!("{}: {}", ca.comp, ca.name),
+                            theme::series_line(0, dark),
+                            2.0,
+                            LineStyle::Solid,
+                            &vs.shown,
+                            pts_a,
+                        );
+                        hv.line(
+                            pu,
+                            format!("{}: {} (mirrored)", cb.comp, cb.name),
+                            theme::series_line(1, dark),
+                            2.0,
+                            LineStyle::Solid,
+                            &vs.shown,
+                            pts_b,
+                        );
+                        if let Some((_, best_l, sq_l, best_r, sq_r)) = snm {
+                            for (idx, (side, sq)) in [(best_l, sq_l), (best_r, sq_r)].into_iter().enumerate() {
+                                if side <= 0.0 {
+                                    continue;
+                                }
+                                let x0 = vs.v(sq[0]);
+                                let y0 = vs.v(sq[1]);
+                                let s = vs.a * side;
+                                let poly = vec![[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s], [x0, y0]];
+                                pu.line(
+                                    egui_plot::Line::new(
+                                        if idx == 0 { "SNM square" } else { "" },
+                                        egui_plot::PlotPoints::from(poly),
+                                    )
+                                    .color(theme::success(dark))
+                                    .style(LineStyle::dashed_dense())
+                                    .width(1.6)
+                                    .allow_hover(false),
+                                );
+                            }
+                        }
+                        hv
+                    });
+                    resp.inner.paint(ui, &resp.transform, "V_1", &vs.shown);
+                    viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("V_1", "V")), Some(("V_2", "V")));
                 }
-                hv
-            });
-            resp.inner.paint(ui, &resp.transform, "V_1", &vs.shown);
-            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("V_1", "V")), Some(("V_2", "V")));
-        }
+            },
+        );
+        self.snm_curve_a = next_a;
+        self.snm_curve_b = next_b;
     }
 }

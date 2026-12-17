@@ -19,7 +19,9 @@ use super::icons::{self, ui as ui_icons};
 use super::theme;
 use super::viewkit::fmt2;
 use super::viewkit::{self, Hover, Severity, UnitSel};
-use eframe::egui::{self, Color32, FontId, Id, Pos2, RichText, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
 use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, Points};
 use omp::model::StudyKind;
 use omp::run::CaseResult;
@@ -64,13 +66,13 @@ impl Pl {
     fn name(self) -> &'static str {
         match self {
             Pl::Pv => "p–V diagram",
-            Pl::Pressure => "pressure over crank angle",
-            Pl::Temperature => "temperature over crank angle",
-            Pl::Heat => "heat release rate",
-            Pl::Burn => "burned fraction",
-            Pl::Valves => "valve lift",
-            Pl::Torque => "indicated torque over time",
-            Pl::Speed => "engine speed over time",
+            Pl::Pressure => "Pressure over crank angle",
+            Pl::Temperature => "Temperature over crank angle",
+            Pl::Heat => "Heat release rate",
+            Pl::Burn => "Burned fraction",
+            Pl::Valves => "Valve lift",
+            Pl::Torque => "Indicated torque over time",
+            Pl::Speed => "Engine speed over time",
             Pl::PerCycle => "IMEP and peak pressure per cycle",
         }
     }
@@ -283,24 +285,25 @@ fn crossing(xb: &[f32], cyc: &[f32], s: usize, e: usize, x: f32) -> f64 {
 /// Samples channel `name` of component `comp` at the frame times `t`.
 fn chan_at_times(r: &CaseResult, comp: &str, name: &str, t: &[f64]) -> Option<(Vec<f64>, String)> {
     let idx = r.channels.iter().position(|c| c.comp == comp && c.name == name)?;
-    let d = r.data.get(idx)?;
+    let d = r.channel_cow(idx);
     if d.is_empty() {
         return None;
     }
+    let time = r.time_cow();
     let unit = r.channels[idx].unit.clone();
-    if d.len() == t.len() && r.time.len() == t.len() {
-        return Some((d.clone(), unit));
+    if d.len() == t.len() && time.len() == t.len() {
+        return Some((d.into_owned(), unit));
     }
     let out = t
         .iter()
         .map(|&ti| {
-            let k = r.time.partition_point(|x| *x < ti);
+            let k = time.partition_point(|x| *x < ti);
             if k == 0 {
                 d[0]
-            } else if k >= d.len() {
+            } else if k >= d.len() || k >= time.len() {
                 *d.last().unwrap()
             } else {
-                let (t0, t1) = (r.time[k - 1], r.time[k]);
+                let (t0, t1) = (time[k - 1], time[k]);
                 let f = if t1 > t0 { (ti - t0) / (t1 - t0) } else { 0.0 };
                 d[k - 1] + f * (d[k] - d[k - 1])
             }
@@ -485,8 +488,12 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         }
         // indicated torque channel
         let ch = r.channels.iter().position(|c| c.comp == g.comp && c.name == "indicated torque");
+        let r_time = r.time_cow();
         let torque: Vec<[f64; 2]> = ch
-            .map(|c| r.time.iter().zip(&r.data[c]).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect())
+            .map(|c| {
+                let vals = r.channel_cow(c);
+                r_time.iter().zip(vals.iter()).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect()
+            })
             .unwrap_or_default();
         let eta_fuel = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "indicated efficiency").map(|m| m.2);
         let fuel_supplied =
@@ -517,16 +524,18 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         .filter_map(|ci| r.channels.iter().position(|c| c.comp == l.cyls[*ci].comp && c.name == "indicated torque"))
         .collect();
     let torque_sum = if chans.len() > 1 {
+        let r_time = r.time_cow();
+        let ch_data: Vec<std::borrow::Cow<'_, [f64]>> = chans.iter().map(|&c| r.channel_cow(c)).collect();
         decimate(
-            r.time
+            r_time
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
                     [
                         *t,
-                        chans
+                        ch_data
                             .iter()
-                            .map(|c| r.data[*c].get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0))
+                            .map(|d| d.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0))
                             .sum::<f64>(),
                     ]
                 })
@@ -621,7 +630,7 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     let painter = ui.painter_at(frame);
     // Subtle vertical crank-angle / timing reference lines (TDC, BDC, IVC, EVO)
     if !s.vrefs.is_empty() {
-        let ref_col = if dark { Color32::from_white_alpha(64) } else { Color32::from_black_alpha(64) };
+        let ref_col = theme::vp_grid_major(dark);
         let lbl_col = text_col.gamma_multiply(0.8);
         let mut last_lbl_x = f32::NEG_INFINITY;
         let mut refs = s.vrefs.clone();
@@ -659,7 +668,7 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     if let Some(x) = s.now_x {
         viewkit::now_line(ui, &tr, tx(xs.v(x)), theme::cursor_now(dark));
     }
-    let ring_col = if dark { Color32::WHITE } else { Color32::from_gray(28) };
+    let ring_col = theme::ink_primary(dark);
     for (p, col, tag) in &s.marks {
         let m = map(p);
         if !(m[0].is_finite() && m[1].is_finite()) {
@@ -779,11 +788,11 @@ impl EngineView {
             self.sel = (0..names.len()).map(|i| i == 0).collect();
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Cylinders").strong());
-            if ui.small_button("all").clicked() {
+            ui.label(theme::semibold("Cylinders").size(12.0).color(theme::ink_primary(dark)));
+            if ui.small_button("All").clicked() {
                 self.sel.iter_mut().for_each(|s| *s = true);
             }
-            if ui.small_button("none").clicked() {
+            if ui.small_button("None").clicked() {
                 self.sel.iter_mut().for_each(|s| *s = false);
             }
             icons::tool_button(
@@ -796,32 +805,31 @@ impl EngineView {
         for (i, n) in names.iter().enumerate() {
             ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal_text(i, dark)));
         }
-        ui.separator();
-        ui.label(RichText::new("Cycle").strong());
-        ui.radio_value(&mut self.cycle, CycleSel::Last, "last complete cycle");
-        ui.radio_value(&mut self.cycle, CycleSel::Follow, "cycle under playback frame")
+        viewkit::section_header(ui, "Cycle", None);
+        ui.radio_value(&mut self.cycle, CycleSel::Last, "Last complete cycle");
+        ui.radio_value(&mut self.cycle, CycleSel::Follow, "Cycle under playback frame")
             .on_hover_text("Automatically switches to the cycle containing the current playback frame");
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.cycle, CycleSel::Number, "cycle no.");
+            ui.radio_value(&mut self.cycle, CycleSel::Number, "Cycle no.");
             let max =
                 self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
             if super::numfield::bounded_drag(ui, &mut self.number, 1.0, max as f64, |dv| dv).changed() {
                 self.cycle = CycleSel::Number;
             }
         });
-        ui.checkbox(&mut self.others, "other cycles faded behind")
+        ui.checkbox(&mut self.others, "Other cycles faded behind")
             .on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
-        ui.separator();
         let zero_flags: [bool; 9] =
             std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Plots").strong());
-            if ui.small_button("primary").clicked() {
+            ui.label(theme::semibold("Plots").size(12.0).color(theme::ink_primary(dark)));
+            if ui.small_button("Primary").clicked() {
                 for (i, p) in PLOTS.iter().enumerate() {
                     self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque) && !zero_flags[i];
                 }
             }
-            if ui.small_button("all").clicked() {
+            if ui.small_button("All").clicked() {
                 self.plots = [true; 9];
             }
         });
@@ -850,13 +858,6 @@ impl EngineView {
                 });
             resp.header_response.on_hover_text(viewkit::ZERO_VALUE_HOVER);
         }
-        ui.separator();
-        ui.label(RichText::new("Display").strong());
-        ui.checkbox(&mut self.loglog, "log–log p–V diagram")
-            .on_hover_text("Logarithmic volume and pressure axes: the compression and expansion strokes become straight lines of slope −n (polytropic exponent)");
-        ui.checkbox(&mut self.marks, "markers at playback frame & CA10/50/90").on_hover_text(
-            "Shows live playback-frame dots on crank-angle & p–V plots, plus CA10/CA50/CA90 combustion milestones",
-        );
     }
 
     /// Index of the cycle of cylinder `c` to show.
@@ -886,116 +887,567 @@ impl EngineView {
 
     fn body(&mut self, ui: &mut egui::Ui, r: &CaseResult, k: usize, c: &Cache) {
         let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let u_bar = UnitSel::get(&ctx, "bar");
+        let u_kw = UnitSel::get(&ctx, "kW");
+        let u_nm = UnitSel::get(&ctx, "N·m");
+        let u_deg = UnitSel::get(&ctx, "deg");
+
         let sel: Vec<usize> = (0..c.cyls.len()).filter(|i| self.sel.get(*i).copied().unwrap_or(false)).collect();
         let cycles: Vec<Option<usize>> = (0..c.cyls.len()).map(|i| self.resolve(&c.cyls[i], k)).collect();
-        // header: what is shown and hints
         let ncyc = c.cyls.iter().map(|x| x.cycles.iter().filter(|y| y.st.is_some()).count()).max().unwrap_or(0);
-        let mut coarse_msg: Option<String> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} · {} cylinder(s) · {} complete cycle(s) · mean speed {} rpm", r.case_name, c.cyls.len(), ncyc, fmt2(c.rpm_mean))).weak());
-            if let Some(&i) = sel.first()
-                && let Some(j) = cycles[i]
+
+        // Compute aggregate cycle KPIs for the top KPI strip
+        let (mut w_sum, mut wf_sum, mut p_sum, mut pb_sum, mut q_sum, mut vd_sum) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut w_fuel_sum, mut fuel_e_sum, mut has_all_fuel) = (0.0, 0.0, true);
+        let (mut nst, mut n_fric) = (0usize, 0usize);
+        let (mut pmax, mut pmax_deg) = (f64::NEG_INFINITY, f64::NAN);
+        let (mut ca50_sum, mut n_ca50) = (0.0, 0usize);
+        for (i, cd) in c.cyls.iter().enumerate() {
+            if let Some(j) = cycles[i]
+                && let Some(s) = cd.cycles[j].st.as_ref()
             {
-                let cy = &c.cyls[i].cycles[j];
-                let n = cy.e - cy.s;
-                let total_cyc = c.cyls[i].cycles.len();
-                let sync_tag = match self.cycle {
-                    CycleSel::Follow => "synced to playback",
-                    CycleSel::Last => "last complete",
-                    CycleSel::Number => "fixed cycle",
-                };
-                egui::Frame::NONE
-                    .fill(theme::card_fill(dark, false))
-                    .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                    .corner_radius(theme::R_SM)
-                    .inner_margin(egui::Margin::symmetric(6, 2))
+                let last = cd.cycles.iter().rposition(|y| y.st.is_some()) == Some(j);
+                let ef_val = cd.eta_fuel.filter(|_| last);
+                if let Some(fe) = cd
+                    .fuel_supplied
+                    .filter(|_| last)
+                    .or_else(|| ef_val.and_then(|e| (e > 1e-12).then(|| s.work / e)))
+                {
+                    w_fuel_sum += s.work;
+                    fuel_e_sum += fe;
+                } else {
+                    has_all_fuel = false;
+                }
+                w_sum += s.work;
+                p_sum += s.power;
+                q_sum += s.q_rel;
+                vd_sum += cd.vd;
+                nst += 1;
+                if c.has_fric && s.fmep.is_finite() {
+                    wf_sum += s.fmep * cd.vd * 1e5;
+                    pb_sum += s.p_brake;
+                    n_fric += 1;
+                }
+                if s.pmax > pmax {
+                    pmax = s.pmax;
+                    pmax_deg = s.pmax_deg;
+                }
+                if s.ca[1].is_finite() {
+                    ca50_sum += s.ca[1];
+                    n_ca50 += 1;
+                }
+            } else {
+                has_all_fuel = false;
+            }
+        }
+        let imep_tot = if nst > 0 && vd_sum > 1e-12 { w_sum / vd_sum * 1e-5 } else { f64::NAN };
+        let fmep_tot = if n_fric > 0 && vd_sum > 1e-12 { wf_sum / vd_sum * 1e-5 } else { f64::NAN };
+        let bmep_tot = if imep_tot.is_finite() && fmep_tot.is_finite() { imep_tot - fmep_tot } else { f64::NAN };
+        let omega_mean = c.rpm_mean * PI / 30.0;
+        let use_brake = c.has_fric && n_fric > 0;
+        let pwr_w = if use_brake { pb_sum } else { p_sum };
+        let trq_nm = if nst > 0 && omega_mean.abs() > 1e-3 {
+            pwr_w / omega_mean
+        } else {
+            f64::NAN
+        };
+        let eta_fuel_tot =
+            if has_all_fuel && fuel_e_sum > 1e-3 { w_fuel_sum / fuel_e_sum * 100.0 } else { f64::NAN };
+        let eta_ind_tot = if q_sum > 1e-3 { w_sum / q_sum * 100.0 } else { f64::NAN };
+        let (eta_lbl, eta_val, eta_note) = if eta_fuel_tot.is_finite() {
+            ("Fuel efficiency", eta_fuel_tot, "fuel heating value")
+        } else {
+            ("Indicated efficiency", eta_ind_tot, "work / heat release")
+        };
+
+        let speed_note = format!("{} cyl · {} complete", c.cyls.len(), ncyc);
+        let bmep_note = if bmep_tot.is_finite() {
+            format!("BMEP {} {}", fmt2(u_bar.v(bmep_tot)), u_bar.shown)
+        } else {
+            String::new()
+        };
+        let pmax_note = if pmax_deg.is_finite() {
+            format!("at {} {}", fmt2(u_deg.v(pmax_deg)), u_deg.shown)
+        } else {
+            String::new()
+        };
+        let ca50_val = if n_ca50 > 0 { ca50_sum / n_ca50 as f64 } else { f64::NAN };
+        let fmt_opt = |v: f64| if v.is_finite() { fmt2(v) } else { "–".to_string() };
+
+        let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
+            viewkit::KpiItem::new("Speed", fmt_opt(c.rpm_mean), "rpm").with_note(&speed_note, None),
+            viewkit::KpiItem::new(
+                if use_brake { "Brake torque" } else { "Indicated torque" },
+                fmt_opt(u_nm.v(trq_nm)),
+                &u_nm.shown,
+            ),
+            {
+                let item = viewkit::KpiItem::new("IMEP", fmt_opt(u_bar.v(imep_tot)), &u_bar.shown);
+                if !bmep_note.is_empty() { item.with_note(&bmep_note, None) } else { item }
+            },
+            viewkit::KpiItem::new(
+                if use_brake { "Brake power" } else { "Indicated power" },
+                fmt_opt(if nst > 0 { u_kw.v(pwr_w * 1e-3) } else { f64::NAN }),
+                &u_kw.shown,
+            ),
+            viewkit::KpiItem::new(eta_lbl, fmt_opt(eta_val), "%").with_note(eta_note, None),
+            {
+                let item = viewkit::KpiItem::new(
+                    "Peak pressure",
+                    fmt_opt(if pmax.is_finite() { u_bar.v(pmax) } else { f64::NAN }),
+                    &u_bar.shown,
+                );
+                if !pmax_note.is_empty() { item.with_note(&pmax_note, None) } else { item }
+            },
+        ];
+        if ca50_val.is_finite() {
+            kpis.push(viewkit::KpiItem::new("MFB50 (CA50)", fmt2(u_deg.v(ca50_val)), &u_deg.shown));
+        }
+
+        // Cycle status subtitle and coarse-sample check
+        let mut coarse_msg: Option<String> = None;
+        let mut play_cyc_hint: Option<String> = None;
+        let cyc_sub = if let Some(&i) = sel.first()
+            && let Some(j) = cycles[i]
+        {
+            let cy = &c.cyls[i].cycles[j];
+            let n = cy.e - cy.s;
+            let total_cyc = c.cyls[i].cycles.len();
+            if n < COARSE {
+                coarse_msg = Some(format!(
+                    "Only {n} samples in shown cycle: reduce the output interval of the study for smooth diagrams and accurate IMEP."
+                ));
+            }
+            if self.cycle != CycleSel::Follow && !(k >= cy.s && k < cy.e) && self.marks {
+                let play_cyc = c.cyls[i].cycles.iter().rposition(|y| y.s <= k).map(|idx| idx + 1).unwrap_or(1);
+                play_cyc_hint = Some(format!("Playback frame is in cycle {play_cyc}"));
+            }
+            format!(
+                "{} · cycle {}/{}{} · t = {}",
+                r.case_name,
+                j + 1,
+                total_cyc,
+                if cy.st.is_none() { " (incomplete)" } else { "" },
+                viewkit::fmt_time(c.t[k]),
+            )
+        } else {
+            format!("{} · t = {}", r.case_name, viewkit::fmt_time(c.t[k]))
+        };
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt("engine_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(format!(
-                            "Cycle {}/{}{} · {} · {} · t = {}",
-                            j + 1,
-                            total_cyc,
-                            if cy.st.is_none() { " (incomplete)" } else { "" },
-                            c.cyls[i].name,
-                            sync_tag,
-                            viewkit::fmt_time(c.t[k]),
-                        )).small());
-                    });
-                if self.cycle != CycleSel::Follow && !(k >= cy.s && k < cy.e) && self.marks {
-                    let play_cyc = c.cyls[i].cycles.iter().rposition(|y| y.s <= k).map(|idx| idx + 1).unwrap_or(1);
-                    ui.label(RichText::new(format!("(playback frame in cycle {play_cyc})")).small().color(theme::info(dark)))
-                        .on_hover_text("Switch Cycle mode to \"cycle under playback frame\" in the sidebar to follow playback automatically");
-                }
-                if n < COARSE {
-                    coarse_msg = Some(format!("Only {n} samples in shown cycle: reduce the output interval of the study for smooth diagrams and accurate IMEP."));
-                }
-            }
-        });
-        if let Some(msg) = coarse_msg {
-            viewkit::status_banner(ui, Severity::Warn, &msg);
-        }
-        if ncyc == 0 {
-            viewkit::status_banner(
-                ui,
-                Severity::Warn,
-                "No complete engine cycle in this run (a cycle ends where the crank passes its starting angle again): the table is empty, and diagrams show the partial cycle.",
-            );
-        }
-        egui::ScrollArea::vertical().id_salt("engine_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            self.table(ui, c, &cycles);
-            ui.add_space(8.0);
-            let on: Vec<Pl> = PLOTS.iter().zip(self.plots).filter(|(_, on)| *on).map(|(p, _)| *p).collect();
-            if on.is_empty() {
-                viewkit::empty_state(
-                    ui,
-                    ui_icons::CHART,
-                    "No plots selected",
-                    "Tick one or more plots in the sidebar on the left.",
-                );
-                return;
-            }
-            if sel.is_empty() {
-                viewkit::empty_state(
-                    ui,
-                    ui_icons::CHART,
-                    "No cylinders selected",
-                    "Tick one or more cylinders in the sidebar or click a cylinder name in the table above.",
-                );
-                return;
-            }
-            let gap = ui.spacing().item_spacing.x;
-            let avail = ui.available_width() - 18.0;
-            let cols = ((avail / 430.0).floor() as usize).clamp(1, 3).min(on.len());
-            let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
-            let h = 230.0;
-            for row in on.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    for pl in row {
-                        ui.vertical(|ui| {
-                            ui.set_width(w);
+                        let avail_w = (ui.available_width() - 2.0).max(240.0);
+
+                        // Top KPI strip
+                        viewkit::kpi_strip(ui, &kpis);
+                        if let Some(msg) = &coarse_msg {
+                            viewkit::status_banner(ui, Severity::Warn, msg);
+                            ui.add_space(6.0);
+                        }
+                        if ncyc == 0 {
+                            viewkit::status_banner(
+                                ui,
+                                Severity::Warn,
+                                "No complete engine cycle in this run (a cycle ends where the crank passes its starting angle again): the table is empty, and diagrams show the partial cycle.",
+                            );
+                            ui.add_space(6.0);
+                        }
+                        if let Some(hint) = &play_cyc_hint {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(pl.name()).strong());
-                                if *pl == Pl::Pv {
-                                    ui.checkbox(&mut self.loglog, "log–log");
+                                ui.label(RichText::new(hint).small().color(theme::info(dark)));
+                                if ui.small_button("Follow playback").clicked() {
+                                    self.cycle = CycleSel::Follow;
                                 }
                             });
-                            if *pl == Pl::PerCycle {
-                                let group = Id::unique("engine_cycles_x");
-                                let imep_spec = self.spec_per_cycle(c, &sel, &cycles, true, group, dark);
-                                let pmax_spec = self.spec_per_cycle(c, &sel, &cycles, false, group, dark);
-                                let sub_h = 155.0_f32;
-                                draw_plot(ui, imep_spec, w, sub_h);
-                                ui.add_space(6.0);
-                                draw_plot(ui, pmax_spec, w, sub_h);
-                            } else {
-                                let spec = self.spec(*pl, c, &sel, &cycles, k, dark);
-                                draw_plot(ui, spec, w, h);
+                            ui.add_space(4.0);
+                        }
+
+                        let gap = 10.0;
+                        let wide = avail_w >= 780.0;
+
+                        // Partition enabled plots: prioritize Pressure + p-V in the right hero column
+                        let on: Vec<Pl> = PLOTS.iter().zip(self.plots).filter(|(_, on)| *on).map(|(p, _)| *p).collect();
+                        let mut hero_plots: Vec<Pl> = Vec::new();
+                        for pref in [Pl::Pressure, Pl::Pv] {
+                            if on.contains(&pref) && hero_plots.len() < 2 {
+                                hero_plots.push(pref);
                             }
-                        });
-                    }
-                });
-                ui.add_space(6.0);
+                        }
+                        for &pl in &on {
+                            if hero_plots.len() >= 2 {
+                                break;
+                            }
+                            if !hero_plots.contains(&pl) {
+                                hero_plots.push(pl);
+                            }
+                        }
+                        let extra_plots: Vec<Pl> = on.iter().copied().filter(|p| !hero_plots.contains(p)).collect();
+
+                        let draw_plot_card = |this: &mut Self, ui: &mut egui::Ui, pl: Pl, card_w: f32, h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                viewkit::chart_card_with(
+                                    ui,
+                                    pl.name(),
+                                    None,
+                                    this,
+                                    |ui, this| {
+                                        if pl == Pl::Pv {
+                                            ui.checkbox(&mut this.loglog, "Log–log");
+                                        }
+                                    },
+                                    |ui, this| {
+                                        let inner_w = ui.available_width().max(180.0);
+                                        if pl == Pl::PerCycle {
+                                            let group = Id::unique("engine_cycles_x");
+                                            let imep_spec = this.spec_per_cycle(c, &sel, &cycles, true, group, dark);
+                                            let pmax_spec = this.spec_per_cycle(c, &sel, &cycles, false, group, dark);
+                                            let sub_h = (h * 0.65).max(140.0);
+                                            draw_plot(ui, imep_spec, inner_w, sub_h);
+                                            ui.add_space(6.0);
+                                            draw_plot(ui, pmax_spec, inner_w, sub_h);
+                                        } else {
+                                            let spec = this.spec(pl, c, &sel, &cycles, k, dark);
+                                            draw_plot(ui, spec, inner_w, h);
+                                        }
+                                    },
+                                );
+                            });
+                        };
+
+                        let draw_schematic_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, body_h: f32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                viewkit::viz_card_with(
+                                    ui,
+                                    "Cylinder schematic",
+                                    Some(&cyc_sub),
+                                    this,
+                                    |ui, this| {
+                                        ui.checkbox(&mut this.marks, "Markers");
+                                        ui.checkbox(&mut this.others, "Fade cycles");
+                                        ui.selectable_value(&mut this.cycle, CycleSel::Follow, "Follow")
+                                            .on_hover_text("Follow cycle under playback frame");
+                                        ui.selectable_value(&mut this.cycle, CycleSel::Last, "Last")
+                                            .on_hover_text("Last complete cycle");
+                                    },
+                                    |ui, this| {
+                                        let inner_w = ui.available_width().max(180.0);
+                                        this.cylinder_schematic(ui, c, &sel, k, inner_w, body_h, dark);
+                                    },
+                                );
+                            });
+                        };
+
+                        // Top 2-column dashboard: Left cylinder schematic | Right stacked Pressure & p-V
+                        if wide && !sel.is_empty() && !hero_plots.is_empty() {
+                            let w_left = ((avail_w - gap) * 0.44).floor();
+                            let w_right = (avail_w - gap - w_left).max(260.0);
+                            let hero_plot_h = 205.0_f32;
+                            let schem_h = if hero_plots.len() == 2 {
+                                hero_plot_h * 2.0 + 54.0 + gap
+                            } else {
+                                280.0
+                            };
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                draw_schematic_card(self, ui, w_left, schem_h);
+                                ui.vertical(|ui| {
+                                    ui.set_width(w_right);
+                                    ui.set_max_width(w_right);
+                                    for (idx, &pl) in hero_plots.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.add_space(gap);
+                                        }
+                                        draw_plot_card(self, ui, pl, w_right, hero_plot_h);
+                                    }
+                                });
+                            });
+                        } else {
+                            draw_schematic_card(self, ui, avail_w, 280.0);
+                            if !sel.is_empty() && !hero_plots.is_empty() {
+                                for &pl in &hero_plots {
+                                    ui.add_space(gap);
+                                    draw_plot_card(self, ui, pl, avail_w, 220.0);
+                                }
+                            }
+                        }
+
+                        if on.is_empty() {
+                            ui.add_space(gap);
+                            viewkit::empty_state(
+                                ui,
+                                ui_icons::CHART,
+                                "No plots selected",
+                                "Tick one or more plots in the sidebar on the left.",
+                            );
+                        } else if sel.is_empty() {
+                            ui.add_space(gap);
+                            viewkit::empty_state(
+                                ui,
+                                ui_icons::CHART,
+                                "No cylinders selected",
+                                "Tick one or more cylinders in the sidebar or click a cylinder name in the table below.",
+                            );
+                        } else if !extra_plots.is_empty() {
+                            ui.add_space(gap);
+                            let cols = if avail_w >= 740.0 { 2usize.min(extra_plots.len()) } else { 1 };
+                            let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
+                            for row in extra_plots.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for &pl in row {
+                                        draw_plot_card(self, ui, pl, col_w, 225.0);
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        }
+
+                        ui.add_space(gap);
+                        self.table(ui, c, &cycles);
+                    });
+            });
+    }
+
+    /// Animated 2D cylinder cross-section driven purely by recorded frame states (volume, pressure,
+    /// temperature, burned fraction, heat release rate, intake/exhaust valve lifts, crank angle).
+    fn cylinder_schematic(
+        &self,
+        ui: &mut egui::Ui,
+        c: &Cache,
+        sel: &[usize],
+        k: usize,
+        w: f32,
+        h: f32,
+        dark: bool,
+    ) {
+        let well_bg = theme::canvas_fill(dark);
+        let well_border = theme::border_subtle(dark);
+        let well_r = CornerRadius::same(theme::r_sm());
+        let (resp, p) = ui.allocate_painter(Vec2::new(w, h.max(200.0)), Sense::hover());
+        let rect = resp.rect;
+        p.rect_filled(rect, well_r, well_bg);
+        p.rect_stroke(rect, well_r, Stroke::new(1.0, well_border), StrokeKind::Inside);
+        let p = p.with_clip_rect(rect);
+
+        let show_ids: Vec<usize> = if sel.is_empty() {
+            (0..c.cyls.len().min(4)).collect()
+        } else {
+            sel.iter().copied().take(4).collect()
+        };
+        if show_ids.is_empty() {
+            return;
+        }
+        let ctx = ui.ctx();
+        let u_bar = UnitSel::get(ctx, "bar");
+        let u_k = UnitSel::get(ctx, "K");
+        let u_deg = UnitSel::get(ctx, "deg");
+        let (_, tc, wall) = viewkit::theme(dark);
+        let muted = theme::ink_muted(dark);
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let f_lbl = theme::font_semibold(12.0);
+        let intake_col = viewkit::pal_for(0, dark);
+        let exhaust_col = viewkit::pal_for(1, dark);
+
+        // Global temperature range across displayed cylinders for consistent gas coloring
+        let (mut t_lo, mut t_hi) = (300.0_f32, 900.0_f32);
+        let mut l_max = 8.0_f32;
+        for &ci in &show_ids {
+            let cd = &c.cyls[ci];
+            for &tv in &cd.t {
+                if tv.is_finite() {
+                    t_lo = t_lo.min(tv);
+                    t_hi = t_hi.max(tv);
+                }
             }
-        });
+            for &lv in cd.li.iter().chain(&cd.le) {
+                if lv.is_finite() {
+                    l_max = l_max.max(lv);
+                }
+            }
+        }
+        let t_span = (t_hi - t_lo).max(200.0);
+
+        let n = show_ids.len();
+        let pad_x = 10.0;
+        let slot_gap = 8.0;
+        let slot_w = ((rect.width() - 2.0 * pad_x - slot_gap * (n.saturating_sub(1) as f32)) / n as f32).max(60.0);
+        let pointer = resp.hover_pos();
+        let mut hover_tip: Option<String> = None;
+
+        for (si, &ci) in show_ids.iter().enumerate() {
+            let cd = &c.cyls[ci];
+            let kk = k.min(cd.v.len().saturating_sub(1));
+            let v_now = cd.v.get(kk).copied().unwrap_or(0.0);
+            let p_now = cd.p.get(kk).copied().unwrap_or(0.0);
+            let t_now = cd.t.get(kk).copied().unwrap_or(300.0);
+            let ang = cd.cyc.get(kk).copied().unwrap_or(0.0);
+            let xb_now = cd.xb.get(kk).copied().unwrap_or(0.0);
+            let hr_now = cd.hr.get(kk).copied().unwrap_or(0.0);
+            let li_now = cd.li.get(kk).copied().unwrap_or(0.0);
+            let le_now = cd.le.get(kk).copied().unwrap_or(0.0);
+
+            let (mut v_min, mut v_max) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &vv in &cd.v {
+                if vv.is_finite() {
+                    v_min = v_min.min(vv);
+                    v_max = v_max.max(vv);
+                }
+            }
+            let stroke_frac = if v_max > v_min + 1e-9 {
+                ((v_now - v_min) / (v_max - v_min)).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+
+            let x0 = rect.left() + pad_x + si as f32 * (slot_w + slot_gap);
+            let slot = Rect::from_min_size(Pos2::new(x0, rect.top() + 8.0), Vec2::new(slot_w, rect.height() - 16.0));
+            let cx = slot.center().x;
+
+            // Header label + stroke phase
+            let cyl_col = viewkit::pal_text(ci, dark);
+            p.text(Pos2::new(cx, slot.top()), Align2::CENTER_TOP, &cd.name, f_lbl.clone(), cyl_col);
+            let phase = if li_now > 0.25 {
+                "Intake"
+            } else if le_now > 0.25 {
+                "Exhaust"
+            } else if hr_now > 0.5 {
+                "Combustion"
+            } else if ang >= 0.0 && ang < 180.0 {
+                "Expansion"
+            } else {
+                "Compression"
+            };
+            p.text(Pos2::new(cx, slot.top() + 16.0), Align2::CENTER_TOP, phase, f_min.clone(), muted);
+
+            // Geometry layout inside slot
+            let bore_w = (slot.width() * 0.62).clamp(36.0, 124.0);
+            let head_y = slot.top() + 42.0;
+            let footer_h = 44.0;
+            let mech_h = (slot.bottom() - footer_h - head_y).max(96.0);
+            let clearance_h = (mech_h * 0.11).clamp(10.0, 22.0);
+            let stroke_h = (mech_h * 0.42).clamp(34.0, 108.0);
+            let piston_h = (stroke_h * 0.34).clamp(14.0, 28.0);
+            let liner_bot = head_y + clearance_h + stroke_h + piston_h + 6.0;
+            let bore_l = cx - bore_w * 0.5;
+            let bore_r = cx + bore_w * 0.5;
+
+            // Gas charge rectangle colored by temperature via Plasma colormap
+            let piston_top = head_y + clearance_h + stroke_frac * stroke_h;
+            let t01 = ((t_now - t_lo) / t_span).clamp(0.0, 1.0);
+            let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Plasma, t01 as f64);
+            let gas_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], if dark { 205 } else { 185 });
+            let gas_rect = Rect::from_min_max(Pos2::new(bore_l + 2.0, head_y + 2.0), Pos2::new(bore_r - 2.0, piston_top));
+            p.rect_filled(gas_rect, 0.0, gas_col);
+
+            // Subtle spark / flame core glow when actively burning
+            if hr_now > 0.2 {
+                let glow_r = (bore_w * 0.26 * (0.4 + 0.6 * xb_now.clamp(0.0, 1.0))).max(6.0);
+                let spark_pos = Pos2::new(cx, (head_y + 8.0).min(piston_top - 4.0));
+                p.circle_filled(spark_pos, glow_r, Color32::from_rgba_unmultiplied(255, 224, 120, 110));
+                p.circle_filled(spark_pos, glow_r * 0.45, Color32::from_rgba_unmultiplied(255, 250, 220, 190));
+            }
+
+            // Cylinder walls and head
+            let wall_stroke = Stroke::new(2.2, wall);
+            p.line_segment([Pos2::new(bore_l, head_y), Pos2::new(bore_r, head_y)], wall_stroke);
+            p.line_segment([Pos2::new(bore_l, head_y), Pos2::new(bore_l, liner_bot)], wall_stroke);
+            p.line_segment([Pos2::new(bore_r, head_y), Pos2::new(bore_r, liner_bot)], wall_stroke);
+
+            // Intake (left) and exhaust (right) valves lifting downward into chamber
+            let max_valve_drop = (clearance_h * 0.95).clamp(6.0, 14.0);
+            let valve_w = (bore_w * 0.22).clamp(8.0, 22.0);
+            for (vx, lift, col) in [
+                (cx - bore_w * 0.25, li_now, intake_col),
+                (cx + bore_w * 0.25, le_now, exhaust_col),
+            ] {
+                let drop = (lift / l_max.max(1e-3)).clamp(0.0, 1.0) * max_valve_drop;
+                let vy = head_y + 2.0 + drop;
+                p.line_segment([Pos2::new(vx, head_y - 12.0 + drop), Pos2::new(vx, vy)], Stroke::new(2.0, col));
+                p.line_segment(
+                    [Pos2::new(vx - valve_w * 0.5, vy), Pos2::new(vx + valve_w * 0.5, vy)],
+                    Stroke::new(3.0, col),
+                );
+            }
+
+            // Piston body + compression rings
+            let piston_rect = Rect::from_min_size(Pos2::new(bore_l + 2.5, piston_top), Vec2::new(bore_w - 5.0, piston_h));
+            let piston_fill = viewkit::mix(theme::panel_alt_fill(dark), theme::border_strong(dark), 0.55);
+            p.rect_filled(piston_rect, CornerRadius::same(2), piston_fill);
+            p.rect_stroke(piston_rect, CornerRadius::same(2), Stroke::new(1.2, tc.gamma_multiply(0.8)), StrokeKind::Inside);
+            for ring_i in 1..=2 {
+                let ry = piston_top + 4.0 * ring_i as f32;
+                if ry < piston_rect.bottom() - 3.0 {
+                    p.line_segment(
+                        [Pos2::new(piston_rect.left() + 2.0, ry), Pos2::new(piston_rect.right() - 2.0, ry)],
+                        Stroke::new(1.0, muted),
+                    );
+                }
+            }
+
+            // Crankshaft circle & connecting rod
+            let crank_r = (stroke_h * 0.44).clamp(12.0, 34.0);
+            let crank_cy = (liner_bot + crank_r + 10.0).min(slot.bottom() - footer_h - crank_r - 2.0);
+            let crank_c = Pos2::new(cx, crank_cy);
+            let rad = (ang as f32).to_radians();
+            let pin = crank_c + Vec2::new(rad.sin(), -rad.cos()) * crank_r;
+            let wrist = Pos2::new(cx, piston_rect.center().y);
+            p.circle_stroke(crank_c, crank_r, Stroke::new(1.2, wall.gamma_multiply(0.55)));
+            p.line_segment([crank_c, pin], Stroke::new(2.6, wall));
+            p.line_segment([wrist, pin], Stroke::new(2.4, tc.gamma_multiply(0.85)));
+            p.circle_filled(wrist, 3.0, tc);
+            p.circle_filled(pin, 3.2, cyl_col);
+            p.circle_filled(crank_c, 3.0, wall);
+
+            // Live readout footer inside slot
+            let fy = slot.bottom() - footer_h + 4.0;
+            p.text(
+                Pos2::new(cx, fy),
+                Align2::CENTER_TOP,
+                format!("{} {} · {} {}", fmt2(u_bar.v(p_now as f64)), u_bar.shown, fmt2(u_k.v(t_now as f64)), u_k.shown),
+                f_min.clone(),
+                tc,
+            );
+            p.text(
+                Pos2::new(cx, fy + 16.0),
+                Align2::CENTER_TOP,
+                format!("θ {} {} · x_b {}", fmt2(u_deg.v(ang as f64)), u_deg.shown, fmt2(xb_now as f64)),
+                f_min.clone(),
+                muted,
+            );
+
+            if let Some(pos) = pointer
+                && slot.contains(pos)
+            {
+                hover_tip = Some(format!(
+                    "{} ({phase})\nCrank angle: {} {}\nPressure: {} {}\nTemperature: {} {}\nBurned fraction: {}\nIntake / exhaust lift: {} / {} mm",
+                    cd.name,
+                    fmt2(u_deg.v(ang as f64)),
+                    u_deg.shown,
+                    fmt2(u_bar.v(p_now as f64)),
+                    u_bar.shown,
+                    fmt2(u_k.v(t_now as f64)),
+                    u_k.shown,
+                    fmt2(xb_now as f64),
+                    fmt2(li_now as f64),
+                    fmt2(le_now as f64),
+                ));
+            }
+        }
+        if let (Some(pos), Some(txt)) = (pointer, hover_tip) {
+            viewkit::tip(&p, rect, pos, &txt, dark);
+        }
     }
 
     /// Table of the indicators of the shown cycle of every cylinder.
@@ -1007,50 +1459,59 @@ impl EngineView {
         let u_kw = UnitSel::get(ctx, "kW");
         let u_nm = UnitSel::get(ctx, "N·m");
         let u_deg = UnitSel::get(ctx, "deg");
-        egui::ScrollArea::horizontal().id_salt("engine_table").auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("engine_stats").striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-                let mut hdrs = vec![
-                    "cylinder".to_string(),
-                    "cycle".to_string(),
-                    format!("IMEP [{}]", u_bar.shown),
-                ];
-                if c.has_fric {
-                    hdrs.push(format!("FMEP [{}]", u_bar.shown));
-                    hdrs.push(format!("BMEP [{}]", u_bar.shown));
-                    hdrs.push(format!("T fric [{}]", u_nm.shown));
-                }
-                hdrs.push(format!("work [{}]", u_j.shown));
-                hdrs.push(format!("power [{}]", u_kw.shown));
-                if c.has_fric {
-                    hdrs.push(format!("brake power [{}]", u_kw.shown));
-                }
-                if c.has_wall {
-                    hdrs.push(format!("wall loss [{}]", u_kw.shown));
-                }
-                hdrs.extend([
-                    "η indicated [%]".to_string(),
-                    "η fuel [%]".to_string(),
-                    format!("p max [{}]", u_bar.shown),
-                    format!("at [{}]", u_deg.shown),
-                    format!("CA10 [{}]", u_deg.shown),
-                    format!("CA50 [{}]", u_deg.shown),
-                    format!("CA90 [{}]", u_deg.shown),
-                    format!("10–90 [{}]", u_deg.shown),
-                ]);
-                if c.has_spark {
-                    hdrs.push(format!("spark [{} BTDC]", u_deg.shown));
-                    hdrs.push("knock [-]".to_string());
-                    hdrs.push(format!("knock onset [{}]", u_deg.shown));
-                }
-                for h in &hdrs {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
-                let num = |v: f64| if v.is_finite() { fmt2(v) } else { "–".into() };
-                let (mut w_sum, mut wf_sum, mut p_sum, mut pb_sum, mut qw_sum, mut q_sum, mut vd_sum, mut tf_sum, mut nst, mut pmax) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, f64::NEG_INFINITY);
-                let (mut w_fuel_sum, mut fuel_e_sum, mut has_all_fuel) = (0.0, 0.0, true);
-                let mut n_fric = 0usize;
-                for (i, cd) in c.cyls.iter().enumerate() {
+        viewkit::viz_card(ui, "Cycle indicators", Some("Click a cylinder name to toggle plots"), |_| {}, |ui| {
+            egui::ScrollArea::horizontal().id_salt("engine_table").auto_shrink([false, true]).show(ui, |ui| {
+                let hdr_bg = ui.painter().add(egui::Shape::Noop);
+                let mut hdr_y = (0.0f32, 0.0f32);
+                let mut row_ys: Vec<f32> = Vec::new();
+                let grid_resp = egui::Grid::new("engine_stats").spacing([14.0, 5.0]).show(ui, |ui| {
+                    let mut hdrs = vec![
+                        "Cylinder".to_string(),
+                        "Cycle".to_string(),
+                        format!("IMEP [{}]", u_bar.shown),
+                    ];
+                    if c.has_fric {
+                        hdrs.push(format!("FMEP [{}]", u_bar.shown));
+                        hdrs.push(format!("BMEP [{}]", u_bar.shown));
+                        hdrs.push(format!("T fric [{}]", u_nm.shown));
+                    }
+                    hdrs.push(format!("Work [{}]", u_j.shown));
+                    hdrs.push(format!("Power [{}]", u_kw.shown));
+                    if c.has_fric {
+                        hdrs.push(format!("Brake power [{}]", u_kw.shown));
+                    }
+                    if c.has_wall {
+                        hdrs.push(format!("Wall loss [{}]", u_kw.shown));
+                    }
+                    hdrs.extend([
+                        "η indicated [%]".to_string(),
+                        "η fuel [%]".to_string(),
+                        format!("p max [{}]", u_bar.shown),
+                        format!("At [{}]", u_deg.shown),
+                        format!("CA10 [{}]", u_deg.shown),
+                        format!("CA50 [{}]", u_deg.shown),
+                        format!("CA90 [{}]", u_deg.shown),
+                        format!("10–90 [{}]", u_deg.shown),
+                    ]);
+                    if c.has_spark {
+                        hdrs.push(format!("Spark [{} BTDC]", u_deg.shown));
+                        hdrs.push("Knock [-]".to_string());
+                        hdrs.push(format!("Knock onset [{}]", u_deg.shown));
+                    }
+                    hdr_y.0 = ui.cursor().top() - 2.0;
+                    for h in &hdrs {
+                        ui.label(theme::semibold(h).size(11.5).color(theme::ink_secondary(dark)));
+                    }
+                    ui.end_row();
+                    hdr_y.1 = ui.cursor().top() - 2.0;
+                    let num = |v: f64| if v.is_finite() { fmt2(v) } else { "–".into() };
+                    let (mut w_sum, mut wf_sum, mut p_sum, mut pb_sum, mut qw_sum, mut q_sum, mut vd_sum, mut tf_sum, mut nst, mut pmax) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, f64::NEG_INFINITY);
+                    let (mut w_fuel_sum, mut fuel_e_sum, mut has_all_fuel) = (0.0, 0.0, true);
+                    let mut n_fric = 0usize;
+                    for (i, cd) in c.cyls.iter().enumerate() {
+                        if i > 0 {
+                            row_ys.push(ui.cursor().top() - 2.5);
+                        }
                     let on = self.sel.get(i).copied().unwrap_or(false);
                     let eye = if on { ui_icons::EYE } else { ui_icons::EYE_OFF };
                     let txt = if on {
@@ -1128,31 +1589,43 @@ impl EngineView {
                     }
                     ui.end_row();
                 }
-                if nst > 1 {
-                    ui.label(RichText::new("all cylinders").italics()).on_hover_text("Totals of the shown cycle of every cylinder (with 'cycle under the playback frame' these cycles can differ per cylinder). IMEP = total work over total displacement.");
-                    ui.label("");
-                    let imep_tot = w_sum / vd_sum.max(1e-12) * 1e-5;
-                    ui.label(RichText::new(num(u_bar.v(imep_tot))).italics());
-                    if c.has_fric {
-                        let fmep_tot = if n_fric > 0 { wf_sum / vd_sum.max(1e-12) * 1e-5 } else { f64::NAN };
-                        let bmep_tot = if fmep_tot.is_finite() { imep_tot - fmep_tot } else { f64::NAN };
-                        ui.label(RichText::new(num(u_bar.v(fmep_tot))).italics());
-                        ui.label(RichText::new(num(u_bar.v(bmep_tot))).italics());
-                        ui.label(RichText::new(num(if n_fric > 0 { u_nm.v(tf_sum) } else { f64::NAN })).italics());
+                    if nst > 1 {
+                        row_ys.push(ui.cursor().top() - 2.5);
+                        ui.label(RichText::new("All cylinders").italics()).on_hover_text("Totals of the shown cycle of every cylinder (with 'cycle under the playback frame' these cycles can differ per cylinder). IMEP = total work over total displacement.");
+                        ui.label("");
+                        let imep_tot = w_sum / vd_sum.max(1e-12) * 1e-5;
+                        ui.label(RichText::new(num(u_bar.v(imep_tot))).italics());
+                        if c.has_fric {
+                            let fmep_tot = if n_fric > 0 { wf_sum / vd_sum.max(1e-12) * 1e-5 } else { f64::NAN };
+                            let bmep_tot = if fmep_tot.is_finite() { imep_tot - fmep_tot } else { f64::NAN };
+                            ui.label(RichText::new(num(u_bar.v(fmep_tot))).italics());
+                            ui.label(RichText::new(num(u_bar.v(bmep_tot))).italics());
+                            ui.label(RichText::new(num(if n_fric > 0 { u_nm.v(tf_sum) } else { f64::NAN })).italics());
+                        }
+                        ui.label(RichText::new(num(u_j.v(w_sum))).italics());
+                        ui.label(RichText::new(num(u_kw.v(p_sum * 1e-3))).italics());
+                        if c.has_fric {
+                            ui.label(RichText::new(num(if n_fric > 0 { u_kw.v(pb_sum * 1e-3) } else { f64::NAN })).italics());
+                        }
+                        if c.has_wall {
+                            ui.label(RichText::new(num(u_kw.v(qw_sum * 1e-3))).italics());
+                        }
+                        ui.label(RichText::new(num(if q_sum > 1e-3 { w_sum / q_sum * 100.0 } else { f64::NAN })).italics());
+                        let eta_fuel_tot = if has_all_fuel && fuel_e_sum > 1e-3 { w_fuel_sum / fuel_e_sum * 100.0 } else { f64::NAN };
+                        ui.label(RichText::new(num(eta_fuel_tot)).italics());
+                        ui.label(RichText::new(num(u_bar.v(pmax))).italics());
+                        ui.end_row();
                     }
-                    ui.label(RichText::new(num(u_j.v(w_sum))).italics());
-                    ui.label(RichText::new(num(u_kw.v(p_sum * 1e-3))).italics());
-                    if c.has_fric {
-                        ui.label(RichText::new(num(if n_fric > 0 { u_kw.v(pb_sum * 1e-3) } else { f64::NAN })).italics());
-                    }
-                    if c.has_wall {
-                        ui.label(RichText::new(num(u_kw.v(qw_sum * 1e-3))).italics());
-                    }
-                    ui.label(RichText::new(num(if q_sum > 1e-3 { w_sum / q_sum * 100.0 } else { f64::NAN })).italics());
-                    let eta_fuel_tot = if has_all_fuel && fuel_e_sum > 1e-3 { w_fuel_sum / fuel_e_sum * 100.0 } else { f64::NAN };
-                    ui.label(RichText::new(num(eta_fuel_tot)).italics());
-                    ui.label(RichText::new(num(u_bar.v(pmax))).italics());
-                    ui.end_row();
+                });
+                let gr = grid_resp.response.rect;
+                let hdr_rect = egui::Rect::from_min_max(Pos2::new(gr.left() - 4.0, hdr_y.0), Pos2::new(gr.right() + 4.0, hdr_y.1));
+                ui.painter().set(
+                    hdr_bg,
+                    egui::Shape::rect_filled(hdr_rect, egui::CornerRadius::same(theme::r_sm()), theme::panel_alt_fill(dark)),
+                );
+                ui.painter().hline(hdr_rect.x_range(), hdr_y.1, Stroke::new(1.0, theme::border_default(dark)));
+                for y in row_ys {
+                    ui.painter().hline(hdr_rect.x_range(), y, Stroke::new(1.0, theme::border_subtle(dark)));
                 }
             });
         });
@@ -1397,7 +1870,7 @@ impl EngineView {
                     }
                 }
                 if !c.torque_sum.is_empty() {
-                    let sum_col = if dark { Color32::from_gray(205) } else { Color32::from_gray(64) };
+                    let sum_col = theme::ink_secondary(dark);
                     s.lines.push(PLine {
                         name: "all cylinders".into(),
                         color: sum_col,

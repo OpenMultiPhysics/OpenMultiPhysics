@@ -195,6 +195,7 @@ pub fn comp_color_and_tag(
     issues: &[Issue],
     dark: bool,
 ) -> (Color32, &'static str, &'static str) {
+    use super::theme::{self, Category};
     use library::{Cat, Physics};
     match mode {
         MapColorMode::Dimensionality => {
@@ -204,33 +205,35 @@ pub fn comp_color_and_tag(
                 library::Dim::D2 => "2D",
                 library::Dim::D3 => "3D",
             };
-            (super::theme::dim_color(d.dim, dark), d.dim.short(), label)
+            (theme::dim_color(d.dim, dark), d.dim.short(), label)
         }
         MapColorMode::Physics => {
             // Control blocks get their own distinct color so they stand out in coupled models
             if omp::control::is_control(d.kind) {
-                return (Color32::from_rgb(176, 146, 72), "CTRL", "Control");
+                return (theme::category_color(Category::Control, dark), "CTRL", "Control");
             }
             // Multiphysics FE parts can override their active physics via the `physics` attribute
             if let Some(omp::model::Value::Choice(ph)) = c.params.get("physics") {
                 let p = ph.to_lowercase();
                 if p.contains("electro") {
-                    return (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical");
+                    return (theme::domain_color(Domain::Electric, dark), "ELEC", "Electrical");
                 }
                 if p.contains("thermal") && !p.contains("elastic") && !p.contains("deform") {
-                    return (Color32::from_rgb(232, 118, 42), "THERM", "Thermal");
+                    return (theme::domain_color(Domain::Heat, dark), "THERM", "Thermal");
                 }
             }
             // Primary physics from category first, falling back to CompDef::physics()
             match d.cat {
-                Cat::Electric => (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical"),
-                Cat::Magnetic => (Color32::from_rgb(75, 195, 180), "MAG", "Magnetics"),
-                Cat::Thermal => (Color32::from_rgb(232, 118, 42), "THERM", "Thermal"),
-                Cat::Gas | Cat::Refrigeration | Cat::Hydraulics => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
-                Cat::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
-                Cat::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
+                Cat::Electric => (theme::domain_color(Domain::Electric, dark), "ELEC", "Electrical"),
+                Cat::Magnetic => (theme::domain_color(Domain::Magnetic, dark), "MAG", "Magnetics"),
+                Cat::Thermal => (theme::domain_color(Domain::Heat, dark), "THERM", "Thermal"),
+                Cat::Gas | Cat::Refrigeration | Cat::Hydraulics => {
+                    (theme::domain_color(Domain::Gas, dark), "FLUID", "Fluids")
+                }
+                Cat::Cfd => (theme::domain_color(Domain::Fluid, dark), "CFD", "CFD"),
+                Cat::Chemistry => (theme::domain_color(Domain::Vehicle, dark), "CHEM", "Chemistry"),
                 Cat::Vehicle | Cat::Valvetrain | Cat::Rigid | Cat::Flexible => {
-                    (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics")
+                    (theme::domain_color(Domain::Mech, dark), "MECH", "Mechanics")
                 }
                 _ => {
                     let ps = d.physics();
@@ -252,31 +255,34 @@ pub fn comp_color_and_tag(
                         Physics::Mechanics
                     };
                     match primary {
-                        Physics::Mechanics => (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics"),
-                        Physics::Electric => (Color32::from_rgb(220, 82, 82), "ELEC", "Electrical"),
-                        Physics::Thermal => (Color32::from_rgb(232, 118, 42), "THERM", "Thermal"),
-                        Physics::Fluids => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
-                        Physics::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
-                        Physics::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
-                        Physics::Acoustics => (Color32::from_rgb(168, 106, 218), "ACOUST", "Acoustics"),
-                        Physics::Magnetic => (Color32::from_rgb(75, 195, 180), "MAG", "Magnetics"),
+                        Physics::Mechanics => (theme::domain_color(Domain::Mech, dark), "MECH", "Mechanics"),
+                        Physics::Electric => (theme::domain_color(Domain::Electric, dark), "ELEC", "Electrical"),
+                        Physics::Thermal => (theme::domain_color(Domain::Heat, dark), "THERM", "Thermal"),
+                        Physics::Fluids => (theme::domain_color(Domain::Gas, dark), "FLUID", "Fluids"),
+                        Physics::Cfd => (theme::domain_color(Domain::Fluid, dark), "CFD", "CFD"),
+                        Physics::Chemistry => (theme::domain_color(Domain::Vehicle, dark), "CHEM", "Chemistry"),
+                        Physics::Acoustics => (theme::domain_color(Domain::Acoustic, dark), "ACOUST", "Acoustics"),
+                        Physics::Magnetic => (theme::domain_color(Domain::Magnetic, dark), "MAG", "Magnetics"),
                     }
                 }
             }
         }
         MapColorMode::PartType => {
             let k = d.kind;
-            // 1. Control / Probe / Analysis
+            // 1. Control blocks
+            if omp::control::is_control(k) {
+                return (theme::category_color(Category::Control, dark), "CTRL", "Control");
+            }
+            // 2. Probe / Analysis
             if d.cat == Cat::Analysis
-                || omp::control::is_control(k)
                 || k.contains("probe")
                 || k.ends_with("_mic")
                 || k.starts_with("ac_")
                 || k.starts_with("wbm_")
             {
-                return (Color32::from_rgb(92, 162, 192), "EVAL", "Analysis / probe");
+                return (theme::category_color(Category::Analysis, dark), "EVAL", "Analysis / probe");
             }
-            // 2. Actuators / Motors / Drives / Sources
+            // 3. Actuators / Motors / Drives / Sources
             if k.starts_with("motor_")
                 || k.contains("actuator")
                 || matches!(
@@ -300,9 +306,9 @@ pub fn comp_color_and_tag(
                         | "vt_actuator"
                 )
             {
-                return (Color32::from_rgb(216, 84, 78), "DRIVE", "Drive / source");
+                return (theme::category_color(Category::Drive, dark), "DRIVE", "Drive / source");
             }
-            // 3. Boundary conditions & grounds / terrains / ambient
+            // 4. Boundary conditions & grounds / terrains / ambient
             if d.cat == Cat::Boundary
                 || k.ends_with("_bc")
                 || matches!(
@@ -319,13 +325,13 @@ pub fn comp_color_and_tag(
                         | "vehicle_terrain"
                 )
             {
-                return (Color32::from_rgb(166, 102, 208), "BC", "Boundary condition");
+                return (theme::category_color(Category::Boundary, dark), "BC", "Boundary condition");
             }
-            // 4. Flexible / FEA / Peridynamics
+            // 5. Flexible / FEA / Peridynamics
             if d.cat == Cat::Flexible || d.is_family("fe") || k == "peri_solid" {
-                return (Color32::from_rgb(54, 170, 138), "FLEX", "Flexible / FE");
+                return (theme::category_color(Category::Flexible, dark), "FLEX", "Flexible / FE");
             }
-            // 5. Constraints / Joints / Connections / Flow links
+            // 6. Constraints / Joints / Connections / Flow links
             if d.cat == Cat::Connection
                 || k.contains("valve")
                 || k.contains("pipe")
@@ -353,21 +359,21 @@ pub fn comp_color_and_tag(
                         | "mag_winding"
                 )
             {
-                return (Color32::from_rgb(214, 140, 52), "CONN", "Constraint / link");
+                return (theme::category_color(Category::Constraint, dark), "CONN", "Constraint / link");
             }
-            // 6. Rigid / physical bodies, vehicles, domains, reactors
-            (Color32::from_rgb(74, 142, 212), "BODY", "Body / part")
+            // 7. Rigid / physical bodies, vehicles, domains, reactors
+            (theme::category_color(Category::Body, dark), "BODY", "Body / part")
         }
         MapColorMode::Solver => match d.physics_lib() {
-            "Cantera" => (Color32::from_rgb(58, 168, 108), "CANTERA", "Cantera"),
-            "omp-lbm" => (Color32::from_rgb(52, 126, 226), "OMP-LBM", "omp-lbm"),
-            "Circuit engine" => (Color32::from_rgb(220, 84, 82), "CIRCUIT", "Circuit engine"),
-            "Thermal network" => (Color32::from_rgb(230, 120, 44), "THERMAL", "Thermal network"),
-            "Gas network" => (Color32::from_rgb(46, 176, 188), "GAS", "Gas network"),
-            "Refrigerant cycle" => (Color32::from_rgb(48, 178, 152), "REFRIG", "Refrigerant"),
-            "Valvetrain engine" => (Color32::from_rgb(190, 146, 76), "VALVE", "Valvetrain"),
-            "WBM" => (Color32::from_rgb(168, 106, 218), "WBM", "WBM acoustics"),
-            _ => (Color32::from_rgb(78, 136, 210), "CHRONO", "Chrono"),
+            "Cantera" => (theme::domain_color(Domain::Vehicle, dark), "CANTERA", "Cantera"),
+            "omp-lbm" => (theme::domain_color(Domain::Fluid, dark), "OMP-LBM", "omp-lbm"),
+            "Circuit engine" => (theme::domain_color(Domain::Electric, dark), "CIRCUIT", "Circuit engine"),
+            "Thermal network" => (theme::domain_color(Domain::Heat, dark), "THERMAL", "Thermal network"),
+            "Gas network" => (theme::domain_color(Domain::Gas, dark), "GAS", "Gas network"),
+            "Refrigerant cycle" => (theme::domain_color(Domain::Refrigerant, dark), "REFRIG", "Refrigerant"),
+            "Valvetrain engine" => (theme::domain_color(Domain::Valvetrain, dark), "VALVE", "Valvetrain"),
+            "WBM" => (theme::domain_color(Domain::Acoustic, dark), "WBM", "WBM acoustics"),
+            _ => (theme::domain_color(Domain::Mech, dark), "CHRONO", "Chrono"),
         },
         MapColorMode::Status => {
             let mut has_err = false;
@@ -382,21 +388,21 @@ pub fn comp_color_and_tag(
                 }
             }
             if has_err {
-                return (super::theme::error(dark), "ERROR", "Error");
+                return (theme::error(dark), "ERROR", "Error");
             }
             if has_warn {
-                return (super::theme::warn(dark), "WARN", "Warning");
+                return (theme::warn(dark), "WARN", "Warning");
             }
             let has_param =
                 c.params.values().any(|v| matches!(v, omp::model::Value::Param(_))) || !c.fn_exprs.is_empty();
             if has_param {
-                return (super::theme::info(dark), "PARAM", "Parameterized");
+                return (theme::info(dark), "PARAM", "Parameterized");
             }
             let wired = project.connections.iter().any(|cn| cn.a.comp == c.id || cn.b.comp == c.id);
             if !wired && !d.interfaces.is_empty() {
-                return (if dark { Color32::from_gray(136) } else { Color32::from_gray(104) }, "UNWIRED", "Unwired");
+                return (theme::ink_muted(dark), "UNWIRED", "Unwired");
             }
-            (super::theme::success(dark), "OK", "Valid")
+            (theme::success(dark), "OK", "Valid")
         }
     }
 }
@@ -480,8 +486,7 @@ fn rlt_colormap(t: f32) -> Color32 {
 
 /// High-contrast text color (dark ink or white) over a colored badge fill.
 fn rlt_contrast_text(col: Color32) -> Color32 {
-    let lum = 0.299 * col.r() as f32 + 0.587 * col.g() as f32 + 0.114 * col.b() as f32;
-    if lum > 152.0 { Color32::from_rgb(18, 20, 26) } else { Color32::WHITE }
+    super::theme::contrast_ink(col)
 }
 
 /// Compact engineering formatting for RLT value pills and legend bounds (auto-scales common SI units).
@@ -665,7 +670,7 @@ impl Default for Canvas {
             props_open: false,
             props_pinned: false,
             props_decided: false,
-            last_hint_h: 44.0,
+            last_hint_h: 0.0,
             bend: None,
             ctx_seg: None,
             ctx_pos: None,
@@ -777,8 +782,12 @@ impl Canvas {
             return;
         }
         let r = &results[ci];
-        let sig =
-            r.time.len().wrapping_mul(31).wrapping_add(r.channels.len()).wrapping_mul(31).wrapping_add(r.metrics.len());
+        let sig = r
+            .sample_count()
+            .wrapping_mul(31)
+            .wrapping_add(r.channels.len())
+            .wrapping_mul(31)
+            .wrapping_add(r.metrics.len());
         let key = (results.as_ptr() as usize, results.len(), ci, sig, self.rlt_stat, self.rlt_quantity.clone());
         if self.rlt_cache_key.as_ref() == Some(&key) {
             return;
@@ -792,14 +801,17 @@ impl Canvas {
         // Score tuple: (match_quality, is_nonzero, priority)
         let mut best: HashMap<String, ((u8, u8, u8), RltCompValue)> = HashMap::new();
         for (k, ch) in r.channels.iter().enumerate() {
-            let Some(vals) = r.data.get(k) else { continue };
             let match_q = if auto_mode {
                 1
             } else {
                 let Some(m) = rlt_channel_matches(&ch.name, &ch.unit, &q_lc) else { continue };
                 m
             };
-            let Some(val) = self.rlt_stat.eval(vals) else { continue };
+            let vals = r.channel_cow(k);
+            if vals.is_empty() {
+                continue;
+            }
+            let Some(val) = self.rlt_stat.eval(&vals) else { continue };
             let nonzero = u8::from(val.abs() > super::viewkit::NEAR_ZERO_TOL);
             let prio = rlt_auto_priority(&ch.name, &ch.unit);
             let score = (match_q, nonzero, prio);
@@ -977,9 +989,10 @@ impl Canvas {
                 self.selected = Some(Selection::Comp(g.instance));
                 self.message = None;
                 self.info = Some(format!(
-                    "created subassembly '{}' with {} port(s) from {} components; double-click it to edit the inside{}",
+                    "Created subassembly '{}' with {} {} from {} components; double-click it to edit the inside{}",
                     g.def,
                     g.ports.len(),
+                    if g.ports.len() == 1 { "interface" } else { "interfaces" },
                     ids.len(),
                     g.notes.iter().map(|n| format!(" · {n}")).collect::<String>()
                 ));
@@ -1146,6 +1159,53 @@ fn paint_signal_link(painter: &egui::Painter, a: Rect, b: Rect, col: Color32, zo
     let n = Vec2::new(-dir.y, dir.x);
     for sg in [-1.0_f32, 1.0] {
         painter.line_segment([p1, p1 - dir * head + n * (head * 0.45 * sg)], stroke);
+    }
+}
+
+/// Dashed tinted line with a subtle `"named link"` midpoint badge connecting a continuum/contact
+/// component (MPM, VBD, peridynamics, hydroelastic) to a rigid body referenced by name.
+fn paint_named_body_link(
+    painter: &egui::Painter,
+    a: Rect,
+    b: Rect,
+    col: Color32,
+    bg: Color32,
+    zoom: f32,
+    label: &str,
+) {
+    let (ca, cb) = (a.center(), b.center());
+    let dir = (cb - ca).normalized();
+    if !dir.x.is_finite() || !dir.y.is_finite() {
+        return;
+    }
+    let p0 = rect_exit(a, cb);
+    let p1 = rect_exit(b, ca);
+    let len = p0.distance(p1);
+    if len < 8.0 || (p1 - p0).dot(dir) <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new(1.3, col);
+    paint_dashed_seg(painter, p0, p1, stroke, 5.0, 4.0);
+    let head = (6.5 * zoom.sqrt()).clamp(4.5, 9.0);
+    let n = Vec2::new(-dir.y, dir.x);
+    for sg in [-1.0_f32, 1.0] {
+        painter.line_segment([p1, p1 - dir * head + n * (head * 0.45 * sg)], stroke);
+    }
+    if zoom >= 0.55 && len >= 48.0 {
+        let mid = p0 + (p1 - p0) * 0.5;
+        let tag = if label.is_empty() { "named link".to_string() } else { format!("named link: {label}") };
+        let font = FontId::proportional((9.5 * zoom.sqrt()).clamp(8.5, 11.0));
+        let galley = painter.layout_no_wrap(tag, font, col);
+        let pad = Vec2::new(4.0, 1.5);
+        let pill = Rect::from_center_size(mid, galley.size() + pad * 2.0);
+        painter.rect_filled(pill, CornerRadius::same(3), bg.gamma_multiply(0.92));
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(3),
+            Stroke::new(0.8, col.gamma_multiply(0.65)),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.min + pad, galley, col);
     }
 }
 
@@ -1402,6 +1462,10 @@ fn clean_ortho_raw(pa: Pos2, pts: Vec<[f32; 2]>, pb: Pos2) -> Vec<[f32; 2]> {
     if full.len() <= 2 { vec![] } else { full[1..full.len() - 1].to_vec() }
 }
 
+/// Minimum clearance drop (canvas units) when routing wires out of a box's bottom edge
+/// so horizontal runs clear the component name label rendered underneath the box.
+const BOTTOM_WIRE_CLEARANCE: f32 = 34.0;
+
 /// Computes clean 90° right-angle interior waypoints from `(pa, sa)` to `(pb, sb)` without diagonals.
 fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Vec<[f32; 2]> {
     const STUB: f32 = 20.0;
@@ -1409,6 +1473,7 @@ fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Ve
     if pa.distance(pb) < EPS {
         return vec![];
     }
+    let stub_for = |side: Side| if side == Side::Bottom { BOTTOM_WIRE_CLEARANCE } else { STUB };
     let da = side_outward(sa);
     let db = side_outward(sb);
     let ah = side_is_h(sa);
@@ -1426,36 +1491,66 @@ fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Ve
             let ext_x = if sa == Side::Right { pa.x.max(pb.x) + STUB } else { pa.x.min(pb.x) - STUB };
             vec![[ext_x, pa.y], [ext_x, pb.y]]
         } else {
-            // Opposite horizontal sides facing backward: detour cleanly around boxes
+            // Opposite horizontal sides facing backward: detour cleanly around boxes and bottom labels
             let x1 = pa.x + da.x * STUB;
             let x2 = pb.x + db.x * STUB;
-            let mid_y = if ra.bottom() + 4.0 < rb.top() {
-                0.5 * (ra.bottom() + rb.top())
-            } else if rb.bottom() + 4.0 < ra.top() {
-                0.5 * (rb.bottom() + ra.top())
+            let mid_y = if ra.bottom() + BOTTOM_WIRE_CLEARANCE + 4.0 < rb.top() {
+                0.5 * (ra.bottom() + BOTTOM_WIRE_CLEARANCE + rb.top())
+            } else if rb.bottom() + BOTTOM_WIRE_CLEARANCE + 4.0 < ra.top() {
+                0.5 * (rb.bottom() + BOTTOM_WIRE_CLEARANCE + ra.top())
             } else {
                 let top_y = ra.top().min(rb.top()) - STUB;
-                let bot_y = ra.bottom().max(rb.bottom()) + STUB;
+                let bot_y = ra.bottom().max(rb.bottom()) + BOTTOM_WIRE_CLEARANCE;
                 let my = 0.5 * (pa.y + pb.y);
                 if (my - top_y).abs() <= (my - bot_y).abs() { top_y } else { bot_y }
             };
             vec![[x1, pa.y], [x1, mid_y], [x2, mid_y], [x2, pb.y]]
         }
     } else if !ah && !bh {
+        let y1_stub = pa.y + da.y * stub_for(sa);
+        let y2_stub = pb.y + db.y * stub_for(sb);
         if sa != sb && (pb.y - pa.y) * da.y > EPS {
             if (pa.x - pb.x).abs() <= EPS {
                 vec![]
             } else {
-                let my = 0.5 * (pa.y + pb.y);
-                vec![[pa.x, my], [pb.x, my]]
+                // Ensure horizontal runs clear the component name label beneath a bottom-edge exit
+                let bot_min_y = if sa == Side::Bottom {
+                    Some(pa.y + BOTTOM_WIRE_CLEARANCE)
+                } else if sb == Side::Bottom {
+                    Some(pb.y + BOTTOM_WIRE_CLEARANCE)
+                } else {
+                    None
+                };
+                let hi_y = pa.y.max(pb.y);
+                if bot_min_y.is_none_or(|bmin| bmin <= hi_y - 4.0) {
+                    let mut my = 0.5 * (pa.y + pb.y);
+                    if let Some(bmin) = bot_min_y {
+                        my = my.max(bmin).min(hi_y - 4.0);
+                    }
+                    vec![[pa.x, my], [pb.x, my]]
+                } else {
+                    let mid_x = if ra.right() + 4.0 < rb.left() {
+                        0.5 * (ra.right() + rb.left())
+                    } else if rb.right() + 4.0 < ra.left() {
+                        0.5 * (rb.right() + ra.left())
+                    } else {
+                        let left_x = ra.left().min(rb.left()) - STUB;
+                        let right_x = ra.right().max(rb.right()) + STUB;
+                        let mx = 0.5 * (pa.x + pb.x);
+                        if (mx - left_x).abs() <= (mx - right_x).abs() { left_x } else { right_x }
+                    };
+                    vec![[pa.x, y1_stub], [mid_x, y1_stub], [mid_x, y2_stub], [pb.x, y2_stub]]
+                }
             }
         } else if sa == sb {
-            let ext_y = if sa == Side::Bottom { pa.y.max(pb.y) + STUB } else { pa.y.min(pb.y) - STUB };
+            let ext_y = if sa == Side::Bottom {
+                pa.y.max(pb.y) + BOTTOM_WIRE_CLEARANCE
+            } else {
+                pa.y.min(pb.y) - STUB
+            };
             vec![[pa.x, ext_y], [pb.x, ext_y]]
         } else {
             // Opposite vertical sides facing backward: detour cleanly around boxes
-            let y1 = pa.y + da.y * STUB;
-            let y2 = pb.y + db.y * STUB;
             let mid_x = if ra.right() + 4.0 < rb.left() {
                 0.5 * (ra.right() + rb.left())
             } else if rb.right() + 4.0 < ra.left() {
@@ -1466,16 +1561,21 @@ fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Ve
                 let mx = 0.5 * (pa.x + pb.x);
                 if (mx - left_x).abs() <= (mx - right_x).abs() { left_x } else { right_x }
             };
-            vec![[pa.x, y1], [mid_x, y1], [mid_x, y2], [pb.x, y2]]
+            vec![[pa.x, y1_stub], [mid_x, y1_stub], [mid_x, y2_stub], [pb.x, y2_stub]]
         }
     } else if ah {
         // A exits horizontally, B exits vertically
         let a_fwd = (pb.x - pa.x) * da.x > EPS;
-        let b_fwd = (pa.y - pb.y) * db.y > EPS;
+        let b_fwd = if sb == Side::Bottom {
+            pa.y >= pb.y + BOTTOM_WIRE_CLEARANCE - EPS
+        } else {
+            (pa.y - pb.y) * db.y > EPS
+        };
+        let stub_b = stub_for(sb);
         if a_fwd && b_fwd {
             vec![[pb.x, pa.y]]
         } else if a_fwd {
-            let y2 = pb.y + db.y * STUB;
+            let y2 = pb.y + db.y * stub_b;
             let x_turn = if da.x > 0.0 && pa.x + 4.0 < rb.left() {
                 0.5 * (pa.x + rb.left())
             } else if da.x < 0.0 && pa.x - 4.0 > rb.right() {
@@ -1488,19 +1588,19 @@ fn ortho_route(pa: Pos2, sa: Side, pb: Pos2, sb: Side, ra: Rect, rb: Rect) -> Ve
             vec![[x_turn, pa.y], [x_turn, y2], [pb.x, y2]]
         } else if b_fwd {
             let x1 = pa.x + da.x * STUB;
-            let y_turn = if db.y > 0.0 && pb.y + 4.0 < ra.top() {
-                0.5 * (pb.y + ra.top())
-            } else if db.y < 0.0 && pb.y - 4.0 > ra.bottom() {
-                0.5 * (pb.y + ra.bottom())
+            let y_turn = if db.y > 0.0 && pb.y + BOTTOM_WIRE_CLEARANCE + 4.0 < ra.top() {
+                0.5 * (pb.y + BOTTOM_WIRE_CLEARANCE + ra.top())
+            } else if db.y < 0.0 && pb.y - 4.0 > ra.bottom() + BOTTOM_WIRE_CLEARANCE {
+                0.5 * (pb.y + ra.bottom() + BOTTOM_WIRE_CLEARANCE)
             } else if db.y > 0.0 {
-                pb.y.max(ra.bottom()) + STUB
+                (pb.y + BOTTOM_WIRE_CLEARANCE).max(ra.bottom() + BOTTOM_WIRE_CLEARANCE)
             } else {
                 pb.y.min(ra.top()) - STUB
             };
             vec![[x1, pa.y], [x1, y_turn], [pb.x, y_turn]]
         } else {
             let x1 = pa.x + da.x * STUB;
-            let y2 = pb.y + db.y * STUB;
+            let y2 = pb.y + db.y * stub_b;
             vec![[x1, pa.y], [x1, y2], [pb.x, y2]]
         }
     } else {
@@ -2176,6 +2276,81 @@ fn paint_dashed_seg(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, d
     }
 }
 
+/// Paints a dashed polyline while preserving dash/gap phase across corners.
+fn paint_dashed_polyline(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
+    let period = (dash + gap).max(1.0);
+    let mut phase = 0.0_f32;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let v = b - a;
+        let len = v.length();
+        if len < 0.5 {
+            continue;
+        }
+        let dir = v / len;
+        let mut s = 0.0_f32;
+        while s < len {
+            let in_cycle = phase % period;
+            if in_cycle < dash {
+                let step = (dash - in_cycle).min(len - s);
+                painter.line_segment([a + dir * s, a + dir * (s + step)], stroke);
+                s += step;
+                phase += step;
+            } else {
+                let step = (period - in_cycle).min(len - s);
+                s += step;
+                phase += step;
+            }
+        }
+    }
+}
+
+/// Paints a `canvas_fill` crossing under-stroke beneath a wire polyline, trimming slightly at both
+/// endpoints so wires fanning out from the same interface dot do not erase one another.
+fn paint_wire_understroke(painter: &egui::Painter, pts: &[Pos2], width: f32, bg: Color32, zoom: f32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut trimmed = pts.to_vec();
+    let inset = 7.0 * zoom.clamp(0.5, 2.0);
+    let first_v = trimmed[1] - trimmed[0];
+    let first_len = first_v.length();
+    if first_len > 1.0 {
+        let d = inset.min(first_len * 0.35);
+        trimmed[0] += first_v * (d / first_len);
+    }
+    let n = trimmed.len();
+    let last_v = trimmed[n - 2] - trimmed[n - 1];
+    let last_len = last_v.length();
+    if last_len > 1.0 {
+        let d = inset.min(last_len * 0.35);
+        trimmed[n - 1] += last_v * (d / last_len);
+    }
+    painter.add(egui::Shape::line(trimmed, Stroke::new(width, bg)));
+}
+
+/// Arc-length midpoint and total screen length of a polyline.
+fn polyline_midpoint(pts: &[Pos2]) -> Option<(Pos2, f32)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    if total < 1.0 {
+        return None;
+    }
+    let half = 0.5 * total;
+    let mut acc = 0.0_f32;
+    for w in pts.windows(2) {
+        let seg = w[0].distance(w[1]);
+        if acc + seg >= half && seg > 1e-4 {
+            let t = (half - acc) / seg;
+            return Some((w[0] + (w[1] - w[0]) * t, total));
+        }
+        acc += seg;
+    }
+    pts.last().copied().map(|p| (p, total))
+}
+
 impl Canvas {
     /// Toggles automatic facing-side attachment ("Tidy lines").
     /// Turning it on attaches all connections to their facing sides; turning it off freezes
@@ -2286,13 +2461,8 @@ impl Canvas {
             }
         };
         let mut done: Option<bool> = None;
-        egui::Modal::new(egui::Id::unique("pending_conn_modal")).show(ctx, |ui| {
+        let closed = super::detach::styled_modal(ctx, "pending_conn_modal", "Connect interfaces", 420.0, |ui| {
             let dark = ui.visuals().dark_mode;
-            ui.set_width(420.0);
-            ui.horizontal(|ui| {
-                super::icons::show(ui, super::icons::ui::LINK, 18.0, super::theme::accent(dark));
-                ui.heading("Connect interfaces");
-            });
             ui.label(
                 egui::RichText::new(format!(
                     "Multiple compatible interfaces exist between {na} and {nb}. Choose the pair to wire:"
@@ -2389,7 +2559,7 @@ impl Canvas {
                 let accent_bg = super::theme::solid_accent_bg(dark);
                 let ink = super::theme::on_solid(accent_bg);
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("Connect").color(ink).strong()).fill(accent_bg))
+                    .add(egui::Button::new(super::theme::semibold("Connect").color(ink)).fill(accent_bg))
                     .clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                 {
@@ -2400,6 +2570,9 @@ impl Canvas {
                 }
             });
         });
+        if closed && done.is_none() {
+            done = Some(false);
+        }
         match done {
             Some(true) => {
                 let pc = self.pending.take().unwrap();
@@ -2452,9 +2625,9 @@ impl Canvas {
         self.clamp_pan(project, rect);
     }
 
-    fn fit(&mut self, project: &Project, rect: Rect) {
+    fn fit(&mut self, project: &Project, rect: Rect, free: Rect) {
         if project.components.is_empty() {
-            self.pan = Vec2::new(40.0, 40.0);
+            self.pan = (free.min - rect.min) + Vec2::new(40.0, 40.0);
             self.zoom = 1.0;
             return;
         }
@@ -2478,13 +2651,12 @@ impl Canvas {
         }
         // margin: a line bend or a note at the edge of the content keeps clear of the panel border
         let (lo, hi) = (lo - Vec2::splat(24.0), hi + Vec2::splat(24.0));
-        let size = hi - lo;
-        // leave room on the left for the floating Navigator / Model Tree overlays when open
-        let left_pad = if (self.tree_open || self.nav_open) && rect.width() > 540.0 { 244.0 } else { 0.0 };
-        let avail_w = (rect.width() - left_pad).max(120.0);
-        self.zoom = (avail_w / size.x).min(rect.height() / size.y).clamp(0.3, 1.6);
+        let size = (hi - lo).max(Vec2::splat(1.0));
+        let avail_w = free.width().max(120.0);
+        let avail_h = free.height().max(80.0);
+        self.zoom = (avail_w / size.x).min(avail_h / size.y).clamp(0.3, 1.6);
         let center = (lo.to_vec2() + hi.to_vec2()) * 0.5;
-        let view_center = Vec2::new(left_pad + avail_w * 0.5, rect.height() * 0.5);
+        let view_center = free.center() - rect.min;
         self.pan = view_center - center * self.zoom;
     }
 
@@ -2502,15 +2674,20 @@ impl Canvas {
         let rect = resp.rect;
         self.last_rect = rect;
         let origin = rect.min;
+        let free_rect = ui
+            .ctx()
+            .data(|m| m.get_temp::<egui::Rect>(egui::Id::unique("omp_free_canvas_rect")))
+            .map(|fr| fr.intersect(rect))
+            .filter(|r| r.is_positive() && r.width() >= 120.0 && r.height() >= 80.0)
+            .unwrap_or(rect);
         if self.fit_request {
-            self.fit(project, rect);
+            self.fit(project, rect, free_rect);
             self.fit_request = false;
         }
         if let Some(fid) = self.focus_comp.take()
             && let Some(c) = project.comp(fid)
         {
-            let left_pad = if (self.tree_open || self.nav_open) && rect.width() > 540.0 { 244.0 } else { 0.0 };
-            let vis_rect = Rect::from_min_max(Pos2::new(rect.left() + left_pad, rect.top()), rect.max);
+            let vis_rect = free_rect;
             let cur_screen = self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1]));
             if !self.focus_if_offscreen || !vis_rect.shrink(32.0).contains(cur_screen) {
                 self.zoom = self.zoom.max(0.85);
@@ -2522,14 +2699,14 @@ impl Canvas {
         self.clamp_pan(project, rect);
         let dark = ui.visuals().dark_mode;
         let bg = super::theme::canvas_fill(dark);
-        let text_col = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
+        let text_col = super::theme::ink_primary(dark);
         painter.rect_filled(rect, 0.0, bg);
         let painter = painter.with_clip_rect(rect);
 
         // grid
         let g = 40.0 * self.zoom;
         if g > 8.0 {
-            let gc = if dark { Color32::from_gray(42) } else { Color32::from_gray(228) };
+            let gc = super::theme::vp_grid_minor(dark);
             let ox = (self.pan.x % g + g) % g;
             let oy = (self.pan.y % g + g) % g;
             let mut x = rect.left() + ox;
@@ -3478,7 +3655,7 @@ impl Canvas {
                     if ui
                         .button(format!("Create subassembly from the {} selected components", self.multi.len()))
                         .on_hover_text(
-                            "Group them into one block; the connections that leave the group become its ports",
+                            "Group them into one block; the connections that leave the group become its interfaces",
                         )
                         .clicked()
                     {
@@ -3747,9 +3924,6 @@ impl Canvas {
         };
 
         let bad_conn: Vec<usize> = issues.iter().filter(|i| i.error).filter_map(|i| i.conn).collect();
-        // interface labels for side-attached lines on multi-interface boxes, painted over boxes
-        // (point, direction into the line, box center, interface label, dimmed)
-        let mut end_labels: Vec<(Pos2, Vec2, Pos2, String, bool)> = vec![];
         let hover_ctrl =
             pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_ctrl(p) } else { None });
         let hover_seg = pointer.and_then(|p| {
@@ -3807,17 +3981,22 @@ impl Canvas {
             }
             _ => {}
         }
-        let free_accent = if dark { Color32::from_rgb(245, 175, 65) } else { Color32::from_rgb(215, 125, 20) };
+        let free_accent = super::theme::ctx_caution(dark);
         let active_drag_seg = match &self.drag {
             Drag::Seg { ci, seg, pts_pair, .. } => Some((*ci, pts_pair.map(|(a, _)| a + 1).unwrap_or(*seg))),
             _ => None,
         };
+        // Midpoint badges for import-only wires (painted after all wires/boxes so they remain legible)
+        // (midpoint, wire color, dimmed, connection index, hover tooltip text)
+        let mut import_badges: Vec<(Pos2, Color32, bool, usize, String)> = Vec::new();
+        let mut import_hover_tip: Option<(Pos2, String)> = None;
         for (i, c) in paths.iter().enumerate() {
             let Some(cp) = c else { continue };
             let pts = &cp.screen;
             let dom = cp.domain;
             let sel = self.selected == Some(Selection::Conn(i));
             let conn = &project.connections[i];
+            let import_only = omp::validate::is_import_only_connection(project, conn);
             let a_match = !search_active || matched_ids.contains(&conn.a.comp);
             let b_match = !search_active || matched_ids.contains(&conn.b.comp);
             let (conn_dim_t, width_scale) = if !search_active || sel || (a_match && b_match) {
@@ -3831,12 +4010,38 @@ impl Canvas {
             let base_col = if bad_conn.contains(&i) {
                 super::theme::error(dark)
             } else if sel {
-                super::theme::iface_active(dark)
+                super::theme::accent(dark)
             } else {
                 super::theme::domain_color(dom, dark)
             };
             let col = if conn_dim_t > 0.0 { dim_color(base_col, bg, conn_dim_t) } else { base_col };
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
+            let dash_len = (7.5 * self.zoom.sqrt()).max(4.5);
+            let gap_len = (4.5 * self.zoom.sqrt()).max(3.0);
+            // 6 px canvas-colored crossing under-stroke separates crossing wires cleanly
+            let under_w = (6.0 * self.zoom.sqrt()).max(w + 3.0);
+            paint_wire_understroke(&painter, pts, under_w, bg, self.zoom);
+            if import_only {
+                paint_dashed_polyline(&painter, pts, Stroke::new(w, col), dash_len, gap_len);
+                let na = project.comp(conn.a.comp).map(|c| c.name.as_str()).unwrap_or("?");
+                let nb = project.comp(conn.b.comp).map(|c| c.name.as_str()).unwrap_or("?");
+                let tip_txt = format!(
+                    "Imports values ({na} : {} ↔ {nb} : {})\nParameters, geometry, or boundary values are read once before running standalone (no live step-by-step exchange).",
+                    conn.a.interface, conn.b.interface
+                );
+                if hover_conn == Some(i)
+                    && matches!(self.drag, Drag::None)
+                    && let Some(pp) = pointer
+                {
+                    import_hover_tip = Some((pp, tip_txt.clone()));
+                }
+                if let Some((mid, total_len)) = polyline_midpoint(pts)
+                    && (total_len >= 38.0 || sel || hover_conn == Some(i))
+                {
+                    import_badges.push((mid, col, conn_dim_t > 0.0, i, tip_txt));
+                }
+            } else {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
+            }
             // subtle hover highlight on draggable orthogonal segment in default mode
             if !self.edit_conn {
                 let hl_seg = active_drag_seg
@@ -3846,20 +4051,11 @@ impl Canvas {
                 if let Some(s) = hl_seg
                     && s + 1 < pts.len()
                 {
-                    painter.line_segment([pts[s], pts[s + 1]], Stroke::new(w + 1.4, col));
-                }
-            }
-            // lines attached to a box side: label the interface on multi-interface boxes (dot is drawn via `interfaces`)
-            if (conn.auto_sides || conn.ends.is_some()) && self.zoom > 0.55 && pts.len() >= 2 {
-                for (end, r, q) in [(0usize, &conn.a, pts[1]), (1, &conn.b, pts[pts.len() - 2])] {
-                    let multi = project.comp(r.comp).map(|c| library::interfaces_of(c).len() > 1).unwrap_or(false);
-                    if !multi {
-                        continue;
+                    if import_only {
+                        paint_dashed_seg(&painter, pts[s], pts[s + 1], Stroke::new(w + 1.4, col), dash_len, gap_len);
+                    } else {
+                        painter.line_segment([pts[s], pts[s + 1]], Stroke::new(w + 1.4, col));
                     }
-                    let at = if end == 0 { pts[0] } else { pts[pts.len() - 1] };
-                    let center = comp_rects.iter().find(|x| x.0 == r.comp).map(|x| x.1.center()).unwrap_or(at);
-                    let end_dim = search_active && !sel && !matched_ids.contains(&r.comp);
-                    end_labels.push((at, (q - at).normalized(), center, r.interface.clone(), end_dim));
                 }
             }
             // Edit Connections mode visual cues: free-angle segment badges + control-point handles
@@ -3899,21 +4095,21 @@ impl Canvas {
                         let adj_free = !cp.is_virtual && (conn.is_seg_free(k) || conn.is_seg_free(k + 1));
                         if adj_free {
                             let rad = if picked { 6.5 } else { 4.8 };
-                            let fill = if picked { Color32::WHITE } else { free_accent };
-                            let edge = if picked { text_col } else { bg };
+                            let fill = if picked { super::theme::panel_fill(dark) } else { free_accent };
+                            let edge = if picked { super::theme::accent(dark) } else { bg };
                             paint_diamond(&painter, *p, rad, fill, Stroke::new(if picked { 2.0 } else { 1.2 }, edge));
                         } else {
                             let sz = if picked { 10.0 } else { 7.5 };
                             let r = Rect::from_center_size(*p, Vec2::splat(sz));
                             let fill = if picked {
-                                Color32::WHITE
+                                super::theme::panel_fill(dark)
                             } else if cp.is_virtual {
                                 bg
                             } else {
                                 col
                             };
                             let edge = if picked {
-                                text_col
+                                super::theme::accent(dark)
                             } else if cp.is_virtual {
                                 col
                             } else {
@@ -3934,7 +4130,7 @@ impl Canvas {
         // signal links of PID controllers (no interfaces: the measured channel and the driven input are named in the
         // attributes): thin dashed arrows plant -> controller and controller -> plant, under the boxes
         {
-            let sig_col = if dark { Color32::from_rgb(150, 160, 185) } else { Color32::from_rgb(105, 115, 140) };
+            let sig_col = super::theme::domain_color(Domain::Signal, dark);
             for (a, b) in signal_links(project) {
                 let (Some(ra), Some(rb)) = (
                     comp_rects.iter().find(|x| x.0 == a).map(|x| x.1),
@@ -3950,6 +4146,25 @@ impl Canvas {
                 paint_signal_link(&painter, ra, rb, col, self.zoom);
             }
         }
+        // named rigid-body links (MPM, VBD, peridynamics, hydroelastic): dashed tinted lines with
+        // a subtle "named link" badge so users can visually see attribute-referenced body couplings
+        {
+            let link_col = super::theme::domain_color(Domain::Mech, dark).gamma_multiply(0.78);
+            for (a, b, label) in omp::mpm::named_body_links(project) {
+                let (Some(ra), Some(rb)) = (
+                    comp_rects.iter().find(|x| x.0 == a).map(|x| x.1),
+                    comp_rects.iter().find(|x| x.0 == b).map(|x| x.1),
+                ) else {
+                    continue;
+                };
+                let col = if search_active && !(matched_ids.contains(&a) && matched_ids.contains(&b)) {
+                    dim_color(link_col, bg, 0.78)
+                } else {
+                    link_col
+                };
+                paint_named_body_link(&painter, ra, rb, col, bg, self.zoom, &label);
+            }
+        }
         if let Drag::Wire(from, start) = &self.drag {
             if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1)
                 && pointer
@@ -3960,9 +4175,10 @@ impl Canvas {
                     })
                     .unwrap_or(false)
             {
+                let cr = CornerRadius::same(super::theme::r_md().saturating_add(2));
                 painter.rect_stroke(
                     r.expand(3.0),
-                    8.0,
+                    cr,
                     Stroke::new(1.5, super::theme::accent(dark)),
                     StrokeKind::Outside,
                 );
@@ -3990,11 +4206,21 @@ impl Canvas {
             && let Some(r) =
                 hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1)
         {
-            painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, super::theme::success(dark)), StrokeKind::Outside);
+            painter.rect_stroke(
+                r.expand(3.0),
+                CornerRadius::same(super::theme::r_md().saturating_add(2)),
+                Stroke::new(2.0, super::theme::success(dark)),
+                StrokeKind::Outside,
+            );
         }
         // component picked in edit-connections mode
         if let Some(r) = self.pick.and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
-            painter.rect_stroke(r.expand(4.0), 9.0, Stroke::new(2.5, super::theme::success(dark)), StrokeKind::Outside);
+            painter.rect_stroke(
+                r.expand(4.0),
+                CornerRadius::same(super::theme::r_md().saturating_add(3)),
+                Stroke::new(2.5, super::theme::success(dark)),
+                StrokeKind::Outside,
+            );
             if let Some(p) = pointer.filter(|p| !r.contains(*p)) {
                 painter
                     .line_segment([r.center(), p], Stroke::new(1.5, super::theme::success(dark).gamma_multiply(0.6)));
@@ -4036,12 +4262,18 @@ impl Canvas {
         } else {
             self.rlt_range
         };
+        let node_style = super::theme::prefs().map_node;
+        let card_r = super::theme::r_md();
+        let chip_r = super::theme::r_sm();
+        let panel_col = super::theme::panel_fill(dark);
+        let border_def = super::theme::border_default(dark);
+        let base_shadow = super::theme::shadow_ctl(dark).color;
         // (anchor pos right-bottom, badge text, badge color, dimmed, hover tooltip text)
         let mut rlt_badges: Vec<(Pos2, String, Color32, bool, String)> = Vec::new();
         for c in &project.components {
             let def = library::def(&c.kind);
-            // a subassembly block has its own colour and band text
-            let (base_dc, tag, legend_lbl) = match (&c.sub, def) {
+            // a subassembly block has its own colour and legend label
+            let (base_dc, _tag, legend_lbl) = match (&c.sub, def) {
                 (Some(_), _) => (super::theme::subassembly(dark), "SUBASSEMBLY", "Subassembly"),
                 (None, Some(d)) => comp_color_and_tag(self.color_mode, c, d, project, issues, dark),
                 (None, None) => continue,
@@ -4071,58 +4303,65 @@ impl Canvas {
             } else {
                 None
             };
-            let base_fill = if dark { Color32::from_gray(46) } else { Color32::WHITE };
+            let style_fill = match node_style {
+                super::theme::MapNodeStyle::Band | super::theme::MapNodeStyle::Outline => panel_col,
+                super::theme::MapNodeStyle::Tile => {
+                    super::viewkit::mix(panel_col, base_dc, if dark { 0.14 } else { 0.09 })
+                }
+            };
             let tinted_fill = match &rlt_hit {
-                Some((_, _, _, rcol)) => super::viewkit::mix(base_fill, *rcol, if dark { 0.22 } else { 0.16 }),
-                None => base_fill,
+                Some((_, _, _, rcol)) => super::viewkit::mix(style_fill, *rcol, if dark { 0.22 } else { 0.16 }),
+                None => style_fill,
             };
             let fill = if dimmed { dim_color(tinted_fill, bg, 0.74) } else { tinted_fill };
             let dc = if dimmed { dim_color(base_dc, bg, 0.76) } else { base_dc };
-            let raw_band_ink = super::theme::contrast_ink(base_dc);
-            let band_text_col = if dimmed { dim_color(raw_band_ink, bg, 0.72) } else { raw_band_ink };
             let label_col = if dimmed { dim_color(text_col, bg, 0.76) } else { text_col };
+            let sub_label_col = if dimmed {
+                dim_color(super::theme::ink_secondary(dark), bg, 0.76)
+            } else {
+                super::theme::ink_secondary(dark)
+            };
+            let shadow_col = Color32::from_rgba_unmultiplied(
+                base_shadow.r(),
+                base_shadow.g(),
+                base_shadow.b(),
+                if dimmed { base_shadow.a() / 3 } else { base_shadow.a() },
+            );
 
             if search_hl {
-                let acc = super::theme::accent(dark);
-                let glow = Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), if dark { 62 } else { 44 });
-                painter.rect_filled(r.expand(5.5), CornerRadius::same(12), glow);
+                painter.rect_filled(
+                    r.expand(5.0),
+                    CornerRadius::same(card_r.saturating_add(3)),
+                    super::theme::sel_bg(dark),
+                );
             }
             if c.sub.is_some() {
                 // stacked sheets behind the block
                 for k in [2.0_f32, 1.0] {
-                    painter.rect_filled(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), fill);
+                    let sr = r.translate(Vec2::new(4.0 * k, 4.0 * k));
+                    painter.rect_filled(sr, CornerRadius::same(card_r), fill);
                     painter.rect_stroke(
-                        r.translate(Vec2::new(4.0 * k, 4.0 * k)),
-                        CornerRadius::same(8),
+                        sr,
+                        CornerRadius::same(card_r),
                         Stroke::new(1.0, dc.gamma_multiply(0.6)),
                         StrokeKind::Outside,
                     );
                 }
             }
-            painter.rect_filled(
-                r.translate(Vec2::new(2.0, 3.0)),
-                CornerRadius::same(8),
-                Color32::from_black_alpha(if dimmed { 10 } else { 40 }),
-            );
-            painter.rect_filled(r, CornerRadius::same(8), fill);
-            let band_max = (r.height() * 0.45).max(6.0);
-            let band_h = (15.0 * self.zoom).max(14.0).min(band_max);
-            let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + band_h));
-            painter.rect_filled(band, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, dc);
-            if band.height() >= 11.5 && band.width() >= 20.0 {
-                let band_font = FontId::proportional((10.0 * self.zoom).clamp(10.0, 13.0));
-                painter.with_clip_rect(band.shrink2(Vec2::new(3.0, 0.0))).text(
-                    band.center(),
-                    Align2::CENTER_CENTER,
-                    tag,
-                    band_font,
-                    band_text_col,
-                );
-            }
-            let body = Rect::from_min_max(
-                Pos2::new(r.left() + 3.0, band.bottom() + 2.0),
-                Pos2::new(r.right() - 3.0, r.bottom() - 3.0),
-            );
+            painter.rect_filled(r.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(card_r), shadow_col);
+            painter.rect_filled(r, CornerRadius::same(card_r), fill);
+            let body = match node_style {
+                super::theme::MapNodeStyle::Band => {
+                    let band_h = (5.0 * self.zoom).clamp(3.5, 8.0).min(r.height() * 0.25);
+                    let band = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + band_h));
+                    painter.rect_filled(band, CornerRadius { nw: card_r, ne: card_r, sw: 0, se: 0 }, dc);
+                    Rect::from_min_max(
+                        Pos2::new(r.left() + 4.0, band.bottom() + 2.0),
+                        Pos2::new(r.right() - 4.0, r.bottom() - 4.0),
+                    )
+                }
+                super::theme::MapNodeStyle::Tile | super::theme::MapNodeStyle::Outline => r.shrink(4.0),
+            };
             match self.texture(ui.ctx(), c) {
                 Some(tex) => {
                     // fit the image into the box, keeping its own aspect ratio
@@ -4134,17 +4373,18 @@ impl Canvas {
                 }
                 None => {
                     if let Some(s) = &c.sub {
-                        // definition name and size of the block, truncated cleanly inside `body`
+                        // definition name and interface count of the block, truncated cleanly inside `body`
                         let max_bw = (body.width() - 6.0).max(16.0);
                         let mut title_job = egui::text::LayoutJob::simple_singleline(
                             s.def.clone(),
-                            FontId::proportional((12.5 * self.zoom).clamp(10.5, 20.0)),
+                            super::theme::font_semibold((12.0 * self.zoom).clamp(10.5, 18.0)),
                             dc,
                         );
                         title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
                         let tg = painter.layout_job(title_job);
+                        let iface_noun = if s.ports.len() == 1 { "interface" } else { "interfaces" };
                         let sub = format!(
-                            "{} port(s){}",
+                            "{} {iface_noun}{}",
                             s.ports.len(),
                             if c.params.is_empty() {
                                 String::new()
@@ -4152,11 +4392,10 @@ impl Canvas {
                                 format!(" · {} param(s)", c.params.len())
                             }
                         );
-                        let sub_col = label_col.gamma_multiply(0.75);
                         let mut sub_job = egui::text::LayoutJob::simple_singleline(
                             sub,
                             FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
-                            sub_col,
+                            sub_label_col,
                         );
                         sub_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
                         let sg = painter.layout_job(sub_job);
@@ -4164,36 +4403,55 @@ impl Canvas {
                         let tc = body.center() + Vec2::new(0.0, -5.0 * self.zoom);
                         bp.galley(Pos2::new(tc.x - tg.size().x * 0.5, tc.y - tg.size().y * 0.5), tg, dc);
                         let sc = body.center() + Vec2::new(0.0, 9.0 * self.zoom);
-                        bp.galley(Pos2::new(sc.x - sg.size().x * 0.5, sc.y - sg.size().y * 0.5), sg, sub_col);
+                        bp.galley(Pos2::new(sc.x - sg.size().x * 0.5, sc.y - sg.size().y * 0.5), sg, sub_label_col);
                     } else if let Some(def) = def {
-                        let fs_icon = (22.0
-                            * self.zoom
-                            * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3))
-                                .min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3))
-                                .clamp(0.6, 4.0))
-                        .max(6.0);
-                        super::icons::paint(
-                            &painter,
-                            Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)),
-                            super::icons::kind(def.kind),
-                            dc,
-                        );
+                        let base_body_h =
+                            if node_style == super::theme::MapNodeStyle::Band { BOX_H - 9.0 } else { BOX_H - 8.0 };
+                        let scale = (body.height() / base_body_h / self.zoom.max(1e-3))
+                            .min(body.width() / (BOX_W - 8.0) / self.zoom.max(1e-3))
+                            .clamp(0.6, 4.0);
+                        let icon_side = (28.0 * self.zoom * scale).max(8.0);
+                        let icon_rect = Rect::from_center_size(body.center(), Vec2::splat(icon_side));
+                        match node_style {
+                            super::theme::MapNodeStyle::Tile => {
+                                super::icons::paint_duotone(&painter, icon_rect, super::icons::kind(def.kind), dc);
+                            }
+                            super::theme::MapNodeStyle::Band | super::theme::MapNodeStyle::Outline => {
+                                super::icons::paint(&painter, icon_rect, super::icons::kind(def.kind), dc);
+                            }
+                        }
                     }
                 }
             }
             let (stroke_w, stroke_col) = if sel {
-                (2.5, super::theme::iface_active(dark))
-            } else if hover_wire_edge == Some(c.id) {
-                (2.2, super::theme::accent(dark))
-            } else if search_hl {
-                (2.4, super::theme::accent(dark))
+                (2.0, super::theme::accent(dark))
+            } else if hover_wire_edge == Some(c.id) || search_hl {
+                (2.0, super::theme::accent(dark))
             } else if let Some((_, _, _, rcol)) = &rlt_hit {
                 let rc = if dimmed { dim_color(*rcol, bg, 0.72) } else { *rcol };
-                (2.2, rc)
+                (2.0, rc)
             } else {
-                (1.0, dc.gamma_multiply(0.8))
+                match node_style {
+                    super::theme::MapNodeStyle::Band => {
+                        let bc = if dimmed { dim_color(border_def, bg, 0.72) } else { border_def };
+                        (1.0, bc)
+                    }
+                    super::theme::MapNodeStyle::Tile => {
+                        let bc = super::viewkit::mix(border_def, dc, if dark { 0.35 } else { 0.28 });
+                        (1.0, if dimmed { dim_color(bc, bg, 0.72) } else { bc })
+                    }
+                    super::theme::MapNodeStyle::Outline => (1.5, dc),
+                }
             };
-            painter.rect_stroke(r, CornerRadius::same(8), Stroke::new(stroke_w, stroke_col), StrokeKind::Outside);
+            painter.rect_stroke(r, CornerRadius::same(card_r), Stroke::new(stroke_w, stroke_col), StrokeKind::Outside);
+            if sel {
+                painter.rect_stroke(
+                    r.expand(2.5),
+                    CornerRadius::same(card_r.saturating_add(2)),
+                    Stroke::new(2.0, super::theme::sel_line(dark)),
+                    StrokeKind::Outside,
+                );
+            }
             // resize handle (selected box or hovered corner)
             let corner_hover = pointer.map(|p| r.right_bottom().distance(p) < 9.0).unwrap_or(false);
             if sel || corner_hover {
@@ -4206,7 +4464,7 @@ impl Canvas {
                 }
             }
             // defer name painting until after interface dots so bottom-side dots never cover the label
-            let name_galley = painter.layout_no_wrap(c.name.clone(), FontId::proportional(fs), label_col);
+            let name_galley = painter.layout_no_wrap(c.name.clone(), super::theme::font_medium(fs), label_col);
             let name_rect = Rect::from_min_size(
                 Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 4.0),
                 name_galley.size(),
@@ -4259,54 +4517,25 @@ impl Canvas {
                 StrokeKind::Inside,
             );
         }
-        // interface labels for side-attached lines on multi-interface boxes
-        for (at, dir, center, label, end_dim) in &end_labels {
-            // beside the line, on the side away from the box
-            let perp = Vec2::new(dir.y, -dir.x);
-            // a line leaving the bottom side runs past the name of the box: the label goes below the name
-            let along = 14.0 * self.zoom.sqrt() + if dir.y > 0.5 { fs * 1.4 } else { 0.0 };
-            let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
-            let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
-            let lcol = if *end_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.75) };
-            painter.text(
-                lp,
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
-                lcol,
-            );
-        }
-        // interfaces
+        // interfaces (interface name callouts are shown only on hover, active wire creation, or selection)
         let connected: std::collections::HashSet<&InterfaceRef> =
             project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
+        let hovered_comp: Option<u32> = pointer.and_then(|p| {
+            hit_comp(p).or_else(|| hit_edge(p)).or_else(|| hit_interface(p).map(|i| interfaces[i].0.comp))
+        });
+        let wiring_active = wiring_from.is_some() || self.pick.is_some();
+        let sel_conn_ref = match self.selected {
+            Some(Selection::Conn(ci)) => project.connections.get(ci),
+            _ => None,
+        };
+        let hover_conn_ref = hover_conn.and_then(|ci| project.connections.get(ci));
         let mut hovered_interface: Option<String> = None;
-        let block_ids: std::collections::HashSet<u32> =
-            project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
+        let mut iface_callouts: Vec<(Pos2, Vec2, String, Color32, bool)> = Vec::new();
         for (pr, p, dom, owner, dir) in &interfaces {
             let iface_dim = search_active && !matched_ids.contains(&pr.comp);
             let dom_col = super::theme::domain_color(*dom, dark);
             let col = if iface_dim { dim_color(dom_col, bg, 0.78) } else { dom_col };
             let is_con = connected.contains(pr);
-            if block_ids.contains(&pr.comp) && self.zoom > 0.55 {
-                // port name inside the block, next to the port
-                let (anchor, off) = if dir.x < -0.5 {
-                    (Align2::LEFT_CENTER, Vec2::new(interface_r + 3.0, 0.0))
-                } else if dir.x > 0.5 {
-                    (Align2::RIGHT_CENTER, Vec2::new(-interface_r - 3.0, 0.0))
-                } else if dir.y < -0.5 {
-                    (Align2::CENTER_TOP, Vec2::new(0.0, interface_r + 3.0))
-                } else {
-                    (Align2::CENTER_BOTTOM, Vec2::new(0.0, -interface_r - 3.0))
-                };
-                let pcol = if iface_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.8) };
-                painter.text(
-                    *p + off,
-                    anchor,
-                    &pr.interface,
-                    FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
-                    pcol,
-                );
-            }
             let iface_stroke = (1.5 * self.zoom).max(0.6);
             if *owner {
                 let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
@@ -4315,6 +4544,19 @@ impl Canvas {
             } else {
                 painter.circle_filled(*p, interface_r, if is_con { col } else { bg });
                 painter.circle_stroke(*p, interface_r, Stroke::new(iface_stroke, col));
+            }
+            let comp_sel = self.selected == Some(Selection::Comp(pr.comp)) || self.multi.contains(&pr.comp);
+            let show_callout = self.zoom > 0.45
+                && (hovered_comp == Some(pr.comp)
+                    || comp_sel
+                    || (wiring_active
+                        && (wiring_from == Some(pr.comp)
+                            || self.pick == Some(pr.comp)
+                            || pointer.is_some_and(|pp| pp.distance(*p) < 160.0)))
+                    || sel_conn_ref.is_some_and(|cn| &cn.a == pr || &cn.b == pr)
+                    || hover_conn_ref.is_some_and(|cn| &cn.a == pr || &cn.b == pr));
+            if show_callout {
+                iface_callouts.push((*p, *dir, pr.interface.clone(), dom_col, iface_dim));
             }
             if let Some(pp) = pointer {
                 if pp.distance(*p) < interface_hit && matches!(self.drag, Drag::None) {
@@ -4338,8 +4580,57 @@ impl Canvas {
         // component name labels painted after all lines and interface dots so they stay cleanly readable
         let label_pill_bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 228);
         for (name_rect, name_galley, label_col) in comp_labels {
-            painter.rect_filled(name_rect.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(3), label_pill_bg);
+            painter.rect_filled(name_rect.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(chip_r), label_pill_bg);
             painter.galley(name_rect.min, name_galley, label_col);
+        }
+        // On-demand interface callout pills (painted over dots and boxes for clarity)
+        if !iface_callouts.is_empty() {
+            let cfont = FontId::proportional((10.5 * self.zoom.sqrt()).clamp(10.0, 12.0));
+            let cfill = super::theme::popover_fill(dark);
+            for (p, dir, label, dom_col, iface_dim) in iface_callouts {
+                let tcol = if iface_dim { dim_color(text_col, bg, 0.72) } else { text_col };
+                let g = painter.layout_no_wrap(label, cfont.clone(), tcol);
+                let sz = g.size() + Vec2::new(8.0, 3.0);
+                let gap = interface_r + 4.0;
+                let pr = if dir.x < -0.5 {
+                    Rect::from_min_size(Pos2::new(p.x - gap - sz.x, p.y - sz.y * 0.5), sz)
+                } else if dir.x > 0.5 {
+                    Rect::from_min_size(Pos2::new(p.x + gap, p.y - sz.y * 0.5), sz)
+                } else if dir.y < -0.5 {
+                    Rect::from_min_size(Pos2::new(p.x - sz.x * 0.5, p.y - gap - sz.y), sz)
+                } else {
+                    // Bottom edge: keep callout just inside the bottom edge so it never overlaps the name label below
+                    Rect::from_min_size(Pos2::new(p.x - sz.x * 0.5, p.y - gap - sz.y + 1.0), sz)
+                };
+                let cstroke = super::viewkit::mix(border_def, dom_col, 0.45);
+                painter.rect_filled(pr, CornerRadius::same(chip_r), cfill);
+                painter.rect_stroke(pr, CornerRadius::same(chip_r), Stroke::new(1.0, cstroke), StrokeKind::Inside);
+                painter.galley(pr.min + Vec2::new(4.0, 1.5), g, tcol);
+            }
+        }
+        // Import-only wire midpoint badges ("imports values")
+        if !import_badges.is_empty() {
+            let badge_font = FontId::proportional((9.5 * self.zoom.sqrt()).clamp(8.5, 11.5));
+            let badge_bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 236);
+            for (mid, wcol, bdim, ci, tip_txt) in import_badges {
+                let active = self.selected == Some(Selection::Conn(ci)) || hover_conn == Some(ci);
+                if self.zoom < 0.45 && !active {
+                    continue;
+                }
+                let tcol = if bdim { dim_color(text_col, bg, 0.72) } else { text_col.gamma_multiply(0.85) };
+                let g = painter.layout_no_wrap("imports values".to_string(), badge_font.clone(), tcol);
+                let sz = g.size() + Vec2::new(8.0, 3.0);
+                let pr = Rect::from_center_size(mid, sz);
+                painter.rect_filled(pr, CornerRadius::same(4), badge_bg);
+                painter.rect_stroke(pr, CornerRadius::same(4), Stroke::new(1.0, wcol.gamma_multiply(0.85)), StrokeKind::Inside);
+                painter.galley(pr.min + Vec2::new(4.0, 1.5), g, tcol);
+                if let Some(pp) = pointer
+                    && matches!(self.drag, Drag::None)
+                    && pr.contains(pp)
+                {
+                    import_hover_tip = Some((pp, tip_txt));
+                }
+            }
         }
         // RLT overlay value pills painted cleanly over boxes/wires
         let mut rlt_hover_tip: Option<(Pos2, String)> = None;
@@ -4351,8 +4642,8 @@ impl Canvas {
                 let g = painter.layout_no_wrap(text, bfont.clone(), tcol);
                 let sz = g.size() + Vec2::new(10.0, 3.0);
                 let pr = Rect::from_min_size(Pos2::new(anchor.x - sz.x, anchor.y - sz.y), sz);
-                painter.rect_filled(pr, CornerRadius::same(4), col);
-                painter.rect_stroke(pr, CornerRadius::same(4), Stroke::new(1.0, bg), StrokeKind::Outside);
+                painter.rect_filled(pr, CornerRadius::same(chip_r), col);
+                painter.rect_stroke(pr, CornerRadius::same(chip_r), Stroke::new(1.0, bg), StrokeKind::Outside);
                 painter.galley(pr.min + Vec2::new(5.0, 1.5), g, tcol);
                 if let Some(pp) = pointer
                     && matches!(self.drag, Drag::None)
@@ -4380,6 +4671,11 @@ impl Canvas {
             && let Some(p) = pointer
         {
             super::viewkit::tip(&painter, rect, p, &t, dark);
+        } else if issue_tip.is_none()
+            && rlt_hover_tip.is_none()
+            && let Some((pp, tip_txt)) = import_hover_tip
+        {
+            super::viewkit::tip(&painter, rect, pp, &tip_txt, dark);
         }
         let mut placement_guides: Vec<SnapGuide> = Vec::new();
         if let Some(k) = dnd_hover
@@ -4397,8 +4693,8 @@ impl Canvas {
             };
             let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
             let dnd_stroke = super::theme::sel_box_stroke_for(dark);
-            painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
-            painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
+            painter.rect_filled(r, CornerRadius::same(card_r), super::theme::sel_box_fill_for(dark));
+            painter.rect_stroke(r, CornerRadius::same(card_r), Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
             super::icons::paint(
                 &painter,
                 Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)),
@@ -4422,8 +4718,8 @@ impl Canvas {
             };
             let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
             let dnd_stroke = super::theme::sel_box_stroke_for(dark);
-            painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
-            painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
+            painter.rect_filled(r, CornerRadius::same(card_r), super::theme::sel_box_fill_for(dark));
+            painter.rect_stroke(r, CornerRadius::same(card_r), Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
             super::icons::paint(
                 &painter,
                 Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)),
@@ -4448,7 +4744,7 @@ impl Canvas {
             };
             painter.rect_stroke(
                 Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom),
-                8.0,
+                CornerRadius::same(card_r),
                 Stroke::new(1.0, super::theme::border_strong(dark)),
                 StrokeKind::Inside,
             );
@@ -4458,7 +4754,7 @@ impl Canvas {
         let active_guides: &[SnapGuide] =
             if !self.snap_guides.is_empty() { &self.snap_guides } else { &placement_guides };
         if !active_guides.is_empty() {
-            let guide_col = if dark { Color32::from_rgb(240, 82, 165) } else { Color32::from_rgb(210, 40, 125) };
+            let guide_col = super::theme::domain_color(Domain::Duct, dark);
             let stroke = Stroke::new(1.25, guide_col);
             let ext = 10.0;
             for g in active_guides {
@@ -4497,9 +4793,13 @@ impl Canvas {
             } else {
                 (super::theme::warn_bg(dark), super::theme::warn(dark))
             };
-            painter.rect_filled(tr.translate(Vec2::new(2.0, 3.0)), 4.0, Color32::from_black_alpha(50));
-            painter.rect_filled(tr, 4.0, fill);
-            painter.rect_stroke(tr, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+            painter.rect_filled(
+                tr.translate(Vec2::new(2.0, 3.0)),
+                CornerRadius::same(chip_r),
+                super::theme::shadow_card(dark).color,
+            );
+            painter.rect_filled(tr, CornerRadius::same(chip_r), fill);
+            painter.rect_stroke(tr, CornerRadius::same(chip_r), Stroke::new(1.0, edge), StrokeKind::Inside);
             let mut y = tr.min.y + 4.0;
             for ((is_err, _), galley) in t.iter().zip(galleys) {
                 let icon = if *is_err { super::icons::ui::ERROR } else { super::icons::ui::WARNING };
@@ -4514,55 +4814,62 @@ impl Canvas {
                 y += h;
             }
         }
-        let hint = if self.edit_conn {
-            if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
-                format!("Edit connections: click the component to connect {} to (Esc: cancel)", a.name)
-            } else {
-                "Edit connections: click or drag between boxes to connect · drag or double-click a line to add a control point · drag handles to move · right-click a segment for free-angle / H·V snap · double-click handle or Del: remove · Esc: leave".into()
-            }
-        } else if let Some(k) = self.placing {
-            format!("Click on the map to place a {} (Esc to cancel)", library::def(k).map(|d| d.name).unwrap_or(k))
-        } else if let Some(k) = &self.placing_sub {
-            format!("Click on the map to place an instance of the subassembly '{k}' (Esc to cancel)")
-        } else if let Some(m) = &self.message {
-            m.clone()
-        } else if let Some(m) = &self.info {
-            m.clone()
-        } else if self.multi.len() >= 2 {
-            format!(
-                "{} components selected: drag to move them together · right-click: create a subassembly · Del: delete · click the background to deselect",
-                self.multi.len()
-            )
-        } else if project.components.is_empty() {
-            "Open Component Library (top-left) and drag a component onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
-        } else {
-            "drag: move / pan · drag a connection line up/down or left/right: adjust orthogonal route · shift+drag: box select · shift or ⌘/ctrl+click: add to selection · drag interface/border to box: connect · drag box corner: resize · right-click: menu · Del: delete · ⌘/ctrl+scroll: zoom".into()
-        };
         changed |= self.pending_window(ui.ctx(), project);
-        let warn = self.message.is_some() && self.placing.is_none();
-        let hc = if warn { super::theme::error(dark) } else { ui.visuals().weak_text_color() };
-        // on a backing pill so it stays readable when components lie underneath
-        let hg = painter.layout(hint, FontId::proportional(12.0), hc, (rect.width() - 28.0).max(100.0));
-        let hr =
-            Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
-        self.last_hint_h = hr.height() + 14.0;
-        painter.rect_filled(
-            hr,
-            CornerRadius::same(super::theme::R_SM),
-            if warn { super::theme::error_bg(dark) } else { super::theme::popover_fill(dark) },
-        );
-        painter.rect_stroke(
-            hr,
-            CornerRadius::same(super::theme::R_SM),
-            Stroke::new(1.0, if warn { hc } else { super::theme::popover_stroke(dark) }),
-            StrokeKind::Inside,
-        );
-        painter.galley(hr.min + Vec2::splat(4.0), hg, hc);
+        // Transient active-mode or feedback toast only (permanent keyboard shortcuts live in the bottom status bar)
+        let active_banner: Option<(String, bool)> = if self.edit_conn {
+            let msg = if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
+                format!("Edit connections: click a component to connect {} to (Esc to cancel)", a.name)
+            } else {
+                "Edit connections: click or drag between components · drag or double-click a wire for control points · Esc to finish"
+                    .into()
+            };
+            Some((msg, false))
+        } else if let Some(k) = self.placing {
+            Some((
+                format!("Click on the map to place {} (Esc to cancel)", library::def(k).map(|d| d.name).unwrap_or(k)),
+                false,
+            ))
+        } else if let Some(k) = &self.placing_sub {
+            Some((format!("Click on the map to place an instance of '{k}' (Esc to cancel)"), false))
+        } else if let Some(m) = &self.message {
+            Some((m.clone(), true))
+        } else if let Some(m) = &self.info {
+            Some((m.clone(), false))
+        } else {
+            None
+        };
+        let mut banner_rect: Option<Rect> = None;
+        if let Some((text, is_err)) = active_banner {
+            let hc = if is_err { super::theme::error(dark) } else { super::theme::ink_secondary(dark) };
+            let max_w = (free_rect.width() - 24.0).max(120.0);
+            let hg = painter.layout(text, FontId::proportional(11.5), hc, max_w);
+            let bsz = hg.size() + Vec2::new(14.0, 8.0);
+            let br = Rect::from_min_size(
+                Pos2::new(free_rect.center().x - bsz.x * 0.5, free_rect.bottom() - bsz.y - 10.0),
+                bsz,
+            );
+            painter.rect_filled(
+                br,
+                CornerRadius::same(chip_r),
+                if is_err { super::theme::error_bg(dark) } else { super::theme::popover_fill(dark) },
+            );
+            painter.rect_stroke(
+                br,
+                CornerRadius::same(chip_r),
+                Stroke::new(1.0, if is_err { hc } else { super::theme::popover_stroke(dark) }),
+                StrokeKind::Inside,
+            );
+            painter.galley(br.min + Vec2::new(7.0, 4.0), hg, hc);
+            self.last_hint_h = br.height() + 14.0;
+            banner_rect = Some(br);
+        } else {
+            self.last_hint_h = 0.0;
+        }
 
-        // Compact color legend pill in top-right corner of the map, offset clear of Navigator / Model Tree
-        if !legend_items.is_empty() && rect.width() > 360.0 {
+        // Compact color legend pill in top-right corner of the unobstructed map area
+        if !legend_items.is_empty() && free_rect.width() > 260.0 {
             let lfont = FontId::proportional(super::theme::FONT_MIN);
-            let ltc = ui.visuals().text_color();
+            let ltc = super::theme::ink_primary(dark);
             let swatches: Vec<(Color32, std::sync::Arc<egui::Galley>)> = legend_items
                 .iter()
                 .map(|(lbl, col)| (*col, painter.layout_no_wrap((*lbl).to_string(), lfont.clone(), ltc)))
@@ -4571,15 +4878,14 @@ impl Canvas {
             for (_, g) in &swatches {
                 total_w += 10.0 + 4.0 + g.size().x + 10.0;
             }
-            let nav_blocked = if self.nav_open || self.tree_open { 268.0 } else { 156.0 };
-            if total_w < rect.width() - nav_blocked - 16.0 {
+            if total_w < free_rect.width() - 16.0 {
                 let lh = 24.0;
-                let left = (rect.right() - total_w - 8.0).max(rect.left() + nav_blocked + 8.0);
-                let lr = Rect::from_min_size(Pos2::new(left, rect.top() + 8.0), Vec2::new(total_w, lh));
-                painter.rect_filled(lr, CornerRadius::same(super::theme::R_MD), super::theme::scrim_fill(dark));
+                let left = (free_rect.right() - total_w - 8.0).max(free_rect.left() + 8.0);
+                let lr = Rect::from_min_size(Pos2::new(left, free_rect.top() + 8.0), Vec2::new(total_w, lh));
+                painter.rect_filled(lr, CornerRadius::same(card_r), super::theme::scrim_fill(dark));
                 painter.rect_stroke(
                     lr,
-                    CornerRadius::same(super::theme::R_MD),
+                    CornerRadius::same(card_r),
                     Stroke::new(1.0, super::theme::popover_stroke(dark)),
                     StrokeKind::Inside,
                 );
@@ -4594,12 +4900,12 @@ impl Canvas {
                 }
             }
         }
-        // Floating RLT colorbar legend in bottom-right corner of the canvas
-        if rlt_active && rect.width() > 260.0 && rect.height() > 120.0 {
+        // Floating RLT colorbar legend in bottom-right corner of the unobstructed map area
+        if rlt_active && free_rect.width() > 240.0 && free_rect.height() > 120.0 {
             let lbg = super::theme::scrim_fill(dark);
             let lstroke = super::theme::popover_stroke(dark);
-            let ltc = ui.visuals().text_color();
-            let lweak = ui.visuals().weak_text_color();
+            let ltc = super::theme::ink_primary(dark);
+            let lweak = super::theme::ink_muted(dark);
             let q_lbl = RLT_QUANTITY_PRESETS
                 .iter()
                 .find(|(k, _)| *k == self.rlt_quantity.as_str())
@@ -4614,25 +4920,21 @@ impl Canvas {
                 && rlt_matched_count > 0
             {
                 let unit_str = if rlt_vis_unit_mixed { "" } else { rlt_vis_unit.as_deref().unwrap_or("") };
-                let bar_w = 200.0_f32.min((rect.width() - 40.0).max(120.0));
+                let bar_w = 200.0_f32.min((free_rect.width() - 40.0).max(120.0));
                 let card_w = (bar_w + 20.0).max(220.0);
                 let card_h = 60.0;
-                let mut y_bot = rect.bottom() - 10.0;
-                // lift above bottom-left hint pill if narrow canvas causes horizontal overlap
-                if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
-                    y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
+                let mut y_bot = free_rect.bottom() - 10.0;
+                if let Some(br) = banner_rect
+                    && free_rect.right() - card_w - 10.0 < br.right() + 8.0
+                {
+                    y_bot = (br.top() - 8.0).max(free_rect.top() + card_h + 36.0);
                 }
                 let cr = Rect::from_min_size(
-                    Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h),
+                    Pos2::new(free_rect.right() - card_w - 10.0, y_bot - card_h),
                     Vec2::new(card_w, card_h),
                 );
-                painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
-                painter.rect_stroke(
-                    cr,
-                    CornerRadius::same(super::theme::R_MD),
-                    Stroke::new(1.0, lstroke),
-                    StrokeKind::Inside,
-                );
+                painter.rect_filled(cr, CornerRadius::same(card_r), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(card_r), Stroke::new(1.0, lstroke), StrokeKind::Inside);
                 let tick_font = FontId::proportional(super::theme::FONT_MIN);
                 let count_txt = format!("{rlt_matched_count}/{}", project.components.len());
                 let count_g = painter.layout_no_wrap(count_txt, tick_font.clone(), lweak);
@@ -4679,21 +4981,18 @@ impl Canvas {
                 let mg = painter.layout_no_wrap(msg, FontId::proportional(super::theme::FONT_MIN), lweak);
                 let card_w = mg.size().x + 18.0;
                 let card_h = mg.size().y + 12.0;
-                let mut y_bot = rect.bottom() - 10.0;
-                if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
-                    y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
+                let mut y_bot = free_rect.bottom() - 10.0;
+                if let Some(br) = banner_rect
+                    && free_rect.right() - card_w - 10.0 < br.right() + 8.0
+                {
+                    y_bot = (br.top() - 8.0).max(free_rect.top() + card_h + 36.0);
                 }
                 let cr = Rect::from_min_size(
-                    Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h),
+                    Pos2::new(free_rect.right() - card_w - 10.0, y_bot - card_h),
                     Vec2::new(card_w, card_h),
                 );
-                painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
-                painter.rect_stroke(
-                    cr,
-                    CornerRadius::same(super::theme::R_MD),
-                    Stroke::new(1.0, lstroke),
-                    StrokeKind::Inside,
-                );
+                painter.rect_filled(cr, CornerRadius::same(card_r), lbg);
+                painter.rect_stroke(cr, CornerRadius::same(card_r), Stroke::new(1.0, lstroke), StrokeKind::Inside);
                 painter.galley(cr.min + Vec2::new(9.0, 6.0), mg, lweak);
             }
         }
@@ -5059,7 +5358,36 @@ fn unique_copy_name(project: &Project, src_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_band_selection;
+    use super::{BOTTOM_WIRE_CLEARANCE, merge_band_selection, ortho_route};
+    use eframe::egui::{Pos2, Rect, Vec2};
+    use omp::library::Side;
+
+    #[test]
+    fn bottom_exit_wires_keep_label_clearance_drop() {
+        let ra = Rect::from_center_size(Pos2::new(100.0, 100.0), Vec2::new(76.0, 60.0));
+        let rb = Rect::from_center_size(Pos2::new(260.0, 145.0), Vec2::new(76.0, 60.0));
+        let pa = Pos2::new(ra.center().x, ra.bottom());
+        let pb = Pos2::new(rb.left(), rb.center().y);
+        let pts = ortho_route(pa, Side::Bottom, pb, Side::Left, ra, rb);
+        assert!(!pts.is_empty());
+        // First horizontal bend out of ra's bottom must be at least 34 px below ra.bottom()
+        assert!(
+            pts[0][1] >= pa.y + BOTTOM_WIRE_CLEARANCE - 1e-3,
+            "expected >= {}, got {}",
+            pa.y + BOTTOM_WIRE_CLEARANCE,
+            pts[0][1]
+        );
+
+        let pts_same = ortho_route(
+            Pos2::new(ra.center().x, ra.bottom()),
+            Side::Bottom,
+            Pos2::new(rb.center().x, rb.bottom()),
+            Side::Bottom,
+            ra,
+            rb,
+        );
+        assert!(pts_same[0][1] >= ra.bottom().max(rb.bottom()) + BOTTOM_WIRE_CLEARANCE - 1e-3);
+    }
 
     #[test]
     fn without_the_modifier_the_rectangle_replaces_the_selection() {

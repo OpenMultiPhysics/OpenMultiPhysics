@@ -5,6 +5,7 @@ use super::canvas::{Canvas, Selection};
 use super::geom_editor::GeomEditorState;
 use super::realtime_view::RealtimeView;
 use super::results::{self, ResultsView};
+use super::ribbon::{GeomSubView, ModelSubView, OptSubView, StudySubView, Workspace};
 use super::view3d::{self, View3D};
 use super::{BottomTab, View};
 use eframe::egui;
@@ -16,14 +17,161 @@ use omp::opt::{McMsg, OptMsg};
 use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlobSlot {
+    GeomImport { geom_idx: usize, feat_idx: usize },
+    GeomScript { geom_idx: usize },
+    AssemblySolidCraft { asm_idx: usize },
+}
+
+/// Content-addressed weak intern pool for large embedded geometry / CAD text payloads.
+///
+/// Up to 300 undo/redo snapshots share unchanged `ImportSource::embedded_b64`,
+/// `ExternalScriptSource::cached_bytes_b64`, and `AssemblyAsset::solidcraft_json` strings via
+/// `Arc<str>` with zero copies; entries are automatically reclaimed once evicted from history.
+#[derive(Default)]
+struct BlobPool {
+    buckets: HashMap<(usize, u64), Vec<Weak<str>>>,
+}
+
+impl BlobPool {
+    fn hash_str(s: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    fn intern(&mut self, s: String) -> Arc<str> {
+        let key = (s.len(), Self::hash_str(&s));
+        let bucket = self.buckets.entry(key).or_default();
+        let mut hit: Option<Arc<str>> = None;
+        bucket.retain(|w| {
+            if let Some(a) = w.upgrade() {
+                if hit.is_none() && a.as_ref() == s.as_str() {
+                    hit = Some(a);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if let Some(existing) = hit {
+            return existing;
+        }
+        let arc: Arc<str> = Arc::from(s);
+        bucket.push(Arc::downgrade(&arc));
+        // Periodically prune empty buckets so the map never grows without bound.
+        if self.buckets.len() > 256 {
+            self.buckets.retain(|_, v| {
+                v.retain(|w| w.strong_count() > 0);
+                !v.is_empty()
+            });
+        }
+        arc
+    }
+}
+
+/// One undo/redo snapshot whose large embedded geometry / CAD strings are deduplicated via
+/// shared `Arc<str>` references instead of cloned into every history entry.
+#[derive(Clone, Debug)]
+pub struct UndoSnapshot {
+    project: Project,
+    blobs: Vec<(BlobSlot, Arc<str>)>,
+}
+
+impl std::ops::Deref for UndoSnapshot {
+    type Target = Project;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.project
+    }
+}
+
+impl UndoSnapshot {
+    fn pack(mut project: Project, pool: &mut BlobPool) -> Self {
+        let mut blobs = Vec::new();
+        for (geom_idx, g) in project.geometries.iter_mut().enumerate() {
+            for (feat_idx, f) in g.features.iter_mut().enumerate() {
+                let src_opt = match &mut f.shape {
+                    omp::geom::GeomOp::PointsCsv { src }
+                    | omp::geom::GeomOp::ShellMeshImport { src }
+                    | omp::geom::GeomOp::SurfaceImport { src }
+                    | omp::geom::GeomOp::VolumeImport { src } => Some(src),
+                    _ => None,
+                };
+                if let Some(src) = src_opt
+                    && let Some(s) = src.embedded_b64.as_mut()
+                    && !s.is_empty()
+                {
+                    let taken = std::mem::take(s);
+                    blobs.push((BlobSlot::GeomImport { geom_idx, feat_idx }, pool.intern(taken)));
+                }
+            }
+            if let Some(ext) = g.external_script.as_mut()
+                && let Some(s) = ext.cached_bytes_b64.as_mut()
+                && !s.is_empty()
+            {
+                let taken = std::mem::take(s);
+                blobs.push((BlobSlot::GeomScript { geom_idx }, pool.intern(taken)));
+            }
+        }
+        for (asm_idx, a) in project.assemblies.iter_mut().enumerate() {
+            if let Some(s) = a.solidcraft_json.as_mut()
+                && !s.is_empty()
+            {
+                let taken = std::mem::take(s);
+                blobs.push((BlobSlot::AssemblySolidCraft { asm_idx }, pool.intern(taken)));
+            }
+        }
+        Self { project, blobs }
+    }
+
+    fn unpack(mut self) -> Project {
+        for (slot, arc) in self.blobs {
+            match slot {
+                BlobSlot::GeomImport { geom_idx, feat_idx } => {
+                    if let Some(g) = self.project.geometries.get_mut(geom_idx)
+                        && let Some(f) = g.features.get_mut(feat_idx)
+                    {
+                        let src_opt = match &mut f.shape {
+                            omp::geom::GeomOp::PointsCsv { src }
+                            | omp::geom::GeomOp::ShellMeshImport { src }
+                            | omp::geom::GeomOp::SurfaceImport { src }
+                            | omp::geom::GeomOp::VolumeImport { src } => Some(src),
+                            _ => None,
+                        };
+                        if let Some(src) = src_opt {
+                            src.embedded_b64 = Some(arc.as_ref().to_owned());
+                        }
+                    }
+                }
+                BlobSlot::GeomScript { geom_idx } => {
+                    if let Some(g) = self.project.geometries.get_mut(geom_idx)
+                        && let Some(ext) = g.external_script.as_mut()
+                    {
+                        ext.cached_bytes_b64 = Some(arc.as_ref().to_owned());
+                    }
+                }
+                BlobSlot::AssemblySolidCraft { asm_idx } => {
+                    if let Some(a) = self.project.assemblies.get_mut(asm_idx) {
+                        a.solidcraft_json = Some(arc.as_ref().to_owned());
+                    }
+                }
+            }
+        }
+        self.project
+    }
+}
 
 /// Execution category for per-case fingerprinting, result preservation, and overwrite warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,13 +301,30 @@ pub struct Doc {
     pub saved: Project,
     /// `project != saved`, refreshed once per frame while the tab is active (cheap for the tab bar)
     pub dirty_flag: bool,
-    /// undo / redo history of committed model states
-    pub undo: Vec<Project>,
-    pub redo: Vec<Project>,
+    /// Cached `can_undo()` flag refreshed alongside `dirty_flag` so toolbars read a bool in O(1).
+    pub can_undo_flag: bool,
+    /// Monotonically incremented whenever `saved` changes.
+    saved_rev: u64,
+    /// Last `(geom_rev, saved_rev)` at which `dirty_flag` was computed cleanly.
+    dirty_cache: Option<(u64, u64)>,
+    /// `geom_rev` at which `project == base` was last verified (O(1) fast path for idle repaints).
+    base_clean_rev: Option<u64>,
+    /// Content-addressed weak pool deduplicating embedded geometry/CAD payloads across undo/redo.
+    blob_pool: BlobPool,
+    /// undo / redo history of committed model states (with `Arc<str>`-deduplicated embedded payloads)
+    pub undo: Vec<UndoSnapshot>,
+    pub redo: Vec<UndoSnapshot>,
     /// last committed state; edits in progress (drags, typing) are committed when they end
     pub base: Project,
     pub edit_at: Instant,
     pub view: View,
+    pub workspace: Workspace,
+    pub geom_sub: GeomSubView,
+    pub model_sub: ModelSubView,
+    /// Horizontal split ratio (`0.18..=0.82`) between Map and 3D preview in `ModelSubView::Split`.
+    pub model_split: f32,
+    pub study_sub: StudySubView,
+    pub opt_sub: OptSubView,
     pub canvas: Canvas,
     pub results: Arc<Vec<CaseResult>>,
     pub results_name: String,
@@ -245,6 +410,11 @@ impl Doc {
             saved: project.clone(),
             base: project.clone(),
             dirty_flag: false,
+            can_undo_flag: false,
+            saved_rev: 1,
+            dirty_cache: Some((1, 1)),
+            base_clean_rev: Some(1),
+            blob_pool: BlobPool::default(),
             undo: vec![],
             redo: vec![],
             edit_at: Instant::now(),
@@ -254,6 +424,12 @@ impl Doc {
             project,
             path,
             view: View::Map,
+            workspace: Workspace::Model,
+            geom_sub: GeomSubView::Cad,
+            model_sub: ModelSubView::Map,
+            model_split: 0.5,
+            study_sub: StudySubView::Run,
+            opt_sub: OptSubView::Problem,
             canvas: Canvas::default(),
             results: Arc::new(vec![]),
             results_project: None,
@@ -324,6 +500,90 @@ impl Doc {
 
     pub fn running(&self) -> bool {
         self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some()
+    }
+
+    /// Requests cooperative cancellation of any active simulation, optimization, or Monte Carlo run.
+    pub fn stop_run(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.opt_cancel.store(true, Ordering::Relaxed);
+        self.mc_cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Switches the active workflow workspace and keeps legacy `self.view` synchronized.
+    pub fn set_workspace(&mut self, ws: Workspace) {
+        self.workspace = ws;
+        self.view = match ws {
+            Workspace::Geometry | Workspace::Model => View::Map,
+            Workspace::Study => match self.study_sub {
+                StudySubView::Cases => View::Cases,
+                StudySubView::Run | StudySubView::Outputs => View::RunSetup,
+            },
+            Workspace::Optimize => View::Results,
+            Workspace::Results => View::Results,
+            Workspace::Live => View::Realtime,
+        };
+    }
+
+    /// Switches workspace when internal solver callbacks update legacy `self.view`.
+    pub fn sync_workspace_from_view(&mut self) {
+        match self.view {
+            View::Map => {
+                if !matches!(self.workspace, Workspace::Geometry | Workspace::Model) {
+                    self.workspace = Workspace::Model;
+                }
+            }
+            View::Cases => {
+                self.workspace = Workspace::Study;
+                self.study_sub = StudySubView::Cases;
+            }
+            View::RunSetup => {
+                self.workspace = Workspace::Study;
+                if self.study_sub == StudySubView::Cases {
+                    self.study_sub = StudySubView::Run;
+                }
+            }
+            View::Results => {
+                if !matches!(self.workspace, Workspace::Results | Workspace::Optimize) {
+                    self.workspace = Workspace::Results;
+                }
+            }
+            View::Realtime => {
+                self.workspace = Workspace::Live;
+            }
+        }
+    }
+
+    /// True when the active workspace/sub-view is a full-bleed canvas (map or 3D viewport) over
+    /// which the project tree and inspector float with a 10 px margin; false for document/chart pages.
+    pub fn is_canvas_view(&self) -> bool {
+        match self.workspace {
+            Workspace::Geometry | Workspace::Model | Workspace::Live => true,
+            Workspace::Study => false,
+            Workspace::Optimize => matches!(self.opt_sub, OptSubView::Topology),
+            Workspace::Results => matches!(
+                self.rview.tab,
+                super::results::RTab::Animation | super::results::RTab::Cfd | super::results::RTab::Nozzle
+            ),
+        }
+    }
+
+    /// Mean progress fraction `[0, 1]` of the active simulation, optimization, or Monte Carlo job.
+    pub fn run_progress_fraction(&self) -> Option<f32> {
+        if !self.progress.is_empty() {
+            let sum: f32 = self.progress.iter().map(|(_, f)| *f).sum();
+            return Some((sum / self.progress.len() as f32).clamp(0.0, 1.0));
+        }
+        if let Some((done, total, _)) = &self.opt_progress
+            && *total > 0
+        {
+            return Some((*done as f32 / *total as f32).clamp(0.0, 1.0));
+        }
+        if let Some((done, total, _)) = &self.mc_progress
+            && *total > 0
+        {
+            return Some((*done as f32 / *total as f32).clamp(0.0, 1.0));
+        }
+        None
     }
 
     pub fn saving(&self) -> bool {
@@ -596,18 +856,54 @@ impl Doc {
     /// Call after every edit of the project.
     pub fn touch(&mut self) {
         self.geom_rev = self.geom_rev.wrapping_add(1);
+        self.dirty_cache = None;
+        self.base_clean_rev = None;
         self.changed_at = Some(Instant::now());
         self.edit_at = Instant::now();
         self.issues = omp::subassembly::validate(&self.project);
     }
 
+    /// Refreshes `dirty_flag` and `can_undo_flag` with an O(1) revision fast path on idle repaints
+    /// so multi-MB embedded geometry strings are never compared byte-by-byte at 60 Hz.
+    pub fn refresh_flags(&mut self, may_have_edited: bool) {
+        if may_have_edited || self.dirty_cache != Some((self.geom_rev, self.saved_rev)) {
+            self.dirty_flag = self.dirty();
+            self.dirty_cache = Some((self.geom_rev, self.saved_rev));
+        }
+        if !self.undo.is_empty() {
+            self.can_undo_flag = true;
+        } else if !may_have_edited && self.base_clean_rev == Some(self.geom_rev) {
+            self.can_undo_flag = false;
+        } else {
+            let differed = self.project != self.base;
+            self.can_undo_flag = differed;
+            self.base_clean_rev = (!differed).then_some(self.geom_rev);
+        }
+    }
+
     /// Records finished edits in the undo history. An edit is finished when no mouse button
     /// is held and no text field is being typed in (or typing paused for a second).
     pub fn track_history(&mut self, ctx: &egui::Context) {
-        if self.project == self.base || self.geom_editor.interacting {
+        if self.geom_editor.interacting {
             return;
         }
-        let down = ctx.input(|i| i.pointer.any_down());
+        let (down, may_have_edited) = ctx.input(|i| {
+            let d = i.pointer.any_down();
+            let edited = d
+                || i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.events
+                    .iter()
+                    .any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. }));
+            (d, edited)
+        });
+        if !may_have_edited && self.base_clean_rev == Some(self.geom_rev) {
+            return;
+        }
+        if self.project == self.base {
+            self.base_clean_rev = Some(self.geom_rev);
+            return;
+        }
         let typing = ctx.egui_wants_keyboard_input() && self.edit_at.elapsed() < Duration::from_millis(900);
         if down || typing {
             return;
@@ -617,17 +913,21 @@ impl Doc {
 
     pub fn commit(&mut self) {
         if self.project == self.base {
+            self.base_clean_rev = Some(self.geom_rev);
             return;
         }
         let prev = std::mem::replace(&mut self.base, self.project.clone());
         self.recorder.record_diff(&prev, &self.project);
-        self.undo.push(prev);
+        let snap = UndoSnapshot::pack(prev, &mut self.blob_pool);
+        self.undo.push(snap);
         if self.undo.len() > 300 {
             self.undo.remove(0);
         }
         self.redo.clear();
         // edits that bypassed touch() (context menus) still refresh checks and preview
         self.touch();
+        self.base_clean_rev = Some(self.geom_rev);
+        self.can_undo_flag = !self.undo.is_empty();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -636,18 +936,22 @@ impl Doc {
 
     pub fn undo(&mut self) {
         self.commit();
-        if let Some(p) = self.undo.pop() {
+        if let Some(snap) = self.undo.pop() {
+            let p = snap.unpack();
             let depth = self.project.nav.len();
-            self.redo.push(std::mem::replace(&mut self.project, p));
+            let old = std::mem::replace(&mut self.project, p);
+            self.redo.push(UndoSnapshot::pack(old, &mut self.blob_pool));
             self.after_history(depth);
         }
     }
 
     pub fn redo(&mut self) {
         self.commit();
-        if let Some(p) = self.redo.pop() {
+        if let Some(snap) = self.redo.pop() {
+            let p = snap.unpack();
             let depth = self.project.nav.len();
-            self.undo.push(std::mem::replace(&mut self.project, p));
+            let old = std::mem::replace(&mut self.project, p);
+            self.undo.push(UndoSnapshot::pack(old, &mut self.blob_pool));
             self.after_history(depth);
         }
     }
@@ -699,6 +1003,8 @@ impl Doc {
     fn after_history(&mut self, depth_before: usize) {
         self.base = self.project.clone();
         self.touch();
+        self.base_clean_rev = Some(self.geom_rev);
+        self.can_undo_flag = !self.undo.is_empty();
         if self.project.nav.len() != depth_before {
             self.level_changed();
         }
@@ -849,6 +1155,9 @@ impl Doc {
         }
         if saved_now {
             self.saved = self.project.clone();
+            self.saved_rev = self.saved_rev.wrapping_add(1);
+            self.dirty_flag = false;
+            self.dirty_cache = Some((self.geom_rev, self.saved_rev));
         }
         // keep the selection valid after removals
         if let Some(Selection::Comp(id)) = &self.canvas.selected
@@ -925,19 +1234,35 @@ impl Doc {
         let belong = self.results_belong_to_doc();
         let mut retained_fps: BTreeMap<usize, u64> = BTreeMap::new();
         if belong {
-            let res = Arc::make_mut(&mut self.results);
-            res.retain(|r| {
-                if cases.contains(&r.case) || r.case >= max_case || r.error.is_some() {
-                    return false;
+            if let Some(res) = Arc::get_mut(&mut self.results) {
+                res.retain(|r| {
+                    if cases.contains(&r.case) || r.case >= max_case || r.error.is_some() {
+                        return false;
+                    }
+                    let cur_fp = case_run_fingerprint(proj_ref, r.case, RunKind::Regular);
+                    if self.case_fingerprints.get(&r.case) == Some(&cur_fp) {
+                        retained_fps.insert(r.case, cur_fp);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            } else {
+                // Another worker (e.g. background save or render export) holds the previous Arc:
+                // clone ONLY cases that actually survive retention instead of duplicating dropped ones.
+                let mut kept = Vec::new();
+                for r in self.results.iter() {
+                    if cases.contains(&r.case) || r.case >= max_case || r.error.is_some() {
+                        continue;
+                    }
+                    let cur_fp = case_run_fingerprint(proj_ref, r.case, RunKind::Regular);
+                    if self.case_fingerprints.get(&r.case) == Some(&cur_fp) {
+                        retained_fps.insert(r.case, cur_fp);
+                        kept.push(r.clone());
+                    }
                 }
-                let cur_fp = case_run_fingerprint(proj_ref, r.case, RunKind::Regular);
-                if self.case_fingerprints.get(&r.case) == Some(&cur_fp) {
-                    retained_fps.insert(r.case, cur_fp);
-                    true
-                } else {
-                    false
-                }
-            });
+                self.results = Arc::new(kept);
+            }
         } else {
             self.results = Arc::new(vec![]);
         }
@@ -1698,7 +2023,9 @@ impl Doc {
                     ));
                     self.path = Some(job.path.clone());
                     self.saved = job.saved_project;
+                    self.saved_rev = self.saved_rev.wrapping_add(1);
                     self.dirty_flag = self.dirty();
+                    self.dirty_cache = Some((self.geom_rev, self.saved_rev));
                     self.just_saved = Some(job.path);
                 }
                 Ok(Err(e)) => {
@@ -1798,7 +2125,9 @@ impl Doc {
             self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
         if finished {
             self.rx = None;
-            Arc::make_mut(&mut self.results).sort_by_key(|r| r.case);
+            if !self.results.windows(2).all(|w| w[0].case <= w[1].case) {
+                Arc::make_mut(&mut self.results).sort_by_key(|r| r.case);
+            }
             self.rview.reset(&self.results);
             // a stopped or failed run is not "calculated": running again does not ask
             let complete = !self.cancel.load(Ordering::Relaxed) && self.results.iter().any(|r| r.error.is_none());
@@ -1824,7 +2153,7 @@ impl Doc {
                     _ => {}
                 }
             }
-            if self.results.iter().any(|r| r.error.is_none() || !r.time.is_empty()) {
+            if self.results.iter().any(|r| r.error.is_none() || r.sample_count() > 0) {
                 self.view = View::Results;
             }
         }
@@ -1958,7 +2287,9 @@ impl Doc {
                     self.messages.push((false, format!("saved {}", path.display())));
                     self.path = Some(path.clone());
                     self.saved = self.project.clone();
+                    self.saved_rev = self.saved_rev.wrapping_add(1);
                     self.dirty_flag = false;
+                    self.dirty_cache = Some((self.geom_rev, self.saved_rev));
                     SaveOutcome::Saved(path)
                 }
                 Err(e) => {
@@ -2860,5 +3191,57 @@ mod edit_state_tests {
         }
         assert_eq!(doc.undo.len(), 3);
         assert!(doc.undo.windows(2).all(|w| w[0].components.len() + 1 == w[1].components.len()));
+    }
+
+    #[test]
+    fn undo_history_deduplicates_embedded_geometry_text_with_arc_str() {
+        let mut p = Project::default();
+        let big_payload = "A".repeat(64 * 1024);
+        let mut g = omp::geom::GeometryAsset::default();
+        g.id = 1;
+        g.name = "ImportedPart".into();
+        g.features.push(omp::geom::GeomFeature {
+            id: 1,
+            name: "step".into(),
+            enabled: true,
+            op: omp::geom::BoolOpOrMod::default(),
+            region: None,
+            shape: omp::geom::GeomOp::SurfaceImport {
+                src: omp::geom::ImportSource {
+                    path: "part.step".into(),
+                    embedded_b64: Some(big_payload.clone()),
+                    ..Default::default()
+                },
+            },
+        });
+        p.geometries.push(g);
+        let mut asm = omp_cad::AssemblyAsset::new("CadAsm");
+        asm.solidcraft_json = Some(big_payload.clone());
+        p.assemblies.push(asm);
+
+        let mut doc = Doc::new(p, None);
+        for k in 0..10 {
+            doc.project.add("fe_line", [k as f32 * 50.0, 0.0]);
+            doc.commit();
+        }
+        assert_eq!(doc.undo.len(), 10);
+        // All 10 snapshots must share the exact same Arc<str> allocation for both embedded blobs.
+        let first_geom_arc = &doc.undo[0].blobs[0].1;
+        let first_cad_arc = &doc.undo[0].blobs[1].1;
+        for snap in &doc.undo {
+            assert_eq!(snap.blobs.len(), 2);
+            assert!(Arc::ptr_eq(&snap.blobs[0].1, first_geom_arc));
+            assert!(Arc::ptr_eq(&snap.blobs[1].1, first_cad_arc));
+        }
+        // Undoing and redoing must restore the exact embedded text intact.
+        for _ in 0..10 {
+            doc.undo();
+        }
+        let restored = match &doc.project.geometries[0].features[0].shape {
+            omp::geom::GeomOp::SurfaceImport { src } => src.embedded_b64.as_deref(),
+            _ => None,
+        };
+        assert_eq!(restored, Some(big_payload.as_str()));
+        assert_eq!(doc.project.assemblies[0].solidcraft_json.as_deref(), Some(big_payload.as_str()));
     }
 }

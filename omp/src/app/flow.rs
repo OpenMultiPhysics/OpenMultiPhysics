@@ -17,15 +17,15 @@
 
 use super::icons::{self, ui as ui_icons, views};
 use super::theme;
-use super::viewkit::{self, ColorScaleCfg, Hover, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
+use super::viewkit::{self, ColorScaleCfg, Hover, KpiItem, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
 use egui_plot::LineStyle;
 use omp::gas::viz::{CELL_STRIDE, FlowFrame, FlowLayout, OutlineGeo, PipeGeo};
 use omp::library::Domain;
 use omp::run::CaseResult;
-use wbm::render::Colormap;
+use omp::colormap::{self, Colormap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum FField {
@@ -65,9 +65,8 @@ impl FField {
     }
     fn default_cmap(self) -> Colormap {
         match self {
-            FField::Acoustic | FField::Velocity => Colormap::Diverging,
-            FField::Species(_) => Colormap::Viridis,
-            _ => Colormap::Turbo,
+            FField::Acoustic | FField::Velocity => Colormap::Coolwarm,
+            _ => Colormap::Viridis,
         }
     }
 }
@@ -94,7 +93,7 @@ struct Cache {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FPanel {
-    Quantities,
+    Wave,
     Profile,
 }
 
@@ -139,7 +138,7 @@ impl Default for FlowView {
     fn default() -> Self {
         FlowView {
             qs: QSel::default(),
-            fpanel: FPanel::Quantities,
+            fpanel: FPanel::Wave,
             field: FField::Pressure,
             cmap: None,
             global_range: true,
@@ -456,8 +455,9 @@ impl FlowView {
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         let Some(l) = &r.flow else { return };
         let u_len = UnitSel::get(ui.ctx(), "m");
+        let dark = ui.visuals().dark_mode;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Color by").strong());
+            ui.label(theme::semibold("Color by").size(12.0).color(theme::ink_primary(dark)));
             icons::tool_button(
                 ui,
                 ui_icons::HELP,
@@ -483,72 +483,14 @@ impl FlowView {
                 self.xt = None;
             }
         }
-        ui.separator();
-        ui.label(RichText::new("Display").strong());
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Colormap");
-            let cur = self.cmap.map(|c| c.name()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt("flow_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                if ui.selectable_label(self.cmap.is_none(), "Default").clicked() {
-                    self.cmap = None;
-                    self.scale.auto_cmap = true;
-                    self.xt = None;
-                }
-                for c in Colormap::ALL {
-                    if ui.selectable_label(self.cmap == Some(c), c.name()).clicked() {
-                        self.cmap = Some(c);
-                        self.scale.auto_cmap = false;
-                        self.scale.cmap = c;
-                        self.xt = None;
-                    }
-                }
-            });
-        });
-        if ui
-            .checkbox(&mut self.global_range, "range over the whole run")
-            .on_hover_text("Stable colors over the animation; off: the range of the shown frame")
-            .changed()
-        {
-            self.scale.global_range = self.global_range;
-            self.scale.manual = false;
-        }
-        if !l.cyls.is_empty() || !l.rotors.is_empty() {
-            ui.checkbox(&mut self.cyl_own, "cylinders on their own color range").on_hover_text("Cylinder/rotor gas is colored on its own scale (legend at the bottom right): combustion pressures and temperatures would otherwise saturate the pipe range; off: the same scale as the pipes");
-        }
-        if l.pipes.iter().any(|p| p.outline.is_some()) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Shaped components");
-                ui.selectable_value(&mut self.to_scale, true, "to scale").on_hover_text("Components with a known geometry (a nozzle wall contour, a duct with a varying area) are drawn to scale inside their box: true contour, equal scaling in x and r, colored per cell");
-                ui.selectable_value(&mut self.to_scale, false, "schematic").on_hover_text("Every pipe as a tube along its wiring on the map (diameters in proportion, lengths not)");
-            });
-            let shaped = self.pipe.filter(|i| l.pipes.get(*i).is_some_and(|g| g.outline.is_some()));
-            if shaped.is_some()
-                && ui
-                    .button("Detail view of the selected component")
-                    .on_hover_text("The selected component alone at full size (also: double-click it on the map)")
-                    .clicked()
-            {
-                self.detail = true;
-                self.to_scale = true;
-            }
-        }
-        ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×"))
-            .on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
-        ui.checkbox(&mut self.markers, "flow markers")
-            .on_hover_text("Chevrons moving with the local gas velocity (direction and speed of the flow)");
-        ui.checkbox(&mut self.labels, "labels");
-        ui.checkbox(&mut self.wires, "control wires").on_hover_text("ECU wires to throttles, injectors and spark plugs, and its sensor taps (always shown; otherwise only while hovering the ECU)");
-        ui.checkbox(&mut self.values, "values")
-            .on_hover_text("State values next to volumes, cylinders and flow elements");
-        ui.checkbox(&mut self.panel, "result panel (checked quantities, profile, x–t)");
-        ui.separator();
-        ui.label(RichText::new("Components").strong());
+        let n_comps = l.pipes.len() + l.vols.len() + l.flows.len() + l.ecus.len() + l.mics.len();
+        self.qs.header(ui, "Components", n_comps);
         let (np, nv, nf) = (l.pipes.len(), l.vols.len(), l.flows.len());
         if let Some(ci) = self.sel_index(l) {
             self.qs.ensure_defaults(ci, &qtys(r, l, ci));
         }
         self.qs.track(self.sel_index(l));
-        self.qs.begin_tree(r.flow_frames.len().max(r.time.len()));
+        self.qs.begin_tree(r.flow_frames.len().max(r.sample_count()));
         let sel = self.sel_index(l);
         for (i, p) in l.pipes.iter().enumerate() {
             let txt = format!("{} — {} {}, {} cells", p.comp, fmt2(u_len.v(p.len)), u_len.shown, p.n);
@@ -668,8 +610,8 @@ impl FlowView {
 
         self.scale.global_range = self.global_range;
         self.scale.auto_cmap = self.cmap.is_none();
-        if let Some(c) = self.cmap {
-            self.scale.cmap = c;
+        if let Some(w) = self.cmap.and_then(|c| c.as_wbm()) {
+            self.scale.cmap = w;
         }
         let (auto_lo, auto_hi) = self.range(l, &r.flow_frames, k);
         let (disp_auto_lo, disp_auto_hi) = {
@@ -694,11 +636,11 @@ impl FlowView {
         } else {
             (lo_d, hi_d)
         };
-        let cmap = if self.scale.auto_cmap { self.field.default_cmap() } else { self.scale.cmap };
+        let cmap = self.cmap();
         let cm_disp = move |vd: f32| -> Color32 {
             let mv = if log_scale { vd.max(1e-30).log10() } else { vd };
             let t = ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0);
-            let c = cmap.eval(t as f64);
+            let c = colormap::eval_rgb(cmap, t as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
         let u_fa = u_field.a;
@@ -716,19 +658,18 @@ impl FlowView {
         };
         let cmc_disp = move |vd: f32| -> Color32 {
             let t = ((vd - clo_d) / (chi_d - clo_d).max(1e-30)).clamp(0.0, 1.0);
-            let c = cmap.eval(t as f64);
+            let c = colormap::eval_rgb(cmap, t as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
         let cmc = move |v_native: f32| -> Color32 { cmc_disp((u_fa * v_native as f64 + u_fb) as f32) };
 
         let shaped_sel = self.pipe.filter(|i| l.pipes.get(*i).is_some_and(|g| g.outline.is_some()));
-        let panel_h = if self.panel
-            && (self.pipe.is_some() || self.comp.is_some() || self.extra_comp.is_some() || !self.qs.is_empty())
-        {
-            (ui.available_height() * 0.34).clamp(160.0, 300.0)
-        } else {
-            0.0
-        };
+        let show_bottom = self.panel
+            && (!l.pipes.is_empty()
+                || self.comp.is_some()
+                || self.extra_comp.is_some()
+                || !self.qs.is_empty());
+        let panel_h = if show_bottom { 230.0 } else { 0.0 };
         if self.detail {
             match shaped_sel {
                 Some(pi) => {
@@ -738,16 +679,135 @@ impl FlowView {
                 None => self.detail = false,
             }
         }
-        let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
-        let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
-        let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = viewkit::theme(dark);
-        let sel_col = theme::iface_active(dark);
-        let sel_halo =
-            Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), if dark { 90 } else { 115 });
-        let sel_stroke_col = Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), 220);
-        painter.rect_filled(rect, 0.0, bg);
+        let vp_h = ui.available_height();
+        let subtitle = if self.seek_k.is_some() {
+            format!("{} · {} · t = {} (x–t seek)", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t))
+        } else {
+            format!("{} · {} · t = {}", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t))
+        };
+        let mut all_fields = vec![
+            FField::Pressure,
+            FField::Acoustic,
+            FField::Temperature,
+            FField::Velocity,
+            FField::Mach,
+            FField::Density,
+        ];
+        for si in 0..l.species.len() {
+            all_fields.push(FField::Species(si));
+        }
+        let mut do_fit = false;
+        let mut hdr_field = self.field;
+        let old_cmap = self.cmap;
+        let mut hdr_cmap = self.cmap;
+        let mut hdr_markers = self.markers;
+        let mut hdr_labels = self.labels;
+        let mut hdr_values = self.values;
+        let mut hdr_wires = self.wires;
+        let mut hdr_panel = self.panel;
+        let mut hdr_global = self.global_range;
+        let mut hdr_cyl = self.cyl_own;
+        let mut hdr_to_scale = self.to_scale;
+        let mut hdr_width = self.width;
+        let mut hdr_detail = false;
+        let has_cyl = !l.cyls.is_empty() || !l.rotors.is_empty();
+        let has_shaped = l.pipes.iter().any(|p| p.outline.is_some());
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("flow_dash_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // ------------------------------------------------ KPI strip
+                        self.render_kpi_strip(ui, l, fr);
+
+                        // ------------------------------------------------ Top wide flow network card
+                        viewkit::viz_card(
+                            ui,
+                            "Flow network",
+                            Some(&subtitle),
+                            |ui| {
+                                if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                                    do_fit = true;
+                                }
+                                ui.toggle_value(&mut hdr_markers, "Markers")
+                                    .on_hover_text("Show moving gas-velocity direction markers");
+                                ui.toggle_value(&mut hdr_labels, "Labels")
+                                    .on_hover_text("Show component name labels on the schematic");
+                                ui.toggle_value(&mut hdr_values, "Values")
+                                    .on_hover_text("State values next to volumes, cylinders and flow elements");
+                                ui.toggle_value(&mut hdr_panel, "Plots")
+                                    .on_hover_text("Result panel: checked quantities, profile and x–t diagram");
+                                ui.menu_button("View", |ui| {
+                                    ui.checkbox(&mut hdr_global, "Range over the whole run")
+                                        .on_hover_text("Stable colors over the animation; off: the range of the shown frame");
+                                    if has_cyl {
+                                        ui.checkbox(&mut hdr_cyl, "Cylinders on their own color range").on_hover_text("Cylinder/rotor gas is colored on its own scale (legend at the bottom right): combustion pressures and temperatures would otherwise saturate the pipe range; off: the same scale as the pipes");
+                                    }
+                                    ui.checkbox(&mut hdr_wires, "Control wires").on_hover_text("ECU wires to throttles, injectors and spark plugs, and its sensor taps (always shown; otherwise only while hovering the ECU)");
+                                    ui.add(egui::Slider::new(&mut hdr_width, 0.2..=5.0).logarithmic(true).text("tube width ×"))
+                                        .on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
+                                    if has_shaped {
+                                        ui.separator();
+                                        ui.label("Shaped components");
+                                        ui.selectable_value(&mut hdr_to_scale, true, "To scale").on_hover_text("Components with a known geometry (a nozzle wall contour, a duct with a varying area) are drawn to scale inside their box: true contour, equal scaling in x and r, colored per cell");
+                                        ui.selectable_value(&mut hdr_to_scale, false, "Schematic").on_hover_text("Every pipe as a tube along its wiring on the map (diameters in proportion, lengths not)");
+                                        if shaped_sel.is_some()
+                                            && ui
+                                                .button("Detail view of the selected component")
+                                                .on_hover_text("The selected component alone at full size (also: double-click it on the map)")
+                                                .clicked()
+                                        {
+                                            hdr_detail = true;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                let cmap_cur = hdr_cmap.map(|c| c.label()).unwrap_or("Auto");
+                                egui::ComboBox::from_id_salt("flow_hdr_cmap")
+                                    .selected_text(cmap_cur)
+                                    .width(92.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut hdr_cmap, None, "Auto");
+                                        for c in Colormap::ALL {
+                                            ui.selectable_value(&mut hdr_cmap, Some(c), c.label());
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("flow_hdr_field")
+                                    .selected_text(hdr_field.name(l))
+                                    .width(138.0)
+                                    .show_ui(ui, |ui| {
+                                        for ff in &all_fields {
+                                            ui.selectable_value(&mut hdr_field, *ff, ff.name(l));
+                                        }
+                                    });
+                            },
+                            |ui| {
+                                let canvas_h = if show_bottom {
+                                    (vp_h * 0.48).clamp(250.0, 460.0)
+                                } else {
+                                    (vp_h - 140.0).max(260.0)
+                                };
+                                let (resp, painter) = ui.allocate_painter(
+                                    Vec2::new(ui.available_width().max(200.0), canvas_h),
+                                    Sense::click_and_drag(),
+                                );
+                                let rect = resp.rect;
+                                let (_bg, tc, wall) = viewkit::theme(dark);
+                                let sel_col = theme::iface_active(dark);
+                                let sel_halo = Color32::from_rgba_unmultiplied(
+                                    sel_col.r(),
+                                    sel_col.g(),
+                                    sel_col.b(),
+                                    if dark { 90 } else { 115 },
+                                );
+                                let sel_stroke_col =
+                                    Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), 220);
+                                viewkit::paint_viewport_backdrop(&painter, rect, dark);
         // camera (shared viewkit::Cam, synced with external `pub fitted`)
         if !self.fitted {
             self.cam.fitted = false;
@@ -1040,7 +1100,7 @@ impl FlowView {
             }
             let c = to(v.pos);
             let val = vol_val(self.field, fr, vi, &cache.mean_vol);
-            let fill = val.map(&cm).unwrap_or(if dark { Color32::from_gray(80) } else { Color32::from_gray(190) });
+            let fill = val.map(&cm).unwrap_or_else(|| theme::border_strong(dark));
             let st = fr.vols.get(vi).copied().unwrap_or([0.0; 5]);
             let (rect_v, rad) = match v.kind.as_str() {
                 "junction" => {
@@ -1193,7 +1253,7 @@ impl FlowView {
             let n = rot(dir);
             let (lg, hg) = (34.0 * zoom, 20.0 * zoom);
             let open = st[1].clamp(0.0, 1.0);
-            let body = if dark { Color32::from_gray(95) } else { Color32::from_gray(170) };
+            let body = theme::border_strong(dark);
             let q = |a: f32, b: f32| c + dir * a * lg * 0.5 + n * b * hg * 0.5;
             match f.kind.as_str() {
                 "gas_orifice" | "gas_valve" => {
@@ -1490,7 +1550,7 @@ impl FlowView {
         for (ci, cy) in l.cyls.iter().enumerate() {
             let st = fr.cyls.get(ci).copied().unwrap_or([0.0; 7]);
             let vs = fr.vols.get(cy.vol).copied().unwrap_or([0.0; 5]);
-            let fill = vol_val(self.field, fr, cy.vol, &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(150));
+            let fill = vol_val(self.field, fr, cy.vol, &cache.mean_vol).map(&cmc).unwrap_or_else(|| theme::ink_muted(dark));
             let k_ = 46.0 * zoom / bore_max;
             let w = cy.bore as f32 * k_;
             let c = to(cy.pos);
@@ -1519,12 +1579,12 @@ impl FlowView {
             }
             // piston, rings and pin
             let pr = Rect::from_min_max(Pos2::new(xl + 1.0, y_p), Pos2::new(xr - 1.0, y_p + ph));
-            painter.rect_filled(pr, CornerRadius::same(2), Color32::from_gray(if dark { 140 } else { 175 }));
+            painter.rect_filled(pr, CornerRadius::same(2), theme::ink_muted(dark));
             for i in 1..=3 {
                 let yy = y_p + ph * 0.09 * i as f32;
                 painter.line_segment(
                     [Pos2::new(pr.left(), yy), Pos2::new(pr.right(), yy)],
-                    Stroke::new(0.8, Color32::from_gray(90)),
+                    Stroke::new(0.8, theme::border_strong(dark)),
                 );
             }
             let pin = Pos2::new(c.x, y_p + 0.55 * ph);
@@ -1533,14 +1593,14 @@ impl FlowView {
             let cc = Pos2::new(c.x, y_crank);
             let th = st[0];
             let cp = cc + Vec2::new(th.sin(), -th.cos()) * r_c;
-            painter.circle_filled(cc, r_c * 1.35, Color32::from_gray(if dark { 70 } else { 200 }));
+            painter.circle_filled(cc, r_c * 1.35, theme::panel_alt_fill(dark));
             painter.circle_stroke(cc, r_c * 1.35, Stroke::new(1.2, wall));
             // counterweight opposite the pin
             let cw = cc - Vec2::new(th.sin(), -th.cos()) * r_c * 0.8;
-            painter.circle_filled(cw, r_c * 0.5, Color32::from_gray(if dark { 110 } else { 150 }));
+            painter.circle_filled(cw, r_c * 0.5, theme::border_strong(dark));
             painter.line_segment(
                 [pin, cp],
-                Stroke::new((0.16 * w).max(2.0), Color32::from_gray(if dark { 170 } else { 120 })),
+                Stroke::new((0.16 * w).max(2.0), theme::ink_secondary(dark)),
             );
             painter.circle_filled(pin, 0.06 * w, wall);
             painter.circle_filled(cp, 0.07 * w, wall);
@@ -1566,15 +1626,15 @@ impl FlowView {
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(xl - 4.0 * zoom, y_h - 10.0 * zoom), Pos2::new(xr + 4.0 * zoom, y_h)),
                 0.0,
-                Color32::from_gray(if dark { 85 } else { 185 }),
+                theme::border_strong(dark),
             );
-            // valves and ports
+            // valves and interfaces
             for (vi, sgn) in [(0usize, -1.0f32), (1, 1.0)] {
                 let vx = c.x + sgn * 0.25 * w;
                 let vw = (cy.valve_d[vi] as f32 * k_).clamp(4.0, (0.44 * w).max(4.0));
                 let lift = st[2 + vi] * k_;
                 let col = if vi == 0 { vin_c } else { vex_c };
-                // port channel to the map port, tinted by the valve opening
+                // channel to the map interface, tinted by the valve opening
                 let pp = to(cy.interfaces[vi]);
                 let mouth = Pos2::new(vx, y_h - 6.0 * zoom);
                 let open = (st[2 + vi] / (cy.valve_lift[vi] as f32).max(1e-9)).clamp(0.0, 1.0);
@@ -1582,7 +1642,7 @@ impl FlowView {
                     [pp, mouth],
                     Stroke::new(
                         (0.6 * vw).max(2.0),
-                        mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.55 * open),
+                        mix(theme::well_fill(dark), col, 0.55 * open),
                     ),
                 );
                 painter.line_segment([pp, mouth], Stroke::new(1.0, wall.gamma_multiply(0.6)));
@@ -1682,11 +1742,11 @@ impl FlowView {
                 })
                 .collect();
             let chamber_fill =
-                vol_val(self.field, fr, ro.vols[0], &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(145));
+                vol_val(self.field, fr, ro.vols[0], &cache.mean_vol).map(&cmc).unwrap_or_else(|| theme::ink_muted(dark));
             painter.add(Shape::convex_polygon(epi, chamber_fill, Stroke::new((2.2 * zoom.sqrt()).max(1.4), wall)));
             painter.add(Shape::convex_polygon(
                 tri,
-                Color32::from_gray(if dark { 125 } else { 185 }),
+                theme::border_strong(dark),
                 Stroke::new(1.2, wall),
             ));
             painter.circle_filled(
@@ -1694,13 +1754,13 @@ impl FlowView {
                 (ro.e as f32 * scale).max(2.5),
                 wall,
             );
-            for (pi_port, col, frac) in [(ro.interfaces[0], vin_c, st[7]), (ro.interfaces[1], vex_c, st[8])] {
-                let pp = to(pi_port);
+            for (pi_iface, col, frac) in [(ro.interfaces[0], vin_c, st[7]), (ro.interfaces[1], vex_c, st[8])] {
+                let pp = to(pi_iface);
                 painter.line_segment(
                     [pp, c],
                     Stroke::new(
                         (5.0 * zoom).max(2.0),
-                        mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.65 * frac.clamp(0.0, 1.0)),
+                        mix(theme::well_fill(dark), col, 0.65 * frac.clamp(0.0, 1.0)),
                     ),
                 );
             }
@@ -1725,7 +1785,7 @@ impl FlowView {
             painter.rect_filled(
                 Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom),
                 CornerRadius::same(2),
-                if dark { Color32::from_gray(225) } else { Color32::from_gray(242) },
+                theme::panel_fill(false),
             );
             painter.rect_stroke(
                 Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom),
@@ -1736,7 +1796,7 @@ impl FlowView {
             painter.rect_filled(
                 Rect::from_center_size(c + Vec2::new(0.0, 4.0 * zoom), Vec2::new(9.0, 5.0) * zoom),
                 CornerRadius::same(1),
-                Color32::from_gray(140),
+                theme::ink_muted(dark),
             );
             painter.line_segment(
                 [c + Vec2::new(0.0, 6.5 * zoom), c + Vec2::new(0.0, 10.0 * zoom)],
@@ -1895,25 +1955,7 @@ impl FlowView {
             placed_lbls.push(r);
         }
 
-        // overlay: time scrim pill (with x-t seek reset note) and interactive colorbar
-        let max_title_w = (rect.width() - 140.0).max(120.0);
-        let title_txt = if self.seek_k.is_some() {
-            format!("{} · t = {} (x–t seek)", r.case_name, viewkit::fmt_time(fr.t))
-        } else {
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(fr.t))
-        };
-        let g_title = painter.layout(title_txt, FontId::proportional(13.0), tc, max_title_w);
-        let title_pill =
-            Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), g_title.size() + Vec2::new(12.0, 8.0));
-        painter.rect_filled(title_pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-        painter.rect_stroke(
-            title_pill,
-            CornerRadius::same(theme::R_MD),
-            Stroke::new(1.0, theme::popover_stroke(dark)),
-            StrokeKind::Inside,
-        );
-        painter.galley(title_pill.min + Vec2::new(6.0, 4.0), g_title, tc);
-
+        // interactive colorbar (title and time are shown in the viz_card header)
         let leg_title = if u_field.shown.is_empty() {
             if log_scale { format!("{} (log)", self.field.name(l)) } else { self.field.name(l) }
         } else if log_scale {
@@ -1940,7 +1982,7 @@ impl FlowView {
             &cm_disp,
         ) {
             self.global_range = self.scale.global_range;
-            self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap) };
+            self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap.into()) };
             self.xt = None;
         }
         if cyl_rng.is_some() {
@@ -1983,12 +2025,121 @@ impl FlowView {
             self.detail = true;
             self.detail_cam.fitted = false;
         }
+                            },
+                        );
 
-        // ------------------------------------------------------------ checked quantities, profile and x–t diagram
-        if panel_h > 0.0 {
-            ui.add_space(6.0);
-            self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
+                        if do_fit {
+                            self.fitted = false;
+                            self.cam.fitted = false;
+                            ui.ctx().request_repaint();
+                        }
+                        if hdr_field != self.field {
+                            self.field = hdr_field;
+                            self.xt = None;
+                        }
+                        if hdr_cmap != old_cmap {
+                            self.cmap = hdr_cmap;
+                            self.xt = None;
+                        }
+                        self.markers = hdr_markers;
+                        self.labels = hdr_labels;
+                        self.values = hdr_values;
+                        self.wires = hdr_wires;
+                        self.panel = hdr_panel;
+                        self.cyl_own = hdr_cyl;
+                        self.to_scale = hdr_to_scale;
+                        self.width = hdr_width;
+                        if hdr_global != self.global_range {
+                            self.global_range = hdr_global;
+                            self.scale.global_range = hdr_global;
+                            self.scale.manual = false;
+                        }
+                        if hdr_detail {
+                            self.detail = true;
+                            self.to_scale = true;
+                        }
+
+                        // ------------------------------------------------------------ Bottom 2-column grid
+                        if show_bottom {
+                            ui.add_space(10.0);
+                            self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
+                        }
+                    });
+            });
+    }
+
+    /// Top KPI summary strip computed from the active gas-network frame.
+    fn render_kpi_strip(&self, ui: &mut egui::Ui, l: &FlowLayout, fr: &FlowFrame) {
+        let u_bar = UnitSel::get(ui.ctx(), "bar");
+        let u_t = UnitSel::get(ui.ctx(), "K");
+        let u_vel = UnitSel::get(ui.ctx(), "m/s");
+        let (mut p_min, mut p_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut t_max = f64::NEG_INFINITY;
+        let mut u_max = 0.0_f64;
+        let mut mach_max = 0.0_f64;
+        for pipe in &fr.pipes {
+            for cell in pipe.chunks_exact(CELL_STRIDE) {
+                let p = cell[0] as f64;
+                let t = cell[1] as f64;
+                let u = cell[2] as f64;
+                let a = cell[4] as f64;
+                if p.is_finite() {
+                    p_min = p_min.min(p);
+                    p_max = p_max.max(p);
+                }
+                if t.is_finite() {
+                    t_max = t_max.max(t);
+                }
+                if u.is_finite() {
+                    u_max = u_max.max(u.abs());
+                    if a.is_finite() && a > 1e-6 {
+                        mach_max = mach_max.max(u.abs() / a);
+                    }
+                }
+            }
         }
+        for vol in &fr.vols {
+            let (p, t) = (vol[0] as f64, vol[1] as f64);
+            if p.is_finite() {
+                p_min = p_min.min(p);
+                p_max = p_max.max(p);
+            }
+            if t.is_finite() {
+                t_max = t_max.max(t);
+            }
+        }
+        let mut mdot_max = 0.0_f64;
+        let mut has_mdot = false;
+        for fl in &fr.flows {
+            let m = fl[0] as f64;
+            if m.is_finite() {
+                mdot_max = mdot_max.max(m.abs());
+                has_mdot = true;
+            }
+        }
+        let p_val = if p_max.is_finite() { fmt2(u_bar.v(p_max * 1e-5)) } else { "–".into() };
+        let p_note = if p_min.is_finite() && p_max.is_finite() {
+            format!("min {} {} · ΔP {} {}", fmt2(u_bar.v(p_min * 1e-5)), u_bar.shown, fmt2(u_bar.v((p_max - p_min) * 1e-5)), u_bar.shown)
+        } else {
+            String::new()
+        };
+        let t_val = if t_max.is_finite() { fmt2(u_t.v(t_max)) } else { "–".into() };
+        let mach_note = format!("max |u| {} {}", fmt2(u_vel.v(u_max)), u_vel.shown);
+        let net_note = format!("{} pipes · {} vols", l.pipes.len(), l.vols.len());
+
+        let mut k1 = KpiItem::new("Peak pressure", p_val, &u_bar.shown);
+        if !p_note.is_empty() {
+            k1 = k1.with_note(&p_note, None);
+        }
+        let k2 = KpiItem::new("Peak temperature", t_val, &u_t.shown);
+        let k3 = if has_mdot {
+            KpiItem::new("Peak mass flow", fmt2(mdot_max), "kg/s").with_note(&net_note, None)
+        } else {
+            KpiItem::new("Network", format!("{} pipes", l.pipes.len()), "").with_note(&net_note, None)
+        };
+        let k4 = KpiItem::new("Max Mach", fmt2(mach_max), "").with_note(&mach_note, None);
+        viewkit::kpi_strip(ui, &[k1, k2, k3, k4]);
+        ui.add_space(4.0);
     }
 
     /// One to-scale component alone at full size: equal scaling in x and r, labelled stations, a length
@@ -2034,125 +2185,213 @@ impl FlowView {
         } else {
             (lo_d, hi_d)
         };
-        let cmap = if self.scale.auto_cmap { self.field.default_cmap() } else { self.scale.cmap };
+        let cmap = self.cmap();
         let cm_disp = move |vd: f32| -> Color32 {
             let mv = if log_scale { vd.max(1e-30).log10() } else { vd };
             let t = ((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0);
-            let c = cmap.eval(t as f64);
+            let c = colormap::eval_rgb(cmap, t as f64);
             Color32::from_rgb(c[0], c[1], c[2])
         };
         let (u_fa, u_fb) = (u_field.a, u_field.b);
         let cm = move |v_native: f32| -> Color32 { cm_disp((u_fa * v_native as f64 + u_fb) as f32) };
 
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Back to the network").clicked() {
-                self.detail = false;
-            }
-            ui.label(RichText::new(format!("{} — to scale, equal scaling in x and r (drag to pan, scroll to zoom, double-click or Fit to reset)", p.comp)).strong());
-        });
-        let avail = ui.available_size() - Vec2::new(0.0, panel_h + if panel_h > 0.0 { 6.0 } else { 0.0 });
-        let (resp, painter) = ui.allocate_painter(avail.max(Vec2::new(200.0, 160.0)), Sense::click_and_drag());
-        let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
-        let (bg, tc, wall) = viewkit::theme(dark);
-        painter.rect_filled(rect, 0.0, bg);
-        let len_w = o.wall.last().map(|q| q[0]).unwrap_or(1.0).max(1e-9);
-        let rmax = o.wall.iter().map(|q| q[1]).fold(0.0f32, f32::max).max(1e-9);
-        let box_w = 560.0_f32;
-        let box_h = (box_w * (2.0 * rmax / len_w)).clamp(80.0, 560.0);
-        if !self.fitted {
-            self.detail_cam.fitted = false;
-            self.fitted = true;
+        let vp_h = ui.available_height();
+        let mut all_fields = vec![
+            FField::Pressure,
+            FField::Acoustic,
+            FField::Temperature,
+            FField::Velocity,
+            FField::Mach,
+            FField::Density,
+        ];
+        for si in 0..l.species.len() {
+            all_fields.push(FField::Species(si));
         }
-        self.detail_cam.handle(ui, &resp, [0.0, 0.0], [box_w, box_h], 115.0);
-        let painter = painter.with_clip_rect(rect);
-        let Some(cache) = self.cache.as_ref() else { return };
-        let cx = ScaleCtx {
-            field: self.field,
-            fr,
-            mean: &cache.mean_pipe,
-            r,
-            k,
-            l,
-            cm: &cm,
-            wall,
-            tc,
-            dark,
-            selected: false,
-            u_field: &u_field,
-            u_p: &u_p,
-            u_t: &u_t,
-            u_vel: &u_vel,
-        };
-        let tgt = Rect::from_min_size(rect.min + self.detail_cam.pan, Vec2::new(box_w, box_h) * self.detail_cam.zoom);
-        let tip = draw_scaled(&painter, &cx, pi, p, o, tgt, true, resp.hover_pos(), None);
-        // dimensions scrim pill clamped so it never collides with colorbar
-        let len = o.wall.last().map(|q| q[0]).unwrap_or(0.0);
-        let r_in = o.wall.first().map(|q| q[1]).unwrap_or(0.0);
-        let r_ex = o.wall.last().map(|q| q[1]).unwrap_or(0.0);
-        let r_t =
-            o.throat.map(|x| wall_r(o, x)).unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
-        let max_hdr_w = (rect.width() - 140.0).max(120.0);
-        let g_title = painter.layout(
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(fr.t)),
-            FontId::proportional(13.0),
-            tc,
-            max_hdr_w,
-        );
-        let dim_str = format!(
-            "length {} · inlet r {} · {} r {} · exit r {}   r_exit / r_throat = {}   A_exit / A_throat = {}",
-            viewkit::fmt_length(len as f64),
-            viewkit::fmt_length(r_in as f64),
-            if o.throat.is_some() { "throat" } else { "narrowest" },
-            viewkit::fmt_length(r_t as f64),
-            viewkit::fmt_length(r_ex as f64),
-            fmt2((r_ex / r_t.max(1e-12)) as f64),
-            fmt2(area_ratio(o, r_ex, r_t) as f64)
-        );
-        let g_dim = painter.layout(dim_str, FontId::proportional(11.5), tc.gamma_multiply(0.88), max_hdr_w);
-        let pill_w = g_title.size().x.max(g_dim.size().x) + 14.0;
-        let pill_h = g_title.size().y + 3.0 + g_dim.size().y + 10.0;
-        let hdr_pill = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), Vec2::new(pill_w, pill_h));
-        painter.rect_filled(hdr_pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-        painter.rect_stroke(
-            hdr_pill,
-            CornerRadius::same(theme::R_MD),
-            Stroke::new(1.0, theme::popover_stroke(dark)),
-            StrokeKind::Inside,
-        );
-        painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0), g_title.clone(), tc);
-        painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0 + g_title.size().y + 3.0), g_dim, tc.gamma_multiply(0.88));
+        let mut do_back = false;
+        let mut do_fit = false;
+        let mut hdr_field = self.field;
+        let old_cmap = self.cmap;
+        let mut hdr_cmap = self.cmap;
+        let card_title = format!("{} — to scale", p.comp);
+        let card_sub = format!("{} · {} · t = {}", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t));
 
-        let leg_title = if u_field.shown.is_empty() {
-            if log_scale { format!("{} (log)", self.field.name(l)) } else { self.field.name(l) }
-        } else if log_scale {
-            format!("{} [{}] (log)", self.field.name(l), u_field.shown)
-        } else {
-            format!("{} [{}]", self.field.name(l), u_field.shown)
-        };
-        let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
-        if viewkit::legend_interactive(
-            ui,
-            &painter,
-            rect,
-            ui.scope_id().with("flow_detail_legend"),
-            &leg_title,
-            leg_lo,
-            leg_hi,
-            &mut self.scale,
-            &cm_disp,
-        ) {
-            self.global_range = self.scale.global_range;
-            self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap) };
-            self.xt = None;
-        }
-        if let (Some(t), Some(pos)) = (tip, resp.hover_pos()) {
-            viewkit::tip(&painter, rect, pos, &t, dark);
-        }
-        if panel_h > 0.0 {
-            ui.add_space(6.0);
-            self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
-        }
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("flow_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.render_kpi_strip(ui, l, fr);
+
+                        viewkit::viz_card(
+                            ui,
+                            &card_title,
+                            Some(&card_sub),
+                            |ui| {
+                                if ui.small_button("Back to network").clicked() {
+                                    do_back = true;
+                                }
+                                if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                                    do_fit = true;
+                                }
+                                let cmap_cur = hdr_cmap.map(|c| c.label()).unwrap_or("Auto");
+                                egui::ComboBox::from_id_salt("flow_det_cmap")
+                                    .selected_text(cmap_cur)
+                                    .width(92.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut hdr_cmap, None, "Auto");
+                                        for c in Colormap::ALL {
+                                            ui.selectable_value(&mut hdr_cmap, Some(c), c.label());
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("flow_det_field")
+                                    .selected_text(hdr_field.name(l))
+                                    .width(138.0)
+                                    .show_ui(ui, |ui| {
+                                        for ff in &all_fields {
+                                            ui.selectable_value(&mut hdr_field, *ff, ff.name(l));
+                                        }
+                                    });
+                            },
+                            |ui| {
+                                let canvas_h = if panel_h > 0.0 {
+                                    (vp_h * 0.48).clamp(250.0, 460.0)
+                                } else {
+                                    (vp_h - 140.0).max(260.0)
+                                };
+                                let (resp, painter) = ui.allocate_painter(
+                                    Vec2::new(ui.available_width().max(200.0), canvas_h),
+                                    Sense::click_and_drag(),
+                                );
+                                let rect = resp.rect;
+                                let (_bg, tc, wall) = viewkit::theme(dark);
+                                viewkit::paint_viewport_backdrop(&painter, rect, dark);
+                                let len_w = o.wall.last().map(|q| q[0]).unwrap_or(1.0).max(1e-9);
+                                let rmax = o.wall.iter().map(|q| q[1]).fold(0.0f32, f32::max).max(1e-9);
+                                let box_w = 560.0_f32;
+                                let box_h = (box_w * (2.0 * rmax / len_w)).clamp(80.0, 560.0);
+                                if !self.fitted {
+                                    self.detail_cam.fitted = false;
+                                    self.fitted = true;
+                                }
+                                self.detail_cam.handle(ui, &resp, [0.0, 0.0], [box_w, box_h], 115.0);
+                                let painter = painter.with_clip_rect(rect);
+                                let Some(cache) = self.cache.as_ref() else { return };
+                                let cx = ScaleCtx {
+                                    field: self.field,
+                                    fr,
+                                    mean: &cache.mean_pipe,
+                                    r,
+                                    k,
+                                    l,
+                                    cm: &cm,
+                                    wall,
+                                    tc,
+                                    dark,
+                                    selected: false,
+                                    u_field: &u_field,
+                                    u_p: &u_p,
+                                    u_t: &u_t,
+                                    u_vel: &u_vel,
+                                };
+                                let tgt = Rect::from_min_size(
+                                    rect.min + self.detail_cam.pan,
+                                    Vec2::new(box_w, box_h) * self.detail_cam.zoom,
+                                );
+                                let tip = draw_scaled(&painter, &cx, pi, p, o, tgt, true, resp.hover_pos(), None);
+                                // dimensions scrim pill clamped so it never collides with colorbar
+                                let len = o.wall.last().map(|q| q[0]).unwrap_or(0.0);
+                                let r_in = o.wall.first().map(|q| q[1]).unwrap_or(0.0);
+                                let r_ex = o.wall.last().map(|q| q[1]).unwrap_or(0.0);
+                                let r_t = o
+                                    .throat
+                                    .map(|x| wall_r(o, x))
+                                    .unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
+                                let max_hdr_w = (rect.width() - 140.0).max(120.0);
+                                let dim_str = format!(
+                                    "length {} · inlet r {} · {} r {} · exit r {}   r_exit / r_throat = {}   A_exit / A_throat = {}",
+                                    viewkit::fmt_length(len as f64),
+                                    viewkit::fmt_length(r_in as f64),
+                                    if o.throat.is_some() { "throat" } else { "narrowest" },
+                                    viewkit::fmt_length(r_t as f64),
+                                    viewkit::fmt_length(r_ex as f64),
+                                    fmt2((r_ex / r_t.max(1e-12)) as f64),
+                                    fmt2(area_ratio(o, r_ex, r_t) as f64)
+                                );
+                                let g_dim = painter.layout(dim_str, FontId::proportional(11.5), tc, max_hdr_w);
+                                let pill_w = g_dim.size().x + 14.0;
+                                let pill_h = g_dim.size().y + 10.0;
+                                let hdr_pill = Rect::from_min_size(
+                                    rect.left_top() + Vec2::new(8.0, 6.0),
+                                    Vec2::new(pill_w, pill_h),
+                                );
+                                painter.rect_filled(hdr_pill, CornerRadius::same(theme::r_md()), theme::scrim_fill(dark));
+                                painter.rect_stroke(
+                                    hdr_pill,
+                                    CornerRadius::same(theme::r_md()),
+                                    Stroke::new(1.0, theme::popover_stroke(dark)),
+                                    StrokeKind::Inside,
+                                );
+                                painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0), g_dim, tc);
+
+                                let leg_title = if u_field.shown.is_empty() {
+                                    if log_scale {
+                                        format!("{} (log)", self.field.name(l))
+                                    } else {
+                                        self.field.name(l)
+                                    }
+                                } else if log_scale {
+                                    format!("{} [{}] (log)", self.field.name(l), u_field.shown)
+                                } else {
+                                    format!("{} [{}]", self.field.name(l), u_field.shown)
+                                };
+                                let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
+                                if viewkit::legend_interactive(
+                                    ui,
+                                    &painter,
+                                    rect,
+                                    ui.scope_id().with("flow_detail_legend"),
+                                    &leg_title,
+                                    leg_lo,
+                                    leg_hi,
+                                    &mut self.scale,
+                                    &cm_disp,
+                                ) {
+                                    self.global_range = self.scale.global_range;
+                                    self.cmap = if self.scale.auto_cmap { None } else { Some(self.scale.cmap.into()) };
+                                    self.xt = None;
+                                }
+                                if let (Some(t), Some(pos)) = (tip, resp.hover_pos()) {
+                                    viewkit::tip(&painter, rect, pos, &t, dark);
+                                }
+                            },
+                        );
+
+                        if do_back {
+                            self.detail = false;
+                        }
+                        if do_fit {
+                            self.detail_cam.fitted = false;
+                            ui.ctx().request_repaint();
+                        }
+                        if hdr_field != self.field {
+                            self.field = hdr_field;
+                            self.xt = None;
+                        }
+                        if hdr_cmap != old_cmap {
+                            self.cmap = hdr_cmap;
+                            self.xt = None;
+                        }
+
+                        if panel_h > 0.0 {
+                            ui.add_space(10.0);
+                            self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
+                        }
+                    });
+            });
     }
 
     /// New results: forgets the checked quantities and selects the first vessel (else pipe, else flow element).
@@ -2218,86 +2457,187 @@ impl FlowView {
         }
     }
 
-    /// The checked quantities (traces, or value table and bars of a single state) and, for a selected
-    /// pipe, the profile along it and its x–t diagram (tabs when both exist).
+    /// Bottom 2-column dashboard grid: Left `viz_card` for pipe pressure wave (x–t) / spatial profile,
+    /// Right `chart_card` for checked runner/node pressure, mass flow, and component traces.
     fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize, h: f32, range: (f32, f32)) {
         let Some(l) = &r.flow else { return };
         let frames = &r.flow_frames;
-        let pipe = self.pipe.filter(|p| *p < l.pipes.len());
+        let dark = ui.visuals().dark_mode;
         let ncomp = l.pipes.len() + l.vols.len() + l.flows.len() + l.ecus.len() + l.mics.len();
         let items: Vec<(usize, String)> =
-            self.qs.items_for(self.sel_index(l)).into_iter().filter(|(c, _)| *c < ncomp).collect();
+            self.qs.plotted(self.sel_index(l)).into_iter().filter(|(c, _)| *c < ncomp).collect();
         let has_xt =
             frames.len() >= 2 && r.kind == omp::model::StudyKind::Transient && frames.last().unwrap().t > frames[0].t;
-        if pipe.is_some() {
-            let tab_lbl = if has_xt { "Profile and x–t diagram" } else { "Profile" };
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.fpanel, FPanel::Quantities, "Quantities");
-                ui.selectable_value(&mut self.fpanel, FPanel::Profile, tab_lbl);
-                if self.seek_k.is_some()
-                    && ui.small_button("Reset x–t seek").on_hover_text("Return to the playback slider frame").clicked()
-                {
-                    self.seek_k = None;
-                }
-            });
+        let active_pipe = if l.pipes.is_empty() {
+            None
         } else {
-            self.fpanel = FPanel::Quantities;
-        }
-        if let (FPanel::Profile, Some(pi)) = (self.fpanel, pipe) {
-            let p = &l.pipes[pi];
-            let hh = h - 28.0;
-            if has_xt {
-                ui.horizontal(|ui| {
-                    let wv = (ui.available_width() - 8.0) * 0.5;
-                    ui.allocate_ui(Vec2::new(wv, hh), |ui| self.profile(ui, l, p, pi, frames, k, hh));
-                    ui.allocate_ui(Vec2::new(wv, hh), |ui| self.xt_diagram(ui, case, l, p, pi, frames, k, hh, range));
-                });
-            } else {
-                self.profile(ui, l, p, pi, frames, k, hh);
-            }
-            return;
-        }
-        let dark = ui.visuals().dark_mode;
+            Some(self.pipe.filter(|p| *p < l.pipes.len()).unwrap_or(0))
+        };
+
+        // Pre-build right-card data before layout so left/right cards have zero borrow overlap
         let info = |ci: usize, key: &str| -> (String, Qty) {
             let q = qtys(r, l, ci).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", comp_name(l, ci), q.name), q)
         };
-        if frames.len() < 3 || r.kind != omp::model::StudyKind::Transient {
-            let cols: &[&str] = match (r.kind, frames.len()) {
-                (omp::model::StudyKind::Static, _) => &["initial", "equilibrium"],
-                (_, 1) => &["state"],
-                _ => &["first frame", "last frame"],
-            };
-            let rows: Vec<StatRow> = items
+        let is_static = frames.len() < 3 || r.kind != omp::model::StudyKind::Transient;
+        let static_cols: &[&str] = match (r.kind, frames.len()) {
+            (omp::model::StudyKind::Static, _) => &["initial", "equilibrium"],
+            (_, 1) => &["state"],
+            _ => &["first frame", "last frame"],
+        };
+        let static_rows: Vec<StatRow> = if is_static {
+            items
                 .iter()
-                .enumerate()
-                .map(|(n, (ci, key))| {
+                .map(|(ci, key)| {
                     let (lb, q) = info(*ci, key);
                     let s = series(r, l, frames, *ci, key);
-                    let vals: Vec<f64> = if cols.len() == 1 {
+                    let vals: Vec<f64> = if static_cols.len() == 1 {
                         s.last().map(|p| vec![p[1]]).unwrap_or_default()
                     } else {
                         [s.first(), s.last()].into_iter().flatten().map(|p| p[1]).collect()
                     };
-                    StatRow { label: lb, unit: q.unit, vals, color: viewkit::pal_for(n, dark) }
+                    StatRow { label: lb, unit: q.unit, vals, color: self.qs.color(*ci, key, dark) }
                 })
-                .collect();
-            viewkit::static_panel(ui, "flow_static", cols, &rows, h - 30.0);
+                .collect()
         } else {
-            let traces: Vec<Trace> = items
+            vec![]
+        };
+        let traces: Vec<Trace> = if !is_static {
+            items
                 .iter()
-                .enumerate()
-                .map(|(n, (ci, key))| {
+                .map(|(ci, key)| {
                     let (lb, q) = info(*ci, key);
                     Trace {
                         label: lb,
                         unit: q.unit,
                         pts: series(r, l, frames, *ci, key),
-                        color: viewkit::pal_for(n, dark),
+                        color: self.qs.color(*ci, key, dark),
                     }
                 })
-                .collect();
-            viewkit::trace_plots(ui, "flow_trace", &traces, ("time", "s"), frames.get(k).map(|f| f.t), h - 30.0);
+                .collect()
+        } else {
+            vec![]
+        };
+
+        let chart_h = h.max(200.0);
+        let avail_w = ui.available_width().max(220.0);
+        let gap = 10.0;
+        let two_col = active_pipe.is_some() && avail_w >= 740.0;
+        let col_w = if two_col { ((avail_w - gap) * 0.5).max(240.0) } else { avail_w };
+
+        let mut next_fpanel = self.fpanel;
+        let mut next_pipe = active_pipe;
+        let mut do_reset_seek = false;
+        let cur_fpanel = if has_xt { self.fpanel } else { FPanel::Profile };
+        let has_seek = self.seek_k.is_some();
+
+        let mut draw_left = |ui: &mut egui::Ui, view: &mut Self, pi: usize| {
+            let p = &l.pipes[pi];
+            let left_title = if cur_fpanel == FPanel::Wave {
+                format!("{} — wave diagram (x–t)", p.comp)
+            } else {
+                format!("{} — spatial profile", p.comp)
+            };
+            let left_sub = view.field.name(l);
+            viewkit::viz_card(
+                ui,
+                &left_title,
+                Some(&left_sub),
+                |ui| {
+                    if has_seek
+                        && ui.small_button("Reset seek").on_hover_text("Return to the playback slider frame").clicked()
+                    {
+                        do_reset_seek = true;
+                    }
+                    if has_xt {
+                        ui.selectable_value(&mut next_fpanel, FPanel::Profile, "Profile");
+                        ui.selectable_value(&mut next_fpanel, FPanel::Wave, "x–t wave");
+                    }
+                    if l.pipes.len() > 1 {
+                        egui::ComboBox::from_id_salt("flow_left_pipe")
+                            .selected_text(&p.comp)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (i, pp) in l.pipes.iter().enumerate() {
+                                    if ui.selectable_label(next_pipe == Some(i), &pp.comp).clicked() {
+                                        next_pipe = Some(i);
+                                    }
+                                }
+                            });
+                    }
+                },
+                |ui| {
+                    if cur_fpanel == FPanel::Wave && has_xt {
+                        view.xt_diagram(ui, case, l, p, pi, frames, k, chart_h, range);
+                    } else {
+                        view.profile(ui, l, p, pi, frames, k, chart_h);
+                    }
+                },
+            );
+        };
+
+        let sel_label = self.sel_index(l).map(|ci| comp_name(l, ci));
+        let each = self.qs.each;
+        let mut qsel = std::mem::take(&mut self.qs);
+        let draw_right = |ui: &mut egui::Ui, qsel: &mut QSel| {
+            let right_title = if is_static { "Component states" } else { "Runner & node traces" };
+            viewkit::chart_card_with(
+                ui,
+                right_title,
+                sel_label.as_deref(),
+                qsel,
+                |ui, qs| qs.plot_controls(ui, sel_label.as_deref()),
+                |ui, _| {
+                    if is_static {
+                        viewkit::static_panel(ui, "flow_static", static_cols, &static_rows, chart_h);
+                    } else {
+                        viewkit::trace_plots_by(
+                            ui,
+                            "flow_trace",
+                            &traces,
+                            ("time", "s"),
+                            frames.get(k).map(|f| f.t),
+                            chart_h,
+                            each,
+                        );
+                    }
+                },
+            );
+        };
+
+        if let Some(pi) = active_pipe {
+            if two_col {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui(Vec2::new(col_w, chart_h + 52.0), |ui| {
+                        draw_left(ui, self, pi);
+                    });
+                    ui.allocate_ui(Vec2::new(col_w, chart_h + 52.0), |ui| {
+                        draw_right(ui, &mut qsel);
+                    });
+                });
+            } else {
+                draw_left(ui, self, pi);
+                ui.add_space(gap);
+                draw_right(ui, &mut qsel);
+            }
+        } else {
+            draw_right(ui, &mut qsel);
+        }
+        self.qs = qsel;
+
+        self.fpanel = next_fpanel;
+        if do_reset_seek {
+            self.seek_k = None;
+        }
+        if let Some(np) = next_pipe
+            && Some(np) != active_pipe
+        {
+            self.pipe = Some(np);
+            self.comp = None;
+            self.extra_comp = None;
+            self.xt = None;
+            self.detail_cam.fitted = false;
         }
     }
 
@@ -2330,7 +2670,7 @@ impl FlowView {
             viewkit::UnitSel::get(ui.ctx(), "m"),
             viewkit::UnitSel::get(ui.ctx(), if unit == "-" { "" } else { unit }),
         );
-        let env_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(105) };
+        let env_col = theme::ink_muted(dark);
         let resp = viewkit::with_legend(ui, viewkit::plot(("flow_profile", pi, &xs.shown, &ys.shown)).height(h)).show(
             ui,
             |pu| {
@@ -2427,7 +2767,7 @@ impl FlowView {
                     let c = col * p.n / cols;
                     let v = cell_val(field, fr, pi, c, &cache.mean_pipe);
                     let t = ((v - lo) / (hi - lo).max(1e-30)).clamp(0.0, 1.0);
-                    let rgb = cmap.eval(t as f64);
+                    let rgb = colormap::eval_rgb(cmap, t as f64);
                     // time grows upward
                     img.pixels[(rows - 1 - row) * cols + col] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                 }
@@ -2854,7 +3194,9 @@ fn series(r: &CaseResult, l: &FlowLayout, frames: &[FlowFrame], ci: usize, key: 
     if let Some(ch_name) = key.strip_prefix("@ch:") {
         let comp = comp_name(l, ci);
         if let Some(idx) = r.channels.iter().position(|c| c.comp == comp && c.name == ch_name) {
-            return r.time.iter().zip(&r.data[idx]).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect();
+            let time = r.time_cow();
+            let data = r.channel_cow(idx);
+            return time.iter().zip(data.iter()).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect();
         }
         return vec![];
     }
@@ -2987,8 +3329,11 @@ struct ScaleCtx<'a> {
 /// Value of a result channel at frame `k` (the last sample when the channel is shorter).
 fn channel_at(r: &CaseResult, comp: &str, name: &str, k: usize) -> Option<f64> {
     let i = r.channels.iter().position(|c| c.comp == comp && c.name == name)?;
-    let d = r.data.get(i)?;
-    d.get(k).or(d.last()).copied().filter(|v| v.is_finite())
+    let len = r.channel_len(i);
+    if len == 0 {
+        return None;
+    }
+    r.channel_at(i, k.min(len - 1)).filter(|v| v.is_finite())
 }
 
 /// Wall radius at axial position `x` (linear between the stored points, clamped at the ends).

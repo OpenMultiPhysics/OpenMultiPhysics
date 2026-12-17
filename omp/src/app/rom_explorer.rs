@@ -736,7 +736,7 @@ impl Explorer {
 
         // Evaluated design points + current slider cursor
         let best_col = theme::vp_select(dark);
-        let feas_col = if dark { Color32::from_gray(242) } else { Color32::from_gray(42) };
+        let feas_col = theme::ink_primary(dark);
         let infeas_col = theme::error(dark);
         os.points3d.clear();
         if os.show_points {
@@ -850,7 +850,7 @@ impl Explorer {
         self.legend = (lo as f32, hi as f32);
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>) {
+    fn controls(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>, embedded: bool) {
         let dark = ui.visuals().dark_mode;
         let mut moved = false;
         let mut changed = false;
@@ -863,13 +863,13 @@ impl Explorer {
             Source::Opt(os) => {
                 let stale = active_opt.is_some_and(|a| opt_sig(a) != os.sig);
                 let sub = format!("{} · {} evaluated pts", os.opt.method_used, os.n_ok);
-                ("Optimization GP Surrogate".to_string(), sub, stale)
+                ("Optimization GP surrogate".to_string(), sub, stale)
             }
             Source::Field(_) => {
                 let title = if self.is_demo {
-                    "Demo: Heated Block (3D Field)".to_string()
+                    "Demo: heated block (3D field)".to_string()
                 } else {
-                    "3D Field Surrogate (ROM)".to_string()
+                    "3D field surrogate (ROM)".to_string()
                 };
                 let sub = format!("{} vertices · {} tris", self.verts.len(), self.tris.len());
                 (title, sub, false)
@@ -878,13 +878,14 @@ impl Explorer {
         };
 
         egui::Frame::NONE
-            .fill(theme::card_fill(dark, false))
-            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-            .corner_radius(CornerRadius::same(6))
+            .fill(theme::panel_alt_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+            .corner_radius(CornerRadius::same(theme::r_md()))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                ui.label(RichText::new(src_title).strong());
-                ui.label(RichText::new(src_sub).small().weak());
+                ui.set_min_width(ui.available_width());
+                ui.label(theme::semibold(&src_title).size(12.5).color(theme::ink_primary(dark)));
+                ui.label(RichText::new(src_sub).small().color(theme::ink_muted(dark)));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     // whole buttons move to the next row; their labels never wrap inside them
@@ -892,14 +893,14 @@ impl Explorer {
                     if let Some(a) = active_opt {
                         let show_load = !matches!(self.source, Source::Opt(_)) || is_opt_stale;
                         if show_load {
-                            let lbl = if is_opt_stale { "Reload Latest Run" } else { "Load Optimization Run" };
+                            let lbl = if is_opt_stale { "Reload latest run" } else { "Load optimization run" };
                             if ui.small_button(lbl).clicked() {
                                 load_opt_req = Some(a.clone());
                             }
                         }
                     }
                     if ui
-                        .small_button("Open ROM File…")
+                        .small_button("Open ROM file…")
                         .on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom")
                         .clicked()
                         && let Some(path) =
@@ -919,7 +920,7 @@ impl Explorer {
                         let can_save = !self.is_demo;
                         let resp = ui
                             .add_enabled(can_save, egui::Button::new("Save ROM…").small())
-                            .on_hover_text("Write this field ROM as a .omprom file (reload it with 'Open ROM File…')")
+                            .on_hover_text("Write this field ROM as a .omprom file (reload with 'Open ROM file…')")
                             .on_disabled_hover_text("The built-in demo surrogate cannot be saved");
                         if resp.clicked()
                             && let Some(path) = rfd::FileDialog::new()
@@ -940,11 +941,19 @@ impl Explorer {
                     }
                     if !self.is_demo
                         && ui
-                            .small_button("3D Field Demo")
+                            .small_button("3D field demo")
                             .on_hover_text("Load the synthetic heated-block 3D field surrogate demo")
                             .clicked()
                     {
                         load_demo_req = true;
+                    }
+                    if embedded
+                        && ui
+                            .small_button("Pop out")
+                            .on_hover_text("Open the response surface explorer in a separate window")
+                            .clicked()
+                    {
+                        set_open(ui.ctx(), true);
                     }
                 });
             });
@@ -1040,7 +1049,7 @@ impl Explorer {
         }
 
         // Design parameter sliders with search filter
-        ui.label(RichText::new("Design Parameters").strong());
+        ui.label(theme::semibold("Design parameters").size(12.5).color(theme::ink_primary(dark)));
         if self.params.len() > 3 {
             let q = self.param_search.trim().to_ascii_lowercase();
             let matched = if q.is_empty() {
@@ -1091,7 +1100,7 @@ impl Explorer {
             ui.label(RichText::new("No matching parameters.").small().weak());
         }
         ui.horizontal_wrapped(|ui| {
-            let reset_lbl = if matches!(self.source, Source::Opt(_)) { "Reset to Best" } else { "Reset All" };
+            let reset_lbl = if matches!(self.source, Source::Opt(_)) { "Reset to best" } else { "Reset all" };
             if ui.button(reset_lbl).clicked() {
                 self.params = self.defaults.clone();
                 moved = true;
@@ -1124,7 +1133,7 @@ impl Explorer {
             ui.add_space(theme::SP_XS);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add(icons::button(icons::ui::CHECK, "Apply Cursor to Model"))
+                    .add(icons::button(icons::ui::CHECK, "Apply cursor to model"))
                     .on_hover_text("Queue the current slider parameters to be applied to the model")
                     .clicked()
                 {
@@ -1137,7 +1146,7 @@ impl Explorer {
                     self.notice = Some("Queued cursor design for model apply".into());
                 }
                 if ui
-                    .add(icons::button(icons::ui::PLUS, "Add as Case"))
+                    .add(icons::button(icons::ui::PLUS, "Add as case"))
                     .on_hover_text("Queue the current slider point as a new simulation case")
                     .clicked()
                 {
@@ -1150,7 +1159,7 @@ impl Explorer {
                     self.notice = Some("Queued cursor design as new case".into());
                 }
                 if ui
-                    .add(icons::button(icons::ui::COPY, "Copy Params"))
+                    .add(icons::button(icons::ui::COPY, "Copy parameters"))
                     .on_hover_text("Copy cursor parameter values to the clipboard")
                     .clicked()
                 {
@@ -1174,25 +1183,26 @@ impl Explorer {
         // Live multi-KPI prediction readout in Optimization mode
         if let Source::Opt(os) = &self.source {
             ui.separator();
-            ui.label(RichText::new("Predicted KPIs at cursor").strong());
+            ui.label(theme::semibold("Predicted KPIs at cursor").size(12.5).color(theme::ink_primary(dark)));
             egui::Frame::NONE
-                .fill(theme::card_fill(dark, false))
-                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                .corner_radius(CornerRadius::same(6))
+                .fill(theme::panel_alt_fill(dark))
+                .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                .corner_radius(CornerRadius::same(theme::r_md()))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     for (k, name) in os.opt.obj_names.iter().enumerate() {
                         let u = os.opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
                         if let Some((mu, sd)) = os.obj_preds.get(k).copied().flatten() {
                             let val = format!("{} ± {}", fmt_unit(mu, u), fmt2(2.0 * sd));
                             let rt = if k == os.obj_idx {
-                                RichText::new(format!("{name}: {val}")).small().strong()
+                                RichText::new(format!("{name}: {val}")).small().strong().color(theme::ink_primary(dark))
                             } else {
-                                RichText::new(format!("{name}: {val}")).small()
+                                RichText::new(format!("{name}: {val}")).small().color(theme::ink_primary(dark))
                             };
                             ui.label(rt).on_hover_text("GP predicted mean ± 2σ (95% confidence interval)");
                         } else {
-                            ui.label(RichText::new(format!("{name}: —")).small().weak());
+                            ui.label(RichText::new(format!("{name}: —")).small().color(theme::ink_muted(dark)));
                         }
                     }
                     if let Some((ci, dist)) = os.nearest
@@ -1207,14 +1217,18 @@ impl Explorer {
                         });
                         if let Some(&ov) = c.objectives.get(os.obj_idx) {
                             let u = os.opt.obj_units.get(os.obj_idx).map(|s| s.as_str()).unwrap_or("");
-                            ui.label(RichText::new(format!("  {} = {}", self.label, fmt_unit(ov, u))).small().weak());
+                            ui.label(
+                                RichText::new(format!("  {} = {}", self.label, fmt_unit(ov, u)))
+                                    .small()
+                                    .color(theme::ink_muted(dark)),
+                            );
                         }
                     }
                 });
         }
 
         ui.separator();
-        ui.label(RichText::new("Display").strong());
+        ui.label(theme::semibold("Display").size(12.5).color(theme::ink_primary(dark)));
         let has_std = self.std.is_some();
         egui::ComboBox::from_id_salt("rom_shown")
             .selected_text(match self.shown {
@@ -1251,7 +1265,7 @@ impl Explorer {
             });
         match self.range_mode {
             RangeMode::Running => {
-                if ui.small_button("Reset Range").clicked() {
+                if ui.small_button("Reset range").clicked() {
                     self.reset_range();
                 }
             }
@@ -1282,7 +1296,7 @@ impl Explorer {
             changed = true;
         }
         ui.checkbox(&mut self.view.ortho, "Orthographic");
-        if ui.button("Fit View").clicked() {
+        if ui.button("Fit view").clicked() {
             self.view.fitted = false;
         }
         ui.separator();
@@ -1328,45 +1342,70 @@ impl Explorer {
 
     fn show_empty(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>) {
         let dark = ui.visuals().dark_mode;
-        ui.add_space(16.0);
         egui::ScrollArea::vertical().id_salt("rom_explorer_empty_scroll").show(ui, |ui| {
-            egui::Frame::NONE
-                .fill(theme::card_fill(dark, false))
-                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Design-Space Explorer").size(18.0).strong());
-                    ui.add_space(6.0);
+            viewkit::card(
+                ui,
+                "Response surface and ROM explorer",
+                Some("Interactive surrogate predictions and uncertainty"),
+                |ui| {
                     ui.label(
-                        "Explore a trained surrogate model interactively: drag design-parameter sliders to \
-                         inspect predicted responses and prediction uncertainty (standard deviation) in real time.",
+                        RichText::new(
+                            "Explore a trained surrogate model interactively: drag design-parameter sliders to \
+                             inspect predicted responses and prediction uncertainty (standard deviation) in real time.",
+                        )
+                        .color(theme::ink_primary(dark)),
                     );
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Two ways to use this window:").strong());
-                    ui.label("• Optimization / DOE surrogate: run an Optimization or DOE study from Cases, then load its evaluated points here to explore a live 3D Gaussian Process response surface and multi-KPI predictions across all design variables.");
-                    ui.label("• 3D field surrogate (ROM): load a spatial field surrogate (POD / DMD / GP on a 3D surface mesh) to re-color a 3D mesh live as parameters move.");
-                    ui.add_space(12.0);
+                    ui.add_space(theme::SP_SM);
+                    ui.label(theme::semibold("Two ways to use this view").size(12.5).color(theme::ink_primary(dark)));
+                    ui.label(
+                        RichText::new(
+                            "• Optimization or DOE surrogate: run an optimization or DOE study from Optimize → Problem, \
+                             then load its evaluated points here to explore a live 3D Gaussian Process response surface \
+                             and multi-KPI predictions across all design variables.",
+                        )
+                        .color(theme::ink_secondary(dark)),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "• 3D field surrogate (ROM): load a spatial field surrogate (POD / DMD / GP on a 3D surface mesh) \
+                             to re-color a 3D mesh live as parameters move.",
+                        )
+                        .color(theme::ink_secondary(dark)),
+                    );
+                    ui.add_space(theme::SP_MD);
                     ui.horizontal_wrapped(|ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         if let Some(opt) = active_opt {
                             let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
                             let lbl = format!("Load from active optimization run ({n_ok} pts)");
-                            if ui.button(RichText::new(lbl).strong()).clicked() {
+                            let bg = theme::solid_accent_bg(dark);
+                            let ink = theme::on_solid(bg);
+                            if ui
+                                .add(
+                                    egui::Button::new(theme::semibold(lbl).color(ink))
+                                        .fill(bg)
+                                        .corner_radius(theme::r_sm()),
+                                )
+                                .clicked()
+                            {
                                 self.load_opt(opt.clone());
                             }
                             if !opt_usable(opt) {
                                 ui.label(
                                     RichText::new("Needs at least 3 evaluated points and 1 objective to fit a GP response surface.")
                                         .small()
-                                        .weak(),
+                                        .color(theme::ink_muted(dark)),
                                 );
                             }
                         } else {
-                            ui.label(RichText::new("No completed optimization run in this model yet — run one from Case Setup, or click '3D Explorer' in Results → Design Space.").small().weak());
+                            ui.label(
+                                RichText::new("No completed optimization run in this model yet — define variables and run from Optimize → Problem.")
+                                    .small()
+                                    .color(theme::ink_muted(dark)),
+                            );
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(theme::SP_XS);
                     ui.horizontal_wrapped(|ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         if ui
@@ -1389,14 +1428,15 @@ impl Explorer {
                         }
                     });
                     if let Some(e) = &self.error {
-                        ui.add_space(8.0);
+                        ui.add_space(theme::SP_SM);
                         viewkit::status_banner(ui, viewkit::Severity::Error, e);
                     }
-                });
+                },
+            );
         });
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, active_opt: Option<Arc<OptimizationResult>>) {
+    fn ui(&mut self, ui: &mut egui::Ui, active_opt: Option<Arc<OptimizationResult>>, embedded: bool) {
         if let Some(m) = PENDING.lock().ok().and_then(|mut p| p.take()) {
             self.load_field(m, false);
         }
@@ -1429,16 +1469,25 @@ impl Explorer {
         if self.dirty {
             self.update(dark);
         }
-        egui::Panel::left("rom_explorer_controls")
+        let panel_id = if embedded { "rom_explorer_controls_inline" } else { "rom_explorer_controls" };
+        let scroll_id = if embedded { "rom_explorer_controls_scroll_inline" } else { "rom_explorer_controls_scroll" };
+        egui::Panel::left(panel_id)
             .default_size(290.0)
             .min_size(220.0)
             .max_size(460.0)
             .resizable(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::panel_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                    .corner_radius(if embedded { CornerRadius::same(theme::r_md()) } else { CornerRadius::ZERO })
+                    .inner_margin(Margin::same(theme::pad().round() as i8)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("rom_explorer_controls_scroll")
+                    .id_salt(scroll_id)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.controls(ui, active_opt.as_ref()));
+                    .show(ui, |ui| self.controls(ui, active_opt.as_ref(), embedded));
             });
         // Recompute immediately when controls() moved a slider, changed axes/objective, or switched
         // source so the 3D surface updates on this same frame with no blank frame or 1-frame lag.
@@ -1599,6 +1648,18 @@ thread_local! {
     static STATE: RefCell<HashMap<u64, Explorer>> = RefCell::new(HashMap::new());
 }
 
+/// Renders the live surrogate / ROM explorer directly inside an existing workspace panel
+/// (used by `Workspace::Optimize` -> `OptSubView::Surface`).
+pub fn show_embedded_contents(ui: &mut egui::Ui) {
+    let (doc, active_opt) = active_snapshot();
+    let key = doc.map(|(id, _)| id).unwrap_or(0);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let ex = s.entry(key).or_insert_with(Explorer::new);
+        ex.ui(ui, active_opt, true);
+    });
+}
+
 /// Draws the explorer window of the active model when it is open ([`set_open`]).
 pub fn show(ctx: &egui::Context) {
     let mut open = is_open(ctx);
@@ -1616,7 +1677,7 @@ pub fn show(ctx: &egui::Context) {
         let mut s = s.borrow_mut();
         let ex = s.entry(key).or_insert_with(Explorer::new);
         detach::native_window(ctx, "rom_explorer", &title, [1120.0, 720.0], &mut open, |ui| {
-            ex.ui(ui, active_opt.clone())
+            ex.ui(ui, active_opt.clone(), false)
         });
     });
     if !open {

@@ -76,6 +76,29 @@ pub const PHYS_MAGNETIC: Icon = Icon("phys_magnetic");
 pub const PHYS_MECHANICS: Icon = Icon("phys_mechanics");
 pub const PHYS_THERMAL: Icon = Icon("phys_thermal");
 
+// Workflow, CAD, and tool icons.
+pub const SKETCH: Icon = Icon("x_sketch");
+pub const EXTRUDE: Icon = Icon("x_extrude");
+pub const REVOLVE: Icon = Icon("x_revolve");
+pub const HOLE: Icon = Icon("x_hole");
+pub const FILLET: Icon = Icon("x_fillet");
+pub const CHAMFER: Icon = Icon("x_chamfer");
+pub const SHELL: Icon = Icon("x_shell");
+pub const PATTERN: Icon = Icon("x_pattern");
+pub const MESH: Icon = Icon("x_mesh");
+pub const MEASURE: Icon = Icon("x_measure");
+pub const ASSEMBLY: Icon = Icon("x_assembly");
+pub const SPLIT: Icon = Icon("x_split");
+pub const PARAM: Icon = Icon("x_param");
+pub const WIRE: Icon = Icon("x_wire");
+pub const TIDY: Icon = Icon("x_tidy");
+pub const COMPUTE: Icon = Icon("x_compute");
+pub const GAMEPAD: Icon = Icon("x_gamepad");
+pub const RECORD: Icon = Icon("x_record");
+pub const VIDEO: Icon = Icon("x_video");
+pub const CAMERA: Icon = Icon("x_camera");
+pub const REPORT: Icon = Icon("x_report");
+
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
     HOME,
@@ -147,6 +170,27 @@ pub const ALL: &[Icon] = &[
     PHYS_MAGNETIC,
     PHYS_MECHANICS,
     PHYS_THERMAL,
+    SKETCH,
+    EXTRUDE,
+    REVOLVE,
+    HOLE,
+    FILLET,
+    CHAMFER,
+    SHELL,
+    PATTERN,
+    MESH,
+    MEASURE,
+    ASSEMBLY,
+    SPLIT,
+    PARAM,
+    WIRE,
+    TIDY,
+    COMPUTE,
+    GAMEPAD,
+    RECORD,
+    VIDEO,
+    CAMERA,
+    REPORT,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -544,6 +588,146 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.rect(4.5, 6.0, 19.5, 18.0, 2.5);
             p.line([2.0, 12.0], [4.5, 12.0]);
             p.line([19.5, 12.0], [22.0, 12.0]);
+        }
+        // CAD & workflow icons (24 x 24 grid)
+        "x_sketch" => {
+            p.closed(&[[5.0, 18.0], [8.0, 6.0], [19.0, 9.0], [16.0, 19.0]]);
+            for q in [[5.0, 18.0], [8.0, 6.0], [19.0, 9.0], [16.0, 19.0]] {
+                p.dot(q, 1.5);
+            }
+        }
+        "x_extrude" => {
+            p.closed(&[[4.0, 14.0], [12.0, 10.0], [20.0, 14.0], [12.0, 18.0]]);
+            p.poly(&[[4.0, 14.0], [4.0, 17.0], [12.0, 21.0], [20.0, 17.0], [20.0, 14.0]]);
+            p.line([12.0, 10.0], [12.0, 2.5]);
+            p.poly(&[[9.0, 5.5], [12.0, 2.5], [15.0, 5.5]]);
+        }
+        "x_revolve" => {
+            p.closed(&[[12.0, 8.0], [19.0, 11.0], [19.0, 17.0], [12.0, 14.0]]);
+            p.line([12.0, 3.0], [12.0, 21.0]);
+            p.bezier([8.0, 8.0], [2.5, 10.0], [2.5, 15.0], [8.0, 17.0]);
+            p.poly(&[[5.0, 17.5], [8.0, 17.0], [6.5, 14.2]]);
+        }
+        "x_hole" => {
+            p.closed(&[[3.0, 12.0], [12.0, 7.0], [21.0, 12.0], [12.0, 17.0]]);
+            p.ellipse([12.0, 12.0], 3.6, 2.0);
+            p.poly(&[[3.0, 12.0], [3.0, 15.0], [12.0, 20.0], [21.0, 15.0], [21.0, 12.0]]);
+        }
+        "x_fillet" => {
+            let mut v = vec![[4.0, 20.0], [4.0, 11.0]];
+            for i in 1..=8 {
+                let a = (180.0 + 90.0 * i as f32 / 8.0).to_radians();
+                v.push([11.0 + 7.0 * a.cos(), 11.0 + 7.0 * a.sin()]);
+            }
+            v.extend_from_slice(&[[20.0, 4.0], [20.0, 20.0]]);
+            p.closed(&v);
+            p.thin(|p| {
+                p.line([9.0, 20.0], [9.0, 14.0]);
+                p.arc([14.0, 14.0], 5.0, 180.0, 270.0);
+                p.line([14.0, 9.0], [20.0, 9.0]);
+            });
+        }
+        "x_chamfer" => {
+            p.closed(&[[4.0, 20.0], [4.0, 11.0], [11.0, 4.0], [20.0, 4.0], [20.0, 20.0]]);
+            p.thin(|p| p.poly(&[[9.0, 20.0], [9.0, 13.5], [13.5, 9.0], [20.0, 9.0]]));
+        }
+        "x_shell" => {
+            p.rect(4.0, 5.0, 20.0, 19.0, 0.0);
+            p.poly(&[[8.0, 5.0], [8.0, 15.0], [16.0, 15.0], [16.0, 5.0]]);
+        }
+        "x_pattern" => {
+            p.rect(4.0, 4.0, 9.0, 9.0, 0.5);
+            p.rect(15.0, 4.0, 20.0, 9.0, 0.5);
+            p.rect(4.0, 15.0, 9.0, 20.0, 0.5);
+            p.rect(15.0, 15.0, 20.0, 20.0, 0.5);
+        }
+        "x_mesh" => {
+            p.closed(&[[3.0, 18.0], [10.0, 4.0], [21.0, 8.0], [18.0, 20.0]]);
+            p.thin(|p| {
+                p.poly(&[[3.0, 18.0], [14.0, 12.0], [21.0, 8.0]]);
+                p.poly(&[[10.0, 4.0], [14.0, 12.0], [18.0, 20.0]]);
+            });
+        }
+        "x_measure" => {
+            p.closed(&[[3.0, 16.0], [16.0, 3.0], [21.0, 8.0], [8.0, 21.0]]);
+            p.thin(|p| {
+                p.line([7.0, 12.0], [9.0, 14.0]);
+                p.line([10.0, 9.0], [13.0, 12.0]);
+                p.line([13.0, 6.0], [15.0, 8.0]);
+            });
+        }
+        "x_assembly" => {
+            p.closed(&[[12.0, 3.0], [17.0, 5.8], [17.0, 11.0], [12.0, 13.8], [7.0, 11.0], [7.0, 5.8]]);
+            p.line([3.0, 14.0], [7.0, 12.0]);
+            p.line([21.0, 14.0], [17.0, 12.0]);
+            p.poly(&[[3.0, 14.0], [3.0, 18.0], [8.0, 21.0], [12.0, 18.5], [16.0, 21.0], [21.0, 18.0], [21.0, 14.0]]);
+        }
+        "x_split" => {
+            p.rect(3.0, 4.0, 12.0, 20.0, 0.5);
+            p.poly(&[[12.0, 4.0], [21.0, 4.0], [21.0, 20.0], [12.0, 20.0]]);
+        }
+        "x_param" => {
+            p.bezier([5.0, 20.0], [8.0, 20.0], [8.0, 4.0], [12.0, 4.0]);
+            p.line([5.0, 10.0], [12.0, 10.0]);
+            p.line([14.0, 11.0], [20.0, 19.0]);
+            p.line([20.0, 11.0], [14.0, 19.0]);
+        }
+        "x_wire" => {
+            p.rect(2.5, 9.0, 8.0, 15.0, 0.5);
+            p.rect(16.0, 4.0, 21.5, 10.0, 0.5);
+            p.poly(&[[8.0, 12.0], [12.0, 12.0], [12.0, 7.0], [16.0, 7.0]]);
+        }
+        "x_tidy" => {
+            p.rect(3.0, 4.0, 9.0, 9.0, 0.5);
+            p.rect(15.0, 4.0, 21.0, 9.0, 0.5);
+            p.rect(9.0, 15.0, 15.0, 20.0, 0.5);
+            p.poly(&[[6.0, 9.0], [6.0, 12.0], [18.0, 12.0], [18.0, 9.0]]);
+            p.line([12.0, 12.0], [12.0, 15.0]);
+        }
+        "x_compute" => {
+            p.rect(6.0, 6.0, 18.0, 18.0, 1.0);
+            for a in [9.0, 15.0] {
+                p.line([a, 2.5], [a, 6.0]);
+                p.line([a, 18.0], [a, 21.5]);
+                p.line([2.5, a], [6.0, a]);
+                p.line([18.0, a], [21.5, a]);
+            }
+        }
+        "x_gamepad" => {
+            p.closed(&[
+                [7.0, 7.0],
+                [17.0, 7.0],
+                [20.5, 11.0],
+                [20.5, 16.5],
+                [18.5, 18.0],
+                [15.0, 15.0],
+                [9.0, 15.0],
+                [5.5, 18.0],
+                [3.5, 16.5],
+                [3.5, 11.0],
+            ]);
+            p.line([8.0, 9.5], [8.0, 12.5]);
+            p.line([6.5, 11.0], [9.5, 11.0]);
+            p.dot([15.0, 10.0], 1.1);
+            p.dot([17.0, 12.0], 1.1);
+        }
+        "x_record" => {
+            p.circle([12.0, 12.0], 8.5);
+            p.dot([12.0, 12.0], 4.0);
+        }
+        "x_video" => {
+            p.rect(3.0, 6.0, 15.0, 18.0, 1.5);
+            p.poly(&[[15.0, 11.0], [21.0, 7.0], [21.0, 17.0], [15.0, 13.0]]);
+        }
+        "x_camera" => {
+            p.closed(&[[3.0, 7.0], [8.0, 7.0], [10.0, 4.0], [14.0, 4.0], [16.0, 7.0], [21.0, 7.0], [21.0, 19.0], [3.0, 19.0]]);
+            p.circle([12.0, 13.0], 3.5);
+        }
+        "x_report" => {
+            p.closed(&[[5.0, 3.0], [15.0, 3.0], [19.0, 7.0], [19.0, 21.0], [5.0, 21.0]]);
+            p.line([8.0, 17.0], [8.0, 14.0]);
+            p.line([11.5, 17.0], [11.5, 11.0]);
+            p.line([15.0, 17.0], [15.0, 13.0]);
         }
         _ => return false,
     }

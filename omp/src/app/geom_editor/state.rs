@@ -28,21 +28,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-/// Top-level 3-stage workflow ribbon in the Geometry Editor (CAD, Assembly, Meshing).
-/// Defaults to [`GeomEditorStage::MeshingInterfaces`] so opening existing `GeometryAsset`s keeps
-/// the familiar Setup/Meshing workflow.
+/// Top-level 3-stage workflow in the unified Geometry workspace (CAD, Assembly, Meshing).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum GeomEditorStage {
-    /// Stage 1: Parametric 2D constraint sketcher, B-Rep feature timeline, and Simulation Prep.
-    SketchCad,
-    /// Stage 2: Multi-part CAD assemblies, URDF/3MF/STL/OBJ import, materials, interference & Mate Migration Wizard.
-    AssemblyMaterials,
-    /// Stage 3: Existing OMP Geometry Asset setup, meshing, and persistent interface rules.
+    /// Parametric 2D constraint sketcher, B-Rep feature timeline, primitives, and 1D/2D/3D features.
     #[default]
+    SketchCad,
+    /// Multi-part CAD assemblies, URDF/3MF/STL/OBJ import, materials, interference & Mate Migration Wizard.
+    AssemblyMaterials,
+    /// FE meshing, quality diagnostics, regions, and persistent GeomSelector interface rules.
     MeshingInterfaces,
 }
 
-pub(super) struct AsmMeshCache {
+/// Active focus target selected in the unified floating Model Tree switcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GeomViewTarget {
+    /// A `GeometryAsset` (1D, 2D, or 3D) or active SolidCraft CAD part.
+    #[default]
+    Asset,
+    /// A standalone multi-part `AssemblyAsset` (`project.assemblies[cad.selected_asm]`).
+    Assembly,
+    /// All 3D bodies from the model map (`d.preview`).
+    ModelPreview,
+}
+
+pub(crate) struct AsmMeshCache {
     pub(super) key: u64,
     pub(super) surfaces: Vec<(Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>, bool)>,
     pub(super) bounds: Option<([f64; 3], [f64; 3])>,
@@ -61,7 +71,7 @@ pub struct CadWorkspaceState {
     pub mat_filter: String,
     pub confirm_convert: bool,
     pub convert_mode: ConvertMode,
-    pub(super) asm_mesh_cache: Option<AsmMeshCache>,
+    pub(crate) asm_mesh_cache: Option<AsmMeshCache>,
 }
 
 impl Default for CadWorkspaceState {
@@ -80,6 +90,13 @@ impl Default for CadWorkspaceState {
             convert_mode: ConvertMode::Append,
             asm_mesh_cache: None,
         }
+    }
+}
+
+impl CadWorkspaceState {
+    pub(crate) fn clear_asm_cache(&mut self) {
+        self.asm_eval_cache.clear();
+        self.asm_mesh_cache = None;
     }
 }
 
@@ -135,6 +152,7 @@ pub(super) struct MeshRenderCache {
     pub(super) snap: Snapshot,
     pub(super) visuals: Vec<Visual>,
     pub(super) pick_points: Vec<([f64; 3], u32)>,
+    pub(super) bad_lines: Vec<([f64; 3], [f64; 3], bool)>,
     pub(super) bounds: Option<([f64; 3], [f64; 3])>,
 }
 
@@ -163,14 +181,19 @@ pub(super) struct Step1GizmoCache {
     pub(super) points: Vec<([f64; 3], Color32, f32)>,
 }
 
-pub(super) struct PendingDeleteModal {
-    pub(super) asset_id: u32,
-    pub(super) name: String,
-    pub(super) usage: GeometryUsage,
+pub(crate) struct PendingDeleteModal {
+    pub(crate) asset_id: u32,
+    pub(crate) name: String,
+    pub(crate) usage: GeometryUsage,
 }
 
 pub struct GeomEditorState {
     pub stage: GeomEditorStage,
+    pub view_target: GeomViewTarget,
+    /// Opens the right-docked CAD feature parameter editor for OMP parametric / imported `GeometryAsset`s.
+    pub cad_feature_inspector_open: bool,
+    /// Highlight inverted / highly skewed mesh elements in the 3D viewport.
+    pub show_bad_elements: bool,
     /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small.
     pub cad: Box<CadWorkspaceState>,
     /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small while preserving
@@ -187,6 +210,7 @@ pub struct GeomEditorState {
     /// Overlay the full 3D model preview (translucent) alongside the geometry currently being edited.
     pub show_model_preview: bool,
     pub(super) preview_ghost_rev: Option<u64>,
+    pub(super) preview_ghost_full: bool,
     pub(crate) preview_bounds: Option<([f64; 3], [f64; 3])>,
     pub node_edit: bool,
     pub node_edit_mode: NodeEditMode,
@@ -214,29 +238,29 @@ pub struct GeomEditorState {
     // Step 1 debounced background evaluation cache
     pub(super) eval_key: u64,
     pub(super) eval_outcome: Option<Result<Arc<EvalOutcome>, String>>,
-    pub(super) last_good_eval: Option<Arc<EvalOutcome>>,
+    pub(crate) last_good_eval: Option<Arc<EvalOutcome>>,
     pub(super) eval_bounds_key: u64,
-    pub(super) eval_bounds: Option<([f64; 3], [f64; 3])>,
-    pub(super) eval_job: Option<EvalJobHandle>,
-    pub(super) eval_want: Option<(u64, Instant)>,
-    pub(super) eval_immediate: bool,
+    pub(crate) eval_bounds: Option<([f64; 3], [f64; 3])>,
+    pub(crate) eval_job: Option<EvalJobHandle>,
+    pub(crate) eval_want: Option<(u64, Instant)>,
+    pub(crate) eval_immediate: bool,
     // Async import file reader
     pub(super) import_job: Option<ImportJobHandle>,
     // Step 2 debounced cancellable mesh worker
-    pub(super) mesh_job: Option<MeshJobHandle>,
-    pub(super) mesh_want: Option<(String, Instant)>,
-    pub(super) mesh_now: bool,
-    pub(super) mesh_failed: Option<(String, String)>,
-    pub(super) last_mesh_key: String,
-    pub(super) last_mesh: Option<Arc<Mesh>>,
-    pub(super) last_quality: Option<MeshQuality>,
-    pub(super) last_report: Option<omp::fe::quality::QualityReport>,
+    pub(crate) mesh_job: Option<MeshJobHandle>,
+    pub(crate) mesh_want: Option<(String, Instant)>,
+    pub(crate) mesh_now: bool,
+    pub(crate) mesh_failed: Option<(String, String)>,
+    pub(crate) last_mesh_key: String,
+    pub(crate) last_mesh: Option<Arc<Mesh>>,
+    pub(crate) last_quality: Option<MeshQuality>,
+    pub(crate) last_report: Option<omp::fe::quality::QualityReport>,
     /// Periodic-pair match results of the current mesh: (mesh pointer, pair count, name -> (pairs, max error) or error).
     pub(super) last_periodic: Option<(usize, usize, Vec<(String, Result<(usize, f64), String>)>)>,
     /// Apply constraints, loads and material of a Nastran / Abaqus deck to the part bound to the imported mesh.
     pub(super) apply_deck: bool,
-    pub(super) resolved_key: u64,
-    pub(super) resolved_ifaces: Vec<ResolvedInterface>,
+    pub(crate) resolved_key: u64,
+    pub(crate) resolved_ifaces: Vec<ResolvedInterface>,
     pub(super) resolved_err: Option<String>,
     // Viewport caches
     pub(super) mesh_render_cache: Option<MeshRenderCache>,
@@ -245,15 +269,22 @@ pub struct GeomEditorState {
     pub(super) outlines_2d_key: (u64, i32),
     pub(super) outlines_2d: Vec<(Vec<P>, bool)>,
     pub(super) gizmo_cache: Option<Step1GizmoCache>,
-    pub(super) pending_delete: Option<PendingDeleteModal>,
+    pub(crate) pending_delete: Option<PendingDeleteModal>,
     /// Offline/high-res still render export dialog for Geometry Editor 3D views.
     pub render_export: RenderExport,
+    /// Last dark-mode state synced to `solidcraft_embed::theme`.
+    pub(crate) last_synced_dark: Option<bool>,
+    /// Last `Doc::geom_sub` observed by the embedded Geometry workspace (for two-way sketch/stage sync).
+    pub(super) last_geom_sub: Option<crate::app::ribbon::GeomSubView>,
 }
 
 impl Default for GeomEditorState {
     fn default() -> Self {
         Self {
-            stage: GeomEditorStage::MeshingInterfaces,
+            stage: GeomEditorStage::SketchCad,
+            view_target: GeomViewTarget::Asset,
+            cad_feature_inspector_open: false,
+            show_bad_elements: false,
             cad: Box::new(CadWorkspaceState::default()),
             solidcraft: Box::new(crate::app::solidcraft_ui::SolidCraftWorkspace::default()),
             selected_asset: None,
@@ -266,6 +297,7 @@ impl Default for GeomEditorState {
             show_vertices: true,
             show_model_preview: false,
             preview_ghost_rev: None,
+            preview_ghost_full: false,
             preview_bounds: None,
             node_edit: false,
             node_edit_mode: NodeEditMode::Click,
@@ -317,6 +349,8 @@ impl Default for GeomEditorState {
             gizmo_cache: None,
             pending_delete: None,
             render_export: RenderExport::default(),
+            last_synced_dark: None,
+            last_geom_sub: None,
         }
     }
 }
@@ -446,22 +480,30 @@ impl GeomEditorState {
             self.selected_asset = None;
             self.reset_for_asset_switch();
         }
-        if self.selected_asset.is_none()
+        if self.view_target == GeomViewTarget::Asset
+            && self.selected_asset.is_none()
             && let Some(first) = project.geometries.first()
         {
             self.selected_asset = Some(first.id);
             self.reset_for_asset_switch();
         }
+        if self.view_target == GeomViewTarget::Assembly && project.assemblies.is_empty() {
+            self.view_target = GeomViewTarget::Asset;
+        }
+        if !project.assemblies.is_empty() && self.cad.selected_asm >= project.assemblies.len() {
+            self.cad.selected_asm = project.assemblies.len() - 1;
+            self.cad.clear_asm_cache();
+        }
     }
 }
 
-pub(super) enum PendingRename {
+pub(crate) enum PendingRename {
     Interface { old: String, new: String },
     Region { old: String, new: String },
     Feature { old: String, new: String },
 }
 
-pub(super) enum InspectorAction {
+pub(crate) enum InspectorAction {
     PromoteInlineProfile { feat_id: u32, features: Vec<GeomFeature> },
     ReloadImport { feat_id: u32, path: PathBuf, embed: bool },
 }
@@ -470,13 +512,14 @@ pub(crate) struct EditorOut {
     pub(crate) changed: bool,
     pub(crate) discrete_commit: bool,
     pub(crate) select_comp: Option<u32>,
-    pub(super) renames: Vec<PendingRename>,
+    pub(crate) renames: Vec<PendingRename>,
 }
 
-pub(super) fn add_and_select_asset(project: &mut Project, st: &mut GeomEditorState, mut asset: GeometryAsset) {
+pub(crate) fn add_and_select_asset(project: &mut Project, st: &mut GeomEditorState, mut asset: GeometryAsset) {
     asset.name = project.unique_geometry_name(&asset.name);
     let id = project.add_geometry(asset);
     st.selected_asset = Some(id);
+    st.view_target = GeomViewTarget::Asset;
     st.reset_for_asset_switch();
 }
 
@@ -497,7 +540,7 @@ pub fn import_geometry_file(project: &mut Project, st: &mut GeomEditorState, pat
 pub const GEOMETRY_IMPORT_EXTS: [&str; 13] =
     ["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "bdf", "nas"];
 
-pub(super) fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, String, bool)> {
+pub(crate) fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, String, bool)> {
     let mut out = Vec::new();
     for c in &p.components {
         if c.geom.as_ref().is_some_and(|g| g.asset_id == asset_id) {
@@ -526,7 +569,7 @@ pub(super) fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, S
 }
 
 /// Returns `true` when component `comp` can bind a `GeometryAsset` of dimension `dim`.
-pub(super) fn comp_accepts_geom_dim(comp: &omp::model::Component, dim: GeomDim) -> bool {
+pub(crate) fn comp_accepts_geom_dim(comp: &omp::model::Component, dim: GeomDim) -> bool {
     match comp.kind.as_str() {
         "fe_line" => dim == GeomDim::D1,
         "fe_shell" | "mag_domain_2d" | "mag_domain_axi" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" => {
@@ -624,7 +667,7 @@ pub(super) fn allowed_shapes(dim: GeomDim) -> &'static [(ElemShape, &'static str
     }
 }
 
-pub(super) fn default_mesh_spec(dim: GeomDim) -> MeshSpec {
+pub(crate) fn default_mesh_spec(dim: GeomDim) -> MeshSpec {
     MeshSpec {
         enabled: true,
         shape: allowed_shapes(dim)[0].0,
@@ -1377,7 +1420,9 @@ pub(super) fn poll_or_start_eval(
                     st.eval_outcome = Some(Err("geometry evaluation worker stopped unexpectedly".into()));
                 }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
     }
     if finished {
@@ -1480,7 +1525,9 @@ pub(super) fn poll_or_start_mesh(
                     done = Some(Err("the meshing worker stopped unexpectedly".into()));
                 }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
     }
     if finished {
@@ -1701,7 +1748,7 @@ pub(super) fn is_modifier(op: &GeomOp) -> bool {
     )
 }
 
-pub(super) fn geom_op_name(op: &GeomOp) -> &'static str {
+pub(crate) fn geom_op_name(op: &GeomOp) -> &'static str {
     match op {
         GeomOp::Line { .. } => "Line",
         GeomOp::Arc { .. } => "Arc",
@@ -1736,7 +1783,7 @@ pub(super) fn geom_op_name(op: &GeomOp) -> &'static str {
     }
 }
 
-pub(super) fn feature_templates(dim: GeomDim) -> Vec<(&'static str, GeomOp, BoolOpOrMod)> {
+pub(crate) fn feature_templates(dim: GeomDim) -> Vec<(&'static str, GeomOp, BoolOpOrMod)> {
     match dim {
         GeomDim::D1 => vec![
             ("Line", GeomOp::Line { a: v3_num([0.0; 3]), b: v3_num([1.0, 0.0, 0.0]) }, BoolOpOrMod::Union),
@@ -1982,7 +2029,7 @@ pub(super) fn transform_point(tf: &omp_cad::Transform3D, p: [f64; 3]) -> [f64; 3
     [r[0] + tf.pos[0], r[1] + tf.pos[1], r[2] + tf.pos[2]]
 }
 
-pub(super) fn eval_assembly_solids(asm: &omp_cad::AssemblyAsset) -> BTreeMap<String, omp_cad::EvaluatedSolid> {
+pub(crate) fn eval_assembly_solids(asm: &omp_cad::AssemblyAsset) -> BTreeMap<String, omp_cad::EvaluatedSolid> {
     let mut map = BTreeMap::new();
     for p in &asm.parts {
         if let Ok(s) = omp_cad::evaluate_part(p, &BTreeMap::new()) {
@@ -1997,9 +2044,11 @@ pub(super) fn asm_mesh_cache_key(
     asm: &omp_cad::AssemblyAsset,
     eval_cache: &BTreeMap<String, omp_cad::EvaluatedSolid>,
     materials: &[omp::materials::MaterialDef],
+    dark: bool,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ai.hash(&mut h);
+    dark.hash(&mut h);
     asm.instances.len().hash(&mut h);
     for inst in &asm.instances {
         inst.id.hash(&mut h);

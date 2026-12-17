@@ -5,27 +5,43 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>OpenMultiPhysics Web</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231b1b1b'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%235091eb' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%235091eb'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23131313'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%233276cc' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%235698f5'/%3E%3C/svg%3E">
   <style>
     :root {
       color-scheme: dark light;
-      --bg: #1b1b1b;
-      --fg: #cdcdcd;
-      --muted: #949494;
-      --card: #212121;
-      --border: #383838;
-      --accent: #5091eb;
-      --error: #f06c5a;
+      --app: #131313;
+      --bg: #1d1d1d;
+      --fg: #ebebeb;
+      --fg2: #b4b4b4;
+      --muted: #8c8c8c;
+      --card: #252525;
+      --panel-alt: #202020;
+      --well: #2d2d2d;
+      --border: #3a3a3a;
+      --accent: #3276cc;
+      --accent-ink: #5698f5;
+      --error: #f59089;
+      --vp-top: #202020;
+      --vp-bot: #161616;
+      --r-sm: 2px;
+      --r-md: 4px;
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #f2f2f2;
-        --fg: #232323;
-        --muted: #5f5f5f;
-        --card: #fcfcfc;
-        --border: #d0d0d0;
-        --accent: #1e5fc3;
-        --error: #af1e19;
+        --app: #dcdcdc;
+        --bg: #f5f5f5;
+        --fg: #1a1a1a;
+        --fg2: #4a4a4a;
+        --muted: #6e6e6e;
+        --card: #ffffff;
+        --panel-alt: #efefef;
+        --well: #e8e8e8;
+        --border: #d9d9d9;
+        --accent: #236ead;
+        --accent-ink: #236ead;
+        --error: #b3261e;
+        --vp-top: #ebebeb;
+        --vp-bot: #dfdfdf;
       }
     }
     html, body {
@@ -34,7 +50,7 @@
       overflow: hidden;
       background: var(--bg);
       color: var(--fg);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: "Ubuntu", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     canvas {
       display: block;
@@ -81,31 +97,34 @@
       width: 100%;
       background: var(--card);
       border: 1px solid var(--error);
-      border-radius: 6px;
-      padding: 18px 20px;
+      border-radius: var(--r-md);
+      padding: 16px 18px;
       box-sizing: border-box;
     }
     .error-title {
-      font-size: 15px;
+      font-size: 14px;
       font-weight: 600;
       color: var(--error);
       margin-bottom: 8px;
     }
     .error-detail {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12px;
       line-height: 1.45;
       color: var(--fg);
+      background: var(--well);
+      border-radius: var(--r-sm);
+      padding: 8px 10px;
       white-space: pre-wrap;
       word-break: break-word;
-      margin: 0 0 14px 0;
+      margin: 0 0 12px 0;
       max-height: 220px;
       overflow: auto;
     }
     .reload-btn {
-      font-size: 13px;
-      padding: 6px 14px;
-      border-radius: 4px;
+      font-size: 12.5px;
+      padding: 5px 12px;
+      border-radius: var(--r-sm);
       border: 1px solid var(--border);
       background: var(--accent);
       color: #ffffff;

@@ -1,14 +1,14 @@
-//! Painting helpers for 3D projected coils, 0D network symbols, device cross-sections, and plots.
+//! Painting helpers for 0D network symbols, device cross-sections, and plots.
 
-use super::state::{PsiISeries, active_series_idx, bh_loop_area, place_label_rect};
+use super::state::{PsiISeries, active_series_idx, bh_loop_area};
 use crate::app::theme as app_theme;
 use crate::app::viewkit::{self, Hover, UnitSel, fmt2, theme};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use egui_plot::{LineStyle, PlotPoints, Points};
-use omp::mag::viz::{CoreBhViz, MagCoil3dViz, MagDeviceFrame, MagDeviceViz, MagNetComp, ReluctanceBranchViz};
-use wbm::render::Colormap;
+use omp::mag::viz::{CoreBhViz, MagDeviceFrame, MagDeviceViz, MagNetComp, ReluctanceBranchViz};
+use omp::colormap::{self, Colormap};
 
 pub(super) fn dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
     let d = b - a;
@@ -27,84 +27,8 @@ pub(super) fn dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: 
 }
 
 // =================================================================================================
-// Painting Helpers: 3D Coils, 0D Symbols, Device Cross-Sections, B-H / ψ-i Plots, Breakdown Bars
+// Painting Helpers: 0D Symbols, Device Cross-Sections, B-H / ψ-i Plots, Breakdown Bars
 // =================================================================================================
-
-pub(super) fn paint_projected_coil3d(
-    painter: &egui::Painter,
-    bounds: Rect,
-    coil: &MagCoil3dViz,
-    na: usize,
-    ua: usize,
-    va: usize,
-    plane_val: f32,
-    axis_span: f32,
-    zoom: f32,
-    to_screen: &dyn Fn([f32; 2]) -> Pos2,
-    dark: bool,
-    pill_bg: Color32,
-    tc: Color32,
-    placed_labels: &mut Vec<Rect>,
-) {
-    let ax_n =
-        (coil.axis[0] * coil.axis[0] + coil.axis[1] * coil.axis[1] + coil.axis[2] * coil.axis[2]).sqrt().max(1e-12);
-    let ax = [coil.axis[0] / ax_n, coil.axis[1] / ax_n, coil.axis[2] / ax_n];
-    let r_in = coil.radius.max(1e-4) as f32;
-    let r_out = coil.r_outer.max(coil.radius * 1.12).max(r_in as f64 + 1e-4) as f32;
-    let half_l = (0.5 * coil.length.max(coil.radius * 0.25)) as f32;
-    let cu_stroke = app_theme::warn(dark);
-    let cu_fill = cu_stroke.gamma_multiply(if dark { 0.48 } else { 0.35 });
-
-    let cu = coil.center[ua] as f32;
-    let cv = coil.center[va] as f32;
-    let cn = coil.center[na] as f32;
-
-    if ax[na].abs() > 0.72 {
-        // Cut plane is roughly perpendicular to coil axis -> concentric rings
-        let dist = (plane_val - cn).abs();
-        let near = dist <= half_l + 0.15 * axis_span;
-        let alpha = if near { 1.0 } else { 0.4 };
-        let sp = to_screen([cu, cv]);
-        painter.circle_stroke(sp, r_in * zoom, Stroke::new(1.8, cu_stroke.gamma_multiply(alpha)));
-        painter.circle_stroke(sp, r_out * zoom, Stroke::new(1.8, cu_stroke.gamma_multiply(alpha)));
-        let lcol = cu_stroke.gamma_multiply(alpha);
-        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(app_theme::FONT_MIN), lcol);
-        let desired = Rect::from_min_size(Pos2::new(sp.x + r_out * zoom + 4.0, sp.y - 0.5 * g.size().y), g.size());
-        let lr = place_label_rect(desired, bounds, placed_labels);
-        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(app_theme::R_SM), pill_bg);
-        painter.galley(lr.min, g, lcol);
-    } else {
-        // Cut plane cuts across coil sides -> two copper cross-section blocks with ⊗ / ⊙
-        let dist = (plane_val - cn).abs();
-        if dist > r_out + 0.2 * axis_span {
-            return;
-        }
-        let au = ax[ua] as f32;
-        let av = ax[va] as f32;
-        let alen = au.hypot(av).max(1e-6);
-        let dir = [au / alen, av / alen];
-        let perp = [-dir[1], dir[0]];
-        for (side, sym) in [(-1.0f32, "⊗"), (1.0f32, "⊙")] {
-            let corners = [
-                [cu + perp[0] * side * r_in - dir[0] * half_l, cv + perp[1] * side * r_in - dir[1] * half_l],
-                [cu + perp[0] * side * r_out - dir[0] * half_l, cv + perp[1] * side * r_out - dir[1] * half_l],
-                [cu + perp[0] * side * r_out + dir[0] * half_l, cv + perp[1] * side * r_out + dir[1] * half_l],
-                [cu + perp[0] * side * r_in + dir[0] * half_l, cv + perp[1] * side * r_in + dir[1] * half_l],
-            ];
-            let spts: Vec<Pos2> = corners.iter().map(|&p| to_screen(p)).collect();
-            painter.add(Shape::convex_polygon(spts.clone(), cu_fill, Stroke::new(1.3, cu_stroke)));
-            let mid =
-                to_screen([cu + perp[0] * side * 0.5 * (r_in + r_out), cv + perp[1] * side * 0.5 * (r_in + r_out)]);
-            painter.text(mid, Align2::CENTER_CENTER, sym, FontId::proportional(app_theme::FONT_MIN), tc);
-        }
-        let lbl_p = to_screen([cu + perp[0] * r_out, cv + perp[1] * r_out + dir[1] * half_l]);
-        let g = painter.layout_no_wrap(coil.name.clone(), FontId::proportional(app_theme::FONT_MIN), cu_stroke);
-        let desired = Rect::from_min_size(lbl_p + Vec2::new(4.0, -g.size().y), g.size());
-        let lr = place_label_rect(desired, bounds, placed_labels);
-        painter.rect_filled(lr.expand2(Vec2::new(3.0, 1.5)), CornerRadius::same(app_theme::R_SM), pill_bg);
-        painter.galley(lr.min, g, cu_stroke);
-    }
-}
 
 pub(super) fn format_branch_tip(ctx: &egui::Context, b: &ReluctanceBranchViz) -> String {
     let u_wb = UnitSel::get(ctx, "Wb");
@@ -191,7 +115,7 @@ pub(super) fn paint_mag_net_symbol(
     zoom: f32,
 ) {
     let (_, tc, wall) = theme(dark);
-    let fill_base = if dark { Color32::from_gray(41) } else { Color32::from_rgb(238, 241, 246) };
+    let fill_base = app_theme::panel_alt_fill(dark);
     let border_col = if selected {
         app_theme::accent(dark)
     } else if br.is_some_and(|b| b.demagnetized) {
@@ -253,7 +177,7 @@ pub(super) fn paint_mag_net_symbol(
             painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(border_w, border_col), StrokeKind::Inside);
             // Two opposing pole faces separated by an air gap
             let pole_w = r.width() * 0.26;
-            let pole_col = if dark { Color32::from_rgb(105, 118, 138) } else { Color32::from_rgb(120, 132, 150) };
+            let pole_col = app_theme::geom_solid_preview(dark);
             let left_pole = Rect::from_min_max(
                 Pos2::new(r.left() + 4.0, r.top() + 5.0),
                 Pos2::new(r.left() + 4.0 + pole_w, r.bottom() - 5.0),
@@ -295,8 +219,8 @@ pub(super) fn paint_mag_net_symbol(
             let mid_x = r.center().x;
             let n_rect = Rect::from_min_max(r.left_top(), Pos2::new(mid_x, r.bottom()));
             let s_rect = Rect::from_min_max(Pos2::new(mid_x, r.top()), r.right_bottom());
-            let n_col = Color32::from_rgb(195, 58, 58);
-            let s_col = Color32::from_rgb(52, 108, 198);
+            let n_col = app_theme::adapt_for_theme(Color32::from_rgb(195, 58, 58), dark);
+            let s_col = app_theme::adapt_for_theme(Color32::from_rgb(52, 108, 198), dark);
             painter.rect_filled(n_rect, CornerRadius::same(3), n_col);
             painter.rect_filled(s_rect, CornerRadius::same(3), s_col);
             painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(border_w, border_col), StrokeKind::Inside);
@@ -381,11 +305,11 @@ pub(super) fn paint_device_schematic(
     });
     let b_frac = (fr.b_t.abs() / max_b).clamp(0.0, 1.0) as f32;
     let i_frac = (fr.current_a.abs() / max_i).clamp(0.0, 1.0) as f32;
-    let rgb = Colormap::Turbo.eval(b_frac as f64);
+    let rgb = colormap::eval_rgb(Colormap::Viridis, b_frac as f64);
     let b_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    let iron_base = if dark { Color32::from_gray(86) } else { Color32::from_rgb(138, 148, 164) };
+    let iron_base = app_theme::geom_solid_preview(dark);
     let iron_col = viewkit::mix(iron_base, b_col, 0.18 + 0.52 * b_frac);
-    let cu_col = viewkit::mix(Color32::from_rgb(170, 96, 40), app_theme::warn(dark), i_frac);
+    let cu_col = viewkit::mix(app_theme::adapt_for_theme(Color32::from_rgb(170, 96, 40), dark), app_theme::warn(dark), i_frac);
     let cu_ink = app_theme::on_solid(cu_col);
     let force_col = app_theme::iface_active(dark);
     let gap_info_col = app_theme::info(dark);
@@ -621,8 +545,8 @@ pub(super) fn paint_device_schematic(
             let pm_h = h * 0.24;
             let top_pm = Rect::from_min_max(box_r.left_top(), Pos2::new(box_r.right(), box_r.top() + pm_h));
             let bot_pm = Rect::from_min_max(Pos2::new(box_r.left(), box_r.bottom() - pm_h), box_r.right_bottom());
-            let n_col = Color32::from_rgb(195, 58, 58);
-            let s_col = Color32::from_rgb(52, 108, 198);
+            let n_col = app_theme::adapt_for_theme(Color32::from_rgb(195, 58, 58), dark);
+            let s_col = app_theme::adapt_for_theme(Color32::from_rgb(52, 108, 198), dark);
             draw_p.rect_filled(top_pm, CornerRadius::same(3), n_col);
             draw_p.rect_filled(bot_pm, CornerRadius::same(3), s_col);
             draw_p.text(
@@ -769,7 +693,7 @@ pub(super) fn paint_stacked_bar(ui: &mut egui::Ui, segs: &[(String, f64, Color32
     let w = ui.available_width().max(120.0);
     let (resp, painter) = ui.allocate_painter(Vec2::new(w, 18.0), Sense::hover());
     let r = resp.rect;
-    let bg = if dark { Color32::from_gray(42) } else { Color32::from_gray(224) };
+    let bg = app_theme::well_fill(dark);
     painter.rect_filled(r, CornerRadius::same(3), bg);
     let mut x = r.left();
     for (_, v, col, _) in segs {
@@ -798,9 +722,9 @@ pub(super) fn paint_demag_status(ui: &mut egui::Ui, demag: bool, margin_pct: f64
     if demag {
         ui.label(RichText::new("DEMAGNETIZED").strong().color(app_theme::error(dark)));
     } else if margin_pct < 20.0 {
-        ui.label(RichText::new("Low Margin").strong().color(app_theme::warn(dark)));
+        ui.label(RichText::new("Low margin").strong().color(app_theme::warn(dark)));
     } else {
-        ui.label(RichText::new("OK").strong().color(app_theme::success(dark)));
+        ui.label(RichText::new("Meets criterion").strong().color(app_theme::success(dark)));
     }
 }
 

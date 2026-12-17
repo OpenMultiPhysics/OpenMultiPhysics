@@ -1,3 +1,7 @@
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(all(feature = "gui", any(windows, feature = "cli-gui")))]
 #[path = "../app/mod.rs"]
 mod app;

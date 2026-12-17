@@ -1081,7 +1081,15 @@ fn diff_cases(a: &CaseSetup, b: &CaseSetup) -> CaseSetupDiff {
 /// diagnostics) that depend on machine load and are reported as informational timing deltas
 /// rather than KPI regressions.
 fn is_wall_clock_channel(_comp: &str, name: &str) -> bool {
-    matches!(name, "wall time per step" | "real-time factor" | "real-time factor (wall time / simulated time)")
+    matches!(
+        name,
+        "wall time per step"
+            | "real-time factor"
+            | "real-time factor (wall time / simulated time)"
+            | "real-time factor (Chrono mechanics only)"
+            | "performance"
+    ) || name.contains("wall time")
+        || name.contains("real-time factor")
 }
 
 fn is_wall_clock_label(label: &str) -> bool {

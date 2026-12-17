@@ -2823,10 +2823,15 @@ impl Built {
                 if eps_e > tol_e {
                     step_event = true;
                     if eps_e > 5.0 * tol_e {
-                        let n_warn = self.log.iter().filter(|s| s.contains("power-bond residual")).count();
-                        if n_warn < 5 {
+                        self.mr.power_bond_warn_count += 1;
+                        if self.mr.power_bond_warn_count <= 5 {
+                            let suffix = if self.mr.power_bond_warn_count == 5 {
+                                " (further occurrences summarized at end of run)"
+                            } else {
+                                ""
+                            };
                             self.log.push(format!(
-                                "warning: power-bond residual eps_E = {eps_e:.3e} exceeds 5x tolerance ({:.3e}) at t = {:.4} s: dropping interface extrapolation to ZOH (consider reducing Study dt or tightening accuracy preset)",
+                                "warning: power-bond residual eps_E = {eps_e:.3e} exceeds 5x tolerance ({:.3e}) at t = {:.4} s: dropping interface extrapolation to ZOH (consider reducing Study dt or tightening accuracy preset){suffix}",
                                 5.0 * tol_e,
                                 t0 + dt
                             ));

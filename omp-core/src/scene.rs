@@ -163,6 +163,8 @@ pub struct MultiRateState {
     pub power_bond_max_eps: f64,
     /// Normalized Sadjina power-bond interface energy residual on the most recent macro step [-].
     pub power_bond_last_eps: f64,
+    /// Number of steps on which the Sadjina power-bond residual exceeded 5× tolerance.
+    pub power_bond_warn_count: u64,
     /// Most recent macro time step [s] passed to `Built::step`.
     pub last_dt: f64,
     /// Circuit stats snapshots at the previous recorded output frame (for per-step iteration averages).
@@ -205,6 +207,7 @@ impl Default for MultiRateState {
             events_localized: 0,
             power_bond_max_eps: 0.0,
             power_bond_last_eps: 0.0,
+            power_bond_warn_count: 0,
             last_dt: 0.0,
             circ_prev_steps: 0,
             circ_prev_iters: 0,

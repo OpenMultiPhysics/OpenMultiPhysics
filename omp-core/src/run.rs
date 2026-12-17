@@ -3983,7 +3983,14 @@ fn run_case_impl(
                         parts.push(format!("events localized {}", b.mr.events_localized));
                     }
                     if st.substeps.use_power_bond() || b.mr.power_bond_max_eps > 0.0 {
-                        parts.push(format!("max power-bond residual {:.3e}", b.mr.power_bond_max_eps));
+                        if b.mr.power_bond_warn_count > 5 {
+                            parts.push(format!(
+                                "max power-bond residual {:.3e} ({} step(s) > 5x tol)",
+                                b.mr.power_bond_max_eps, b.mr.power_bond_warn_count
+                            ));
+                        } else {
+                            parts.push(format!("max power-bond residual {:.3e}", b.mr.power_bond_max_eps));
+                        }
                     }
                     lg.say(format!("multi-rate summary: {}", parts.join("; ")));
                 }

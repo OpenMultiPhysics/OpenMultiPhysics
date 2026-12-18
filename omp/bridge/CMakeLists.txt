@@ -61,8 +61,25 @@ if(APPLE)
   target_link_options(omp_chrono PRIVATE -Wl,-headerpad_max_install_names)
 endif()
 if(WIN32)
-  # the C API has no dllexport annotations
-  set_target_properties(omp_chrono PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  # Export only the C API functions declared in omp_chrono.h via a generated module-definition (.def) file.
+  # WINDOWS_EXPORT_ALL_SYMBOLS exports every internal C++ template instantiation (Eigen, Chrono, Sensor, OCCT)
+  # and exceeds Windows' 65,535-symbol PE DLL export table limit (MSVC LNK1189).
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/omp_chrono.h" _omp_hdr)
+  string(REGEX MATCHALL "omp_[A-Za-z0-9_]+[ \t\r\n]*\\(" _omp_raw "${_omp_hdr}")
+  set(_omp_syms "")
+  foreach(_m IN LISTS _omp_raw)
+    string(REGEX REPLACE "[ \t\r\n]*\\($" "" _sym "${_m}")
+    list(APPEND _omp_syms "${_sym}")
+  endforeach()
+  list(REMOVE_DUPLICATES _omp_syms)
+  list(SORT _omp_syms)
+  set(_omp_def_content "LIBRARY omp_chrono\nEXPORTS\n")
+  foreach(_sym IN LISTS _omp_syms)
+    string(APPEND _omp_def_content "  ${_sym}\n")
+  endforeach()
+  set(_omp_def "${CMAKE_CURRENT_BINARY_DIR}/omp_chrono.def")
+  file(WRITE "${_omp_def}" "${_omp_def_content}")
+  target_sources(omp_chrono PRIVATE "${_omp_def}")
 endif()
 # the data folder of this machine as a fallback for local builds; a package build (OMP_PACKAGE_BUILD, set by omp/build.rs for
 # the dist profile) embeds no build-machine path

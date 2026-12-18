@@ -152,7 +152,7 @@ def from_conda(src, out):
             for f in glob.glob(os.path.join(meta, "*.json")):
                 with open(f, encoding="utf-8") as fh:
                     j = json.load(fh)
-                if rel not in (x.lower() for x in j.get("files", [])):
+                if rel not in (x.replace("\\", "/").lower() for x in j.get("files", [])):
                     continue
                 n = 0
                 lic = conda_license_dir(j, d, os.path.basename(f)[:-len(".json")])

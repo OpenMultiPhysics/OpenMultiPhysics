@@ -635,15 +635,24 @@ dll_imports() {
 
 bundle_windows() {
   command -v dumpbin >/dev/null 2>&1 || die "dumpbin not found (MSVC environment: ilammy/msvc-dev-cmd); it is needed to find and verify the DLL dependencies"
-  # oneMKL / OpenCASCADE / vcpkg DLLs (oneMKL loads its layer DLLs by name at run time, so all of them are copied)
-  local d f dep src n=0
+  # oneMKL / OpenCASCADE / vcpkg DLLs (oneMKL loads its layer DLLs by name at run time, so its runtime DLLs are
+  # copied eagerly; for conda environments like mkl/Library/bin, only MKL/iomp5 DLLs are copied here so unrelated
+  # conda dependencies such as ucrt/hwloc/libxml2/vulkan-1 are skipped and real transitive imports are pulled by dumpbin)
+  local d f dep src low is_conda_bin n=0
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] && [ -d "$d" ] || continue
+    is_conda_bin=0
+    [ -d "$d/../../conda-meta" ] && is_conda_bin=1
     for f in "$d"/*.dll; do
       [ -e "$f" ] || continue
+      low="$(basename "$f" | tr 'A-Z' 'a-z')"
+      is_system_dll "$low" && continue
       # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI / unused TBB/PGI layers,
       # OpenCASCADE Draw test harness, and the Khronos Vulkan ICD loader (always use the host GPU driver's System32\vulkan-1.dll)
-      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*|vulkan-1*) continue ;; esac
+      case "$low" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*|vulkan-1*) continue ;; esac
+      if [ "$is_conda_bin" = 1 ]; then
+        case "$low" in mkl_*|libiomp5*) ;; *) continue ;; esac
+      fi
       have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null
     done
   done

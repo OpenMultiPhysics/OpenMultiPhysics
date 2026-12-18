@@ -40,7 +40,7 @@ For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics em
 
 ## Coupled Multiphysics Examples
 
-Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software. All wall-clock solve times were measured on an **Apple M4 Max MacBook Pro** (`--release` profile):
+Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software. All wall-clock solve times were measured on an **Apple M4 Max MacBook Pro (14-core CPU, 36-core GPU)** (`--release` profile):
 
 <table>
   <tr>
@@ -210,7 +210,7 @@ OpenMultiPhysics ships with **733 ready-to-run examples** (**36 full-system**, 1
 
 Run `omp-cli scorecard --md` on any machine to execute the built-in **19-case multi-domain verification suite** against closed-form analytical solutions, conservation laws, and open standards (ASME, ISO, JEDEC, NAFEMS). Full benchmark tables and reproduction commands live in [`BENCHMARKS.md`](BENCHMARKS.md).
 
-### Multi-Domain Scorecard Highlights (**19/19 meets criterion in 3.38 s** on Apple M4 Max)
+### Multi-Domain Scorecard Highlights (**19/19 meets criterion in 3.38 s** on 14-core / 36-GPU Apple M4 Max)
 
 | Domain | Benchmark (`demo`) | Reference Solution / Open Standard | Relative Error | Wall Time | Status |
 |---|---|---|---:|---:|---|
@@ -224,7 +224,7 @@ Run `omp-cli scorecard --md` on any machine to execute the built-in **19-case mu
 | **Refrigeration / Chemistry** | Transcritical $\text{CO}_2$ (`ref_co2_heat_pump`) &amp; Cantera $\text{CH}_4$ PSR | First-law balance (90 bar) &amp; stoichiometric PSR equilibrium | **0.0000% / 0.0124%** | 0.38 / 0.14 s | Meets criterion |
 | **Standards &amp; Post** | ASME Sec. VIII SCL · NAFEMS R0031 CLT · ISO 532-1 Loudness · B-rep Inertia | Open ASME / NAFEMS / ISO / signed-tetrahedron references | **0.0000%** (1.77% ISO 532-1) | < 0.01 s | Meets criterion |
 
-### Verified GPU &amp; Robotics Solver Highlights (Apple M4 Max)
+### Verified GPU &amp; Robotics Solver Highlights (Apple M4 Max · 14-Core CPU / 36-Core GPU)
 
 | Engine / Subsystem | Benchmark | Measured Accuracy | Wall Time |
 |---|---|---|---|

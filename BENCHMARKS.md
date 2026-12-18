@@ -10,7 +10,7 @@ This document reports verified accuracy and wall-clock performance benchmarks fo
 
 | Parameter | Value |
 |---|---|
-| Host system | Apple MacBook Pro, Apple M4 Max (16-core CPU, 40-core Metal GPU, unified memory) |
+| Host system | Apple MacBook Pro, Apple M4 Max (14-core CPU, 36-core Metal GPU, unified memory) |
 | Operating system | macOS (Apple Silicon, `aarch64-apple-darwin`) |
 | GPU compute backend | `wgpu` on Apple Metal (CubeCL / WGSL compute shaders; cross-platform Vulkan / DX12 / CUDA supported) |
 | CPU linear algebra | Apple Accelerate Sparse Solvers + Eigen3 (`EIGEN_MPL2_ONLY`) + `faer` pure-Rust sparse LU |

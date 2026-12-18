@@ -18,9 +18,9 @@ use crate::fe::ElemShape;
 #[cfg(feature = "cad-solidcraft")]
 use crate::model::CaseParam;
 use crate::model::{CaseSetup, Project};
-use omp_cad::{AssemblyAsset, CadPart, EvaluatedSolid, JointKind, build_evaluated_solid};
+use omp_cad::{AssemblyAsset, AssemblyJoint, CadPart, EvaluatedSolid, JointKind, build_evaluated_solid};
 #[cfg(feature = "cad-solidcraft")]
-use omp_cad::{AssemblyJoint, CadParam, ExposedCadParam, PartInstance, PhysicsRole, Transform3D};
+use omp_cad::{CadParam, ExposedCadParam, PartInstance, PhysicsRole, Transform3D};
 use serde_json::Value;
 #[cfg(feature = "cad-solidcraft")]
 use serde_json::json;

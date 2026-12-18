@@ -35,6 +35,8 @@ Tools that package the stand-alone applications expect these files; they are not
 * `crates/look/icons/design/svg/`: all 582 icon masters are new drawings, made from analytic geometry
   in the colour roles of `crates/color/inputs/palette.toml` by
   `crates/look/icons/design/tools/author/draw_icons.py`. The upstream artwork was not used.
+* `crates/look/Cargo.toml`: SPDX `license` updated to `(MIT OR Apache-2.0) AND OFL-1.1` to reflect the
+  replaced neutral icon artwork (IBM Plex fonts remain SIL OFL 1.1).
 * `crates/look/icons/design/review.json`: the acceptance records of the upstream artwork are removed.
 * `crates/look/src/glyphs.rs`: the code-drawn application mark is a neutral cube.
 * `crates/viewport/src/app_icon.rs`: the application icon is a transparent placeholder.

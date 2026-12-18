@@ -75,6 +75,9 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // MSVC defaults to a 1 MiB main-thread stack (vs. 8 MiB on macOS/Linux), which overflows
+        // during GUI startup when constructing OmpApp + SolidCraft's embedded editor state.
+        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
         if env::var_os("CARGO_FEATURE_GUI").is_some() {
             embed_icon(&manifest, &out_dir, &version);
         }

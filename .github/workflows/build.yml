@@ -629,9 +629,12 @@ jobs:
             || { echo "::error::prebuilt Chrono package was built without Chrono::Sensor"; exit 1; }
           [ -n "$CFG" ] && grep -Eqi 'Chrono_FMI_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
             || { echo "::error::prebuilt Chrono package was built without Chrono::FMI"; exit 1; }
-          if [ "$RUNNER_OS" != "macOS" ]; then
-            ls build/chrono/share/chrono/sensor_shaders/vulkan/*.spv build/chrono/sensor_shaders/vulkan/*.spv >/dev/null 2>&1 \
-              || { echo "::error::prebuilt Chrono package has no compiled Vulkan SPIR-V shaders (*.spv) for Chrono::Sensor"; exit 1; }
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ls build/chrono/share/chrono/sensor_shaders/vulkan/*.spv >/dev/null 2>&1 \
+              || { echo "::error::prebuilt Chrono package has no compiled Vulkan SPIR-V shaders (*.spv) under share/chrono/sensor_shaders/vulkan"; exit 1; }
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            ls build/chrono/sensor_shaders/vulkan/*.spv >/dev/null 2>&1 \
+              || { echo "::error::prebuilt Chrono package has no compiled Vulkan SPIR-V shaders (*.spv) under sensor_shaders/vulkan"; exit 1; }
           fi
           # every package must use double-precision Bullet collision (-DCH_USE_BULLET_DOUBLE=ON, scripts/build_chrono.sh).
           # ChronoConfig.cmake / ChConfig.h do not record it (the define is private to Chrono_core), so the package

@@ -1174,6 +1174,7 @@ impl LiveRenderer {
             }
         }
         // Poll any in-flight background scene rebuild before touching `self.traced`.
+        let mut built_just_arrived = false;
         if let Some((_job_rev, job_env, job)) = &self.scene_job {
             if let Some(res) = job.poll() {
                 self.scene_job = None;
@@ -1189,7 +1190,7 @@ impl LiveRenderer {
                         let geom = PtGeometry::from_render_scene(scene, cam);
                         if let Ok(lighting) = env::lighting(&s.env, scene.light, scene.base_dir.as_deref()) {
                             let a = tr.tracer.try_refit(sc, &geom, &lighting);
-                            if matches!(a, RefitAttempt::Refit(_)) {
+                            if matches!(a, RefitAttempt::Refit(_) | RefitAttempt::Degraded) {
                                 sc.record_updates(&self.rd, enc);
                                 final_rev = self.revision;
                             }
@@ -1208,6 +1209,7 @@ impl LiveRenderer {
                     tr.env = Some(built.env);
                     tr.env_note = built.env_note;
                     tr.need_reset = true;
+                    built_just_arrived = true;
                 }
             } else if *job_env != s.env {
                 // Only cancel when the environment itself changed; during animation let the in-flight
@@ -1218,7 +1220,7 @@ impl LiveRenderer {
             }
         }
         let mut tr = self.traced.take().ok_or("live render: no tracer")?;
-        let res = self.traced_frame(&mut tr, enc, scene, cam, w, h, s, interacting, cpu_ms);
+        let res = self.traced_frame(&mut tr, enc, scene, cam, w, h, s, interacting, cpu_ms, built_just_arrived);
         self.traced = Some(tr);
         res
     }
@@ -1234,6 +1236,7 @@ impl LiveRenderer {
         s: &LiveSettings,
         interacting: bool,
         cpu_ms: Option<f32>,
+        built_just_arrived: bool,
     ) -> Result<(), String> {
         let rd = self.rd.clone();
         let pt = matches!(s.preset, LivePreset::Pt | LivePreset::Pbr);
@@ -1258,7 +1261,15 @@ impl LiveRenderer {
             tr.env = Some(s.env.clone());
             env_changed = false;
         }
-        let sync = if tr.scene_rev != Some(self.revision) || env_changed {
+        let sync = if built_just_arrived && !env_changed {
+            // A fresh background BVH just arrived: always trace it on this frame so topology-changing
+            // animations (e.g. liquid meshes, varying particle/contact counts) never livelock in
+            // hold_traced_frame, while kicking off the next revision's rebuild in the background.
+            if tr.scene_rev != Some(self.revision) && self.scene_job.is_none() {
+                self.start_scene_job(tr, scene, cam, &s.env, false)?;
+            }
+            SceneSync::Rebuilt
+        } else if tr.scene_rev != Some(self.revision) || env_changed {
             let t0 = Instant::now();
             if tr.tested && tr.scene.is_some() {
                 let geom = PtGeometry::from_render_scene(scene, cam);
@@ -1284,7 +1295,7 @@ impl LiveRenderer {
                     let attempt = match tr.scene.as_mut() {
                         Some(sc) => {
                             let a = tr.tracer.try_refit(sc, &geom, &lighting);
-                            if matches!(a, RefitAttempt::Refit(_)) {
+                            if matches!(a, RefitAttempt::Refit(_) | RefitAttempt::Degraded) {
                                 sc.record_updates(&rd, enc);
                             }
                             a
@@ -1307,18 +1318,43 @@ impl LiveRenderer {
                                 self.start_scene_job(tr, scene, cam, &s.env, true)?;
                             }
                             // Once tr.scene is initialized, NEVER flash back to shadowless GpuRaster:
-                            // keep tracing against the existing valid BVH until the fresh rebuild finishes.
+                            // try_refit already uploaded the valid refitted geometry, so keep tracing
+                            // the live frame until the fresh SAH rebuild finishes in the background.
                             tr.path = "BVH refit (rebuilding)".to_string();
+                            tr.scene_rev = Some(self.revision);
+                            tr.env = Some(s.env.clone());
+                            tr.scene_ms = t0.elapsed().as_secs_f32() * 1e3;
                             SceneSync::Refit
                         }
                         RefitAttempt::Incompatible => {
                             if self.scene_job.is_none() {
                                 self.start_scene_job(tr, scene, cam, &s.env, false)?;
                             }
-                            if self.hold_traced_frame(enc, tr, "Updating GPU scene…")? {
+                            let cam_changed = tr.scene.as_ref().is_some_and(|sc| {
+                                tr.prev_cam.as_ref().is_none_or(|prev| {
+                                    let p0 = PtCamera::from_cam(
+                                        &pixel_cam(cam, prev.width, prev.height),
+                                        &sc.space(),
+                                        prev.width,
+                                        prev.height,
+                                    );
+                                    p0.o != prev.o
+                                        || p0.f != prev.f
+                                        || p0.r != prev.r
+                                        || p0.u != prev.u
+                                        || p0.scale != prev.scale
+                                        || p0.ortho != prev.ortho
+                                })
+                            });
+                            if !cam_changed && self.hold_traced_frame(enc, tr, "Updating GPU scene…")? {
                                 return Ok(());
                             }
-                            return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
+                            if tr.scene.is_some() {
+                                tr.path = "BVH rebuilding".to_string();
+                                SceneSync::Same
+                            } else {
+                                return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
+                            }
                         }
                     }
                 }

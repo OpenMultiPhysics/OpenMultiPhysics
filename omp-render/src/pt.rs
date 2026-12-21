@@ -1140,9 +1140,6 @@ impl PathTracer {
         let Some(st) = sc.cpu.refit(geom) else {
             return RefitAttempt::Incompatible;
         };
-        if st.degraded() {
-            return RefitAttempt::Degraded;
-        }
         let rd = &self.rd;
         let cpu = &sc.cpu;
         rd.queue.write_buffer(&sc.nodes, 0, bytemuck::cast_slice(&cpu.nodes));
@@ -1158,6 +1155,9 @@ impl PathTracer {
         sc.lighting = lighting.clone();
         if sc.rq.is_some() {
             sc.rq_dirty = true;
+        }
+        if st.degraded() {
+            return RefitAttempt::Degraded;
         }
         RefitAttempt::Refit(st)
     }

@@ -757,11 +757,6 @@ pub(crate) fn plane_fields_thermal(
     ]
 }
 
-/// Von Mises stress of a plane stress state [σx, σy, τxy].
-pub(crate) fn von_mises(s: &[f64; 3], kind: PlaneKind, nu: f64) -> f64 {
-    von_mises_with_sz_offset(s, kind, nu, 0.0)
-}
-
 fn von_mises_with_sz_offset(s: &[f64; 3], kind: PlaneKind, nu: f64, sz_offset: f64) -> f64 {
     let sz = if kind == PlaneKind::Strain { nu * (s[0] + s[1]) + sz_offset } else { 0.0 };
     (0.5 * ((s[0] - s[1]).powi(2) + (s[1] - sz).powi(2) + (sz - s[0]).powi(2)) + 3.0 * s[2] * s[2]).max(0.0).sqrt()

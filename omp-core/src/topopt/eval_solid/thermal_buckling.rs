@@ -775,11 +775,21 @@ fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn build_unit_geom_stiffness_2d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -> Vec<f64> {
+fn build_unit_geom_stiffness_2d(
+    ws: &SolidFemWorkspace,
+    ei: usize,
+    ue: &[f64],
+    thermal: Option<(&[f64], f64)>,
+) -> Vec<f64> {
     let ned = ws.n_edof;
     let nn = ws.n_elem_nodes;
     let mut kg = vec![0.0; ned * ned];
     let d2 = unit_constitutive_2d(ws.nu, ws.plane);
+    let alpha_eff = match thermal {
+        Some((_, alpha)) if ws.plane == PlaneKind::Strain => alpha * (1.0 + ws.nu),
+        Some((_, alpha)) => alpha,
+        None => 0.0,
+    };
     for (q, bmat) in ws.gp_b[ei].iter().enumerate() {
         let w = ws.gp_weights[ei][q];
         let mut eps = [0.0; 3];
@@ -790,6 +800,12 @@ fn build_unit_geom_stiffness_2d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -
                 s += row[j] * ue[j];
             }
             eps[r] = s;
+        }
+        if let Some((dte, _)) = thermal {
+            let dt_q: f64 = ws.gp_n[ei][q].iter().zip(dte).map(|(na, d)| na * d).sum();
+            let eps_th = alpha_eff * dt_q;
+            eps[0] -= eps_th;
+            eps[1] -= eps_th;
         }
         let sig = [
             d2[0][0] * eps[0] + d2[0][1] * eps[1] + d2[0][2] * eps[2],
@@ -813,7 +829,12 @@ fn build_unit_geom_stiffness_2d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -
     kg
 }
 
-fn build_unit_geom_stiffness_3d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -> Vec<f64> {
+fn build_unit_geom_stiffness_3d(
+    ws: &SolidFemWorkspace,
+    ei: usize,
+    ue: &[f64],
+    thermal: Option<(&[f64], f64)>,
+) -> Vec<f64> {
     let ned = ws.n_edof;
     let nn = ws.n_elem_nodes;
     let mut kg = vec![0.0; ned * ned];
@@ -828,6 +849,13 @@ fn build_unit_geom_stiffness_3d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -
                 s += row[j] * ue[j];
             }
             eps[r] = s;
+        }
+        if let Some((dte, alpha)) = thermal {
+            let dt_q: f64 = ws.gp_n[ei][q].iter().zip(dte).map(|(na, d)| na * d).sum();
+            let eps_th = alpha * dt_q;
+            eps[0] -= eps_th;
+            eps[1] -= eps_th;
+            eps[2] -= eps_th;
         }
         let mut sig = [0.0; 6];
         for r in 0..6 {
@@ -857,6 +885,56 @@ fn build_unit_geom_stiffness_3d(ws: &SolidFemWorkspace, ei: usize, ue: &[f64]) -
         }
     }
     kg
+}
+
+/// Computes unit-modulus element thermal load vector
+/// $\hat{\mathbf{f}}_{\text{th},e} = \int_{\Omega_e} \mathbf{B}^T \hat{\mathbf{D}} \boldsymbol{\varepsilon}_{\text{th}}\,d\Omega$
+/// directly from workspace Gauss data (does not require `cth_unit` or nonzero `ws.alpha_th`).
+fn build_unit_thermal_load_elem(ws: &SolidFemWorkspace, ei: usize, dte: &[f64], alpha: f64) -> Vec<f64> {
+    let ned = ws.n_edof;
+    let mut fe = vec![0.0; ned];
+    if alpha == 0.0 || dte.iter().all(|&v| v == 0.0) {
+        return fe;
+    }
+    if ws.dim == 2 {
+        let d2 = unit_constitutive_2d(ws.nu, ws.plane);
+        let alpha_eff = if ws.plane == PlaneKind::Strain { alpha * (1.0 + ws.nu) } else { alpha };
+        let s0 = (d2[0][0] + d2[0][1]) * alpha_eff;
+        let s1 = (d2[1][0] + d2[1][1]) * alpha_eff;
+        let s2 = (d2[2][0] + d2[2][1]) * alpha_eff;
+        for (q, bmat) in ws.gp_b[ei].iter().enumerate() {
+            let dt_q: f64 = ws.gp_n[ei][q].iter().zip(dte).map(|(na, d)| na * d).sum();
+            let wt = ws.gp_weights[ei][q] * dt_q;
+            let st0 = s0 * wt;
+            let st1 = s1 * wt;
+            let st2 = s2 * wt;
+            for j in 0..ned {
+                fe[j] += bmat[j] * st0 + bmat[ned + j] * st1 + bmat[2 * ned + j] * st2;
+            }
+        }
+    } else {
+        let d3 = unit_constitutive_3d(ws.nu);
+        let s_unit = [
+            (d3[0][0] + d3[0][1] + d3[0][2]) * alpha,
+            (d3[1][0] + d3[1][1] + d3[1][2]) * alpha,
+            (d3[2][0] + d3[2][1] + d3[2][2]) * alpha,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        for (q, bmat) in ws.gp_b[ei].iter().enumerate() {
+            let dt_q: f64 = ws.gp_n[ei][q].iter().zip(dte).map(|(na, d)| na * d).sum();
+            let wt = ws.gp_weights[ei][q] * dt_q;
+            for r in 0..3 {
+                let sr = s_unit[r] * wt;
+                let row = &bmat[r * ned..(r + 1) * ned];
+                for j in 0..ned {
+                    fe[j] += row[j] * sr;
+                }
+            }
+        }
+    }
+    fe
 }
 
 fn k_orthonormalize(k_csr: &CsrMatrix<f64>, basis: &mut Vec<Vec<f64>>) {
@@ -897,6 +975,91 @@ pub fn eval_buckling_unstructured(
     stiff_interp: StiffnessInterpolation,
     stress_interp: Option<StiffnessInterpolation>,
     loads: &[f64],
+    fixed_dofs: &[(usize, f64)],
+    cyclic: Option<&CyclicSymmetry>,
+    nev: usize,
+    agg: BucklingAggregation,
+    solver_opts: &SolidSolverOptions,
+    cache: &mut SolidSolverCache,
+) -> Result<BucklingEvalResult, String> {
+    eval_buckling_impl(
+        ws,
+        rho_phys,
+        stiff_interp,
+        stress_interp,
+        loads,
+        None,
+        fixed_dofs,
+        cyclic,
+        nev,
+        agg,
+        solver_opts,
+        cache,
+    )
+}
+
+/// Solves linearized thermal-preload buckling
+/// $(\mathbf{K} + \lambda \mathbf{K}_G(\boldsymbol{\sigma}_0))\boldsymbol{\phi} = \mathbf{0}$
+/// with prebuckling stress $\boldsymbol{\sigma}_0 = \mathbf{D}(\mathbf{B}\mathbf{u} - \boldsymbol{\varepsilon}_{\text{th}})$
+/// where $\boldsymbol{\varepsilon}_{\text{th}} = \alpha\,\Delta T(\mathbf{x})\,[1, 1, 0]^T$ (2D plane stress),
+/// $(1+\nu)\alpha\,\Delta T(\mathbf{x})\,[1, 1, 0]^T$ (2D plane strain), or
+/// $\alpha\,\Delta T(\mathbf{x})\,[1, 1, 1, 0, 0, 0]^T$ (3D).
+///
+/// The returned `load_factors[k]` multiply the reference temperature rise `nodal_delta_t` (and any
+/// optional `mech_loads`), so the critical temperature rise is $\Delta T_{\text{cr}} = \lambda_1 \Delta T_{\text{ref}}$.
+/// Computes exact discrete adjoint sensitivities including the thermal-load derivative term
+/// $\boldsymbol{\lambda}_b^T \frac{\partial \mathbf{f}_{\text{th}}}{\partial \rho_e}$.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_thermal_buckling_unstructured(
+    ws: &SolidFemWorkspace,
+    rho_phys: &[f64],
+    stiff_interp: StiffnessInterpolation,
+    stress_interp: Option<StiffnessInterpolation>,
+    nodal_delta_t: &[f64],
+    alpha: f64,
+    mech_loads: Option<&[f64]>,
+    fixed_dofs: &[(usize, f64)],
+    cyclic: Option<&CyclicSymmetry>,
+    nev: usize,
+    agg: BucklingAggregation,
+    solver_opts: &SolidSolverOptions,
+    cache: &mut SolidSolverCache,
+) -> Result<BucklingEvalResult, String> {
+    if nodal_delta_t.len() != ws.n_nodes {
+        return Err(format!("nodal_delta_t len {} != n_nodes {}", nodal_delta_t.len(), ws.n_nodes));
+    }
+    let zero_loads: Vec<f64>;
+    let base_loads = match mech_loads {
+        Some(f) => f,
+        None => {
+            zero_loads = vec![0.0; ws.ndof()];
+            &zero_loads
+        }
+    };
+    eval_buckling_impl(
+        ws,
+        rho_phys,
+        stiff_interp,
+        stress_interp,
+        base_loads,
+        Some((nodal_delta_t, alpha)),
+        fixed_dofs,
+        cyclic,
+        nev,
+        agg,
+        solver_opts,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_buckling_impl(
+    ws: &SolidFemWorkspace,
+    rho_phys: &[f64],
+    stiff_interp: StiffnessInterpolation,
+    stress_interp: Option<StiffnessInterpolation>,
+    loads: &[f64],
+    thermal: Option<(&[f64], f64)>,
     fixed_dofs: &[(usize, f64)],
     cyclic: Option<&CyclicSymmetry>,
     nev: usize,
@@ -948,8 +1111,32 @@ pub fn eval_buckling_unstructured(
         return Err("all DOFs constrained; buckling system is empty".into());
     }
 
+    let mut f_tot = loads.to_vec();
+    let f_th_unit: Vec<Vec<f64>> = if let Some((nodal_dt, alpha)) = thermal {
+        let nn = ws.n_elem_nodes;
+        let units: Vec<Vec<f64>> = (0..ws.n_elems)
+            .into_par_iter()
+            .map(|ei| {
+                let mut dte = vec![0.0; nn];
+                ws.gather_elem_scalar(ei, nodal_dt, &mut dte);
+                build_unit_thermal_load_elem(ws, ei, &dte, alpha)
+            })
+            .collect();
+        for ei in 0..ws.n_elems {
+            let ek = e_k[ei];
+            if ek == 0.0 {
+                continue;
+            }
+            let fe_s: Vec<f64> = units[ei].iter().map(|&v| ek * v).collect();
+            ws.scatter_add_elem_u(ei, &fe_s, &mut f_tot);
+        }
+        units
+    } else {
+        Vec::new()
+    };
+
     let (fac, rhs_reds) =
-        assemble_and_factor_fixed_or_cyclic(ws, MatrixKind::Stiffness, &e_k, &[], &red, &[loads], solver_opts, cache)?;
+        assemble_and_factor_fixed_or_cyclic(ws, MatrixKind::Stiffness, &e_k, &[], &red, &[&f_tot], solver_opts, cache)?;
     let (q_u, solve_info) = fac.solve(&rhs_reds[0])?;
     let u_full = red.scatter(&q_u);
 
@@ -958,10 +1145,18 @@ pub fn eval_buckling_unstructured(
         .map(|ei| {
             let mut ue = vec![0.0; ws.n_edof];
             ws.gather_elem_u(ei, &u_full, &mut ue);
-            if ws.dim == 2 {
-                build_unit_geom_stiffness_2d(ws, ei, &ue)
+            if let Some((nodal_dt, alpha)) = thermal {
+                let mut dte = vec![0.0; ws.n_elem_nodes];
+                ws.gather_elem_scalar(ei, nodal_dt, &mut dte);
+                if ws.dim == 2 {
+                    build_unit_geom_stiffness_2d(ws, ei, &ue, Some((&dte, alpha)))
+                } else {
+                    build_unit_geom_stiffness_3d(ws, ei, &ue, Some((&dte, alpha)))
+                }
+            } else if ws.dim == 2 {
+                build_unit_geom_stiffness_2d(ws, ei, &ue, None)
             } else {
-                build_unit_geom_stiffness_3d(ws, ei, &ue)
+                build_unit_geom_stiffness_3d(ws, ei, &ue, None)
             }
         })
         .collect();
@@ -1043,7 +1238,7 @@ pub fn eval_buckling_unstructured(
             basis.push(col);
         }
         k_orthonormalize(&k_csr, &mut basis);
-        let p_eff = basis.len();
+        let mut p_eff = basis.len();
         if p_eff == 0 {
             return Err("buckling subspace basis vanished".into());
         }
@@ -1052,7 +1247,7 @@ pub fn eval_buckling_unstructured(
         let mut z_cols = vec![vec![0.0; n_red]; p_eff];
         let mut final_vals = vec![0.0; p_eff];
 
-        for it in 0..60 {
+        for it in 0..200 {
             for (j, qj) in basis.iter().enumerate() {
                 neg_kg_csr.spmv(qj, &mut z_cols[j]);
             }
@@ -1128,9 +1323,24 @@ pub fn eval_buckling_unstructured(
                 }
             }
             k_orthonormalize(&k_csr, &mut y_cols);
-            if y_cols.len() == p_eff {
-                basis = y_cols;
+            if y_cols.len() < p_eff {
+                while y_cols.len() < p_eff {
+                    let mut col = Vec::with_capacity(n_red);
+                    for _ in 0..n_red {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let val = ((rng >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+                        col.push(val);
+                    }
+                    y_cols.push(col);
+                }
+                k_orthonormalize(&k_csr, &mut y_cols);
             }
+            if y_cols.is_empty() {
+                break;
+            }
+            p_eff = y_cols.len();
+            z_cols.resize(p_eff, vec![0.0; n_red]);
+            basis = y_cols;
         }
 
         let max_abs = final_vals.iter().fold(0.0_f64, |m, &v| m.max(v.abs())).max(1e-30);
@@ -1295,7 +1505,8 @@ pub fn eval_buckling_unstructured(
         }
         ws.gather_elem_u(ei, &u_full, &mut ue);
         ws.gather_elem_u(ei, &lam_b, &mut le);
-        d_agg_d_rho[ei] -= de_k[ei] * quad_dot_sym(&ws.ke_unit[ei], &le, &ue);
+        let l_fth = if !f_th_unit.is_empty() { dot_slice(&le, &f_th_unit[ei]) } else { 0.0 };
+        d_agg_d_rho[ei] -= de_k[ei] * (quad_dot_sym(&ws.ke_unit[ei], &le, &ue) - l_fth);
     }
 
     Ok(BucklingEvalResult {

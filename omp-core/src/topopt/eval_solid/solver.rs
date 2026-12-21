@@ -814,6 +814,19 @@ impl CyclicStaticReduction {
                     return Err(format!("cyclic pair ({lo}, {hi}) out of node range ({n_nodes})"));
                 }
                 if lo == hi {
+                    // A self-paired node on the spin axis (r = 0) satisfies u_hi = R(alpha) u_lo = u_lo.
+                    // For any non-trivial sector angle alpha (cos(alpha) != 1), (I - R_2x2(alpha)) is
+                    // invertible, enforcing u_x = u_y = 0 while leaving axial u_z unconstrained.
+                    if dpn >= 2 && (alpha_rad.sin().abs() > 1e-9 || (1.0 - ca).abs() > 1e-9) {
+                        if !is_fixed[lo * dpn] {
+                            is_fixed[lo * dpn] = true;
+                            u_fixed[lo * dpn] = 0.0;
+                        }
+                        if !is_fixed[lo * dpn + 1] {
+                            is_fixed[lo * dpn + 1] = true;
+                            u_fixed[lo * dpn + 1] = 0.0;
+                        }
+                    }
                     continue;
                 }
                 if high_of[hi] != usize::MAX && high_of[hi] != lo {

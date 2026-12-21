@@ -64,8 +64,8 @@ pub use structural::{
 };
 pub use thermal_buckling::{
     BucklingAggregation, BucklingEvalResult, RobinFace, ThermalEvalResult, ThermoElasticEvalResult,
-    ThermoElasticObjective, eval_buckling_unstructured, eval_thermal_conduction_unstructured,
-    eval_thermo_elastic_unstructured,
+    ThermoElasticObjective, eval_buckling_unstructured, eval_thermal_buckling_unstructured,
+    eval_thermal_conduction_unstructured, eval_thermo_elastic_unstructured,
 };
 pub use workspace::{
     SolidFemWorkspace, WorkspaceNeeds, shape_eval, unit_constitutive_2d, unit_constitutive_3d, von_mises_sq_and_grad,

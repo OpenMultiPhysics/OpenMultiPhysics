@@ -87,6 +87,39 @@ pub fn domain_integrals(
     plane: PlaneKind,
     symmetric_half: bool,
 ) -> SifResult {
+    domain_integrals_thermal(solid, u, tip, r_in, r_out, e, nu, plane, symmetric_half, None)
+}
+
+/// Thermo-elastic domain J-integral and interaction integral over `r_in <= r <= r_out`
+/// (Shih, Moran & Nakamura 1986, *Int. J. Fract.* 30:79–102; Walters, Paulino & Dodds 2005).
+///
+/// When `thermal = Some((nodal_delta_t, alpha))` with nodal temperature change $\Delta T$ [K] and
+/// isotropic thermal expansion coefficient $\alpha$ [1/K]:
+/// * Elastic stress is $\boldsymbol{\sigma} = \mathbf{D}(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}_{\text{th}}^{\text{eff}})$
+///   with $\boldsymbol{\varepsilon}_{\text{th}}^{\text{eff}} = \alpha\Delta T[1,1,0]^T$ (plane stress) or
+///   $(1+\nu)\alpha\Delta T[1,1,0]^T$ (plane strain).
+/// * Mechanical strain energy density $W = \frac{1}{2}\sigma_{ij}(\varepsilon_{ij} - \alpha\Delta T\delta_{ij})$
+///   includes $\sigma_{33} = \nu(\sigma_{11}+\sigma_{22}) - E\alpha\Delta T$ in plane strain so that
+///   $J$ remains strictly path-independent under arbitrary spatial temperature fields.
+/// * The domain integral gains $+\sigma_{kk}\,\alpha\,\frac{\partial(\Delta T)}{\partial x_1}\,q$
+///   (with $\sigma_{kk} = \sigma_{11}+\sigma_{22}$ in plane stress and $\sigma_{11}+\sigma_{22}+\sigma_{33}$
+///   in plane strain).
+/// * The interaction integral gains $+\sigma^{\text{aux}}_{kk}\,\alpha\,\frac{\partial(\Delta T)}{\partial x_1}\,q$
+///   where $\sigma^{\text{aux}}_{kk} = \sigma^{\text{aux}}_{11}+\sigma^{\text{aux}}_{22}$ (plane stress)
+///   or $(1+\nu)(\sigma^{\text{aux}}_{11}+\sigma^{\text{aux}}_{22})$ (plane strain, since $\Delta T^{\text{aux}} = 0$).
+#[allow(clippy::too_many_arguments)]
+pub fn domain_integrals_thermal(
+    solid: &Solid2d,
+    u: &[f64],
+    tip: &CrackTip,
+    r_in: f64,
+    r_out: f64,
+    e: f64,
+    nu: f64,
+    plane: PlaneKind,
+    symmetric_half: bool,
+    thermal: Option<(&[f64], f64)>,
+) -> SifResult {
     let mesh = &solid.mesh;
     let nn = mesh.kind.n_nodes();
     let dl = tip.dir[0].hypot(tip.dir[1]).max(1e-300);
@@ -105,18 +138,44 @@ pub fn domain_integrals(
     };
     let mu = e / (2.0 * (1.0 + nu));
     let kappa = kolosov(nu, plane);
+    let is_plane_strain = plane == PlaneKind::Strain;
+    let alpha_eff_fac = if is_plane_strain { 1.0 + nu } else { 1.0 };
     let (mut jsum, mut i1, mut i2) = (0.0f64, 0.0f64, 0.0f64);
     for el in 0..mesh.elems.len() {
         let q: Vec<f64> = mesh.elems[el].iter().map(|&n| qf(mesh.nodes[n])).collect();
         let (qmin, qmax) = q.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
-        if qmax - qmin < 1e-14 {
+        // Include elements inside the inner plateau (q == 1) when thermal body-gradient terms are active.
+        if thermal.is_none() && qmax - qmin < 1e-14 {
+            continue;
+        }
+        if qmax <= 0.0 {
             continue;
         }
         let ue = solid.elem_u(el, u);
         let d = &solid.d[mesh.mat[el]];
         for g in solid.elem_gauss(el) {
             let hg = elem2d::grad_u(&g, nn, &ue);
-            let sg = elem2d::stress(d, &elem2d::strain(&g, nn, &ue));
+            let mut ep_tot = elem2d::strain(&g, nn, &ue);
+            let (dt_q, ddt_dx1, q_val, alpha) = if let Some((nodal_dt, alpha)) = thermal {
+                let mut dt_val = 0.0;
+                let mut ddt = [0.0f64; 2];
+                let mut qv = 0.0;
+                for a in 0..nn {
+                    let t_a = nodal_dt[mesh.elems[el][a]];
+                    dt_val += g.n[a] * t_a;
+                    ddt[0] += g.dndx[a][0] * t_a;
+                    ddt[1] += g.dndx[a][1] * t_a;
+                    qv += g.n[a] * q[a];
+                }
+                let eps_th_eff = alpha_eff_fac * alpha * dt_val;
+                ep_tot[0] -= eps_th_eff;
+                ep_tot[1] -= eps_th_eff;
+                let ddt_l = to_local(ddt);
+                (dt_val, ddt_l[0], qv, alpha)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let sg = elem2d::stress(d, &ep_tot);
             let mut dq = [0.0f64; 2];
             for a in 0..nn {
                 dq[0] += q[a] * g.dndx[a][0];
@@ -138,10 +197,24 @@ pub fn domain_integrals(
                 }
             }
             let dql = to_local(dq);
-            let w_dens = 0.5 * (sl[0][0] * h[0][0] + sl[1][1] * h[1][1] + sl[0][1] * (h[0][1] + h[1][0]));
+            let (w_dens, th_j_term) = if thermal.is_some() {
+                let eps_th = alpha * dt_q;
+                let tr_s_2d = sl[0][0] + sl[1][1];
+                let s33 = if is_plane_strain { nu * tr_s_2d - e * eps_th } else { 0.0 };
+                let w = 0.5
+                    * (sl[0][0] * (h[0][0] - eps_th)
+                        + sl[1][1] * (h[1][1] - eps_th)
+                        + s33 * (-eps_th)
+                        + sl[0][1] * (h[0][1] + h[1][0]));
+                let sig_kk = tr_s_2d + s33;
+                (w, sig_kk * alpha * ddt_dx1 * q_val)
+            } else {
+                let w = 0.5 * (sl[0][0] * h[0][0] + sl[1][1] * h[1][1] + sl[0][1] * (h[0][1] + h[1][0]));
+                (w, 0.0)
+            };
             let f1 = sl[0][0] * h[0][0] + sl[1][0] * h[1][0] - w_dens;
             let f2 = sl[0][1] * h[0][0] + sl[1][1] * h[1][0];
-            jsum += (f1 * dql[0] + f2 * dql[1]) * g.w * solid.thickness;
+            jsum += (f1 * dql[0] + f2 * dql[1] + th_j_term) * g.w * solid.thickness;
             // interaction integrals
             let xl = to_local([g.x[0] - tip.tip[0], g.x[1] - tip.tip[1]]);
             let rr = xl[0].hypot(xl[1]);
@@ -171,7 +244,13 @@ pub fn domain_integrals(
                     }
                     term[j] = v;
                 }
-                *acc += (term[0] * dql[0] + term[1] * dql[1]) * g.w * solid.thickness;
+                let th_i_term = if thermal.is_some() {
+                    let sig_aux_kk = alpha_eff_fac * (sa[0] + sa[1]);
+                    sig_aux_kk * alpha * ddt_dx1 * q_val
+                } else {
+                    0.0
+                };
+                *acc += (term[0] * dql[0] + term[1] * dql[1] + th_i_term) * g.w * solid.thickness;
             }
         }
     }

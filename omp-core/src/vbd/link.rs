@@ -760,12 +760,13 @@ pub(crate) fn build(
         // When the optional `heat` interface is wired, use the in-process Rayon CPU VBD solver so
         // Rayleigh damping and contact friction dissipation [W] and temperature-dependent stiffness
         // scaling close deterministically with the lumped thermal network.
+        let gpu_min_vertices = if substeps.saturating_mul(iterations) >= 40 { 256 } else { GPU_MIN_VERTICES };
         let try_gpu = if heat_ext.is_some() {
             false
         } else {
             match backend_choice {
                 VbdBackendChoice::Gpu => true,
-                VbdBackendChoice::Auto => total_nv >= GPU_MIN_VERTICES,
+                VbdBackendChoice::Auto => total_nv >= gpu_min_vertices,
                 VbdBackendChoice::Cpu => false,
             }
         };
@@ -814,7 +815,7 @@ pub(crate) fn build(
             let stats = cpu.stats();
             if heat_ext.is_some()
                 || backend_choice == VbdBackendChoice::Cpu
-                || (backend_choice == VbdBackendChoice::Auto && total_nv < GPU_MIN_VERTICES)
+                || (backend_choice == VbdBackendChoice::Auto && total_nv < gpu_min_vertices)
             {
                 cx.log.push(format!(
                     "{}: running VBD on in-process CPU Rayon ({} vertices{}).",

@@ -42,6 +42,11 @@ pub enum ShaftBoreBc {
     /// Free inner bore (e.g. rotating annular disk benchmark): removes only the single $k=0$
     /// rigid-body rotation mode by fixing tangential $u_\theta = 0$ at one low-boundary node.
     SuppressRigidRotation { low_boundary_node: usize },
+    /// Boreless solid disc ($r_i = 0$): fixes in-plane center displacements ($u_x = u_y = 0$) on
+    /// `axis_nodes` (plus $u_z = 0$ at `axis_nodes[0]` in 3D to suppress rigid axial translation)
+    /// and suppresses rigid-body rotation ($u_\theta = 0$) at `outer_tan_node` (which should lie
+    /// on $\theta = 0$ or $\pi/2$ so the Cartesian constraint is purely tangential).
+    BorelessSolidDisc { axis_nodes: Vec<usize>, outer_tan_node: usize },
 }
 
 /// Lamination steel material and geometry properties.
@@ -91,6 +96,9 @@ pub struct RotorStressResult {
     /// Centroid full 3D Cauchy stress `[sxx, syy, szz, tyz, tzx, txy]` per element [Pa]
     /// (populated for both 2D and 3D meshes; 0 outside active regions).
     pub elem_stress_voigt_3d: Vec<[f64; 6]>,
+    /// Volume-weighted recovered nodal full 3D Cauchy stress `[sxx, syy, szz, tyz, tzx, txy]` [Pa]
+    /// evaluated directly at element nodes (accurate at $r = 0$ on boreless solid discs; 0 on inactive nodes).
+    pub nodal_stress_voigt_3d: Vec<[f64; 6]>,
     pub max_von_mises_pa: f64,
     pub p99_von_mises_pa: f64,
     pub ks_von_mises_pa: f64,
@@ -384,6 +392,13 @@ pub fn solve_rotor_centrifugal_stress(mesh: &Mesh, cfg: &RotorStressConfig<'_>) 
     let mut elem_von_mises = vec![0.0; n_elems];
     let mut elem_stress_voigt = vec![[0.0; 3]; n_elems];
     let mut elem_stress_voigt_3d = vec![[0.0; 6]; n_elems];
+    let mut nodal_stress_acc = vec![[0.0; 6]; n_nodes];
+    let mut nodal_weight_acc = vec![0.0; n_nodes];
+    let node_ref_coords = elem_node_ref_coords(mesh.shape);
+    let d2_iron = if dim == 2 { crate::topopt::eval_solid::workspace::unit_constitutive_2d(cfg.lamination.nu, cfg.lamination.plane) } else { [[0.0; 3]; 3] };
+    let d2_mag = if dim == 2 { crate::topopt::eval_solid::workspace::unit_constitutive_2d(cfg.magnet.nu, cfg.lamination.plane) } else { [[0.0; 3]; 3] };
+    let d3_iron = if dim == 3 { crate::topopt::eval_solid::workspace::unit_constitutive_3d(cfg.lamination.nu) } else { [[0.0; 6]; 6] };
+    let d3_mag = if dim == 3 { crate::topopt::eval_solid::workspace::unit_constitutive_3d(cfg.magnet.nu) } else { [[0.0; 6]; 6] };
     let mut iron_gp_vm = Vec::new();
     let mut iron_gp_vol = Vec::new();
     let mut ue = vec![0.0; ws_iron.n_edof];
@@ -407,6 +422,71 @@ pub fn solve_rotor_centrifugal_stress(mesh: &Mesh, cfg: &RotorStressConfig<'_>) 
         } else {
             elem_stress_voigt[ei] = [sig_cen[0], sig_cen[1], sig_cen[5]];
             elem_stress_voigt_3d[ei] = sig_cen;
+        }
+
+        // Volume-weighted direct nodal stress recovery so r = 0 center stress avoids centroid lag.
+        let el = &mesh.elems[ei];
+        let elem_vol: f64 = ws_ref.gp_weights[ei].iter().sum::<f64>().max(1e-30);
+        let mut coords = [[0.0; 3]; 10];
+        for a in 0..nn {
+            coords[a] = mesh.nodes[el[a] as usize];
+        }
+        for a in 0..nn {
+            let xi_a = node_ref_coords[a];
+            let s6 = if dim == 2 {
+                if let Ok((_, dn, _, _)) = eval_jacobian_2d(mesh.shape, &coords[..nn], xi_a) {
+                    let mut ex = 0.0;
+                    let mut ey = 0.0;
+                    let mut gxy = 0.0;
+                    for b in 0..nn {
+                        let ux = ue[2 * b];
+                        let uy = ue[2 * b + 1];
+                        ex += dn[b][0] * ux;
+                        ey += dn[b][1] * uy;
+                        gxy += dn[b][1] * ux + dn[b][0] * uy;
+                    }
+                    let d2 = if is_iron { &d2_iron } else { &d2_mag };
+                    let sx = e_mod * (d2[0][0] * ex + d2[0][1] * ey + d2[0][2] * gxy);
+                    let sy = e_mod * (d2[1][0] * ex + d2[1][1] * ey + d2[1][2] * gxy);
+                    let txy = e_mod * (d2[2][0] * ex + d2[2][1] * ey + d2[2][2] * gxy);
+                    let sz = if ws_ref.plane == PlaneKind::Strain { ws_ref.nu * (sx + sy) } else { 0.0 };
+                    Some([sx, sy, sz, 0.0, 0.0, txy])
+                } else {
+                    None
+                }
+            } else if let Ok((_, dn, _, _)) = eval_jacobian_3d(mesh.shape, &coords[..nn], xi_a) {
+                let mut eps = [0.0; 6];
+                for b in 0..nn {
+                    let ux = ue[3 * b];
+                    let uy = ue[3 * b + 1];
+                    let uz = ue[3 * b + 2];
+                    eps[0] += dn[b][0] * ux;
+                    eps[1] += dn[b][1] * uy;
+                    eps[2] += dn[b][2] * uz;
+                    eps[3] += dn[b][2] * uy + dn[b][1] * uz;
+                    eps[4] += dn[b][2] * ux + dn[b][0] * uz;
+                    eps[5] += dn[b][1] * ux + dn[b][0] * uy;
+                }
+                let d3 = if is_iron { &d3_iron } else { &d3_mag };
+                let mut sv = [0.0; 6];
+                for r in 0..6 {
+                    let mut acc = 0.0;
+                    for c in 0..6 {
+                        acc += d3[r][c] * eps[c];
+                    }
+                    sv[r] = e_mod * acc;
+                }
+                Some(sv)
+            } else {
+                None
+            };
+            if let Some(sv) = s6 {
+                let nid = el[a] as usize;
+                for r in 0..6 {
+                    nodal_stress_acc[nid][r] += elem_vol * sv[r];
+                }
+                nodal_weight_acc[nid] += elem_vol;
+            }
         }
 
         let mut vm_peak = 0.0_f64;
@@ -452,11 +532,18 @@ pub fn solve_rotor_centrifugal_stress(mesh: &Mesh, cfg: &RotorStressConfig<'_>) 
         }
     }
 
+    let nodal_stress_voigt_3d: Vec<[f64; 6]> = nodal_stress_acc
+        .into_iter()
+        .zip(nodal_weight_acc)
+        .map(|(acc, w)| if w > 0.0 { acc.map(|v| v / w) } else { [0.0; 6] })
+        .collect();
+
     Ok(RotorStressResult {
         displacements: u_full,
         elem_von_mises,
         elem_stress_voigt,
         elem_stress_voigt_3d,
+        nodal_stress_voigt_3d,
         max_von_mises_pa,
         p99_von_mises_pa,
         ks_von_mises_pa,
@@ -464,6 +551,43 @@ pub fn solve_rotor_centrifugal_stress(mesh: &Mesh, cfg: &RotorStressConfig<'_>) 
         radial_expansion_m,
         solve_info,
     })
+}
+
+fn elem_node_ref_coords(shape: ElemShape) -> &'static [[f64; 3]] {
+    const TRI3: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    const TRI6: [[f64; 3]; 6] =
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.5, 0.0]];
+    const TET4: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    const TET10: [[f64; 3]; 10] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ];
+    const HEX8: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    match shape {
+        ElemShape::Tri3 => &TRI3,
+        ElemShape::Tri6 => &TRI6,
+        ElemShape::Tet4 => &TET4,
+        ElemShape::Tet10 => &TET10,
+        ElemShape::Hex8 => &HEX8,
+        _ => &[],
+    }
 }
 
 fn build_bore_dofs(nodes: &[[f64; 3]], bc: &ShaftBoreBc, dpn: usize) -> Result<Vec<(usize, f64)>, String> {
@@ -513,6 +637,30 @@ fn build_bore_dofs(nodes: &[[f64; 3]], bc: &ShaftBoreBc, dpn: usize) -> Result<V
             }
             if dpn == 3 {
                 out.push((3 * (*low_boundary_node) + 2, 0.0));
+            }
+        }
+        ShaftBoreBc::BorelessSolidDisc { axis_nodes, outer_tan_node } => {
+            for &ni in axis_nodes {
+                if ni >= n_nodes {
+                    return Err(format!("axis node {ni} out of range ({n_nodes})"));
+                }
+                out.push((dpn * ni, 0.0));
+                out.push((dpn * ni + 1, 0.0));
+            }
+            if *outer_tan_node >= n_nodes {
+                return Err(format!("outer_tan_node {outer_tan_node} out of range ({n_nodes})"));
+            }
+            let p = nodes[*outer_tan_node];
+            let r = p[0].hypot(p[1]);
+            if r > 1e-15 && p[1].abs() <= p[0].abs() {
+                out.push((dpn * (*outer_tan_node) + 1, 0.0));
+            } else {
+                out.push((dpn * (*outer_tan_node), 0.0));
+            }
+            if dpn == 3 {
+                // Remove single rigid Z-translation nullspace without constraining Poisson axial strain.
+                let z_node = axis_nodes.first().copied().unwrap_or(*outer_tan_node);
+                out.push((3 * z_node + 2, 0.0));
             }
         }
     }

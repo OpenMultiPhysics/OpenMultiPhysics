@@ -82,7 +82,7 @@ pub use eval_solid::{
     ThermalEvalResult, ThermoElasticEvalResult, ThermoElasticObjective, WorkspaceNeeds, eval_buckling_unstructured,
     eval_compliance_and_ks_stress_unstructured, eval_compliance_density, eval_compliance_unstructured,
     eval_compliant_mechanism_unstructured, eval_ks_stress_unstructured, eval_modal_unstructured,
-    eval_thermal_conduction_unstructured, eval_thermo_elastic_unstructured, pair_sector_nodes,
+    eval_thermal_buckling_unstructured, eval_thermal_conduction_unstructured, eval_thermo_elastic_unstructured, pair_sector_nodes,
     pair_sector_nodes_at_angle, solve_rotor_centrifugal_stress,
 };
 pub use eval_wave::{

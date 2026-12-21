@@ -698,7 +698,7 @@ impl CpuVbdSolver {
                     let c0 = self.problem.coloring.color_offsets[color] as usize;
                     let c1 = self.problem.coloring.color_offsets[color + 1] as usize;
                     let slice = &self.problem.coloring.color_verts[c0..c1];
-                    if slice.len() < 256 {
+                    if slice.len() < 32 {
                         for &v_u32 in slice {
                             let i = v_u32 as usize;
                             if self.problem.pinned[i] {
@@ -747,7 +747,7 @@ impl CpuVbdSolver {
                         self.updates.clear();
                         slice
                             .par_iter()
-                            .with_min_len(64)
+                            .with_min_len(16)
                             .map(|&v_u32| {
                                 let i = v_u32 as usize;
                                 if prob.pinned[i] {

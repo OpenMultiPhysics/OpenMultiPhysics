@@ -1979,11 +1979,6 @@ impl Post {
         f
     }
 
-    /// Nodal free charge [C] at time t (the effective densities of all sources).
-    fn free_charge(&self, t: f64) -> Vec<f64> {
-        self.free_charge_core(&self.core, t)
-    }
-
     fn uniform_tau(&self) -> f64 {
         match self.mode {
             Mode::Uniform { tau } => tau,
@@ -2388,7 +2383,7 @@ impl Post {
             return 0.0;
         }
         let (total_joule, q_joule): (f64, Vec<f64>) = self.with_frame(sim, |fr, _| (fr.joule, fr.q_joule.clone()));
-        let mut st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap();
         if let (Some(ei), Some(th)) = (st.heat_ext, thermal) {
             let t_k = th.ext_temp(ei);
             // In thermal_net::Runtime, Ext::q is heat leaving the node, so -P_J injects Joule power.

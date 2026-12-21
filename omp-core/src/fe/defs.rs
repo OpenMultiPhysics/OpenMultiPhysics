@@ -5,7 +5,8 @@
 //! and `super` (`fe`).
 
 use super::params::{
-    FeContactParams, FeLineParams, FeReductionParams, FeShellParams, FeSolidModeParams, FeSolidParams, PH_ELASTIC,
+    FeContactParams, FeLineParams, FeReductionParams, FeShellParams, FeSolidModeParams, FeSolidParams, LINE_MODAL,
+    PH_ELASTIC, SHELL_MODAL, SOLID_MODAL,
 };
 use super::{PartDim, element_labels};
 use crate::comp_def::{Cat, CompDef, Dim, Domain, ParamDef, ParamKind, Side, interface, pd};
@@ -38,7 +39,7 @@ pub fn defs() -> Vec<CompDef> {
     )];
     p.extend(FeLineParams::param_defs());
     p.extend(FeContactParams::param_defs());
-    p.extend(FeReductionParams::param_defs());
+    p.extend(FeReductionParams::param_defs().into_iter().map(|r| r.when("element", LINE_MODAL)));
     v.push(CompDef {
         kind: "fe_line",
         name: "FE Line Part",
@@ -62,7 +63,7 @@ pub fn defs() -> Vec<CompDef> {
     )];
     p.extend(FeShellParams::param_defs());
     p.extend(FeContactParams::param_defs());
-    p.extend(FeReductionParams::param_defs());
+    p.extend(FeReductionParams::param_defs().into_iter().map(|r| r.when("element", SHELL_MODAL)));
     v.push(CompDef {
         kind: "fe_shell",
         name: "FE Shell Part",
@@ -87,8 +88,10 @@ pub fn defs() -> Vec<CompDef> {
     ));
     p.extend(FeSolidParams::param_defs());
     p.extend(FeContactParams::param_defs());
-    let red: Vec<ParamDef> =
-        FeReductionParams::param_defs().into_iter().map(|r| r.when("physics", PH_ELASTIC)).collect();
+    let red: Vec<ParamDef> = FeReductionParams::param_defs()
+        .into_iter()
+        .map(|r| r.when("physics", PH_ELASTIC).when("element", SOLID_MODAL))
+        .collect();
     p.extend(red);
     v.push(CompDef {
         kind: "fe_solid",

@@ -125,16 +125,41 @@ crate::define_params! {
     }
 }
 
+/// Line elements supporting Chrono::Modal component mode synthesis (6-DOF nodes).
+pub const LINE_MODAL: &[&str] = &[
+    "Euler beam",
+    "IGA beam (Cosserat rod)",
+    "Tapered Timoshenko beam",
+    "Tapered Timoshenko beam (FPM)",
+];
+
+/// Shell elements supporting Chrono::Modal component mode synthesis (6-DOF nodes).
+pub const SHELL_MODAL: &[&str] = &["Reissner shell (4-node)"];
+
+/// Solid elements supporting Chrono::Modal component mode synthesis (3-DOF corotational nodes).
+pub const SOLID_MODAL: &[&str] = &[
+    "Tetra 4 (corotational)",
+    "Tetra 10 (corotational)",
+    "Hexa 8 (corotational)",
+    "Hexa 20 (corotational)",
+];
+
 crate::define_params! {
     /// Modal reduction settings (`Chrono::Modal`) shared by `fe_line`, `fe_shell`, and `fe_solid`.
     pub struct FeReductionParams {
         reduce: boolean("Modal reduction (Chrono::Modal)", "Model reduction", false)
-            .help("Reduces the part with modal coordinates: connection-area nodes stay as boundary nodes, and all other nodes are replaced by modal coordinates. Chrono::Modal assumes six velocity coordinates per node, so it supports Euler, IGA and Timoshenko beams and Reissner shells; solids (3-DOF nodes), ANCF elements and field parts are refused. Both methods (Craig-Bampton and Herting) need the interfaces of the geometry as boundary nodes."),
+            .help("Reduces the part with modal coordinates: connection-area nodes stay as boundary nodes, and all other nodes are replaced by modal coordinates. Supports Euler, IGA, and Timoshenko beams, Reissner 4-node shells (6-DOF nodes), and corotational Tet4, Tet10, Hex8, and Hex20 solids (3-DOF nodes); ANCF, truss, BST, and field parts are refused. Both methods (Craig-Bampton and Herting) need the interfaces of the geometry as boundary nodes."),
         n_modes: int("Retained modes", "Model reduction", 8)
             .when("reduce", &["true"]),
         reduction: choice("Method", "Model reduction", &["Craig-Bampton", "Herting"], "Craig-Bampton")
             .when("reduce", &["true"])
             .help("Craig-Bampton: static constraint modes plus fixed-interface modes. Herting: static constraint modes plus free-interface (free-free) modes of the whole part, for parts that are free or lightly supported (needs at least 6 retained modes: the rigid-body modes)."),
+        static_correction: boolean("Static correction (mode acceleration)", "Model reduction", true)
+            .when("reduce", &["true"])
+            .help("Enables Chrono::Modal mode-acceleration static correction for residual flexibility of truncated higher modes (default true)."),
+        modal_zeta: num("Uniform modal damping ζ", "Model reduction", "-", 0.0)
+            .when("reduce", &["true"])
+            .help("Optional uniform modal damping ratio ζ [-] applied to retained modes via ChCmsDampingFactorRayleigh (0 = use part Rayleigh α, β damping only)."),
     }
 }
 

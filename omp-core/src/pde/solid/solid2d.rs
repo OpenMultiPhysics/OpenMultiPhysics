@@ -271,6 +271,52 @@ impl Solid2d {
         f
     }
 
+    /// Equivalent nodal thermal force vector
+    /// $\mathbf{f}_{\text{th}} = \sum_e \int_{\Omega_e} \mathbf{B}^T \mathbf{D} \boldsymbol{\varepsilon}_{\text{th}}(\mathbf{x})\, t\, d\Omega$ [N]
+    /// for a spatially varying nodal temperature change field `nodal_delta_t` [K] and isotropic
+    /// thermal expansion coefficient `alpha` [1/K].
+    ///
+    /// Automatically detects plane stress vs. plane strain from the element constitutive matrix
+    /// `self.d[mat]` compared against `(e, nu)`:
+    /// - Plane stress: $\boldsymbol{\varepsilon}_{\text{th}} = \alpha \Delta T(\mathbf{x})\,[1, 1, 0]^T$
+    /// - Plane strain: $\boldsymbol{\varepsilon}_{\text{th}}^{\text{eff}} = (1 + \nu)\alpha \Delta T(\mathbf{x})\,[1, 1, 0]^T$
+    ///   (capturing the $\sigma_{zz} = -E\alpha\Delta T$ out-of-plane constraint so $\sigma_{xx}, \sigma_{yy}$
+    ///   receive $-E\alpha\Delta T / (1 - 2\nu)$).
+    pub fn thermal_load_nodal(&self, e: f64, nu: f64, alpha: f64, nodal_delta_t: &[f64]) -> Vec<f64> {
+        let mut f = vec![0.0f64; self.ndof()];
+        if alpha == 0.0 || nodal_delta_t.is_empty() {
+            return f;
+        }
+        debug_assert_eq!(nodal_delta_t.len(), self.mesh.nodes.len());
+        let d_stress_00 = e / (1.0 - nu * nu);
+        let d_strain_00 = e * (1.0 - nu) / ((1.0 + nu) * (1.0 - 2.0 * nu));
+        let nn = self.mesh.kind.n_nodes();
+        for el in 0..self.mesh.elems.len() {
+            let d = &self.d[self.mesh.mat[el]];
+            let is_plane_strain =
+                nu.abs() > 1e-12 && (d[0][0] - d_strain_00).abs() < (d[0][0] - d_stress_00).abs();
+            let alpha_eff = if is_plane_strain { alpha * (1.0 + nu) } else { alpha };
+            let c = self.mesh.elem_coords(el);
+            let s_unit = elem2d::stress(d, &[alpha_eff, alpha_eff, 0.0]);
+            for g in elem2d::gauss_points(self.mesh.kind, &c, self.order) {
+                let mut dt_q = 0.0;
+                for a in 0..nn {
+                    dt_q += g.n[a] * nodal_delta_t[self.mesh.elems[el][a]];
+                }
+                let wt = g.w * self.thickness * dt_q;
+                let s0 = s_unit[0] * wt;
+                let s1 = s_unit[1] * wt;
+                let s2 = s_unit[2] * wt;
+                for a in 0..nn {
+                    let node = self.mesh.elems[el][a];
+                    f[2 * node] += g.dndx[a][0] * s0 + g.dndx[a][1] * s2;
+                    f[2 * node + 1] += g.dndx[a][1] * s1 + g.dndx[a][0] * s2;
+                }
+            }
+        }
+        f
+    }
+
     /// Nodal stresses $\boldsymbol{\sigma} = \mathbf{D}(\boldsymbol{\varepsilon}(\mathbf{u}) - \boldsymbol{\varepsilon}_{\text{th}})$
     /// averaged over the elements sharing each node (reduces to [`Solid2d::nodal_stress`] when `eps_th == [0; 3]`).
     pub fn nodal_stress_thermal(&self, u: &[f64], eps_th: [f64; 3]) -> Vec<[f64; 3]> {

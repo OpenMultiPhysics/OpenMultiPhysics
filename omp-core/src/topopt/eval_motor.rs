@@ -1628,6 +1628,7 @@ impl CachedStatorMotorHarness {
             t_ref: self.spec.pm_spec.t_ref,
             k_stack: 1.0,
             pm: Some(self.spec.pm_spec.clone()),
+            mu_r_imag: 0.0,
         };
         model.set_region(
             ROTOR_REG_MAGNET,

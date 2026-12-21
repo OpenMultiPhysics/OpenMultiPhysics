@@ -754,6 +754,562 @@ impl BondedContact3D {
     }
 }
 
+/// Quadrature scheme for unilateral surface-to-surface 3D mortar contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MortarQuadRule {
+    /// Integrates gap and contact traction directly at slave face Gauss points
+    /// (3-point degree-2 Dunavant rule on `Tri3`, 2×2 Gauss-Legendre on `Quad4`).
+    #[default]
+    FaceGauss,
+    /// Uses Sutherland–Hodgman overlap polygon clipping with 6-point degree-4 Dunavant quadrature
+    /// on each clipped sub-triangle (exact polynomial integration on non-matching meshes).
+    Clipped6Pt,
+}
+
+/// Configuration for Gauss-point surface-to-surface 3D unilateral mortar contact
+/// ([`solve_contact3d_mortar`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MortarOptions {
+    /// Maximum initial normal projection distance between slave and master faces [m].
+    pub max_gap: f64,
+    /// Normal penalty stiffness $\epsilon_n$ [Pa/m = N/m³].
+    pub penalty_n: f64,
+    /// Tangential penalty stiffness $\epsilon_t$ [Pa/m = N/m³] (`0.0` disables tangential stiffness).
+    pub penalty_t: f64,
+    /// Coulomb friction coefficient $\mu \ge 0$ (`0.0` for frictionless contact).
+    pub mu: f64,
+    /// When `true`, performs Augmented Lagrangian multiplier updates (`lambda_n, lambda_t`).
+    /// When `false`, solves pure penalty contact in a single active-set loop.
+    pub use_alm: bool,
+    /// Maximum outer ALM iterations.
+    pub max_outer_iters: usize,
+    /// Maximum inner active-set / semi-smooth Newton iterations per outer pass.
+    pub max_active_iters: usize,
+    /// ALM convergence tolerance on maximum penetration $-g_n > 0$ [m].
+    pub gap_tol: f64,
+    /// Relative convergence tolerance on traction multiplier update.
+    pub rel_tol: f64,
+    /// Surface quadrature rule (`FaceGauss` 3-pt tri / 2×2 quad vs `Clipped6Pt`).
+    pub quad_rule: MortarQuadRule,
+}
+
+impl Default for MortarOptions {
+    fn default() -> Self {
+        Self {
+            max_gap: 1.0e-3,
+            penalty_n: 1.0e12,
+            penalty_t: 0.0,
+            mu: 0.0,
+            use_alm: true,
+            max_outer_iters: 15,
+            max_active_iters: 25,
+            gap_tol: 1.0e-9,
+            rel_tol: 1.0e-6,
+            quad_rule: MortarQuadRule::FaceGauss,
+        }
+    }
+}
+
+/// Result of [`solve_contact3d_mortar`].
+#[derive(Clone, Debug)]
+pub struct MortarContactSolution3D {
+    pub u: Vec<f64>,
+    /// Compressive normal contact pressure $p_n \ge 0$ [Pa] at each interface Gauss point.
+    pub gp_pressure_pa: Vec<f64>,
+    /// Total contact traction vector on slave `[tx, ty, tz]` [Pa] at each interface Gauss point.
+    pub gp_traction_pa: Vec<[f64; 3]>,
+    /// Final linearized signed normal gap $g_n = g_0 + (\mathbf{u}_m - \mathbf{u}_s)\cdot\mathbf{n}_s$ [m]
+    /// (`> 0` open, `< 0` penetration).
+    pub gp_gap_m: Vec<f64>,
+    /// Whether each interface Gauss point is in active compressive contact.
+    pub gp_active: Vec<bool>,
+    /// Integrated normal contact force $\sum_q p_{n,q} w_q$ [N].
+    pub total_normal_force_n: f64,
+    /// Maximum normal penetration $\max_q \max(0, -g_{n,q})$ [m].
+    pub max_penetration_m: f64,
+    /// Total active contact area $\sum_{q\text{ active}} w_q$ [m²].
+    pub total_contact_area_m2: f64,
+    /// Total inner linear solves executed.
+    pub iters: usize,
+    pub converged: bool,
+}
+
+/// 3-point degree-2 Dunavant quadrature on the unit triangle (weights sum to 1 of triangle area).
+const TRI_GP3: [([f64; 3], f64); 3] = [
+    ([2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0], 1.0 / 3.0),
+    ([1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0], 1.0 / 3.0),
+    ([1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0], 1.0 / 3.0),
+];
+
+/// Checks whether projected point `p` lies inside master face `mf` (with small edge tolerance).
+fn point_in_master_face(
+    nodes: &[[f64; 3]],
+    mf: &ContactFace3d,
+    p: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+) -> Option<([usize; 4], usize, [f64; 4])> {
+    const TOL: f64 = 1.0e-6;
+    match *mf {
+        ContactFace3d::Tri(t) => {
+            let l = bary_tri_3d(p, [nodes[t[0]], nodes[t[1]], nodes[t[2]]]);
+            if l[0] >= -TOL && l[1] >= -TOL && l[2] >= -TOL {
+                Some(([t[0], t[1], t[2], 0], 3, [l[0], l[1], l[2], 0.0]))
+            } else {
+                None
+            }
+        }
+        ContactFace3d::Quad(q) => {
+            let p2 = [dot3(p, e1), dot3(p, e2)];
+            let q2: [[f64; 2]; 4] = q.map(|idx| [dot3(nodes[idx], e1), dot3(nodes[idx], e2)]);
+            let (mut xi, mut eta) = (0.0_f64, 0.0_f64);
+            for _ in 0..12 {
+                let n = [
+                    0.25 * (1.0 - xi) * (1.0 - eta),
+                    0.25 * (1.0 + xi) * (1.0 - eta),
+                    0.25 * (1.0 + xi) * (1.0 + eta),
+                    0.25 * (1.0 - xi) * (1.0 + eta),
+                ];
+                let dxi = [-0.25 * (1.0 - eta), 0.25 * (1.0 - eta), 0.25 * (1.0 + eta), -0.25 * (1.0 + eta)];
+                let deta = [-0.25 * (1.0 - xi), -0.25 * (1.0 + xi), 0.25 * (1.0 + xi), 0.25 * (1.0 - xi)];
+                let (mut rx, mut ry) = (-p2[0], -p2[1]);
+                let (mut j00, mut j01, mut j10, mut j11) = (0.0, 0.0, 0.0, 0.0);
+                for a in 0..4 {
+                    rx += n[a] * q2[a][0];
+                    ry += n[a] * q2[a][1];
+                    j00 += dxi[a] * q2[a][0];
+                    j01 += deta[a] * q2[a][0];
+                    j10 += dxi[a] * q2[a][1];
+                    j11 += deta[a] * q2[a][1];
+                }
+                let det = j00 * j11 - j01 * j10;
+                if det.abs() < 1e-24 {
+                    return None;
+                }
+                let dx = (j11 * rx - j01 * ry) / det;
+                let dy = (-j10 * rx + j00 * ry) / det;
+                xi -= dx;
+                eta -= dy;
+                if dx.hypot(dy) < 1e-13 {
+                    break;
+                }
+            }
+            if xi.abs() <= 1.0 + TOL && eta.abs() <= 1.0 + TOL {
+                let n = [
+                    0.25 * (1.0 - xi) * (1.0 - eta),
+                    0.25 * (1.0 + xi) * (1.0 - eta),
+                    0.25 * (1.0 + xi) * (1.0 + eta),
+                    0.25 * (1.0 - xi) * (1.0 + eta),
+                ];
+                Some((q, 4, n))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Generates surface-to-surface quadrature pairs directly at slave face Gauss points
+/// (3-point Dunavant rule for `Tri3`, 2×2 Gauss-Legendre rule for `Quad4`), projecting each
+/// Gauss point along the slave unit outward normal onto the nearest master face within `max_gap`.
+pub fn build_face_gauss_pairs(
+    nodes: &[[f64; 3]],
+    slave: &[ContactFace3d],
+    master: &[ContactFace3d],
+    max_gap: f64,
+) -> Vec<MortarGp3d> {
+    let gap_lim = if max_gap.is_finite() && max_gap > 0.0 { max_gap } else { 1.0e-3 };
+    let master_aabbs: Vec<([f64; 3], [f64; 3])> = master.iter().map(|f| face_aabb(nodes, f, gap_lim)).collect();
+    let g_inv = 1.0 / 3.0_f64.sqrt();
+    let quad_pts: [[f64; 2]; 4] = [[-g_inv, -g_inv], [g_inv, -g_inv], [g_inv, g_inv], [-g_inv, g_inv]];
+    let mut gps = Vec::new();
+
+    for sf in slave {
+        let saabb = face_aabb(nodes, sf, gap_lim);
+        let mut s_samples: Vec<([f64; 3], [f64; 3], f64, [usize; 4], usize, [f64; 4])> = Vec::new();
+        match *sf {
+            ContactFace3d::Tri(t) => {
+                let (p0, p1, p2) = (nodes[t[0]], nodes[t[1]], nodes[t[2]]);
+                let Some((_, _, _, ns)) = tri_frame(p0, p1, p2) else {
+                    continue;
+                };
+                let area = 0.5 * len3(cross3(sub3(p1, p0), sub3(p2, p0)));
+                if area <= 1e-24 {
+                    continue;
+                }
+                for &(b, wq) in &TRI_GP3 {
+                    let xs = [
+                        b[0] * p0[0] + b[1] * p1[0] + b[2] * p2[0],
+                        b[0] * p0[1] + b[1] * p1[1] + b[2] * p2[1],
+                        b[0] * p0[2] + b[1] * p1[2] + b[2] * p2[2],
+                    ];
+                    s_samples.push((xs, ns, area * wq, [t[0], t[1], t[2], 0], 3, [b[0], b[1], b[2], 0.0]));
+                }
+            }
+            ContactFace3d::Quad(q) => {
+                let p = q.map(|i| nodes[i]);
+                for &[xi, eta] in &quad_pts {
+                    let ns_val = [
+                        0.25 * (1.0 - xi) * (1.0 - eta),
+                        0.25 * (1.0 + xi) * (1.0 - eta),
+                        0.25 * (1.0 + xi) * (1.0 + eta),
+                        0.25 * (1.0 - xi) * (1.0 + eta),
+                    ];
+                    let dxi = [-0.25 * (1.0 - eta), 0.25 * (1.0 - eta), 0.25 * (1.0 + eta), -0.25 * (1.0 + eta)];
+                    let deta = [-0.25 * (1.0 - xi), -0.25 * (1.0 + xi), 0.25 * (1.0 + xi), 0.25 * (1.0 - xi)];
+                    let mut xs = [0.0; 3];
+                    let mut t1 = [0.0; 3];
+                    let mut t2 = [0.0; 3];
+                    for a in 0..4 {
+                        for c in 0..3 {
+                            xs[c] += ns_val[a] * p[a][c];
+                            t1[c] += dxi[a] * p[a][c];
+                            t2[c] += deta[a] * p[a][c];
+                        }
+                    }
+                    let cr = cross3(t1, t2);
+                    let jac = len3(cr);
+                    if jac <= 1e-24 {
+                        continue;
+                    }
+                    let ns = scale3(cr, 1.0 / jac);
+                    s_samples.push((xs, ns, jac, q, 4, ns_val));
+                }
+            }
+        }
+
+        for (xs, ns, w, sn, s_cnt, n_s) in s_samples {
+            let mut best: Option<(f64, [usize; 4], usize, [f64; 4])> = None;
+            for (mi, mf) in master.iter().enumerate() {
+                if !aabb_overlap(saabb.0, saabb.1, master_aabbs[mi].0, master_aabbs[mi].1) {
+                    continue;
+                }
+                let (mt0, mt1_opt) = mf.split_tris();
+                for mt in [Some(mt0), mt1_opt].into_iter().flatten() {
+                    let p_m = [nodes[mt[0]], nodes[mt[1]], nodes[mt[2]]];
+                    let Some((_, e1m, e2m, nm)) = tri_frame(p_m[0], p_m[1], p_m[2]) else {
+                        continue;
+                    };
+                    let cos_ang = dot3(ns, nm);
+                    if cos_ang.abs() < 0.5 {
+                        continue;
+                    }
+                    let gap = dot3(sub3(p_m[0], xs), nm) / cos_ang;
+                    if gap.abs() > gap_lim {
+                        continue;
+                    }
+                    let xm = add3(xs, scale3(ns, gap));
+                    if let Some((mn, m_cnt, n_m)) = point_in_master_face(nodes, mf, xm, e1m, e2m)
+                        && best.as_ref().is_none_or(|b| gap.abs() < b.0.abs())
+                    {
+                        best = Some((gap, mn, m_cnt, n_m));
+                    }
+                }
+            }
+            if let Some((gap, mn, m_cnt, n_m)) = best {
+                gps.push(MortarGp3d {
+                    slave_nodes: sn,
+                    slave_n: s_cnt,
+                    ns: n_s,
+                    master_nodes: mn,
+                    master_n: m_cnt,
+                    nm: n_m,
+                    w,
+                    x: xs,
+                    normal: ns,
+                    gap,
+                });
+            }
+        }
+    }
+    gps
+}
+
+/// Solves 3D unilateral frictionless or Coulomb-frictional surface-to-surface contact
+/// $\mathbf{K}\mathbf{u} + \mathbf{r}_c(\mathbf{u}) = \mathbf{f}$ using Gauss-point mortar
+/// quadrature (3-pt `Tri3` / 2×2 `Quad4` face Gauss or 6-pt overlap-clipped sub-triangles)
+/// with penalty or Augmented Lagrangian multiplier updates.
+///
+/// Sign conventions (linearized small-deformation):
+/// * Slave unit normal $\mathbf{n}_s$ points from the slave face toward the master face so that
+///   $g_0 = (\mathbf{x}_m - \mathbf{x}_s)\cdot\mathbf{n}_s \ge 0$ when open.
+/// * Current signed gap: $g_n(\mathbf{u}) = g_0 + (\mathbf{u}_m - \mathbf{u}_s)\cdot\mathbf{n}_s$.
+/// * Compressive normal pressure: $p_n = \max(0,\, \lambda_n - \epsilon_n g_n) \ge 0$.
+/// * Tangential slip trial traction: $\mathbf{t}_t^{\text{tr}} = \boldsymbol{\lambda}_t + \epsilon_t (\mathbf{I} - \mathbf{n}_s\otimes\mathbf{n}_s)(\mathbf{u}_s - \mathbf{u}_m)$,
+///   returned radially to the Coulomb cone $\|\mathbf{t}_t\| \le \mu p_n$.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_contact3d_mortar(
+    nodes: &[[f64; 3]],
+    slave: &[ContactFace3d],
+    master: &[ContactFace3d],
+    ndof: usize,
+    k_trips: &[(u32, u32, f64)],
+    rhs: &[f64],
+    fixed: &[(usize, f64)],
+    opts: &MortarOptions,
+) -> Result<MortarContactSolution3D, String> {
+    if slave.is_empty() || master.is_empty() {
+        return Err("3D mortar contact requires non-empty slave and master face lists".into());
+    }
+    let gps = match opts.quad_rule {
+        MortarQuadRule::FaceGauss => build_face_gauss_pairs(nodes, slave, master, opts.max_gap),
+        MortarQuadRule::Clipped6Pt => BondedContact3D::new(nodes, slave, master, opts.max_gap)?.gps,
+    };
+
+    let mut is_fixed = vec![false; ndof];
+    let mut u_full = vec![0.0_f64; ndof];
+    for &(dof, val) in fixed {
+        if dof < ndof {
+            is_fixed[dof] = true;
+            u_full[dof] = val;
+        }
+    }
+    let red = Reduction::new(&is_fixed);
+    let nf = red.n_free();
+    let kt_base = red.restrict(k_trips);
+    let rhs_base = red.lifted_rhs(k_trips, rhs, &u_full);
+
+    let n_gp = gps.len();
+    let mut lam_n = vec![0.0_f64; n_gp];
+    let mut lam_t = vec![[0.0_f64; 3]; n_gp];
+    let eps_n = opts.penalty_n.max(0.0);
+    let eps_t = if opts.mu > 0.0 { opts.penalty_t.max(0.0) } else { 0.0 };
+    let mu = opts.mu.max(0.0);
+
+    let max_outer = if opts.use_alm { opts.max_outer_iters.max(1) } else { 1 };
+    let max_inner = opts.max_active_iters.max(1);
+    let mut total_iters = 0usize;
+    let mut converged = false;
+
+    let mut gp_pressure_pa = vec![0.0_f64; n_gp];
+    let mut gp_traction_pa = vec![[0.0_f64; 3]; n_gp];
+    let mut gp_gap_m = vec![0.0_f64; n_gp];
+    let mut gp_active = vec![false; n_gp];
+
+    // Helper: assemble contact residual and tangent for current (u_full, lam_n, lam_t)
+    let eval_gp = |g: &MortarGp3d, u: &[f64], ln: f64, lt: [f64; 3]| -> (f64, [f64; 3], f64, bool, bool, [f64; 3], f64) {
+        let mut du = [0.0_f64; 3];
+        for a in 0..g.slave_n {
+            let id = g.slave_nodes[a];
+            for c in 0..3 {
+                du[c] += g.ns[a] * u[3 * id + c];
+            }
+        }
+        for b in 0..g.master_n {
+            let id = g.master_nodes[b];
+            for c in 0..3 {
+                du[c] -= g.nm[b] * u[3 * id + c];
+            }
+        }
+        let nrm = g.normal;
+        let un = dot3(du, nrm);
+        let gn = g.gap - un;
+        let pn_raw = ln - eps_n * gn;
+        if pn_raw <= 0.0 {
+            return (gn, [0.0; 3], 0.0, false, false, [0.0; 3], 0.0);
+        }
+        let pn = pn_raw;
+        if eps_t <= 0.0 || mu <= 0.0 {
+            return (gn, [0.0; 3], pn, true, false, [0.0; 3], 0.0);
+        }
+        let du_t = [du[0] - un * nrm[0], du[1] - un * nrm[1], du[2] - un * nrm[2]];
+        let t_tr = [lt[0] + eps_t * du_t[0], lt[1] + eps_t * du_t[1], lt[2] + eps_t * du_t[2]];
+        let t_norm = len3(t_tr);
+        let t_lim = mu * pn;
+        if t_norm <= t_lim {
+            (gn, t_tr, pn, true, false, [0.0; 3], t_norm)
+        } else {
+            let s_hat = if t_norm > 1e-30 { scale3(t_tr, 1.0 / t_norm) } else { [0.0; 3] };
+            (gn, scale3(s_hat, t_lim), pn, true, true, s_hat, t_norm)
+        }
+    };
+
+    for _outer in 0..max_outer {
+        let mut prev_active = gp_active.clone();
+        for _inner in 0..max_inner {
+            total_iters += 1;
+            let mut trips = kt_base.clone();
+            let mut r_full = vec![0.0_f64; ndof];
+            let mut active_now = vec![false; n_gp];
+
+            for (gi, g) in gps.iter().enumerate() {
+                let (gn, t_t, pn, active, is_slip, s_hat, t_norm) = eval_gp(g, &u_full, lam_n[gi], lam_t[gi]);
+                gp_gap_m[gi] = gn;
+                gp_pressure_pa[gi] = pn;
+                gp_active[gi] = active;
+                active_now[gi] = active;
+                let nrm = g.normal;
+                gp_traction_pa[gi] =
+                    [pn * nrm[0] + t_t[0], pn * nrm[1] + t_t[1], pn * nrm[2] + t_t[2]];
+                if !active {
+                    continue;
+                }
+
+                // Residual r_c(u) contribution: +w * (p_n * n + t_t) on slave, - on master
+                let rw = [gp_traction_pa[gi][0] * g.w, gp_traction_pa[gi][1] * g.w, gp_traction_pa[gi][2] * g.w];
+                let mut ids = [0usize; 8];
+                let mut coefs = [0.0_f64; 8];
+                let mut cnt = 0usize;
+                for a in 0..g.slave_n {
+                    ids[cnt] = g.slave_nodes[a];
+                    coefs[cnt] = g.ns[a];
+                    cnt += 1;
+                }
+                for b in 0..g.master_n {
+                    ids[cnt] = g.master_nodes[b];
+                    coefs[cnt] = -g.nm[b];
+                    cnt += 1;
+                }
+                for i in 0..cnt {
+                    let di = 3 * ids[i];
+                    for c in 0..3 {
+                        r_full[di + c] += coefs[i] * rw[c];
+                    }
+                }
+
+                // Consistent tangent block K_c (3x3)
+                let mut kc = [[0.0_f64; 3]; 3];
+                for r in 0..3 {
+                    for s in 0..3 {
+                        kc[r][s] = eps_n * nrm[r] * nrm[s];
+                    }
+                }
+                if eps_t > 0.0 && mu > 0.0 {
+                    if !is_slip {
+                        for r in 0..3 {
+                            for s in 0..3 {
+                                let kron = if r == s { 1.0 } else { 0.0 };
+                                kc[r][s] += eps_t * (kron - nrm[r] * nrm[s]);
+                            }
+                        }
+                    } else if t_norm > 1e-30 {
+                        let c_t = eps_t * (mu * pn / t_norm);
+                        for r in 0..3 {
+                            for s in 0..3 {
+                                let kron = if r == s { 1.0 } else { 0.0 };
+                                let proj_t = kron - nrm[r] * nrm[s] - s_hat[r] * s_hat[s];
+                                kc[r][s] += c_t * proj_t + mu * eps_n * s_hat[r] * nrm[s];
+                            }
+                        }
+                    }
+                }
+                for i in 0..cnt {
+                    let di = 3 * ids[i];
+                    for j in 0..cnt {
+                        let dj = 3 * ids[j];
+                        let cij_w = coefs[i] * coefs[j] * g.w;
+                        for r in 0..3 {
+                            let fr = red.map[di + r];
+                            if fr == u32::MAX {
+                                continue;
+                            }
+                            for s in 0..3 {
+                                let fc = red.map[dj + s];
+                                if fc == u32::MAX {
+                                    continue;
+                                }
+                                let v = cij_w * kc[r][s];
+                                if v != 0.0 {
+                                    trips.push((fr, fc, v));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Solve linearized Newton step: (K + K_c) du = f - K u - r_c(u)
+            let mut k_u_full = vec![0.0_f64; ndof];
+            for &(r, c, v) in k_trips {
+                k_u_full[r as usize] += v * u_full[c as usize];
+            }
+            let mut rhs_du = vec![0.0_f64; nf];
+            for (dof, &fd) in red.map.iter().enumerate() {
+                if fd != u32::MAX {
+                    rhs_du[fd as usize] = rhs[dof] - k_u_full[dof] - r_full[dof];
+                }
+            }
+            // Note: rhs_base includes lifting of fixed DOFs already captured in k_u_full.
+            let _ = &rhs_base;
+            let res_norm = rhs_du.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let rhs_scale = rhs_base.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+            if total_iters > 1 && active_now == prev_active && res_norm <= opts.rel_tol * rhs_scale {
+                break;
+            }
+            let solver = DirectSolver::factor(nf, &trips, false)?;
+            let du_free = solver.solve(&rhs_du);
+            if du_free.iter().any(|v| !v.is_finite()) {
+                return Err("3D mortar contact linear solve returned non-finite step".into());
+            }
+            for (dof, &fd) in red.map.iter().enumerate() {
+                if fd != u32::MAX {
+                    u_full[dof] += du_free[fd as usize];
+                }
+            }
+            let du_norm = du_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let u_norm = u_full.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+            if active_now == prev_active && du_norm <= opts.rel_tol * u_norm && res_norm <= opts.rel_tol * rhs_scale {
+                break;
+            }
+            prev_active = active_now;
+        }
+
+        // Refresh final GP state & check ALM convergence
+        let mut max_pen = 0.0_f64;
+        let mut max_dlam = 0.0_f64;
+        let mut max_lam = 1.0_f64;
+        for (gi, g) in gps.iter().enumerate() {
+            let (gn, t_t, pn, active, _, _, _) = eval_gp(g, &u_full, lam_n[gi], lam_t[gi]);
+            gp_gap_m[gi] = gn;
+            gp_pressure_pa[gi] = pn;
+            gp_active[gi] = active;
+            let nrm = g.normal;
+            gp_traction_pa[gi] = [pn * nrm[0] + t_t[0], pn * nrm[1] + t_t[1], pn * nrm[2] + t_t[2]];
+            if active {
+                max_pen = max_pen.max((-gn).max(0.0));
+                max_dlam = max_dlam.max((pn - lam_n[gi]).abs());
+                max_lam = max_lam.max(pn);
+                if opts.use_alm {
+                    lam_n[gi] = pn;
+                    lam_t[gi] = t_t;
+                }
+            } else if opts.use_alm {
+                max_dlam = max_dlam.max(lam_n[gi].abs());
+                lam_n[gi] = 0.0;
+                lam_t[gi] = [0.0; 3];
+            }
+        }
+        if !opts.use_alm || (max_pen <= opts.gap_tol && max_dlam <= opts.rel_tol * max_lam) {
+            converged = true;
+            break;
+        }
+    }
+
+    let mut total_normal_force_n = 0.0;
+    let mut max_penetration_m = 0.0_f64;
+    let mut total_contact_area_m2 = 0.0;
+    for (gi, g) in gps.iter().enumerate() {
+        if gp_active[gi] {
+            total_normal_force_n += gp_pressure_pa[gi] * g.w;
+            max_penetration_m = max_penetration_m.max((-gp_gap_m[gi]).max(0.0));
+            total_contact_area_m2 += g.w;
+        }
+    }
+
+    Ok(MortarContactSolution3D {
+        u: u_full,
+        gp_pressure_pa,
+        gp_traction_pa,
+        gp_gap_m,
+        gp_active,
+        total_normal_force_n,
+        max_penetration_m,
+        total_contact_area_m2,
+        iters: total_iters,
+        converged,
+    })
+}
+
 /// Extracts outward-oriented `Tri3` boundary faces from a `Tet4` mesh filtered by face centroid predicate.
 pub fn extract_tet4_surface_faces(
     nodes: &[[f64; 3]],

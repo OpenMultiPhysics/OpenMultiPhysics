@@ -44,18 +44,18 @@ FF_SHA256="${OMP_FFMPEG_SRC_SHA256:-}"
 # Empty until a maintainer has reviewed a release and filled the table below (`--pin`): the script then stops with
 # instructions instead of downloading something nobody has checked.
 BTBN_TAG="${OMP_FFMPEG_TAG:-}"
-PINNED_TAG="autobuild-2026-12-07-13-42"
+PINNED_TAG="autobuild-2026-12-20-12-53"
 # Dated releases name their assets after the exact build (the `latest` release uses `-latest-` names instead).
-PINNED_LINUX_ASSET="ffmpeg-n8.1.4-4-g49be4137df-linux64-lgpl-8.1.tar.xz"
-PINNED_WIN_ASSET="ffmpeg-n8.1.4-4-g49be4137df-win64-lgpl-8.1.zip"
+PINNED_LINUX_ASSET="ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-8.1.tar.xz"
+PINNED_WIN_ASSET="ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-8.1.zip"
 [ -n "$BTBN_TAG" ] || BTBN_TAG="$PINNED_TAG"
 UNPINNED=0
 case "${OMP_FFMPEG_UNPINNED:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) UNPINNED=1 ;; esac
 # pinned_sha <release tag> <asset file name>: the reviewed SHA-256 of an asset of the pinned release (empty: not pinned)
 pinned_sha() {
   case "$1/$2" in
-    "$PINNED_TAG/$PINNED_LINUX_ASSET") echo "5a9d10f0c31bcb8fe3072635ae182a1d67c0309dc4a0ca4b1380df2267092fd0" ;;
-    "$PINNED_TAG/$PINNED_WIN_ASSET")   echo "5d32b326a5644cb7b4792a47e4f0f2965b5988afc7b6ad8979e707e21e8ab35b" ;;
+    "$PINNED_TAG/$PINNED_LINUX_ASSET") echo "31ff52ffe3b086eba05587bb1ba1348d0ae919a04c7da2443a45b542d9c88b82" ;;
+    "$PINNED_TAG/$PINNED_WIN_ASSET")   echo "b36524599b90f799793500b1264efa43be13ce43ce3862b8d424fabfd0cace40" ;;
     *) echo "" ;;
   esac
 }

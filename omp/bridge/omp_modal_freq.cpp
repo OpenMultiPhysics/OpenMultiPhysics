@@ -45,6 +45,8 @@
 #include "chrono/fea/multiphysics/ChFEModelDeformation.h"
 #include "chrono/fea/multiphysics/ChFEModelThermoDeformation.h"
 #include "chrono/physics/ChBucklingAnalysis.h"
+#include "chrono/physics/ChLinkLock.h"
+#include "chrono/physics/ChLinkMate.h"
 #include "chrono/physics/ChModalAnalysisDamped.h"
 #include "chrono/physics/ChModalAnalysisUndamped.h"
 #include "chrono/solver/ChDirectSolverLScomplex.h"
@@ -194,13 +196,187 @@ static bool RepeatedRoot(std::complex<double> w, bool damped) {
     return w.imag() < -tol || (!damped && std::abs(w.imag()) <= tol && w.real() < -tol);
 }
 
+// Builds skew-symmetric Coriolis/gyroscopic matrix G(Omega) and centrifugal spin-softening matrix
+// K_spin(Omega) in the rotating frame (exact for 3D bodies and FE translational/rotational DOFs):
+//   M q_ddot + (R + G(Omega)) q_dot + (K + K_spin(Omega)) q = 0
+// Translational 3x3 blocks M_ij:
+//   G_ij = 2 * M_ij * [Omega]_x,   K_spin_ij = -M_ij * (|Omega|^2 I_3 - Omega Omega^T)
+// Rotational 3x3 diagonal blocks I_loc (with Omega_l = R_mat^T Omega):
+//   G_rot = I_loc [Omega_l]_x + [Omega_l]_x I_loc - [I_loc Omega_l]_x
+//   K_rot = ([Omega_l]_x I_loc - [I_loc Omega_l]_x) [Omega_l]_x
+static Eigen::Matrix3d Skew3(const ChVector3d& w) {
+    Eigen::Matrix3d S;
+    S << 0.0, -w.z(), w.y(),
+         w.z(), 0.0, -w.x(),
+        -w.y(), w.x(), 0.0;
+    return S;
+}
+
+static void BuildSpinMatrices(OmpSys* s,
+                              const ChSparseMatrix& M,
+                              const ChVector3d& omega,
+                              Eigen::MatrixXd* G_dense,
+                              Eigen::MatrixXd* Kspin_dense,
+                              ChSparseMatrix* G_sparse,
+                              ChSparseMatrix* Kspin_sparse) {
+    const int n = (int)M.rows();
+    if (G_dense)
+        G_dense->setZero(n, n);
+    if (Kspin_dense)
+        Kspin_dense->setZero(n, n);
+    if (omega.Length2() == 0.0 || n <= 0) {
+        if (G_sparse)
+            G_sparse->resize(n, n);
+        if (Kspin_sparse)
+            Kspin_sparse->resize(n, n);
+        return;
+    }
+
+    std::set<ChNodeFEAbase*> internal;
+    if (s) {
+        for (auto& mm : s->modal)
+            if (mm.internal)
+                for (auto& nd : mm.internal->GetNodes())
+                    internal.insert(nd.get());
+    }
+
+    // Map velocity offset -> start of translational 3-DOF block (0..nv-3).
+    std::vector<int> trans_base((size_t)n, -1);
+    struct RotBlock {
+        int off;
+        ChMatrix33<> Rmat;
+    };
+    std::vector<RotBlock> rot_blocks;
+
+    auto reg_trans = [&](ChVariables& v) {
+        if (!v.IsActive())
+            return;
+        const int o = (int)v.GetOffset();
+        if (o >= 0 && o + 3 <= n) {
+            trans_base[(size_t)o] = o;
+            trans_base[(size_t)(o + 1)] = o;
+            trans_base[(size_t)(o + 2)] = o;
+        }
+    };
+
+    if (s) {
+        for (auto& b : s->bodies) {
+            if (!b || b->IsFixed() || !b->Variables().IsActive())
+                continue;
+            reg_trans(b->Variables());
+            const int o = (int)b->Variables().GetOffset();
+            if (b->Variables().GetDOF() >= 6 && o >= 0 && o + 6 <= n)
+                rot_blocks.push_back({o + 3, b->GetRotMat()});
+        }
+        for (auto& nb : s->nodes) {
+            if (!nb || nb->IsFixed() || internal.count(nb.get()))
+                continue;
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
+                if (!nr->Variables().IsActive())
+                    continue;
+                reg_trans(nr->Variables());
+                const int o = (int)nr->Variables().GetOffset();
+                if (nr->Variables().GetDOF() >= 6 && o >= 0 && o + 6 <= n)
+                    rot_blocks.push_back({o + 3, nr->GetRotMat()});
+            } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
+                reg_trans(nx->Variables());
+            }
+        }
+        for (auto& ms : s->mp) {
+            if (!ms.df)
+                continue;
+            for (auto& nd : ms.nodes) {
+                if (!nd)
+                    continue;
+                auto& data = ms.df->NodeData(nd);
+                if (!data.IsFixed())
+                    reg_trans(data.GetVariable());
+            }
+        }
+    }
+
+    const Eigen::Matrix3d S_om = Skew3(omega);
+    const Eigen::Vector3d ov(omega.x(), omega.y(), omega.z());
+    const Eigen::Matrix3d P_perp = ov.squaredNorm() * Eigen::Matrix3d::Identity() - ov * ov.transpose();
+
+    // Group 3x3 translational mass blocks M(oi, oj).
+    std::map<std::pair<int, int>, Eigen::Matrix3d> m_blocks;
+    for (int k = 0; k < M.outerSize(); ++k) {
+        for (ChSparseMatrix::InnerIterator it(M, k); it; ++it) {
+            const int r = (int)it.row(), c = (int)it.col();
+            if (r < 0 || r >= n || c < 0 || c >= n)
+                continue;
+            const int orow = trans_base[(size_t)r];
+            const int ocol = trans_base[(size_t)c];
+            if (orow < 0 || ocol < 0)
+                continue;
+            auto& blk = m_blocks.emplace(std::make_pair(orow, ocol), Eigen::Matrix3d::Zero()).first->second;
+            blk(r - orow, c - ocol) += it.value();
+        }
+    }
+
+    std::vector<Eigen::Triplet<double>> tg, tk;
+    auto emit3 = [&](int r0, int c0, const Eigen::Matrix3d& G3, const Eigen::Matrix3d& K3) {
+        if (G_dense)
+            G_dense->block<3, 3>(r0, c0) += G3;
+        if (Kspin_dense)
+            Kspin_dense->block<3, 3>(r0, c0) += K3;
+        if (G_sparse || Kspin_sparse) {
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) {
+                    if (G_sparse && G3(a, b) != 0.0)
+                        tg.emplace_back(r0 + a, c0 + b, G3(a, b));
+                    if (Kspin_sparse && K3(a, b) != 0.0)
+                        tk.emplace_back(r0 + a, c0 + b, K3(a, b));
+                }
+        }
+    };
+
+    for (const auto& kv : m_blocks) {
+        const Eigen::Matrix3d G3 = 2.0 * kv.second * S_om;
+        const Eigen::Matrix3d K3 = -kv.second * P_perp;
+        emit3(kv.first.first, kv.first.second, G3, K3);
+    }
+
+    for (const auto& rb : rot_blocks) {
+        Eigen::Matrix3d I_loc;
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                I_loc(a, b) = M.coeff(rb.off + a, rb.off + b);
+        if (I_loc.norm() <= 0.0)
+            continue;
+        const ChVector3d ol_c = rb.Rmat.transpose() * omega;
+        const Eigen::Vector3d ol(ol_c.x(), ol_c.y(), ol_c.z());
+        const Eigen::Matrix3d Sol = Skew3(ol_c);
+        const Eigen::Vector3d Iol = I_loc * ol;
+        const Eigen::Matrix3d SIol = Skew3(ChVector3d(Iol.x(), Iol.y(), Iol.z()));
+        const Eigen::Matrix3d G3 = I_loc * Sol + Sol * I_loc - SIol;
+        const Eigen::Matrix3d K3 = (Sol * I_loc - SIol) * Sol;
+        emit3(rb.off, rb.off, G3, K3);
+    }
+
+    if (G_sparse) {
+        G_sparse->resize(n, n);
+        G_sparse->setFromTriplets(tg.begin(), tg.end());
+        G_sparse->makeCompressed();
+    }
+    if (Kspin_sparse) {
+        Kspin_sparse->resize(n, n);
+        Kspin_sparse->setFromTriplets(tk.begin(), tk.end());
+        Kspin_sparse->makeCompressed();
+    }
+}
+
 // Dense solution: the constraints are removed first, by restricting x to the null space of Cq, so
 // that exactly the modes the model has are returned.
-static void DenseModes(ChAssembly& assembly, int nmodes, bool damped, ChMatrixDynamic<std::complex<double>>& eigvects,
+static void DenseModes(OmpSys* s, ChAssembly& assembly, int nmodes, bool damped, const ChVector3d& spin,
+                       ChMatrixDynamic<std::complex<double>>& eigvects,
                        ChVectorDynamic<double>& freq, ChVectorDynamic<double>& zeta) {
     ModalDescriptor d(assembly);
     const int n = d.n;
-    auto krm = [&](double kf, double rf, double mf) {
+    const bool has_spin = spin.Length2() > 0.0;
+    const bool complex_modes = damped || has_spin;
+    auto krm = [&](double kf, double rf, double mf, ChSparseMatrix* raw_out = nullptr) {
         assembly.LoadKRMMatrices(kf, rf, mf);
         d.desc.SetMassFactor(mf);
         ChSparsityPatternLearner spl(n, n);
@@ -209,14 +385,30 @@ static void DenseModes(ChAssembly& assembly, int nmodes, bool damped, ChMatrixDy
         spl.Apply(S);
         S.setZeroValues();
         d.desc.PasteMassKRMMatrixInto(S);
+        if (raw_out)
+            *raw_out = S;
         return Eigen::MatrixXd(S);
     };
-    Eigen::MatrixXd K = krm(1, 0, 0), M = krm(0, 0, 1);
+    ChSparseMatrix M_sp;
+    Eigen::MatrixXd K = krm(1, 0, 0), M = krm(0, 0, 1, has_spin ? &M_sp : nullptr);
     Eigen::MatrixXd R = damped ? krm(0, 1, 0) : Eigen::MatrixXd::Zero(n, n);
-    // basis Z of the motions the constraints allow
+    if (has_spin) {
+        Eigen::MatrixXd G_spin, K_spin;
+        BuildSpinMatrices(s, M_sp, spin, &G_spin, &K_spin, nullptr, nullptr);
+        R += G_spin;
+        K += K_spin;
+    }
+    // basis Z of the motions the constraints allow (row-equilibrated so mixed translation/rotation/penalty
+    // constraints do not bias the rank threshold)
     Eigen::MatrixXd Z = Eigen::MatrixXd::Identity(n, n);
     if (d.m > 0 && n > 0) {
-        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(Eigen::MatrixXd(d.Jacobian()).transpose());
+        Eigen::MatrixXd Cq(d.Jacobian());
+        for (int i = 0; i < Cq.rows(); i++) {
+            const double rn = Cq.row(i).norm();
+            if (rn > 0.0)
+                Cq.row(i) /= rn;
+        }
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(Cq.transpose());
         qr.setThreshold(1e-10);
         Eigen::MatrixXd Q = qr.householderQ();
         Z = Q.rightCols(n - qr.rank());
@@ -226,17 +418,26 @@ static void DenseModes(ChAssembly& assembly, int nmodes, bool damped, ChMatrixDy
     const int r = (int)Z.cols();
     if (r > 0) {
         Eigen::MatrixXd Kr = Z.transpose() * K * Z, Rr = Z.transpose() * R * Z, Mr = Z.transpose() * M * Z;
+        // Symmetrically equilibrate Kr before SVD so stiff axial/penalty DOFs cannot hide softer flexible
+        // modes in the rank threshold: Kr_hat = D * Kr * D = F_hat * G_hat => Kr = (D^-1 F_hat)(G_hat D^-1).
+        Eigen::VectorXd dk(r);
+        for (int i = 0; i < r; i++) {
+            const double a = std::abs(Kr(i, i));
+            dk(i) = (a > 1e-30 && std::isfinite(a)) ? (1.0 / std::sqrt(a)) : 1.0;
+        }
+        Eigen::MatrixXd Kr_hat = dk.asDiagonal() * Kr * dk.asDiagonal();
         // Kr = F G (rank k): with e = G q as position states, a motion without stiffness adds no
         // defective double zero eigenvalue
-        Eigen::BDCSVD<Eigen::MatrixXd> svd(Kr, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        Eigen::BDCSVD<Eigen::MatrixXd> svd(Kr_hat, Eigen::ComputeFullU | Eigen::ComputeFullV);
         svd.setThreshold(1e-12);
-        const int k = svd.singularValues()(0) > 0 ? (int)svd.rank() : 0;
+        const int k = (svd.singularValues().size() > 0 && svd.singularValues()(0) > 0) ? (int)svd.rank() : 0;
         Eigen::VectorXd root = svd.singularValues().head(k).cwiseSqrt();
-        Eigen::MatrixXd F = svd.matrixU().leftCols(k) * root.asDiagonal();
-        Eigen::MatrixXd G = root.asDiagonal() * svd.matrixV().leftCols(k).transpose();
-        // rigid-body modes (0 Hz): the null space of Kr
+        Eigen::MatrixXd dk_inv = dk.cwiseInverse().asDiagonal();
+        Eigen::MatrixXd F = dk_inv * svd.matrixU().leftCols(k) * root.asDiagonal();
+        Eigen::MatrixXd G = root.asDiagonal() * svd.matrixV().leftCols(k).transpose() * dk_inv;
+        // rigid-body modes (0 Hz): the null space of Kr (mapped back through D)
         for (int i = k; i < r; i++)
-            modes.push_back({0.0, (Z * svd.matrixV().col(i)).cast<std::complex<double>>()});
+            modes.push_back({0.0, (Z * dk.cwiseProduct(svd.matrixV().col(i))).cast<std::complex<double>>()});
         // [0 G; -F -R] (e, v) = w [I 0; 0 M] (e, v)
         const int size = k + r;
         Eigen::MatrixXd A = Eigen::MatrixXd::Zero(size, size);
@@ -269,7 +470,25 @@ static void DenseModes(ChAssembly& assembly, int nmodes, bool damped, ChMatrixDy
         }
         std::sort(roots.begin(), roots.end(),
                   [](const auto& a, const auto& b) { return std::abs(a.first) < std::abs(b.first); });
-        const double zero = roots.empty() ? 0.0 : 1e-6 * std::max(1.0, std::abs(roots.back().first));
+        // Anchor zero-root cutoff to the median diagonal structural frequency (immune to stiff axial /
+        // penalty roots at the top of the spectrum that would otherwise discard real flexible modes).
+        std::vector<double> w_diag;
+        w_diag.reserve(r);
+        for (int i = 0; i < r; i++) {
+            const double m_ii = Mr(i, i), k_ii = std::abs(Kr(i, i));
+            if (m_ii > 1e-24 && k_ii > 0.0 && std::isfinite(m_ii) && std::isfinite(k_ii))
+                w_diag.push_back(std::sqrt(k_ii / m_ii));
+        }
+        double omega_ref = 0.0;
+        if (!w_diag.empty()) {
+            std::nth_element(w_diag.begin(), w_diag.begin() + w_diag.size() / 2, w_diag.end());
+            omega_ref = w_diag[w_diag.size() / 2];
+        } else {
+            const double m_tr = Mr.trace();
+            if (m_tr > 1e-24)
+                omega_ref = std::sqrt(std::abs(Kr.trace()) / m_tr);
+        }
+        const double zero = std::max(1e-6, 1e-5 * std::max(1.0, omega_ref));
         int rigid = r - k;  // zero roots left over: the velocities of undamped rigid-body modes
         for (auto& e : roots) {
             const std::complex<double> w = e.first;
@@ -277,13 +496,13 @@ static void DenseModes(ChAssembly& assembly, int nmodes, bool damped, ChMatrixDy
                 rigid--;
                 continue;
             }
-            if (RepeatedRoot(w, damped))
+            if (RepeatedRoot(w, complex_modes))
                 continue;
             Eigen::VectorXcd v = V.col(e.second).tail(r);
             modes.push_back({w, Z.cast<std::complex<double>>() * (v / w)});
         }
     }
-    StoreModes(modes, n, nmodes, damped, eigvects, freq, zeta);
+    StoreModes(modes, n, nmodes, complex_modes, eigvects, freq, zeta);
 }
 
 // Frequency scale [rad/s] of a model from the sums of its stiffness and mass diagonals. The
@@ -296,13 +515,27 @@ static double ModalFrequencyScale(double stiffness, double mass) {
 // Large damped models: the state-space problem of chrono::modal::ChModalSolverDamped. That class
 // counts both members of a conjugate pair as requested modes (about half the modes come back) and
 // merges repeated frequencies, so the roots are requested and selected here.
-static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, bool verbose,
+static void IterativeDampedModes(OmpSys* s, ChAssembly& assembly, int nmodes, int free, bool verbose,
+                                 const ChVector3d& spin,
                                  ChMatrixDynamic<std::complex<double>>& eigvects, ChVectorDynamic<double>& freq,
                                  ChVectorDynamic<double>& zeta) {
     ModalDescriptor d(assembly);
     const int n = d.n, size = 2 * d.n + d.m;
+    const bool has_spin = spin.Length2() > 0.0;
+    ChSparseMatrix G_spin, K_spin;
+    if (has_spin) {
+        assembly.LoadKRMMatrices(0.0, 0.0, 1.0);
+        d.desc.SetMassFactor(1.0);
+        ChSparsityPatternLearner M_spl(n, n);
+        d.desc.PasteMassKRMMatrixInto(M_spl);
+        ChSparseMatrix M_sp(n, n);
+        M_spl.Apply(M_sp);
+        M_sp.setZeroValues();
+        d.desc.PasteMassKRMMatrixInto(M_sp);
+        BuildSpinMatrices(s, M_sp, spin, nullptr, nullptr, &G_spin, &K_spin);
+    }
     ChSparseMatrix A(size, size), B(size, size);
-    // A = [0 I 0; -K -R -Cq'; -Cq 0 0],  B = [I 0 0; 0 M 0; 0 0 0]
+    // A = [0 I 0; -(K+K_spin) -(R+G_spin) -Cq'; -Cq 0 0],  B = [I 0 0; 0 M 0; 0 0 0]
     auto build = [&](ChSparseMatrix& As, ChSparseMatrix& Bs) {
         assembly.LoadKRMMatrices(-1.0, 0.0, 0.0);
         d.desc.SetMassFactor(0.0);
@@ -313,6 +546,14 @@ static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, boo
         assembly.LoadKRMMatrices(0.0, 0.0, 1.0);
         d.desc.SetMassFactor(1.0);
         d.desc.PasteMassKRMMatrixInto(Bs, n, n);
+        if (has_spin) {
+            for (int k = 0; k < K_spin.outerSize(); ++k)
+                for (ChSparseMatrix::InnerIterator it(K_spin, k); it; ++it)
+                    As.SetElement(n + it.row(), it.col(), -it.value(), false);
+            for (int k = 0; k < G_spin.outerSize(); ++k)
+                for (ChSparseMatrix::InnerIterator it(G_spin, k); it; ++it)
+                    As.SetElement(n + it.row(), n + it.col(), -it.value(), false);
+        }
         assembly.LoadConstraintJacobians();
         d.desc.PasteConstraintsJacobianMatrixInto(As, 2 * n, 0);
         d.desc.PasteConstraintsJacobianMatrixTransposedInto(As, n, 2 * n);
@@ -426,6 +667,25 @@ static void IterativeDampedModes(ChAssembly& assembly, int nmodes, int free, boo
     StoreModes(modes, n, nmodes, true, eigvects, freq, zeta);
 }
 
+// Assemble A = [-K, Cq'; Cq, 0] (with Cq signs flipped by the caller during scaling) and B = [M, 0; 0, 0].
+static void BuildUndampedEigenProblemMatrices(ChAssembly& assembly,
+                                              ChSystemDescriptor& temp_descriptor,
+                                              ChSparseMatrix& A,
+                                              ChSparseMatrix& B,
+                                              int n_vars) {
+    assembly.LoadKRMMatrices(-1.0, 0.0, 0.0);
+    temp_descriptor.SetMassFactor(0.0);
+    temp_descriptor.PasteMassKRMMatrixInto(A, 0, 0);
+
+    assembly.LoadKRMMatrices(0.0, 0.0, 1.0);
+    temp_descriptor.SetMassFactor(1.0);
+    temp_descriptor.PasteMassKRMMatrixInto(B, 0, 0);
+
+    assembly.LoadConstraintJacobians();
+    temp_descriptor.PasteConstraintsJacobianMatrixInto(A, n_vars, 0);
+    temp_descriptor.PasteConstraintsJacobianMatrixTransposedInto(A, 0, n_vars);
+}
+
 // Large undamped models: -w^2 M x + K x = 0, Cq x = 0, built from the assembly exactly as in
 // chrono::modal::ChModalSolverUndamped, solved with Chrono's Krylov-Schur shift-and-invert eigensolver.
 static void UndampedSolve(ChAssembly& assembly, int nmodes, bool verbose, ChMatrixDynamic<double>& eigvects,
@@ -510,6 +770,15 @@ static void UndampedSolve(ChAssembly& assembly, int nmodes, bool verbose, ChMatr
 
 extern "C" {
 
+int omp_modal_set_spin(OmpSys* s, const double omega[3]) {
+    OMP_TRY
+    if (!s)
+        return -1;
+    s->modal_spin = omega ? V(omega) : ChVector3d(0.0, 0.0, 0.0);
+    return 0;
+    OMP_CATCH(-1)
+}
+
 int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio) {
     OMP_TRY
     StiffenSprings(s);
@@ -540,11 +809,13 @@ int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* dam
     ChVectorDynamic<double> f;
     ChVectorDynamic<double> zeta;
     bool verbose = std::getenv("OMP_MODAL_VERBOSE") != nullptr;
+    const bool has_spin = s->modal_spin.Length2() > 0.0;
+    const bool complex_solve = (damped != 0) || has_spin;
     int free = 0;
-    if (UseDenseModes(assembly, nmodes, damped != 0, free)) {
-        DenseModes(assembly, nmodes, damped != 0, s->eigvects, f, zeta);
-    } else if (damped) {
-        IterativeDampedModes(assembly, nmodes, free, verbose, s->eigvects, f, zeta);
+    if (UseDenseModes(assembly, nmodes, complex_solve, free)) {
+        DenseModes(s, assembly, nmodes, damped != 0, s->modal_spin, s->eigvects, f, zeta);
+    } else if (complex_solve) {
+        IterativeDampedModes(s, assembly, nmodes, free, verbose, s->modal_spin, s->eigvects, f, zeta);
     } else {
         // Same steps as ChModalSolverUndamped::Solve(assembly, ...), but without merging repeated
         // eigenvalues ("uniquify"), so that degenerate pairs (e.g. symmetric bending) are both kept.
@@ -564,6 +835,94 @@ int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* dam
     }
     return n;
     OMP_CATCH(-1)
+}
+
+// Collect bodies rigidly locked to ground (directly fixed, chained through ChLinkMateFix /
+// ChLinkLockLock / 3-axis translating ChLinkMateGeneric links, or having zero translational
+// norm in the constraint nullspace Z for dense-sized models).
+static std::set<const ChBodyFrame*> GroundedBodies(OmpSys* s,
+                                                   const std::shared_ptr<ChSystemDescriptor>& desc,
+                                                   int nv) {
+    std::set<const ChBodyFrame*> grounded;
+    if (s->ground)
+        grounded.insert(s->ground.get());
+    for (auto& b : s->bodies)
+        if (b && b->IsFixed())
+            grounded.insert(b.get());
+
+    auto locks_translation = [](const std::shared_ptr<ChLinkBase>& lk) -> bool {
+        if (!lk || !lk->IsActive())
+            return false;
+        if (std::dynamic_pointer_cast<ChLinkMateFix>(lk))
+            return true;
+        if (auto mg = std::dynamic_pointer_cast<ChLinkMateGeneric>(lk))
+            return mg->IsConstrainedX() && mg->IsConstrainedY() && mg->IsConstrainedZ();
+        if (auto ll = std::dynamic_pointer_cast<ChLinkLockLock>(lk)) {
+            if (auto* mk = dynamic_cast<ChLinkMaskLF*>(&ll->GetMask()))
+                return mk->Constr_X().IsActive() && mk->Constr_Y().IsActive() && mk->Constr_Z().IsActive();
+        }
+        return false;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto& lk_base : s->sys.GetLinks()) {
+            if (!locks_translation(lk_base))
+                continue;
+            auto lk = std::dynamic_pointer_cast<ChLink>(lk_base);
+            if (!lk)
+                continue;
+            const ChBodyFrame* b1 = lk->GetBody1();
+            const ChBodyFrame* b2 = lk->GetBody2();
+            if (!b1 || !b2)
+                continue;
+            const bool g1 = grounded.count(b1) != 0;
+            const bool g2 = grounded.count(b2) != 0;
+            if (g1 && !g2) {
+                grounded.insert(b2);
+                changed = true;
+            } else if (g2 && !g1) {
+                grounded.insert(b1);
+                changed = true;
+            }
+        }
+    }
+
+    const int m = desc ? (int)desc->CountActiveConstraints() : 0;
+    if (desc && m > 0 && nv > 0 && nv <= 1200) {
+        s->sys.LoadConstraintJacobians();
+        ChSparsityPatternLearner spl_c(m, nv);
+        desc->PasteConstraintsJacobianMatrixInto(spl_c);
+        ChSparseMatrix Cq_s(m, nv);
+        spl_c.Apply(Cq_s);
+        Cq_s.setZeroValues();
+        desc->PasteConstraintsJacobianMatrixInto(Cq_s);
+        Eigen::MatrixXd Cq(Cq_s);
+        for (int i = 0; i < m; ++i) {
+            const double rn = Cq.row(i).norm();
+            if (rn > 0.0)
+                Cq.row(i) /= rn;
+        }
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(Cq.transpose());
+        qr.setThreshold(1e-10);
+        const int rank = (int)qr.rank();
+        if (rank < nv) {
+            const Eigen::MatrixXd Q = qr.householderQ();
+            const Eigen::MatrixXd Z = Q.rightCols(nv - rank);
+            for (auto& b : s->bodies) {
+                if (!b || grounded.count(b.get()) || !b->Variables().IsActive())
+                    continue;
+                const int o = (int)b->Variables().GetOffset();
+                if (o >= 0 && o + 3 <= nv && Z.middleRows(o, 3).norm() < 1e-8)
+                    grounded.insert(b.get());
+            }
+        } else {
+            for (auto& b : s->bodies)
+                if (b)
+                    grounded.insert(b.get());
+        }
+    }
+    return grounded;
 }
 
 // Effective modal masses of the last modal solution (call right after omp_modal_solve): out[0..3] the
@@ -608,8 +967,9 @@ int omp_modal_effective_mass(OmpSys* s, double* out, int max) {
                 for (int j = 0; j < 3; j++)
                     R(o + j, j) = 1.0;
         };
+        const auto grounded = GroundedBodies(s, desc, nv);
         for (auto& b : s->bodies)
-            if (!b->IsFixed())
+            if (b && !b->IsFixed() && !grounded.count(b.get()))
                 mark(b->Variables());
         for (auto& nb : s->nodes) {
             if (nb->IsFixed() || internal.count(nb.get()))
@@ -736,8 +1096,9 @@ int omp_modal_mass_summary(OmpSys* s,
                 Xpos(o + 2, 2) = p.z();
             }
         };
+        const auto grounded = GroundedBodies(s, desc, nv);
         for (auto& b : s->bodies)
-            if (b && !b->IsFixed())
+            if (b && !b->IsFixed() && !grounded.count(b.get()))
                 mark_trans(b->Variables(), b->GetPos());
         for (auto& nb : s->nodes) {
             if (!nb || nb->IsFixed() || internal.count(nb.get()))
@@ -784,7 +1145,7 @@ int omp_modal_mass_summary(OmpSys* s,
             }
         };
         for (auto& b : s->bodies)
-            if (b && !b->IsFixed()) {
+            if (b && !b->IsFixed() && !grounded.count(b.get())) {
                 const ChMatrix33<> Rmat = b->GetRotMat();
                 mark_rot(b->Variables(), b->GetPos(), &Rmat);
             }
@@ -824,6 +1185,10 @@ int omp_modal_mass_summary(OmpSys* s,
         const int nparts = (part_strain_energy_out && max_parts > 0) ? std::min((int)s->parts.size(), max_parts) : 0;
         if (part_strain_energy_out && nparts > 0) {
             std::fill(part_strain_energy_out, part_strain_energy_out + (size_t)nm * (size_t)nparts, 0.0);
+            std::set<const ChMesh*> reduced_meshes;
+            for (auto& mm : s->modal)
+                if (mm.reduced && mm.internal)
+                    reduced_meshes.insert(mm.internal.get());
             s->sys.LoadKRMMatrices(1, 0, 0);
             desc->SetMassFactor(0);
             ChSparsityPatternLearner spl_k(nvar, nvar);
@@ -847,6 +1212,11 @@ int omp_modal_mass_summary(OmpSys* s,
             };
             std::vector<VarSlice> slices;
             for (int p = 0; p < nparts; ++p) {
+                // Skip unreduced element stiffness blocks of Chrono::Modal reduced parts: their
+                // internal nodes are replaced by modal coordinates in K and eigvects, so reading
+                // stale element Ke blocks would corrupt u_part_sum and the denominator.
+                if (reduced_meshes.count(s->parts[p].mesh.get()))
+                    continue;
                 std::vector<double> u_p(nm, 0.0);
                 for (auto& el : s->parts[p].elems) {
                     auto eg = std::dynamic_pointer_cast<ChElementGeneric>(el);
@@ -1672,6 +2042,163 @@ int omp_buckling_solve(OmpSys* s, int nmodes, double* load_factors) {
         load_factors[i] = lf(i);
     return n;
     OMP_CATCH(-1)
+}
+
+int omp_buckling_solve_vlasov(OmpSys* s,
+                              const double params[9],
+                              const double offset_and_th[4],
+                              int bc_kind,
+                              int nelem,
+                              double p_ref,
+                              int nmodes,
+                              double* load_factors) {
+    try {
+        if (!params || !load_factors || nmodes <= 0)
+            throw std::runtime_error("invalid argument in omp_buckling_solve_vlasov");
+        const double L = params[0];
+        const double E = params[1];
+        const double G = params[2];
+        const double A = params[3];
+        const double Iyy = params[4];
+        const double Izz = params[5];
+        const double J = params[6];
+        const double Iw = params[7];
+        const double ys = offset_and_th ? offset_and_th[0] : 0.0;
+        const double zs = offset_and_th ? offset_and_th[1] : 0.0;
+        const double alpha = offset_and_th ? offset_and_th[2] : 0.0;
+        const double delta_t = offset_and_th ? offset_and_th[3] : 0.0;
+        const double Ip = (params[8] > 0.0) ? params[8] : (Iyy + Izz + A * (ys * ys + zs * zs));
+
+        if (!(L > 0.0) || !(E > 0.0) || !(A > 0.0) || !(Iyy > 0.0) || !(Izz > 0.0) || !(Ip > 0.0))
+            throw std::runtime_error("Vlasov buckling: L, E, A, Iyy, Izz, and Ip must be positive");
+        if (G < 0.0 || J < 0.0 || Iw < 0.0)
+            throw std::runtime_error("Vlasov buckling: G, J, and Iw must be non-negative");
+
+        const int nel = std::max(4, std::min(128, nelem > 0 ? nelem : 16));
+        const double le = L / (double)nel;
+        const int ndof_total = 6 * (nel + 1);
+
+        // Cubic Hermite bending stiffness (4x4) and gradient matrix int N' N'^T dx (4x4).
+        const double le2 = le * le;
+        const double le3 = le2 * le;
+        Eigen::Matrix4d Kb_unit, Hg;
+        Kb_unit << 12.0, 6.0 * le, -12.0, 6.0 * le,
+            6.0 * le, 4.0 * le2, -6.0 * le, 2.0 * le2,
+            -12.0, -6.0 * le, 12.0, -6.0 * le,
+            6.0 * le, 2.0 * le2, -6.0 * le, 4.0 * le2;
+        Kb_unit /= le3;
+        Hg << 36.0, 3.0 * le, -36.0, 3.0 * le,
+            3.0 * le, 4.0 * le2, -3.0 * le, -le2,
+            -36.0, -3.0 * le, 36.0, -3.0 * le,
+            3.0 * le, -le2, -3.0 * le, 4.0 * le2;
+        Hg /= (30.0 * le);
+
+        Eigen::MatrixXd K0 = Eigen::MatrixXd::Zero(ndof_total, ndof_total);
+        Eigen::MatrixXd Bg = Eigen::MatrixXd::Zero(ndof_total, ndof_total);  // B = -K_g (unit compression P = 1)
+        const double r02 = Ip / A;
+
+        for (int e = 0; e < nel; ++e) {
+            const int n0 = 6 * e;
+            const int n1 = 6 * (e + 1);
+            const int dv[4] = {n0 + 0, n0 + 1, n1 + 0, n1 + 1};   // (v, v') bending about z (Izz)
+            const int dw[4] = {n0 + 2, n0 + 3, n1 + 2, n1 + 3};   // (w, w') bending about y (Iyy)
+            const int dp[4] = {n0 + 4, n0 + 5, n1 + 4, n1 + 5};   // (phi, phi') torsion + Vlasov warping (Iw)
+
+            for (int a = 0; a < 4; ++a) {
+                for (int b = 0; b < 4; ++b) {
+                    const double kb = Kb_unit(a, b);
+                    const double hg = Hg(a, b);
+                    K0(dv[a], dv[b]) += (E * Izz) * kb;
+                    K0(dw[a], dw[b]) += (E * Iyy) * kb;
+                    K0(dp[a], dp[b]) += (E * Iw) * kb + (G * J) * hg;
+
+                    Bg(dv[a], dv[b]) += hg;
+                    Bg(dw[a], dw[b]) += hg;
+                    Bg(dp[a], dp[b]) += r02 * hg;
+                    if (zs != 0.0) {
+                        Bg(dv[a], dp[b]) += zs * hg;
+                        Bg(dp[a], dv[b]) += zs * hg;
+                    }
+                    if (ys != 0.0) {
+                        Bg(dw[a], dp[b]) += -ys * hg;
+                        Bg(dp[a], dw[b]) += -ys * hg;
+                    }
+                }
+            }
+        }
+
+        std::vector<char> fixed((size_t)ndof_total, 0);
+        auto fix_end = [&](int node, bool slope_fixed) {
+            const int o = 6 * node;
+            fixed[(size_t)(o + 0)] = 1;
+            fixed[(size_t)(o + 2)] = 1;
+            fixed[(size_t)(o + 4)] = 1;
+            if (slope_fixed) {
+                fixed[(size_t)(o + 1)] = 1;
+                fixed[(size_t)(o + 3)] = 1;
+                fixed[(size_t)(o + 5)] = 1;
+            }
+        };
+        if (bc_kind == 1) {
+            fix_end(0, true);
+            fix_end(nel, true);
+        } else if (bc_kind == 2) {
+            fix_end(0, true);
+        } else if (bc_kind == 3) {
+            fix_end(0, false);
+            fix_end(nel, true);
+        } else {
+            fix_end(0, false);
+            fix_end(nel, false);
+        }
+
+        std::vector<int> free_idx;
+        free_idx.reserve((size_t)ndof_total);
+        for (int i = 0; i < ndof_total; ++i)
+            if (!fixed[(size_t)i])
+                free_idx.push_back(i);
+        const int nf = (int)free_idx.size();
+        if (nf <= 0)
+            return 0;
+
+        Eigen::MatrixXd Kr(nf, nf), Br(nf, nf);
+        for (int a = 0; a < nf; ++a) {
+            for (int b = 0; b < nf; ++b) {
+                Kr(a, b) = K0(free_idx[(size_t)a], free_idx[(size_t)b]);
+                Br(a, b) = Bg(free_idx[(size_t)a], free_idx[(size_t)b]);
+            }
+        }
+        // Symmetrize cleanly against rounding before generalized symmetric solve.
+        Kr = 0.5 * (Kr + Kr.transpose()).eval();
+        Br = 0.5 * (Br + Br.transpose()).eval();
+
+        // K0 q = P * Bg q  <=>  Br is SPD (when r02 > ys^2 + zs^2) -> GeneralizedSelfAdjointEigenSolver(Kr, Br).
+        Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> es(Kr, Br, Eigen::EigenvaluesOnly);
+        if (es.info() != Eigen::Success)
+            throw std::runtime_error("Vlasov buckling generalized eigensolve failed");
+
+        const double p_th = E * A * alpha * delta_t;
+        const double p_scale = (p_ref != 0.0) ? p_ref : ((p_th != 0.0) ? p_th : 1.0);
+
+        std::vector<double> vals;
+        vals.reserve((size_t)es.eigenvalues().size());
+        for (Eigen::Index i = 0; i < es.eigenvalues().size(); ++i) {
+            const double lam = es.eigenvalues()(i);
+            if (std::isfinite(lam) && lam > 0.0)
+                vals.push_back(lam / p_scale);
+        }
+        std::sort(vals.begin(), vals.end());
+        const int found = (int)std::min<size_t>(vals.size(), (size_t)nmodes);
+        for (int i = 0; i < found; ++i)
+            load_factors[i] = vals[(size_t)i];
+        return found;
+    } catch (const std::exception& e) {
+        omp_set_err(s, e.what());
+        return -1;
+    } catch (...) {
+        omp_set_err(s, "unknown error in omp_buckling_solve_vlasov");
+        return -1;
+    }
 }
 
 int omp_arclength_solve(OmpSys* s, int max_steps, double dlambda0, double lambda_end, double* lambdas, int max_points) {

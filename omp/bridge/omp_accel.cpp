@@ -444,6 +444,16 @@ extern "C" int omp_pde_matrix_backend(void) {
     return 1;
 }
 
+extern "C" void omp_set_blas_single_threaded(int single) {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+    if (__builtin_available(macOS 15.0, *)) {
+        BLASSetThreading(single ? BLAS_THREADING_SINGLE_THREADED : BLAS_THREADING_MULTI_THREADED);
+    }
+#else
+    (void)single;
+#endif
+}
+
 extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
                                        int32_t kind, int32_t* out_actual_kind) {
     try {
@@ -705,6 +715,8 @@ extern "C" int omp_pde_matrix_backend(void) {
     return 2;
 }
 
+extern "C" void omp_set_blas_single_threaded(int /*single*/) {}
+
 extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
                                        int32_t kind, int32_t* out_actual_kind) {
     try {
@@ -934,6 +946,8 @@ extern "C" int32_t omp_pde_dense_solve(int32_t n, int32_t nrhs, double* a_col_in
 extern "C" int omp_pde_matrix_backend(void) {
     return 0;
 }
+
+extern "C" void omp_set_blas_single_threaded(int /*single*/) {}
 
 extern "C" void* omp_pde_sparse_factor(int32_t, const int64_t*, const int32_t*, const double*, int32_t, int32_t*) {
     return nullptr;

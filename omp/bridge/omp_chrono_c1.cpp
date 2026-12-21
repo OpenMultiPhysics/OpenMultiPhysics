@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "chrono/assets/ChVisualMaterial.h"
+#include "chrono/assets/ChVisualModel.h"
 #include "chrono/utils/ChConstants.h"
 #include "chrono/fea/ChElementShellANCF_3423.h"
 #include "chrono/fea/ChElementShellANCF_3443.h"
@@ -45,6 +47,7 @@
 #include "chrono/fea/ChNodeFEAxyzDD.h"
 #include "chrono/fea/ChNodeFEAxyzDDD.h"
 #include "chrono/fea/ChNodeFEAxyzrot.h"
+#include "chrono/solver/ChSolverLumped.h"
 #include "chrono/timestepper/ChTimestepperExplicit.h"
 
 #ifdef OMP_HAVE_FSI_TDPF
@@ -67,6 +70,7 @@
 #include "chrono_sensor/sensors/ChCameraSensor.h"
 #include "chrono_sensor/sensors/ChDepthCamera.h"
 #include "chrono_sensor/sensors/ChLidarSensor.h"
+#include "chrono_sensor/sensors/ChPhysCameraSensor.h"
 #include "chrono_sensor/sensors/ChRadarSensor.h"
 #endif
 #endif
@@ -939,10 +943,12 @@ int omp_set_explicit_integrator(OmpSys* s, int type, int diagonal_lumping, doubl
             return -1;
     }
     if (auto te = std::dynamic_pointer_cast<ChTimestepperExplicit>(s->sys.GetTimestepper())) {
-        if (diagonal_lumping)
-            te->SetDiagonalLumpingON(ck > 0.0 ? ck : 1000.0, cr >= 0.0 ? cr : 0.0);
-        else
-            te->SetDiagonalLumpingOFF();
+        if (diagonal_lumping) {
+            te->SetConstraintsAsPenaltyON(ck > 0.0 ? ck : 1000.0, cr >= 0.0 ? cr : 0.0);
+            s->sys.SetSolver(chrono_types::make_shared<ChSolverLumped>());
+        } else {
+            te->SetConstraintsAsPenaltyOFF();
+        }
     }
     return 0;
     OMP_CATCH(-1)
@@ -1321,6 +1327,100 @@ int omp_sensor_add_camera(OmpSys* s,
     (void)hfov_rad;
     (void)depth_mode;
     s->err = "Chrono::Sensor camera requires a ray-tracing render backend (Metal/Vulkan/OptiX)";
+    return -1;
+#endif
+    OMP_CATCH(-1)
+}
+
+int omp_visual_set_hapke(OmpSys* s,
+                         int body_id,
+                         float w,
+                         float b,
+                         float c,
+                         float b_s0,
+                         float h_s,
+                         float phi,
+                         float theta_p_deg) {
+    if (!s)
+        return -1;
+    OMP_TRY
+    auto body = s->Body(body_id);
+    auto vmodel = body->GetVisualModel();
+    if (!vmodel) {
+        s->err = "omp_visual_set_hapke: body has no visual model";
+        return -1;
+    }
+    const float theta_p_rad = static_cast<float>(static_cast<double>(theta_p_deg) * CH_DEG_TO_RAD);
+    int updated = 0;
+    for (const auto& inst : vmodel->GetShapeInstances()) {
+        auto shape = inst.shape;
+        if (!shape)
+            continue;
+        auto& mats = shape->GetMaterials();
+        if (mats.empty()) {
+            auto m = chrono_types::make_shared<ChVisualMaterial>();
+            m->SetBSDF(::BSDFType::HAPKE);
+            m->SetHapkeParameters(w, b, c, b_s0, h_s, phi, theta_p_rad);
+            shape->AddMaterial(m);
+            ++updated;
+        } else {
+            for (auto& m : mats) {
+                if (!m)
+                    continue;
+                m->SetBSDF(::BSDFType::HAPKE);
+                m->SetHapkeParameters(w, b, c, b_s0, h_s, phi, theta_p_rad);
+                ++updated;
+            }
+        }
+    }
+    return updated;
+    OMP_CATCH(-1)
+}
+
+int omp_sensor_add_phys_camera(OmpSys* s,
+                               int body_id,
+                               float update_rate,
+                               const double offset_pos[3],
+                               const double offset_quat[4],
+                               int width,
+                               int height,
+                               int supersample,
+                               float gamma) {
+    if (!s)
+        return -1;
+    OMP_TRY
+#ifdef CHRONO_HAS_OPTIX
+    auto& st = ensure_sensor_mgr(s);
+    auto body = s->Body(body_id);
+    ChFrame<double> pose = make_sensor_frame(offset_pos, offset_quat);
+    unsigned int w = static_cast<unsigned int>(std::max(1, width));
+    unsigned int h = static_cast<unsigned int>(std::max(1, height));
+    unsigned int spp = static_cast<unsigned int>(std::max(1, supersample));
+    float rate = update_rate > 0.0f ? update_rate : 30.0f;
+    float g = gamma > 0.0f ? gamma : 1.0f;
+
+    auto cam = chrono_types::make_shared<chrono::sensor::ChPhysCameraSensor>(
+        body, rate, pose, w, h, chrono::sensor::CameraLensModelType::PINHOLE, spp,
+        false, false, false, false, false, false, false,
+        chrono::sensor::Integrator::LEGACY, g, false, false);
+    cam->SetName("omp_phys_camera");
+    cam->SetLag(0.0f);
+    cam->SetCollectionWindow(0.0f);
+    // ChPhysCameraSensor terminates with ChFilterImageHalf4ToRGBA16 (RGBA16 output).
+    cam->PushFilter(chrono_types::make_shared<chrono::sensor::ChFilterRGBA16Access>());
+    st.mgr->AddSensor(cam);
+    st.sensors.push_back({omp::SensorState::Kind::Camera, cam});
+    return static_cast<int>(st.sensors.size()) - 1;
+#else
+    (void)body_id;
+    (void)update_rate;
+    (void)offset_pos;
+    (void)offset_quat;
+    (void)width;
+    (void)height;
+    (void)supersample;
+    (void)gamma;
+    s->err = "Chrono::Sensor ChPhysCameraSensor currently requires the OptiX render backend";
     return -1;
 #endif
     OMP_CATCH(-1)
@@ -1874,6 +1974,12 @@ int omp_sensor_available(void) { return 0; }
 int omp_sensor_manager_init(OmpSys* s, int, int) { return sensor_unavailable(s); }
 int omp_sensor_add_point_light(OmpSys* s, const double[3], const double[3], double) { return sensor_unavailable(s); }
 int omp_sensor_add_camera(OmpSys* s, int, float, const double[3], const double[4], int, int, float, int) {
+    return sensor_unavailable(s);
+}
+int omp_visual_set_hapke(OmpSys* s, int, float, float, float, float, float, float, float) {
+    return sensor_unavailable(s);
+}
+int omp_sensor_add_phys_camera(OmpSys* s, int, float, const double[3], const double[4], int, int, int, float) {
     return sensor_unavailable(s);
 }
 int omp_sensor_add_lidar(OmpSys* s, int, float, const double[3], const double[4], int, int, float, float, float, float) {

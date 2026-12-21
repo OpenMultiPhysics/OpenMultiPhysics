@@ -33,6 +33,10 @@
 #include "chrono/physics/ChLinkTSDA.h"
 #include "chrono/physics/ChModalAnalysisUndamped.h"
 #include "chrono/solver/ChDirectSolverLS.h"
+#include "chrono/solver/ChConstraintNgeneric.h"
+#include "chrono/solver/ChConstraintThreeGeneric.h"
+#include "chrono/solver/ChConstraintTwoBodies.h"
+#include "chrono/solver/ChConstraintTwoGeneric.h"
 #include "chrono/solver/ChGeneralizedEigenSolver.h"
 #include "chrono/solver/ChGeneralizedEigenSolverSym.h"
 #include "chrono/solver/ChIterativeSolver.h"
@@ -88,6 +92,142 @@ using namespace omp;
 //    rows that the solution does not satisfy are contradicting redundant constraints (or no longer
 //    redundant ones from an earlier factorization): such systems are solved by QR in the least-squares
 //    sense, and the run log says so.
+
+// O(n) diagonal and dense partial-pivoted LU fast path for small systems (n <= 64).
+// Avoids sparse symbolic/numeric dispatch overhead on 1D shaft drivetrains and small rigid/FE models.
+// Falls back cleanly (returns false) on non-finite entries, near-zero pivots, or rank deficiency.
+class SmallDirectFactor : public OmpSparseFactor {
+  public:
+    static constexpr int kMaxDenseN = 64;
+
+    virtual bool Factor(const ChSparseMatrix& A, bool /*analyze*/) override {
+        const int n = (int)A.rows();
+        const int nnz = (int)A.nonZeros();
+        m_n = n;
+        m_diag = false;
+        m_valid = false;
+        if (n <= 0 || n != (int)A.cols())
+            return false;
+        // O(n) diagonal fast path when nnz == n and every nonzero lies on the diagonal.
+        if (nnz == n) {
+            bool all_diag = true;
+            m_inv_d.assign(n, 0.0);
+            for (int i = 0; i < n && all_diag; ++i) {
+                bool found = false;
+                for (ChSparseMatrix::InnerIterator it(A, i); it; ++it) {
+                    if (it.col() != i) {
+                        all_diag = false;
+                        break;
+                    }
+                    const double v = it.value();
+                    if (!std::isfinite(v) || v == 0.0) {
+                        all_diag = false;
+                        break;
+                    }
+                    m_inv_d[i] = 1.0 / v;
+                    found = true;
+                }
+                if (!found)
+                    all_diag = false;
+            }
+            if (all_diag) {
+                m_diag = true;
+                m_valid = true;
+                return true;
+            }
+        }
+        if (n > kMaxDenseN)
+            return false;
+        m_lu.assign((size_t)n * (size_t)n, 0.0);
+        double max_abs = 0.0;
+        for (int i = 0; i < n; ++i) {
+            for (ChSparseMatrix::InnerIterator it(A, i); it; ++it) {
+                const double v = it.value();
+                if (!std::isfinite(v))
+                    return false;
+                m_lu[(size_t)i * (size_t)n + (size_t)it.col()] = v;
+                max_abs = std::max(max_abs, std::abs(v));
+            }
+        }
+        if (!(max_abs > 0.0))
+            return false;
+        const double piv_tol = 1e-13 * max_abs;
+        m_piv.resize(n);
+        for (int i = 0; i < n; ++i)
+            m_piv[i] = i;
+        for (int k = 0; k < n; ++k) {
+            int p = k;
+            double best = std::abs(m_lu[(size_t)k * (size_t)n + (size_t)k]);
+            for (int i = k + 1; i < n; ++i) {
+                const double av = std::abs(m_lu[(size_t)i * (size_t)n + (size_t)k]);
+                if (av > best) {
+                    best = av;
+                    p = i;
+                }
+            }
+            if (!(best > piv_tol) || !std::isfinite(best))
+                return false;
+            if (p != k) {
+                std::swap(m_piv[k], m_piv[p]);
+                double* rk = m_lu.data() + (size_t)k * (size_t)n;
+                double* rp = m_lu.data() + (size_t)p * (size_t)n;
+                for (int j = 0; j < n; ++j)
+                    std::swap(rk[j], rp[j]);
+            }
+            const double* rk = m_lu.data() + (size_t)k * (size_t)n;
+            const double inv_pk = 1.0 / rk[k];
+            for (int i = k + 1; i < n; ++i) {
+                double* ri = m_lu.data() + (size_t)i * (size_t)n;
+                const double lik = ri[k] * inv_pk;
+                ri[k] = lik;
+                for (int j = k + 1; j < n; ++j)
+                    ri[j] -= lik * rk[j];
+            }
+        }
+        m_valid = true;
+        return true;
+    }
+
+    virtual bool Solve(const ChVectorDynamic<double>& b, ChVectorDynamic<double>& x) override {
+        if (!m_valid || (int)b.size() != m_n)
+            return false;
+        x.resize(m_n);
+        if (m_diag) {
+            for (int i = 0; i < m_n; ++i)
+                x(i) = b(i) * m_inv_d[i];
+            return true;
+        }
+        for (int i = 0; i < m_n; ++i)
+            x(i) = b(m_piv[i]);
+        // Forward substitution (unit lower triangular L)
+        for (int i = 1; i < m_n; ++i) {
+            const double* ri = m_lu.data() + (size_t)i * (size_t)m_n;
+            double s = x(i);
+            for (int j = 0; j < i; ++j)
+                s -= ri[j] * x(j);
+            x(i) = s;
+        }
+        // Back substitution (upper triangular U)
+        for (int i = m_n - 1; i >= 0; --i) {
+            const double* ri = m_lu.data() + (size_t)i * (size_t)m_n;
+            double s = x(i);
+            for (int j = i + 1; j < m_n; ++j)
+                s -= ri[j] * x(j);
+            x(i) = s / ri[i];
+        }
+        return x.allFinite();
+    }
+
+    bool IsDiagonal() const { return m_diag; }
+
+  private:
+    int m_n = 0;
+    bool m_diag = false;
+    bool m_valid = false;
+    std::vector<double> m_inv_d;
+    std::vector<double> m_lu;
+    std::vector<int> m_piv;
+};
 
 // Eigen's supernodal sparse LU (COLAMD ordering)
 class EigenLUFactor : public OmpSparseFactor {
@@ -382,43 +522,43 @@ class OmpDirectCore {
         if (rhs.size() != m_rscale.size() || rhs.size() != m_cscale.size() ||
             rhs.size() != m_scaled.rows() || rhs.size() != m_scaled.cols())
             return false;
-        ChVectorDynamic<double> b = m_rscale.cwiseProduct(rhs);
-        if (!b.allFinite())
+        m_buf_b.noalias() = m_rscale.cwiseProduct(rhs);
+        if (!m_buf_b.allFinite())
             return false;
         if (m_path == Path::Fast) {
             if (!m_fast)
                 return false;
             const bool red = !m_drop.empty();
-            ChVectorDynamic<double> y, dy, r, best;
             double eta = std::numeric_limits<double>::infinity(), eta_kept = eta;
-            ChVectorDynamic<double> bf = b;
+            m_buf_bf = m_buf_b;
             if (red)
                 for (int i : m_drop)
-                    bf(i) = 0;
-            if (m_fast->Solve(bf, y) && y.allFinite()) {
-                const double bn = b.lpNorm<Eigen::Infinity>();
+                    m_buf_bf(i) = 0;
+            if (m_fast->Solve(m_buf_bf, m_buf_y) && m_buf_y.allFinite()) {
+                const double bn = m_buf_b.lpNorm<Eigen::Infinity>();
                 for (int it = 0;; it++) {
-                    r = b - m_scaled * y;
-                    const double den = m_norm * y.lpNorm<Eigen::Infinity>() + bn;
-                    double e = den > 0 ? r.lpNorm<Eigen::Infinity>() / den : 0.0;
+                    m_buf_r.noalias() = m_buf_b - m_scaled * m_buf_y;
+                    const double den = m_norm * m_buf_y.lpNorm<Eigen::Infinity>() + bn;
+                    double e = den > 0 ? m_buf_r.lpNorm<Eigen::Infinity>() / den : 0.0;
                     if (red)
                         for (int i : m_drop)
-                            r(i) = 0;  // the left-out rows do not take part in the refinement
-                    double ek = den > 0 ? r.lpNorm<Eigen::Infinity>() / den : 0.0;
+                            m_buf_r(i) = 0;  // the left-out rows do not take part in the refinement
+                    double ek = den > 0 ? m_buf_r.lpNorm<Eigen::Infinity>() / den : 0.0;
                     if (!(ek < eta_kept))
                         break;  // no further progress (keeps the previous iterate)
                     eta_kept = ek;
                     eta = e;
-                    best = y;
-                    if (ek < 1e-14 || it == 3 || !m_fast->Solve(r, dy) || !dy.allFinite())
+                    m_buf_best = m_buf_y;
+                    if (ek < 1e-14 || (it >= 1 && ek < 1e-11) || it == 3 ||
+                        !m_fast->Solve(m_buf_r, m_buf_dy) || !m_buf_dy.allFinite())
                         break;
-                    y += dy;
+                    m_buf_y += m_buf_dy;
                 }
             }
             m_last_eta = eta;
             if (eta <= kBackwardError) {
                 m_have_good_solve = true;
-                sol = m_cscale.cwiseProduct(best);
+                sol.noalias() = m_cscale.cwiseProduct(m_buf_best);
                 return true;
             }
             m_have_good_solve = false;
@@ -449,12 +589,12 @@ class OmpDirectCore {
                 return false;
         }
         if (!m_qr_analyzed || m_qr.info() != Eigen::Success ||
-            m_qr.rows() != b.size() || m_qr.cols() != m_cscale.size())
+            m_qr.rows() != m_buf_b.size() || m_qr.cols() != m_cscale.size())
             return false;
-        ChVectorDynamic<double> y = m_qr.solve(b);
-        if (m_qr.info() != Eigen::Success || y.size() != m_cscale.size() || !y.allFinite())
+        m_buf_y = m_qr.solve(m_buf_b);
+        if (m_qr.info() != Eigen::Success || m_buf_y.size() != m_cscale.size() || !m_buf_y.allFinite())
             return false;
-        sol = m_cscale.cwiseProduct(y);
+        sol.noalias() = m_cscale.cwiseProduct(m_buf_y);
         return sol.allFinite();
     }
 
@@ -544,6 +684,8 @@ class OmpDirectCore {
     OmpSparseFactor* m_fast = nullptr;
     ChVectorDynamic<double> m_rscale, m_cscale;  // row and column equilibration factors
     ChVectorDynamic<double> m_fr, m_fc, m_cmax;  // reusable Ruiz equilibration work vectors
+    ChVectorDynamic<double> m_buf_b, m_buf_bf, m_buf_y, m_buf_dy, m_buf_r, m_buf_best;  // reusable Solve() scratch
+    SmallDirectFactor m_small_fast;  // O(n) diagonal / dense LU fast path for small systems
     ChSparseMatrix m_scaled, m_reduced;
     std::vector<double> m_last_raw_vals;  // raw CSR values of the last successful Path::Fast matrix
     std::vector<int> m_sym_partner;  // per-nonzero transpose index in m_scaled (-1 if absent), cached per pattern
@@ -831,37 +973,68 @@ class OmpDirectCore {
         if (reduced)
             BuildReduced();
         const ChSparseMatrix& M = reduced ? m_reduced : m_scaled;
-        auto& e = m_engines[m_symmetric][reduced];
-        if (!e)
-            e = NewEngine(m_symmetric, m_engine_name[m_symmetric][reduced]);
-        long& an = m_engine_n[m_symmetric][reduced];
-        long& annz = m_engine_nnz[m_symmetric][reduced];
-        bool analyze = m_changed || an != (long)M.rows() || annz != (long)M.nonZeros();
-        if (reduced && m_engine_drop != m_drop) {
-            analyze = true;
-            m_engine_drop = m_drop;
-        }
-        m_fast_name = m_engine_name[m_symmetric][reduced];
-        m_fast = e.get();
-        m_fast_failed = false;
-        if (!e->Factor(M, analyze)) {
-            an = -1;
-            m_fast_failed = true;
-            m_have_good_solve = false;
-            return false;
-        }
-        an = (long)M.rows();
-        annz = (long)M.nonZeros();
-        const bool skip_cond = !m_changed && !analyze && m_have_good_solve && m_last_eta <= kBackwardError &&
-                               m_last_reduced == reduced;
-        if (!skip_cond) {
+        // O(n) diagonal fast path (nnz == n) and in-place dense partial-pivoted LU fast path (n <= 64):
+        // avoids Accelerate/Pardiso/Eigen sparse symbolic overhead; falls back on tiny pivots.
+        const bool try_small =
+            (M.nonZeros() == M.rows()) || (M.rows() <= SmallDirectFactor::kMaxDenseN);
+        bool used_small = false;
+        if (try_small && m_small_fast.Factor(M, false)) {
+            m_fast = &m_small_fast;
+            m_fast_name = m_small_fast.IsDiagonal() ? "Diagonal O(n)" : "Dense LU (n<=64)";
+            m_fast_failed = false;
+            used_small = true;
             const double norm = reduced ? Norm(M) : m_norm;
             m_cond = norm * InverseNorm(norm);
             if (!(m_cond < kSingular)) {
+                used_small = false;
+                m_fast = nullptr;
+            }
+        }
+        if (!used_small) {
+            auto& e = m_engines[m_symmetric][reduced];
+            if (!e)
+                e = NewEngine(m_symmetric, m_engine_name[m_symmetric][reduced]);
+            long& an = m_engine_n[m_symmetric][reduced];
+            long& annz = m_engine_nnz[m_symmetric][reduced];
+            bool analyze = m_changed || an != (long)M.rows() || annz != (long)M.nonZeros();
+            if (reduced && m_engine_drop != m_drop) {
+                analyze = true;
+                m_engine_drop = m_drop;
+            }
+            m_fast_name = m_engine_name[m_symmetric][reduced];
+            m_fast = e.get();
+            m_fast_failed = false;
+            if (!e->Factor(M, analyze)) {
+                an = -1;
+                m_fast_failed = true;
                 m_have_good_solve = false;
                 return false;
             }
+            an = (long)M.rows();
+            annz = (long)M.nonZeros();
+            const bool skip_cond = !m_changed && !analyze && m_have_good_solve && m_last_eta <= kBackwardError &&
+                                   m_last_reduced == reduced;
+            if (!skip_cond) {
+                const double norm = reduced ? Norm(M) : m_norm;
+                m_cond = norm * InverseNorm(norm);
+                if (!(m_cond < kSingular)) {
+                    m_have_good_solve = false;
+                    return false;
+                }
+                m_max_cond = std::max(m_max_cond, m_cond);
+            }
+        } else {
+            m_path = Path::Fast;
+            m_last_reduced = reduced;
             m_max_cond = std::max(m_max_cond, m_cond);
+            if (reduced) {
+                m_n_reduced++;
+                m_max_drop = std::max(m_max_drop, (long)m_drop.size());
+            } else {
+                m_n_fast++;
+            }
+            m_report_dirty = true;
+            return true;
         }
         m_last_reduced = reduced;
         m_path = Path::Fast;
@@ -1355,6 +1528,300 @@ class OmpSolverADMM : public ChSolverADMM {
     std::shared_ptr<OmpSolverSparseLU> m_inner;
 };
 
+// Hybrid Bilateral-Schur Direct + Box/Cone-Projected VI Solver.
+// Partitions active constraints into pure bilateral equalities B and unilateral / boxed / frictional
+// constraints U. When |U| <= 32 and |B| > 0 (or |U| == 0):
+//   1. Factorizes K_B = [H, Cq_B^T; Cq_B, E_B] (where E_B = -diag(cfm_B)) once via OmpDirectCore.
+//   2. Forms the small |U| x |U| Schur complement S_UU = Cq_U K_B^{-1} Cq_U^T + diag(cfm_U)
+//      and RHS d_U = Cq_U z_{0,v} + b_U by |U| + 1 back-substitutions.
+//   3. Solves the complementarity / box / friction-cone VI c_U = S_UU * l_U + d_U in N_Y(l_U)
+//      with projected Gauss-Seidel (<= 100 micro-iters, tol 1e-12), respecting Chrono's exact
+//      ChConstraint::Project() (including boxed clutches/brakes and 3-row Coulomb friction cones).
+//   4. Back-substitutes v and l_B = -u_B directly.
+// Falls back cleanly to a warm-started, diagonal-preconditioned ChSolverBB/APGD whenever |U| > 32,
+// |B| == 0, factorization fails / is singular, or micro-iterations do not converge.
+class OmpSolverHybridVI : public ChSolverVI {
+  public:
+    static constexpr int kMaxSchurUnilateral = 32;
+    static constexpr int kMaxPgsIters = 100;
+    static constexpr double kPgsTol = 1e-12;
+
+    explicit OmpSolverHybridVI(std::shared_ptr<ChIterativeSolverVI> fallback, std::string* note = nullptr)
+        : m_fallback(std::move(fallback)), m_core(note) {}
+
+    ChIterativeSolverVI* Fallback() const { return m_fallback.get(); }
+    void ResetCache() { m_core.ResetState(); }
+    void FlushNote() const { m_core.FlushReport(); }
+
+    virtual Type GetType() const override { return Type::CUSTOM; }
+    virtual bool IsIterative() const override { return false; }
+    virtual bool IsDirect() const override { return false; }
+    virtual bool SolveRequiresMatrix() const override { return true; }
+
+    virtual bool Setup(ChSystemDescriptor& sysd, bool analyze) override {
+        return m_fallback ? m_fallback->Setup(sysd, analyze) : true;
+    }
+
+    virtual double Solve(ChSystemDescriptor& sysd) override {
+        const unsigned int nq_u = sysd.CountActiveVariables();
+        const unsigned int nc_u = sysd.CountActiveConstraints();
+        const int nq = (int)nq_u;
+        const int nc = (int)nc_u;
+        if (nq == 0)
+            return 0.0;
+
+        auto is_pure_bilateral = [](const ChConstraint* c) -> bool {
+            if (c->GetMode() != ChConstraint::Mode::LOCK)
+                return false;
+            const std::type_info& ti = typeid(*c);
+            return ti == typeid(ChConstraintTwoBodies) || ti == typeid(ChConstraintTwoGeneric) ||
+                   ti == typeid(ChConstraintThreeGeneric) || ti == typeid(ChConstraintNgeneric);
+        };
+
+        std::vector<ChConstraint*> constr_B, constr_U;
+        std::vector<int> off_B, off_U;
+        auto& all_c = sysd.GetConstraints();
+        for (ChConstraint* c : all_c) {
+            if (!c || !c->IsActive())
+                continue;
+            const int off = (int)c->GetOffset();
+            if (off < 0 || off >= nc)
+                continue;
+            if (c->GetMode() == ChConstraint::Mode::FREE) {
+                continue;
+            }
+            if (is_pure_bilateral(c)) {
+                constr_B.push_back(c);
+                off_B.push_back(off);
+            } else {
+                constr_U.push_back(c);
+                off_U.push_back(off);
+            }
+        }
+
+        const int nb = (int)constr_B.size();
+        const int nu = (int)constr_U.size();
+        if (nu > kMaxSchurUnilateral || (nu > 0 && nb == 0) || (nb == 0 && nu == 0))
+            return RunFallback(sysd);
+
+        ChSparseMatrix Z_full;
+        ChVectorDynamic<double> rhs_full;
+        sysd.BuildSystemMatrix(&Z_full, &rhs_full, 1.0);
+        if ((int)Z_full.rows() != nq + nc || (int)rhs_full.size() != nq + nc)
+            return RunFallback(sysd);
+
+        std::vector<int> map_B((size_t)nc, -1);
+        std::vector<int> map_U((size_t)nc, -1);
+        for (int i = 0; i < nb; ++i)
+            map_B[(size_t)off_B[(size_t)i]] = i;
+        for (int j = 0; j < nu; ++j)
+            map_U[(size_t)off_U[(size_t)j]] = j;
+
+        const int dim_B = nq + nb;
+        std::vector<Eigen::Triplet<double>> trip_B;
+        trip_B.reserve((size_t)Z_full.nonZeros());
+        Eigen::MatrixXd Cq_U = Eigen::MatrixXd::Zero(nu, nq);
+        Eigen::VectorXd cfm_U = Eigen::VectorXd::Zero(nu);
+        for (int k = 0; k < Z_full.outerSize(); ++k) {
+            for (ChSparseMatrix::InnerIterator it(Z_full, k); it; ++it) {
+                const int r = (int)it.row(), c = (int)it.col();
+                const double val = it.value();
+                if (val == 0.0)
+                    continue;
+                if (r < nq && c < nq) {
+                    trip_B.emplace_back(r, c, val);
+                } else if (r >= nq && c < nq) {
+                    const int cr = r - nq;
+                    if (map_B[(size_t)cr] >= 0)
+                        trip_B.emplace_back(nq + map_B[(size_t)cr], c, val);
+                    else if (map_U[(size_t)cr] >= 0)
+                        Cq_U(map_U[(size_t)cr], c) += val;
+                } else if (r < nq && c >= nq) {
+                    const int cc = c - nq;
+                    if (map_B[(size_t)cc] >= 0)
+                        trip_B.emplace_back(r, nq + map_B[(size_t)cc], val);
+                } else {
+                    const int cr = r - nq, cc = c - nq;
+                    if (map_B[(size_t)cr] >= 0 && map_B[(size_t)cc] >= 0)
+                        trip_B.emplace_back(nq + map_B[(size_t)cr], nq + map_B[(size_t)cc], val);
+                    else if (cr == cc && map_U[(size_t)cr] >= 0)
+                        cfm_U(map_U[(size_t)cr]) = -val;  // PasteComplianceMatrixInto stores -cfm
+                }
+            }
+        }
+
+        ChSparseMatrix K_B(dim_B, dim_B);
+        K_B.setFromTriplets(trip_B.begin(), trip_B.end());
+        K_B.makeCompressed();
+
+        if (!m_core.Factorize(K_B, nq, true) || m_core.FreeMotion() || m_core.Refused())
+            return RunFallback(sysd);
+
+        ChVectorDynamic<double> rhs0(dim_B), z0;
+        rhs0.head(nq) = rhs_full.head(nq);
+        for (int i = 0; i < nb; ++i)
+            rhs0(nq + i) = rhs_full(nq + off_B[(size_t)i]);
+        if (!m_core.Solve(rhs0, z0) || !z0.allFinite())
+            return RunFallback(sysd);
+
+        if (nu == 0) {
+            ChVectorDynamic<double> v = z0.head(nq);
+            ChVectorDynamic<double> l_all = ChVectorDynamic<double>::Zero(nc);
+            for (int i = 0; i < nb; ++i)
+                l_all(off_B[(size_t)i]) = -z0(nq + i);
+            sysd.FromVectorToVariables(v);
+            sysd.FromVectorToConstraints(l_all);
+            double max_viol = 0.0;
+            for (int i = 0; i < nb; ++i) {
+                const double ci = constr_B[(size_t)i]->ComputeResidual();
+                max_viol = std::max(max_viol, std::abs(constr_B[(size_t)i]->Violation(ci)));
+            }
+            return max_viol;
+        }
+
+        // Solve K_B * z_j = [Cq_U(j)^T; 0] for each unilateral/box constraint j in U.
+        Eigen::MatrixXd Z_v(nq, nu);
+        Eigen::MatrixXd Z_B(nb, nu);
+        ChVectorDynamic<double> ej(dim_B), zj;
+        for (int j = 0; j < nu; ++j) {
+            ej.setZero();
+            ej.head(nq) = Cq_U.row(j).transpose();
+            if (!m_core.Solve(ej, zj) || !zj.allFinite())
+                return RunFallback(sysd);
+            Z_v.col(j) = zj.head(nq);
+            Z_B.col(j) = zj.tail(nb);
+        }
+
+        Eigen::MatrixXd S_UU = Cq_U * Z_v;
+        for (int i = 0; i < nu; ++i)
+            S_UU(i, i) += cfm_U(i);
+        S_UU = 0.5 * (S_UU + S_UU.transpose()).eval();
+
+        Eigen::VectorXd b_U(nu);
+        for (int i = 0; i < nu; ++i)
+            b_U(i) = -rhs_full(nq + off_U[(size_t)i]);
+        Eigen::VectorXd d_U = Cq_U * z0.head(nq) + b_U;
+
+        // Detect contiguous 3-row Coulomb friction cone triplets inside U (matching ChSystemDescriptor).
+        std::vector<int> fric_start;
+        std::vector<char> in_fric((size_t)nu, 0);
+        for (int i = 0; i + 2 < nu; ++i) {
+            if (constr_U[(size_t)i]->GetMode() == ChConstraint::Mode::FRICTION &&
+                constr_U[(size_t)(i + 1)]->GetMode() == ChConstraint::Mode::FRICTION &&
+                constr_U[(size_t)(i + 2)]->GetMode() == ChConstraint::Mode::FRICTION &&
+                off_U[(size_t)(i + 1)] == off_U[(size_t)i] + 1 &&
+                off_U[(size_t)(i + 2)] == off_U[(size_t)i] + 2) {
+                fric_start.push_back(i);
+                in_fric[(size_t)i] = in_fric[(size_t)(i + 1)] = in_fric[(size_t)(i + 2)] = 1;
+                i += 2;
+            }
+        }
+
+        double s_max = 0.0;
+        for (int i = 0; i < nu; ++i)
+            s_max = std::max(s_max, S_UU(i, i));
+        if (!(s_max > 0.0) || !std::isfinite(s_max))
+            return RunFallback(sysd);
+        const double diag_floor = 1e-14 * s_max;
+
+        Eigen::VectorXd lU = Eigen::VectorXd::Zero(nu);
+        for (int i = 0; i < nu; ++i)
+            lU(i) = constr_U[(size_t)i]->GetLagrangeMultiplier();
+        // Initial projection onto admissible cone/box set.
+        for (int i = 0; i < nu; ++i)
+            constr_U[(size_t)i]->SetLagrangeMultiplier(lU(i));
+        for (int i = 0; i < nu; ++i) {
+            constr_U[(size_t)i]->Project();
+            lU(i) = constr_U[(size_t)i]->GetLagrangeMultiplier();
+        }
+
+        bool converged = false;
+        for (int it = 0; it < kMaxPgsIters; ++it) {
+            double max_diff = 0.0;
+            for (int i = 0; i < nu; ++i) {
+                if (in_fric[(size_t)i])
+                    continue;
+                if (S_UU(i, i) <= diag_floor) {
+                    lU(i) = 0.0;
+                    continue;
+                }
+                const double g_i = S_UU.row(i).dot(lU) + d_U(i);
+                const double l_old = lU(i);
+                const double l_cand = l_old - g_i / S_UU(i, i);
+                constr_U[(size_t)i]->SetLagrangeMultiplier(l_cand);
+                constr_U[(size_t)i]->Project();
+                const double l_new = constr_U[(size_t)i]->GetLagrangeMultiplier();
+                lU(i) = l_new;
+                max_diff = std::max(max_diff, std::abs(l_new - l_old));
+            }
+            for (int i0 : fric_start) {
+                const double s_avg = (S_UU(i0, i0) + S_UU(i0 + 1, i0 + 1) + S_UU(i0 + 2, i0 + 2)) / 3.0;
+                if (s_avg <= diag_floor) {
+                    lU(i0) = lU(i0 + 1) = lU(i0 + 2) = 0.0;
+                    continue;
+                }
+                double l_old[3], l_cand[3];
+                for (int k = 0; k < 3; ++k) {
+                    const int idx = i0 + k;
+                    l_old[k] = lU(idx);
+                    const double g_k = S_UU.row(idx).dot(lU) + d_U(idx);
+                    l_cand[k] = l_old[k] - g_k / s_avg;
+                    constr_U[(size_t)idx]->SetLagrangeMultiplier(l_cand[k]);
+                }
+                for (int k = 0; k < 3; ++k)
+                    constr_U[(size_t)(i0 + k)]->Project();
+                for (int k = 0; k < 3; ++k) {
+                    const int idx = i0 + k;
+                    const double l_new = constr_U[(size_t)idx]->GetLagrangeMultiplier();
+                    lU(idx) = l_new;
+                    max_diff = std::max(max_diff, std::abs(l_new - l_old[k]));
+                }
+            }
+            if (!lU.allFinite())
+                return RunFallback(sysd);
+            const double scale = std::max(1.0, lU.lpNorm<Eigen::Infinity>());
+            if (max_diff <= kPgsTol * scale) {
+                converged = true;
+                break;
+            }
+        }
+        if (!converged)
+            return RunFallback(sysd);
+
+        ChVectorDynamic<double> v = z0.head(nq) + Z_v * lU;
+        ChVectorDynamic<double> u_B = z0.tail(nb) + Z_B * lU;
+        if (!v.allFinite() || !u_B.allFinite())
+            return RunFallback(sysd);
+
+        ChVectorDynamic<double> l_all = ChVectorDynamic<double>::Zero(nc);
+        for (int i = 0; i < nb; ++i)
+            l_all(off_B[(size_t)i]) = -u_B(i);
+        for (int j = 0; j < nu; ++j)
+            l_all(off_U[(size_t)j]) = lU(j);
+
+        sysd.FromVectorToVariables(v);
+        sysd.FromVectorToConstraints(l_all);
+
+        double max_viol = 0.0;
+        const Eigen::VectorXd c_U = S_UU * lU + d_U;
+        for (int j = 0; j < nu; ++j)
+            max_viol = std::max(max_viol, std::abs(constr_U[(size_t)j]->Violation(c_U(j))));
+        for (int i = 0; i < nb; ++i) {
+            const double ci = constr_B[(size_t)i]->ComputeResidual();
+            max_viol = std::max(max_viol, std::abs(constr_B[(size_t)i]->Violation(ci)));
+        }
+        return max_viol;
+    }
+
+  private:
+    double RunFallback(ChSystemDescriptor& sysd) {
+        return m_fallback ? m_fallback->Solve(sysd) : 0.0;
+    }
+
+    std::shared_ptr<ChIterativeSolverVI> m_fallback;
+    OmpDirectCore m_core;
+};
+
 // The VI solvers start every step from zero multipliers (Chrono's default). In velocity-level time
 // stepping a warm start carries the error left by the previous step into the next one amplified, so
 // that joint chains diverge as soon as the iteration stops short of the tolerance (and ADMM settles
@@ -1477,11 +1944,20 @@ void WrapLimitSolver(OmpSys* s) {
 void SetViIterations(OmpSys* s) {
     if (s->vi_iterations <= 0)
         return;
-    if (auto it = std::dynamic_pointer_cast<ChIterativeSolverVI>(s->sys.GetSolver())) {
+    ChIterativeSolverVI* it = dynamic_cast<ChIterativeSolverVI*>(s->sys.GetSolver().get());
+    if (!it) {
+        if (auto hyb = dynamic_cast<OmpSolverHybridVI*>(s->sys.GetSolver().get()))
+            it = hyb->Fallback();
+    }
+    if (it) {
         int n = s->sys.GetContactContainer()->GetNumContacts() > 0 ? s->vi_iterations : 2000;
         if (s->vi_iteration_cap > 0)
             n = std::min(n, s->vi_iteration_cap);
         it->SetMaxIterations(n);
+        if (it->GetType() == ChSolver::Type::BARZILAIBORWEIN || it->GetType() == ChSolver::Type::APGD) {
+            it->EnableDiagonalPreconditioner(true);
+            it->EnableWarmStart(false);
+        }
     }
 }
 
@@ -1545,6 +2021,21 @@ void StiffenStiffSpringsForStep(OmpSys* s, double h) {
         s->sys.Setup();
 }
 
+extern "C" int omp_mesh_set_modal_options(OmpSys* s, int mesh, int static_correction, double modal_zeta) {
+    OMP_TRY
+    if (!s || mesh < 0 || mesh >= (int)s->mesh_modal.size())
+        throw std::runtime_error("invalid mesh id in omp_mesh_set_modal_options");
+    const int mi = s->mesh_modal[mesh];
+    if (mi < 0 || mi >= (int)s->modal.size())
+        throw std::runtime_error("mesh is not a Chrono::Modal reduced mesh");
+    auto& mm = s->modal[mi];
+    mm.assembly->SetInternalNodesUpdate(true);
+    mm.assembly->SetUseStaticCorrection(static_correction != 0);
+    mm.modal_zeta = (modal_zeta > 0.0 && std::isfinite(modal_zeta)) ? modal_zeta : 0.0;
+    return 0;
+    OMP_CATCH(-1)
+}
+
 void ReduceModal(OmpSys* s) {
     bool any = false;
     for (auto& mm : s->modal)
@@ -1580,6 +2071,16 @@ void ReduceModal(OmpSys* s) {
         }
         int nmodes = std::min(mm.nmodes, max_modes);
         nmodes = std::max(herting ? 6 : 1, nmodes);
+        if (mm.nmodes > max_modes) {
+            std::ostringstream oss;
+            oss << "warning: modal reduction requested " << mm.nmodes
+                << " modes but clamped to " << nmodes
+                << " (available Krylov-Schur limit from " << n_eig << " DOFs)";
+            std::cerr << oss.str() << std::endl;
+            if (!s->solver_note_suffix.empty())
+                s->solver_note_suffix += "; ";
+            s->solver_note_suffix += oss.str();
+        }
 
         double base_freq = 1e-5;
         ChSparseMatrix full_K, full_M, full_Cq;
@@ -1603,11 +2104,19 @@ void ReduceModal(OmpSys* s) {
 
         auto eig = chrono_types::make_shared<ChGeneralizedEigenSolverKrylovSchur>();
         ChModalAnalysisUndamped<ChGeneralizedEigenSolverKrylovSchur> solver(nmodes, base_freq, true, false, eig);
-        ChCmsDampingRayleigh damping(mm.alpha, mm.beta);
+        const double zeta = mm.modal_zeta;
+        mm.modal_zeta = 0.0;
         // the static modes solve [K_II Cq_IIᵀ; Cq_II 0]: Chrono's default, an unscaled ChSolverSparseQR, drops
         // the constraint columns of stiff parts and is slow on large ones
         mm.assembly->SetModalSolver(chrono_types::make_shared<OmpSolverSparseQR>());
-        mm.assembly->DoModalReduction(full_M, full_K, full_Cq, solver, damping);
+        if (zeta > 0.0) {
+            ChVectorDynamic<double> factors = ChVectorDynamic<double>::Constant(nmodes, zeta);
+            ChCmsDampingFactorRayleigh damping(factors, mm.alpha, mm.beta);
+            mm.assembly->DoModalReduction(full_M, full_K, full_Cq, solver, damping);
+        } else {
+            ChCmsDampingRayleigh damping(mm.alpha, mm.beta);
+            mm.assembly->DoModalReduction(full_M, full_K, full_Cq, solver, damping);
+        }
         mm.reduced = true;
     }
 }
@@ -1622,6 +2131,8 @@ void FlushSolverNote(const OmpSys* s) {
         qr->FlushNote();
     else if (auto lu = dynamic_cast<OmpSolverSparseLU*>(solver))
         lu->FlushNote();
+    else if (auto hyb = dynamic_cast<OmpSolverHybridVI*>(solver))
+        hyb->FlushNote();
     if (!s->solver_note_suffix.empty() && s->solver_note.find(s->solver_note_suffix) == std::string::npos)
         s->solver_note += s->solver_note_suffix;
 }
@@ -1810,6 +2321,8 @@ void ResetSolverCache(OmpSys* s) {
     } else if (auto admm = dynamic_cast<OmpSolverADMM*>(solver)) {
         if (auto inner = admm->Inner())
             inner->ResetStepCache();
+    } else if (auto hyb = dynamic_cast<OmpSolverHybridVI*>(solver)) {
+        hyb->ResetCache();
     }
 }
 
@@ -1909,6 +2422,7 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
         }
         if (auto ast = AdaptState(s)) {
             ast->last_jac_h = 0.0;
+            ast->init_acc_done = false;
             ApplyImplicitAdaptSettings(s, *ast);
         }
     } catch (const std::exception& e) {
@@ -1970,7 +2484,7 @@ int omp_solver_available(int kind) {
     if (kind == OMP_SOLVER_MUMPS)
         return 0;
 #endif
-    return kind >= OMP_SOLVER_SPARSE_LU && kind <= OMP_SOLVER_MUMPS;
+    return kind >= OMP_SOLVER_SPARSE_LU && kind <= OMP_SOLVER_HYBRID_VI;
 }
 
 const char* omp_solver_note(const OmpSys* s) {
@@ -2046,6 +2560,17 @@ void omp_set_solver(OmpSys* s, int kind) {
             s->sys.SetSolver(solver);
             return;
         }
+        if (kind == OMP_SOLVER_HYBRID_VI) {
+            auto fallback = chrono_types::make_shared<ChSolverBB>();
+            fallback->SetMaxIterations(600);
+            fallback->SetTolerance(1e-10);
+            fallback->EnableDiagonalPreconditioner(true);
+            fallback->EnableWarmStart(false);
+            auto solver = chrono_types::make_shared<OmpSolverHybridVI>(fallback, &s->solver_note);
+            s->vi_iterations = 600;
+            s->sys.SetSolver(solver);
+            return;
+        }
         if (kind >= OMP_SOLVER_BB) {
             // iterative variational-inequality solvers: handle box constraints (clutch slip,
             // brakes, freewheels) that direct solvers treat as rigid
@@ -2057,6 +2582,10 @@ void omp_set_solver(OmpSys* s, int kind) {
             }
             solver->SetMaxIterations(600);
             solver->SetTolerance(1e-10);
+            if (kind == OMP_SOLVER_BB || kind == OMP_SOLVER_APGD) {
+                solver->EnableDiagonalPreconditioner(true);
+                solver->EnableWarmStart(false);
+            }
             s->vi_iterations = 600;
             s->sys.SetSolver(solver);
             return;
@@ -2076,7 +2605,7 @@ void omp_set_vi_iteration_cap(OmpSys* s, int cap) {
     if (!s || cap <= 0)
         return;
     omp_guarded(s, [&]() {
-        s->vi_iteration_cap = s->vi_iteration_cap > 0 ? std::min(s->vi_iteration_cap, cap) : cap;
+        s->vi_iteration_cap = cap;
     });
 }
 
@@ -2183,7 +2712,11 @@ int omp_static(OmpSys* s, int nonlinear) {
     s->ApplyTimeLoads(s->sys.GetChTime());
     s->InitializeSystem();
     PeriSetup(s);
-    ReduceModal(s);
+    // Defer modal reduction on nonlinear static solves (including modal_preload) so the static
+    // equilibrium and tangent geometric stiffness are solved on the full unreduced mesh; a
+    // subsequent modal or frequency solve reduces about that pre-loaded state.
+    if (!nonlinear)
+        ReduceModal(s);
     // the rigid-system VI solvers cannot take stiffness matrices
     if (s->solver_kind < 2 || s->solver_kind > 4)
         StiffenSprings(s);

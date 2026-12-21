@@ -1024,6 +1024,10 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                                 ChVector3d p = pts[node.get()];
                                 F -= fg;
                                 M += Vcross(p - c, -fg);
+                                if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
+                                    if (off[k + 1] - off[k] >= 6 && o + 5 < Fg.size())
+                                        M -= nr->GetRot().Rotate(ChVector3d(Fg(o + 3), Fg(o + 4), Fg(o + 5)));
+                                }
                             }
                         }
                         for (auto& q : pts) {
@@ -1150,6 +1154,7 @@ int omp_state_save(OmpSys* s) {
     if (ts)
         ts->SaveInternalState(ts_writer);
     fs.ts_entries = ts_writer.GetEntries();
+    fs.init_acc_done = ast->init_acc_done;
     fs.valid = true;
     s->state_saved = true;
     return 0;
@@ -1194,6 +1199,7 @@ static int RestoreStateImpl(OmpSys* s, bool preserve_solver_cache) {
         s->sys.SetChTime(fs.time);
         ast->curr_max_peeq = CheckPlasticity(s) ? ComputeMaxPlasticStrain(s) : 0.0;
         ast->last_plastic_inc = 0.0;
+        ast->init_acc_done = fs.init_acc_done;
         s->lin.on = false;
         if (!preserve_solver_cache || had_contacts) {
             // Full checkpoint reset (CoSim::reset_in_place) or a trial FSI sub-iteration that formed contacts:
@@ -1684,6 +1690,18 @@ int omp_coast_step(OmpSys* s, double dt) {
     OMP_CATCH(-1)
 }
 
+static bool HasFeThermalOrScalarField(const OmpSys* s) {
+    for (const auto& ms : s->mp) {
+        if (ms.mode == 0 || ms.mode == 1 || ms.tf != nullptr)
+            return true;
+    }
+    for (const auto& pt : s->parts) {
+        if (pt.code == 47)
+            return true;
+    }
+    return false;
+}
+
 int omp_step(OmpSys* s, double h) {
     OMP_TRY
     s->lin.on = false;  // a step changes the state of a previous linear static solve
@@ -1694,6 +1712,31 @@ int omp_step(OmpSys* s, double h) {
     // time and advanced before the multibody step, as in the Chrono::Vehicle demos
     PeriSetup(s);
     s->VehicleSync(s->sys.GetChTime());
+    auto ast = AdaptState(s);
+    if (ast && !ast->init_acc_done) {
+        ast->init_acc_done = true;
+        auto ts0 = s->sys.GetTimestepper();
+        if (ts0 && (ts0->GetType() == ChTimestepper::Type::HHT || ts0->GetType() == ChTimestepper::Type::NEWMARK) &&
+            !HasFeThermalOrScalarField(s) && s->vehicles.empty() && s->limits.empty()) {
+            const double t0 = s->sys.GetChTime();
+            s->ApplyTimeLoads(t0);
+            WrapLimitSolver(s);
+            SetViIterations(s);
+            SyncSolverForStep(s, h);
+            if (auto ti0 = std::dynamic_pointer_cast<ChTimestepperImplicit>(ts0); ti0 && s->meshes.empty())
+                StiffenStiffSpringsForStep(s, h);
+            s->InitializeSystem();
+            auto exit_flag = s->sys.DoAssembly(AssemblyAnalysis::Level::ACCELERATION);
+            if (exit_flag != AssemblyAnalysis::ExitFlag::SUCCESS) {
+                ChStateDelta A_zero;
+                A_zero.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+                s->sys.StateScatterAcceleration(A_zero);
+                ChVectorDynamic<> L_zero = ChVectorDynamic<>::Zero(s->sys.GetNumConstraints());
+                s->sys.StateScatterReactions(L_zero);
+            }
+            ResetSolverCache(s);
+        }
+    }
     s->ApplyTimeLoads(s->sys.GetChTime() + h);
     s->VehicleAdvance(h);
     WrapLimitSolver(s);
@@ -1701,7 +1744,6 @@ int omp_step(OmpSys* s, double h) {
     SyncSolverForStep(s, h);
     // (the return value of DoStepDynamics is always true: Newton solves that hit the iteration limit
     // are counted by the implicit timestepper instead)
-    auto ast = AdaptState(s);
     auto ts = s->sys.GetTimestepper();
     auto ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(ts);
     if (ti && s->meshes.empty() && ast && ast->total_steps == 0)
@@ -1727,6 +1769,7 @@ int omp_step(OmpSys* s, double h) {
     } jac_guard{ti, forced_jac_refresh};
 
     const double peeq_before = ast ? ast->curr_max_peeq : 0.0;
+    s->step_dt = h;
     s->sys.DoStepDynamics(h);
     if (forced_jac_refresh) {
         ti->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::AUTOMATIC);

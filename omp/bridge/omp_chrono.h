@@ -67,6 +67,7 @@ enum OmpSolverKind {
     OMP_SOLVER_ADMM = 5,
     OMP_SOLVER_PARDISO_MKL = 6,
     OMP_SOLVER_MUMPS = 7,
+    OMP_SOLVER_HYBRID_VI = 8,
 };
 
 enum OmpElemCode {
@@ -323,6 +324,9 @@ int omp_mesh_add(OmpSys* s, int auto_gravity);
 // boundary in omp_fe_part_add stay physical; all others are reduced to `nmodes` modes
 // (method 0 Craig-Bampton, 1 Herting) when the system is initialized.
 int omp_mesh_add_modal(OmpSys* s, int auto_gravity, int nmodes, int method, double alpha, double beta);
+// Optional Chrono::Modal settings for a mesh created with omp_mesh_add_modal (static_correction != 0 enables
+// mode-acceleration static correction; modal_zeta > 0 sets uniform modal damping ratios via ChCmsDampingFactorRayleigh).
+int omp_mesh_set_modal_options(OmpSys* s, int mesh, int static_correction, double modal_zeta);
 // Parametric parts (unchanged legacy helpers)
 int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b[3], const double ydir[3],
                  const double mat[8], int* first_node);
@@ -383,6 +387,22 @@ int omp_fe_part_stress_kind(OmpSys* s, int part, int what, double* out, int max)
 int omp_fe_part_stress_all(OmpSys* s, int part_id, int max_elems, double* tensor_out, double* vm_out,
                            double* s1_out, double* s3_out, double* tresca_out, double* hydro_out,
                            double* shell_res_out, double* max_info_out, int* max_elem_out);
+// Zienkiewicz-Zhu (1992) Superconvergent Patch Recovery (SPR) nodal Cauchy stresses [Pa] in
+// global frame Voigt order [sxx, syy, szz, sxy, syz, sxz] and corresponding world coordinates
+// [x, y, z] [m] for an FE solid part (Tet4/Tet10/Hexa8/Hexa20/ANCF 3813/3813_9/3843) or a
+// deforming multiphysics solid (Tet4/Hexa8). Either output pointer may be NULL. Writes up to
+// max_nodes entries (if max_nodes > 0); returns total unique node count (0 on invalid id).
+int omp_part_nodal_stresses(OmpSys* s, int part, double* out_voigt6, double* out_coords3, int max_nodes);
+int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_coords3, int max_nodes);
+// Initial translational velocity v3 [m/s] on unique nodes of an FE part or multiphysics solid.
+// Returns count of nodes updated, or -1 on error.
+int omp_part_init_vel(OmpSys* s, int part, const double v3[3]);
+int omp_mp_init_vel(OmpSys* s, int solid, const double v3[3]);
+// Consistent centrifugal body load F_i = load_scale * fn(t) * omega^2 * sum_j M_ij * (I - u u^T) * (x_j - origin)
+// about axis3 through origin3 [m] at angular speed omega [rad/s] (fn < 0 => constant 1).
+// Returns 0 on success, -1 on error.
+int omp_part_centrifugal_load(OmpSys* s, int part, const double axis3[3], const double origin3[3], double omega, int fn);
+int omp_mp_centrifugal_load(OmpSys* s, int solid, const double axis3[3], const double origin3[3], double omega, int fn);
 // section resultants of a line part (signed value of largest magnitude): N, Vy, Vz, T, My, Mz, bar stress
 int omp_fe_part_section(OmpSys* s, int part, double out[7]);
 int omp_part_count(OmpSys* s);
@@ -452,6 +472,16 @@ int omp_mp_part_add(OmpSys* s, int mode, int etype, const double* xyz, int nnode
 // Node boundary conditions: type 0 fix displacement, 1 fix temperature T = v·fn(t),
 //      2 attach to body (v = body id), 3 nodal force (f = v·[p0 p1 p2]... see omp_mp_node_load)
 int omp_mp_nodes_bc(OmpSys* s, int solid, const int* nodes, int n, int type, double v, int fn);
+// Per-axis displacement roller BC on multiphysics solid nodes: mask_xyz bits 1=ux, 2=uy, 4=uz.
+// Uses fast SetFixed(true) when (mask_xyz & 7) == 7, otherwise bilateral linear constraints.
+int omp_mp_nodes_bc_mask(OmpSys* s, int solid, const int* nodes, int n, int mask_xyz);
+// Tie displacement of slave_node (in slave_solid) to weighted combination of master_nodes (in master_solid):
+// (x_slave - x_slave_0) - sum_k weights[k] * (x_master_k - x_master_k_0) = 0.
+// If weights is NULL, equal weights 1/nw are used. Returns item id (>= 0) or -1 on error.
+int omp_mp_tie_node_face(OmpSys* s, int slave_solid, int slave_node, int master_solid,
+                         const int* master_nodes, const double* weights, int nw);
+// Per-node spatial temperature BC: T_i(t) = values[i] * fn(t) (fn < 0 => constant 1).
+int omp_mp_nodes_temp_values(OmpSys* s, int solid, const int* nodes, const double* values, int n, int fn);
 int omp_mp_node_load(OmpSys* s, int solid, int node, const double f[3], int fn);
 // Face loads on boundary faces given by element index and corner nodes (ncorner per face):
 //      type 2 heat flux q = fn(t), 3 convection [h] with T∞ = fn(t), 5 radiation [emissivity] T_env = fn(t)
@@ -548,6 +578,10 @@ double omp_time(OmpSys* s);
 int omp_num_coords(OmpSys* s, int* npos, int* nvel, int* ncon);
 
 // ---- Chrono::Modal -----------------------------------------------------------
+// Sets steady rotating-frame angular velocity omega [rad/s] for modal analysis: forces the complex
+// state-space solve with skew-symmetric Coriolis/gyroscopic G(omega) and centrifugal spin-softening.
+// Pass NULL or [0, 0, 0] to disable. Returns 0 on success, -1 on error.
+int omp_modal_set_spin(OmpSys* s, const double omega[3]);
 int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio);
 int omp_modal_show(OmpSys* s, int mode, double amplitude, double phase);
 // effective modal masses after omp_modal_solve: out[0..3] translating mass x y z, then 3 per mode; returns the
@@ -568,6 +602,15 @@ void omp_modal_restore(OmpSys* s);
 // (smallest magnitude first, negative = reversed loads) in load_factors; the buckling modes are shown with
 // omp_modal_show / omp_modal_restore about the pre-buckling state. Returns the number found, or -1.
 int omp_buckling_solve(OmpSys* s, int nmodes, double* load_factors);
+// Vlasov-Wagner 1D open-section flexural-torsional & thermal buckling analysis (6 transverse+warping
+// DOFs/node cubic Hermite FE). params[9] = [length, E, G, A, Iyy, Izz, J, Iw, Ip] (if Ip <= 0,
+// computes Iyy + Izz + A*(ys^2 + zs^2)). offset_and_th[4] = [ys, zs, alpha, delta_t] (nullable).
+// bc_kind: 0 pinned-pinned (warping free), 1 clamped-clamped (warping fixed), 2 cantilever,
+//          3 pinned-clamped (warping free at 0, fixed at L).
+// p_ref: reference axial compression [N]; if 0 and alpha*delta_t != 0 uses P_th = E*A*alpha*delta_t;
+//        if both 0 returns critical loads P_cr [N]. Returns mode count found, or -1 on error.
+int omp_buckling_solve_vlasov(OmpSys* s, const double params[9], const double offset_and_th[4],
+                              int bc_kind, int nelem, double p_ref, int nmodes, double* load_factors);
 // Arc-length static analysis (ChStaticArcLengthAnalysis): the loads of the load functions and gravity scaled by the
 // load factor, from the equilibrium at 0 until the load factor reaches lambda_end (or max_steps steps); the first
 // step increments the load factor by dlambda0. Writes the load factors of the converged points of the path (the
@@ -579,8 +622,17 @@ int omp_arclength_show(OmpSys* s, int k);
 // ---- FE solid extensions (omp_fea_ext.cpp) ---------------------------------------
 // Material of a multiphysics deformation part (omp_mp_part_add mode 1-3), set before the first step: kind 0 J2
 // plasticity p = [rho, E, nu, sigma_y, H_iso, sigma_inf, delta, H_kin] (also thermo-elastic parts), 1 Mooney-Rivlin
-// p = [rho, C10, C01, kappa], 2 Ogden p = [rho, kappa, mu1, alpha1, mu2, alpha2..]
+// p = [rho, C10, C01, kappa], 2 Ogden p = [rho, kappa, mu1, alpha1, mu2, alpha2..],
+// 3 Johnson-Cook + Taylor-Quinney (see omp_mp_add_jc), 4 Mooney-Rivlin + 1-term Prony (see omp_mp_add_prony).
 int omp_mp_material_set(OmpSys* s, int solid, int kind, const double* p, int np);
+// 3D Johnson-Cook viscoplasticity with Taylor-Quinney adiabatic heating (J2 radial return):
+// p = [rho, E, nu, A, B, n, C, m, eps_dot_0, T_ref, T_melt, cp, beta_tq] (13 params),
+// optionally followed by cumulative damage constants [D1, D2, D3, D4, D5] (18 params).
+int omp_mp_add_jc(OmpSys* s, int solid, const double* p, int np);
+// 3D hyperelastic Mooney-Rivlin (Neo-Hookean when C01 = 0) + 1-term Prony deviatoric Maxwell branch:
+// p = [rho, C10, C01, kappa, g1, tau1], where G_inf = 2*(C10 + C01), G1 = g1 * G_inf (g1 >= 0),
+// and tau1 [s] > 0 is the Maxwell relaxation time.
+int omp_mp_add_prony(OmpSys* s, int solid, const double* p, int np);
 // mean equivalent plastic strain per element; returns the count
 int omp_mp_plastic_strain(OmpSys* s, int solid, double* out, int max);
 // distributing (RBE3) coupling of xyz nodes to a body; weights null = equal. Item NodeLink/3
@@ -783,6 +835,10 @@ int omp_sensor_manager_init(OmpSys* s, int max_engines, int verbose);
 int omp_sensor_add_point_light(OmpSys* s, const double pos[3], const double color[3], double max_range);
 int omp_sensor_add_camera(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
                           const double offset_quat[4], int width, int height, float hfov_rad, int depth_mode);
+int omp_visual_set_hapke(OmpSys* s, int body_id, float w, float b, float c, float b_s0, float h_s, float phi,
+                         float theta_p_deg);
+int omp_sensor_add_phys_camera(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
+                               const double offset_quat[4], int width, int height, int supersample, float gamma);
 int omp_sensor_add_lidar(OmpSys* s, int body_id, float update_rate, const double offset_pos[3],
                          const double offset_quat[4], int h_samples, int v_channels, float hfov_rad,
                          float max_vert_rad, float min_vert_rad, float max_dist);
@@ -824,6 +880,8 @@ void omp_fmi_free(int handle);
 // ---- PDE CPU matrix-engine kernels (see omp_accel.cpp) ----------------------
 // Returns 1 on Apple Accelerate (AMX/SME), 2 on Intel oneMKL, 0 otherwise (faer fallback).
 int omp_pde_matrix_backend(void);
+// Toggle Accelerate BLAS single-threaded execution (no-op on platforms without BLASSetThreading).
+void omp_set_blas_single_threaded(int single);
 // Sparse direct factorization of an n x n 0-based CSC matrix.
 // kind: 0 = SPD Cholesky (lower triangle only), 1 = symmetric indefinite LDL^T (lower triangle only),
 //       2 = unsymmetric LU (or QR fallback on older macOS).

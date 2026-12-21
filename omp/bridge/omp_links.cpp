@@ -974,8 +974,38 @@ int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const doub
         }
         case 9: {
             auto sa = s->Shaft(s1), sb = s->Shaft(s2);
-            auto c = chrono_types::make_shared<ChShaftsElasticGear>(sa, sb, P(3, 1e8), P(4, 1e3), P(0, 0.05), P(0, 0.05) / std::max(P(1, 0.1), 1e-12));
-            c->SetTransmissionRatioFromRadii(P(0, 0.05), P(1, 0.1), P(2) > 0.5);
+            const double ra = P(0, 0.05);
+            const double rb = P(1, 0.1);
+            const double k0 = P(3, 1e8);
+            const double c0 = P(4, 1e3);
+            auto c = chrono_types::make_shared<ChShaftsElasticGear>(sa, sb, k0, c0, ra, ra / std::max(rb, 1e-12));
+            c->SetTransmissionRatioFromRadii(ra, rb, P(2) > 0.5);
+            // Optional tooth-pass time-varying mesh stiffness k_m(theta) and static transmission
+            // error excitation e(theta)/ra [rad] (3 Fourier harmonics):
+            //   P(5)=z1, P(6)=k_mean, P(7..12)=(ak_h, bk_h), P(13..18)=(ae_h, be_h).
+            if (np >= 19 && P(5) >= 1.0 && P(6) > 0.0) {
+                const double z1 = P(5);
+                const double k_mean = P(6);
+                const double ak[3] = {P(7), P(9), P(11)};
+                const double bk[3] = {P(8), P(10), P(12)};
+                const double ae[3] = {P(13), P(15), P(17)};
+                const double be[3] = {P(14), P(16), P(18)};
+                const double k_floor = 0.1 * k_mean;
+                s->prestep.push_back([c, sa, z1, k_mean, k_floor, ak, bk, ae, be](double) {
+                    const double theta = sa->GetPos();
+                    double k_val = k_mean;
+                    double err_rad = 0.0;
+                    for (int h = 0; h < 3; ++h) {
+                        const double arg = (h + 1) * z1 * theta;
+                        const double cs = std::cos(arg);
+                        const double sn = std::sin(arg);
+                        k_val += ak[h] * cs + bk[h] * sn;
+                        err_rad += ae[h] * cs + be[h] * sn;
+                    }
+                    c->SetTeethStiffness(std::max(k_floor, k_val));
+                    c->SetRestPhase(err_rad);
+                });
+            }
             s->Loads()->Add(c);
             int id = s->AddItem(ItemKind::ShaftCouple, 9, nullptr);
             s->items[id].load = c;
@@ -1282,7 +1312,6 @@ int omp_lock_link_add(OmpSys* s, int type, int ia, int ib, const double pa[3], c
             // revolute brake: braking torque = Tmax · command(t)
             auto k = chrono_types::make_shared<ChLinkLockBrake>();
             k->Initialize(b1, b2, fr);
-            k->SetStickingCoeff(P(1, 1.0));
             auto f = s->Fn(fn, 1.0);
             double tmax = P(0);
             k->SetBrakeTorque(tmax * f->GetVal(0));

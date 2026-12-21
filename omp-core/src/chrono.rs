@@ -288,6 +288,12 @@ unsafe extern "C" {
         alpha: c_double,
         beta: c_double,
     ) -> c_int;
+    fn omp_mesh_set_modal_options(
+        s: *mut OmpSys,
+        mesh: c_int,
+        static_correction: c_int,
+        modal_zeta: c_double,
+    ) -> c_int;
     fn omp_beam_add(s: *mut OmpSys, mesh: c_int, nel: c_int, a: D, b: D, ydir: D, mat: D, first: *mut c_int) -> c_int;
     fn omp_cable_add(s: *mut OmpSys, mesh: c_int, nel: c_int, a: D, b: D, mat: D, first: *mut c_int) -> c_int;
     fn omp_plate_add(
@@ -541,6 +547,38 @@ unsafe extern "C" {
         max_info_out: *mut c_double,
         max_elem_out: *mut c_int,
     ) -> c_int;
+    fn omp_part_nodal_stresses(
+        s: *mut OmpSys,
+        part: c_int,
+        out_voigt6: *mut c_double,
+        out_coords3: *mut c_double,
+        max_nodes: c_int,
+    ) -> c_int;
+    fn omp_mp_nodal_stresses(
+        s: *mut OmpSys,
+        solid: c_int,
+        out_voigt6: *mut c_double,
+        out_coords3: *mut c_double,
+        max_nodes: c_int,
+    ) -> c_int;
+    fn omp_part_init_vel(s: *mut OmpSys, part: c_int, v3: D) -> c_int;
+    fn omp_mp_init_vel(s: *mut OmpSys, solid: c_int, v3: D) -> c_int;
+    fn omp_part_centrifugal_load(
+        s: *mut OmpSys,
+        part: c_int,
+        axis3: D,
+        origin3: D,
+        omega: c_double,
+        fun: c_int,
+    ) -> c_int;
+    fn omp_mp_centrifugal_load(
+        s: *mut OmpSys,
+        solid: c_int,
+        axis3: D,
+        origin3: D,
+        omega: c_double,
+        fun: c_int,
+    ) -> c_int;
     fn omp_fe_part_section(s: *mut OmpSys, part: c_int, out: *mut c_double) -> c_int;
     fn omp_part_count(s: *mut OmpSys) -> c_int;
     fn omp_node_kin(s: *mut OmpSys, node: c_int, out: *mut c_double);
@@ -584,6 +622,30 @@ unsafe extern "C" {
         n: c_int,
         ty: c_int,
         v: c_double,
+        fun: c_int,
+    ) -> c_int;
+    fn omp_mp_nodes_bc_mask(
+        s: *mut OmpSys,
+        solid: c_int,
+        nodes: *const c_int,
+        n: c_int,
+        mask_xyz: c_int,
+    ) -> c_int;
+    fn omp_mp_tie_node_face(
+        s: *mut OmpSys,
+        slave_solid: c_int,
+        slave_node: c_int,
+        master_solid: c_int,
+        master_nodes: *const c_int,
+        weights: D,
+        nw: c_int,
+    ) -> c_int;
+    fn omp_mp_nodes_temp_values(
+        s: *mut OmpSys,
+        solid: c_int,
+        nodes: *const c_int,
+        values: D,
+        n: c_int,
         fun: c_int,
     ) -> c_int;
     fn omp_mp_node_load(s: *mut OmpSys, solid: c_int, node: c_int, f: D, fun: c_int) -> c_int;
@@ -650,6 +712,7 @@ unsafe extern "C" {
     fn omp_static(s: *mut OmpSys, nonlinear: c_int) -> c_int;
     fn omp_time(s: *mut OmpSys) -> c_double;
     fn omp_num_coords(s: *mut OmpSys, npos: *mut c_int, nvel: *mut c_int, ncon: *mut c_int) -> c_int;
+    fn omp_modal_set_spin(s: *mut OmpSys, omega: D) -> c_int;
     fn omp_modal_solve(
         s: *mut OmpSys,
         nmodes: c_int,
@@ -671,6 +734,16 @@ unsafe extern "C" {
     ) -> c_int;
     fn omp_modal_restore(s: *mut OmpSys);
     fn omp_buckling_solve(s: *mut OmpSys, nmodes: c_int, load_factors: *mut c_double) -> c_int;
+    fn omp_buckling_solve_vlasov(
+        s: *mut OmpSys,
+        params: D,
+        offset_and_th: D,
+        bc_kind: c_int,
+        nelem: c_int,
+        p_ref: c_double,
+        nmodes: c_int,
+        load_factors: *mut c_double,
+    ) -> c_int;
     fn omp_arclength_solve(
         s: *mut OmpSys,
         max_steps: c_int,
@@ -681,6 +754,8 @@ unsafe extern "C" {
     ) -> c_int;
     fn omp_arclength_show(s: *mut OmpSys, k: c_int) -> c_int;
     fn omp_mp_material_set(s: *mut OmpSys, solid: c_int, kind: c_int, p: D, np: c_int) -> c_int;
+    fn omp_mp_add_jc(s: *mut OmpSys, solid: c_int, p: D, np: c_int) -> c_int;
+    fn omp_mp_add_prony(s: *mut OmpSys, solid: c_int, p: D, np: c_int) -> c_int;
     fn omp_mp_plastic_strain(s: *mut OmpSys, solid: c_int, out: *mut c_double, max: c_int) -> c_int;
     fn omp_rbe3_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, w: D, body: c_int) -> c_int;
     fn omp_rbe2_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, mask: *const c_int, body: c_int) -> c_int;
@@ -821,6 +896,29 @@ unsafe extern "C" {
         hfov_rad: f32,
         depth_mode: c_int,
     ) -> c_int;
+    fn omp_visual_set_hapke(
+        s: *mut OmpSys,
+        body_id: c_int,
+        w: f32,
+        b: f32,
+        c: f32,
+        b_s0: f32,
+        h_s: f32,
+        phi: f32,
+        theta_p_deg: f32,
+    ) -> c_int;
+    fn omp_sensor_add_phys_camera(
+        s: *mut OmpSys,
+        body_id: c_int,
+        rate: f32,
+        pos: D,
+        quat: D,
+        w: c_int,
+        h: c_int,
+        supersample: c_int,
+        gamma: f32,
+    ) -> c_int;
+    fn omp_set_blas_single_threaded(single: c_int);
     fn omp_sensor_add_lidar(
         s: *mut OmpSys,
         body_id: c_int,
@@ -1262,6 +1360,7 @@ impl Sim {
     /// with it); `threads`: OpenMP threads of the system (0 = all cores).
     pub fn new_ex(nsc: bool, multicore: bool, threads: usize) -> R<Sim> {
         check_bridge_abi()?;
+        ensure_exec_blas_hook();
         // SAFETY: `omp_create_ex` allocates a new `OmpSys` or returns null on failure (checked below).
         let p = unsafe { omp_create_ex(nsc as c_int, multicore as c_int, threads as c_int) };
         if p.is_null() {
@@ -2317,6 +2416,15 @@ impl Sim {
         self.check(r)
     }
 
+    pub fn mesh_set_modal_options(&mut self, mesh: i32, static_correction: bool, modal_zeta: f64) -> R<()> {
+        if self.is_inert() {
+            return Err("mesh_set_modal_options requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*` checked above; scalar arguments are passed by value.
+        let r = unsafe { omp_mesh_set_modal_options(self.p, mesh, static_correction as c_int, modal_zeta) };
+        self.check(r).map(|_| ())
+    }
+
     /// Returns (first node, node count).
     pub fn beam_add(
         &mut self,
@@ -3129,6 +3237,168 @@ impl Sim {
         self.check(r).map(|_| ())
     }
 
+    /// Per-axis displacement roller BC on multiphysics solid nodes (`mask_xyz`: 1=ux, 2=uy, 4=uz).
+    pub fn mp_nodes_bc_mask(&mut self, solid: i32, nodes: &[i32], mask_xyz: i32) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_nodes_bc_mask requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `nodes.as_ptr()` is valid for `nodes.len()` elements for this synchronous call.
+        let r = unsafe { omp_mp_nodes_bc_mask(self.p, solid, nodes.as_ptr(), nodes.len() as c_int, mask_xyz) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Ties the displacement of `slave_node` (in `slave_solid`) to a weighted combination of `master_nodes`
+    /// (in `master_solid`). When `weights` is empty, equal weights `1 / nw` are used.
+    pub fn mp_tie_node_face(
+        &mut self,
+        slave_solid: i32,
+        slave_node: i32,
+        master_solid: i32,
+        master_nodes: &[i32],
+        weights: &[f64],
+    ) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_tie_node_face requires an active Chrono system".into());
+        }
+        if !weights.is_empty() && weights.len() != master_nodes.len() {
+            return Err("mp_tie_node_face: weights length must match master_nodes length".into());
+        }
+        let wp = if weights.is_empty() { std::ptr::null() } else { weights.as_ptr() };
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `master_nodes.as_ptr()` is valid for `master_nodes.len()` elements and `wp` is null or matches `master_nodes.len()`.
+        let r = unsafe {
+            omp_mp_tie_node_face(
+                self.p,
+                slave_solid,
+                slave_node,
+                master_solid,
+                master_nodes.as_ptr(),
+                wp,
+                master_nodes.len() as c_int,
+            )
+        };
+        self.check(r)
+    }
+
+    /// Per-node spatial temperature BC on multiphysics solid nodes: `T_i(t) = values[i] * fn(t)`.
+    pub fn mp_nodes_temp_values(&mut self, solid: i32, nodes: &[i32], values: &[f64], fun: i32) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_nodes_temp_values requires an active Chrono system".into());
+        }
+        if nodes.len() != values.len() {
+            return Err("mp_nodes_temp_values: nodes and values lengths must match".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `nodes` and `values` have verified equal lengths and stay alive across the synchronous call.
+        let r = unsafe {
+            omp_mp_nodes_temp_values(self.p, solid, nodes.as_ptr(), values.as_ptr(), nodes.len() as c_int, fun)
+        };
+        self.check(r).map(|_| ())
+    }
+
+    /// Zienkiewicz-Zhu (1992) SPR-recovered nodal Cauchy stress tensors (`[sxx, syy, szz, sxy, syz, sxz]` [Pa])
+    /// and world coordinates `[x, y, z]` [m] for an FE part.
+    pub fn part_nodal_stresses(&mut self, part: i32) -> (Vec<[f32; 6]>, Vec<[f32; 3]>) {
+        if self.is_inert() {
+            return (Vec::new(), Vec::new());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; passing null buffers with capacity 0 queries the required node count.
+        let n = unsafe { omp_part_nodal_stresses(self.p, part, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        if n <= 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let nu = n as usize;
+        let mut s6 = vec![0.0f64; 6 * nu];
+        let mut c3 = vec![0.0f64; 3 * nu];
+        // SAFETY: `self.p` is valid; `s6` holds `6 * nu` and `c3` holds `3 * nu` writable `f64` elements matching capacity `n`.
+        let got = unsafe { omp_part_nodal_stresses(self.p, part, s6.as_mut_ptr(), c3.as_mut_ptr(), n) }.max(0) as usize;
+        let k = got.min(nu);
+        let tensors = (0..k)
+            .map(|i| {
+                [
+                    s6[6 * i] as f32,
+                    s6[6 * i + 1] as f32,
+                    s6[6 * i + 2] as f32,
+                    s6[6 * i + 3] as f32,
+                    s6[6 * i + 4] as f32,
+                    s6[6 * i + 5] as f32,
+                ]
+            })
+            .collect();
+        let coords = (0..k).map(|i| [c3[3 * i] as f32, c3[3 * i + 1] as f32, c3[3 * i + 2] as f32]).collect();
+        (tensors, coords)
+    }
+
+    /// Zienkiewicz-Zhu (1992) SPR-recovered nodal Cauchy stress tensors and world coordinates for a multiphysics solid.
+    pub fn mp_nodal_stresses(&mut self, solid: i32) -> (Vec<[f32; 6]>, Vec<[f32; 3]>) {
+        if self.is_inert() {
+            return (Vec::new(), Vec::new());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; passing null buffers with capacity 0 queries the required node count.
+        let n = unsafe { omp_mp_nodal_stresses(self.p, solid, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        if n <= 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let nu = n as usize;
+        let mut s6 = vec![0.0f64; 6 * nu];
+        let mut c3 = vec![0.0f64; 3 * nu];
+        // SAFETY: `self.p` is valid; `s6` holds `6 * nu` and `c3` holds `3 * nu` writable `f64` elements matching capacity `n`.
+        let got = unsafe { omp_mp_nodal_stresses(self.p, solid, s6.as_mut_ptr(), c3.as_mut_ptr(), n) }.max(0) as usize;
+        let k = got.min(nu);
+        let tensors = (0..k)
+            .map(|i| {
+                [
+                    s6[6 * i] as f32,
+                    s6[6 * i + 1] as f32,
+                    s6[6 * i + 2] as f32,
+                    s6[6 * i + 3] as f32,
+                    s6[6 * i + 4] as f32,
+                    s6[6 * i + 5] as f32,
+                ]
+            })
+            .collect();
+        let coords = (0..k).map(|i| [c3[3 * i] as f32, c3[3 * i + 1] as f32, c3[3 * i + 2] as f32]).collect();
+        (tensors, coords)
+    }
+
+    /// Sets initial translational velocity `[vx, vy, vz]` [m/s] on unique nodes of an FE part.
+    pub fn part_init_vel(&mut self, part: i32, v: [f64; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("part_init_vel requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `v` is a stack-allocated `[f64; 3]` valid for the synchronous call.
+        let r = unsafe { omp_part_init_vel(self.p, part, v.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Sets initial translational velocity `[vx, vy, vz]` [m/s] on all nodes of a multiphysics solid.
+    pub fn mp_init_vel(&mut self, solid: i32, v: [f64; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_init_vel requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `v` is a stack-allocated `[f64; 3]` valid for the synchronous call.
+        let r = unsafe { omp_mp_init_vel(self.p, solid, v.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Applies consistent centrifugal body load on an FE part about `axis` through `origin` at `omega` [rad/s].
+    pub fn part_centrifugal_load(&mut self, part: i32, axis: [f64; 3], origin: [f64; 3], omega: f64, fun: i32) -> R<()> {
+        if self.is_inert() {
+            return Err("part_centrifugal_load requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `axis` and `origin` are valid `[f64; 3]` arrays for the synchronous call.
+        let r = unsafe { omp_part_centrifugal_load(self.p, part, axis.as_ptr(), origin.as_ptr(), omega, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Applies consistent centrifugal body load on a multiphysics solid about `axis` through `origin` at `omega` [rad/s].
+    pub fn mp_centrifugal_load(&mut self, solid: i32, axis: [f64; 3], origin: [f64; 3], omega: f64, fun: i32) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_centrifugal_load requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `axis` and `origin` are valid `[f64; 3]` arrays for the synchronous call.
+        let r = unsafe { omp_mp_centrifugal_load(self.p, solid, axis.as_ptr(), origin.as_ptr(), omega, fun) };
+        self.check(r).map(|_| ())
+    }
+
     pub fn mp_node_load(&mut self, solid: i32, node: i32, f: [f64; 3], fun: i32) -> R<()> {
         if self.is_inert() {
             return Err("mp_node_load requires an active Chrono system".into());
@@ -3450,6 +3720,17 @@ impl Sim {
     }
 
     /// Returns (frequency [Hz], damping ratio) of the lowest modes.
+    /// Sets steady rotating-frame angular velocity `[wx, wy, wz]` [rad/s] for modal analysis.
+    /// Forces complex state-space modal solve with gyroscopic `G(omega)` and spin-softening.
+    pub fn modal_set_spin(&mut self, omega: [f64; 3]) -> R<()> {
+        if self.is_inert() {
+            return Ok(());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `omega` is a valid `[f64; 3]` array for the synchronous call.
+        let r = unsafe { omp_modal_set_spin(self.p, omega.as_ptr()) };
+        self.check(r).map(|_| ())
+    }
+
     pub fn modal_solve(&mut self, nmodes: usize, damped: bool) -> R<Vec<(f64, f64)>> {
         if self.is_inert() {
             return Ok(Vec::new());
@@ -3557,6 +3838,42 @@ impl Sim {
         Ok(lf)
     }
 
+    /// Vlasov-Wagner 1D open-section flexural-torsional and thermal buckling solver.
+    /// `params = [length, E, G, A, Iyy, Izz, J, Iw, Ip]` (`Ip <= 0` uses `Iyy + Izz + A*(ys^2 + zs^2)`).
+    /// `offset_and_th = [ys, zs, alpha, delta_t]`. `bc_kind`: 0 pinned-pinned, 1 clamped-clamped,
+    /// 2 cantilever, 3 pinned-clamped.
+    pub fn buckling_solve_vlasov(
+        &mut self,
+        params: [f64; 9],
+        offset_and_th: Option<[f64; 4]>,
+        bc_kind: i32,
+        nelem: i32,
+        p_ref: f64,
+        nmodes: usize,
+    ) -> R<Vec<f64>> {
+        if self.is_inert() {
+            return Ok(Vec::new());
+        }
+        let mut lf = vec![0.0; nmodes.max(1)];
+        let op = offset_and_th.as_ref().map_or(std::ptr::null(), |a| a.as_ptr());
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `params` has 9 `f64`s, `op` is null or 4 `f64`s, and `lf` has capacity `nmodes.max(1)`.
+        let r = unsafe {
+            omp_buckling_solve_vlasov(
+                self.p,
+                params.as_ptr(),
+                op,
+                bc_kind,
+                nelem,
+                p_ref,
+                nmodes.max(1) as c_int,
+                lf.as_mut_ptr(),
+            )
+        };
+        let n = self.check(r)? as usize;
+        lf.truncate(n);
+        Ok(lf)
+    }
+
     /// Arc-length (Riks / Crisfield) static analysis: loads and gravity scaled by a load factor that follows the
     /// equilibrium path from 0 past limit points until it reaches `lambda_end` (or `max_steps` steps); `dlambda0`
     /// is the load factor increment of the first step. Returns the load factors of the converged points of the
@@ -3590,6 +3907,28 @@ impl Sim {
             return Err("mp_material_set requires an active Chrono system".into());
         }
         let r = unsafe { omp_mp_material_set(self.p, solid, kind, p.as_ptr(), p.len() as c_int) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Assigns 3D Johnson-Cook + Taylor-Quinney adiabatic viscoplasticity to a multiphysics deformation solid.
+    /// `p = [rho, E, nu, A, B, n, C, m, edot0, T_ref, T_melt, cp, beta_tq]` (optional `[D1..D5]`).
+    pub fn mp_add_jc(&mut self, solid: i32, p: &[f64]) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_add_jc requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `p.as_ptr()` is valid for `p.len()` `f64` elements across the synchronous call.
+        let r = unsafe { omp_mp_add_jc(self.p, solid, p.as_ptr(), p.len() as c_int) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Assigns 3D Mooney-Rivlin (Neo-Hookean for `C01 = 0`) + 1-term Prony deviatoric Maxwell viscoelasticity.
+    /// `p = [rho, C10, C01, kappa, g1, tau1]`.
+    pub fn mp_add_prony(&mut self, solid: i32, p: &[f64]) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_add_prony requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `p.as_ptr()` is valid for `p.len()` `f64` elements across the synchronous call.
+        let r = unsafe { omp_mp_add_prony(self.p, solid, p.as_ptr(), p.len() as c_int) };
         self.check(r).map(|_| ())
     }
 
@@ -4515,6 +4854,74 @@ pub fn sensor_available() -> i32 {
 }
 pub fn fmi_available() -> bool {
     unsafe { omp_fmi_available() != 0 }
+}
+
+/// Toggle single-threaded execution for Apple Accelerate BLAS (no-op on other platforms).
+pub fn set_blas_single_threaded(single: bool) {
+    // SAFETY: `omp_set_blas_single_threaded` is a process-global C entry point taking a plain `c_int` flag.
+    unsafe { omp_set_blas_single_threaded(single as c_int) }
+}
+
+/// Ensures `exec::BlasSingleThreadGuard` forwards to the Chrono/Accelerate bridge hook.
+pub(crate) fn ensure_exec_blas_hook() {
+    crate::exec::register_blas_single_threaded_hook(set_blas_single_threaded);
+}
+
+impl Sim {
+    /// Apply Hapke photometric BRDF parameters to every visual material on `body_id`.
+    /// `theta_p_deg` is the effective macroscopic roughness angle in degrees.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visual_set_hapke(
+        &mut self,
+        body_id: i32,
+        w: f32,
+        b: f32,
+        c: f32,
+        b_s0: f32,
+        h_s: f32,
+        phi: f32,
+        theta_p_deg: f32,
+    ) -> R<i32> {
+        if self.is_inert() {
+            return Err("visual_set_hapke requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; all remaining arguments are plain scalar values.
+        let r = unsafe { omp_visual_set_hapke(self.p, body_id, w, b, c, b_s0, h_s, phi, theta_p_deg) };
+        self.check(r)
+    }
+
+    /// Add a Chrono::Sensor `ChPhysCameraSensor` attached to `body_id` (requires OptiX backend).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sensor_add_phys_camera(
+        &mut self,
+        body_id: i32,
+        rate: f32,
+        offset_pos: [f64; 3],
+        offset_quat: [f64; 4],
+        width: i32,
+        height: i32,
+        supersample: i32,
+        gamma: f32,
+    ) -> R<i32> {
+        if self.is_inert() {
+            return Err("sensor_add_phys_camera requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a valid live `OmpSim*`; `offset_pos` (`[f64; 3]`) and `offset_quat` (`[f64; 4]`) stay valid during the synchronous call.
+        let r = unsafe {
+            omp_sensor_add_phys_camera(
+                self.p,
+                body_id,
+                rate,
+                offset_pos.as_ptr(),
+                offset_quat.as_ptr(),
+                width,
+                height,
+                supersample,
+                gamma,
+            )
+        };
+        self.check(r)
+    }
 }
 
 pub fn shell_plasticity_eval(

@@ -102,6 +102,7 @@ struct ModalMesh {
     int nmodes = 8;
     int method = 0;
     double alpha = 0, beta = 0;
+    double modal_zeta = 0.0;
     bool reduced = false;
 };
 
@@ -140,6 +141,7 @@ struct OmpFreqJob;  // linearized matrices of a frequency response in progress (
 // replacing ASCII string serialization for strong-FSI sub-iterations.
 struct OmpFastState {
     bool valid = false;
+    bool init_acc_done = false;
     double time = 0.0;
     unsigned int np = 0;
     unsigned int nv = 0;
@@ -157,6 +159,7 @@ struct OmpFastState {
 struct OmpAdaptState {
     bool auto_jacobian = false;
     bool step_control = false;
+    bool init_acc_done = false;
     double last_jac_h = 0.0;
     uint64_t total_steps = 0;
     uint64_t total_factorizations = 0;
@@ -241,6 +244,9 @@ struct OmpSys {
     std::vector<Peri> peris;
     bool peri_bonded = false;
     // modal
+    chrono::ChVector3d modal_spin = chrono::ChVector3d(0.0, 0.0, 0.0);
+    // last step size passed to omp_step (read by rate/viscoelastic 3D multiphysics materials)
+    double step_dt = 0.0;
     chrono::ChMatrixDynamic<std::complex<double>> eigvects;
     // frequency response: angular frequencies of the columns of `eigvects` (omp_freq_response)
     std::vector<double> resp_omega;

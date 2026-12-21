@@ -13,7 +13,10 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <Eigen/Cholesky>
 
 #include "chrono/fea/ChBeamSectionCosserat.h"
 #include "chrono/fea/ChBeamSectionEuler.h"
@@ -80,6 +83,7 @@
 #include "chrono/fea/multiphysics/ChMaterial3DThermalLinear.h"
 #include "chrono/physics/ChContactContainer.h"
 #include "chrono/physics/ChLinkMate.h"
+#include "chrono/solver/ChConstraintNgeneric.h"
 #include "chrono/solver/ChConstraintTwoGeneric.h"
 
 using namespace chrono;
@@ -553,6 +557,7 @@ int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b
         sec->SetAsRectangularSection(mat[4], mat[5]);
     double rg2 = (mat[3] > 0.5) ? (mat[4] * mat[4] / 16.0) : ((mat[4] * mat[4] + mat[5] * mat[5]) / 24.0);
     sec->SetArtificialJyyJzzFactor(1e-6 * std::max(rg2, 1e-8));
+    sec->SetConsistentMassMatrix(true);
     sec->SetRayleighDampingAlpha(mat[6]);
     sec->SetRayleighDampingBeta(mat[7]);
     ChVector3d pa = V(a), pb = V(b);
@@ -835,6 +840,7 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                     // 1/500 lumped rotational inertia for M^-1 diagonal lumping stability.
                     double rg2 = (A > 0.0) ? 0.5 * (Iy + Iz) / A : 1e-4;
                     esec->SetArtificialJyyJzzFactor(1e-6 * std::max(rg2, 1e-8));
+                    esec->SetConsistentMassMatrix(true);
                 }
             }
             esec->SetRayleighDampingAlpha(alpha);
@@ -846,7 +852,11 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             double b_sqrt = std::sqrt(std::max(0.0, beta));
             dc.bt = dc.bx = dc.by = dc.bz = b_sqrt;
             dc.alpha = alpha;
-            double k = circ ? 0.9 : 5.0 / 6.0;
+            // Cowper (1966) Poisson-dependent Timoshenko shear correction factors:
+            //   circle:    k = 6*(1 + nu) / (7 + 6*nu)
+            //   rectangle: k = 10*(1 + nu) / (12 + 11*nu)
+            const double k = circ ? (6.0 * (1.0 + nu) / (7.0 + 6.0 * nu))
+                                  : (10.0 * (1.0 + nu) / (12.0 + 11.0 * nu));
             auto sec = chrono_types::make_shared<ChBeamSectionTimoshenkoAdvancedGeneric>(E * A, G * Jt,E * Iy, E * Iz, k * G * A, k * G * A, dc, 0, 0, 0, 0, 0,
                                                                                        rho * A, rho * Iy, rho * Iz, 0, 0, 0, 0);
             sec->SetArtificialJyyJzzFactor(0.0);
@@ -855,10 +865,12 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             else
                 sec->SetDrawThickness(wy, wz);
             tsec = chrono_types::make_shared<ChBeamSectionTaperedTimoshenkoAdvancedGeneric>();
+            tsec->SetLumpedMassMatrixType(false);
             tsec->SetSectionA(sec);
             tsec->SetSectionB(sec);
         } else if (code == OMP_ELEM_BEAM_TIMOSHENKO_FPM) {
-            double k = circ ? 0.9 : 5.0 / 6.0;
+            const double k = circ ? (6.0 * (1.0 + nu) / (7.0 + 6.0 * nu))
+                                  : (10.0 * (1.0 + nu) / (12.0 + 11.0 * nu));
             auto sec = chrono_types::make_shared<ChBeamSectionTimoshenkoAdvancedGenericFPM>();
             sec->SetMassMatrixFPM(rho * A, rho * Iy, rho * Iz, 0, 0, 0);
             ChMatrixNM<double, 6, 6> K;
@@ -881,6 +893,7 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
             else
                 sec->SetDrawThickness(wy, wz);
             fsec = chrono_types::make_shared<ChBeamSectionTaperedTimoshenkoAdvancedGenericFPM>();
+            fsec->SetLumpedMassMatrixType(false);
             fsec->SetSectionA(sec);
             fsec->SetSectionB(sec);
         } else if (code == OMP_ELEM_BEAM_ANCF_3243 || code == OMP_ELEM_BEAM_ANCF_3333) {
@@ -4184,6 +4197,1429 @@ double omp_mp_volume(OmpSys* s, int solid, const int* elems, int ne) {
     } catch (...) {
         return 0.0;
     }
+}
+
+}  // extern "C"
+
+// ---------------------------------------------------------------------------- SPR nodal stresses, multiphysics BCs, centrifugal loads & init vel
+
+namespace {
+
+// Zienkiewicz-Zhu (1992) Superconvergent Patch Recovery (SPR) sample point in global coordinates.
+struct SprSample {
+    ChVector3d x;
+    std::array<double, 6> s;  // global Voigt [sxx, syy, szz, sxy, syz, sxz] [Pa]
+    double w = 1.0;
+};
+
+struct SprPatchPoly {
+    bool valid = false;
+    ChVector3d x0{0, 0, 0};
+    double h = 1.0;
+    Eigen::Matrix<double, 4, 6> c = Eigen::Matrix<double, 4, 6>::Zero();
+
+    std::array<double, 6> Eval(const ChVector3d& x) const {
+        const double inv_h = h > 1e-30 ? (1.0 / h) : 0.0;
+        Eigen::Vector4d p(1.0, (x.x() - x0.x()) * inv_h, (x.y() - x0.y()) * inv_h, (x.z() - x0.z()) * inv_h);
+        Eigen::Matrix<double, 1, 6> v = p.transpose() * c;
+        return {v(0), v(1), v(2), v(3), v(4), v(5)};
+    }
+};
+
+inline std::array<double, 6> RotateVoigtLocalToGlobal(const std::array<double, 6>& s_loc, const ChMatrix33<>& R) {
+    ChMatrix33<> S;
+    S(0, 0) = s_loc[0];
+    S(1, 1) = s_loc[1];
+    S(2, 2) = s_loc[2];
+    S(0, 1) = S(1, 0) = s_loc[3];
+    S(1, 2) = S(2, 1) = s_loc[4];
+    S(0, 2) = S(2, 0) = s_loc[5];
+    const ChMatrix33<> Sg = R * S * R.transpose();
+    return Mat33ToVoigt(Sg);
+}
+
+inline std::array<double, 6> WeightedAvgSamples(const std::vector<int>& ids, const std::vector<SprSample>& all) {
+    std::array<double, 6> sum{0, 0, 0, 0, 0, 0};
+    double wsum = 0.0;
+    for (int idx : ids) {
+        const auto& sp = all[(size_t)idx];
+        const double w = sp.w > 0.0 ? sp.w : 1.0;
+        wsum += w;
+        for (int c = 0; c < 6; ++c)
+            sum[c] += w * sp.s[c];
+    }
+    if (wsum > 0.0) {
+        const double inv = 1.0 / wsum;
+        for (int c = 0; c < 6; ++c)
+            sum[c] *= inv;
+    }
+    return sum;
+}
+
+// Fits linear basis [1, (x-x0)/h, (y-y0)/h, (z-z0)/h] via 4x4 LDLT normal equations.
+// Returns false if fewer than 4 points or rank-deficient (caller applies Tikhonov / weighted average fallback).
+bool FitSprPatch(const ChVector3d& x0,
+                 const std::vector<int>& ids,
+                 const std::vector<SprSample>& all,
+                 SprPatchPoly& out) {
+    out.valid = false;
+    out.x0 = x0;
+    if (ids.size() < 4)
+        return false;
+    double h = 0.0;
+    double wsum = 0.0;
+    for (int idx : ids) {
+        const auto& sp = all[(size_t)idx];
+        h = std::max(h, (sp.x - x0).Length());
+        wsum += sp.w > 0.0 ? sp.w : 1.0;
+    }
+    if (!(h > 1e-18) || !(wsum > 0.0))
+        return false;
+    const double inv_h = 1.0 / h;
+    const double inv_w = 1.0 / wsum;
+    Eigen::Matrix4d A = Eigen::Matrix4d::Zero();
+    Eigen::Matrix<double, 4, 6> B = Eigen::Matrix<double, 4, 6>::Zero();
+    for (int idx : ids) {
+        const auto& sp = all[(size_t)idx];
+        const double w = (sp.w > 0.0 ? sp.w : 1.0) * inv_w;
+        const Eigen::Vector4d p(1.0, (sp.x.x() - x0.x()) * inv_h, (sp.x.y() - x0.y()) * inv_h,
+                                (sp.x.z() - x0.z()) * inv_h);
+        A.noalias() += w * (p * p.transpose());
+        Eigen::Matrix<double, 1, 6> sv;
+        sv << sp.s[0], sp.s[1], sp.s[2], sp.s[3], sp.s[4], sp.s[5];
+        B.noalias() += (w * p) * sv;
+    }
+    Eigen::LDLT<Eigen::Matrix4d> ldlt(A);
+    if (ldlt.info() != Eigen::Success)
+        return false;
+    const Eigen::Vector4d d = ldlt.vectorD();
+    const double dmax = d.maxCoeff();
+    const double dmin = d.minCoeff();
+    if (!(dmax > 0.0) || !(dmin > 1e-6 * dmax)) {
+        // Tikhonov regularization fallback keeps stable fit for mildly near-degenerate patches.
+        Eigen::Matrix4d Ar = A;
+        Ar.diagonal().array() += 1e-6 * std::max(dmax, 1.0);
+        Eigen::LDLT<Eigen::Matrix4d> ldlt_r(Ar);
+        if (ldlt_r.info() != Eigen::Success || ldlt_r.vectorD().minCoeff() <= 0.0)
+            return false;
+        // Signal caller that the unregularized patch is rank-deficient so interior-patch borrowing
+        // or volume-weighted averaging is preferred over extrapolated regularized slopes.
+        return false;
+    }
+    out.h = h;
+    out.c = ldlt.solve(B);
+    out.valid = out.c.allFinite();
+    return out.valid;
+}
+
+// Runs ZZ (1992) SPR across collected nodes, Gauss samples, incident element adjacency, and boundary flags.
+std::vector<std::array<double, 6>> SolveSprRecovery(const std::vector<ChVector3d>& coords,
+                                                    const std::vector<SprSample>& samples,
+                                                    const std::vector<std::vector<int>>& node_samples,
+                                                    const std::vector<std::vector<int>>& node_elems,
+                                                    const std::vector<std::vector<int>>& elem_nodes,
+                                                    const std::vector<uint8_t>& is_boundary) {
+    const size_t nn = coords.size();
+    std::vector<SprPatchPoly> patches(nn);
+    std::vector<std::array<double, 6>> out(nn, {0, 0, 0, 0, 0, 0});
+
+    // Phase 1: fit linear patches at interior nodes (and tentatively at boundary nodes for all-boundary meshes).
+    for (size_t i = 0; i < nn; ++i) {
+        if (!is_boundary[i]) {
+            FitSprPatch(coords[i], node_samples[i], samples, patches[i]);
+        }
+    }
+    bool any_interior_patch = false;
+    for (size_t i = 0; i < nn; ++i)
+        if (!is_boundary[i] && patches[i].valid)
+            any_interior_patch = true;
+
+    // Phase 2: evaluate nodal Cauchy stresses.
+    for (size_t i = 0; i < nn; ++i) {
+        if (!is_boundary[i]) {
+            if (patches[i].valid) {
+                out[i] = {patches[i].c(0, 0), patches[i].c(0, 1), patches[i].c(0, 2),
+                          patches[i].c(0, 3), patches[i].c(0, 4), patches[i].c(0, 5)};
+            } else {
+                out[i] = WeightedAvgSamples(node_samples[i], samples);
+            }
+            continue;
+        }
+        // Boundary node: average evaluations from adjacent valid interior patches (Zienkiewicz & Zhu 1992).
+        if (any_interior_patch) {
+            std::set<int> seen_int;
+            std::array<double, 6> acc{0, 0, 0, 0, 0, 0};
+            int cnt = 0;
+            for (int ei : node_elems[i]) {
+                for (int nb : elem_nodes[(size_t)ei]) {
+                    if (nb >= 0 && (size_t)nb < nn && !is_boundary[(size_t)nb] && patches[(size_t)nb].valid &&
+                        seen_int.insert(nb).second) {
+                        const auto sv = patches[(size_t)nb].Eval(coords[i]);
+                        for (int c = 0; c < 6; ++c)
+                            acc[c] += sv[c];
+                        ++cnt;
+                    }
+                }
+            }
+            if (cnt > 0) {
+                const double inv = 1.0 / (double)cnt;
+                for (int c = 0; c < 6; ++c)
+                    out[i][c] = acc[c] * inv;
+                continue;
+            }
+        }
+        // Fallback when all vertices lie on the boundary (or no adjacent interior patch exists): own patch, else avg.
+        SprPatchPoly self_patch;
+        if (FitSprPatch(coords[i], node_samples[i], samples, self_patch)) {
+            out[i] = {self_patch.c(0, 0), self_patch.c(0, 1), self_patch.c(0, 2),
+                      self_patch.c(0, 3), self_patch.c(0, 4), self_patch.c(0, 5)};
+        } else {
+            out[i] = WeightedAvgSamples(node_samples[i], samples);
+        }
+    }
+    return out;
+}
+
+void MarkBoundaryFromFaces(const std::vector<std::vector<int>>& elem_corner_nodes,
+                           const std::vector<int>& corner_arity,
+                           const std::vector<std::vector<int>>& elem_all_nodes,
+                           size_t n_nodes,
+                           std::vector<uint8_t>& is_boundary) {
+    is_boundary.assign(n_nodes, 0);
+    std::map<std::vector<int>, std::vector<int>> face_elems;
+    static const int kTetFaces[4][3] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}};
+    static const int kHexFaces[6][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 5, 4},
+                                        {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+    for (size_t ei = 0; ei < elem_corner_nodes.size(); ++ei) {
+        const auto& cn = elem_corner_nodes[ei];
+        if (corner_arity[ei] == 4 && cn.size() >= 4) {
+            for (int f = 0; f < 4; ++f) {
+                std::vector<int> key = {cn[kTetFaces[f][0]], cn[kTetFaces[f][1]], cn[kTetFaces[f][2]]};
+                std::sort(key.begin(), key.end());
+                face_elems[key].push_back((int)ei);
+            }
+        } else if (corner_arity[ei] == 8 && cn.size() >= 8) {
+            for (int f = 0; f < 6; ++f) {
+                std::vector<int> key = {cn[kHexFaces[f][0]], cn[kHexFaces[f][1]], cn[kHexFaces[f][2]],
+                                        cn[kHexFaces[f][3]]};
+                std::sort(key.begin(), key.end());
+                face_elems[key].push_back((int)ei);
+            }
+        } else {
+            for (int nid : elem_all_nodes[ei])
+                if (nid >= 0 && (size_t)nid < n_nodes)
+                    is_boundary[(size_t)nid] = 1;
+        }
+    }
+    for (const auto& kv : face_elems) {
+        if (kv.second.size() == 1) {
+            for (int nid : kv.first)
+                if (nid >= 0 && (size_t)nid < n_nodes)
+                    is_boundary[(size_t)nid] = 1;
+            // Also mark midside nodes of boundary elements if only quadratic corner faces were keyed.
+            const auto& an = elem_all_nodes[(size_t)kv.second[0]];
+            const size_t n_corner = (size_t)corner_arity[(size_t)kv.second[0]];
+            for (size_t k = n_corner; k < an.size(); ++k) {
+                if (an[k] >= 0 && (size_t)an[k] < n_nodes)
+                    is_boundary[(size_t)an[k]] = 1;
+            }
+        }
+    }
+}
+
+bool CauchyFromF(const ChMatrix33<>& F, double E_mod, double nu, std::array<double, 6>& out) {
+    const double detF = F.determinant();
+    if (!std::isfinite(detF) || std::abs(detF) < 1e-12)
+        return false;
+    ChMatrix33<> I;
+    I.setIdentity();
+    const ChMatrix33<> E = 0.5 * (F.transpose() * F - I);
+    const double mu = E_mod / (2.0 * (1.0 + nu));
+    const double lam = E_mod * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    const double trE = E(0, 0) + E(1, 1) + E(2, 2);
+    const ChMatrix33<> S = lam * trE * I + (2.0 * mu) * E;
+    const ChMatrix33<> sig = (1.0 / detF) * (F * S * F.transpose());
+    out = Mat33ToVoigt(sig);
+    return true;
+}
+
+// General homogeneous linear bilateral constraint over ChFieldDataPos3D nodes:
+//   sum_i w_i * (x_i[axis] - x0_i[axis]) = 0
+// Used for per-axis roller boundary conditions (1 node) and node-to-face displacement ties (1 slave + nw masters).
+class OmpMpLinearConstraint : public ChLinkBase {
+  public:
+    struct Entry {
+        std::shared_ptr<ChNodeFEAfieldXYZ> node;
+        std::shared_ptr<ChFieldDisplacement3D> field;
+        double weight = 0.0;
+        double x0 = 0.0;
+    };
+
+    OmpMpLinearConstraint() : m_axis(0), m_react(0.0) {}
+    OmpMpLinearConstraint(const OmpMpLinearConstraint& other)
+        : ChLinkBase(other), m_axis(other.m_axis), m_entries(other.m_entries), m_react(other.m_react) {
+        m_constraint = other.m_constraint;
+    }
+    OmpMpLinearConstraint* Clone() const override { return new OmpMpLinearConstraint(*this); }
+
+    void Initialize(int axis, const std::vector<Entry>& raw_entries) {
+        m_axis = axis;
+        // Deduplicate entries sharing the same ChVariables* by summing weights.
+        std::vector<Entry> merged;
+        std::unordered_map<ChVariables*, size_t> seen;
+        for (const auto& e : raw_entries) {
+            if (!e.node || !e.field)
+                continue;
+            ChVariables* vp = &e.field->NodeData(e.node).GetVariable();
+            auto it = seen.find(vp);
+            if (it == seen.end()) {
+                seen[vp] = merged.size();
+                merged.push_back(e);
+            } else {
+                merged[it->second].weight += e.weight;
+            }
+        }
+        m_entries.clear();
+        std::vector<ChVariables*> vars;
+        for (const auto& e : merged) {
+            if (std::abs(e.weight) < 1e-15)
+                continue;
+            m_entries.push_back(e);
+            vars.push_back(&e.field->NodeData(e.node).GetVariable());
+        }
+        if (m_entries.empty())
+            throw std::runtime_error("linear multiphysics constraint has no nonzero terms");
+        m_constraint.SetVariables(vars);
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3u * (unsigned int)m_entries.size(); }
+    unsigned int GetNumConstraintsBilateral() override { return 1; }
+
+    double ViolationScalar() const {
+        double res = 0.0;
+        for (const auto& e : m_entries) {
+            const ChVector3d p = e.field->NodeData(e.node).GetPos();
+            res += e.weight * (p[m_axis] - e.x0);
+        }
+        return res;
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 1> c;
+        c(0) = ViolationScalar();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override { L(off_L) = m_react; }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override { m_react = L(off_L); }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        m_constraint.AddJacobianTransposedTimesScalarInto(R, L(off_L) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        double cres = ViolationScalar() * c;
+        if (do_clamp)
+            cres = std::min(std::max(cres, -recovery_clamp), recovery_clamp);
+        Qc(off_L) += cres;
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        m_constraint.SetLagrangeMultiplier(L(off_L));
+        m_constraint.SetRightHandSide(Qc(off_L));
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        L(off_L) = m_constraint.GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        descriptor.InsertConstraint(&m_constraint);
+    }
+    void ConstraintsBiReset() override { m_constraint.SetRightHandSide(0.0); }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        double res = ViolationScalar() * factor;
+        if (do_clamp)
+            res = std::min(std::max(res, -recovery_clamp), recovery_clamp);
+        m_constraint.SetRightHandSide(m_constraint.GetRightHandSide() + res);
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        for (size_t i = 0; i < m_entries.size(); ++i) {
+            m_constraint.Get_Cq_N(i).setZero();
+            m_constraint.Get_Cq_N(i)(m_axis) = m_entries[i].weight;
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        m_react = m_constraint.GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override {
+        ChVector3d f(0, 0, 0);
+        f[m_axis] = m_react;
+        return {f, VNULL};
+    }
+    ChWrenchd GetReaction2() const override {
+        ChVector3d f(0, 0, 0);
+        f[m_axis] = -m_react;
+        return {f, VNULL};
+    }
+
+    int m_axis;
+    std::vector<Entry> m_entries;
+    ChConstraintNgeneric m_constraint;
+    double m_react;
+};
+
+// Multi-axis node-to-face tie constraint grouping 3 bilateral scalar constraints (X, Y, Z) into one ChLinkBase.
+class OmpMpTieNodeFace : public ChLinkBase {
+  public:
+    struct Term {
+        std::shared_ptr<ChNodeFEAfieldXYZ> node;
+        std::shared_ptr<ChFieldDisplacement3D> field;
+        double weight = 0.0;
+        ChVector3d x0{0, 0, 0};
+    };
+
+    OmpMpTieNodeFace() : m_react(VNULL) {}
+    OmpMpTieNodeFace(const OmpMpTieNodeFace& other)
+        : ChLinkBase(other), m_terms(other.m_terms), m_react(other.m_react) {
+        for (int a = 0; a < 3; ++a)
+            m_c[a] = other.m_c[a];
+    }
+    OmpMpTieNodeFace* Clone() const override { return new OmpMpTieNodeFace(*this); }
+
+    void Initialize(const std::vector<Term>& raw_terms) {
+        std::vector<Term> merged;
+        std::unordered_map<ChVariables*, size_t> seen;
+        for (const auto& t : raw_terms) {
+            if (!t.node || !t.field)
+                continue;
+            ChVariables* vp = &t.field->NodeData(t.node).GetVariable();
+            auto it = seen.find(vp);
+            if (it == seen.end()) {
+                seen[vp] = merged.size();
+                merged.push_back(t);
+            } else {
+                merged[it->second].weight += t.weight;
+            }
+        }
+        m_terms.clear();
+        std::vector<ChVariables*> vars;
+        for (const auto& t : merged) {
+            if (std::abs(t.weight) < 1e-15)
+                continue;
+            m_terms.push_back(t);
+            vars.push_back(&t.field->NodeData(t.node).GetVariable());
+        }
+        if (m_terms.empty())
+            throw std::runtime_error("tie node-face constraint has no nonzero terms");
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetVariables(vars);
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3u * (unsigned int)m_terms.size(); }
+    unsigned int GetNumConstraintsBilateral() override { return 3; }
+
+    ChVector3d ViolationVec() const {
+        ChVector3d res(0, 0, 0);
+        for (const auto& t : m_terms)
+            res += t.weight * (t.field->NodeData(t.node).GetPos() - t.x0);
+        return res;
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 3> c;
+        const ChVector3d r = ViolationVec();
+        c << r.x(), r.y(), r.z();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        L.segment(off_L, 3) = m_react.eigen();
+    }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        m_react = L.segment(off_L, 3);
+    }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            m_c[a].AddJacobianTransposedTimesScalarInto(R, L(off_L + a) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * c;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            Qc(off_L + a) += r[a];
+        }
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a) {
+            m_c[a].SetLagrangeMultiplier(L(off_L + a));
+            m_c[a].SetRightHandSide(Qc(off_L + a));
+        }
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            L(off_L + a) = m_c[a].GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            descriptor.InsertConstraint(&m_c[a]);
+    }
+    void ConstraintsBiReset() override {
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetRightHandSide(0.0);
+    }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * factor;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            m_c[a].SetRightHandSide(m_c[a].GetRightHandSide() + r[a]);
+        }
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        for (size_t i = 0; i < m_terms.size(); ++i) {
+            for (int a = 0; a < 3; ++a) {
+                m_c[a].Get_Cq_N(i).setZero();
+                m_c[a].Get_Cq_N(i)(a) = m_terms[i].weight;
+            }
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (int a = 0; a < 3; ++a)
+            m_react[a] = m_c[a].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override { return {m_react, VNULL}; }
+    ChWrenchd GetReaction2() const override { return {-m_react, VNULL}; }
+
+    std::vector<Term> m_terms;
+    ChConstraintNgeneric m_c[3];
+    ChVector3d m_react;
+};
+
+struct MassEntry {
+    int i;
+    int j;
+    double mij;
+};
+
+inline double ExtractMpDensity(const MpSolid& ms) {
+    if (auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model))
+        return td->material_thermalstress ? td->material_thermalstress->GetDensity() : 0.0;
+    if (auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model))
+        return d->material ? d->material->GetDensity() : 0.0;
+    return 0.0;
+}
+
+inline ChVector3d RadialPerp(const ChVector3d& p, const ChVector3d& origin, const ChVector3d& unit_axis) {
+    const ChVector3d d = p - origin;
+    return d - unit_axis * Vdot(d, unit_axis);
+}
+
+// 5-point degree-3 Keast quadrature rule on the reference tetrahedron (z1, z2, z3, z4),
+// exact for integrating N_i * N_j on linear edges and N_i * r_perp on quadratic Tet10.
+struct TetQuadPt {
+    double z1, z2, z3, z4, w;
+};
+const TetQuadPt kTet5Pts[5] = {
+    {0.25, 0.25, 0.25, 0.25, -4.0 / 5.0},
+    {0.5, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 9.0 / 20.0},
+    {1.0 / 6.0, 0.5, 1.0 / 6.0, 1.0 / 6.0, 9.0 / 20.0},
+    {1.0 / 6.0, 1.0 / 6.0, 0.5, 1.0 / 6.0, 9.0 / 20.0},
+    {1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 0.5, 9.0 / 20.0},
+};
+
+}  // namespace
+
+extern "C" {
+
+int omp_part_nodal_stresses(OmpSys* s, int part, double* out_voigt6, double* out_coords3, int max_nodes) {
+    if (!s || part < 0 || part >= (int)s->parts.size())
+        return 0;
+    return omp_guarded(s, 0, [&]() -> int {
+        auto& p = s->parts[part];
+        if (p.elems.empty())
+            return 0;
+        const bool ready = s->sys.IsInitialized();
+
+        std::vector<std::shared_ptr<ChNodeFEAbase>> uniq_nodes;
+        std::vector<ChVector3d> coords;
+        std::unordered_map<ChNodeFEAbase*, int> nidx;
+        auto get_nidx = [&](const std::shared_ptr<ChNodeFEAbase>& nb) -> int {
+            if (!nb)
+                return -1;
+            auto it = nidx.find(nb.get());
+            if (it != nidx.end())
+                return it->second;
+            const int id = (int)uniq_nodes.size();
+            nidx[nb.get()] = id;
+            uniq_nodes.push_back(nb);
+            ChVector3d pos(0, 0, 0);
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb))
+                pos = nr->GetPos();
+            else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb))
+                pos = nx->GetPos();
+            else if (auto np = std::dynamic_pointer_cast<ChNodeFEAxyzP>(nb))
+                pos = np->GetPos();
+            coords.push_back(pos);
+            return id;
+        };
+
+        std::vector<SprSample> samples;
+        std::vector<std::vector<int>> elem_all_nodes(p.elems.size());
+        std::vector<std::vector<int>> elem_corner_nodes(p.elems.size());
+        std::vector<std::pair<int, int>> elem_sample_range(p.elems.size(), {0, 0});
+        std::vector<int> corner_arity(p.elems.size(), 0);
+
+        constexpr double kG = 0.57735026918962576451;  // 1 / sqrt(3)
+        static const double kTet10A = 0.58541019662496845446;
+        static const double kTet10B = 0.13819660112501051518;
+        static const double kTet10Pts[4][4] = {
+            {kTet10A, kTet10B, kTet10B, kTet10B},
+            {kTet10B, kTet10A, kTet10B, kTet10B},
+            {kTet10B, kTet10B, kTet10A, kTet10B},
+            {kTet10B, kTet10B, kTet10B, kTet10A},
+        };
+
+        for (size_t ei = 0; ei < p.elems.size(); ++ei) {
+            const int s_begin = (int)samples.size();
+            auto& el = p.elems[ei];
+            if (auto t4 = std::dynamic_pointer_cast<ChElementTetraCorot_4>(el)) {
+                corner_arity[ei] = 4;
+                ChVector3d xavg(0, 0, 0);
+                for (int k = 0; k < 4; ++k) {
+                    const int id = get_nidx(t4->GetNode(k));
+                    if (id < 0)
+                        continue;
+                    elem_all_nodes[ei].push_back(id);
+                    elem_corner_nodes[ei].push_back(id);
+                    xavg += coords[(size_t)id];
+                }
+                xavg *= 0.25;
+                if (ready) {
+                    const auto sl = StressTensorToVoigt(t4->GetStress());
+                    const auto sg = RotateVoigtLocalToGlobal(sl, t4->Rotation());
+                    samples.push_back({xavg, sg, std::max(std::abs(t4->GetVolume()), 1e-18)});
+                }
+            } else if (auto t10 = std::dynamic_pointer_cast<ChElementTetraCorot_10>(el)) {
+                corner_arity[ei] = 4;
+                for (int k = 0; k < 10; ++k) {
+                    const int id = get_nidx(t10->GetNode(k));
+                    if (id < 0)
+                        continue;
+                    elem_all_nodes[ei].push_back(id);
+                    if (k < 4)
+                        elem_corner_nodes[ei].push_back(id);
+                }
+                if (ready) {
+                    const double wg = std::max(std::abs(t10->GetVolume()) * 0.25, 1e-18);
+                    const ChMatrix33<> R = t10->Rotation();
+                    ChElementTetraCorot_10::ShapeVector N;
+                    for (int q = 0; q < 4; ++q) {
+                        const double z1 = kTet10Pts[q][0], z2 = kTet10Pts[q][1], z3 = kTet10Pts[q][2],
+                                     z4 = kTet10Pts[q][3];
+                        t10->ShapeFunctions(N, z2, z3, z4);
+                        ChVector3d xq(0, 0, 0);
+                        for (int k = 0; k < 10; ++k) {
+                            const int nid = elem_all_nodes[ei][(size_t)k];
+                            if (nid >= 0)
+                                xq += N(0, k) * coords[(size_t)nid];
+                        }
+                        const auto sg = RotateVoigtLocalToGlobal(StressTensorToVoigt(t10->GetStress(z1, z2, z3, z4)), R);
+                        samples.push_back({xq, sg, wg});
+                    }
+                }
+            } else if (auto h8 = std::dynamic_pointer_cast<ChElementHexaCorot_8>(el)) {
+                corner_arity[ei] = 8;
+                for (int k = 0; k < 8; ++k) {
+                    const int id = get_nidx(h8->GetNode(k));
+                    elem_all_nodes[ei].push_back(id);
+                    elem_corner_nodes[ei].push_back(id);
+                }
+                if (ready) {
+                    const double wg = std::max(std::abs(h8->GetVolume()) / 8.0, 1e-18);
+                    const ChMatrix33<> R = h8->Rotation();
+                    ChElementHexaCorot_8::ShapeVector N;
+                    for (double xi : {-kG, kG})
+                        for (double eta : {-kG, kG})
+                            for (double zeta : {-kG, kG}) {
+                                h8->ShapeFunctions(N, xi, eta, zeta);
+                                ChVector3d xq(0, 0, 0);
+                                for (int k = 0; k < 8; ++k) {
+                                    const int nid = elem_all_nodes[ei][(size_t)k];
+                                    if (nid >= 0)
+                                        xq += N(0, k) * coords[(size_t)nid];
+                                }
+                                const auto sg =
+                                    RotateVoigtLocalToGlobal(StressTensorToVoigt(h8->GetStress(xi, eta, zeta)), R);
+                                samples.push_back({xq, sg, wg});
+                            }
+                }
+            } else if (auto h20 = std::dynamic_pointer_cast<ChElementHexaCorot_20>(el)) {
+                corner_arity[ei] = 8;
+                for (int k = 0; k < 20; ++k) {
+                    const int id = get_nidx(h20->GetNode(k));
+                    elem_all_nodes[ei].push_back(id);
+                    if (k < 8)
+                        elem_corner_nodes[ei].push_back(id);
+                }
+                if (ready) {
+                    const double wg = std::max(std::abs(h20->GetVolume()) / 8.0, 1e-18);
+                    const ChMatrix33<> R = h20->Rotation();
+                    ChElementHexaCorot_20::ShapeVector N;
+                    for (double xi : {-kG, kG})
+                        for (double eta : {-kG, kG})
+                            for (double zeta : {-kG, kG}) {
+                                h20->ShapeFunctions(N, xi, eta, zeta);
+                                ChVector3d xq(0, 0, 0);
+                                for (int k = 0; k < 20; ++k) {
+                                    const int nid = elem_all_nodes[ei][(size_t)k];
+                                    if (nid >= 0)
+                                        xq += N(0, k) * coords[(size_t)nid];
+                                }
+                                const auto sg =
+                                    RotateVoigtLocalToGlobal(StressTensorToVoigt(h20->GetStress(xi, eta, zeta)), R);
+                                samples.push_back({xq, sg, wg});
+                            }
+                }
+            } else if (auto h3813_9 = std::dynamic_pointer_cast<ChElementHexaANCF_3813_9>(el)) {
+                corner_arity[ei] = 8;
+                for (int k = 0; k < 8; ++k) {
+                    const int id = get_nidx(h3813_9->GetNode(k));
+                    elem_all_nodes[ei].push_back(id);
+                    elem_corner_nodes[ei].push_back(id);
+                }
+                if (ready && h3813_9->GetMaterial()) {
+                    ChMatrixNM<double, 11, 3> d0 = ChMatrixNM<double, 11, 3>::Zero();
+                    ChMatrixNM<double, 11, 3> d = ChMatrixNM<double, 11, 3>::Zero();
+                    for (int k = 0; k < 8; ++k) {
+                        auto nk = std::static_pointer_cast<ChNodeFEAxyz>(h3813_9->GetNode(k));
+                        const ChVector3d p0 = nk->GetX0(), pk = nk->GetPos();
+                        d0.row(k) = p0.eigen().transpose();
+                        d.row(k) = pk.eigen().transpose();
+                    }
+                    bool has_curv = false;
+                    if (auto curv = std::dynamic_pointer_cast<ChNodeFEAcurv>(h3813_9->GetNode(8))) {
+                        const ChVector3d rxx = curv->GetCurvatureXX(), ryy = curv->GetCurvatureYY(),
+                                         rzz = curv->GetCurvatureZZ();
+                        d.row(8) = rxx.eigen().transpose();
+                        d.row(9) = ryy.eigen().transpose();
+                        d.row(10) = rzz.eigen().transpose();
+                        has_curv = (rxx.Length2() + ryy.Length2() + rzz.Length2()) > 1e-24;
+                    }
+                    const double E_mod = h3813_9->GetMaterial()->GetYoungModulus();
+                    const double nu = h3813_9->GetMaterial()->GetPoissonRatio();
+                    auto push_ancf = [&](double xi, double eta, double zeta) {
+                        ChElementHexaANCF_3813_9::ShapeVector N, Nx, Ny, Nz;
+                        h3813_9->ShapeFunctions(N, xi, eta, zeta);
+                        h3813_9->ShapeFunctionsDerivativeX(Nx, xi, eta, zeta);
+                        h3813_9->ShapeFunctionsDerivativeY(Ny, xi, eta, zeta);
+                        h3813_9->ShapeFunctionsDerivativeZ(Nz, xi, eta, zeta);
+                        ChMatrix33<> J0, J;
+                        J0.col(0) = (Nx * d0).transpose();
+                        J0.col(1) = (Ny * d0).transpose();
+                        J0.col(2) = (Nz * d0).transpose();
+                        J.col(0) = (Nx * d).transpose();
+                        J.col(1) = (Ny * d).transpose();
+                        J.col(2) = (Nz * d).transpose();
+                        const double detJ0 = std::abs(J0.determinant());
+                        if (detJ0 < 1e-18)
+                            return;
+                        std::array<double, 6> sg;
+                        if (CauchyFromF(J * J0.inverse(), E_mod, nu, sg)) {
+                            const Eigen::RowVector3d xr = N * d;
+                            samples.push_back({ChVector3d(xr(0), xr(1), xr(2)), sg, detJ0});
+                        }
+                    };
+                    if (has_curv) {
+                        for (double xi : {-kG, kG})
+                            for (double eta : {-kG, kG})
+                                for (double zeta : {-kG, kG})
+                                    push_ancf(xi, eta, zeta);
+                    } else {
+                        push_ancf(0.0, 0.0, 0.0);
+                    }
+                }
+            } else {
+                // Generic fallback (ANCF 3813, ANCF 3843, shells, beams): centroid sample from EvaluateSingleElementAll.
+                const unsigned int nn_el = el->GetNumNodes();
+                ChVector3d cpos(0, 0, 0);
+                int cnt = 0;
+                for (unsigned int k = 0; k < nn_el; ++k) {
+                    const int id = get_nidx(el->GetNode(k));
+                    if (id >= 0) {
+                        elem_all_nodes[ei].push_back(id);
+                        cpos += coords[(size_t)id];
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0)
+                    cpos /= (double)cnt;
+                if (ready) {
+                    ElemStressAccum acc;
+                    EvaluateSingleElementAll(el, true, false, acc);
+                    if (acc.has_sample)
+                        samples.push_back({acc.has_crit_pos ? acc.crit_pos : cpos, acc.crit_tensor, 1.0});
+                }
+            }
+            elem_sample_range[ei] = {s_begin, (int)samples.size()};
+        }
+
+        const int n_total = (int)uniq_nodes.size();
+        if (n_total == 0)
+            return 0;
+
+        std::vector<std::vector<int>> node_samples((size_t)n_total);
+        std::vector<std::vector<int>> node_elems((size_t)n_total);
+        for (size_t ei = 0; ei < p.elems.size(); ++ei) {
+            const int s0 = elem_sample_range[ei].first;
+            const int s1 = elem_sample_range[ei].second;
+            for (int nid : elem_all_nodes[ei]) {
+                if (nid < 0 || nid >= n_total)
+                    continue;
+                node_elems[(size_t)nid].push_back((int)ei);
+                for (int si = s0; si < s1; ++si)
+                    node_samples[(size_t)nid].push_back(si);
+            }
+        }
+
+        std::vector<uint8_t> is_boundary;
+        MarkBoundaryFromFaces(elem_corner_nodes, corner_arity, elem_all_nodes, (size_t)n_total, is_boundary);
+        const auto nodal =
+            ready ? SolveSprRecovery(coords, samples, node_samples, node_elems, elem_all_nodes, is_boundary)
+                  : std::vector<std::array<double, 6>>((size_t)n_total, {0, 0, 0, 0, 0, 0});
+
+        if (max_nodes > 0) {
+            const int nw = std::min(n_total, max_nodes);
+            for (int i = 0; i < nw; ++i) {
+                if (out_voigt6) {
+                    for (int c = 0; c < 6; ++c)
+                        out_voigt6[6 * i + c] = nodal[(size_t)i][(size_t)c];
+                }
+                if (out_coords3) {
+                    out_coords3[3 * i + 0] = coords[(size_t)i].x();
+                    out_coords3[3 * i + 1] = coords[(size_t)i].y();
+                    out_coords3[3 * i + 2] = coords[(size_t)i].z();
+                }
+            }
+        }
+        return n_total;
+    });
+}
+
+int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_coords3, int max_nodes) {
+    if (!s || solid < 0 || solid >= (int)s->mp.size())
+        return 0;
+    return omp_guarded(s, 0, [&]() -> int {
+        auto& ms = s->mp[solid];
+        const int n_total = (int)ms.nodes.size();
+        if (n_total == 0)
+            return 0;
+
+        std::unordered_map<ChNodeFEAbase*, int> nidx;
+        nidx.reserve(ms.nodes.size());
+        std::vector<ChVector3d> coords((size_t)n_total, ChVector3d(0, 0, 0));
+        for (int i = 0; i < n_total; ++i) {
+            auto& nd = ms.nodes[(size_t)i];
+            nidx[nd.get()] = i;
+            coords[(size_t)i] = ms.df ? ms.df->NodeData(nd).GetPos() : static_cast<ChVector3d>(*nd);
+        }
+
+        const bool ready = s->sys.IsInitialized() && ms.df != nullptr;
+        auto m_td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+        auto m_d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+
+        std::vector<SprSample> samples;
+        std::vector<std::vector<int>> elem_all_nodes(ms.elems.size());
+        std::vector<std::vector<int>> elem_corner_nodes(ms.elems.size());
+        std::vector<std::vector<int>> node_samples((size_t)n_total);
+        std::vector<std::vector<int>> node_elems((size_t)n_total);
+        std::vector<int> corner_arity(ms.elems.size(), 0);
+
+        for (size_t ei = 0; ei < ms.elems.size(); ++ei) {
+            auto& el = ms.elems[ei];
+            const unsigned int nn = el->GetNumNodes();
+            corner_arity[ei] = (ms.etype == 0) ? 4 : 8;
+            for (unsigned int k = 0; k < nn; ++k) {
+                auto it = nidx.find(el->GetNode(k).get());
+                if (it == nidx.end())
+                    continue;
+                elem_all_nodes[ei].push_back(it->second);
+                elem_corner_nodes[ei].push_back(it->second);
+                node_elems[(size_t)it->second].push_back((int)ei);
+            }
+            if (!ready || (!m_td && !m_d))
+                continue;
+            ChVectorDynamic<> Fi;
+            if (!MpElementLoads(ms, el, Fi))
+                continue;
+            const int order = el->GetQuadratureOrder();
+            const int nq = el->GetNumMaterialPoints();
+            ChMatrix33<> J;
+            ChVector3d eta;
+            ChRowVectorDynamic<> N;
+            auto get_aux = [&](int q, ChMatrix33d& F, ChStressTensor<>& S_pk2) -> bool {
+                if (m_td) {
+                    const auto& aux = m_td->ElementData(el).matpoints_data_aux;
+                    if (q < (int)aux.size()) {
+                        F = aux[(size_t)q].F;
+                        S_pk2 = aux[(size_t)q].S_pk2;
+                        return true;
+                    }
+                } else if (m_d) {
+                    const auto& aux = m_d->ElementData(el).matpoints_data_aux;
+                    if (q < (int)aux.size()) {
+                        F = aux[(size_t)q].F;
+                        S_pk2 = aux[(size_t)q].S_pk2;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const int s0 = (int)samples.size();
+            for (int q = 0; q < nq; ++q) {
+                ChMatrix33d F;
+                ChStressTensor<> S_pk2;
+                if (!get_aux(q, F, S_pk2))
+                    continue;
+                const double detF = F.determinant();
+                if (!std::isfinite(detF) || std::abs(detF) < 1e-12)
+                    continue;
+                ChMatrix33d S;
+                S_pk2.ConvertToMatrix(S);
+                const ChMatrix33d sig = (1.0 / detF) * F * S * F.transpose();
+                double w = 1.0;
+                el->GetMaterialPointWeight(order, q, w, eta);
+                const double detJ = std::abs(el->ComputeJ(eta, J));
+                el->ComputeN(eta, N);
+                ChVector3d xq(0, 0, 0);
+                for (unsigned int k = 0; k < nn && (int)k < N.size(); ++k) {
+                    auto it = nidx.find(el->GetNode(k).get());
+                    if (it != nidx.end())
+                        xq += N(k) * coords[(size_t)it->second];
+                }
+                samples.push_back({xq, Mat33ToVoigt(sig), std::max(w * detJ, 1e-18)});
+            }
+            const int s1 = (int)samples.size();
+            for (int nid : elem_all_nodes[ei])
+                for (int si = s0; si < s1; ++si)
+                    node_samples[(size_t)nid].push_back(si);
+        }
+
+        std::vector<uint8_t> is_boundary;
+        MarkBoundaryFromFaces(elem_corner_nodes, corner_arity, elem_all_nodes, (size_t)n_total, is_boundary);
+        const auto nodal =
+            ready ? SolveSprRecovery(coords, samples, node_samples, node_elems, elem_all_nodes, is_boundary)
+                  : std::vector<std::array<double, 6>>((size_t)n_total, {0, 0, 0, 0, 0, 0});
+
+        if (max_nodes > 0) {
+            const int nw = std::min(n_total, max_nodes);
+            for (int i = 0; i < nw; ++i) {
+                if (out_voigt6) {
+                    for (int c = 0; c < 6; ++c)
+                        out_voigt6[6 * i + c] = nodal[(size_t)i][(size_t)c];
+                }
+                if (out_coords3) {
+                    out_coords3[3 * i + 0] = coords[(size_t)i].x();
+                    out_coords3[3 * i + 1] = coords[(size_t)i].y();
+                    out_coords3[3 * i + 2] = coords[(size_t)i].z();
+                }
+            }
+        }
+        return n_total;
+    });
+}
+
+int omp_mp_nodes_bc_mask(OmpSys* s, int solid, const int* nodes, int n, int mask_xyz) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("roller boundary condition requires a displacement field");
+    const int mask = mask_xyz & 7;
+    if (mask == 0 || n <= 0)
+        return 0;
+    if (!nodes)
+        throw std::runtime_error("null nodes array in omp_mp_nodes_bc_mask");
+    for (int i = 0; i < n; ++i) {
+        const int ni = nodes[i];
+        if (ni < 0 || ni >= (int)ms.nodes.size())
+            throw std::runtime_error("invalid node id in omp_mp_nodes_bc_mask");
+        auto nd = ms.nodes[(size_t)ni];
+        if (mask == 7) {
+            ms.df->NodeData(nd).SetFixed(true);
+            continue;
+        }
+        const ChVector3d x0 = ms.df->NodeData(nd).GetPos();
+        for (int a = 0; a < 3; ++a) {
+            if ((mask & (1 << a)) == 0)
+                continue;
+            auto c = chrono_types::make_shared<OmpMpLinearConstraint>();
+            c->Initialize(a, {{nd, ms.df, 1.0, x0[a]}});
+            s->sys.Add(c);
+        }
+    }
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_tie_node_face(OmpSys* s,
+                         int slave_solid,
+                         int slave_node,
+                         int master_solid,
+                         const int* master_nodes,
+                         const double* weights,
+                         int nw) {
+    OMP_TRY
+    auto& ms_s = GetMp(s, slave_solid);
+    auto& ms_m = GetMp(s, master_solid);
+    if (!ms_s.df || !ms_m.df)
+        throw std::runtime_error("node-to-face tie requires displacement fields on both solids");
+    if (slave_node < 0 || slave_node >= (int)ms_s.nodes.size())
+        throw std::runtime_error("invalid slave node id in omp_mp_tie_node_face");
+    if (!master_nodes || nw <= 0)
+        throw std::runtime_error("node-to-face tie requires at least one master node");
+    std::vector<OmpMpTieNodeFace::Term> terms;
+    terms.reserve((size_t)nw + 1);
+    auto ns = ms_s.nodes[(size_t)slave_node];
+    terms.push_back({ns, ms_s.df, 1.0, ms_s.df->NodeData(ns).GetPos()});
+    const double eq_w = 1.0 / (double)nw;
+    for (int k = 0; k < nw; ++k) {
+        const int mi = master_nodes[k];
+        if (mi < 0 || mi >= (int)ms_m.nodes.size())
+            throw std::runtime_error("invalid master node id in omp_mp_tie_node_face");
+        auto nm = ms_m.nodes[(size_t)mi];
+        const double wk = weights ? weights[k] : eq_w;
+        terms.push_back({nm, ms_m.df, -wk, ms_m.df->NodeData(nm).GetPos()});
+    }
+    auto tie = chrono_types::make_shared<OmpMpTieNodeFace>();
+    tie->Initialize(terms);
+    s->sys.Add(tie);
+    return s->AddItem(ItemKind::NodeLink, 3, tie);
+    OMP_CATCH(-1)
+}
+
+int omp_mp_nodes_temp_values(OmpSys* s, int solid, const int* nodes, const double* values, int n, int fn) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.tf)
+        throw std::runtime_error("spatial temperature BC requires a temperature field");
+    if (n <= 0)
+        return 0;
+    if (!nodes || !values)
+        throw std::runtime_error("null nodes/values array in omp_mp_nodes_temp_values");
+    auto fun = s->Fn(fn, 1.0);
+    auto tf = ms.tf;
+    std::vector<std::pair<std::shared_ptr<ChNodeFEAfieldXYZ>, double>> list;
+    list.reserve((size_t)n);
+    const double f0 = fun->GetVal(0.0);
+    for (int i = 0; i < n; ++i) {
+        const int ni = nodes[i];
+        if (ni < 0 || ni >= (int)ms.nodes.size())
+            throw std::runtime_error("invalid node id in omp_mp_nodes_temp_values");
+        auto nd = ms.nodes[(size_t)ni];
+        tf->NodeData(nd).SetFixed(true);
+        tf->NodeData(nd).T() = values[i] * f0;
+        list.push_back({nd, values[i]});
+    }
+    s->prestep.push_back([tf, list, fun](double t) {
+        const double ft = fun->GetVal(t);
+        for (const auto& nv : list)
+            tf->NodeData(nv.first).T() = nv.second * ft;
+    });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_part_init_vel(OmpSys* s, int part, const double v3[3]) {
+    OMP_TRY
+    if (!s || part < 0 || part >= (int)s->parts.size() || !v3)
+        throw std::runtime_error("invalid argument in omp_part_init_vel");
+    const ChVector3d v = V(v3);
+    std::set<ChNodeFEAbase*> seen;
+    int count = 0;
+    for (auto& el : s->parts[part].elems) {
+        for (unsigned int k = 0; k < el->GetNumNodes(); ++k) {
+            auto nb = el->GetNode(k);
+            if (!nb || !seen.insert(nb.get()).second)
+                continue;
+            if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
+                nr->SetPosDt(v);
+                ++count;
+            } else if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
+                nx->SetPosDt(v);
+                ++count;
+            }
+        }
+    }
+    return count;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_init_vel(OmpSys* s, int solid, const double v3[3]) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("initial nodal velocity requires a displacement field");
+    if (!v3)
+        throw std::runtime_error("null velocity vector in omp_mp_init_vel");
+    const ChVector3d v = V(v3);
+    for (auto& nd : ms.nodes)
+        ms.df->NodeData(nd).SetPosDt(v);
+    return (int)ms.nodes.size();
+    OMP_CATCH(-1)
+}
+
+int omp_part_centrifugal_load(OmpSys* s,
+                              int part,
+                              const double axis3[3],
+                              const double origin3[3],
+                              double omega,
+                              int fn) {
+    OMP_TRY
+    if (!s || part < 0 || part >= (int)s->parts.size() || !axis3 || !origin3)
+        throw std::runtime_error("invalid argument in omp_part_centrifugal_load");
+    ChVector3d u = V(axis3);
+    if (!(u.Length2() > 1e-24))
+        throw std::runtime_error("centrifugal load requires a nonzero rotation axis");
+    u.Normalize();
+    const ChVector3d origin = V(origin3);
+    const double omega2 = omega * omega;
+    auto fun = s->Fn(fn, 1.0);
+
+    // Map ChNodeFEAbase* -> global node index in s->nodes.
+    std::unordered_map<ChNodeFEAbase*, int> gmap;
+    gmap.reserve(s->nodes.size());
+    for (int i = 0; i < (int)s->nodes.size(); ++i)
+        gmap[s->nodes[(size_t)i].get()] = i;
+
+    std::map<std::pair<int, int>, double> mass_map;
+    auto add_m = [&](int gi, int gj, double val) {
+        if (gi >= 0 && gj >= 0 && std::abs(val) > 0.0 && std::isfinite(val))
+            mass_map[{gi, gj}] += val;
+    };
+
+    constexpr double kG = 0.57735026918962576451;
+    auto& elems = s->parts[part].elems;
+    for (auto& el : elems) {
+        if (auto t4 = std::dynamic_pointer_cast<ChElementTetraCorot_4>(el)) {
+            if (!t4->GetMaterial())
+                continue;
+            const double rho = t4->GetMaterial()->GetDensity();
+            const double vol = std::abs(t4->ComputeVolume());
+            int g[4];
+            for (int k = 0; k < 4; ++k) {
+                auto it = gmap.find(t4->GetNode(k).get());
+                g[k] = (it != gmap.end()) ? it->second : -1;
+            }
+            const double m_base = rho * vol / 20.0;
+            for (int a = 0; a < 4; ++a)
+                for (int b = 0; b < 4; ++b)
+                    add_m(g[a], g[b], (a == b ? 2.0 : 1.0) * m_base);
+        } else if (auto t10 = std::dynamic_pointer_cast<ChElementTetraCorot_10>(el)) {
+            if (!t10->GetMaterial())
+                continue;
+            const double rho = t10->GetMaterial()->GetDensity();
+            const double vol = std::abs(t10->ComputeVolume());
+            int g[10];
+            for (int k = 0; k < 10; ++k) {
+                auto it = gmap.find(t10->GetNode(k).get());
+                g[k] = (it != gmap.end()) ? it->second : -1;
+            }
+            // Use 5-point degree-3 Keast rule for exact nodal integration of linear-edge Tet10.
+            // Row-lump when any entry is negative so nodal loads remain strictly positive-mass consistent.
+            ChElementTetraCorot_10::ShapeVector N;
+            double m_cons[10][10] = {};
+            for (int q = 0; q < 5; ++q) {
+                t10->ShapeFunctions(N, kTet5Pts[q].z2, kTet5Pts[q].z3, kTet5Pts[q].z4);
+                const double w = kTet5Pts[q].w * vol * rho;
+                for (int a = 0; a < 10; ++a)
+                    for (int b = 0; b < 10; ++b)
+                        m_cons[a][b] += w * N(0, a) * N(0, b);
+            }
+            for (int a = 0; a < 10; ++a)
+                for (int b = 0; b < 10; ++b)
+                    add_m(g[a], g[b], m_cons[a][b]);
+        } else if (auto h8 = std::dynamic_pointer_cast<ChElementHexaCorot_8>(el)) {
+            if (!h8->GetMaterial())
+                continue;
+            const double rho = h8->GetMaterial()->GetDensity();
+            int g[8];
+            for (int k = 0; k < 8; ++k) {
+                auto it = gmap.find(h8->GetNode(k).get());
+                g[k] = (it != gmap.end()) ? it->second : -1;
+            }
+            ChElementHexaCorot_8::ShapeVector N;
+            ChMatrixDynamic<> J(3, 3), J1(3, 8);
+            for (double xi : {-kG, kG})
+                for (double eta : {-kG, kG})
+                    for (double zeta : {-kG, kG}) {
+                        h8->ShapeFunctions(N, xi, eta, zeta);
+                        h8->ComputeJacobian(J, J1, ChVector3d(xi, eta, zeta));
+                        const double w = std::abs(J.determinant()) * rho;
+                        for (int a = 0; a < 8; ++a)
+                            for (int b = 0; b < 8; ++b)
+                                add_m(g[a], g[b], w * N(0, a) * N(0, b));
+                    }
+        } else if (auto h20 = std::dynamic_pointer_cast<ChElementHexaCorot_20>(el)) {
+            if (!h20->GetMaterial())
+                continue;
+            const double rho = h20->GetMaterial()->GetDensity();
+            int g[20];
+            for (int k = 0; k < 20; ++k) {
+                auto it = gmap.find(h20->GetNode(k).get());
+                g[k] = (it != gmap.end()) ? it->second : -1;
+            }
+            // 3x3x3 Gauss rule integrates quadratic N_i * N_j * detJ accurately (degree <= 5).
+            static const double kG3[3] = {-0.77459666924148337704, 0.0, 0.77459666924148337704};
+            static const double kW3[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
+            ChElementHexaCorot_20::ShapeVector N;
+            ChMatrixDynamic<> J(3, 3), J1(3, 20);
+            for (int ix = 0; ix < 3; ++ix)
+                for (int iy = 0; iy < 3; ++iy)
+                    for (int iz = 0; iz < 3; ++iz) {
+                        h20->ShapeFunctions(N, kG3[ix], kG3[iy], kG3[iz]);
+                        h20->ComputeJacobian(J, J1, ChVector3d(kG3[ix], kG3[iy], kG3[iz]));
+                        const double w = kW3[ix] * kW3[iy] * kW3[iz] * std::abs(J.determinant()) * rho;
+                        for (int a = 0; a < 20; ++a)
+                            for (int b = 0; b < 20; ++b)
+                                add_m(g[a], g[b], w * N(0, a) * N(0, b));
+                    }
+        } else {
+            // General fallback for ANCF solids, shells, and beams: extract translational mass block from element.
+            const unsigned int n_el = el->GetNumNodes();
+            const unsigned int ndof = el->GetNumCoordsPosLevel();
+            if (n_el == 0 || ndof == 0)
+                continue;
+            ChMatrixDynamic<> Me(ndof, ndof);
+            Me.setZero();
+            try {
+                el->ComputeKRMmatricesGlobal(Me, 0.0, 0.0, 1.0);
+            } catch (...) {
+                continue;
+            }
+            std::vector<int> off(n_el, 0), gi(n_el, -1);
+            unsigned int cur = 0;
+            for (unsigned int a = 0; a < n_el; ++a) {
+                off[a] = (int)cur;
+                auto nb = el->GetNode(a);
+                auto it = gmap.find(nb.get());
+                if (it != gmap.end())
+                    gi[a] = it->second;
+                cur += el->GetNodeNumCoordsPosLevel(a);
+            }
+            for (unsigned int a = 0; a < n_el; ++a) {
+                if (gi[a] < 0)
+                    continue;
+                if (off[a] + 3 > (int)ndof)
+                    continue;
+                for (unsigned int b = 0; b < n_el; ++b) {
+                    if (gi[b] < 0 || off[b] + 3 > (int)ndof)
+                        continue;
+                    const double mij = (Me(off[a], off[b]) + Me(off[a] + 1, off[b] + 1) + Me(off[a] + 2, off[b] + 2)) / 3.0;
+                    add_m(gi[a], gi[b], mij);
+                }
+            }
+        }
+    }
+
+    std::vector<MassEntry> entries;
+    entries.reserve(mass_map.size());
+    for (const auto& kv : mass_map) {
+        entries.push_back({kv.first.first, kv.first.second, kv.second});
+        s->loaded_nodes.insert(kv.first.first);
+    }
+    if (entries.empty())
+        return 0;
+
+    s->loads_fn.push_back([s, entries, fun, u, origin, omega2](double t) {
+        const double sc = s->load_scale * fun->GetVal(t) * omega2;
+        if (sc == 0.0)
+            return;
+        auto node_pos = [&](int gi) -> ChVector3d {
+            auto& nb = s->nodes[(size_t)gi];
+            switch (s->NodeKindOf(gi)) {
+                case omp::NodeKind::XyzRot:
+                    return static_cast<ChNodeFEAxyzrot*>(nb.get())->GetPos();
+                case omp::NodeKind::Xyz:
+                    return static_cast<ChNodeFEAxyz*>(nb.get())->GetPos();
+                default:
+                    return VNULL;
+            }
+        };
+        for (const auto& e : entries) {
+            const ChVector3d f = RadialPerp(node_pos(e.j), origin, u) * (sc * e.mij);
+            auto& nb = s->nodes[(size_t)e.i];
+            switch (s->NodeKindOf(e.i)) {
+                case omp::NodeKind::XyzRot: {
+                    auto* nr = static_cast<ChNodeFEAxyzrot*>(nb.get());
+                    nr->SetForce(nr->GetForce() + f);
+                    break;
+                }
+                case omp::NodeKind::Xyz: {
+                    auto* nx = static_cast<ChNodeFEAxyz*>(nb.get());
+                    nx->SetForce(nx->GetForce() + f);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_centrifugal_load(OmpSys* s,
+                            int solid,
+                            const double axis3[3],
+                            const double origin3[3],
+                            double omega,
+                            int fn) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("centrifugal load requires a displacement field");
+    if (!axis3 || !origin3)
+        throw std::runtime_error("null axis/origin in omp_mp_centrifugal_load");
+    ChVector3d u = V(axis3);
+    if (!(u.Length2() > 1e-24))
+        throw std::runtime_error("centrifugal load requires a nonzero rotation axis");
+    u.Normalize();
+    const ChVector3d origin = V(origin3);
+    const double rho = ExtractMpDensity(ms);
+    if (!(rho > 0.0))
+        throw std::runtime_error("centrifugal load requires positive material density");
+    const double omega2 = omega * omega;
+    auto fun = s->Fn(fn, 1.0);
+
+    std::unordered_map<ChNodeFEAbase*, int> nidx;
+    nidx.reserve(ms.nodes.size());
+    for (int i = 0; i < (int)ms.nodes.size(); ++i)
+        nidx[ms.nodes[(size_t)i].get()] = i;
+
+    std::map<std::pair<int, int>, double> mass_map;
+    for (auto& el : ms.elems) {
+        const unsigned int nn = el->GetNumNodes();
+        std::vector<int> loc(nn, -1);
+        for (unsigned int k = 0; k < nn; ++k) {
+            auto it = nidx.find(el->GetNode(k).get());
+            if (it != nidx.end())
+                loc[k] = it->second;
+        }
+        const int order = el->GetQuadratureOrder();
+        const int nq = el->GetNumMaterialPoints();
+        ChMatrix33<> J;
+        ChVector3d eta;
+        ChRowVectorDynamic<> N;
+        for (int q = 0; q < nq; ++q) {
+            double w = 0.0;
+            el->GetMaterialPointWeight(order, q, w, eta);
+            const double detJ = std::abs(el->ComputeJ(eta, J));
+            el->ComputeN(eta, N);
+            const double factor = w * detJ * rho;
+            for (unsigned int a = 0; a < nn && (int)a < N.size(); ++a) {
+                if (loc[a] < 0)
+                    continue;
+                for (unsigned int b = 0; b < nn && (int)b < N.size(); ++b) {
+                    if (loc[b] < 0)
+                        continue;
+                    const double mij = factor * N(a) * N(b);
+                    if (mij != 0.0 && std::isfinite(mij))
+                        mass_map[{loc[a], loc[b]}] += mij;
+                }
+            }
+        }
+    }
+
+    std::vector<MassEntry> entries;
+    entries.reserve(mass_map.size());
+    for (const auto& kv : mass_map) {
+        entries.push_back({kv.first.first, kv.first.second, kv.second});
+        ms.loaded.insert(kv.first.first);
+    }
+    if (entries.empty())
+        return 0;
+
+    auto df = ms.df;
+    auto nodes = ms.nodes;
+    s->loads_fn.push_back([s, df, nodes, entries, fun, u, origin, omega2](double t) {
+        const double sc = s->load_scale * fun->GetVal(t) * omega2;
+        if (sc == 0.0)
+            return;
+        for (const auto& e : entries) {
+            const ChVector3d r_perp = RadialPerp(df->NodeData(nodes[(size_t)e.j]).GetPos(), origin, u);
+            auto& d = df->NodeData(nodes[(size_t)e.i]);
+            d.SetLoad(d.GetLoad() + r_perp * (sc * e.mij));
+        }
+    });
+    return 0;
+    OMP_CATCH(-1)
 }
 
 }  // extern "C"

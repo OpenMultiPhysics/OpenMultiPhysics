@@ -143,7 +143,24 @@ fn galerkin_regularized(
 ) -> Result<(CsrMatrix<f64>, CsrMatrix<f64>), String> {
     let pt = p.transpose();
     let ap = pt.matmul(&a.matmul(p));
-    let d: Vec<f64> = ap.diagonal().iter().map(|x| reg * x.abs()).collect();
+    let a_diag = a.diagonal();
+    let mut p_energy = vec![0.0f64; p.ncols()];
+    for r in 0..p.nrows() {
+        let ad = a_diag[r].abs();
+        let (cols, vals) = p.row(r);
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
+            p_energy[c] += v * v * ad;
+        }
+    }
+    let ap_diag = ap.diagonal();
+    let d: Vec<f64> = ap_diag
+        .iter()
+        .zip(p_energy.iter())
+        .map(|(&x, &pe)| {
+            let floor = (reg * x.abs()).max(reg * pe);
+            if x <= 0.0 { (-x) + 1e-2 * pe.max(1e-30) } else { floor }
+        })
+        .collect();
     let ar = ap.add_scaled(1.0, &CsrMatrix::from_diagonal(&d), 1.0)?;
     Ok((ar, pt))
 }
@@ -154,6 +171,18 @@ impl Ams {
     pub fn new(
         a: &CsrMatrix<f64>,
         g: &CsrMatrix<f64>,
+        pi: Vec<CsrMatrix<f64>>,
+        opts: &AmsOptions,
+    ) -> Result<Self, String> {
+        Self::new_with_grad_op(a, g, None, pi, opts)
+    }
+
+    /// Like [`Self::new`], optionally using a pre-assembled, cancellation-free gradient-space
+    /// operator `grad_op` ($G^T M_\beta G$) instead of forming $G^T A G$ numerically.
+    pub fn new_with_grad_op(
+        a: &CsrMatrix<f64>,
+        g: &CsrMatrix<f64>,
+        grad_op: Option<&CsrMatrix<f64>>,
         pi: Vec<CsrMatrix<f64>>,
         opts: &AmsOptions,
     ) -> Result<Self, String> {
@@ -171,7 +200,25 @@ impl Ams {
         if g.ncols() == 0 {
             return Err("AMS: no free vertex for the gradient space".into());
         }
-        let grad = mk(g, "gradient")?;
+        let grad = match grad_op {
+            Some(ag) => {
+                if ag.nrows() != g.ncols() || ag.ncols() != g.ncols() {
+                    return Err(format!(
+                        "AMS: gradient operator is {}×{}, expected {}×{}",
+                        ag.nrows(),
+                        ag.ncols(),
+                        g.ncols(),
+                        g.ncols()
+                    ));
+                }
+                let pt = g.transpose();
+                let d: Vec<f64> = ag.diagonal().iter().map(|x| opts.reg * x.abs()).collect();
+                let ar = ag.add_scaled(1.0, &CsrMatrix::from_diagonal(&d), 1.0)?;
+                let amg = Amg::new(&ar, &opts.amg).map_err(|e| format!("AMS gradient space: {e}"))?;
+                Aux { p: g.clone(), pt, amg }
+            }
+            None => mk(g, "gradient")?,
+        };
         let mut nodal = Vec::with_capacity(pi.len());
         for (d, p) in pi.iter().enumerate() {
             if p.ncols() > 0 {
@@ -292,6 +339,24 @@ pub fn solve_edge_system_cg(
     opts: &SolverOptions,
     ams: &AmsOptions,
 ) -> Result<SolveStats, String> {
+    solve_edge_system_cg_with_grad_op(rows, vertex_free, coords, dim, trips, None, b, x, opts, ams)
+}
+
+/// Like [`solve_edge_system_cg`], optionally accepting a pre-assembled, cancellation-free
+/// gradient-space operator `grad_op` ($G^T M_\beta G$).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_edge_system_cg_with_grad_op(
+    rows: &[[u32; 2]],
+    vertex_free: &[bool],
+    coords: &[[f64; 3]],
+    dim: usize,
+    trips: &[(usize, usize, f64)],
+    grad_op: Option<&CsrMatrix<f64>>,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &SolverOptions,
+    ams: &AmsOptions,
+) -> Result<SolveStats, String> {
     let n = rows.len();
     if b.len() != n || x.len() != n {
         return Err(format!("AMS-CG: {n} edge unknowns but b has {} and x {} entries", b.len(), x.len()));
@@ -303,12 +368,12 @@ pub fn solve_edge_system_cg(
     let a = CsrMatrix::from_triplets(n, n, trips)?;
     let g = restricted_gradient(rows, vertex_free)?;
     let pi = nedelec_interpolation(rows, coords, dim)?;
-    let pre = Ams::new(&a, &g, pi, ams)?;
+    let pre = Ams::new_with_grad_op(&a, &g, grad_op, pi, ams)?;
     let st = cg(&a, b, x, &pre, opts);
     if !st.converged {
         return Err(format!(
-            "AMS-CG did not converge in {} iterations (residual {:.3e})",
-            st.iterations, st.residual_norm
+            "AMS-CG did not converge in {} iterations (residual {:.3e}, reason: {:?})",
+            st.iterations, st.residual_norm, st.reason
         ));
     }
     Ok(st)

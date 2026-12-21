@@ -2744,7 +2744,7 @@ impl SphRt {
         &mut self,
         sim: &mut Sim,
         thermal: Option<&mut ThermalRt>,
-        mut hyd: Option<&mut crate::hyd::link::HydRt>,
+        hyd: Option<&mut crate::hyd::link::HydRt>,
         t0: f64,
         dt: f64,
     ) -> Result<(), String> {

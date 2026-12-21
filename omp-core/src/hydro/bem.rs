@@ -12,9 +12,14 @@
 //! - Green's function (4*pi normalization):
 //!   `G(x, xi) = 1 / |x - xi| + 1 / |x - xi'| + G_wave(x, xi; nu)` where `xi' = (xi_x, xi_y, -xi_z)`
 //!   is the mirror image across `z = 0`. Rankine triangle single- and double-layer integrals are
-//!   evaluated analytically following Newman (1986) / Wilton (1984); the deep-water free-surface
+//!   evaluated analytically following Hess–Smith / Newman (1986); the smooth deep-water free-surface
 //!   wave part `G_wave` and its gradient use contour-rotated Gauss–Laguerre × Gauss–Legendre
-//!   quadrature over `[0, pi/2]` (no pole on the rotated ray).
+//!   quadrature over `[0, pi/2]` (no pole on the rotated ray), integrated with the 7-point Dunavant
+//!   rule on near-field panels (`dist < 3 sqrt(area)`) and panel midpoint in the far field.
+//! - Irregular-frequency suppression: at finite frequencies where `nu * R_wp > 1.8`, `solve_bem`
+//!   automatically appends overdetermined interior waterplane / shallow-interior CHIEF rows
+//!   (Schenck, 1968, *J. Acoust. Soc. Am.* 44:41–58) validated by closed-surface solid angle and
+//!   solves the augmented system with `faer` column-pivoted QR least squares.
 //! - Boundary integral equations:
 //!   `2*pi * phi_i - sum_j phi_j int_{S_j} (dG/dn_xi) dS = - sum_j (dphi/dn_j) int_{S_j} G dS`
 //!   solved simultaneously for the 6 unit-velocity radiation potentials (`phi_1..6`, where
@@ -42,7 +47,7 @@
 //! - Faltinsen, O. M. (1990). *Sea Loads on Ships and Offshore Structures*. Cambridge Univ. Press.
 
 use faer::Mat;
-use faer::linalg::solvers::Solve;
+use faer::linalg::solvers::{Solve, SolveLstsq};
 use num_complex::Complex64;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -570,11 +575,39 @@ pub struct BemResult {
 }
 
 /// Solve the 3D linear potential-flow BEM across all frequencies in `cfg.omegas`.
+///
+/// Automatically appends overdetermined CHIEF interior-point equations at finite free-surface
+/// frequencies with `nu * R_wp > 1.8` (`R_wp = sqrt(A_wp / pi)`) to suppress spurious irregular
+/// frequencies.
 pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
+    solve_bem_with_lid_mode(mesh, cfg, None)
+}
+
+/// Solve the 3D linear potential-flow BEM with explicit control over CHIEF interior-lid
+/// irregular-frequency suppression (`use_lid = true` enables it at all finite wave frequencies
+/// `nu > 0`; `use_lid = false` solves the plain `N x N` BIE via LU).
+pub fn solve_bem_with_lid(mesh: &WettedMesh, cfg: &BemConfig, use_lid: bool) -> BemResult {
+    solve_bem_with_lid_mode(mesh, cfg, Some(use_lid))
+}
+
+const IRREGULAR_FREQ_K_RWP_THRESHOLD: f64 = 1.8;
+
+fn solve_bem_with_lid_mode(mesh: &WettedMesh, cfg: &BemConfig, lid_override: Option<bool>) -> BemResult {
     let n = mesh.panels.len();
     assert!(n > 0, "BEM mesh must contain at least one panel");
     let hydro = compute_hydrostatics(mesh, cfg.ref_point, cfg.rho, cfg.g);
     let c_hs = cfg.restoring_6x6.unwrap_or(hydro.restoring_6x6);
+    let r_wp = (hydro.waterplane_area / PI).max(0.0).sqrt();
+
+    let need_chief = cfg.free_surface
+        && cfg.omegas.iter().any(|&w| {
+            let finite_wave = w.is_finite() && w.abs() > 1e-9 && w < 1e6;
+            if !finite_wave {
+                return false;
+            }
+            let nu = w * w / cfg.g;
+            lid_override.unwrap_or(nu * r_wp > IRREGULAR_FREQ_K_RWP_THRESHOLD)
+        });
 
     // Precompute generalized normal matrix N_6[j][k] (j in 0..N, k in 0..6)
     let mut gen_n = vec![[0.0_f64; 6]; n];
@@ -608,14 +641,10 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
             d_minus[i] = 2.0 * PI;
 
             for (j, pj) in mesh.panels.iter().enumerate() {
-                let (sl, dl) = tri_rankine_exact(xi, pj.a, pj.b, pj.c, pj.normal);
+                let (sl, dl) = rankine_tri_analytic(xi, pj);
                 if cfg.free_surface {
-                    let am = [pj.a[0], pj.a[1], -pj.a[2]];
-                    let bm = [pj.b[0], pj.b[1], -pj.b[2]];
-                    let cm = [pj.c[0], pj.c[1], -pj.c[2]];
-                    let nm = [pj.normal[0], pj.normal[1], -pj.normal[2]];
-                    // Mirroring z -> -z flips vertex orientation; swap (b, c) to keep mirror normal nm consistent.
-                    let (sl_m, dl_m) = tri_rankine_exact(xi, am, cm, bm, nm);
+                    let mirror = mirror_panel(pj);
+                    let (sl_m, dl_m) = rankine_tri_analytic(xi, &mirror);
                     s_plus[j] = sl + sl_m;
                     d_plus[j] -= dl + dl_m;
                     s_minus[j] = sl - sl_m;
@@ -628,6 +657,9 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
             RowRankine { s_plus, d_plus, s_minus, d_minus }
         })
         .collect();
+
+    let chief_rows: Vec<ChiefRow> =
+        if need_chief { build_chief_rows(mesh, &hydro) } else { Vec::new() };
 
     // Effective mass matrix fallback if caller passed zero mass (uses displaced mass so free RAO is nonsingular).
     let mut eff_mass = cfg.mass_6x6;
@@ -651,6 +683,9 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
         let is_inf = !cfg.free_surface || !omega.is_finite() || omega >= 1e6;
         let is_zero = cfg.free_surface && omega.abs() <= 1e-9;
         let nu = if cfg.free_surface && !is_inf && !is_zero { omega * omega / cfg.g } else { 0.0 };
+        let use_chief = nu > 0.0
+            && !chief_rows.is_empty()
+            && lid_override.unwrap_or(nu * r_wp > IRREGULAR_FREQ_K_RWP_THRESHOLD);
 
         // Incident wave potential and normal derivative at panel centers (`A = 1 m`)
         let mut phi0 = vec![Complex64::new(0.0, 0.0); n];
@@ -687,19 +722,64 @@ pub fn solve_bem(mesh: &WettedMesh, cfg: &BemConfig) -> BemResult {
             }
             vn[(j, 6)] = -dphi0_dn[j];
         }
-        let mut rhs = Mat::<Complex64>::zeros(n, 7);
-        for i in 0..n {
-            for col in 0..7 {
-                let mut acc = Complex64::new(0.0, 0.0);
+        let sol = if use_chief {
+            let m = chief_rows.len();
+            let mut d_aug = Mat::<Complex64>::zeros(n + m, n);
+            let mut rhs_aug = Mat::<Complex64>::zeros(n + m, 7);
+            for i in 0..n {
                 for j in 0..n {
-                    acc -= s_mat[(i, j)] * vn[(j, col)];
+                    d_aug[(i, j)] = d_mat[(i, j)];
                 }
-                rhs[(i, col)] = acc;
+                for col in 0..7 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for j in 0..n {
+                        acc -= s_mat[(i, j)] * vn[(j, col)];
+                    }
+                    rhs_aug[(i, col)] = acc;
+                }
             }
-        }
-
-        let lu = d_mat.partial_piv_lu();
-        let sol = Solve::solve(&lu, &rhs);
+            let chief_wave: Vec<(Vec<Complex64>, Vec<Complex64>)> = chief_rows
+                .par_iter()
+                .map(|cr| {
+                    let mut sw = Vec::with_capacity(n);
+                    let mut dw = Vec::with_capacity(n);
+                    for (j, pj) in mesh.panels.iter().enumerate() {
+                        let (gw_a, gn_a) = wave_panel_integral(cr.pt, pj, nu);
+                        sw.push(Complex64::new(cr.s_plus[j], 0.0) + gw_a);
+                        dw.push(Complex64::new(cr.d_plus[j], 0.0) - gn_a);
+                    }
+                    (sw, dw)
+                })
+                .collect();
+            for (r_idx, (sw, dw)) in chief_wave.iter().enumerate() {
+                let row = n + r_idx;
+                for j in 0..n {
+                    d_aug[(row, j)] = dw[j];
+                }
+                for col in 0..7 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for j in 0..n {
+                        acc -= sw[j] * vn[(j, col)];
+                    }
+                    rhs_aug[(row, col)] = acc;
+                }
+            }
+            let qr = d_aug.col_piv_qr();
+            SolveLstsq::solve_lstsq(&qr, &rhs_aug)
+        } else {
+            let mut rhs = Mat::<Complex64>::zeros(n, 7);
+            for i in 0..n {
+                for col in 0..7 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for j in 0..n {
+                        acc -= s_mat[(i, j)] * vn[(j, col)];
+                    }
+                    rhs[(i, col)] = acc;
+                }
+            }
+            let lu = d_mat.partial_piv_lu();
+            Solve::solve(&lu, &rhs)
+        };
 
         // Added mass & radiation damping
         let mut added_mass = [[0.0_f64; 6]; 6];
@@ -1063,9 +1143,154 @@ struct RowRankine {
     d_minus: Vec<f64>,
 }
 
+struct ChiefRow {
+    pt: [f64; 3],
+    s_plus: Vec<f64>,
+    d_plus: Vec<f64>,
+}
+
+/// Mirror a wetted panel across the calm free surface `z = 0`, swapping `(b, c)` so the reflected
+/// vertex winding matches the outward mirror normal `(n_x, n_y, -n_z)`.
+#[inline]
+fn mirror_panel(pj: &PanelTri) -> PanelTri {
+    PanelTri {
+        a: [pj.a[0], pj.a[1], -pj.a[2]],
+        b: [pj.c[0], pj.c[1], -pj.c[2]],
+        c: [pj.b[0], pj.b[1], -pj.b[2]],
+        center: [pj.center[0], pj.center[1], -pj.center[2]],
+        normal: [pj.normal[0], pj.normal[1], -pj.normal[2]],
+        area: pj.area,
+    }
+}
+
+/// Generate validated CHIEF interior points (Schenck 1968) strictly inside `S_w U S_w'`, including
+/// waterplane points (`z = 0`) and shallow interior points (`z < 0`) across single- or multi-column
+/// hulls. Membership is verified by the exact closed-surface Rankine solid angle `sum (dl + dl_m) = -4*pi`.
+fn build_chief_rows(mesh: &WettedMesh, hydro: &HydrostaticsResult) -> Vec<ChiefRow> {
+    let n = mesh.panels.len();
+    let r_wp = (hydro.waterplane_area / PI).max(0.0).sqrt();
+    if n == 0 || r_wp <= 1e-9 {
+        return Vec::new();
+    }
+    let h_panel = (mesh.surface_area() / (n as f64)).max(1e-18).sqrt();
+    let z_min = mesh.panels.iter().fold(0.0_f64, |acc, p| acc.min(p.center[2]));
+    let draft = (-z_min).max(0.0);
+    if draft <= 1e-9 {
+        return Vec::new();
+    }
+    let z_sub = -0.10 * draft.min(r_wp);
+    let [xf, yf] = hydro.center_of_flotation;
+    let max_lid = (n / 8).clamp(4, 14);
+    let min_panel_dist = 0.25 * h_panel;
+    let min_panel_dist2 = min_panel_dist * min_panel_dist;
+    let min_pt_sep = 0.25 * r_wp.min(4.0 * h_panel);
+    let min_pt_sep2 = min_pt_sep * min_pt_sep;
+
+    let mut cands: Vec<[f64; 3]> = Vec::new();
+    cands.push([xf, yf, 0.0]);
+    cands.push([xf, yf, z_sub]);
+    for k in 0..5 {
+        let th = 0.27 + 2.0 * PI * (k as f64) / 5.0;
+        let z = if k % 2 == 0 { 0.0 } else { z_sub };
+        cands.push([xf + 0.35 * r_wp * th.cos(), yf + 0.35 * r_wp * th.sin(), z]);
+    }
+    for k in 0..7 {
+        let th = 0.71 + 2.0 * PI * (k as f64) / 7.0;
+        let z = if k % 2 == 0 { 0.0 } else { z_sub };
+        cands.push([xf + 0.65 * r_wp * th.cos(), yf + 0.65 * r_wp * th.sin(), z]);
+    }
+    // Also seed candidates inward from near-waterline panels so multi-column hulls (e.g. semi-subs)
+    // receive interior points inside offset columns rather than only near the center of flotation.
+    let stride = (n / 32).max(1);
+    for pj in mesh.panels.iter().step_by(stride) {
+        let z_hi = pj.a[2].max(pj.b[2]).max(pj.c[2]);
+        if z_hi < -0.05 * draft {
+            continue;
+        }
+        let nh = pj.normal[0].hypot(pj.normal[1]);
+        if nh < 0.2 {
+            continue;
+        }
+        let nx = pj.normal[0] / nh;
+        let ny = pj.normal[1] / nh;
+        for &step_f in &[0.5, 1.5] {
+            let s = (step_f * h_panel).min(0.45 * r_wp);
+            cands.push([pj.center[0] - s * nx, pj.center[1] - s * ny, 0.0]);
+        }
+    }
+
+    let mut accepted: Vec<ChiefRow> = Vec::new();
+    for pt in cands {
+        if accepted.len() >= max_lid {
+            break;
+        }
+        if accepted.iter().any(|cr| {
+            let d = sub3(pt, cr.pt);
+            dot3(d, d) < min_pt_sep2
+        }) {
+            continue;
+        }
+        let too_close = mesh.panels.iter().any(|pj| {
+            let dc = sub3(pt, pj.center);
+            let da = sub3(pt, pj.a);
+            let db = sub3(pt, pj.b);
+            let dd = sub3(pt, pj.c);
+            dot3(dc, dc) < min_panel_dist2
+                || dot3(da, da) < min_panel_dist2
+                || dot3(db, db) < min_panel_dist2
+                || dot3(dd, dd) < min_panel_dist2
+        });
+        if too_close {
+            continue;
+        }
+        let mut s_plus = vec![0.0; n];
+        let mut d_plus = vec![0.0; n];
+        let mut solid_ang = 0.0;
+        for (j, pj) in mesh.panels.iter().enumerate() {
+            let (sl, dl) = rankine_tri_analytic(pt, pj);
+            let mirror = mirror_panel(pj);
+            let (sl_m, dl_m) = rankine_tri_analytic(pt, &mirror);
+            s_plus[j] = sl + sl_m;
+            d_plus[j] = -(dl + dl_m);
+            solid_ang += dl + dl_m;
+        }
+        // Strictly inside closed surface S_w U S_w' iff total solid angle equals -4*pi.
+        if (solid_ang + 4.0 * PI).abs() < 0.15 {
+            accepted.push(ChiefRow { pt, s_plus, d_plus });
+        }
+    }
+    accepted
+}
+
 fn assemble_real_to_complex(rows: &[RowRankine], pick: fn(&RowRankine) -> &[f64]) -> Mat<Complex64> {
     let n = rows.len();
     Mat::from_fn(n, n, |i, j| Complex64::new(pick(&rows[i])[j], 0.0))
+}
+
+/// Integrate the smooth free-surface wave Green function `G_wave` and its normal derivative
+/// `nabla_xi G_wave . n_xi` over panel `pj`. Uses 7-point degree-5 Dunavant quadrature in the
+/// near field (`dist(x, center_j) < 3 * sqrt(area_j)`) and panel midpoint in the far field.
+#[inline]
+fn wave_panel_integral(x: [f64; 3], pj: &PanelTri, nu: f64) -> (Complex64, Complex64) {
+    let d = sub3(x, pj.center);
+    if dot3(d, d) < 9.0 * pj.area {
+        let mut gw_acc = Complex64::new(0.0, 0.0);
+        let mut gn_acc = Complex64::new(0.0, 0.0);
+        for &(lam, w) in &TRI_DUNAVANT_7 {
+            let xq = [
+                lam[0] * pj.a[0] + lam[1] * pj.b[0] + lam[2] * pj.c[0],
+                lam[0] * pj.a[1] + lam[1] * pj.b[1] + lam[2] * pj.c[1],
+                lam[0] * pj.a[2] + lam[1] * pj.b[2] + lam[2] * pj.c[2],
+            ];
+            let (gw, gn) = g_wave_and_grad_n(x, xq, pj.normal, nu);
+            gw_acc += gw * w;
+            gn_acc += gn * w;
+        }
+        (gw_acc * pj.area, gn_acc * pj.area)
+    } else {
+        let (gw, gn) = g_wave_and_grad_n(x, pj.center, pj.normal, nu);
+        (gw * pj.area, gn * pj.area)
+    }
 }
 
 fn assemble_wave_matrices(mesh: &WettedMesh, rows: &[RowRankine], nu: f64) -> (Mat<Complex64>, Mat<Complex64>) {
@@ -1077,9 +1302,9 @@ fn assemble_wave_matrices(mesh: &WettedMesh, rows: &[RowRankine], nu: f64) -> (M
             let mut sw_row = Vec::with_capacity(n);
             let mut dw_row = Vec::with_capacity(n);
             for (j, pj) in mesh.panels.iter().enumerate() {
-                let (gw, grad_n_gw) = g_wave_and_grad_n(x, pj.center, pj.normal, nu);
-                sw_row.push(Complex64::new(rows[i].s_plus[j], 0.0) + gw * pj.area);
-                dw_row.push(Complex64::new(rows[i].d_plus[j], 0.0) - grad_n_gw * pj.area);
+                let (gw_a, gn_a) = wave_panel_integral(x, pj, nu);
+                sw_row.push(Complex64::new(rows[i].s_plus[j], 0.0) + gw_a);
+                dw_row.push(Complex64::new(rows[i].d_plus[j], 0.0) - gn_a);
             }
             (sw_row, dw_row)
         })
@@ -1090,12 +1315,21 @@ fn assemble_wave_matrices(mesh: &WettedMesh, rows: &[RowRankine], nu: f64) -> (M
     (s_mat, d_mat)
 }
 
+/// Exact analytical Hess–Smith / Newman (1986, *J. Eng. Math.* 20(2):113–126) flat-triangle
+/// Rankine `1/r` source and normal-dipole (solid angle) integrals:
+/// `(int_{tri} 1/|p - xi| dS_xi, int_{tri} (p - xi) . n / |p - xi|^3 dS_xi)`.
+fn rankine_tri_analytic(p: [f64; 3], tri: &PanelTri) -> (f64, f64) {
+    tri_rankine_exact(p, tri.a, tri.b, tri.c, tri.normal)
+}
+
 /// Exact analytical single- and double-layer Rankine potential integrals over a planar triangle
 /// `(a, b, c)` with unit normal `n`:
 /// - `sl = int_{tri} 1 / |x - xi| dS_xi`
 /// - `dl = int_{tri} (x - xi) . n / |x - xi|^3 dS_xi = int_{tri} d(1/|x - xi|)/dn_xi dS_xi`
-/// Using Wilton (1984) / Newman (1986) contour reduction. Exact even when `p` lies in the panel plane.
+/// Using Hess–Smith / Wilton (1984) / Newman (1986) contour reduction. Exact even when `p` lies in the panel plane.
 fn tri_rankine_exact(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64; 3]) -> (f64, f64) {
+    let e_scale = norm3(sub3(b, a)).max(norm3(sub3(c, b))).max(norm3(sub3(a, c))).max(1e-12);
+    let tol = 1e-13 * e_scale;
     let d_plane = dot3(sub3(p, a), n);
     let abs_d = d_plane.abs();
     let sgn_d = if d_plane > 0.0 { 1.0 } else { -1.0 };
@@ -1108,7 +1342,7 @@ fn tri_rankine_exact(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64
         let v2 = sub3(verts[(k + 1) % 3], p);
         let edge = sub3(v2, v1);
         let elen = norm3(edge);
-        if elen <= 1e-15 {
+        if elen <= 1e-15 * e_scale {
             continue;
         }
         let inv_e = 1.0 / elen;
@@ -1122,7 +1356,7 @@ fn tri_rankine_exact(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64
         let r2 = (dot3(v2, v2) + 1e-30).sqrt();
         let r0_sq = p0 * p0 + d_plane * d_plane;
 
-        if p0.abs() > 1e-13 {
+        if p0.abs() > tol {
             let ln_term = if s1 >= 0.0 && s2 >= 0.0 {
                 ((r2 + s2) / (r1 + s1).max(1e-30)).max(1e-30).ln()
             } else if s1 <= 0.0 && s2 <= 0.0 {
@@ -1132,7 +1366,7 @@ fn tri_rankine_exact(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64
             };
             val_sl += p0 * ln_term;
         }
-        if abs_d > 1e-13 {
+        if abs_d > tol {
             let t2 = (p0 * s2).atan2(r0_sq + abs_d * r2);
             let t1 = (p0 * s1).atan2(r0_sq + abs_d * r1);
             let dt = t2 - t1;

@@ -170,6 +170,13 @@ pub struct Grid {
     pub cf: Vec<u32>,
     /// least-squares gradient: inverse of Σ w d dᵀ (xx, xy, xz, yy, yz, zz)
     pub lsq: Vec<[f64; 6]>,
+    /// least-squares gradient inverse including virtual slip-wall mirror ghosts (`Bc::Wall | Bc::Base`)
+    pub lsq_wall: Vec<[f64; 6]>,
+    /// precomputed virtual slip-wall mirror ghosts per cell (CSR): weighted ghost offset `n / (2 d_n)`
+    /// and outward unit normal `n`
+    pub lsq_wptr: Vec<u32>,
+    pub lsq_wwd: Vec<V3>,
+    pub lsq_wn: Vec<V3>,
     /// 1 / vol[c]
     pub inv_vol: Vec<f64>,
     /// precomputed interior face magnitudes, unit normals (owner -> neighbour), and cell-to-face offsets
@@ -393,6 +400,10 @@ impl Grid {
             cf_ptr: vec![],
             cf: vec![],
             lsq: vec![],
+            lsq_wall: vec![],
+            lsq_wptr: vec![],
+            lsq_wwd: vec![],
+            lsq_wn: vec![],
             inv_vol: vec![],
             f_area: vec![],
             f_n: vec![],
@@ -581,7 +592,10 @@ impl Grid {
         g.lsq_ptr.push(0);
         g.lsq_bptr = Vec::with_capacity(nc + 1);
         g.lsq_bptr.push(0);
+        g.lsq_wptr = Vec::with_capacity(nc + 1);
+        g.lsq_wptr.push(0);
         g.lsq = Vec::with_capacity(nc);
+        g.lsq_wall = Vec::with_capacity(nc);
         for c in 0..nc {
             let mut m = [0.0; 6];
             let mut n_int = 0usize;
@@ -609,29 +623,51 @@ impl Grid {
                 }
             }
             g.lsq_ptr.push(g.lsq_nb.len() as u32);
+            let mut mw = m;
             let mut n_tot = n_int;
             for &e in faces {
                 if e & BND == 0 {
                     continue;
                 }
-                if n_tot >= MAX_LSQ_NB {
-                    break;
-                }
                 let f = (e & IDX) as usize;
-                if g.b_kind[f] != Bc::Wedge {
+                if matches!(g.b_kind[f], Bc::Wall | Bc::Base) {
+                    let nn = g.b_n[f];
+                    let dn = dot(g.b_do[f], nn);
+                    if dn > 1e-30 {
+                        // Ghost centroid x_g = x_c + 2 (d_f . n) n => d_g = 2 d_n n, w_g = 1/|d_g|^2,
+                        // w_g d_g = n / (2 d_n), and w_g d_g d_g^T = n n^T (preserves SPD).
+                        mw[0] += nn[0] * nn[0];
+                        mw[1] += nn[0] * nn[1];
+                        mw[2] += nn[0] * nn[2];
+                        mw[3] += nn[1] * nn[1];
+                        mw[4] += nn[1] * nn[2];
+                        mw[5] += nn[2] * nn[2];
+                        g.lsq_wwd.push(scale(nn, 0.5 / dn));
+                        g.lsq_wn.push(nn);
+                    }
+                }
+                if n_tot < MAX_LSQ_NB && g.b_kind[f] != Bc::Wedge {
                     g.lsq_bdf.push(sub(g.b_c[f], g.cen[c]));
                     n_tot += 1;
                 }
             }
             g.lsq_bptr.push(g.lsq_bdf.len() as u32);
-            let inv = if wedge {
-                // in-plane gradient (x, y); no variation across the wedge
-                let det = m[0] * m[3] - m[1] * m[1];
-                if det.abs() < 1e-30 { [0.0; 6] } else { [m[3] / det, -m[1] / det, 0.0, m[0] / det, 0.0, 0.0] }
-            } else {
-                inv_sym3(m)
+            g.lsq_wptr.push(g.lsq_wwd.len() as u32);
+            let invert = |mat: [f64; 6]| -> [f64; 6] {
+                if wedge {
+                    // in-plane gradient (x, y); no variation across the wedge
+                    let det = mat[0] * mat[3] - mat[1] * mat[1];
+                    if det.abs() < 1e-30 {
+                        [0.0; 6]
+                    } else {
+                        [mat[3] / det, -mat[1] / det, 0.0, mat[0] / det, 0.0, 0.0]
+                    }
+                } else {
+                    inv_sym3(mat)
+                }
             };
-            g.lsq.push(inv);
+            g.lsq.push(invert(m));
+            g.lsq_wall.push(invert(mw));
         }
         // ring topology for azimuthally symmetric local time stepping
         let mut cell_ring = vec![0u32; nc];

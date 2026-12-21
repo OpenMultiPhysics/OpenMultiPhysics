@@ -345,6 +345,12 @@ pub struct SphSolver {
     // Warm-start and dirty flags
     dt_prev_dfsph: f64,
     dt_prev_div: f64,
+    // Body kinematic history for Adami (2012) rigid-body acceleration extrapolation
+    body_prev_vel: Vec<[f64; 3]>,
+    body_prev_omega: Vec<[f64; 3]>,
+    body_acc_lin: Vec<[f64; 3]>,
+    body_alpha_ang: Vec<[f64; 3]>,
+    body_kin_dt_prev: f64,
     neighbors_dirty: bool,
     density_dirty: bool,
     fluid_grid_dirty: bool,
@@ -491,6 +497,34 @@ fn accumulate_ft(ft: &mut [([f64; 3], [f64; 3])], b_idx: usize, f_b: [f64; 3], x
     ft[b_idx].1[2] += t_b[2];
 }
 
+/// Total acceleration `[m/s^2]` of boundary particle `bp` attached to rigid body `b_idx`:
+/// `a_b = a_lin + alpha x r_b + omega x (omega x r_b)` (zero for static walls / `u32::MAX`).
+#[inline]
+fn body_point_accel(
+    b_idx: usize,
+    bp: [f64; 3],
+    bodies: &[SphBody],
+    body_acc_lin: &[[f64; 3]],
+    body_alpha_ang: &[[f64; 3]],
+    dim3: bool,
+) -> [f64; 3] {
+    if b_idx >= bodies.len() || bodies[b_idx].is_static {
+        return [0.0; 3];
+    }
+    let b = &bodies[b_idx];
+    let rb = [bp[0] - b.pos[0], bp[1] - b.pos[1], if dim3 { bp[2] - b.pos[2] } else { 0.0 }];
+    let omega = if dim3 { b.omega } else { [0.0, 0.0, b.omega[2]] };
+    let a_lin = body_acc_lin.get(b_idx).copied().unwrap_or([0.0; 3]);
+    let alpha = body_alpha_ang.get(b_idx).copied().unwrap_or([0.0; 3]);
+    let a_tan = cross3(alpha, rb);
+    let a_cen = cross3(omega, cross3(omega, rb));
+    [
+        a_lin[0] + a_tan[0] + a_cen[0],
+        a_lin[1] + a_tan[1] + a_cen[1],
+        if dim3 { a_lin[2] + a_tan[2] + a_cen[2] } else { 0.0 },
+    ]
+}
+
 impl SphSolver {
     pub fn new(mut p: SphParams, kind: KernelKind) -> Self {
         p.dx = p.dx.max(1e-6);
@@ -623,6 +657,11 @@ impl SphSolver {
             sum_g_wall_buf: Vec::new(),
             dt_prev_dfsph: 0.0,
             dt_prev_div: 0.0,
+            body_prev_vel: Vec::new(),
+            body_prev_omega: Vec::new(),
+            body_acc_lin: Vec::new(),
+            body_alpha_ang: Vec::new(),
+            body_kin_dt_prev: 0.0,
             neighbors_dirty: true,
             density_dirty: true,
             fluid_grid_dirty: true,
@@ -736,6 +775,13 @@ impl SphSolver {
         self.b_vel_extrap.resize(nb, [0.0; 3]);
         self.b_dk_over_rho0.resize(nb, 0.0);
         self.b_k_prev.resize(nb, 0.0);
+        self.body_prev_vel = self.bodies.iter().map(|b| b.vel).collect();
+        self.body_prev_omega = self.bodies.iter().map(|b| b.omega).collect();
+        self.body_acc_lin.clear();
+        self.body_acc_lin.resize(self.bodies.len(), [0.0; 3]);
+        self.body_alpha_ang.clear();
+        self.body_alpha_ang.resize(self.bodies.len(), [0.0; 3]);
+        self.body_kin_dt_prev = 0.0;
         if self.n_static_b > 0 {
             self.static_b_grid.build(&self.b_pos[..self.n_static_b], self.kern.r_sup, self.p.dim3);
         }
@@ -1570,28 +1616,62 @@ impl SphSolver {
     }
 
     /// Compute inward volume-weighted color gradient `grad_c_i` [1/m] using constant particle
-    /// volumes `m_j / rho0` and `psi_b / rho0` so normals never invert near free surfaces.
+    /// volumes `m_j / rho0` and `psi_b / rho0` so normals never invert near free surfaces. Near
+    /// walls, the Akinci boundary term is capped so `rho_f + s_cap * rho_b <= rho_ref`, preventing
+    /// inflated `psi_b` on thin or curved shells from injecting spurious bulk CSS normals while
+    /// keeping free-surface normals untouched.
     fn compute_grad_c_only(&mut self) {
         let nf = self.pos.len();
         self.normal_in.resize(nf, [0.0; 3]);
         let inv_rho0 = 1.0 / self.p.rho0;
+        let rho_ref = self.rho_ref;
+        let w0 = self.kern.w(0.0);
+        let p_mass = &self.p_mass;
+        let b_psi = &self.b_psi;
         let fnbr_off = &self.fnbr_off;
+        let fnbr_j = &self.fnbr_j;
+        let fnbr_w = &self.fnbr_w;
         let fnbr_mgw_x = &self.fnbr_mgw_x;
         let fnbr_mgw_y = &self.fnbr_mgw_y;
         let fnbr_mgw_z = &self.fnbr_mgw_z;
+        let bnbr_off = &self.bnbr_off;
+        let bnbr_jb = &self.bnbr_jb;
+        let bnbr_w = &self.bnbr_w;
         let sb_vec = &self.sb_vec;
 
         let work = |(i, n_i): (usize, &mut [f64; 3])| {
-            let sb = sb_vec[i];
-            let mut gx = sb[0];
-            let mut gy = sb[1];
-            let mut gz = sb[2];
             let fs = fnbr_off[i] as usize;
             let fe = fnbr_off[i + 1] as usize;
-            for slot in fs..fe {
-                gx += fnbr_mgw_x[slot] as f64;
-                gy += fnbr_mgw_y[slot] as f64;
-                gz += fnbr_mgw_z[slot] as f64;
+            let bs = bnbr_off[i] as usize;
+            let be = bnbr_off[i + 1] as usize;
+            let mut gx = 0.0;
+            let mut gy = 0.0;
+            let mut gz = 0.0;
+            if bs < be {
+                let mut rho_f = p_mass[i] * w0;
+                for slot in fs..fe {
+                    let j = fnbr_j[slot] as usize;
+                    rho_f += p_mass[j] * (fnbr_w[slot] as f64);
+                    gx += fnbr_mgw_x[slot] as f64;
+                    gy += fnbr_mgw_y[slot] as f64;
+                    gz += fnbr_mgw_z[slot] as f64;
+                }
+                let mut rho_b = 0.0;
+                for slot in bs..be {
+                    let jb = bnbr_jb[slot] as usize;
+                    rho_b += b_psi[jb] * (bnbr_w[slot] as f64);
+                }
+                let s_cap = if rho_b > 1e-12 { ((rho_ref - rho_f).max(0.0) / rho_b).clamp(0.0, 1.0) } else { 0.0 };
+                let sb = sb_vec[i];
+                gx += s_cap * sb[0];
+                gy += s_cap * sb[1];
+                gz += s_cap * sb[2];
+            } else {
+                for slot in fs..fe {
+                    gx += fnbr_mgw_x[slot] as f64;
+                    gy += fnbr_mgw_y[slot] as f64;
+                    gz += fnbr_mgw_z[slot] as f64;
+                }
             }
             *n_i = [gx * inv_rho0, gy * inv_rho0, gz * inv_rho0];
         };
@@ -2213,9 +2293,11 @@ impl SphSolver {
         }
     }
 
-    /// Total-pressure Adami mirroring for DFSPH constant-density solve including hydrostatic
-    /// gravity offset `g . (x_b - x_i)` (applied only on compressed/pressurized fluid particles
-    /// so free-falling surfaces do not experience spurious pre-contact repulsion).
+    /// Total-pressure Adami (2012, *J. Comput. Phys.* 231:7057) mirroring for DFSPH constant-density
+    /// solve including Boussinesq effective gravity `g_eff,i = g (1 - beta (T_i - T0))` and rigid-body
+    /// boundary acceleration `a_b = a_lin + alpha x r_b + omega x (omega x r_b)` (applied only on
+    /// compressed/pressurized fluid particles so free-falling surfaces do not experience pre-contact
+    /// repulsion).
     fn adami_mirror_dfsph_hyd(&mut self, k_field: &[f64], rho_star: &[f64]) {
         let nb = self.b_pos.len();
         if nb == 0 {
@@ -2230,10 +2312,19 @@ impl SphSolver {
         let chunk_len = Self::compute_chunk_len(n_wet, self.step_threads);
         self.wet_bk_scratch.resize(n_wet, 0.0);
         let hyd_scale = (self.rho_ref / self.p.rho0) / self.grad_lat;
-        let g = [self.p.gravity[0] * hyd_scale, self.p.gravity[1] * hyd_scale, self.p.gravity[2] * hyd_scale];
+        let g = self.p.gravity;
+        let thermal_buoy = self.p.thermal && self.p.buoyancy && self.p.beta_th != 0.0;
+        let beta_th = self.p.beta_th;
+        let t0 = self.p.t0;
+        let dim3 = self.p.dim3;
         let rho_tgt = self.rho_ref;
         let pos = &self.pos;
+        let temp = &self.temp;
         let b_pos = &self.b_pos;
+        let b_body = &self.b_body;
+        let bodies = &self.bodies;
+        let body_acc_lin = &self.body_acc_lin;
+        let body_alpha_ang = &self.body_alpha_ang;
         let wet_b_list = &self.wet_b_list;
         let adami_off = &self.adami_off;
         let adami_i = &self.adami_i;
@@ -2242,6 +2333,7 @@ impl SphSolver {
         let work = |(k, out): (usize, &mut f64)| {
             let jb = wet_b_list[k] as usize;
             let bp = b_pos[jb];
+            let a_b = body_point_accel(b_body[jb] as usize, bp, bodies, body_acc_lin, body_alpha_ang, dim3);
             let s = adami_off[k] as usize;
             let e = adami_off[k + 1] as usize;
             let mut acc = 0.0f64;
@@ -2250,7 +2342,11 @@ impl SphSolver {
                 let ki = k_field[i];
                 let hyd = if ki > 0.0 || rho_star[i] > rho_tgt {
                     let fp = pos[i];
-                    g[0] * (bp[0] - fp[0]) + g[1] * (bp[1] - fp[1]) + g[2] * (bp[2] - fp[2])
+                    let fac = if thermal_buoy { 1.0 - beta_th * (temp[i] - t0) } else { 1.0 };
+                    hyd_scale
+                        * ((fac * g[0] - a_b[0]) * (bp[0] - fp[0])
+                            + (fac * g[1] - a_b[1]) * (bp[1] - fp[1])
+                            + (fac * g[2] - a_b[2]) * (bp[2] - fp[2]))
                 } else {
                     0.0
                 };
@@ -3184,8 +3280,71 @@ impl SphSolver {
         self.step_chunk_len = DET_REDUCE_BLOCK;
     }
 
+    /// Estimate smoothed, clamped rigid-body linear and angular accelerations from outer-step
+    /// velocity deltas so impulse impacts do not destabilize Adami hydrostatic extrapolation.
+    fn update_body_accelerations(&mut self, dt_outer: f64) {
+        let nbodies = self.bodies.len();
+        if self.body_prev_vel.len() != nbodies || self.body_kin_dt_prev <= 0.0 {
+            self.body_prev_vel = self.bodies.iter().map(|b| b.vel).collect();
+            self.body_prev_omega = self.bodies.iter().map(|b| b.omega).collect();
+            self.body_acc_lin.clear();
+            self.body_acc_lin.resize(nbodies, [0.0; 3]);
+            self.body_alpha_ang.clear();
+            self.body_alpha_ang.resize(nbodies, [0.0; 3]);
+            self.body_kin_dt_prev = dt_outer;
+            return;
+        }
+        let dt_fd = self.body_kin_dt_prev.max(1e-12);
+        let g_mag = dot3(self.p.gravity, self.p.gravity).sqrt();
+        let mut a_max = (20.0 * g_mag).max(200.0);
+        if self.p.solver == SolverMode::DeltaWcsph {
+            let a_wcsph = 0.05 * self.c0_eff * self.c0_eff / self.p.dx.max(1e-6);
+            if a_wcsph.is_finite() && a_wcsph > g_mag {
+                a_max = a_max.min(a_wcsph);
+            }
+        }
+        let alpha_max = a_max / self.p.dx.max(1e-3);
+        let clamp_vec = |v: [f64; 3], lim: f64| -> [f64; 3] {
+            let m = dot3(v, v).sqrt();
+            if m > lim && m > 0.0 {
+                let s = lim / m;
+                [v[0] * s, v[1] * s, v[2] * s]
+            } else {
+                v
+            }
+        };
+        let dim3 = self.p.dim3;
+        for (k, b) in self.bodies.iter().enumerate() {
+            if b.is_static {
+                self.body_acc_lin[k] = [0.0; 3];
+                self.body_alpha_ang[k] = [0.0; 3];
+            } else {
+                let a_raw = [
+                    (b.vel[0] - self.body_prev_vel[k][0]) / dt_fd,
+                    (b.vel[1] - self.body_prev_vel[k][1]) / dt_fd,
+                    if dim3 { (b.vel[2] - self.body_prev_vel[k][2]) / dt_fd } else { 0.0 },
+                ];
+                let al_raw = [
+                    if dim3 { (b.omega[0] - self.body_prev_omega[k][0]) / dt_fd } else { 0.0 },
+                    if dim3 { (b.omega[1] - self.body_prev_omega[k][1]) / dt_fd } else { 0.0 },
+                    (b.omega[2] - self.body_prev_omega[k][2]) / dt_fd,
+                ];
+                let a_cl = clamp_vec(a_raw, a_max);
+                let al_cl = clamp_vec(al_raw, alpha_max);
+                for c in 0..3 {
+                    self.body_acc_lin[k][c] = 0.5 * self.body_acc_lin[k][c] + 0.5 * a_cl[c];
+                    self.body_alpha_ang[k][c] = 0.5 * self.body_alpha_ang[k][c] + 0.5 * al_cl[c];
+                }
+            }
+            self.body_prev_vel[k] = b.vel;
+            self.body_prev_omega[k] = b.omega;
+        }
+        self.body_kin_dt_prev = dt_outer;
+    }
+
     fn step_outer_inner(&mut self, dt_outer: f64) {
         let nbodies = self.bodies.len();
+        self.update_body_accelerations(dt_outer);
         self.sum_ft_buf.resize(nbodies, ([0.0; 3], [0.0; 3]));
         self.sum_ft_buf.fill(([0.0; 3], [0.0; 3]));
         self.sum_heat_buf.resize(nbodies, 0.0);
@@ -3971,10 +4130,19 @@ impl SphSolver {
         }
         self.wet_bk_scratch.resize(n_wet, 0.0);
         let g = self.p.gravity;
+        let thermal_buoy = self.p.thermal && self.p.buoyancy && self.p.beta_th != 0.0;
+        let beta_th = self.p.beta_th;
+        let t0 = self.p.t0;
+        let dim3 = self.p.dim3;
         let pos = &self.pos;
         let rho = &self.rho;
         let pressure = &self.pressure;
+        let temp = &self.temp;
         let b_pos = &self.b_pos;
+        let b_body = &self.b_body;
+        let bodies = &self.bodies;
+        let body_acc_lin = &self.body_acc_lin;
+        let body_alpha_ang = &self.body_alpha_ang;
         let wet_b_list = &self.wet_b_list;
         let adami_off = &self.adami_off;
         let adami_i = &self.adami_i;
@@ -3983,13 +4151,18 @@ impl SphSolver {
         let work = |(k, out): (usize, &mut f64)| {
             let jb = wet_b_list[k] as usize;
             let bp = b_pos[jb];
+            let a_b = body_point_accel(b_body[jb] as usize, bp, bodies, body_acc_lin, body_alpha_ang, dim3);
             let s = adami_off[k] as usize;
             let e = adami_off[k + 1] as usize;
             let mut acc = 0.0f64;
             for slot in s..e {
                 let i = adami_i[slot] as usize;
                 let fp = pos[i];
-                let hyd = rho[i] * (g[0] * (bp[0] - fp[0]) + g[1] * (bp[1] - fp[1]) + g[2] * (bp[2] - fp[2]));
+                let fac = if thermal_buoy { 1.0 - beta_th * (temp[i] - t0) } else { 1.0 };
+                let hyd = rho[i]
+                    * ((fac * g[0] - a_b[0]) * (bp[0] - fp[0])
+                        + (fac * g[1] - a_b[1]) * (bp[1] - fp[1])
+                        + (fac * g[2] - a_b[2]) * (bp[2] - fp[2]));
                 acc += (adami_wnorm[slot] as f64) * (pressure[i] + hyd);
             }
             *out = acc.max(0.0);

@@ -70,6 +70,33 @@ pub fn log_weight(yp: f64) -> f64 {
     1.0 - (-(yp.max(0.0) / 11.53).powi(4)).exp()
 }
 
+/// Kader (1981, *Int. J. Heat Mass Transfer* 24(9):1541–1544) universal thermal law of the wall
+/// spanning the conductive sublayer, buffer layer, and logarithmic region across Prandtl numbers:
+/// `T⁺ = Pr y⁺ e^(−Γ) + [2.12 ln(1 + y⁺) + β(Pr)] e^(−1/Γ)` with
+/// `Γ = 0.01 (Pr y⁺)⁴ / (1 + 5 Pr³ y⁺)` and `β(Pr) = (3.85 Pr^(1/3) − 1.3)² + 2.12 ln(Pr)`.
+#[inline]
+pub fn t_plus_kader(yp: f64, pr: f64) -> f64 {
+    let yp = yp.max(0.0);
+    let pr = pr.max(1e-12);
+    let py = pr * yp;
+    let gamma = 0.01 * py.powi(4) / (1.0 + 5.0 * pr * pr * pr * yp);
+    let beta = (3.85 * pr.powf(1.0 / 3.0) - 1.3).powi(2) + 2.12 * pr.ln();
+    py * (-gamma).exp() + (2.12 * (1.0 + yp).ln() + beta) * (-1.0 / gamma.max(1e-30)).exp()
+}
+
+/// Effective wall-face thermal diffusivity `α_eff = ν max(y⁺ / T⁺(y⁺, Pr), 1 / Pr)` [m²/s] from
+/// Kader's (1981) universal temperature profile, giving `q_w = ρ c_p α_eff (T_w − T_P) / y` and
+/// reducing smoothly to the molecular diffusivity `ν / Pr` as `y⁺ → 0`.
+#[inline]
+pub fn wall_alpha_eff(yp: f64, nu: f64, pr: f64) -> f64 {
+    let pr = pr.max(1e-12);
+    if yp <= 1e-12 {
+        return nu / pr;
+    }
+    let tp = t_plus_kader(yp, pr);
+    if tp <= 1e-30 { nu / pr } else { nu * (yp / tp).max(1.0 / pr) }
+}
+
 #[inline]
 pub fn blend(f1: f64, a: f64, b: f64) -> f64 {
     f1 * a + (1.0 - f1) * b

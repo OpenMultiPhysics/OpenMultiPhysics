@@ -1126,7 +1126,11 @@ impl FlowSolver {
         let ni = self.mesh.n_internal;
         let i = f - ni;
         let p = self.mesh.owner[f];
-        let gam = self.set.nu() / self.set.pr() + self.f.nut_wall[i] / self.set.prt;
+        let gam = if self.aux.wall_faces_of[p].contains(&f) {
+            wall_thermal_diff(&self.mesh, &self.set, &self.f, f)
+        } else {
+            self.set.nu() / self.set.pr() + self.f.nut_wall[i] / self.set.prt
+        };
         let rc = self.set.rho * self.set.cp;
         match self.aux.tbc[i] {
             Bc::Value(tw) => rc * gam * self.mesh.dcoef[f] * (tw - self.f.t[p]) / self.mesh.mag_sf[f],
@@ -1299,14 +1303,43 @@ fn wall_normals(mesh: &Mesh, bc: &[PatchBc], face_patch: &[usize], y: &[f64]) ->
         .collect()
 }
 
+/// Effective thermal diffusivity on a wall boundary face [m²/s]: Kader (1981) universal all-y⁺
+/// profile for `WallTreatment::Automatic` turbulence, exact laminar `ν / Pr` for `LowRe` / laminar.
+#[inline]
+fn wall_thermal_diff(mesh: &Mesh, set: &Settings, f: &Fields, fi: usize) -> f64 {
+    let nu = set.nu();
+    let pr = set.pr();
+    if set.turbulent() && set.wall == WallTreatment::Automatic {
+        let p = mesh.owner[fi];
+        let y = mesh.wall_normal_distance(fi);
+        let yp = sst::cmu25() * f.k[p].max(0.0).sqrt() * y / nu;
+        sst::wall_alpha_eff(yp, nu, pr)
+    } else {
+        nu / pr + f.nut_wall[fi - mesh.n_internal] / set.prt
+    }
+}
+
+/// Outward normal gradient `∂p̂/∂n = f_net · n` [m/s²] consistent with body force and Boussinesq
+/// buoyancy in the momentum equation (matching `Bc::Gradient`: `p̂_b = p̂_P + g d_n`).
+#[inline]
+fn p_wall_grad(set: &Settings, f: &Fields, p: usize, n: V3) -> f64 {
+    let f_net = if set.energy
+        && let Some(bq) = set.boussinesq
+    {
+        let fb = -bq.beta * (f.t[p] - bq.t_ref);
+        [0, 1, 2].map(|c| set.body_force[c] + fb * bq.g[c])
+    } else {
+        set.body_force
+    };
+    dot(f_net, n)
+}
+
 fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut Aux) {
     let ni = mesh.n_internal;
     // symmetry planes on skewed boundary cells: the velocity is first extrapolated tangentially to the
     // face (u_P + ∇u_P · r_t), then its normal component removed (gradient of the previous iterate)
     let gsym: Option<Vec<Vec<V3>>> = (mesh.skewed_boundary && bc.iter().any(|b| matches!(b, PatchBc::Symmetry)))
         .then(|| (0..mesh.dim).map(|c| ops::grad_and_bvals(mesh, &f.u[c], &aux.ubc[c], set.grad).1).collect());
-    let nu = set.nu();
-    let pr = set.pr();
     for (pi, patch) in mesh.patches.iter().enumerate() {
         for fi in patch.faces() {
             let i = fi - ni;
@@ -1317,7 +1350,7 @@ fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut
                     for c in 0..3 {
                         aux.ubc[c][i] = Bc::Value(u[j][c]);
                     }
-                    aux.pbc[i] = Bc::Gradient(0.0);
+                    aux.pbc[i] = Bc::Gradient(p_wall_grad(set, f, p, mesh.normal(fi)));
                     aux.kbc[i] = Bc::Value(*k);
                     aux.wbc[i] = Bc::Value(*omega);
                     aux.tbc[i] = Bc::Value(*t);
@@ -1343,7 +1376,7 @@ fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut
                     for c in 0..3 {
                         aux.ubc[c][i] = Bc::Value(u[c]);
                     }
-                    aux.pbc[i] = Bc::Gradient(0.0);
+                    aux.pbc[i] = Bc::Gradient(p_wall_grad(set, f, p, mesh.normal(fi)));
                     aux.kbc[i] = if set.wall == WallTreatment::LowRe { Bc::Value(0.0) } else { Bc::Gradient(0.0) };
                     aux.wbc[i] = Bc::Gradient(0.0);
                     aux.gbc[i] = Bc::Gradient(0.0);
@@ -1354,7 +1387,7 @@ fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut
                     aux.tbc[i] = match thermal {
                         Thermal::Temperature(tw) => Bc::Value(*tw),
                         Thermal::HeatFlux(q) => {
-                            let gam = nu / pr + f.nut_wall[i] / set.prt;
+                            let gam = wall_thermal_diff(mesh, set, f, fi);
                             Bc::Gradient(q / (set.rho * set.cp * gam))
                         }
                         Thermal::Adiabatic => Bc::Gradient(0.0),
@@ -1374,7 +1407,7 @@ fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut
                     for c in 0..3 {
                         aux.ubc[c][i] = Bc::Value(ub[c]);
                     }
-                    aux.pbc[i] = Bc::Gradient(0.0);
+                    aux.pbc[i] = Bc::Gradient(p_wall_grad(set, f, p, n));
                     aux.kbc[i] = Bc::Gradient(0.0);
                     aux.wbc[i] = Bc::Gradient(0.0);
                     aux.tbc[i] = Bc::Gradient(0.0);
@@ -1899,7 +1932,7 @@ fn pressure_correction(
     ps.p_prev.copy_from_slice(&f.p);
     let mut first_res = 0.0;
     let mut stats = SolveStats::default();
-    let n_loops = set.n_nonorth + 1;
+    let n_loops = if set.n_nonorth == 0 && mesh.skewed { 2 } else { set.n_nonorth + 1 };
     let ref_diag = ps.ref_diag;
     for lp in 0..n_loops {
         let (_, gp) = ops::grad_and_bvals(mesh, &f.p, &aux.pbc, set.grad);
@@ -2253,7 +2286,7 @@ fn solve_energy(
             let fi = ni + i;
             let p = mesh.owner[fi];
             gam[fi] = if aux.wall_faces_of[p].contains(&fi) {
-                a_mol + f.nut_wall[i] / set.prt
+                wall_thermal_diff(mesh, set, f, fi)
             } else {
                 a_mol + f.nut[p] / set.prt
             };

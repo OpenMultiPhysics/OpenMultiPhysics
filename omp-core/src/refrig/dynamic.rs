@@ -287,6 +287,10 @@ pub struct Dynamic {
     pub ext: Option<f64>,
     /// internal time steps taken
     pub substeps: usize,
+    /// When `false`, skips the 9 `f.h_ps(p, s)` compressor p-h curve root-finds on publish.
+    record_curves: bool,
+    /// Cached `(p_s, h_s, p_dis, eta_is)` for skipping redundant p-h curve root-finds when unchanged.
+    last_path_state: Option<[f64; 4]>,
 }
 
 /// Banded matrix with room for the fill-in of row pivoting.
@@ -295,11 +299,15 @@ struct Band {
     /// half bandwidth
     kb: usize,
     a: Vec<f64>,
+    piv: Vec<usize>,
+    /// Elimination multipliers stored in elimination order (`k * kb + (r - k - 1)`) so forward
+    /// substitution replays partial pivoting identically without swapping `L` entries out of band.
+    l_mults: Vec<f64>,
 }
 
 impl Band {
     fn new(n: usize, kb: usize) -> Band {
-        Band { n, kb, a: vec![0.0; n * (3 * kb + 1)] }
+        Band { n, kb, a: vec![0.0; n * (3 * kb + 1)], piv: vec![0; n], l_mults: vec![0.0; n * kb] }
     }
 
     #[inline]
@@ -313,16 +321,24 @@ impl Band {
         &mut self.a[i * w + j + self.kb - i]
     }
 
-    /// Gaussian elimination with partial pivoting in place on `b`; `false` when singular.
-    fn solve_in_place(&mut self, b: &mut [f64]) -> bool {
+    #[inline]
+    fn get(&self, i: usize, j: usize) -> f64 {
+        let w = 3 * self.kb + 1;
+        self.a[i * w + j + self.kb - i]
+    }
+
+    /// In-place banded LU factorization with partial pivoting; `false` when singular.
+    /// Stores row pivot indices in `self.piv` and elimination multipliers in `self.l_mults` so
+    /// chord-Newton steps can reuse the factor via [`Band::solve_factored`].
+    fn factor(&mut self) -> bool {
         let (n, kb) = (self.n, self.kb);
         for k in 0..n {
             let last_row = (k + kb).min(n - 1);
             let last_col = (k + 2 * kb).min(n - 1);
             let mut piv = k;
-            let mut best = self.at(k, k).abs();
+            let mut best = self.get(k, k).abs();
             for r in k + 1..=last_row {
-                let v = self.at(r, k).abs();
+                let v = self.get(r, k).abs();
                 if v > best {
                     (piv, best) = (r, v);
                 }
@@ -330,34 +346,60 @@ impl Band {
             if best.is_nan() || best < 1e-300 {
                 return false;
             }
+            self.piv[k] = piv;
             if piv != k {
                 for j in k..=last_col {
-                    let (x, y) = (*self.at(piv, j), *self.at(k, j));
+                    let (x, y) = (self.get(piv, j), self.get(k, j));
                     *self.at(piv, j) = y;
                     *self.at(k, j) = x;
                 }
-                b.swap(piv, k);
             }
-            let d = *self.at(k, k);
+            let d = self.get(k, k);
+            let row_base = k * kb;
             for r in k + 1..=last_row {
-                let f = *self.at(r, k) / d;
+                let f = self.get(r, k) / d;
+                self.l_mults[row_base + (r - k - 1)] = f;
                 if f == 0.0 {
                     continue;
                 }
                 for j in k..=last_col {
-                    let v = *self.at(k, j);
+                    let v = self.get(k, j);
                     *self.at(r, j) -= f * v;
                 }
-                b[r] -= f * b[k];
+            }
+        }
+        true
+    }
+
+    /// Forward/back substitution using the LU factor stored by [`Band::factor`].
+    fn solve_factored(&self, b: &mut [f64]) -> bool {
+        let (n, kb) = (self.n, self.kb);
+        for k in 0..n {
+            let piv = self.piv[k];
+            if piv != k {
+                b.swap(piv, k);
+            }
+            let bk = b[k];
+            let last_row = (k + kb).min(n - 1);
+            let row_base = k * kb;
+            for r in k + 1..=last_row {
+                let f = self.l_mults[row_base + (r - k - 1)];
+                if f != 0.0 {
+                    b[r] -= f * bk;
+                }
             }
         }
         for i in (0..n).rev() {
             let mut s = b[i];
             let end = (i + 2 * kb).min(n - 1);
             for j in (i + 1)..=end {
-                s -= *self.at(i, j) * b[j];
+                s -= self.get(i, j) * b[j];
             }
-            b[i] = s / *self.at(i, i);
+            let v = s / self.get(i, i);
+            if !v.is_finite() {
+                return false;
+            }
+            b[i] = v;
         }
         true
     }
@@ -709,6 +751,8 @@ impl Dynamic {
             eev_pos,
             ext: None,
             substeps: 0,
+            record_curves: true,
+            last_path_state: None,
         };
         if lp.valve.eev.is_some() {
             d.opening = d.eev_pos;
@@ -717,6 +761,11 @@ impl Dynamic {
     }
 
     /// Number of control volumes.
+    /// Enables or disables computing the 9-point isentropic compressor p–h curve on publish.
+    pub fn set_record_curves(&mut self, on: bool) {
+        self.record_curves = on;
+    }
+
     pub fn volumes(&self) -> usize {
         self.model.nodes.len()
     }
@@ -775,49 +824,65 @@ impl Dynamic {
         let pos = |i: usize| if i <= (n - 1) / 2 { 2 * i } else { 2 * (n - 1 - i) + 1 };
         let merit = |r: &[[f64; NU]]| r.iter().flatten().map(|v| v * v).sum::<f64>();
 
+        let mut has_jac = false;
+        let mut prev_nr = f64::INFINITY;
+        let mut jac_reuse = 0usize;
+
         for it in 0..18 {
             if nr < 1e-7 {
                 std::mem::swap(&mut self.y, &mut sc.y);
                 std::mem::swap(&mut self.cached_props, &mut sc.pr);
                 return Some(it);
             }
-            sc.jac.zero();
-            for j in 0..n {
-                let (jm, jp) = ((j + n - 1) % n, (j + 1) % n);
-                let mut rows = [0usize; 4];
-                let mut n_rows = 0usize;
-                for cand in [jm, j, jp].into_iter().chain(model.nodes[j].pair) {
-                    if !rows[..n_rows].contains(&cand) {
-                        rows[n_rows] = cand;
-                        n_rows += 1;
-                    }
-                }
-                for c in 0..NU {
-                    // the perturbation in pressure stays far below the pressure differences of the links
-                    let d = FD[c];
-                    let mut yj = sc.y[j];
-                    yj[c] += d;
-                    let (keep, km, kj) = (sc.pr[j], sc.fl[jm], sc.fl[j]);
-                    sc.pr[j] = model.props(lp, j, &yj);
-                    sc.fl[jm] = model.link(lp, jm, &sc.pr, inp);
-                    sc.fl[j] = model.link(lp, j, &sc.pr, inp);
-                    for &i in &rows[..n_rows] {
-                        let rn = model.residual(lp, i, &sc.pr, &sc.fl, &sc.old, h);
-                        for q in 0..NU {
-                            *sc.jac.at(NU * pos(i) + q, NU * pos(j) + c) = (rn[q] - sc.r[i][q]) / d;
+            // Chord-Newton: reuse the factored banded Jacobian when residual dropped >= 4x.
+            let reuse_jac = has_jac && jac_reuse < 4 && nr <= 0.25 * prev_nr;
+            if reuse_jac {
+                jac_reuse += 1;
+            } else {
+                jac_reuse = 0;
+                sc.jac.zero();
+                for j in 0..n {
+                    let (jm, jp) = ((j + n - 1) % n, (j + 1) % n);
+                    let mut rows = [0usize; 4];
+                    let mut n_rows = 0usize;
+                    for cand in [jm, j, jp].into_iter().chain(model.nodes[j].pair) {
+                        if !rows[..n_rows].contains(&cand) {
+                            rows[n_rows] = cand;
+                            n_rows += 1;
                         }
                     }
-                    (sc.pr[j], sc.fl[jm], sc.fl[j]) = (keep, km, kj);
+                    for c in 0..NU {
+                        // the perturbation in pressure stays far below the pressure differences of the links
+                        let d = FD[c];
+                        let mut yj = sc.y[j];
+                        yj[c] += d;
+                        let (keep, km, kj) = (sc.pr[j], sc.fl[jm], sc.fl[j]);
+                        sc.pr[j] = model.props(lp, j, &yj);
+                        sc.fl[jm] = model.link(lp, jm, &sc.pr, inp);
+                        sc.fl[j] = model.link(lp, j, &sc.pr, inp);
+                        for &i in &rows[..n_rows] {
+                            let rn = model.residual(lp, i, &sc.pr, &sc.fl, &sc.old, h);
+                            for q in 0..NU {
+                                *sc.jac.at(NU * pos(i) + q, NU * pos(j) + c) = (rn[q] - sc.r[i][q]) / d;
+                            }
+                        }
+                        (sc.pr[j], sc.fl[jm], sc.fl[j]) = (keep, km, kj);
+                    }
                 }
+                if !sc.jac.factor() {
+                    return None;
+                }
+                has_jac = true;
             }
             for i in 0..n {
                 for q in 0..NU {
                     sc.rhs[NU * pos(i) + q] = -sc.r[i][q];
                 }
             }
-            if !sc.jac.solve_in_place(&mut sc.rhs) || sc.rhs.iter().any(|v| !v.is_finite()) {
+            if !sc.jac.solve_factored(&mut sc.rhs) || sc.rhs.iter().any(|v| !v.is_finite()) {
                 return None;
             }
+            prev_nr = nr;
             // step limits per unknown: 15 % in pressure, 40 kJ/kg in enthalpy, 20 K
             for i in 0..n {
                 let k = NU * pos(i);
@@ -1060,17 +1125,33 @@ impl Dynamic {
         lp.comp.torque = if running { now.power / (lp.comp.n * std::f64::consts::TAU / 60.0) } else { 0.0 };
         lp.comp.suc = running.then(|| f.state(now.p_s, now.h_s));
         lp.comp.dis = running.then(|| f.state(p_dis, now.h_d));
-        lp.comp_path = if running {
-            let s = f.state(now.p_s, now.h_s).s;
-            (0..=8)
-                .map(|i| {
-                    let p = (now.p_s.ln() + (p_dis.ln() - now.p_s.ln()) * i as f64 / 8.0).exp();
-                    (p, now.h_s + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / now.eta_is.max(0.05))
-                })
-                .collect()
+        if !running {
+            lp.comp_path.clear();
+            self.last_path_state = None;
+        } else if self.record_curves {
+            let key = [now.p_s, now.h_s, p_dis, now.eta_is];
+            let unchanged = self.last_path_state.is_some_and(|prev| {
+                !lp.comp_path.is_empty()
+                    && (0..4).all(|k| (key[k] - prev[k]).abs() <= 1e-4 * prev[k].abs().max(1.0))
+            });
+            if !unchanged {
+                let s = f.state(now.p_s, now.h_s).s;
+                lp.comp_path = (0..=8)
+                    .map(|i| {
+                        let p = (now.p_s.ln() + (p_dis.ln() - now.p_s.ln()) * i as f64 / 8.0).exp();
+                        (
+                            p,
+                            now.h_s
+                                + (1.0 - lp.comp.f_loss) * (f.h_ps(p, s) - now.h_s).max(0.0) / now.eta_is.max(0.05),
+                        )
+                    })
+                    .collect();
+                self.last_path_state = Some(key);
+            }
         } else {
-            vec![]
-        };
+            lp.comp_path.clear();
+            self.last_path_state = None;
+        }
         let mut hx_total = 0.0;
         for hx in lp.hxs.iter_mut() {
             hx.mass = 0.0;

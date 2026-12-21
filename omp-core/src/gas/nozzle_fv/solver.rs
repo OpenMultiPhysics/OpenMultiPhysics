@@ -132,7 +132,7 @@ pub fn scheme_constants() -> serde_json::Value {
             "S": "the cell's own scale: rho_c for rho, c_c (cell sound speed) for u, v, w, p_c for p, 0.2 for Y_k (no global ranges)",
             "psi": "(d1^2 + eps2 + 2 d1 d2) / (d1^2 + 2 d2^2 + d1 d2 + eps2), d2 = grad . (x_f - x_c), d1 = max - q_c (d2 > 0) or min - q_c; faces with |d2| < 1e-300 skipped; phi = clamp(min psi, 0, 1)",
             "faces": "interior faces; boundary faces except wedge sides only in shock cells",
-            "lsq": "grad = lsq_inv * sum_o (x_o - x_c)/|x_o - x_c|^2 (q_o - q_c) over the interior neighbours",
+            "lsq": "grad = lsq_inv * sum_o (x_o - x_c)/|x_o - x_c|^2 (q_o - q_c) over interior neighbours plus virtual slip-wall mirror ghosts (q_g = q_c for scalars, v_g = v_c - 2 (v_c . n) n for velocity; interior-only when old_face is set)",
         }),
     );
     put(
@@ -158,7 +158,14 @@ pub fn scheme_constants() -> serde_json::Value {
             "hlle_width_min": 1e-12,
         }),
     );
-    put("wall_flux", json!("momentum only, p* = max(p - rho (S_L - u_n) u_n, 0), S_L = -|u_n| - c"));
+    put(
+        "wall_flux",
+        json!("momentum only, exact 1D Riemann mirror-wall pressure p* (symmetric shock for u_n > 0, symmetric isentropic rarefaction for u_n <= 0, 0 in vacuum)"),
+    );
+    put(
+        "far_field",
+        json!("subsonic homentropic far field: 1D Riemann invariants R+/R- when |u_n,l| < c_l, |u_n,amb| < c_amb, |s_l/s_amb - 1| < 0.02 and |gamma_l - gamma_amb| < 0.01; HLLC otherwise"),
+    );
     put(
         "newton",
         json!({"iters": 12, "tol": 1e-9, "tol_prec_emulation": 1e-5, "guess_clamp": [T_FLOOR, 9000.0], "step_clamp": "[0.5 T, 2 T] then [T_FLOOR, T_MAX]", "cv_min": 50.0, "residual": "|e(T) - e| <= 1e-6 (|e| + c_v T)", "bisection_iters": 60}),
@@ -2086,6 +2093,7 @@ impl Solver {
         old_lim: bool,
         s_old: &[f64],
         qw: bool,
+        use_wall_lsq: bool,
         sc: &mut GradScratch,
         c: usize,
         gr: &mut [V3],
@@ -2117,7 +2125,7 @@ impl Solver {
             return;
         }
         let GradScratch { bx, by, bz, qmin, qmax } = sc;
-        let m = &g.lsq[c];
+        let m = if use_wall_lsq { &g.lsq_wall[c] } else { &g.lsq[c] };
         // Venkatakrishnan's threshold (K h / L)³, capped at ε'², times the square of the cell's own scale.
         let eps_f = if old_lim {
             (K_VENKAT * g.h[c] / l_ref).powi(3)
@@ -2142,6 +2150,28 @@ impl Solver {
                 bz[v] += wd[2] * dq;
                 qmin[v] = qmin[v].min(qn);
                 qmax[v] = qmax[v].max(qn);
+            }
+        }
+        if use_wall_lsq {
+            let ws0 = g.lsq_wptr[c] as usize;
+            let ws1 = g.lsq_wptr[c + 1] as usize;
+            for idx in ws0..ws1 {
+                let wd = g.lsq_wwd[idx];
+                let nn = g.lsq_wn[idx];
+                // Virtual mirror ghost: scalars satisfy q_g = q_c (dq = 0), velocity reflects
+                // v_g = v_c - 2 (v_c . n) n (dv_g = -2 (v_c . n) n).
+                let un = qc[1] * nn[0] + qc[2] * nn[1] + qc[3] * nn[2];
+                let fac = -2.0 * un;
+                for d in 0..3 {
+                    let v = 1 + d;
+                    let dv = fac * nn[d];
+                    bx[v] += wd[0] * dv;
+                    by[v] += wd[1] * dv;
+                    bz[v] += wd[2] * dv;
+                    let vg = qc[v] + dv;
+                    qmin[v] = qmin[v].min(vg);
+                    qmax[v] = qmax[v].max(vg);
+                }
             }
         }
         let bdfs: &[V3] = if *sh { &g.lsq_bdf[g.lsq_bptr[c] as usize..g.lsq_bptr[c + 1] as usize] } else { &[] };
@@ -2220,6 +2250,7 @@ impl Solver {
         let first = self.first_order;
         let l_ref = self.l_ref;
         let qw = self.prec.work;
+        let use_wall_lsq = !self.prec.old_face;
         if self.ybound.len() != nc * 2 * ny_rec {
             self.ybound = vec![0.0; nc * 2 * ny_rec];
         }
@@ -2240,6 +2271,7 @@ impl Solver {
                     old_lim,
                     &s_old,
                     qw,
+                    use_wall_lsq,
                     &mut sc,
                     c,
                     &mut self.grad[c * nq..(c + 1) * nq],
@@ -2268,7 +2300,23 @@ impl Solver {
                         &mut []
                     };
                     Self::gradients_cell(
-                        g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb,
+                        g,
+                        pq,
+                        cs_arr,
+                        nq,
+                        ny_rec,
+                        first,
+                        l_ref,
+                        old_lim,
+                        &s_old,
+                        qw,
+                        use_wall_lsq,
+                        sc,
+                        c,
+                        gr,
+                        ph,
+                        sh,
+                        yb,
                     );
                 }
             },
@@ -2286,6 +2334,7 @@ impl Solver {
         let first = self.first_order;
         let l_ref = self.l_ref;
         let qw = self.prec.work;
+        let use_wall_lsq = !self.prec.old_face;
         if self.ybound.len() != nc * 2 * ny_rec {
             self.ybound = vec![0.0; nc * 2 * ny_rec];
         }
@@ -2307,6 +2356,7 @@ impl Solver {
                     old_lim,
                     &s_old,
                     qw,
+                    use_wall_lsq,
                     &mut sc,
                     c,
                     &mut self.grad[c * nq..(c + 1) * nq],
@@ -2336,7 +2386,23 @@ impl Solver {
                         &mut []
                     };
                     Self::gradients_cell(
-                        g, pq, cs_arr, nq, ny_rec, first, l_ref, old_lim, &s_old, qw, sc, c, gr, ph, sh, yb,
+                        g,
+                        pq,
+                        cs_arr,
+                        nq,
+                        ny_rec,
+                        first,
+                        l_ref,
+                        old_lim,
+                        &s_old,
+                        qw,
+                        use_wall_lsq,
+                        sc,
+                        c,
+                        gr,
+                        ph,
+                        sh,
+                        yb,
                     );
                 }
             },
@@ -2516,15 +2582,90 @@ impl Solver {
             }
             Bc::Far => {
                 let l = self.face_state_d(o, g.b_do[f], yl);
+                let un_l = dot(l.v, nn);
+                let un_amb = dot(amb.vel, nn);
+                if l.rho > 1e-12
+                    && amb_rho > 1e-12
+                    && l.p > 0.0
+                    && amb.p > 0.0
+                    && l.c.is_finite()
+                    && amb_c.is_finite()
+                    && l.c > 0.0
+                    && amb_c > 0.0
+                    && un_l.abs() < l.c
+                    && un_amb.abs() < amb_c
+                {
+                    let gam_l = (l.c * l.c * l.rho / l.p).clamp(1.05, 1.67);
+                    let gam_amb = (amb_c * amb_c * amb_rho / amb.p).clamp(1.05, 1.67);
+                    let gam = (0.5 * (gam_l + gam_amb)).clamp(1.05, 1.67);
+                    let gm1 = gam - 1.0;
+                    let s_l = l.p / l.rho.powf(gam);
+                    let s_amb = amb.p / amb_rho.powf(gam);
+                    // Characteristic Riemann-invariant BC assumes homentropic flow across the far
+                    // boundary; hot plumes / contacts fall through to HLLC to avoid spurious jets.
+                    if (gam_l - gam_amb).abs() < 0.01 && s_amb > 0.0 && (s_l / s_amb - 1.0).abs() < 0.02 {
+                        let rp = un_l + 2.0 * l.c / gm1;
+                        let rm = un_amb - 2.0 * amb_c / gm1;
+                        let un_s = 0.5 * (rp + rm);
+                        let c_s = 0.25 * gm1 * (rp - rm);
+                        if c_s > 1e-6 && un_s.abs() < c_s {
+                            let (s_ref, v_src, un_src) = if un_s >= 0.0 {
+                                yr.copy_from_slice(yl);
+                                (s_l, l.v, un_l)
+                            } else {
+                                yr.copy_from_slice(&amb.y);
+                                (s_amb, amb.vel, un_amb)
+                            };
+                            let rho_s = (c_s * c_s / (gam * s_ref)).max(1e-30).powf(1.0 / gm1);
+                            let p_s = (rho_s * c_s * c_s / gam).max(0.0);
+                            if rho_s.is_finite() && rho_s > 1e-12 && p_s.is_finite() {
+                                let v_s = [
+                                    v_src[0] + (un_s - un_src) * nn[0],
+                                    v_src[1] + (un_s - un_src) * nn[1],
+                                    v_src[2] + (un_s - un_src) * nn[2],
+                                ];
+                                let (e_s, _) = self.rp_e_c(yr, rho_s, p_s);
+                                let s_star = St { rho: rho_s, v: v_s, p: p_s, e: e_s, c: c_s };
+                                let e_o = if self.in_step && self.any_df && self.df[o] {
+                                    self.frozen_e_val(&s_star, yr, o)
+                                } else {
+                                    e_s
+                                };
+                                let m = rho_s * un_s;
+                                let am = a * m;
+                                for k in 0..ns {
+                                    out[k] = am * yr[k];
+                                }
+                                for d in 0..3 {
+                                    out[ns + d] = a * (m * v_s[d] + p_s * nn[d]);
+                                }
+                                out[nv - 1] = a * (rho_s * (e_o + 0.5 * dot(v_s, v_s)) + p_s) * un_s;
+                                return;
+                            }
+                        }
+                    }
+                }
                 yr.copy_from_slice(&amb.y);
                 let r = St { rho: amb_rho, v: amb.vel, p: amb.p, e: amb_e, c: amb_c };
                 bsolve(&l, yl, &r, yr, out);
             }
             Bc::Wall | Bc::Base => {
                 let l = self.face_state_d(o, g.b_do[f], yl);
-                let un = dot(l.v, nn);
-                let sl = -un.abs() - l.c;
-                let ps = (l.p - l.rho * (sl - un) * un).max(0.0);
+                let ps = if l.rho <= 1e-12 || !l.c.is_finite() || l.c <= 0.0 || l.p <= 0.0 {
+                    0.0
+                } else {
+                    let un = dot(l.v, nn);
+                    let gam = (l.c * l.c * l.rho / l.p.max(1e-30)).clamp(1.05, 1.67);
+                    if un > 0.0 {
+                        // Exact symmetric two-shock normal-impact pressure (Toro 2009, Ch. 4).
+                        let a_s = 0.25 * (gam + 1.0) * un;
+                        l.p + l.rho * un * (a_s + (a_s * a_s + l.c * l.c).sqrt())
+                    } else {
+                        // Exact symmetric two-rarefaction isentropic pressure (vacuum-clamped).
+                        let arg = (1.0 + 0.5 * (gam - 1.0) * un / l.c).max(0.0);
+                        l.p * arg.powf(2.0 * gam / (gam - 1.0))
+                    }
+                };
                 for d in 0..3 {
                     out[ns + d] = ps * g.b_a[f][d];
                 }

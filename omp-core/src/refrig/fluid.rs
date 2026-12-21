@@ -371,45 +371,6 @@ impl Fluid {
             RefState::Iir => (200e3 - r0.h, 1000.0 - r0.s),
             _ => (-r0.h, -r0.s),
         };
-        let st = |m: &str, a: f64, b: f64| -> Option<Node> {
-            g.pure_state(m, a, b).ok().map(|s| [s.t, 1.0 / s.rho, s.s + ds])
-        };
-        // (T, p): Cantera's TP setter, else (near the critical pressure, where it fails) bisection on the
-        // density along the isotherm (p increases with the density on the liquid branch and above T_c)
-        let h_tp = |t: f64, p: f64| -> Result<(f64, Node), String> {
-            let s = match g.pure_state("TP", t, p) {
-                Ok(s) => s,
-                Err(e) => {
-                    let (mut lo, mut hi) = if t >= tc {
-                        (1e-4f64, 6.0 * rhoc)
-                    } else {
-                        let l = g.pure_state("TX", t, 0.0)?;
-                        let v = g.pure_state("TX", t, 1.0)?;
-                        if p > l.p { (l.rho, 6.0 * rhoc) } else { (1e-6, v.rho) }
-                    };
-                    let mut best = None;
-                    for _ in 0..80 {
-                        let m = (lo * hi).sqrt();
-                        match g.pure_state("TD", t, m) {
-                            Ok(st) => {
-                                if st.p < p {
-                                    lo = m;
-                                } else {
-                                    hi = m;
-                                }
-                                best = Some(st);
-                            }
-                            Err(_) => hi = m,
-                        }
-                        if hi / lo < 1.0 + 1e-11 {
-                            break;
-                        }
-                    }
-                    best.ok_or(e)?
-                }
-            };
-            Ok((s.h + dh, [s.t, 1.0 / s.rho, s.s + ds]))
-        };
         let crit = g.pure_state("TD", tc, rhoc)?;
         let (hc, sc, vc) = (crit.h + dh, crit.s + ds, 1.0 / rhoc);
         // lowest pressure: saturated at T_min + 2 K (a liquid segment exists on every row)
@@ -417,103 +378,173 @@ impl Fluid {
         let p_max = spec.p_max.max(1.2 * pc);
         let (lp0, lp1) = (p_min.ln(), p_max.ln());
         let dlp = (lp1 - lp0) / (NROWS - 1) as f64;
-        let mut rows = Vec::with_capacity(NROWS);
-        for i in 0..NROWS {
-            let p = (lp0 + dlp * i as f64).exp();
-            let sub = p < NEAR_CRIT * pc;
-            // saturated state at p: Cantera's Psat setter, else (it may not converge close to the critical
-            // point) bisection on the saturation temperature with the Tsat setter
-            let sat_px = |x: f64| -> Result<crate::gas::cantera::PureState, String> {
-                g.pure_state("PX", p, x).or_else(|e| {
-                    let (mut lo, mut hi) = (spec.t_min, tc);
-                    for _ in 0..100 {
-                        let m = 0.5 * (lo + hi);
-                        match g.pure_state("TX", m, x) {
-                            Ok(s) if s.p < p => lo = m,
-                            _ => hi = m,
-                        }
-                    }
-                    g.pure_state("TX", 0.5 * (lo + hi), x)
-                        .map_err(|_| format!("{}: saturation at {p:.0} Pa: {e}", spec.label))
-                })
-            };
-            let (tsat, hl, hv, vl, vv, sl, sv) = if sub {
-                let l = sat_px(0.0)?;
-                let v = sat_px(1.0)?;
-                (l.t, l.h + dh, v.h + dh, 1.0 / l.rho, 1.0 / v.rho, l.s + ds, v.s + ds)
-            } else {
-                (tc, hc, hc, vc, vc, sc, sc)
-            };
-            let (hmin, lo) = h_tp(spec.t_min, p)
-                .map_err(|e| format!("{}: liquid at {} K, {p:.0} Pa: {e}", spec.label, spec.t_min))?;
-            let (hmax, hi) = h_tp(spec.t_max, p)
-                .map_err(|e| format!("{}: vapor at {} K, {p:.0} Pa: {e}", spec.label, spec.t_max))?;
-            let hl_seg = if sub { hl } else { hc };
-            let hv_seg = if sub { hv } else { hc };
-            let mut liq: Vec<Option<Node>> = (0..=NL)
-                .map(|k| {
-                    if k == 0 {
-                        return Some(lo);
-                    }
-                    if k == NL && sub {
-                        return Some([tsat, vl, sl]);
-                    }
-                    let h = hmin + xi_of(k, NL, true) * (hl_seg - hmin);
-                    st("HP", h - dh, p)
-                })
-                .collect();
-            let mut vap: Vec<Option<Node>> = (0..=NV)
-                .map(|k| {
-                    if k == NV {
-                        return Some(hi);
-                    }
-                    if k == 0 && sub {
-                        return Some([tsat, vv, sv]);
-                    }
-                    let h = hv_seg + xi_of(k, NV, false) * (hmax - hv_seg);
-                    st("HP", h - dh, p)
-                })
-                .collect();
-            let fill = |v: &mut Vec<Option<Node>>| -> Vec<Node> {
-                // nodes where Cantera failed: linear between valid neighbours (the ends always exist)
-                let n = v.len();
-                let mut out: Vec<Node> = vec![[0.0; 3]; n];
-                let mut last = 0;
-                for k in 0..n {
-                    if let Some(x) = v[k] {
-                        out[k] = x;
-                        if k > last + 1 {
-                            for j in last + 1..k {
-                                let w = (j - last) as f64 / (k - last) as f64;
-                                for q in 0..3 {
-                                    out[j][q] = lerp(out[last][q], x[q], w);
+        // Drop the setup handle before launching workers; each worker initializes its own Gas handle
+        // under a creation mutex (Cantera Gas is Send, not Sync).
+        drop(g);
+        let init_lock = Mutex::new(());
+        let phase = spec.phase;
+        let label = spec.label;
+        let (t_min, t_max) = (spec.t_min, spec.t_max);
+        use rayon::prelude::*;
+        let rows_res: Result<Vec<Row>, String> = crate::exec::run_with_budget(|| {
+            let chunk_size = (NROWS / crate::exec::thread_budget().max(1)).clamp(1, 16);
+            let chunks: Vec<std::ops::Range<usize>> =
+                (0..NROWS).step_by(chunk_size).map(|s| s..(s + chunk_size).min(NROWS)).collect();
+            let built_chunks: Result<Vec<Vec<Row>>, String> = chunks
+                .into_par_iter()
+                .map_init(
+                    || {
+                        let _guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        Gas::new(FILE, phase)
+                            .map_err(|e| format!("{label}: cannot load the pure fluid '{phase}' from {FILE}: {e}"))
+                    },
+                    |g_res, range| {
+                        let g = g_res.as_ref().map_err(|e| e.clone())?;
+                        let st = |m: &str, a: f64, b: f64| -> Option<Node> {
+                            g.pure_state(m, a, b).ok().map(|s| [s.t, 1.0 / s.rho, s.s + ds])
+                        };
+                        let h_tp = |t: f64, p: f64| -> Result<(f64, Node), String> {
+                            let s = match g.pure_state("TP", t, p) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let (mut lo, mut hi) = if t >= tc {
+                                        (1e-4f64, 6.0 * rhoc)
+                                    } else {
+                                        let l = g.pure_state("TX", t, 0.0)?;
+                                        let v = g.pure_state("TX", t, 1.0)?;
+                                        if p > l.p { (l.rho, 6.0 * rhoc) } else { (1e-6, v.rho) }
+                                    };
+                                    let mut best = None;
+                                    for _ in 0..80 {
+                                        let m = (lo * hi).sqrt();
+                                        match g.pure_state("TD", t, m) {
+                                            Ok(st) => {
+                                                if st.p < p {
+                                                    lo = m;
+                                                } else {
+                                                    hi = m;
+                                                }
+                                                best = Some(st);
+                                            }
+                                            Err(_) => hi = m,
+                                        }
+                                        if hi / lo < 1.0 + 1e-11 {
+                                            break;
+                                        }
+                                    }
+                                    best.ok_or(e)?
                                 }
-                            }
+                            };
+                            Ok((s.h + dh, [s.t, 1.0 / s.rho, s.s + ds]))
+                        };
+                        let mut out_rows = Vec::with_capacity(range.len());
+                        for i in range {
+                            let p = (lp0 + dlp * i as f64).exp();
+                            let sub = p < NEAR_CRIT * pc;
+                            // saturated state at p: Cantera's Psat setter, else (it may not converge close to the critical
+                            // point) bisection on the saturation temperature with the Tsat setter
+                            let sat_px = |x: f64| -> Result<crate::gas::cantera::PureState, String> {
+                                g.pure_state("PX", p, x).or_else(|e| {
+                                    let (mut lo, mut hi) = (t_min, tc);
+                                    for _ in 0..100 {
+                                        let m = 0.5 * (lo + hi);
+                                        match g.pure_state("TX", m, x) {
+                                            Ok(s) if s.p < p => lo = m,
+                                            _ => hi = m,
+                                        }
+                                    }
+                                    g.pure_state("TX", 0.5 * (lo + hi), x)
+                                        .map_err(|_| format!("{label}: saturation at {p:.0} Pa: {e}"))
+                                })
+                            };
+                            let (tsat, hl, hv, vl, vv, sl, sv) = if sub {
+                                let l = sat_px(0.0)?;
+                                let v = sat_px(1.0)?;
+                                (l.t, l.h + dh, v.h + dh, 1.0 / l.rho, 1.0 / v.rho, l.s + ds, v.s + ds)
+                            } else {
+                                (tc, hc, hc, vc, vc, sc, sc)
+                            };
+                            let (hmin, lo) = h_tp(t_min, p)
+                                .map_err(|e| format!("{label}: liquid at {t_min} K, {p:.0} Pa: {e}"))?;
+                            let (hmax, hi) = h_tp(t_max, p)
+                                .map_err(|e| format!("{label}: vapor at {t_max} K, {p:.0} Pa: {e}"))?;
+                            let hl_seg = if sub { hl } else { hc };
+                            let hv_seg = if sub { hv } else { hc };
+                            let mut liq: Vec<Option<Node>> = (0..=NL)
+                                .map(|k| {
+                                    if k == 0 {
+                                        return Some(lo);
+                                    }
+                                    if k == NL && sub {
+                                        return Some([tsat, vl, sl]);
+                                    }
+                                    let h = hmin + xi_of(k, NL, true) * (hl_seg - hmin);
+                                    st("HP", h - dh, p)
+                                })
+                                .collect();
+                            let mut vap: Vec<Option<Node>> = (0..=NV)
+                                .map(|k| {
+                                    if k == NV {
+                                        return Some(hi);
+                                    }
+                                    if k == 0 && sub {
+                                        return Some([tsat, vv, sv]);
+                                    }
+                                    let h = hv_seg + xi_of(k, NV, false) * (hmax - hv_seg);
+                                    st("HP", h - dh, p)
+                                })
+                                .collect();
+                            let fill = |v: &mut Vec<Option<Node>>| -> Vec<Node> {
+                                // nodes where Cantera failed: linear between valid neighbours (the ends always exist)
+                                let n = v.len();
+                                let mut out: Vec<Node> = vec![[0.0; 3]; n];
+                                let mut last = 0;
+                                for k in 0..n {
+                                    if let Some(x) = v[k] {
+                                        out[k] = x;
+                                        if k > last + 1 {
+                                            for j in last + 1..k {
+                                                let w = (j - last) as f64 / (k - last) as f64;
+                                                for q in 0..3 {
+                                                    out[j][q] = lerp(out[last][q], x[q], w);
+                                                }
+                                            }
+                                        }
+                                        last = k;
+                                    }
+                                }
+                                v.clear();
+                                out
+                            };
+                            let liq = fill(&mut liq);
+                            let vap = fill(&mut vap);
+                            out_rows.push(Row {
+                                tsat,
+                                hl: hl_seg,
+                                hv: hv_seg,
+                                vl,
+                                vv,
+                                sl,
+                                sv,
+                                hmin,
+                                hmax,
+                                liq,
+                                vap,
+                                tl: tsat,
+                                tp: Vec::new(),
+                            });
                         }
-                        last = k;
-                    }
-                }
-                v.clear();
-                out
-            };
-            let liq = fill(&mut liq);
-            let vap = fill(&mut vap);
-            rows.push(Row {
-                tsat,
-                hl: hl_seg,
-                hv: hv_seg,
-                vl,
-                vv,
-                sl,
-                sv,
-                hmin,
-                hmax,
-                liq,
-                vap,
-                tl: tsat,
-                tp: Vec::new(),
-            });
-        }
+                        Ok(out_rows)
+                    },
+                )
+                .collect();
+            let mut rows = Vec::with_capacity(NROWS);
+            for chunk in built_chunks? {
+                rows.extend(chunk);
+            }
+            Ok(rows)
+        });
+        let rows = rows_res?;
         Ok(Fluid {
             name: spec.label.to_string(),
             tc,
@@ -1120,25 +1151,52 @@ impl Fluid {
     }
 }
 
+/// Process-wide cache key uniquely identifying a tabulated refrigerant and its range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FluidCacheKey {
+    label: String,
+    t_min_bits: u64,
+    t_max_bits: u64,
+    p_max_bits: u64,
+}
+
 /// One slot per refrigerant: its tabulation is built under the slot's own lock, so cases that need different
 /// refrigerants build them at the same time and cases that need the same one wait for a single build.
 type Slot = Arc<Mutex<Option<Arc<Fluid>>>>;
-static CACHE: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<FluidCacheKey, Slot>>> = OnceLock::new();
 
 /// The tabulated refrigerant of a choice label (built on first use, shared by all models and cases).
 pub fn fluid(label: &str) -> Result<Arc<Fluid>, String> {
     let spec = SPECS.iter().find(|s| s.label == label);
     let eos = EOS_SPECS.iter().find(|s| s.label == label);
     let mix = MIX_SPECS.iter().find(|s| s.label == label);
-    if spec.is_none() && eos.is_none() && mix.is_none() {
-        return Err(format!("unknown refrigerant '{label}'"));
-    }
+    let key = match (spec, eos, mix) {
+        (Some(s), _, _) => FluidCacheKey {
+            label: label.to_string(),
+            t_min_bits: s.t_min.to_bits(),
+            t_max_bits: s.t_max.to_bits(),
+            p_max_bits: s.p_max.to_bits(),
+        },
+        (None, Some(e), _) => FluidCacheKey {
+            label: label.to_string(),
+            t_min_bits: e.t_min.to_bits(),
+            t_max_bits: e.t_max.to_bits(),
+            p_max_bits: e.p_max.to_bits(),
+        },
+        (None, None, Some(m)) => FluidCacheKey {
+            label: label.to_string(),
+            t_min_bits: m.t_min.to_bits(),
+            t_max_bits: m.t_max.to_bits(),
+            p_max_bits: m.p_max.to_bits(),
+        },
+        (None, None, None) => return Err(format!("unknown refrigerant '{label}'")),
+    };
     let slot: Slot = {
         let mut g = CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .map_err(|_| "refrigerant property cache poisoned".to_string())?;
-        g.entry(label.to_string()).or_default().clone()
+        g.entry(key).or_default().clone()
     };
     let mut f = slot.lock().map_err(|_| "refrigerant property cache poisoned".to_string())?;
     if let Some(f) = f.as_ref() {

@@ -21,7 +21,12 @@ fn gpu_pref() -> GpuPref {
     match std::env::var("OMP_SPH_GPU").ok().as_deref().map(str::trim) {
         Some("0" | "false" | "off" | "no") => GpuPref::Disabled,
         Some("1" | "true" | "on" | "yes" | "force") => GpuPref::Force,
-        _ => GpuPref::Auto,
+        Some(s) if !s.is_empty() => GpuPref::Auto,
+        _ => match crate::exec::hardware_settings().sph_gpu {
+            crate::exec::SphGpuMode::Disabled => GpuPref::Disabled,
+            crate::exec::SphGpuMode::Force => GpuPref::Force,
+            crate::exec::SphGpuMode::Auto => GpuPref::Auto,
+        },
     }
 }
 

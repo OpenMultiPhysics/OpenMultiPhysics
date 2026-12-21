@@ -322,6 +322,13 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "IBB" => match engine.as_mut() {
+            None => write_err(writer, "IBB needs INIT first")?,
+            Some(eng) => match eng.set_ibb(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "STARTUP" => match engine.as_mut() {
             None => write_err(writer, "STARTUP needs INIT first")?,
             Some(eng) => match eng.set_startup(tokens) {
@@ -624,6 +631,9 @@ fn handle_command<R: BufRead, W: Write>(
                     }
                     if let Some((tmin, tmax)) = out.trange {
                         writeln!(writer, "@@OMP TRANGE {} {}", fmt_f64(tmin), fmt_f64(tmax))?;
+                    }
+                    if let Some((rlo, rhi, mahi)) = out.comp_extrema {
+                        writeln!(writer, "@@OMP COMP {:e} {:e} {:e}", rlo, rhi, mahi)?;
                     }
                     if let Some(fs) = &out.fs {
                         writeln!(
@@ -1107,7 +1117,7 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
         "@@OMP HELLO proto=3 engine=omp-lbm/{version} runtimes={runtimes} \
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
          volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
-         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1 pstats=1"
+         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1 pstats=1 comp=1"
     )
 }
 

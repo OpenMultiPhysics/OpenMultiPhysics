@@ -1,15 +1,153 @@
 use super::{HeatMode, polar, rotv};
-use crate::cfd::defs::PRECISIONS;
+use crate::cfd::defs::{
+    PRECISIONS, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
+};
 use crate::cfd::geom::{V3, add, cross, dot, norm, qconj, qmul, qrot, scale, sub};
 use std::f64::consts::PI;
+
+/// Aerodynamic Mach-number regime classification for `cfd_domain`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MachRegime {
+    /// Low-Mach weakly compressible / incompressible regime (`Ma < 0.30`).
+    Incompressible,
+    /// Transonic compressible regime (`0.30 <= Ma < 1.20`).
+    Transonic,
+    /// Supersonic compressible regime (`1.20 <= Ma < 5.00`).
+    Supersonic,
+    /// Hypersonic compressible regime (`Ma >= 5.00`; calorically perfect gas limits apply).
+    Hypersonic,
+}
+
+impl MachRegime {
+    pub(super) fn classify(ma: f64) -> Self {
+        if ma >= 5.00 {
+            Self::Hypersonic
+        } else if ma >= 1.20 {
+            Self::Supersonic
+        } else if ma >= 0.30 {
+            Self::Transonic
+        } else {
+            Self::Incompressible
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Incompressible => "incompressible (low Mach < 0.30)",
+            Self::Transonic => "transonic (0.30 ≤ Ma < 1.20)",
+            Self::Supersonic => "supersonic (1.20 ≤ Ma < 5.00)",
+            Self::Hypersonic => "hypersonic (Ma ≥ 5.00)",
+        }
+    }
+}
+
+/// Thermodynamic and Mach-regime summary for a `cfd_domain` (SI units: `t0_k` [K], `cp` [J/(kg·K)],
+/// `r_gas` [J/(kg·K)], `c0` [m/s], `u_ref` [m/s], `t0_stag_k` [K]).
+///
+/// Governing calorically perfect ideal-gas relations (Anderson, *Modern Compressible Flow*):
+/// ```text
+/// R           = c_p · (1 − 1/γ)
+/// c₀          = √(γ · R · T₀)          (water preset: c₀ = 1482 m/s)
+/// Ma_ref      = U_ref / c₀
+/// θ_stag      = 1 + ½ (γ − 1) Ma_ref²
+/// T₀,stag     = T₀ · θ_stag
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MachRegimeInfo {
+    pub(super) regime: MachRegime,
+    pub(super) is_water: bool,
+    pub(super) t0_k: f64,
+    pub(super) gamma: f64,
+    pub(super) r_gas: f64,
+    pub(super) c0: f64,
+    pub(super) ma_ref: f64,
+    pub(super) theta_stag: f64,
+    pub(super) t0_stag_k: f64,
+    pub(super) use_compressible: bool,
+}
+
+impl MachRegimeInfo {
+    /// Evaluates gas sound speed, reference Mach number, stagnation temperature, and whether the
+    /// compressible ideal-gas solver (`comp=1`) should be activated.
+    ///
+    /// Note: `t0_k` is in Kelvin (the unit of `cfd_domain.T0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate(
+        fluid_preset: &str,
+        compressibility: &str,
+        gamma_in: f64,
+        t0_k_in: f64,
+        cp: f64,
+        u_ref: f64,
+        free_surface: bool,
+        non_newtonian: bool,
+    ) -> Self {
+        let is_water = fluid_preset == "Water (20 °C)";
+        let t0_k = t0_k_in.max(1.0);
+        let gamma = gamma_in.clamp(1.02, 1.67);
+        let (r_gas, c0) = if is_water {
+            (0.0, 1482.0)
+        } else {
+            let r = (cp.max(1.0) * (1.0 - 1.0 / gamma)).max(1.0);
+            (r, (gamma * r * t0_k).sqrt())
+        };
+        let ma_ref = if c0 > 0.0 && u_ref.is_finite() { u_ref.abs() / c0 } else { 0.0 };
+        let regime = MachRegime::classify(ma_ref);
+        let theta_stag = if is_water { 1.0 } else { 1.0 + 0.5 * (gamma - 1.0) * ma_ref * ma_ref };
+        let t0_stag_k = t0_k * theta_stag;
+        let eligible = !is_water && !free_surface && !non_newtonian;
+        let use_compressible = if compressibility_is_forced_comp(compressibility) {
+            eligible
+        } else if compressibility_is_forced_incomp(compressibility) {
+            false
+        } else {
+            compressibility_is_auto(compressibility) && eligible && ma_ref >= 0.30
+        };
+        Self { regime, is_water, t0_k, gamma, r_gas, c0, ma_ref, theta_stag, t0_stag_k, use_compressible }
+    }
+}
+
+/// Acoustic-CFL lattice scaling for compressible ideal-gas LBM (`comp=1`):
+/// ```text
+/// cfl_ac    = is_3d ? 0.26 : 0.30
+/// θ_stag    = 1 + ½ (γ − 1) Ma_ref²
+/// c₀,lat    = min(√(0.22 / γ),  cfl_ac / (Ma_ref + max(√θ_stag, 1)))
+/// θ₀        = c₀,lat² / γ
+/// u_ref,lat = Ma_ref · c₀,lat
+/// Δt        = c₀,lat · Δx / c₀
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CompLatticeScale {
+    pub(super) c0_lat: f64,
+    pub(super) theta0: f64,
+    pub(super) u_ref_lat: f64,
+    pub(super) dt: f64,
+}
+
+pub(super) fn comp_lattice_scaling(gamma: f64, ma_ref: f64, is_3d: bool, dx: f64, c0: f64) -> CompLatticeScale {
+    let g = gamma.clamp(1.02, 1.67);
+    let ma = ma_ref.max(0.0);
+    let cfl_ac = if is_3d { 0.26 } else { 0.30 };
+    let theta_stag = 1.0 + 0.5 * (g - 1.0) * ma * ma;
+    let c0_lat = (0.22 / g).sqrt().min(cfl_ac / (ma + theta_stag.sqrt().max(1.0)));
+    let theta0 = c0_lat * c0_lat / g;
+    let u_ref_lat = ma * c0_lat;
+    let dt = c0_lat * dx / c0.max(1e-12);
+    CompLatticeScale { c0_lat, theta0, u_ref_lat, dt }
+}
 
 /// Selects `omp-lbm` `INIT fp=` precision from the component choice, dimension, and strictly
 /// RT-gated fast mode. Explicit `FP32` locks always win; `rt_fast == false` preserves bit-identical
 /// defaults (`FP32` in 2D, `FP16S` in 3D); `rt_fast == true` auto-selects `FP16S` whenever `FP32`
-/// was not explicitly locked.
+/// was not explicitly locked. Compressible ideal-gas mode (`comp=1`) always locks `FP32`.
 #[inline]
-pub(super) fn resolve_init_fp(precision_choice: &str, dim3: bool, rt_fast: bool) -> &'static str {
-    if precision_choice == PRECISIONS[1] {
+pub(super) fn resolve_init_fp_with_comp(
+    precision_choice: &str,
+    dim3: bool,
+    rt_fast: bool,
+    compressible: bool,
+) -> &'static str {
+    if compressible || precision_choice == PRECISIONS[1] {
         "FP32"
     } else if precision_choice == PRECISIONS[2] {
         "FP16S"
@@ -18,6 +156,12 @@ pub(super) fn resolve_init_fp(precision_choice: &str, dim3: bool, rt_fast: bool)
     } else {
         "FP32"
     }
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn resolve_init_fp(precision_choice: &str, dim3: bool, rt_fast: bool) -> &'static str {
+    resolve_init_fp_with_comp(precision_choice, dim3, rt_fast, false)
 }
 
 /// Resolves automatic sub-rate CFD exchange batch cap (`OMP_CFD_BATCH_MAX` override wins;
@@ -609,8 +753,10 @@ pub(super) fn inlet_sensible_state(
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InletInjection {
     /// mass injected in this call [kg]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) m_kg: f64,
     /// sensible enthalpy injected in this call [J]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) e_j: f64,
     /// remaining uninjected `(mass [kg], sensible enthalpy [J])`
     pub(super) pending_after: (f64, f64),
@@ -1111,6 +1257,48 @@ mod tests {
         assert!(!cfd_can_pipeline_async_rt(false, &[DomainAsyncEligibility { has_flex: true, ..ext_th }], true));
         assert!(!cfd_can_pipeline_async_rt(false, &[DomainAsyncEligibility { has_gas_inlets: true, ..ext_th }], true));
         assert!(!cfd_can_pipeline_async_rt(false, &[DomainAsyncEligibility { max_applied_r0: 0.8, ..ext_th }], true));
+    }
+
+    #[test]
+    fn mach_regime_and_compressible_scaling() {
+        use crate::cfd::defs::COMPRESSIBILITY_MODES;
+        let air = "Air (20 °C, 1 atm)";
+        let lo = MachRegimeInfo::evaluate(air, COMPRESSIBILITY_MODES[0], 1.4, 293.15, 1005.0, 50.0, false, false);
+        assert_eq!(lo.regime, MachRegime::Incompressible);
+        assert!(!lo.use_compressible);
+        assert!((lo.c0 - 343.287).abs() < 0.05);
+
+        let tr = MachRegimeInfo::evaluate(air, COMPRESSIBILITY_MODES[0], 1.4, 293.15, 1005.0, 275.0, false, false);
+        assert_eq!(tr.regime, MachRegime::Transonic);
+        assert!(tr.use_compressible);
+
+        let sup = MachRegimeInfo::evaluate(air, COMPRESSIBILITY_MODES[0], 1.4, 293.15, 1005.0, 700.0, false, false);
+        assert_eq!(sup.regime, MachRegime::Supersonic);
+        assert!(sup.use_compressible);
+
+        let hyp = MachRegimeInfo::evaluate(air, COMPRESSIBILITY_MODES[0], 1.4, 293.15, 1005.0, 2000.0, false, false);
+        assert_eq!(hyp.regime, MachRegime::Hypersonic);
+        assert!(hyp.use_compressible);
+        assert!(hyp.t0_stag_k > 2000.0);
+
+        let forced_inc =
+            MachRegimeInfo::evaluate(air, COMPRESSIBILITY_MODES[1], 1.4, 293.15, 1005.0, 700.0, false, false);
+        assert!(!forced_inc.use_compressible);
+
+        let water =
+            MachRegimeInfo::evaluate("Water (20 °C)", COMPRESSIBILITY_MODES[0], 1.4, 293.15, 4182.0, 600.0, false, false);
+        assert_eq!(water.c0, 1482.0);
+        assert!(!water.use_compressible);
+
+        let sc = comp_lattice_scaling(1.4, 2.0, true, 0.01, sup.c0);
+        let cfl = (2.0 + sup.theta_stag.sqrt().max(1.0)) * sc.c0_lat;
+        assert!(cfl <= 0.26 + 1e-12);
+        assert!((sc.theta0 - sc.c0_lat * sc.c0_lat / 1.4).abs() < 1e-15);
+        assert!((sc.u_ref_lat - 2.0 * sc.c0_lat).abs() < 1e-15);
+        assert!((sc.dt - sc.c0_lat * 0.01 / sup.c0).abs() < 1e-15);
+
+        assert_eq!(resolve_init_fp_with_comp(PRECISIONS[2], true, true, true), "FP32");
+        assert_eq!(resolve_init_fp_with_comp(PRECISIONS[0], true, false, true), "FP32");
     }
 }
 

@@ -792,6 +792,11 @@ pub(crate) fn lattice_neighbor_indices_linear(
 }
 
 #[cube]
+fn ddf_is_finite(val: f32) -> bool {
+    (u32::reinterpret(val) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32
+}
+
+#[cube]
 pub(crate) fn calc_feq_shifted(
     rhom1: f32,
     rho: f32,
@@ -992,8 +997,10 @@ pub fn collide_and_stream_kernel<F: Float>(
         let mut uy = u[n_cells + n];
         let mut uz = u[2usize * n_cells + n];
         if eq_mode != 0u32 {
-            // Zou-He macroscopic closure on face `f_id` (0..=5 = x0, x1, y0, y1, z0, z1) with
-            // inward unit normal `e = (enx, eny, enz)`: rho * (1 - u.e) = 1 + sum_{c.e=0} f_tilde + 2 * sum_{c.e=-1} f_tilde.
+            // Zou-He macroscopic closure + Latt & Chopard (2008, Phys. Rev. E 77:056703)
+            // regularized non-equilibrium bounce-back on face `f_id` (0..=5 = x0, x1, y0, y1, z0, z1)
+            // with inward unit normal `e = (enx, eny, enz)`:
+            // rho * (1 - u.e) = 1 + sum_{c.e=0} f_tilde + 2 * sum_{c.e=-1} f_tilde.
             let f_id = (flag & comptime!(EQUIL_FACE_MASK)) >> comptime!(EQUIL_FACE_SHIFT);
             let enx = if f_id == 0u32 {
                 1.0_f32
@@ -1018,22 +1025,25 @@ pub fn collide_and_stream_kernel<F: Float>(
             };
             let mut s0 = 0.0_f32;
             let mut sm = 0.0_f32;
+            let mut f_in_b = Sequence::<f32>::new();
             #[unroll]
             for i in 0usize..q {
                 let cx = comptime!(lattice_cx(lattice, i) as f32);
                 let cy = comptime!(lattice_cy(lattice, i) as f32);
                 let cz = comptime!(lattice_cz(lattice, i) as f32);
                 let cn = cx * enx + cy * eny + cz * enz;
-                if cn <= 0.0_f32 {
+                let mut fv = 0.0_f32;
+                if cn <= 0.5_f32 {
                     let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
                     let slot = comptime!(esoteric_slot(i, parity));
-                    let fv = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+                    fv = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
                     if cn < -0.5_f32 {
                         sm += fv;
                     } else {
                         s0 += fv;
                     }
                 }
+                f_in_b.push(fv);
             }
             let num = 1.0_f32 + s0 + 2.0_f32 * sm;
             if eq_mode == comptime!(EQUIL_VEL_INLET) {
@@ -1045,20 +1055,129 @@ pub fn collide_and_stream_kernel<F: Float>(
                 uy = un * eny;
                 uz = un * enz;
             }
-        }
-        let r_eq_m1 = r_eq - 1.0_f32;
-        let u2 = ux * ux + uy * uy + uz * uz;
+            let r_eq_m1 = r_eq - 1.0_f32;
+            let u2 = ux * ux + uy * uy + uz * uz;
 
-        #[unroll]
-        for i in 0usize..q {
-            let cx = comptime!(lattice_cx(lattice, i) as f32);
-            let cy = comptime!(lattice_cy(lattice, i) as f32);
-            let cz = comptime!(lattice_cz(lattice, i) as f32);
-            let w = comptime!(lattice_w(lattice, i));
-            let feq_i = calc_feq_shifted(r_eq_m1, r_eq, ux, uy, uz, u2, w, cx, cy, cz);
-            let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
-            let slot = comptime!(esoteric_slot(i, next_parity));
-            fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
+            let mut feq_b = Sequence::<f32>::new();
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                feq_b.push(calc_feq_shifted(r_eq_m1, r_eq, ux, uy, uz, u2, w, cx, cy, cz));
+            }
+
+            // Symmetric off-equilibrium momentum flux Pi_ab = sum_i c_ia c_ib f_neq_i with
+            // bounce-back completion f_neq_i = f_in[opp(i)] - feq[opp(i)] for unknown cn > 0.5.
+            let mut pi_xx = 0.0_f32;
+            let mut pi_yy = 0.0_f32;
+            let mut pi_zz = 0.0_f32;
+            let mut pi_xy = 0.0_f32;
+            let mut pi_xz = 0.0_f32;
+            let mut pi_yz = 0.0_f32;
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let cn = cx * enx + cy * eny + cz * enz;
+                let opp_i = comptime!(opposite(i));
+                let f_neq_i = if cn <= 0.5_f32 {
+                    *Sequence::<f32>::index(&f_in_b, i) - *Sequence::<f32>::index(&feq_b, i)
+                } else {
+                    *Sequence::<f32>::index(&f_in_b, opp_i) - *Sequence::<f32>::index(&feq_b, opp_i)
+                };
+                pi_xx += comptime!((lattice_cx(lattice, i) * lattice_cx(lattice, i)) as f32) * f_neq_i;
+                pi_yy += comptime!((lattice_cy(lattice, i) * lattice_cy(lattice, i)) as f32) * f_neq_i;
+                pi_xy += comptime!((lattice_cx(lattice, i) * lattice_cy(lattice, i)) as f32) * f_neq_i;
+                if comptime!(lattice != LATTICE_D2Q9) {
+                    pi_zz += comptime!((lattice_cz(lattice, i) * lattice_cz(lattice, i)) as f32) * f_neq_i;
+                    pi_xz += comptime!((lattice_cx(lattice, i) * lattice_cz(lattice, i)) as f32) * f_neq_i;
+                    pi_yz += comptime!((lattice_cy(lattice, i) * lattice_cz(lattice, i)) as f32) * f_neq_i;
+                }
+            }
+
+            // BGK post-collision regularized factor (1 - 1/tau0) per Latt & Chopard (2008, Eq. 25);
+            // scattering the uncollided non-equilibrium part amplifies boundary waves exponentially.
+            let col_fac = (1.0_f32 - 1.0_f32 / tau0).clamp(-0.99_f32, 0.99_f32);
+            let mut pi_ok = ddf_is_finite(pi_xx) && ddf_is_finite(pi_yy) && ddf_is_finite(pi_xy);
+            if comptime!(lattice != LATTICE_D2Q9) {
+                pi_ok = pi_ok && ddf_is_finite(pi_zz) && ddf_is_finite(pi_xz) && ddf_is_finite(pi_yz);
+            }
+            // Uniform positivity limiter preserving exact mass (r_eq) and momentum (r_eq * u) moments.
+            let mut reg_alpha = if pi_ok { 1.0_f32 } else { 0.0_f32 };
+            if reg_alpha > 0.0_f32 {
+                #[unroll]
+                for i in 0usize..q {
+                    let cx = comptime!(lattice_cx(lattice, i) as f32);
+                    let cy = comptime!(lattice_cy(lattice, i) as f32);
+                    let cz = comptime!(lattice_cz(lattice, i) as f32);
+                    let w = comptime!(lattice_w(lattice, i));
+                    let feq_i = *Sequence::<f32>::index(&feq_b, i);
+                    let mut q_pi = (cx * cx - comptime!(1.0_f32 / 3.0_f32)) * pi_xx
+                        + (cy * cy - comptime!(1.0_f32 / 3.0_f32)) * pi_yy
+                        + 2.0_f32 * cx * cy * pi_xy;
+                    if comptime!(lattice != LATTICE_D2Q9) {
+                        q_pi += (cz * cz - comptime!(1.0_f32 / 3.0_f32)) * pi_zz
+                            + 2.0_f32 * (cx * cz * pi_xz + cy * cz * pi_yz);
+                    }
+                    let f1_i = col_fac * comptime!(4.5_f32 * w) * q_pi;
+                    let headroom = comptime!((1.0_f32 - 1.0e-6_f32) * w) + feq_i;
+                    if !ddf_is_finite(feq_i) || !ddf_is_finite(f1_i) || headroom <= 0.0_f32 {
+                        reg_alpha = 0.0_f32;
+                    } else if f1_i < -headroom {
+                        let lim = headroom / (-f1_i);
+                        if lim < reg_alpha {
+                            reg_alpha = lim;
+                        }
+                    }
+                }
+            }
+
+            let scale_reg = reg_alpha * col_fac;
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let feq_i = *Sequence::<f32>::index(&feq_b, i);
+                let mut q_pi = (cx * cx - comptime!(1.0_f32 / 3.0_f32)) * pi_xx
+                    + (cy * cy - comptime!(1.0_f32 / 3.0_f32)) * pi_yy
+                    + 2.0_f32 * cx * cy * pi_xy;
+                if comptime!(lattice != LATTICE_D2Q9) {
+                    q_pi += (cz * cz - comptime!(1.0_f32 / 3.0_f32)) * pi_zz
+                        + 2.0_f32 * (cx * cz * pi_xz + cy * cz * pi_yz);
+                }
+                let f_raw = feq_i + scale_reg * comptime!(4.5_f32 * w) * q_pi;
+                let f_min = comptime!((1.0e-6_f32 - 1.0_f32) * w);
+                let f_reg_i = if !ddf_is_finite(f_raw) {
+                    feq_i
+                } else if f_raw < f_min {
+                    f_min
+                } else {
+                    f_raw
+                };
+                let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, next_parity));
+                fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(f_reg_i, fp16s);
+            }
+        } else {
+            let r_eq_m1 = r_eq - 1.0_f32;
+            let u2 = ux * ux + uy * uy + uz * uz;
+
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let feq_i = calc_feq_shifted(r_eq_m1, r_eq, ux, uy, uz, u2, w, cx, cy, cz);
+                let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, next_parity));
+                fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
+            }
         }
     } else {
         // Load shifted incoming populations + Ladd moving-wall bounce-back term gated on `CELL_MOVING`

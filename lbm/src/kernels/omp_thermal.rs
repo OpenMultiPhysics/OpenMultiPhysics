@@ -31,6 +31,65 @@ use crate::kernels::thermal::{
 };
 use crate::lattice::{ThermalLatticeKind, opposite};
 
+/// Compressible `TWALL` shell heat kernel (6 storage buffers): sets `t_buf[c] = tw`,
+/// resyncs total energy `comp_e[c]`, and accumulates Kahan-compensated lattice internal
+/// energy injection `q_step = e_target - e_old = rho * (theta0 / (gamma - 1)) * (tw - t_old)`
+/// into `acc` (`2 * n_cells` floats).
+///
+/// Host conversion to physical power:
+/// `Q_dot [W] = q_s * rho_0 * dx^5 / dt^3 = q_s * (p_0 / theta_0) * dx^3 / dt`.
+#[cube(launch_unchecked)]
+pub fn comp_shell_step_kernel(
+    rho: &[f32],
+    u: &[f32],
+    t_buf: &mut [f32],
+    comp_e: &mut [f32],
+    cells: &[u32],
+    acc: &mut [f32],
+    tw: f32,
+    gamma: f32,
+    theta0: f32,
+    #[comptime] is_3d: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = t_buf.len();
+    let stride = CUBE_COUNT * comptime!(THERMAL_CELL_WORKGROUP as usize);
+    let inv_gm1 = 1.0_f32 / (gamma - 1.0_f32);
+    let th_min = 0.05_f32 * theta0;
+    let th_max = (60.0_f32 * theta0).min(0.42_f32);
+    let th_w = (tw * theta0).clamp(th_min, th_max);
+    let tw_clamped = th_w / theta0;
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let r = rho[cn].max(0.02_f32);
+        let ux = u[cn];
+        let uy = u[n_cells_tot + cn];
+        let mut uz = 0.0_f32;
+        if comptime!(is_3d) {
+            uz = u[2usize * n_cells_tot + cn];
+        }
+        let ke = 0.5_f32 * (ux * ux + uy * uy + uz * uz);
+        let e_old = comp_e[cn];
+        let e_target = r * (th_w * inv_gm1 + ke);
+        let q_step = e_target - e_old;
+
+        t_buf[cn] = tw_clamped;
+        comp_e[cn] = e_target;
+
+        let idx_sum = 2usize * k;
+        let idx_comp = idx_sum + 1usize;
+        let sum = acc[idx_sum];
+        let y = q_step - acc[idx_comp];
+        let s = sum + y;
+        acc[idx_comp] = (s - sum) - y;
+        acc[idx_sum] = s;
+
+        k += stride;
+    }
+}
+
 /// Accumulates Kahan-compensated Dirichlet shell heat flux `(Tw - 1) - sum(g_in)` and assigns
 /// `t_buf[c] = Tw` for fixed-temperature object shell cells (`omp_shell_step`).
 #[cube(launch_unchecked)]
@@ -348,6 +407,49 @@ pub fn add_heat_kernel(
 // ============================================================================
 // Public Host Launch Wrappers
 // ============================================================================
+
+/// Compressible `TWALL` shell heat update over `cells[0..n_cells]` (6 storage buffers).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_comp_shell_step(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    rho: &Handle,
+    u: &Handle,
+    t_buf: &Handle,
+    comp_e: &Handle,
+    cells: &Handle,
+    acc: &Handle,
+    n_cells: u32,
+    tw: f32,
+    gamma: f32,
+    theta0: f32,
+) {
+    let n_tot = (nx as usize) * (ny as usize) * (nz as usize);
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = thermal_list_dispatch(n_cells);
+    unsafe {
+        comp_shell_step_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(rho.clone(), n_tot),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+            BufferArg::from_raw_parts(t_buf.clone(), n_tot),
+            BufferArg::from_raw_parts(comp_e.clone(), n_tot),
+            BufferArg::from_raw_parts(cells.clone(), listed),
+            BufferArg::from_raw_parts(acc.clone(), 2 * listed),
+            tw,
+            gamma,
+            theta0,
+            nz > 1,
+        );
+    }
+}
 
 /// Executes one thermal shell step (`omp_shell_step`) over `cells[0..n_cells]`: reads incoming
 /// thermal energy at step `t`, sets `t_buf[c] = tw`, and accumulates Kahan-compensated

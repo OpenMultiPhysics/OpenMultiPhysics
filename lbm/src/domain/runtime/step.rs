@@ -8,8 +8,13 @@ use crate::domain::halo::split_halo_and_interior;
 use crate::domain::reduce::reduce_fs_metrics;
 use crate::gpu::DeviceCapabilities;
 use crate::gpu::staging::HostStaging;
-use crate::host::engine::run_kernel;
+use crate::host::engine::{FaceConfig, run_kernel};
 use crate::host::objects::coords;
+use crate::kernels::compressible::{
+    build_comp_face_bc, launch_comp_apply_boundary_equil, launch_comp_boundary_refresh_sub,
+    launch_comp_collide_store_sub, launch_comp_flux_energy_sub, launch_comp_pull_macro_sub,
+    launch_comp_shock_sensor_sub,
+};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, RheologyCfg, enqueue_mhd_mean_u_sub, launch_apply_boundary_equil,
     launch_collide_and_stream_mhd_opt_sub, launch_copy_u32, launch_macroscopic_update_mhd_opt_sub, launch_vforce_delta,
@@ -147,6 +152,186 @@ impl MultiDomainRuntime {
             self.exchanger.exchange_f32_slab(clients, &self.grid, &handles, 1, w)?;
         }
         Ok(())
+    }
+
+    pub fn swap_comp_e_halo(&mut self, clients: &[Client], width: u32) -> Result<(), String> {
+        let w = width.min(self.grid.halo_width);
+        if w == 0 {
+            return Ok(());
+        }
+        let handles: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_e.clone()).collect();
+        if handles.len() == self.subs.len() {
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &handles, 1, w)?;
+        }
+        Ok(())
+    }
+
+    /// Uploads updated 30-float compressible face boundary table to every sub-domain.
+    pub fn sync_comp_face_bc(&self, clients: &[Client], faces: &[FaceConfig; 6]) {
+        if !self.comp.enabled {
+            return;
+        }
+        let packed = build_comp_face_bc(faces);
+        for sub in &self.subs {
+            if let Some(ref h) = sub.comp_face_bc {
+                HostStaging::write_bytes(&clients[sub.spec.device_slot], h, bytemuck::cast_slice(&packed));
+            }
+        }
+    }
+
+    /// Runs one compressible ideal-gas Navier–Stokes–Fourier step (`comp=1`) with
+    /// 2-cell halo exchanges before Pass 3 and 1-cell halo exchanges around post-Pass-3
+    /// causal `CELL_EQUIL` refresh (Pass 1a -> 1b -> 3 -> 2 -> 4).
+    pub fn step_comp_and_exchange(
+        &mut self,
+        clients: &[Client],
+        cfg: CoreLaunchCfg,
+        t_cur: u64,
+    ) -> Result<(), String> {
+        let comp = self.comp;
+        let mhd = self.mhd;
+        let h = self.grid.halo_width;
+
+        // Pass 1a -> 1b on each sub-domain interior.
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let mut sub_cfg = sub.ccfg;
+            sub_cfg.f_vol = cfg.f_vol;
+            let th = sub.t_buf.as_ref().expect("comp t_buf");
+            let ss = sub.comp_ss.as_ref().expect("comp comp_ss");
+            let rt = sub.comp_rho_tmp.as_ref().expect("comp comp_rho_tmp");
+            let ut = sub.comp_u_tmp.as_ref().expect("comp comp_u_tmp");
+            let porous = sub.porous_tab.as_ref().map(|p| (p, sub.porous_len));
+            run_kernel("launch_comp_shock_sensor_sub", || {
+                launch_comp_shock_sensor_sub(client, sub_cfg, comp, &sub.flags, &sub.rho, &sub.u, th, ss, sub.ibox);
+            })?;
+            run_kernel("launch_comp_pull_macro_sub", || {
+                launch_comp_pull_macro_sub(
+                    client,
+                    sub_cfg,
+                    comp,
+                    t_cur,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.rho,
+                    &sub.u,
+                    th,
+                    sub.f_field.as_ref(),
+                    &sub.dummy_f32,
+                    porous,
+                    mhd,
+                    rt,
+                    ut,
+                    sub.ibox,
+                );
+            })?;
+        }
+
+        // Width-2 halo swap for MUSCL 2-cell stencil + width-1 shock sensor swap.
+        let rt_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_rho_tmp.clone()).collect();
+        let ut_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_u_tmp.clone()).collect();
+        let ss_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_ss.clone()).collect();
+        let w2 = 2_u32.min(h);
+        let w1 = 1_u32.min(h);
+        if w2 > 0 {
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &rt_hs, 1, w2)?;
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &ut_hs, 3, w2)?;
+            self.swap_t_buf_halo(clients, w2)?;
+            self.swap_comp_e_halo(clients, w2)?;
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &ss_hs, 1, w1)?;
+        }
+
+        // Pass 3: convex-invariant-domain hybrid FVM flux + total-energy update.
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let mut sub_cfg = sub.ccfg;
+            sub_cfg.f_vol = cfg.f_vol;
+            let th = sub.t_buf.as_ref().expect("comp t_buf");
+            let ce = sub.comp_e.as_ref().expect("comp comp_e");
+            let ss = sub.comp_ss.as_ref().expect("comp comp_ss");
+            let rt = sub.comp_rho_tmp.as_ref().expect("comp comp_rho_tmp");
+            let ut = sub.comp_u_tmp.as_ref().expect("comp comp_u_tmp");
+            let cet = sub.comp_e_tmp.as_ref().expect("comp comp_e_tmp");
+            run_kernel("launch_comp_flux_energy_sub", || {
+                launch_comp_flux_energy_sub(
+                    client, sub_cfg, comp, &sub.flags, rt, ut, th, ce, ss, &sub.rho, &sub.u, cet, sub.ibox,
+                );
+            })?;
+        }
+
+        // Width-1 halo swap of post-Pass-3 `(rho, u, comp_e_tmp)` before causal Pass 2 refresh.
+        let cet_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_e_tmp.clone()).collect();
+        if w1 > 0 {
+            self.swap_rho_halo(clients, w1)?;
+            self.swap_u_halo(clients, w1)?;
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &cet_hs, 1, w1)?;
+        }
+
+        // Pass 2 (post-Pass-3 causal refresh): update `CELL_EQUIL` states on `(rho, u, t_buf, comp_e_tmp)`.
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let mut sub_cfg = sub.ccfg;
+            sub_cfg.f_vol = cfg.f_vol;
+            let th = sub.t_buf.as_ref().expect("comp t_buf");
+            let cet = sub.comp_e_tmp.as_ref().expect("comp comp_e_tmp");
+            let bc = sub.comp_face_bc.as_ref().expect("comp comp_face_bc");
+            run_kernel("launch_comp_boundary_refresh_sub", || {
+                launch_comp_boundary_refresh_sub(client, sub_cfg, comp, &sub.flags, bc, &sub.rho, &sub.u, th, cet, sub.ibox);
+            })?;
+        }
+
+        // Width-1 halo swap after Pass 2 so Pass 4 sees fresh `CELL_EQUIL` corner/halo values.
+        if w1 > 0 {
+            self.swap_rho_halo(clients, w1)?;
+            self.swap_u_halo(clients, w1)?;
+            self.swap_t_buf_halo(clients, w1)?;
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &cet_hs, 1, w1)?;
+        }
+
+        // Pass 4: HRR collision + Esoteric Pull store at `t_cur + 1`.
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let mut sub_cfg = sub.ccfg;
+            sub_cfg.f_vol = cfg.f_vol;
+            let th = sub.t_buf.as_ref().expect("comp t_buf");
+            let ss = sub.comp_ss.as_ref().expect("comp comp_ss");
+            let ut = sub.comp_u_tmp.as_ref().expect("comp comp_u_tmp");
+            let ctt = sub.comp_t_tmp.as_ref().expect("comp comp_t_tmp");
+            let cet = sub.comp_e_tmp.as_ref().expect("comp comp_e_tmp");
+            let has_forcing = sub.f_field.is_some() || sub.porous_len > 0 || mhd.enabled;
+            run_kernel("launch_comp_collide_store_sub", || {
+                launch_comp_collide_store_sub(
+                    client,
+                    sub_cfg,
+                    comp,
+                    t_cur,
+                    &sub.fi,
+                    &sub.flags,
+                    th,
+                    ss,
+                    &sub.rho,
+                    &sub.u,
+                    cet,
+                    ctt,
+                    ut,
+                    has_forcing,
+                    sub.ibox,
+                );
+            })?;
+        }
+
+        // Ping-pong swap `t_buf <-> comp_t_tmp` and `comp_e <-> comp_e_tmp`.
+        for sub in &mut self.subs {
+            std::mem::swap(&mut sub.t_buf, &mut sub.comp_t_tmp);
+            std::mem::swap(&mut sub.comp_e, &mut sub.comp_e_tmp);
+        }
+
+        // Finalize step halos for `t_cur + 1`.
+        if w1 > 0 {
+            self.swap_t_buf_halo(clients, w1)?;
+            self.swap_comp_e_halo(clients, w1)?;
+        }
+        self.swap_ddf_halos(clients, cfg.lattice, false, cfg.nz > 1, false, t_cur + 1)
     }
 
     pub fn swap_fs_phi_halo(&mut self, clients: &[Client], width: u32) -> Result<(), String> {
@@ -754,6 +939,9 @@ impl MultiDomainRuntime {
         need_t: bool,
         need_fields: bool,
     ) -> Result<(), String> {
+        if self.comp.enabled {
+            return Ok(());
+        }
         if need_t || (thermal && need_fields) {
             for sub in &self.subs {
                 if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
@@ -893,14 +1081,15 @@ impl MultiDomainRuntime {
         self.post_step_update(clients, cfg, alpha, beta, thermal, false, t, false, true)?;
         let mut rho_glob = vec![1.0_f32; n_global];
         let mut u_glob = vec![0.0_f32; 3 * n_global];
-        let mut t_glob = if thermal { vec![1.0_f32; n_global] } else { Vec::new() };
+        let has_t = thermal || self.comp.enabled;
+        let mut t_glob = if has_t { vec![1.0_f32; n_global] } else { Vec::new() };
         self.stitch_field_slices(
             clients,
             g_dims,
             None,
             Some(&mut rho_glob),
             Some(&mut u_glob),
-            thermal.then_some(t_glob.as_mut_slice()),
+            has_t.then_some(t_glob.as_mut_slice()),
             None,
             None,
         )?;
@@ -938,23 +1127,36 @@ impl MultiDomainRuntime {
         self.swap_flags_halo(clients, h)?;
         self.swap_rho_halo(clients, h)?;
         self.swap_u_halo(clients, h)?;
-        if thermal {
+        if thermal || self.comp.enabled {
             self.swap_t_buf_halo(clients, h)?;
         }
 
         for sub in &self.subs {
             let client = &clients[sub.spec.device_slot];
             let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-            run_kernel("launch_apply_boundary_equil", || {
-                launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
-            })?;
-            if thermal {
-                if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
-                    run_kernel("launch_thermal_apply_boundary_equil", || {
-                        launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
-                    })?;
+            if self.comp.enabled {
+                let th = sub.t_buf.as_ref().expect("comp t_buf");
+                let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                run_kernel("launch_comp_apply_boundary_equil", || {
+                    launch_comp_apply_boundary_equil(
+                        client, sub.ccfg, self.comp, t, &sub.fi, &sub.flags, &sub.rho, &sub.u, th, ce,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
+                        })?;
+                    }
                 }
             }
+        }
+        if self.comp.enabled {
+            self.swap_comp_e_halo(clients, h)?;
         }
         self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t)?;
         for sub in &self.subs {

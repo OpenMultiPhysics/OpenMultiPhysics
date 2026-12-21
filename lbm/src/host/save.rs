@@ -17,11 +17,12 @@ use cubecl::server::Handle;
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::LbmObject;
 use crate::host::probes::VForceSet;
+use crate::kernels::compressible::CompressibleCfg;
 use crate::kernels::core::{launch_copy_device_bytes, launch_copy_u32};
 use crate::lattice::LatticeKind;
 
 const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
-const SAVE_FORMAT_VERSION: u32 = 2;
+const SAVE_FORMAT_VERSION: u32 = 3;
 
 /// Validates whether strong-coupling `SAVE` / `RESTORE` is permitted for the active simulation
 /// configuration (`lbm/PROTOCOL.md`).
@@ -104,6 +105,7 @@ pub struct SavedDeviceSnapshot {
     pub f_field: Vec<u8>,
     pub gi: Option<Vec<u8>>,
     pub temp: Option<Vec<u8>>,
+    pub comp_e: Option<Vec<u8>>,
 }
 
 impl SavedDeviceSnapshot {
@@ -118,6 +120,7 @@ impl SavedDeviceSnapshot {
             f_field: Vec::new(),
             gi: None,
             temp: None,
+            comp_e: None,
         }
     }
 
@@ -130,6 +133,7 @@ impl SavedDeviceSnapshot {
             + self.f_field.len()
             + self.gi.as_ref().map_or(0, Vec::len)
             + self.temp.as_ref().map_or(0, Vec::len)
+            + self.comp_e.as_ref().map_or(0, Vec::len)
     }
 
     /// Reads the active device buffers synchronously into a host snapshot.
@@ -159,6 +163,7 @@ impl SavedDeviceSnapshot {
             f_field: f_bytes,
             gi: gi_bytes,
             temp: temp_bytes,
+            comp_e: None,
         })
     }
 
@@ -235,6 +240,7 @@ pub struct GpuShadowSnapshot {
     pub f_field_bytes: usize,
     pub gi_bytes: usize,
     pub temp_bytes: usize,
+    pub comp_e_bytes: usize,
     pub fi: Handle,
     pub flags: Handle,
     pub rho: Handle,
@@ -242,6 +248,7 @@ pub struct GpuShadowSnapshot {
     pub f_field: Option<Handle>,
     pub gi: Option<Handle>,
     pub temp: Option<Handle>,
+    pub comp_e: Option<Handle>,
     pub ibms: BTreeMap<i32, GpuShadowIbm>,
 }
 
@@ -255,6 +262,7 @@ impl GpuShadowSnapshot {
             + self.f_field_bytes
             + self.gi_bytes
             + self.temp_bytes
+            + self.comp_e_bytes
     }
 
     /// Computes the exact byte footprint for a given lattice geometry/configuration.
@@ -289,6 +297,20 @@ impl GpuShadowSnapshot {
         has_gi: bool,
         has_temp: bool,
     ) -> bool {
+        self.matches_layout_ext(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp, false)
+    }
+
+    pub fn matches_layout_ext(
+        &self,
+        n_cells: usize,
+        q: usize,
+        fp16s: bool,
+        thermal_q: usize,
+        has_f_field: bool,
+        has_gi: bool,
+        has_temp: bool,
+        has_comp_e: bool,
+    ) -> bool {
         self.n_cells == n_cells
             && self.q == q
             && self.fp16s == fp16s
@@ -296,10 +318,12 @@ impl GpuShadowSnapshot {
             && self.f_field.is_some() == has_f_field
             && self.gi.is_some() == has_gi
             && self.temp.is_some() == has_temp
+            && self.comp_e.is_some() == has_comp_e
     }
 
     /// Captures live device buffers into `slot` via device-to-device copies, reusing existing
     /// shadow allocations whenever the domain layout matches.
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_into(
         slot: &mut Option<Self>,
         client: &Client,
@@ -315,16 +339,39 @@ impl GpuShadowSnapshot {
         gi: Option<&Handle>,
         temp: Option<&Handle>,
     ) -> Result<usize, String> {
+        Self::capture_into_ext(slot, client, n_cells, q, fp16s, thermal_q, fi, flags, rho, u, f_field, gi, temp, None)
+    }
+
+    /// Like [`Self::capture_into`], also capturing optional compressible energy buffer `comp_e`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_into_ext(
+        slot: &mut Option<Self>,
+        client: &Client,
+        n_cells: usize,
+        q: usize,
+        fp16s: bool,
+        thermal_q: usize,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: Option<&Handle>,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+        comp_e: Option<&Handle>,
+    ) -> Result<usize, String> {
         let has_f_field = f_field.is_some();
         let has_gi = gi.is_some();
         let has_temp = temp.is_some();
+        let has_comp_e = comp_e.is_some();
         let needs_alloc = match slot.as_ref() {
-            Some(s) => !s.matches_layout(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp),
+            Some(s) => !s.matches_layout_ext(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp, has_comp_e),
             None => true,
         };
         if needs_alloc {
             let [fi_bytes, flags_bytes, rho_bytes, u_bytes, f_field_bytes, gi_bytes, temp_bytes] =
                 Self::expected_bytes(n_cells, q, fp16s, thermal_q, has_f_field, has_gi, has_temp);
+            let comp_e_bytes = if has_comp_e { n_cells * 4 } else { 0 };
             *slot = Some(Self {
                 n_cells,
                 q,
@@ -337,6 +384,7 @@ impl GpuShadowSnapshot {
                 f_field_bytes,
                 gi_bytes,
                 temp_bytes,
+                comp_e_bytes,
                 fi: client.empty(fi_bytes.max(4)),
                 flags: client.empty(flags_bytes.max(4)),
                 rho: client.empty(rho_bytes.max(4)),
@@ -344,6 +392,7 @@ impl GpuShadowSnapshot {
                 f_field: has_f_field.then(|| client.empty(f_field_bytes.max(4))),
                 gi: has_gi.then(|| client.empty(gi_bytes.max(4))),
                 temp: has_temp.then(|| client.empty(temp_bytes.max(4))),
+                comp_e: has_comp_e.then(|| client.empty(comp_e_bytes.max(4))),
                 ibms: BTreeMap::new(),
             });
         }
@@ -361,10 +410,14 @@ impl GpuShadowSnapshot {
         if let (Some(src_t), Some(dst_t)) = (temp, dst.temp.as_ref()) {
             launch_copy_device_bytes(client, src_t, dst_t, dst.temp_bytes, false);
         }
+        if let (Some(src_e), Some(dst_e)) = (comp_e, dst.comp_e.as_ref()) {
+            launch_copy_device_bytes(client, src_e, dst_e, dst.comp_e_bytes, false);
+        }
         Ok(dst.total_bytes())
     }
 
     /// Restores shadow buffers back into the live device handles via device-to-device copies.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_to(
         &self,
         client: &Client,
@@ -375,6 +428,23 @@ impl GpuShadowSnapshot {
         f_field: Option<&Handle>,
         gi: Option<&Handle>,
         temp: Option<&Handle>,
+    ) -> Result<(), String> {
+        self.restore_to_ext(client, fi, flags, rho, u, f_field, gi, temp, None)
+    }
+
+    /// Like [`Self::restore_to`], also restoring optional compressible energy buffer `comp_e`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_to_ext(
+        &self,
+        client: &Client,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: Option<&Handle>,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+        comp_e: Option<&Handle>,
     ) -> Result<(), String> {
         launch_copy_device_bytes(client, &self.fi, fi, self.fi_bytes, self.fp16s);
         launch_copy_device_bytes(client, &self.flags, flags, self.flags_bytes, false);
@@ -388,6 +458,9 @@ impl GpuShadowSnapshot {
         }
         if let (Some(src_t), Some(dst_t)) = (self.temp.as_ref(), temp) {
             launch_copy_device_bytes(client, src_t, dst_t, self.temp_bytes, false);
+        }
+        if let (Some(src_e), Some(dst_e)) = (self.comp_e.as_ref(), comp_e) {
+            launch_copy_device_bytes(client, src_e, dst_e, self.comp_e_bytes, false);
         }
         Ok(())
     }
@@ -450,6 +523,7 @@ pub struct SavedState {
     pub lattice: LatticeKind,
     pub thermal: bool,
     pub fp16s: bool,
+    pub comp: CompressibleCfg,
     pub t: u64,
     pub t_flow: u64,
     pub frozen_flow: bool,
@@ -481,10 +555,41 @@ impl SavedState {
         I: IntoIterator<Item = (i32, u32, bool)>,
         P: IntoIterator<Item = (u16, u32)>,
     {
+        self.validate_restore_parity_ext(
+            nx,
+            ny,
+            nz,
+            lattice,
+            thermal,
+            fp16s,
+            CompressibleCfg::default(),
+            current_ibm,
+            current_particles,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_restore_parity_ext<'a, I, P>(
+        &self,
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        lattice: LatticeKind,
+        thermal: bool,
+        fp16s: bool,
+        comp: CompressibleCfg,
+        current_ibm: I,
+        current_particles: P,
+    ) -> Result<(), String>
+    where
+        I: IntoIterator<Item = (i32, u32, bool)>,
+        P: IntoIterator<Item = (u16, u32)>,
+    {
         if (self.nx, self.ny, self.nz) != (nx, ny, nz)
             || self.lattice != lattice
             || self.thermal != thermal
             || self.fp16s != fp16s
+            || self.comp != comp
         {
             return Err("RESTORE: domain dimensions or configuration changed since the SAVE".into());
         }
@@ -548,6 +653,7 @@ impl SavedState {
         push_bytes(&mut out, &self.buffers.f_field);
         push_opt_bytes(&mut out, self.buffers.gi.as_deref());
         push_opt_bytes(&mut out, self.buffers.temp.as_deref());
+        push_opt_bytes(&mut out, self.buffers.comp_e.as_deref());
 
         push_u64(&mut out, self.host_flags.len() as u64);
         for &f in &self.host_flags {
@@ -601,6 +707,11 @@ impl SavedState {
         push_f32(&mut out, self.mhd_e_ind[0]);
         push_f32(&mut out, self.mhd_e_ind[1]);
         push_f32(&mut out, self.mhd_e_ind[2]);
+        out.push(u8::from(self.comp.enabled));
+        push_f32(&mut out, self.comp.gamma);
+        push_f32(&mut out, self.comp.pr);
+        push_f32(&mut out, self.comp.theta0);
+        push_f32(&mut out, self.comp.suth);
         out
     }
 
@@ -639,6 +750,7 @@ impl SavedState {
             f_field: cur.bytes()?,
             gi: cur.opt_bytes()?,
             temp: cur.opt_bytes()?,
+            comp_e: cur.opt_bytes()?,
         };
 
         let nf = cur.u64()? as usize;
@@ -702,7 +814,14 @@ impl SavedState {
             vforces.insert(id, VForceSet { cells, forces });
         }
 
-        let mhd_e_ind = if cur.pos + 12 == bytes.len() { [cur.f32()?, cur.f32()?, cur.f32()?] } else { [0.0; 3] };
+        let mhd_e_ind = [cur.f32()?, cur.f32()?, cur.f32()?];
+        let comp = CompressibleCfg {
+            enabled: cur.u8()? != 0,
+            gamma: cur.f32()?,
+            pr: cur.f32()?,
+            theta0: cur.f32()?,
+            suth: cur.f32()?,
+        };
 
         if cur.pos != bytes.len() {
             return Err("RESTORE: trailing bytes in checkpoint".to_string());
@@ -715,6 +834,7 @@ impl SavedState {
             lattice,
             thermal,
             fp16s,
+            comp,
             t,
             t_flow,
             frozen_flow,
@@ -900,6 +1020,7 @@ mod tests {
             lattice: LatticeKind::D2Q9,
             thermal: false,
             fp16s: false,
+            comp: CompressibleCfg::default(),
             t: 42,
             t_flow: 42,
             frozen_flow: false,
@@ -912,6 +1033,7 @@ mod tests {
                 f_field: vec![0; 768],
                 gi: None,
                 temp: None,
+                comp_e: None,
             },
             host_flags: vec![0; 64],
             host_owner: vec![0xFFFF; 64],

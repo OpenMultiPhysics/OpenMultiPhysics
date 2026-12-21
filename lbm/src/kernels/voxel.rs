@@ -24,12 +24,14 @@ use half::f16;
 use crate::flags::{
     CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
 };
+use crate::kernels::compressible::{comp_speed2, comp_w_theta};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, box_dispatch, calc_feq_shifted, decode_ddf_elem, encode_ddf_elem, esoteric_slot,
     lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices, lattice_neighbor_indices_linear, lattice_q,
     lattice_w, load_neighbor_idx, store_neighbor_idx,
 };
 use crate::lattice::opposite;
+use crate::lattice::opposite_u32;
 
 const TILE_DIM: u32 = 16;
 const TRI_BATCH: usize = 256;
@@ -358,12 +360,18 @@ pub fn classify_moving_cells_kernel(
 }
 
 /// Galilean-invariant Wen et al. (2014) momentum exchange over listed `CELL_SOLID` cells.
+///
+/// Storage buffers: **9** (`fi, flags, u, phi_or_rho, t_buf, cells, out_fx, out_fy, out_fz`).
+/// When `comp == false`, `t_buf` aliases `phi_or_rho` and is unused; when `comp == true`,
+/// `phi_or_rho` holds `rho` and `t_buf` holds normalized temperature `T_tilde = theta / theta0`,
+/// keeping `fs` and `comp` mutually exclusive at 9 bindings total.
 #[cube(launch_unchecked)]
 pub fn force_cells_kernel<F: Float>(
     fi: &[F],
     flags: &[u32],
     u: &[f32],
     phi: &[f32],
+    t_buf: &[f32],
     cells: &[u32],
     out_fx: &mut [f32],
     out_fy: &mut [f32],
@@ -371,11 +379,14 @@ pub fn force_cells_kernel<F: Float>(
     nx: u32,
     ny: u32,
     nz: u32,
+    theta0: f32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] accumulate: bool,
     #[comptime] fs: bool,
+    #[comptime] comp: bool,
+    #[comptime] ibb: bool,
 ) {
     let n_listed = cells.len();
     let n_cells_tot = flags.len();
@@ -414,11 +425,44 @@ pub fn force_cells_kernel<F: Float>(
                 let cy = comptime!(lattice_cy(lattice, i) as f32);
                 let cz = comptime!(lattice_cz(lattice, i) as f32);
                 let w = comptime!(lattice_w(lattice, i));
-                let d = comptime!(6.0_f32 * w) * (cx * uwx + cy * uwy + cz * uwz);
-                let s = 2.0_f32 * f_in - d;
-                fx += cx * s - uwx * d;
-                fy += cy * s - uwy * d;
-                fz += cz * s - uwz * d;
+                let cu = cx * uwx + cy * uwy + cz * uwz;
+                if comptime!(comp) {
+                    let sp2 = comptime!(comp_speed2(lattice, i));
+                    let rho_nb = phi[nb].max(0.02_f32);
+                    let th_nb = (t_buf[nb].max(0.05_f32) * theta0).max(1.0e-5_f32);
+                    let w_th = comp_w_theta(lattice, sp2, th_nb);
+                    let w_th0 = comp_w_theta(lattice, sp2, theta0);
+                    let d = 2.0_f32 * rho_nb * (w_th / th_nb) * cu;
+                    let s_val = 2.0_f32 * f_in + 2.0_f32 * (w - w_th0) - d;
+                    fx += cx * s_val - uwx * d;
+                    fy += cy * s_val - uwy * d;
+                    fz += cz * s_val - uwz * d;
+                } else {
+                    let d = comptime!(6.0_f32 * w) * cu;
+                    if comptime!(ibb && !fs) {
+                        let nb_bo = f_nb & comptime!(MASK_BOUNDARY);
+                        if nb_bo == comptime!(CELL_FLUID) || nb_bo == comptime!(CELL_MOVING) {
+                            let slot_opp = comptime!(esoteric_slot(opposite(i), parity));
+                            let f_stored = decode_ddf_elem::<F>(fi[src_cell + slot_opp * n_cells_tot], fp16s);
+                            let f_refl = if nb_bo == comptime!(CELL_MOVING) { f_stored - d } else { f_stored };
+                            let s_val = f_in + f_refl;
+                            let diff_val = f_in - f_refl;
+                            fx += cx * s_val - uwx * diff_val;
+                            fy += cy * s_val - uwy * diff_val;
+                            fz += cz * s_val - uwz * diff_val;
+                        } else {
+                            let s_val = 2.0_f32 * f_in - d;
+                            fx += cx * s_val - uwx * d;
+                            fy += cy * s_val - uwy * d;
+                            fz += cz * s_val - uwz * d;
+                        }
+                    } else {
+                        let s_val = 2.0_f32 * f_in - d;
+                        fx += cx * s_val - uwx * d;
+                        fy += cy * s_val - uwy * d;
+                        fz += cz * s_val - uwz * d;
+                    }
+                }
             }
         }
 
@@ -1066,6 +1110,128 @@ pub fn launch_force_cells_ext(
     out_fz: &Handle,
     accumulate: bool,
 ) {
+    launch_force_cells_inner(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        u,
+        fs_phi,
+        None,
+        1.0_f32 / 3.0_f32,
+        cells,
+        n_cells,
+        out_fx,
+        out_fy,
+        out_fz,
+        accumulate,
+        false,
+        false,
+    );
+}
+
+/// Curved-wall IBB variant of [`launch_force_cells_ext`] using force-consistent reflected momentum
+/// exchange (`f_in + f_refl`, Mei, Yu, Shyy & Luo 2002 Eq. 29 / Wen et al. 2014) on non-FS links.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_force_cells_ibb(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    n_cells: u32,
+    out_fx: &Handle,
+    out_fy: &Handle,
+    out_fz: &Handle,
+    accumulate: bool,
+    ibb: bool,
+) {
+    launch_force_cells_inner(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        u,
+        None,
+        None,
+        1.0_f32 / 3.0_f32,
+        cells,
+        n_cells,
+        out_fx,
+        out_fy,
+        out_fz,
+        accumulate,
+        false,
+        ibb,
+    );
+}
+
+/// Compressible ideal-gas variant of [`launch_force_cells_ext`] (reuses the `phi` slot for `rho`,
+/// keeping 9 storage buffers total; adds `2 * (w_i - w_i(theta0))` and scales moving-wall terms
+/// by `rho_nb * w_i(theta) / max(theta, 1e-5)`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_force_cells_comp(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    rho: &Handle,
+    t_buf: &Handle,
+    theta0: f32,
+    cells: &Handle,
+    n_cells: u32,
+    out_fx: &Handle,
+    out_fy: &Handle,
+    out_fz: &Handle,
+    accumulate: bool,
+) {
+    launch_force_cells_inner(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        u,
+        Some(rho),
+        Some(t_buf),
+        theta0,
+        cells,
+        n_cells,
+        out_fx,
+        out_fy,
+        out_fz,
+        accumulate,
+        true,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_force_cells_inner(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    phi_or_rho: Option<&Handle>,
+    t_buf: Option<&Handle>,
+    theta0: f32,
+    cells: &Handle,
+    n_cells: u32,
+    out_fx: &Handle,
+    out_fy: &Handle,
+    out_fz: &Handle,
+    accumulate: bool,
+    comp: bool,
+    ibb: bool,
+) {
     let n_tot = cfg.cells();
     if n_tot == 0 || n_cells == 0 {
         return;
@@ -1074,10 +1240,11 @@ pub fn launch_force_cells_ext(
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
     let listed = n_cells as usize;
-    let (phi_handle, fs_on) = match fs_phi {
-        Some(h) => (h, true),
+    let (phi_handle, fs_on) = match phi_or_rho {
+        Some(h) => (h, !comp),
         None => (u, false),
     };
+    let t_handle = t_buf.unwrap_or(phi_handle);
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
@@ -1090,6 +1257,7 @@ pub fn launch_force_cells_ext(
                 BufferArg::from_raw_parts(flags.clone(), n_tot),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
                 BufferArg::from_raw_parts(phi_handle.clone(), n_tot),
+                BufferArg::from_raw_parts(t_handle.clone(), n_tot),
                 BufferArg::from_raw_parts(cells.clone(), listed),
                 BufferArg::from_raw_parts(out_fx.clone(), listed),
                 BufferArg::from_raw_parts(out_fy.clone(), listed),
@@ -1097,11 +1265,14 @@ pub fn launch_force_cells_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                theta0,
                 lattice,
                 true,
                 parity,
                 accumulate,
                 fs_on,
+                comp,
+                ibb,
             );
         } else {
             force_cells_kernel::launch_unchecked::<f32>(
@@ -1112,6 +1283,7 @@ pub fn launch_force_cells_ext(
                 BufferArg::from_raw_parts(flags.clone(), n_tot),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
                 BufferArg::from_raw_parts(phi_handle.clone(), n_tot),
+                BufferArg::from_raw_parts(t_handle.clone(), n_tot),
                 BufferArg::from_raw_parts(cells.clone(), listed),
                 BufferArg::from_raw_parts(out_fx.clone(), listed),
                 BufferArg::from_raw_parts(out_fy.clone(), listed),
@@ -1119,11 +1291,14 @@ pub fn launch_force_cells_ext(
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                theta0,
                 lattice,
                 false,
                 parity,
                 accumulate,
                 fs_on,
+                comp,
+                ibb,
             );
         }
     }
@@ -1746,6 +1921,214 @@ pub fn launch_force_reduce_objects(
             periodic_mask,
             u32::from(zero_after),
         );
+    }
+}
+
+#[cube]
+fn esoteric_slot_u32(i: u32, #[comptime] parity: bool) -> u32 {
+    if i == 0u32 {
+        0u32
+    } else if (i & 1u32) == 1u32 {
+        if comptime!(parity) { i } else { i + 1u32 }
+    } else if comptime!(parity) {
+        i
+    } else {
+        i - 1u32
+    }
+}
+
+/// Sparse post-collide-stream curved-wall interpolated bounce-back correction (Bouzidi, Firdaouss
+/// & Lallemand, Phys. Fluids 13:3452, 2001; Yu, Mei, Luo & Shyy, Prog. Aerosp. Sci. 39:329, 2003).
+///
+/// Each packed 4-word entry in `links` stores `[fluid_cell, solid_cell, dir_and_flag, q_bits]`,
+/// where `dir = dir_and_flag & 0xFF` points from `fluid_cell` toward `solid_cell`, bit `0x100`
+/// flags an active geometric ray-surface intersection, and `q in [0.05, 0.99]` is the normalized
+/// wall distance along `fluid_cell -> solid_cell`.
+///
+/// Runs at `parity = (t_cur + 1) & 1` right after `collide_and_stream_kernel(t_cur)` so all reads
+/// hit fluid-originating post-collision slots while writes hit only the solid-to-fluid incoming
+/// slot read by `fluid_cell` at `t_cur + 1` (race-free in place across all links). The Ladd
+/// moving-wall term `Delta_u = 6 * w * (c_opp · u_w)` is pre-subtracted so the subsequent
+/// `collide_and_stream_kernel` read recovers the exact interpolated bounce-back value without
+/// modifying the core kernel or adding any binding to it.
+///
+/// Storage buffers: **4** (`fi`, `flags`, `u`, `links`).
+#[cube(launch_unchecked)]
+pub fn curved_wall_ibb_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    u: &[f32],
+    links: &[u32],
+    n_links: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nx_i = nx as i32;
+    let ny_i = ny as i32;
+    let nz_i = nz as i32;
+    let q_lat = comptime!(lattice_q(lattice));
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+
+    let mut k = ABSOLUTE_POS;
+    while k < (n_links as usize) {
+        let base = k * 4usize;
+        let xf = links[base] as usize;
+        let s = links[base + 1usize] as usize;
+        let dir_flag = links[base + 2usize];
+        let q = f32::reinterpret(links[base + 3usize]).clamp(0.05_f32, 0.99_f32);
+        let dir = dir_flag & 0xFF_u32;
+
+        if (dir_flag & 0x100_u32) != 0u32 && dir >= 1u32 && dir < (q_lat as u32) {
+            let xf_bo = flags[xf] & comptime!(MASK_BOUNDARY);
+            let s_bo = flags[s] & comptime!(MASK_BOUNDARY);
+            if (xf_bo == comptime!(CELL_FLUID) || xf_bo == comptime!(CELL_MOVING))
+                && s_bo == comptime!(CELL_SOLID)
+            {
+                let mut cx_i = 0_i32;
+                let mut cy_i = 0_i32;
+                let mut cz_i = 0_i32;
+                let mut w_d = 0.0_f32;
+                #[unroll]
+                for idx in 1usize..q_lat {
+                    if (idx as u32) == dir {
+                        cx_i = comptime!(lattice_cx(lattice, idx));
+                        cy_i = comptime!(lattice_cy(lattice, idx));
+                        cz_i = comptime!(lattice_cz(lattice, idx));
+                        w_d = comptime!(lattice_w(lattice, idx));
+                    }
+                }
+
+                let fx_c = (xf % nx_u) as i32;
+                let fy_c = ((xf / nx_u) % ny_u) as i32;
+                let fz_c = (xf / (nx_u * ny_u)) as i32;
+                let mut bx = fx_c - cx_i;
+                if bx < 0_i32 {
+                    bx += nx_i;
+                } else if bx >= nx_i {
+                    bx -= nx_i;
+                }
+                let mut by = fy_c - cy_i;
+                if by < 0_i32 {
+                    by += ny_i;
+                } else if by >= ny_i {
+                    by -= ny_i;
+                }
+                let mut bz = fz_c - cz_i;
+                if bz < 0_i32 {
+                    bz += nz_i;
+                } else if bz >= nz_i {
+                    bz -= nz_i;
+                }
+                let opp = opposite_u32(dir);
+                let slot_dir = (esoteric_slot_u32(dir, parity) as usize) * n_cells;
+                let slot_opp = (esoteric_slot_u32(opp, parity) as usize) * n_cells;
+                let dir_odd = (dir & 1u32) == 1u32;
+                let idx_out_xf = if dir_odd { s + slot_dir } else { xf + slot_dir };
+                let idx_dst = if dir_odd { s + slot_opp } else { xf + slot_opp };
+
+                let xff = ((bz as usize) * ny_u + (by as usize)) * nx_u + (bx as usize);
+                let xff_bo = flags[xff] & comptime!(MASK_BOUNDARY);
+                if xff_bo == comptime!(CELL_FLUID) || xff_bo == comptime!(CELL_MOVING) {
+                    let idx_out_xff = if dir_odd { xf + slot_dir } else { xff + slot_dir };
+                    let idx_in_xf_opp = if dir_odd { xf + slot_opp } else { xff + slot_opp };
+
+                    let f_out_xf = decode_ddf_elem::<F>(fi[idx_out_xf], fp16s);
+                    let f_out_xff = decode_ddf_elem::<F>(fi[idx_out_xff], fp16s);
+                    let f_in_xf_opp = decode_ddf_elem::<F>(fi[idx_in_xf_opp], fp16s);
+
+                    let mut delta_u = 0.0_f32;
+                    if xf_bo == comptime!(CELL_MOVING) {
+                        let uwx = u[s];
+                        let uwy = u[n_cells + s];
+                        let uwz = u[2usize * n_cells + s];
+                        let cu = (cx_i as f32) * uwx + (cy_i as f32) * uwy + (cz_i as f32) * uwz;
+                        delta_u = -6.0_f32 * w_d * cu;
+                    }
+
+                    let f_corr = if q < 0.5_f32 {
+                        let two_q = 2.0_f32 * q;
+                        two_q * f_out_xf + (1.0_f32 - two_q) * f_out_xff
+                    } else {
+                        let inv_2q = 0.5_f32 / q;
+                        inv_2q * f_out_xf + (1.0_f32 - inv_2q) * f_in_xf_opp + (inv_2q - 1.0_f32) * delta_u
+                    };
+
+                    if (u32::reinterpret(f_corr) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32 {
+                        fi[idx_dst] = encode_ddf_elem::<F>(f_corr, fp16s);
+                    }
+                } else {
+                    fi[idx_dst] = fi[idx_out_xf];
+                }
+            }
+        }
+
+        k += stride;
+    }
+}
+
+/// Dispatches `curved_wall_ibb_kernel` at `t_next = t_cur + 1` over `n_links` packed 4-word
+/// curved-wall boundary links (`[fluid_cell, solid_cell, dir_and_flag, q_bits]`).
+pub fn launch_curved_wall_ibb(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t_next: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    links: &Handle,
+    n_links: u32,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || n_links == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t_next & 1) != 0;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_links);
+    unsafe {
+        if cfg.fp16s {
+            curved_wall_ibb_kernel::launch_unchecked::<f16>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(links.clone(), 4 * (n_links as usize)),
+                n_links,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                true,
+                parity,
+            );
+        } else {
+            curved_wall_ibb_kernel::launch_unchecked::<f32>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+                BufferArg::from_raw_parts(links.clone(), 4 * (n_links as usize)),
+                n_links,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                false,
+                parity,
+            );
+        }
     }
 }
 

@@ -65,6 +65,19 @@ pub fn reduce_trange(per_domain: &[(f64, f64)]) -> (f64, f64) {
     (t_min, t_max)
 }
 
+/// Deterministic `0..S-1` `(rho_min, rho_max, ma_max)` reduction across sub-domains (propagates `NaN`).
+pub fn reduce_comp_extrema(per_domain: &[(f64, f64, f64)]) -> (f64, f64, f64) {
+    let Some(&(mut r_min, mut r_max, mut ma_max)) = per_domain.first() else {
+        return (0.0, 0.0, 0.0);
+    };
+    for &(lo, hi, ma) in &per_domain[1..] {
+        r_min = if r_min.is_nan() || lo.is_nan() { f64::NAN } else { r_min.min(lo) };
+        r_max = if r_max.is_nan() || hi.is_nan() { f64::NAN } else { r_max.max(hi) };
+        ma_max = if ma_max.is_nan() || ma.is_nan() { f64::NAN } else { ma_max.max(ma) };
+    }
+    (r_min, r_max, ma_max)
+}
+
 /// Reduces scalar `(substeps, fluxes, inflows)` across sub-domains: `max` substeps and
 /// deterministic `0..S-1` `f64` sum of boundary fluxes and inflows.
 pub fn reduce_scal(per_domain: &[(u32, Vec<f64>, Vec<f64>)]) -> (u32, Vec<f64>, Vec<f64>) {

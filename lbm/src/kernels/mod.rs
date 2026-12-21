@@ -1,5 +1,6 @@
 //! CubeCL GPU compute kernels for `omp-lbm`.
 
+pub mod compressible;
 pub mod core;
 pub mod freesurf;
 pub mod halo;

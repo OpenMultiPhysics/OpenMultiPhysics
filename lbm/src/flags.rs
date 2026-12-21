@@ -35,7 +35,8 @@ pub const CELL_MOVING: u32 = 2 << BOUNDARY_SHIFT;
 pub const CELL_SOLID: u32 = 3 << BOUNDARY_SHIFT;
 
 /// Bit shift of the 2-bit `CELL_EQUIL` sub-mode inside `flags`:
-/// `0` = standard fixed equilibrium far-field, `1` = Zou–He velocity inlet, `2` = Zou–He pressure outlet.
+/// `0` = standard fixed equilibrium far-field, `1` = Zou–He velocity inlet,
+/// `2` = Zou–He pressure outlet, `3` = compressible supersonic outflow.
 pub const EQUIL_MODE_SHIFT: u32 = 5;
 
 /// 2-bit `CELL_EQUIL` sub-mode mask inside `flags`.
@@ -49,6 +50,10 @@ pub const EQUIL_VEL_INLET: u32 = 1 << EQUIL_MODE_SHIFT;
 
 /// Zou–He pressure outlet (`CELL_EQUIL` sub-mode 2): prescribed `rho`, normal velocity solved from incoming DDFs.
 pub const EQUIL_PRESS_OUTLET: u32 = 2 << EQUIL_MODE_SHIFT;
+
+/// Compressible supersonic outflow (`CELL_EQUIL` sub-mode 3): zero-gradient extrapolation with
+/// subsonic pressure relaxation toward `theta0` when `|u_n| < c`.
+pub const EQUIL_SUPERSONIC_OUTFLOW: u32 = 3 << EQUIL_MODE_SHIFT;
 
 /// Bit shift of the 3-bit boundary face index (`0..=5` = `x0, x1, y0, y1, z0, z1`) for Zou–He `CELL_EQUIL` cells.
 pub const EQUIL_FACE_SHIFT: u32 = 7;

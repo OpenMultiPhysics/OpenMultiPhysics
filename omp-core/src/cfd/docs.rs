@@ -5,10 +5,22 @@
 pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
     Some(match (kind, key) {
         ("cfd_domain", "dim") => {
-            "Lattice dimension and velocity set (`omp-lbm`): 2D (D2Q9, x–y plane), 3D (D3Q19), or 3D (D3Q27). D3Q27 adds the 8 diagonal speeds for higher isotropy at higher VRAM and bandwidth cost."
+            "Lattice dimension and velocity set (`omp-lbm`): 2D (D2Q9, x–y plane), 3D (D3Q19), or 3D (D3Q27). D3Q27 adds the 8 diagonal speeds for higher isotropy at higher VRAM and bandwidth cost; in Automatic compressibility mode, 3D D3Q19 upgrades to D3Q27 at Ma ≥ 1.20 when VRAM permits."
+        }
+        ("cfd_domain", "compressibility") => {
+            "Selects low-Mach incompressible LBM (Ma < 0.30) or compressible calorically perfect ideal-gas LBM (`comp=1`) for transonic (0.30 ≤ Ma < 1.20), supersonic (1.20 ≤ Ma < 5.00), and hypersonic (Ma ≥ 5.00) gas flows. Automatic switches from Mach number while leaving low-Mach, water, VOF, and non-Newtonian runs unchanged."
+        }
+        ("cfd_domain", "gamma") => {
+            "Constant specific heat ratio γ = c_p / c_v for calorically perfect ideal-gas compressible flow (air ≈ 1.4; valid range [1.02, 1.67]). Real-gas vibrational excitation (> 800 K) and dissociation/radiation (> 2000 K) are not modeled."
+        }
+        ("cfd_domain", "p_amb") => {
+            "Ambient static pressure p₀ [Pa abs] for compressible ideal-gas flow. Sets Air preset density consistently via ρ₀ = p₀ / (R·T₀); gauge pressure is p₀·(ρ_lat·T̃ − 1)."
+        }
+        ("cfd_domain", "sutherland") => {
+            "Enables Sutherland's temperature-dependent viscosity law μ(T) in compressible ideal-gas mode using air's constant S = 110.4 K (disable for non-air gases requiring constant dynamic viscosity)."
         }
         ("cfd_domain", "precision") => {
-            "Storage precision of the distribution functions (`DDF`): Automatic uses FP32 in 2D and FP16S in 3D; FP32 uses 32-bit floats to avoid half-precision range limits at twice the DDF VRAM."
+            "Storage precision of the distribution functions (`DDF`): Automatic uses FP32 in 2D and FP16S in 3D; FP32 uses 32-bit floats to avoid half-precision range limits at twice the DDF VRAM. Compressible ideal-gas mode (`comp=1`) always locks FP32."
         }
         ("cfd_domain", "free_surface") => {
             "Single-phase Volume-of-Fluid (`VOF`) free-surface tracking (`omp-lbm` Protocol v3) with Parker–Youngs normals, height-function/PLIC curvature, static wall contact angle θ_w, wave-maker inlets, and 2-way rigid 6-DOF body wetting forces. Incompatible with thermal lattices, species, gas-jet inlets, rotors, flexible FE parts, and immersed-boundary markers."

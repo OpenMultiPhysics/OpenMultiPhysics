@@ -18,8 +18,8 @@ mod validate;
 pub(crate) use build::build;
 pub use helpers::probe_dp_hydro;
 pub(super) use helpers::{InletOpening, asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions};
-pub use validate::validate;
-pub(crate) use validate::{device_info_list, lattice_demand};
+pub use validate::{device_info_list, validate};
+pub(crate) use validate::lattice_demand;
 
 use super::fsi::{Flex, FlexKind, Markers};
 use super::geom::{V3, add, cross, dot, norm, qmul, qrot, scale, sub};
@@ -626,6 +626,19 @@ struct Dom {
     last_rotor_omega: Vec<f64>,
     /// strictly RT-gated fast mode (`false` in Regular, Opt/FD, MC, and V&V runs)
     rt_fast_mode: bool,
+    /// compressible calorically perfect ideal-gas mode (`comp=1`, total energy in `t_buf` as `T/T0`)
+    compressible: bool,
+    /// reference speed of sound c₀ [m/s]
+    c0_phys: f64,
+    /// lattice reference temperature θ₀ = c₀,lat²/γ [-] and stagnation temperature ratio / value [K]
+    theta0: f64,
+    theta_stag: f64,
+    t0_stag_k: f64,
+    /// reference Mach number Ma_ref = U_ref / c₀ [-] and latest extrema across fluid cells / probes
+    ma_ref: f64,
+    ma_max: f64,
+    rho_min: f64,
+    rho_max: f64,
 }
 
 /// Decoded coarse 3D velocity grid from `omp-lbm`'s `VOLUME` reply (world frame [m/s]),
@@ -924,6 +937,7 @@ struct DomSaved {
     auto_freeze_streak: u32,
     auto_freeze_prev: Option<(f64, Vec<V3>, Vec<V3>, Vec<f64>)>,
     follow_wall_app: (bool, V3, V3),
+    comp_extrema: (f64, f64, f64),
 }
 
 /// Reactions of the transported species in a lattice and what they did in the last step.

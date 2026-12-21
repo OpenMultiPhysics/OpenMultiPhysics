@@ -1,11 +1,13 @@
+use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling};
 use super::helpers::{
     connected_comp_ifaces, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, per_device_weight_shares,
 };
 use crate::cfd::defs::{
-    BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FSI_MODES, HEAT_MODES, INLET,
-    INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PARTICLES, PRECISIONS, PROBE_MODES,
-    RHEOLOGIES, ROTOR_MODELS, detailed, fluid_props, is_cfd, is_dim3,
+    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES,
+    FSI_MODES, HEAT_MODES, INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PARTICLES,
+    PRECISIONS, PROBE_MODES, RHEOLOGIES, ROTOR_MODELS, compressibility_is_auto, compressibility_is_forced_comp,
+    compressibility_is_forced_incomp, detailed, fluid_props, is_cfd, is_dim3,
 };
 use crate::cfd::geom::{V3, norm, scale, sub, unit};
 use crate::cfd::helper::{self, DeviceInfo};
@@ -15,7 +17,7 @@ use crate::model::{Project, StudyKind};
 use crate::params::P;
 
 /// Compute devices seen by an installed CFD helper with runtime/backend metadata (asked once per process).
-pub(crate) fn device_info_list() -> &'static Option<Vec<DeviceInfo>> {
+pub fn device_info_list() -> &'static Option<Vec<DeviceInfo>> {
     static INFOS: std::sync::OnceLock<Option<Vec<DeviceInfo>>> = std::sync::OnceLock::new();
     INFOS.get_or_init(|| helper::device_infos().ok())
 }
@@ -26,31 +28,82 @@ pub(super) fn gravity_confined(dp: &P, dim3: bool, g_dom: V3) -> bool {
         && (!dim3 || g_dom[2].abs() <= 1e-12 || dp.choice("bc_z") == BCS[2])
 }
 
+/// Computes peak free-stream speed magnitude and unit direction for `cfd_domain` `c` in `case`.
+fn domain_u_inf_peak(project: &Project, dp: &P, dim3: bool) -> (f64, V3) {
+    let dir = match dp.vec3("dir") {
+        Ok(d) => {
+            if dim3 {
+                unit(d)
+            } else {
+                unit([d[0], d[1], 0.0])
+            }
+        }
+        Err(_) => [1.0, 0.0, 0.0],
+    };
+    let u_inf = dp.func("u_inf");
+    let ns = 400;
+    let mut peak = 0.0_f64;
+    for i in 0..=ns {
+        let u = u_inf.eval(project.study.t_end * i as f64 / ns as f64).abs();
+        if u > peak {
+            peak = u;
+        }
+    }
+    (peak, dir)
+}
+
+/// Evaluates Mach-regime metadata for `cfd_domain` `dp` using explicit `u_ref` or peak `u_inf`.
+fn domain_mach_info(_project: &Project, dp: &P, _dim3: bool, u_inf_peak: f64) -> MachRegimeInfo {
+    let fluid = dp.choice("fluid");
+    let comp_mode = dp.choice("compressibility");
+    let gamma = dp.num("gamma").unwrap_or(1.4);
+    let t0_k = dp.num("T0").unwrap_or(293.15);
+    let cp = fluid_props(&fluid).map(|p| p[3]).or_else(|| dp.num("cp").ok()).unwrap_or(1005.0);
+    let u_ref = dp.num("u_ref").ok().filter(|v| *v > 0.0).unwrap_or(u_inf_peak);
+    let free_surface = dp.boolean("free_surface");
+    let non_newtonian = dp.choice("rheology") == RHEOLOGIES[1];
+    MachRegimeInfo::evaluate(&fluid, &comp_mode, gamma, t0_k, cp, u_ref, free_surface, non_newtonian)
+}
+
 /// Device bytes per cell estimate of `cfd_domain` `dp`, accounting for lattice (`D2Q9`/`D3Q19`/`D3Q27`),
-/// DDF precision (`FP32`/`FP16S`), thermal lattice, free-surface VOF, and transported scalars.
-fn domain_bytes_per_cell(dp: &P, dim3: bool) -> f64 {
+/// DDF precision (`FP32`/`FP16S`), compressible ideal gas (`+36 B/cell`, no thermal `gi` DDFs, locked `FP32`),
+/// thermal lattice, free-surface VOF, and transported scalars.
+fn domain_bytes_per_cell(dp: &P, dim3: bool, comp: bool, auto_q27: bool) -> f64 {
     let q = if !dim3 {
         9.0
-    } else if dp.choice("dim") == DIMS[2] || dp.choice("lattice") == "D3Q27" {
+    } else if dp.choice("dim") == DIMS[2] || dp.choice("lattice") == "D3Q27" || auto_q27 {
         27.0
     } else {
         19.0
     };
-    let bpe = match dp.choice("precision").as_str() {
-        p if p == PRECISIONS[1] => 4.0,
-        p if p == PRECISIONS[2] => 2.0,
-        _ => {
-            if dim3 {
-                2.0
-            } else {
-                4.0
+    let bpe = if comp {
+        4.0
+    } else {
+        match dp.choice("precision").as_str() {
+            p if p == PRECISIONS[1] => 4.0,
+            p if p == PRECISIONS[2] => 2.0,
+            _ => {
+                if dim3 {
+                    2.0
+                } else {
+                    4.0
+                }
             }
         }
     };
-    let thermal = dp.boolean("thermal");
+    let thermal = !comp && dp.boolean("thermal");
     let fs = dp.boolean("free_surface");
     // 29 B/cell base overhead (flags, rho, u, f_field) preserves 65 B (2D D2Q9 FP32) and 67 B (3D D3Q19 FP16S)
-    29.0 + q * bpe + if thermal { 32.0 } else { 0.0 } + if fs { 28.0 } else { 0.0 } + scalar_bytes(dp)
+    29.0 + q * bpe
+        + if comp {
+            36.0
+        } else if thermal {
+            32.0
+        } else {
+            0.0
+        }
+        + if fs { 28.0 } else { 0.0 }
+        + scalar_bytes(dp)
 }
 
 /// Device memory in bytes that the lattices of the CFD domains of case `case` need (the estimate of the model check):
@@ -74,7 +127,11 @@ pub(crate) fn lattice_demand(project: &Project, case: usize) -> (f64, Vec<(i32, 
         let n = |s: f64| (s / dx).round().max(4.0);
         let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
         let copies = if any_strong { 2.0 } else { 1.0 };
-        let bytes = copies * count * domain_bytes_per_cell(&dp, dim3);
+        let (u_inf_peak, _) = domain_u_inf_peak(project, &dp, dim3);
+        let mi = domain_mach_info(project, &dp, dim3, u_inf_peak);
+        let auto_q27 =
+            mi.use_compressible && dim3 && compressibility_is_auto(&dp.choice("compressibility")) && mi.ma_ref >= 1.20;
+        let bytes = copies * count * domain_bytes_per_cell(&dp, dim3, mi.use_compressible, auto_q27);
         if !bytes.is_finite() {
             continue;
         }
@@ -287,6 +344,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         }
                         // lattice memory: DDFs, density, velocity, flags and force field (+ temperature, free surface, scalars)
                         let dp = P { comp: c, project: p, case: 0 };
+                        let (u_inf_peak_mem, _) = domain_u_inf_peak(p, &dp, dim3);
+                        let mi_mem = domain_mach_info(p, &dp, dim3, u_inf_peak_mem);
+                        let auto_q27 = mi_mem.use_compressible
+                            && dim3
+                            && compressibility_is_auto(&get(c, "compressibility"))
+                            && mi_mem.ma_ref >= 1.20;
                         if let (Ok((_, size)), Ok(cells)) = (domain_bounds(p, 0, c, dim3), dp.int("cells")) {
                             let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
                             let dx = longest / cells.max(8) as f64;
@@ -294,7 +357,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                             let count = n(size[0]) * n(size[1]) * if dim3 { n(size[2]) } else { 1.0 };
                             // strong coupling keeps a second copy of the lattice on the device
                             let copies = if any_strong { 2.0 } else { 1.0 };
-                            let bytes = copies * count * domain_bytes_per_cell(&dp, dim3);
+                            let bytes =
+                                copies * count * domain_bytes_per_cell(&dp, dim3, mi_mem.use_compressible, auto_q27);
                             if !dev_ids.is_empty() {
                                 for (did, share) in per_device_weight_shares(&dev_ids, parsed_weights.as_ref()) {
                                     let per_dev = bytes * share;
@@ -381,9 +445,253 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                 }
             }
+            let comp_mode = get(c, "compressibility");
+            let fluid_name = get(c, "fluid");
+            let is_water = fluid_name == "Water (20 °C)";
+            let is_non_newt = get(c, "rheology") == RHEOLOGIES[1];
+            let gamma_raw = dp.num("gamma").unwrap_or(1.4);
+            let p_amb_raw = dp.num("p_amb").unwrap_or(101_325.0);
+            if !free_surface && !is_water && !(1.02..=1.67).contains(&gamma_raw) {
+                err(
+                    out,
+                    c.id,
+                    format!(
+                        "specific heat ratio γ = {} must lie in [1.02, 1.67]",
+                        fmt(gamma_raw)
+                    ),
+                );
+            }
+            if compressibility_is_forced_comp(&comp_mode) {
+                if is_water {
+                    err(
+                        out,
+                        c.id,
+                        "compressible ideal-gas mode cannot be combined with 'Water (20 °C)' (select a gas preset or 'Custom')".into(),
+                    );
+                }
+                if free_surface {
+                    err(
+                        out,
+                        c.id,
+                        "compressible ideal-gas mode cannot be combined with 'Free surface (VOF)'".into(),
+                    );
+                }
+                if is_non_newt {
+                    err(
+                        out,
+                        c.id,
+                        "compressible ideal-gas mode cannot be combined with non-Newtonian Carreau-Yasuda rheology".into(),
+                    );
+                }
+            }
+            let members: Vec<&crate::model::Component> = p
+                .components
+                .iter()
+                .filter(|m| is_cfd(&m.kind) && m.kind != "cfd_domain" && connected_domain(p, m.id).contains(&c.id))
+                .collect();
+            let bodies: Vec<&crate::model::Component> = members
+                .iter()
+                .copied()
+                .filter(|m| m.kind == "cfd_body" && get(m, "source") != BODY_SOURCES[2])
+                .collect();
+            let u_ref_given = dp.num("u_ref").ok().filter(|v| *v > 0.0);
+            let u_ref_est = u_ref_given.unwrap_or(u_inf_peak);
+            let mi = domain_mach_info(p, &dp, dim3, u_inf_peak);
+            if !free_surface && !is_water && (mi.use_compressible || compressibility_is_forced_comp(&comp_mode)) && p_amb_raw <= 0.0 {
+                err(out, c.id, "ambient static pressure p_amb must be > 0 Pa in compressible mode".into());
+            } else if mi.use_compressible && fluid_name == "Custom" && p_amb_raw > 0.0 {
+                if let Ok(rho_c) = dp.num("rho")
+                    && rho_c > 0.0
+                {
+                    let p_eos = rho_c * mi.r_gas * mi.t0_k;
+                    let rel_err = ((p_eos - p_amb_raw) / p_amb_raw).abs();
+                    if rel_err > 0.01 {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "custom gas density ρ = {} kg/m³ gives ideal-gas EOS pressure ρ·R·T₀ = {} Pa vs. p_amb = {} Pa ({} % difference): p_eos = ρ·R·T₀ will be used for gauge pressure so it stays consistent with momentum exchange",
+                                fmt(rho_c),
+                                fmt(p_eos),
+                                fmt(p_amb_raw),
+                                fmt(100.0 * rel_err)
+                            ),
+                        );
+                    }
+                }
+            }
+            if (is_water || free_surface) && u_ref_est >= 50.0 {
+                let rho_l = fluid_props(&fluid_name).map(|v| v[0]).or_else(|| dp.num("rho").ok()).unwrap_or(998.2);
+                let q_dyn = 0.5 * rho_l * u_ref_est * u_ref_est;
+                warn(
+                    out,
+                    c.id,
+                    format!(
+                        "high-speed liquid flow (U_ref = {} m/s, dynamic pressure ½ρU² ≈ {} MPa, liquid Ma ≈ {}): cavitation and water compressibility are not modeled by incompressible LBM",
+                        fmt(u_ref_est),
+                        fmt(q_dyn / 1e6),
+                        fmt(u_ref_est / 1482.0)
+                    ),
+                );
+            }
+            if !is_water && !free_surface && !is_non_newt && mi.ma_ref >= 0.30 {
+                if compressibility_is_forced_incomp(&comp_mode) {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "forced incompressible mode at Ma_ref = {} (c₀ = {} m/s): compressibility error grows as Ma² ≈ {} % and shocks, choking, and stagnation heating are omitted. Select '{}' or '{}'",
+                            fmt(mi.ma_ref),
+                            fmt(mi.c0),
+                            fmt(100.0 * mi.ma_ref * mi.ma_ref),
+                            COMPRESSIBILITY_MODES[0],
+                            COMPRESSIBILITY_MODES[2]
+                        ),
+                    );
+                }
+                if get(c, "precision") == PRECISIONS[2] {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "precision 'FP16S' selected at Ma_ref = {}: shifted half-precision clamps near ±2.0 and cannot represent shock density jumps up to ~6×; FP32 is enforced automatically in compressible mode",
+                            fmt(mi.ma_ref)
+                        ),
+                    );
+                }
+                if dim3 && get(c, "dim") == DIMS[1] && mi.ma_ref >= 0.70 {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "3D D3Q19 lattice at Ma_ref = {}: D3Q19 lacks the corner velocities (±1,±1,±1) needed for isotropic 3rd-order moments; recommend D3Q27 (Automatic mode upgrades D3Q19 to D3Q27 at Ma ≥ 1.20 when VRAM permits)",
+                            fmt(mi.ma_ref)
+                        ),
+                    );
+                }
+                if mi.ma_ref >= 0.75 && mi.ma_ref < 1.20 && !bodies.is_empty() {
+                    let dir_v = dp.vec3("dir").map(|d| if dim3 { unit(d) } else { unit([d[0], d[1], 0.0]) }).unwrap_or([1.0, 0.0, 0.0]);
+                    let tight_lat = [(0, "bc_x", "x"), (1, "bc_y", "y"), (2, "bc_z", "z")]
+                        .into_iter()
+                        .filter(|&(k, key, _)| !(k == 2 && !dim3) && dir_v[k].abs() < 0.5 && get(c, key) != BCS[0])
+                        .map(|(_, _, ax)| ax)
+                        .collect::<Vec<_>>();
+                    if !tight_lat.is_empty() {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "transonic flow (Ma_ref = {}) with non-far-field lateral boundaries ({}) around immersed bodies: blockage may cause tunnel choking and normal-shock reflection",
+                                fmt(mi.ma_ref),
+                                tight_lat.join(", ")
+                            ),
+                        );
+                    }
+                }
+                if mi.ma_ref >= 1.20 && !bodies.is_empty() {
+                    let dir_v = dp.vec3("dir").map(|d| if dim3 { unit(d) } else { unit([d[0], d[1], 0.0]) }).unwrap_or([1.0, 0.0, 0.0]);
+                    let refl = [(0, "bc_x", "x"), (1, "bc_y", "y"), (2, "bc_z", "z")]
+                        .into_iter()
+                        .filter(|&(k, key, _)| !(k == 2 && !dim3) && dir_v[k].abs() > 0.25 && matches!(get(c, key).as_str(), b if b == BCS[1] || b == BCS[2]))
+                        .map(|(_, _, ax)| ax)
+                        .collect::<Vec<_>>();
+                    if !refl.is_empty() {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "supersonic flow (Ma_ref = {}) with 'No-slip walls' or 'Periodic' on downstream axis ({}) and immersed bodies: bow shocks will reflect or wrap around; recommend '{}'",
+                                fmt(mi.ma_ref),
+                                refl.join(", "),
+                                BCS[0]
+                            ),
+                        );
+                    }
+                }
+                if mi.ma_ref >= 5.00 || mi.t0_stag_k >= 1000.0 {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "high-enthalpy / hypersonic flow (Ma_ref = {}, stagnation T₀,stag ≈ {} K): calorically perfect ideal gas (γ = const) omits real-gas vibrational excitation (> 800 K) and O₂/N₂ dissociation or radiation (> 2000 K)",
+                            fmt(mi.ma_ref),
+                            fmt(mi.t0_stag_k)
+                        ),
+                    );
+                }
+                if mi.ma_ref >= 3.00 {
+                    let has_adiabatic = bodies.iter().any(|b| get(b, "heat") == HEAT_MODES[0]);
+                    if has_adiabatic {
+                        warn(
+                            out,
+                            c.id,
+                            format!(
+                                "high-Mach flow (Ma_ref = {}) with adiabatic immersed bodies: surface temperature approaches recovery temperature T_aw (use 'Forced convection correlation (local flow speed)' if wall heat-transfer coupling is needed)",
+                                fmt(mi.ma_ref)
+                            ),
+                        );
+                    }
+                    if let (Ok((_, size)), Ok(cells)) = (domain_bounds(p, 0, c, dim3), dp.int("cells")) {
+                        let longest = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[0].max(size[1]) };
+                        let dx = longest / cells.max(8) as f64;
+                        let env0 = crate::geom::eval::case_env(&p.cases, 0);
+                        for b in &bodies {
+                            let mut min_dim = f64::INFINITY;
+                            if let Some(gr) = &b.geom
+                                && let Some(asset) = p.geometry(gr.asset_id)
+                                && let Ok(prev) = crate::geom::eval::eval_preview(asset, &env0, Some(&p.geometries))
+                            {
+                                let pts = if !prev.verts.is_empty() { &prev.verts } else { &prev.edge_pts };
+                                if !pts.is_empty() {
+                                    let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                                    for q in pts {
+                                        for k in 0..3 {
+                                            blo[k] = blo[k].min(q[k]);
+                                            bhi[k] = bhi[k].max(q[k]);
+                                        }
+                                    }
+                                    let nd = if dim3 { 3 } else { 2 };
+                                    min_dim = (0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min);
+                                }
+                            } else {
+                                for rb in mech_group_comps(p, b.id, "body").into_iter().filter(|x| x.kind == "body") {
+                                    if let Some(gr) = &rb.geom
+                                        && let Some(asset) = p.geometry(gr.asset_id)
+                                        && let Ok(prev) = crate::geom::eval::eval_preview(asset, &env0, Some(&p.geometries))
+                                    {
+                                        let pts = if !prev.verts.is_empty() { &prev.verts } else { &prev.edge_pts };
+                                        if !pts.is_empty() {
+                                            let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                                            for q in pts {
+                                                for k in 0..3 {
+                                                    blo[k] = blo[k].min(q[k]);
+                                                    bhi[k] = bhi[k].max(q[k]);
+                                                }
+                                            }
+                                            let nd = if dim3 { 3 } else { 2 };
+                                            min_dim = min_dim.min((0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min));
+                                        }
+                                    }
+                                }
+                            }
+                            if min_dim.is_finite() && min_dim > 0.0 && dx > 0.0 && min_dim / dx < 16.0 {
+                                warn(
+                                    out,
+                                    b.id,
+                                    format!(
+                                        "coarse body resolution ({} cells across smallest dimension at Ma_ref = {}): thin shock-layer stand-off (δ/R ≈ 0.08–0.14) requires at least 16 cells across body thickness or diameter",
+                                        fmt(min_dim / dx),
+                                        fmt(mi.ma_ref)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if p.study.kind == StudyKind::Transient {
                 let u_lat_raw = dp.num("u_lat").unwrap_or(0.1);
-                if u_lat_raw > 0.15 + 1e-12 {
+                if !mi.use_compressible && u_lat_raw > 0.15 + 1e-12 {
                     let ma = u_lat_raw * 3.0_f64.sqrt();
                     warn(
                         out,
@@ -395,12 +703,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         ),
                     );
                 }
-                let members: Vec<&crate::model::Component> = p
-                    .components
-                    .iter()
-                    .filter(|m| is_cfd(&m.kind) && m.kind != "cfd_domain" && connected_domain(p, m.id).contains(&c.id))
-                    .collect();
-                let u_ref_given = dp.num("u_ref").ok().filter(|v| *v > 0.0);
                 let has_other_speed_src = members.iter().any(|m| matches!(m.kind.as_str(), "cfd_rotor" | "cfd_inlet"))
                     || (thermal && dp.boolean("buoyancy"));
                 let u_ref_known =
@@ -424,11 +726,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         && nu > 0.0
                         && dx > 0.0
                     {
-                        let u_lat = u_lat_raw.clamp(1e-4, 0.3);
-                        let dt_lbm = u_lat * dx / u_ref;
+                        let (u_lat, dt_lbm, theta0_lbm) = if mi.use_compressible {
+                            let sc = comp_lattice_scaling(mi.gamma, mi.ma_ref, dim3, dx, mi.c0);
+                            (sc.u_ref_lat, sc.dt, sc.theta0)
+                        } else {
+                            let ul = u_lat_raw.clamp(1e-4, 0.3);
+                            (ul, ul * dx / u_ref, 1.0 / 3.0)
+                        };
                         let nu_lat = nu * dt_lbm / (dx * dx);
-                        let tau = 3.0 * nu_lat + 0.5;
-                        if tau > 1.2 {
+                        let tau = if mi.use_compressible { nu_lat / theta0_lbm.max(1e-12) + 0.5 } else { 3.0 * nu_lat + 0.5 };
+                        if !mi.use_compressible && tau > 1.2 {
                             warn(
                                 out,
                                 c.id,
@@ -438,7 +745,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 ),
                             );
                         }
-                        if !dim3 && tau - 0.5 < 0.01 {
+                        if !mi.use_compressible && !dim3 && tau - 0.5 < 0.01 {
                             warn(
                                 out,
                                 c.id,
@@ -449,7 +756,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 ),
                             );
                         }
-                        if !dim3 && thermal && k > 0.0 && cp > 0.0 {
+                        if !mi.use_compressible && !dim3 && thermal && k > 0.0 && cp > 0.0 {
                             let alpha_lat = (k / (rho * cp)) * dt_lbm / (dx * dx);
                             if 4.0 * alpha_lat < 0.005 {
                                 warn(
@@ -752,8 +1059,20 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if mp.int("fwh_panels").unwrap_or(8) < 4 {
                     warn(out, c.id, "fewer than 4 panels along the meridian: the surface is clamped to 4".into());
                 }
-                let u_inf_peak = P { comp: d, project: p, case: 0 }.func("u_inf").eval(0.0).abs();
-                if u_inf_peak > 1e-9 {
+                let dp_fwh = P { comp: d, project: p, case: 0 };
+                let (u_inf_peak_fwh, _) = domain_u_inf_peak(p, &dp_fwh, dim3);
+                let mi_fwh = domain_mach_info(p, &dp_fwh, dim3, u_inf_peak_fwh);
+                if mi_fwh.ma_ref >= 0.30 {
+                    warn(
+                        out,
+                        c.id,
+                        format!(
+                            "{} is at Ma_ref = {}: quiescent Farassat 1A FW-H omits convective Doppler amplification (1 − M_r)⁻¹ and off-body shock quadrupole sources; far-field noise levels will be significantly inaccurate",
+                            d.name,
+                            fmt(mi_fwh.ma_ref)
+                        ),
+                    );
+                } else if u_inf_peak_fwh > 1e-9 {
                     warn(
                         out,
                         c.id,

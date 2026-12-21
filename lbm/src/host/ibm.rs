@@ -7,6 +7,9 @@ use crate::host::engine::FaceConfig;
 use crate::host::objects::periodic_axis;
 
 pub const IBM_GAIN: f32 = 1.0;
+/// Relaxation gain for multi-direct forcing inner correction passes (`gain_m <= 1.0`,
+/// Kang & Hassan 2011; Kempe & Fröhlich 2012, J. Comput. Phys. 231:3663).
+pub const IBM_MDF_GAIN: f32 = 0.85;
 pub const IBM_MK_STRIDE: usize = 10; // x, y, z, vx, vy, vz, a, nx, ny, nz
 pub const IBM_MFN_STRIDE: usize = 10; // fx, fy, fz, xx, xy, xz, pp, pm, u_tau, tau_w
 pub const IBM_MS_STRIDE: usize = 7; // fx, fy, fz, dp+, dp-, u_tau, tau_w
@@ -31,7 +34,7 @@ pub struct IbmConfig {
 
 impl Default for IbmConfig {
     fn default() -> Self {
-        Self { iters: 1, h: 2.0 }
+        Self { iters: 3, h: 2.0 }
     }
 }
 

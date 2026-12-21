@@ -1,7 +1,9 @@
 //! Field stitching, step diagnostics, probes, and mass/momentum budget computation.
 
 use super::{MultiDomainRuntime, for_each_interior_local, pad_local_idx, scatter_interior_into};
-use crate::domain::reduce::{reduce_budget_vals, reduce_heat, reduce_max_speed, reduce_scal, reduce_trange};
+use crate::domain::reduce::{
+    reduce_budget_vals, reduce_comp_extrema, reduce_heat, reduce_max_speed, reduce_scal, reduce_trange,
+};
 use crate::flags::{
     CELL_EQUIL, CELL_SOLID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, is_fluid_or_moving, is_solid,
 };
@@ -11,6 +13,7 @@ use crate::host::engine::run_kernel;
 use crate::host::objects::coords;
 use crate::host::scalars::ScalarsState;
 use crate::host::thermal::{ThermalState, compute_heat_and_trange};
+use crate::kernels::compressible::{decode_comp_extrema_bits, enqueue_comp_extrema_sub};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq_sub,
     enqueue_temp_minmax_sub, esoteric_slot, launch_probe_sample, load_neighbor_idx,
@@ -27,6 +30,7 @@ pub struct StepDiagResult {
     pub max_u: Option<f32>,
     pub heat: Option<f64>,
     pub trange: Option<(f64, f64)>,
+    pub comp_extrema: Option<(f64, f64, f64)>,
     pub scal: Option<(u32, Vec<f64>, Vec<f64>)>,
     pub probes_out: Option<Vec<Vec<f32>>>,
     pub host_flags: Option<Vec<u32>>,
@@ -217,11 +221,12 @@ impl MultiDomainRuntime {
         let mut host_t = None;
         let mut host_sc = None;
         let mut host_phi = None;
+        let has_t = thermal || self.comp.enabled;
         let (heat, trange) = if field == 1 {
             let mut fg = vec![0_u32; n_global];
             let mut rg = vec![0.0_f32; n_global];
             let mut ug = vec![0.0_f32; 3 * n_global];
-            let mut tg = if thermal { vec![0.0_f32; n_global] } else { Vec::new() };
+            let mut tg = if has_t { vec![0.0_f32; n_global] } else { Vec::new() };
             let nsc = scalars.total_scalars() as usize;
             let mut sg = if scalars.is_on() { vec![0.0_f32; nsc * n_global] } else { Vec::new() };
             let mut pg = if fs { vec![0.0_f32; n_global] } else { Vec::new() };
@@ -231,16 +236,19 @@ impl MultiDomainRuntime {
                 Some(&mut fg),
                 Some(&mut rg),
                 Some(&mut ug),
-                thermal.then_some(tg.as_mut_slice()),
+                has_t.then_some(tg.as_mut_slice()),
                 scalars.is_on().then_some((sg.as_mut_slice(), scalars.cur_buf, nsc)),
                 fs.then_some(pg.as_mut_slice()),
             )?;
-            let (h, tr) =
-                if thermal { compute_heat_and_trange(&fg, &tg, true, true) } else { (None, None) };
+            let (h, tr) = if has_t {
+                compute_heat_and_trange(&fg, &tg, thermal, true)
+            } else {
+                (None, None)
+            };
             host_flags = Some(fg);
             host_rho = Some(rg);
             host_u = Some(ug);
-            if thermal {
+            if has_t {
                 host_t = Some(tg);
             }
             if scalars.is_on() {
@@ -250,7 +258,7 @@ impl MultiDomainRuntime {
                 host_phi = Some(pg);
             }
             (h, tr)
-        } else if thermal && read_umax {
+        } else if has_t && read_umax {
             let mut tr_handles = Vec::with_capacity(self.subs.len());
             for sub in &self.subs {
                 let client = &clients[sub.spec.device_slot];
@@ -277,6 +285,35 @@ impl MultiDomainRuntime {
             (None, tr)
         } else {
             (None, None)
+        };
+
+        let want_comp_extrema = self.comp.enabled && (read_umax || field == 1);
+        let comp_extrema = if want_comp_extrema {
+            let mut ce_handles = Vec::with_capacity(self.subs.len());
+            for sub in &self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let (Some(th), Some(buf)) = (sub.t_buf.as_ref(), sub.comp_extrema_buf.as_ref()) else {
+                    continue;
+                };
+                HostStaging::write_bytes(client, buf, bytemuck::cast_slice(&[0_u32; 3]));
+                run_kernel("enqueue_comp_extrema_sub", || {
+                    enqueue_comp_extrema_sub(client, sub.ccfg, self.comp, &sub.flags, &sub.rho, &sub.u, th, buf, sub.ibox);
+                })?;
+                ce_handles.push(buf.clone());
+            }
+            let raw_ce = self.read_handles_batched(clients, &ce_handles)?;
+            let mut ces = Vec::with_capacity(raw_ce.len());
+            for bytes in &raw_ce {
+                let words = u32::from_bytes(bytes);
+                if words.len() >= 3
+                    && let Some(triple) = decode_comp_extrema_bits(words[0], words[1], words[2])
+                {
+                    ces.push(triple);
+                }
+            }
+            (!ces.is_empty()).then(|| reduce_comp_extrema(&ces))
+        } else {
+            None
         };
 
         let scal = if scalars.is_on() {
@@ -333,6 +370,7 @@ impl MultiDomainRuntime {
             max_u,
             heat,
             trange,
+            comp_extrema,
             scal,
             probes_out,
             host_flags,
@@ -497,6 +535,25 @@ impl MultiDomainRuntime {
             let tp_total = reduce_heat(&per_tp) - thermal_state.total_hmv();
             vals.push(th_total);
             vals.push(tp_total);
+        } else if self.comp.enabled {
+            let e_hs: Vec<Handle> = self.subs.iter().filter_map(|s| s.comp_e.clone()).collect();
+            let raw_e = self.read_handles_batched(clients, &e_hs)?;
+            let mut per_e = Vec::with_capacity(self.subs.len());
+            for (sid, sub) in self.subs.iter().enumerate() {
+                let flags_pad = u32::from_bytes(&raw_fl[sid]);
+                let e_pad = f32::from_bytes(&raw_e[sid]);
+                let mut e_sum = 0.0_f64;
+                for_each_interior_local(&sub.spec, |nl| {
+                    let bo = flags_pad[nl] & MASK_BOUNDARY;
+                    if bo != CELL_SOLID && bo != CELL_EQUIL {
+                        e_sum += e_pad[nl] as f64;
+                    }
+                });
+                per_e.push(e_sum);
+            }
+            let e_total = reduce_heat(&per_e);
+            vals.push(e_total);
+            vals.push(e_total);
         }
 
         let scal_budget = if scalars.is_on() {

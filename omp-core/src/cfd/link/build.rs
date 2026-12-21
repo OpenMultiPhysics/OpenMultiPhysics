@@ -1,4 +1,4 @@
-use super::coupling_math::resolve_init_fp;
+use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, resolve_init_fp_with_comp};
 use super::helpers::{
     asset_to_cfd_geom, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
@@ -11,8 +11,9 @@ use super::{
 use crate::assemble::{Ctx, Probe};
 use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
 use crate::cfd::defs::{
-    BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FSI_MODES, HEAT_MODES, INLET,
-    INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PROBE_MODES, RHEOLOGIES, ROTOR_MODELS, detailed,
+    BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
+    INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, RHEOLOGIES,
+    ROTOR_MODELS, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp, detailed,
     fluid_props, is_cfd, is_dim3,
 };
 use crate::cfd::fsi::{self, Flex, FlexKind, mass_props};
@@ -110,7 +111,7 @@ pub(crate) fn build(
         } else {
             1.0
         };
-        let [rho, nu_phys, k, cp, beta] = match fluid_props(&dom_p.fluid) {
+        let [mut rho, nu_phys, k, cp, beta] = match fluid_props(&dom_p.fluid) {
             Some(v) => v,
             None => [dom_p.rho, dom_p.nu, dom_p.k, dom_p.cp, dom_p.beta],
         };
@@ -142,14 +143,30 @@ pub(crate) fn build(
         let expected_dev_count = if dev_ids.is_empty() { 1 } else { dev_ids.len() };
         let dev_weights = parse_device_weights(&dom_p.device_weights, Some(expected_dev_count)).map_err(ctx)?;
         let dev_weights_arg = dev_weights.to_init_arg();
-        let lattice_opt = if !dim3 {
+        let mut lattice_opt = if !dim3 {
             "D2Q9"
         } else if dim_choice.as_str() == DIMS[2] || dp.choice("lattice") == "D3Q27" {
             "D3Q27"
         } else {
             "D3Q19"
         };
-        let fp_opt = resolve_init_fp(&dom_p.precision, dim3, rt_fast_build);
+        let is_water = dom_p.fluid == FLUIDS[1];
+        if !free_surface && !is_water && !(1.02..=1.67).contains(&dom_p.gamma) {
+            return Err(ctx(format!("specific heat ratio γ = {} must lie in [1.02, 1.67]", fmt(dom_p.gamma))));
+        }
+        if compressibility_is_forced_comp(&dom_p.compressibility) {
+            if is_water {
+                return Err(ctx("compressible ideal-gas mode cannot be combined with 'Water (20 °C)'".into()));
+            }
+            if free_surface {
+                return Err(ctx("compressible ideal-gas mode cannot be combined with 'Free surface (VOF)'".into()));
+            }
+            if rheo_cy {
+                return Err(ctx(
+                    "compressible ideal-gas mode cannot be combined with Carreau-Yasuda non-Newtonian rheology".into(),
+                ));
+            }
+        }
         // passive temperature (a transported scalar of the helper): lattice temperature 1 + (T − T0) / 1 K
         let passive = !thermal_on && dom_p.passive_t;
         let t0 = dom_p.t0;
@@ -221,16 +238,22 @@ pub(crate) fn build(
             }
         };
         let body_detailed = |mp: &P| detailed(&fsi_mode, mp.choice("coupling") == COUPLINGS[1]);
+        // peak free-stream speed (also used to compute Ma_inf for supersonic outflow / startup ramp)
+        let u_free_peak = {
+            let ns = 2000;
+            let mut u_free = 0.0_f64;
+            for i in 0..=ns {
+                u_free = u_free.max(u_inf.eval(st.t_end * i as f64 / ns as f64).abs());
+            }
+            u_free
+        };
         // reference speed
         let mut u_ref = dom_p.u_ref;
         let mut why = "given";
         if u_ref <= 0.0 {
             why = "automatic";
             let ns = 2000;
-            let mut u_free = 0.0_f64;
-            for i in 0..=ns {
-                u_free = u_free.max(u_inf.eval(st.t_end * i as f64 / ns as f64).abs());
-            }
+            let u_free = u_free_peak;
             u_ref = u_ref.max(u_free);
             for m in members.iter().filter(|c| c.kind == "cfd_rotor") {
                 let mp = P { comp: m, project, case };
@@ -310,26 +333,144 @@ pub(crate) fn build(
                 cx.log.push(format!("{name}: no free stream, rotor, inlet or buoyancy sets the flow speed: reference speed 1 m/s (set 'Reference speed' for the flow you expect)"));
             }
         }
-        let u_lat = dom_p.u_lat.clamp(1e-4, 0.3);
-        let dt = u_lat * dx / u_ref;
+        let mach_info = MachRegimeInfo::evaluate(
+            &dom_p.fluid,
+            &dom_p.compressibility,
+            dom_p.gamma,
+            t0,
+            cp,
+            u_ref,
+            free_surface,
+            rheo_cy,
+        );
+        let use_comp = mach_info.use_compressible;
+        let ma_inf = if mach_info.c0 > 0.0 { u_free_peak / mach_info.c0 } else { 0.0 };
+        let p_amb = dom_p.p_amb;
+        if use_comp && p_amb <= 0.0 {
+            return Err(ctx("ambient static pressure p_amb must be > 0 Pa in compressible mode".into()));
+        }
+        if use_comp && dom_p.fluid == FLUIDS[0] {
+            // Consistent ideal-gas density for the Air preset (1.2037 kg/m³ at 101325 Pa, 293.15 K)
+            rho = p_amb / (mach_info.r_gas * mach_info.t0_k);
+        } else if use_comp && dom_p.fluid == FLUIDS[2] && p_amb > 0.0 {
+            let p_eos = rho * mach_info.r_gas * mach_info.t0_k;
+            let rel_err = ((p_eos - p_amb) / p_amb).abs();
+            if rel_err > 0.01 {
+                cx.log.push(format!(
+                    "{name}: warning: custom gas density ρ = {} kg/m³ gives ideal-gas EOS pressure ρ·R·T₀ = {} Pa vs. p_amb = {} Pa ({} % difference); using p_eos = ρ·R·T₀ for gauge pressure so pressure stays consistent with momentum exchange",
+                    fmt(rho),
+                    fmt(p_eos),
+                    fmt(p_amb),
+                    fmt(100.0 * rel_err)
+                ));
+            }
+        }
+        let thermal_on_lbm = thermal_on && !use_comp;
+        if use_comp && thermal_on {
+            cx.log.push(format!(
+                "{name}: note: compressible ideal-gas mode (comp=1) solves total energy internally; separate thermal DDFs (thermal=1) are disabled (thermal=0)"
+            ));
+        }
+        if (is_water || free_surface) && u_ref >= 50.0 {
+            let q_dyn = 0.5 * rho * u_ref * u_ref;
+            cx.log.push(format!(
+                "{name}: warning: high-speed liquid flow (U_ref = {} m/s, dynamic pressure ½ρU² ≈ {} MPa, liquid Ma ≈ {}): cavitation and water compressibility are not modeled",
+                fmt(u_ref),
+                fmt(q_dyn / 1e6),
+                fmt(u_ref / 1482.0)
+            ));
+        }
+        if !is_water && !free_surface && !rheo_cy && mach_info.ma_ref >= 0.30 && compressibility_is_forced_incomp(&dom_p.compressibility) {
+            cx.log.push(format!(
+                "{name}: warning: forced incompressible mode at Ma_ref = {} (c₀ = {} m/s, Ma² ≈ {} %): shocks, choking, and stagnation heating are omitted",
+                fmt(mach_info.ma_ref),
+                fmt(mach_info.c0),
+                fmt(100.0 * mach_info.ma_ref * mach_info.ma_ref)
+            ));
+        }
+        if use_comp && (mach_info.ma_ref >= 5.00 || mach_info.t0_stag_k >= 1000.0) {
+            cx.log.push(format!(
+                "{name}: warning: high-enthalpy / hypersonic flow (Ma_ref = {}, stagnation T₀,stag ≈ {} K): calorically perfect ideal gas (γ = const) omits real-gas vibrational excitation (> 800 K) and O₂/N₂ dissociation or radiation (> 2000 K)",
+                fmt(mach_info.ma_ref),
+                fmt(mach_info.t0_stag_k)
+            ));
+        }
+        if use_comp && dom_p.precision == PRECISIONS[2] {
+            cx.log.push(format!(
+                "{name}: warning: precision 'FP16S' overridden to 'FP32' in compressible mode (shock density jumps up to ~6× exceed FP16S range ±2.0)"
+            ));
+        }
+        let fp_opt = resolve_init_fp_with_comp(&dom_p.precision, dim3, rt_fast_build, use_comp);
+        let mut auto_upgraded_q27 = false;
+        if use_comp && dim3 && lattice_opt == "D3Q19" && mach_info.ma_ref >= 1.20 && compressibility_is_auto(&dom_p.compressibility) {
+            let copies = if fsi_iter > 1 { 2.0 } else { 1.0 };
+            let count = (n[0] * n[1] * n[2]) as f64;
+            let est_bytes = copies * count * (29.0 + 27.0 * 4.0 + 36.0);
+            let target_vram_mb = super::validate::device_info_list().as_ref().and_then(|devs| {
+                let want = dom_p.device as i32;
+                let dev = if !dev_ids.is_empty() {
+                    devs.iter().filter(|d| dev_ids.contains(&d.id)).map(|d| d.mem_mb).min()
+                } else {
+                    devs.iter().find(|d| d.id == want).or_else(|| devs.iter().max_by_key(|d| d.mem_mb)).map(|d| d.mem_mb)
+                };
+                dev
+            });
+            let fits = target_vram_mb.map_or(true, |mb| est_bytes <= 0.85 * mb as f64 * 1_048_576.0);
+            if fits {
+                lattice_opt = "D3Q27";
+                auto_upgraded_q27 = true;
+                cx.log.push(format!(
+                    "{name}: compressible {} auto-upgraded 3D lattice D3Q19 → D3Q27 (estimated {} MB)",
+                    mach_info.regime.label(),
+                    fmt((est_bytes / 1_048_576.0).round())
+                ));
+            } else if let Some(mb) = target_vram_mb {
+                cx.log.push(format!(
+                    "{name}: warning: keeping D3Q19 at Ma_ref = {} because D3Q27 FP32 needs ~{} MB (> 85% of {} MB VRAM)",
+                    fmt(mach_info.ma_ref),
+                    fmt((est_bytes / 1_048_576.0).round()),
+                    mb
+                ));
+            }
+        }
+        let (u_lat, dt, theta0) = if use_comp {
+            let sc = comp_lattice_scaling(mach_info.gamma, mach_info.ma_ref, dim3, dx, mach_info.c0);
+            if (dom_p.u_lat - sc.u_ref_lat).abs() > 1e-4 {
+                cx.log.push(format!(
+                    "{name}: compressible {} overrides u_lat {} → {} (c₀,lat = {}, θ₀ = {}, Δt = {} s)",
+                    mach_info.regime.label(),
+                    fmt(dom_p.u_lat),
+                    fmt(sc.u_ref_lat),
+                    fmt(sc.c0_lat),
+                    fmt(sc.theta0),
+                    fmt(sc.dt)
+                ));
+            }
+            (sc.u_ref_lat, sc.dt, sc.theta0)
+        } else {
+            let ul = dom_p.u_lat.clamp(1e-4, 0.3);
+            (ul, ul * dx / u_ref, 1.0 / 3.0)
+        };
         let nu_lat = nu * dt / (dx * dx);
-        let tau = 3.0 * nu_lat + 0.5;
+        let tau = if use_comp { nu_lat / theta0.max(1e-12) + 0.5 } else { 3.0 * nu_lat + 0.5 };
         let alpha = k / (rho * cp);
-        let (alpha_lat, beta_lat) = if thermal_on { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
+        let (alpha_lat, beta_lat) = if thermal_on_lbm { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
         // `omp-lbm` relaxes its D2Q5/D3Q7 temperature DDFs with τ_T = 2·α + 1/2, where c_s² = 1/4 gives
         // diffusivity c_s²·(τ_T − 1/2) = α/2: pass twice the diffusivity (τ_T = 4·α_lat + 1/2)
         let alpha_fx = 2.0 * alpha_lat;
         let g_confined = gravity_confined(&dp, dim3, g_dom);
         let follow_attached =
             mech_interfaces.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).is_some_and(|b| b >= 0);
-        let need_vol_g = buoy
+        let buoy_lbm = thermal_on_lbm && dom_p.buoyancy && norm(g_dom) > 0.0;
+        let need_vol_g = buoy_lbm
             || (free_surface && norm(g_dom) > 0.0)
             || (!free_surface
-                && !thermal_on
+                && !thermal_on_lbm
+                && !use_comp
                 && g_confined
                 && (any_coupled_particles || follow_attached)
                 && norm(g_dom) > 0.0);
-        if !free_surface && !thermal_on && any_coupled_particles && norm(g_dom) > 0.0 && !g_confined {
+        if !free_surface && !thermal_on_lbm && !use_comp && any_coupled_particles && norm(g_dom) > 0.0 && !g_confined {
             cx.log.push(format!(
                 "{name}: warning: coupled particles have gravity along an open/periodic axis: fluid body gravity is suppressed so the open domain does not drain (particle settling weight omitted unless bounded by 'No-slip walls' along gravity)"
             ));
@@ -342,13 +483,13 @@ pub(crate) fn build(
         // the bounce-back walls of the single-relaxation-time lattice sit half-way between the nodes only near τ ≈ 0.93;
         // with a larger τ (slow, viscous flows) the effective wall moves into the fluid (Stokes drag of a sphere with 8
         // cells across: +1 % at τ = 0.7, −4 % at 0.93, −13 % at 1.5)
-        if tau > 1.2 {
+        if !use_comp && tau > 1.2 {
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is large: the walls of the single-relaxation-time lattice lose accuracy (wall shear and drag too low, about −13 % at τ = 1.5); use a smaller lattice velocity (τ ≈ 0.93 is best)", fmt(tau)));
         }
-        if !dim3 && tau - 0.5 < 0.01 {
+        if !use_comp && !dim3 && tau - 0.5 < 0.01 {
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may become unstable; use more cells or a smaller reference speed", fmt(tau), fmt(u_lat / nu_lat)));
         }
-        if !dim3 && thermal_on && 4.0 * alpha_lat < 0.005 {
+        if !dim3 && thermal_on_lbm && 4.0 * alpha_lat < 0.005 {
             cx.log.push(format!(
                 "{name}: warning: thermal relaxation time τ_T = {} is close to 0.5 (thermal diffusivity {} in lattice units, no subgrid model in 2D): the temperature field may oscillate or diverge; use more cells or a smaller reference speed",
                 fmt(4.0 * alpha_lat + 0.5),
@@ -366,8 +507,18 @@ pub(crate) fn build(
         let lo = sub(center, scale([n[0] as f64 * dx, n[1] as f64 * dx, n[2] as f64 * dx], 0.5));
         // ---- helper and lattice
         let (mut h, ver) = Helper::spawn_lbm().map_err(ctx)?;
+        if use_comp && !ver.contains("comp=1") {
+            return Err(ctx(format!(
+                "omp-lbm does not support compressible ideal-gas mode (comp=1) ({ver}); rebuild omp-lbm"
+            )));
+        }
         if lattice_opt == "D3Q27" && !ver.contains("D3Q27") {
-            return Err(ctx(format!("omp-lbm does not support D3Q27 ({ver})")));
+            if auto_upgraded_q27 {
+                lattice_opt = "D3Q19";
+                cx.log.push(format!("{name}: warning: omp-lbm lacks D3Q27 ({ver}); falling back to D3Q19"));
+            } else {
+                return Err(ctx(format!("omp-lbm does not support D3Q27 ({ver})")));
+            }
         }
         if free_surface && !ver.contains("fs=1") {
             return Err(ctx(format!("omp-lbm does not support free-surface VOF (fs=1) ({ver})")));
@@ -409,8 +560,16 @@ pub(crate) fn build(
             alpha_fx,
             beta_lat,
             device,
-            usize::from(thermal_on)
+            usize::from(thermal_on_lbm)
         );
+        if use_comp {
+            let pr = (nu * rho * cp / k).clamp(0.05, 50.0);
+            let suth = if dom_p.sutherland && !mach_info.is_water { 110.4 / mach_info.t0_k } else { 0.0 };
+            init_cmd.push_str(&format!(
+                " comp=1 gamma={:e} pr={:e} theta0={:e} suth={:e}",
+                mach_info.gamma, pr, theta0, suth
+            ));
+        }
         if free_surface {
             init_cmd.push_str(" fs=1");
         }
@@ -450,7 +609,7 @@ pub(crate) fn build(
         let any_resolved = members
             .iter()
             .any(|m| m.kind == "cfd_body" && P { comp: m, project, case }.choice("heat") == HEAT_MODES[2]);
-        if any_resolved && thermal_on && !ver.contains("heat=2") {
+        if any_resolved && thermal_on_lbm && !ver.contains("heat=2") {
             return Err(ctx("omp-lbm does not report resolved thermal boundary support (heat=2)".into()));
         }
         if any_ibm {
@@ -461,6 +620,21 @@ pub(crate) fn build(
         }
         let okf: Vec<&str> = ok.split_whitespace().collect();
         let dev_name = if okf.len() > 7 { okf[7..].join(" ") } else { "?".into() };
+        if use_comp {
+            cx.log.push(format!(
+                "{name}: compressible ideal-gas mode (comp=1, {}): Ma_ref = {}, c₀ = {} m/s, γ = {}, T₀ = {} K, T₀,stag ≈ {} K, p₀ = {} Pa, ρ₀ = {} kg/m³, θ₀ = {}, suth = {}",
+                mach_info.regime.label(),
+                fmt(mach_info.ma_ref),
+                fmt(mach_info.c0),
+                fmt(mach_info.gamma),
+                fmt(mach_info.t0_k),
+                fmt(mach_info.t0_stag_k),
+                fmt(p_amb),
+                fmt(rho),
+                fmt(theta0),
+                if dom_p.sutherland && !mach_info.is_water { fmt(110.4 / mach_info.t0_k) } else { "0".into() }
+            ));
+        }
         cx.log.push(format!(
             "{name}: omp-lbm {lattice_opt} ({fp_opt}) lattice {}×{}×{} = {} cells, Δx = {} m, LBM Δt = {} s (reference speed {} m/s {why}, lattice velocity {}), τ = {}, Re per cell = {}, device {} ({})",
             n[0],
@@ -493,15 +667,23 @@ pub(crate) fn build(
             let inlet_side = if dir[ax_idx] >= 0.0 { "0" } else { "1" };
             for side in ["0", "1"] {
                 let face = format!("{ax}{side}");
+                let n_out_sign = if side == "0" { -1.0 } else { 1.0 };
+                let dot_out = dir[ax_idx] * n_out_sign;
                 let line = if bc == BCS[0] {
-                    has_ff = true;
-                    format!("BOUNDARY {face} farfield {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
+                    if use_comp && ma_inf >= 1.0 && dot_out > 0.25 {
+                        format!("BOUNDARY {face} supersonic_outflow {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
+                    } else {
+                        has_ff = true;
+                        format!("BOUNDARY {face} farfield {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
+                    }
                 } else if bc == BCS[2] {
                     format!("BOUNDARY {face} wall 0 0 0 1 1")
                 } else if bc == BCS[3] {
                     if side == inlet_side {
                         has_ff = true;
                         format!("BOUNDARY {face} parabolic {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
+                    } else if use_comp && ma_inf >= 1.0 {
+                        format!("BOUNDARY {face} supersonic_outflow {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2])
                     } else {
                         format!("BOUNDARY {face} outlet 0 0 0 1 1")
                     }
@@ -512,7 +694,11 @@ pub(crate) fn build(
             }
         }
         if dom_p.init_flow {
-            h.call(&format!("INITFLOW {:e} {:e} {:e} 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
+            if use_comp {
+                h.call(&format!("INITFLOW {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
+            } else {
+                h.call(&format!("INITFLOW {:e} {:e} {:e} 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
+            }
         }
         // ---- startup: the far field, the initial flow and the speeds of rotors with a
         // prescribed speed rise smoothly from rest over the ramp instead of at once (an impulsive start sends a pressure wave
@@ -520,14 +706,22 @@ pub(crate) fn build(
         // lattice starts in hydrostatic equilibrium
         let t_ramp_in = dom_p.t_ramp;
         let ramp_steps: u64 = if t_ramp_in < 0.0 {
-            // automatic: one acoustic transit of the longest side, L/c = √3·N·Δt, at most a tenth of the run
-            let n_long = n[0].max(n[1]).max(n[2]) as f64;
-            let cap = (0.1 * st.t_end / dt).floor().max(0.0);
-            (3.0_f64.sqrt() * n_long).round().min(cap) as u64
+            if use_comp && ma_inf >= 1.20 {
+                cx.log.push(format!(
+                    "{name}: automatic startup ramp disabled (0 steps) for supersonic/hypersonic flow (Ma∞ = {}) to avoid choking",
+                    fmt(ma_inf)
+                ));
+                0
+            } else {
+                // automatic: one acoustic transit of the longest side, L/c = √3·N·Δt, at most a tenth of the run
+                let n_long = n[0].max(n[1]).max(n[2]) as f64;
+                let cap = (0.1 * st.t_end / dt).floor().max(0.0);
+                (3.0_f64.sqrt() * n_long).round().min(cap) as u64
+            }
         } else {
             (t_ramp_in / dt).round().max(0.0) as u64
         };
-        let hydro = !thermal_on && norm(f_lat) > 0.0;
+        let hydro = !thermal_on_lbm && !use_comp && norm(f_lat) > 0.0;
         // drops and bubbles start at their Young–Laplace pressure σ·κ
         let laplace = free_surface && sigma_phys > 0.0;
         // what the ramp acts on: the far field and initial flow (unless U∞(0) is zero: a free stream that starts from
@@ -725,7 +919,7 @@ pub(crate) fn build(
                     )),
                 }
             }
-            let heat = thermal_on || passive;
+            let heat = thermal_on_lbm || passive;
             let tab = react::Table::build(
                 &s.mech,
                 &s.idx,
@@ -783,7 +977,7 @@ pub(crate) fn build(
             comp: name.clone(),
             helper: h,
             dim3,
-            thermal: thermal_on,
+            thermal: thermal_on_lbm,
             n,
             dx,
             dt,
@@ -883,7 +1077,7 @@ pub(crate) fn build(
             frozen_active: false,
             can_freeze: ver.contains("frozen=1"),
             has_pstats: ver.contains("pstats=1"),
-            buoyancy_active: buoy,
+            buoyancy_active: buoy_lbm,
             auto_frozen: false,
             auto_freeze_logged: false,
             auto_freeze_streak: 0,
@@ -903,9 +1097,18 @@ pub(crate) fn build(
             rt_fast_mode: rt_fast_build,
             mhd_live: None,
             dep_lives: vec![],
+            compressible: use_comp,
+            c0_phys: mach_info.c0,
+            theta0,
+            theta_stag: mach_info.theta_stag,
+            t0_stag_k: mach_info.t0_stag_k,
+            ma_ref: mach_info.ma_ref,
+            ma_max: 0.0,
+            rho_min: rho,
+            rho_max: rho,
         };
         if let Some((b, _)) = follow {
-            if thermal_on {
+            if thermal_on_lbm {
                 cx.log.push(format!("{name}: warning: with heat transfer on, the fluid does not get the fictitious force of the box's acceleration (the volume force of the thermal lattice is the gravity of its buoyancy): forces on bodies are approximate while the followed body accelerates"));
             } else if ver.contains("gforce=1") {
                 dom.gforce = true;
@@ -1617,7 +1820,7 @@ pub(crate) fn build(
                             ""
                         }
                     ));
-                    if !thermal_on && !passive {
+                    if !thermal_on_lbm && !passive && !use_comp {
                         cx.log.push(format!("{mname}: warning: {name} carries no temperature field ('Heat transfer and buoyancy' or 'Passive temperature field'): the enthalpy of the gas is not carried"));
                     }
                 }
@@ -1670,6 +1873,12 @@ pub(crate) fn build(
                         ));
                         if c0_in > 0.0 && c0_in < 2.0 * c_lat {
                             cx.log.push(format!("{mname}: warning: the given c0 = {} m/s is close to the lattice sound speed {} m/s: with the lattice near field the acoustics the lattice resolves travels at the lattice speed", fmt(c0_in), fmt(c_lat)));
+                        }
+                        if mach_info.ma_ref >= 0.30 {
+                            cx.log.push(format!(
+                                "{mname}: warning: {name} is at Ma_ref = {}: quiescent Farassat 1A FW-H omits Doppler amplification (1 − M_r)⁻¹ and off-body shock quadrupole sources",
+                                fmt(mach_info.ma_ref)
+                            ));
                         }
                         dom.fwh.push(post::FwhRt::new(&mname, panels, obs, rho, c0, tau));
                     } else {
@@ -2532,9 +2741,9 @@ pub(crate) fn build(
                             s if s == HEAT_MODES[2] => HeatMode::Resolved,
                             _ => HeatMode::None,
                         };
-                        if obj.heat == HeatMode::Resolved && !thermal_on {
+                        if obj.heat == HeatMode::Resolved && !thermal_on_lbm {
                             return Err(mctx(format!(
-                                "resolved heat transfer needs 'Heat transfer and buoyancy' on in {name}"
+                                "resolved heat transfer needs 'Heat transfer and buoyancy' on in {name} (not yet supported with compressible comp=1; use 'Forced convection correlation (local flow speed)' instead)"
                             )));
                         }
                         if obj.heat == HeatMode::Resolved && det {
@@ -2821,6 +3030,37 @@ pub(crate) fn build(
                             fmt(2.0 * obj.reach / dx)
                         ));
                     }
+                    if use_comp && mach_info.ma_ref >= 3.00 {
+                        if obj.heat == HeatMode::None {
+                            cx.log.push(format!(
+                                "{mname}: warning: adiabatic immersed body at Ma_ref = {}: surface temperature approaches recovery temperature T_aw (use 'Forced convection correlation (local flow speed)' if wall heat-transfer coupling is needed)",
+                                fmt(mach_info.ma_ref)
+                            ));
+                        }
+                        let min_dim = if dim3 && !mesh.is_empty() {
+                            let (lo3, hi3) = geom::bounds(&mesh);
+                            (hi3[0] - lo3[0]).min(hi3[1] - lo3[1]).min(hi3[2] - lo3[2])
+                        } else if !dim3 && !poly.is_empty() {
+                            let (mut lx, mut ly, mut hx, mut hy) =
+                                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                            for &[px, py] in &poly {
+                                lx = lx.min(px);
+                                hx = hx.max(px);
+                                ly = ly.min(py);
+                                hy = hy.max(py);
+                            }
+                            (hx - lx).min(hy - ly)
+                        } else {
+                            2.0 * obj.reach
+                        };
+                        if min_dim > 0.0 && min_dim / dx < 16.0 {
+                            cx.log.push(format!(
+                                "{mname}: warning: coarse body resolution ({} cells across smallest dimension at Ma_ref = {}): thin shock-layer stand-off (δ/R ≈ 0.08–0.14) requires at least 16 cells across body thickness or diameter",
+                                fmt(min_dim / dx),
+                                fmt(mach_info.ma_ref)
+                            ));
+                        }
+                    }
                     dom.objs.push(obj);
                 }
                 "particle_cloud" => {
@@ -2964,7 +3204,7 @@ pub(crate) fn build(
                 return Err(format!("{}: '{name_ref}' is not a CFD Flow Probe of {name}", m.name));
             };
             dom.probes[i].reference = Some(j);
-            let lattice_weight = !thermal_on && norm(f_lat) > 0.0;
+            let lattice_weight = !thermal_on_lbm && !use_comp && norm(f_lat) > 0.0;
             dom.probes[i].dp_hydro =
                 probe_dp_hydro(rho, g_dom, sub(dom.probes[i].rel, dom.probes[j].rel), lattice_weight);
         }
@@ -3151,10 +3391,24 @@ pub(crate) fn build(
                 signed: false,
             });
         }
+        if use_comp {
+            extras.push(ExtraMeta {
+                name: "Mach number".into(),
+                unit: "-".into(),
+                group: "Compressible".into(),
+                signed: false,
+            });
+            extras.push(ExtraMeta {
+                name: "density ρ".into(),
+                unit: "kg/m³".into(),
+                group: "Compressible".into(),
+                signed: false,
+            });
+        }
         dom.viz = DomainViz {
             comp: name.clone(),
             dim3,
-            thermal: thermal_on || dom.passive,
+            thermal: thermal_on_lbm || dom.passive || use_comp,
             plane: plane_desc,
             axes: [ha, va, normal],
             extent: [n[ha] as f64 * dx, n[va] as f64 * dx],

@@ -1,7 +1,7 @@
 use super::coupling_math::{DomainAsyncEligibility, cfd_async_pipeline_diagnostic, rotor_performance};
 use super::helpers::fmt;
 use super::{
-    AsyncFlight, AsyncStepPending, CfdRt, Dom, HeatMode, RES_FLOOR, Src, T_STEP, compute_and_apply_cloud_drag,
+    AsyncFlight, AsyncStepPending, CfdRt, HeatMode, RES_FLOOR, Src, T_STEP, compute_and_apply_cloud_drag,
 };
 use crate::cfd::geom::{V3, add, dot, norm, qmul, qrot, scale, sub};
 use crate::cfd::viz::{CfdViz, DomainViz};
@@ -178,6 +178,13 @@ impl CfdRt {
             if d.has_t() {
                 put(&d.comp, "min fluid temperature", "K", d.t_fluid_min);
                 put(&d.comp, "max fluid temperature", "K", d.t_fluid_max);
+            }
+            if d.compressible {
+                put(&d.comp, "reference Mach number", "-", d.ma_ref);
+                put(&d.comp, "max. Mach number", "-", d.ma_max);
+                put(&d.comp, "min. density", "kg/m³", d.rho_min);
+                put(&d.comp, "max. density", "kg/m³", d.rho_max);
+                put(&d.comp, "stagnation temperature T0_stag", "K", d.t0_stag_k);
             }
             if d.free_surface {
                 put(&d.comp, "liquid mass", "kg", d.fs_mass);
@@ -481,22 +488,6 @@ impl CfdRt {
             }
         }
         false
-    }
-
-    /// Advances all domains concurrently when `domains.len() > 1` and targeting distinct GPUs
-    /// (or small grids), launching `STEP` via non-blocking `send_async_with_external_permit`
-    /// under canonical ascending-`device_id` batch permits before collecting replies.
-    /// Same-GPU throttled multi-domain setups run sequentially to avoid GPU cache/queue thrashing.
-    fn step_all_domains(
-        &mut self,
-        sim: &mut Sim,
-        thermal: Option<&mut crate::thermal_net::Runtime>,
-        gas: Option<&mut crate::gas::link::GasRt>,
-        t0: f64,
-        dt: f64,
-        field: bool,
-    ) -> Result<(), String> {
-        self.step_all_domains_with_peers(sim, thermal, gas, None, None, &[], t0, dt, field)
     }
 
     fn step_all_domains_with_peers(

@@ -1877,3 +1877,97 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
         "3D Laplace start: initial dp {dp3:.4e} vs 2 sigma/R {dp3_exact:.4e}"
     );
 }
+
+#[test]
+fn lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag() {
+    if discover_devices().is_empty() {
+        eprintln!("skipping lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag: no compute device");
+        return;
+    }
+
+    // Part A: Sub-grid planar wall location accuracy in D2Q9 Couette flow.
+    // Cell y=1 has center 1.5 (solid) and cell y=2 has center 2.5 (fluid) for both y_w = 1.75 (q = 0.75)
+    // and y_w = 2.20 (q = 0.30). IBB 1 must extrapolate u_x = 0 to the exact sub-grid y_w, whereas
+    // IBB 0 locks both offsets to the staircase wall midpoint (~2.0).
+    let run_couette = |y_w: f32, ibb: bool| -> f64 {
+        let mut cli = LbmClient::spawn(&[]);
+        cli.send_ok("INIT 8 16 1 0.15 0 0 0 0 0 0 fp=FP32 les=0");
+        if ibb {
+            cli.send_ok("IBB 1");
+        } else {
+            cli.send_ok("IBB 0");
+        }
+        cli.send_ok("BOUNDARY x0 periodic 0 0 0 1 1");
+        cli.send_ok("BOUNDARY x1 periodic 0 0 0 1 1");
+        cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
+        cli.send_ok("BOUNDARY y1 wall 0.02 0 0 1 1");
+        let slab = [-1.0_f32, -1.0, 9.0, -1.0, 9.0, y_w, -1.0, y_w];
+        let b_obj = cli.send_with_f32_payload("OBJECT 1 poly 0", Some("POLY 4"), &slab);
+        assert!(!b_obj.is_err, "OBJECT failed: {}", b_obj.first_line());
+        cli.send_ok("POSE 1 0 0 0.5 1 0 0 0 0 0 0 0 0 0");
+        cli.send_with_f32_payload("PROBES 2", None, &[4.5_f32, 5.5, 0.5, 4.5, 11.5, 0.5]);
+        cli.send_ok("START");
+        let rep = cli.send_ok("STEP 4000 1 0");
+        let u1 = parse_probe_line(&rep, 0)[1];
+        let u2 = parse_probe_line(&rep, 1)[1];
+        cli.quit();
+        5.5 - u1 * (11.5 - 5.5) / (u2 - u1)
+    };
+
+    let y0_175_ibb = run_couette(1.75, true);
+    let y0_220_ibb = run_couette(2.20, true);
+    let y0_175_stair = run_couette(1.75, false);
+    let y0_220_stair = run_couette(2.20, false);
+
+    assert!(
+        (y0_175_ibb - 1.75).abs() < 0.05,
+        "IBB 1 wall intercept for y_w=1.75: got {y0_175_ibb:.4} (staircase {y0_175_stair:.4})"
+    );
+    assert!(
+        (y0_220_ibb - 2.20).abs() < 0.05,
+        "IBB 1 wall intercept for y_w=2.20: got {y0_220_ibb:.4} (staircase {y0_220_stair:.4})"
+    );
+    assert!(
+        ((y0_220_ibb - y0_175_ibb) - 0.45).abs() < 0.05,
+        "IBB 1 wall shift: got {:.4} vs expected 0.45 (staircase shift {:.4})",
+        y0_220_ibb - y0_175_ibb,
+        y0_220_stair - y0_175_stair
+    );
+
+    // Part B: Force-consistent reflected momentum exchange on a curved cylinder (Re ~ 16).
+    let run_cyl = |ibb: bool| -> f64 {
+        let mut cli = LbmClient::spawn(&[]);
+        cli.send_ok("INIT 140 48 1 0.03 0 0 0 0 0 0 fp=FP32 les=0");
+        if ibb {
+            cli.send_ok("IBB 1");
+        } else {
+            cli.send_ok("IBB 0");
+        }
+        cli.send_ok("BOUNDARY x0 farfield 0.04 0 0 1 1");
+        cli.send_ok("BOUNDARY x1 farfield 0.04 0 0 1 1");
+        cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
+        cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
+        cli.send_ok("INITFLOW 0.04 0 0 1");
+        let poly = circle_poly(36.0, 24.0, 6.0, 64);
+        let b_obj = cli.send_with_f32_payload("OBJECT 1 poly 0", Some(&format!("POLY {}", poly.len() / 2)), &poly);
+        assert!(!b_obj.is_err, "OBJECT cylinder failed: {}", b_obj.first_line());
+        cli.send_ok("POSE 1 0 0 0.5 1 0 0 0 0 0 0 0 0 0");
+        cli.send_ok("START");
+        cli.send_ok("STEP 1200 1 0");
+        let rep = cli.send_ok("STEP 200 1 0");
+        let f = parse_force_line(&rep, 1);
+        cli.quit();
+        f[0]
+    };
+
+    let fx_stair = run_cyl(false);
+    let fx_ibb = run_cyl(true);
+    assert!(fx_stair.is_finite() && fx_stair > 0.0, "staircase cylinder drag invalid: {fx_stair}");
+    assert!(fx_ibb.is_finite() && fx_ibb > 0.0, "IBB cylinder drag invalid: {fx_ibb}");
+    let rel_diff = (fx_ibb - fx_stair).abs() / fx_stair;
+    assert!(
+        rel_diff < 0.15,
+        "IBB force-consistent cylinder drag {fx_ibb:.5} differs by {:.1}% from staircase {fx_stair:.5}",
+        rel_diff * 100.0
+    );
+}

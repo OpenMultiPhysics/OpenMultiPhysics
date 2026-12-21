@@ -14,7 +14,9 @@ use crate::host::particles::{
     ParticleSet, ParticlesState, StepPartStats, gather_particles_to_global, partition_particles, periodic_mask_for,
 };
 use crate::kernels::core::CoreLaunchCfg;
-use crate::kernels::omp_ibm::{IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub};
+use crate::kernels::omp_ibm::{
+    IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_comp_sub, launch_ibm_force_sub, launch_ibm_spread_sub,
+};
 use crate::kernels::particles::{
     DepKernelCfg, PartMetricsAccum, ParticleGpuBuffers, ParticlesLaunchCfg, launch_part_metrics_reduce,
     launch_particles_advect_passive_dep, launch_particles_couple_stokes_dep, launch_particles_remove_forces,
@@ -204,12 +206,12 @@ impl MultiDomainRuntime {
         faces: &[FaceConfig; 6],
         ibm: &mut IbmState,
     ) -> Result<(), String> {
-        let iters = ibm.cfg.iters;
+        let iters = if self.comp.enabled { 1 } else { ibm.cfg.iters };
         let h_ibm = ibm.cfg.h;
         let split_mask = self.split_mask;
         let halo_w = self.grid.halo_width;
 
-        if thermal {
+        if thermal || self.comp.enabled {
             self.swap_t_buf_halo(clients, halo_w)?;
         }
 
@@ -379,30 +381,57 @@ impl MultiDomainRuntime {
                         let kin = IbmKinematicsCfg { nm: ig.nm, c0: ig.c0_local, v: sv, w: sw, k };
                         let th_param = if thermal { sub.t_buf.as_ref().map(|buf| (buf, beta)) } else { None };
                         let f_h = sub.f_field.as_ref().expect("f_field allocated");
-                        run_kernel("launch_ibm_force_sub", || {
-                            launch_ibm_force_sub(
-                                client,
-                                sub_cfg,
-                                t_now,
-                                &sub.fi,
-                                &sub.rho,
-                                &sub.u,
-                                &sub.flags,
-                                f_h,
-                                &ig.mk,
-                                &ig.mfn,
-                                &ig.mf,
-                                kin,
-                                IBM_GAIN,
-                                mode,
-                                h_ibm,
-                                th_param,
-                                true,
-                                split_mask,
-                                closed_outer_mask,
-                                halo_w,
-                            );
-                        })?;
+                        if self.comp.enabled {
+                            let th = sub.t_buf.as_ref().expect("comp t_buf");
+                            run_kernel("launch_ibm_force_comp_sub", || {
+                                launch_ibm_force_comp_sub(
+                                    client,
+                                    sub_cfg,
+                                    t_now,
+                                    &sub.fi,
+                                    &sub.rho,
+                                    &sub.u,
+                                    &sub.flags,
+                                    f_h,
+                                    th,
+                                    &ig.mk,
+                                    &ig.mfn,
+                                    &ig.mf,
+                                    kin,
+                                    IBM_GAIN,
+                                    mode,
+                                    h_ibm,
+                                    split_mask,
+                                    closed_outer_mask,
+                                    halo_w,
+                                );
+                            })?;
+                        } else {
+                            run_kernel("launch_ibm_force_sub", || {
+                                launch_ibm_force_sub(
+                                    client,
+                                    sub_cfg,
+                                    t_now,
+                                    &sub.fi,
+                                    &sub.rho,
+                                    &sub.u,
+                                    &sub.flags,
+                                    f_h,
+                                    &ig.mk,
+                                    &ig.mfn,
+                                    &ig.mf,
+                                    kin,
+                                    IBM_GAIN,
+                                    mode,
+                                    h_ibm,
+                                    th_param,
+                                    true,
+                                    split_mask,
+                                    closed_outer_mask,
+                                    halo_w,
+                                );
+                            })?;
+                        }
                         run_kernel("launch_ibm_spread_sub", || {
                             launch_ibm_spread_sub(
                                 client,
@@ -510,7 +539,7 @@ impl MultiDomainRuntime {
         self.post_step_update(clients, cfg, alpha, beta, thermal, false, t_now, false, true)?;
         self.swap_rho_halo(clients, halo_w)?;
         self.swap_u_halo(clients, halo_w)?;
-        if thermal {
+        if thermal || self.comp.enabled {
             self.swap_t_buf_halo(clients, halo_w)?;
         }
 

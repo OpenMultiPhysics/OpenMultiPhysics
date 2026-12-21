@@ -6,17 +6,19 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, EQUIL_EXTRA_MASK, EQUIL_FACE_SHIFT, EQUIL_PRESS_OUTLET,
-    EQUIL_VEL_INLET, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID,
-    OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK, is_fluid_or_moving,
+    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, EQUIL_EXTRA_MASK, EQUIL_FACE_SHIFT, EQUIL_FARFIELD,
+    EQUIL_PRESS_OUTLET, EQUIL_SUPERSONIC_OUTFLOW, EQUIL_VEL_INLET, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK,
+    MASK_BOUNDARY, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK,
+    is_fluid_or_moving,
 };
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::{
-    Placement, Quat, arm, build_world_geom, cell_at, coords, image_box_cells, is_zero3, on_closed_face,
-    rasterize_inside_cells, wall_velocity_at,
+    Placement, Quat, arm, build_world_geom, build_world_geom_exact, cell_at, compute_object_ibb_links, coords,
+    image_box_cells, is_zero3, on_closed_face, rasterize_inside_cells, wall_velocity_at,
 };
 use crate::host::particles::periodic_mask_for;
 use crate::host::thermal::reconcile_moving_heat_errors;
+use crate::kernels::compressible::{launch_comp_apply_boundary_equil, launch_comp_refill};
 use crate::kernels::core::{
     launch_apply_boundary_equil, launch_gather_f32, launch_gather_u_vec3, launch_gather_u32, launch_scatter_f32,
     launch_scatter_u32, should_use_bbox_gather_scatter,
@@ -24,8 +26,9 @@ use crate::kernels::core::{
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::launch_thermal_apply_boundary_equil;
 use crate::kernels::voxel::{
-    launch_add_mass, launch_classify_moving_cells, launch_force_cells_ext, launch_force_reduce_objects,
-    launch_pool_cells_ext, launch_refill, launch_set_u_cells, launch_wall_dv,
+    launch_add_mass, launch_classify_moving_cells, launch_force_cells_comp, launch_force_cells_ext,
+    launch_force_cells_ibb, launch_force_reduce_objects, launch_pool_cells_ext, launch_refill, launch_set_u_cells,
+    launch_wall_dv,
 };
 
 use super::state_io::{
@@ -106,23 +109,64 @@ impl LbmEngine {
         let cfg = self.cfg;
         let t_now = self.t_flow;
         let fs_phi = gpu.fs.as_ref().map(|f| &f.phi);
-        run_kernel("launch_force_cells(moving)", || {
-            launch_force_cells_ext(
-                client,
-                cfg,
-                t_now,
-                &gpu.fi,
-                &gpu.flags,
-                &gpu.u,
-                fs_phi,
-                &d_cells,
-                n_cells as u32,
-                &d_fx,
-                &d_fy,
-                &d_fz,
-                false,
-            );
-        })?;
+        if self.comp.enabled {
+            let th = gpu.t_buf.as_ref().expect("comp t_buf");
+            run_kernel("launch_force_cells_comp(moving)", || {
+                launch_force_cells_comp(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.u,
+                    &gpu.rho,
+                    th,
+                    self.comp.theta0,
+                    &d_cells,
+                    n_cells as u32,
+                    &d_fx,
+                    &d_fy,
+                    &d_fz,
+                    false,
+                );
+            })?;
+        } else if self.ibb_enabled && gpu.ibb_link_count > 0 && !self.fs && self.multi.is_none() {
+            run_kernel("launch_force_cells_ibb(moving)", || {
+                launch_force_cells_ibb(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.u,
+                    &d_cells,
+                    n_cells as u32,
+                    &d_fx,
+                    &d_fy,
+                    &d_fz,
+                    false,
+                    true,
+                );
+            })?;
+        } else {
+            run_kernel("launch_force_cells(moving)", || {
+                launch_force_cells_ext(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.u,
+                    fs_phi,
+                    &d_cells,
+                    n_cells as u32,
+                    &d_fx,
+                    &d_fy,
+                    &d_fz,
+                    false,
+                );
+            })?;
+        }
         let raw_f = HostStaging::read_many_sync(client, vec![d_fx, d_fy, d_fz])?;
         let fx = f32::from_bytes(&raw_f[0]);
         let fy = f32::from_bytes(&raw_f[1]);
@@ -325,23 +369,46 @@ impl LbmEngine {
         let cfg = self.cfg;
         let t_now = self.t_flow;
         let fs_phi = gpu.fs.as_ref().map(|f| &f.phi);
-        run_kernel("launch_force_cells(wall)", || {
-            launch_force_cells_ext(
-                client,
-                cfg,
-                t_now,
-                &gpu.fi,
-                &gpu.flags,
-                &gpu.u,
-                fs_phi,
-                &d_cells,
-                wall_cells.len() as u32,
-                &d_fx,
-                &d_fy,
-                &d_fz,
-                false,
-            );
-        })?;
+        if self.comp.enabled {
+            let th = gpu.t_buf.as_ref().expect("comp t_buf");
+            run_kernel("launch_force_cells_comp(wall)", || {
+                launch_force_cells_comp(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.u,
+                    &gpu.rho,
+                    th,
+                    self.comp.theta0,
+                    &d_cells,
+                    wall_cells.len() as u32,
+                    &d_fx,
+                    &d_fy,
+                    &d_fz,
+                    false,
+                );
+            })?;
+        } else {
+            run_kernel("launch_force_cells(wall)", || {
+                launch_force_cells_ext(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.u,
+                    fs_phi,
+                    &d_cells,
+                    wall_cells.len() as u32,
+                    &d_fx,
+                    &d_fy,
+                    &d_fz,
+                    false,
+                );
+            })?;
+        }
         let raw_f = HostStaging::read_many_sync(client, vec![d_fx, d_fy, d_fz])?;
         let fx = f32::from_bytes(&raw_f[0]);
         let fy = f32::from_bytes(&raw_f[1]);
@@ -534,9 +601,11 @@ impl LbmEngine {
         }
         let old_cells = std::mem::take(&mut obj.cells);
         obj.force_cells.clear();
+        obj.ibb_links.clear();
         obj.vox = None;
         self.rest_dirty = true;
         self.mov_dirty = true;
+        self.ibb_dirty = true;
 
         if old_cells.is_empty() {
             return Ok(());
@@ -656,14 +725,24 @@ impl LbmEngine {
             })?;
         }
         if need_equil_restore {
-            run_kernel("launch_apply_boundary_equil", || {
-                launch_apply_boundary_equil(client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
-            })?;
-            if thermal {
-                if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                    run_kernel("launch_thermal_apply_boundary_equil", || {
-                        launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
-                    })?;
+            if self.comp.enabled {
+                let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                run_kernel("launch_comp_apply_boundary_equil", || {
+                    launch_comp_apply_boundary_equil(
+                        client, cfg, self.comp, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u, th, ce,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
+                        })?;
+                    }
                 }
             }
         }
@@ -729,6 +808,7 @@ impl LbmEngine {
         self.placed_t.insert(id, self.t);
         self.rest_dirty = true;
         self.mov_dirty = true;
+        self.ibb_dirty = true;
 
         if self.multi.is_some() {
             let mut multi = self.multi.take().unwrap();
@@ -1618,7 +1698,7 @@ impl LbmEngine {
                         HostStaging::write_bytes(client, &gpu.rho, bytemuck::cast_slice(&rho_buf));
                     }
                 }
-                if thermal && !restored_t.is_empty() {
+                if (thermal || self.comp.enabled) && !restored_t.is_empty() {
                     if let Some(ref th) = gpu.t_buf {
                         let (tc, tv) = dedup_last_wins_f32(&restored_t);
                         if should_use_bbox_gather_scatter(tc.len(), n_cells) {
@@ -1645,53 +1725,121 @@ impl LbmEngine {
                 }
                 if !refill_cells.is_empty() {
                     let d_rc = HostStaging::upload_slice(client, &refill_cells);
-                    let d_rr = HostStaging::upload_slice(client, &refill_rhos);
-                    let d_ru = HostStaging::upload_slice(client, &refill_u_old);
-                    run_kernel("launch_refill", || {
-                        launch_refill(
-                            client,
-                            cfg,
-                            t_flow,
-                            &gpu.fi,
-                            &gpu.flags,
-                            &gpu.rho,
-                            &gpu.u,
-                            &d_rc,
-                            &d_rr,
-                            &d_ru,
-                            refill_cells.len() as u32,
-                        );
-                    })?;
-                    if thermal {
-                        let gi = gpu.gi.as_ref().expect("thermal gi");
-                        let th = gpu.t_buf.as_ref().expect("thermal t_buf");
-                        let d_rt = HostStaging::upload_slice(client, &refill_t_vals);
-                        run_kernel("launch_trefill", || {
-                            launch_trefill(
+                    if self.comp.enabled {
+                        let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                        let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                        let t_host: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
+                        let mut is_refill = vec![false; n_cells];
+                        for &cn in &refill_cells {
+                            is_refill[cn as usize] = true;
+                        }
+                        let mut refill_state = Vec::with_capacity(5 * refill_cells.len());
+                        let offs = &axis_offsets[..2 * dim];
+                        for (idx, &cn) in refill_cells.iter().enumerate() {
+                            let (cx, cy, cz) = coords(cn, cfg.nx, cfg.ny);
+                            let mut sum_t = 0.0_f64;
+                            let mut cnt_t = 0.0_f64;
+                            for &[ox, oy, oz] in offs {
+                                if let Some(nb) = cell_at(
+                                    &self.faces,
+                                    cfg.nx,
+                                    cfg.ny,
+                                    cfg.nz,
+                                    cx as i64 + ox,
+                                    cy as i64 + oy,
+                                    cz as i64 + oz,
+                                ) {
+                                    let nbu = nb as usize;
+                                    if !is_refill[nbu] && is_fluid_or_moving(self.host_flags[nbu]) {
+                                        sum_t += t_host[nbu] as f64;
+                                        cnt_t += 1.0;
+                                    }
+                                }
+                            }
+                            let t_mean = if cnt_t > 0.0 { (sum_t / cnt_t) as f32 } else { 1.0_f32 };
+                            refill_state.push(refill_rhos[idx]);
+                            refill_state.push(refill_u_old[idx * 3]);
+                            refill_state.push(refill_u_old[idx * 3 + 1]);
+                            refill_state.push(refill_u_old[idx * 3 + 2]);
+                            refill_state.push(t_mean);
+                        }
+                        let d_rs = HostStaging::upload_slice(client, &refill_state);
+                        run_kernel("launch_comp_refill", || {
+                            launch_comp_refill(
                                 client,
-                                tcfg,
-                                t,
-                                gi,
+                                cfg,
+                                self.comp,
+                                t_flow,
+                                &gpu.fi,
                                 &gpu.flags,
-                                th,
+                                &gpu.rho,
                                 &gpu.u,
+                                th,
+                                ce,
                                 &d_rc,
-                                &d_rt,
+                                &d_rs,
                                 refill_cells.len() as u32,
                             );
                         })?;
+                    } else {
+                        let d_rr = HostStaging::upload_slice(client, &refill_rhos);
+                        let d_ru = HostStaging::upload_slice(client, &refill_u_old);
+                        run_kernel("launch_refill", || {
+                            launch_refill(
+                                client,
+                                cfg,
+                                t_flow,
+                                &gpu.fi,
+                                &gpu.flags,
+                                &gpu.rho,
+                                &gpu.u,
+                                &d_rc,
+                                &d_rr,
+                                &d_ru,
+                                refill_cells.len() as u32,
+                            );
+                        })?;
+                        if thermal {
+                            let gi = gpu.gi.as_ref().expect("thermal gi");
+                            let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                            let d_rt = HostStaging::upload_slice(client, &refill_t_vals);
+                            run_kernel("launch_trefill", || {
+                                launch_trefill(
+                                    client,
+                                    tcfg,
+                                    t,
+                                    gi,
+                                    &gpu.flags,
+                                    th,
+                                    &gpu.u,
+                                    &d_rc,
+                                    &d_rt,
+                                    refill_cells.len() as u32,
+                                );
+                            })?;
+                        }
                     }
                 }
                 if need_equil_restore {
-                    run_kernel("launch_apply_boundary_equil", || {
-                        launch_apply_boundary_equil(client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
-                    })?;
-                    if thermal {
-                        let gi = gpu.gi.as_ref().expect("thermal gi");
-                        let th = gpu.t_buf.as_ref().expect("thermal t_buf");
-                        run_kernel("launch_thermal_apply_boundary_equil", || {
-                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
+                    if self.comp.enabled {
+                        let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                        let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                        run_kernel("launch_comp_apply_boundary_equil", || {
+                            launch_comp_apply_boundary_equil(
+                                client, cfg, self.comp, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u, th, ce,
+                            );
                         })?;
+                    } else {
+                        run_kernel("launch_apply_boundary_equil", || {
+                            launch_apply_boundary_equil(client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                        })?;
+                        if thermal {
+                            let gi = gpu.gi.as_ref().expect("thermal gi");
+                            let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                            run_kernel("launch_thermal_apply_boundary_equil", || {
+                                launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
+                            })?;
+                        }
                     }
                 }
                 if !wall_dv_cells.is_empty() {
@@ -1944,6 +2092,7 @@ impl LbmEngine {
         obj.vox = Some(Placement { c: c_new, q: q_new, v: v_new, w: w_new, pmin: nmin, pmax: nmax });
         self.placed_t.insert(id, self.t);
         self.mov_dirty = true;
+        self.ibb_dirty = true;
         if !now_moving {
             self.rest_dirty = true;
         }
@@ -1980,6 +2129,77 @@ impl LbmEngine {
         }
         self.rest_dirty = true;
         self.mov_dirty = true;
+        self.ibb_dirty = true;
+    }
+
+    /// Recomputes sub-grid curved-wall links for placed objects and uploads all hit links
+    /// to `gpu.ibb_links` when `self.ibb_enabled` (single-domain, non-FS, non-compressible).
+    pub(super) fn sync_ibb_links_gpu(&mut self) -> Result<(), String> {
+        if !self.ibb_dirty {
+            return Ok(());
+        }
+        self.ibb_dirty = false;
+        if !self.ibb_enabled || self.fs || self.comp.enabled || self.multi.is_some() {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.ibb_link_count = 0;
+            }
+            return Ok(());
+        }
+        if self.gpu.is_none() {
+            return Ok(());
+        }
+
+        let (nx, ny, nz) = (self.cfg.nx, self.cfg.ny, self.cfg.nz);
+        let lattice = self.cfg.lattice;
+        let ids: Vec<u16> = self.objects.iter().filter(|(_, o)| o.vox.is_some()).map(|(&id, _)| id).collect();
+        let mut packed: Vec<u32> = Vec::new();
+        for id in ids {
+            let links = {
+                let obj = &self.objects[&id];
+                let vox = obj.vox.as_ref().expect("vox checked above");
+                let (wgeom, pmin, pmax) = build_world_geom_exact(obj, vox.c, vox.q);
+                compute_object_ibb_links(
+                    &self.faces,
+                    nx,
+                    ny,
+                    nz,
+                    lattice,
+                    &wgeom,
+                    pmin,
+                    pmax,
+                    &obj.cells,
+                    &self.host_flags,
+                )
+            };
+            for l in &links {
+                if (l.dir_and_flag & 0x100_u32) != 0
+                    && is_fluid_or_moving(self.host_flags[l.fluid_cell as usize])
+                    && self.host_owner[l.solid_cell as usize] == id
+                {
+                    packed.push(l.fluid_cell);
+                    packed.push(l.solid_cell);
+                    packed.push(l.dir_and_flag);
+                    packed.push(l.q.to_bits());
+                }
+            }
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.ibb_links = links;
+            }
+        }
+
+        let n_links = (packed.len() / 4) as u32;
+        if n_links == 0 {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.ibb_link_count = 0;
+            }
+            return Ok(());
+        }
+        let handle = HostStaging::upload_slice(&self.client, &packed);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ibb_links = Some(handle);
+            gpu.ibb_link_count = n_links;
+        }
+        Ok(())
     }
 
     /// Applies boundary face layers onto `self.host_flags`, `self.host_owner`, `self.face_backup`,
@@ -2011,8 +2231,14 @@ impl LbmEngine {
                 0
             } else {
                 match fc.kind {
+                    FaceType::Farfield if self.comp.enabled => {
+                        EQUIL_FARFIELD | ((f as u32) << EQUIL_FACE_SHIFT)
+                    }
                     FaceType::Parabolic => EQUIL_VEL_INLET | ((f as u32) << EQUIL_FACE_SHIFT),
                     FaceType::Outlet => EQUIL_PRESS_OUTLET | ((f as u32) << EQUIL_FACE_SHIFT),
+                    FaceType::SupersonicOutflow if self.comp.enabled => {
+                        EQUIL_SUPERSONIC_OUTFLOW | ((f as u32) << EQUIL_FACE_SHIFT)
+                    }
                     _ => 0,
                 }
             };
@@ -2063,11 +2289,16 @@ impl LbmEngine {
                     self.rest_dirty = true;
                     self.mov_dirty = true;
                 }
+                let wall_flag = if self.comp.enabled && fc.kind == FaceType::Twall {
+                    CELL_SOLID | CELL_TEMP_FIXED
+                } else {
+                    CELL_SOLID
+                };
                 self.face_backup.insert(
                     nu as u32,
                     FaceCellBackup {
                         owner_kind: OWNER_WALL_FACE,
-                        flags: CELL_SOLID,
+                        flags: wall_flag,
                         rho: 1.0,
                         u: [fc.ux, fc.uy, fc.uz],
                         temp: fc.temp,
@@ -2075,7 +2306,7 @@ impl LbmEngine {
                 );
                 self.host_owner[nu] = OWNER_WALL_FACE;
                 self.host_flags[nu] =
-                    (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | CELL_SOLID;
+                    (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | wall_flag;
                 rho[nu] = 1.0;
                 u[nu] = fc.ux;
                 u[n_cells + nu] = fc.uy;
@@ -2089,30 +2320,32 @@ impl LbmEngine {
         }
         strip_stolen_cells(&mut self.objects, stolen);
 
-        for f in 0..6 {
-            if !self.face_active(f) || self.faces[f].kind != FaceType::Twall {
-                continue;
+        if !self.comp.enabled {
+            for f in 0..6 {
+                if !self.face_active(f) || self.faces[f].kind != FaceType::Twall {
+                    continue;
+                }
+                let fc = self.faces[f];
+                for_face_layer(f, 1, nx, ny, nz, |nu| {
+                    if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_SOLID {
+                        return;
+                    }
+                    self.host_flags[nu] |= CELL_TEMP_FIXED;
+                    if let Some(tb) = t_buf.as_deref_mut() {
+                        tb[nu] = fc.temp;
+                    }
+                    self.face_backup.insert(
+                        nu as u32,
+                        FaceCellBackup {
+                            owner_kind: OWNER_NONE,
+                            flags: self.host_flags[nu],
+                            rho: rho[nu],
+                            u: [u[nu], u[n_cells + nu], u[2 * n_cells + nu]],
+                            temp: fc.temp,
+                        },
+                    );
+                });
             }
-            let fc = self.faces[f];
-            for_face_layer(f, 1, nx, ny, nz, |nu| {
-                if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_SOLID {
-                    return;
-                }
-                self.host_flags[nu] |= CELL_TEMP_FIXED;
-                if let Some(tb) = t_buf.as_deref_mut() {
-                    tb[nu] = fc.temp;
-                }
-                self.face_backup.insert(
-                    nu as u32,
-                    FaceCellBackup {
-                        owner_kind: OWNER_NONE,
-                        flags: self.host_flags[nu],
-                        rho: rho[nu],
-                        u: [u[nu], u[n_cells + nu], u[2 * n_cells + nu]],
-                        temp: fc.temp,
-                    },
-                );
-            });
         }
     }
 }

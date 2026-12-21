@@ -2,15 +2,17 @@
 //! fluid dynamics components (`cfd_*`, `omp-lbm`).
 
 use super::defs::{
-    BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
-    INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, PROBE_MODES, RHEOLOGIES, ROTOR_MODELS,
-    SENSES,
+    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS,
+    FSI_MODES, HEAT_MODES, INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, PROBE_MODES,
+    RHEOLOGIES, ROTOR_MODELS, SENSES,
 };
 use super::react::REACTIONS;
 use crate::define_params;
 use crate::model::FnSpec;
 
 const CUSTOM_FLUID: &[&str] = &["Custom"];
+const GAS_FLUIDS: &[&str] = &["Air (20 °C, 1 atm)", "Custom"];
+const COMPRESSIBILITY_SUTH_MODES: &[&str] = &[COMPRESSIBILITY_MODES[0], COMPRESSIBILITY_MODES[2]];
 
 define_params! {
     /// Typed parameter schema and runtime accessor for `cfd_domain`.
@@ -24,6 +26,21 @@ define_params! {
             .help("Lattice resolution: the cell size is the longest side divided by this. Memory and run time grow with its cube in 3D (about 55 bytes per cell in 3D, 50 in 2D). Resolve the smallest body with at least ~10 cells, a propeller diameter with at least ~40."),
         fluid: choice("Fluid", "Fluid", FLUIDS, FLUIDS[0])
             .help("Fluid preset providing density ρ, kinematic viscosity ν, thermal conductivity k, specific heat c_p, and thermal expansion β (choose Custom to enter values directly)."),
+        compressibility: choice("Compressibility", "Fluid", COMPRESSIBILITY_MODES, COMPRESSIBILITY_MODES[0])
+            .help("Low-Mach incompressible vs. compressible calorically perfect ideal-gas LBM (`comp=1`): Automatic switches to compressible ideal gas for gases at Ma ≥ 0.30 (transonic 0.3–1.2, supersonic 1.2–5.0, hypersonic ≥ 5.0) while keeping incompressible LBM unchanged below Ma = 0.30, for water, free-surface VOF, and non-Newtonian fluids."),
+        gamma: num("Specific heat ratio γ", "Fluid", "-", 1.4)
+            .when("free_surface", &["false"])
+            .when("fluid", GAS_FLUIDS)
+            .help("Ratio of specific heats γ = c_p / c_v for compressible ideal-gas flow (diatomic air ≈ 1.4, monatomic argon ≈ 1.667, CO₂ ≈ 1.29). Valid range [1.02, 1.67]; calorically perfect (constant γ) ideal-gas approximation."),
+        p_amb: num("Ambient static pressure p₀", "Fluid", "Pa", 101_325.0)
+            .when("free_surface", &["false"])
+            .when("fluid", GAS_FLUIDS)
+            .help("Reference ambient static pressure p₀ [Pa abs] of the compressible ideal gas. For the 'Air (20 °C, 1 atm)' preset, density adjusts consistently as ρ₀ = p₀ / (R·T₀)."),
+        sutherland: boolean("Sutherland viscosity μ(T)", "Fluid", true)
+            .when("free_surface", &["false"])
+            .when("fluid", GAS_FLUIDS)
+            .when("compressibility", COMPRESSIBILITY_SUTH_MODES)
+            .help("Temperature-dependent dynamic viscosity μ(T) via Sutherland's law (S = 110.4 K for air) in compressible ideal-gas mode; disable for constant dynamic viscosity."),
         gravity: boolean("Gravity (of the Run Setup)", "Fluid", true)
             .help("The gravity of the Run Setup acts on this fluid: buoyancy (weight of the displaced fluid) on the immersed bodies, natural convection in their heat transfer correlations and, with heat transfer on, thermal buoyancy of the flow. The pressures are relative to the hydrostatic pressure. Off: the fluid domain is weightless."),
         rho: num("Density ρ", "Fluid", "kg/m³", 1.204)

@@ -5,16 +5,17 @@ use super::{
     pad_local_idx, scatter_interior_into,
 };
 use crate::domain::reduce::reduce_obj_forces;
-use crate::flags::OWNER_WALL_FACE;
+use crate::flags::{OWNER_WALL_FACE, is_fluid_or_moving};
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, run_kernel};
 use crate::host::objects::{LbmObject, arm, coords};
+use crate::kernels::compressible::{launch_comp_apply_boundary_equil, launch_comp_refill};
 use crate::kernels::core::{CoreLaunchCfg, launch_apply_boundary_equil};
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::{ThermalLaunchCfg, launch_thermal_apply_boundary_equil};
 use crate::kernels::voxel::{
-    launch_add_mass, launch_classify_moving_cells_sub, launch_force_cells_ext, launch_pool_cells_ext, launch_refill,
-    launch_set_u_cells, launch_wall_dv,
+    launch_add_mass, launch_classify_moving_cells_sub, launch_force_cells_comp, launch_force_cells_ext,
+    launch_pool_cells_ext, launch_refill, launch_set_u_cells, launch_wall_dv,
 };
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -77,12 +78,22 @@ impl MultiDomainRuntime {
             let d_fy = HostStaging::upload_slice(client, &zeros);
             let d_fz = HostStaging::upload_slice(client, &zeros);
             let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
-            run_kernel("launch_force_cells_ext(moving_sub)", || {
-                launch_force_cells_ext(
-                    client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cells, n as u32, &d_fx, &d_fy,
-                    &d_fz, false,
-                );
-            })?;
+            if self.comp.enabled {
+                let th = sub.t_buf.as_ref().expect("comp t_buf");
+                run_kernel("launch_force_cells_comp(moving_sub)", || {
+                    launch_force_cells_comp(
+                        client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, &sub.rho, th, self.comp.theta0, &d_cells,
+                        n as u32, &d_fx, &d_fy, &d_fz, false,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_force_cells_ext(moving_sub)", || {
+                    launch_force_cells_ext(
+                        client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cells, n as u32, &d_fx, &d_fy,
+                        &d_fz, false,
+                    );
+                })?;
+            }
             let raw = HostStaging::read_many_sync(client, vec![d_fx, d_fy, d_fz])?;
             let fx = f32::from_bytes(&raw[0]);
             let fy = f32::from_bytes(&raw[1]);
@@ -262,23 +273,46 @@ impl MultiDomainRuntime {
             }
             let client = &clients[sub.spec.device_slot];
             let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
-            run_kernel("launch_force_cells_ext(mov_sub)", || {
-                launch_force_cells_ext(
-                    client,
-                    sub.ccfg,
-                    t_now,
-                    &sub.fi,
-                    &sub.flags,
-                    &sub.u,
-                    fs_phi,
-                    &acc.cells_handle,
-                    acc.total_cells,
-                    &acc.fx_handle,
-                    &acc.fy_handle,
-                    &acc.fz_handle,
-                    accumulate,
-                );
-            })?;
+            if self.comp.enabled {
+                let th = sub.t_buf.as_ref().expect("comp t_buf");
+                run_kernel("launch_force_cells_comp(mov_sub)", || {
+                    launch_force_cells_comp(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        &sub.rho,
+                        th,
+                        self.comp.theta0,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        accumulate,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_force_cells_ext(mov_sub)", || {
+                    launch_force_cells_ext(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        fs_phi,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        accumulate,
+                    );
+                })?;
+            }
         }
         Ok(())
     }
@@ -359,23 +393,46 @@ impl MultiDomainRuntime {
             }
             let client = &clients[sub.spec.device_slot];
             let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
-            run_kernel("launch_force_cells_ext(rest_sub)", || {
-                launch_force_cells_ext(
-                    client,
-                    sub.ccfg,
-                    t_now,
-                    &sub.fi,
-                    &sub.flags,
-                    &sub.u,
-                    fs_phi,
-                    &acc.cells_handle,
-                    acc.total_cells,
-                    &acc.fx_handle,
-                    &acc.fy_handle,
-                    &acc.fz_handle,
-                    true,
-                );
-            })?;
+            if self.comp.enabled {
+                let th = sub.t_buf.as_ref().expect("comp t_buf");
+                run_kernel("launch_force_cells_comp(rest_sub)", || {
+                    launch_force_cells_comp(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        &sub.rho,
+                        th,
+                        self.comp.theta0,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        true,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_force_cells_ext(rest_sub)", || {
+                    launch_force_cells_ext(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        fs_phi,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        true,
+                    );
+                })?;
+            }
         }
         Ok(())
     }
@@ -549,14 +606,24 @@ impl MultiDomainRuntime {
             for sub in &self.subs {
                 let client = &clients[sub.spec.device_slot];
                 let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-                run_kernel("launch_apply_boundary_equil", || {
-                    launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
-                })?;
-                if thermal {
-                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
-                        run_kernel("launch_thermal_apply_boundary_equil", || {
-                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
-                        })?;
+                if self.comp.enabled {
+                    let th = sub.t_buf.as_ref().expect("comp t_buf");
+                    let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                    run_kernel("launch_comp_apply_boundary_equil", || {
+                        launch_comp_apply_boundary_equil(
+                            client, sub.ccfg, self.comp, t, &sub.fi, &sub.flags, &sub.rho, &sub.u, th, ce,
+                        );
+                    })?;
+                } else {
+                    run_kernel("launch_apply_boundary_equil", || {
+                        launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                    })?;
+                    if thermal {
+                        if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                            run_kernel("launch_thermal_apply_boundary_equil", || {
+                                launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
+                            })?;
+                        }
                     }
                 }
             }
@@ -807,31 +874,98 @@ impl MultiDomainRuntime {
                 let sub = &self.subs[sid];
                 let client = &clients[sub.spec.device_slot];
                 let d_rc = HostStaging::upload_slice(client, &lcells);
-                let d_rr = HostStaging::upload_slice(client, &lrhos);
-                let d_ru = HostStaging::upload_slice(client, &lu);
-                run_kernel("launch_refill(sub)", || {
-                    launch_refill(
-                        client,
-                        sub.ccfg,
-                        t,
-                        &sub.fi,
-                        &sub.flags,
-                        &sub.rho,
-                        &sub.u,
-                        &d_rc,
-                        &d_rr,
-                        &d_ru,
-                        lcells.len() as u32,
-                    );
-                })?;
-                if thermal {
-                    let gi = sub.gi.as_ref().expect("thermal gi");
-                    let th = sub.t_buf.as_ref().expect("thermal t_buf");
-                    let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-                    let d_rt = HostStaging::upload_slice(client, &lt);
-                    run_kernel("launch_trefill(sub)", || {
-                        launch_trefill(client, tcfg, t, gi, &sub.flags, th, &sub.u, &d_rc, &d_rt, lcells.len() as u32);
+                if self.comp.enabled {
+                    let th = sub.t_buf.as_ref().expect("comp t_buf");
+                    let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                    let t_pad: Vec<f32> = HostStaging::read_typed(client, th.clone())?;
+                    let f_pad: Vec<u32> = HostStaging::read_typed(client, sub.flags.clone())?;
+                    let (pnx, pny, pnz) = (sub.ccfg.nx as usize, sub.ccfg.ny as usize, sub.ccfg.nz as usize);
+                    let mut is_refill = vec![false; pnx * pny * pnz];
+                    for &lc in &lcells {
+                        is_refill[lc as usize] = true;
+                    }
+                    let is_3d = pnz > 1;
+                    let mut refill_state = Vec::with_capacity(5 * lcells.len());
+                    for (idx, &lc) in lcells.iter().enumerate() {
+                        let lcu = lc as usize;
+                        let lx = lcu % pnx;
+                        let ly = (lcu / pnx) % pny;
+                        let lz = lcu / (pnx * pny);
+                        let mut sum_t = 0.0_f64;
+                        let mut cnt_t = 0.0_f64;
+                        let nbs: [(isize, isize, isize); 6] =
+                            [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)];
+                        let n_dirs = if is_3d { 6 } else { 4 };
+                        for &(ox, oy, oz) in &nbs[..n_dirs] {
+                            let nx_i = lx as isize + ox;
+                            let ny_i = ly as isize + oy;
+                            let nz_i = lz as isize + oz;
+                            if nx_i >= 0
+                                && nx_i < pnx as isize
+                                && ny_i >= 0
+                                && ny_i < pny as isize
+                                && nz_i >= 0
+                                && nz_i < pnz as isize
+                            {
+                                let nbu = (nz_i as usize * pny + ny_i as usize) * pnx + nx_i as usize;
+                                if !is_refill[nbu] && is_fluid_or_moving(f_pad[nbu]) {
+                                    sum_t += t_pad[nbu] as f64;
+                                    cnt_t += 1.0;
+                                }
+                            }
+                        }
+                        let t_mean = if cnt_t > 0.0 { (sum_t / cnt_t) as f32 } else { 1.0_f32 };
+                        refill_state.push(lrhos[idx]);
+                        refill_state.push(lu[idx * 3]);
+                        refill_state.push(lu[idx * 3 + 1]);
+                        refill_state.push(lu[idx * 3 + 2]);
+                        refill_state.push(t_mean);
+                    }
+                    let d_rs = HostStaging::upload_slice(client, &refill_state);
+                    run_kernel("launch_comp_refill(sub)", || {
+                        launch_comp_refill(
+                            client,
+                            sub.ccfg,
+                            self.comp,
+                            t,
+                            &sub.fi,
+                            &sub.flags,
+                            &sub.rho,
+                            &sub.u,
+                            th,
+                            ce,
+                            &d_rc,
+                            &d_rs,
+                            lcells.len() as u32,
+                        );
                     })?;
+                } else {
+                    let d_rr = HostStaging::upload_slice(client, &lrhos);
+                    let d_ru = HostStaging::upload_slice(client, &lu);
+                    run_kernel("launch_refill(sub)", || {
+                        launch_refill(
+                            client,
+                            sub.ccfg,
+                            t,
+                            &sub.fi,
+                            &sub.flags,
+                            &sub.rho,
+                            &sub.u,
+                            &d_rc,
+                            &d_rr,
+                            &d_ru,
+                            lcells.len() as u32,
+                        );
+                    })?;
+                    if thermal {
+                        let gi = sub.gi.as_ref().expect("thermal gi");
+                        let th = sub.t_buf.as_ref().expect("thermal t_buf");
+                        let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                        let d_rt = HostStaging::upload_slice(client, &lt);
+                        run_kernel("launch_trefill(sub)", || {
+                            launch_trefill(client, tcfg, t, gi, &sub.flags, th, &sub.u, &d_rc, &d_rt, lcells.len() as u32);
+                        })?;
+                    }
                 }
             }
         }
@@ -840,14 +974,24 @@ impl MultiDomainRuntime {
             for sub in &self.subs {
                 let client = &clients[sub.spec.device_slot];
                 let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-                run_kernel("launch_apply_boundary_equil", || {
-                    launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
-                })?;
-                if thermal {
-                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
-                        run_kernel("launch_thermal_apply_boundary_equil", || {
-                            launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
-                        })?;
+                if self.comp.enabled {
+                    let th = sub.t_buf.as_ref().expect("comp t_buf");
+                    let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                    run_kernel("launch_comp_apply_boundary_equil", || {
+                        launch_comp_apply_boundary_equil(
+                            client, sub.ccfg, self.comp, t, &sub.fi, &sub.flags, &sub.rho, &sub.u, th, ce,
+                        );
+                    })?;
+                } else {
+                    run_kernel("launch_apply_boundary_equil", || {
+                        launch_apply_boundary_equil(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                    })?;
+                    if thermal {
+                        if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                            run_kernel("launch_thermal_apply_boundary_equil", || {
+                                launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &sub.flags, th, &sub.u);
+                            })?;
+                        }
                     }
                 }
             }
@@ -895,8 +1039,11 @@ impl MultiDomainRuntime {
         self.swap_flags_halo(clients, h)?;
         self.swap_rho_halo(clients, h)?;
         self.swap_u_halo(clients, h)?;
-        if thermal {
+        if thermal || self.comp.enabled {
             self.swap_t_buf_halo(clients, h)?;
+        }
+        if self.comp.enabled {
+            self.swap_comp_e_halo(clients, h)?;
         }
         self.sync_all_clients(clients)?;
         self.sync_host_flags_from_gpu(clients, g_dims, host_flags)?;

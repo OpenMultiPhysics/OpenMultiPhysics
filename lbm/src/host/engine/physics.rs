@@ -8,8 +8,8 @@ use cubecl::server::Handle;
 use crate::flags::{CELL_EQUIL, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::host::ibm::{
-    IBM_ENC_WG, IBM_GAIN, IBM_MF_STRIDE, IBM_MFN_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE, collect_set_averages,
-    enclosed_points_and_box,
+    IBM_ENC_WG, IBM_GAIN, IBM_MDF_GAIN, IBM_MF_STRIDE, IBM_MFN_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE,
+    collect_set_averages, enclosed_points_and_box,
 };
 use crate::host::particles::periodic_mask_for;
 use crate::host::react::CH_MAX_REACTIONS;
@@ -25,10 +25,13 @@ use crate::kernels::freesurf::{
     launch_fs_collide_stream_and_mark_opt, launch_fs_curvature_contact, launch_fs_finalize, launch_fs_mass_flux_wall,
     launch_fs_mass_redist, launch_fs_repair_demote_and_init, launch_fs_repair_flags, launch_fs_wave_bc,
 };
-use crate::kernels::omp_ibm::{IbmKinematicsCfg, launch_ibm_enclosed_ext, launch_ibm_force_ext, launch_ibm_spread};
+use crate::kernels::omp_ibm::{
+    IbmKinematicsCfg, launch_ibm_enclosed_ext, launch_ibm_enclosed_sub, launch_ibm_force_comp_ext,
+    launch_ibm_force_ext, launch_ibm_mdf_force_sub, launch_ibm_mdf_spread_sub, launch_ibm_spread,
+};
 use crate::kernels::omp_react::launch_ch_react;
 use crate::kernels::omp_scalars::{ScalarsLaunchCfg, enqueue_sc_mass, launch_sc_bflux, launch_sc_set, launch_sc_step};
-use crate::kernels::omp_thermal::{launch_add_heat, launch_moving_heat, launch_shell_step};
+use crate::kernels::omp_thermal::{launch_add_heat, launch_comp_shell_step, launch_moving_heat, launch_shell_step};
 use crate::kernels::particles::{
     DepKernelCfg, ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive_dep,
     launch_particles_couple_stokes_dep, launch_particles_remove_forces,
@@ -129,7 +132,7 @@ impl LbmEngine {
             st.shell_cells.clear();
             st.shell_dirty = true;
         }
-        if !self.thermal {
+        if !self.thermal && !self.comp.enabled {
             return Ok(());
         }
         let placed_cells = match self.objects.get(&id) {
@@ -318,11 +321,7 @@ impl LbmEngine {
             }
         }
 
-        let tcfg = self.thermal_cfg();
-        let t_now = self.t;
         let gpu = self.gpu.as_ref().ok_or("shell_step: missing GPU buffers")?;
-        let gi = gpu.gi.as_ref().expect("thermal gi");
-        let th = gpu.t_buf.as_ref().expect("thermal t_buf");
         let client = &self.client;
         for (&id, st) in &self.thermal_state.objects {
             if !st.tw_on || st.shell_cells.is_empty() {
@@ -330,9 +329,36 @@ impl LbmEngine {
             }
             let tw = shell_ramp_temperature(st.twall, st.twall1, step_in_call, total_steps);
             let sh = &gpu.shells[&id];
-            run_kernel("launch_shell_step", || {
-                launch_shell_step(client, tcfg, t_now, gi, th, &sh.cells, &sh.acc, sh.n_cells, tw);
-            })?;
+            if self.comp.enabled {
+                let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                run_kernel("launch_comp_shell_step", || {
+                    launch_comp_shell_step(
+                        client,
+                        self.cfg.nx,
+                        self.cfg.ny,
+                        self.cfg.nz,
+                        &gpu.rho,
+                        &gpu.u,
+                        th,
+                        ce,
+                        &sh.cells,
+                        &sh.acc,
+                        sh.n_cells,
+                        tw,
+                        self.comp.gamma,
+                        self.comp.theta0,
+                    );
+                })?;
+            } else {
+                let tcfg = self.thermal_cfg();
+                let t_now = self.t;
+                let gi = gpu.gi.as_ref().expect("thermal gi");
+                let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                run_kernel("launch_shell_step", || {
+                    launch_shell_step(client, tcfg, t_now, gi, th, &sh.cells, &sh.acc, sh.n_cells, tw);
+                })?;
+            }
         }
         Ok(())
     }
@@ -532,7 +558,7 @@ impl LbmEngine {
         }
         let cfg = self.cfg;
         let t_now = self.t;
-        let iters = self.ibm.cfg.iters;
+        let iters = if self.comp.enabled { 1 } else { self.ibm.cfg.iters };
         let h = self.ibm.cfg.h;
         let beta = self.beta;
         let native_atomics = self.caps.shader_float32_atomic;
@@ -553,7 +579,9 @@ impl LbmEngine {
                 let kin = IbmKinematicsCfg { nm: s.n, c0: s.c0, v: s.v, w: s.w, k };
                 let mode = s.mode;
                 let ig = &gpu.ibms[&id];
-                for it in 0..iters {
+                let use_fast_mdf = iters > 1 && (mode & 1) == 0 && !self.comp.enabled;
+                if use_fast_mdf {
+                    // Pass 0: full direct-forcing + pressure probes + wall shear, spread into `f_field`.
                     run_kernel("launch_ibm_force_ext", || {
                         launch_ibm_force_ext(
                             client,
@@ -588,9 +616,118 @@ impl LbmEngine {
                             &ig.tot,
                             kin,
                             false,
-                            it + 1 == iters,
+                            false,
                         );
                     })?;
+                    // Passes 1..iters: lightweight additive multi-direct forcing corrections.
+                    for it in 1..iters {
+                        let finalize = it + 1 == iters;
+                        run_kernel("launch_ibm_mdf_force_sub", || {
+                            launch_ibm_mdf_force_sub(
+                                client,
+                                cfg,
+                                t_now,
+                                &gpu.fi,
+                                &gpu.rho,
+                                &gpu.u,
+                                &gpu.flags,
+                                f_h,
+                                &ig.mk,
+                                &ig.mfn,
+                                &ig.mf,
+                                kin,
+                                IBM_MDF_GAIN,
+                                th_param,
+                                false,
+                                0,
+                                0,
+                                0,
+                            );
+                        })?;
+                        run_kernel("launch_ibm_mdf_spread_sub", || {
+                            launch_ibm_mdf_spread_sub(
+                                client,
+                                cfg,
+                                native_atomics,
+                                &gpu.flags,
+                                f_h,
+                                &ig.mk,
+                                &ig.mfn,
+                                &ig.mf,
+                                &ig.ms,
+                                &ig.tot,
+                                kin,
+                                finalize,
+                                0,
+                                0,
+                                0,
+                            );
+                        })?;
+                    }
+                } else {
+                    for it in 0..iters {
+                        if self.comp.enabled {
+                            let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                            run_kernel("launch_ibm_force_comp_ext", || {
+                                launch_ibm_force_comp_ext(
+                                    client,
+                                    cfg,
+                                    t_now,
+                                    &gpu.fi,
+                                    &gpu.rho,
+                                    &gpu.u,
+                                    &gpu.flags,
+                                    f_h,
+                                    th,
+                                    &ig.mk,
+                                    &ig.mfn,
+                                    &ig.mf,
+                                    kin,
+                                    IBM_GAIN,
+                                    mode,
+                                    h,
+                                );
+                            })?;
+                        } else {
+                            run_kernel("launch_ibm_force_ext", || {
+                                launch_ibm_force_ext(
+                                    client,
+                                    cfg,
+                                    t_now,
+                                    &gpu.fi,
+                                    &gpu.rho,
+                                    &gpu.u,
+                                    &gpu.flags,
+                                    f_h,
+                                    &ig.mk,
+                                    &ig.mfn,
+                                    &ig.mf,
+                                    kin,
+                                    IBM_GAIN,
+                                    mode,
+                                    h,
+                                    th_param,
+                                );
+                            })?;
+                        }
+                        run_kernel("launch_ibm_spread", || {
+                            launch_ibm_spread(
+                                client,
+                                cfg,
+                                native_atomics,
+                                &gpu.flags,
+                                f_h,
+                                &ig.mk,
+                                &ig.mfn,
+                                &ig.mf,
+                                &ig.ms,
+                                &ig.tot,
+                                kin,
+                                false,
+                                it + 1 == iters,
+                            );
+                        })?;
+                    }
                 }
             }
         }
@@ -680,25 +817,52 @@ impl LbmEngine {
         let red_h = ig.enc_red.as_ref().unwrap();
         let client = &self.client;
         let th_param = if self.thermal { gpu.t_buf.as_ref().map(|buf| (buf, beta)) } else { None };
-        let launched = run_kernel("launch_ibm_enclosed_ext", || {
-            launch_ibm_enclosed_ext(
-                client,
-                cfg,
-                t_now,
-                &gpu.fi,
-                &gpu.rho,
-                &gpu.u,
-                &gpu.flags,
-                f_h,
-                pts_h,
-                nm,
-                ck,
-                b0,
-                bn,
-                red_h,
-                th_param,
-            )
-        })?;
+        let launched = if self.comp.enabled {
+            run_kernel("launch_ibm_enclosed_sub(comp)", || {
+                launch_ibm_enclosed_sub(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.rho,
+                    &gpu.u,
+                    &gpu.flags,
+                    f_h,
+                    pts_h,
+                    nm,
+                    ck,
+                    b0,
+                    bn,
+                    red_h,
+                    None,
+                    true,
+                    0,
+                    0,
+                    0,
+                    InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+                )
+            })?
+        } else {
+            run_kernel("launch_ibm_enclosed_ext", || {
+                launch_ibm_enclosed_ext(
+                    client,
+                    cfg,
+                    t_now,
+                    &gpu.fi,
+                    &gpu.rho,
+                    &gpu.u,
+                    &gpu.flags,
+                    f_h,
+                    pts_h,
+                    nm,
+                    ck,
+                    b0,
+                    bn,
+                    red_h,
+                    th_param,
+                )
+            })?
+        };
         Ok(Some((red_h.clone(), launched)))
     }
 
@@ -1001,7 +1165,7 @@ impl LbmEngine {
         let client = &self.client;
         let cfg = self.cfg;
         let t_now = self.t;
-        if !self.fs && !self.frozen_flow {
+        if !self.fs && !self.frozen_flow && !self.comp.enabled {
             if self.thermal {
                 if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
                     let t_fr = if has_moving_thermal { gpu.t_frozen.as_ref() } else { None };

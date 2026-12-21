@@ -17,6 +17,7 @@ use crate::domain::decomp::{DomainGrid, SubDomainSpec};
 use crate::domain::exchanger::HaloExchanger;
 use crate::host::objects::coords;
 use crate::host::save::GpuShadowSnapshot;
+use crate::kernels::compressible::CompressibleCfg;
 use crate::kernels::core::{CoreLaunchCfg, InteriorBox, MhdCfg};
 use crate::kernels::particles::ParticleGpuBuffers;
 use cubecl::server::Handle;
@@ -140,6 +141,14 @@ pub struct SubDomainGpu {
     pub gi: Option<Handle>,
     pub t_buf: Option<Handle>,
     pub t_frozen: Option<Handle>,
+    pub comp_e: Option<Handle>,
+    pub comp_ss: Option<Handle>,
+    pub comp_rho_tmp: Option<Handle>,
+    pub comp_u_tmp: Option<Handle>,
+    pub comp_t_tmp: Option<Handle>,
+    pub comp_e_tmp: Option<Handle>,
+    pub comp_face_bc: Option<Handle>,
+    pub comp_extrema_buf: Option<Handle>,
     pub fs: Option<SubFsGpu>,
     pub shells: BTreeMap<u16, SubShellGpu>,
     pub sc: Option<SubScalarsGpu>,
@@ -194,6 +203,7 @@ pub struct MultiDomainRuntime {
     pub saved_subs: Option<Vec<SubSavedBuffers>>,
     pub migrated_ibm: BTreeMap<i32, (Vec<f32>, [f64; 6])>,
     pub mhd: MhdCfg,
+    pub comp: CompressibleCfg,
 }
 
 #[inline]

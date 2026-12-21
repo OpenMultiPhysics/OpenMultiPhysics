@@ -12,6 +12,9 @@ use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, FaceType, StartDomainInfo, StartInfo, run_kernel};
 use crate::host::ibm::{IBM_MODE_TWOSIDED, IbmState};
 use crate::host::scalars::ScalarsState;
+use crate::kernels::compressible::{
+    COMP_BYTES_PER_CELL, CompressibleCfg, build_comp_face_bc, launch_comp_apply_boundary_equil, launch_comp_seed_equil,
+};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, launch_apply_boundary_equil, launch_macroscopic_update_mhd_opt_sub,
     launch_seed_equilibrium, mhd_mean_u_groups,
@@ -194,12 +197,15 @@ impl MultiDomainRuntime {
         t_buf_host: &[f32],
         fs_init: Option<(&[f32], &[f32])>,
         mhd: MhdCfg,
+        comp: CompressibleCfg,
+        faces: &[FaceConfig; 6],
     ) -> Result<Self, String> {
         let g_dims = [cfg.nx, cfg.ny, cfg.nz];
         let q = cfg.lattice.q();
         let ddf_bytes = if cfg.fp16s { 2_usize } else { 4_usize };
         let t_q = cfg.lattice.thermal_counterpart().q();
         let h = grid.halo_width;
+        let face_bc_host = comp.enabled.then(|| build_comp_face_bc(faces));
 
         let mut subs = Vec::with_capacity(grid.subdomains.len());
         for spec in &grid.subdomains {
@@ -223,7 +229,16 @@ impl MultiDomainRuntime {
             let u_pad = extract_interior_slice(u, g_dims, spec, 3, 0.0_f32);
             let f_pad = (!host_f_field.is_empty())
                 .then(|| extract_interior_slice(host_f_field, g_dims, spec, 3, 0.0_f32));
-            let t_pad = if thermal { extract_interior_slice(t_buf_host, g_dims, spec, 1, 1.0_f32) } else { Vec::new() };
+            let t_pad = if thermal || comp.enabled {
+                extract_interior_slice(t_buf_host, g_dims, spec, 1, 1.0_f32)
+            } else {
+                Vec::new()
+            };
+            let comp_e_pad = if comp.enabled {
+                comp.init_energy_host(&rho_pad, &u_pad, &t_pad)
+            } else {
+                Vec::new()
+            };
             let fs_pads = fs_init.map(|(h_phi, h_mass)| {
                 (
                     extract_interior_slice(h_phi, g_dims, spec, 1, 0.0_f32),
@@ -244,9 +259,29 @@ impl MultiDomainRuntime {
                         Some(HostStaging::upload_slice(client, &t_pad)),
                         has_moving_thermal.then(|| HostStaging::upload_slice(client, &t_pad)),
                     )
+                } else if comp.enabled {
+                    (None, Some(HostStaging::upload_slice(client, &t_pad)), None)
                 } else {
                     (None, None, None)
                 };
+                let (comp_e, comp_ss, comp_rho_tmp, comp_u_tmp, comp_t_tmp, comp_e_tmp, comp_face_bc, comp_extrema_buf) =
+                    if comp.enabled {
+                        let z_f32 = vec![0.0_f32; n_pad];
+                        let z_vec3 = vec![0.0_f32; 3 * n_pad];
+                        let bc_h = HostStaging::upload_slice(client, face_bc_host.as_ref().unwrap());
+                        (
+                            Some(HostStaging::upload_slice(client, &comp_e_pad)),
+                            Some(HostStaging::upload_slice(client, &z_f32)),
+                            Some(HostStaging::upload_slice(client, &rho_pad)),
+                            Some(HostStaging::upload_slice(client, &z_vec3)),
+                            Some(HostStaging::upload_slice(client, &t_pad)),
+                            Some(HostStaging::upload_slice(client, &comp_e_pad)),
+                            Some(bc_h),
+                            Some(HostStaging::upload_slice(client, &[0_u32; 3])),
+                        )
+                    } else {
+                        (None, None, None, None, None, None, None, None)
+                    };
                 let ibox = InteriorBox {
                     hx: spec.halo[0],
                     hy: spec.halo[1],
@@ -299,6 +334,14 @@ impl MultiDomainRuntime {
                     gi,
                     t_buf,
                     t_frozen,
+                    comp_e,
+                    comp_ss,
+                    comp_rho_tmp,
+                    comp_u_tmp,
+                    comp_t_tmp,
+                    comp_e_tmp,
+                    comp_face_bc,
+                    comp_extrema_buf,
                     fs,
                     shells: BTreeMap::new(),
                     sc: None,
@@ -330,15 +373,18 @@ impl MultiDomainRuntime {
             saved_subs: None,
             migrated_ibm: BTreeMap::new(),
             mhd,
+            comp,
         };
 
         // Fill initial halos for macroscopic buffers before seed_equilibrium.
         rt.swap_flags_halo(clients, h)?;
         rt.swap_rho_halo(clients, h)?;
         rt.swap_u_halo(clients, h)?;
-        if thermal {
+        if thermal || comp.enabled {
             rt.swap_t_buf_halo(clients, h)?;
-            rt.copy_t_buf_to_t_frozen(clients)?;
+            if thermal {
+                rt.copy_t_buf_to_t_frozen(clients)?;
+            }
         }
         if fs_init.is_some() {
             rt.swap_fs_phi_halo(clients, h)?;
@@ -348,20 +394,33 @@ impl MultiDomainRuntime {
         for sub in &rt.subs {
             let client = &clients[sub.spec.device_slot];
             let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-            run_kernel("launch_seed_equilibrium", || {
-                launch_seed_equilibrium(client, sub.ccfg, &sub.fi, &sub.flags, &sub.rho, &sub.u);
-            })?;
-            run_kernel("launch_apply_boundary_equil", || {
-                launch_apply_boundary_equil(client, sub.ccfg, 0, &sub.fi, &sub.flags, &sub.rho, &sub.u);
-            })?;
-            if thermal {
-                if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
-                    run_kernel("launch_thermal_init_equil", || {
-                        launch_thermal_init_equil(client, tcfg, gi, th, &sub.u);
-                    })?;
-                    run_kernel("launch_thermal_apply_boundary_equil", || {
-                        launch_thermal_apply_boundary_equil(client, tcfg, 0, gi, &sub.flags, th, &sub.u);
-                    })?;
+            if comp.enabled {
+                let th = sub.t_buf.as_ref().expect("comp t_buf");
+                let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                run_kernel("launch_comp_seed_equil", || {
+                    launch_comp_seed_equil(client, sub.ccfg, comp, &sub.fi, &sub.rho, &sub.u, th, ce);
+                })?;
+                run_kernel("launch_comp_apply_boundary_equil", || {
+                    launch_comp_apply_boundary_equil(
+                        client, sub.ccfg, comp, 0, &sub.fi, &sub.flags, &sub.rho, &sub.u, th, ce,
+                    );
+                })?;
+            } else {
+                run_kernel("launch_seed_equilibrium", || {
+                    launch_seed_equilibrium(client, sub.ccfg, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                })?;
+                run_kernel("launch_apply_boundary_equil", || {
+                    launch_apply_boundary_equil(client, sub.ccfg, 0, &sub.fi, &sub.flags, &sub.rho, &sub.u);
+                })?;
+                if thermal {
+                    if let (Some(gi), Some(th)) = (&sub.gi, &sub.t_buf) {
+                        run_kernel("launch_thermal_init_equil", || {
+                            launch_thermal_init_equil(client, tcfg, gi, th, &sub.u);
+                        })?;
+                        run_kernel("launch_thermal_apply_boundary_equil", || {
+                            launch_thermal_apply_boundary_equil(client, tcfg, 0, gi, &sub.flags, th, &sub.u);
+                        })?;
+                    }
                 }
             }
         }
@@ -376,7 +435,7 @@ impl MultiDomainRuntime {
         }
         rt.swap_flags_halo(clients, h)?;
 
-        if fs_init.is_none() {
+        if fs_init.is_none() && !comp.enabled {
             for sub in &rt.subs {
                 let client = &clients[sub.spec.device_slot];
                 let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
@@ -408,13 +467,16 @@ impl MultiDomainRuntime {
                 })?;
             }
         }
-        rt.swap_rho_halo(clients, 1)?;
-        rt.swap_u_halo(clients, 1)?;
-        if thermal {
-            rt.swap_t_buf_halo(clients, 1)?;
-            if has_moving_thermal {
+        rt.swap_rho_halo(clients, h)?;
+        rt.swap_u_halo(clients, h)?;
+        if thermal || comp.enabled {
+            rt.swap_t_buf_halo(clients, h)?;
+            if has_moving_thermal && thermal {
                 rt.copy_t_buf_to_t_frozen(clients)?;
             }
+        }
+        if comp.enabled {
+            rt.swap_comp_e_halo(clients, h)?;
         }
 
         rt.sync_all_clients(clients)?;
@@ -446,8 +508,10 @@ impl MultiDomainRuntime {
                 0
             };
             let fs_bytes = if fs { 20 * n_pad } else { 0 };
+            let comp_bytes = if self.comp.enabled { COMP_BYTES_PER_CELL * n_pad } else { 0 };
             let sc_bytes = if scalars.is_on() { (scalars.device_bytes_per_cell() as u64) * n_pad } else { 0 };
-            let sub_bytes = fi_bytes + n_pad * 4 + n_pad * 4 + vec3_bytes + f_bytes + th_bytes + fs_bytes + sc_bytes;
+            let sub_bytes =
+                fi_bytes + n_pad * 4 + n_pad * 4 + vec3_bytes + f_bytes + th_bytes + comp_bytes + fs_bytes + sc_bytes;
             total_bytes += sub_bytes;
             let dev = &devices[sub.spec.device_slot];
             domains.push(StartDomainInfo {

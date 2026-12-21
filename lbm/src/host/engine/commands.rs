@@ -20,6 +20,9 @@ use crate::host::react::ReactState;
 use crate::host::scalars::ScalarsState;
 use crate::host::startup::{StartupState, chunk_factors, ramp_chunk};
 use crate::host::thermal::{ThermalState, TwallCommand};
+use crate::kernels::compressible::{
+    CompressibleCfg, build_comp_face_bc, launch_comp_apply_boundary_equil,
+};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, enqueue_mhd_mean_u_sub,
     launch_apply_boundary_equil, launch_macroscopic_update_mhd_opt, launch_vforce_delta,
@@ -77,6 +80,8 @@ impl LbmEngine {
         let mut thermal = alpha > 0.0 || beta != 0.0;
         let mut les = nz > 1;
         let mut fs = false;
+        let mut ibb_enabled = false;
+        let mut comp = CompressibleCfg::default();
         enum WeightsReq {
             Auto,
             Uniform,
@@ -135,6 +140,48 @@ impl LbmEngine {
                         "1" => true,
                         _ => return Err(format!("INIT: fs must be 0 or 1, got '{val}'")),
                     };
+                }
+                "ibb" => {
+                    ibb_enabled = match val {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(format!("INIT: ibb must be 0 or 1, got '{val}'")),
+                    };
+                }
+                "comp" => {
+                    comp.enabled = match val {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(format!("INIT: comp must be 0 or 1, got '{val}'")),
+                    };
+                }
+                "gamma" => {
+                    let v = parse_f32("INIT", val)?;
+                    if !v.is_finite() || !(1.02..=1.67).contains(&v) {
+                        return Err(format!("INIT: gamma must be in [1.02, 1.67], got {v}"));
+                    }
+                    comp.gamma = v;
+                }
+                "pr" => {
+                    let v = parse_f32("INIT", val)?;
+                    if !(v.is_finite() && v > 0.0) {
+                        return Err(format!("INIT: pr must be > 0, got {v}"));
+                    }
+                    comp.pr = v;
+                }
+                "theta0" => {
+                    let v = parse_f32("INIT", val)?;
+                    if !v.is_finite() || v <= 0.0 || v > 0.35 {
+                        return Err(format!("INIT: theta0 must be in (0.0, 0.35], got {v}"));
+                    }
+                    comp.theta0 = v;
+                }
+                "suth" => {
+                    let v = parse_f32("INIT", val)?;
+                    if !(v.is_finite() && v >= 0.0) {
+                        return Err(format!("INIT: suth must be >= 0, got {v}"));
+                    }
+                    comp.suth = v;
                 }
                 "devices" => {
                     let mut ids = Vec::new();
@@ -200,6 +247,15 @@ impl LbmEngine {
         if fs && thermal {
             return Err("INIT: free surface (fs=1) cannot be combined with the thermal lattice (thermal=1)".to_string());
         }
+        if comp.enabled && fs {
+            return Err("INIT: compressible mode (comp=1) cannot be combined with free surface (fs=1)".to_string());
+        }
+        if comp.enabled && (thermal || alpha > 0.0 || beta != 0.0) {
+            return Err(
+                "INIT: compressible mode (comp=1) uses built-in total energy and cannot be combined with thermal=1 / alpha / beta"
+                    .to_string(),
+            );
+        }
         match lattice {
             LatticeKind::D2Q9 if nz != 1 => {
                 return Err("INIT: D2Q9 requires Nz = 1".to_string());
@@ -243,7 +299,12 @@ impl LbmEngine {
             all_caps.push(cap);
         }
 
-        let fp16s = if fp16s_req && all_caps.iter().any(|c| !c.shader_f16) {
+        let fp16s = if comp.enabled {
+            if fp16s_req {
+                eprintln!("omp-lbm: comp=1 requires FP32 populations; overriding FP16S to FP32");
+            }
+            false
+        } else if fp16s_req && all_caps.iter().any(|c| !c.shader_f16) {
             for (dev, cap) in devices.iter().zip(all_caps.iter()) {
                 if !cap.shader_f16 {
                     eprintln!(
@@ -267,7 +328,7 @@ impl LbmEngine {
             nz,
             lattice,
             fp16s,
-            if fs { 2 } else { 1 },
+            if fs || comp.enabled { 2 } else { 1 },
             devices.len(),
             explicit_split,
             min_binding,
@@ -325,6 +386,7 @@ impl LbmEngine {
             alpha,
             beta,
             thermal,
+            comp,
             fs,
             started: false,
             t: 0,
@@ -345,6 +407,7 @@ impl LbmEngine {
             host_flags: vec![CELL_FLUID; n_cells],
             host_owner: vec![OWNER_NONE; n_cells],
             init_u: [0.0; 3],
+            init_rho: 1.0,
             init_t: 1.0,
             objects: BTreeMap::new(),
             placed_t: BTreeMap::new(),
@@ -379,11 +442,14 @@ impl LbmEngine {
             move_now_bits: Vec::new(),
             move_seen_bits: Vec::new(),
             move_cell_to_k: Vec::new(),
+            ibb_enabled,
+            ibb_dirty: false,
         })
     }
 
     pub fn set_boundary(&mut self, tokens: &[&str]) -> Result<(), String> {
-        if tokens.len() != 8 {
+        let short_supersonic = tokens.len() == 3 && matches!(tokens[2], "supersonic_outflow" | "outflow");
+        if tokens.len() != 8 && !short_supersonic {
             return Err(format!("BOUNDARY expects 7 arguments, got {}", tokens.len().saturating_sub(1)));
         }
         let Some(face_idx) = FACE_NAMES.iter().position(|&n| n == tokens[1]) else {
@@ -396,20 +462,30 @@ impl LbmEngine {
             "twall" => FaceType::Twall,
             "parabolic" => FaceType::Parabolic,
             "outlet" => FaceType::Outlet,
+            "supersonic_outflow" | "outflow" => FaceType::SupersonicOutflow,
             other => {
                 return Err(format!(
-                    "BOUNDARY: unknown type {other} (expected periodic wall farfield twall parabolic outlet)"
+                    "BOUNDARY: unknown type {other} (expected periodic wall farfield twall parabolic outlet supersonic_outflow)"
                 ));
             }
         };
-        if kind == FaceType::Twall && !self.thermal {
-            return Err("BOUNDARY: twall needs thermal=1".to_string());
+        if kind == FaceType::SupersonicOutflow && !self.comp.enabled {
+            return Err("BOUNDARY: supersonic_outflow needs comp=1".to_string());
         }
-        let ux = parse_f32("BOUNDARY", tokens[3])?;
-        let uy = parse_f32("BOUNDARY", tokens[4])?;
-        let mut uz = parse_f32("BOUNDARY", tokens[5])?;
-        let rho = parse_f32("BOUNDARY", tokens[6])?;
-        let temp = parse_f32("BOUNDARY", tokens[7])?;
+        if kind == FaceType::Twall && !self.thermal && !self.comp.enabled {
+            return Err("BOUNDARY: twall needs thermal=1 or comp=1".to_string());
+        }
+        let (ux, uy, mut uz, rho, temp) = if short_supersonic {
+            (0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32)
+        } else {
+            (
+                parse_f32("BOUNDARY", tokens[3])?,
+                parse_f32("BOUNDARY", tokens[4])?,
+                parse_f32("BOUNDARY", tokens[5])?,
+                parse_f32("BOUNDARY", tokens[6])?,
+                parse_f32("BOUNDARY", tokens[7])?,
+            )
+        };
         if !(rho > 0.0) {
             return Err("BOUNDARY: rho must be > 0".to_string());
         }
@@ -425,6 +501,7 @@ impl LbmEngine {
             let alpha = self.alpha;
             let beta = self.beta;
             let thermal = self.thermal;
+            let comp = self.comp;
             let t = self.t;
             if self.multi.is_some() {
                 let (mut rho_buf, mut u_buf, mut t_buf_opt) = {
@@ -433,7 +510,11 @@ impl LbmEngine {
                     self.multi = Some(multi);
                     prep?
                 };
-                self.apply_faces_host(&mut rho_buf, &mut u_buf, thermal.then_some(t_buf_opt.as_mut_slice()));
+                self.apply_faces_host(
+                    &mut rho_buf,
+                    &mut u_buf,
+                    (thermal || comp.enabled).then_some(t_buf_opt.as_mut_slice()),
+                );
                 self.rebuild_all_force_cells();
                 let mut multi = self.multi.take().unwrap();
                 let res = multi.commit_boundary_fields(
@@ -447,6 +528,9 @@ impl LbmEngine {
                     &u_buf,
                     &t_buf_opt,
                 );
+                if comp.enabled {
+                    multi.sync_comp_face_bc(&self.clients, &self.faces);
+                }
                 self.multi = Some(multi);
                 res?;
                 self.sync_t_frozen_if_needed()?;
@@ -454,24 +538,26 @@ impl LbmEngine {
                 let (mut rho_buf, mut u_buf, mut t_buf_opt) = {
                     let gpu = self.gpu.as_ref().ok_or("BOUNDARY: missing GPU buffers")?;
                     let client = &self.client;
-                    let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
-                    let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-                    run_kernel("launch_macroscopic_update_mhd_opt", || {
-                        launch_macroscopic_update_mhd_opt(
-                            client,
-                            cfg,
-                            t,
-                            &gpu.fi,
-                            &gpu.flags,
-                            &gpu.rho,
-                            &gpu.u,
-                            gpu.f_field.as_ref(),
-                            &gpu.dummy_f32,
-                            th_param,
-                            porous,
-                            self.mhd,
-                        );
-                    })?;
+                    if !comp.enabled {
+                        let th_param = gpu.t_buf.as_ref().map(|h| (h, beta));
+                        let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                        run_kernel("launch_macroscopic_update_mhd_opt", || {
+                            launch_macroscopic_update_mhd_opt(
+                                client,
+                                cfg,
+                                t,
+                                &gpu.fi,
+                                &gpu.flags,
+                                &gpu.rho,
+                                &gpu.u,
+                                gpu.f_field.as_ref(),
+                                &gpu.dummy_f32,
+                                th_param,
+                                porous,
+                                self.mhd,
+                            );
+                        })?;
+                    }
                     HostStaging::sync(client)?;
                     let rho_buf: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
                     let u_buf: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
@@ -495,14 +581,28 @@ impl LbmEngine {
                     if let (Some(t_bytes), Some(th)) = (&t_buf_opt, &gpu.t_buf) {
                         HostStaging::write_bytes(client, th, bytemuck::cast_slice(t_bytes));
                     }
-                    run_kernel("launch_apply_boundary_equil", || {
-                        launch_apply_boundary_equil(client, cfg, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
-                    })?;
-                    if thermal {
-                        if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
-                            run_kernel("launch_thermal_apply_boundary_equil", || {
-                                launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
-                            })?;
+                    if comp.enabled {
+                        if let Some(ref bc_h) = gpu.comp_face_bc {
+                            let packed = build_comp_face_bc(&self.faces);
+                            HostStaging::write_bytes(client, bc_h, bytemuck::cast_slice(&packed));
+                        }
+                        let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                        let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                        run_kernel("launch_comp_apply_boundary_equil", || {
+                            launch_comp_apply_boundary_equil(
+                                client, cfg, comp, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u, th, ce,
+                            );
+                        })?;
+                    } else {
+                        run_kernel("launch_apply_boundary_equil", || {
+                            launch_apply_boundary_equil(client, cfg, t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                        })?;
+                        if thermal {
+                            if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
+                                run_kernel("launch_thermal_apply_boundary_equil", || {
+                                    launch_thermal_apply_boundary_equil(client, tcfg, t, gi, &gpu.flags, th, &gpu.u);
+                                })?;
+                            }
                         }
                     }
                     run_kernel("launch_classify_moving_cells", || {
@@ -529,11 +629,42 @@ impl LbmEngine {
     }
 
     pub fn set_initflow(&mut self, tokens: &[&str]) -> Result<(), String> {
-        if tokens.len() != 5 {
-            return Err(format!("INITFLOW expects 4 arguments, got {}", tokens.len().saturating_sub(1)));
-        }
         if self.started {
             return Err("INITFLOW is only allowed before START".to_string());
+        }
+        if self.comp.enabled {
+            if !(4..=6).contains(&tokens.len()) {
+                return Err(format!(
+                    "INITFLOW expects 3..=5 arguments (ux uy uz [rho [T_tilde]]) for comp=1, got {}",
+                    tokens.len().saturating_sub(1)
+                ));
+            }
+            let ux = parse_f32("INITFLOW", tokens[1])?;
+            let uy = parse_f32("INITFLOW", tokens[2])?;
+            let uz = if self.cfg.nz == 1 { 0.0 } else { parse_f32("INITFLOW", tokens[3])? };
+            let rho = if tokens.len() >= 5 { parse_f32("INITFLOW", tokens[4])? } else { 1.0 };
+            let temp = if tokens.len() >= 6 { parse_f32("INITFLOW", tokens[5])? } else { 1.0 };
+            if !(rho.is_finite() && rho > 0.0) {
+                return Err(format!("INITFLOW: rho must be > 0, got {rho}"));
+            }
+            if !(temp.is_finite() && temp > 0.0) {
+                return Err(format!("INITFLOW: T_tilde must be > 0, got {temp}"));
+            }
+            self.init_u = [ux, uy, uz];
+            self.init_rho = rho;
+            self.init_t = temp;
+            let cfl_max = if self.cfg.nz > 1 { 0.29_f32 } else { 0.44_f32 };
+            let a_max = (ux * ux + uy * uy + uz * uz).sqrt() + (self.comp.gamma * self.comp.theta0 * temp).sqrt();
+            if a_max > cfl_max {
+                eprintln!(
+                    "omp-lbm: warning: INITFLOW acoustic CFL (|u|+c)_lat={a_max:.4} exceeds {cfl_max:.2} (gamma={}, theta0={}, T_tilde={temp}); use a smaller theta0 for explicit compressible stability",
+                    self.comp.gamma, self.comp.theta0
+                );
+            }
+            return Ok(());
+        }
+        if tokens.len() != 5 {
+            return Err(format!("INITFLOW expects 4 arguments, got {}", tokens.len().saturating_sub(1)));
         }
         let ux = parse_f32("INITFLOW", tokens[1])?;
         let uy = parse_f32("INITFLOW", tokens[2])?;
@@ -545,18 +676,58 @@ impl LbmEngine {
     }
 
     pub fn set_farfield(&mut self, tokens: &[&str]) -> Result<(), String> {
-        if tokens.len() != 4 {
+        let mut rho_opt: Option<f32> = None;
+        let mut temp_opt: Option<f32> = None;
+        if self.comp.enabled {
+            if !(4..=6).contains(&tokens.len()) {
+                return Err(format!(
+                    "FARFIELD expects 3..=5 arguments (ux uy uz [rho [T_tilde]]) for comp=1, got {}",
+                    tokens.len().saturating_sub(1)
+                ));
+            }
+            if tokens.len() >= 5 {
+                let r = parse_f32("FARFIELD", tokens[4])?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!("FARFIELD: rho must be > 0, got {r}"));
+                }
+                rho_opt = Some(r);
+            }
+            if tokens.len() >= 6 {
+                let t = parse_f32("FARFIELD", tokens[5])?;
+                if !(t.is_finite() && t > 0.0) {
+                    return Err(format!("FARFIELD: T_tilde must be > 0, got {t}"));
+                }
+                temp_opt = Some(t);
+            }
+        } else if tokens.len() != 4 {
             return Err(format!("FARFIELD expects 3 arguments, got {}", tokens.len().saturating_sub(1)));
         }
         let ux = parse_f32("FARFIELD", tokens[1])?;
         let uy = parse_f32("FARFIELD", tokens[2])?;
         let uz = if self.cfg.nz == 1 { 0.0 } else { parse_f32("FARFIELD", tokens[3])? };
+        if self.comp.enabled {
+            let temp_check = temp_opt.unwrap_or(1.0);
+            let cfl_max = if self.cfg.nz > 1 { 0.29_f32 } else { 0.44_f32 };
+            let a_max = (ux * ux + uy * uy + uz * uz).sqrt() + (self.comp.gamma * self.comp.theta0 * temp_check).sqrt();
+            if a_max > cfl_max {
+                eprintln!(
+                    "omp-lbm: warning: FARFIELD acoustic CFL (|u|+c)_lat={a_max:.4} exceeds {cfl_max:.2} (gamma={}, theta0={}, T_tilde={temp_check}); use a smaller theta0 for explicit compressible stability",
+                    self.comp.gamma, self.comp.theta0
+                );
+            }
+        }
 
         for f in &mut self.faces {
             if matches!(f.kind, FaceType::Farfield | FaceType::Parabolic) {
                 f.ux = ux;
                 f.uy = uy;
                 f.uz = uz;
+                if let Some(r) = rho_opt {
+                    f.rho = r;
+                }
+                if let Some(t) = temp_opt {
+                    f.temp = t;
+                }
             }
         }
         let mut parab_cells: Vec<u32> = Vec::new();
@@ -571,6 +742,12 @@ impl LbmEngine {
                     let pu = [s * ux, s * uy, s * uz];
                     if let Some(bk) = self.face_backup.get_mut(&(nu as u32)) {
                         bk.u = pu;
+                        if let Some(r) = rho_opt {
+                            bk.rho = r;
+                        }
+                        if let Some(t) = temp_opt {
+                            bk.temp = t;
+                        }
                     }
                     parab_cells.push(nu as u32);
                     parab_u.extend_from_slice(&pu);
@@ -580,10 +757,24 @@ impl LbmEngine {
         for bk in self.face_backup.values_mut() {
             if (bk.flags & MASK_BOUNDARY) == CELL_EQUIL && (bk.flags & crate::flags::EQUIL_MODE_MASK) == 0 {
                 bk.u = [ux, uy, uz];
+                if let Some(r) = rho_opt {
+                    bk.rho = r;
+                }
+                if let Some(t) = temp_opt {
+                    bk.temp = t;
+                }
             }
         }
 
         if self.started {
+            if self.comp.enabled {
+                if let Some(ref multi) = self.multi {
+                    multi.sync_comp_face_bc(&self.clients, &self.faces);
+                } else if let Some(ref bc_h) = self.gpu.as_ref().and_then(|g| g.comp_face_bc.as_ref()) {
+                    let packed = build_comp_face_bc(&self.faces);
+                    HostStaging::write_bytes(&self.client, bc_h, bytemuck::cast_slice(&packed));
+                }
+            }
             let mut face_mask = 0_u32;
             for f in 0..6 {
                 if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
@@ -673,6 +864,25 @@ impl LbmEngine {
             self.wall_n_f = 0;
             self.wall_last_f = [0.0; 3];
             self.wall_last_tq = [0.0; 3];
+        }
+        Ok(())
+    }
+
+    pub fn set_ibb(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 2 {
+            return Err(format!("IBB expects 1 argument, got {}", tokens.len().saturating_sub(1)));
+        }
+        let on = match tokens[1] {
+            "0" => false,
+            "1" => true,
+            other => return Err(format!("IBB: expected 0 or 1, got {other}")),
+        };
+        if self.ibb_enabled != on {
+            self.ibb_enabled = on;
+            self.ibb_dirty = true;
+            if self.started {
+                self.sync_ibb_links_gpu()?;
+            }
         }
         Ok(())
     }
@@ -853,6 +1063,22 @@ impl LbmEngine {
         self.startup_fan_upload(s)?;
         self.startup.acc_applied = acc;
         self.startup.s_applied = s;
+        if self.comp.enabled {
+            let mut ramped = self.faces;
+            for f in 0..6 {
+                if self.face_active(f) && matches!(ramped[f].kind, FaceType::Farfield | FaceType::Parabolic) {
+                    ramped[f].ux *= s_ff;
+                    ramped[f].uy *= s_ff;
+                    ramped[f].uz *= s_ff;
+                }
+            }
+            if let Some(ref multi) = self.multi {
+                multi.sync_comp_face_bc(&self.clients, &ramped);
+            } else if let Some(ref bc_h) = self.gpu.as_ref().and_then(|g| g.comp_face_bc.as_ref()) {
+                let packed = build_comp_face_bc(&ramped);
+                HostStaging::write_bytes(&self.client, bc_h, bytemuck::cast_slice(&packed));
+            }
+        }
         Ok(())
     }
 
@@ -1187,7 +1413,7 @@ impl LbmEngine {
     }
 
     pub fn set_twall(&mut self, tokens: &[&str]) -> Result<Option<(u16, usize)>, String> {
-        let cmd = TwallCommand::parse(tokens, self.thermal)?;
+        let cmd = TwallCommand::parse(tokens, self.thermal || self.comp.enabled)?;
         if !self.objects.contains_key(&cmd.id) {
             return Err(format!("TWALL: unknown object id {}", cmd.id));
         }
@@ -1359,8 +1585,14 @@ impl LbmEngine {
         if tokens.len() != 3 {
             return Err(format!("IBMCFG expects 2 arguments, got {}", tokens.len().saturating_sub(1)));
         }
-        let iters = parse_i64("IBMCFG", tokens[1])?;
+        let mut iters = parse_i64("IBMCFG", tokens[1])?;
         let h = parse_f32("IBMCFG", tokens[2])?;
+        if self.comp.enabled && iters > 1 {
+            eprintln!(
+                "omp-lbm: IBMCFG iters={iters} clamped to 1 when comp=1 (multi-direct-forcing reads cached Pass-3 velocity)"
+            );
+            iters = 1;
+        }
         self.ibm.configure(iters, h)
     }
 
@@ -1504,6 +1736,9 @@ impl LbmEngine {
     }
 
     pub fn set_rheology(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if self.comp.enabled {
+            return Err("RHEOLOGY: non-Newtonian rheology cannot be combined with comp=1".to_string());
+        }
         if tokens.len() != 6 {
             return Err(format!(
                 "RHEOLOGY expects 5 arguments (<nu0> <nu_inf> <lambda> <n> <a>), got {}",
@@ -1615,22 +1850,24 @@ impl LbmEngine {
             }
             let th_param = gpu.t_buf.as_ref().map(|h| (h, self.beta));
             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
-            run_kernel("launch_macroscopic_update_mhd_opt(mean_u)", || {
-                launch_macroscopic_update_mhd_opt(
-                    client,
-                    cfg,
-                    t_flow,
-                    &gpu.fi,
-                    &gpu.flags,
-                    &gpu.rho,
-                    &gpu.u,
-                    gpu.f_field.as_ref(),
-                    &gpu.dummy_f32,
-                    th_param,
-                    porous,
-                    self.mhd,
-                );
-            })?;
+            if !self.comp.enabled {
+                run_kernel("launch_macroscopic_update_mhd_opt(mean_u)", || {
+                    launch_macroscopic_update_mhd_opt(
+                        client,
+                        cfg,
+                        t_flow,
+                        &gpu.fi,
+                        &gpu.flags,
+                        &gpu.rho,
+                        &gpu.u,
+                        gpu.f_field.as_ref(),
+                        &gpu.dummy_f32,
+                        th_param,
+                        porous,
+                        self.mhd,
+                    );
+                })?;
+            }
             let ibox = InteriorBox::full(cfg.nx, cfg.ny, cfg.nz);
             let mut n_groups = 0_u32;
             run_kernel("enqueue_mhd_mean_u_sub", || {
@@ -1672,6 +1909,9 @@ impl LbmEngine {
         let enable = flag == 1;
         if enable && self.fs {
             return Err("FROZEN_FLOW: cannot freeze flow with free surface (fs=1)".to_string());
+        }
+        if enable && self.comp.enabled {
+            return Err("FROZEN_FLOW: cannot freeze flow in compressible mode (comp=1)".to_string());
         }
         if enable && self.particles.any_coupled() {
             return Err("FROZEN_FLOW: cannot freeze flow with two-way coupled particles".to_string());

@@ -52,8 +52,8 @@ impl LbmEngine {
             let thermal_q = if self.thermal { self.cfg.lattice.thermal_counterpart().q() } else { 0 };
             let gpu = self.gpu.as_ref().ok_or("SAVE: missing GPU buffers")?;
             let client = &self.client;
-            let bytes = run_kernel("GpuShadowSnapshot::capture_into", || {
-                GpuShadowSnapshot::capture_into(
+            let bytes = run_kernel("GpuShadowSnapshot::capture_into_ext", || {
+                GpuShadowSnapshot::capture_into_ext(
                     &mut self.saved_gpu,
                     client,
                     n_cells,
@@ -67,6 +67,7 @@ impl LbmEngine {
                     gpu.f_field.as_ref(),
                     gpu.gi.as_ref(),
                     gpu.t_buf.as_ref(),
+                    gpu.comp_e.as_ref(),
                 )
             })??;
 
@@ -92,6 +93,7 @@ impl LbmEngine {
             prev.lattice = self.cfg.lattice;
             prev.thermal = self.thermal;
             prev.fp16s = self.cfg.fp16s;
+            prev.comp = self.comp;
             prev.t = self.t;
             prev.t_flow = self.t_flow;
             prev.frozen_flow = self.frozen_flow;
@@ -176,6 +178,7 @@ impl LbmEngine {
                 lattice: self.cfg.lattice,
                 thermal: self.thermal,
                 fp16s: self.cfg.fp16s,
+                comp: self.comp,
                 t: self.t,
                 t_flow: self.t_flow,
                 frozen_flow: self.frozen_flow,
@@ -219,13 +222,14 @@ impl LbmEngine {
         }
         {
             let saved = self.saved.as_ref().expect("saved verified above");
-            saved.validate_restore_parity(
+            saved.validate_restore_parity_ext(
                 self.cfg.nx,
                 self.cfg.ny,
                 self.cfg.nz,
                 self.cfg.lattice,
                 self.thermal,
                 self.cfg.fp16s,
+                self.comp,
                 self.ibm.sets.iter().map(|(&id, s)| (id, s.n, s.allocated)),
                 self.particles.sets.iter().map(|(&id, s)| (id, s.n)),
             )?;
@@ -275,8 +279,8 @@ impl LbmEngine {
             let gpu = self.gpu.as_ref().ok_or("RESTORE: missing GPU buffers")?;
             let shadow = self.saved_gpu.as_ref().ok_or("RESTORE: missing GPU shadow buffers")?;
             let client = &self.client;
-            run_kernel("GpuShadowSnapshot::restore_to", || {
-                shadow.restore_to(
+            run_kernel("GpuShadowSnapshot::restore_to_ext", || {
+                shadow.restore_to_ext(
                     client,
                     &gpu.fi,
                     &gpu.flags,
@@ -285,6 +289,7 @@ impl LbmEngine {
                     gpu.f_field.as_ref(),
                     gpu.gi.as_ref(),
                     gpu.t_buf.as_ref(),
+                    gpu.comp_e.as_ref(),
                 )
             })??;
 
@@ -345,6 +350,7 @@ impl LbmEngine {
         self.startup.done = self.startup.done_saved;
         self.rest_dirty = true;
         self.mov_dirty = true;
+        self.ibb_dirty = true;
         self.scalars.cached_cmax = None;
         self.scalars.cmax_sync_warmup = 2;
         self.scalars.cmax_enqueued = false;

@@ -17,7 +17,7 @@ use crate::kernels::omp_react::launch_ch_react_sub;
 use crate::kernels::omp_scalars::{
     ScalarsLaunchCfg, launch_sc_bflux_sub, launch_sc_mass_sub, launch_sc_set, launch_sc_step_sub,
 };
-use crate::kernels::omp_thermal::{launch_add_heat, launch_moving_heat, launch_shell_step};
+use crate::kernels::omp_thermal::{launch_add_heat, launch_comp_shell_step, launch_moving_heat, launch_shell_step};
 use crate::kernels::thermal::ThermalLaunchCfg;
 use crate::kernels::voxel::launch_add_mass;
 use cubecl::prelude::*;
@@ -159,12 +159,35 @@ impl MultiDomainRuntime {
                     continue;
                 }
                 let client = &clients[sub.spec.device_slot];
-                let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
-                let gi = sub.gi.as_ref().expect("thermal gi");
-                let th = sub.t_buf.as_ref().expect("thermal t_buf");
-                run_kernel("launch_shell_step(sub)", || {
-                    launch_shell_step(client, tcfg, t_now, gi, th, &sh.cells_handle, &sh.acc, sh.n_cells, tw);
-                })?;
+                if self.comp.enabled {
+                    let th = sub.t_buf.as_ref().expect("comp t_buf");
+                    let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                    run_kernel("launch_comp_shell_step(sub)", || {
+                        launch_comp_shell_step(
+                            client,
+                            sub.ccfg.nx,
+                            sub.ccfg.ny,
+                            sub.ccfg.nz,
+                            &sub.rho,
+                            &sub.u,
+                            th,
+                            ce,
+                            &sh.cells_handle,
+                            &sh.acc,
+                            sh.n_cells,
+                            tw,
+                            self.comp.gamma,
+                            self.comp.theta0,
+                        );
+                    })?;
+                } else {
+                    let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                    let gi = sub.gi.as_ref().expect("thermal gi");
+                    let th = sub.t_buf.as_ref().expect("thermal t_buf");
+                    run_kernel("launch_shell_step(sub)", || {
+                        launch_shell_step(client, tcfg, t_now, gi, th, &sh.cells_handle, &sh.acc, sh.n_cells, tw);
+                    })?;
+                }
             }
         }
         Ok(())

@@ -74,6 +74,7 @@ impl Dom {
             auto_freeze_streak: self.auto_freeze_streak,
             auto_freeze_prev: self.auto_freeze_prev.clone(),
             follow_wall_app: (self.follow_has_app, self.follow_f_app, self.follow_tq_app),
+            comp_extrema: (self.ma_max, self.rho_min, self.rho_max),
         });
         Ok(())
     }
@@ -106,6 +107,7 @@ impl Dom {
             self.auto_freeze_streak = s.auto_freeze_streak;
             self.auto_freeze_prev.clone_from(&s.auto_freeze_prev);
             (self.follow_has_app, self.follow_f_app, self.follow_tq_app) = s.follow_wall_app;
+            (self.ma_max, self.rho_min, self.rho_max) = s.comp_extrema;
             for (p, m) in self.probes.iter_mut().zip(&s.p_mean) {
                 p.p_mean = *m;
             }
@@ -848,6 +850,31 @@ impl Dom {
     /// stores thermal DDFs in FP32, so there is no FP16 dynamic-range overflow; this catches non-finite values,
     /// unphysical negative Kelvin temperatures, or runaway numerical blow-up).
     pub(super) fn t_guard(&mut self, t: f64, what: &str) -> Result<(), String> {
+        if self.compressible {
+            if !t.is_finite() {
+                return Err(format!(
+                    "{what} became non-finite: the compressible solver of {} diverged",
+                    self.comp
+                ));
+            }
+            if t <= 0.0 {
+                return Err(format!(
+                    "{what} became non-positive ({} K): the compressible ideal-gas solver of {} diverged",
+                    fmt(t),
+                    self.comp
+                ));
+            }
+            let max_t = 100.0 * self.t0.max(300.0) * self.theta_stag.max(1.0);
+            if t > max_t {
+                return Err(format!(
+                    "{what} reached {} K (limit {} K): the compressible solver of {} diverged",
+                    fmt(t),
+                    fmt(max_t),
+                    self.comp
+                ));
+            }
+            return Ok(());
+        }
         if !self.thermal {
             return Ok(());
         }
@@ -873,9 +900,9 @@ impl Dom {
         Ok(())
     }
 
-    /// Whether the fluid carries a temperature (the thermal lattice or the passive temperature).
+    /// Whether the fluid carries a temperature (thermal lattice, passive temperature, or compressible ideal gas).
     pub(super) fn has_t(&self) -> bool {
-        self.thermal || self.passive
+        self.thermal || self.passive || self.compressible
     }
 
     /// The sources of the coming `nsteps` LBM steps (sent before STEP): the gas of every inlet (what the gas network
@@ -904,7 +931,7 @@ impl Dom {
     ) -> Result<(), String> {
         let (m_unit, e_unit) = self.units();
         let (dx, t0d, cp) = (self.dx, self.t0, self.cp);
-        let carry_t = self.has_t();
+        let carry_t = self.thermal || self.passive;
         let ramp_t = self.ramp_t;
         let mut cmds: Vec<(String, Vec<f32>)> = vec![];
         // equivalent temperatures of the inlet gas [K] (range check of the lattice temperature)
@@ -1512,7 +1539,7 @@ impl Dom {
         // walls keep the running total of the lattice heat the node has not paid yet, correlation bodies what the node gave
         // and the fluid has not got yet
         if let Some(th) = thermal.as_deref() {
-            let carry_t = self.has_t();
+            let carry_t = self.thermal || self.passive;
             for o in self.objs.iter_mut() {
                 let Some(i) = o.heat_ext else { continue };
                 o.heat_pending =
@@ -1571,7 +1598,12 @@ impl Dom {
         }
         let mut ff_changed = false;
         if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
-            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            let cmd = if self.compressible {
+                format!("FARFIELD {:e} {:e} {:e} 1 1", ff[0], ff[1], ff[2])
+            } else {
+                format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2])
+            };
+            self.queue_cmd(&cmd, None, T_CMD).map_err(ctx)?;
             self.last_ff = ff;
             ff_changed = true;
         }
@@ -1721,7 +1753,14 @@ impl Dom {
             let cur_obj_f: Vec<V3> = self.objs.iter().map(|o| o.f).collect();
             let cur_probe_u: Vec<V3> = self.probes.iter().map(|p| [p.vals[0], p.vals[1], p.vals[2]]).collect();
             let cur_inlet_m: Vec<f64> = self.inlets.iter().map(|i| i.mdot).collect();
-            let flow_ready = !driven || (self.steps >= 10 && self.umax >= 1e-6 * self.viz.u_ref.max(1e-3));
+            let min_steps = if self.compressible {
+                let n_long = self.n[0].max(self.n[1]).max(self.n[2]) as f64;
+                let u_lat = (self.viz.u_ref * self.dt / self.dx).max(1e-3);
+                ((2.0 * n_long / u_lat).ceil() as u64).max(10)
+            } else {
+                10
+            };
+            let flow_ready = !driven || (self.steps >= min_steps && self.umax >= 1e-6 * self.viz.u_ref.max(1e-3));
             let past_ramp = t0 + 1e-12 >= self.ramp_t;
             if flow_ready
                 && past_ramp
@@ -1875,7 +1914,7 @@ impl Dom {
             }
         }
         if let Some(th) = thermal {
-            let carry_t = self.has_t();
+            let carry_t = self.thermal || self.passive;
             for o in self.objs.iter_mut() {
                 let Some(i) = o.heat_ext else { continue };
                 o.heat_pending =
@@ -1910,7 +1949,12 @@ impl Dom {
         }
         let mut ff_changed = false;
         if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
-            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            let cmd = if self.compressible {
+                format!("FARFIELD {:e} {:e} {:e} 1 1", ff[0], ff[1], ff[2])
+            } else {
+                format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2])
+            };
+            self.queue_cmd(&cmd, None, T_CMD).map_err(ctx)?;
             self.last_ff = ff;
             ff_changed = true;
         }
@@ -1986,28 +2030,39 @@ impl Dom {
                     fmt(t0 + dt)
                 )));
             }
-            // beyond the lattice speed of sound the distribution functions are garbage and its loads would blow up the
-            // coupled structures a few steps later (non-finite poses): stop at the cause
-            if ul > LATTICE_SOUND_SPEED {
-                return Err(ctx(format!(
-                    "the lattice diverged at t = {} s (flow speed {} m/s = {} lattice units, above the lattice speed of sound 0.577): the flow is much faster than the 'Reference speed' of {} m/s (a time-varying free stream, a body that left the box or folded onto a solid), or the relaxation time is too close to 1/2: use more cells, a larger 'Reference speed', a smaller lattice velocity or a smaller Run Setup step",
-                    fmt(t0 + dt),
-                    fmt(ul * self.dx / self.dt),
-                    fmt(ul),
-                    fmt(self.viz.u_ref)
-                )));
-            }
-            if ul > 0.3 && !self.fast_warned {
-                self.fast_warned = true;
-                self.warnings.push(format!(
-                    "{}: Warning: the flow reached {} m/s at t = {} s, lattice velocity {} (> 0.3, Mach {} on the lattice): compressibility errors grow and the lattice may diverge; raise 'Reference speed' to at least {} m/s",
-                    self.comp,
-                    fmt(ul * self.dx / self.dt),
-                    fmt(t0 + dt),
-                    fmt(ul),
-                    fmt(ul * 3f64.sqrt()),
-                    fmt(ul * self.dx / self.dt)
-                ));
+            if self.compressible {
+                if ul > 0.90 {
+                    return Err(ctx(format!(
+                        "the compressible lattice diverged at t = {} s (flow speed {} m/s = {} lattice units > 0.90): refine the lattice or reduce the time step",
+                        fmt(t0 + dt),
+                        fmt(ul * self.dx / self.dt),
+                        fmt(ul)
+                    )));
+                }
+            } else {
+                // beyond the lattice speed of sound the distribution functions are garbage and its loads would blow up the
+                // coupled structures a few steps later (non-finite poses): stop at the cause
+                if ul > LATTICE_SOUND_SPEED {
+                    return Err(ctx(format!(
+                        "the lattice diverged at t = {} s (flow speed {} m/s = {} lattice units, above the lattice speed of sound 0.577): the flow is much faster than the 'Reference speed' of {} m/s (a time-varying free stream, a body that left the box or folded onto a solid), or the relaxation time is too close to 1/2: use more cells, a larger 'Reference speed', a smaller lattice velocity or a smaller Run Setup step",
+                        fmt(t0 + dt),
+                        fmt(ul * self.dx / self.dt),
+                        fmt(ul),
+                        fmt(self.viz.u_ref)
+                    )));
+                }
+                if ul > 0.3 && !self.fast_warned {
+                    self.fast_warned = true;
+                    self.warnings.push(format!(
+                        "{}: Warning: the flow reached {} m/s at t = {} s, lattice velocity {} (> 0.3, Mach {} on the lattice): compressibility errors grow and the lattice may diverge; raise 'Reference speed' to at least {} m/s",
+                        self.comp,
+                        fmt(ul * self.dx / self.dt),
+                        fmt(t0 + dt),
+                        fmt(ul),
+                        fmt(ul * 3f64.sqrt()),
+                        fmt(ul * self.dx / self.dt)
+                    ));
+                }
             }
             self.umax = ul * self.dx / self.dt;
             self.mlups = f.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
@@ -2039,7 +2094,10 @@ impl Dom {
         // heat: the energy the fixed-temperature cells give the fluid per LBM step (temperature × cell volume; the helper's
         // mean over every LBM step of the call), as a power over the lattice time of the call. The thermal node gets the
         // energy of the call over the study step instead (× nsteps·Δt_LBM/Δt, the heat block below): the lattice time of a
-        // call differs from the study step by the rounding of the step count, and the energy is what must match
+        // call differs from the study step by the rounding of the step count, and the energy is what must match.
+        // Note: `HeatMode::Resolved` is blocked in compressible `comp=1` mode (in `build.rs`); enabling it in the
+        // future requires using the compressible energy power scale `rho0 * dx^5 / dtl^3 * depth` rather than `cp * t_span`.
+        debug_assert!(!(self.compressible && self.objs.iter().any(|o| o.heat == HeatMode::Resolved)));
         let qs = self.units().1 / dtl;
         // heat content of the fluid relative to T0 (thermal lattice, field frames)
         if let Some(v) = r.first("HEAT").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())) {
@@ -2060,6 +2118,8 @@ impl Dom {
         }
         let us = dx / dtl;
         let ps = rho * us * us / 3.0;
+        let ps_comp = rho * self.theta0 * us * us;
+        let p_scale = if self.compressible { ps_comp } else { ps };
         // samples
         let mut sampled = vec![[rho, 0.0, 0.0, 0.0, self.t0]; self.samples.len()];
         let n_sp = self.sp.as_ref().map_or(0, |s| s.names.len());
@@ -2068,7 +2128,12 @@ impl Dom {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
             if v.len() >= 6 && (v[0] as usize) < sampled.len() {
                 let u = add(scale([v[2], v[3], v[4]], us), self.v_frame);
-                sampled[v[0] as usize] = [ps * (v[1] - 1.0), u[0], u[1], u[2], self.t0 + (v[5] - 1.0) * self.t_span];
+                let (p_gauge, t_k) = if self.compressible {
+                    (ps_comp * (v[1] * v[5] - 1.0), v[5] * self.t0)
+                } else {
+                    (ps * (v[1] - 1.0), self.t0 + (v[5] - 1.0) * self.t_span)
+                };
+                sampled[v[0] as usize] = [p_gauge, u[0], u[1], u[2], t_k];
                 // species mass fractions follow (with transported species)
                 if v.len() >= 6 + n_sp {
                     sampled_y[v[0] as usize] = v[6..6 + n_sp].to_vec();
@@ -2346,7 +2411,7 @@ impl Dom {
                                 mf[b + 4] as f64,
                                 ib.m.normal[k],
                                 ib.mode & 2 != 0,
-                                ps,
+                                p_scale,
                             );
                             if ib.press_m[k].is_finite() {
                                 lo = lo.min(ib.press_m[k]);
@@ -2682,7 +2747,13 @@ impl Dom {
                     )
                 };
                 o.u_app = u_app;
-                o.t_app = if has_t { t_app.max(t_lo.min(tw)).min(t_hi.max(tw)) } else { temp_ref };
+                o.t_app = if self.compressible {
+                    t_app.max(1.0)
+                } else if has_t {
+                    t_app.max(t_lo.min(tw)).min(t_hi.max(tw))
+                } else {
+                    temp_ref
+                };
                 let t_f = o.t_app;
                 let l = o.l_char.max(1e-6);
                 let re = o.u_app * l / self.nu;
@@ -2757,14 +2828,17 @@ impl Dom {
             let sp = (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
             p.vals = [s[1], s[2], s[3], sp, s[0], s[0] - *mean, s[4]];
         }
-        // sanity / divergence check on global thermal lattice temperature range (TRANGE) and probe temperatures
-        if self.thermal {
+        // sanity / divergence check on global temperature range (TRANGE) and probe temperatures
+        if self.thermal || self.compressible {
             if let Some(f) = r.first("TRANGE")
                 && let (Some(tlo), Some(thi)) =
                     (f.first().and_then(|x| x.parse::<f64>().ok()), f.get(1).and_then(|x| x.parse::<f64>().ok()))
             {
-                let t_min = self.t0 + (tlo - 1.0) * self.t_span;
-                let t_max = self.t0 + (thi - 1.0) * self.t_span;
+                let (t_min, t_max) = if self.compressible {
+                    (tlo * self.t0, thi * self.t0)
+                } else {
+                    (self.t0 + (tlo - 1.0) * self.t_span, self.t0 + (thi - 1.0) * self.t_span)
+                };
                 self.t_fluid_min = t_min;
                 self.t_fluid_max = t_max;
                 self.t_guard(t_max, "the peak fluid temperature").map_err(ctx)?;
@@ -2773,6 +2847,65 @@ impl Dom {
             let t_probe: Vec<(f64, String)> = self.probes.iter().map(|p| (p.vals[6], p.comp.clone())).collect();
             for (t, c) in t_probe {
                 self.t_guard(t, &format!("the fluid temperature at {c}")).map_err(ctx)?;
+            }
+        }
+        let mut has_comp_diag = false;
+        if self.compressible
+            && let Some(f) = r.first("COMP")
+            && let (Some(rlo), Some(rhi), Some(mahi)) = (
+                f.first().and_then(|x| x.parse::<f64>().ok()),
+                f.get(1).and_then(|x| x.parse::<f64>().ok()),
+                f.get(2).and_then(|x| x.parse::<f64>().ok()),
+            )
+        {
+            if !rlo.is_finite() || !rhi.is_finite() || !mahi.is_finite() {
+                return Err(ctx(format!(
+                    "the compressible solver diverged at t = {} s (non-finite COMP diagnostics: ρ_lat=[{}, {}], Ma_max={})",
+                    fmt(t0 + dt),
+                    fmt(rlo),
+                    fmt(rhi),
+                    fmt(mahi)
+                )));
+            }
+            if rlo < 0.0 || rhi < 0.0 || mahi < 0.0 {
+                return Err(ctx(format!(
+                    "the compressible solver diverged at t = {} s (negative COMP diagnostics: ρ_lat=[{}, {}], Ma_max={})",
+                    fmt(t0 + dt),
+                    fmt(rlo),
+                    fmt(rhi),
+                    fmt(mahi)
+                )));
+            }
+            if rlo > 0.0 && rlo <= rhi {
+                self.rho_min = rlo * self.rho;
+                self.rho_max = rhi * self.rho;
+                self.ma_max = mahi;
+                has_comp_diag = true;
+            }
+        }
+        if self.compressible && !has_comp_diag && r.payload.is_none() && !self.probes.is_empty() && self.ma_max == 0.0 {
+            let (mut ma_p, mut r_lo, mut r_hi) = (0.0_f64, f64::INFINITY, f64::NEG_INFINITY);
+            for p in &self.probes {
+                let t_k = p.vals[6];
+                if t_k.is_finite() && t_k > 0.0 && self.c0_phys > 0.0 && self.t0 > 0.0 {
+                    let c_loc = self.c0_phys * (t_k / self.t0).sqrt();
+                    let ma = p.vals[3] / c_loc;
+                    if ma.is_finite() {
+                        ma_p = ma_p.max(ma);
+                    }
+                    if ps_comp > 0.0 {
+                        let r_phys = self.rho * ((p.vals[4] + ps_comp) / ps_comp) * (self.t0 / t_k);
+                        if r_phys.is_finite() && r_phys > 0.0 {
+                            r_lo = r_lo.min(r_phys);
+                            r_hi = r_hi.max(r_phys);
+                        }
+                    }
+                }
+            }
+            self.ma_max = ma_p;
+            if r_lo <= r_hi {
+                self.rho_min = r_lo;
+                self.rho_max = r_hi;
             }
         }
         for i in 0..self.probes.len() {
@@ -3103,7 +3236,9 @@ impl Dom {
                 let ub_vec: Vec<f32> = plane(1).iter().map(|x| x * usf + vf[va] as f32).collect();
                 let un_vec: Vec<f32> =
                     if self.dim3 { plane(2).iter().map(|x| x * usf + vf[n_] as f32).collect() } else { vec![] };
-                let temp_vec: Vec<f32> = if self.has_t() {
+                let temp_vec: Vec<f32> = if self.compressible {
+                    plane(4).iter().map(|x| (*x as f64 * self.t0) as f32).collect()
+                } else if self.has_t() {
                     plane(4).iter().map(|x| (self.t0 + (*x as f64 - 1.0) * self.t_span) as f32).collect()
                 } else {
                     vec![]
@@ -3164,10 +3299,42 @@ impl Dom {
                         frame_extra.push(ExtraPlane { v: vort_2d });
                     }
                 }
+                let mut plane_comp_update: Option<(f64, f64, f64)> = None;
+                if self.compressible {
+                    let c0 = self.c0_phys;
+                    let mut mach_2d = Vec::with_capacity(np);
+                    let mut rho_2d = Vec::with_capacity(np);
+                    let (mut ma_hi, mut r_lo, mut r_hi) = (0.0_f64, f64::INFINITY, f64::NEG_INFINITY);
+                    let r_pl = plane(3);
+                    let t_pl = plane(4);
+                    for i in 0..np {
+                        let sol = solid_vec[i] > 127;
+                        let u2 = (ua_vec[i] as f64).powi(2)
+                            + (ub_vec[i] as f64).powi(2)
+                            + un_vec.get(i).map_or(0.0, |&z| (z as f64).powi(2));
+                        let t_tilde = (t_pl[i] as f64).max(1e-4);
+                        let c_loc = (c0 * t_tilde.sqrt()).max(1e-12);
+                        let ma = if sol { 0.0 } else { u2.sqrt() / c_loc };
+                        let r_phys = if sol { self.rho } else { self.rho * r_pl[i] as f64 };
+                        mach_2d.push(ma as f32);
+                        rho_2d.push(r_phys as f32);
+                        if !sol && ma.is_finite() && r_phys.is_finite() && r_phys > 0.0 {
+                            ma_hi = ma_hi.max(ma);
+                            r_lo = r_lo.min(r_phys);
+                            r_hi = r_hi.max(r_phys);
+                        }
+                    }
+                    frame_extra.push(ExtraPlane { v: mach_2d });
+                    frame_extra.push(ExtraPlane { v: rho_2d });
+                    if r_lo <= r_hi {
+                        plane_comp_update = Some((ma_hi, r_lo, r_hi));
+                    }
+                }
                 let has_t_dom = self.has_t();
                 let mut vol_mass_update: Option<f64> = None;
                 let mut vol_stats_update: Option<(f64, f64)> = None;
                 let mut vol_vort_update: Option<f64> = None;
+                let mut vol_comp_update: Option<(f64, f64, f64)> = None;
                 let vol_opt = self.vol.and_then(|vn| {
                     let dims = r.first("VOLUME")?;
                     let got: Vec<usize> = dims.iter().take(3).filter_map(|x| x.parse().ok()).collect();
@@ -3267,13 +3434,58 @@ impl Dom {
                             vol_extra.push(QField::new(&vort_3d));
                         }
                     }
+                    if self.compressible {
+                        let c0 = self.c0_phys;
+                        let ux_ch = ch(0);
+                        let uy_ch = ch(1);
+                        let uz_ch = ch(2);
+                        let r_ch = ch(3);
+                        let t_ch = ch(4);
+                        let mut mach_3d = Vec::with_capacity(nv);
+                        let mut rho_3d = Vec::with_capacity(nv);
+                        let (mut ma_hi, mut r_lo, mut r_hi) = (0.0_f64, f64::INFINITY, f64::NEG_INFINITY);
+                        for i in 0..nv {
+                            let sol = solid_vol[i] > 127;
+                            let vx = ux_ch[i] as f64 * us + vf[0];
+                            let vy = uy_ch[i] as f64 * us + vf[1];
+                            let vz = uz_ch[i] as f64 * us + vf[2];
+                            let t_tilde = (t_ch[i] as f64).max(1e-4);
+                            let c_loc = (c0 * t_tilde.sqrt()).max(1e-12);
+                            let ma = if sol { 0.0 } else { (vx * vx + vy * vy + vz * vz).sqrt() / c_loc };
+                            let r_phys = if sol { self.rho } else { self.rho * r_ch[i] as f64 };
+                            mach_3d.push(ma as f32);
+                            rho_3d.push(r_phys as f32);
+                            if !sol && ma.is_finite() && r_phys.is_finite() && r_phys > 0.0 {
+                                ma_hi = ma_hi.max(ma);
+                                r_lo = r_lo.min(r_phys);
+                                r_hi = r_hi.max(r_phys);
+                            }
+                        }
+                        vol_extra.push(QField::new(&mach_3d));
+                        vol_extra.push(QField::new(&rho_3d));
+                        if r_lo <= r_hi {
+                            vol_comp_update = Some((ma_hi, r_lo, r_hi));
+                        }
+                    }
                     Some(Box::new(VolFrame {
                         n: vn,
                         ux: vel(0),
                         uy: vel(1),
                         uz: vel(2),
-                        p: qfield_map(ch(3), &|x| ((x as f64 - 1.0) * ps) as f32),
-                        temp: if has_t_dom {
+                        p: if self.compressible {
+                            let r_ch = ch(3);
+                            let t_ch = ch(4);
+                            let p_vals: Vec<f32> = (0..nv)
+                                .map(|i| (((r_ch[i] as f64) * (t_ch[i] as f64) - 1.0) * ps_comp) as f32)
+                                .collect();
+                            QField::new(&p_vals)
+                        } else {
+                            qfield_map(ch(3), &|x| ((x as f64 - 1.0) * ps) as f32)
+                        },
+                        temp: if self.compressible {
+                            let t0_s = self.t0;
+                            qfield_map(ch(4), &|x| (x as f64 * t0_s) as f32)
+                        } else if has_t_dom {
                             let t0_s = self.t0;
                             let t_span = self.t_span;
                             qfield_map(ch(4), &|x| (t0_s + (x as f64 - 1.0) * t_span) as f32)
@@ -3281,10 +3493,17 @@ impl Dom {
                             QField::default()
                         },
                         solid: solid_vol,
-                        // species, VOF fill-fraction, and optional statistics/vorticity volumes follow the six flow volumes
+                        // species, VOF fill-fraction, statistics/vorticity, and compressible Mach/density volumes follow
                         extra: vol_extra,
                     }))
                 });
+                if !has_comp_diag
+                    && let Some((ma_hi, r_lo, r_hi)) = vol_comp_update.or(plane_comp_update)
+                {
+                    self.ma_max = ma_hi;
+                    self.rho_min = r_lo;
+                    self.rho_max = r_hi;
+                }
                 if let Some(m_vol) = vol_mass_update {
                     self.total_mass = m_vol;
                 }
@@ -3303,7 +3522,15 @@ impl Dom {
                     ua: ua_vec,
                     ub: ub_vec,
                     un: un_vec,
-                    p: plane(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect(),
+                    p: if self.compressible {
+                        plane(3)
+                            .iter()
+                            .zip(plane(4).iter())
+                            .map(|(r, t)| (((*r as f64) * (*t as f64) - 1.0) * ps_comp) as f32)
+                            .collect()
+                    } else {
+                        plane(3).iter().map(|x| ((*x as f64 - 1.0) * ps) as f32).collect()
+                    },
                     temp: temp_vec,
                     solid: solid_vec,
                     lo_n: self.lo[n_],

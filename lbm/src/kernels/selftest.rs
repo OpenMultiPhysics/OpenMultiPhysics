@@ -16,16 +16,20 @@ use cubecl::prelude::*;
 use half::f16;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
-    is_fluid_or_moving,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, EQUIL_FACE_SHIFT, EQUIL_FARFIELD, FS_FLUID, FS_GAS,
+    FS_INTERFACE, FS_MASK, MASK_BOUNDARY, is_fluid_or_moving,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s, encode_fp16s};
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::memory::{init_client, refine_capabilities};
 use crate::gpu::runtime::available_runtimes;
 use crate::gpu::staging::HostStaging;
+use crate::host::engine::{FaceConfig, FaceType};
 use crate::host::freesurf::FreeSurfState;
 use crate::host::react::{CH_NT, cpu_react_cell};
+use crate::kernels::compressible::{
+    CompressibleCfg, build_comp_face_bc, launch_comp_seed_equil, launch_comp_step_full,
+};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, compute_max_speed_host, decode_temp_minmax_bits, enqueue_temp_minmax,
     enqueue_temp_minmax_sub, host_compute_pool_budget, launch_collide_and_stream, launch_copy_device_bytes,
@@ -222,6 +226,8 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
 
     check_freesurf_phase7(&client, dev, caps.shader_float32_atomic)?;
     check_particles_phase7(&client, dev, caps.shader_float32_atomic)?;
+    check_compressible(&client, dev)?;
+    check_compressible_viscous_shear(&client, dev)?;
 
     Ok(())
 }
@@ -1785,5 +1791,328 @@ fn check_set_farfield_u(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     )?;
 
     println!("  [PASS] set_farfield_u_kernel (2D/3D/padded-sub)");
+    Ok(())
+}
+
+/// GPU compressible ideal-gas Rankine–Hugoniot normal-shock check (`D2Q9`, `96x4x1`,
+/// `M1 = 2.5`, `gamma = 1.4`, `Pr = 0.71`, `theta0 = 0.004`, `200` steps).
+fn check_compressible(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
+    let (nx, ny, nz) = (96_u32, 4_u32, 1_u32);
+    let n = (nx * ny * nz) as usize;
+    let gamma = 1.4_f32;
+    let theta0 = 0.004_f32;
+    let mu0 = 0.10_f32 * theta0;
+    let tau0 = 0.5_f32 + mu0 / theta0;
+    let comp = CompressibleCfg { enabled: true, gamma, pr: 0.71_f32, theta0, suth: 0.0_f32 };
+    let cfg =
+        CoreLaunchCfg { lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
+
+    // Exact Rankine–Hugoniot jump across stationary Mach 2.5 normal shock (gamma = 1.4).
+    let m1 = 2.5_f32;
+    let c1 = (gamma * theta0).sqrt();
+    let rho1 = 1.0_f32;
+    let u1 = m1 * c1;
+    let t1 = 1.0_f32;
+    let m1_sq = m1 * m1;
+    let rho2_exp = ((gamma + 1.0) * m1_sq) / (2.0 + (gamma - 1.0) * m1_sq);
+    let p2_exp = 1.0 + (2.0 * gamma / (gamma + 1.0)) * (m1_sq - 1.0);
+    let t2_exp = p2_exp / rho2_exp;
+    let u2_exp = u1 / rho2_exp;
+
+    let mut flags_h = vec![CELL_FLUID; n];
+    let mut rho_h = vec![rho1; n];
+    let mut u_h = vec![0.0_f32; 3 * n];
+    let mut t_h = vec![t1; n];
+    for y in 0..ny {
+        for x in 0..nx {
+            let idx = (y * nx + x) as usize;
+            let s = 0.5_f32 * (1.0_f32 + (((x as f32) - 48.0_f32) / 1.5_f32).tanh());
+            rho_h[idx] = rho1 + (rho2_exp - rho1) * s;
+            u_h[idx] = u1 + (u2_exp - u1) * s;
+            t_h[idx] = t1 + (t2_exp - t1) * s;
+            if x == 0 {
+                flags_h[idx] = CELL_EQUIL | EQUIL_FARFIELD | (0_u32 << EQUIL_FACE_SHIFT);
+                rho_h[idx] = rho1;
+                u_h[idx] = u1;
+                t_h[idx] = t1;
+            } else if x == nx - 1 {
+                flags_h[idx] = CELL_EQUIL | EQUIL_FARFIELD | (1_u32 << EQUIL_FACE_SHIFT);
+                rho_h[idx] = rho2_exp;
+                u_h[idx] = u2_exp;
+                t_h[idx] = t2_exp;
+            }
+        }
+    }
+    let e_h = comp.init_energy_host(&rho_h, &u_h, &t_h);
+    let mut faces = [FaceConfig::default(); 6];
+    faces[0] = FaceConfig { kind: FaceType::Farfield, ux: u1, uy: 0.0, uz: 0.0, rho: rho1, temp: t1 };
+    faces[1] = FaceConfig { kind: FaceType::Farfield, ux: u2_exp, uy: 0.0, uz: 0.0, rho: rho2_exp, temp: t2_exp };
+    let face_bc_h = build_comp_face_bc(&faces);
+
+    let fi = client.empty(cfg.q() * n * std::mem::size_of::<f32>());
+    let flags = HostStaging::upload_slice(client, &flags_h);
+    let rho = HostStaging::upload_slice(client, &rho_h);
+    let u = HostStaging::upload_slice(client, &u_h);
+    let mut t_cur = HostStaging::upload_slice(client, &t_h);
+    let mut e_cur = HostStaging::upload_slice(client, &e_h);
+    let ss = HostStaging::upload_slice(client, &vec![0.0_f32; n]);
+    let rho_tmp = HostStaging::upload_slice(client, &rho_h);
+    let u_tmp = HostStaging::upload_slice(client, &u_h);
+    let mut t_nxt = HostStaging::upload_slice(client, &t_h);
+    let mut e_nxt = HostStaging::upload_slice(client, &e_h);
+    let face_bc = HostStaging::upload_slice(client, &face_bc_h);
+    let dummy = HostStaging::upload_slice(client, &[0.0_f32; 1]);
+
+    launch_comp_seed_equil(client, cfg, comp, &fi, &rho, &u, &t_cur, &e_cur);
+    for t in 0_u64..200_u64 {
+        launch_comp_step_full(
+            client,
+            cfg,
+            comp,
+            t,
+            &fi,
+            &flags,
+            &rho,
+            &u,
+            &t_cur,
+            &e_cur,
+            &ss,
+            &rho_tmp,
+            &u_tmp,
+            &t_nxt,
+            &e_nxt,
+            &face_bc,
+            None,
+            &dummy,
+            None,
+            crate::kernels::core::MhdCfg::default(),
+        );
+        std::mem::swap(&mut t_cur, &mut t_nxt);
+        std::mem::swap(&mut e_cur, &mut e_nxt);
+    }
+    HostStaging::sync(client)?;
+    let rho_out: Vec<f32> = HostStaging::read_typed(client, rho)?;
+    let u_out: Vec<f32> = HostStaging::read_typed(client, u)?;
+    let t_out: Vec<f32> = HostStaging::read_typed(client, t_cur)?;
+    let e_out: Vec<f32> = HostStaging::read_typed(client, e_cur)?;
+
+    for i in 0..n {
+        if !rho_out[i].is_finite()
+            || !u_out[i].is_finite()
+            || !t_out[i].is_finite()
+            || !e_out[i].is_finite()
+            || rho_out[i] <= 0.0
+            || t_out[i] <= 0.0
+        {
+            return Err(format!(
+                "device {} compressible: non-finite or non-positive state at cell {i}: rho={} u={} T={} E={}",
+                dev.id, rho_out[i], u_out[i], t_out[i], e_out[i]
+            ));
+        }
+    }
+
+    let avg_band = |arr: &[f32], x0: u32, x1: u32| -> f64 {
+        let mut s = 0.0_f64;
+        let mut cnt = 0_usize;
+        for y in 0..ny {
+            for x in x0..x1 {
+                s += arr[(y * nx + x) as usize] as f64;
+                cnt += 1;
+            }
+        }
+        s / (cnt as f64)
+    };
+    let r1_m = avg_band(&rho_out, 8, 28);
+    let r2_m = avg_band(&rho_out, 68, 88);
+    let t1_m = avg_band(&t_out, 8, 28);
+    let t2_m = avg_band(&t_out, 68, 88);
+    let r_ratio = r2_m / r1_m;
+    let t_ratio = t2_m / t1_m;
+    let r_err = (r_ratio - (rho2_exp as f64)).abs() / (rho2_exp as f64);
+    let t_err = (t_ratio - (t2_exp as f64)).abs() / (t2_exp as f64);
+    if r_err > 0.03 || t_err > 0.03 {
+        return Err(format!(
+            "device {} compressible Rankine-Hugoniot M=2.5 mismatch: rho2/rho1={r_ratio:.4} (exp {rho2_exp:.4}, err {:.2}%), T2/T1={t_ratio:.4} (exp {t2_exp:.4}, err {:.2}%)",
+            dev.id,
+            100.0 * r_err,
+            100.0 * t_err
+        ));
+    }
+    println!(
+        "  [PASS] compressible(D2Q9 M=2.5 shock): rho2/rho1={r_ratio:.4} (err {:.2}%), T2/T1={t_ratio:.4} (err {:.2}%)",
+        100.0 * r_err,
+        100.0 * t_err
+    );
+    Ok(())
+}
+
+/// Smooth periodic viscous compressible shear-wave check (`D2Q9`, `32x32x1`, `theta0 = 0.25`,
+/// `T_tilde = 1.2`, `suth = 0.4`, `120` steps) verifying Sutherland viscosity, HRR collision,
+/// 3rd-order diagonal defect cancellation, and mass/energy conservation with `alpha_pos == 1`
+/// (`feq_abs > 0.02` on all 9 directions and `d_short == 0` everywhere).
+fn check_compressible_viscous_shear(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
+    let (nx, ny, nz) = (32_u32, 32_u32, 1_u32);
+    let n = (nx * ny * nz) as usize;
+    let gamma = 1.4_f32;
+    let theta0 = 0.25_f32;
+    let t_init = 1.2_f32;
+    let th_init = t_init * theta0;
+    let mu0 = 0.02_f32;
+    let suth = 0.4_f32;
+    let tau0 = 0.5_f32 + mu0 / theta0;
+    let comp = CompressibleCfg { enabled: true, gamma, pr: 0.71_f32, theta0, suth };
+    let cfg =
+        CoreLaunchCfg { lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
+
+    // Diagonal divergence-free eigenmode `u = u0 * (1, -1) * sin(k * (x + y))` gives nonzero
+    // `d_x Phi_x` and `d_y Phi_y` while keeping `div u = 0` and uniform pressure (`s_shock = 0`).
+    let k = (2.0 * std::f64::consts::PI) / (nx as f64);
+    let k_sq = 2.0 * k * k;
+    let u0 = 0.03_f64;
+    let flags_h = vec![CELL_FLUID; n];
+    let rho_h = vec![1.0_f32; n];
+    let mut u_h = vec![0.0_f32; 3 * n];
+    let t_h = vec![t_init; n];
+    for y in 0..ny {
+        for x in 0..nx {
+            let idx = (y * nx + x) as usize;
+            let s = (k * ((x + y) as f64)).sin() * u0;
+            u_h[idx] = s as f32;
+            u_h[n + idx] = (-s) as f32;
+        }
+    }
+    let e_h = comp.init_energy_host(&rho_h, &u_h, &t_h);
+    let e0_sum: f64 = e_h.iter().map(|&v| v as f64).sum();
+    let faces = [FaceConfig::default(); 6];
+    let face_bc_h = build_comp_face_bc(&faces);
+
+    let fi = client.empty(cfg.q() * n * std::mem::size_of::<f32>());
+    let flags = HostStaging::upload_slice(client, &flags_h);
+    let rho = HostStaging::upload_slice(client, &rho_h);
+    let u = HostStaging::upload_slice(client, &u_h);
+    let mut t_cur = HostStaging::upload_slice(client, &t_h);
+    let mut e_cur = HostStaging::upload_slice(client, &e_h);
+    let ss = HostStaging::upload_slice(client, &vec![0.0_f32; n]);
+    let rho_tmp = HostStaging::upload_slice(client, &rho_h);
+    let u_tmp = HostStaging::upload_slice(client, &u_h);
+    let mut t_nxt = HostStaging::upload_slice(client, &t_h);
+    let mut e_nxt = HostStaging::upload_slice(client, &e_h);
+    let face_bc = HostStaging::upload_slice(client, &face_bc_h);
+    let dummy = HostStaging::upload_slice(client, &[0.0_f32; 1]);
+
+    let n_warmup = 20_u64;
+    let n_steps = 120_u64;
+    let measure_amp = |u_buf: &[f32]| -> f64 {
+        let mut amp_proj = 0.0_f64;
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = (y * nx + x) as usize;
+                let mode = 0.5 * ((u_buf[i] as f64) - (u_buf[n + i] as f64));
+                amp_proj += mode * (k * ((x + y) as f64)).sin();
+            }
+        }
+        2.0 * amp_proj / (n as f64)
+    };
+    launch_comp_seed_equil(client, cfg, comp, &fi, &rho, &u, &t_cur, &e_cur);
+    for t in 0_u64..n_warmup {
+        launch_comp_step_full(
+            client,
+            cfg,
+            comp,
+            t,
+            &fi,
+            &flags,
+            &rho,
+            &u,
+            &t_cur,
+            &e_cur,
+            &ss,
+            &rho_tmp,
+            &u_tmp,
+            &t_nxt,
+            &e_nxt,
+            &face_bc,
+            None,
+            &dummy,
+            None,
+            crate::kernels::core::MhdCfg::default(),
+        );
+        std::mem::swap(&mut t_cur, &mut t_nxt);
+        std::mem::swap(&mut e_cur, &mut e_nxt);
+    }
+    HostStaging::sync(client)?;
+    let u_start: Vec<f32> = HostStaging::read_typed(client, u.clone())?;
+    let amp_start = measure_amp(&u_start);
+    for t in n_warmup..(n_warmup + n_steps) {
+        launch_comp_step_full(
+            client,
+            cfg,
+            comp,
+            t,
+            &fi,
+            &flags,
+            &rho,
+            &u,
+            &t_cur,
+            &e_cur,
+            &ss,
+            &rho_tmp,
+            &u_tmp,
+            &t_nxt,
+            &e_nxt,
+            &face_bc,
+            None,
+            &dummy,
+            None,
+            crate::kernels::core::MhdCfg::default(),
+        );
+        std::mem::swap(&mut t_cur, &mut t_nxt);
+        std::mem::swap(&mut e_cur, &mut e_nxt);
+    }
+    HostStaging::sync(client)?;
+    let rho_out: Vec<f32> = HostStaging::read_typed(client, rho)?;
+    let u_out: Vec<f32> = HostStaging::read_typed(client, u)?;
+    let t_out: Vec<f32> = HostStaging::read_typed(client, t_cur)?;
+    let e_out: Vec<f32> = HostStaging::read_typed(client, e_cur)?;
+
+    let mut m_sum = 0.0_f64;
+    let mut e_sum = 0.0_f64;
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = (y * nx + x) as usize;
+            if !rho_out[i].is_finite()
+                || !u_out[i].is_finite()
+                || !u_out[n + i].is_finite()
+                || !t_out[i].is_finite()
+                || !e_out[i].is_finite()
+                || t_out[i] < 1.19
+                || t_out[i] > 1.25
+            {
+                return Err(format!(
+                    "device {} compressible viscous shear invalid state at cell {i}: rho={} u=({},{}) T={} E={}",
+                    dev.id, rho_out[i], u_out[i], u_out[n + i], t_out[i], e_out[i]
+                ));
+            }
+            m_sum += rho_out[i] as f64;
+            e_sum += e_out[i] as f64;
+        }
+    }
+    let amp_end = measure_amp(&u_out);
+    let mu_exp = (mu0 as f64) * (t_init as f64).powf(1.5) * (1.0 + suth as f64) / ((t_init + suth) as f64);
+    let nu_meas = -(amp_end / amp_start).ln() / (k_sq * (n_steps as f64));
+    let nu_err = (nu_meas - mu_exp).abs() / mu_exp;
+    let m_err = (m_sum - (n as f64)).abs() / (n as f64);
+    let e_err = (e_sum - e0_sum).abs() / e0_sum;
+    if !(amp_end > 0.0 && amp_start > 0.0 && nu_meas.is_finite()) || nu_err > 0.025 || m_err > 1.0e-4 || e_err > 1.0e-4 {
+        return Err(format!(
+            "device {} compressible viscous shear mismatch (theta={th_init}): nu_meas={nu_meas:.6} (Sutherland exp {mu_exp:.6}, err {:.2}%), mass_err={m_err:.2e}, energy_err={e_err:.2e}",
+            dev.id,
+            100.0 * nu_err
+        ));
+    }
+    println!(
+        "  [PASS] compressible(D2Q9 viscous shear, Sutherland): nu={nu_meas:.6} (err {:.2}%), mass_err={m_err:.2e}, E_err={e_err:.2e}",
+        100.0 * nu_err
+    );
     Ok(())
 }

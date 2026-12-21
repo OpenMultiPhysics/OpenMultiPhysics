@@ -21,7 +21,7 @@ impl MultiDomainRuntime {
             let client = &clients[sub.spec.device_slot];
             let mut slot = if sid < prev_subs.len() { Some(prev_subs[sid].snapshot.clone()) } else { None };
             let n_pad = sub.spec.padded_cells() as usize;
-            let bytes = GpuShadowSnapshot::capture_into(
+            let bytes = GpuShadowSnapshot::capture_into_ext(
                 &mut slot,
                 client,
                 n_pad,
@@ -35,6 +35,7 @@ impl MultiDomainRuntime {
                 sub.f_field.as_ref(),
                 sub.gi.as_ref(),
                 sub.t_buf.as_ref(),
+                sub.comp_e.as_ref(),
             )?;
             let snapshot = slot.expect("shadow snapshot populated");
             total_bytes += bytes;
@@ -92,7 +93,7 @@ impl MultiDomainRuntime {
             } else {
                 sub.f_field = None;
             }
-            sb.snapshot.restore_to(
+            sb.snapshot.restore_to_ext(
                 client,
                 &sub.fi,
                 &sub.flags,
@@ -101,6 +102,7 @@ impl MultiDomainRuntime {
                 sub.f_field.as_ref(),
                 sub.gi.as_ref(),
                 sub.t_buf.as_ref(),
+                sub.comp_e.as_ref(),
             )?;
             sub.ibms.retain(|key, ig| sb.ibms.get(key).is_some_and(|s| s.nm == ig.nm));
             for (&key, s_ibm) in &sb.ibms {

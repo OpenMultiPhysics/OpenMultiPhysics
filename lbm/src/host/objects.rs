@@ -5,9 +5,11 @@ use std::collections::HashSet;
 
 use cubecl::prelude::*;
 
+use crate::flags::is_fluid_or_moving;
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, FaceType};
 use crate::kernels::voxel::{launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells};
+use crate::lattice::LatticeKind;
 
 /// Tiny fixed vertex jitter preventing co-planar mesh/polygon faces and edges from aligning
 /// with half-integer cell-center rays.
@@ -115,6 +117,20 @@ pub enum ObjectGeomKind {
     Poly,
 }
 
+/// Packed sub-grid curved-wall link connecting a fluid cell to an adjacent object solid cell
+/// along discrete velocity `dir = dir_and_flag & 0xFF` (`fluid_cell -> solid_cell`).
+///
+/// Bit `0x100` in `dir_and_flag` flags an active geometric surface intersection; `q` stores the
+/// normalized wall distance in `[0.05, 0.99]` (`0.5` when no intersection was found).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct CurvedWallLink {
+    pub fluid_cell: u32,
+    pub solid_cell: u32,
+    pub dir_and_flag: u32,
+    pub q: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LbmObject {
     pub id: u16,
@@ -130,6 +146,7 @@ pub struct LbmObject {
     pub vox: Option<Placement>,
     pub cells: Vec<u32>,
     pub force_cells: Vec<u32>,
+    pub ibb_links: Vec<CurvedWallLink>,
     pub s_f: [f64; 3],
     pub s_t: [f64; 3],
     pub n_f: u64,
@@ -155,6 +172,7 @@ impl LbmObject {
             vox: None,
             cells: Vec::new(),
             force_cells: Vec::new(),
+            ibb_links: Vec::new(),
             s_f: [0.0; 3],
             s_t: [0.0; 3],
             n_f: 0,
@@ -192,15 +210,26 @@ pub enum WorldGeom {
 }
 
 pub fn build_world_geom(obj: &LbmObject, c: [f32; 3], q: Quat) -> (WorldGeom, [f32; 3], [f32; 3]) {
+    build_world_geom_impl(obj, c, q, true)
+}
+
+/// Exact (un-jittered) object geometry in global protocol cell coordinates for geometric ray-surface
+/// intersections (curved-wall Bouzidi IBB), keeping parity jitter strictly on voxel rasterization.
+pub fn build_world_geom_exact(obj: &LbmObject, c: [f32; 3], q: Quat) -> (WorldGeom, [f32; 3], [f32; 3]) {
+    build_world_geom_impl(obj, c, q, false)
+}
+
+fn build_world_geom_impl(obj: &LbmObject, c: [f32; 3], q: Quat, apply_jitter: bool) -> (WorldGeom, [f32; 3], [f32; 3]) {
     let mut pmin = [f32::INFINITY; 3];
     let mut pmax = [f32::NEG_INFINITY; 3];
+    let jit = if apply_jitter { JITTER } else { [0.0; 3] };
 
     match obj.kind {
         ObjectGeomKind::Mesh => {
             let mut out = Vec::with_capacity(obj.geom.len());
             for v in obj.geom.chunks_exact(3) {
                 let r = q.rotate_vec([v[0], v[1], v[2]]);
-                let p = [c[0] + r[0] + JITTER[0], c[1] + r[1] + JITTER[1], c[2] + r[2] + JITTER[2]];
+                let p = [c[0] + r[0] + jit[0], c[1] + r[1] + jit[1], c[2] + r[2] + jit[2]];
                 for a in 0..3 {
                     pmin[a] = pmin[a].min(p[a]);
                     pmax[a] = pmax[a].max(p[a]);
@@ -213,7 +242,7 @@ pub fn build_world_geom(obj: &LbmObject, c: [f32; 3], q: Quat) -> (WorldGeom, [f
             let mut out = Vec::with_capacity(obj.geom.len());
             for v in obj.geom.chunks_exact(2) {
                 let r = q.rotate_vec([v[0], v[1], 0.0]);
-                let p = [c[0] + r[0] + JITTER[0], c[1] + r[1] + JITTER[1]];
+                let p = [c[0] + r[0] + jit[0], c[1] + r[1] + jit[1]];
                 for a in 0..2 {
                     pmin[a] = pmin[a].min(p[a]);
                     pmax[a] = pmax[a].max(p[a]);
@@ -490,6 +519,327 @@ pub fn rasterize_inside_cells(
     Ok(inside)
 }
 
+#[inline]
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Möller–Trumbore ray-triangle intersection returning `t in [0, 1]` along `o + t * d`.
+#[inline]
+fn ray_tri_hit_t(o: [f64; 3], d: [f64; 3], v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> Option<f64> {
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+    let h = cross64(d, e2);
+    let a = dot64(e1, h);
+    if a.abs() < 1.0e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = [o[0] - v0[0], o[1] - v0[1], o[2] - v0[2]];
+    let u = f * dot64(s, h);
+    if !(-1.0e-7..=1.0 + 1.0e-7).contains(&u) {
+        return None;
+    }
+    let q = cross64(s, e1);
+    let v = f * dot64(d, q);
+    if v < -1.0e-7 || u + v > 1.0 + 1.0e-7 {
+        return None;
+    }
+    let t = f * dot64(e2, q);
+    (-1.0e-6..=1.0 + 1.0e-6).contains(&t).then(|| t.clamp(0.0, 1.0))
+}
+
+/// 2D ray-segment intersection returning `t in [0, 1]` along `o + t * d`.
+#[inline]
+fn ray_seg_hit_t(o: [f64; 2], d: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+    let ex = b[0] - a[0];
+    let ey = b[1] - a[1];
+    let det = ex * d[1] - ey * d[0];
+    if det.abs() < 1.0e-12 {
+        return None;
+    }
+    let aox = a[0] - o[0];
+    let aoy = a[1] - o[1];
+    let inv_det = 1.0 / det;
+    let t = (ex * aoy - ey * aox) * inv_det;
+    let s = (d[0] * aoy - d[1] * aox) * inv_det;
+    ((-1.0e-7..=1.0 + 1.0e-7).contains(&s) && (-1.0e-6..=1.0 + 1.0e-6).contains(&t))
+        .then(|| t.clamp(0.0, 1.0))
+}
+
+struct SpatialBins {
+    lo: [f64; 3],
+    inv_step: [f64; 3],
+    dims: [usize; 3],
+    offsets: Vec<u32>,
+    prims: Vec<u32>,
+}
+
+impl SpatialBins {
+    fn build(aabbs: &[([f64; 3], [f64; 3])], is_2d: bool) -> Self {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &(a, b) in aabbs {
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]);
+                hi[k] = hi[k].max(b[k]);
+            }
+        }
+        let max_axis = if is_2d { 32_usize } else { 24_usize };
+        let mut dims = [1_usize; 3];
+        let mut inv_step = [0.0_f64; 3];
+        for k in 0..(if is_2d { 2 } else { 3 }) {
+            let span = (hi[k] - lo[k]).max(1.0e-6);
+            let n = (span.ceil() as usize).clamp(1, max_axis);
+            dims[k] = n;
+            inv_step[k] = (n as f64) / span;
+        }
+        let n_bins = dims[0] * dims[1] * dims[2];
+        let mut counts = vec![0_u32; n_bins];
+        for &(a, b) in aabbs {
+            let (i0, i1) = Self::range(a[0], b[0], lo[0], inv_step[0], dims[0]);
+            let (j0, j1) = Self::range(a[1], b[1], lo[1], inv_step[1], dims[1]);
+            let (k0, k1) = if is_2d { (0, 0) } else { Self::range(a[2], b[2], lo[2], inv_step[2], dims[2]) };
+            for kk in k0..=k1 {
+                for jj in j0..=j1 {
+                    let row = (kk * dims[1] + jj) * dims[0];
+                    for ii in i0..=i1 {
+                        counts[row + ii] += 1;
+                    }
+                }
+            }
+        }
+        let mut offsets = vec![0_u32; n_bins + 1];
+        for i in 0..n_bins {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut cursor = offsets[..n_bins].to_vec();
+        let mut prims = vec![0_u32; offsets[n_bins] as usize];
+        for (p_idx, &(a, b)) in aabbs.iter().enumerate() {
+            let (i0, i1) = Self::range(a[0], b[0], lo[0], inv_step[0], dims[0]);
+            let (j0, j1) = Self::range(a[1], b[1], lo[1], inv_step[1], dims[1]);
+            let (k0, k1) = if is_2d { (0, 0) } else { Self::range(a[2], b[2], lo[2], inv_step[2], dims[2]) };
+            for kk in k0..=k1 {
+                for jj in j0..=j1 {
+                    let row = (kk * dims[1] + jj) * dims[0];
+                    for ii in i0..=i1 {
+                        let dst = &mut cursor[row + ii];
+                        prims[*dst as usize] = p_idx as u32;
+                        *dst += 1;
+                    }
+                }
+            }
+        }
+        Self { lo, inv_step, dims, offsets, prims }
+    }
+
+    #[inline]
+    fn range(a: f64, b: f64, lo: f64, inv_step: f64, dim: usize) -> (usize, usize) {
+        if dim <= 1 {
+            return (0, 0);
+        }
+        let max_i = (dim - 1) as isize;
+        let i0 = ((a - lo) * inv_step).floor() as isize;
+        let i1 = ((b - lo) * inv_step).floor() as isize;
+        (i0.clamp(0, max_i) as usize, i1.clamp(0, max_i) as usize)
+    }
+
+    fn visit(&self, a: [f64; 3], b: [f64; 3], is_2d: bool, mut f: impl FnMut(usize)) {
+        let (i0, i1) = Self::range(a[0], b[0], self.lo[0], self.inv_step[0], self.dims[0]);
+        let (j0, j1) = Self::range(a[1], b[1], self.lo[1], self.inv_step[1], self.dims[1]);
+        let (k0, k1) =
+            if is_2d { (0, 0) } else { Self::range(a[2], b[2], self.lo[2], self.inv_step[2], self.dims[2]) };
+        for kk in k0..=k1 {
+            for jj in j0..=j1 {
+                let row = (kk * self.dims[1] + jj) * self.dims[0];
+                for ii in i0..=i1 {
+                    let bin = row + ii;
+                    let s = self.offsets[bin] as usize;
+                    let e = self.offsets[bin + 1] as usize;
+                    for &p in &self.prims[s..e] {
+                        f(p as usize);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes exact sub-grid curved-wall links `(fluid_cell, solid_cell, dir_and_flag, q)` for all
+/// fluid cells adjacent to `obj_cells` along lattice links `1..Q` (Möller–Trumbore ray-triangle
+/// intersection in 3D, segment-ray intersection in 2D).
+///
+/// Each returned link points from `fluid_cell` toward `solid_cell` along `dir = dir_and_flag & 0xFF`.
+/// Bit `0x100` marks a valid geometric hit, with `q` clamped to `[0.05, 0.99]`; missing hits fall
+/// back to `q = 0.5` with bit `0x100` clear.
+pub fn compute_object_ibb_links(
+    faces: &[FaceConfig; 6],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    lattice: LatticeKind,
+    geom: &WorldGeom,
+    pmin: [f32; 3],
+    pmax: [f32; 3],
+    obj_cells: &[u32],
+    host_flags: &[u32],
+) -> Vec<CurvedWallLink> {
+    if obj_cells.is_empty() {
+        return Vec::new();
+    }
+    let vels = lattice.velocities();
+    let shifts = image_shifts(faces, nx, ny, nz, pmin, pmax);
+    let mut links = Vec::new();
+
+    // Collect candidate links touching fluid cells first so interiors incur zero ray work.
+    let mut raw_links: Vec<(u32, u32, u32, [f64; 3], [f64; 3])> = Vec::new();
+    for &s_cell in obj_cells {
+        let (sx, sy, sz) = coords(s_cell, nx, ny);
+        for (dir_i, c) in vels.iter().enumerate().skip(1) {
+            let Some(xf_cell) = cell_at(
+                faces,
+                nx,
+                ny,
+                nz,
+                sx as i64 - c[0] as i64,
+                sy as i64 - c[1] as i64,
+                sz as i64 - c[2] as i64,
+            ) else {
+                continue;
+            };
+            if !is_fluid_or_moving(host_flags[xf_cell as usize]) {
+                continue;
+            }
+            let (fx, fy, fz) = coords(xf_cell, nx, ny);
+            let o = [fx as f64 + 0.5, fy as f64 + 0.5, if nz == 1 { 0.5 } else { fz as f64 + 0.5 }];
+            let d = [c[0] as f64, c[1] as f64, c[2] as f64];
+            raw_links.push((xf_cell, s_cell, dir_i as u32, o, d));
+        }
+    }
+    if raw_links.is_empty() {
+        return links;
+    }
+    links.reserve(raw_links.len());
+
+    let eps = 1.0e-5_f64;
+    match geom {
+        WorldGeom::Tris(tris) => {
+            let mut prim_verts: Vec<[[f64; 3]; 3]> = Vec::with_capacity((tris.len() / 9) * shifts.len());
+            let mut aabbs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(prim_verts.capacity());
+            for sh in &shifts {
+                let s0 = sh[0] as f64;
+                let s1 = sh[1] as f64;
+                let s2 = sh[2] as f64;
+                for t in tris.chunks_exact(9) {
+                    let v0 = [t[0] as f64 + s0, t[1] as f64 + s1, t[2] as f64 + s2];
+                    let v1 = [t[3] as f64 + s0, t[4] as f64 + s1, t[5] as f64 + s2];
+                    let v2 = [t[6] as f64 + s0, t[7] as f64 + s1, t[8] as f64 + s2];
+                    let a = [
+                        v0[0].min(v1[0]).min(v2[0]),
+                        v0[1].min(v1[1]).min(v2[1]),
+                        v0[2].min(v1[2]).min(v2[2]),
+                    ];
+                    let b = [
+                        v0[0].max(v1[0]).max(v2[0]),
+                        v0[1].max(v1[1]).max(v2[1]),
+                        v0[2].max(v1[2]).max(v2[2]),
+                    ];
+                    prim_verts.push([v0, v1, v2]);
+                    aabbs.push((a, b));
+                }
+            }
+            let bins = (prim_verts.len() > 64).then(|| SpatialBins::build(&aabbs, false));
+            for (xf, s_cell, dir_u, o, d) in raw_links {
+                let ra = [o[0].min(o[0] + d[0]) - eps, o[1].min(o[1] + d[1]) - eps, o[2].min(o[2] + d[2]) - eps];
+                let rb = [o[0].max(o[0] + d[0]) + eps, o[1].max(o[1] + d[1]) + eps, o[2].max(o[2] + d[2]) + eps];
+                let mut best: Option<f64> = None;
+                let mut test_tri = |idx: usize| {
+                    let (a, b) = aabbs[idx];
+                    if b[0] < ra[0] || a[0] > rb[0] || b[1] < ra[1] || a[1] > rb[1] || b[2] < ra[2] || a[2] > rb[2] {
+                        return;
+                    }
+                    let [v0, v1, v2] = prim_verts[idx];
+                    if let Some(t_hit) = ray_tri_hit_t(o, d, v0, v1, v2) {
+                        if best.is_none_or(|cur| t_hit < cur) {
+                            best = Some(t_hit);
+                        }
+                    }
+                };
+                if let Some(ref bgrid) = bins {
+                    bgrid.visit(ra, rb, false, &mut test_tri);
+                } else {
+                    for idx in 0..prim_verts.len() {
+                        test_tri(idx);
+                    }
+                }
+                let (flag, q) = match best {
+                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(0.05_f32, 0.99_f32)),
+                    None => (dir_u, 0.5_f32),
+                };
+                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });
+            }
+        }
+        WorldGeom::Poly(verts) => {
+            let n_v = verts.len() / 2;
+            let mut segs: Vec<[[f64; 2]; 2]> = Vec::with_capacity(n_v * shifts.len());
+            let mut aabbs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(segs.capacity());
+            for sh in &shifts {
+                let s0 = sh[0] as f64;
+                let s1 = sh[1] as f64;
+                for k in 0..n_v {
+                    let kn = if k + 1 == n_v { 0 } else { k + 1 };
+                    let a = [verts[2 * k] as f64 + s0, verts[2 * k + 1] as f64 + s1];
+                    let b = [verts[2 * kn] as f64 + s0, verts[2 * kn + 1] as f64 + s1];
+                    segs.push([a, b]);
+                    aabbs.push((
+                        [a[0].min(b[0]), a[1].min(b[1]), 0.0],
+                        [a[0].max(b[0]), a[1].max(b[1]), 1.0],
+                    ));
+                }
+            }
+            let bins = (segs.len() > 64).then(|| SpatialBins::build(&aabbs, true));
+            for (xf, s_cell, dir_u, o, d) in raw_links {
+                let o2 = [o[0], o[1]];
+                let d2 = [d[0], d[1]];
+                let ra = [o[0].min(o[0] + d[0]) - eps, o[1].min(o[1] + d[1]) - eps, 0.0];
+                let rb = [o[0].max(o[0] + d[0]) + eps, o[1].max(o[1] + d[1]) + eps, 1.0];
+                let mut best: Option<f64> = None;
+                let mut test_seg = |idx: usize| {
+                    let (a, b) = aabbs[idx];
+                    if b[0] < ra[0] || a[0] > rb[0] || b[1] < ra[1] || a[1] > rb[1] {
+                        return;
+                    }
+                    let [p0, p1] = segs[idx];
+                    if let Some(t_hit) = ray_seg_hit_t(o2, d2, p0, p1) {
+                        if best.is_none_or(|cur| t_hit < cur) {
+                            best = Some(t_hit);
+                        }
+                    }
+                };
+                if let Some(ref bgrid) = bins {
+                    bgrid.visit(ra, rb, true, &mut test_seg);
+                } else {
+                    for idx in 0..segs.len() {
+                        test_seg(idx);
+                    }
+                }
+                let (flag, q) = match best {
+                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(0.05_f32, 0.99_f32)),
+                    None => (dir_u, 0.5_f32),
+                };
+                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });
+            }
+        }
+    }
+
+    links
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +861,24 @@ mod tests {
         let v = q.rotate_vec([1.0, 0.0, 0.0]);
         assert!(v[0].abs() < 1e-5);
         assert!((v[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ray_intersections_recover_subgrid_q_in_2d_and_3d() {
+        // 2D vertical edge at x = 2.23, ray from fluid center (1.5, 1.5) to solid (2.5, 1.5)
+        let t2 = ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [2.23, 0.0], [2.23, 3.0]).unwrap();
+        assert!((t2 - 0.73).abs() < 1e-12);
+        assert!(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [3.0, 0.0], [3.0, 3.0]).is_none());
+
+        // 3D triangle plane at x = 1.77, ray from fluid center (1.5, 1.5, 1.5) to solid (2.5, 1.5, 1.5)
+        let t3 = ray_tri_hit_t(
+            [1.5, 1.5, 1.5],
+            [1.0, 0.0, 0.0],
+            [1.77, 0.0, 0.0],
+            [1.77, 4.0, 0.0],
+            [1.77, 0.0, 4.0],
+        )
+        .unwrap();
+        assert!((t3 - 0.27).abs() < 1e-12);
     }
 }

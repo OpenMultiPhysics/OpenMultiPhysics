@@ -34,6 +34,7 @@ use crate::host::save::{GpuShadowSnapshot, SavedState};
 use crate::host::scalars::ScalarsState;
 use crate::host::startup::StartupState;
 use crate::host::thermal::ThermalState;
+use crate::kernels::compressible::{COMP_BYTES_PER_CELL, CompressibleCfg};
 use crate::kernels::core::{CoreLaunchCfg, MhdCfg, POROUS_STRIDE, RheologyCfg, launch_copy_u32};
 use crate::kernels::particles::ParticleGpuBuffers;
 use crate::kernels::thermal::ThermalLaunchCfg;
@@ -48,13 +49,14 @@ pub enum FaceType {
     Twall,
     Parabolic,
     Outlet,
+    SupersonicOutflow,
 }
 
 impl FaceType {
     /// Whether this face scatters equilibrium/Zou-He populations (`CELL_EQUIL`).
     #[inline]
     pub const fn is_equil(self) -> bool {
-        matches!(self, Self::Farfield | Self::Parabolic | Self::Outlet)
+        matches!(self, Self::Farfield | Self::Parabolic | Self::Outlet | Self::SupersonicOutflow)
     }
 }
 
@@ -159,6 +161,7 @@ pub struct StepOutput {
     pub mlups: f64,
     pub heat: Option<f64>,
     pub trange: Option<(f64, f64)>,
+    pub comp_extrema: Option<(f64, f64, f64)>,
     pub fs: Option<FsStepReport>,
     pub scal: Option<(u32, Vec<f64>, Vec<f64>)>,
     pub chem: Option<(f32, Vec<f64>)>,
@@ -277,6 +280,14 @@ struct GpuBuffers {
     gi: Option<Handle>,
     t_buf: Option<Handle>,
     t_frozen: Option<Handle>,
+    comp_e: Option<Handle>,
+    comp_ss: Option<Handle>,
+    comp_rho_tmp: Option<Handle>,
+    comp_u_tmp: Option<Handle>,
+    comp_t_tmp: Option<Handle>,
+    comp_e_tmp: Option<Handle>,
+    comp_face_bc: Option<Handle>,
+    comp_extrema_buf: Option<Handle>,
     fs: Option<FsGpuBuffers>,
     shells: BTreeMap<u16, ShellGpuBuffers>,
     sc: Option<ScalarsGpuBuffers>,
@@ -288,6 +299,10 @@ struct GpuBuffers {
     porous_tab: Option<Handle>,
     porous_len: usize,
     omega_t_frozen: Option<Handle>,
+    /// Packed sparse curved-wall IBB link buffer (`4 * ibb_link_count` `u32` words:
+    /// `[fluid_cell, solid_cell, dir_and_flag, q_bits]`).
+    ibb_links: Option<Handle>,
+    ibb_link_count: u32,
 }
 
 /// Host definition of one axis-aligned porous/fan blockage box in global lattice cell coordinates.
@@ -343,6 +358,7 @@ pub struct LbmEngine {
     alpha: f32,
     beta: f32,
     thermal: bool,
+    comp: CompressibleCfg,
     fs: bool,
     started: bool,
     t: u64,
@@ -363,6 +379,7 @@ pub struct LbmEngine {
     host_flags: Vec<u32>,
     host_owner: Vec<u16>,
     init_u: [f32; 3],
+    init_rho: f32,
     init_t: f32,
     objects: BTreeMap<u16, LbmObject>,
     /// Step at which each voxelized object was last (re)placed; zero for the placement at START.
@@ -401,6 +418,10 @@ pub struct LbmEngine {
     move_seen_bits: Vec<u64>,
     /// Lazily allocated dense cell-to-bbox-index lookup (`u32::MAX` = absent), sparse-cleared in `O(nb)`.
     move_cell_to_k: Vec<u32>,
+    /// Opt-in curved-wall Bouzidi interpolated bounce-back (`INIT ibb=1` or `IBB 1`).
+    pub(super) ibb_enabled: bool,
+    /// True when voxelized object geometry, pose, or face ownership changed and sparse IBB links need refresh.
+    ibb_dirty: bool,
 }
 
 impl LbmEngine {
@@ -410,10 +431,13 @@ impl LbmEngine {
         if self.thermal {
             device_bpc += (self.cfg.lattice.thermal_counterpart().q() as u32) * 4 + 4;
         }
+        if self.comp.enabled {
+            device_bpc += COMP_BYTES_PER_CELL as u32;
+        }
         if self.fs {
             device_bpc += 20;
         }
-        let host_bpc = if self.thermal { 38 } else { 34 };
+        let host_bpc = if self.thermal || self.comp.enabled { 38 } else { 34 };
         InitOkInfo {
             nx: self.cfg.nx,
             ny: self.cfg.ny,

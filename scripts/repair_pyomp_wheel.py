@@ -205,7 +205,11 @@ def fix_native(native: Path, system: str):
             if dep.startswith(("/usr/lib/", "/System/", "@rpath/")):
                 continue
             run("install_name_tool", "-change", dep, "@rpath/" + os.path.basename(dep), native)
-        run("codesign", "--force", "--sign", "-", native)
+        sign_id = os.environ.get("OMP_APPLE_SIGN_IDENTITY", "").strip() or "-"
+        if sign_id == "-":
+            run("codesign", "--force", "--sign", "-", native)
+        else:
+            run("codesign", "--force", "--timestamp", "--sign", sign_id, native)
 
 
 def macos_min_version(files) -> tuple:

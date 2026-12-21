@@ -523,6 +523,22 @@ macos_check_deps() {
   return $bad
 }
 
+# macOS code signing: ad-hoc ("-") by default; set OMP_APPLE_SIGN_IDENTITY="Developer ID Application: ... (TEAMID)"
+# for distribution signing with Hardened Runtime + timestamp.
+MACOS_SIGN_ID="${OMP_APPLE_SIGN_IDENTITY:--}"
+MACOS_ENTITLEMENTS="$ROOT/scripts/macos_entitlements.plist"
+macos_codesign() { # <kind: lib|bin|app> <path>
+  local kind="$1" target="$2"
+  if [ "$MACOS_SIGN_ID" = "-" ]; then
+    codesign --force --sign - "$target" >/dev/null 2>&1 || die "codesign failed for $target"
+  elif [ "$kind" = "lib" ]; then
+    codesign --force --timestamp --sign "$MACOS_SIGN_ID" "$target" || die "codesign failed for $target"
+  else
+    codesign --force --options runtime --timestamp --entitlements "$MACOS_ENTITLEMENTS" \
+      --sign "$MACOS_SIGN_ID" "$target" || die "codesign failed for $target"
+  fi
+}
+
 bundle_macos() {
   local queue=() seen=" " f dep base src d dest
   while read -r f; do queue+=("$f"); done < <(list_libs)
@@ -593,11 +609,16 @@ PLIST
   done
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
-  # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again (ad hoc)
-  for f in $(list_libs) ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} "$GUI"; do
-    codesign --force --sign - "$f" >/dev/null 2>&1 || die "codesign failed for $f"
+  # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again
+  # (ad-hoc locally, or Developer ID Application + Hardened Runtime when OMP_APPLE_SIGN_IDENTITY is set)
+  if [ "$MACOS_SIGN_ID" != "-" ]; then
+    echo "== signing macOS binaries with: $MACOS_SIGN_ID"
+  fi
+  for f in $(list_libs); do macos_codesign lib "$f"; done
+  for f in ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} "$GUI"; do
+    macos_codesign bin "$f"
   done
-  codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
+  macos_codesign app "$APP"
   echo "== checking that every dependency resolves inside the package"
   local bad=0
   for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do macos_check_deps "$f" || bad=1; done
@@ -1018,9 +1039,16 @@ print(f"== vehicle-data pack: {out_zip} ({len(dirs)} vehicle dirs, {count} files
 PY
 fi
 if [ "$OS" = macos ]; then
+  # Sign bundled ffmpeg with the same Developer ID / Hardened Runtime identity so notarization accepts it
+  if [ -f "$LIBDIR/ffmpeg/ffmpeg" ]; then
+    macos_codesign bin "$LIBDIR/ffmpeg/ffmpeg"
+  fi
   # the app bundle carries the notices too (it is signed again because its contents changed)
   cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
-  codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
+  macos_codesign app "$APP"
+  if [ "$MACOS_SIGN_ID" != "-" ]; then
+    codesign --verify --deep --strict --verbose=2 "$APP" || die "codesign verification failed for $APP"
+  fi
 fi
 
 # ---- launchers --------------------------------------------------------------------------------------------
@@ -1060,10 +1088,16 @@ INSTALL
 fi
 
 case "$OS" in
-  macos) START="Open OpenMultiPhysics.app for the GUI (double-click; the first time use right-click > Open, or run
+  macos)
+    if [ "$MACOS_SIGN_ID" != "-" ] && [ -n "${OMP_APPLE_NOTARY_KEY_PATH:-}" ]; then
+      START="Open OpenMultiPhysics.app for the GUI (signed and notarized). Do not move the app out of this folder: it finds lib/ and data/ next to
+itself. ./omp-cli (try: omp-cli list) is the command line tool."
+    else
+      START="Open OpenMultiPhysics.app for the GUI (double-click; the first time use right-click > Open, or run
   xattr -dr com.apple.quarantine <this folder>
 once, because the app is not notarized). Do not move the app out of this folder: it finds lib/ and data/ next to
-itself. ./omp-cli (try: omp-cli list) is the command line tool." ;;
+itself. ./omp-cli (try: omp-cli list) is the command line tool."
+    fi ;;
   windows) START="Run omp.exe for the GUI or omp-cli.exe (try: omp-cli list)." ;;
   *) START="Run ./omp for the GUI or ./omp-cli (try: omp-cli list). data/linux/install-desktop.sh adds OpenMultiPhysics to the
 application menu (OpenMultiPhysics.desktop also starts it from the file manager)." ;;
@@ -1187,6 +1221,42 @@ if [ "$OS" = linux ]; then
     [ -z "$miss" ] || { echo "   $(basename "$f"): $(echo "$miss" | tr '\n' ' ')not found" >&2; BAD=1; }
   done
   [ "$BAD" = 0 ] || die "unresolved libraries in the package (see above)"
+fi
+
+# ---- macOS notarization & stapling (before archiving) ------------------------------------------------------
+if [ "$OS" = macos ] && [ "$MACOS_SIGN_ID" != "-" ] \
+   && [ -n "${OMP_APPLE_NOTARY_KEY_PATH:-}" ] \
+   && [ -n "${OMP_APPLE_NOTARY_KEY_ID:-}" ] \
+   && [ -n "${OMP_APPLE_NOTARY_ISSUER_ID:-}" ]; then
+  echo "== notarizing macOS package (Apple notarytool)"
+  NOTARY_ZIP="$(mktemp -t omp-notary).zip"
+  NOTARY_JSON="$(mktemp -t omp-notary).json"
+  rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
+  ditto -c -k --keepParent "$PKG" "$NOTARY_ZIP"
+  NOTARY_RC=0
+  xcrun notarytool submit "$NOTARY_ZIP" \
+    --key "$OMP_APPLE_NOTARY_KEY_PATH" \
+    --key-id "$OMP_APPLE_NOTARY_KEY_ID" \
+    --issuer "$OMP_APPLE_NOTARY_ISSUER_ID" \
+    --wait --timeout 30m --output-format json > "$NOTARY_JSON" || NOTARY_RC=$?
+  cat "$NOTARY_JSON"
+  NOTARY_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+  NOTARY_STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+  rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
+  if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
+    if [ -n "$NOTARY_ID" ]; then
+      echo "== Apple notarization log ($NOTARY_ID):" >&2
+      xcrun notarytool log "$NOTARY_ID" \
+        --key "$OMP_APPLE_NOTARY_KEY_PATH" \
+        --key-id "$OMP_APPLE_NOTARY_KEY_ID" \
+        --issuer "$OMP_APPLE_NOTARY_ISSUER_ID" >&2 || true
+    fi
+    die "Apple notarization failed (status=${NOTARY_STATUS:-error}, rc=$NOTARY_RC)"
+  fi
+  echo "== stapling notarization ticket to $APP"
+  xcrun stapler staple "$APP" || die "xcrun stapler staple failed for $APP"
+  xcrun stapler validate "$APP" || die "xcrun stapler validate failed for $APP"
+  spctl --assess --type execute --verbose=2 "$APP" || echo "warning: spctl assess reported non-zero (may occur on headless CI)" >&2
 fi
 
 # ---- archive ----------------------------------------------------------------------------------------------

@@ -535,8 +535,13 @@ pub struct Fem2dHarmonicSolution {
     pub elem_jz: Vec<C64>,
     /// Time-averaged volumetric eddy Joule loss density $\frac{1}{2}\sigma |E_z|^2$ [W/m³].
     pub elem_eddy_loss: Vec<f64>,
+    /// Time-averaged volumetric magnetic hysteresis loss density
+    /// $\frac{1}{2}\omega \operatorname{Im}(\tilde{\nu}) |\tilde{\mathbf{B}}|^2$ [W/m³]
+    /// (zero when `mu_r_imag == 0`).
+    pub elem_hyst_loss: Vec<f64>,
     pub max_b: f64,
     pub total_eddy_loss: f64,
+    pub total_hyst_loss: f64,
     pub winding_currents: Vec<C64>,
     pub winding_voltages: Vec<C64>,
     pub winding_flux_linkage: Vec<C64>,
@@ -930,6 +935,60 @@ impl Fem2dModel {
                 if let Some(np) = p.mat.nu_pm() { np } else { p.mat.bh.eval_nu_dnu(0.0).0 }
             })
             .collect()
+    }
+
+    pub(crate) fn assemble_complex_stiffness(
+        &self,
+        elem_nu: &[f64],
+    ) -> Result<(Vec<(usize, usize, C64)>, Vec<C64>), String> {
+        let q3 = tri3_quad();
+        let q7 = tri6_quad();
+        let qpts: &[(f64, f64, f64)] = if self.is_tri6 { &q7 } else { &q3 };
+        let use_geom = self.elem_geom.len() == self.elems.len();
+        let mut trips: Vec<(usize, usize, C64)> =
+            self.robin_trips.iter().map(|&(r, c, v)| (r, c, C64::new(v, 0.0))).collect();
+        let mut rhs: Vec<C64> = self.neumann_rhs.iter().map(|&v| C64::new(v, 0.0)).collect();
+
+        for (ei, elem) in self.elems.iter().enumerate() {
+            let prop = self.region_of(ei);
+            let nu_c = prop.mat.complex_reluctivity_from_nu(elem_nu[ei]);
+            let j_src = prop.j_src;
+            let nloc = elem.len();
+            let mut coords = [[0.0; 2]; 6];
+            if !use_geom {
+                for a in 0..nloc {
+                    coords[a] = self.nodes[elem[a]];
+                }
+            }
+            let n_gp = if use_geom { self.elem_geom[ei].n_gp } else { qpts.len() };
+            for q in 0..n_gp {
+                let (nv, dn, wt) = if use_geom {
+                    let g = &self.elem_geom[ei].gps[q];
+                    (g.nv, g.dn, g.wt)
+                } else {
+                    let (xi, eta, w) = qpts[q];
+                    let (nv, dn, _, detj) = eval_tri_gp(&coords[..nloc], self.is_tri6, xi, eta)?;
+                    (nv, dn, w * detj)
+                };
+                for a in 0..nloc {
+                    if let Some(da) = self.dof_map.dof[elem[a]] {
+                        let sa = self.dof_map.sgn[elem[a]];
+                        if j_src != 0.0 {
+                            rhs[da] += C64::new(sa * wt * j_src * nv[a], 0.0);
+                        }
+                        for b in 0..nloc {
+                            let k_ab = nu_c * (wt * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1]));
+                            if let Some(db) = self.dof_map.dof[elem[b]] {
+                                trips.push((da, db, k_ab * (sa * self.dof_map.sgn[elem[b]])));
+                            } else {
+                                rhs[da] -= k_ab * (sa * self.dof_map.fixed_val[elem[b]]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((trips, rhs))
     }
 
     pub(crate) fn assemble_linear_stiffness(
@@ -1924,12 +1983,10 @@ impl Fem2dModel {
             let mut trips: Vec<(usize, usize, C64)> = Vec::new();
             let mut rhs = vec![C64::new(0.0, 0.0); n_tot];
 
-            let (stiff_trips, stiff_rhs) = self.assemble_linear_stiffness(&elem_nu)?;
-            for (r, c, v) in stiff_trips {
-                trips.push((r, c, C64::new(v, 0.0)));
-            }
+            let (stiff_trips, stiff_rhs) = self.assemble_complex_stiffness(&elem_nu)?;
+            trips.extend(stiff_trips);
             for (d, &v) in stiff_rhs.iter().enumerate() {
-                rhs[d] += C64::new(v, 0.0);
+                rhs[d] += v;
             }
             // j * omega * M_sigma
             for &(r, c, v) in &self.mass_trips {
@@ -2183,8 +2240,10 @@ impl Fem2dModel {
         let mut elem_h = Vec::with_capacity(ne);
         let mut elem_jz = Vec::with_capacity(ne);
         let mut elem_eddy_loss = Vec::with_capacity(ne);
+        let mut elem_hyst_loss = Vec::with_capacity(ne);
         let mut max_b = 0.0f64;
         let mut total_eddy_loss = 0.0;
+        let mut total_hyst_loss = 0.0;
 
         for (ei, elem) in self.elems.iter().enumerate() {
             let prop = self.region_of(ei);
@@ -2193,6 +2252,7 @@ impl Fem2dModel {
             let nu_e = elem_nu
                 .and_then(|v| v.get(ei).copied())
                 .unwrap_or_else(|| if let Some(np) = prop.mat.nu_pm() { np } else { prop.mat.bh.eval_nu_dnu(0.0).0 });
+            let nu_c = prop.mat.complex_reluctivity_from_nu(nu_e);
             let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
             let (nv_c, dn, _, _) = eval_tri_gp(&coords, self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
             let mut gx = C64::new(0.0, 0.0);
@@ -2208,28 +2268,40 @@ impl Fem2dModel {
             let b_pk = (bx.norm_sqr() + by.norm_sqr()).sqrt();
             max_b = max_b.max(b_pk);
             elem_b.push([bx, by]);
-            elem_h.push([bx * nu_e, by * nu_e]);
+            elem_h.push([bx * nu_c, by * nu_c]);
 
             let psi_r = reg_psi.get(&rid).copied().unwrap_or(C64::new(0.0, 0.0));
             let jz_c = C64::new(prop.j_src, 0.0) - C64::new(0.0, omega * sigma) * az_c + psi_r * sigma;
             elem_jz.push(jz_c);
 
             let mut p_elem = 0.0;
+            let mut p_hyst = 0.0;
             let mut area_e = 0.0;
             for &(xi, eta, wq) in qpts {
-                let (nv, _, _, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
+                let (nv, dn_q, _, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
                 let mut az_q = C64::new(0.0, 0.0);
+                let mut gx_q = C64::new(0.0, 0.0);
+                let mut gy_q = C64::new(0.0, 0.0);
                 for (a, &na) in elem.iter().enumerate() {
                     az_q += az[na] * nv[a];
+                    gx_q += az[na] * dn_q[a][0];
+                    gy_q += az[na] * dn_q[a][1];
                 }
                 let ez_q = C64::new(0.0, -omega) * az_q + psi_r;
                 let wt = wq * detj;
                 area_e += wt;
                 p_elem += wt * 0.5 * sigma * ez_q.norm_sqr();
+                if nu_c.im > 0.0 {
+                    let b2_q = gx_q.norm_sqr() + gy_q.norm_sqr();
+                    p_hyst += wt * 0.5 * omega * nu_c.im * b2_q;
+                }
             }
             let dens = if area_e > 0.0 { p_elem / area_e } else { 0.0 };
+            let hyst_dens = if area_e > 0.0 { p_hyst / area_e } else { 0.0 };
             elem_eddy_loss.push(dens);
+            elem_hyst_loss.push(hyst_dens);
             total_eddy_loss += p_elem * self.depth;
+            total_hyst_loss += p_hyst * self.depth;
         }
 
         let mut winding_flux_linkage = Vec::with_capacity(self.windings.len());
@@ -2252,8 +2324,10 @@ impl Fem2dModel {
             elem_h,
             elem_jz,
             elem_eddy_loss,
+            elem_hyst_loss,
             max_b,
             total_eddy_loss,
+            total_hyst_loss,
             winding_currents,
             winding_voltages,
             winding_flux_linkage,

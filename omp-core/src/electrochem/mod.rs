@@ -35,4 +35,7 @@ pub use fuel_cell::{
     FuelCell1dResult, FuelCellChannel1d, FuelCellConfig, FuelCellPointResult, FuelCellSolver, FuelCellTech,
     springer_lambda, springer_sigma_s_m,
 };
-pub use p2d::{LiIonCellParams, LiIonChemistry, P2dBatterySolver, P2dResult, P2dStepOutput, SpmeBatterySolver};
+pub use p2d::{
+    ElectrolyteTransportLaw, LiIonCellParams, LiIonChemistry, P2dBatterySolver, P2dResult, P2dStepOutput,
+    SpmeBatterySolver,
+};

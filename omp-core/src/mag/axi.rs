@@ -36,12 +36,46 @@ pub struct RegionPropAxi {
     pub pm_dir: Option<[f64; 2]>,
     /// Imposed azimuthal current density $J_\phi$ [A/m²].
     pub j_src: f64,
+    /// Axial translational velocity $v_z$ [m/s] for motional eddy-current advection
+    /// ($\mathbf{v}\times\mathbf{B} = +v_z B_r \hat{\mathbf{e}}_\phi = -\frac{v_z}{r}\frac{\partial u}{\partial z}\hat{\mathbf{e}}_\phi$)
+    /// stabilized with Hughes–Brooks SUPG along $z$. Defaults to `0.0`.
+    pub vel_z: f64,
 }
 
 impl Default for RegionPropAxi {
     fn default() -> Self {
-        Self { mat: MagMaterial::air(), sigma_override: None, temp_c: 25.0, pm_dir: None, j_src: 0.0 }
+        Self { mat: MagMaterial::air(), sigma_override: None, temp_c: 25.0, pm_dir: None, j_src: 0.0, vel_z: 0.0 }
     }
+}
+
+/// Computes the Hughes–Brooks SUPG stabilization parameter
+/// $\tau_{\text{SUPG}} = \frac{h_z}{2|v_z|}\left(\coth(\text{Pe}) - \frac{1}{\text{Pe}}\right)$ [s]
+/// where $\text{Pe} = \frac{|v_z| h_z \sigma \mu}{2}$, $\mu = 1/\nu$.
+#[inline]
+fn eval_supg_tau(h_z: f64, vel_z: f64, sigma: f64, nu: f64) -> f64 {
+    let va = vel_z.abs();
+    if va <= 1e-15 || sigma <= 0.0 || h_z <= 0.0 {
+        return 0.0;
+    }
+    let pe = 0.5 * va * h_z * sigma / nu.max(1e-30);
+    let xi = if pe < 1e-3 {
+        pe / 3.0 - (pe * pe * pe) / 45.0
+    } else if pe > 20.0 {
+        1.0 - 1.0 / pe
+    } else {
+        1.0 / pe.tanh() - 1.0 / pe
+    };
+    (0.5 * h_z / va * xi).max(0.0)
+}
+
+/// Element characteristic length along the axial ($z$) direction: $h_z = 2 / \sum_a |\partial N_a / \partial z|$.
+#[inline]
+fn elem_hz(dn: &[[f64; 2]], nloc: usize) -> f64 {
+    let mut sum = 0.0;
+    for a in 0..nloc {
+        sum += dn[a][1].abs();
+    }
+    if sum > 1e-30 { 2.0 / sum } else { 0.0 }
 }
 
 impl RegionPropAxi {
@@ -162,8 +196,13 @@ pub struct AxiHarmonicSolution {
     pub elem_h: Vec<[C64; 2]>,
     pub elem_jphi: Vec<C64>,
     pub elem_eddy_loss: Vec<f64>,
+    /// Time-averaged volumetric magnetic hysteresis loss density
+    /// $\frac{1}{2}\omega \operatorname{Im}(\tilde{\nu}) |\tilde{\mathbf{B}}|^2$ [W/m³]
+    /// (zero when `mu_r_imag == 0`).
+    pub elem_hyst_loss: Vec<f64>,
     pub max_b: f64,
     pub total_eddy_loss: f64,
+    pub total_hyst_loss: f64,
     pub winding_currents: Vec<C64>,
     pub winding_voltages: Vec<C64>,
     pub winding_flux_linkage: Vec<C64>,
@@ -303,6 +342,11 @@ impl AxiModel {
     /// Returns `true` when every region uses a linear reluctivity (constant linear `B(H)` or PM recoil).
     pub fn is_linear(&self) -> bool {
         self.regions.values().all(|r| r.mat.nu_pm().is_some() || r.mat.bh.is_linear())
+    }
+
+    /// Returns `true` when any conducting region has nonzero axial motional velocity `vel_z`.
+    pub fn has_advection(&self) -> bool {
+        self.regions.values().any(|r| r.vel_z != 0.0 && r.effective_sigma() > 0.0)
     }
 
     pub fn set_region(&mut self, reg: u32, prop: RegionPropAxi) {
@@ -460,12 +504,22 @@ impl AxiModel {
 
         for (ei, elem) in self.elems.iter().enumerate() {
             let rid = self.mesh.elem_region_of(ei);
+            let prop = self.region_of(ei);
             let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
-            let sigma = self.region_of(ei).effective_sigma();
+            let sigma = prop.effective_sigma();
+            let vel_z = prop.vel_z;
             let nloc = elem.len();
+            let tau_supg = if vel_z != 0.0 && sigma > 0.0 {
+                let (_, dn_c, _, _) = eval_tri_gp(&coords, self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
+                let hz = elem_hz(&dn_c, nloc);
+                let nu0 = prop.mat.nu_pm().unwrap_or_else(|| prop.mat.bh.eval_nu_dnu(0.0).0);
+                eval_supg_tau(hz, vel_z, sigma, nu0)
+            } else {
+                0.0
+            };
             let mut area_e = 0.0;
             for &(xi, eta, wq) in qpts {
-                let (nv, _, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
+                let (nv, dn, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
                 let rq = xq[0].max(rf);
                 let wt = wq * detj;
                 area_e += wt;
@@ -473,9 +527,10 @@ impl AxiModel {
                     let wm = wt * sigma / rq;
                     for a in 0..nloc {
                         if let Some(da) = self.dof_map.dof[elem[a]] {
+                            let test_a = nv[a] + tau_supg * vel_z * dn[a][1];
                             for b in 0..nloc {
                                 if let Some(db) = self.dof_map.dof[elem[b]] {
-                                    self.mass_trips.push((da, db, wm * nv[a] * nv[b]));
+                                    self.mass_trips.push((da, db, wm * test_a * nv[b]));
                                 }
                             }
                         }
@@ -609,6 +664,9 @@ impl AxiModel {
                 [0.0, 0.0]
             };
             let nu_pm = prop.mat.nu_pm();
+            let sigma = prop.effective_sigma();
+            let vel_z = prop.vel_z;
+            let has_elem_adv = vel_z != 0.0 && sigma > 0.0;
 
             let mut coords = [[0.0; 2]; 6];
             if !use_geom {
@@ -616,6 +674,16 @@ impl AxiModel {
                     coords[a] = self.nodes[elem[a]];
                 }
             }
+            let hz_elem = if has_elem_adv {
+                if use_geom {
+                    elem_hz(&self.elem_geom[ei].dn_c, nloc)
+                } else {
+                    let (_, dn_c, _, _) = eval_tri_gp(&coords[..nloc], self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
+                    elem_hz(&dn_c, nloc)
+                }
+            } else {
+                0.0
+            };
             let n_gp = if use_geom { self.elem_geom[ei].n_gp } else { qpts.len() };
             for q in 0..n_gp {
                 let (nv, dn, xq, wt) = if use_geom {
@@ -643,6 +711,11 @@ impl AxiModel {
                     let (nuv, dnuv) = prop.mat.bh.eval_nu_dnu(b2);
                     (nuv, dnuv, prop.mat.bh.energy_density(b2.sqrt()))
                 };
+                let (adv_scale, tau_supg) = if has_elem_adv {
+                    (sigma * vel_z * inv_r, eval_supg_tau(hz_elem, vel_z, sigma, nu))
+                } else {
+                    (0.0, 0.0)
+                };
                 // Energy integral divided by 2pi: \int w(|B|) r dr dz
                 pi_mag += wt * rq * w_dens;
                 if with_tangent {
@@ -651,12 +724,15 @@ impl AxiModel {
                         let pm_rhs = m_vec[1] * dn[a][0] - m_vec[0] * dn[a][1];
                         let j_rhs = prop.j_src * nv[a];
                         let g_a = dn[a][0] * gr + dn[a][1] * gz;
-                        re[a] += wt * ((nu * inv_r) * g_a - pm_rhs - j_rhs);
+                        let test_a = nv[a] + tau_supg * vel_z * dn[a][1];
+                        let adv_r = adv_scale * gz * test_a;
+                        re[a] += wt * ((nu * inv_r) * g_a + adv_r - pm_rhs - j_rhs);
                         pi_mag -= wt * (pm_rhs + j_rhs) * ue[a];
                         for b in 0..nloc {
                             let d_ab = inv_r
                                 * (nu * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1])
-                                    + 2.0 * dnu * inv_r2 * g_a * (dn[b][0] * gr + dn[b][1] * gz));
+                                    + 2.0 * dnu * inv_r2 * g_a * (dn[b][0] * gr + dn[b][1] * gz))
+                                + adv_scale * test_a * dn[b][1];
                             ke[a * nloc + b] += wt * d_ab;
                         }
                     }
@@ -665,7 +741,8 @@ impl AxiModel {
                         let pm_rhs = m_vec[1] * dn[a][0] - m_vec[0] * dn[a][1];
                         let j_rhs = prop.j_src * nv[a];
                         let grad_term = (nu * inv_r) * (dn[a][0] * gr + dn[a][1] * gz);
-                        re[a] += wt * (grad_term - pm_rhs - j_rhs);
+                        let adv_r = adv_scale * gz * (nv[a] + tau_supg * vel_z * dn[a][1]);
+                        re[a] += wt * (grad_term + adv_r - pm_rhs - j_rhs);
                         pi_mag -= wt * (pm_rhs + j_rhs) * ue[a];
                     }
                 }
@@ -721,9 +798,12 @@ impl AxiModel {
         let rel_tol = self.rt_newton_tol.unwrap_or(1e-11);
         let abs_tol = if self.rt_newton_tol.is_some() { rel_tol * 1e-2 } else { 1e-13 };
         let mut static_key = mix_u64(self.epoch, 0xa1_51a7u64);
+        let has_adv = self.has_advection();
         let mut reg_mix = 0u64;
         for (&rid, rp) in &self.regions {
-            reg_mix ^= mix_u64(rid as u64, rp.temp_c.to_bits());
+            let mut rh = mix_u64(rid as u64, rp.temp_c.to_bits());
+            rh = mix_u64(rh, rp.vel_z.to_bits());
+            reg_mix ^= rh;
         }
         static_key = mix_u64(static_key, reg_mix);
 
@@ -789,7 +869,7 @@ impl AxiModel {
                 pi -= f_wind[d] * u_free[d];
             }
             let neg_res: Vec<f64> = res.iter().map(|&v| -v).collect();
-            let du = self.cache_real.solve_and_cache(nf, self.epoch, &trips, &neg_res, true, static_key)?;
+            let du = self.cache_real.solve_and_cache(nf, self.epoch, &trips, &neg_res, !has_adv, static_key)?;
             let dir_deriv: f64 = res.iter().zip(&du).map(|(r, d)| r * d).sum();
 
             let mut alpha = 1.0;
@@ -803,7 +883,13 @@ impl AxiModel {
                     r_try[d] -= f_wind[d];
                     pi_try -= f_wind[d] * try_free[d];
                 }
-                if pi_try <= pi + 1e-4 * alpha * dir_deriv {
+                let ok = if has_adv {
+                    let r_try_norm: f64 = r_try.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    r_try_norm <= (1.0 - 1e-4 * alpha) * r_norm || r_try_norm <= abs_tol
+                } else {
+                    pi_try <= pi + 1e-4 * alpha * dir_deriv
+                };
+                if ok {
                     u_free = try_free;
                     accepted = true;
                     accepted_state = Some((r_try, pi_try));
@@ -921,7 +1007,7 @@ impl AxiModel {
 
         let epoch = self.epoch + 10_000 + (n_volt as u64) * 100;
         let two_pi = 2.0 * PI;
-        let try_spd = n_solid_arms == 0 && n_volt == 0;
+        let try_spd = n_solid_arms == 0 && n_volt == 0 && !self.has_advection();
         let mut iters = 0usize;
 
         if self.is_linear() {
@@ -934,6 +1020,7 @@ impl AxiModel {
                 let mut rh = mix_u64(rid as u64, rp.temp_c.to_bits());
                 rh = mix_u64(rh, rp.j_src.to_bits());
                 rh = mix_u64(rh, rp.effective_sigma().to_bits());
+                rh = mix_u64(rh, rp.vel_z.to_bits());
                 reg_mix ^= rh;
             }
             lin_key = mix_u64(lin_key, reg_mix);
@@ -1081,6 +1168,7 @@ impl AxiModel {
             for (&rid, rp) in &self.regions {
                 let mut rh = mix_u64(rid as u64, rp.temp_c.to_bits());
                 rh = mix_u64(rh, rp.effective_sigma().to_bits());
+                rh = mix_u64(rh, rp.vel_z.to_bits());
                 reg_mix ^= rh;
             }
             tr_key = mix_u64(tr_key, reg_mix);
@@ -1409,26 +1497,40 @@ impl AxiModel {
             let mut rhs = vec![C64::new(0.0, 0.0); n_tot];
 
             for (ei, elem) in self.elems.iter().enumerate() {
+                let prop = self.region_of(ei);
                 let nu_e = elem_nu[ei];
-                let j_src = self.region_of(ei).j_src;
+                let nu_c = prop.mat.complex_reluctivity_from_nu(nu_e);
+                let j_src = prop.j_src;
+                let sigma = prop.effective_sigma();
+                let vel_z = prop.vel_z;
+                let has_elem_adv = vel_z != 0.0 && sigma > 0.0;
                 let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
                 let nloc = elem.len();
+                let tau_supg = if has_elem_adv {
+                    let (_, dn_c, _, _) = eval_tri_gp(&coords, self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
+                    eval_supg_tau(elem_hz(&dn_c, nloc), vel_z, sigma, nu_e)
+                } else {
+                    0.0
+                };
                 for &(xi, eta, wq) in qpts {
                     let (nv, dn, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
                     let rq = xq[0].max(rf);
                     let wt = wq * detj;
-                    let k_scale = wt * nu_e / rq;
+                    let k_scale = nu_c * (wt / rq);
+                    let adv_scale = if has_elem_adv { wt * sigma * vel_z / rq } else { 0.0 };
                     for a in 0..nloc {
                         if let Some(da) = self.dof_map.dof[elem[a]] {
                             if j_src != 0.0 {
                                 rhs[da] += C64::new(wt * j_src * nv[a], 0.0);
                             }
+                            let test_a = nv[a] + tau_supg * vel_z * dn[a][1];
                             for b in 0..nloc {
-                                let k_ab = k_scale * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1]);
+                                let k_ab = k_scale * (dn[a][0] * dn[b][0] + dn[a][1] * dn[b][1])
+                                    + C64::new(adv_scale * test_a * dn[b][1], 0.0);
                                 if let Some(db) = self.dof_map.dof[elem[b]] {
-                                    trips.push((da, db, C64::new(k_ab, 0.0)));
+                                    trips.push((da, db, k_ab));
                                 } else {
-                                    rhs[da] -= C64::new(k_ab * self.dof_map.fixed_val[elem[b]], 0.0);
+                                    rhs[da] -= k_ab * self.dof_map.fixed_val[elem[b]];
                                 }
                             }
                         }
@@ -1565,14 +1667,18 @@ impl AxiModel {
         let mut elem_h = Vec::with_capacity(ne);
         let mut elem_jphi = Vec::with_capacity(ne);
         let mut elem_eddy_loss = Vec::with_capacity(ne);
+        let mut elem_hyst_loss = Vec::with_capacity(ne);
         let mut max_b = 0.0f64;
         let mut total_eddy_loss = 0.0;
+        let mut total_hyst_loss = 0.0;
 
         for (ei, elem) in self.elems.iter().enumerate() {
             let prop = self.region_of(ei);
             let rid = self.mesh.elem_region_of(ei);
             let sigma = prop.effective_sigma();
+            let vel_z = prop.vel_z;
             let nu_e = elem_nu[ei];
+            let nu_c = prop.mat.complex_reluctivity_from_nu(nu_e);
             let coords: Vec<[f64; 2]> = elem.iter().map(|&k| self.nodes[k]).collect();
             let (nv_c, dn, xq_c, _) = eval_tri_gp(&coords, self.is_tri6, 1.0 / 3.0, 1.0 / 3.0)?;
             let rc = xq_c[0].max(rf);
@@ -1588,29 +1694,42 @@ impl AxiModel {
             let bz = gr / rc;
             max_b = max_b.max((br.norm_sqr() + bz.norm_sqr()).sqrt());
             elem_b.push([br, bz]);
-            elem_h.push([br * nu_e, bz * nu_e]);
+            elem_h.push([br * nu_c, bz * nu_c]);
 
             let psi_r = reg_psi.get(&rid).copied().unwrap_or(C64::new(0.0, 0.0));
-            let jphi_c = C64::new(prop.j_src, 0.0) - C64::new(0.0, omega * sigma / rc) * uc + psi_r * (sigma / rc);
+            let jphi_c = C64::new(prop.j_src, 0.0)
+                + (C64::new(0.0, -omega) * uc - gz * vel_z + psi_r) * (sigma / rc);
             elem_jphi.push(jphi_c);
 
             let mut p_elem = 0.0;
+            let mut p_hyst = 0.0;
             let mut vol_e = 0.0;
             for &(xi, eta, wq) in qpts {
-                let (nv, _, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
+                let (nv, dn_q, xq, detj) = eval_tri_gp(&coords, self.is_tri6, xi, eta)?;
                 let rq = xq[0].max(rf);
                 let mut uq = C64::new(0.0, 0.0);
+                let mut gr_q = C64::new(0.0, 0.0);
+                let mut gz_q = C64::new(0.0, 0.0);
                 for (a, &na) in elem.iter().enumerate() {
                     uq += u[na] * nv[a];
+                    gr_q += u[na] * dn_q[a][0];
+                    gz_q += u[na] * dn_q[a][1];
                 }
-                let e_phi = C64::new(0.0, -omega / rq) * uq + psi_r / rq;
+                let e_phi = (C64::new(0.0, -omega) * uq - gz_q * vel_z + psi_r) / rq;
                 let dv = wq * detj * two_pi * rq;
                 vol_e += dv;
                 p_elem += dv * 0.5 * sigma * e_phi.norm_sqr();
+                if nu_c.im > 0.0 {
+                    let b2_q = (gr_q.norm_sqr() + gz_q.norm_sqr()) / (rq * rq);
+                    p_hyst += dv * 0.5 * omega * nu_c.im * b2_q;
+                }
             }
             let dens = if vol_e > 0.0 { p_elem / vol_e } else { 0.0 };
+            let hyst_dens = if vol_e > 0.0 { p_hyst / vol_e } else { 0.0 };
             elem_eddy_loss.push(dens);
+            elem_hyst_loss.push(hyst_dens);
             total_eddy_loss += p_elem;
+            total_hyst_loss += p_hyst;
         }
 
         let mut winding_currents = Vec::with_capacity(self.windings.len());
@@ -1663,8 +1782,10 @@ impl AxiModel {
             elem_h,
             elem_jphi,
             elem_eddy_loss,
+            elem_hyst_loss,
             max_b,
             total_eddy_loss,
+            total_hyst_loss,
             winding_currents,
             winding_voltages,
             winding_flux_linkage,
@@ -1845,7 +1966,8 @@ impl AxiModel {
 
             let psi_r = reg_psi_solid.get(&rid).copied().unwrap_or(0.0);
             let j_extra = reg_j_extra.get(&rid).copied().unwrap_or(0.0);
-            let jphi_c = prop.j_src + j_extra - (sigma / rc) * du_c + (sigma / rc) * psi_r;
+            let vel_z = prop.vel_z;
+            let jphi_c = prop.j_src + j_extra - (sigma / rc) * (du_c + vel_z * gz) + (sigma / rc) * psi_r;
             elem_jphi.push(jphi_c);
 
             let mut vol_e = 0.0;
@@ -1894,8 +2016,8 @@ impl AxiModel {
                     total_energy += dv * w_d;
                     total_coenergy += dv * wp_d;
                 }
-                if sigma > 0.0 && cf.is_some() {
-                    let e_phi = (-du_q + psi_r) / rq;
+                if sigma > 0.0 && (cf.is_some() || vel_z != 0.0) {
+                    let e_phi = (-du_q - vel_z * gqz + psi_r) / rq;
                     p_eddy += dv * sigma * e_phi * e_phi;
                 }
             }

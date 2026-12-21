@@ -10,7 +10,7 @@
 use super::{FeMotionMeta, MagRegionKind};
 use crate::fe::Mesh;
 use crate::scene::NodeSet;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const MIN_DET_RATIO: f64 = 0.05;
 const PCG_TOL: f64 = 1e-10;

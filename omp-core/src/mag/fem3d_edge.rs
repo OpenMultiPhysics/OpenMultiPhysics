@@ -183,7 +183,8 @@ struct EdgeElemCache {
     signs: [f64; 6],
     grad: [[f64; 3]; 4],
     vol: f64,
-    h_e: f64,
+    _h_e: f64,
+    k_curl_over_mass: f64,
     curls: [[f64; 3]; 6],
     mass: [[f64; 6]; 6],
     c_av: [[f64; 4]; 6],
@@ -194,6 +195,18 @@ struct EdgeElemCache {
     br_vec: [f64; 3],
     nu_rec: f64,
     centroid: [f64; 3],
+}
+
+/// Element mass-regularization coefficient `beta_e` for `Regularized` / `TreeCotreePlusReg`:
+/// uses the domain-scale gauge penalty `eps_reg * nu_rec / l_dom2` (preserving `< O(eps_reg)`
+/// gauge invariance) floored by `1e-9 * k_curl_over_mass` so `K_curl,e + beta_e * M_e` retains
+/// >= 6.5 decimal digits (22 bits) of SPD positivity in IEEE-754 `f64` even on cleaved sliver tetrahedra.
+#[inline]
+fn elem_reg_coef(ec: &EdgeElemCache, eps_reg: f64, l_dom2: f64) -> f64 {
+    if eps_reg <= 0.0 {
+        return 0.0;
+    }
+    (eps_reg * ec.nu_rec / l_dom2).max(1e-9 * ec.k_curl_over_mass)
 }
 
 fn build_elem_caches(
@@ -280,13 +293,22 @@ fn build_elem_caches(
             }
         }
 
+        let mut k_diag_max = 0.0_f64;
+        let mut m_diag_min = f64::INFINITY;
+        for m in 0..6 {
+            k_diag_max = k_diag_max.max(vol * dot3(curls[m], curls[m]));
+            m_diag_min = m_diag_min.min(mass[m][m]);
+        }
+        let k_curl_over_mass = if m_diag_min > 0.0 { nu_rec * k_diag_max / m_diag_min } else { 0.0 };
+
         caches.push(EdgeElemCache {
             nodes,
             edges,
             signs,
             grad,
             vol,
-            h_e,
+            _h_e: h_e,
+            k_curl_over_mass,
             curls,
             mass,
             c_av,
@@ -1062,7 +1084,7 @@ pub fn solve_edge_static_cached(
             let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
 
             let mut re = [0.0; 6];
-            let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+            let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
             let mut reg_quad = 0.0;
             for m in 0..6 {
                 let mut reg_m = 0.0;
@@ -1213,7 +1235,16 @@ pub fn solve_edge_static_cached(
             let _ = obj_cur;
             let neg_r: Vec<f64> = r_free.iter().map(|v| -v).collect();
             let ams = if use_ams {
-                Some(ams_solve(mesh, edge_mesh, free_map, n_free, &trips, &neg_r, res_target))
+                Some(ams_solve(
+                    mesh,
+                    edge_mesh,
+                    free_map,
+                    n_free,
+                    &trips,
+                    &neg_r,
+                    res_target,
+                    Some((caches, eps_reg, l_dom2, 0.0)),
+                ))
             } else {
                 None
             };
@@ -1391,7 +1422,7 @@ pub fn solve_edge_static_with_windings_cached(
             let mut rhs_pm = vec![0.0; n_free];
             for ec in caches {
                 let (nu_lin, _, _) = eval_mat_nu(&materials[ec.mat_idx], 0.0);
-                let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+                let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
                 let has_br = dot3(ec.br_vec, ec.br_vec) > 0.0;
                 for m in 0..6 {
                     let em = ec.edges[m];
@@ -1598,6 +1629,9 @@ pub fn edge_unit_load_dots(
 }
 
 /// One Newton / linear step `A x = rhs` over the free edges by CG + AMS, with optional warm-start `x_init`.
+/// When `grad_op_spec = Some((caches, eps_reg, l_dom2, inv_dt))`, assembles the exact cancellation-free
+/// $P_1$ scalar Laplacian $G^T M_\beta G$ directly from `ec.k_vv` instead of computing `G^T A G` numerically.
+#[allow(clippy::too_many_arguments)]
 fn ams_solve_with_init(
     mesh: &Mesh,
     edge_mesh: &EdgeMesh,
@@ -1607,6 +1641,7 @@ fn ams_solve_with_init(
     rhs: &[f64],
     x_init: Option<&[f64]>,
     res_target: f64,
+    grad_op_spec: Option<(&[EdgeElemCache], f64, f64, f64)>,
 ) -> Result<Vec<f64>, String> {
     let mut rows = vec![[0u32; 2]; n_free];
     let mut vertex_free = vec![true; edge_mesh.n_nodes];
@@ -1621,6 +1656,41 @@ fn ams_solve_with_init(
         }
     }
     let t: Vec<(usize, usize, f64)> = trips.iter().map(|t| (t.row, t.col, t.val)).collect();
+    let ag_csr = if let Some((caches, eps_reg, l_dom2, inv_dt)) = grad_op_spec {
+        let mut col_of = vec![usize::MAX; vertex_free.len()];
+        let mut n_vf = 0usize;
+        for (v, &f) in vertex_free.iter().enumerate() {
+            if f {
+                col_of[v] = n_vf;
+                n_vf += 1;
+            }
+        }
+        if n_vf > 0 {
+            let mut g_trips = Vec::with_capacity(caches.len() * 16);
+            for ec in caches {
+                let beta_reg = elem_reg_coef(ec, eps_reg, l_dom2);
+                let beta_sig = if inv_dt > 0.0 { ec.sigma * inv_dt } else { 0.0 };
+                let beta_e = (beta_reg + beta_sig).max(1e-9 * ec.k_curl_over_mass);
+                for li in 0..4 {
+                    let ci = col_of[ec.nodes[li]];
+                    if ci == usize::MAX {
+                        continue;
+                    }
+                    for lj in 0..4 {
+                        let cj = col_of[ec.nodes[lj]];
+                        if cj != usize::MAX {
+                            g_trips.push((ci, cj, beta_e * ec.k_vv[li][lj]));
+                        }
+                    }
+                }
+            }
+            Some(crate::pde::sparse::CsrMatrix::from_triplets(n_vf, n_vf, &g_trips)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut x = match x_init {
         Some(x0) if x0.len() == n_free => x0.to_vec(),
         _ => vec![0.0; n_free],
@@ -1629,12 +1699,13 @@ fn ams_solve_with_init(
     let atol = (0.1 * res_target).max(8.0 * f64::EPSILON * rhs_norm);
     let opts =
         crate::pde::krylov::SolverOptions { rtol: 0.0, atol, max_iter: 1000, history: false, ..Default::default() };
-    match crate::pde::ams::solve_edge_system_cg(
+    match crate::pde::ams::solve_edge_system_cg_with_grad_op(
         &rows,
         &vertex_free,
         &mesh.nodes,
         3,
         &t,
+        ag_csr.as_ref(),
         rhs,
         &mut x,
         &opts,
@@ -1654,6 +1725,7 @@ fn ams_solve_with_init(
 }
 
 /// One Newton step `A x = rhs` over the free edges by CG + AMS.
+#[allow(clippy::too_many_arguments)]
 fn ams_solve(
     mesh: &Mesh,
     edge_mesh: &EdgeMesh,
@@ -1662,8 +1734,9 @@ fn ams_solve(
     trips: &[Triplet<usize, usize, f64>],
     rhs: &[f64],
     res_target: f64,
+    grad_op_spec: Option<(&[EdgeElemCache], f64, f64, f64)>,
 ) -> Result<Vec<f64>, String> {
-    ams_solve_with_init(mesh, edge_mesh, free_map, n_free, trips, rhs, None, res_target)
+    ams_solve_with_init(mesh, edge_mesh, free_map, n_free, trips, rhs, None, res_target, grad_op_spec)
 }
 
 // ==============================================================================
@@ -1924,7 +1997,7 @@ impl EdgeHarmonicPrepared {
         for ec in &caches {
             let mat = &materials[ec.mat_idx];
             let (nu_lin, _, _) = eval_mat_nu(mat, 0.0);
-            let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+            let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
             let sig = ec.sigma;
             for m in 0..6 {
                 let em = ec.edges[m];
@@ -2870,7 +2943,7 @@ impl EdgeTransientSolver {
                         continue;
                     }
                     let nu = prep.elem_nu_lin[ei];
-                    let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+                    let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
                     let mut b_dir = [0.0; 3];
                     for m in 0..6 {
                         b_dir = add3(b_dir, scale3(ec.curls[m], ad[m]));
@@ -2946,7 +3019,7 @@ impl EdgeTransientSolver {
                 for (ei, ec) in caches.iter().enumerate() {
                     let nu = prep.elem_nu_lin[ei];
                     let sig = ec.sigma;
-                    let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+                    let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
                     let m_coef = reg_coef + sig * inv_dt;
                     for m in 0..6 {
                         let Some(am) = prep.a_free_map[ec.edges[m]] else {
@@ -3024,7 +3097,7 @@ impl EdgeTransientSolver {
                         let b2 = dot3(b, b);
                         let (nu, dnu, w_bh) = eval_mat_nu(mat, b2);
                         let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
-                        let reg_coef = if eps_reg > 0.0 { eps_reg * ec.nu_rec / l_dom2 } else { 0.0 };
+                        let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
 
                         obj += ec.vol * (w_bh - ec.nu_rec * dot3(ec.br_vec, b));
 
@@ -3162,6 +3235,7 @@ impl EdgeTransientSolver {
                         &neg_r,
                         None,
                         res_target,
+                        Some((caches, eps_reg, l_dom2, inv_dt)),
                     ) {
                         Ok(d) => d,
                         Err(_) => solve_real_spd_or_lu(n_tot, &trips, &neg_r, sparse_cache)?,

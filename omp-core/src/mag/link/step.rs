@@ -13,7 +13,7 @@ use crate::mag::fem3d_edge::{
     solve_edge_static_with_windings_cached,
 };
 use crate::mag::fem3d_scalar::{
-    ScalarSolveConfig, ScalarStaticCache, force_mst_scalar, force_virtual_work_scalar,
+    ScalarSolveConfig, force_mst_scalar, force_virtual_work_scalar,
     solve_scalar_3d_with_windings_cached,
 };
 use crate::mag::force::{
@@ -650,7 +650,19 @@ impl MagRuntime {
     }
 
     pub(super) fn solve_domain_static(dom: &mut FeDomain, w_cur: &[f64]) -> Result<(), String> {
+        Self::solve_domain_static_opt(dom, w_cur, true)
+    }
+
+    /// Static domain solve; computes the full winding inductance matrix lazily only when
+    /// `need_inductance` is set (static studies / metrics) or at least one winding is wired to an
+    /// external circuit port.
+    pub(super) fn solve_domain_static_opt(
+        dom: &mut FeDomain,
+        w_cur: &[f64],
+        need_inductance: bool,
+    ) -> Result<(), String> {
         Self::sync_domain_temps(dom);
+        let want_l = need_inductance || dom.windings.iter().any(|w| w.elec_wired);
 
         match &mut dom.solver {
             DomainSolver::Planar { model, last_sol, .. } => {
@@ -659,7 +671,10 @@ impl MagRuntime {
                     currents[w.winding_idx] = w_cur.get(wi).copied().unwrap_or(0.0);
                 }
                 let sol = model.solve_static(&currents)?;
-                if let Ok(lmat) = inductance_matrix_2d(model, &sol, true) {
+                if want_l
+                    && !model.windings.is_empty()
+                    && let Ok(lmat) = inductance_matrix_2d(model, &sol, true)
+                {
                     dom.last_inductance = lmat;
                 }
                 *last_sol = sol;
@@ -676,7 +691,8 @@ impl MagRuntime {
                     }
                 }
                 let sol = model.solve_static(*shift, &sc, &rc)?;
-                if !model.stator.windings.is_empty()
+                if want_l
+                    && !model.stator.windings.is_empty()
                     && let Ok(lmat) = inductance_matrix_2d(&mut model.stator, &sol.stator, true)
                 {
                     dom.last_inductance = lmat;
@@ -705,7 +721,8 @@ impl MagRuntime {
                     }
                 }
                 let sol = model.solve_static(shifts, &sc, &mc)?;
-                if !model.stator.windings.is_empty()
+                if want_l
+                    && !model.stator.windings.is_empty()
                     && let Ok(lmat) = inductance_matrix_2d(&mut model.stator, &sol.stator, true)
                 {
                     dom.last_inductance = lmat;
@@ -719,7 +736,10 @@ impl MagRuntime {
                     currents[w.winding_idx] = w_cur.get(wi).copied().unwrap_or(0.0);
                 }
                 let sol = model.solve_static(&currents)?;
-                if let Ok(lmat) = inductance_matrix_axi(model, &sol, true) {
+                if want_l
+                    && !model.windings.is_empty()
+                    && let Ok(lmat) = inductance_matrix_axi(model, &sol, true)
+                {
                     dom.last_inductance = lmat;
                 }
                 *last_sol = sol;
@@ -1172,7 +1192,8 @@ impl MagRuntime {
 
                 Self::sync_domain_temps(dom);
                 if is_stat {
-                    Self::solve_domain_static(dom, &w_cur)?;
+                    let need_l = dom.last_inductance.is_empty();
+                    Self::solve_domain_static_opt(dom, &w_cur, need_l)?;
                 } else {
                     match &mut dom.solver {
                         DomainSolver::Planar { model, last_sol, .. } => {
@@ -1826,7 +1847,7 @@ impl MagRuntime {
                     let is_3d_dom = matches!(dom.solver, DomainSolver::Scalar3D { .. } | DomainSolver::Edge3D { .. });
                     let last_w_cur: Vec<f64> =
                         dom.windings.iter().map(|w| if is_3d_dom { w.solve_i } else { w.last_i }).collect();
-                    let _ = Self::solve_domain_static(dom, &last_w_cur);
+                    let _ = Self::solve_domain_static_opt(dom, &last_w_cur, false);
                 } else if w_changed {
                     // Refresh stranded winding copper loss P(T) = R(T) I^2 immediately without re-solving FE
                     for w in &dom.windings {

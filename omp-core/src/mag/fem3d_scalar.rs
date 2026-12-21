@@ -670,11 +670,10 @@ struct ScalarWindingCache {
     unit_sources: Vec<Option<BiotSavartField>>,
     /// Per-winding `H_s` at each element's Gauss points for unit current (`I_w = 1 A`).
     hs_unit: Vec<Vec<Vec<[f64; 3]>>>,
-    /// Per-winding two-potential interface jump maps and element tables (when `TwoPotential` is
+    /// Per-winding two-potential interface jump maps (when `TwoPotential` is
     /// active and every individual unit winding satisfies loop-closure).
     psi_valid: bool,
     psi_unit_map: Vec<HashMap<usize, f64>>,
-    psi_unit_elem: Vec<Vec<Vec<f64>>>,
     loop_res_unit: Vec<f64>,
     /// Pre-solved linear unit-current superposition potentials (`phi_pm` + one `phi_unit[w]` per
     /// winding) for $O(N)$ evaluation on subsequent steps when all materials are linear.
@@ -1191,7 +1190,6 @@ fn solve_scalar_3d_core(
         (r_free, pi_val, trips)
     };
 
-    let mut r0_norm = 0.0;
     let mut final_res_norm = 0.0;
     let mut iters_done = 0usize;
 
@@ -1200,7 +1198,7 @@ fn solve_scalar_3d_core(
         if all_linear && n_free < AMG_MIN_FREE {
             let (r_free, _, _) = assemble(&phi, false);
             let r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
-            r0_norm = r_norm.max(1e-30);
+            let r0_norm = r_norm.max(1e-30);
             if r_norm <= cfg.rel_tol * r0_norm + cfg.abs_tol {
                 final_res_norm = r_norm;
                 return Ok((phi, 0, final_res_norm));
@@ -1227,7 +1225,7 @@ fn solve_scalar_3d_core(
         // residual reuse, and chord-Newton factor reuse when contraction stays rapid (< 0.3).
         let (mut r_free, mut pi_cur, _) = assemble(&phi, false);
         let mut r_norm = r_free.iter().map(|v| v * v).sum::<f64>().sqrt();
-        r0_norm = r_norm.max(1e-30);
+        let r0_norm = r_norm.max(1e-30);
         final_res_norm = r_norm;
         let mut chord_ok = warm_started;
         let mut chord_streak = 0usize;
@@ -1592,7 +1590,6 @@ pub fn solve_scalar_3d_with_windings_cached(
             hs_unit,
             psi_valid,
             psi_unit_map,
-            psi_unit_elem,
             loop_res_unit,
             linear_basis,
         });

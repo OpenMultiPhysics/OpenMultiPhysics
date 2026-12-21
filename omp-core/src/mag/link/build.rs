@@ -1716,6 +1716,7 @@ pub fn build(
                     temp_c: project.study.circuit.t_amb,
                     pm_dir: inline_regs.get(i).and_then(|ir| ir.pm_dir).map(|d| [d[0], d[1]]),
                     j_src: inline_regs.get(i).and_then(|ir| ir.j_src).unwrap_or(0.0),
+                    vel_z: 0.0,
                 };
                 for m in &magnets {
                     if m.region_ids.contains(&(i as u32)) {

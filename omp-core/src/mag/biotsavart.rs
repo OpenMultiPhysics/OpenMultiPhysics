@@ -246,6 +246,99 @@ impl CircularLoop {
         add3(scale3(n, hz), scale3(rho_hat, hrho))
     }
 
+    /// Evaluate $\mathbf{H}_s(\mathbf{x})$ [A/m] for a circular filament loop or arc using
+    /// adaptive 8-point Gauss–Legendre Biot–Savart quadrature over $\theta \in [0, 2\pi]$.
+    ///
+    /// Serves as an independent high-order check against the closed-form AGM elliptic-integral
+    /// implementation [`CircularLoop::eval`]. Subdivides intervals whose 2-panel refinement exceeds
+    /// relative tolerance `tol` (clamped to `[1e-13, 1e-3]`), capped at recursion depth 8.
+    pub fn eval_arc_quadrature(&self, x: [f64; 3], tol: f64) -> [f64; 3] {
+        if self.current == 0.0 {
+            return [0.0; 3];
+        }
+        let Ok((u, v, _)) = orthonormal_basis(self.axis) else {
+            return [0.0; 3];
+        };
+        let eps2 = self.core_radius.max(1e-12 * self.radius).powi(2);
+        let tol_c = tol.clamp(1e-13, 1e-3);
+        let pref = self.current / (4.0 * PI);
+        let a = self.radius;
+
+        // 8-point Gauss-Legendre nodes and weights on [-1, 1].
+        const GL8_X: [f64; 8] = [
+            -0.960_289_856_497_536_3,
+            -0.796_666_477_413_626_7,
+            -0.525_532_409_916_329_0,
+            -0.183_434_642_495_649_8,
+            0.183_434_642_495_649_8,
+            0.525_532_409_916_329_0,
+            0.796_666_477_413_626_7,
+            0.960_289_856_497_536_3,
+        ];
+        const GL8_W: [f64; 8] = [
+            0.101_228_536_290_376_3,
+            0.222_381_034_453_374_5,
+            0.313_706_645_877_887_3,
+            0.362_683_783_378_362_0,
+            0.362_683_783_378_362_0,
+            0.313_706_645_877_887_3,
+            0.222_381_034_453_374_5,
+            0.101_228_536_290_376_3,
+        ];
+
+        let panel = |t0: f64, t1: f64| -> [f64; 3] {
+            let mid = 0.5 * (t0 + t1);
+            let half = 0.5 * (t1 - t0);
+            let mut acc = [0.0; 3];
+            for (&gx, &gw) in GL8_X.iter().zip(GL8_W.iter()) {
+                let th = mid + half * gx;
+                let (s, c) = th.sin_cos();
+                let pt = add3(self.center, add3(scale3(u, a * c), scale3(v, a * s)));
+                let dl = add3(scale3(u, -a * s), scale3(v, a * c));
+                let r = sub3(x, pt);
+                let r2 = dot3(r, r) + eps2;
+                let inv_r3 = 1.0 / (r2 * r2.sqrt());
+                let cr = cross3(dl, r);
+                acc = add3(acc, scale3(cr, gw * half * inv_r3));
+            }
+            scale3(acc, pref)
+        };
+
+        fn recurse(
+            panel: &impl Fn(f64, f64) -> [f64; 3],
+            t0: f64,
+            t1: f64,
+            whole: [f64; 3],
+            tol: f64,
+            depth: u32,
+        ) -> [f64; 3] {
+            let tm = 0.5 * (t0 + t1);
+            let left = panel(t0, tm);
+            let right = panel(tm, t1);
+            let refined = add3(left, right);
+            let err = norm3(sub3(refined, whole));
+            let scale = norm3(refined).max(1e-18);
+            if depth >= 8 || err <= tol * scale {
+                refined
+            } else {
+                add3(
+                    recurse(panel, t0, tm, left, 0.5 * tol, depth + 1),
+                    recurse(panel, tm, t1, right, 0.5 * tol, depth + 1),
+                )
+            }
+        }
+
+        // Start from 4 quadrants over [0, 2*pi] for rotational symmetry.
+        let mut total = [0.0; 3];
+        for q in 0..4 {
+            let t0 = (q as f64) * FRAC_PI_2;
+            let t1 = ((q + 1) as f64) * FRAC_PI_2;
+            let whole = panel(t0, t1);
+            total = add3(total, recurse(&panel, t0, t1, whole, 0.25 * tol_c, 0));
+        }
+        total
+    }
+
     /// Fine polygonal segment fallback for `CircularLoop` (discretized into `n_segments` chords).
     pub fn eval_segments(&self, x: [f64; 3], n_segments: usize) -> [f64; 3] {
         let n_seg = n_segments.max(8);

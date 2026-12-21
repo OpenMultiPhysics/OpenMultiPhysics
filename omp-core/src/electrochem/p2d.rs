@@ -20,6 +20,30 @@ pub enum LiIonChemistry {
     GraphiteLfp,
 }
 
+/// Concentration- and temperature-dependent liquid electrolyte transport law
+/// for salt diffusivity $D_e(c_e, T)$ [m²/s] and ionic conductivity $\kappa_e(c_e, T)$ [S/m].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ElectrolyteTransportLaw {
+    /// Constant reference `d_e0` and `kappa_e0` (scaled by `arrhenius_elec(T)` when `thermal_arrhenius` is true).
+    #[default]
+    Constant,
+    /// Capiglia et al. (1999), *J. Power Sources* 81–82:859–863 (Marquis et al. 2019,
+    /// *J. Electrochem. Soc.* 166(15):A3693–A3706, Dualfoil 1998 parameter set).
+    ///
+    /// With $c_m = \max(c_e / 1000,\, 0.01)$ [mol/L]:
+    /// - $D_e(c_e) = 5.34 \times 10^{-10} \exp(-0.65\,c_m)$ [m²/s]
+    /// - $\kappa_e(c_e) = \max(0.0911 + 1.9101\,c_m - 1.052\,c_m^2 + 0.1554\,c_m^3,\, 10^{-4})$ [S/m]
+    /// Scaled by `arrhenius_elec(T)` when `thermal_arrhenius` is true.
+    Capiglia1999,
+    /// Valøen & Reimers (2005), *J. Electrochem. Soc.* 152(5):A882–A891.
+    ///
+    /// With $c_m = \max(c_e / 1000,\, 0.01)$ [mol/L] and temperature $T$ [K]:
+    /// - $\kappa_e(c_e, T) = 0.1\,c_m \left[-10.5 + 0.0740\,T - 6.96\times 10^{-5}\,T^2 + c_m(0.668 - 0.0178\,T + 2.8\times 10^{-5}\,T^2) + c_m^2(0.494 - 8.86\times 10^{-4}\,T)\right]^2$ [S/m]
+    /// - $D_e(c_e, T) = 10^{-4} \cdot 10^{-4.43 - 54 / (T - 229 - 5 c_m) - 0.22 c_m}$ [m²/s]
+    /// Temperature dependence is intrinsic to the correlation (no extra Arrhenius multiplier).
+    ValoenReimers2005,
+}
+
 /// Complete physical parameters of a P2D / SPMe lithium-ion cell.
 #[derive(Clone, Debug)]
 pub struct LiIonCellParams {
@@ -80,6 +104,8 @@ pub struct LiIonCellParams {
     /// When `true`, cell temperature is driven by an external thermal network node rather than the
     /// internal lumped $C''_{\text{th}} dT/dt$ integrator.
     pub external_thermal: bool,
+    /// Concentration/temperature-dependent electrolyte transport correlation (defaults to `Constant`).
+    pub electrolyte_law: ElectrolyteTransportLaw,
 }
 
 impl Default for LiIonCellParams {
@@ -129,6 +155,7 @@ impl LiIonCellParams {
             t_ambient_k: 298.15,
             thermal_arrhenius: false,
             external_thermal: false,
+            electrolyte_law: ElectrolyteTransportLaw::Constant,
         }
     }
 
@@ -159,6 +186,47 @@ impl LiIonCellParams {
     #[inline]
     pub fn arrhenius_elec(&self, temp_k: f64) -> f64 {
         self.arrhenius_scale(17_100.0, temp_k)
+    }
+
+    /// Liquid electrolyte salt diffusivity $D_e(c_e, T)$ [m²/s] before Bruggeman scaling.
+    #[inline]
+    pub fn electrolyte_diffusivity(&self, ce_mol_m3: f64, temp_k: f64) -> f64 {
+        match self.electrolyte_law {
+            ElectrolyteTransportLaw::Constant => self.d_e0 * self.arrhenius_elec(temp_k),
+            ElectrolyteTransportLaw::Capiglia1999 => {
+                let c_m = (ce_mol_m3 / 1000.0).max(0.01);
+                5.34e-10 * (-0.65 * c_m).exp() * self.arrhenius_elec(temp_k)
+            }
+            ElectrolyteTransportLaw::ValoenReimers2005 => {
+                let c_m = (ce_mol_m3 / 1000.0).max(0.01);
+                let t = temp_k.clamp(220.0, 500.0);
+                let denom = (t - 229.0 - 5.0 * c_m).max(15.0);
+                let exp_10 = -4.43 - 54.0 / denom - 0.22 * c_m;
+                (1.0e-4 * 10.0_f64.powf(exp_10)).max(1.0e-13)
+            }
+        }
+    }
+
+    /// Liquid electrolyte ionic conductivity $\kappa_e(c_e, T)$ [S/m] before Bruggeman scaling.
+    #[inline]
+    pub fn electrolyte_conductivity(&self, ce_mol_m3: f64, temp_k: f64) -> f64 {
+        match self.electrolyte_law {
+            ElectrolyteTransportLaw::Constant => self.kappa_e0 * self.arrhenius_elec(temp_k),
+            ElectrolyteTransportLaw::Capiglia1999 => {
+                let c_m = (ce_mol_m3 / 1000.0).max(0.01);
+                let k = 0.0911 + 1.9101 * c_m - 1.052 * c_m * c_m + 0.1554 * c_m * c_m * c_m;
+                k.max(1.0e-4) * self.arrhenius_elec(temp_k)
+            }
+            ElectrolyteTransportLaw::ValoenReimers2005 => {
+                let c_m = (ce_mol_m3 / 1000.0).max(0.01);
+                let t = temp_k.clamp(220.0, 500.0);
+                let t2 = t * t;
+                let s = -10.5 + 0.0740 * t - 6.96e-5 * t2
+                    + c_m * (0.668 - 0.0178 * t + 2.8e-5 * t2)
+                    + c_m * c_m * (0.494 - 8.86e-4 * t);
+                (0.1 * c_m * s * s).max(1.0e-4)
+            }
+        }
     }
 
     /// Solid-phase Li diffusivity Arrhenius scale ($E_{a,s} = 30.0\,\text{kJ/mol}$).
@@ -463,11 +531,13 @@ struct P2dStepCoeffs {
     eps_e: Vec<f64>,
     eps_s: Vec<f64>,
     a_s: Vec<f64>,
+    brugg_e: Vec<f64>,
     de_eff: Vec<f64>,
     ke_eff: Vec<f64>,
     sig_n_eff: f64,
     sig_p_eff: f64,
     kd_coeff: f64,
+    temp_k: f64,
 }
 
 /// Full 1D Newman Pseudo-2D (P2D) Li-ion battery electrochemical-thermal solver.
@@ -504,12 +574,13 @@ impl P2dBatterySolver {
         let (dx, eps_e, eps_s, a_s) = self.grid();
         let (nn, ns) = (self.p.n_n, self.p.n_s);
         let f_e = self.p.arrhenius_elec(temp_k);
-        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * f_e * e.powf(self.p.bruggeman)).collect();
-        let ke_eff: Vec<f64> = eps_e.iter().map(|e| self.p.kappa_e0 * f_e * e.powf(self.p.bruggeman)).collect();
+        let brugg_e: Vec<f64> = eps_e.iter().map(|e| e.powf(self.p.bruggeman)).collect();
+        let de_eff: Vec<f64> = brugg_e.iter().map(|&b| self.p.d_e0 * f_e * b).collect();
+        let ke_eff: Vec<f64> = brugg_e.iter().map(|&b| self.p.kappa_e0 * f_e * b).collect();
         let sig_n_eff = self.p.sigma_s_n * eps_s[0].powf(self.p.bruggeman);
         let sig_p_eff = self.p.sigma_s_p * eps_s[nn + ns].powf(self.p.bruggeman);
         let kd_coeff = 2.0 * R_GAS * temp_k / FARADAY * (1.0 - self.p.t_plus);
-        P2dStepCoeffs { dx, eps_e, eps_s, a_s, de_eff, ke_eff, sig_n_eff, sig_p_eff, kd_coeff }
+        P2dStepCoeffs { dx, eps_e, eps_s, a_s, brugg_e, de_eff, ke_eff, sig_n_eff, sig_p_eff, kd_coeff, temp_k }
     }
 
     fn grid(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -671,8 +742,20 @@ impl P2dBatterySolver {
         let dx = &coeffs.dx;
         let eps_e = &coeffs.eps_e;
         let a_s = &coeffs.a_s;
-        let de_eff = &coeffs.de_eff;
-        let ke_eff = &coeffs.ke_eff;
+        let dynamic_elec = self.p.electrolyte_law != ElectrolyteTransportLaw::Constant;
+        let de_eff_dyn: Vec<f64>;
+        let ke_eff_dyn: Vec<f64>;
+        let (de_eff, ke_eff): (&[f64], &[f64]) = if dynamic_elec {
+            de_eff_dyn = (0..nx)
+                .map(|i| self.p.electrolyte_diffusivity(ce[i], coeffs.temp_k) * coeffs.brugg_e[i])
+                .collect();
+            ke_eff_dyn = (0..nx)
+                .map(|i| self.p.electrolyte_conductivity(ce[i], coeffs.temp_k) * coeffs.brugg_e[i])
+                .collect();
+            (&de_eff_dyn, &ke_eff_dyn)
+        } else {
+            (&coeffs.de_eff, &coeffs.ke_eff)
+        };
         let kd_coeff = coeffs.kd_coeff;
 
         for i in 0..nx {
@@ -1214,7 +1297,15 @@ impl P2dBatterySolver {
             q_rev += a_s[i] * FARADAY * jn[i] * self.temp_k * dudt[i] * dx[i];
         }
         let mut q_ohm = 0.0;
-        let ke_eff = &coeffs.ke_eff;
+        let ke_eff_dyn: Vec<f64>;
+        let ke_eff: &[f64] = if self.p.electrolyte_law != ElectrolyteTransportLaw::Constant {
+            ke_eff_dyn = (0..nx)
+                .map(|i| self.p.electrolyte_conductivity(self.ce[i], self.temp_k) * coeffs.brugg_e[i])
+                .collect();
+            &ke_eff_dyn
+        } else {
+            &coeffs.ke_eff
+        };
         let kd_coeff = coeffs.kd_coeff;
         for i in 0..(nx - 1) {
             let dcx = 0.5 * (dx[i] + dx[i + 1]);
@@ -1324,7 +1415,6 @@ impl SpmeBatterySolver {
     /// Advances SPMe by `dt` seconds at applied current density `i_app_a_m2` (discharge positive).
     pub fn step(&mut self, i_app_a_m2: f64, dt: f64) -> P2dStepOutput {
         let f_s = self.p.arrhenius_solid(self.temp_k);
-        let f_e = self.p.arrhenius_elec(self.temp_k);
         let f_k = self.p.arrhenius_rxn(self.temp_k);
         let rad_n = RadialOperator::new(self.p.r_s_n, self.p.d_s_n * f_s, self.p.n_r, dt);
         let rad_p = RadialOperator::new(self.p.r_s_p, self.p.d_s_p * f_s, self.p.n_r, dt);
@@ -1357,7 +1447,9 @@ impl SpmeBatterySolver {
             eps_e.push(self.p.eps_e_p);
             src.push(a_p * (1.0 - self.p.t_plus) * j_p);
         }
-        let de_eff: Vec<f64> = eps_e.iter().map(|e| self.p.d_e0 * f_e * e.powf(self.p.bruggeman)).collect();
+        let de_eff: Vec<f64> = (0..nx)
+            .map(|i| self.p.electrolyte_diffusivity(self.ce[i], self.temp_k) * eps_e[i].powf(self.p.bruggeman))
+            .collect();
         let mut trips = Vec::new();
         let mut rhs = vec![0.0; nx];
         for i in 0..nx {
@@ -1387,6 +1479,7 @@ impl SpmeBatterySolver {
         let (u_p, dudt_p) = self.p.ocp_cathode_at(cs_s_p / self.p.cs_max_p, self.temp_k);
 
         let ce_n_mean = self.ce[0..nn].iter().sum::<f64>() / nn as f64;
+        let ce_s_mean = self.ce[nn..nn + ns].iter().sum::<f64>() / ns.max(1) as f64;
         let ce_p_mean = self.ce[nn + ns..].iter().sum::<f64>() / np as f64;
         let i0_n = FARADAY * self.p.k_n * f_k * (ce_n_mean * cs_s_n * (self.p.cs_max_n - cs_s_n)).max(1.0).sqrt();
         let i0_p = FARADAY * self.p.k_p * f_k * (ce_p_mean * cs_s_p * (self.p.cs_max_p - cs_s_p)).max(1.0).sqrt();
@@ -1395,9 +1488,9 @@ impl SpmeBatterySolver {
         let eta_n = 2.0 * rt_f * ((FARADAY * j_n) / (2.0 * i0_n)).asinh();
         let eta_p = 2.0 * rt_f * ((FARADAY * j_p) / (2.0 * i0_p)).asinh();
 
-        let ke_n = self.p.kappa_e0 * f_e * self.p.eps_e_n.powf(self.p.bruggeman);
-        let ke_s = self.p.kappa_e0 * f_e * self.p.eps_e_s.powf(self.p.bruggeman);
-        let ke_p = self.p.kappa_e0 * f_e * self.p.eps_e_p.powf(self.p.bruggeman);
+        let ke_n = self.p.electrolyte_conductivity(ce_n_mean, self.temp_k) * self.p.eps_e_n.powf(self.p.bruggeman);
+        let ke_s = self.p.electrolyte_conductivity(ce_s_mean, self.temp_k) * self.p.eps_e_s.powf(self.p.bruggeman);
+        let ke_p = self.p.electrolyte_conductivity(ce_p_mean, self.temp_k) * self.p.eps_e_p.powf(self.p.bruggeman);
         let r_e_ohm = self.p.l_n / (3.0 * ke_n) + self.p.l_s / ke_s + self.p.l_p / (3.0 * ke_p);
         let dphi_e_conc = 2.0 * rt_f * (1.0 - self.p.t_plus) * (ce_p_mean / ce_n_mean.max(1.0)).ln();
         let dphi_e = -i_app_a_m2 * r_e_ohm + dphi_e_conc;
@@ -1559,11 +1652,11 @@ impl P2dCore {
         let cs_s_n = (th_n * p.cs_max_n).clamp(1e-3, p.cs_max_n - 1e-3);
         let cs_s_p = (th_p * p.cs_max_p).clamp(1e-3, p.cs_max_p - 1e-3);
 
-        let f_e = p.arrhenius_elec(t);
         let f_k = p.arrhenius_rxn(t);
-        let ke_n = p.kappa_e0 * f_e * p.eps_e_n.powf(p.bruggeman);
-        let ke_s = p.kappa_e0 * f_e * p.eps_e_s.powf(p.bruggeman);
-        let ke_p = p.kappa_e0 * f_e * p.eps_e_p.powf(p.bruggeman);
+        let ce_s = 0.5 * (ce_n + ce_p);
+        let ke_n = p.electrolyte_conductivity(ce_n, t) * p.eps_e_n.powf(p.bruggeman);
+        let ke_s = p.electrolyte_conductivity(ce_s, t) * p.eps_e_s.powf(p.bruggeman);
+        let ke_p = p.electrolyte_conductivity(ce_p, t) * p.eps_e_p.powf(p.bruggeman);
         let r_e_ohm = p.l_n / (3.0 * ke_n) + p.l_s / ke_s + p.l_p / (3.0 * ke_p);
 
         let a_n = 3.0 * p.eps_s_n / p.r_s_n;
@@ -1596,7 +1689,6 @@ impl P2dCore {
         let (u_n, _) = p.ocp_anode_at(cs_s_n / p.cs_max_n, t);
         let (u_p, _) = p.ocp_cathode_at(cs_s_p / p.cs_max_p, t);
 
-        let f_e = p.arrhenius_elec(t);
         let f_k = p.arrhenius_rxn(t);
         let a_n = 3.0 * p.eps_s_n / p.r_s_n;
         let a_p = 3.0 * p.eps_s_p / p.r_s_p;
@@ -1608,9 +1700,10 @@ impl P2dCore {
         let eta_n = 2.0 * rt_f * ((FARADAY * j_n) / (2.0 * i0_n)).asinh();
         let eta_p = 2.0 * rt_f * ((FARADAY * j_p) / (2.0 * i0_p)).asinh();
 
-        let ke_n = p.kappa_e0 * f_e * p.eps_e_n.powf(p.bruggeman);
-        let ke_s = p.kappa_e0 * f_e * p.eps_e_s.powf(p.bruggeman);
-        let ke_p = p.kappa_e0 * f_e * p.eps_e_p.powf(p.bruggeman);
+        let ce_s = 0.5 * (ce_n + ce_p);
+        let ke_n = p.electrolyte_conductivity(ce_n, t) * p.eps_e_n.powf(p.bruggeman);
+        let ke_s = p.electrolyte_conductivity(ce_s, t) * p.eps_e_s.powf(p.bruggeman);
+        let ke_p = p.electrolyte_conductivity(ce_p, t) * p.eps_e_p.powf(p.bruggeman);
         let r_e_ohm = p.l_n / (3.0 * ke_n) + p.l_s / ke_s + p.l_p / (3.0 * ke_p);
         let dphi_e_conc = 2.0 * rt_f * (1.0 - p.t_plus) * (ce_p.max(1.0) / ce_n.max(1.0)).ln();
         let r_film_eff = match self {
@@ -1744,5 +1837,11 @@ mod tests {
     fn colored_cached_jacobian_matches_dense_fd() {
         verify_colored_matches_dense_fd(P2dBatterySolver::new(LiIonCellParams::nmc_graphite()), 30.0, 5.0);
         verify_colored_matches_dense_fd(P2dBatterySolver::new(LiIonCellParams::lfp_graphite()), 25.0, 5.0);
+        let mut p_cap = LiIonCellParams::nmc_graphite();
+        p_cap.electrolyte_law = ElectrolyteTransportLaw::Capiglia1999;
+        verify_colored_matches_dense_fd(P2dBatterySolver::new(p_cap), 30.0, 5.0);
+        let mut p_vr = LiIonCellParams::nmc_graphite();
+        p_vr.electrolyte_law = ElectrolyteTransportLaw::ValoenReimers2005;
+        verify_colored_matches_dense_fd(P2dBatterySolver::new(p_vr), 30.0, 5.0);
     }
 }

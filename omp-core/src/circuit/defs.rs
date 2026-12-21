@@ -308,8 +308,31 @@ fn leg_params() -> Vec<ParamDef> {
         num("dead", "Dead time", "Converter", "s", 0.0).when("model", &["Switching (PWM, power devices)"]).help("Both transistors of a leg stay off for this time at every commutation; the solver step is reduced to resolve it (the effective dead time is a whole number of steps)."),
     ];
     // device data of the legs (MOSFET / IGBT data sets of the semiconductor components)
-    v.push(choice("mosfet", "MOSFET data", "Device data", MOSFET_PRESETS, "Generic 650 V / 30 A Si MOSFET").when("model", &["Switching (PWM, power devices)"]).when("device", &["MOSFET"]).help("Built-in generic MOSFET conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge."));
-    v.push(choice("igbt", "IGBT data", "Device data", IGBT_PRESETS, "Generic 600 V / 50 A IGBT").when("model", &["Switching (PWM, power devices)"]).when("device", &["IGBT"]).help("Built-in generic IGBT + free-wheeling diode conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge."));
+    const SW: &[&str] = &["Switching (PWM, power devices)"];
+    v.push(choice("mosfet", "MOSFET data", "Device data", MOSFET_PRESETS, "Generic 650 V / 30 A Si MOSFET").when("model", SW).when("device", &["MOSFET"]).help("Built-in generic MOSFET conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge, or Custom to enter datasheet parameters."));
+    v.push(choice("igbt", "IGBT data", "Device data", IGBT_PRESETS, "Generic 600 V / 50 A IGBT").when("model", SW).when("device", &["IGBT"]).help("Built-in generic IGBT + free-wheeling diode conduction, switching-loss, and thermal impedance preset applied to every switch in the bridge, or Custom to enter datasheet parameters."));
+    // Custom MOSFET / IGBT datasheet parameters (visible in GUI when mosfet == "Custom" or igbt == "Custom")
+    v.push(num("vth", "Gate threshold", "Device data", "V", 4.5).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Gate threshold voltage V_th [V]."));
+    v.push(num("rds_on", "R_ds,on at 25 °C", "Device data", "Ω", 0.05).when("model", SW).when("device", &["MOSFET"]).when("mosfet", &["Custom"]).help("On-state drain-source channel resistance R_ds,on [Ω] at 25 °C."));
+    v.push(num("tc_r", "R_ds,on temperature coefficient", "Device data", "1/K", 0.006).when("model", SW).when("device", &["MOSFET"]).when("mosfet", &["Custom"]).help("Relative temperature coefficient of R_ds,on [1/K]."));
+    v.push(num("vce0", "V_ce0 (saturation threshold)", "Device data", "V", 0.9).when("model", SW).when("device", &["IGBT"]).when("igbt", &["Custom"]).help("Zero-current collector-emitter saturation voltage V_ce0 [V] at 25 °C."));
+    v.push(num("rce", "r_ce (slope resistance)", "Device data", "Ω", 0.02).when("model", SW).when("device", &["IGBT"]).when("igbt", &["Custom"]).help("Differential on-state slope resistance r_ce [Ω] of the IGBT."));
+    v.push(num("tc_vce", "V_ce0 temperature coefficient", "Device data", "V/K", 1e-3).when("model", SW).when("device", &["IGBT"]).when("igbt", &["Custom"]).help("Linear temperature drift of V_ce0 [V/K]."));
+    v.push(num("vf", "Body / free-wheeling diode V_f", "Device data", "V", 1.0).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Forward threshold voltage V_f [V] of the anti-parallel diode."));
+    v.push(num("rd", "Body diode slope resistance", "Device data", "Ω", 0.015).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Differential on-state resistance r_d [Ω] of the anti-parallel diode."));
+    v.push(boolean("use_curve", "Conduction curve (table)", "Device data", false).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Fit v = V_0 + r·i to a tabulated forward conduction curve."));
+    v.push(func("curve", "Conduction curve", "Device data", "i [A]", "v [V]", FnSpec::Table { pts: vec![[1.0, 0.1], [10.0, 0.6], [30.0, 1.6], [60.0, 3.2]] }).when("model", SW).when("device", &["MOSFET", "IGBT"]).when("use_curve", &["true"]).help("Tabulated forward conduction characteristic (i [A] → v [V])."));
+    v.push(num("eon", "Turn-on energy E_on", "Switching losses", "mJ", 1.2).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Reference turn-on switching energy E_on [mJ] at i_ref, v_ref, 25 °C."));
+    v.push(num("eoff", "Turn-off energy E_off", "Switching losses", "mJ", 1.5).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Reference turn-off switching energy E_off [mJ] at i_ref, v_ref, 25 °C."));
+    v.push(num("err", "Reverse recovery energy E_rr", "Switching losses", "mJ", 0.6).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Reference diode reverse-recovery energy E_rr [mJ] at i_ref, v_ref, 25 °C."));
+    v.push(num("i_ref", "Reference current", "Switching losses", "A", 50.0).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Test current i_ref [A] for switching-loss scaling."));
+    v.push(num("v_ref", "Reference voltage", "Switching losses", "V", 600.0).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Test voltage v_ref [V] for switching-loss scaling."));
+    v.push(num("ke", "Current exponent", "Switching losses", "-", 1.0).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Current scaling exponent k_e."));
+    v.push(num("kv", "Voltage exponent", "Switching losses", "-", 1.2).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Voltage scaling exponent k_v."));
+    v.push(num("tc_e", "Energy temperature coefficient", "Switching losses", "1/K", 0.003).when("model", SW).when("device", &["MOSFET", "IGBT"]).help("Relative temperature coefficient tc_e [1/K] of switching energy."));
+    v.push(num("rth_jc", "R_th junction → case", "Thermal", "K/W", 0.6).when("model", SW).when("device", &["MOSFET", "IGBT"]).when("thermal", &["true"]).help("Junction-to-case thermal resistance R_th,jc [K/W] per switch."));
+    v.push(num("tau1", "Time constant 1", "Thermal", "s", 5e-3).when("model", SW).when("device", &["MOSFET", "IGBT"]).when("thermal", &["true"]).help("Fast die-level Foster thermal time constant τ_1 [s]."));
+    v.push(num("tau2", "Time constant 2", "Thermal", "s", 0.1).when("model", SW).when("device", &["MOSFET", "IGBT"]).when("thermal", &["true"]).help("Slower package Foster thermal time constant τ_2 [s]."));
     v.push(
         num("r_on", "Ideal switch R_on", "Device data", "Ω", 1e-3)
             .when("device", &["Ideal switch"])

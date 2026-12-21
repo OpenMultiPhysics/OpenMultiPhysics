@@ -1193,30 +1193,45 @@ impl SlidingModel2D {
         segs1_sorted.sort_by(|a, b| a.s0.total_cmp(&b.s0));
         self.gap_stator_dofs.clear();
         self.gap_stator_pos.clear();
+        let mut stator_dof_params: Vec<(f64, usize)> = Vec::new();
         for s in &segs1_sorted {
             for &n in &s.nodes {
                 if let Some(d) = self.stator.dof_map.dof[n]
-                    && !self.gap_stator_pos.contains_key(&d)
+                    && self.gap_stator_pos.insert(d, 0).is_none()
                 {
-                    let pos = self.gap_stator_dofs.len();
-                    self.gap_stator_dofs.push(d);
-                    self.gap_stator_pos.insert(d, pos);
+                    let param = self.interface.geom.param_of(self.stator.nodes[n]);
+                    stator_dof_params.push((param, d));
                 }
             }
+        }
+        // Sort strictly by circumferential angle / linear coordinate so tri6 mid-edge nodes and
+        // periodic-cut wraps stay contiguous and `gap_band_pattern_for` hits `scatter_into_csc`
+        // without mid-transient CSC pattern rebuilds.
+        stator_dof_params.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.gap_stator_pos.clear();
+        for (pos, &(_, d)) in stator_dof_params.iter().enumerate() {
+            self.gap_stator_dofs.push(d);
+            self.gap_stator_pos.insert(d, pos);
         }
 
         self.gap_rotor_dofs.clear();
         self.gap_rotor_pos.clear();
+        let mut rotor_dof_params: Vec<(f64, usize)> = Vec::new();
         for s in &self.cached_segs2 {
             for &n in &s.nodes {
                 if let Some(d) = self.rotor.dof_map.dof[n]
-                    && !self.gap_rotor_pos.contains_key(&d)
+                    && self.gap_rotor_pos.insert(d, 0).is_none()
                 {
-                    let pos = self.gap_rotor_dofs.len();
-                    self.gap_rotor_dofs.push(d);
-                    self.gap_rotor_pos.insert(d, pos);
+                    let param = self.interface.geom.param_of(self.rotor.nodes[n]);
+                    rotor_dof_params.push((param, d));
                 }
             }
+        }
+        rotor_dof_params.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.gap_rotor_pos.clear();
+        for (pos, &(_, d)) in rotor_dof_params.iter().enumerate() {
+            self.gap_rotor_dofs.push(d);
+            self.gap_rotor_pos.insert(d, pos);
         }
 
         self.schur = SlidingSchurCache::default();
@@ -1967,7 +1982,7 @@ impl SlidingModel2D {
 
         let n_if = self.gap_stator_dofs.len() + n_v1 + self.gap_rotor_dofs.len() + n_v2 + nm;
         let both_linear = self.stator.is_linear() && self.rotor.is_linear();
-        let iters = if (both_linear && n_if <= 600) || n_if <= 160 {
+        let iters = if (both_linear && n_if <= 600) || n_if <= 512 {
             self.run_real_schur_newton(
                 &mortar,
                 &mut x,
@@ -2005,31 +2020,30 @@ impl SlidingModel2D {
             let mut cached_res: Option<Vec<f64>> = None;
             let mut chord_streak = 0usize;
             let mut counted_cross_step = false;
+            let mut trips_buf: Vec<(usize, usize, f64)> = Vec::new();
 
             for it in 0..40 {
                 iters = it + 1;
                 // Lazy tangent: evaluate residual-only first (or reuse post-line-search residual).
                 let res_cur = match cached_res.take() {
                     Some(r) => r,
-                    None => {
-                        self.eval_transient_sys(
-                            &x,
-                            cf,
-                            &mortar,
-                            &inactive_mask,
-                            &h1,
-                            &mh1,
-                            &h2,
-                            &mh2,
-                            stator_exc,
-                            rotor_exc,
-                            &v_idx1,
-                            &v_idx2,
-                            n_tot,
-                            false,
-                        )?
-                        .0
-                    }
+                    None => self.eval_transient_sys(
+                        &x,
+                        cf,
+                        &mortar,
+                        &inactive_mask,
+                        &h1,
+                        &mh1,
+                        &h2,
+                        &mh2,
+                        stator_exc,
+                        rotor_exc,
+                        &v_idx1,
+                        &v_idx2,
+                        n_tot,
+                        false,
+                        &mut trips_buf,
+                    )?,
                 };
                 let r2: f64 = res_cur.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
@@ -2053,7 +2067,7 @@ impl SlidingModel2D {
                     if let Some(mut dx) = self.cache_real.solve_cached_numeric_only(n_tot, ep, sys_key, &neg_res) {
                         Self::unscale_saddle_dx(&mut dx, base_m, nm, s_m);
                         let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + di).collect();
-                        let (r_try, _) = self.eval_transient_sys(
+                        let r_try = self.eval_transient_sys(
                             &x_try,
                             cf,
                             &mortar,
@@ -2068,6 +2082,7 @@ impl SlidingModel2D {
                             &v_idx2,
                             n_tot,
                             false,
+                            &mut trips_buf,
                         )?;
                         let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                         let r_try_norm = r2_try.sqrt();
@@ -2096,7 +2111,7 @@ impl SlidingModel2D {
                 }
 
                 // Exact tangent assembly + equilibrated symmetric LDL^T (or LU for voltage-driven windings).
-                let (res, trips) = self.eval_transient_sys(
+                let res = self.eval_transient_sys(
                     &x,
                     cf,
                     &mortar,
@@ -2111,6 +2126,7 @@ impl SlidingModel2D {
                     &v_idx2,
                     n_tot,
                     true,
+                    &mut trips_buf,
                 )?;
                 let r2: f64 = res.iter().map(|v| v * v).sum();
                 let r_norm = r2.sqrt();
@@ -2121,7 +2137,7 @@ impl SlidingModel2D {
                 let mut dx = self.cache_real.solve_and_cache_sym_with_pattern_lazy(
                     n_tot,
                     ep,
-                    &trips,
+                    &trips_buf,
                     || Self::gap_band_pattern_for(&self.gap_stator_dofs, &self.gap_stator_pos, &mortar, nf1, nf2),
                     &neg_res,
                     sym,
@@ -2138,7 +2154,7 @@ impl SlidingModel2D {
                 let mut accepted_r = None;
                 for _ in 0..14 {
                     let x_try: Vec<f64> = x.iter().zip(&dx).map(|(xi, di)| xi + alpha * di).collect();
-                    let (r_try, _) = self.eval_transient_sys(
+                    let r_try = self.eval_transient_sys(
                         &x_try,
                         cf,
                         &mortar,
@@ -2153,6 +2169,7 @@ impl SlidingModel2D {
                         &v_idx2,
                         n_tot,
                         false,
+                        &mut trips_buf,
                     )?;
                     let r2_try: f64 = r_try.iter().map(|v| v * v).sum();
                     if r2_try <= (1.0 - 1e-4 * alpha) * r2 || r2_try.sqrt() <= abs_tol.max(1e-12) {
@@ -2328,7 +2345,8 @@ impl SlidingModel2D {
         v_idx2: &[Option<usize>],
         n_tot: usize,
         with_tangent: bool,
-    ) -> Result<(Vec<f64>, Vec<(usize, usize, f64)>), String> {
+        trips: &mut Vec<(usize, usize, f64)>,
+    ) -> Result<Vec<f64>, String> {
         let nf1 = self.stator.dof_map.n_free;
         let nf2 = self.rotor.dof_map.n_free;
         let nm = mortar.n_mult;
@@ -2353,22 +2371,21 @@ impl SlidingModel2D {
             res[nf1 + nf2 + r] = -mortar.rhs_c[r];
         }
 
-        let mut trips = if with_tangent {
-            let mut t = Vec::with_capacity(
-                t1.len()
-                    + t2.len()
-                    + self.stator.mass_trips.len()
-                    + self.rotor.mass_trips.len()
-                    + 2 * (mortar.m_trips.len() + mortar.d_trips.len()),
-            );
-            t.extend(t1);
-            for (r, c, v) in t2 {
-                t.push((nf1 + r, nf1 + c, v));
+        trips.clear();
+        if with_tangent {
+            let need = t1.len()
+                + t2.len()
+                + self.stator.mass_trips.len()
+                + self.rotor.mass_trips.len()
+                + 2 * (mortar.m_trips.len() + mortar.d_trips.len());
+            if trips.capacity() < need {
+                trips.reserve(need - trips.capacity());
             }
-            t
-        } else {
-            Vec::new()
-        };
+            trips.extend(t1);
+            for (r, c, v) in t2 {
+                trips.push((nf1 + r, nf1 + c, v));
+            }
+        }
         for &(r, c, v) in &self.stator.mass_trips {
             res[r] += cf.a0 * v * a1_f[c];
             if with_tangent {
@@ -2463,9 +2480,9 @@ impl SlidingModel2D {
                 }
             }
         };
-        stamp_windings(&self.stator, stator_exc, v_idx1, a1_f, h1, 0, &mut res, &mut trips);
-        stamp_windings(&self.rotor, rotor_exc, v_idx2, a2_f, h2, nf1, &mut res, &mut trips);
-        Ok((res, trips))
+        stamp_windings(&self.stator, stator_exc, v_idx1, a1_f, h1, 0, &mut res, trips);
+        stamp_windings(&self.rotor, rotor_exc, v_idx2, a2_f, h2, nf1, &mut res, trips);
+        Ok(res)
     }
 
     /// Linearized time-harmonic MQS solve across the sliding band at rotor position `shift`.

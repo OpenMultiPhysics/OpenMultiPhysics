@@ -466,6 +466,7 @@ mod tests {
             t_ref: 25.0,
             k_stack: 1.0,
             pm: None,
+            mu_r_imag: 0.0,
         };
         m.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
         m.set_region(1, RegionProp2D { mat: iron, ..Default::default() });

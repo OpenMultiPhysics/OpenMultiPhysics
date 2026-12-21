@@ -580,6 +580,11 @@ pub struct MagMaterial {
     pub t_ref: f64,
     /// Lamination stacking factor $k_{\text{stack}} \in (0, 1]$ [-].
     pub k_stack: f64,
+    /// Imaginary part of relative complex permeability $\mu_r'' \ge 0$ for time-harmonic hysteresis
+    /// loss, defining $\tilde{\mu}_r = \mu_r' - j\mu_r''$ and complex reluctivity
+    /// $\tilde{\nu} = \nu_0 / (\mu_r' - j\mu_r'')$. Defaults to `0.0` (lossless).
+    #[serde(default)]
+    pub mu_r_imag: f64,
     pub pm: Option<PmSpec>,
 }
 
@@ -598,6 +603,7 @@ impl MagMaterial {
             alpha_r: 0.0,
             t_ref: 25.0,
             k_stack: 1.0,
+            mu_r_imag: 0.0,
             pm: None,
         }
     }
@@ -610,6 +616,7 @@ impl MagMaterial {
             alpha_r: 0.00393,
             t_ref: 25.0,
             k_stack: 1.0,
+            mu_r_imag: 0.0,
             pm: None,
         }
     }
@@ -622,6 +629,7 @@ impl MagMaterial {
             alpha_r: 0.0040,
             t_ref: 25.0,
             k_stack: 1.0,
+            mu_r_imag: 0.0,
             pm: None,
         }
     }
@@ -644,6 +652,7 @@ impl MagMaterial {
                 alpha_r: 0.0,
                 t_ref: pm.t_ref,
                 k_stack: 1.0,
+                mu_r_imag: 0.0,
                 pm: Some(pm),
             };
         }
@@ -661,6 +670,7 @@ impl MagMaterial {
                 alpha_r: 0.002,
                 t_ref: 25.0,
                 k_stack: 0.95,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             "non-oriented electrical steel (0.35 mm)" | "m270-35a" | "m270" => Self {
@@ -670,6 +680,7 @@ impl MagMaterial {
                 alpha_r: 0.002,
                 t_ref: 25.0,
                 k_stack: 0.96,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             "mnzn power ferrite" | "ferrite n87" | "n87" | "ferrite" | "mnzn ferrite" => Self {
@@ -679,6 +690,7 @@ impl MagMaterial {
                 alpha_r: 0.0,
                 t_ref: 25.0,
                 k_stack: 1.0,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             "1018 steel" | "1018" | "steel 1018" | "mild steel" => Self {
@@ -688,6 +700,7 @@ impl MagMaterial {
                 alpha_r: 0.004,
                 t_ref: 25.0,
                 k_stack: 1.0,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             "fe-49co-2v alloy" | "permendur 49" | "permendur" | "fe-49co-2v" => Self {
@@ -697,6 +710,7 @@ impl MagMaterial {
                 alpha_r: 0.002,
                 t_ref: 25.0,
                 k_stack: 0.95,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             "cast iron" => Self {
@@ -706,6 +720,7 @@ impl MagMaterial {
                 alpha_r: 0.003,
                 t_ref: 25.0,
                 k_stack: 1.0,
+                mu_r_imag: 0.0,
                 pm: None,
             },
             _ => Self::air(),
@@ -724,5 +739,24 @@ impl MagMaterial {
     /// Recoil reluctivity $\nu_{\text{pm}} = 1 / (\mu_0 \mu_{\text{rec}})$ [m/H] if this is a permanent magnet.
     pub fn nu_pm(&self) -> Option<f64> {
         self.pm.as_ref().map(|p| NU0 / p.mu_rec.max(1e-6))
+    }
+
+    /// Evaluates complex reluctivity $\tilde{\nu} = \nu_0 / (\mu_r' - j\mu_r'')$ [m/H]
+    /// from an effective real reluctivity `nu_real` $= 1/(\mu_0 \mu_r')$ [m/H].
+    ///
+    /// For passive hysteresis lag ($\mu_r'' \ge 0$):
+    /// $\operatorname{Re}(\tilde{\nu}) = \frac{\nu_0 \mu_r'}{\mu_r'^2 + \mu_r''^2} > 0$,
+    /// $\operatorname{Im}(\tilde{\nu}) = \frac{\nu_0 \mu_r''}{\mu_r'^2 + \mu_r''^2} \ge 0$,
+    /// giving time-averaged volumetric hysteresis loss density
+    /// $p_h = \frac{1}{2}\omega \operatorname{Im}(\tilde{\nu}) |\tilde{\mathbf{B}}|^2 = \frac{1}{2}\omega \mu_0 \mu_r'' |\tilde{\mathbf{H}}|^2$ [W/m³].
+    #[inline]
+    pub fn complex_reluctivity_from_nu(&self, nu_real: f64) -> num_complex::Complex64 {
+        let mu_i = if self.mu_r_imag.is_finite() { self.mu_r_imag.max(0.0) } else { 0.0 };
+        if mu_i == 0.0 {
+            return num_complex::Complex64::new(nu_real, 0.0);
+        }
+        let mu_r = (NU0 / nu_real.max(1e-30)).max(1e-12);
+        let denom = mu_r * mu_r + mu_i * mu_i;
+        num_complex::Complex64::new(NU0 * mu_r / denom, NU0 * mu_i / denom)
     }
 }

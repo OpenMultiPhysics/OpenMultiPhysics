@@ -1335,16 +1335,94 @@ fn semi_spec(p: &P, kind: &str) -> Result<SwitchSpec, String> {
 
 /// Switch data of the devices of a converter component.
 fn leg_spec(p: &P) -> Result<SwitchSpec, String> {
+    let custom_switch = |is_igbt: bool| -> Result<SwitchSpec, String> {
+        let loss = LossSpec {
+            e_on: p.num("eon")? * 1e-3,
+            e_off: p.num("eoff")? * 1e-3,
+            e_rr: p.num("err")? * 1e-3,
+            i_ref: p.num("i_ref")?,
+            v_ref: p.num("v_ref")?,
+            ke: p.num("ke")?,
+            kv: p.num("kv")?,
+            tc_e: p.num("tc_e")?,
+            t_ref: 25.0,
+        };
+        let thermal = ThermalSpec {
+            r_jc: p.num("rth_jc")?,
+            tau1: p.num("tau1")?,
+            tau2: p.num("tau2")?,
+            frac1: 0.6,
+            r_ca: 0.0,
+            feedback: true,
+        };
+        let diode = Some(DiodeSpec {
+            vf: p.num("vf")?,
+            rd: p.num("rd")?,
+            tc_vf: if is_igbt { -1.5e-3 } else { -2e-3 },
+            tc_rd: 0.003,
+        });
+        let mut spec = if is_igbt {
+            SwitchSpec {
+                kind: SwitchKind::Igbt,
+                v_th: p.num("vth")?,
+                v_ce0: p.num("vce0")?,
+                r_ce: p.num("rce")?,
+                tc_vce: p.num("tc_vce")?,
+                tc_r: 0.004,
+                diode,
+                loss,
+                thermal,
+                ..SwitchSpec::ideal()
+            }
+        } else {
+            SwitchSpec {
+                kind: SwitchKind::Mosfet,
+                v_th: p.num("vth")?,
+                r_on: p.num("rds_on")?,
+                tc_r: p.num("tc_r")?,
+                diode,
+                loss,
+                thermal,
+                ..SwitchSpec::ideal()
+            }
+        };
+        if p.boolean("use_curve") {
+            let (v0, r) = devices::linearize(&table_points(&p.func("curve")));
+            if is_igbt {
+                spec.v_ce0 = v0;
+                spec.r_ce = r;
+            } else {
+                spec.r_on = r.max(1e-6);
+            }
+        }
+        Ok(spec)
+    };
+
     let mut spec = match p.choice("device").as_str() {
-        "IGBT" => devices::preset(&p.choice("igbt")).or_else(|| devices::preset("Generic 600 V / 50 A IGBT")),
+        "IGBT" => {
+            let choice = p.choice("igbt");
+            if choice == "Custom" {
+                custom_switch(true)?
+            } else {
+                devices::preset(&choice)
+                    .ok_or_else(|| format!("{}: unknown IGBT data '{choice}'", p.comp.name))?
+            }
+        }
         "Ideal switch" => {
             let mut s = SwitchSpec::ideal();
             s.r_on = p.num("r_on")?;
-            Some(s)
+            s
         }
-        _ => devices::preset(&p.choice("mosfet")).or_else(|| devices::preset("Generic 650 V / 30 A Si MOSFET")),
-    }
-    .ok_or("unknown device data")?;
+        _ => {
+            let choice = p.choice("mosfet");
+            if choice == "Custom" {
+                custom_switch(false)?
+            } else {
+                devices::preset(&choice)
+                    .ok_or_else(|| format!("{}: unknown MOSFET data '{choice}'", p.comp.name))?
+            }
+        }
+    };
     if spec.kind != SwitchKind::Ideal {
         if !p.boolean("thermal") {
             spec.thermal = ThermalSpec::NONE;

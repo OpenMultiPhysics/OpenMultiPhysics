@@ -1549,6 +1549,16 @@ impl ResultsView {
         }
     }
 
+    /// Syncs `self.frame` from canonical physical `self.play_time` only when `times` spans a
+    /// positive physical interval; index-only timelines (`span <= 0`) keep `self.frame` clamped.
+    pub(super) fn sync_frame_from_play_time(&mut self, times: &[f64]) {
+        if times.len() > 1 && times[times.len() - 1] > times[0] {
+            self.frame = Self::frame_for_time(times, self.play_time);
+        } else if !times.is_empty() {
+            self.frame = self.frame.min(times.len() - 1);
+        }
+    }
+
     pub(super) fn cursor_time(&self, results: &[CaseResult]) -> Option<f64> {
         if results.is_empty() {
             return None;

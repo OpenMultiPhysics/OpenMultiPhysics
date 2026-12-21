@@ -5365,9 +5365,11 @@ impl eframe::App for OmpApp {
                                     .fill(theme::panel_fill(ui.visuals().dark_mode))
                                     .inner_margin(egui::Margin::symmetric(10, 3))
                                     .show(ui, |ui| {
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let _ = Self::results_3d_export_toolbar(ui, d);
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let _ = Self::results_3d_export_toolbar(ui, d);
+                                            });
                                         });
                                     });
                             }

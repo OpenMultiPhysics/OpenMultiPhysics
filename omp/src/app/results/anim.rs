@@ -236,8 +236,10 @@ impl ResultsView {
                         }
                     });
                 });
-        } else if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+        } else if times.len() > 1 || results.len() > 1 {
+            if times.len() > 1 {
+                self.sync_frame_from_play_time(&times);
+            }
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, short, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -649,7 +651,9 @@ impl ResultsView {
                         if viewkit::transport_button(ui, true, views::SKIP_START, "Jump to start (frame 0)").clicked() {
                             self.frame = 0;
                             self.play_t = idx_time(0);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                             self.playing = false;
                         }
                         if viewkit::transport_button(ui, self.frame > 0, ui::CHEVRON_LEFT, "Step back one frame")
@@ -657,7 +661,9 @@ impl ResultsView {
                         {
                             self.frame = self.frame.saturating_sub(1);
                             self.play_t = idx_time(self.frame);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                             self.playing = false;
                         }
                         if viewkit::transport_button(
@@ -674,14 +680,18 @@ impl ResultsView {
                                 self.frame = 0;
                             }
                             self.play_t = idx_time(self.frame);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                         }
                         if viewkit::transport_button(ui, self.frame + 1 < n, ui::CHEVRON_RIGHT, "Step forward one frame")
                             .clicked()
                         {
                             self.frame = (self.frame + 1).min(n - 1);
                             self.play_t = idx_time(self.frame);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                             self.playing = false;
                         }
 
@@ -723,7 +733,9 @@ impl ResultsView {
                         if viewkit::scrubber(ui, &mut f, n - 1).changed() {
                             self.frame = f;
                             self.play_t = idx_time(f);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                             self.playing = false;
                         }
 
@@ -768,7 +780,9 @@ impl ResultsView {
                         if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
                             self.frame = f.min(n - 1);
                             self.play_t = idx_time(self.frame);
-                            self.play_time = self.play_t;
+                            if !uniform_idx {
+                                self.play_time = self.play_t;
+                            }
                             self.playing = p;
                         }
                     } else {
@@ -837,7 +851,9 @@ impl ResultsView {
                     }
                     self.frame = Self::frame_for_time(times, self.play_t);
                 }
-                self.play_time = idx_time(self.frame);
+                if !uniform_idx {
+                    self.play_time = idx_time(self.frame);
+                }
                 ui.ctx().request_repaint();
             }
         }
@@ -1212,24 +1228,32 @@ impl ResultsView {
         let ref0 = r.frame_at(0);
         let reference = ref0.as_deref().unwrap_or(&m.frames[0]);
         let phase_sin = (std::f64::consts::TAU * self.mode_phase).sin();
+        let frame_disp = |fr: &Snapshot| -> f64 {
+            let mut max_d2 = 0.0_f64;
+            for (p, q) in fr.nodes.iter().zip(&reference.nodes) {
+                let d2 = ((p[0] - q[0]) as f64).powi(2)
+                    + ((p[1] - q[1]) as f64).powi(2)
+                    + ((p[2] - q[2]) as f64).powi(2);
+                max_d2 = max_d2.max(d2);
+            }
+            for (b, b0) in fr.bodies.iter().zip(&reference.bodies) {
+                let d2 = (b[0] - b0[0]).powi(2) + (b[1] - b0[1]).powi(2) + (b[2] - b0[2]).powi(2);
+                max_d2 = max_d2.max(d2);
+            }
+            for (ma, mb) in fr.mp.iter().zip(&reference.mp) {
+                for (p, q) in ma.iter().zip(mb) {
+                    let d2 = ((p[0] - q[0]) as f64).powi(2)
+                        + ((p[1] - q[1]) as f64).powi(2)
+                        + ((p[2] - q[2]) as f64).powi(2);
+                    max_d2 = max_d2.max(d2);
+                }
+            }
+            max_d2
+        };
         let peak_frame = m
             .frames
             .iter()
-            .max_by(|a, b| {
-                let da = a
-                    .nodes
-                    .iter()
-                    .zip(&reference.nodes)
-                    .map(|(p, q)| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
-                    .fold(0.0f32, f32::max);
-                let db = b
-                    .nodes
-                    .iter()
-                    .zip(&reference.nodes)
-                    .map(|(p, q)| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
-                    .fold(0.0f32, f32::max);
-                da.total_cmp(&db)
-            })
+            .max_by(|a, b| frame_disp(a).total_cmp(&frame_disp(b)))
             .unwrap_or(&m.frames[0]);
         let mode_amp = (phase_sin as f32) * self.deform_scale.clamp(0.1, 1000.0);
         let mut mode_snap = peak_frame.clone();
@@ -1244,6 +1268,15 @@ impl ResultsView {
             for (b, b0) in mode_snap.bodies.iter_mut().zip(&reference.bodies) {
                 for ax in 0..3 {
                     b[ax] = b0[ax] + (mode_amp as f64) * (b[ax] - b0[ax]);
+                }
+            }
+        }
+        if mode_snap.mp.len() == reference.mp.len() {
+            for (ma, mb) in mode_snap.mp.iter_mut().zip(&reference.mp) {
+                for (p, q) in ma.iter_mut().zip(mb) {
+                    for ax in 0..3 {
+                        p[ax] = q[ax] + mode_amp * (p[ax] - q[ax]);
+                    }
                 }
             }
         }

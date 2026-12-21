@@ -40,7 +40,7 @@ impl ResultsView {
         let kind = r.kind;
         let is_static_pair = kind == StudyKind::Static && times.len() == 2;
         if !is_static_pair && times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -94,7 +94,7 @@ impl ResultsView {
         }
         let times = crate::app::engine_view::times(r);
         if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -123,7 +123,7 @@ impl ResultsView {
         }
         let times = crate::app::cfd_view::times(r);
         if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -151,7 +151,7 @@ impl ResultsView {
         }
         let times = crate::app::nozzle_view::times(r);
         if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -183,7 +183,7 @@ impl ResultsView {
         let kind = self.pde_mut().dom(r).map(|f| f.axis.clone()).unwrap_or_default();
         if axis.len() > 1 {
             if kind == "t" {
-                self.frame = Self::frame_for_time(&axis, self.play_time);
+                self.sync_frame_from_play_time(&axis);
                 if let Some(new_case) = self.bottom_transport_bar(ui, &axis, true, results) {
                     self.select_anim_case(new_case, results);
                     ui.ctx().request_repaint();
@@ -237,7 +237,7 @@ impl ResultsView {
         if r.kind == StudyKind::Static && times.len() == 2 {
             tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
         } else if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -335,7 +335,7 @@ impl ResultsView {
         let kind = r.kind;
         let is_static_pair = kind == StudyKind::Static && times.len() == 2;
         if !is_static_pair && times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -398,7 +398,7 @@ impl ResultsView {
         if r.kind == StudyKind::Static && times.len() == 2 {
             tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
         } else if times.len() > 1 {
-            self.frame = Self::frame_for_time(&times, self.play_time);
+            self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, false, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();

@@ -145,6 +145,7 @@ fn comsol_falling_magnet_in_copper_tube_low_rm_axi_fe() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
 
     let solve_vt_cm_s = |h_size: f64| -> f64 {
@@ -315,4 +316,111 @@ fn lsdyna_emag004_team28_axisymmetric_levitation_force() {
         f_low > f_eq && f_eq > f_high,
         "TEAM 28 levitation force must decrease monotonically with height: {f_low:.3} > {f_eq:.3} > {f_high:.3} N"
     );
+}
+
+#[test]
+fn comsol_falling_magnet_direct_motional_advection_vel_z_axi_fe() {
+    let ds = load_dataset();
+    let m = &ds.falling_magnet.model;
+    let r = &ds.falling_magnet.reference;
+    let vt_ref = r.comsol_terminal_velocity_cm_s * 0.01; // 0.026 m/s
+
+    let n50 = MagMaterial {
+        name: "N50".into(),
+        bh: BhCurve::linear(m.magnet_mu_rec),
+        sigma: 0.0,
+        alpha_r: 0.0,
+        t_ref: 25.0,
+        k_stack: 1.0,
+        pm: Some(PmSpec {
+            br0: m.magnet_br_t,
+            mu_rec: m.magnet_mu_rec,
+            hcj0: 1.1e6,
+            alpha_br: 0.0,
+            alpha_hcj: 0.0,
+            t_ref: 25.0,
+        }),
+        mu_r_imag: 0.0,
+    };
+
+    let air_rect = Shape::Rect { center: [0.015, 0.0], size: [0.030, 0.080], angle: 0.0 };
+    let mag_rect = Shape::Rect {
+        center: [0.5 * m.magnet_radius_m, 0.0],
+        size: [m.magnet_radius_m, m.magnet_height_m],
+        angle: 0.0,
+    };
+    let tube_rect = Shape::Rect {
+        center: [0.5 * (m.tube_r_inner_m + m.tube_r_outer_m), 0.0],
+        size: [m.tube_r_outer_m - m.tube_r_inner_m, 0.070],
+        angle: 0.0,
+    };
+    let r_mag = Region::new(&[union(mag_rect.clone())]).unwrap();
+    let r_tube = Region::new(&[union(tube_rect.clone())]).unwrap();
+    let r_air = Region::new(&[union(air_rect), subtract(mag_rect), subtract(tube_rect)]).unwrap();
+    let regs = vec![(0u32, r_air), (1, r_mag), (2, r_tube)];
+
+    let mesh = mesh_multiregion_2d(
+        &regs,
+        &MeshParams { shape: ElemShape::Tri6, size: 0.0012, min_size: 0.0005, growth: 1.3 },
+        None,
+    )
+    .expect("falling magnet motional axi mesh");
+
+    // 1. Static reference (vel_z = 0)
+    let mut axi_stat = AxiModel::new(mesh.clone()).expect("AxiModel static");
+    axi_stat.set_region(0, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
+    axi_stat.set_region(1, RegionPropAxi { mat: n50.clone(), pm_dir: Some([0.0, 1.0]), ..Default::default() });
+    axi_stat.set_region(2, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
+    let outer_s = outer_axi_edges(&axi_stat);
+    axi_stat.add_bc(BcAxi::KelvinRobin { edges: outer_s, z_center: 0.0, radius: None });
+    axi_stat.prepare().unwrap();
+    let sol_s = axi_stat.solve_static(&[]).unwrap();
+
+    // 2. Direct motional advection (vel_z = vt_ref in the moving copper tube)
+    let mut axi_mov = AxiModel::new(mesh).expect("AxiModel motional");
+    axi_mov.set_region(0, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
+    axi_mov.set_region(1, RegionPropAxi { mat: n50, pm_dir: Some([0.0, 1.0]), ..Default::default() });
+    axi_mov.set_region(
+        2,
+        RegionPropAxi {
+            mat: MagMaterial::air(),
+            sigma_override: Some(m.tube_sigma_s_m),
+            vel_z: vt_ref,
+            ..Default::default()
+        },
+    );
+    let outer_m = outer_axi_edges(&axi_mov);
+    axi_mov.add_bc(BcAxi::KelvinRobin { edges: outer_m, z_center: 0.0, radius: None });
+    axi_mov.prepare().unwrap();
+    let sol_m = axi_mov.solve_static(&[]).unwrap();
+
+    // Compare low-Rm integral against direct motional braking power P_eddy = F_z * vt_ref.
+    let (mut c_stat, mut p_mov, mut fz_mov) = (0.0, 0.0, 0.0);
+    for (ei, elem) in axi_mov.elems.iter().enumerate() {
+        if axi_mov.mesh.elem_region_of(ei) == 2 {
+            let (p0, p1, p2) = (axi_mov.nodes[elem[0]], axi_mov.nodes[elem[1]], axi_mov.nodes[elem[2]]);
+            let r_c = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+            let vol = 2.0 * PI * r_c * area;
+            let br_s = sol_s.elem_b[ei][0];
+            let br_m = sol_m.elem_b[ei][0];
+            let j_m = m.tube_sigma_s_m * vt_ref * br_m;
+            c_stat += m.tube_sigma_s_m * br_s * br_s * vol;
+            p_mov += (j_m * j_m / m.tube_sigma_s_m) * vol;
+            fz_mov += j_m * br_m * vol;
+        }
+    }
+    let m_mag = m.magnet_rho_kg_m3 * PI * m.magnet_radius_m * m.magnet_radius_m * m.magnet_height_m;
+    let fg = m_mag * 9.80665;
+    let vt_low_rm_cm_s = (fg / c_stat) * 100.0;
+    let vt_mov_cm_s = (fg / fz_mov) * vt_ref * 100.0;
+    let vt_pow_cm_s = (fg * vt_ref * vt_ref / p_mov) * 100.0;
+    println!(
+        "Falling magnet motional AxiModel (vel_z={vt_ref:.3} m/s): vt_low_rm={vt_low_rm_cm_s:.4} cm/s, \
+         vt_mov(Fz)={vt_mov_cm_s:.4} cm/s, vt_mov(P)={vt_pow_cm_s:.4} cm/s vs COMSOL {:.2} cm/s",
+        r.comsol_terminal_velocity_cm_s
+    );
+    assert_rel_close(vt_mov_cm_s, r.comsol_terminal_velocity_cm_s, 0.08, "motional AxiModel terminal speed [cm/s]");
+    assert_rel_close(vt_mov_cm_s, vt_low_rm_cm_s, 0.02, "motional vs low-Rm terminal speed agreement");
+    assert_rel_close(vt_mov_cm_s, vt_pow_cm_s, 1e-6, "motional Lorentz force vs Joule power identity");
 }

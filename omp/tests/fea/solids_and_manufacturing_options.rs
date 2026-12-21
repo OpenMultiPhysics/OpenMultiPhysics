@@ -87,13 +87,15 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
     // Two identical beams x two bending planes => modes 0..4 are f1, modes 4..8 are f2.
     for m in 0..4 {
         assert!(
-            rel(r_h.modes[m].freq, f1_eb) < 0.005,
+            rel(r_h.modes[m].freq, f1_eb) < 1e-3,
             "beam f1 mode {}: {:.4} Hz vs Euler-Bernoulli {f1_eb:.4} Hz",
             m + 1,
             r_h.modes[m].freq
         );
+        // With consistent cubic-Hermitian mass enabled for both full and reduced Euler beams,
+        // Herting reduction matches the full beam closely on f1.
         assert!(
-            rel(r_h.modes[m].freq, r_h.modes[0].freq) < 1e-3,
+            rel(r_h.modes[m].freq, r_h.modes[0].freq) < 2e-4,
             "Herting vs full f1 spread: mode {} = {:.6} vs mode 1 = {:.6} Hz",
             m + 1,
             r_h.modes[m].freq,
@@ -102,13 +104,13 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
     }
     for m in 4..8 {
         assert!(
-            rel(r_h.modes[m].freq, f2_eb) < 0.015,
+            rel(r_h.modes[m].freq, f2_eb) < 2e-3,
             "beam f2 mode {}: {:.4} Hz vs Euler-Bernoulli {f2_eb:.4} Hz",
             m + 1,
             r_h.modes[m].freq
         );
         assert!(
-            rel(r_h.modes[m].freq, r_h.modes[4].freq) < 1e-3,
+            rel(r_h.modes[m].freq, r_h.modes[4].freq) < 5e-4,
             "Herting vs full f2 spread: mode {} = {:.6} vs mode 5 = {:.6} Hz",
             m + 1,
             r_h.modes[m].freq,
@@ -197,8 +199,8 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
     bld_sol.p.study.kind = StudyKind::Modal;
     let solid_errs = validation_errors(&bld_sol.p);
     assert!(
-        solid_errs.iter().any(|e| e.to_lowercase().contains("modal reduction")),
-        "fe_solid with Herting reduction must be rejected: {solid_errs:?}"
+        solid_errs.is_empty(),
+        "fe_solid Tetra 4 with Herting reduction should now be supported: {solid_errs:?}"
     );
 
     let mut p_few = p_herting;

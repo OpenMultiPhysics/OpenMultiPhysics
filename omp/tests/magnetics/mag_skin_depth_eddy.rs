@@ -78,6 +78,7 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
                 t_ref: 25.0,
                 k_stack: 1.0,
                 pm: None,
+            mu_r_imag: 0.0,
             },
             ..Default::default()
         },

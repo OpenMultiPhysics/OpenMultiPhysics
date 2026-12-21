@@ -57,6 +57,8 @@ fn blank_case_result() -> CaseResult {
         log: vec![],
         error: None,
         wall_time: 0.0,
+        simulated_time: None,
+        solver_wall_time: None,
         n_coords: (0, 0, 0),
         field_name: String::new(),
         harmonics: vec![],
@@ -129,6 +131,15 @@ fn synthetic_telemetry_result() -> CaseResult {
         comp: "Cam".into(),
         kind: "sens_camera".into(),
         data: SensorRawData::CameraRgba(vec![CameraRgbaFrame { t: 1.0, width: cw, height: ch_h, rgba: cam_rgba }]),
+        comp_id: 0,
+        body_idx: -1,
+        mount_offset: [0.0; 3],
+        mount_quat: [1.0, 0.0, 0.0, 0.0],
+        fov_deg: 0.0,
+        aspect: 0.0,
+        max_range: 0.0,
+        exposure_label: String::new(),
+        vision_overlays: Vec::new(),
     });
 
     // Synthetic LiDAR scan for LidarMapPanel.
@@ -141,7 +152,21 @@ fn synthetic_telemetry_result() -> CaseResult {
     res.sensor_raw.push(SensorRawCapture {
         comp: "Lidar".into(),
         kind: "sens_lidar".into(),
-        data: SensorRawData::Lidar(vec![LidarPointCloud { t: 1.0, points: pts }]),
+        data: SensorRawData::Lidar(vec![LidarPointCloud {
+            t: 1.0,
+            points: pts,
+            sensor_pos: [0.0; 3],
+            sensor_quat: [1.0, 0.0, 0.0, 0.0],
+        }]),
+        comp_id: 0,
+        body_idx: -1,
+        mount_offset: [0.0; 3],
+        mount_quat: [1.0, 0.0, 0.0, 0.0],
+        fov_deg: 0.0,
+        aspect: 0.0,
+        max_range: 0.0,
+        exposure_label: String::new(),
+        vision_overlays: Vec::new(),
     });
 
     res
@@ -190,6 +215,7 @@ fn full_hud_config() -> HudConfig {
             status_pass: Some(true),
             anchor: HudAnchor::TopLeft,
         }),
+        exposure_badge: None,
         opacity: 0.85,
     }
 }

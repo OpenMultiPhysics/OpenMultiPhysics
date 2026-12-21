@@ -1291,7 +1291,7 @@ const OPEN_SITES: &[&str] = &[
     "' has no selection: add a sele…P: define_geometry_interface)",
     "modal reduction needs geometry…P: define_geometry_interface)",
     "modal reduction is not support…r or multiphysics field parts",
-    "' is not supported (Chrono::Mo…CF nodes have another layout)",
+    "modal reduction supports Euler…t4/Tet10/Hex8/Hex20 solids: '",
     "Herting modal reduction requir…clude the 6 rigid-body modes)",
     "part is not connected to anything",
     "volume must be positive",

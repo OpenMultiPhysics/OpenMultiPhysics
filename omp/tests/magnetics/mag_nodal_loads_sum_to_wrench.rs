@@ -64,6 +64,7 @@ fn nodal_loads_on_armature_sum_to_virtual_work_wrench() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
     fem.set_region(1, RegionProp2D { mat: iron.clone(), ..Default::default() });

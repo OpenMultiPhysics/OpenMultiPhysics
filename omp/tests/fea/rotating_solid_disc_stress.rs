@@ -269,15 +269,111 @@ fn rotating_annular_steel_disc_tri6_and_hex8_convergence() {
     assert!(hex8_l2[1] < 0.02, "Hex8 fine L2 stress error {:.4} >= 2 %", hex8_l2[1]);
 }
 
+fn build_solid_disc_tri6(ro: f64, n_sectors: usize, nr: usize, nt: usize) -> (Mesh, Vec<(usize, usize)>, usize) {
+    let alpha = 2.0 * PI / n_sectors as f64;
+    let mut nodes: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0]];
+    let mut grid = vec![vec![0u32; nt + 1]; nr + 1];
+    for ir in 1..=nr {
+        let r = ro * ir as f64 / nr as f64;
+        for it in 0..=nt {
+            let th = alpha * it as f64 / nt as f64;
+            grid[ir][it] = nodes.len() as u32;
+            nodes.push([r * th.cos(), r * th.sin(), 0.0]);
+        }
+    }
+    let mut elems = Vec::with_capacity(nt + 2 * (nr - 1) * nt);
+    for it in 0..nt {
+        elems.push(vec![0, grid[1][it], grid[1][it + 1]]);
+    }
+    for ir in 1..nr {
+        for it in 0..nt {
+            let (n00, n10, n11, n01) = (grid[ir][it], grid[ir + 1][it], grid[ir + 1][it + 1], grid[ir][it + 1]);
+            elems.push(vec![n00, n10, n11]);
+            elems.push(vec![n00, n11, n01]);
+        }
+    }
+    let n_el = elems.len();
+    let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region: vec![0; n_el], ..Default::default() };
+    mesh.to_quadratic(ElemShape::Tri6, &|_| None);
+    // Project mid-side nodes on constant-radius arcs back onto exact circular arcs.
+    let mut seen = vec![false; mesh.nodes.len()];
+    for el in &mesh.elems {
+        for (mi, &[la, lb]) in ElemShape::Tri6.mid_edges().iter().enumerate() {
+            let mid = el[3 + mi] as usize;
+            if seen[mid] {
+                continue;
+            }
+            seen[mid] = true;
+            let (pa, pb) = (mesh.nodes[el[la] as usize], mesh.nodes[el[lb] as usize]);
+            let (ra, rb) = (pa[0].hypot(pa[1]), pb[0].hypot(pb[1]));
+            if ra > 1e-12 && (ra - rb).abs() < 1e-10 {
+                let rm = 0.5 * (ra + rb);
+                let thm = 0.5 * (pa[1].atan2(pa[0]) + pb[1].atan2(pb[0]));
+                mesh.nodes[mid] = [rm * thm.cos(), rm * thm.sin(), 0.0];
+            }
+        }
+    }
+    mesh.finalize();
+    let pairs = pair_sector_nodes(&mesh.nodes, n_sectors, 1e-9);
+    (mesh, pairs, grid[nr][0] as usize)
+}
+
 #[test]
-#[ignore = "blocked: Chrono fe_solid has no centrifugal body-load component, and solve_rotor_centrifugal_stress lacks axis-node u_x=u_y=0 enforcement in CyclicStaticReduction / combined centre+rotation BC in ShaftBoreBc for a boreless solid disc (r_i = 0)"]
 fn rotating_solid_disc_centre_stress_129_525_mpa() {
     // Solid steel disc without central bore (r = 0.2 m, omega = 1000 rad/s, E = 200 GPa,
     // nu = 0.3, rho = 7850 kg/m^3):
     // sigma_max(r = 0) = (3 + nu) / 8 * rho * omega^2 * r^2 = 129.525 MPa (2 % tolerance).
     let sigma_max_exact = (3.0 + NU) / 8.0 * RHO * OMEGA * OMEGA * R_OUT * R_OUT;
+    let ur_out_exact = (1.0 - NU) * RHO * OMEGA * OMEGA * R_OUT.powi(3) / (4.0 * E_MOD);
     assert!((sigma_max_exact - 129.525e6).abs() < 1.0);
-    unimplemented!(
-        "requires centrifugal body load on fe_solid or boreless solid-disc axis BC in solve_rotor_centrifugal_stress"
-    );
+
+    let n_sec = 8;
+    let thick = 0.01;
+    let mut errs = Vec::new();
+    for (nr, nt) in [(8, 4), (16, 8)] {
+        let (mesh, pairs, outer_tan_node) = build_solid_disc_tri6(R_OUT, n_sec, nr, nt);
+        let cyc = CyclicSymmetry { n_sectors: n_sec, pairs, dofs_per_node: 2 };
+        let res = solve_rotor_centrifugal_stress(
+            &mesh,
+            &RotorStressConfig {
+                iron_regions: &[0],
+                magnet_regions: &[],
+                omega_rad_s: OMEGA,
+                lamination: RotorMaterialSpec {
+                    e_pa: E_MOD,
+                    nu: NU,
+                    rho_kg_m3: RHO,
+                    yield_pa: 500.0e6,
+                    thickness_m: thick,
+                    plane: PlaneKind::Stress,
+                },
+                magnet: MagnetMaterialSpec { e_pa: E_MOD, nu: NU, rho_kg_m3: RHO },
+                bore_bc: ShaftBoreBc::BorelessSolidDisc { axis_nodes: vec![0], outer_tan_node },
+                cyclic: Some(&cyc),
+                load_model: MagnetLoadModel::Bonded,
+                ks_rho: 12.0,
+                solver: SolidSolverOptions::default(),
+            },
+        )
+        .expect("boreless solid disc Tri6 centrifugal solve");
+
+        let s0 = res.nodal_stress_voigt_3d[0];
+        let sxx_err = rel(s0[0], sigma_max_exact);
+        let syy_err = rel(s0[1], sigma_max_exact);
+        let ur_err = rel(res.radial_expansion_m, ur_out_exact);
+        println!(
+            "Solid disc Tri6 {nr}x{nt}: sxx(0) = {:.3} MPa ({:.3}%), syy(0) = {:.3} MPa ({:.3}%), u_r(R) = {:.4e} ({:.3}%)",
+            s0[0] / 1e6,
+            sxx_err * 100.0,
+            s0[1] / 1e6,
+            syy_err * 100.0,
+            res.radial_expansion_m,
+            ur_err * 100.0
+        );
+        assert!(sxx_err < 0.02, "solid disc {nr}x{nt}: sxx(0) = {:.3} MPa vs 129.525 MPa", s0[0] / 1e6);
+        assert!(syy_err < 0.02, "solid disc {nr}x{nt}: syy(0) = {:.3} MPa vs 129.525 MPa", s0[1] / 1e6);
+        assert!(ur_err < 0.01, "solid disc {nr}x{nt}: u_r(R) = {:.4e} vs {ur_out_exact:.4e}", res.radial_expansion_m);
+        errs.push(sxx_err.max(syy_err));
+    }
+    assert!(errs[1] < 0.01, "solid disc fine centre stress error {:.4} >= 1%", errs[1]);
 }

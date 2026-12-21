@@ -168,7 +168,7 @@ fn coast_down_on_grade_and_grade_hold() {
                 ("engine", ch("Simple")),
                 ("transmission", ch("Automatic (simple map)")),
                 ("drive", ch("Simple")),
-                ("brake", ch("Simple")),
+                ("brake", ch("Shafts")),
                 ("cd", n(0.0)),
                 ("init_pos", v3(0.0, 0.0, 0.62)),
                 ("init_speed", n(v0)),

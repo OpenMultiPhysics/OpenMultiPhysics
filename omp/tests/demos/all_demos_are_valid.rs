@@ -18,6 +18,8 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("json_vehicle", "direct solvers treat clutch / brake friction limits as rigid"),
     // bearings of the scooter act on FE nodes through a rigid connector frame
     ("nami_scooter", "acts on FEA nodes through an automatic rigid connector frame"),
+    // compliant honeycomb landing-gear bushings intentionally decelerate the lander from initial touchdown velocity against stationary terrain
+    ("pbr_lunar_south_pole_lander", "connects a part at rest to one that starts at"),
     // periodic closed-loop duct holds the air at T0 = 298.15 K (passive_t would trap 20 W indefinitely and prevent steady state)
     ("cfd_fan_heatsink_3d", "its fluid has no temperature field"),
     // Semenov thermal explosion benchmark isolates the hydrodynamic wake at fixed gas temperature T0 = 500 K
@@ -120,6 +122,9 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("th_fe_thermoelastic_bars_network_heated", "shear (parasitic bending) locking"),
     // laminated composite shell strip reports section-equivalent stress in 3D view; ply-by-ply failure is evaluated via post_structural clt_laminate
     ("fea_laminate_strip", "homogeneous section-equivalent stress"),
+    // hypersonic Mach 5.5 cylinder intentionally demonstrates calorically perfect ideal-gas comp=1 with an adiabatic rigid cylinder
+    ("cfd_hypersonic_cylinder_2d", "calorically perfect ideal gas"),
+    ("cfd_hypersonic_cylinder_2d", "adiabatic immersed bodies"),
 ];
 
 /// Thermal-management flagship examples with fixed case-table counts (`cases.len().max(1)`).

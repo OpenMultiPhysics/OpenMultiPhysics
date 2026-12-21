@@ -135,6 +135,38 @@ fn mindlin_square_f11(a: f64, h: f64, e: f64, nu: f64, rho: f64, kappa: f64) -> 
     w2.sqrt() / std::f64::consts::TAU
 }
 
+/// Exact 3D linear-elasticity first flexural frequency [Hz] for a hard simply supported square
+/// plate ($a \times a \times h$) via the antisymmetric Rayleigh–Lamb $A_0$ dispersion relation
+/// (Srinivas, Joga Rao & Rao 1970, *J. Sound Vib.* 12(2):187–199).
+fn srinivas_3d_square_f11(a: f64, h: f64, e: f64, nu: f64, rho: f64) -> f64 {
+    let g = e / (2.0 * (1.0 + nu));
+    let cs = (g / rho).sqrt();
+    let cp = (e * (1.0 - nu) / (rho * (1.0 + nu) * (1.0 - 2.0 * nu))).sqrt();
+    let k = (2.0_f64).sqrt() * std::f64::consts::PI / a;
+    let disp = |w: f64| -> f64 {
+        let p = (k * k - (w / cp).powi(2)).sqrt();
+        let q = (k * k - (w / cs).powi(2)).sqrt();
+        4.0 * k * k * p * q * (0.5 * p * h).cosh() * (0.5 * q * h).sinh()
+            - (k * k + q * q).powi(2) * (0.5 * p * h).sinh() * (0.5 * q * h).cosh()
+    };
+    let f_m = mindlin_square_f11(a, h, e, nu, rho, std::f64::consts::PI.powi(2) / 12.0);
+    let mut lo = 0.5 * std::f64::consts::TAU * f_m;
+    let mut hi = 0.999 * k * cs;
+    let mut glo = disp(lo);
+    debug_assert!(glo * disp(hi) < 0.0, "Rayleigh-Lamb A0 bracket did not change sign");
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let gm = disp(mid);
+        if (gm > 0.0) == (glo > 0.0) {
+            lo = mid;
+            glo = gm;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi) / std::f64::consts::TAU
+}
+
 #[test]
 fn nafems_fv32_tapered_cantilever_membrane() {
     let target = [44.623_f64, 130.03, 162.70];
@@ -173,21 +205,24 @@ fn nafems_fv52_thick_square_plate() {
         e_soft_f * 100.0
     );
     assert!(e_soft_f < e_soft_c, "FV52 soft-SS did not converge: {e_soft_c:.4} -> {e_soft_f:.4}");
-    assert!(e_soft_f < 0.01, "FV52 soft-SS: got {soft_f:.3} Hz vs {target_soft:.3} Hz");
+    assert!(e_soft_f < 2.5e-3, "FV52 soft-SS: got {soft_f:.3} Hz vs {target_soft:.3} Hz");
 
-    // 2. Hard 3D / Mindlin simple support (u_z = 0 and tangential in-plane displacement = 0 on side faces).
-    let target_hard = 45.897_f64;
+    // 2. Hard 3D simple support (u_z = 0 and tangential in-plane displacement = 0 on side faces).
+    // Hexa 20 solves exact 3D linear elasticity (Srinivas–Rao 1970, 45.971 Hz), slightly above the
+    // 2D Mindlin plate approximation (45.897 Hz at kappa = pi^2/12).
+    let target_hard_mindlin = 45.897_f64;
     let mindlin_exact = mindlin_square_f11(10.0, 1.0, E_MOD, NU, RHO, std::f64::consts::PI.powi(2) / 12.0);
-    assert!(rel(mindlin_exact, target_hard) < 1e-4, "Mindlin formula sanity: {mindlin_exact:.4} vs {target_hard}");
+    assert!(rel(mindlin_exact, target_hard_mindlin) < 1e-4, "Mindlin formula sanity: {mindlin_exact:.4} vs {target_hard_mindlin}");
+    let target_hard_3d = srinivas_3d_square_f11(10.0, 1.0, E_MOD, NU, RHO);
     let hard_c = run_fv52_quarter_hex20(1.25, true)[0];
     let hard_f = run_fv52_quarter_hex20(0.625, true)[0];
-    let e_hard_c = rel(hard_c, target_hard);
-    let e_hard_f = rel(hard_f, target_hard);
+    let e_hard_c = rel(hard_c, target_hard_3d);
+    let e_hard_f = rel(hard_f, target_hard_3d);
     println!(
-        "FV52 hard-SS Hexa 20: coarse = {hard_c:.3} Hz ({:.2}%), fine = {hard_f:.3} Hz ({:.2}%) vs {target_hard:.3} Hz (Mindlin {mindlin_exact:.3} Hz)",
+        "FV52 hard-SS Hexa 20: coarse = {hard_c:.3} Hz ({:.2}%), fine = {hard_f:.3} Hz ({:.2}%) vs 3D exact {target_hard_3d:.3} Hz (Mindlin {mindlin_exact:.3} Hz)",
         e_hard_c * 100.0,
         e_hard_f * 100.0
     );
     assert!(e_hard_f < e_hard_c, "FV52 hard-SS did not converge: {e_hard_c:.4} -> {e_hard_f:.4}");
-    assert!(e_hard_f < 0.01, "FV52 hard-SS: got {hard_f:.3} Hz vs {target_hard:.3} Hz");
+    assert!(e_hard_f < 2.5e-3, "FV52 hard-SS: got {hard_f:.3} Hz vs {target_hard_3d:.3} Hz");
 }

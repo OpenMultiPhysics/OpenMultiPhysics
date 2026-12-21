@@ -98,6 +98,7 @@ fn team20_steel() -> MagMaterial {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+        mu_r_imag: 0.0,
     }
 }
 

@@ -480,6 +480,7 @@ fn solve_vm213(m: &Vm213Model, h_mesh: f64) -> (Vec<Vec<f64>>, f64, f64) {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
@@ -590,6 +591,7 @@ fn solve_vm169(m: &Vm169Model, h_mesh: f64) -> (f64, f64) {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let pm_mat = MagMaterial {
         name: "VM169_PM".into(),
@@ -606,6 +608,7 @@ fn solve_vm169(m: &Vm169Model, h_mesh: f64) -> (f64, f64) {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
     // Magnetization axis is +y_local rotated by `ang` = (-sin(ang), cos(ang)).
     let pm_dir = [-ang.sin(), ang.cos()];
@@ -777,6 +780,7 @@ fn solve_vm121_transient(m: &Vm121Model, with_plate: bool, h_mesh: f64, dt: f64,
             t_ref: 25.0,
             k_stack: 1.0,
             pm: None,
+            mu_r_imag: 0.0,
         };
         axi.set_region(2, RegionPropAxi { mat: al, ..Default::default() });
     }
@@ -881,6 +885,7 @@ fn solve_vm166(m: &Vm166Model, h_mesh: f64) -> (C64, f64) {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
     fem.set_region(1, RegionProp2D { mat: al, ..Default::default() });
@@ -1213,6 +1218,7 @@ fn solve_linear_motor_half_period(m: &LinearMotorModel, h_mesh: f64) -> f64 {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let pm = MagMaterial {
         name: "N40M".into(),
@@ -1229,6 +1235,7 @@ fn solve_linear_motor_half_period(m: &LinearMotorModel, h_mesh: f64) -> f64 {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
 
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
@@ -1372,6 +1379,7 @@ fn comsol_generator_2d_2122_open_circuit_emf() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let pm = MagMaterial {
         name: "N50".into(),
@@ -1388,6 +1396,7 @@ fn comsol_generator_2d_2122_open_circuit_emf() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
 
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
@@ -1524,6 +1533,7 @@ fn mapdl_vm233_vm241_team20_plunger_2d_cross_section() {
             t_ref: 25.0,
             k_stack: 1.0,
             pm: None,
+            mu_r_imag: 0.0,
         };
         fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
         fem.set_region(1, RegionProp2D { mat: steel.clone(), ..Default::default() });

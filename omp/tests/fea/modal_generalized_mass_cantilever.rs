@@ -65,16 +65,11 @@ fn cantilever_generalized_modal_masses() {
 
     // first bending mode about the weak axis
     let i_weak = wz * wy.powi(3) / 12.0;
-    let f1 = 1.875104f64.powi(2) / (2.0 * std::f64::consts::PI * l * l) * (e * i_weak / (rho * area)).sqrt();
-    // With Chrono's artificial rotary inertia disabled (SetArtificialJyyJzzFactor(0.0)), the 20-element
-    // lumped-mass Euler-Bernoulli cantilever sits 0.1145 % below the continuous Euler-Bernoulli closed form
-    // (8.1705 Hz vs 8.1799 Hz, pure O(1/N^2) mass-lumping discretization error).
-    assert!(
-        rel(modes[0].0, f1) < 2e-3 && rel(modes[0].0, f1 * (1.0 - 0.001145)) < 2e-4,
-        "first bending frequency {} Hz vs {} Hz",
-        modes[0].0,
-        f1
-    );
+    let f1 = 1.87510407f64.powi(2) / (2.0 * std::f64::consts::PI * l * l) * (e * i_weak / (rho * area)).sqrt();
+    // With the consistent cubic-Hermitian mass matrix and Chrono's artificial rotary inertia disabled,
+    // the 20-element Euler-Bernoulli cantilever matches the continuous closed form within 1e-5
+    // (8.1798997 Hz vs 8.1798987 Hz, ~1.3e-7 relative error).
+    assert!(rel(modes[0].0, f1) < 1e-5, "first bending frequency {} Hz vs {} Hz", modes[0].0, f1);
     let slope_max = 2.753008;
     let m_bend = mass / (slope_max * slope_max);
     assert!(
@@ -88,7 +83,7 @@ fn cantilever_generalized_modal_masses() {
     // axial mode: the mode with the largest effective mass along x
     let k = (0..eff.len()).max_by(|&a, &b| eff[a][0].total_cmp(&eff[b][0])).unwrap();
     let f_ax = (e / rho).sqrt() / (4.0 * l);
-    assert!(rel(modes[k].0, f_ax) < 0.01, "axial mode {} Hz vs {} Hz", modes[k].0, f_ax);
+    assert!(rel(modes[k].0, f_ax) < 1e-3, "axial mode {} Hz vs {} Hz", modes[k].0, f_ax);
     assert!(rel(eff[k][0], 8.0 / std::f64::consts::PI.powi(2) * mass) < 0.02, "axial effective mass {} kg", eff[k][0]);
     assert!(rel(gm[k], mass / 2.0) < 0.015, "axial mode generalized mass {:.4} kg vs {:.4} kg", gm[k], mass / 2.0);
 }

@@ -51,7 +51,7 @@ fn solver_diagnostics() {
     // run log summary
     let log = r.log.join("\n");
     assert!(log.contains("Newton iterations per step mean"), "log:\n{log}");
-    assert!(log.contains("mean real-time factor"), "log:\n{log}");
+    assert!(log.contains("real-time (RTF ="), "log:\n{log}");
 
     // iterative variational-inequality solver: iterations counted, residual reported
     let r = run(&pendulum(Integrator::EulerImplicitLinearized, Some(LinearSolver::Psor)), 0);

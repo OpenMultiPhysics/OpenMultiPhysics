@@ -29,9 +29,21 @@ fn vehicle_track_tension() {
         return;
     }
     let mut bld = B::new("M113 at rest", "");
-    // Gentle ground contact z = 0.68 m with brakes applied so tracks settle cleanly without drop bounce
-    let v =
-        bld.add("vehicle_tracked", "M113", 300.0, 100.0, &[("model", ch("M113")), ("init_pos", v3(0.0, 0.0, 0.68))]);
+    // Gentle ground contact z = 0.68 m with Shafts VI clutch brakes (avoids ChLinkLockBrake once-per-step
+    // signum-torque chatter at rest) and Simple engine (zero torque at zero throttle)
+    let v = bld.add(
+        "vehicle_tracked",
+        "M113",
+        300.0,
+        100.0,
+        &[
+            ("model", ch("M113")),
+            ("engine", ch("Simple")),
+            ("transmission", ch("Automatic (simple map)")),
+            ("brake", ch("Shafts")),
+            ("init_pos", v3(0.0, 0.0, 0.68)),
+        ],
+    );
     let t = bld.add(
         "vehicle_terrain",
         "Ground",
@@ -57,6 +69,7 @@ fn vehicle_track_tension() {
     // numerics of Chrono's demo_VEH_M113 (SMC tracks need fixed dt <= 0.5 ms with linearized implicit Euler)
     p.study.dt = 5e-4;
     p.study.out_dt = 0.05;
+    p.study.max_iters = 800;
     p.study.substeps.mode = omp::model::SteppingMode::Fixed;
     p.study.integrator = Integrator::EulerImplicitLinearized;
     p.study.solver = Some(omp::model::LinearSolver::BarzilaiBorwein);

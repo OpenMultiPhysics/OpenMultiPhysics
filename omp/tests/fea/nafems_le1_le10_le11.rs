@@ -499,15 +499,116 @@ fn nafems_le10_thick_plate_pressure() {
 }
 
 #[test]
-#[ignore = "blocked: multiphysics thermo-elastic solids lack single-axis roller/symmetry supports (omp_mp_nodes_bc only fixes all 3 translations) and spatial temperature field prescription T(x,y,z) = sqrt(x^2 + y^2) + z"]
 fn nafems_le11_cylinder_taper_sphere_thermal() {
     // NAFEMS TNSB Rev. 3 Benchmark LE11:
     // Axisymmetric cylinder/taper/sphere solid (quarter symmetry, E = 210 GPa, nu = 0.3,
     // alpha = 2.3e-4 K^-1, T(x, y, z) = sqrt(x^2 + y^2) + z), with single-axis rollers
     // u_x = 0 on x = 0, u_y = 0 on y = 0, and u_z = 0 on z = 0 and z = 1.79 m.
     // Target direct axial stress at A = (1.0, 0.0, 0.0) m: sigma_zz(A) = -105 MPa.
-    let _target_sigma_zz_pa: f64 = -105.0e6;
-    unimplemented!(
-        "NAFEMS LE11 requires per-axis roller BCs on multiphysics thermo-elastic solids and a spatial T(x, y, z) load"
-    );
+    let target_sigma_zz_pa = -105.0e6_f64;
+
+    let (nr, ns1, ns2, ns3, nt) = (8usize, 12usize, 6usize, 6usize, 8usize);
+    let grade = 1.8;
+    let phi_in_max = std::f64::consts::FRAC_PI_4;
+    let phi_out_max = std::f64::consts::FRAC_PI_6;
+    let r_in_cyl = phi_in_max.cos();
+    let z_in_sph = phi_in_max.sin();
+    let r_out_sph = 1.4 * phi_out_max.cos();
+    let z_out_sph = 1.4 * phi_out_max.sin();
+
+    let mut rz_in = Vec::with_capacity(ns1 + ns2 + ns3 + 1);
+    let mut rz_out = Vec::with_capacity(ns1 + ns2 + ns3 + 1);
+    for k in 0..=ns1 {
+        let u = (k as f64 / ns1 as f64).powf(grade);
+        rz_in.push(((u * phi_in_max).cos(), (u * phi_in_max).sin()));
+        rz_out.push((1.4 * (u * phi_out_max).cos(), 1.4 * (u * phi_out_max).sin()));
+    }
+    for k in 1..=ns2 {
+        let t = k as f64 / ns2 as f64;
+        rz_in.push((r_in_cyl, z_in_sph + t * (1.39 - z_in_sph)));
+        rz_out.push((r_out_sph + t * (1.0 - r_out_sph), z_out_sph + t * (1.39 - z_out_sph)));
+    }
+    for k in 1..=ns3 {
+        let t = k as f64 / ns3 as f64;
+        rz_in.push((r_in_cyl, 1.39 + t * (1.79 - 1.39)));
+        rz_out.push((1.0, 1.39 + t * (1.79 - 1.39)));
+    }
+
+    let ns = rz_in.len() - 1;
+    let nid = |i: usize, j: usize, k: usize| (i * (nt + 1) + j) * (ns + 1) + k;
+    let nnodes = (nr + 1) * (nt + 1) * (ns + 1);
+    let mut xyz = Vec::with_capacity(3 * nnodes);
+    let mut temps = Vec::with_capacity(nnodes);
+    let mut by_mask: [Vec<i32>; 8] = Default::default();
+    for i in 0..=nr {
+        let wr = (i as f64 / nr as f64).powf(grade);
+        for j in 0..=nt {
+            let th = FRAC_PI_2 * j as f64 / nt as f64;
+            let (ct, st) = (th.cos(), th.sin());
+            for k in 0..=ns {
+                let (ri, zi) = rz_in[k];
+                let (ro, zo) = rz_out[k];
+                let r = ri + wr * (ro - ri);
+                let z = zi + wr * (zo - zi);
+                let x = r * ct;
+                let y = r * st;
+                let id = nid(i, j, k) as i32;
+                xyz.extend_from_slice(&[x, y, z]);
+                temps.push((x * x + y * y).sqrt() + z);
+                let mut m = 0i32;
+                if j == nt {
+                    m |= 1; // x = 0 symmetry roller (u_x = 0)
+                }
+                if j == 0 {
+                    m |= 2; // y = 0 symmetry roller (u_y = 0)
+                }
+                if k == 0 || k == ns {
+                    m |= 4; // z = 0 and z = 1.79 axial end rollers (u_z = 0)
+                }
+                if m != 0 {
+                    by_mask[m as usize].push(id);
+                }
+            }
+        }
+    }
+    let mut conn = Vec::with_capacity(8 * nr * nt * ns);
+    for i in 0..nr {
+        for j in 0..nt {
+            for k in 0..ns {
+                conn.extend_from_slice(&[
+                    nid(i, j, k) as i32,
+                    nid(i + 1, j, k) as i32,
+                    nid(i + 1, j + 1, k) as i32,
+                    nid(i, j + 1, k) as i32,
+                    nid(i, j, k + 1) as i32,
+                    nid(i + 1, j, k + 1) as i32,
+                    nid(i + 1, j + 1, k + 1) as i32,
+                    nid(i, j + 1, k + 1) as i32,
+                ]);
+            }
+        }
+    }
+
+    let mut sim = omp::chrono::Sim::new(false).expect("create Sim for NAFEMS LE11");
+    sim.set_gravity([0.0; 3]);
+    sim.set_solver(0);
+    let solid = sim
+        .mp_part_add(1, 1, &xyz, &conn, [7800.0, E, NU, 50.0, 500.0, 2.3e-4, 0.0, 0.0])
+        .expect("LE11 thermo-elastic Hex8");
+    for (m, list) in by_mask.iter().enumerate().skip(1) {
+        if !list.is_empty() {
+            sim.mp_nodes_bc_mask(solid, list, m as i32).expect("LE11 roller BC");
+        }
+    }
+    let fn_one = sim.function(0, &[1.0]).expect("const fn 1.0");
+    let all_nodes: Vec<i32> = (0..nnodes as i32).collect();
+    sim.mp_nodes_temp_values(solid, &all_nodes, &temps, fn_one).expect("LE11 spatial T(x,y,z)");
+
+    sim.do_static(false).expect("LE11 static thermo-elastic solve");
+    let (nodal_s, _) = sim.mp_nodal_stresses(solid);
+    let node_a = nid(0, 0, 0);
+    let szz_a = nodal_s[node_a][2] as f64;
+    let err = rel(szz_a, target_sigma_zz_pa);
+    println!("LE11 Hex8 {nr}x{nt}x{ns} SPR: sigma_zz(A) = {:.3} MPa vs -105.0 MPa ({:.2}%)", szz_a / 1e6, err * 100.0);
+    assert!(err < 0.05, "LE11 sigma_zz(A) = {:.3} MPa vs -105 MPa ({:.2}%)", szz_a / 1e6, err * 100.0);
 }

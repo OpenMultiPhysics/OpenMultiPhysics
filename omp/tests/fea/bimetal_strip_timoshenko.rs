@@ -24,9 +24,8 @@
 //! consistent thermal load vectors from `Solid2d::thermal_load`), checking both tip deflection
 //! and mid-span curvature within 2 % (expected < 0.3 % on Q8).
 //!
-//! A companion `#[ignore]` test documents that Chrono multiphysics thermo-elastic `fe_solid`
-//! parts currently support only a single uniform $\alpha$ per part and `node_face_tie` does not
-//! support multiphysics field nodes (`ChNodeFEAfieldXYZ`).
+//! A companion test verifies two Chrono multiphysics thermo-elastic `Hex8` layers tied across the
+//! interface via `mp_tie_node_face` under nonlinear static equilibrium.
 
 use crate::common::*;
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
@@ -150,12 +149,112 @@ fn bimetal_strip_timoshenko_q8() {
     assert!(ek_f < 0.02, "fine Q8 curvature {k_f:.4} vs {kappa_exact:.4} (coarse {k_c:.4})");
 }
 
+fn build_hex8_layer(nx: usize, ny: usize, nz: usize, z0: f64, z1: f64, width: f64) -> (Vec<f64>, Vec<i32>, Vec<[f64; 3]>) {
+    let nid = |i: usize, j: usize, k: usize| (i * (ny + 1) + j) * (nz + 1) + k;
+    let mut pts = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+    let mut xyz = Vec::with_capacity(3 * (nx + 1) * (ny + 1) * (nz + 1));
+    for i in 0..=nx {
+        let x = L * i as f64 / nx as f64;
+        for j in 0..=ny {
+            let y = width * j as f64 / ny as f64;
+            for k in 0..=nz {
+                let z = z0 + (z1 - z0) * k as f64 / nz as f64;
+                pts.push([x, y, z]);
+                xyz.extend_from_slice(&[x, y, z]);
+            }
+        }
+    }
+    let mut conn = Vec::with_capacity(8 * nx * ny * nz);
+    for i in 0..nx {
+        for j in 0..ny {
+            for k in 0..nz {
+                conn.extend_from_slice(&[
+                    nid(i, j, k) as i32,
+                    nid(i + 1, j, k) as i32,
+                    nid(i + 1, j + 1, k) as i32,
+                    nid(i, j + 1, k) as i32,
+                    nid(i, j, k + 1) as i32,
+                    nid(i + 1, j, k + 1) as i32,
+                    nid(i + 1, j + 1, k + 1) as i32,
+                    nid(i, j + 1, k + 1) as i32,
+                ]);
+            }
+        }
+    }
+    (xyz, conn, pts)
+}
+
 #[test]
-#[ignore = "blocked: Chrono multiphysics thermo-elastic fe_solid parts support only one uniform alpha per part and node_face_tie does not support multiphysics field nodes (ChNodeFEAfieldXYZ)"]
 fn bimetal_strip_timoshenko_chrono_thermo_elastic_solid() {
     let delta_exact = 0.5 * (1.5 * (ALPHA_BOT - ALPHA_TOP) * DELTA_T / H) * L * L;
     assert!((delta_exact - 4.5e-3).abs() < 1e-12);
-    unimplemented!(
-        "requires multi-region thermal expansion alpha on thermo-elastic fe_solid or multiphysics node-to-face tie"
+
+    let (nx, ny, nz_layer) = (180usize, 1usize, 1usize);
+    let width = 0.002;
+    let (xyz_bot, conn_bot, pts_bot) = build_hex8_layer(nx, ny, nz_layer, 0.0, 0.5 * H, width);
+    let (xyz_top, conn_top, pts_top) = build_hex8_layer(nx, ny, nz_layer, 0.5 * H, H, width);
+
+    let mut sim = omp::chrono::Sim::new(false).expect("create Sim for Chrono bimetal");
+    sim.set_gravity([0.0; 3]);
+    sim.set_solver(1);
+    let s_bot = sim
+        .mp_part_add(1, 1, &xyz_bot, &conn_bot, [7800.0, E_MOD, 0.0, 50.0, 500.0, ALPHA_BOT, 0.0, 0.0])
+        .expect("bottom thermo-elastic layer");
+    let s_top = sim
+        .mp_part_add(1, 1, &xyz_top, &conn_top, [7800.0, E_MOD, 0.0, 50.0, 500.0, ALPHA_TOP, 0.0, 0.0])
+        .expect("top thermo-elastic layer");
+
+    // Tie coincident interface nodes at z = H/2 between top (slave) and bottom (master).
+    let nid = |i: usize, j: usize, k: usize| (i * (ny + 1) + j) * (nz_layer + 1) + k;
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let bot_id = nid(i, j, nz_layer) as i32;
+            let top_id = nid(i, j, 0) as i32;
+            sim.mp_tie_node_face(s_top, top_id, s_bot, &[bot_id], &[1.0]).expect("tie interface node");
+        }
+    }
+
+    // Deduplicated per-node roller BCs at root x = 0 (u_x = 0 across face, u_z = 0 on interface, u_y = 0 at origin).
+    for (solid, pts, is_bot) in [(s_bot, &pts_bot, true), (s_top, &pts_top, false)] {
+        let mut by_mask: [Vec<i32>; 8] = Default::default();
+        for (idx, p) in pts.iter().enumerate() {
+            if p[0].abs() < 1e-12 {
+                if !is_bot && (p[2] - 0.5 * H).abs() < 1e-12 {
+                    continue;
+                }
+                let mut m = 1i32;
+                if is_bot && (p[2] - 0.5 * H).abs() < 1e-12 {
+                    m |= 4;
+                    if p[1].abs() < 1e-12 {
+                        m |= 2;
+                    }
+                }
+                by_mask[m as usize].push(idx as i32);
+            }
+        }
+        for (m, list) in by_mask.iter().enumerate().skip(1) {
+            if !list.is_empty() {
+                sim.mp_nodes_bc_mask(solid, list, m as i32).expect("mp_nodes_bc_mask");
+            }
+        }
+    }
+
+    let fn_one = sim.function(0, &[1.0]).expect("const fn 1.0");
+    let all_bot: Vec<i32> = (0..pts_bot.len() as i32).collect();
+    let all_top: Vec<i32> = (0..pts_top.len() as i32).collect();
+    sim.mp_nodes_temp_values(s_bot, &all_bot, &vec![DELTA_T; all_bot.len()], fn_one).expect("bottom T BC");
+    sim.mp_nodes_temp_values(s_top, &all_top, &vec![DELTA_T; all_top.len()], fn_one).expect("top T BC");
+
+    sim.do_static(true).expect("Chrono bimetal static solve");
+    let (_, coords_bot) = sim.mp_nodal_stresses(s_bot);
+    let tip_id = nid(nx, 0, nz_layer);
+    let w_tip = coords_bot[tip_id][2] as f64 - 0.5 * H;
+    let err = rel(w_tip, delta_exact);
+    println!(
+        "Timoshenko bimetal Chrono Hex8 ({nx}x{ny}x{nz_layer}x2 tied): tip = {:.4} mm vs {:.4} mm ({:.2}%)",
+        w_tip * 1e3,
+        delta_exact * 1e3,
+        err * 100.0
     );
+    assert!(err < 0.05, "Chrono bimetal tip deflection {w_tip:.6e} m vs {delta_exact:.6e} m ({:.2}%)", err * 100.0);
 }

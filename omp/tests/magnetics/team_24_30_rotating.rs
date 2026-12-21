@@ -85,6 +85,7 @@ fn team24_en9_steel() -> MagMaterial {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+        mu_r_imag: 0.0,
     }
 }
 
@@ -363,6 +364,7 @@ fn team_30a_single_phase_induction_motor_sliding_band() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let al_rotor = MagMaterial {
         name: "TEAM30 Rotor Al".into(),
@@ -372,6 +374,7 @@ fn team_30a_single_phase_induction_motor_sliding_band() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let steel_stator = MagMaterial {
         name: "TEAM30 Stator Steel".into(),
@@ -381,6 +384,7 @@ fn team_30a_single_phase_induction_motor_sliding_band() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     // Total Phase A peak current for J_rms = 310 A/cm^2 across one 45 deg sector (area 6.59734 cm^2):

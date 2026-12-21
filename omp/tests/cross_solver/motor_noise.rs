@@ -112,6 +112,7 @@ fn comsol_pmsm_6pole_radial_maxwell_pressure_and_2360hz_radiation() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
     let iron = MagMaterial {
         name: "SoftIron".into(),
@@ -121,6 +122,7 @@ fn comsol_pmsm_6pole_radial_maxwell_pressure_and_2360hz_radiation() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     // Build 6 alternating radial PM poles around the rotor + stator yoke + rotor core + air gap:

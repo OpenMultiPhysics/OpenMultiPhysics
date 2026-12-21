@@ -42,7 +42,7 @@ fn frictionless_coulomb_contact_matches_frictionless() {
     let q_coul0 = metric(&r_coul0, "Pad on disc", "frictional power Q");
 
     assert!(
-        rel(n_coul0, 4000.0) < 1.0e-3 && rel(n_coul0, n_fricl) < 1.0e-4,
+        rel(n_coul0, 4000.0) < 1.0e-4 && rel(n_coul0, n_fricl) < 1.0e-5,
         "solid_sliding mu=0: N = {n_coul0:.4} N vs Frictionless {n_fricl:.4} N (exact 4000 N)"
     );
     assert!(t_coul0.abs() < 1.0e-6, "solid_sliding mu=0: tangential force T = {t_coul0:.3e} N must vanish");
@@ -92,7 +92,7 @@ fn near_incompressible_and_stiffness_contrast_fea() {
             let uz = last(&r, "Cantilever", "part mean displacement z");
             let expected = uz_base / factor;
             assert!(
-                rel(uz, expected) < 1.0e-4,
+                rel(uz, expected) < 1.0e-5,
                 "{label}: linear scaling violated (uz = {uz:.6e} m vs uz_base/{factor} = {expected:.6e} m)"
             );
         }
@@ -109,7 +109,7 @@ fn near_incompressible_and_stiffness_contrast_fea() {
         let rx = last(&r_nu, "Support1", "reaction Fx");
         let rz = last(&r_nu, "Support1", "reaction Fz");
         assert!(
-            rel(rx, -500.0) < 1.0e-3 && rel(rz, 2000.0) < 1.0e-3,
+            rel(rx, -500.0) < 1.0e-4 && rel(rz, 2000.0) < 1.0e-4,
             "csg_bracket/nu_0.48: reaction ({rx:.2}, {rz:.2}) N vs exact (-500, 2000) N"
         );
 
@@ -135,7 +135,7 @@ fn near_incompressible_and_stiffness_contrast_fea() {
         // Exact 1D conduction: T_hot = 300 + q * L / (200 * factor) = 300 + 100 / factor.
         let t_hot = last(&r, "Slab", "hot temperature mean");
         let t_exact = 300.0 + 100.0 / factor;
-        assert!(rel(t_hot, t_exact) < 1.0e-3, "{label}: hot temperature {t_hot:.4} K vs exact {t_exact:.4} K");
+        assert!(rel(t_hot, t_exact) < 1.0e-4, "{label}: hot temperature {t_hot:.4} K vs exact {t_exact:.4} K");
     }
 }
 

@@ -41,7 +41,7 @@ fn axial_bar_modes() {
         for nn in [1.0, 2.0] {
             let exact = (2.0 * nn - 1.0) / (4.0 * l) * c;
             let got = nearest(exact);
-            if rel(got, exact) >= 0.01 {
+            if rel(got, exact) >= 2e-3 {
                 fails.push(format!("{what} mode {nn}: {got:.2} Hz vs {exact:.2} Hz (modes {freqs:.1?})"));
             }
         }

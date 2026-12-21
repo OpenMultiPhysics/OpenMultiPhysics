@@ -72,7 +72,7 @@ fn extreme_t4_radiation_convergence() {
 
             let t_final = last(&r, "Mass", "temperature");
             assert!(
-                rel(t_final, t_eq) < 1.0e-5,
+                rel(t_final, t_eq) < 1.0e-6,
                 "{label}: converged T = {t_final:.6} K vs analytic T_eq = {t_eq:.6} K (rel {:.3e})",
                 rel(t_final, t_eq)
             );

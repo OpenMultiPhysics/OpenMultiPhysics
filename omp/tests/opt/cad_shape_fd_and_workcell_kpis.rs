@@ -64,6 +64,8 @@ fn blank_case_result(channels: Vec<ChannelMeta>, time: Vec<f64>, data: Vec<Vec<f
         log: vec![],
         error: None,
         wall_time: 0.0,
+        simulated_time: None,
+        solver_wall_time: None,
         n_coords: (0, 0, 0),
         field_name: String::new(),
         harmonics: vec![],

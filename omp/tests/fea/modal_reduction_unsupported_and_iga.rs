@@ -32,12 +32,12 @@ fn modal_reduction_unsupported_and_iga() {
 
     let mut bld = B::new("reduced solid", "");
     let blk = bld.add(
-        "fe_solid",
-        "Block",
+        "fe_line",
+        "AncfBeam",
         300.0,
         100.0,
         &[
-            ("element", ch("Tetra 4 (corotational)")),
+            ("element", ch("ANCF beam 3243")),
             ("size", n(0.1)),
             ("min_size", n(0.1)),
             ("reduce", b(true)),
@@ -45,19 +45,12 @@ fn modal_reduction_unsupported_and_iga() {
             ("gravity", b(false)),
         ],
     );
-    bld.set_fe(
-        blk,
-        solid_box(
-            [0.0; 3],
-            [0.4, 0.2, 0.2],
-            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [0.4, 0.0, 0.0], [1.0, 0.0, 0.0])],
-        ),
-    );
-    bld.fix(blk, "root", 100.0, 100.0);
-    let mut tet = bld.p;
-    tet.study.kind = StudyKind::Modal;
-    let errs = validation_errors(&tet);
-    assert!(errs.iter().any(|e| e.to_lowercase().contains("modal reduction")), "Tetra 4: {errs:?}");
+    bld.set_fe(blk, line(vec![[0.0; 3], [0.4, 0.0, 0.0]], vec![]));
+    bld.fix(blk, "end A", 100.0, 100.0);
+    let mut ancf = bld.p;
+    ancf.study.kind = StudyKind::Modal;
+    let errs = validation_errors(&ancf);
+    assert!(errs.iter().any(|e| e.to_lowercase().contains("modal reduction")), "ANCF beam 3243: {errs:?}");
 
     // IGA beam: reduced against unreduced
     let mut reduced = demo_id("modal_reduction");
@@ -72,7 +65,7 @@ fn modal_reduction_unsupported_and_iga() {
     assert!(rr.modes.len() >= 4 && rf.modes.len() >= 4, "{} reduced / {} full modes", rr.modes.len(), rf.modes.len());
     for k in 0..4 {
         assert!(
-            rel(rr.modes[k].freq, rf.modes[k].freq) < 0.01,
+            rel(rr.modes[k].freq, rf.modes[k].freq) < 2e-3,
             "mode {}: {} (reduced) vs {} Hz (full)",
             k + 1,
             rr.modes[k].freq,
@@ -81,6 +74,6 @@ fn modal_reduction_unsupported_and_iga() {
     }
     let (e, rho, l) = (1e9f64, 1000.0f64, 10.0f64);
     let (i_, a) = (0.2 * 0.1f64.powi(3) / 12.0, 0.1 * 0.2);
-    let f1 = 1.8751f64.powi(2) / (2.0 * std::f64::consts::PI) * (e * i_ / (rho * a * l.powi(4))).sqrt();
-    assert!(rel(rr.modes[0].freq, f1) < 0.01, "first bending mode {} Hz vs Euler-Bernoulli {f1}", rr.modes[0].freq);
+    let f1 = 1.87510407f64.powi(2) / (2.0 * std::f64::consts::PI) * (e * i_ / (rho * a * l.powi(4))).sqrt();
+    assert!(rel(rr.modes[0].freq, f1) < 2e-3, "first bending mode {} Hz vs Euler-Bernoulli {f1}", rr.modes[0].freq);
 }

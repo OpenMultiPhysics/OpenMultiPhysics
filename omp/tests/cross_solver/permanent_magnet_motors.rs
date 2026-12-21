@@ -383,6 +383,7 @@ fn solve_spm_10p12s_peak_torque(m: &SpmModel, h_mesh: f64) -> f64 {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
 
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
@@ -608,6 +609,7 @@ fn comsol_linear_magnetic_gear_11_to_4_force_ratio() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let pm_mat = MagMaterial {
         name: "NdFeB_1p4T".into(),
@@ -624,6 +626,7 @@ fn comsol_linear_magnetic_gear_11_to_4_force_ratio() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
     axi.set_region(0, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
     axi.set_region(1, RegionPropAxi { mat: steel.clone(), ..Default::default() });

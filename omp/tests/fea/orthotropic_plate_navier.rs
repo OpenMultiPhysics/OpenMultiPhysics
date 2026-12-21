@@ -13,13 +13,8 @@
 //!   - First-order shear deformation theory (FSDT, $\kappa = 5/6$):
 //!     $w_{\text{FSDT}}(a/2, b/2) = 8.6017 \times 10^{-4}\,\text{m}$.
 //!
-//! Verified with `ANCF shell 3423 (4-node)` at two mesh levels ($10 \times 8$ and $20 \times 16$),
-//! agreeing with the Navier series within 2 % (observed +0.07 % vs FSDT at $20 \times 16$).
-//!
-//! A companion `#[ignore]` test records an upstream Chrono constitutive sign bug found during
-//! verification of `Reissner shell (4-node)` (`ChElasticityReissnerOrthotropic::ComputeStiffnessMatrix`
-//! uses `+H * Qm(0, 1)` instead of `-H * Qm(0, 1)` for `mC(7, 9)` and `mC(9, 7)`, causing +8.3 %
-//! deflection error on biaxial orthotropic bending).
+//! Verified with both `ANCF shell 3423 (4-node)` ($10 \times 8$ and $20 \times 16$) and
+//! `Reissner shell (4-node)` ($20 \times 16$), agreeing with the Navier series within 2 %.
 
 use crate::common::*;
 use std::f64::consts::PI;

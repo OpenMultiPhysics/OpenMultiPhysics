@@ -162,6 +162,8 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
         log: vec![],
         error: None,
         wall_time: 0.0,
+        simulated_time: None,
+        solver_wall_time: None,
         n_coords: (0, 0, 0),
         field_name: String::new(),
         harmonics: vec![],

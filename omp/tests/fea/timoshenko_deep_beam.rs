@@ -1,7 +1,7 @@
 //! Shear deformation of a deep cantilever (L/h = 5, square section, ν = 0.3) under a tip load:
 //! the Timoshenko elements add the shear deflection P·L/(κ·G·A) to the Euler-Bernoulli
-//! P·L³/(3·E·I) (κ = 5/6 for the tapered Timoshenko sections, Cowper's 10(1+ν)/(12+11ν) for the
-//! IGA Cosserat rod), while the Euler beam gives the bending part only (3 % less here).
+//! P·L³/(3·E·I) (Cowper's 10(1+ν)/(12+11ν) for the tapered Timoshenko and IGA Cosserat rod
+//! sections), while the Euler beam gives the bending part only (3 % less here).
 
 use crate::common::*;
 
@@ -14,8 +14,8 @@ fn timoshenko_deep_beam() {
     let mut fails = vec![];
     for (el, kappa) in [
         ("Euler beam", f64::INFINITY),
-        ("Tapered Timoshenko beam", 5.0 / 6.0),
-        ("Tapered Timoshenko beam (FPM)", 5.0 / 6.0),
+        ("Tapered Timoshenko beam", cowper),
+        ("Tapered Timoshenko beam (FPM)", cowper),
         ("IGA beam (Cosserat rod)", cowper),
     ] {
         let mut bld = B::new("deep cantilever", "");
@@ -52,7 +52,7 @@ fn timoshenko_deep_beam() {
         let r = run(&prj, 0);
         let got = -last(&r, "Beam", "end B displacement z");
         let exact = bend + p * l / (kappa * g * a);
-        if rel(got, exact) >= 0.005 {
+        if rel(got, exact) >= 5e-4 {
             fails.push(format!("{el}: {got:.6e} vs {exact:.6e} (bending only {bend:.6e})"));
         }
     }

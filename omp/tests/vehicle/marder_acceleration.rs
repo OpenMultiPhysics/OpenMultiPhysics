@@ -11,11 +11,11 @@
 //! * Low-rpm 1st-gear tractive-force upper bound: at `v ≈ 1.1 m/s`, `ω_eng = (v / R_s) / r_1 ≈ 224 rpm < 702 rpm`,
 //!   so `T_eng ≤ 700 N·m`, `F_trac ≤ 700 / (0.1708 * 0.275) = 14.90 kN`, giving `v(3 s) < (F_trac / m_chassis) * 3 s
 //!   = 1.79 m/s`. With total mass ~33 t and mid-ramp torque ~630 N·m, lossless acceleration is `a ≈ 0.406 m/s²`,
-//!   predicting `v ≈ 1.10 m/s` and `dx ≈ 1.49 m` over the `2.71 s` after the ~0.29 s drop from `z = 0.9 m`.
+//!   predicting `v ≈ 1.40 m/s` and `dx ≈ 2.16 m` over the `3.0 s` gentle-contact start from `z = 0.79 m`.
 //! * Kinematic consistency: displacement equals `∫ v dt` (3 %) and straight-line stability.
 //! * Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground with SMC contact,
-//!   dt = 0.5 ms, Barzilai-Borwein: 1.50 m and 1.10 m/s at 3 s; 10–12 % tolerances cover track-shoe contact and rolling
-//!   losses).
+//!   e = 0.10, `BrakeType::SHAFTS`, dt = 0.5 ms, `init_pos z = 0.79 m`, default tracked-vehicle VI cap = 150:
+//!   2.16 m and 1.40 m/s at 3 s; 10–12 % tolerances cover track-shoe contact and rolling losses).
 
 use crate::common::*;
 
@@ -34,8 +34,8 @@ fn marder_acceleration() {
             ("model", ch("Marder")),
             ("engine", ch("Simple map")),
             ("transmission", ch("Automatic (simple map)")),
-            ("brake", ch("Simple")),
-            ("init_pos", v3(0.0, 0.0, 0.9)),
+            ("brake", ch("Shafts")),
+            ("init_pos", v3(0.0, 0.0, 0.79)),
         ],
     );
     let t = bld.add(
@@ -62,7 +62,7 @@ fn marder_acceleration() {
     let mut p = bld.p;
     p.study.t_end = 3.0;
     p.study.dt = 5e-4;
-    p.study.out_dt = 0.05;
+    p.study.out_dt = 0.005;
     p.study.integrator = Integrator::EulerImplicitLinearized;
     p.study.solver = Some(omp::model::LinearSolver::BarzilaiBorwein);
     let r = run(&p, 0);
@@ -90,10 +90,10 @@ fn marder_acceleration() {
         0.5 * a_max_low_rpm * 9.0
     );
 
-    // Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground, corroborated by the
-    // lossless 1st-gear low-rpm tractive estimate a ≈ 0.406 m/s² over 2.71 s after the ~0.29 s drop from z = 0.9 m)
-    assert!(rel(dx, 1.50) < 0.10, "distance {dx} m vs regression-guard baseline 1.50 m");
-    assert!(rel(v3s, 1.10) < 0.12, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.10 m/s");
+    // Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground after upstream
+    // e = 0.10, `SHAFTS` brake, and released-clutch fixes; gentle contact z = 0.79 m, dt = 5e-4, BB cap = 150)
+    assert!(rel(dx, 2.16) < 0.10, "distance {dx} m vs regression-guard baseline 2.16 m");
+    assert!(rel(v3s, 1.40) < 0.12, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.40 m/s");
     assert!(speed[at(3.0)] > speed[at(1.0)], "speed {} -> {}", speed[at(1.0)], speed[at(3.0)]);
     // kinematic consistency: displacement equals integral of forward speed
     let dx_int: f64 =

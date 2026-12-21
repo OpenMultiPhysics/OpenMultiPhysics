@@ -224,6 +224,7 @@ fn comsol_li_battery_1d_capacity_at_01c() {
             t_ambient_k: m.temp_k,
             thermal_arrhenius: false,
             external_thermal: true,
+            electrolyte_law: omp::electrochem::ElectrolyteTransportLaw::Constant,
         }
     };
 
@@ -303,6 +304,7 @@ fn comsol_lib_single_particle_p2d_vs_spme_alignment() {
         t_ambient_k: m.temp_k,
         thermal_arrhenius: false,
         external_thermal: true,
+        electrolyte_law: omp::electrochem::ElectrolyteTransportLaw::Constant,
     };
 
     let i_1c = 25.0; // ~1C areal current density

@@ -16,7 +16,9 @@ fn tracked_chassis_payload_reaction_is_weight_and_inertia() {
         return;
     }
     let (m, g) = (1000.0, 9.81);
-    let r = run(&demo_id("veh_tracked_payload"), 0);
+    let mut p = demo_id("veh_tracked_payload");
+    p.study.out_dt = 0.0005;
+    let r = run(&p, 0);
     let f: Vec<Vec<f64>> = ["x", "y", "z"].iter().map(|a| channel(&r, "Mount", &format!("reaction F{a}"))).collect();
     let a: Vec<Vec<f64>> =
         ["x", "y", "z"].iter().map(|a| channel(&r, "Payload", &format!("acceleration {a}"))).collect();

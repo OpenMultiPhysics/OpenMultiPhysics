@@ -16,8 +16,7 @@ use omp::layout_flow::quality;
 
 /// Examples with lines through boxes: (id, count of connection-and-box pairs). Fix the layout of an entry and lower or
 /// delete it; never raise a number or add an id.
-const KNOWN_LINE_THROUGH_BOX: &[(&str, usize)] =
-    &[("cfd_drone", 1), ("gas_engine_v8_ecu", 14), ("mfg_virtual_welding_cell_flagship", 2)];
+const KNOWN_LINE_THROUGH_BOX: &[(&str, usize)] = &[];
 
 /// Examples with name-label collisions (a label on a box or on another label): (id, count). Same rule.
 const KNOWN_LABEL_COLLISION: &[(&str, usize)] = &[("el_cmos_adder_4bit", 2)];

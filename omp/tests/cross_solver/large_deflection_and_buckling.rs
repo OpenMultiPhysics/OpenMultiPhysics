@@ -62,6 +62,31 @@ struct TrussTowerRef {
 }
 
 #[derive(Deserialize)]
+struct Vm309Geom {
+    l: f64,
+    area: f64,
+    ip: f64,
+    iw_cm6: f64,
+    j_cm4: f64,
+}
+
+#[derive(Deserialize)]
+struct Vm309Mat {
+    #[serde(rename = "E_kn_cm2")]
+    e_kn_cm2: f64,
+    #[serde(rename = "G_kn_cm2")]
+    g_kn_cm2: f64,
+}
+
+#[derive(Deserialize)]
+struct Vm309Ref {
+    geometry_cm: Vm309Geom,
+    material: Vm309Mat,
+    target_modes_kn: [f64; 3],
+    mapdl_beam189_modes_kn: [f64; 3],
+}
+
+#[derive(Deserialize)]
 struct BucklingDataset {
     case: String,
     date_read: String,
@@ -69,6 +94,7 @@ struct BucklingDataset {
     vm26_cantilever_moment: Vm26Ref,
     vm17_and_comsol_postbuckling_shell: PostbucklingRef,
     comsol_truss_tower_buckling: TrussTowerRef,
+    vm309_cruciform_torsional_buckling: Vm309Ref,
 }
 
 fn load_dataset() -> BucklingDataset {
@@ -337,4 +363,43 @@ fn hinged_cylindrical_shell_prebuckling_path_matches_comsol_and_vm17() {
     assert_rel_close(w_fine, pt0.target_mm, 0.03, "hinged shell 155.1 N vs Sze et al. 1.846 mm");
     assert!(w_coarse > 0.0 && w_fine > 0.0, "expected positive downward shell deflection");
     let _ = PI;
+}
+
+#[test]
+fn vm309_cruciform_torsional_buckling_matches_mapdl() {
+    let ds = load_dataset();
+    let vm = &ds.vm309_cruciform_torsional_buckling;
+    let g = &vm.geometry_cm;
+    let m = &vm.material;
+
+    // Convert cm / kN units to SI (m / N).
+    let l = g.l * 1.0e-2;
+    let area = g.area * 1.0e-4;
+    let ip = g.ip * 1.0e-8;
+    let iyy = 0.5 * ip;
+    let izz = 0.5 * ip;
+    let j = g.j_cm4 * 1.0e-8;
+    let iw = g.iw_cm6 * 1.0e-12;
+    let e = m.e_kn_cm2 * 1.0e7;
+    let g_mod = m.g_kn_cm2 * 1.0e7;
+
+    let mut sim = omp::chrono::Sim::new(false).expect("create Sim for VM309 Vlasov buckling");
+    // Warping-free pinned-pinned (bc_kind = 0), p_ref = 1000 N so load factors are directly in kN.
+    let modes_kn = sim
+        .buckling_solve_vlasov([l, e, g_mod, area, iyy, izz, j, iw, ip], None, 0, 40, 1000.0, 3)
+        .expect("VM309 Vlasov torsional buckling");
+    assert_eq!(modes_kn.len(), 3, "expected 3 torsional buckling modes");
+    for k in 0..3 {
+        let tgt = vm.target_modes_kn[k];
+        let mapdl = vm.mapdl_beam189_modes_kn[k];
+        println!(
+            "VM309 mode {}: OMP={:.3} kN vs target={tgt:.3} kN ({:.4}%), MAPDL BEAM189={mapdl:.3} kN ({:.4}%)",
+            k + 1,
+            modes_kn[k],
+            rel(modes_kn[k], tgt) * 100.0,
+            rel(modes_kn[k], mapdl) * 100.0
+        );
+        assert_rel_close(modes_kn[k], tgt, 0.002, &format!("VM309 mode {} vs analytical", k + 1));
+        assert_rel_close(modes_kn[k], mapdl, 0.002, &format!("VM309 mode {} vs MAPDL BEAM189", k + 1));
+    }
 }

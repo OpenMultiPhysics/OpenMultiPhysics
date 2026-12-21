@@ -86,14 +86,14 @@ fn staggered_machine_on_shaft_power_balance() {
         );
         assert!(slip > 100.0, "{label}: slip speed {slip:.2} rad/s, the brake locked");
         assert!((t_brake + 10.0).abs() < 1e-3, "{label}: brake torque {t_brake:.5} N.m vs -10");
-        assert!(rel(t_em, 10.0) < 2e-3, "{label}: electromagnetic torque {t_em:.5} N.m vs the brake torque 10 N.m");
+        assert!(rel(t_em, 10.0) < 1e-3, "{label}: electromagnetic torque {t_em:.5} N.m vs the brake torque 10 N.m");
         assert!(
             rel(p_brake, 10.0 * slip) < 1e-4,
             "{label}: brake power {p_brake:.2} W vs torque * slip {:.2} W",
             10.0 * slip
         );
         assert!(
-            rel(600.0 * i_dc, p_el) < 1e-3,
+            rel(600.0 * i_dc, p_el) < 5e-4,
             "{label}: DC power {:.2} W vs motor electrical power {p_el:.2} W",
             600.0 * i_dc
         );
@@ -166,7 +166,7 @@ fn staggered_liquid_pipe_wall_heat_action_reaction() {
             let taken = last(&r, pipe, "heat from wall");
             let given = last(&r, wall, "heat flow in");
             assert!(taken > 100.0, "{label} {pipe}: the pipe takes only {taken:.2} W from the wall");
-            assert!(rel(given, taken) < 1e-6, "{label} {pipe}: wall gives {given:.4} W, pipe takes {taken:.4} W");
+            assert!(rel(given, taken) < 1e-7, "{label} {pipe}: wall gives {given:.4} W, pipe takes {taken:.4} W");
         }
         let q = last(&r, "Gnielinski", "heat from wall");
         match q0 {
@@ -232,14 +232,14 @@ fn staggered_refrigerant_heat_exchanger_and_compressor_balance() {
             last(&r, "Compressor", "cooling capacity"),
             last(&r, "Compressor", "shaft power"),
         );
-        assert!(rel(last(&r, "GasCooler", "heat rejected"), qh) < 1e-4, "{label}: gas cooler heat vs heating capacity");
+        assert!(rel(last(&r, "GasCooler", "heat rejected"), qh) < 1e-5, "{label}: gas cooler heat vs heating capacity");
         assert!(
-            rel(last(&r, "Evaporator", "heat absorbed"), qc) < 1e-4,
+            rel(last(&r, "Evaporator", "heat absorbed"), qc) < 1e-5,
             "{label}: evaporator heat vs cooling capacity"
         );
         let w = (1.0 - num(&p, "ref_compressor", "f_loss")) * sh;
         assert!(
-            (qh - qc - w).abs() < 1e-4 * sh,
+            (qh - qc - w).abs() < 1e-5 * sh,
             "{label}: Qh - Qc = {:.3} W vs (1 - f_loss) shaft power {w:.3} W",
             qh - qc
         );

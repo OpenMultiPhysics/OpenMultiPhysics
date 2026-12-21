@@ -211,6 +211,7 @@ fn maxwell_stress_and_virtual_work_airgap_force() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
     fem.set_region(1, RegionProp2D { mat: iron_mat.clone(), ..Default::default() });

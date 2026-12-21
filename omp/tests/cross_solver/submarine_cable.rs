@@ -196,10 +196,12 @@ fn comsol_submarine_cable_02_capacitance_curved_p2_fe() {
     );
 }
 
+#[derive(Clone, Copy)]
 struct CableMqsOut {
     p_cond_kw_km: f64,
     p_screen_kw_km: f64,
     p_armor_kw_km: f64,
+    p_armor_hyst_kw_km: f64,
     r_ac_mohm_km: f64,
     l_mh_km: f64,
     screen_v_10km_v: f64,
@@ -207,14 +209,15 @@ struct CableMqsOut {
 
 /// Solves the 3-core 220 kV submarine cable 2D planar harmonic MQS problem (`Fem2dModel::solve_harmonic`)
 /// with 3 solid copper phases, 3 solid lead screens (either solidly bonded or single-point bonded),
-/// and a homogenized galvanized-steel armor ring.
-fn solve_submarine_cable_2d_mqs(
+/// and a homogenized galvanized-steel armor ring (with optional imaginary hysteresis permeability `mu_r_imag`).
+fn solve_submarine_cable_2d_mqs_ex(
     m: &CableModel,
     t_cond_c: f64,
     t_screen_c: f64,
     t_armor_c: f64,
     single_point_bond: bool,
     h_size: f64,
+    armor_mu_r_imag: f64,
 ) -> CableMqsOut {
     let d_pha = m.d_ins_m + 2.0 * m.t_pbs_m + 2.0 * m.t_pe_m;
     let d_pha3 = d_pha * (2.0 / 3.0_f64.sqrt() + 1.0);
@@ -298,6 +301,7 @@ fn solve_submarine_cable_2d_mqs(
         t_ref: 20.0,
         k_stack: 1.0,
         pm: None,
+        mu_r_imag: armor_mu_r_imag,
     };
     fem.set_region(7, RegionProp2D { mat: armor_mat, sigma_override: Some(sig_arm), ..Default::default() });
 
@@ -349,20 +353,22 @@ fn solve_submarine_cable_2d_mqs(
 
     let sol = fem.solve_harmonic(omega, &exc, 1).expect("submarine cable harmonic MQS");
 
-    // Integrate per-region volumetric ohmic/eddy loss density [W/m^3] * area [m^2] -> W/m = kW/km:
-    let (mut p_cond, mut p_scr, mut p_arm) = (0.0, 0.0, 0.0);
+    // Integrate per-region volumetric ohmic/eddy + hysteresis loss density [W/m^3] * area [m^2] -> W/m = kW/km:
+    let (mut p_cond, mut p_scr, mut p_arm, mut p_arm_hyst) = (0.0, 0.0, 0.0, 0.0);
     for (ei, &loss_w_m3) in sol.elem_eddy_loss.iter().enumerate() {
         let tri = &fem.elems[ei];
         let (p0, p1, p2) = (fem.nodes[tri[0]], fem.nodes[tri[1]], fem.nodes[tri[2]]);
         let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
         let loss_w_m = loss_w_m3 * area;
+        let hyst_w_m = sol.elem_hyst_loss.get(ei).copied().unwrap_or(0.0) * area;
         let reg = fem.mesh.elem_region_of(ei);
         if (1..=3).contains(&reg) {
             p_cond += loss_w_m;
         } else if (4..=6).contains(&reg) {
             p_scr += loss_w_m;
         } else if reg == 7 {
-            p_arm += loss_w_m;
+            p_arm += loss_w_m + hyst_w_m;
+            p_arm_hyst += hyst_w_m;
         }
     }
 
@@ -384,10 +390,22 @@ fn solve_submarine_cable_2d_mqs(
         p_cond_kw_km: p_cond,
         p_screen_kw_km: p_scr,
         p_armor_kw_km: p_arm,
+        p_armor_hyst_kw_km: p_arm_hyst,
         r_ac_mohm_km: r_ac_sum / 3.0,
         l_mh_km: l_sum / 3.0,
         screen_v_10km_v: screen_v_10km,
     }
+}
+
+fn solve_submarine_cable_2d_mqs(
+    m: &CableModel,
+    t_cond_c: f64,
+    t_screen_c: f64,
+    t_armor_c: f64,
+    single_point_bond: bool,
+    h_size: f64,
+) -> CableMqsOut {
+    solve_submarine_cable_2d_mqs_ex(m, t_cond_c, t_screen_c, t_armor_c, single_point_bond, h_size, 0.0)
 }
 
 #[test]
@@ -489,5 +507,37 @@ fn comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal() {
         r_th.phase_loss_kw_km,
         r_th.screen_loss_kw_km,
         r_th.armor_loss_kw_km
+    );
+
+    // 4. Complex armor permeability (mu_r = 100 - 50j equivalent effective imaginary part):
+    //    adds non-zero hysteresis loss and shifts total armor loss closer to COMSOL's complex-mu result.
+    let f_arm = (m.n_arm as f64 * (0.5 * m.t_arm_m).powi(2))
+        / ((0.5 * (0.5 * (m.d_cab_m + (m.d_ins_m + 2.0 * m.t_pbs_m + 2.0 * m.t_pe_m) * (2.0 / 3.0_f64.sqrt() + 1.0)) + m.t_arm_m)).powi(2)
+            - (0.5 * (0.5 * (m.d_cab_m + (m.d_ins_m + 2.0 * m.t_pbs_m + 2.0 * m.t_pe_m) * (2.0 / 3.0_f64.sqrt() + 1.0)) - m.t_arm_m)).powi(2));
+    let mu_c_re = m.mu_r_arm_re;
+    let mu_c_im = -50.0_f64;
+    let num_re = mu_c_re - 1.0;
+    let den_re = mu_c_re + 1.0;
+    let den_norm2 = den_re * den_re + mu_c_im * mu_c_im;
+    let rat_re = (num_re * den_re + mu_c_im * mu_c_im) / den_norm2;
+    let rat_im = (mu_c_im * den_re - num_re * mu_c_im) / den_norm2;
+    let m1_re = 1.0 + f_arm * rat_re;
+    let m1_im = f_arm * rat_im;
+    let m2_re = 1.0 - f_arm * rat_re;
+    let m2_im = -f_arm * rat_im;
+    let eff_im = -((m1_im * m2_re - m1_re * m2_im) / (m2_re * m2_re + m2_im * m2_im));
+    let out_complex = solve_submarine_cable_2d_mqs_ex(m, 20.0, 20.0, 20.0, false, 0.012, eff_im.max(0.0));
+    println!(
+        "Submarine cable complex mu armor (mu_r_imag_eff={eff_im:.3}): real={:.2} kW/km, complex={:.2} kW/km (hyst={:.2} kW/km), COMSOL={:.2} kW/km",
+        out_solid.p_armor_kw_km, out_complex.p_armor_kw_km, out_complex.p_armor_hyst_kw_km, r_solid.armor_loss_kw_km
+    );
+    assert!(out_complex.p_armor_hyst_kw_km > 0.0, "expected positive armor hysteresis loss");
+    assert!(
+        (out_complex.p_armor_kw_km - r_solid.armor_loss_kw_km).abs()
+            <= (out_solid.p_armor_kw_km - r_solid.armor_loss_kw_km).abs() + 0.5,
+        "complex mu armor loss {:.2} should not move away from COMSOL {:.2} relative to real mu {:.2}",
+        out_complex.p_armor_kw_km,
+        r_solid.armor_loss_kw_km,
+        out_solid.p_armor_kw_km
     );
 }

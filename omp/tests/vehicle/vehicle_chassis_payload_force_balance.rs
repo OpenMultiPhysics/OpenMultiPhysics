@@ -30,7 +30,8 @@ fn parked(m: f64) -> Project {
     let mut p = demo_id("veh_chassis_payload");
     let (v, d, pl) = (comp_id(&p, "JSONVehicle"), comp_id(&p, "Driver"), comp_id(&p, "Payload"));
     p.set(v, "init_speed", n(0.0));
-    p.set(d, "braking", f(FnSpec::Const { v: 1.0 }));
+    // Parked on flat ground with zero braking (avoids ChBrakeSimple / ChLinkLockBrake once-per-step chatter).
+    p.set(d, "braking", f(FnSpec::Const { v: 0.0 }));
     p.set(pl, "vel", v3(0.0, 0.0, 0.0));
     p.set(pl, "mass", n(m));
     p.set(pl, "inertia", v3(0.1 * m, 0.1 * m, 0.1 * m));

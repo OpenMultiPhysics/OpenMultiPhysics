@@ -1,4 +1,4 @@
-//! Static weight balance (ΣF_z = m·g within 1 %) and level attitude for every predefined wheeled
+//! Static weight balance (ΣF_z = m·g within 0.7 %) and level attitude for every predefined wheeled
 //! vehicle template in `omp::vehicle::WHEELED_MODELS` and every steering template in
 //! `omp::vehicle::STEERINGS`, plus an `OMP_SKIP_SLOW`-gated 0.1 s load-and-settle sweep over
 //! Chrono::Vehicle JSON part files.
@@ -9,7 +9,7 @@
 //! * Curb masses `m_total` [kg] for each predefined Chrono::Vehicle model with `TMeasy` tires are
 //!   the sum of chassis, suspension, steering, wheel, and tire masses defined in Chrono's
 //!   `chrono_models/vehicle` subsystem sources.
-//! * Tolerance: 1 % on ΣF_z vs m·g (accounts for residual < 10 mm/s suspension oscillation at
+//! * Tolerance: 0.7 % on ΣF_z vs m·g (accounts for residual < 10 mm/s suspension oscillation at
 //!   t = 2.0 s), 0.03 rad (1.7°) on |roll| and 0.05 rad (2.9°) on |pitch| (accommodates minor
 //!   static suspension rake in asymmetric truck models).
 
@@ -36,6 +36,7 @@ const MODEL_SPECS: &[(&str, f64, f64, f64)] = &[
     ("Jeep Cherokee", 0.50, 2e-3, 2061.7),
     ("BMW E90", 0.35, 2e-3, 1910.6),
     ("ARTcar (1:10 RC car)", 0.15, 2e-3, 6.84),
+    // Exact Chrono Duro mass (TMeasy): 5526.025 kg subsystems + 90.0 kg roll-stabilizer linkage in Duro_Vehicle.cpp.
     ("Duro", 0.45, 1e-3, 5616.0),
     ("Mercedes G500", 0.55, 2e-3, 2930.8),
     ("Unimog U401", 0.55, 1e-3, 3141.4),
@@ -122,7 +123,7 @@ fn every_wheeled_model_settles_to_its_weight_and_level_attitude() {
             fails.push(format!("{model}: non-finite settled state (Fz={fz_sum}, roll={roll}, pitch={pitch})"));
             continue;
         }
-        if rel(fz_sum, w_ref) > 0.01 {
+        if rel(fz_sum, w_ref) > 0.007 {
             fails.push(format!(
                 "{model}: ΣF_z = {fz_sum:.1} N (m={:.1} kg) vs m·g = {w_ref:.1} N (m_ref={m_curb:.1} kg), rel={:.2}%",
                 fz_sum / G,
@@ -149,14 +150,14 @@ fn all_steering_types_settle_to_weight_and_turn_front_wheels() {
     }
     let w_hmmwv = 2577.3 * G;
     for &steering in STEERINGS {
-        // 1. Straight parked settling check (ΣF_z = m·g within 1 %, level attitude).
+        // 1. Straight parked settling check (ΣF_z = m·g within 0.7 %, level attitude).
         let r0 = run(&parked_vehicle("HMMWV (full)", steering, 0.65, 2e-3, 1.5, 0.0), 0);
         let from = r0.time.iter().position(|&t| t >= 1.2 - 1e-9).unwrap();
         let fz_ch = channel(&r0, "Road", "vertical load (sum of tire Fz)");
         let fz_mean = fz_ch[from..].iter().sum::<f64>() / (fz_ch.len() - from) as f64;
         let roll = last(&r0, "Veh", "roll");
         let pitch = last(&r0, "Veh", "pitch");
-        assert_rel_close(fz_mean, w_hmmwv, 0.01, &format!("steering '{steering}': ΣF_z vs m·g"));
+        assert_rel_close(fz_mean, w_hmmwv, 0.007, &format!("steering '{steering}': ΣF_z vs m·g"));
         assert!(roll.abs() < 0.02, "steering '{steering}': roll = {roll} rad");
         assert!(pitch.abs() < 0.02, "steering '{steering}': pitch = {pitch} rad");
 

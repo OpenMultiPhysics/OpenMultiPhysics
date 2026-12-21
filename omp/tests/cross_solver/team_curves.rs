@@ -238,6 +238,7 @@ fn build_team30a_model(m: &Team30Model, h_mesh: f64) -> Fem2dModel {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let stator_steel = MagMaterial {
         name: "StatorSteel".into(),
@@ -247,6 +248,7 @@ fn build_team30a_model(m: &Team30Model, h_mesh: f64) -> Fem2dModel {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     let rotor_al = MagMaterial {
         name: "RotorAl".into(),
@@ -256,6 +258,7 @@ fn build_team30a_model(m: &Team30Model, h_mesh: f64) -> Fem2dModel {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
@@ -505,6 +508,7 @@ fn solve_team28_levitation_force(m: &Team28Model, h_gap_m: f64, h_mesh: f64) -> 
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
     axi.set_region(0, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
     axi.set_region(1, RegionPropAxi { mat: al, ..Default::default() });

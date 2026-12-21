@@ -24,7 +24,7 @@
 use omp::pde::solid::czm::{
     BilinearLaw, CohesiveInterface, CzmOptions, run_displacement_control,
 };
-use omp::pde::solid::fracture::{CrackTip, domain_integrals, k_from_j, tada_center_crack};
+use omp::pde::solid::fracture::{CrackTip, domain_integrals, domain_integrals_thermal, k_from_j, tada_center_crack};
 use omp::pde::solid::mat::{PlaneKind, iso_plane, orthotropic3d, plane_from_3d};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, graded, spider_mesh, uniform};
 use omp::pde::solid::solid2d::{Solid2d, fix_nodes, solve_dirichlet};
@@ -81,11 +81,44 @@ struct Vm143Ref {
 }
 
 #[derive(Deserialize)]
+struct Vm262Geom {
+    a: f64,
+    #[serde(rename = "L")]
+    l: f64,
+    #[serde(rename = "W")]
+    w: f64,
+}
+
+#[derive(Deserialize)]
+struct Vm262Mat {
+    #[serde(rename = "E")]
+    e: f64,
+    nu: f64,
+    alpha: f64,
+    #[serde(rename = "T0_c")]
+    t0_c: f64,
+}
+
+#[derive(Deserialize)]
+struct Vm262Ki {
+    target: f64,
+    mapdl: f64,
+}
+
+#[derive(Deserialize)]
+struct Vm262Ref {
+    geometry_m: Vm262Geom,
+    material: Vm262Mat,
+    ki: Vm262Ki,
+}
+
+#[derive(Deserialize)]
 struct FractureCases {
     vm248_dcb_czm: Vm248Ref,
     vm46_enf_err: Vm46Ref,
     vm178_dcb_err: Vm178Ref,
     vm143_center_crack_plate: Vm143Ref,
+    vm262_thermal_crack: Vm262Ref,
 }
 
 #[derive(Deserialize)]
@@ -513,4 +546,75 @@ fn vm143_center_crack_plate_ki_agrees_with_mapdl() {
     assert!((ki_f - ki_c).abs() / ki_f < 0.01, "VM143 mesh convergence: coarse {ki_c:.5} vs fine {ki_f:.5}");
     // Tall-plate limit (h/b = 3.0) reproduces infinite-strip Brown-Srawley 1.0249 within 0.5%.
     assert!(err_tall_tgt < 0.005, "VM143 tall plate K_I = {ki_tall:.5} vs Brown-Srawley {:.4}", vm.ki.target);
+}
+
+#[test]
+fn vm262_thermal_crack_ki_agrees_with_mapdl() {
+    let data = load_dataset();
+    let vm = &data.cases.vm262_thermal_crack;
+    let (a, w, l) = (vm.geometry_m.a, vm.geometry_m.w, vm.geometry_m.l);
+    let (e, nu, alpha, t0) = (vm.material.e, vm.material.nu, vm.material.alpha, vm.material.t0_c);
+    let plane = PlaneKind::Strain;
+
+    // Upper-half (y >= 0) strip x in [-W, W], y in [0, L] with center crack x in [-a, a].
+    // Stitch a right spider mesh [0, W] x [0, W] around [a, 0], its x-mirror [-W, 0] x [0, W]
+    // around [-a, 0], and an upper rectangular Q8 extension [-W, W] x [W, L].
+    let boundary = [[w, 0.0], [w, w], [0.0, w], [0.0, 0.0]];
+    let rhos = graded(0.0, 1.0, 16, 1.25);
+    let right = spider_mesh([a, 0.0], &boundary, &[10, 8, 10], &rhos, ElemKind::Q8, true).unwrap();
+    let mut left = right.clone();
+    for p in &mut left.nodes {
+        p[0] = -p[0];
+    }
+    for el in &mut left.elems {
+        *el = vec![el[1], el[0], el[3], el[2], el[4], el[7], el[6], el[5]];
+    }
+    let mut mesh = right;
+    mesh.append(&left);
+    mesh.merge_coincident(1e-9);
+
+    let mut xs_top: Vec<f64> = Vec::new();
+    for el in &mesh.elems {
+        for &nid in &el[..4] {
+            let p = mesh.nodes[nid];
+            if (p[1] - w).abs() < 1e-10 {
+                xs_top.push(p[0]);
+            }
+        }
+    }
+    xs_top.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    xs_top.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+    let ext = Mesh2d::tensor(&xs_top, &uniform(w, l, 8), ElemKind::Q8);
+    mesh.append(&ext);
+    mesh.merge_coincident(1e-9);
+
+    let solid = Solid2d::new(mesh, vec![iso_plane(e, nu, plane)], 1.0);
+    let m = &solid.mesh;
+    // Linear temperature field T(x) = -(2*T0/W) * x puts the right crack tip (+a) in tension.
+    let nodal_dt: Vec<f64> = m.nodes.iter().map(|p| -(2.0 * t0 / w) * p[0]).collect();
+    let f = solid.thermal_load_nodal(e, nu, alpha, &nodal_dt);
+
+    // Restrained upper end (u_y = 0 at y = L, u_x = 0 at (0, L)), symmetry ligament (u_y = 0 for |x| >= a).
+    let mut fixed = fix_nodes(&m.nodes_where(|p| p[1].abs() < 1e-12 && p[0].abs() >= a - 1e-12), Some(1), 0.0);
+    fixed.extend(fix_nodes(&m.nodes_where(|p| (p[1] - l).abs() < 1e-12), Some(1), 0.0));
+    let pin_x = m.nodes.iter().enumerate().min_by(|(_, p1), (_, p2)| {
+        p1[0].hypot(p1[1] - l).total_cmp(&p2[0].hypot(p2[1] - l))
+    }).unwrap().0;
+    fixed.push((2 * pin_x, 0.0));
+
+    let u = solve_dirichlet(solid.ndof(), &solid.stiffness(), &f, &fixed, true).unwrap();
+    let tip = CrackTip { tip: [a, 0.0], dir: [1.0, 0.0] };
+    let r1 = domain_integrals_thermal(&solid, &u, &tip, 0.10, 0.35, e, nu, plane, true, Some((&nodal_dt, alpha)));
+    let r2 = domain_integrals_thermal(&solid, &u, &tip, 0.20, 0.60, e, nu, plane, true, Some((&nodal_dt, alpha)));
+    let kj1 = k_from_j(r1.j, e, nu, plane);
+    let err_mapdl = (r1.k1 - vm.ki.mapdl).abs() / vm.ki.mapdl;
+    let err_tgt = (r1.k1 - vm.ki.target).abs() / vm.ki.target;
+    let path_spread = (r1.k1 - r2.k1).abs() / r1.k1;
+    println!(
+        "VM262 thermal crack: K_I(c1)={:.3}, K_I(c2)={:.3}, K_J={kj1:.3} (path spread {:.2}%) vs MAPDL {:.3} ({:.2}%) / target {:.3} ({:.2}%)",
+        r1.k1, r2.k1, path_spread * 100.0, vm.ki.mapdl, err_mapdl * 100.0, vm.ki.target, err_tgt * 100.0
+    );
+    assert!(path_spread < 0.01, "VM262 thermal J/I path independence spread {:.2}%", path_spread * 100.0);
+    assert!(err_mapdl < 0.025, "VM262 K_I={:.3} vs MAPDL {:.3}", r1.k1, vm.ki.mapdl);
+    assert!(err_tgt < 0.03, "VM262 K_I={:.3} vs infinite-plate target {:.3}", r1.k1, vm.ki.target);
 }

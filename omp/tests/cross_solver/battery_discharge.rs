@@ -110,6 +110,7 @@ fn marquis2019_params(fine: bool) -> LiIonCellParams {
         t_ambient_k: 298.15,
         thermal_arrhenius: false,
         external_thermal: true,
+        electrolyte_law: omp::electrochem::ElectrolyteTransportLaw::Constant,
     }
 }
 
@@ -239,5 +240,30 @@ fn p2d_discharge_polarization_and_electrolyte_agreement_with_comsol() {
         assert!(dce_f > prev_dce, "P2D {} Delta_ce not increasing with C-rate", cr.label);
         prev_eta0 = eta0_f;
         prev_dce = dce_f;
+    }
+}
+
+#[test]
+fn p2d_capiglia1999_electrolyte_law_tightens_high_rate_salt_gradient() {
+    let data = load_dataset();
+    let mut params = marquis2019_params(true);
+    params.electrolyte_law = omp::electrochem::ElectrolyteTransportLaw::Capiglia1999;
+
+    for cr in data.c_rates.iter().filter(|c| c.c_rate >= 2.0) {
+        let (eta0, eta_mid, dce, drift) = run_crate(&params, cr.current_a_m2, cr.t_mid_s, 60);
+        assert!(drift < 1.0e-8, "Capiglia {}: Li drift={drift:.2e}", cr.label);
+        let dce_ref = cr.ce_mid_anode_mol_m3 - cr.ce_mid_cathode_mol_m3;
+        let dce_rel = (dce - dce_ref).abs() / dce_ref;
+        let eta0_abs = (eta0 - cr.eta_initial_v).abs();
+        let eta_mid_rel = (eta_mid - cr.eta_mid_v).abs() / cr.eta_mid_v;
+        println!(
+            "P2D Capiglia1999 {}: eta(0+)={eta0:.5}V (diff {:+.2} mV), eta(t_mid)={eta_mid:.5}V ({:.2}%), Delta_ce={dce:.1} vs COMSOL {dce_ref:.1} mol/m^3 ({:.2}%)",
+            cr.label,
+            (eta0 - cr.eta_initial_v) * 1e3,
+            eta_mid_rel * 100.0,
+            dce_rel * 100.0
+        );
+        assert!(eta0_abs <= (0.03 * cr.eta_initial_v).max(0.003), "Capiglia {} eta(0+)={eta0:.5}V vs {:.5}V", cr.label, cr.eta_initial_v);
+        assert!(dce_rel <= 0.12, "Capiglia {} Delta_ce={dce:.1} vs COMSOL {dce_ref:.1} ({:.2}%)", cr.label, dce_rel * 100.0);
     }
 }

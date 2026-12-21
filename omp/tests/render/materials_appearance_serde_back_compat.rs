@@ -105,6 +105,7 @@ fn appearance_files_stay_compatible_and_the_defaults_are_the_physical_ones() {
         },
         uv_mode: UvMode::Uv,
         uv_scale: 0.5,
+        hapke: None,
     };
     let back: MaterialAppearance = serde_json::from_str(&serde_json::to_string_pretty(&full).unwrap()).unwrap();
     assert_eq!(back, full);

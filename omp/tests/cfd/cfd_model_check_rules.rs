@@ -9,7 +9,10 @@
 //! wired to a domain, and strong coupling combined with features it does not support.
 
 use crate::common::*;
-use omp::cfd::defs::{BODY_SOURCES, FSI_MODES, HEAT_MODES, INLET_MODES, PROBE_MODES};
+use omp::cfd::defs::{
+    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, DIMS, FLUIDS, FSI_MODES, HEAT_MODES, INLET_MODES, PRECISIONS,
+    PROBE_MODES, RHEOLOGIES,
+};
 use omp::demos::txt;
 use omp::validate::validate;
 
@@ -302,4 +305,186 @@ fn strong_coupling_refuses_unsupported_features() {
         ("bc_z", ch("Parabolic inlet / pressure outlet")),
     ]);
     expect_none("3D duct with parabolic z faces", &duct_z, "cannot be combined");
+}
+
+// Reference gas sound speed at default cfd_domain parameters (Air, T0 = 293.15 K, γ = 1.4, c_p = 1005 J/(kg·K)):
+// R = c_p (1 - 1/γ) = 287.143 J/(kg·K), c0 = sqrt(γ R T0) ≈ 343.29 m/s.
+// Isentropic stagnation temperature: T0,stag = T0 (1 + ((γ - 1)/2) Ma^2).
+
+/// Builds a domain with one immersed body wired to `objects` using the given `heat` mode.
+fn domain_with_body(dom: &[(&str, Value)], heat: &str) -> Project {
+    let (mut b, d) = domain(dom);
+    let body = b.add("cfd_body", "Body", 100.0, 100.0, &[("source", ch(BODY_SOURCES[1])), ("heat", ch(heat))]);
+    b.con(body, "domain", d, "objects");
+    b.p
+}
+
+#[test]
+fn low_speed_air_automatic_has_no_compressibility_warnings() {
+    // U_ref = 10 m/s -> Ma_ref ≈ 0.0291 (< 0.30): low-Mach incompressible regime.
+    let p = domain_p(&[("compressibility", ch(COMPRESSIBILITY_MODES[0])), ("u_ref", n(10.0))]);
+    for needle in [
+        "forced incompressible mode",
+        "precision 'FP16S'",
+        "3D D3Q19 lattice",
+        "transonic flow",
+        "supersonic flow",
+        "high-enthalpy / hypersonic flow",
+        "high-Mach flow",
+        "high-speed liquid flow",
+    ] {
+        expect_none("low-speed air in Automatic mode", &p, needle);
+    }
+    // Same check when speed comes only from u_inf with automatic u_ref = 0.
+    let p_inf = domain_p(&[
+        ("compressibility", ch(COMPRESSIBILITY_MODES[0])),
+        ("u_inf", f(FnSpec::Const { v: 10.0 })),
+    ]);
+    expect_none("low-speed u_inf air in Automatic mode", &p_inf, "high-enthalpy / hypersonic flow");
+    expect_none("low-speed u_inf air in Automatic mode", &p_inf, "3D D3Q19 lattice");
+}
+
+#[test]
+fn forced_incompressible_warns_at_compressible_mach() {
+    // U_ref = 250 m/s -> Ma_ref ≈ 0.728 (>= 0.30).
+    let p = domain_p(&[("compressibility", ch(COMPRESSIBILITY_MODES[1])), ("u_ref", n(250.0))]);
+    expect("forced incompressible at Ma ≈ 0.73", &p, false, "forced incompressible mode at Ma_ref = ");
+    expect("forced incompressible omits shocks", &p, false, "shocks, choking, and stagnation heating");
+    // Neighboring low-Mach case emits no warning.
+    let ok = domain_p(&[("compressibility", ch(COMPRESSIBILITY_MODES[1])), ("u_ref", n(10.0))]);
+    expect_none("forced incompressible at Ma ≈ 0.029", &ok, "forced incompressible mode at Ma_ref = ");
+}
+
+#[test]
+fn forced_compressible_excludes_water_vof_rheology_and_bad_gas_params() {
+    let comp = ("compressibility", ch(COMPRESSIBILITY_MODES[2]));
+    expect(
+        "forced compressible with Water",
+        &domain_p(&[comp.clone(), ("fluid", ch(FLUIDS[1]))]),
+        true,
+        "compressible ideal-gas mode cannot be combined with 'Water (20 °C)'",
+    );
+    expect(
+        "forced compressible with VOF",
+        &domain_p(&[comp.clone(), ("free_surface", Value::Bool(true))]),
+        true,
+        "compressible ideal-gas mode cannot be combined with 'Free surface (VOF)'",
+    );
+    expect(
+        "forced compressible with Carreau-Yasuda",
+        &domain_p(&[comp.clone(), ("rheology", ch(RHEOLOGIES[1]))]),
+        true,
+        "compressible ideal-gas mode cannot be combined with non-Newtonian Carreau-Yasuda rheology",
+    );
+    for bad_gamma in [1.01, 1.80] {
+        let p = domain_p(&[comp.clone(), ("gamma", n(bad_gamma))]);
+        expect("out-of-range gamma", &p, true, "specific heat ratio γ = ");
+        expect("out-of-range gamma bounds", &p, true, "must lie in [1.02, 1.67]");
+    }
+    for bad_p_amb in [0.0, -100.0] {
+        expect(
+            "non-positive p_amb in compressible mode",
+            &domain_p(&[comp.clone(), ("p_amb", n(bad_p_amb))]),
+            true,
+            "ambient static pressure p_amb must be > 0 Pa in compressible mode",
+        );
+    }
+    let ok = domain_p(&[comp, ("gamma", n(1.4)), ("p_amb", n(101_325.0)), ("sutherland", Value::Bool(true))]);
+    expect_none("valid forced compressible air", &ok, "cannot be combined");
+    expect_none("valid forced compressible air", &ok, "specific heat ratio γ = ");
+    expect_none("valid forced compressible air", &ok, "p_amb must be > 0");
+}
+
+#[test]
+fn fp16s_warns_at_supersonic_mach() {
+    // U_ref = 500 m/s -> Ma_ref ≈ 1.46 (>= 0.30).
+    let p = domain_p(&[("precision", ch(PRECISIONS[2])), ("u_ref", n(500.0))]);
+    expect("FP16S at Ma ≈ 1.46", &p, false, "precision 'FP16S' selected at Ma_ref = ");
+    expect("FP16S auto-FP32 note", &p, false, "FP32 is enforced automatically");
+    expect_none(
+        "FP32 at Ma ≈ 1.46",
+        &domain_p(&[("precision", ch(PRECISIONS[1])), ("u_ref", n(500.0))]),
+        "precision 'FP16S' selected at Ma_ref = ",
+    );
+    expect_none(
+        "FP16S at low Mach",
+        &domain_p(&[("precision", ch(PRECISIONS[2])), ("u_ref", n(10.0))]),
+        "precision 'FP16S' selected at Ma_ref = ",
+    );
+}
+
+#[test]
+fn d3q19_warns_at_high_mach_and_recommends_d3q27() {
+    // U_ref = 700 m/s -> Ma_ref ≈ 2.04 (>= 0.70).
+    let q19 = domain_p(&[("dim", ch(DIMS[1])), ("u_ref", n(700.0))]);
+    expect("D3Q19 at Ma ≈ 2.04", &q19, false, "3D D3Q19 lattice at Ma_ref = ");
+    expect("D3Q19 recommends D3Q27", &q19, false, "recommend D3Q27");
+    expect_none(
+        "D3Q27 at Ma ≈ 2.04",
+        &domain_p(&[("dim", ch(DIMS[2])), ("u_ref", n(700.0))]),
+        "3D D3Q19 lattice at Ma_ref = ",
+    );
+    expect_none(
+        "D3Q19 at Ma ≈ 0.44",
+        &domain_p(&[("dim", ch(DIMS[1])), ("u_ref", n(150.0))]),
+        "3D D3Q19 lattice at Ma_ref = ",
+    );
+}
+
+#[test]
+fn hypersonic_air_warns_about_real_gas_and_adiabatic_bodies() {
+    // U_ref = 2100 m/s -> Ma_ref ≈ 6.12 (>= 5.00), T0,stag ≈ 2487 K.
+    let p = domain_with_body(&[("u_ref", n(2100.0)), ("T0", n(293.15)), ("gamma", n(1.4))], HEAT_MODES[0]);
+    expect("hypersonic air real-gas warning", &p, false, "high-enthalpy / hypersonic flow (Ma_ref = ");
+    expect("hypersonic air constant-gamma note", &p, false, "γ = const");
+    expect(
+        "high-Mach adiabatic body recovery warning",
+        &p,
+        false,
+        "with adiabatic immersed bodies: surface temperature approaches recovery temperature T_aw",
+    );
+    // U_ref = 1500 m/s -> Ma_ref ≈ 4.37 (< 5.00), T0,stag ≈ 1413 K (>= 1000 K) also warns.
+    let hot = domain_p(&[("u_ref", n(1500.0)), ("T0", n(293.15)), ("gamma", n(1.4))]);
+    expect("high-enthalpy stagnation temperature >= 1000 K", &hot, false, "high-enthalpy / hypersonic flow (Ma_ref = ");
+    // U_ref = 500 m/s -> Ma_ref ≈ 1.46, T0,stag ≈ 418 K (< 1000 K): no hypersonic warning.
+    let mod_sup = domain_p(&[("u_ref", n(500.0)), ("T0", n(293.15)), ("gamma", n(1.4))]);
+    expect_none("moderate supersonic air", &mod_sup, "high-enthalpy / hypersonic flow (Ma_ref = ");
+}
+
+#[test]
+fn high_speed_water_and_vof_warn_about_cavitation() {
+    let w_fast = domain_p(&[("fluid", ch(FLUIDS[1])), ("u_ref", n(60.0))]);
+    expect("high-speed water U_ref = 60 m/s", &w_fast, false, "high-speed liquid flow (U_ref = ");
+    let w_slow = domain_p(&[("fluid", ch(FLUIDS[1])), ("u_ref", n(10.0))]);
+    expect_none("low-speed water U_ref = 10 m/s", &w_slow, "high-speed liquid flow (U_ref = ");
+    let vof_fast = domain_p(&[("free_surface", Value::Bool(true)), ("u_ref", n(60.0))]);
+    expect("high-speed VOF U_ref = 60 m/s", &vof_fast, false, "high-speed liquid flow (U_ref = ");
+}
+
+#[test]
+fn shock_reflection_and_fwh_mach_warnings() {
+    // Supersonic (U_ref = 700 m/s -> Ma ≈ 2.04 >= 1.20) with immersed body and downstream wall / periodic x faces.
+    let sup_wall =
+        domain_with_body(&[("u_ref", n(700.0)), ("dir", v3(1.0, 0.0, 0.0)), ("bc_x", ch(BCS[2]))], HEAT_MODES[0]);
+    expect("supersonic downstream no-slip wall", &sup_wall, false, "supersonic flow (Ma_ref = ");
+    let sup_per =
+        domain_with_body(&[("u_ref", n(700.0)), ("dir", v3(1.0, 0.0, 0.0)), ("bc_x", ch(BCS[1]))], HEAT_MODES[0]);
+    expect("supersonic downstream periodic face", &sup_per, false, "supersonic flow (Ma_ref = ");
+    let sup_ff =
+        domain_with_body(&[("u_ref", n(700.0)), ("dir", v3(1.0, 0.0, 0.0)), ("bc_x", ch(BCS[0]))], HEAT_MODES[0]);
+    expect_none("supersonic far-field x faces", &sup_ff, "supersonic flow (Ma_ref = ");
+
+    // Transonic (U_ref = 310 m/s -> Ma ≈ 0.90 in [0.75, 1.20)) with tight lateral y walls.
+    let tr_wall =
+        domain_with_body(&[("u_ref", n(310.0)), ("dir", v3(1.0, 0.0, 0.0)), ("bc_y", ch(BCS[2]))], HEAT_MODES[0]);
+    expect("transonic tight lateral y walls", &tr_wall, false, "transonic flow (Ma_ref = ");
+    let tr_ff =
+        domain_with_body(&[("u_ref", n(310.0)), ("dir", v3(1.0, 0.0, 0.0)), ("bc_y", ch(BCS[0]))], HEAT_MODES[0]);
+    expect_none("transonic far-field lateral y faces", &tr_ff, "transonic flow (Ma_ref = ");
+
+    // FW-H probe in compressible flow (Ma ≈ 0.73 >= 0.30).
+    let (mut b, d) = domain(&[("u_ref", n(250.0))]);
+    let fwh = b.add("cfd_probe", "FW-H", 100.0, 300.0, &[("mode", ch(PROBE_MODES[1]))]);
+    b.con(fwh, "domain", d, "objects");
+    expect("FW-H probe at Ma ≈ 0.73", &b.p, false, "quiescent Farassat 1A FW-H omits");
 }

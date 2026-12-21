@@ -188,6 +188,10 @@ fn build_planar_ramp_grid(ni: usize, nj: usize, x_len: f64, y_top: f64, x_turn: 
         cf_ptr: vec![],
         cf: vec![],
         lsq: vec![],
+        lsq_wall: vec![],
+        lsq_wptr: vec![],
+        lsq_wwd: vec![],
+        lsq_wn: vec![],
         inv_vol: vec![],
         f_area: vec![],
         f_n: vec![],
@@ -327,6 +331,7 @@ fn build_planar_ramp_grid(ni: usize, nj: usize, x_len: f64, y_top: f64, x_turn: 
     }
     g.lsq_ptr.push(0);
     g.lsq_bptr.push(0);
+    g.lsq_wptr.push(0);
     for c in 0..nc {
         let mut m = [0.0; 6];
         let faces = &g.cf[g.cf_ptr[c] as usize..g.cf_ptr[c + 1] as usize];
@@ -346,23 +351,39 @@ fn build_planar_ramp_grid(ni: usize, nj: usize, x_len: f64, y_top: f64, x_turn: 
             g.lsq_df.push(sub(g.f_c[f], g.cen[c]));
         }
         g.lsq_ptr.push(g.lsq_nb.len() as u32);
+        let mut mw = m;
         for &e in faces {
             if e & BND == 0 {
                 continue;
             }
             let f = (e & IDX) as usize;
+            if matches!(g.b_kind[f], Bc::Wall | Bc::Base) {
+                let nn = g.b_n[f];
+                let dn = dot(g.b_do[f], nn);
+                if dn > 1e-30 {
+                    mw[0] += nn[0] * nn[0];
+                    mw[1] += nn[0] * nn[1];
+                    mw[3] += nn[1] * nn[1];
+                    g.lsq_wwd.push(scale(nn, 0.5 / dn));
+                    g.lsq_wn.push(nn);
+                }
+            }
             if g.b_kind[f] != Bc::Wedge {
                 g.lsq_bdf.push(sub(g.b_c[f], g.cen[c]));
             }
         }
         g.lsq_bptr.push(g.lsq_bdf.len() as u32);
-        let det = m[0] * m[3] - m[1] * m[1];
-        let inv = if det.abs() < 1e-30 {
-            [0.0; 6]
-        } else {
-            [m[3] / det, -m[1] / det, 0.0, m[0] / det, 0.0, 0.0]
+        g.lsq_wptr.push(g.lsq_wwd.len() as u32);
+        let invert2 = |mat: [f64; 6]| -> [f64; 6] {
+            let det = mat[0] * mat[3] - mat[1] * mat[1];
+            if det.abs() < 1e-30 {
+                [0.0; 6]
+            } else {
+                [mat[3] / det, -mat[1] / det, 0.0, mat[0] / det, 0.0, 0.0]
+            }
         };
-        g.lsq.push(inv);
+        g.lsq.push(invert2(m));
+        g.lsq_wall.push(invert2(mw));
     }
     g
 }

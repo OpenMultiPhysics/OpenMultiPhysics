@@ -264,6 +264,7 @@ fn comsol_loudspeaker_driver_axisymmetric_motor_bl() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
     let iron = MagMaterial {
         name: "SoftIron".into(),
@@ -273,6 +274,7 @@ fn comsol_loudspeaker_driver_axisymmetric_motor_bl() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     let air_box = Shape::Rect { center: [0.040, 0.015], size: [0.080, 0.080], angle: 0.0 };

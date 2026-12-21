@@ -302,6 +302,7 @@ fn comsol_gallery_36671_plunger_against_spring_axi_fe() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     let solve_force_at_disp = |disp_m: f64, h_size: f64| -> f64 {
@@ -438,6 +439,7 @@ fn mapdl_vm171_permanent_magnet_with_elastic_keeper() {
             alpha_hcj: 0.0,
             t_ref: 25.0,
         }),
+            mu_r_imag: 0.0,
     };
     let iron_mat = MagMaterial {
         name: "VM171_Iron".into(),
@@ -447,6 +449,7 @@ fn mapdl_vm171_permanent_magnet_with_elastic_keeper() {
         t_ref: 25.0,
         k_stack: 1.0,
         pm: None,
+            mu_r_imag: 0.0,
     };
 
     // Solve the zero-leakage magnetic circuit of MAPDL VM171 / Moon (1984) as a 2D planar flux-tube

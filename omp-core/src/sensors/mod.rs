@@ -22,10 +22,11 @@
 //!   mean, min, max depth and valid fraction; lidar: returns and range / intensity statistics; radar:
 //!   detections, range statistics, mean relative speed and mean amplitude). When `store_raw` is
 //!   enabled on a camera or lidar (off by default to keep results compact), each captured RGBA8/depth
-//!   frame or XYZI point cloud is also retained in [`SensorRawCapture`] for `CaseResult::sensor_raw`,
-//!   `pyomp` and export. By default Chrono::Sensor renders rigid bodies; enabling `render_fe_thermal`
-//!   on `sens_camera` composites active FE/thermal meshes (colored over `[t_min_k, t_max_k]` via
-//!   [`crate::colormap`]) directly into the camera RGBA and depth buffers.
+//!   frame, XYZI point cloud or radar detection scan is also retained in [`SensorRawCapture`] for
+//!   `CaseResult::sensor_raw`, `pyomp` and export (enabled by default on camera, lidar and radar;
+//!   bounded by `OMP_SENSOR_RAW_MAX_MB`). By default Chrono::Sensor renders rigid bodies; enabling
+//!   `render_fe_thermal` on `sens_camera` composites active FE/thermal meshes (colored over
+//!   `[t_min_k, t_max_k]` via [`crate::colormap`]) directly into the camera RGBA and depth buffers.
 //! * **Contact force sensor** (`sensor_contact`, works without `Chrono::Sensor`): per-body or per-body-pair contact
 //!   wrench (`fn`, `ft`, `fx`, `fy`, `fz` [N], `tx`, `ty`, `tz` [N·m] about the body CoM, and `n_contacts` [-]) read
 //!   directly from Chrono's `ChContactContainer`.
@@ -74,21 +75,77 @@ pub struct CameraDepthFrame {
     pub depth: Vec<f32>,
 }
 
+fn default_unit_quat() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
+}
+
+/// Format camera physical exposure parameters into a concise human-readable label.
+pub fn format_exposure_label(aperture_f_stop: f64, shutter_s: f64, iso: f64, spectral: bool) -> String {
+    let n = if aperture_f_stop.is_finite() && aperture_f_stop > 0.0 { aperture_f_stop } else { 8.0 };
+    let f_str = if (n - n.round()).abs() < 0.05 { format!("f/{}", n.round() as i64) } else { format!("f/{n:.1}") };
+    let s = if shutter_s.is_finite() && shutter_s > 0.0 { shutter_s } else { 0.004 };
+    let s_str = if s < 0.5 { format!("1/{} s", (1.0 / s).round().max(1.0) as i64) } else { format!("{s:.3} s") };
+    let i = if iso.is_finite() && iso > 0.0 { iso } else { 100.0 };
+    let base = format!("{f_str}, {s_str}, ISO {}", i.round() as i64);
+    if spectral { format!("{base}, spectral") } else { base }
+}
+
 /// A captured raw LiDAR XYZI point cloud in the sensor frame (`sens_lidar`, `store_raw = true`).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LidarPointCloud {
     /// Simulation time stamp when the scan was captured [s].
     pub t: f64,
+    /// Sensor origin in the world frame at capture time [m].
+    #[serde(default)]
+    pub sensor_pos: [f64; 3],
+    /// Sensor-to-world unit quaternion `[w, x, y, z]` at capture time.
+    #[serde(default = "default_unit_quat")]
+    pub sensor_quat: [f64; 4],
     /// Valid returns as `[x, y, z, intensity]` (`x, y, z` in metres [m] in the sensor frame; `intensity` dimensionless [-]).
     pub points: Vec<[f32; 4]>,
 }
 
-/// Raw frame or point-cloud sequence captured by one sensor component when `store_raw = true`.
+/// A single radar target return captured by `sens_radar`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RadarTargetReturn {
+    pub range_m: f32,
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub radial_speed_m_s: f32,
+    pub amplitude: f32,
+    pub world_pos: [f32; 3],
+}
+
+/// A captured radar detection scan with world-space sensor pose (`sens_radar`, `store_raw = true`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RadarScanFrame {
+    pub t: f64,
+    pub sensor_pos: [f64; 3],
+    pub sensor_quat: [f64; 4],
+    pub targets: Vec<RadarTargetReturn>,
+}
+
+/// Per-frame vision metrology overlay populated by `ctl_vision_measure` onto its source camera capture.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct VisionOverlayFrame {
+    pub t: f64,
+    pub roi_norm: [f32; 4], // [u0, v0, u1, v1] in 0..=1
+    pub centroid_px: [f32; 2],
+    pub obb_corners_px: [[f32; 2]; 4],
+    pub length_mm: f64,
+    pub width_mm: f64,
+    pub blob_count: usize,
+    pub gap_count: usize,
+    pub pass: bool,
+}
+
+/// Raw frame, point-cloud, or radar-scan sequence captured by one sensor component when `store_raw = true`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SensorRawData {
     CameraRgba(Vec<CameraRgbaFrame>),
     CameraDepth(Vec<CameraDepthFrame>),
     Lidar(Vec<LidarPointCloud>),
+    Radar(Vec<RadarScanFrame>),
 }
 
 /// Captured raw sensor buffers for one component, attached to `CaseResult::sensor_raw`.
@@ -96,10 +153,37 @@ pub enum SensorRawData {
 pub struct SensorRawCapture {
     /// Component name on the model map.
     pub comp: String,
-    /// Component kind (`sens_camera` or `sens_lidar`).
+    /// Component kind (`sens_camera`, `sens_lidar`, or `sens_radar`).
     pub kind: String,
-    /// Chronological sequence of captured frames or point clouds.
+    /// Chronological sequence of captured frames or scans.
     pub data: SensorRawData,
+    /// Component ID on the model map.
+    #[serde(default)]
+    pub comp_id: u32,
+    /// Host rigid-body Chrono handle (`-1` if unspecified).
+    #[serde(default)]
+    pub body_idx: i32,
+    /// Mounting position in the host body frame [m].
+    #[serde(default)]
+    pub mount_offset: [f64; 3],
+    /// Mounting orientation `[w, x, y, z]` relative to the host body frame.
+    #[serde(default = "default_unit_quat")]
+    pub mount_quat: [f64; 4],
+    /// Horizontal field of view [deg].
+    #[serde(default)]
+    pub fov_deg: f64,
+    /// Image aspect ratio (`width / height`) for cameras.
+    #[serde(default)]
+    pub aspect: f64,
+    /// Maximum detection or depth range [m].
+    #[serde(default)]
+    pub max_range: f64,
+    /// Formatted physical camera exposure metadata label (e.g. `"f/8, 1/250 s, ISO 100"`).
+    #[serde(default)]
+    pub exposure_label: String,
+    /// Per-frame vision inspection overlays populated by `ctl_vision_measure`.
+    #[serde(default)]
+    pub vision_overlays: Vec<VisionOverlayFrame>,
 }
 
 impl SensorRawCapture {
@@ -109,6 +193,7 @@ impl SensorRawCapture {
             SensorRawData::CameraRgba(v) => v.len(),
             SensorRawData::CameraDepth(v) => v.len(),
             SensorRawData::Lidar(v) => v.len(),
+            SensorRawData::Radar(v) => v.len(),
         }
     }
 
@@ -137,6 +222,14 @@ impl SensorRawCapture {
     pub fn latest_lidar(&self) -> Option<&LidarPointCloud> {
         match &self.data {
             SensorRawData::Lidar(v) => v.last(),
+            _ => None,
+        }
+    }
+
+    /// Most recently captured radar scan frame, if this capture holds radar scans.
+    pub fn latest_radar(&self) -> Option<&RadarScanFrame> {
+        match &self.data {
+            SensorRawData::Radar(v) => v.last(),
             _ => None,
         }
     }
@@ -242,8 +335,18 @@ crate::define_params! {
             .help("Horizontal field of view [deg] of the pinhole camera lens (strictly between 0 and 180 deg); vertical FOV follows from the width/height aspect ratio."),
         light: vec3("Light position", "Scene", "m", [0.0, 0.0, 20.0])
             .help("Position of a white point light that lights the scene."),
-        store_raw: boolean("Store raw frames", "Output", false)
-            .help("Retain every captured RGBA8 or float depth image buffer in CaseResult::sensor_raw (off by default so results stay small and fast)."),
+        store_raw: boolean("Store raw frames", "Output", true)
+            .help("Retain every captured RGBA8 or float depth image buffer in CaseResult::sensor_raw (on by default; bounded by OMP_SENSOR_RAW_MAX_MB)."),
+        aperture_f_stop: num("Aperture (f-stop)", "Exposure", "f/", 8.0)
+            .help("Lens relative aperture N = f/D recorded in physical camera exposure metadata."),
+        shutter_s: num("Shutter time", "Exposure", "s", 0.004)
+            .help("Shutter exposure duration [s] (default 0.004 s = 1/250 s) recorded in exposure metadata."),
+        iso: num("ISO sensitivity", "Exposure", "-", 100.0)
+            .help("Camera ISO sensitivity recorded in exposure metadata."),
+        spectral: boolean("Spectral radiance", "Exposure", false)
+            .help("Tag camera capture metadata as spectral radiance mode for physical rendering pipelines."),
+        sensor_noise: boolean("Shot/readout noise", "Exposure", false)
+            .help("Tag camera capture metadata to enable photon shot and readout noise in physical rendering pipelines."),
         render_fe_thermal: boolean("Render FE / thermal overlay", "FE / Thermal", false)
             .help("Composite active finite-element surface meshes and nodal temperatures (or weld-bead geometry) onto camera frames using a pure-Rust depth-buffered software rasterizer; also enables portable software rendering without a ray-tracing backend."),
         t_min_k: num("Thermal colormap min", "FE / Thermal", "K", 300.0)
@@ -278,8 +381,8 @@ crate::define_params! {
             .help("Lowest vertical elevation angle [deg] of the laser channels (negative downward; must be below v_max)."),
         max_dist: num("Maximum distance", "Lidar", "m", 100.0)
             .help("Maximum detection range [m] (must be > 0); rays with no hit within this distance return no point."),
-        store_raw: boolean("Store raw point clouds", "Output", false)
-            .help("Retain every captured XYZI point cloud in CaseResult::sensor_raw (off by default so results stay small and fast)."),
+        store_raw: boolean("Store raw point clouds", "Output", true)
+            .help("Retain every captured XYZI point cloud in CaseResult::sensor_raw (on by default; bounded by OMP_SENSOR_RAW_MAX_MB)."),
         offset: vec3("Mounting position (body frame)", "Mounting", "m", [0.0; 3])
             .help("Position of the sensor point relative to the body reference frame, in the body axes."),
         yaw: num("Mounting yaw", "Mounting", "deg", 0.0)
@@ -304,6 +407,8 @@ crate::define_params! {
             .help("Vertical angular span [deg] centered about the sensor +X axis (0 < vfov < 180)."),
         max_dist: num("Maximum distance", "Radar", "m", 100.0)
             .help("Maximum radar detection range [m] (must be > 0); targets beyond this range are not detected."),
+        store_raw: boolean("Store raw detections", "Output", true)
+            .help("Retain every captured radar detection scan and sensor world pose in CaseResult::sensor_raw (on by default; bounded by OMP_SENSOR_RAW_MAX_MB)."),
         offset: vec3("Mounting position (body frame)", "Mounting", "m", [0.0; 3])
             .help("Position of the sensor point relative to the body reference frame, in the body axes."),
         yaw: num("Mounting yaw", "Mounting", "deg", 0.0)
@@ -483,6 +588,11 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
                 if num("fov").is_some_and(|v| !(v > 0.0 && v < 180.0)) {
                     err(out, "the field of view must be between 0 and 180 deg".into());
+                }
+                for k in ["aperture_f_stop", "shutter_s", "iso"] {
+                    if num(k).is_some_and(|v| !(v > 0.0 && v.is_finite())) {
+                        err(out, format!("the camera exposure parameter '{k}' must be > 0"));
+                    }
                 }
                 if software_fe_cam {
                     if let (Some(lo), Some(hi)) = (num("t_min_k"), num("t_max_k"))

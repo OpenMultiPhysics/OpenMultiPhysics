@@ -381,6 +381,14 @@ pub struct GearNvhPairSummary {
     pub order_1x_spl_dba: Vec<f64>,
     pub order_2x_spl_dba: Vec<f64>,
     pub order_3x_spl_dba: Vec<f64>,
+    #[serde(default)]
+    pub sideband_spl_dba: Vec<f64>,
+    #[serde(default)]
+    pub order_1x_freq_hz: Vec<f64>,
+    #[serde(default)]
+    pub order_2x_freq_hz: Vec<f64>,
+    #[serde(default)]
+    pub order_3x_freq_hz: Vec<f64>,
     pub phase_frac: Vec<f64>,
     pub ste_m: Vec<f64>,
     pub stiffness_n_per_m: Vec<f64>,
@@ -390,6 +398,8 @@ pub struct GearNvhPairSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GearNvhCaseReport {
     pub pairs: Vec<GearNvhPairSummary>,
+    #[serde(default)]
+    pub housing_source: String,
 }
 
 /// Evaluates loaded STE, mesh stiffness ripple, GMF 1x/2x/3x dynamic excitation forces, and
@@ -432,18 +442,44 @@ pub fn evaluate_gear_nvh_pair(
         Some((a, b)) if a >= 0.0 && b > a => (a, b),
         _ => ((0.25 * rpm).max(100.0), (2.0 * rpm).max(rpm + 500.0)),
     };
-    let n_rpm = 41usize;
-    let mut rpm_axis = Vec::with_capacity(n_rpm);
+    // High-resolution Campbell sweep (201 base points) plus adaptive local refinement around
+    // every housing-mode / GMF-order resonance crossing f_mode / order * 60.
+    let n_rpm_base = 201usize;
+    let mut rpm_axis: Vec<f64> = (0..n_rpm_base)
+        .map(|i| r_lo + (r_hi - r_lo) * (i as f64) / ((n_rpm_base - 1) as f64))
+        .collect();
+    for m in &housing.modes {
+        for e in exc.iter().take(3) {
+            if e.order > 0.0 {
+                let r_cross = 60.0 * m.freq_hz / e.order;
+                if r_cross > r_lo && r_cross < r_hi {
+                    let bw = (0.05 * r_cross).max(2.0 * m.damping_ratio.max(0.005) * r_cross);
+                    for j in -5..=5 {
+                        let rr = r_cross + bw * (j as f64) / 5.0;
+                        if rr >= r_lo && rr <= r_hi {
+                            rpm_axis.push(rr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rpm_axis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rpm_axis.dedup_by(|a, b| (*a - *b).abs() <= 1e-6 * (1.0 + b.abs()));
+    let n_rpm = rpm_axis.len();
     let mut overall_spl_dba_curve = Vec::with_capacity(n_rpm);
     let mut order_1x_spl_dba = Vec::with_capacity(n_rpm);
     let mut order_2x_spl_dba = Vec::with_capacity(n_rpm);
     let mut order_3x_spl_dba = Vec::with_capacity(n_rpm);
+    let mut sideband_spl_dba = Vec::with_capacity(n_rpm);
+    let mut order_1x_freq_hz = Vec::with_capacity(n_rpm);
+    let mut order_2x_freq_hz = Vec::with_capacity(n_rpm);
+    let mut order_3x_freq_hz = Vec::with_capacity(n_rpm);
     let mut campbell_peak_spl_dba = -120.0_f64;
     let mut campbell_peak_rpm = r_lo;
+    let sb_force = exc.first().map(|e| 0.15 * e.force_amplitude_n).unwrap_or(0.0);
 
-    for ir in 0..n_rpm {
-        let r = r_lo + (r_hi - r_lo) * (ir as f64) / ((n_rpm - 1) as f64);
-        rpm_axis.push(r);
+    for &r in &rpm_axis {
         let mut p2 = 0.0;
         let mut spls = [-120.0_f64; 3];
         for (io, e) in exc.iter().enumerate().take(3) {
@@ -453,10 +489,23 @@ pub fn evaluate_gear_nvh_pair(
             let p_a = p_rms * 10.0_f64.powf(weighting_db(f, Weighting::A) / 20.0);
             p2 += p_a * p_a;
         }
+        // +/- 1x shaft-order modulation sidebands around 1x GMF
+        let f_gmf1 = (pair.z1 as f64) * r / 60.0;
+        let f_shaft = r / 60.0;
+        let mut p2_sb = 0.0;
+        for f_sb in [(f_gmf1 - f_shaft).max(1.0), f_gmf1 + f_shaft] {
+            let (_, p_rms, _) = housing.radiate_tone(f_sb, sb_force);
+            let p_a = p_rms * 10.0_f64.powf(weighting_db(f_sb, Weighting::A) / 20.0);
+            p2_sb += p_a * p_a;
+        }
         let tot = pa_to_db_spl(p2.sqrt());
         order_1x_spl_dba.push(spls[0]);
         order_2x_spl_dba.push(spls[1]);
         order_3x_spl_dba.push(spls[2]);
+        sideband_spl_dba.push(pa_to_db_spl(p2_sb.sqrt()));
+        order_1x_freq_hz.push(f_gmf1);
+        order_2x_freq_hz.push(2.0 * f_gmf1);
+        order_3x_freq_hz.push(3.0 * f_gmf1);
         overall_spl_dba_curve.push(tot);
         if tot > campbell_peak_spl_dba {
             campbell_peak_spl_dba = tot;
@@ -502,6 +551,10 @@ pub fn evaluate_gear_nvh_pair(
         order_1x_spl_dba,
         order_2x_spl_dba,
         order_3x_spl_dba,
+        sideband_spl_dba,
+        order_1x_freq_hz,
+        order_2x_freq_hz,
+        order_3x_freq_hz,
         phase_frac: mesh.phase_frac,
         ste_m: mesh.ste_m,
         stiffness_n_per_m: mesh.stiffness_n_per_m,
@@ -596,8 +649,6 @@ fn infer_gear_pair_for_component(
     overrides: &GearNvhOverrides,
 ) -> (InvoluteGearPair, f64, f64) {
     let p = P { comp, project, case: res.case };
-    let nl = comp.name.to_ascii_lowercase();
-    let default_helix = if nl.contains("helical") || nl.contains("edrive") || nl.contains("ev") { 15.0 } else { 0.0 };
 
     let (z1_def, z2_def, mod_def, alpha_def, beta_def, width_def) = match comp.kind.as_str() {
         "gear" | "gearbox" => {
@@ -611,7 +662,7 @@ fn infer_gear_pair_for_component(
                 let z2 = ((z1 as f64) / ratio).round().clamp(12.0, 200.0) as u32;
                 (z1, z2)
             };
-            (z1, z2, 0.003, 20.0, default_helix, 0.025)
+            (z1, z2, 0.003, 20.0, 0.0, 0.025)
         }
         "elastic_gear" | "gear_3d" => {
             let ra = p.num("ra").unwrap_or(0.05).abs().max(0.005);
@@ -619,7 +670,7 @@ fn infer_gear_pair_for_component(
             let ta = p.int("teeth_a").unwrap_or(0);
             let tb = p.int("teeth_b").unwrap_or(0);
             let alpha = if comp.kind == "gear_3d" { p.num("alpha").unwrap_or(20.0) } else { 20.0 };
-            let beta = if comp.kind == "gear_3d" { p.num("beta").unwrap_or(0.0) } else { default_helix };
+            let beta = if comp.kind == "gear_3d" { p.num("beta").unwrap_or(0.0) } else { 0.0 };
             let (z1, z2) = if ta >= 6 && tb >= 6 {
                 (ta as u32, tb as u32)
             } else {
@@ -643,28 +694,71 @@ fn infer_gear_pair_for_component(
                 (zs, zr)
             };
             let z_planet = ((z_ring.saturating_sub(z_sun)) / 2).max(12);
-            (z_sun, z_planet, 0.0025, 20.0, default_helix, 0.022)
+            (z_sun, z_planet, 0.0025, 20.0, 0.0, 0.022)
         }
         _ => (20, 40, 0.003, 20.0, 0.0, 0.025),
     };
 
+    // Prefer explicit component geometry parameters (never guess helix angle from component names).
+    let mod_param = p.num("module_mm").ok().filter(|&v| v > 0.0).map(|v| v * 1e-3);
+    let alpha_param = p.num("pressure_angle_deg").ok().filter(|&v| v > 0.0);
+    let helix_param = p.num("helix_angle_deg").ok();
+    let width_param = p.num("face_width_mm").ok().filter(|&v| v > 0.0).map(|v| v * 1e-3);
+    let tip_relief_param = p.num("tip_relief_um").ok().filter(|&v| v > 0.0).map(|v| v * 1e-6);
+
     let z1 = overrides.z1.unwrap_or(z1_def).max(6);
     let z2 = overrides.z2.unwrap_or(z2_def).max(6);
-    let module_n_m = overrides.module_n_m.unwrap_or(mod_def).clamp(0.0003, 0.1);
-    let alpha_deg = overrides.pressure_angle_deg.unwrap_or(alpha_def).clamp(10.0, 35.0);
-    let helix_deg = overrides.helix_angle_deg.unwrap_or(beta_def).clamp(-45.0, 45.0);
-    let face_width_m = overrides.face_width_m.unwrap_or(width_def).max(0.002);
+    let module_n_m = overrides.module_n_m.or(mod_param).unwrap_or(mod_def).clamp(0.0003, 0.1);
+    let alpha_deg = overrides.pressure_angle_deg.or(alpha_param).unwrap_or(alpha_def).clamp(10.0, 35.0);
+    let helix_deg = overrides.helix_angle_deg.or(helix_param).unwrap_or(beta_def).clamp(-45.0, 45.0);
+    let face_width_m = overrides.face_width_m.or(width_param).unwrap_or(width_def).max(0.002);
 
     let mut pair = InvoluteGearPair::helical(z1, z2, module_n_m, helix_deg, face_width_m);
     pair.pressure_angle_n_rad = alpha_deg.to_radians();
     if let Some(micro) = overrides.micro {
         pair.micro = micro;
+    } else if let Some(c_a) = tip_relief_param {
+        pair.micro.tip_relief_pinion_m = c_a;
+        pair.micro.tip_relief_wheel_m = c_a;
     }
 
     let (rpm_case, torque_case) = extract_speed_and_torque(project, comp, res);
     let rpm = overrides.pinion_rpm.unwrap_or(rpm_case);
     let torque = overrides.torque_nm.unwrap_or(torque_case);
     (pair, rpm, torque)
+}
+
+/// Extracts structural housing modes from `res.modes` (ignoring rigid-body modes below 10 Hz).
+/// Returns `None` when no elastic FE/modal modes are available.
+fn housing_model_from_case_modes(res: &CaseResult) -> Option<(EdriveHousingAcousticModel, String)> {
+    let mut modes = Vec::new();
+    for m in &res.modes {
+        if !m.freq.is_finite() || m.freq <= 10.0 {
+            continue;
+        }
+        let eff = (m.eff_mass[0] * m.eff_mass[0]
+            + m.eff_mass[1] * m.eff_mass[1]
+            + m.eff_mass[2] * m.eff_mass[2])
+            .sqrt();
+        let (modal_mass_kg, participation) = if eff.is_finite() && eff > 1e-4 {
+            (eff.max(0.5), 0.70)
+        } else {
+            (10.0, 0.35)
+        };
+        let damping_ratio = if m.damping.is_finite() && m.damping > 0.0 {
+            m.damping.clamp(0.005, 0.2)
+        } else {
+            0.025
+        };
+        modes.push(HousingMode { freq_hz: m.freq, damping_ratio, modal_mass_kg, participation });
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    let count = modes.len();
+    let mut model = EdriveHousingAcousticModel::default();
+    model.modes = modes;
+    Some((model, format!("FE modal ({count} modes)")))
 }
 
 /// Extracts gear pair parameters, operating speed, and transmitted torque from `gear` / `gearbox` /
@@ -677,7 +771,13 @@ pub fn evaluate_gear_nvh_from_case(
     overrides: &GearNvhOverrides,
 ) -> Result<GearNvhCaseReport, String> {
     let q = comp_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let housing = overrides.housing.clone().unwrap_or_default();
+    let (housing, housing_source) = if let Some(ref h) = overrides.housing {
+        (h.clone(), format!("override ({} modes)", h.modes.len()))
+    } else if let Some((h, src)) = housing_model_from_case_modes(res) {
+        (h, src)
+    } else {
+        (EdriveHousingAcousticModel::default(), "analytic 4-mode fallback".to_string())
+    };
     let rpm_range = match (overrides.rpm_start, overrides.rpm_end) {
         (Some(a), Some(b)) if a >= 0.0 && b > a => Some((a, b)),
         _ => None,
@@ -704,7 +804,7 @@ pub fn evaluate_gear_nvh_from_case(
             None => "no gear, gearbox, elastic_gear, gear_3d, or planetary components found in project".into(),
         });
     }
-    Ok(GearNvhCaseReport { pairs })
+    Ok(GearNvhCaseReport { pairs, housing_source })
 }
 
 fn push_gear_metric(res: &mut CaseResult, comp: &str, name: &str, value: f64, unit: &str) {
@@ -771,6 +871,69 @@ pub fn append_gear_nvh_to_case(res: &mut CaseResult, report: &GearNvhCaseReport)
             p.rpm_axis.clone(),
             p.overall_spl_dba_curve.clone(),
         );
+        push_curve(
+            res,
+            "Gear NVH Campbell 1x GMF",
+            "Pinion speed",
+            "rpm",
+            "dB(A)",
+            p.rpm_axis.clone(),
+            p.order_1x_spl_dba.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell 2x GMF",
+            "Pinion speed",
+            "rpm",
+            "dB(A)",
+            p.rpm_axis.clone(),
+            p.order_2x_spl_dba.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell 3x GMF",
+            "Pinion speed",
+            "rpm",
+            "dB(A)",
+            p.rpm_axis.clone(),
+            p.order_3x_spl_dba.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH sideband SPL",
+            "Pinion speed",
+            "rpm",
+            "dB(A)",
+            p.rpm_axis.clone(),
+            p.sideband_spl_dba.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell order-RPM 1x GMF",
+            "Pinion speed",
+            "rpm",
+            "Hz",
+            p.rpm_axis.clone(),
+            p.order_1x_freq_hz.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell order-RPM 2x GMF",
+            "Pinion speed",
+            "rpm",
+            "Hz",
+            p.rpm_axis.clone(),
+            p.order_2x_freq_hz.clone(),
+        );
+        push_curve(
+            res,
+            "Gear NVH Campbell order-RPM 3x GMF",
+            "Pinion speed",
+            "rpm",
+            "Hz",
+            p.rpm_axis.clone(),
+            p.order_3x_freq_hz.clone(),
+        );
     }
 }
 
@@ -782,6 +945,7 @@ pub fn run_gear_nvh_post_analysis(project: &Project, res: &mut CaseResult) -> Op
         return None;
     }
     let report = evaluate_gear_nvh_from_case(project, res, None, &GearNvhOverrides::default()).ok()?;
+    res.log.push(format!("gear NVH housing model: {}", report.housing_source));
     append_gear_nvh_to_case(res, &report);
     Some(report)
 }

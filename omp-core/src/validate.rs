@@ -3284,14 +3284,15 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                         if num(c, "n_modes").is_some() && reduce && asset.interfaces.is_empty() {
                             err(&mut out, id, "modal reduction needs geometry interfaces (boundary nodes): define interfaces in Geometry → Mesh → Interfaces and regions (MCP: define_geometry_interface)".into());
                         }
-                        // ChModalAssembly works on nodes with 6 velocity coordinates (ChNodeFEAxyzrot): Euler / IGA / Timoshenko beams and Reissner shells
+                        // ChCmsAssembly supports 6-DOF beams/shells (Euler, IGA, Timoshenko, Reissner4)
+                        // and 3-DOF corotational solids (Tet4, Tet10, Hex8, Hex20).
                         let ph = choice(c, "physics");
                         let field_part = ph.starts_with("Scalar") || ph.ends_with("(multiphysics)");
                         if reduce {
                             if field_part {
                                 err(&mut out, id, "modal reduction is not supported for scalar or multiphysics field parts".into());
-                            } else if crate::fe::elem_info(&el).map(|e| !matches!(e.code, 0..=3 | 20)).unwrap_or(false) {
-                                err(&mut out, id, format!("modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell): '{el}' is not supported (Chrono::Modal assumes six velocity coordinates per node; solid and ANCF nodes have another layout)"));
+                            } else if crate::fe::elem_info(&el).map(|e| !matches!(e.code, 0..=3 | 20 | 40..=43)).unwrap_or(false) {
+                                err(&mut out, id, format!("modal reduction supports Euler/IGA/Timoshenko beams, Reissner 4-node shells, and corotational Tet4/Tet10/Hex8/Hex20 solids: '{el}' is not supported"));
                             }
                             if choice(c, "reduction") == "Herting" && num(c, "n_modes").map(|m| m < 6.0).unwrap_or(false) {
                                 err(&mut out, id, "Herting modal reduction requires at least 6 modes (to include the 6 rigid-body modes)".into());

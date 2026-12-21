@@ -709,16 +709,147 @@ fn is_fe_tire_comp(project: &Project, c: &crate::model::Component) -> bool {
 ///   - `n_bodies < 8 && est_dofs < 60`: 1 thread;
 ///   - `est_dofs < 250`: `auto_cap.min(2)` threads;
 ///   - otherwise: full `auto_cap`.
+fn estimate_fe_elem_count(project: &Project, c: &crate::model::Component) -> usize {
+    use crate::geom::{BoolOpOrMod, GeomOp, MeshPreset, eval_v3};
+    if let Some(gr) = &c.geom
+        && let Some(asset) = project.geometry(gr.asset_id)
+        && let Some(ms) = &asset.mesh_spec
+    {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        let mut add_box = |bmin: [f64; 3], bmax: [f64; 3]| {
+            any = true;
+            for k in 0..3 {
+                lo[k] = lo[k].min(bmin[k]);
+                hi[k] = hi[k].max(bmax[k]);
+            }
+        };
+        let env = crate::geom::ParamEnv::default();
+        for feat in asset.features.iter().filter(|f| f.enabled) {
+            if matches!(feat.op, BoolOpOrMod::Subtract) {
+                continue;
+            }
+            match &feat.shape {
+                GeomOp::Box { center, size, rot_deg } => {
+                    if let (Ok(cc), Ok(s)) = (eval_v3(center, &env, "m"), eval_v3(size, &env, "m")) {
+                        let rot = eval_v3(rot_deg, &env, "deg").unwrap_or([0.0; 3]);
+                        if rot.iter().any(|a| a.abs() > 1e-6) {
+                            let r = 0.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                            add_box([cc[0] - r, cc[1] - r, cc[2] - r], [cc[0] + r, cc[1] + r, cc[2] + r]);
+                        } else {
+                            add_box(
+                                [cc[0] - 0.5 * s[0].abs(), cc[1] - 0.5 * s[1].abs(), cc[2] - 0.5 * s[2].abs()],
+                                [cc[0] + 0.5 * s[0].abs(), cc[1] + 0.5 * s[1].abs(), cc[2] + 0.5 * s[2].abs()],
+                            );
+                        }
+                    }
+                }
+                GeomOp::Sphere { center, radius } => {
+                    if let (Ok(cc), Ok(r)) = (eval_v3(center, &env, "m"), radius.eval_unit(&env, "m")) {
+                        let r = r.abs();
+                        add_box([cc[0] - r, cc[1] - r, cc[2] - r], [cc[0] + r, cc[1] + r, cc[2] + r]);
+                    }
+                }
+                GeomOp::Cylinder { a, b, radius } => {
+                    if let (Ok(pa), Ok(pb), Ok(r)) =
+                        (eval_v3(a, &env, "m"), eval_v3(b, &env, "m"), radius.eval_unit(&env, "m"))
+                    {
+                        let r = r.abs();
+                        add_box(
+                            [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
+                            [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
+                        );
+                    }
+                }
+                _ => {
+                    // Complex CAD/extrude/revolve geometry: conservatively treat as medium-large mesh.
+                    return 600;
+                }
+            }
+        }
+        if any {
+            let size = [
+                (hi[0] - lo[0]).abs().max(1e-3),
+                (hi[1] - lo[1]).abs().max(1e-3),
+                (hi[2] - lo[2]).abs().max(1e-3),
+            ];
+            let lmax = size[0].max(size[1]).max(size[2]).max(1e-3);
+            let h = match ms.preset {
+                Some(MeshPreset::VeryCoarse) => lmax / 10.0,
+                Some(MeshPreset::Coarse) => lmax / 16.0,
+                Some(MeshPreset::Medium) => lmax / 24.0,
+                Some(MeshPreset::Fine) => lmax / 36.0,
+                Some(MeshPreset::VeryFine) => lmax / 52.0,
+                None => ms.size.max(1e-4),
+            };
+            return match c.kind.as_str() {
+                "fe_solid" => {
+                    let vol = (size[0] * size[1] * size[2]).max(1e-9);
+                    let is_hex = matches!(
+                        c.params.get("element"),
+                        Some(crate::model::Value::Choice(s)) if s.contains("Hexa")
+                    );
+                    let raw = if is_hex { vol / (h * h * h) } else { vol / (0.118 * h * h * h) };
+                    raw.clamp(4.0, 2.0e6) as usize
+                }
+                "fe_shell" => {
+                    let mut dims = size;
+                    dims.sort_by(|a, b| b.total_cmp(a));
+                    ((dims[0] * dims[1]).max(1e-6) / (h * h)).clamp(4.0, 5.0e5) as usize
+                }
+                "fe_line" => {
+                    let len = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt().max(1e-3);
+                    (len / h).clamp(1.0, 1.0e5) as usize
+                }
+                _ => 0,
+            };
+        }
+    }
+    // Non-asset FE components: inspect explicit mesh count attributes when available.
+    let get_u = |k: &str| match c.params.get(k) {
+        Some(crate::model::Value::Int(v)) if *v > 0 => Some(*v as usize),
+        Some(crate::model::Value::Num(v)) if v.is_finite() && *v > 0.0 => Some((*v).round() as usize),
+        _ => None,
+    };
+    if let (Some(nx), Some(ny)) = (get_u("nx"), get_u("ny")) {
+        let nz = get_u("nz").unwrap_or(1);
+        return nx.saturating_mul(ny).saturating_mul(nz);
+    }
+    if let Some(n) = get_u("n_elems").or_else(|| get_u("n")) {
+        return n;
+    }
+    match c.kind.as_str() {
+        "fe_line" => 16,
+        "fe_shell" => 120,
+        _ => 400,
+    }
+}
+
 pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: usize) -> usize {
     let budget = budget.max(1);
     if project.study.threads > 0 {
         return project.study.threads.min(budget).max(1);
     }
-    let auto_cap = budget.min(crate::exec::performance_cores().max(1)).max(1);
+    if let Some(env_n) = std::env::var("OMP_THREADS_OVERRIDE")
+        .ok()
+        .or_else(|| std::env::var("OMP_NUM_THREADS").ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return env_n.min(budget).max(1);
+    }
+    let hw_cap = crate::exec::hardware_settings().default_threads;
+    if hw_cap > 0 {
+        return hw_cap.min(budget).max(1);
+    }
+    let p_cores = crate::exec::performance_cores().max(1);
+    let auto_cap = budget.min(p_cores).max(1);
     if multicore {
         return (multicore_compatible(project).unwrap_or(0) / 250).clamp(2, 8).min(auto_cap).max(1);
     }
     let mut has_fe = false;
+    let mut fe_elems: usize = 0;
     let mut has_dem = false;
     let mut has_scm = false;
     let mut has_fe_tire = false;
@@ -732,6 +863,11 @@ pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: us
         let k = c.kind.as_str();
         if crate::library::is_kind_family(k, "fe") || k == "peri_solid" {
             has_fe = true;
+            if k == "peri_solid" {
+                fe_elems = fe_elems.saturating_add(2_000);
+            } else {
+                fe_elems = fe_elems.saturating_add(estimate_fe_elem_count(project, c));
+            }
         } else if matches!(k, "granular" | "particle_cloud") {
             has_dem = true;
         } else if k == "vehicle_terrain" || k == "veh_terrain" || k.starts_with("scm_") {
@@ -758,10 +894,24 @@ pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: us
             est_dofs = est_dofs.saturating_add(1);
         }
     }
-    let has_heavy = has_fe || has_dem || has_scm || has_fe_tire;
-    if !has_heavy && n_bodies < 8 && est_dofs < 60 {
+    if has_dem || has_scm || has_fe_tire {
+        return auto_cap;
+    }
+    if has_fe {
+        let fe_t = if fe_elems < 120 {
+            1
+        } else if fe_elems < 600 {
+            3.min(p_cores)
+        } else if fe_elems < 2_000 {
+            6.min(p_cores)
+        } else {
+            p_cores
+        };
+        return fe_t.min(auto_cap).max(1);
+    }
+    if n_bodies < 8 && est_dofs < 60 {
         1
-    } else if !has_heavy && est_dofs < 250 {
+    } else if est_dofs < 250 {
         auto_cap.min(2).max(1)
     } else {
         auto_cap

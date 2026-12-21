@@ -266,7 +266,8 @@ pub fn classify_channel(comp: &str, name: &str, unit: &str) -> ChannelRole {
 
     if (unit == "Pa" || unit == "bar") && lo.contains("pressure") {
         // Traction of a pressure load (negative: a pull), acoustic/differential pressures,
-        // and CFD/FVM surface/wall gauge pressures are signed rather than absolute states.
+        // CFD/FVM surface/wall gauge pressures, and continuum solid mean pressure
+        // (p = -tr(sigma)/3, negative in tension) are signed rather than absolute states.
         let is_signed = lo.starts_with("applied")
             || lo.contains("sound")
             || lo.contains("acoustic")
@@ -275,6 +276,7 @@ pub fn classify_channel(comp: &str, name: &str, unit: &str) -> ChannelRole {
             || lo.contains("gauge")
             || lo.contains("surface pressure")
             || lo.contains("wall pressure")
+            || lo.contains("mean_pressure")
             || lo.contains("diff")
             || lo.contains("error")
             || lo.contains('Δ');

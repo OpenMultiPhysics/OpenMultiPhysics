@@ -25,7 +25,8 @@
 use super::contact::{ContactSensorItem, ContactSensorParams, resolve_counterpart_body};
 use super::{
     CAMERA, CAMERA_MODES, CONTACT, CameraDepthFrame, CameraParams, CameraRgbaFrame, GPS, GpsParams, IMU, ImuParams,
-    LIDAR, LidarParams, LidarPointCloud, RADAR, RadarParams, SensorRawCapture, SensorRawData,
+    LIDAR, LidarParams, LidarPointCloud, RADAR, RadarParams, RadarScanFrame, RadarTargetReturn, SensorRawCapture,
+    SensorRawData, format_exposure_label,
 };
 use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
@@ -33,7 +34,7 @@ use crate::colormap::{self, Colormap};
 use crate::math::{qmul, qrot};
 use crate::model::Project;
 use crate::params::P;
-use crate::scene::NodeSrc;
+use crate::scene::{Anchor, NodeSrc};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -381,7 +382,7 @@ pub fn composite_fe_surface_onto_camera(
             sr += r;
             sg += g;
             sb += b;
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             lo = lo.min(luma);
             hi = hi.max(luma);
         }
@@ -495,13 +496,20 @@ enum Kind {
     },
     Lidar {
         id: i32,
+        body: i32,
+        offset: [f64; 3],
+        mount_q: [f64; 4],
         max_pts: usize,
         max_dist: f64,
         raw_idx: Option<usize>,
     },
     Radar {
         id: i32,
+        body: i32,
+        offset: [f64; 3],
+        mount_q: [f64; 4],
         max_pts: usize,
+        raw_idx: Option<usize>,
     },
 }
 
@@ -539,6 +547,7 @@ fn raw_capture_bytes(cap: &SensorRawCapture) -> usize {
         SensorRawData::CameraRgba(v) => v.iter().map(|f| f.rgba.len()).sum(),
         SensorRawData::CameraDepth(v) => v.iter().map(|f| f.depth.len() * std::mem::size_of::<f32>()).sum(),
         SensorRawData::Lidar(v) => v.iter().map(|s| s.points.len() * std::mem::size_of::<[f32; 4]>()).sum(),
+        SensorRawData::Radar(v) => v.iter().map(|s| s.targets.len() * std::mem::size_of::<RadarTargetReturn>()).sum(),
     }
 }
 
@@ -559,6 +568,7 @@ fn enforce_raw_byte_budget(raw: &mut [SensorRawCapture], total_bytes: &mut usize
             SensorRawData::CameraRgba(v) => v.remove(0).rgba.len(),
             SensorRawData::CameraDepth(v) => v.remove(0).depth.len() * std::mem::size_of::<f32>(),
             SensorRawData::Lidar(v) => v.remove(0).points.len() * std::mem::size_of::<[f32; 4]>(),
+            SensorRawData::Radar(v) => v.remove(0).targets.len() * std::mem::size_of::<RadarTargetReturn>(),
         };
         *total_bytes = total_bytes.saturating_sub(freed);
     }
@@ -642,6 +652,41 @@ fn push_raw_lidar(
         *total_bytes = total_bytes.saturating_add(add);
     }
     enforce_raw_byte_budget(raw, total_bytes, max_bytes);
+}
+
+fn push_raw_radar(
+    raw: &mut [SensorRawCapture],
+    total_bytes: &mut usize,
+    max_bytes: Option<usize>,
+    ridx: usize,
+    scan: RadarScanFrame,
+    latest_only: bool,
+) {
+    let add = scan.targets.len() * std::mem::size_of::<RadarTargetReturn>();
+    if let SensorRawData::Radar(scans) = &mut raw[ridx].data {
+        if latest_only {
+            if let Some(prev) = scans.first_mut() {
+                let prev_b = prev.targets.len() * std::mem::size_of::<RadarTargetReturn>();
+                *total_bytes = total_bytes.saturating_sub(prev_b).saturating_add(add);
+                *prev = scan;
+            } else {
+                scans.push(scan);
+                *total_bytes = total_bytes.saturating_add(add);
+            }
+            return;
+        }
+        scans.push(scan);
+        *total_bytes = total_bytes.saturating_add(add);
+    }
+    enforce_raw_byte_budget(raw, total_bytes, max_bytes);
+}
+
+fn body_mount_world_pose(sim: &mut Sim, body: i32, offset: [f64; 3], mount_q: [f64; 4]) -> ([f64; 3], [f64; 4]) {
+    let st = sim.body_get(body);
+    let b_pos = [st[0], st[1], st[2]];
+    let b_quat = [st[3], st[4], st[5], st[6]];
+    let off_w = qrot(b_quat, offset);
+    ([b_pos[0] + off_w[0], b_pos[1] + off_w[1], b_pos[2] + off_w[2]], qmul(b_quat, mount_q))
 }
 
 /// The sensors of a model (Chrono::Sensor items, pure-Rust FE/thermal camera overlays, and `sensor_contact` wrenches).
@@ -834,6 +879,12 @@ pub(crate) fn build(
                 let rate = ip.rate.max(1e-6) as f32;
                 let acc = cx.sim.sensor_add_imu(0, body, rate, ip.offset, IDENTITY, None, None).map_err(ctx)?;
                 let gyro = cx.sim.sensor_add_imu(1, body, rate, ip.offset, IDENTITY, None, None).map_err(ctx)?;
+                cx.visuals.push(Visual::Marker {
+                    at: Anchor { body, local: ip.offset },
+                    comp: c.id,
+                    name: c.name.clone(),
+                    kind: 'i',
+                });
                 (
                     rate,
                     ip.seed,
@@ -847,6 +898,12 @@ pub(crate) fn build(
                 // Chrono::Sensor takes the reference as (longitude, latitude, altitude)
                 let id =
                     cx.sim.sensor_add_gps(body, rate, gp.offset, IDENTITY, [lon0, lat0, alt0], None).map_err(ctx)?;
+                cx.visuals.push(Visual::Marker {
+                    at: Anchor { body, local: gp.offset },
+                    comp: c.id,
+                    name: c.name.clone(),
+                    kind: 'g',
+                });
                 (rate, gp.seed, Kind::Gps { id, lat0, lon0, alt0, sigma: gp.noise.max(0.0) })
             }
             CAMERA => {
@@ -866,11 +923,31 @@ pub(crate) fn build(
                 } else {
                     -1
                 };
+                cx.visuals.push(Visual::Marker {
+                    at: Anchor { body, local: cp.offset },
+                    comp: c.id,
+                    name: c.name.clone(),
+                    kind: 'c',
+                });
+                let exposure_label = format_exposure_label(cp.aperture_f_stop, cp.shutter_s, cp.iso, cp.spectral);
                 let raw_idx = if cp.store_raw {
                     let idx = raw.len();
                     let data =
                         if depth { SensorRawData::CameraDepth(vec![]) } else { SensorRawData::CameraRgba(vec![]) };
-                    raw.push(SensorRawCapture { comp: c.name.clone(), kind: c.kind.clone(), data });
+                    raw.push(SensorRawCapture {
+                        comp: c.name.clone(),
+                        kind: c.kind.clone(),
+                        data,
+                        comp_id: c.id,
+                        body_idx: body,
+                        mount_offset: cp.offset,
+                        mount_quat: q,
+                        fov_deg: cp.fov,
+                        aspect: w as f64 / h.max(1) as f64,
+                        max_range: SOFTWARE_CAMERA_MAX_DEPTH as f64,
+                        exposure_label,
+                        vision_overlays: Vec::new(),
+                    });
                     Some(idx)
                 } else {
                     None
@@ -901,6 +978,7 @@ pub(crate) fn build(
                 let rate = rp.rate.max(1e-6) as f32;
                 let q = mount_quat(rp.yaw, rp.pitch);
                 let (hs, vs) = (rp.h_samples as i32, rp.v_samples as i32);
+                let max_dist = rp.max_dist.max(0.0);
                 let id = cx
                     .sim
                     .sensor_add_radar(
@@ -912,10 +990,47 @@ pub(crate) fn build(
                         vs,
                         rp.hfov.to_radians() as f32,
                         rp.vfov.to_radians() as f32,
-                        rp.max_dist as f32,
+                        max_dist as f32,
                     )
                     .map_err(ctx)?;
-                (rate, 1i64, Kind::Radar { id, max_pts: (hs.max(1) as usize) * (vs.max(1) as usize) })
+                cx.visuals.push(Visual::Marker {
+                    at: Anchor { body, local: rp.offset },
+                    comp: c.id,
+                    name: c.name.clone(),
+                    kind: 'r',
+                });
+                let raw_idx = if rp.store_raw {
+                    let idx = raw.len();
+                    raw.push(SensorRawCapture {
+                        comp: c.name.clone(),
+                        kind: c.kind.clone(),
+                        data: SensorRawData::Radar(vec![]),
+                        comp_id: c.id,
+                        body_idx: body,
+                        mount_offset: rp.offset,
+                        mount_quat: q,
+                        fov_deg: rp.hfov,
+                        aspect: if rp.vfov > 0.0 { rp.hfov / rp.vfov } else { 0.0 },
+                        max_range: max_dist,
+                        exposure_label: String::new(),
+                        vision_overlays: Vec::new(),
+                    });
+                    Some(idx)
+                } else {
+                    None
+                };
+                (
+                    rate,
+                    1i64,
+                    Kind::Radar {
+                        id,
+                        body,
+                        offset: rp.offset,
+                        mount_q: q,
+                        max_pts: (hs.max(1) as usize) * (vs.max(1) as usize),
+                        raw_idx,
+                    },
+                )
             }
             _ => {
                 let lp = LidarParams::try_read(&p).map_err(ctx)?;
@@ -938,12 +1053,28 @@ pub(crate) fn build(
                         max_dist as f32,
                     )
                     .map_err(ctx)?;
+                cx.visuals.push(Visual::Marker {
+                    at: Anchor { body, local: lp.offset },
+                    comp: c.id,
+                    name: c.name.clone(),
+                    kind: 'l',
+                });
                 let raw_idx = if lp.store_raw {
                     let idx = raw.len();
+                    let vspan = (lp.v_max - lp.v_min).max(0.0);
                     raw.push(SensorRawCapture {
                         comp: c.name.clone(),
                         kind: c.kind.clone(),
                         data: SensorRawData::Lidar(vec![]),
+                        comp_id: c.id,
+                        body_idx: body,
+                        mount_offset: lp.offset,
+                        mount_quat: q,
+                        fov_deg: lp.hfov,
+                        aspect: if vspan > 0.0 { lp.hfov / vspan } else { 0.0 },
+                        max_range: max_dist,
+                        exposure_label: String::new(),
+                        vision_overlays: Vec::new(),
                     });
                     Some(idx)
                 } else {
@@ -952,7 +1083,15 @@ pub(crate) fn build(
                 (
                     rate,
                     1i64,
-                    Kind::Lidar { id, max_pts: (hs.max(1) as usize) * (vc.max(1) as usize), max_dist, raw_idx },
+                    Kind::Lidar {
+                        id,
+                        body,
+                        offset: lp.offset,
+                        mount_q: q,
+                        max_pts: (hs.max(1) as usize) * (vc.max(1) as usize),
+                        max_dist,
+                        raw_idx,
+                    },
                 )
             }
         };
@@ -1055,7 +1194,9 @@ impl SensorRt {
                 SensorRawData::CameraRgba(v) => v.clear(),
                 SensorRawData::CameraDepth(v) => v.clear(),
                 SensorRawData::Lidar(v) => v.clear(),
+                SensorRawData::Radar(v) => v.clear(),
             }
+            r.vision_overlays.clear();
         }
         self.raw_bytes = 0;
         self.out.fill(0.0);
@@ -1087,6 +1228,11 @@ impl SensorRt {
     /// Latest captured LiDAR XYZI point cloud for lidar component `comp`, if `store_raw = true` and at least one scan arrived.
     pub fn latest_lidar(&self, comp: &str) -> Option<&LidarPointCloud> {
         self.raw.iter().find(|r| r.comp == comp).and_then(SensorRawCapture::latest_lidar)
+    }
+
+    /// Latest captured radar scan frame for radar component `comp`, if `store_raw = true` and at least one scan arrived.
+    pub fn latest_radar(&self, comp: &str) -> Option<&RadarScanFrame> {
+        self.raw.iter().find(|r| r.comp == comp).and_then(SensorRawCapture::latest_radar)
     }
 }
 
@@ -1450,8 +1596,9 @@ impl SensorRt {
                         }
                     }
                 }
-                Kind::Lidar { id, max_pts, max_dist, raw_idx } => {
-                    let (id, max_pts, max_dist, raw_idx) = (*id, *max_pts, *max_dist, *raw_idx);
+                Kind::Lidar { id, body, offset, mount_q, max_pts, max_dist, raw_idx } => {
+                    let (id, body, offset, mount_q, max_pts, max_dist, raw_idx) =
+                        (*id, *body, *offset, *mount_q, *max_pts, *max_dist, *raw_idx);
                     let ts_peek = sim.sensor_get_lidar_ts(id)?;
                     // a scan without returns is a valid scan: only a missing buffer has no (finite) time stamp
                     if ts_peek.is_finite() && ts_peek != it.stamp[0] {
@@ -1486,14 +1633,16 @@ impl SensorRt {
                             o[4] = isum / nf;
                             o[5] = it.frames as f64;
                             if let Some(ridx) = raw_idx {
-                                let scan = LidarPointCloud { t: ts, points: valid_pts };
+                                let (sensor_pos, sensor_quat) = body_mount_world_pose(sim, body, offset, mount_q);
+                                let scan = LidarPointCloud { t: ts, sensor_pos, sensor_quat, points: valid_pts };
                                 push_raw_lidar(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, scan, latest_only);
                             }
                         }
                     }
                 }
-                Kind::Radar { id, max_pts } => {
-                    let (id, max_pts) = (*id, *max_pts);
+                Kind::Radar { id, body, offset, mount_q, max_pts, raw_idx } => {
+                    let (id, body, offset, mount_q, max_pts, raw_idx) =
+                        (*id, *body, *offset, *mount_q, *max_pts, *raw_idx);
                     let (hits, ts) = sim.sensor_get_radar(id, max_pts)?;
                     // a scan without detections is a valid scan: only a missing buffer has no (finite) time stamp
                     if ts.is_finite() && ts != it.stamp[0] {
@@ -1501,10 +1650,18 @@ impl SensorRt {
                         it.frames += 1;
                         it.chrono_launches += 1;
                         any_changed = true;
+                        let (sensor_pos, sensor_quat) = if raw_idx.is_some() {
+                            body_mount_world_pose(sim, body, offset, mount_q)
+                        } else {
+                            ([0.0; 3], IDENTITY)
+                        };
+                        let mut targets: Vec<RadarTargetReturn> =
+                            if raw_idx.is_some() { Vec::with_capacity(hits.len()) } else { Vec::new() };
                         let (mut n, mut sum, mut lo, mut hi, mut vsum, mut asum) =
                             (0usize, 0.0, f64::INFINITY, 0.0f64, 0.0, 0.0);
                         for h in &hits {
-                            let d = ((h[0] as f64).powi(2) + (h[1] as f64).powi(2) + (h[2] as f64).powi(2)).sqrt();
+                            let (hx, hy, hz) = (h[0] as f64, h[1] as f64, h[2] as f64);
+                            let d = (hx * hx + hy * hy + hz * hz).sqrt();
                             if d.is_finite() && d > 1e-3 {
                                 n += 1;
                                 sum += d;
@@ -1512,6 +1669,24 @@ impl SensorRt {
                                 hi = hi.max(d);
                                 vsum += ((h[3] as f64).powi(2) + (h[4] as f64).powi(2) + (h[5] as f64).powi(2)).sqrt();
                                 asum += h[6] as f64;
+                                if raw_idx.is_some() {
+                                    let az_deg = hy.atan2(hx).to_degrees() as f32;
+                                    let el_deg = hz.atan2(hx.hypot(hy)).to_degrees() as f32;
+                                    let vr = (h[3] as f64 * hx + h[4] as f64 * hy + h[5] as f64 * hz) / d;
+                                    let pw = qrot(sensor_quat, [hx, hy, hz]);
+                                    targets.push(RadarTargetReturn {
+                                        range_m: d as f32,
+                                        azimuth_deg: az_deg,
+                                        elevation_deg: el_deg,
+                                        radial_speed_m_s: vr as f32,
+                                        amplitude: h[6],
+                                        world_pos: [
+                                            (sensor_pos[0] + pw[0]) as f32,
+                                            (sensor_pos[1] + pw[1]) as f32,
+                                            (sensor_pos[2] + pw[2]) as f32,
+                                        ],
+                                    });
+                                }
                             }
                         }
                         let nf = n.max(1) as f64;
@@ -1522,6 +1697,10 @@ impl SensorRt {
                         o[4] = vsum / nf;
                         o[5] = asum / nf;
                         o[6] = it.frames as f64;
+                        if let Some(ridx) = raw_idx {
+                            let scan = RadarScanFrame { t: ts, sensor_pos, sensor_quat, targets };
+                            push_raw_radar(&mut self.raw, &mut self.raw_bytes, raw_max_bytes, ridx, scan, latest_only);
+                        }
                     }
                 }
             }
@@ -1658,11 +1837,29 @@ mod tests {
                 comp: "Cam".into(),
                 kind: CAMERA.into(),
                 data: SensorRawData::CameraRgba(Vec::new()),
+                comp_id: 1,
+                body_idx: 0,
+                mount_offset: [0.0; 3],
+                mount_quat: IDENTITY,
+                fov_deg: 60.0,
+                aspect: 1.0,
+                max_range: 100.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
             SensorRawCapture {
                 comp: "Lidar".into(),
                 kind: LIDAR.into(),
                 data: SensorRawData::Lidar(Vec::new()),
+                comp_id: 2,
+                body_idx: 0,
+                mount_offset: [0.0; 3],
+                mount_quat: IDENTITY,
+                fov_deg: 360.0,
+                aspect: 12.0,
+                max_range: 100.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
         ];
         let mut total = 0usize;
@@ -1686,7 +1883,7 @@ mod tests {
             &mut total,
             cap,
             1,
-            LidarPointCloud { t: 5.0, points: vec![[1.0; 4]; 10] },
+            LidarPointCloud { t: 5.0, sensor_pos: [0.0; 3], sensor_quat: IDENTITY, points: vec![[1.0; 4]; 10] },
             false,
         );
         assert_eq!(raw[0].len(), 1);

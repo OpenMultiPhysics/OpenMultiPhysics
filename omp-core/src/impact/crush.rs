@@ -72,72 +72,105 @@ pub struct TaylorImpactResult {
 /// Integrates the 1D Taylor (1948) rigid-plastic anvil-impact momentum and plastic-wave equations
 /// (`du/dt = -Y_d / (rho * x)`, `dx/dt = -(u + v)`, `dh/dt = v`, where `v*(u + v) = Y_d / rho`)
 /// alongside the Wilkins-Guinan (1973) closed-form length relation and incompressible mushroom radius.
+///
+/// The dynamic flow stress `Y_d` is computed as the strain-history-averaged Johnson-Cook flow stress
+/// with adiabatic Taylor-Quinney heating (`dT = beta_tq * sigma_eq * d_eps / (rho * cp)`) integrated
+/// over `[0, eps_bar]`, where `eps_bar = 0.5 * ln(L_0 / L_f)` is converged via fixed-point iteration
+/// against the Taylor ODE length ratio `L_f / L_0`.
 pub fn simulate_taylor_anvil_impact(cfg: &TaylorImpactConfig, n_steps: usize) -> TaylorImpactResult {
-    let char_rate = (cfg.impact_velocity_m_s / cfg.length_0_m.max(1e-4)).max(1.0);
-    let y_dyn = cfg.material.flow_stress(cfg.cal_plastic_strain, char_rate, cfg.material.t_ref_k + 25.0);
+    let v0 = cfg.impact_velocity_m_s.max(0.0);
+    let rho = cfg.material.rho_kg_m3.max(1.0);
+    let char_rate = (v0 / cfg.length_0_m.max(1e-4)).max(1.0);
+    let inv_rho_cp = if cfg.material.beta_tq > 0.0 && rho * cfg.material.cp_j_kg_k > 0.0 {
+        cfg.material.beta_tq / (rho * cfg.material.cp_j_kg_k)
+    } else {
+        0.0
+    };
+    let area0 = 0.25 * PI * cfg.diameter_0_m * cfg.diameter_0_m;
+    let mass_total = rho * area0 * cfg.length_0_m;
+    let ke0 = 0.5 * mass_total * v0 * v0;
+    let ns = n_steps.max(1000);
 
-    let u_star = cfg.material.rho_kg_m3 * cfg.impact_velocity_m_s * cfg.impact_velocity_m_s / (2.0 * y_dyn.max(1.0));
+    // Helper integrating the 1D Taylor (1948) rigid-plastic ODE for a candidate dynamic flow stress y_d.
+    let integrate_ode = |y_d: f64, record_work: bool| -> (f64, f64, f64, f64, f64) {
+        let cp2 = (y_d / rho).max(1e-6);
+        let wave_speed = |u: f64| -> f64 { 0.5 * ((u * u + 4.0 * cp2).sqrt() - u) };
+        let t_est = 1.5 * cfg.length_0_m * v0 / cp2;
+        let dt = (t_est / ns as f64).max(1e-10);
+        let mut u = v0;
+        let mut x = cfg.length_0_m;
+        let mut h_plast = 0.0_f64;
+        let mut t_stop = 0.0_f64;
+        let mut work = 0.0_f64;
+        for _ in 0..(ns * 4) {
+            if u <= 1e-7 || x <= 1e-8 * cfg.length_0_m {
+                break;
+            }
+            let du1 = -cp2 / x;
+            let step_dt = if u + du1 * dt <= 0.0 { (-u / du1).min(dt) } else { dt };
+            let vp1 = wave_speed(u);
+            let dx1 = -(u + vp1);
+            let u_mid = (u + 0.5 * step_dt * du1).max(0.0);
+            let x_mid = (x + 0.5 * step_dt * dx1).max(1e-8 * cfg.length_0_m);
+            let du2 = -cp2 / x_mid;
+            let vp2 = wave_speed(u_mid);
+            let dx2 = -(u_mid + vp2);
+            let u_next = (u + step_dt * du2).max(0.0);
+            if record_work {
+                // Across the plastic front, mass dm = rho * A0 * (u + vp) * dt loses KE 0.5 * dm * u^2,
+                // while the rear rod decelerates against force Y_d * A0 doing Y_d * A0 * u * dt work.
+                let f_rear = y_d * area0;
+                let dm_front = rho * area0 * (u_mid + vp2) * step_dt;
+                work += f_rear * u_mid * step_dt + 0.5 * dm_front * u_mid * u_mid;
+            }
+            x = (x + step_dt * dx2).max(0.0);
+            h_plast += step_dt * vp2;
+            u = u_next;
+            t_stop += step_dt;
+        }
+        let d_ratio = if v0 > 0.0 { (1.0 + v0 / wave_speed(v0)).sqrt() } else { 1.0 };
+        (x, h_plast, d_ratio, t_stop, work)
+    };
+
+    // Strain-history-averaged adiabatic Johnson-Cook flow stress over [0, eps_bar].
+    let avg_adiabatic_flow_stress = |eps_bar: f64| -> f64 {
+        let ep_end = eps_bar.max(1e-4);
+        let n_quad = 64usize;
+        let dep = ep_end / n_quad as f64;
+        let mut temp_k = cfg.material.t_ref_k;
+        let mut sum = 0.0_f64;
+        for k in 0..n_quad {
+            let ep_k = (k as f64 + 0.5) * dep;
+            let sig_k = cfg.material.flow_stress(ep_k, char_rate, temp_k);
+            temp_k += sig_k * dep * inv_rho_cp;
+            sum += sig_k;
+        }
+        (sum / n_quad as f64).max(1.0)
+    };
+
+    // Fixed-point solve for self-consistent average compressive true strain eps_bar = 0.5 * ln(L_0 / L_f).
+    let mut y_dyn = avg_adiabatic_flow_stress(cfg.cal_plastic_strain.max(1e-4));
+    if v0 > 0.0 {
+        for _ in 0..16 {
+            let (x_tmp, h_tmp, _, _, _) = integrate_ode(y_dyn, false);
+            let lf_tmp = ((x_tmp + h_tmp) / cfg.length_0_m).clamp(0.05, 1.0);
+            let eps_bar = 0.5 * (1.0 / lf_tmp).ln();
+            let y_next = avg_adiabatic_flow_stress(eps_bar);
+            if (y_next - y_dyn).abs() <= 1e-6 * y_dyn.max(1.0) {
+                y_dyn = y_next;
+                break;
+            }
+            y_dyn = y_next;
+        }
+    } else {
+        y_dyn = cfg.material.flow_stress(0.0, char_rate, cfg.material.t_ref_k).max(1.0);
+    }
+
+    let u_star = rho * v0 * v0 / (2.0 * y_dyn.max(1.0));
     let h_wg = cfg.wilkins_h_frac.clamp(0.0, 0.3) * cfg.length_0_m;
     let wilkins_length_ratio_lf_l0 = (h_wg + (cfg.length_0_m - h_wg) * (-u_star).exp()) / cfg.length_0_m;
 
-    // 1D Taylor (1948) plastic wave speed v(u) = 0.5 * (sqrt(u^2 + 4 * Y_d / rho) - u)
-    // and incompressible area growth across plastic front A/A_0 = 1 + u / v(u).
-    let cp2 = (y_dyn / cfg.material.rho_kg_m3.max(1.0)).max(1e-6);
-    let wave_speed = |u: f64| -> f64 { 0.5 * ((u * u + 4.0 * cp2).sqrt() - u) };
-
-    let area0 = 0.25 * PI * cfg.diameter_0_m * cfg.diameter_0_m;
-    let mass_total = cfg.material.rho_kg_m3 * area0 * cfg.length_0_m;
-    let ke0 = 0.5 * mass_total * cfg.impact_velocity_m_s * cfg.impact_velocity_m_s;
-
-    let v0 = cfg.impact_velocity_m_s.max(0.0);
-    let d_ratio_impact = if v0 > 0.0 { (1.0 + v0 / wave_speed(v0)).sqrt() } else { 1.0 };
-
-    let ns = n_steps.max(1000);
-    let t_est = 1.5 * cfg.length_0_m * v0 / cp2;
-    let dt = (t_est / ns as f64).max(1e-10);
-
-    let mut u = v0;
-    let mut x = cfg.length_0_m;
-    let mut h_plast = 0.0_f64;
-    let mut t_stop = 0.0_f64;
-    let mut work = 0.0_f64;
-
-    // Integrate coupled Taylor momentum system using RK2 midpoint steps until rear rod stops
-    for _ in 0..(ns * 4) {
-        if u <= 1e-7 || x <= 1e-8 * cfg.length_0_m {
-            break;
-        }
-        let du1 = -cp2 / x;
-        let step_dt = if u + du1 * dt <= 0.0 { (-u / du1).min(dt) } else { dt };
-
-        let vp1 = wave_speed(u);
-        let dx1 = -(u + vp1);
-        let dh1 = vp1;
-
-        let u_mid = (u + 0.5 * step_dt * du1).max(0.0);
-        let x_mid = (x + 0.5 * step_dt * dx1).max(1e-8 * cfg.length_0_m);
-        let du2 = -cp2 / x_mid;
-        let vp2 = wave_speed(u_mid);
-        let dx2 = -(u_mid + vp2);
-        let dh2 = vp2;
-
-        let u_next = (u + step_dt * du2).max(0.0);
-        // Plastic work dissipated in deforming foot + decelerating rear rod: dW = dKE_step for exact Taylor control volume
-        // Wait: explicitly accumulate work against instantaneous force F_eff = rho * A0 * x * (-du2) over dx_com
-        // Exact mass-weighted impulse dW = (rho * A0 * x_mid * (-du2)) * u_mid * dt + dKE_lost_across_plastic_front
-        // Across the plastic front, mass dm = rho * A0 * (u + vp) * dt loses kinetic energy 0.5 * dm * u^2,
-        // while rear rod of mass (rho * A0 * x) decelerates against force Y_d * A0 doing Y_d * A0 * u * dt work!
-        let f_rear = y_dyn * area0;
-        let dm_front = cfg.material.rho_kg_m3 * area0 * (u_mid + vp2) * step_dt;
-        work += f_rear * u_mid * step_dt + 0.5 * dm_front * u_mid * u_mid;
-
-        x = (x + step_dt * dx2).max(0.0);
-        h_plast += step_dt * dh2;
-        u = u_next;
-        t_stop += step_dt;
-        let _ = dh1;
-    }
-
+    let (x, h_plast, d_ratio_impact, t_stop, work) = integrate_ode(y_dyn, true);
     let final_length_m = x + h_plast;
     let lf_l0 = (final_length_m / cfg.length_0_m).clamp(0.05, 1.0);
     let undeformed_rear_ratio = (x / cfg.length_0_m).clamp(0.0, 1.0);

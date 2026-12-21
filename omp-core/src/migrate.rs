@@ -29,6 +29,7 @@
 use crate::fe::select::DEFAULT_CREASE_ANGLE;
 use crate::fe::{Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape};
 use crate::geom::convert::{box_face_interfaces, from_fe_part, from_geom2d, rect_edge_interfaces};
+use crate::geom::sync::sync_geometries;
 use crate::geom::{
     BodyPhysics, BoolOpOrMod, CadDocument, CadSourceRef, CadSourceTarget, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature,
     GeomInterfaceDef, GeomOp, GeomRef, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamNum, ParamV3, v2_num, v3_num,
@@ -419,7 +420,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
             p.format,
             crate::model::FORMAT
         ));
-        crate::geom::sync::sync_geometries(p);
+        sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
     }
@@ -432,7 +433,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         if p.cad_documents.is_empty() && p.assemblies.iter().any(|a| a.solidcraft_json.is_some()) {
             migrate_v4_to_v5(p, &mut log);
         }
-        crate::geom::sync::sync_geometries(p);
+        sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
     }
@@ -443,7 +444,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         }
         migrate_v4_to_v5(p, &mut log);
         p.format = crate::model::FORMAT;
-        crate::geom::sync::sync_geometries(p);
+        sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
     }
@@ -453,7 +454,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
         }
         migrate_v4_to_v5(p, &mut log);
         p.format = crate::model::FORMAT;
-        crate::geom::sync::sync_geometries(p);
+        sync_geometries(p);
         crate::subassembly::sync_instances(p);
         return log;
     }
@@ -2347,7 +2348,7 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
     }
     migrate_v4_to_v5(p, &mut log);
     p.format = crate::model::FORMAT;
-    crate::geom::sync::sync_geometries(p);
+    sync_geometries(p);
     crate::subassembly::sync_instances(p);
     log
 }
@@ -3037,7 +3038,7 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
     };
     let mut log = renamed;
     migrate_defs(&mut tmp, &mut log);
-    crate::geom::sync::sync_geometries(&mut tmp);
+    sync_geometries(&mut tmp);
     crate::subassembly::sync_instances(&mut tmp);
     f.defs = tmp.subs;
     f.geometries = tmp.geometries;

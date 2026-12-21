@@ -1275,11 +1275,6 @@ impl Built {
         blocked
     }
 
-    /// Like [`Built::step`], recording Wave A / Wave B overlap counters in `stats`.
-    pub(crate) fn step_with_stats(&mut self, dt: f64, stats: &mut WaveStats) -> Result<(), String> {
-        self.step_with_stats_ex(dt, stats, true)
-    }
-
     /// Like [`Built::step_ex`], recording Wave A / Wave B overlap counters in `stats`.
     pub(crate) fn step_with_stats_ex(
         &mut self,

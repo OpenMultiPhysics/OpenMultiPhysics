@@ -312,6 +312,12 @@ mod params {
             dir1: vec3("Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]),
             dir2: vec3("Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
         }
     }
 
@@ -332,6 +338,12 @@ mod params {
             internal: boolean("Internal gear", "Main", false),
             k: num("Teeth stiffness", "Main", "N/m", 1e8),
             c: num("Teeth damping", "Main", "N·s/m", 1e3),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
         }
     }
 
@@ -355,6 +367,12 @@ mod params {
             teeth_in: int("Teeth input", "Main", 0),
             teeth_out: int("Teeth output", "Main", 0),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
         }
     }
 
@@ -399,6 +417,12 @@ mod params {
             teeth_sun: int("Teeth sun", "Main", 0),
             teeth_ring: int("Teeth ring", "Main", 0),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
         }
     }
 
@@ -1560,15 +1584,88 @@ pub(super) fn connector(
                     let eg = params::ElasticGearParams::try_read(p)?;
                     let [ra, rb] = crate::mechviz::teeth::pair_radii(eg.ra, eg.rb, eg.teeth_a, eg.teeth_b)
                         .map_err(|e| format!("{name}: {e}"))?;
-                    let id = cx.sim.shaft_couple_add(
-                        9,
-                        sh("A"),
-                        sh("B"),
-                        -1,
-                        &[ra, rb, eg.internal as i32 as f64, eg.k, eg.c],
-                        -1,
-                        -1,
-                    )?;
+                    let mut pvec = vec![ra, rb, eg.internal as i32 as f64, eg.k, eg.c];
+                    if eg.time_varying_mesh && ra > 0.0 && eg.k > 0.0 {
+                        let (z1, z2) = if eg.teeth_a >= 6 && eg.teeth_b >= 6 {
+                            (eg.teeth_a as u32, eg.teeth_b as u32)
+                        } else {
+                            let z1 = 20u32;
+                            let z2 = ((z1 as f64) * rb / ra).round().clamp(12.0, 200.0) as u32;
+                            (z1, z2)
+                        };
+                        let helix_deg = eg.helix_angle_deg.clamp(-45.0, 45.0);
+                        let alpha_deg = eg.pressure_angle_deg.clamp(10.0, 35.0);
+                        let mn = if eg.module_mm > 0.0 {
+                            (eg.module_mm * 1e-3).clamp(0.0005, 0.05)
+                        } else {
+                            (2.0 * ra * helix_deg.to_radians().cos() / (z1 as f64)).clamp(0.0005, 0.05)
+                        };
+                        let width = if eg.face_width_mm > 0.0 {
+                            (eg.face_width_mm * 1e-3).max(0.002)
+                        } else {
+                            (10.0 * mn).clamp(0.010, 0.12)
+                        };
+                        let mut pair = crate::gears::involute::InvoluteGearPair::helical(z1, z2, mn, helix_deg, width);
+                        pair.pressure_angle_n_rad = alpha_deg.to_radians();
+                        if eg.tip_relief_um > 0.0 {
+                            let c_a = eg.tip_relief_um * 1e-6;
+                            pair.micro.tip_relief_pinion_m = c_a;
+                            pair.micro.tip_relief_wheel_m = c_a;
+                        }
+                        if let Ok(mesh) = crate::gears::involute::solve_mesh_cycle(&pair, 100.0, 64, 21)
+                            && mesh.mean_stiffness_n_per_m > 0.0
+                            && !mesh.stiffness_n_per_m.is_empty()
+                        {
+                            let n_samp = mesh.stiffness_n_per_m.len();
+                            let k_scale = eg.k / mesh.mean_stiffness_n_per_m;
+                            let mut ak = [0.0_f64; 3];
+                            let mut bk = [0.0_f64; 3];
+                            let mut ae = [0.0_f64; 3];
+                            let mut be = [0.0_f64; 3];
+                            let ste_mean = mesh.ste_m.iter().copied().sum::<f64>() / (n_samp as f64);
+                            for h in 0..3 {
+                                let mut csk = 0.0;
+                                let mut snk = 0.0;
+                                let mut cse = 0.0;
+                                let mut sne = 0.0;
+                                for (&phi, (&kv, &ev)) in mesh
+                                    .phase_frac
+                                    .iter()
+                                    .zip(mesh.stiffness_n_per_m.iter().zip(mesh.ste_m.iter()))
+                                {
+                                    let ang = 2.0 * std::f64::consts::PI * ((h + 1) as f64) * phi;
+                                    let (sa, ca) = ang.sin_cos();
+                                    let dk = (kv - mesh.mean_stiffness_n_per_m) * k_scale;
+                                    let de = (ev - ste_mean) / ra;
+                                    csk += dk * ca;
+                                    snk += dk * sa;
+                                    cse += de * ca;
+                                    sne += de * sa;
+                                }
+                                let norm = 2.0 / (n_samp as f64);
+                                ak[h] = csk * norm;
+                                bk[h] = snk * norm;
+                                ae[h] = cse * norm;
+                                be[h] = sne * norm;
+                            }
+                            pvec.push(z1 as f64);
+                            pvec.push(eg.k);
+                            for h in 0..3 {
+                                pvec.push(ak[h]);
+                                pvec.push(bk[h]);
+                            }
+                            for h in 0..3 {
+                                pvec.push(ae[h]);
+                                pvec.push(be[h]);
+                            }
+                            cx.log.push(format!(
+                                "{name}: time-varying mesh enabled (z1={z1}, β={helix_deg:.1}°, b={:.1} mm, k_mean={:.2e} N/m)",
+                                width * 1e3,
+                                eg.k
+                            ));
+                        }
+                    }
+                    let id = cx.sim.shaft_couple_add(9, sh("A"), sh("B"), -1, &pvec, -1, -1)?;
                     cx.ch(name, "contact force", "N", Probe::Item(id, 0));
                 }
                 "freewheel" => {

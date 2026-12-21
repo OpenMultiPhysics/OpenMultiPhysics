@@ -353,10 +353,11 @@ pub(super) fn fe_part(
     }
     let red_preview = FeReductionParams::read(p);
     let user_reduce = red_preview.reduce && mp_mode.is_none() && !scalar;
-    // ChModalAssembly assumes 6 velocity coordinates per node (ChNodeFEAxyzrot): Euler / IGA / Timoshenko beams, Reissner shell
-    if user_reduce && !matches!(code, 0..=3 | 20) {
+    // Chrono::Modal (ChCmsAssembly) supports 6-DOF beams/shells (Euler, IGA, Timoshenko, Reissner4)
+    // and 3-DOF corotational solids (Tet4, Tet10, Hex8, Hex20).
+    if user_reduce && !matches!(code, 0..=3 | 20 | 40..=43) {
         return Err(format!(
-            "{name}: modal reduction needs elements with 6-DOF nodes (Euler, IGA or Timoshenko beams, Reissner shell), not '{label}'"
+            "{name}: modal reduction supports Euler/IGA/Timoshenko beams, Reissner shells, and corotational Tet4/Tet10/Hex8/Hex20 solids, not '{label}'"
         ));
     }
     enum PartParams {
@@ -393,7 +394,7 @@ pub(super) fn fe_part(
         && !has_contact_opt
         && !is_plastic_line
         && !has_nonzero_vel
-        && matches!(code, 0..=3 | 20)
+        && matches!(code, 0..=3 | 20 | 40..=43)
         && n_boundary > 0
         && n_internal >= 4;
     let reduce = user_reduce || can_auto_reduce;
@@ -588,19 +589,23 @@ pub(super) fn fe_part(
                 r.n_modes as i32
             } else {
                 let target = if cx.opts.rt_modal_modes > 0 { cx.opts.rt_modal_modes } else { 8 };
-                let max_cb_modes = ((n_internal * 6).saturating_sub(2) / 2).max(1) as i32;
+                let dof_per_node = if code >= 40 { 3 } else { 6 };
+                let max_cb_modes = ((n_internal * dof_per_node).saturating_sub(2) / 2).max(1) as i32;
                 target.clamp(1, max_cb_modes)
             };
+            let (ray_alpha, ray_beta) = match &part_params {
+                PartParams::Line(lp) => (lp.alpha, lp.beta),
+                PartParams::Shell(sp) => (0.0, sp.beta),
+                PartParams::Solid(sp) => (sp.ray_alpha, sp.beta),
+            };
+            let static_correction = red_p.as_ref().map(|r| r.static_correction).unwrap_or(true);
+            let modal_zeta = red_p.as_ref().map(|r| r.modal_zeta.max(0.0)).unwrap_or(0.0);
             let red_label = if method == 1 { "Herting" } else { "Craig-Bampton" };
             let tag = if user_reduce { "" } else { ", RT auto-reduced" };
             cx.log.push(format!("{name}: reduced with Chrono::Modal ({req_modes} modes, {red_label}{tag})"));
-            cx.sim.mesh_add_modal(
-                gravity,
-                req_modes,
-                method,
-                0.0,
-                if let PartParams::Solid(sp) = &part_params { sp.beta } else { 0.0 },
-            )?
+            let mid = cx.sim.mesh_add_modal(gravity, req_modes, method, ray_alpha, ray_beta)?;
+            cx.sim.mesh_set_modal_options(mid, static_correction, modal_zeta)?;
+            mid
         } else if has_contact {
             // Contact surfaces (AddAllNodes/AddAllSegments/AddFacesFromBoundary) bind to an entire ChMesh,
             // so contacting FE parts keep a dedicated ChMesh.

@@ -290,6 +290,53 @@ pub fn summarize_stress_tensor_frame(frame: &StressTensorFrame) -> StressFieldSt
     }
 }
 
+/// Samples a stored [`StressTensorFrame`]'s SPR-recovered nodal Cauchy stress field at world point
+/// `pt` [m] using nearest-node exact hit (`d^2 < 1e-24`) or Shepard inverse-distance weighting
+/// (`w = 1 / d^2`) over up to the 4 closest nodes.
+///
+/// Returns `None` when the frame has no nodal stress data or mismatched coordinate lengths.
+pub fn sample_nodal_stress_at(frame: &StressTensorFrame, pt: [f64; 3]) -> Option<[f64; 6]> {
+    let n = frame.nodal_tensors.len();
+    if n == 0 || frame.nodal_coords.len() != n {
+        return None;
+    }
+    let mut nearest: Vec<(f64, usize)> = Vec::with_capacity(5);
+    for i in 0..n {
+        let c = frame.nodal_coords[i];
+        let p = [c[0] as f64, c[1] as f64, c[2] as f64];
+        let d2 = dist2(pt, p);
+        if d2 < 1e-24 {
+            let t = frame.nodal_tensors[i];
+            return Some([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, t[5] as f64]);
+        }
+        if nearest.len() < 4 || d2 < nearest.last().map_or(f64::INFINITY, |x| x.0) {
+            nearest.push((d2, i));
+            nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if nearest.len() > 4 {
+                nearest.pop();
+            }
+        }
+    }
+    let mut w_sum = 0.0;
+    let mut out = [0.0f64; 6];
+    for &(d2, i) in &nearest {
+        let w = 1.0 / d2;
+        w_sum += w;
+        let t = frame.nodal_tensors[i];
+        for c in 0..6 {
+            out[c] += w * t[c] as f64;
+        }
+    }
+    if w_sum > 0.0 {
+        for v in &mut out {
+            *v /= w_sum;
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Returns the [`StressSummary`] of element `elem` in `frame`.
 pub fn element_stress_summary(frame: &StressTensorFrame, elem: usize) -> Result<StressSummary, String> {
     let t = frame.tensor_f64(elem).ok_or_else(|| {
@@ -1360,11 +1407,35 @@ pub fn combine_stress_tensor_frames(
         }
     }
 
+    let n_nt = frames[0].1.nodal_tensors.len();
+    let mut nodal_tensors = Vec::new();
+    let mut nodal_coords = Vec::new();
+    if n_nt > 0
+        && frames[0].1.nodal_coords.len() == n_nt
+        && frames.iter().all(|(_, f)| f.nodal_tensors.len() == n_nt && f.nodal_coords.len() == n_nt)
+    {
+        nodal_tensors.reserve(n_nt);
+        nodal_coords = frames[0].1.nodal_coords.clone();
+        for ni in 0..n_nt {
+            let mut sig = [0.0f32; 6];
+            for c in 0..6 {
+                terms.clear();
+                for &(fac, f) in frames {
+                    terms.push((fac, f.nodal_tensors[ni][c] as f64));
+                }
+                sig[c] = combine_scalars(&terms, rule) as f32;
+            }
+            nodal_tensors.push(sig);
+        }
+    }
+
     let mut combined = StressTensorFrame {
         part: frames[0].1.part.clone(),
         t: frames[0].1.t,
         tensors,
         shell_resultants,
+        nodal_tensors,
+        nodal_coords,
         max_vm: 0.0,
         max_elem: 0,
         max_pos: [0.0; 3],

@@ -139,35 +139,29 @@ impl Harmonic {
     }
 
     /// Replaces `self.stress` for unstressed elements (`x0.stress == 0`) with the exact 3D complex
-    /// von Mises phase-maximum amplitude and critical phase angle reconstructed from the four phases
-    /// `0`, `-π/2`, `+π/4`, `-π/4`, avoiding the uniaxial `hypot(vm_re, vm_im)` error on multiaxial
-    /// out-of-phase stress. Pre-stressed elements retain their linearized `[Re, Im]` perturbation.
-    fn set_stress_four_phase(
+    /// von Mises phase-maximum amplitude and critical phase angle computed directly from the complex
+    /// Cauchy stress tensors `t_re + i * t_im`, avoiding extra `freq_show` phase evaluations.
+    fn set_stress_from_tensors(
         &mut self,
-        s0: &[Vec<f64>],
-        s1: &[Vec<f64>],
-        sp45: &[Vec<f64>],
-        sm45: &[Vec<f64>],
+        t_re: &[Vec<[f64; 6]>],
+        t_im: &[Vec<[f64; 6]>],
         x0_stress: &[Vec<f64>],
         sc: f64,
     ) {
+        let inv_sc = 1.0 / sc;
         for (p, hs) in self.stress.iter_mut().enumerate() {
-            let Some(v0) = s0.get(p) else { continue };
-            let Some(v1) = s1.get(p) else { continue };
-            let Some(vp) = sp45.get(p) else { continue };
-            let Some(vm) = sm45.get(p) else { continue };
+            let Some(tre) = t_re.get(p) else { continue };
+            let Some(tim) = t_im.get(p) else { continue };
             let Some(x0p) = x0_stress.get(p) else { continue };
             for (e, h) in hs.iter_mut().enumerate() {
                 let b0 = x0p.get(e).copied().unwrap_or(0.0);
-                let a0 = v0.get(e).copied().unwrap_or(0.0);
-                let a1 = v1.get(e).copied().unwrap_or(0.0);
+                let (Some(&re_e), Some(&im_e)) = (tre.get(e), tim.get(e)) else { continue };
+                let a0 = crate::psd::von_mises_bilinear(re_e, re_e).max(0.0).sqrt();
+                let a1 = crate::psd::von_mises_bilinear(im_e, im_e).max(0.0).sqrt();
                 if b0 <= 1e-12 * a0.max(a1).max(1.0) {
-                    let ap = vp.get(e).copied().unwrap_or(0.0);
-                    let am = vm.get(e).copied().unwrap_or(0.0);
-                    let (vm_max, theta_star) =
-                        crate::psd::complex_von_mises_max_from_phases(a0 / sc, a1 / sc, ap / sc, am / sc);
-                    h[0] = (vm_max * theta_star.cos()) as f32;
-                    h[1] = (-vm_max * theta_star.sin()) as f32;
+                    let (vm_max, theta_star) = crate::psd::complex_von_mises_max_with_phase(re_e, im_e);
+                    h[0] = (vm_max * inv_sc * theta_star.cos()) as f32;
+                    h[1] = (-vm_max * inv_sc * theta_star.sin()) as f32;
                 }
             }
         }
@@ -201,6 +195,12 @@ pub struct CaseResult {
     pub log: Vec<String>,
     pub error: Option<String>,
     pub wall_time: f64,
+    /// Pure time-stepping / numerical solve wall-clock duration [s], excluding assembly/init.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_wall_time: Option<f64>,
+    /// Total simulated physical time span `t_end - t_start` [s] for transient studies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_time: Option<f64>,
     pub n_coords: (usize, usize, usize),
     /// name and unit of the scalar node field of `Snapshot::field` ("" if none)
     #[serde(default)]
@@ -354,7 +354,68 @@ fn merge_mag3d_viz_incremental(dst: &mut crate::mag::viz::Mag3dViz, delta: crate
     }
 }
 
+/// Formats a real-time speedup ratio (`simulated_time / wall_time`) consistently across CLI, MCP, and GUI.
+pub fn format_realtime_speed(speed: f64) -> String {
+    if !speed.is_finite() || speed < 0.0 {
+        return "n/a".into();
+    }
+    if speed >= 100.0 {
+        format!("{speed:.0}×")
+    } else if speed >= 10.0 {
+        format!("{speed:.1}×")
+    } else if speed >= 0.01 {
+        format!("{speed:.2}×")
+    } else if speed >= 0.001 {
+        format!("{speed:.4}×")
+    } else {
+        format!("{speed:.2e}×")
+    }
+}
+
+/// Exact `(min_eigenvalue, max_eigenvalue)` of a real symmetric 3×3 Cauchy stress tensor in Voigt
+/// order `[sxx, syy, szz, txy, tyz, txz]` using the closed-form trigonometric cubic formula.
+fn sym3_eigen_minmax(t: [f64; 6]) -> (f64, f64) {
+    let [sxx, syy, szz, txy, tyz, txz] = t;
+    let p1 = txy * txy + tyz * tyz + txz * txz;
+    if p1 <= 1e-30 * (sxx * sxx + syy * syy + szz * szz + 1.0) {
+        let lo = sxx.min(syy).min(szz);
+        let hi = sxx.max(syy).max(szz);
+        return (lo, hi);
+    }
+    let q = (sxx + syy + szz) / 3.0;
+    let d0 = sxx - q;
+    let d1 = syy - q;
+    let d2 = szz - q;
+    let p2 = d0 * d0 + d1 * d1 + d2 * d2 + 2.0 * p1;
+    let p = (p2 / 6.0).sqrt();
+    let inv_p = 1.0 / p;
+    let b00 = d0 * inv_p;
+    let b11 = d1 * inv_p;
+    let b22 = d2 * inv_p;
+    let b01 = txy * inv_p;
+    let b12 = tyz * inv_p;
+    let b02 = txz * inv_p;
+    let det_b = b00 * (b11 * b22 - b12 * b12)
+        - b01 * (b01 * b22 - b12 * b02)
+        + b02 * (b01 * b12 - b11 * b02);
+    let r = (0.5 * det_b).clamp(-1.0, 1.0);
+    let phi = r.acos() / 3.0;
+    let eig1 = q + 2.0 * p * phi.cos();
+    let eig3 = q + 2.0 * p * (phi + 2.0 * std::f64::consts::FRAC_PI_3).cos();
+    let eig2 = 3.0 * q - eig1 - eig3;
+    (eig1.min(eig2).min(eig3), eig1.max(eig2).max(eig3))
+}
+
 impl CaseResult {
+    /// Real-time speedup factor `simulated_time / solver_wall_time` (`> 1` means faster than real time).
+    pub fn realtime_speedup(&self) -> Option<f64> {
+        let sim = self.simulated_time.or_else(|| {
+            (self.time.len() >= 2).then(|| self.time.last().unwrap() - self.time[0])
+        })?;
+        let wall = self.solver_wall_time.unwrap_or(self.wall_time);
+        (sim > 0.0 && wall > 1e-12).then_some(sim / wall)
+    }
+
     /// Appends a live update to this partial result.
     pub fn apply(&mut self, u: LiveUpdate) {
         self.time.extend(u.time);
@@ -1466,14 +1527,19 @@ impl SolverLog {
             ));
         }
         if self.steps > 0 && total_sim > 0.0 {
+            let fmt_rtf = |v: f64| if v < 0.01 { format!("{v:.2e}") } else { format!("{v:.3}") };
             let mean_rtf = total_wall / total_sim;
+            let speed_s = format_realtime_speed(total_sim / total_wall.max(1e-12));
+            let rtf_s = fmt_rtf(mean_rtf);
             if chrono_wall > 0.0 {
                 let chrono_rtf = chrono_wall / total_sim;
+                let chrono_speed = format_realtime_speed(total_sim / chrono_wall.max(1e-12));
                 v.push(format!(
-                    "solver: mean real-time factor {mean_rtf:.3} (total wall time / simulated time; Chrono mechanics only: {chrono_rtf:.3})"
+                    "solver: {speed_s} real-time (RTF = {rtf_s}; Chrono mechanics only: {chrono_speed} real-time, RTF = {})",
+                    fmt_rtf(chrono_rtf)
                 ));
             } else {
-                v.push(format!("solver: mean real-time factor {mean_rtf:.3} (total wall time / simulated time)"));
+                v.push(format!("solver: {speed_s} real-time (RTF = {rtf_s})"));
             }
         }
         v
@@ -1560,6 +1626,12 @@ fn format_chrono_breakdown(ct: crate::chrono::ChronoDetailTimers, total_wall: f6
     }
     push_sub(&mut subs, "setup", ct.setup);
     push_sub(&mut subs, "update", ct.update);
+    let accounted = ct.ls_solve + ct.ls_setup + ct.jacobian + ct.collision + ct.setup + ct.update;
+    let rem = (ct.step - accounted).max(0.0);
+    let rem_pct = 100.0 * rem / ct.step;
+    if rem_pct >= 0.1 {
+        subs.push((format!("residual/FE/other {rem_pct:.1}%"), rem));
+    }
     subs.sort_by(|a, b| b.1.total_cmp(&a.1));
     let header = format!(
         "Chrono breakdown ({}, {} steps, {} factorizations)",
@@ -1835,6 +1907,8 @@ pub fn empty_result(project: &Project, case: usize) -> CaseResult {
         log: vec![],
         error: None,
         wall_time: 0.0,
+        solver_wall_time: None,
+        simulated_time: None,
         n_coords: (0, 0, 0),
         field_name: scalar_field_name(project),
         harmonics: vec![],
@@ -2581,7 +2655,19 @@ fn finish_standalone_case(
         res.error = Some(e);
     }
     finalize_audit(project, res, lg, compute_cad_kpis);
-    res.wall_time = t0.elapsed().as_secs_f64();
+    let wall = t0.elapsed().as_secs_f64();
+    res.wall_time = wall;
+    if res.kind == StudyKind::Transient {
+        if res.solver_wall_time.is_none() {
+            res.solver_wall_time = Some(wall);
+        }
+        if res.simulated_time.is_none() && res.time.len() >= 2 {
+            let span = res.time.last().unwrap() - res.time[0];
+            if span > 0.0 {
+                res.simulated_time = Some(span);
+            }
+        }
+    }
     lg.say(match &res.error {
         Some(e) if e == STOPPED => format!("stopped after {:.2} s", res.wall_time),
         Some(_) => format!("failed after {:.2} s", res.wall_time),
@@ -3891,9 +3977,16 @@ fn run_case_impl(
                 }
                 let solver_wall = t_step.elapsed().as_secs_f64();
                 let t_sim_end = (b.sim.time() + b.mr.mech_acc).max(0.0);
+                res.solver_wall_time = Some(solver_wall);
+                res.simulated_time = Some(t_sim_end);
                 let chrono_timers = b.sim.chrono_detail_timers();
+                let rt_tag = if t_sim_end > 0.0 && solver_wall > 1e-12 {
+                    format!(", {} real-time", format_realtime_speed(t_sim_end / solver_wall))
+                } else {
+                    String::new()
+                };
                 lg.say(format!(
-                    "time stepping done: {} frames stored, {:.2} s of solver time",
+                    "time stepping done: {} frames stored, {:.2} s of solver time{rt_tag}",
                     res.sample_count(),
                     solver_wall
                 ));
@@ -4644,18 +4737,50 @@ fn run_case_impl(
                 }
                 let has_3d = !kpi_only && !res.visuals.is_empty();
                 let has_stress_parts = !b.stress_parts.is_empty();
-                let need_4phase = (has_3d && has_stress_parts)
+                let active_ch: Vec<usize> = (0..nch)
+                    .filter(|&i| {
+                        matches!(
+                            probe_kinds[i],
+                            HarmonicProbe::DirectLinear | HarmonicProbe::VonMisesStress | HarmonicProbe::PrincipalStress
+                        )
+                    })
+                    .collect();
+                let need_stress_2p = (has_3d && has_stress_parts)
                     || probe_kinds
                         .iter()
                         .any(|k| matches!(k, HarmonicProbe::VonMisesStress | HarmonicProbe::PrincipalStress));
-                let x0_stress_only: Vec<Vec<f64>> = if !has_3d && need_4phase {
+                let need_extra_4phase = probe_kinds.iter().enumerate().any(|(i, k)| match k {
+                    HarmonicProbe::VonMisesStress => matches!(
+                        &b.channels[i].probe,
+                        assemble::Probe::StressAll(_, _, _, 4)
+                            | assemble::Probe::BeamStress(_, _)
+                            | assemble::Probe::BeamStressLoc(_, _, 0)
+                    ),
+                    HarmonicProbe::PrincipalStress => {
+                        let pid = match &b.channels[i].probe {
+                            assemble::Probe::StressKind(pid, _, _) => Some(*pid),
+                            assemble::Probe::StressAll(pid, _, _, 2 | 3) => Some(*pid),
+                            _ => None,
+                        };
+                        pid.is_some_and(|pid| !b.stress_parts.iter().any(|(p, _)| *p == pid))
+                    }
+                    _ => false,
+                });
+                let x0_stress_only: Vec<Vec<f64>> = if !has_3d && need_stress_2p && has_stress_parts {
                     b.stress_parts.iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n)).collect()
                 } else {
                     Vec::new()
                 };
+                let x0_tensors: Vec<Vec<[f64; 6]>> = if need_stress_2p && has_stress_parts {
+                    b.stress_parts.iter().map(|(p, n)| b.sim.fe_part_stress_all(*p, *n, true, false).tensors).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut sample_buf: Vec<f64> = Vec::with_capacity(nch);
                 // every output channel that is linear in the state: Re / Im parts from the
-                // state x0 + s·Re(X e^{iφ}) at φ = 0 and φ = −π/2 (s small: exact linearization),
-                // plus φ = ±π/4 when von Mises / principal stress is evaluated for exact 3D phase-max.
+                // state x0 + s·Re(X e^{iφ}) at φ = 0 and φ = −π/2 (s small: exact linearization).
+                // For solid/shell FE stress parts, exact 6-component complex tensors are fetched
+                // during the same two phase passes (eliminating extra ±π/4 and per-probe freq_show calls).
                 let mut re = vec![vec![0.0; freqs.len()]; nch];
                 let mut im = vec![vec![0.0; freqs.len()]; nch];
                 let mut peak = vec![0.0; freqs.len()];
@@ -4696,8 +4821,8 @@ fn run_case_impl(
                         if mx > 0.0 {
                             let sc = 1e-6 * b.size.max(1e-3) / mx;
                             let w = 2.0 * std::f64::consts::PI * freqs[k];
-                            let mut s0_stress: Vec<Vec<f64>> = Vec::new();
-                            let mut s1_stress: Vec<Vec<f64>> = Vec::new();
+                            let mut s0_tensors: Vec<Vec<[f64; 6]>> = Vec::new();
+                            let mut s1_tensors: Vec<Vec<[f64; 6]>> = Vec::new();
                             let mut vel_re = vec![0.0; nch];
                             let mut vel_im = vec![0.0; nch];
                             let mut vm_ch_0 = vec![0.0; nch];
@@ -4707,59 +4832,57 @@ fn run_case_impl(
                                 if let (Some(h), Some(x0)) = (hk.as_mut(), x0.as_ref()) {
                                     let s = raw_state(&mut b);
                                     h.set(part, &s, x0, sc);
-                                    if need_4phase {
-                                        if part == 0 {
-                                            s0_stress = s.stress;
-                                        } else {
-                                            s1_stress = s.stress;
-                                        }
-                                    }
-                                } else if need_4phase && has_stress_parts {
-                                    let st_vec: Vec<Vec<f64>> =
-                                        b.stress_parts.iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n)).collect();
+                                }
+                                if need_stress_2p && has_stress_parts {
+                                    let tensors: Vec<Vec<[f64; 6]>> = b
+                                        .stress_parts
+                                        .iter()
+                                        .map(|(p, n)| b.sim.fe_part_stress_all(*p, *n, true, false).tensors)
+                                        .collect();
                                     if part == 0 {
-                                        s0_stress = st_vec;
+                                        s0_tensors = tensors;
                                     } else {
-                                        s1_stress = st_vec;
+                                        s1_tensors = tensors;
                                     }
                                 }
-                                let mut v = vec![vec![]; nch];
-                                record(&mut b, &mut v);
-                                for i in 0..nch {
-                                    match probe_kinds[i] {
-                                        HarmonicProbe::DirectLinear => {
-                                            let mut d = v[i][0] - base[i][0];
-                                            if b.channels[i].unit == "deg" && d.abs() > 180.0 {
-                                                d -= 360.0 * d.signum();
-                                            }
-                                            if part == 0 {
-                                                re[i][k] = d / sc;
-                                            } else {
-                                                im[i][k] = d / sc;
-                                            }
-                                        }
-                                        HarmonicProbe::AccelFromVel => {
-                                            if let Some(vel_v) =
-                                                eval_matching_velocity_probe(&mut b.sim, &b.channels[i].probe)
-                                            {
+                                if !active_ch.is_empty() {
+                                    record_sample_into(&mut b, &mut sample_buf, Some(&active_ch));
+                                    for &i in &active_ch {
+                                        let val = sample_buf[i];
+                                        match probe_kinds[i] {
+                                            HarmonicProbe::DirectLinear => {
+                                                let mut d = val - base[i][0];
+                                                if b.channels[i].unit == "deg" && d.abs() > 180.0 {
+                                                    d -= 360.0 * d.signum();
+                                                }
                                                 if part == 0 {
-                                                    vel_re[i] = vel_v / sc;
+                                                    re[i][k] = d / sc;
                                                 } else {
-                                                    vel_im[i] = vel_v / sc;
+                                                    im[i][k] = d / sc;
                                                 }
                                             }
-                                        }
-                                        HarmonicProbe::VonMisesStress | HarmonicProbe::PrincipalStress => {
-                                            let val = v[i][0];
-                                            if part == 0 {
-                                                vm_ch_0[i] = val;
-                                                re[i][k] = (val - base[i][0]) / sc;
-                                            } else {
-                                                vm_ch_1[i] = val;
-                                                im[i][k] = (val - base[i][0]) / sc;
+                                            HarmonicProbe::VonMisesStress | HarmonicProbe::PrincipalStress => {
+                                                if part == 0 {
+                                                    vm_ch_0[i] = val;
+                                                    re[i][k] = (val - base[i][0]) / sc;
+                                                } else {
+                                                    vm_ch_1[i] = val;
+                                                    im[i][k] = (val - base[i][0]) / sc;
+                                                }
                                             }
+                                            _ => {}
                                         }
-                                        HarmonicProbe::Omit => {}
+                                    }
+                                }
+                                for i in 0..nch {
+                                    if probe_kinds[i] == HarmonicProbe::AccelFromVel
+                                        && let Some(vel_v) = eval_matching_velocity_probe(&mut b.sim, &b.channels[i].probe)
+                                    {
+                                        if part == 0 {
+                                            vel_re[i] = vel_v / sc;
+                                        } else {
+                                            vel_im[i] = vel_v / sc;
+                                        }
                                     }
                                 }
                                 for (id, vel) in body_vel.iter_mut() {
@@ -4796,33 +4919,27 @@ fn run_case_impl(
                                     im[i][k] = w * vel_re[i];
                                 }
                             }
-                            if need_4phase {
-                                b.sim.freq_show(k, std::f64::consts::FRAC_PI_4, sc)?;
-                                let sp45_stress: Vec<Vec<f64>> =
-                                    b.stress_parts.iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n)).collect();
-                                let mut vp45 = vec![vec![]; nch];
-                                let need_ch_4p = probe_kinds
-                                    .iter()
-                                    .any(|kp| matches!(kp, HarmonicProbe::VonMisesStress | HarmonicProbe::PrincipalStress));
-                                if need_ch_4p {
-                                    record(&mut b, &mut vp45);
-                                }
-                                b.sim.freq_show(k, -std::f64::consts::FRAC_PI_4, sc)?;
-                                let sm45_stress: Vec<Vec<f64>> =
-                                    b.stress_parts.iter().map(|(p, n)| b.sim.fe_part_stress(*p, *n)).collect();
-                                let mut vm45 = vec![vec![]; nch];
-                                if need_ch_4p {
-                                    record(&mut b, &mut vm45);
+                            // Exact 2-phase complex stress tensor reconstruction for FE stress parts (0 extra freq_show calls).
+                            if need_stress_2p && has_stress_parts {
+                                // Subtract static preload tensor (zero for unstressed parts).
+                                for (p, (tre, tim)) in s0_tensors.iter_mut().zip(s1_tensors.iter_mut()).enumerate() {
+                                    if let Some(t0) = x0_tensors.get(p) {
+                                        for ((re_e, im_e), base_e) in tre.iter_mut().zip(tim.iter_mut()).zip(t0.iter()) {
+                                            for q in 0..6 {
+                                                re_e[q] -= base_e[q];
+                                                im_e[q] -= base_e[q];
+                                            }
+                                        }
+                                    }
                                 }
                                 let x0_s = x0.as_ref().map(|r| r.stress.as_slice()).unwrap_or(&x0_stress_only);
                                 if let Some(h) = hk.as_mut() {
-                                    h.set_stress_four_phase(&s0_stress, &s1_stress, &sp45_stress, &sm45_stress, x0_s, sc);
+                                    h.set_stress_from_tensors(&s0_tensors, &s1_tensors, x0_s, sc);
                                 }
                                 for i in 0..nch {
                                     match probe_kinds[i] {
                                         HarmonicProbe::VonMisesStress => {
-                                            let b0 = base[i][0];
-                                            if b0 > 1e-12 * vm_ch_0[i].max(vm_ch_1[i]).max(1.0) {
+                                            if base[i][0] > 1e-12 * vm_ch_0[i].max(vm_ch_1[i]).max(1.0) {
                                                 continue;
                                             }
                                             let vm_part = match &b.channels[i].probe {
@@ -4832,84 +4949,166 @@ fn run_case_impl(
                                                 }
                                                 _ => None,
                                             };
-                                            if let Some((pid, what)) = vm_part {
-                                                if let Some(pi) = b.stress_parts.iter().position(|(p, _)| *p == pid) {
-                                                    let (v0, v1, vp, vm, x0p) = (
-                                                        &s0_stress[pi],
-                                                        &s1_stress[pi],
-                                                        &sp45_stress[pi],
-                                                        &sm45_stress[pi],
-                                                        &x0_s[pi],
-                                                    );
-                                                    if what == 0 {
-                                                        let mut best = (0.0f64, 0.0f64);
-                                                        for e in 0..v0.len() {
-                                                            if x0p.get(e).copied().unwrap_or(0.0)
-                                                                > 1e-12 * v0[e].max(v1[e]).max(1.0)
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let (vmax, th) =
-                                                                crate::psd::complex_von_mises_max_from_phases(
-                                                                    v0[e] / sc,
-                                                                    v1[e] / sc,
-                                                                    vp[e] / sc,
-                                                                    vm[e] / sc,
-                                                                );
-                                                            if vmax > best.0 {
-                                                                best = (vmax, th);
-                                                            }
+                                            if let Some((pid, what)) = vm_part
+                                                && let Some(pi) = b.stress_parts.iter().position(|(p, _)| *p == pid)
+                                            {
+                                                let (tre, tim, x0p) = (&s0_tensors[pi], &s1_tensors[pi], &x0_s[pi]);
+                                                if what == 0 {
+                                                    let mut best = (0.0f64, 0.0f64);
+                                                    for e in 0..tre.len() {
+                                                        let a0 = crate::psd::von_mises_bilinear(tre[e], tre[e]).max(0.0).sqrt();
+                                                        let a1 = crate::psd::von_mises_bilinear(tim[e], tim[e]).max(0.0).sqrt();
+                                                        if x0p.get(e).copied().unwrap_or(0.0)
+                                                            > 1e-12 * a0.max(a1).max(1.0)
+                                                        {
+                                                            continue;
                                                         }
-                                                        re[i][k] = best.0 * best.1.cos();
-                                                        im[i][k] = -best.0 * best.1.sin();
-                                                    } else {
-                                                        let ne = v0.len().max(1) as f64;
-                                                        let abc: Vec<(f64, f64, f64)> = (0..v0.len())
-                                                            .map(|e| {
-                                                                let a = (v0[e] / sc).powi(2);
-                                                                let b = (v1[e] / sc).powi(2);
-                                                                let c = 0.5
-                                                                    * ((vp[e] / sc).powi(2) - (vm[e] / sc).powi(2));
-                                                                let c_max = (a * b).sqrt();
-                                                                (a, b, c.clamp(-c_max, c_max))
+                                                        let (vmax, th) =
+                                                            crate::psd::complex_von_mises_max_with_phase(tre[e], tim[e]);
+                                                        let vmax_sc = vmax / sc;
+                                                        if vmax_sc > best.0 {
+                                                            best = (vmax_sc, th);
+                                                        }
+                                                    }
+                                                    re[i][k] = best.0 * best.1.cos();
+                                                    im[i][k] = -best.0 * best.1.sin();
+                                                } else {
+                                                    let ne = tre.len().max(1) as f64;
+                                                    let abc: Vec<(f64, f64, f64)> = (0..tre.len())
+                                                        .map(|e| {
+                                                            let a = crate::psd::von_mises_bilinear(tre[e], tre[e]).max(0.0) / (sc * sc);
+                                                            let b = crate::psd::von_mises_bilinear(tim[e], tim[e]).max(0.0) / (sc * sc);
+                                                            let c = -crate::psd::von_mises_bilinear(tre[e], tim[e]) / (sc * sc);
+                                                            let c_max = (a * b).sqrt();
+                                                            (a, b, c.clamp(-c_max, c_max))
+                                                        })
+                                                        .collect();
+                                                    let mut best = (0.0f64, 0.0f64);
+                                                    for step in 0..72 {
+                                                        let th = std::f64::consts::PI * (step as f64) / 72.0;
+                                                        let (c, s) = (th.cos(), th.sin());
+                                                        let mean: f64 = abc
+                                                            .iter()
+                                                            .map(|&(a, b, cm)| {
+                                                                (a * c * c + b * s * s + 2.0 * cm * c * s)
+                                                                    .max(0.0)
+                                                                    .sqrt()
                                                             })
-                                                            .collect();
-                                                        let mut best = (0.0f64, 0.0f64);
-                                                        for step in 0..72 {
-                                                            let th = std::f64::consts::PI * (step as f64) / 72.0;
-                                                            let (c, s) = (th.cos(), th.sin());
-                                                            let mean: f64 = abc
-                                                                .iter()
-                                                                .map(|&(a, b, cm)| {
-                                                                    (a * c * c + b * s * s + 2.0 * cm * c * s)
-                                                                        .max(0.0)
-                                                                        .sqrt()
-                                                                })
-                                                                .sum::<f64>()
-                                                                / ne;
-                                                            if mean > best.0 {
-                                                                best = (mean, th);
-                                                            }
+                                                            .sum::<f64>()
+                                                            / ne;
+                                                        if mean > best.0 {
+                                                            best = (mean, th);
                                                         }
-                                                        re[i][k] = best.0 * best.1.cos();
-                                                        im[i][k] = -best.0 * best.1.sin();
+                                                    }
+                                                    re[i][k] = best.0 * best.1.cos();
+                                                    im[i][k] = -best.0 * best.1.sin();
+                                                }
+                                            }
+                                        }
+                                        HarmonicProbe::PrincipalStress => {
+                                            let princ = match &b.channels[i].probe {
+                                                assemble::Probe::StressKind(pid, _, what) => Some((*pid, *what)),
+                                                assemble::Probe::StressAll(pid, _, _, field @ (2 | 3)) => {
+                                                    Some((*pid, if *field == 2 { 1 } else { 2 }))
+                                                }
+                                                _ => None,
+                                            };
+                                            if base[i][0].abs() <= 1e-12 * vm_ch_0[i].abs().max(vm_ch_1[i].abs()).max(1.0)
+                                                && let Some((pid, what)) = princ
+                                                && let Some(pi) = b.stress_parts.iter().position(|(p, _)| *p == pid)
+                                            {
+                                                let (tre, tim) = (&s0_tensors[pi], &s1_tensors[pi]);
+                                                let mut best_mag = 0.0f64;
+                                                let mut best_th = 0.0f64;
+                                                for ph_base in [
+                                                    0.0,
+                                                    -std::f64::consts::FRAC_PI_2,
+                                                    std::f64::consts::FRAC_PI_4,
+                                                    -std::f64::consts::FRAC_PI_4,
+                                                ] {
+                                                    let (c, s) = (ph_base.cos(), ph_base.sin());
+                                                    let mut s1_max = f64::NEG_INFINITY;
+                                                    let mut s3_min = f64::INFINITY;
+                                                    for (re_e, im_e) in tre.iter().zip(tim.iter()) {
+                                                        let sig = [
+                                                            re_e[0] * c - im_e[0] * s,
+                                                            re_e[1] * c - im_e[1] * s,
+                                                            re_e[2] * c - im_e[2] * s,
+                                                            re_e[3] * c - im_e[3] * s,
+                                                            re_e[4] * c - im_e[4] * s,
+                                                            re_e[5] * c - im_e[5] * s,
+                                                        ];
+                                                        let (e_lo, e_hi) = sym3_eigen_minmax(sig);
+                                                        s3_min = s3_min.min(e_lo);
+                                                        s1_max = s1_max.max(e_hi);
+                                                    }
+                                                    let (same_ext, opp_ext) = if what == 1 {
+                                                        (s1_max, -s3_min)
+                                                    } else {
+                                                        (s3_min, -s1_max)
+                                                    };
+                                                    let a_same = same_ext.abs() / sc;
+                                                    if same_ext.is_finite() && a_same > best_mag {
+                                                        best_mag = a_same;
+                                                        best_th = ph_base;
+                                                    }
+                                                    let a_opp = opp_ext.abs() / sc;
+                                                    if opp_ext.is_finite() && a_opp > best_mag {
+                                                        best_mag = a_opp;
+                                                        best_th = ph_base + std::f64::consts::PI;
                                                     }
                                                 }
-                                            } else if matches!(
-                                                &b.channels[i].probe,
-                                                assemble::Probe::StressAll(_, _, _, 4)
-                                                    | assemble::Probe::BeamStress(_, _)
-                                                    | assemble::Probe::BeamStressLoc(_, _, 0)
-                                            ) {
-                                                let (vmax, th) = crate::psd::complex_von_mises_max_from_phases(
-                                                    vm_ch_0[i] / sc,
-                                                    vm_ch_1[i] / sc,
-                                                    vp45[i][0] / sc,
-                                                    vm45[i][0] / sc,
-                                                );
-                                                re[i][k] = vmax * th.cos();
-                                                im[i][k] = -vmax * th.sin();
+                                                re[i][k] = best_mag * best_th.cos();
+                                                im[i][k] = -best_mag * best_th.sin();
                                             }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            // Fallback ±π/4 phase passes only for beam stress probes or parts outside `b.stress_parts`.
+                            if need_extra_4phase {
+                                let extra_ch: Vec<usize> = active_ch
+                                    .iter()
+                                    .copied()
+                                    .filter(|&i| match probe_kinds[i] {
+                                        HarmonicProbe::VonMisesStress => matches!(
+                                            &b.channels[i].probe,
+                                            assemble::Probe::StressAll(_, _, _, 4)
+                                                | assemble::Probe::BeamStress(_, _)
+                                                | assemble::Probe::BeamStressLoc(_, _, 0)
+                                        ),
+                                        HarmonicProbe::PrincipalStress => {
+                                            let pid = match &b.channels[i].probe {
+                                                assemble::Probe::StressKind(pid, _, _) => Some(*pid),
+                                                assemble::Probe::StressAll(pid, _, _, 2 | 3) => Some(*pid),
+                                                _ => None,
+                                            };
+                                            pid.is_some_and(|pid| !b.stress_parts.iter().any(|(p, _)| *p == pid))
+                                        }
+                                        _ => false,
+                                    })
+                                    .collect();
+                                b.sim.freq_show(k, std::f64::consts::FRAC_PI_4, sc)?;
+                                record_sample_into(&mut b, &mut sample_buf, Some(&extra_ch));
+                                let vp45 = sample_buf.clone();
+                                b.sim.freq_show(k, -std::f64::consts::FRAC_PI_4, sc)?;
+                                record_sample_into(&mut b, &mut sample_buf, Some(&extra_ch));
+                                let vm45 = &sample_buf;
+                                for &i in &extra_ch {
+                                    match probe_kinds[i] {
+                                        HarmonicProbe::VonMisesStress => {
+                                            if base[i][0] > 1e-12 * vm_ch_0[i].max(vm_ch_1[i]).max(1.0) {
+                                                continue;
+                                            }
+                                            let (vmax, th) = crate::psd::complex_von_mises_max_from_phases(
+                                                vm_ch_0[i] / sc,
+                                                vm_ch_1[i] / sc,
+                                                vp45[i] / sc,
+                                                vm45[i] / sc,
+                                            );
+                                            re[i][k] = vmax * th.cos();
+                                            im[i][k] = -vmax * th.sin();
                                         }
                                         HarmonicProbe::PrincipalStress => {
                                             let princ = match &b.channels[i].probe {
@@ -4922,15 +5121,13 @@ fn run_case_impl(
                                             if base[i][0].abs() <= 1e-12 * vm_ch_0[i].abs().max(vm_ch_1[i].abs()).max(1.0)
                                                 && let Some((pid, ne, what)) = princ
                                             {
-                                                // At phase θ + π, σ1(-σ) = -σ3(σ) and σ3(-σ) = -σ1(σ), so check
-                                                // both θ and θ + π across {0, -π/2, +π/4, -π/4}.
                                                 let mut best_mag = 0.0f64;
                                                 let mut best_th = 0.0f64;
                                                 for (ph_base, val_same) in [
                                                     (0.0, vm_ch_0[i]),
                                                     (-std::f64::consts::FRAC_PI_2, vm_ch_1[i]),
-                                                    (std::f64::consts::FRAC_PI_4, vp45[i][0]),
-                                                    (-std::f64::consts::FRAC_PI_4, vm45[i][0]),
+                                                    (std::f64::consts::FRAC_PI_4, vp45[i]),
+                                                    (-std::f64::consts::FRAC_PI_4, vm45[i]),
                                                 ] {
                                                     let a = val_same.abs() / sc;
                                                     if a > best_mag {
@@ -6216,12 +6413,20 @@ impl CasePlan {
             }
         }
         let cfd_serial = has_cfd && pool.is_empty();
-        // Anti-oversubscription performance tuning on macOS: FEA parts (`fe_line`/`fe_shell`/`fe_solid`)
-        // invoke Apple Accelerate's Grand Central Dispatch thread pool internally, so running one worker
-        // per core thrashes GCD during multi-case sweeps. Override explicitly via `OMP_MAX_PARALLEL_CASES`.
-        let has_fea = project.components.iter().any(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid"));
+        // Anti-oversubscription performance tuning on macOS: sparse direct solvers used by FEA,
+        // magnetics, PDE, solid mechanics, and WBM acoustics invoke Apple Accelerate's Grand Central
+        // Dispatch thread pool internally, so running one worker per core thrashes GCD during
+        // multi-case sweeps. Override explicitly via `OMP_MAX_PARALLEL_CASES`.
+        let has_sparse_solver = project.components.iter().any(|c| {
+            let k = c.kind.as_str();
+            matches!(k, "fe_line" | "fe_shell" | "fe_solid")
+                || k.starts_with("mag_domain_")
+                || k.starts_with("pde_")
+                || k.starts_with("solid_")
+                || k.starts_with("wbm_")
+        });
         let by_cores_tuned =
-            if cfg!(target_os = "macos") && has_fea { by_cores.min((cores / 3).max(1)) } else { by_cores };
+            if cfg!(target_os = "macos") && has_sparse_solver { by_cores.min((cores / 3).max(1)) } else { by_cores };
         let workers_before_ram = match max_parallel {
             Some(n) => ncases.min(n),
             None if cfd_serial => 1,
@@ -6426,9 +6631,16 @@ impl Drop for DeviceLease<'_> {
     }
 }
 
-/// The user limit of cases at a time ([`MAX_PARALLEL_CASES_ENV`]).
+/// The user limit of cases at a time ([`MAX_PARALLEL_CASES_ENV`] or [`crate::exec::HardwareSettings`]).
 fn max_parallel_cases() -> Option<usize> {
-    std::env::var(MAX_PARALLEL_CASES_ENV).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0)
+    std::env::var(MAX_PARALLEL_CASES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .or_else(|| {
+            let n = crate::exec::hardware_settings().max_parallel_cases;
+            (n > 0).then_some(n)
+        })
 }
 
 /// GPUs the CFD helper finds (id, memory in MB) that cases of `project` can be spread over: empty without CFD
@@ -6687,6 +6899,7 @@ fn case_worker(
             // a panic of one case must not take the waiting cases down with it
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _in_run_cases = InRunCasesGuard::enter();
+                let _blas_guard = (plan.workers > 1 && budget == 1).then(crate::exec::BlasSingleThreadGuard::enter);
                 with_thread_budget(Some(budget), || {
                     run_case_with_mode(
                         project,
@@ -7478,6 +7691,10 @@ struct CaseMetaRef<'a> {
     log: &'a [String],
     error: &'a Option<String>,
     wall_time: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    solver_wall_time: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulated_time: Option<f64>,
     n_coords: (usize, usize, usize),
     field_name: &'a str,
     harmonics: &'a [Harmonic],
@@ -7570,6 +7787,8 @@ pub(crate) fn serialize_case_meta_json(r: &CaseResult) -> Result<Vec<u8>, String
         store: _,
         store_key: _,
         sections,
+        solver_wall_time,
+        simulated_time,
     } = r;
     let mag_meta = mag.as_ref().map(|mv| MagVizMetaRef {
         domains: mv
@@ -7636,6 +7855,8 @@ pub(crate) fn serialize_case_meta_json(r: &CaseResult) -> Result<Vec<u8>, String
         log,
         error,
         wall_time: *wall_time,
+        solver_wall_time: *solver_wall_time,
+        simulated_time: *simulated_time,
         n_coords: *n_coords,
         field_name,
         harmonics,

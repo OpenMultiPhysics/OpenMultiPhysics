@@ -543,6 +543,16 @@ fn build_library() -> Vec<CompDef> {
                 boolean("internal", "Internal gear", "Main", false),
                 num("k", "Teeth stiffness", "Main", "N/m", 1e8),
                 num("c", "Teeth damping", "Main", "N·s/m", 1e3),
+                num("module_mm", "Normal module m_n", "Geometry / NVH", "mm", 0.0)
+                    .help("Normal module [mm] (0 = infer from pitch radius or default 3 mm)."),
+                num("pressure_angle_deg", "Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+                num("helix_angle_deg", "Helix angle β", "Geometry / NVH", "deg", 0.0)
+                    .help("Helix angle [deg] (0 = spur gear; non-zero = helical gear)."),
+                num("face_width_mm", "Face width b", "Geometry / NVH", "mm", 0.0)
+                    .help("Common working face width [mm] (0 = infer 10·m_n or default 25 mm)."),
+                num("tip_relief_um", "Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+                boolean("time_varying_mesh", "Time-varying mesh stiffness", "Geometry / NVH", false)
+                    .help("Modulate elastic_gear mesh stiffness k_m(θ) and static transmission error e(θ) at tooth-pass harmonics."),
             ],
         },
         CompDef {
@@ -564,6 +574,16 @@ fn build_library() -> Vec<CompDef> {
                 int("teeth_in", "Teeth input", "Main", 0).help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
                 int("teeth_out", "Teeth output", "Main", 0).help("number of teeth of the output gear (see Teeth input)"),
                 num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gear. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
+                num("module_mm", "Normal module m_n", "Geometry / NVH", "mm", 0.0)
+                    .help("Normal module [mm] (0 = infer from pitch radius or default 3 mm)."),
+                num("pressure_angle_deg", "Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+                num("helix_angle_deg", "Helix angle β", "Geometry / NVH", "deg", 0.0)
+                    .help("Helix angle [deg] (0 = spur gear; non-zero = helical gear)."),
+                num("face_width_mm", "Face width b", "Geometry / NVH", "mm", 0.0)
+                    .help("Common working face width [mm] (0 = infer 10·m_n or default 25 mm)."),
+                num("tip_relief_um", "Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+                boolean("time_varying_mesh", "Time-varying mesh stiffness", "Geometry / NVH", false)
+                    .help("Include time-varying mesh stiffness modulation in NVH post-analysis."),
             ],
         },
         CompDef {
@@ -590,6 +610,16 @@ fn build_library() -> Vec<CompDef> {
                 vec3("dir1", "Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]).when("type", &["Angled (bevel)"]).help("Direction vector [-] of the input shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
                 vec3("dir2", "Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]).when("type", &["Angled (bevel)"]).help("Direction vector [-] of the output shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
                 num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gearbox. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
+                num("module_mm", "Normal module m_n", "Geometry / NVH", "mm", 0.0)
+                    .help("Normal module [mm] (0 = infer from pitch radius or default 3 mm)."),
+                num("pressure_angle_deg", "Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+                num("helix_angle_deg", "Helix angle β", "Geometry / NVH", "deg", 0.0)
+                    .help("Helix angle [deg] (0 = spur gear; non-zero = helical gear)."),
+                num("face_width_mm", "Face width b", "Geometry / NVH", "mm", 0.0)
+                    .help("Common working face width [mm] (0 = infer 10·m_n or default 25 mm)."),
+                num("tip_relief_um", "Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+                boolean("time_varying_mesh", "Time-varying mesh stiffness", "Geometry / NVH", false)
+                    .help("Include time-varying mesh stiffness modulation in NVH post-analysis."),
             ],
         },
         CompDef {
@@ -732,6 +762,16 @@ fn build_library() -> Vec<CompDef> {
                 int("teeth_sun", "Teeth sun", "Main", 0).help("number of teeth of the sun gear; give both counts (0 = not given: t0 is used as entered); then t0 = −z_ring / z_sun"),
                 int("teeth_ring", "Teeth ring", "Main", 0).help("number of teeth of the ring gear (see Teeth sun)"),
                 num("eta", "Mesh efficiency η", "Losses", "-", 1.0).help("Carrier-frame rolling mesh efficiency η in (0, 1]; 1.0 = ideal lossless planetary set. When η < 1, internal mesh drag acts between sun and carrier and feeds loss power into the optional 'heat' interface."),
+                num("module_mm", "Normal module m_n", "Geometry / NVH", "mm", 0.0)
+                    .help("Normal module [mm] (0 = infer from pitch radius or default 3 mm)."),
+                num("pressure_angle_deg", "Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
+                num("helix_angle_deg", "Helix angle β", "Geometry / NVH", "deg", 0.0)
+                    .help("Helix angle [deg] (0 = spur gear; non-zero = helical gear)."),
+                num("face_width_mm", "Face width b", "Geometry / NVH", "mm", 0.0)
+                    .help("Common working face width [mm] (0 = infer 10·m_n or default 25 mm)."),
+                num("tip_relief_um", "Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+                boolean("time_varying_mesh", "Time-varying mesh stiffness", "Geometry / NVH", false)
+                    .help("Include time-varying mesh stiffness modulation in NVH post-analysis."),
             ],
         },
         CompDef {

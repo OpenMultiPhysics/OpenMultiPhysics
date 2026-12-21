@@ -634,11 +634,15 @@ impl Built {
                         ]
                     })
                     .collect();
+                let (nodal_tensors, nodal_coords) =
+                    if pid < 0 { sim.mp_nodal_stresses(-pid - 1) } else { sim.part_nodal_stresses(pid) };
                 tensor_frames.push(crate::result::StressTensorFrame {
                     part: part_name,
                     t,
                     tensors,
                     shell_resultants,
+                    nodal_tensors,
+                    nodal_coords,
                     max_vm: res.max_vm,
                     max_elem: res.max_elem.max(0) as u32,
                     max_pos: res.max_pos,

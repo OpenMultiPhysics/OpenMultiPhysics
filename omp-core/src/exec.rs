@@ -5,7 +5,78 @@
 //! Pure `kernel` layer: zero dependencies on other `omp-core` modules.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// GPU acceleration preference for DFSPH particle solves (`OMP_SPH_GPU`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SphGpuMode {
+    #[default]
+    Auto,
+    Force,
+    Disabled,
+}
+
+impl SphGpuMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Force, Self::Disabled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU when >= 1024 particles)",
+            Self::Force => "Force GPU",
+            Self::Disabled => "CPU only",
+        }
+    }
+}
+
+/// Process-wide local hardware and compute defaults applied when not overridden by
+/// environment variables (`OMP_THREADS_OVERRIDE`, `OMP_USE_EFFICIENCY_CORES`,
+/// `OMP_MAX_PARALLEL_CASES`, `OMP_SPH_GPU`, `OMP_WBM_MAX_GB`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HardwareSettings {
+    /// Default CPU thread cap across solvers (`0` = automatic).
+    pub default_threads: usize,
+    /// Allow efficiency cores on hybrid CPUs (Apple Silicon / Intel big.LITTLE).
+    pub use_efficiency_cores: bool,
+    /// Maximum parametric cases executed concurrently (`0` = automatic).
+    pub max_parallel_cases: usize,
+    /// GPU compute mode for DFSPH particle solves.
+    pub sph_gpu: SphGpuMode,
+    /// Memory safety ceiling [GB] for WBM acoustic solves (`0.0` = automatic ~92% RAM).
+    pub wbm_max_gb: f64,
+    /// Show pre-run system capability warnings before heavy runs.
+    pub preflight_warnings: bool,
+}
+
+impl Default for HardwareSettings {
+    fn default() -> Self {
+        Self {
+            default_threads: 0,
+            use_efficiency_cores: false,
+            max_parallel_cases: 0,
+            sph_gpu: SphGpuMode::Auto,
+            wbm_max_gb: 0.0,
+            preflight_warnings: true,
+        }
+    }
+}
+
+fn hw_settings_lock() -> &'static RwLock<HardwareSettings> {
+    static LOCK: OnceLock<RwLock<HardwareSettings>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(HardwareSettings::default()))
+}
+
+/// Returns the active process-wide local hardware compute settings.
+pub fn hardware_settings() -> HardwareSettings {
+    hw_settings_lock().read().map(|g| *g).unwrap_or_default()
+}
+
+/// Updates the active process-wide local hardware compute settings immediately.
+pub fn set_hardware_settings(next: HardwareSettings) {
+    if let Ok(mut g) = hw_settings_lock().write() {
+        *g = next;
+    }
+}
 
 /// Canonical error message returned when a simulation or solver run is cancelled by the user.
 pub const STOPPED: &str = "stopped by user";
@@ -67,10 +138,10 @@ fn parse_env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok())
 }
 
-fn parse_env_bool(name: &str) -> bool {
+fn parse_env_opt_bool(name: &str) -> Option<bool> {
     std::env::var(name)
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn resolve_performance_cores(
@@ -88,22 +159,30 @@ fn resolve_performance_cores(
     hw_p_cores.max(1)
 }
 
+/// Detected logical CPU count on the local host.
+pub fn hw_logical_cores() -> usize {
+    logical_cores()
+}
+
+/// Detected performance-core count on the local host (before env/settings overrides).
+pub fn hw_perf_cores() -> usize {
+    hw_performance_cores()
+}
+
 /// Performance cores available for compute-bound parallel passes.
 ///
 /// On hybrid CPUs (Apple Silicon, Intel big.LITTLE), efficiency cores can stall barrier-heavy
 /// parallel loops; this tuning default queries `hw.perflevel0.physicalcpu` on macOS and falls back
 /// to `std::thread::available_parallelism()` elsewhere. Override explicitly with
-/// `OMP_PERF_CORES=<N>` or opt into all logical cores with `OMP_USE_EFFICIENCY_CORES=1`.
+/// `OMP_PERF_CORES=<N>` or opt into all logical cores with `OMP_USE_EFFICIENCY_CORES=1`
+/// (or [`HardwareSettings::use_efficiency_cores`]).
 pub fn performance_cores() -> usize {
-    static CACHED: OnceLock<usize> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        resolve_performance_cores(
-            hw_performance_cores(),
-            logical_cores(),
-            parse_env_usize("OMP_PERF_CORES"),
-            parse_env_bool("OMP_USE_EFFICIENCY_CORES"),
-        )
-    })
+    static ENV_PERF: OnceLock<Option<usize>> = OnceLock::new();
+    static ENV_EFF: OnceLock<Option<bool>> = OnceLock::new();
+    let perf_override = *ENV_PERF.get_or_init(|| parse_env_usize("OMP_PERF_CORES"));
+    let eff_env = *ENV_EFF.get_or_init(|| parse_env_opt_bool("OMP_USE_EFFICIENCY_CORES"));
+    let use_eff = eff_env.unwrap_or_else(|| hardware_settings().use_efficiency_cores);
+    resolve_performance_cores(hw_performance_cores(), logical_cores(), perf_override, use_eff)
 }
 
 /// Threads the case running on the calling thread may use for its own parallel work (the chunks of
@@ -155,7 +234,9 @@ fn resolve_threads_for(
 /// (clamped to `>= 1`) to force a fixed thread count for tuning or diagnostics.
 pub fn threads_for(work_items: usize, items_per_thread: usize) -> usize {
     static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
-    let override_threads = *OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    let env_override = *OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    let cfg_cap = hardware_settings().default_threads;
+    let override_threads = env_override.or_else(|| (cfg_cap > 0).then_some(cfg_cap));
     resolve_threads_for(work_items, items_per_thread, thread_budget(), performance_cores(), override_threads)
 }
 
@@ -252,6 +333,44 @@ pub fn run_with_budget<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         return f();
     }
     run_with_threads(budget, f)
+}
+
+static BLAS_SINGLE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BLAS_SINGLE_HOOK: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Registers the backend callback used by [`BlasSingleThreadGuard`] to toggle BLAS threading
+/// without introducing an upward dependency from `exec` into higher-level bridge modules.
+pub(crate) fn register_blas_single_threaded_hook(f: fn(bool)) {
+    let _ = BLAS_SINGLE_HOOK.set(f);
+}
+
+fn set_blas_single_threaded(single: bool) {
+    if let Some(hook) = BLAS_SINGLE_HOOK.get() {
+        hook(single);
+    }
+}
+
+/// Ref-counted RAII guard forcing BLAS/Accelerate single-threaded while concurrent multi-worker
+/// sweeps run with `inner_threads == 1` so nested thread pools do not oversubscribe cores.
+pub(crate) struct BlasSingleThreadGuard;
+
+impl BlasSingleThreadGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = BLAS_SINGLE_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 {
+            set_blas_single_threaded(true);
+        }
+        Self
+    }
+}
+
+impl Drop for BlasSingleThreadGuard {
+    fn drop(&mut self) {
+        let prev = BLAS_SINGLE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            set_blas_single_threaded(false);
+        }
+    }
 }
 
 /// Runs `f` inside a cached bounded Rayon pool when `par` requests `n < logical_cores()` threads

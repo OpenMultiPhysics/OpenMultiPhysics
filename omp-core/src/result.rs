@@ -276,6 +276,13 @@ pub struct StressTensorFrame {
     /// Optional per-element shell section resultants `[Nxx, Nyy, Nxy, Mxx, Myy, Mxy, Qx, Qy]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shell_resultants: Vec<[f32; 8]>,
+    /// Optional Zienkiewicz-Zhu (1992) SPR-recovered nodal Voigt Cauchy stress tensors
+    /// `[sxx, syy, szz, sxy, syz, sxz]` [Pa] in global coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodal_tensors: Vec<[f32; 6]>,
+    /// Optional world coordinates `[x, y, z]` [m] aligned 1-to-1 with `nodal_tensors`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodal_coords: Vec<[f32; 3]>,
     pub max_vm: f64,
     pub max_elem: u32,
     pub max_pos: [f64; 3],

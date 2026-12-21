@@ -40,7 +40,7 @@
 //!    via $L_{\text{mm}} = s_{\text{mm/px}} L_{\text{px}}$, $W_{\text{mm}} = s_{\text{mm/px}} W_{\text{px}}$,
 //!    and $A_{\text{mm}^2} = |\mathcal{B}|\,s_{\text{mm/px}}^2$.
 
-use super::{CameraRgbaFrame, SensorRawData};
+use super::{CameraRgbaFrame, SensorRawData, VisionOverlayFrame};
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::model::{Project, Value};
 use crate::params::P;
@@ -175,6 +175,8 @@ pub struct VisionMeasureResult {
     pub total_area_mm2: f64,
     /// Sub-pixel centroid `(cx, cy)` of the largest blob in full-image pixel coordinates (`px`).
     pub centroid_px: [f64; 2],
+    /// Four ordered corners of the PCA oriented bounding box in full-image pixel coordinates (`px`).
+    pub obb_corners_px: [[f64; 2]; 4],
     /// Principal-axis orientation of the largest blob in image coordinates (`deg`, `(-90, 90]`).
     pub orientation_deg: f64,
     /// Effective pixel calibration scale used (`mm/px`).
@@ -197,6 +199,7 @@ pub fn measure_camera_frame(frame: &CameraRgbaFrame, cfg: &VisionMeasureConfig) 
         area_mm2: 0.0,
         total_area_mm2: 0.0,
         centroid_px: [0.0, 0.0],
+        obb_corners_px: [[0.0, 0.0]; 4],
         orientation_deg: 0.0,
         mm_per_px_used: mm_per_px,
         pass: false,
@@ -322,7 +325,7 @@ pub fn measure_camera_frame(frame: &CameraRgbaFrame, cfg: &VisionMeasureConfig) 
     let gap_count = blob_count.saturating_sub(1);
     let primary = &blobs[0];
 
-    let (len_px, wid_px, centroid_px, orient_deg) = pca_oriented_extents(primary);
+    let (len_px, wid_px, centroid_px, obb_corners_px, orient_deg) = pca_oriented_extents(primary);
     let measured_length_mm = len_px * mm_per_px;
     let measured_width_mm = wid_px * mm_per_px;
     let area_mm2 = (primary.len() as f64) * mm_per_px * mm_per_px;
@@ -353,6 +356,7 @@ pub fn measure_camera_frame(frame: &CameraRgbaFrame, cfg: &VisionMeasureConfig) 
         area_mm2,
         total_area_mm2,
         centroid_px,
+        obb_corners_px,
         orientation_deg: orient_deg,
         mm_per_px_used: mm_per_px,
         pass,
@@ -416,12 +420,12 @@ fn estimate_roi_border_rgb(frame: &CameraRgbaFrame, x0: usize, y0: usize, x1: us
     [rs[mid], gs[mid], bs[mid]]
 }
 
-/// Compute PCA major/minor oriented bounding box extents `(length_px, width_px)`, centroid, and
-/// major-axis angle (`deg`) for a non-empty blob using exact pixel corner projection.
-fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], f64) {
+/// Compute PCA major/minor oriented bounding box extents `(length_px, width_px)`, centroid, four
+/// ordered OBB corners, and major-axis angle (`deg`) for a non-empty blob using exact pixel corner projection.
+fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], [[f64; 2]; 4], f64) {
     let n = pixels.len() as f64;
     if pixels.is_empty() {
-        return (0.0, 0.0, [0.0, 0.0], 0.0);
+        return (0.0, 0.0, [0.0, 0.0], [[0.0, 0.0]; 4], 0.0);
     }
     let mut sx = 0.0;
     let mut sy = 0.0;
@@ -467,6 +471,9 @@ fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], f64) {
         max2 = max2.max(p2 + half_e2);
     }
 
+    let corner = |u1: f64, u2: f64| [mx + u1 * e1[0] + u2 * e2[0], my + u1 * e1[1] + u2 * e2[1]];
+    let corners = [corner(min1, min2), corner(max1, min2), corner(max1, max2), corner(min1, max2)];
+
     let ext1 = (max1 - min1).max(0.0);
     let ext2 = (max2 - min2).max(0.0);
     let (length_px, width_px, angle_deg) = if ext1 >= ext2 {
@@ -476,7 +483,7 @@ fn pca_oriented_extents(pixels: &[(u32, u32)]) -> (f64, f64, [f64; 2], f64) {
         let norm_a = if a > 90.0 { a - 180.0 } else { a };
         (ext2, ext1, norm_a)
     };
-    (length_px, width_px, [mx, my], angle_deg)
+    (length_px, width_px, [mx, my], corners, angle_deg)
 }
 
 // =========================================================================
@@ -545,17 +552,18 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
         let pp = P { comp, project, case: 0 };
         let vp = VisionMeasureParams::read(&pp);
         let cam_name = vp.camera_comp.trim().to_string();
-        let capture = if !cam_name.is_empty() {
+        let cap_idx = if !cam_name.is_empty() {
             res.sensor_raw
                 .iter()
-                .find(|c| c.comp.eq_ignore_ascii_case(&cam_name) && matches!(c.data, SensorRawData::CameraRgba(_)))
+                .position(|c| c.comp.eq_ignore_ascii_case(&cam_name) && matches!(c.data, SensorRawData::CameraRgba(_)))
         } else {
-            res.sensor_raw.iter().find(|c| matches!(c.data, SensorRawData::CameraRgba(_)))
+            res.sensor_raw.iter().position(|c| matches!(c.data, SensorRawData::CameraRgba(_)))
         };
-        let Some(cap) = capture else {
+        let Some(cap_idx) = cap_idx else {
             continue;
         };
-        let SensorRawData::CameraRgba(frames) = &cap.data else {
+        let cap_comp = res.sensor_raw[cap_idx].comp.clone();
+        let SensorRawData::CameraRgba(frames) = &res.sensor_raw[cap_idx].data else {
             continue;
         };
         if frames.is_empty() {
@@ -565,7 +573,7 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
         // Fall back to source sens_camera's fov parameter if fov_h_deg was left <= 0.
         let mut fov_h_deg = vp.fov_h_deg;
         if fov_h_deg <= 0.0
-            && let Some(cam_comp) = project.components.iter().find(|c| c.name.eq_ignore_ascii_case(&cap.comp))
+            && let Some(cam_comp) = project.components.iter().find(|c| c.name.eq_ignore_ascii_case(&cap_comp))
             && let Some(Value::Num(fov)) = cam_comp.params.get("fov")
         {
             fov_h_deg = *fov;
@@ -587,6 +595,32 @@ pub fn evaluate_vision_blocks(project: &Project, res: &mut CaseResult) {
 
         let results: Vec<(f64, VisionMeasureResult)> =
             frames.iter().map(|f| (f.t, measure_camera_frame(f, &cfg))).collect();
+
+        // Populate calibrated ROI/OBB inspection overlays onto the source camera capture.
+        let u0 = cfg.roi[0].min(cfg.roi[2]).clamp(0.0, 1.0) as f32;
+        let u1 = cfg.roi[0].max(cfg.roi[2]).clamp(0.0, 1.0) as f32;
+        let v0 = cfg.roi[1].min(cfg.roi[3]).clamp(0.0, 1.0) as f32;
+        let v1 = cfg.roi[1].max(cfg.roi[3]).clamp(0.0, 1.0) as f32;
+        let roi_norm = [u0, v0, u1, v1];
+        res.sensor_raw[cap_idx].vision_overlays = results
+            .iter()
+            .map(|(t, r)| VisionOverlayFrame {
+                t: *t,
+                roi_norm,
+                centroid_px: [r.centroid_px[0] as f32, r.centroid_px[1] as f32],
+                obb_corners_px: [
+                    [r.obb_corners_px[0][0] as f32, r.obb_corners_px[0][1] as f32],
+                    [r.obb_corners_px[1][0] as f32, r.obb_corners_px[1][1] as f32],
+                    [r.obb_corners_px[2][0] as f32, r.obb_corners_px[2][1] as f32],
+                    [r.obb_corners_px[3][0] as f32, r.obb_corners_px[3][1] as f32],
+                ],
+                length_mm: r.measured_length_mm,
+                width_mm: r.measured_width_mm,
+                blob_count: r.blob_count,
+                gap_count: r.gap_count,
+                pass: r.pass,
+            })
+            .collect();
 
         if res.time.is_empty() {
             res.time = results.iter().map(|(t, _)| *t).collect();
@@ -776,9 +810,21 @@ mod tests {
             comp: "WeldCam".into(),
             kind: crate::sensors::CAMERA.into(),
             data: SensorRawData::CameraRgba(vec![f0, f1]),
+            comp_id: 2,
+            body_idx: 0,
+            mount_offset: [0.0; 3],
+            mount_quat: [1.0, 0.0, 0.0, 0.0],
+            fov_deg: 45.0,
+            aspect: 1.6,
+            max_range: 100.0,
+            exposure_label: String::new(),
+            vision_overlays: Vec::new(),
         });
 
         evaluate_vision_blocks(&proj, &mut res);
+        assert_eq!(res.sensor_raw[0].vision_overlays.len(), 2);
+        assert!(res.sensor_raw[0].vision_overlays[0].pass);
+        assert!(!res.sensor_raw[0].vision_overlays[1].pass);
         assert_eq!(res.channels.len(), 6);
         let len_ch = &res.data[0];
         let pass_ch = &res.data[5];

@@ -1,6 +1,11 @@
 //! Project data model: components placed on a 2D model map, connections between their
 //! interfaces, the run setup (study) and the case setup (parametric cases). Serialized as JSON.
 
+use crate::geom::{
+    CadDocument, ExtrudeTarget, GeomFeature, GeomOp, GeomRef, GeometryAsset, convert::default_asset_for,
+    eval::referenced_params_with_assets,
+    sync::{prune_dangling_geom_connections, sync_geom_ref},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -508,7 +513,7 @@ pub struct Component {
     pub sub: Option<crate::subassembly::SubRef>,
     /// Geometry asset bound to this component and cached interfaces projected from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geom: Option<crate::geom::GeomRef>,
+    pub geom: Option<GeomRef>,
     /// Optional multi-region magnetic material/excitation specification (JSON fallback when no GeometryAsset is bound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_regions: Option<String>,
@@ -2015,7 +2020,7 @@ pub struct Project {
     pub nav: Vec<crate::subassembly::Frame>,
     /// Shared 1D / 2D / 3D geometry assets referenced by components (see [`crate::geom`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub geometries: Vec<crate::geom::GeometryAsset>,
+    pub geometries: Vec<GeometryAsset>,
     #[serde(default = "one_u32")]
     pub next_geom_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2039,7 +2044,7 @@ pub struct Project {
     pub assemblies: Vec<omp_cad::AssemblyAsset>,
     /// First-class embedded SolidCraft parametric CAD documents (`FORMAT = 5`; see [`crate::geom::CadDocument`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cad_documents: Vec<crate::geom::CadDocument>,
+    pub cad_documents: Vec<CadDocument>,
 }
 
 fn one_u32() -> u32 {
@@ -2098,32 +2103,32 @@ pub struct GeometryUsage {
     pub connection_count: usize,
 }
 
-fn feats_reference_profile(feats: &[crate::geom::GeomFeature], target_id: u32) -> bool {
+fn feats_reference_profile(feats: &[GeomFeature], target_id: u32) -> bool {
     feats.iter().any(|f| match &f.shape {
-        crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+        GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
             match profile.as_ref() {
-                crate::geom::ExtrudeTarget::Profile { asset_id, .. } => *asset_id == target_id,
-                crate::geom::ExtrudeTarget::Inline { features } => feats_reference_profile(features, target_id),
+                ExtrudeTarget::Profile { asset_id, .. } => *asset_id == target_id,
+                ExtrudeTarget::Inline { features } => feats_reference_profile(features, target_id),
             }
         }
         _ => false,
     })
 }
 
-fn scrub_feats_profile(feats: &mut [crate::geom::GeomFeature], target_id: u32) -> bool {
+fn scrub_feats_profile(feats: &mut [GeomFeature], target_id: u32) -> bool {
     let mut changed = false;
     for f in feats {
         match &mut f.shape {
-            crate::geom::GeomOp::Extrude2D { profile, .. } | crate::geom::GeomOp::Revolve2D { profile, .. } => {
+            GeomOp::Extrude2D { profile, .. } | GeomOp::Revolve2D { profile, .. } => {
                 let is_target = matches!(
                     profile.as_ref(),
-                    crate::geom::ExtrudeTarget::Profile { asset_id, .. } if *asset_id == target_id
+                    ExtrudeTarget::Profile { asset_id, .. } if *asset_id == target_id
                 );
                 if is_target {
                     f.enabled = false;
-                    *profile = Box::new(crate::geom::ExtrudeTarget::Inline { features: Vec::new() });
+                    *profile = Box::new(ExtrudeTarget::Inline { features: Vec::new() });
                     changed = true;
-                } else if let crate::geom::ExtrudeTarget::Inline { features } = profile.as_mut() {
+                } else if let ExtrudeTarget::Inline { features } = profile.as_mut() {
                     changed |= scrub_feats_profile(features, target_id);
                 }
             }
@@ -2336,7 +2341,7 @@ impl Project {
     }
 
     /// Adds a shared [`GeometryAsset`] to the project, assigning a unique project-local ID and unique name, and returns the ID.
-    pub fn add_geometry(&mut self, mut asset: crate::geom::GeometryAsset) -> u32 {
+    pub fn add_geometry(&mut self, mut asset: GeometryAsset) -> u32 {
         while self.next_geom_id == 0 || self.geometries.iter().any(|g| g.id == self.next_geom_id) {
             self.next_geom_id = self.next_geom_id.saturating_add(1).max(1);
         }
@@ -2349,27 +2354,27 @@ impl Project {
         id
     }
 
-    pub fn geometry(&self, id: u32) -> Option<&crate::geom::GeometryAsset> {
+    pub fn geometry(&self, id: u32) -> Option<&GeometryAsset> {
         self.geometries.iter().find(|g| g.id == id)
     }
 
-    pub fn geometry_mut(&mut self, id: u32) -> Option<&mut crate::geom::GeometryAsset> {
+    pub fn geometry_mut(&mut self, id: u32) -> Option<&mut GeometryAsset> {
         self.geometries.iter_mut().find(|g| g.id == id)
     }
 
     /// Looks up a first-class [`crate::geom::CadDocument`] by its stable ID.
-    pub fn cad_document(&self, id: &str) -> Option<&crate::geom::CadDocument> {
+    pub fn cad_document(&self, id: &str) -> Option<&CadDocument> {
         self.cad_documents.iter().find(|d| d.id == id)
     }
 
     /// Mutable lookup of a first-class [`crate::geom::CadDocument`] by its stable ID.
-    pub fn cad_document_mut(&mut self, id: &str) -> Option<&mut crate::geom::CadDocument> {
+    pub fn cad_document_mut(&mut self, id: &str) -> Option<&mut CadDocument> {
         self.cad_documents.iter_mut().find(|d| d.id == id)
     }
 
     /// Adds a [`crate::geom::CadDocument`] to `self.cad_documents`, assigning the next unused
     /// `"cad_1"`, `"cad_2"`, ... ID if `doc.id` is empty, and returns the assigned ID.
-    pub fn add_cad_document(&mut self, mut doc: crate::geom::CadDocument) -> String {
+    pub fn add_cad_document(&mut self, mut doc: CadDocument) -> String {
         if doc.id.trim().is_empty() {
             let mut n = 1usize;
             loop {
@@ -2504,7 +2509,7 @@ impl Project {
             }
         }
         self.geometries.retain(|g| g.id != asset_id);
-        let pruned_connections = crate::geom::sync::prune_dangling_geom_connections(self);
+        let pruned_connections = prune_dangling_geom_connections(self);
 
         Some(RemoveGeometryReport { name, unbound_components, affected_assets, pruned_connections })
     }
@@ -2532,9 +2537,9 @@ impl Project {
     pub fn bind_geometry(&mut self, comp_id: u32, asset_id: u32, region: Option<String>, profile: Option<String>) {
         let Project { geometries, components, .. } = self;
         if let Some(c) = components.iter_mut().find(|c| c.id == comp_id) {
-            let mut gr = crate::geom::GeomRef { asset_id, region, profile, interfaces: Vec::new() };
+            let mut gr = GeomRef { asset_id, region, profile, interfaces: Vec::new() };
             if let Some(asset) = geometries.iter().find(|g| g.id == asset_id) {
-                crate::geom::sync::sync_geom_ref(asset, &c.kind, &c.params, &mut gr);
+                sync_geom_ref(asset, &c.kind, &c.params, &mut gr);
             }
             c.geom = Some(gr);
         }
@@ -2578,7 +2583,7 @@ impl Project {
         });
         // Do not auto-create an unused Geometry Asset on components whose default mode does not consume comp.geom.
         if !matches!(kind, "cfd_body" | "gas_rocket_nozzle")
-            && let Some((mut asset, profile)) = crate::geom::convert::default_asset_for(kind)
+            && let Some((mut asset, profile)) = default_asset_for(kind)
         {
             asset.name = format!("{name} Geometry");
             let aid = self.add_geometry(asset);
@@ -2817,13 +2822,13 @@ impl Project {
             }
         }
         let collect_profile_ids = |seed: Vec<u32>| -> std::collections::BTreeSet<u32> {
-            fn walk_feats(feats: &[crate::geom::GeomFeature], stack: &mut Vec<u32>) {
+            fn walk_feats(feats: &[GeomFeature], stack: &mut Vec<u32>) {
                 for f in feats {
                     match &f.shape {
-                        crate::geom::GeomOp::Extrude2D { profile, .. }
-                        | crate::geom::GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
-                            crate::geom::ExtrudeTarget::Profile { asset_id, .. } => stack.push(*asset_id),
-                            crate::geom::ExtrudeTarget::Inline { features } => walk_feats(features, stack),
+                        GeomOp::Extrude2D { profile, .. }
+                        | GeomOp::Revolve2D { profile, .. } => match profile.as_ref() {
+                            ExtrudeTarget::Profile { asset_id, .. } => stack.push(*asset_id),
+                            ExtrudeTarget::Inline { features } => walk_feats(features, stack),
                         },
                         _ => {}
                     }
@@ -2862,7 +2867,7 @@ impl Project {
                 .filter(|(ids, _)| ids.contains(&asset.id))
                 .flat_map(|(_, names)| names.iter().copied())
                 .collect();
-            for name in crate::geom::eval::referenced_params_with_assets(asset, Some(&self.geometries)) {
+            for name in referenced_params_with_assets(asset, Some(&self.geometries)) {
                 if !sub_names.contains(&name.as_str()) {
                     v.push(name);
                 }

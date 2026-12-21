@@ -207,8 +207,8 @@ pub fn script_field_lang(comp_kind: &str, key: &str, comp: Option<&Component>) -
         (_, "program") => Some(ScriptLang::StructuredText),
         (
             _,
-            "io_map" | "faults" | "device_json" | "machine_lut" | "rom_data" | "weights_json" | "chain_json"
-            | "path_json" | "regions",
+            "io_map" | "faults" | "device_json" | "preset_json" | "machine_lut" | "psi_lut" | "force_lut"
+            | "inline_json" | "rom_data" | "weights_json" | "chain_json" | "path_json" | "regions",
         ) => Some(ScriptLang::Json),
         (_, "weak_form") => Some(ScriptLang::Expression),
         (_, "layup" | "waypoints" | "polygons") => Some(ScriptLang::PlainText),

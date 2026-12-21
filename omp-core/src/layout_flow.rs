@@ -1302,54 +1302,73 @@ fn is_ground(k: &str) -> bool {
     matches!(k, "ground" | "el_ground" | "shaft_ground" | "mag_ground")
 }
 
-/// Boundary conditions, loads, supports and probes: they sit beside what they act on.
-fn is_satellite_kind(k: &str) -> bool {
+fn is_sensor_satellite_kind(k: &str) -> bool {
     matches!(
         k,
-        "fixed_support"
-            | "force"
-            | "applied_torque"
-            | "torque_source"
-            | "pressure"
-            | "temperature_bc"
-            | "heat_flux_bc"
-            | "convection_bc"
-            | "voltage_bc"
-            | "space_charge"
-            | "surface_charge"
-            | "dielectric_region"
-            | "th_temperature"
-            | "th_heat_source"
-            | "point_probe"
-            | "energy_probe"
-            | "beam_stress"
-            | "el_voltmeter"
-            | "el_ammeter"
-            | "el_zprobe"
-            | "mag_field_probe"
-            | "mag_magnet"
-            | "gas_mic"
-            | "ac_mic"
-            | "cfd_probe"
-            | "sph_probe"
-            | "ac_plane_wave"
-            | "ac_source"
-            | "gas_source"
-            | "gas_setup"
-            | "vehicle_driver"
-            | "vehicle_terrain"
-            | "vehicle_metrics"
-            | "motor_speed"
-            | "motor_angle"
-            | "prescribed_motion"
-            | "gas_fuel_injector"
-            | "gas_spark_plug"
+        "sens_imu"
+            | "sens_gps"
+            | "sens_camera"
+            | "sens_lidar"
+            | "sens_radar"
+            | "sensor_contact"
+            | "relative_probe"
+            | "ctl_vision_measure"
+            | "ctl_lidar_localize"
     )
+}
+
+/// Boundary conditions, loads, supports and probes: they sit beside what they act on.
+fn is_satellite_kind(k: &str) -> bool {
+    is_sensor_satellite_kind(k)
+        || matches!(
+            k,
+            "fixed_support"
+                | "force"
+                | "applied_torque"
+                | "torque_source"
+                | "pressure"
+                | "temperature_bc"
+                | "heat_flux_bc"
+                | "convection_bc"
+                | "voltage_bc"
+                | "space_charge"
+                | "surface_charge"
+                | "dielectric_region"
+                | "th_temperature"
+                | "th_heat_source"
+                | "point_probe"
+                | "energy_probe"
+                | "beam_stress"
+                | "el_voltmeter"
+                | "el_ammeter"
+                | "el_zprobe"
+                | "mag_field_probe"
+                | "mag_magnet"
+                | "gas_mic"
+                | "ac_mic"
+                | "cfd_probe"
+                | "sph_probe"
+                | "ac_plane_wave"
+                | "ac_source"
+                | "gas_source"
+                | "gas_setup"
+                | "vehicle_driver"
+                | "vehicle_terrain"
+                | "vehicle_metrics"
+                | "motor_speed"
+                | "motor_angle"
+                | "prescribed_motion"
+                | "gas_fuel_injector"
+                | "gas_spark_plug"
+        )
 }
 
 /// Role-based size of a component box (before the line-count growth).
 pub fn role_size(c: &Component) -> [f32; 2] {
     let k = c.kind.as_str();
+    if is_sensor_satellite_kind(k) {
+        return [64.0, 48.0];
+    }
     let s: [f32; 2] = match k {
         "ground" | "el_ground" | "shaft_ground" | "mag_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe"
         | "mag_field_probe" | "mag_flux_probe" | "energy_probe" | "point_probe" | "beam_stress" | "gas_mic"
@@ -1491,7 +1510,9 @@ pub fn flow(p: &Project, sizes: &[[f32; 2]]) -> Flow {
         let k = p.components[i].kind.as_str();
         role[i] = if is_ground(k) && nbr[i].len() >= 2 {
             Role::GroundHub
-        } else if is_ground(k) || (is_satellite_kind(k) && nbr[i].len() <= 2) {
+        } else if is_ground(k)
+            || (is_satellite_kind(k) && if is_sensor_satellite_kind(k) { nbr[i].len() <= 1 } else { nbr[i].len() <= 2 })
+        {
             Role::Sat
         } else if lane[i] == Lane::Ctrl && !nbr[i].is_empty() {
             Role::Ctrl

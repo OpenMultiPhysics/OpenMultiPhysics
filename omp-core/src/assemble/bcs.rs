@@ -251,14 +251,17 @@ pub(super) fn boundary_condition(
                 }
                 Ref::NodeXyz(n) => {
                     let (mut items, mut fixed) = (vec![], vec![]);
+                    let reduced = cx.modal_node_ranges.iter().any(|&(f, c)| (f..f + c).contains(n));
                     let rot_mask = [mask[3], mask[4], mask[5]];
                     let any_trans = mask[..3].iter().any(|m| *m > 0.5);
                     let any_rot = rot_mask.iter().any(|m| *m > 0.5);
-                    if all {
+                    if all && !reduced {
                         cx.sim.node_fix(*n, true);
                         fixed.push(*n);
                     } else {
-                        if mask[..3].iter().all(|m| *m > 0.5) {
+                        if reduced && any_trans {
+                            items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
+                        } else if mask[..3].iter().all(|m| *m > 0.5) {
                             if let Some(id) = cx.sim.node_fix_pos(*n)? {
                                 items.push(id);
                             } else {
@@ -290,10 +293,10 @@ pub(super) fn boundary_condition(
                         // boundary nodes of a modally reduced part keep a constraint link (as in the single-node case above): nodes
                         // fixed in the full state drop out of the degrees of freedom the reduction works on, and the reduced part
                         // then moves as a free body
-                        let reduced = s.rot
-                            && s.nodes
-                                .first()
-                                .is_some_and(|n| cx.modal_node_ranges.iter().any(|&(f, c)| (f..f + c).contains(n)));
+                        let reduced = s
+                            .nodes
+                            .first()
+                            .is_some_and(|n| cx.modal_node_ranges.iter().any(|&(f, c)| (f..f + c).contains(n)));
                         let rot_mask = [mask[3], mask[4], mask[5]];
                         let any_trans = mask[..3].iter().any(|m| *m > 0.5);
                         let any_rot = rot_mask.iter().any(|m| *m > 0.5);
@@ -304,7 +307,9 @@ pub(super) fn boundary_condition(
                             } else if s.rot {
                                 items.push(cx.sim.support_add(FrameRef::Node(*n), mask)?);
                             } else {
-                                if mask[..3].iter().all(|m| *m > 0.5) {
+                                if reduced && any_trans {
+                                    items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
+                                } else if mask[..3].iter().all(|m| *m > 0.5) {
                                     if let Some(id) = cx.sim.node_fix_pos(*n)? {
                                         items.push(id);
                                     } else {

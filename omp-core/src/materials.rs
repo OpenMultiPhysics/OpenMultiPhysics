@@ -1985,7 +1985,124 @@ fn default_appearance_opacity() -> f32 {
 /// * `ior`: index of refraction $n$ of the dielectric (glTF `KHR_materials_ior`, default 1.5).
 /// * `emissive`, `emissive_strength`: emitted sRGB color and a scalar multiplier (glTF
 ///   `KHR_materials_emissive_strength`; `1.0` = the color as is).
+/// Hapke (2012) isotropic multiple-scattering approximation (IMSA) bidirectional reflectance
+/// parameters for particulate planetary regoliths and matte powders.
+///
+/// Default preset values come from open peer-reviewed photometric fits:
+/// Sato et al. (2014, *JGR Planets* 119, 1775–1805), Warell (2004, *Icarus* 167, 271–286),
+/// and Hapke (2012, *Theory of Reflectance and Emittance Spectroscopy*, 2nd ed.).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HapkeParams {
+    /// Single-scattering albedo $w \in [0, 1]$.
+    pub w: f32,
+    /// Two-term Henyey–Greenstein lobe width parameter $b \in [0, 1]$.
+    pub b: f32,
+    /// Two-term Henyey–Greenstein asymmetry parameter $c \in [-1, 1]$ (positive = backscattering).
+    pub c: f32,
+    /// Shadow-hiding opposition effect (SHOE) amplitude $B_{S0} \ge 0$.
+    pub b_s0: f32,
+    /// Shadow-hiding opposition effect angular width parameter $h_s > 0$.
+    pub h_s: f32,
+    /// Coherent-backscatter opposition effect (CBOE) amplitude $B_{C0} \ge 0$.
+    #[serde(default)]
+    pub b_c0: f32,
+    /// Coherent-backscatter opposition effect angular width parameter $h_c > 0$.
+    #[serde(default = "hapke_default_one")]
+    pub h_c: f32,
+    /// Filling factor (1 - porosity) $\phi \in [0, 0.74]$.
+    pub phi: f32,
+    /// Effective macroscopic surface roughness slope angle $\bar{\theta}$ [deg].
+    pub theta_p_deg: f32,
+}
+
+fn hapke_default_one() -> f32 {
+    1.0
+}
+
+impl Default for HapkeParams {
+    fn default() -> Self {
+        Self::lunar_mare()
+    }
+}
+
+impl HapkeParams {
+    /// Representative lunar mare regolith (Sato et al. 2014, LROC WAC mean mare fit).
+    pub fn lunar_mare() -> Self {
+        Self {
+            w: 0.22,
+            b: 0.21,
+            c: 0.35,
+            b_s0: 1.80,
+            h_s: 0.06,
+            b_c0: 0.0,
+            h_c: 1.0,
+            phi: 0.41,
+            theta_p_deg: 23.4,
+        }
+    }
+
+    /// Representative lunar highlands regolith (Sato et al. 2014, LROC WAC mean highlands fit).
+    pub fn lunar_highlands() -> Self {
+        Self {
+            w: 0.34,
+            b: 0.20,
+            c: 0.32,
+            b_s0: 1.80,
+            h_s: 0.06,
+            b_c0: 0.0,
+            h_c: 1.0,
+            phi: 0.41,
+            theta_p_deg: 24.0,
+        }
+    }
+
+    /// Lunar mare simulant (LMS-1 class) particulate powder with mild coherent backscatter.
+    pub fn lunar_simulant_lms1() -> Self {
+        Self {
+            w: 0.25,
+            b: 0.23,
+            c: 0.36,
+            b_s0: 1.70,
+            h_s: 0.065,
+            b_c0: 0.15,
+            h_c: 0.08,
+            phi: 0.42,
+            theta_p_deg: 22.0,
+        }
+    }
+
+    /// Martian bright dusty regolith (Warell 2004 / Hapke 2012 photometric range).
+    pub fn martian_regolith() -> Self {
+        Self {
+            w: 0.55,
+            b: 0.28,
+            c: 0.38,
+            b_s0: 1.50,
+            h_s: 0.08,
+            b_c0: 0.0,
+            h_c: 1.0,
+            phi: 0.38,
+            theta_p_deg: 18.0,
+        }
+    }
+
+    /// Hapke (2008, 2012) porosity correction factor $K(\phi)$.
+    /// Returns `1.0` when $\phi \le 0$.
+    pub fn porosity_k(&self) -> f32 {
+        let phi = self.phi.clamp(0.0, 0.74);
+        if phi <= 1.0e-6 {
+            return 1.0;
+        }
+        let x = 1.209 * phi.powf(2.0 / 3.0);
+        if x >= 0.9999 {
+            return -(1.0 - 0.9999_f32).ln() / 0.9999;
+        }
+        -(1.0 - x).ln() / x
+    }
+}
+
 /// * `maps`, `uv_mode`, `uv_scale`: texture maps and how a mesh without texture coordinates gets them.
+/// * `hapke`: optional Hapke (2012) IMSA particulate regolith BRDF override.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaterialAppearance {
     #[serde(default = "default_appearance_color")]
@@ -2017,6 +2134,9 @@ pub struct MaterialAppearance {
     /// Edge length of one texture tile for generated (triplanar) coordinates [m].
     #[serde(default = "default_uv_scale", skip_serializing_if = "is_default_uv_scale")]
     pub uv_scale: f32,
+    /// Optional Hapke (2012) IMSA bidirectional reflectance parameters for planetary regoliths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hapke: Option<HapkeParams>,
 }
 
 /// Texture maps of a [`MaterialAppearance`]: file paths (absolute, or relative to the model / material file; resolved with
@@ -2104,6 +2224,7 @@ impl Default for MaterialAppearance {
             maps: TextureMaps::default(),
             uv_mode: UvMode::Auto,
             uv_scale: DEFAULT_UV_SCALE,
+            hapke: None,
         }
     }
 }

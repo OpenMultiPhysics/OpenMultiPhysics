@@ -8,6 +8,9 @@
 #   2. Submodule branch rolling release: e.g. rolling-develop
 #   3. Rolling release: latest
 #
+#   OMP_REQUIRE_EXACT_CHRONO=1: refuse fallback to rolling-develop/latest if chrono-<sha> is not
+#   published yet, and verify CHRONO_COMMIT in build_options.txt matches HEAD:chrono.
+#
 # Exits with 0 on success, or non-zero if no prebuilt package is available.
 set -euo pipefail
 
@@ -41,15 +44,20 @@ if [ -f "$ROOT/.gitmodules" ]; then
 fi
 [ -z "$CHRONO_BRANCH" ] && CHRONO_BRANCH="develop"
 
+REQUIRE_EXACT=0
+case "${OMP_REQUIRE_EXACT_CHRONO:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_EXACT=1 ;; esac
+
 # Candidate tags to search in order
 CANDIDATE_TAGS=()
 if [ -n "$CHRONO_SHA" ]; then
   CANDIDATE_TAGS+=("chrono-${CHRONO_SHA}")
 fi
-if [ -n "$CHRONO_BRANCH" ]; then
-  CANDIDATE_TAGS+=("rolling-${CHRONO_BRANCH}")
+if [ "$REQUIRE_EXACT" -eq 0 ] || [ -z "$CHRONO_SHA" ]; then
+  if [ -n "$CHRONO_BRANCH" ]; then
+    CANDIDATE_TAGS+=("rolling-${CHRONO_BRANCH}")
+  fi
+  CANDIDATE_TAGS+=("latest")
 fi
-CANDIDATE_TAGS+=("latest")
 
 echo "== Fetching prebuilt Chrono ($PLATFORM) from $REPO..."
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'chrono_pkg')"
@@ -98,7 +106,11 @@ for tag in "${CANDIDATE_TAGS[@]}"; do
 done
 
 if [ "$SUCCESS" -ne 1 ]; then
-  echo "::warning::No prebuilt Chrono package found for $PLATFORM in $REPO (${CANDIDATE_TAGS[*]})"
+  if [ "$REQUIRE_EXACT" -eq 1 ] && [ -n "$CHRONO_SHA" ]; then
+    echo "::error::prebuilt Chrono release chrono-${CHRONO_SHA} not found on ${REPO}; wait for OpenMultiPhysics/chrono build-releases.yml to finish for ${CHRONO_SHA}" >&2
+  else
+    echo "::warning::No prebuilt Chrono package found for $PLATFORM in $REPO (${CANDIDATE_TAGS[*]})"
+  fi
   exit 1
 fi
 
@@ -163,6 +175,14 @@ done
 if [ "$FOUND_CONFIG" -ne 1 ]; then
   echo "::error::Extracted Chrono package in $DEST does not contain ChronoConfig.cmake"
   exit 1
+fi
+
+if [ "$REQUIRE_EXACT" -eq 1 ] && [ -n "$CHRONO_SHA" ] && [ -f "$DEST/share/chrono/build_options.txt" ]; then
+  PKG_SHA="$(sed -n 's/^CHRONO_COMMIT=//p' "$DEST/share/chrono/build_options.txt" | head -1)"
+  if [ -n "$PKG_SHA" ] && [ "$PKG_SHA" != "$CHRONO_SHA" ]; then
+    echo "::error::prebuilt Chrono package commit mismatch: expected $CHRONO_SHA, got $PKG_SHA" >&2
+    exit 1
+  fi
 fi
 
 echo "== Successfully installed prebuilt Chrono to $DEST"

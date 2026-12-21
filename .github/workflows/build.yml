@@ -607,6 +607,7 @@ jobs:
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OMP_REQUIRE_EXACT_CHRONO: "1"
         run: |
           retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
           retry scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }

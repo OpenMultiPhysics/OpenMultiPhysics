@@ -7,11 +7,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-* Repository governance and contributor documentation: [`SECURITY.md`](SECURITY.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`CHANGELOG.md`](CHANGELOG.md), and dedicated crate READMEs for [`omp-core`](omp-core/README.md), [`omp-demos`](omp-demos/README.md), and [`omp-render`](omp-render/README.md).
-* Extension decision table and runtime hook guide ("Extending OpenMultiPhysics without a fork") in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+* **4-wavelength hero spectral PBR renderer (`omp-render/src/spectral.rs`, `pt_spectral.wgsl`):** Stratified hero-wavelength sampling across 380–780 nm, AM0/D65 solar spectra, Planck blackbody emission, Wyman–Sloan–Shirley (2013) CIE 1931 CMFs, Cauchy dispersion, thin-film iridescence, and Hapke planetary regolith BRDF (plus `pbr_lunar_south_pole_lander` demo).
+* **Compressible ideal-gas GPU LBM & precision CFD boundaries (`lbm/`):** `comp=1` shock-capturing ideal-gas Navier–Stokes–Fourier solver (`cfd_hypersonic_cylinder_2d`, `cfd_supersonic_wedge_2d`, `cfd_transonic_airfoil_2d`), Latt–Chopard (2006) regularized open boundaries, opt-in Bouzidi (2001) curved-wall interpolated bounce-back (`IBB`), and Kang & Hassan (2011) multi-direct-forcing (`MDF`) immersed boundaries.
+* **3-DOF solid & mixed-DOF Craig–Bampton CMS (`gearbox_housing_cms_nvh`):** Generalized `ChCmsAssembly` reduction, spin/gyroscopic modal options, Zienkiewicz–Zhu SPR nodal stress recovery, and Simo (1992) multiplicative finite-strain $J_2$ Johnson–Cook plasticity (`omp/bridge/omp_fea_ext.cpp`).
+* **Cross-domain physics & boundary upgrades:** Kader (1981) thermal wall function and Jasak (1996) non-orthogonal diffusion correction in 2D FVM; Riemann mirror walls and ghost LSQ in quasi-1D nozzle FV; accelerated/Boussinesq Adami–Hu–Adams wall extrapolation in SPH; Wilton/Newman analytic near-field Rankine integrals and CHIEF suppression in 3D BEM; concentration-dependent electrolyte transport in DFN P2D batteries; complex permeability and motional eddy-current advection in magnetics.
+* **CI & packaging safeguards:** `OMP_REQUIRE_EXACT_CHRONO=1` prebuilt Chrono commit parity check in `scripts/fetch_chrono.sh` and `.github/workflows/build.yml`, paired with `CHRONO_COMMIT` stamping in `build_options.txt`.
+
+### Fixed
+* **Modal & psychoacoustics scorecard precision:** Consistent cubic-Hermitian Euler–Bernoulli beam mass reduces `cantilever_modal` error from `0.1274%` to **`0.0000%`**; ISO 532-1:2017 filter-bank pre-warming and 240-bin loudness synthesis reduce `iso_532_1` error from `1.77%` to **`0.0137%`**; `cantera_psr` now meets at **`0.0000%`** (19/19 scorecard in `2.19 s` on M4 Max).
+* **Anti-flash non-raster 3D playback:** Eliminated temporal/accumulator flashing during playback across Enhanced, Ray-Traced, and Path-Traced render presets.
+* **Thermal buckling subspace rank-drop:** Refills dropped $\ker(K_G)$ subspace columns in `omp-core/src/topopt/eval_solid/thermal_buckling.rs`.
+* **Layering & safety hygiene:** Eliminated upward layer references in `omp-core/src/{exec,geom,migrate,model,robotics}`, added `// SAFETY:` comments across new FFI call sites in `omp-core/src/chrono.rs`, and ordered WGSL functions top-down in `pt_spectral.wgsl`.
+
+## [0.7.0] - 2026-12-19
+
+### Added
+* SolidCraft v0.66.0 CAD workspace integration, unified `omp-gpu` helper binary, Windows `.def` symbol exports for `omp_chrono`, 16 MiB Windows main-thread stack reserve, and expanded `cross_solver` comparison suite across 36 integration test modules.
 
 ### Changed
-* Updated documentation paths across [`ARCHITECTURE.md`](ARCHITECTURE.md), [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), [`README.md`](README.md), [`validation_perturbation.md`](validation_perturbation.md), and crate READMEs to match the split `omp-core`, `omp-demos`, and `omp-render` workspace layout.
+* Bumped workspace version to `0.7.0` and updated platform-specific Chrono::Sensor shader checks and Windows conda MKL DLL filtering.
+
+### Fixed
+* Improved power-bond residual warning summarization, low-temperature (< 500 K) combustion handling, orthogonal joint axis B support, and slim `omp-fmu` CAD-optional builds.
 
 ## [0.6.3] - 2026-12-15
 

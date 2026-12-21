@@ -6,7 +6,7 @@ Keeping `wgpu`, `obvhs`, `exr`, and WGSL shaders in `omp-render` lets `omp-core`
 
 ## What It Provides
 
-* **3D scene & path tracing (`src/scene.rs`, `src/pt_scene.rs`, `src/pt.rs`, `src/pt_rq.rs`, `src/accel.rs`, `src/shaders/`):** world-space scene extraction, BVH construction (`obvhs`), compute path tracing with optional hardware ray queries, HDR environments (`src/env.rs`), and camera paths (`src/camera_path.rs`).
+* **3D scene, path tracing & spectral PBR (`src/scene.rs`, `src/pt_scene.rs`, `src/pt.rs`, `src/pt_rq.rs`, `src/spectral.rs`, `src/accel.rs`, `src/shaders/`):** world-space scene extraction, BVH construction (`obvhs`), compute path tracing with optional hardware ray queries, **4-wavelength stratified hero spectral PBR transport** (`pt_spectral.wgsl`, AM0/D65 solar spectra, Cauchy dispersion, thin-film iridescence, Hapke planetary regolith BRDF), anti-flash playback accumulation, HDR environments (`src/env.rs`), and camera paths (`src/camera_path.rs`).
 * **Geometry, raster & volume rendering (`src/geom/`, `src/raster.rs`, `src/volume.rs`, `src/cpu_raster.rs`, `src/live.rs`, `src/preview.rs`):** GPU mesh/compute geometry rendering, volumetric fields, and a CPU raster fallback when no GPU adapter is available.
 * **Denoising & export (`src/denoise.rs`, `src/oidn.rs`, `src/hud.rs`, `src/export.rs`, `src/gif.rs`):** real-time à-trous + temporal denoising, optional runtime-loaded Intel Open Image Denoise (OIDN), HUD compositing, and PNG, multi-layer OpenEXR, GIF, and MP4 export.
 * **GPU solver backends (`src/pde_gpu/`, `src/sph_gpu.rs`):** native `wgpu` WGSL compute kernels for continuum PDE sparse CSR/Krylov solvers and DFSPH fluid simulation.

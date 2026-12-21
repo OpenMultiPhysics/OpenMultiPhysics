@@ -34,29 +34,29 @@ This document reports verified accuracy and wall-clock performance benchmarks fo
 
 ## Multi-Domain Open V&V Accuracy Scorecard (19 Built-In Cases)
 
-`omp-cli scorecard` executes a self-contained 19-case verification suite spanning structural FEA, modal dynamics, multibody mechanics, electrical circuits, magnetics, thermal conduction, gas/exhaust acoustics, wave-based acoustics, real-fluid refrigeration, ASME structural post-processing, psychoacoustics, chemical kinetics, electronics packaging, composite laminates, explicit symplectic integration, and B-rep CAD inertia:
+`omp-cli scorecard` executes a self-contained 19-case verification suite spanning structural FEA, modal dynamics, multibody mechanics, electrical circuits, magnetics, thermal conduction, gas/exhaust acoustics, wave-based acoustics, real-fluid refrigeration, ASME structural post-processing, psychoacoustics, chemical kinetics, electronics packaging, composite laminates, explicit symplectic integration, and B-rep CAD inertia. Latest run on Apple M4 Max (`--release`, Chrono `develop`, Cantera 3.2.0): **19/19 meets criterion in 2.19 s**.
 
-| # | Domain | Case / Demo ID | Reference Formula / Open Standard |
-|---|---|---|---|
-| 1 | FEA / Solids | `csg_bracket` | Static equilibrium resultant reaction $\|\mathbf{R}\| = \sqrt{F_x^2 + F_z^2} = 2061.5528\text{ N}$ |
-| 2 | FEA / Beams | `beams_static` | Timoshenko cantilever deflection $\delta = \frac{F L^3}{3EI} + \frac{F L}{\kappa G A}$ ($\kappa = 5/6$) |
-| 3 | Modal | `cantilever_modal` | First Euler–Bernoulli bending mode $f_1 = \frac{\beta_1^2}{2\pi L^2}\sqrt{\frac{EI}{\rho A}}$ ($\beta_1 = 1.875104$) |
-| 4 | Multibody | `spring_mass_cases` | Underdamped harmonic period $T_d = \frac{2\pi}{\omega_n \sqrt{1 - \zeta^2}}$ across 3 stiffness cases |
-| 5 | Electrical (Transient) | `el_rc_step` | Exact RC step response $v_C(\tau) = V(1 - e^{-1})$ at $\tau = R C$ |
-| 6 | Electrical (AC) | `el_rlc_ac` | Series RLC resonance impedance $\|Z(f_0)\| = R$ at $f_0 = (2\pi\sqrt{LC})^{-1}$ |
-| 7 | Magnetics (0D) | `mag_c_core_reluctance` | Nonlinear M19 Ampère's law $H(B_c) l_c + \frac{B_c k_{\mathrm{stack}} A_c}{\mu_0 A_g} g = N I$ |
-| 8 | Magnetics (3D FEM) | `mag_helmholtz_3d` | Helmholtz coil centerline field $B_z(0) = (4/5)^{3/2}\frac{\mu_0 N I}{R}$ (Biot–Savart) |
-| 9 | Thermal (3D FE) | `thermal` | Steady 1D Fourier slab conduction $T_{\mathrm{hot}} = T_0 + q L / k$ |
-| 10 | Gas / Acoustics | `gas_muffler_tl` | Expansion-chamber peak plane-wave transmission loss $\mathrm{TL}_{\max} = 10\log_{10}\!\left(1 + \frac{1}{4}(m - 1/m)^2\right)$ |
-| 11 | Acoustics (WBM) | `wbm_pulsating_sphere` | Monopole radiated acoustic power $W(f) = \frac{1}{2}\rho_0 c_0 (4\pi a^2) v^2 \frac{(ka)^2}{1 + (ka)^2}$ (Pluymers 2006) |
-| 12 | Refrigeration | `ref_co2_heat_pump` | First-law transcritical R-744 energy balance $Q_{\mathrm{gc}} = Q_{\mathrm{evap}} + (1 - f_{\mathrm{loss}}) P_{\mathrm{shaft}}$ |
-| 13 | Structural Post | `asme_scl` | ASME BPVC Sec. VIII Div. 2 Stress Classification Line ($P_m$, $P_b$, $F$) |
-| 14 | Psychoacoustics | `iso_532_1` | ISO 532-1:2017 Zwicker free-field loudness for 1 kHz 60 dB SPL tone (4.00 sone) |
-| 15 | Chemistry | `cantera_psr` | Cantera ROP identity, H₂/O₂ sensitivity, and stoichiometric CH₄/air PSR enthalpy & species balance |
-| 16 | Electronics Thermal | `jedec_2r` | JEDEC JESD51-14 two-resistor compact thermal network steady junction temperature |
-| 17 | Composites | `nafems_r0031` | NAFEMS R0031 `[0/90/0]` Classical Laminate Theory ($D_{11}, D_{22}, D_{66}, \mathbf{B} = \mathbf{0}$) |
-| 18 | Explicit Dynamics | `symplectic_leapfrog` | Velocity-Verlet / Leapfrog harmonic period and bounded symplectic Hamiltonian |
-| 19 | CAD + Materials | `cad_brep_inertia` | Exact signed-tetrahedron B-rep mass & principal inertias ($I_{xx}, I_{yy}, I_{zz}$) |
+| # | Domain | Case / Demo ID | Reference Formula / Open Standard | Measured Err% | Wall Time |
+|---|---|---|---|---:|---:|
+| 1 | FEA / Solids | `csg_bracket` | Static equilibrium resultant reaction $\|\mathbf{R}\| = \sqrt{F_x^2 + F_z^2} = 2061.5528\text{ N}$ | **0.0000%** | 1.22 s |
+| 2 | FEA / Beams | `beams_static` | Timoshenko cantilever deflection $\delta = \frac{F L^3}{3EI} + \frac{F L}{\kappa G A}$ ($\kappa = 5/6$) | **0.0000%** | 0.00 s |
+| 3 | Modal | `cantilever_modal` | First Euler–Bernoulli bending mode $f_1 = \frac{\beta_1^2}{2\pi L^2}\sqrt{\frac{EI}{\rho A}}$ ($\beta_1 = 1.875104$; consistent cubic-Hermitian mass) | **0.0000%** | 0.00 s |
+| 4 | Multibody | `spring_mass_cases` | Underdamped harmonic period $T_d = \frac{2\pi}{\omega_n \sqrt{1 - \zeta^2}}$ across 3 stiffness cases | **0.0023%** | 0.09 s |
+| 5 | Electrical (Transient) | `el_rc_step` | Exact RC step response $v_C(\tau) = V(1 - e^{-1})$ at $\tau = R C$ | **0.0002%** | 0.00 s |
+| 6 | Electrical (AC) | `el_rlc_ac` | Series RLC resonance impedance $\|Z(f_0)\| = R$ at $f_0 = (2\pi\sqrt{LC})^{-1}$ | **0.0006%** | 0.00 s |
+| 7 | Magnetics (0D) | `mag_c_core_reluctance` | Nonlinear M19 Ampère's law $H(B_c) l_c + \frac{B_c k_{\mathrm{stack}} A_c}{\mu_0 A_g} g = N I$ | **0.0000%** | 0.01 s |
+| 8 | Magnetics (3D FEM) | `mag_helmholtz_3d` | Helmholtz coil centerline field $B_z(0) = (4/5)^{3/2}\frac{\mu_0 N I}{R}$ (Biot–Savart) | **0.0029%** | 0.53 s |
+| 9 | Thermal (3D FE) | `thermal` | Steady 1D Fourier slab conduction $T_{\mathrm{hot}} = T_0 + q L / k$ | **0.0000%** | 0.02 s |
+| 10 | Gas / Acoustics | `gas_muffler_tl` | Expansion-chamber peak plane-wave transmission loss $\mathrm{TL}_{\max} = 10\log_{10}\!\left(1 + \frac{1}{4}(m - 1/m)^2\right)$ | **0.0000%** | 0.00 s |
+| 11 | Acoustics (WBM) | `wbm_pulsating_sphere` | Monopole radiated acoustic power $W(f) = \frac{1}{2}\rho_0 c_0 (4\pi a^2) v^2 \frac{(ka)^2}{1 + (ka)^2}$ (Pluymers 2006) | **0.0000%** | 0.03 s |
+| 12 | Refrigeration | `ref_co2_heat_pump` | First-law transcritical R-744 energy balance $Q_{\mathrm{gc}} = Q_{\mathrm{evap}} + (1 - f_{\mathrm{loss}}) P_{\mathrm{shaft}}$ | **0.0000%** | 0.08 s |
+| 13 | Structural Post | `asme_scl` | ASME BPVC Sec. VIII Div. 2 Stress Classification Line ($P_m$, $P_b$, $F$) | **0.0000%** | 0.00 s |
+| 14 | Psychoacoustics | `iso_532_1` | ISO 532-1:2017 normative Zwicker free-field loudness for 1 kHz 60 dB SPL tone (`4.099801` vs `4.09924 sone`) | **0.0137%** | 0.01 s |
+| 15 | Chemistry | `cantera_psr` | Cantera ROP identity, H₂/O₂ sensitivity, and stoichiometric CH₄/air PSR enthalpy & species balance | **0.0000%** | 0.18 s |
+| 16 | Electronics Thermal | `jedec_2r` | JEDEC JESD51-14 two-resistor compact thermal network steady junction temperature | **0.0000%** | 0.00 s |
+| 17 | Composites | `nafems_r0031` | NAFEMS R0031 `[0/90/0]` Classical Laminate Theory ($D_{11}, D_{22}, D_{66}, \mathbf{B} = \mathbf{0}$) | **0.0000%** | 0.00 s |
+| 18 | Explicit Dynamics | `symplectic_leapfrog` | Velocity-Verlet / Leapfrog harmonic period and bounded symplectic Hamiltonian | **0.0004%** | 0.01 s |
+| 19 | CAD + Materials | `cad_brep_inertia` | Exact signed-tetrahedron B-rep mass & principal inertias ($I_{xx}, I_{yy}, I_{zz}$) | **0.0000%** | 0.02 s |
 
 ---
 
@@ -75,14 +75,15 @@ omp-cli scorecard --list --json
 ### 2. GPU Compute Engine Self-Tests (Metal / Vulkan / DX12 / CUDA)
 
 ```bash
-# MPM continuum / granular solver (verifies mass conservation and CPU/GPU parity):
-omp-mpm --selftest
+# Unified omp-gpu helper (verifies LBM/VOF/compressible, MPM, and VBD kernels):
+omp-gpu lbm --selftest
+omp-gpu mpm --selftest
+omp-gpu vbd --selftest
 
-# VBD soft-body & cloth solver (verifies GPU/CPU energy, constraints, and contact):
-omp-vbd --selftest
-
-# LBM lattice Boltzmann CFD / VOF solver (verifies D2Q9/D3Q19/D3Q27/VOF kernels):
+# Or standalone helpers:
 omp-lbm --selftest
+omp-mpm --selftest
+omp-vbd --selftest
 ```
 
 ### 3. Physics & Robotics Verification Models
@@ -149,3 +150,9 @@ assert np.array_equal(obs_a, obs_b)
 16. **Martin, J. C., & Moyce, W. J.** (1952). An experimental study of the collapse of liquid columns on a rigid horizontal plane. *Phil. Trans. R. Soc. Lond. A*, 244(882), 312–324.
 17. **NAFEMS** (1994). *R0031: Composites Benchmarks*. National Agency for Finite Element Methods and Standards.
 18. **Pluymers, B.** (2006). *Wave Based Modelling Methods for Steady-State Vibro-Acoustics*. PhD thesis, KU Leuven.
+19. **Bouzidi, M., Firdaouss, M., & Lallemand, P.** (2001). Momentum transfer of a Boltzmann-lattice fluid with boundaries. *Physics of Fluids*, 13(11), 3452–3459.
+20. **Kader, B. A.** (1981). Temperature and concentration profiles in fully turbulent boundary layers. *Int. J. Heat Mass Transfer*, 24(9), 1541–1544.
+21. **Latt, J., & Chopard, B.** (2006). Lattice Boltzmann method with regularized pre-collision distribution functions. *Mathematics and Computers in Simulation*, 72(2–6), 165–168.
+22. **Schenck, H. A.** (1968). Improved integral formulation for acoustic radiation problems. *J. Acoust. Soc. Am.*, 44(1), 41–58.
+23. **Simo, J. C.** (1992). Algorithms for static and dynamic multiplicative plasticity that preserve the classical return mapping schemes of the infinitesimal theory. *CMAME*, 99(1), 61–112.
+24. **Wilkie, A., Nawaz, S., Droske, M., Weidlich, A., & Hanika, J.** (2014). Hero wavelength spectral sampling. *Computer Graphics Forum*, 33(4), 123–131.

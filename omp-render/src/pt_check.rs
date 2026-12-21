@@ -2393,6 +2393,185 @@ fn materials(pt: &PathTracer, quick: bool) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// Reference `f64` Hapke (2012) IMSA BRDF matching `shaders/pt_bsdf.wgsl::hapke_eval_scalar`.
+fn hapke_eval_f64(hp: &omp_core::materials::HapkeParams, wo: [f64; 3], wi: [f64; 3]) -> f64 {
+    let mu = wo[2];
+    let mu0 = wi[2];
+    if mu <= 1.0e-6 || mu0 <= 1.0e-6 {
+        return 0.0;
+    }
+    let w = (hp.w as f64).clamp(0.0, 0.9999);
+    let b = (hp.b as f64).clamp(0.0, 0.999);
+    let c = (hp.c as f64).clamp(-1.0, 1.0);
+    let b_s0 = (hp.b_s0 as f64).max(0.0);
+    let h_s = (hp.h_s as f64).max(1.0e-4);
+    let b_c0 = (hp.b_c0 as f64).max(0.0);
+    let h_c = (hp.h_c as f64).max(1.0e-4);
+    let theta_p = (hp.theta_p_deg as f64).clamp(0.0, 80.0).to_radians();
+    let k_phi = (hp.porosity_k() as f64).max(1.0);
+
+    let cos_g = (wo[0] * wi[0] + wo[1] * wi[1] + wo[2] * wi[2]).clamp(-1.0, 1.0);
+    let tan_g2 = ((1.0 - cos_g).max(0.0) / (1.0 + cos_g).max(1.0e-12)).sqrt();
+
+    let b2 = b * b;
+    let d1 = (1.0 - 2.0 * b * cos_g + b2).max(1.0e-6);
+    let d2 = (1.0 + 2.0 * b * cos_g + b2).max(1.0e-6);
+    let p_g = 0.5 * (1.0 + c) * (1.0 - b2) / (d1 * d1.sqrt())
+        + 0.5 * (1.0 - c) * (1.0 - b2) / (d2 * d2.sqrt());
+
+    let b_s = b_s0 / (1.0 + tan_g2 / h_s);
+    let b_c = if b_c0 > 0.0 {
+        let uc = tan_g2 / h_c;
+        let term = if uc < 1.0e-4 { 1.0 } else { (1.0 - (-uc).exp()) / uc };
+        b_c0 * (1.0 + term) / (2.0 * (1.0 + uc) * (1.0 + uc))
+    } else {
+        0.0
+    };
+
+    let hapke_h = |x_in: f64| -> f64 {
+        let x = x_in.max(1.0e-6);
+        let gamma = (1.0 - w).max(0.0).sqrt();
+        let r0 = (1.0 - gamma) / (1.0 + gamma);
+        let t = r0 + 0.5 * (1.0 - 2.0 * r0 * x) * ((1.0 + x) / x).ln();
+        1.0 / (1.0 - w * x * t).max(1.0e-4)
+    };
+    let e1 = |m: f64, sa: f64, cot_t: f64| -> f64 {
+        if sa < 1.0e-5 {
+            return 0.0;
+        }
+        let arg = (2.0 / PI) * cot_t * (m / sa);
+        if arg > 80.0 { 0.0 } else { (-arg).exp() }
+    };
+    let e2 = |m: f64, sa: f64, cot_t: f64| -> f64 {
+        if sa < 1.0e-5 {
+            return 0.0;
+        }
+        let u = cot_t * (m / sa);
+        let arg = (1.0 / PI) * u * u;
+        if arg > 80.0 { 0.0 } else { (-arg).exp() }
+    };
+
+    let (mut mu0e, mut mue, mut s_rec) = (mu0, mu, 1.0);
+    if theta_p >= 1.0e-4 {
+        let sin_i = (1.0 - mu0 * mu0).max(0.0).sqrt();
+        let sin_e = (1.0 - mu * mu).max(0.0).sqrt();
+        let tan_t = theta_p.tan();
+        let cot_t = 1.0 / tan_t;
+        let chi = 1.0 / (1.0 + PI * tan_t * tan_t).sqrt();
+        let sin_ie = sin_i * sin_e;
+        let cos_psi = if sin_ie > 1.0e-6 { ((cos_g - mu0 * mu) / sin_ie).clamp(-1.0, 1.0) } else { 1.0 };
+        let psi = cos_psi.clamp(-1.0, 1.0).acos();
+        let sin2_h = 0.5 * (1.0 - cos_psi);
+        let f_psi = if psi > PI - 1.0e-4 { 0.0 } else { (-2.0 * (0.5 * psi).tan()).exp() };
+
+        let (e1_i, e2_i) = (e1(mu0, sin_i, cot_t), e2(mu0, sin_i, cot_t));
+        let (e1_e, e2_e) = (e1(mu, sin_e, cot_t), e2(mu, sin_e, cot_t));
+        let mu0e0 = chi * (mu0 + sin_i * tan_t * e2_i / (2.0 - e1_i).max(1.0e-6));
+        let mue0 = chi * (mu + sin_e * tan_t * e2_e / (2.0 - e1_e).max(1.0e-6));
+
+        let d_s;
+        if mu0 >= mu {
+            let den = (2.0 - e1_e - (psi / PI) * e1_i).max(1.0e-6);
+            mu0e = chi * (mu0 + sin_i * tan_t * (cos_psi * e2_e + sin2_h * e2_i) / den);
+            mue = chi * (mu + sin_e * tan_t * (e2_e - sin2_h * e2_i) / den);
+            d_s = (1.0 - f_psi + f_psi * chi * (mu0 / mu0e0.max(1.0e-6))).max(1.0e-6);
+        } else {
+            let den = (2.0 - e1_i - (psi / PI) * e1_e).max(1.0e-6);
+            mue = chi * (mu + sin_e * tan_t * (cos_psi * e2_i + sin2_h * e2_e) / den);
+            mu0e = chi * (mu0 + sin_i * tan_t * (e2_i - sin2_h * e2_e) / den);
+            d_s = (1.0 - f_psi + f_psi * chi * (mu / mue0.max(1.0e-6))).max(1.0e-6);
+        }
+        mu0e = mu0e.max(1.0e-6);
+        mue = mue.max(1.0e-6);
+        s_rec = (mu0e * mue) / (mu0e0 * mue0).max(1.0e-6) * (chi / d_s);
+    }
+    let m_imsa = (hapke_h(mu0e / k_phi) * hapke_h(mue / k_phi) - 1.0).max(0.0);
+    let base = (w * k_phi / (4.0 * PI)) / (mu0e + mue).max(1.0e-6);
+    (base * (p_g * (1.0 + b_s) + m_imsa) * (1.0 + b_c) * s_rec).max(0.0)
+}
+
+/// Pure `f64` verification of the Hapke (2012) IMSA BRDF: reciprocity, opposition surge,
+/// energy conservation (isotropic Chandrasekhar limit and regolith presets), and edge-case finiteness.
+pub fn hapke_check() -> Result<Value, String> {
+    use omp_core::materials::HapkeParams;
+    let dir = |th_deg: f64, ph_deg: f64| -> [f64; 3] {
+        let t = th_deg.to_radians();
+        let p = ph_deg.to_radians();
+        [t.sin() * p.cos(), t.sin() * p.sin(), t.cos()]
+    };
+    let presets = [
+        ("lunar_mare", HapkeParams::lunar_mare()),
+        ("lunar_highlands", HapkeParams::lunar_highlands()),
+        ("lunar_simulant_lms1", HapkeParams::lunar_simulant_lms1()),
+        ("martian_regolith", HapkeParams::martian_regolith()),
+        (
+            "smooth_isotropic",
+            HapkeParams { w: 0.999, b: 0.0, c: 0.0, b_s0: 0.0, h_s: 1.0, b_c0: 0.0, h_c: 1.0, phi: 0.0, theta_p_deg: 0.0 },
+        ),
+    ];
+
+    let mut max_recip_err = 0.0_f64;
+    let mut min_surge = f64::INFINITY;
+    let mut max_dhr = 0.0_f64;
+    let mut finite_ok = true;
+
+    for (name, hp) in presets {
+        for &(ti, pi, te, pe) in &[
+            (0.0, 0.0, 0.0, 0.0),
+            (30.0, 0.0, 30.0, 0.0), // exact retroreflection g = 0
+            (20.0, 15.0, 55.0, 110.0),
+            (65.0, 20.0, 15.0, 200.0),
+            (85.0, 0.0, 45.0, 180.0),
+        ] {
+            let wo = dir(te, pe);
+            let wi = dir(ti, pi);
+            let f1 = hapke_eval_f64(&hp, wo, wi);
+            let f2 = hapke_eval_f64(&hp, wi, wo);
+            if !f1.is_finite() || !f2.is_finite() || f1 < 0.0 || f2 < 0.0 {
+                finite_ok = false;
+            }
+            let rel = (f1 - f2).abs() / f1.max(f2).max(1.0e-12);
+            max_recip_err = max_recip_err.max(rel);
+        }
+        if name.starts_with("lunar") {
+            let f0 = hapke_eval_f64(&hp, dir(25.0, 0.0), dir(25.0, 0.0));
+            let f30 = hapke_eval_f64(&hp, dir(25.0, 0.0), dir(55.0, 0.0));
+            min_surge = min_surge.min(f0 / f30.max(1.0e-12));
+        }
+        // Directional-hemispherical reflectance via Gauss-like midpoint grid at theta_o = 30 deg
+        let wo = dir(30.0, 0.0);
+        let (nt, np) = (32usize, 64usize);
+        let dphi = 2.0 * PI / np as f64;
+        let dmu = 1.0 / nt as f64;
+        let mut dhr = 0.0;
+        for it in 0..nt {
+            let mu_i = (it as f64 + 0.5) * dmu;
+            let st_i = (1.0 - mu_i * mu_i).max(0.0).sqrt();
+            for ip in 0..np {
+                let phi = (ip as f64 + 0.5) * dphi;
+                let wi = [st_i * phi.cos(), st_i * phi.sin(), mu_i];
+                dhr += hapke_eval_f64(&hp, wo, wi) * mu_i * dmu * dphi;
+            }
+        }
+        max_dhr = max_dhr.max(dhr);
+    }
+
+    // Tiny theta_p edge-case guard (must short-circuit without 0/0 NaN)
+    let mut hp_eps = HapkeParams::lunar_mare();
+    hp_eps.theta_p_deg = 1.0e-5;
+    let f_eps = hapke_eval_f64(&hp_eps, dir(30.0, 0.0), dir(30.0, 0.0));
+    finite_ok &= f_eps.is_finite() && f_eps > 0.0;
+
+    let pass = finite_ok && max_recip_err < 1.0e-12 && min_surge > 1.5 && max_dhr <= 1.02;
+    Ok(json!({
+        "pass": pass,
+        "finite_ok": finite_ok,
+        "max_reciprocity_rel_err": max_recip_err,
+        "min_lunar_opposition_surge": min_surge,
+        "max_dhr": max_dhr,
+    }))
+}
+
 pub fn run(only: &str, quick: bool, out: &Path) -> Result<Value, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let pt = super::pt::shared()?;
@@ -2410,6 +2589,7 @@ pub fn run(only: &str, quick: bool, out: &Path) -> Result<Value, String> {
         "refit",
         "export",
         "materials",
+        "hapke",
     ];
     if only != "all" && !known.contains(&only) {
         return Err(format!("unknown check '{only}' (one of {} or all)", known.join(", ")));
@@ -2430,6 +2610,7 @@ pub fn run(only: &str, quick: bool, out: &Path) -> Result<Value, String> {
         ("refit", Box::new(|| refit(&pt, quick))),
         ("export", Box::new(|| export(&pt, quick, out))),
         ("materials", Box::new(|| materials(&pt, quick))),
+        ("hapke", Box::new(hapke_check)),
     ];
     for (name, f) in table {
         if !want(name) {

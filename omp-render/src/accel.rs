@@ -446,31 +446,64 @@ impl FlatBvh {
     }
 
     /// Refits the boxes after the primitives moved (same topology). `bounds(slot)` gives the new bounds of the
-    /// primitive in leaf slot `slot`. Children have larger indices than their parents (depth-first layout), so one
-    /// reverse sweep is a valid post-order.
-    pub fn refit(&mut self, bounds: impl Fn(usize) -> ([f32; 3], [f32; 3])) {
-        for i in (0..self.nodes.len()).rev() {
-            let n = self.nodes[i];
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            if n.b != 0 {
-                for s in n.a as usize..(n.a + n.b) as usize {
-                    let (a, b) = bounds(s);
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(a[k]);
-                        hi[k] = hi[k].max(b[k]);
+    /// primitive in leaf slot `slot`. Children have larger indices than their parents (depth-first layout), so top
+    /// subtrees split cleanly in parallel and small subtrees use one reverse post-order sweep.
+    pub fn refit(&mut self, bounds: impl Fn(usize) -> ([f32; 3], [f32; 3]) + Sync) {
+        fn refit_linear(nodes: &mut [BvhNode], base: usize, bounds: &(impl Fn(usize) -> ([f32; 3], [f32; 3]) + Sync)) {
+            for i in (0..nodes.len()).rev() {
+                let n = nodes[i];
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                if n.b != 0 {
+                    for s in n.a as usize..(n.a + n.b) as usize {
+                        let (a, b) = bounds(s);
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(a[k]);
+                            hi[k] = hi[k].max(b[k]);
+                        }
+                    }
+                } else {
+                    let r = n.a as usize - base;
+                    for c in [i + 1, r] {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(nodes[c].bmin[k]);
+                            hi[k] = hi[k].max(nodes[c].bmax[k]);
+                        }
                     }
                 }
-            } else {
-                for c in [i + 1, n.a as usize] {
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(self.nodes[c].bmin[k]);
-                        hi[k] = hi[k].max(self.nodes[c].bmax[k]);
-                    }
-                }
+                nodes[i].bmin = lo;
+                nodes[i].bmax = hi;
             }
-            self.nodes[i].bmin = lo;
-            self.nodes[i].bmax = hi;
         }
+        fn refit_subtree(
+            nodes: &mut [BvhNode],
+            base: usize,
+            bounds: &(impl Fn(usize) -> ([f32; 3], [f32; 3]) + Sync),
+        ) {
+            if nodes.len() < 2048 || nodes[0].b != 0 {
+                refit_linear(nodes, base, bounds);
+                return;
+            }
+            let r_rel = nodes[0].a as usize - base;
+            if r_rel <= 1 || r_rel >= nodes.len() {
+                refit_linear(nodes, base, bounds);
+                return;
+            }
+            let (root_sl, rest) = nodes.split_at_mut(1);
+            let (left_sl, right_sl) = rest.split_at_mut(r_rel - 1);
+            rayon::join(
+                || refit_subtree(left_sl, base + 1, bounds),
+                || refit_subtree(right_sl, base + r_rel, bounds),
+            );
+            let (l, r) = (&left_sl[0], &right_sl[0]);
+            for k in 0..3 {
+                root_sl[0].bmin[k] = l.bmin[k].min(r.bmin[k]);
+                root_sl[0].bmax[k] = l.bmax[k].max(r.bmax[k]);
+            }
+        }
+        if self.nodes.is_empty() {
+            return;
+        }
+        refit_subtree(&mut self.nodes, 0, &bounds);
         self.update_stats();
     }
 }

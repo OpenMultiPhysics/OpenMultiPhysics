@@ -478,9 +478,9 @@ pub fn mag_cases(kind: MagKind, viz: &Mag3dViz) -> Vec<MagCase> {
         MagKind::CoreMagnet => [0.5, 0.2, 0.05],
         MagKind::AcEddy => [0.8, 0.5, 0.3],
     };
-    v.push(case("iso", Mag3dOpts { show_isosurface: true, iso_frac: levels[0], ..mag_off() }));
-    v.push(case("iso_mid", Mag3dOpts { show_isosurface: true, iso_frac: levels[1], iso_alpha: 0.3, ..mag_off() }));
-    v.push(case("iso_opaque", Mag3dOpts { show_isosurface: true, iso_frac: levels[2], iso_alpha: 1.0, ..mag_off() }));
+    v.push(case("iso", Mag3dOpts { show_isosurface: true, iso_levels: 1, iso_frac: levels[0], ..mag_off() }));
+    v.push(case("iso_mid", Mag3dOpts { show_isosurface: true, iso_levels: 1, iso_frac: levels[1], iso_alpha: 0.3, ..mag_off() }));
+    v.push(case("iso_opaque", Mag3dOpts { show_isosurface: true, iso_levels: 1, iso_frac: levels[2], iso_alpha: 1.0, ..mag_off() }));
     v.push(case(
         "all",
         Mag3dOpts {

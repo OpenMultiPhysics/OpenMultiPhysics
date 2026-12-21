@@ -23,6 +23,8 @@ use super::util::{buffer_empty, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::num::NonZeroU64;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const COMMON: &str = include_str!("shaders/denoise_common.wgsl");
 const TEMPORAL: &str = include_str!("shaders/denoise_temporal.wgsl");
@@ -43,11 +45,20 @@ pub const FL_REFINE: u32 = 16;
 pub const FL_EDGE_BYPASS: u32 = 32;
 /// No demodulation (participating media): the radiance of the frame is shown.
 pub const FL_RAW: u32 = 64;
+/// ISO 12232:2019 physical camera exposure (bypasses AgX; `exposure_gain` carries the linear gain).
+pub const FL_PHYSICAL: u32 = 128;
+/// Shot + read noise overlay in physical sensor mode.
+pub const FL_SENSOR_NOISE: u32 = 256;
 
 /// Iterations of the a-trous filter.
 pub const ATROUS_ITERATIONS: u32 = 5;
+/// Reduced a-trous iterations during interactive camera movement.
+pub const ATROUS_ITERATIONS_INTERACTIVE: u32 = 3;
 /// Bytes of one parameter slot (a dynamic uniform offset: the minimum alignment of every adapter wgpu supports).
 const SLOT: u64 = 256;
+const PARAMS_BUF_SIZE: usize = SLOT as usize * (1 + ATROUS_ITERATIONS as usize);
+
+static NEXT_DENOISER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -82,8 +93,19 @@ fn cam_gpu(c: &PtCamera) -> CamGpu {
     }
 }
 
+/// Cached bind groups for one `(Denoiser, PtLiveTargets)` pairing across both ping-pong parities.
+struct DenoiseBinds {
+    denoiser_id: u64,
+    temporal: [wgpu::BindGroup; 2],
+    atrous: [[wgpu::BindGroup; 2]; 2],
+    finish: [[wgpu::BindGroup; 2]; 2],
+}
+
 /// Buffers of the denoiser for images of one size: the history (two frames), the filter's ping-pong pair, the running mean and the
 /// result. 96 bytes per pixel.
+///
+/// The cached bind groups assume this `DenoiseTargets` stays paired with the same [`DenoiseInput`] buffers (`accum`, `gbuf`);
+/// call [`Self::clear_binds`] if pairing it with different input buffers.
 pub struct DenoiseTargets {
     pub w: u32,
     pub h: u32,
@@ -93,9 +115,17 @@ pub struct DenoiseTargets {
     /// the display-encoded, premultiplied RGBA image of the last [`Denoiser::encode`] (`vec4<f32>` per pixel)
     pub result: wgpu::Buffer,
     cap_px: u64,
+    binds: Mutex<Option<DenoiseBinds>>,
 }
 
 impl DenoiseTargets {
+    /// Drops cached bind groups so they are rebuilt on the next [`Denoiser::encode`].
+    pub fn clear_binds(&mut self) {
+        if let Ok(mut g) = self.binds.lock() {
+            *g = None;
+        }
+    }
+
     /// Uses the buffers for an image of `w` x `h` pixels (at most the pixels they were created for); the history is not valid
     /// afterwards (the next frame is a `FL_RESET` one). False when it does not fit.
     pub fn set_size(&mut self, w: u32, h: u32) -> bool {
@@ -128,6 +158,7 @@ impl DenoiseTargets {
             refine: mk("dn refine", 16),
             result: mk("dn result", 16),
             cap_px: px,
+            binds: Mutex::new(None),
         })
     }
 }
@@ -243,16 +274,23 @@ pub struct DenoiseFrame<'a> {
     /// longest history [frames]
     pub history_cap: f32,
     pub exposure_ev: f32,
+    /// linear exposure gain for `FL_PHYSICAL` (ISO 12232:2019 calibration)
+    pub physical_gain: f32,
+    /// optical cos^4 vignetting strength in `[0, 1]` for `FL_PHYSICAL`
+    pub vignetting: f32,
     /// frames already in the running mean (`FL_REFINE`; 0 starts it)
     pub refine_count: u32,
     pub cur: &'a PtCamera,
     pub prev: &'a PtCamera,
     /// 0 or 1: the history and G-buffer slot of this frame (the other one holds the last frame's)
     pub parity: usize,
+    /// When true (interactive camera drag), runs [`ATROUS_ITERATIONS_INTERACTIVE`] instead of [`ATROUS_ITERATIONS`].
+    pub interacting: bool,
 }
 
 /// The pipelines of the three kernels.
 pub struct Denoiser {
+    id: u64,
     temporal: Kernel,
     atrous: Kernel,
     finish: Kernel,
@@ -272,15 +310,45 @@ impl Denoiser {
         let finish = Kernel::new(rd, "denoise final", FINAL, "dn_final", &[true, true, true, true, false, false])?;
         let params = rd.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("denoise params"),
-            size: SLOT * (1 + ATROUS_ITERATIONS as u64),
+            size: PARAMS_BUF_SIZE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Ok(Denoiser { temporal, atrous, finish, params, compile_ms: t0.elapsed().as_secs_f64() * 1e3 })
+        Ok(Denoiser {
+            id: NEXT_DENOISER_ID.fetch_add(1, Ordering::Relaxed),
+            temporal,
+            atrous,
+            finish,
+            params,
+            compile_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
     }
 
-    /// Records the temporal pass, the filter iterations (with `FL_DENOISE`) and the final pass into `enc`; the image is in
-    /// `t.result`. `ts_end` is a timestamp write of the last pass.
+    fn build_binds(&self, rd: &RenderDevice, t: &DenoiseTargets, input: &DenoiseInput, cur: usize) -> DenoiseBinds {
+        let (gb0, gb1) = if cur == 0 { (input.gbuf[0], input.gbuf[1]) } else { (input.gbuf[1], input.gbuf[0]) };
+        let g = |p: usize| if p == 0 { (gb0, gb1) } else { (gb1, gb0) };
+        let make_t = |p: usize| {
+            let (gc, gp) = g(p);
+            self.temporal.bind(rd, &self.params, &[input.accum, gc, gp, &t.hs[1 - p], &t.hs[p], &t.atr[0]])
+        };
+        let make_a = |p: usize, src: usize| {
+            let (gc, _) = g(p);
+            self.atrous.bind(rd, &self.params, &[gc, &t.atr[src], &t.atr[1 - src]])
+        };
+        let make_f = |p: usize, src: usize| {
+            let (gc, _) = g(p);
+            self.finish.bind(rd, &self.params, &[input.accum, gc, &t.atr[src], &t.hs[p], &t.refine, &t.result])
+        };
+        DenoiseBinds {
+            denoiser_id: self.id,
+            temporal: [make_t(0), make_t(1)],
+            atrous: [[make_a(0, 0), make_a(0, 1)], [make_a(1, 0), make_a(1, 1)]],
+            finish: [[make_f(0, 0), make_f(0, 1)], [make_f(1, 0), make_f(1, 1)]],
+        }
+    }
+
+    /// Records the temporal pass, the filter iterations (with `FL_DENOISE`) and the final pass into `enc` as a single compute pass;
+    /// the image is in `t.result`. `ts_end` is a timestamp write of the pass end.
     pub fn encode(
         &self,
         rd: &RenderDevice,
@@ -293,69 +361,62 @@ impl Denoiser {
         if t.w != f.w || t.h != f.h {
             return Err(format!("denoiser: the buffers are {} x {} but the frame is {} x {}", t.w, t.h, f.w, f.h));
         }
-        let (cur, prev) = (f.parity.min(1), 1 - f.parity.min(1));
+        let cur = f.parity.min(1);
+        let gain = if f.flags & FL_PHYSICAL != 0 { f.physical_gain } else { 2f32.powf(f.exposure_ev) };
         let base = ParamsGpu {
             dims: [f.w, f.h, f.spp.max(1), f.flags],
             cfg: [
                 f.alpha_min.clamp(1e-4, 1.0),
                 f.history_cap.max(1.0),
-                2f32.powf(f.exposure_ev),
+                gain,
                 f.refine_count as f32,
             ],
-            prm: [0; 4],
+            prm: [0, f.vignetting.clamp(0.0, 1.0).to_bits(), 0, 0],
             cur: cam_gpu(f.cur),
             prev: cam_gpu(f.prev),
         };
-        let mut bytes = vec![0u8; (SLOT * (1 + ATROUS_ITERATIONS as u64)) as usize];
-        for k in 0..=ATROUS_ITERATIONS {
+        let denoise = f.flags & FL_DENOISE != 0 && f.flags & FL_RAW == 0;
+        let iters = if !denoise {
+            0
+        } else if f.interacting {
+            ATROUS_ITERATIONS_INTERACTIVE.min(ATROUS_ITERATIONS)
+        } else {
+            ATROUS_ITERATIONS
+        };
+        let mut bytes = [0u8; PARAMS_BUF_SIZE];
+        for k in 0..=iters {
             let mut p = base;
             p.prm[0] = k.saturating_sub(1);
             let off = k as usize * SLOT as usize;
             bytes[off..off + PARAMS_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&p));
         }
-        rd.queue.write_buffer(&self.params, 0, &bytes);
+        let write_len = SLOT as usize * (1 + iters as usize);
+        rd.queue.write_buffer(&self.params, 0, &bytes[..write_len]);
         let (gx, gy) = (f.w.div_ceil(8), f.h.div_ceil(8));
-        let denoise = f.flags & FL_DENOISE != 0 && f.flags & FL_RAW == 0;
+        let filtered = if denoise { (iters % 2) as usize } else { 0 };
 
-        let bind_t = self.temporal.bind(
-            rd,
-            &self.params,
-            &[input.accum, input.gbuf[0], input.gbuf[1], &t.hs[prev], &t.hs[cur], &t.atr[0]],
-        );
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("denoise temporal"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.temporal.pipe);
-            pass.set_bind_group(0, &bind_t, &[0]);
-            pass.dispatch_workgroups(gx, gy, 1);
+        let mut cache = t.binds.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|b| b.denoiser_id != self.id) {
+            *cache = Some(self.build_binds(rd, t, input, cur));
         }
+        let binds = cache.as_ref().ok_or("denoiser: missing cached bind groups")?;
+
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("denoise"),
+            timestamp_writes: ts_end,
+        });
+        pass.set_pipeline(&self.temporal.pipe);
+        pass.set_bind_group(0, &binds.temporal[cur], &[0]);
+        pass.dispatch_workgroups(gx, gy, 1);
         if denoise {
-            for k in 0..ATROUS_ITERATIONS {
-                let (src, dst) = ((k % 2) as usize, ((k + 1) % 2) as usize);
-                let bind = self.atrous.bind(rd, &self.params, &[input.gbuf[0], &t.atr[src], &t.atr[dst]]);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("denoise atrous"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.atrous.pipe);
-                pass.set_bind_group(0, &bind, &[(k + 1) * SLOT as u32]);
+            pass.set_pipeline(&self.atrous.pipe);
+            for k in 0..iters {
+                pass.set_bind_group(0, &binds.atrous[cur][(k % 2) as usize], &[(k + 1) * SLOT as u32]);
                 pass.dispatch_workgroups(gx, gy, 1);
             }
         }
-        let filtered = (ATROUS_ITERATIONS % 2) as usize;
-        let bind_f = self.finish.bind(
-            rd,
-            &self.params,
-            &[input.accum, input.gbuf[0], &t.atr[filtered], &t.hs[cur], &t.refine, &t.result],
-        );
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("denoise final"),
-            timestamp_writes: ts_end,
-        });
         pass.set_pipeline(&self.finish.pipe);
-        pass.set_bind_group(0, &bind_f, &[0]);
+        pass.set_bind_group(0, &binds.finish[cur][filtered], &[0]);
         pass.dispatch_workgroups(gx, gy, 1);
         Ok(())
     }

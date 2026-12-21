@@ -20,7 +20,11 @@ pub struct Raster {
 impl Raster {
     /// The pixels as RGBA bytes.
     pub fn rgba_bytes(&self) -> Vec<u8> {
-        self.pixels.iter().flat_map(|c| c.to_array()).collect()
+        let mut out = Vec::with_capacity(self.pixels.len() * 4);
+        for c in &self.pixels {
+            out.extend_from_slice(&c.to_array());
+        }
+        out
     }
 }
 
@@ -174,14 +178,35 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
         .zip(lbins.par_iter())
         .enumerate()
         .for_each(|(band, (((((rows, idc), izc), bin), sbin), lbin))| {
+            #[derive(Default)]
+            struct BandScratch {
+                zb: Vec<f32>,
+                idb: Vec<u32>,
+                col: Vec<[f32; 3]>,
+                slot: Vec<u32>,
+                edge_pixels: Vec<usize>,
+                sz: Vec<[f32; 4]>,
+                scol: Vec<[[f32; 3]; 4]>,
+            }
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<BandScratch> = std::cell::RefCell::new(BandScratch::default());
+            }
+            SCRATCH.with(|cell| {
+            let mut sc_buf = cell.borrow_mut();
             let y_base = band * BAND;
             let nrows = rows.len() / w;
             let y_last = y_base + nrows - 1;
+            let npix = rows.len();
+            let bgc = [bg.r() as f32, bg.g() as f32, bg.b() as f32];
             // inverse depth (larger = nearer)
-            let mut zb = vec![0f32; rows.len()];
+            sc_buf.zb.clear();
+            sc_buf.zb.resize(npix, 0.0);
             // component per pixel (also kept without picking: edge detection for the antialiasing)
-            let mut idb = vec![BG_ID; rows.len()];
-            let mut col = vec![[bg.r() as f32, bg.g() as f32, bg.b() as f32]; rows.len()];
+            sc_buf.idb.clear();
+            sc_buf.idb.resize(npix, BG_ID);
+            sc_buf.col.clear();
+            sc_buf.col.resize(npix, bgc);
+            let BandScratch { zb, idb, col, slot, edge_pixels, sz, scol } = &mut *sc_buf;
             // opaque triangles first, translucent ones after the spheres
             let tri_pass = |translucent: bool, zb: &mut [f32], col: &mut [[f32; 3]], idb: &mut [u32]| {
                 for &ti in bin {
@@ -275,7 +300,7 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                 let lum = 0.32 + 0.6 * d + 0.12 * d.powi(24);
                 s.colors[octant as usize].map(|c| c * lum)
             };
-            tri_pass(false, &mut zb, &mut col, &mut idb);
+            tri_pass(false, zb, col, idb);
             for &si in sbin {
                 let s = &spheres[si as usize];
                 let (a, b) = (px(s.bounds.min), px(s.bounds.max));
@@ -315,8 +340,11 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
             // pixel and the pixel gets the mean. Pixels elsewhere, the depth and component buffers
             // (picking), the translucent pass and the lines are untouched.
             {
-                let mut slot = vec![u32::MAX; rows.len()];
-                let mut n_edge = 0u32;
+                slot.clear();
+                slot.resize(npix, u32::MAX);
+                edge_pixels.clear();
+                let mut row_lo = [usize::MAX; BAND];
+                let mut row_hi = [0usize; BAND];
                 let differs = |a: usize, b: usize| -> bool {
                     if idb[a] != idb[b] {
                         return true;
@@ -331,23 +359,28 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     (0..3).map(|j| (col[a][j] - col[b][j]).abs()).sum::<f32>() > 60.0
                 };
                 for y in 0..nrows {
+                    let row = y * w;
                     for x in 0..w {
-                        let k = y * w + x;
+                        let k = row + x;
                         let edge = (x + 1 < w && differs(k, k + 1))
                             || (x > 0 && differs(k, k - 1))
                             || (y + 1 < nrows && differs(k, k + w))
                             || (y > 0 && differs(k, k - w));
                         if edge {
-                            slot[k] = n_edge;
-                            n_edge += 1;
+                            slot[k] = edge_pixels.len() as u32;
+                            edge_pixels.push(k);
+                            row_lo[y] = row_lo[y].min(x);
+                            row_hi[y] = row_hi[y].max(x);
                         }
                     }
                 }
+                let n_edge = edge_pixels.len();
                 if n_edge > 0 {
                     const OFF: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
-                    let bgc = [bg.r() as f32, bg.g() as f32, bg.b() as f32];
-                    let mut sz = vec![[0f32; 4]; n_edge as usize];
-                    let mut scol = vec![[bgc; 4]; n_edge as usize];
+                    sz.clear();
+                    sz.resize(n_edge, [0f32; 4]);
+                    scol.clear();
+                    scol.resize(n_edge, [bgc; 4]);
                     for &ti in bin {
                         let t = &tris[ti as usize];
                         if t.blend {
@@ -365,6 +398,11 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                         if x0 > x1 || ty0 > ty1 {
                             continue;
                         }
+                        let any_edge = (ty0 - y_base..=ty1 - y_base)
+                            .any(|ry| row_lo[ry] != usize::MAX && row_lo[ry] <= x1 && row_hi[ry] >= x0);
+                        if !any_edge {
+                            continue;
+                        }
                         let inv = 1.0 / area;
                         let edge = |pa: (f32, f32), pb: (f32, f32)| {
                             ((pa.1 - pb.1) * inv, (pb.0 - pa.0) * inv, (pa.0 * pb.1 - pa.1 * pb.0) * inv)
@@ -378,8 +416,18 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             [r as f32, g as f32, b as f32]
                         });
                         for y in ty0..=ty1 {
-                            for x in x0..=x1 {
-                                let sl = slot[(y - y_base) * w + x];
+                            let ry = y - y_base;
+                            if row_lo[ry] == usize::MAX {
+                                continue;
+                            }
+                            let xa = x0.max(row_lo[ry]);
+                            let xb = x1.min(row_hi[ry]);
+                            if xa > xb {
+                                continue;
+                            }
+                            let row = ry * w;
+                            for x in xa..=xb {
+                                let sl = slot[row + x];
                                 if sl == u32::MAX {
                                     continue;
                                 }
@@ -416,8 +464,18 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             continue;
                         }
                         for y in y0..=y1 {
-                            for x in x0..=x1 {
-                                let sl = slot[(y - y_base) * w + x];
+                            let ry = y - y_base;
+                            if row_lo[ry] == usize::MAX {
+                                continue;
+                            }
+                            let xa = x0.max(row_lo[ry]);
+                            let xb = x1.min(row_hi[ry]);
+                            if xa > xb {
+                                continue;
+                            }
+                            let row = ry * w;
+                            for x in xa..=xb {
+                                let sl = slot[row + x];
                                 if sl == u32::MAX {
                                     continue;
                                 }
@@ -442,19 +500,17 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                             }
                         }
                     }
-                    for k in 0..rows.len() {
-                        let sl = slot[k];
-                        if sl != u32::MAX {
-                            let sc4 = &scol[sl as usize];
-                            col[k] = [0, 1, 2].map(|j| (sc4[0][j] + sc4[1][j] + sc4[2][j] + sc4[3][j]) * 0.25);
-                        }
+                    for &k in edge_pixels.iter() {
+                        let sl = slot[k] as usize;
+                        let sc4 = &scol[sl];
+                        col[k] = [0, 1, 2].map(|j| (sc4[0][j] + sc4[1][j] + sc4[2][j] + sc4[3][j]) * 0.25);
                     }
                 }
             }
-            tri_pass(true, &mut zb, &mut col, &mut idb);
+            tri_pass(true, zb, col, idb);
             if pick {
-                idc.copy_from_slice(&idb);
-                izc.copy_from_slice(&zb);
+                idc.copy_from_slice(idb);
+                izc.copy_from_slice(zb);
             }
             // lines: depth test against the surfaces (slightly biased towards the camera), blended
             for &li in lbin {
@@ -509,13 +565,14 @@ pub fn rasterize(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: C
                     }
                 }
             }
-            for (o, c) in rows.iter_mut().zip(col) {
+            for (o, c) in rows.iter_mut().zip(col.iter()) {
                 *o = Color32::from_rgb(
                     c[0].clamp(0.0, 255.0) as u8,
                     c[1].clamp(0.0, 255.0) as u8,
                     c[2].clamp(0.0, 255.0) as u8,
                 );
             }
+            });
         });
     Raster { w, h, pixels, pick: pick.then_some(PickBuffer { w, h, scale, origin, ids, inv_z }) }
 }

@@ -39,7 +39,8 @@ pub struct RqPipes {
     pub(super) bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
-    pub(super) pt_pipe: wgpu::ComputePipeline,
+    pub(super) pt_pipe_rgb: wgpu::ComputePipeline,
+    pt_pipe_spec: OnceLock<Result<wgpu::ComputePipeline, String>>,
     trace_pipe: OnceLock<Result<wgpu::ComputePipeline, String>>,
     /// spheres and capsules as procedural box geometry (else on the T1 BVH)
     pub procedural: bool,
@@ -47,8 +48,8 @@ pub struct RqPipes {
 }
 
 impl RqPipes {
-    /// Compiles the T2 integrator pipeline in error scopes; any validation error is returned (the tracer then stays on T1).
-    /// The diagnostic `trace_main` entry point is compiled lazily on first [`Self::trace_pipe`] call.
+    /// Compiles the T2 RGB integrator pipeline in error scopes; any validation error is returned (the tracer then stays on T1).
+    /// The spectral `pt_main` specialization and diagnostic `trace_main` entry point are compiled lazily on first use.
     pub(super) fn new(rd: &RenderDevice, procedural: bool) -> Result<Self, String> {
         let t0 = Instant::now();
         let rd_only = wgpu::BufferBindingType::Storage { read_only: true };
@@ -60,8 +61,8 @@ impl RqPipes {
             ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
             count: None,
         });
-        let source = pt::shader_source(Some(procedural));
-        let (bgl, layout, module, pt_pipe) = with_error_scopes(rd, || {
+        let source = pt::shader_source(Some(procedural), false);
+        let (bgl, layout, module, pt_pipe_rgb) = with_error_scopes(rd, || {
             let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pt rq bgl"),
                 entries: &entries,
@@ -75,7 +76,7 @@ impl RqPipes {
                 label: Some("pt rq"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
             });
-            let pt_pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pt_pipe_rgb = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("pt_main"),
                 layout: Some(&layout),
                 module: &module,
@@ -83,18 +84,42 @@ impl RqPipes {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            (bgl, layout, module, pt_pipe)
+            (bgl, layout, module, pt_pipe_rgb)
         })
         .map_err(|e| format!("pt_trace_rq.wgsl: {e}"))?;
         Ok(RqPipes {
             bgl,
             layout,
             module,
-            pt_pipe,
+            pt_pipe_rgb,
+            pt_pipe_spec: OnceLock::new(),
             trace_pipe: OnceLock::new(),
             procedural,
             compile_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
+    }
+
+    /// Compiles and returns the T2 spectral (`SPEC_ON = true`) `pt_main` pipeline on first use.
+    pub(super) fn pt_pipe_spec(&self, rd: &RenderDevice) -> Result<&wgpu::ComputePipeline, String> {
+        let res = self.pt_pipe_spec.get_or_init(|| {
+            let source = pt::shader_source(Some(self.procedural), true);
+            with_error_scopes(rd, || {
+                let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pt rq spec"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+                });
+                rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pt_main spec"),
+                    layout: Some(&self.layout),
+                    module: &module,
+                    entry_point: Some("pt_main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .map_err(|e| format!("pt_trace_rq.wgsl spectral: {e}"))
+        });
+        res.as_ref().map_err(|e| e.clone())
     }
 
     /// Compiles and returns the T2 `trace_main` pipeline on first use.

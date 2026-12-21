@@ -63,11 +63,8 @@ fn frag_field_color(t_in: f32) -> vec3<f32> {
     let i = min(u32(x), 254u);
     return mix(flut[i].xyz, flut[i + 1u].xyz, x - f32(i));
 }
-fn frag_light() -> vec3<f32> {
-    return FG.light.xyz;
-}
 ";
-    format!("{HEAD}{}", FRAG_WGSL.replace("field_color(", "frag_field_color(").replace("light_dir()", "frag_light()"))
+    format!("{HEAD}{}", FRAG_WGSL.replace("field_color(", "frag_field_color(").replace("G.", "FG."))
 }
 
 /// Compiles `src` (WGSL with `enable wgpu_mesh_shader;` in front) and builds a mesh pipeline with the standard depth test and

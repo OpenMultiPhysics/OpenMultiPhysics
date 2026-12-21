@@ -81,6 +81,9 @@ opt-level = 3
 [profile.release.package.omp-gpu]
 opt-level = 3
 
+[profile.release.package.omp-render]
+opt-level = 3
+
 # the web portal (wasm) is only built for packages
 [profile.release.package.omp-web]
 opt-level = 3

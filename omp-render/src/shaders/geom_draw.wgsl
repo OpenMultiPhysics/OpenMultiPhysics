@@ -9,7 +9,13 @@ struct GeoParams {
     range: vec4<f32>,    // scalar lo, 1 / (hi - lo), displacement scale, largest displacement
     counts: vec4<u32>,   // meshlets, vertices, flags (1 frustum, 2 normal cone, 4 node values in disp.w), 0
     planes: array<vec4<f32>, 6>, // frustum planes, normals pointing inside
-    light: vec4<f32>,    // xyz direction towards the light
+    light: vec4<f32>,    // xyz normalized direction towards the key light
+    up_s: vec4<f32>,     // xyz precomputed orthonormal studio up vector
+    view_dir: vec4<f32>, // xyz precomputed studio view direction
+    l_fill: vec4<f32>,   // xyz precomputed studio fill light direction
+    l_rim: vec4<f32>,    // xyz precomputed studio rim light direction
+    box1: vec4<f32>,     // xyz precomputed softbox 1 reflection lobe direction
+    box2: vec4<f32>,     // xyz precomputed softbox 2 reflection lobe direction
 }
 
 @group(0) @binding(0) var<uniform> G: GeoParams;

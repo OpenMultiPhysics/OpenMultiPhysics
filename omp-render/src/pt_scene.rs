@@ -43,8 +43,16 @@ pub fn lum(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
+/// Cached 256-entry sRGB byte -> linear float lookup table (IEC 61966-2-1).
+#[inline]
+pub fn srgb_u8_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
+
+#[inline]
 fn dec(c: u8) -> f32 {
-    srgb_to_linear(c as f32 / 255.0)
+    srgb_u8_lut()[c as usize]
 }
 
 /// Linear RGB of an sRGB byte triple.
@@ -95,6 +103,8 @@ pub struct PtMaterial {
     pub diffuse_roughness: f32,
     /// OpenPBR F82 grazing edge tint multiplier in `[0, 1]^3` for conductors (`[1.0; 3]` = exact Schlick)
     pub edge_tint: [f32; 3],
+    /// Optional Hapke (2012) IMSA particulate regolith BRDF parameters (`bsdf_kind = 2.0`).
+    pub hapke: Option<omp_core::materials::HapkeParams>,
 }
 
 /// `alpha` below which a transmissive material is a smooth (delta) interface.
@@ -115,6 +125,7 @@ impl PtMaterial {
         uv_scale: 0.0,
         diffuse_roughness: 0.0,
         edge_tint: [1.0; 3],
+        hapke: None,
     };
     /// Metallic-roughness material with the GGX lobe.
     pub fn pbr(metallic: f32, roughness: f32) -> Self {
@@ -199,6 +210,7 @@ impl PtMaterial {
             };
             m.uv_scale = if a.uv_scale.is_finite() && a.uv_scale > 0.0 { a.uv_scale } else { 0.1 };
         }
+        m.hapke = a.hapke;
         m
     }
 }
@@ -255,6 +267,8 @@ pub struct PtGeometry {
     /// per triangle (index into `tris`; shorter than `tris` or `None`: no record) the corners in the object frame and the mesh's
     /// texture coordinates, for the textured materials
     pub tri_tex: Vec<Option<TexCorners>>,
+    /// per triangle (index into `tris`; shorter than `tris`: 0) 10-bit hashed component/object ID for denoiser edge/history separation
+    pub tri_obj: Vec<u16>,
     /// problems met while converting the scene (textures that could not be read)
     pub warnings: Vec<String>,
 }
@@ -270,6 +284,7 @@ impl Default for PtGeometry {
             volume: None,
             textures: vec![],
             tri_tex: vec![],
+            tri_obj: vec![],
             warnings: vec![],
         }
     }
@@ -485,7 +500,8 @@ impl PtGeometry {
             look_mat.insert(k, v);
             Some(v)
         };
-        for t in &sc.tris {
+        let mut tri_info: Vec<(u32, u32)> = Vec::with_capacity(sc.tris.len());
+        for (idx, t) in sc.tris.iter().enumerate() {
             if !t.v.iter().flatten().all(|x| x.is_finite()) {
                 continue;
             }
@@ -504,6 +520,25 @@ impl PtGeometry {
                     *ids.entry((m.to_bits(), r.to_bits())).or_insert_with(|| g.add_material(PtMaterial::pbr(m, r)))
                 }
             };
+            let out_i = tri_info.len();
+            if textured {
+                // corners in the object frame (the world corners when the scene gave none: a projection fixed in space)
+                let tc = sc
+                    .tex_corners
+                    .get(t.tex as usize)
+                    .copied()
+                    .unwrap_or_else(|| TexCorners { obj: t.v.map(|p| p.map(|x| x as f32)), uv: None });
+                g.tri_tex.resize(out_i, None);
+                g.tri_tex.push(Some(tc));
+            }
+            let flags = (u32::from(mapped) << 30) | (u32::from(transmissive) << 31);
+            tri_info.push((idx as u32, mat | flags));
+        }
+        let convert_tri = |&(idx, packed): &(u32, u32)| -> (PtTri, u16) {
+            let t = &sc.tris[idx as usize];
+            let mapped = (packed & (1 << 30)) != 0;
+            let transmissive = (packed & (1 << 31)) != 0;
+            let mat = packed & 0x3fff_ffff;
             let fnorm = cross3(sub3(t.v[1], t.v[0]), sub3(t.v[2], t.v[0]));
             let fl = len3(fnorm);
             let n = t.n.map(|n| {
@@ -521,26 +556,26 @@ impl PtGeometry {
                 // a transmissive surface shows its coverage by refraction, not by alpha (it would be dimmed twice)
                 rgba.iter_mut().for_each(|c| c[3] = 255);
             }
-            if textured {
-                // corners in the object frame (the world corners when the scene gave none: a projection fixed in space)
-                let tc = sc
-                    .tex_corners
-                    .get(t.tex as usize)
-                    .copied()
-                    .unwrap_or_else(|| TexCorners { obj: t.v.map(|p| p.map(|x| x as f32)), uv: None });
-                g.tri_tex.resize(g.tris.len(), None);
-                g.tri_tex.push(Some(tc));
-            }
-            g.tris.push(PtTri {
-                v: t.v,
-                n,
-                rgba,
-                val: if mapped { t.val } else { [f32::NAN; 3] },
-                mat,
-                unlit: !t.shade,
-                no_shadow: t.no_shadow,
-            });
-        }
+            (
+                PtTri {
+                    v: t.v,
+                    n,
+                    rgba,
+                    val: if mapped { t.val } else { [f32::NAN; 3] },
+                    mat,
+                    unlit: !t.shade,
+                    no_shadow: t.no_shadow,
+                },
+                hash_obj_id(t.comp),
+            )
+        };
+        let (tris, tri_obj): (Vec<PtTri>, Vec<u16>) = if tri_info.len() >= 4096 {
+            tri_info.par_iter().map(convert_tri).unzip()
+        } else {
+            tri_info.iter().map(convert_tri).unzip()
+        };
+        g.tris = tris;
+        g.tri_obj = tri_obj;
         for s in &sc.spheres {
             if !(s.radius > 0.0) || !s.center.iter().all(|x| x.is_finite()) {
                 continue;
@@ -576,9 +611,28 @@ impl PtGeometry {
         g
     }
 
+    /// Number of triangles that carry a texture record (no allocation).
+    pub fn tex_record_count(&self) -> usize {
+        if self.tri_tex.is_empty() {
+            return 0;
+        }
+        self.tris
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                matches!(self.tri_tex.get(*i), Some(Some(_)))
+                    && self.materials.get(t.mat as usize).is_some_and(|m| m.textured())
+                    && !t.val.iter().all(|v| v.is_finite())
+            })
+            .count()
+    }
+
     /// The index of the texture record of every triangle (`NONE` without), in triangle order; the records are the `Some` entries
     /// of [`tri_tex`](Self::tri_tex) whose material is textured.
     pub fn tex_records(&self) -> (Vec<u32>, Vec<f32>) {
+        if self.tri_tex.is_empty() {
+            return (vec![NONE; self.tris.len()], Vec::new());
+        }
         let mut idx = vec![NONE; self.tris.len()];
         let mut rec: Vec<f32> = vec![];
         for (i, t) in self.tris.iter().enumerate() {
@@ -602,6 +656,27 @@ impl PtGeometry {
             }
         }
         (idx, rec)
+    }
+
+    /// Per-triangle texture record indices only (without allocating the float record payload).
+    fn tex_record_indices(&self) -> Vec<u32> {
+        let mut idx = vec![NONE; self.tris.len()];
+        if self.tri_tex.is_empty() {
+            return idx;
+        }
+        let mut next = 0u32;
+        for (i, t) in self.tris.iter().enumerate() {
+            if !matches!(self.tri_tex.get(i), Some(Some(_))) {
+                continue;
+            }
+            if !self.materials.get(t.mat as usize).is_some_and(|m| m.textured()) || t.val.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            idx[i] = next;
+            next += 1;
+        }
+        idx
     }
 
     /// Adds the volume and the liquid surfaces of `m`: the volume with its transfer table, each liquid mesh as triangles of
@@ -1455,12 +1530,22 @@ impl PtCpu {
         // per-triangle attributes (original order)
         let mut has_transparent = false;
         let mut vattr: Vec<[u32; 4]> = vec![[0; 4]; 4 * geom.tris.len()];
-        let (rec, _) = geom.tex_records();
-        vattr
-            .par_chunks_mut(4)
-            .zip(geom.tris.par_iter())
-            .zip(rec.par_iter())
-            .for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
+        let tri_obj = &geom.tri_obj;
+        if geom.tri_tex.is_empty() {
+            vattr
+                .par_chunks_mut(4)
+                .enumerate()
+                .zip(geom.tris.par_iter())
+                .for_each(|((idx, out), t)| fill_tri_attr(out, t, NONE, tri_obj.get(idx).copied().unwrap_or(0)));
+        } else {
+            let rec = geom.tex_record_indices();
+            vattr
+                .par_chunks_mut(4)
+                .enumerate()
+                .zip(geom.tris.par_iter())
+                .zip(rec.par_iter())
+                .for_each(|(((idx, out), t), r)| fill_tri_attr(out, t, *r, tri_obj.get(idx).copied().unwrap_or(0)));
+        }
         has_transparent |= geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
 
         // sphere and capsule records
@@ -1595,12 +1680,22 @@ impl PtCpu {
             }
         }
         // attributes of the triangles (original order)
-        let (rec, _) = geom.tex_records();
-        self.vattr[..4 * geom.tris.len()]
-            .par_chunks_mut(4)
-            .zip(geom.tris.par_iter())
-            .zip(rec.par_iter())
-            .for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
+        let tri_obj = &geom.tri_obj;
+        if geom.tri_tex.is_empty() {
+            self.vattr[..4 * geom.tris.len()]
+                .par_chunks_mut(4)
+                .enumerate()
+                .zip(geom.tris.par_iter())
+                .for_each(|((idx, out), t)| fill_tri_attr(out, t, NONE, tri_obj.get(idx).copied().unwrap_or(0)));
+        } else {
+            let rec = geom.tex_record_indices();
+            self.vattr[..4 * geom.tris.len()]
+                .par_chunks_mut(4)
+                .enumerate()
+                .zip(geom.tris.par_iter())
+                .zip(rec.par_iter())
+                .for_each(|(((idx, out), t), r)| fill_tri_attr(out, t, *r, tri_obj.get(idx).copied().unwrap_or(0)));
+        }
         let mut transparent = geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
         // sphere and capsule records
         let mut at = 0usize;
@@ -1649,10 +1744,20 @@ impl RefitStats {
     }
 }
 
+/// Hashes a component id into a compact 10-bit object identifier (`0` stays `0`; non-zero maps into `1..=1023`).
+#[inline]
+pub fn hash_obj_id(comp: u32) -> u16 {
+    if comp == 0 {
+        0
+    } else {
+        1 + ((comp.wrapping_mul(2_654_435_761) >> 22) % 1023) as u16
+    }
+}
+
 /// The four `vec4<u32>` of a triangle in the attribute buffer: three corners (normal xyz, field value) and (rgba x3, meta). A
 /// textured triangle (never colormapped) keeps the index of its texture record in the first corner's value slot and sets meta
-/// bit 20.
-fn fill_tri_attr(out: &mut [[u32; 4]], t: &PtTri, rec: u32) {
+/// bit 20. Bits 22..32 carry the 10-bit object id used by the temporal/spatial denoiser.
+fn fill_tri_attr(out: &mut [[u32; 4]], t: &PtTri, rec: u32, obj_id: u16) {
     let mapped = t.val.iter().all(|v| v.is_finite());
     let textured = !mapped && rec != NONE;
     for k in 0..3 {
@@ -1673,7 +1778,8 @@ fn fill_tri_attr(out: &mut [[u32; 4]], t: &PtTri, rec: u32) {
         | (transparent as u32) << 18
         | (transparent as u32) << 19
         | (textured as u32) << 20
-        | (t.no_shadow as u32) << 21;
+        | (t.no_shadow as u32) << 21
+        | ((obj_id as u32) & 0x3ff) << 22;
     out[3] = [pack_rgba(t.rgba[0]), pack_rgba(t.rgba[1]), pack_rgba(t.rgba[2]), meta];
 }
 
@@ -1718,7 +1824,7 @@ pub struct DataLayout {
     pub tex_rec_len: u32,
 }
 
-pub const MAT_STRIDE: usize = 24;
+pub const MAT_STRIDE: usize = 32;
 /// Floats of one texture record (three object-frame corners, three UVs, a flag for the UVs).
 pub const TEX_REC: usize = 16;
 /// Entries of the directional albedo table of a rough dielectric (per side, cos theta from 0 to 1).
@@ -1818,7 +1924,9 @@ pub fn dielectric_tables(roughness: f32, ior: f32) -> Arc<Vec<f32>> {
 ///
 /// Material record: 0 kind, 1 metallic, 2 roughness, 3 specular, 4 ior, 5..7 absorption, 8..10 emission, 11 transmission,
 /// 12..15 texture layers (base color, normal, roughness / metallic, opacity; -1 none), 16 uv mode, 17 uv scale [m], 18 offset of
-/// the dielectric tables (-1: smooth or none), 19 diffuse roughness (EON), 20..22 edge tint (F82); indices are stored as exact floats.
+/// the dielectric tables (-1: smooth or none), 19 diffuse roughness (EON) or Hapke porosity `K(phi)`, 20..22 edge tint (F82),
+/// 23 `bsdf_kind` (`0` = GGX/EON, `2` = Hapke IMSA), 24..31 Hapke parameters (`w, b, c, b_s0, h_s, b_c0, h_c, theta_p_rad`);
+/// indices are stored as exact floats. (Word 7 stays `absorption.b` for Beer-Lambert glass/water.)
 pub fn assemble_data(
     materials: &[PtMaterial],
     lut: &[[f32; 3]],
@@ -1854,6 +1962,20 @@ pub fn assemble_data(
         r[20] = m.edge_tint[0].clamp(0.0, 1.0);
         r[21] = m.edge_tint[1].clamp(0.0, 1.0);
         r[22] = m.edge_tint[2].clamp(0.0, 1.0);
+        if let Some(hp) = m.hapke {
+            r[19] = hp.porosity_k().max(1.0);
+            r[23] = 2.0; // bsdf_kind = Hapke IMSA
+            r[24] = hp.w.clamp(0.0, 0.9999);
+            r[25] = hp.b.clamp(0.0, 0.999);
+            r[26] = hp.c.clamp(-1.0, 1.0);
+            r[27] = hp.b_s0.max(0.0);
+            r[28] = hp.h_s.max(1.0e-4);
+            r[29] = hp.b_c0.max(0.0);
+            r[30] = hp.h_c.max(1.0e-4);
+            r[31] = hp.theta_p_deg.clamp(0.0, 80.0).to_radians();
+        } else {
+            r[23] = 0.0;
+        }
         if m.kind == MaterialKind::Standard && m.transmission > 0.0 && alpha_of(m.roughness as f64) > SMOOTH_ALPHA {
             diel.push((i, dielectric_tables(m.roughness, m.ior)));
         }

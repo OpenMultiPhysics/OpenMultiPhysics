@@ -15,6 +15,10 @@ struct Mat {
     dtab: i32,        // offset of the dielectric albedo tables in data (-1: none)
     diffuse_rough: f32, // EON rough diffuse roughness in [0, 1] (0: exact Lambert)
     edge_tint: vec3<f32>, // F82-tint conductor edge multiplier in [0, 1]^3 (1: exact Schlick)
+    bsdf_kind: u32,     // 0: GGX/EON standard, 2: Hapke IMSA particulate regolith BRDF
+    hapke_k: f32,       // Hapke porosity correction K(phi) (>= 1.0)
+    hapke0: vec4<f32>,  // (w, b, c, b_s0)
+    hapke1: vec4<f32>,  // (h_s, b_c0, h_c, theta_p_rad)
 }
 
 fn mat_load(id: u32) -> Mat {
@@ -25,6 +29,8 @@ fn mat_load(id: u32) -> Mat {
     let m3 = dat4(base + 12u);
     let m4 = dat4(base + 16u);
     let m5 = dat4(base + 20u);
+    let m6 = dat4(base + 24u);
+    let m7 = dat4(base + 28u);
     var m: Mat;
     m.kind = u32(m0.x + 0.5);
     m.metallic = m0.y;
@@ -37,8 +43,12 @@ fn mat_load(id: u32) -> Mat {
     m.uv_mode = u32(max(m4.x, 0.0) + 0.5);
     m.uv_scale = max(m4.y, 1.0e-9);
     m.dtab = i32(floor(m4.z + 0.5));
-    m.diffuse_rough = clamp(m4.w, 0.0, 1.0);
+    m.bsdf_kind = u32(max(m5.w, 0.0) + 0.5);
+    m.diffuse_rough = select(clamp(m4.w, 0.0, 1.0), 0.0, m.bsdf_kind == 2u);
+    m.hapke_k = select(1.0, max(m4.w, 1.0), m.bsdf_kind == 2u);
     m.edge_tint = clamp(m5.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    m.hapke0 = m6;
+    m.hapke1 = m7;
     return m;
 }
 
@@ -70,6 +80,7 @@ struct Surf {
     no_shadow: bool,
     val: f32,           // interpolated field value of a colormapped triangle (0 otherwise)
     mat_id: u32,
+    obj_id: u32,        // 10-bit component/object hash for temporal/spatial denoiser separation
 }
 
 // ---------------------------------------------------------------------------------------------------- textures
@@ -229,6 +240,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
     s.unlit = false;
     s.no_shadow = false;
     s.val = 0.0;
+    s.obj_id = 0u;
     var ti: TexIn;
     var has_tex = false;
     if (h.kind == KIND_TRI) {
@@ -263,6 +275,7 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         }
         let pmeta = pk.w;
         mat_id = pmeta & 0xffffu;
+        s.obj_id = (pmeta >> 22u) & 0x3ffu;
         s.cmap = ((pmeta >> 16u) & 1u) != 0u;
         s.unlit = ((pmeta >> 17u) & 1u) != 0u;
         s.no_shadow = ((pmeta >> 21u) & 1u) != 0u;
@@ -363,8 +376,13 @@ fn fetch_surface(h: Hit, o: vec3<f32>, d: vec3<f32>) -> Surf {
         m.dtab = -1;
         m.diffuse_rough = 0.0;
         m.edge_tint = vec3<f32>(1.0);
+        m.bsdf_kind = 0u;
+        m.hapke_k = 1.0;
+        m.hapke0 = vec4<f32>(0.0);
+        m.hapke1 = vec4<f32>(0.0);
         s.mat = m;
         s.mat_id = 0xffffu;
+        s.obj_id = 0u;
         return s;
     } else {
         let b = F.roots2.x + 3u * h.prim;

@@ -37,6 +37,7 @@ const FLAG_LIVE: u32 = 32u;
 const FLAG_NO_SHADOW: u32 = 64u;
 const FLAG_NO_AO: u32 = 128u;
 const FLAG_TRANSMISSIVE: u32 = 256u;
+const FLAG_SPECTRAL: u32 = 512u;
 
 const KIND_TRI: u32 = 0u;
 const KIND_SPHERE: u32 = 1u;
@@ -44,7 +45,7 @@ const KIND_CAPSULE: u32 = 2u;
 // the ground plane under the scene (pt_main.wgsl: intersect_all), not in the acceleration structures
 const KIND_GROUND: u32 = 3u;
 
-const MAT_STRIDE: u32 = 24u;
+const MAT_STRIDE: u32 = 32u;
 const TEX_REC: u32 = 16u;
 
 struct Frame {

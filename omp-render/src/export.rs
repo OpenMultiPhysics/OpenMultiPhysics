@@ -64,10 +64,12 @@ pub enum Preset {
     Pt,
     /// path tracer with the sample budget of a final image
     Offline,
+    /// physically based spectral path tracer with ISO 12232:2019 camera sensor calibration
+    Pbr,
 }
 
 impl Preset {
-    pub const NAMES: &'static str = "raster|enhanced|pt|offline";
+    pub const NAMES: &'static str = "raster|enhanced|pt|offline|pbr";
 
     pub fn parse(s: &str) -> Result<Preset, String> {
         match s.to_ascii_lowercase().as_str() {
@@ -75,6 +77,7 @@ impl Preset {
             "enhanced" => Ok(Preset::Enhanced),
             "pt" => Ok(Preset::Pt),
             "offline" => Ok(Preset::Offline),
+            "pbr" | "physical" => Ok(Preset::Pbr),
             _ => Err(format!("unknown preset '{s}' (one of {})", Self::NAMES)),
         }
     }
@@ -85,6 +88,7 @@ impl Preset {
             Preset::Enhanced => "enhanced",
             Preset::Pt => "pt",
             Preset::Offline => "offline",
+            Preset::Pbr => "pbr",
         }
     }
 }
@@ -1181,6 +1185,10 @@ pub struct StillRequest {
     pub time_budget_ms: Option<f64>,
     /// path tracer, cinematic mode: exposure [EV]
     pub exposure_ev: f32,
+    /// enable 4-wavelength hero spectral transport across 380–780 nm (`FLAG_SPECTRAL`)
+    pub spectral: bool,
+    /// physical camera exposure settings used when `color_mode == PhysicalSensor` or `preset == Preset::Pbr`
+    pub phys_cam: pt::PhysicalCameraSettings,
     /// path tracer: volume and liquid surfaces of CFD / magnetics results
     pub volume: VolumeSetting,
     /// path tracer: lighting environment (preset, HDRI, intensity, rotation, sun, ground); the default is the key light of
@@ -1196,7 +1204,7 @@ impl StillRequest {
         match preset {
             Preset::Raster => 1,
             Preset::Enhanced => 16,
-            Preset::Pt => 64,
+            Preset::Pt | Preset::Pbr => 64,
             Preset::Offline => 256,
         }
     }
@@ -1217,6 +1225,8 @@ impl Default for StillRequest {
             seed: 1,
             time_budget_ms: None,
             exposure_ev: 0.0,
+            spectral: false,
+            phys_cam: pt::PhysicalCameraSettings::default(),
             volume: VolumeSetting::default(),
             env: EnvSettings::default(),
             show_cfd_box: true,
@@ -1299,10 +1309,7 @@ pub trait StillBackend {
 
 /// sRGB 8-bit RGBA to premultiplied linear RGBA (alpha 1).
 pub(crate) fn decode_rgba8(rgba: &[u8]) -> Vec<f32> {
-    let mut lut = [0f32; 256];
-    for (i, l) in lut.iter_mut().enumerate() {
-        *l = pt_scene::srgb_to_linear(i as f32 / 255.0);
-    }
+    let lut = pt_scene::srgb_u8_lut();
     rgba.chunks_exact(4).flat_map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], 1.0]).collect()
 }
 
@@ -1340,6 +1347,7 @@ impl StillBackend for CpuRaster {
 pub struct PtBackend {
     preset: Preset,
     tracer: std::sync::Arc<pt::PathTracer>,
+    scene_cache: std::sync::Mutex<Option<pt::PtScene>>,
 }
 
 impl PtBackend {
@@ -1348,6 +1356,7 @@ impl PtBackend {
         req.max_depth.unwrap_or(match self.preset {
             Preset::Enhanced => 2,
             Preset::Offline => 16,
+            Preset::Pbr => 8,
             _ => 6,
         })
     }
@@ -1358,6 +1367,7 @@ impl StillBackend for PtBackend {
         match self.preset {
             Preset::Enhanced => "pt_enhanced",
             Preset::Offline => "pt_offline",
+            Preset::Pbr => "pt_pbr",
             _ => "pt",
         }
     }
@@ -1378,26 +1388,39 @@ impl StillBackend for PtBackend {
             return Err("the scene has no geometry to trace".to_string());
         }
         let lighting = env::lighting(&req.env, scene.light, scene.base_dir.as_deref())?;
-        let sc = self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?;
+        let mut sc_guard = self.scene_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let sc = match sc_guard.as_mut() {
+            Some(sc) => {
+                self.tracer.update_scene_blocking(sc, &geom, &lighting, BuildQuality::Medium)?;
+                sc
+            }
+            None => sc_guard.insert(self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?),
+        };
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
-        let mode = req.color_mode.unwrap_or(if geom.has_colormapped() {
-            ColorMode::DataFaithful
+        let mode = if self.preset == Preset::Pbr {
+            req.color_mode.unwrap_or(ColorMode::PhysicalSensor)
         } else {
-            ColorMode::Cinematic
-        });
+            req.color_mode.unwrap_or(if geom.has_colormapped() {
+                ColorMode::DataFaithful
+            } else {
+                ColorMode::Cinematic
+            })
+        };
         let opts = PtOptions {
             spp: req.spp.max(1),
             max_depth: self.depth(req),
             seed: req.seed,
             mode,
             exposure_ev: req.exposure_ev,
+            spectral: req.spectral || req.preset == Preset::Pbr,
+            phys_cam: req.phys_cam,
             time_budget_ms: req.time_budget_ms,
             cancel: want.cancel.clone(),
             ..Default::default()
         };
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
-        let r = self.tracer.render(&sc, &camera, &opts)?;
+        let r = self.tracer.render(sc, &camera, &opts)?;
         if want.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(pt::CANCELLED.to_string());
         }
@@ -1406,7 +1429,7 @@ impl StillBackend for PtBackend {
         // the first-hit images of the path tracer (also the guides of the OIDN filter); the tier is the one that made the image
         let tier = if r.stats.tier == "T2" { Tier::T2 } else { Tier::T1 };
         if want.aux || want.oidn {
-            extra.aux = Some(self.tracer.render_aux(&sc, &camera, &opts, tier)?);
+            extra.aux = Some(self.tracer.render_aux(sc, &camera, &opts, tier)?);
         }
         let mut lin = (want.linear || want.display || want.oidn).then(|| r.to_linear_rgba());
         let mut rgba = None;
@@ -1437,7 +1460,7 @@ impl StillBackend for PtBackend {
         }
         if extra.oidn || want.display {
             let l = lin.as_ref().ok_or("internal: no linear image")?;
-            let disp = pt::display_from_linear(l, bgc, mode, req.exposure_ev);
+            let disp = pt::display_from_linear_phys_sized(l, r.width, r.height, bgc, mode, req.exposure_ev, &req.phys_cam);
             if extra.oidn {
                 rgba = Some(
                     disp.chunks_exact(4)
@@ -1449,7 +1472,16 @@ impl StillBackend for PtBackend {
                 extra.display = Some(disp.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect());
             }
         }
-        let rgba = rgba.unwrap_or_else(|| r.to_rgba8(bgc, mode, req.exposure_ev));
+        let mut rgba = rgba.unwrap_or_else(|| r.to_rgba8_phys(bgc, mode, req.exposure_ev, &req.phys_cam));
+        if mode == ColorMode::PhysicalSensor && req.phys_cam.show_hud {
+            super::hud::draw_exposure_badge(
+                &mut rgba,
+                req.width as u32,
+                req.height as u32,
+                &req.phys_cam.hud_label(),
+                super::hud::HudAnchor::BottomRight,
+            );
+        }
         if want.linear {
             extra.linear = lin;
         }
@@ -1465,6 +1497,7 @@ impl StillBackend for PtBackend {
             "preset_note": match self.preset {
                 Preset::Enhanced => "enhanced = the path tracer with 2 path vertices (direct light with shadows, one bounce)",
                 Preset::Offline => "offline = fixed sample count, 16 path vertices, no denoiser",
+                Preset::Pbr => "pbr = spectral hero-wavelength path tracer with ISO 12232:2019 physical camera sensor",
                 _ => "pt = progressive path tracer, 6 path vertices",
             },
             "color_mode": mode,
@@ -1501,6 +1534,8 @@ impl StillBackend for PtBackend {
 pub struct EnhancedBackend {
     tracer: std::sync::Arc<pt::PathTracer>,
     denoiser: Denoiser,
+    scene_cache: std::sync::Mutex<Option<pt::PtScene>>,
+    targets_cache: std::sync::Mutex<Option<live::DenoisedTargets>>,
 }
 
 impl StillBackend for EnhancedBackend {
@@ -1524,7 +1559,14 @@ impl StillBackend for EnhancedBackend {
             return Err("the scene has no geometry to trace".to_string());
         }
         let lighting = env::lighting(&req.env, scene.light, scene.base_dir.as_deref())?;
-        let sc = self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?;
+        let mut sc_guard = self.scene_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let sc = match sc_guard.as_mut() {
+            Some(sc) => {
+                self.tracer.update_scene_blocking(sc, &geom, &lighting, BuildQuality::Medium)?;
+                sc
+            }
+            None => sc_guard.insert(self.tracer.prepare(&geom, &lighting, BuildQuality::Medium)?),
+        };
         let camera = PtCamera::from_cam(cam, &sc.space(), req.width as u32, req.height as u32);
         let mode = req.color_mode.unwrap_or(if geom.has_colormapped() {
             ColorMode::DataFaithful
@@ -1538,6 +1580,8 @@ impl StillBackend for EnhancedBackend {
             seed: req.seed,
             mode,
             exposure_ev: req.exposure_ev,
+            spectral: req.spectral || req.preset == Preset::Pbr,
+            phys_cam: req.phys_cam,
             cancel: want.cancel.clone(),
             ..Default::default()
         };
@@ -1546,8 +1590,20 @@ impl StillBackend for EnhancedBackend {
         }
         let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
-        let frame = live::render_denoised(&self.tracer, &self.denoiser, &sc, &camera, &opts, true)?;
-        let rgba = frame.to_rgba8([bg.r(), bg.g(), bg.b()]);
+        let frame = {
+            let mut targets_guard = self.targets_cache.lock().unwrap_or_else(|e| e.into_inner());
+            live::render_denoised_cached(&self.tracer, &self.denoiser, sc, &camera, &opts, true, &mut targets_guard)?
+        };
+        let mut rgba = frame.to_rgba8([bg.r(), bg.g(), bg.b()]);
+        if mode == ColorMode::PhysicalSensor && req.phys_cam.show_hud {
+            super::hud::draw_exposure_badge(
+                &mut rgba,
+                req.width as u32,
+                req.height as u32,
+                &req.phys_cam.hud_label(),
+                super::hud::HudAnchor::BottomRight,
+            );
+        }
         let mut extra = StillExtra::default();
         if want.display {
             let bgf = [bg.r(), bg.g(), bg.b()].map(|c| c as f32 / 255.0);
@@ -1579,7 +1635,7 @@ impl StillBackend for EnhancedBackend {
         }
         if want.aux {
             let tier = frame.tier;
-            extra.aux = Some(self.tracer.render_aux(&sc, &camera, &opts, tier)?);
+            extra.aux = Some(self.tracer.render_aux(sc, &camera, &opts, tier)?);
         }
         let render_ms = t1.elapsed().as_secs_f64() * 1e3;
         let bvh = sc.stats();
@@ -1614,13 +1670,18 @@ pub fn select_backend(preset: Preset) -> Result<Box<dyn StillBackend>, String> {
             })?;
             let denoiser = Denoiser::new(&tracer.rd)
                 .map_err(|e| format!("preset 'enhanced': the denoiser failed to compile: {e}; use --preset pt"))?;
-            Ok(Box::new(EnhancedBackend { tracer, denoiser }))
+            Ok(Box::new(EnhancedBackend {
+                tracer,
+                denoiser,
+                scene_cache: std::sync::Mutex::new(None),
+                targets_cache: std::sync::Mutex::new(None),
+            }))
         }
         p => {
             let tracer = pt::shared().map_err(|e| {
                 format!("preset '{}' needs a graphics adapter with compute shaders: {e}; use --preset raster", p.name())
             })?;
-            Ok(Box::new(PtBackend { preset: p, tracer }))
+            Ok(Box::new(PtBackend { preset: p, tracer, scene_cache: std::sync::Mutex::new(None) }))
         }
     }
 }
@@ -1978,6 +2039,16 @@ fn render_still_ref(
     req: &StillRequest,
     want: &StillOutputs,
 ) -> Result<Still, String> {
+    render_still_ref_cached(backend, src, req, want, &SceneCache::default())
+}
+
+fn render_still_ref_cached(
+    backend: &dyn StillBackend,
+    src: SourceRef<'_>,
+    req: &StillRequest,
+    want: &StillOutputs,
+    scene_cache: &SceneCache,
+) -> Result<Still, String> {
     if req.width == 0 || req.height == 0 {
         return Err("image size must be positive".to_string());
     }
@@ -2045,7 +2116,7 @@ fn render_still_ref(
                 o.surfaces = &extra_surfs;
             }
             let lod = backend.lod();
-            let mut scene = RenderScene::extract(&meta.visuals, snap, &o, &cam, lod, &SceneCache::default());
+            let mut scene = RenderScene::extract(&meta.visuals, snap, &o, &cam, lod, scene_cache);
             scene.base_dir = meta.base_dir.clone();
             if req.show_cfd_box {
                 add_box_outlines(&mut scene, &boxes);
@@ -3056,7 +3127,7 @@ fn run_export_ref(
         );
     }
     if job.oidn {
-        if !matches!(preset, Preset::Pt | Preset::Offline) {
+        if !matches!(preset, Preset::Pt | Preset::Offline | Preset::Pbr) {
             if preset == Preset::Raster {
                 warn(
                     &mut report,
@@ -3152,110 +3223,150 @@ fn run_export_ref(
         let _ = std::fs::remove_dir_all(d);
     }
     let _tmp_guard = TmpDir(tmp_dir.clone());
-    let mut state = ExportProgress { done: 0, total, eta_s: None, last_file: None, stage: "starting".to_string() };
-    let mut cancelled = !progress(&state);
-    let mut done = 0usize;
-    for (k, &i) in frames.iter().enumerate() {
-        if cancelled || is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        let snap = src.frame_at(i).ok_or_else(|| format!("frame {i} out of range"))?;
-        let s = path.param(k, count);
-        let follow = path.follow_name().and_then(|n| follow_pos(meta, snap.as_ref(), n));
-        let spec = path.spec_at(&ctx, s, snap.t, follow)?;
-        let frame_req = StillRequest { frame: Some(i), camera: spec, ..req.clone() };
-        let mut still = match render_still_ref(backend.as_ref(), src, &frame_req, &want) {
-            Ok(s) => s,
-            Err(_) if is_cancelled() => {
-                cancelled = true;
-                break;
+    let scene_cache = SceneCache::default();
+    struct WriteJob {
+        still: Still,
+        file: PathBuf,
+        video_only: bool,
+        tmp_png: Option<PathBuf>,
+        format: ImageFormat,
+        aovs: Aovs,
+    }
+    let (w_tx, w_rx) = std::sync::mpsc::sync_channel::<WriteJob>(4);
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        while let Ok(wjob) = w_rx.recv() {
+            let (w, h) = (wjob.still.width, wjob.still.height);
+            if wjob.video_only {
+                let png_path = wjob.tmp_png.ok_or("missing temporary video frame directory")?;
+                ensure_parent(&png_path)?;
+                write_png(&png_path, w as u32, h as u32, &wjob.still.rgba)?;
+                continue;
             }
-            Err(e) => return Err(format!("frame {i}: {e}")),
-        };
-        for w in still.sidecar.warnings.clone() {
-            warn(&mut report, w);
-        }
-        let (w, h) = (still.width, still.height);
-        if let Some(hud_cfg) = opts.hud.as_ref() {
-            let fallback;
-            let res_ref = match case_result {
-                Some(r) => r,
-                None => {
-                    fallback = omp_core::run::empty_result(&omp_core::model::Project::default(), 0);
-                    &fallback
-                }
-            };
-            crate::hud::composite_hud_rgba(&mut still.rgba, w as u32, h as u32, snap.t, hud_cfg, res_ref);
-            if job.format == ImageFormat::Png16 && !video_only {
-                // Encode 16-bit PNG from the HUD-composited RGBA buffer so panels appear in the file.
-                still.extra.display = None;
-            }
-        }
-        let last_written = if video_only {
-            let dir = tmp_dir.as_ref().ok_or("missing temporary video frame directory")?;
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-            write_png(&dir.join(format!("f_{k:04}.png")), w as u32, h as u32, &still.rgba)?;
-            if want.oidn && !still.extra.oidn {
-                warn(&mut report, "OIDN failed on at least one frame; those frames are not denoised".to_string());
-            }
-            None
-        } else {
-            let file = image_file(job, k);
-            ensure_parent(&file)?;
-            let layers = match job.format {
+            ensure_parent(&wjob.file)?;
+            let layers = match wjob.format {
                 ImageFormat::Png8 => {
-                    write_png(&file, w as u32, h as u32, &still.rgba)?;
+                    write_png(&wjob.file, w as u32, h as u32, &wjob.still.rgba)?;
                     vec![]
                 }
                 ImageFormat::Png16 => {
-                    match still.extra.display.as_ref() {
-                        Some(d) => write_png16(&file, w as u32, h as u32, d)?,
+                    match wjob.still.extra.display.as_ref() {
+                        Some(d) => write_png16(&wjob.file, w as u32, h as u32, d)?,
                         None => {
-                            let d: Vec<f32> = still
+                            let d: Vec<f32> = wjob
+                                .still
                                 .rgba
                                 .chunks_exact(4)
                                 .flat_map(|p| [p[0], p[1], p[2]].map(|c| c as f32 / 255.0))
                                 .collect();
-                            write_png16(&file, w as u32, h as u32, &d)?;
+                            write_png16(&wjob.file, w as u32, h as u32, &d)?;
                         }
                     }
                     vec![]
                 }
                 ImageFormat::Exr => {
-                    let lin = still.extra.linear.as_ref().ok_or("the backend made no linear image")?;
-                    let a = if aovs.any() { still.extra.aux.as_ref() } else { None };
-                    write_exr(&file, w, h, lin, a, aovs)?;
-                    if let Some(dir) = &tmp_dir {
-                        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-                        write_png(&dir.join(format!("f_{k:04}.png")), w as u32, h as u32, &still.rgba)?;
+                    let lin = wjob.still.extra.linear.as_ref().ok_or("the backend made no linear image")?;
+                    let a = if wjob.aovs.any() { wjob.still.extra.aux.as_ref() } else { None };
+                    write_exr(&wjob.file, w, h, lin, a, wjob.aovs)?;
+                    if let Some(png_path) = wjob.tmp_png {
+                        ensure_parent(&png_path)?;
+                        write_png(&png_path, w as u32, h as u32, &wjob.still.rgba)?;
                     }
-                    if aovs.any() { aovs.names() } else { vec![] }
+                    if wjob.aovs.any() { wjob.aovs.names() } else { vec![] }
                 }
             };
-            if want.oidn && !still.extra.oidn {
-                warn(
-                    &mut report,
-                    "OIDN failed on at least one frame; those images are not denoised (see the sidecar)".to_string(),
-                );
-            }
-            still.sidecar.format = job.format.name();
+            let mut still = wjob.still;
+            still.sidecar.format = wjob.format.name();
             still.sidecar.aovs = layers;
-            write_sidecar(&file, &still)?;
-            report.files.push(file.clone());
-            Some(file)
-        };
-        done = k + 1;
-        let el = t_start.elapsed().as_secs_f64();
-        state = ExportProgress {
-            done,
-            total,
-            eta_s: Some(el / done as f64 * (total - done) as f64),
-            last_file: last_written,
-            stage: format!("rendered frame {i} ({done} of {count})"),
-        };
-        cancelled = !progress(&state);
+            write_sidecar(&wjob.file, &still)?;
+        }
+        Ok(())
+    });
+    let mut state = ExportProgress { done: 0, total, eta_s: None, last_file: None, stage: "starting".to_string() };
+    let mut cancelled = !progress(&state);
+    let mut done = 0usize;
+    let mut writer_closed = false;
+    let loop_res: Result<(), String> = (|| {
+        for (k, &i) in frames.iter().enumerate() {
+            if cancelled || is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let snap = src.frame_at(i).ok_or_else(|| format!("frame {i} out of range"))?;
+            let s = path.param(k, count);
+            let follow = path.follow_name().and_then(|n| follow_pos(meta, snap.as_ref(), n));
+            let spec = path.spec_at(&ctx, s, snap.t, follow)?;
+            let frame_req = StillRequest { frame: Some(i), camera: spec, ..req.clone() };
+            let mut still = match render_still_ref_cached(backend.as_ref(), src, &frame_req, &want, &scene_cache) {
+                Ok(s) => s,
+                Err(_) if is_cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => return Err(format!("frame {i}: {e}")),
+            };
+            for w in still.sidecar.warnings.clone() {
+                warn(&mut report, w);
+            }
+            let (w, h) = (still.width, still.height);
+            if let Some(hud_cfg) = opts.hud.as_ref() {
+                let fallback;
+                let res_ref = match case_result {
+                    Some(r) => r,
+                    None => {
+                        fallback = omp_core::run::empty_result(&omp_core::model::Project::default(), 0);
+                        &fallback
+                    }
+                };
+                crate::hud::composite_hud_rgba(&mut still.rgba, w as u32, h as u32, snap.t, hud_cfg, res_ref);
+                if job.format == ImageFormat::Png16 && !video_only {
+                    // Encode 16-bit PNG from the HUD-composited RGBA buffer so panels appear in the file.
+                    still.extra.display = None;
+                }
+            }
+            if want.oidn && !still.extra.oidn {
+                let msg = if video_only {
+                    "OIDN failed on at least one frame; those frames are not denoised"
+                } else {
+                    "OIDN failed on at least one frame; those images are not denoised (see the sidecar)"
+                };
+                warn(&mut report, msg.to_string());
+            }
+            let file = if video_only { PathBuf::new() } else { image_file(job, k) };
+            let last_written = if video_only {
+                None
+            } else {
+                report.files.push(file.clone());
+                Some(file.clone())
+            };
+            let tmp_png = tmp_dir.as_ref().map(|d| d.join(format!("f_{k:04}.png")));
+            if w_tx
+                .send(WriteJob { still, file, video_only, tmp_png, format: job.format, aovs })
+                .is_err()
+            {
+                writer_closed = true;
+                break;
+            }
+            done = k + 1;
+            let el = t_start.elapsed().as_secs_f64();
+            state = ExportProgress {
+                done,
+                total,
+                eta_s: Some(el / done as f64 * (total - done) as f64),
+                last_file: last_written,
+                stage: format!("rendered frame {i} ({done} of {count})"),
+            };
+            cancelled = !progress(&state);
+        }
+        Ok(())
+    })();
+    drop(w_tx);
+    let write_res = writer.join().map_err(|_| "background frame writer thread panicked".to_string())?;
+    loop_res?;
+    if writer_closed {
+        write_res?;
+        return Err("background frame writer stopped unexpectedly".to_string());
     }
+    write_res?;
     if cancelled {
         warn(&mut report, format!("cancelled after {done} of {count} frames"));
         report.seconds = t_start.elapsed().as_secs_f64();

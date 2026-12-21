@@ -107,16 +107,11 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
         return vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    let l_raw = light_dir();
-    let l_key = l_raw * inverseSqrt(max(dot(l_raw, l_raw), 1.0e-12));
-    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(l_key.z) > 0.99);
-    let right_s = normalize(cross(up_ref, l_key));
-    let up_s = cross(l_key, right_s);
-
-    // Reconstruct approximate studio view direction from the camera-relative key light rig.
-    let v = normalize(0.84 * l_key + 0.32 * right_s - 0.44 * up_s);
-    let l_fill = normalize(0.55 * l_key + 0.78 * right_s - 0.25 * up_s);
-    let l_rim = normalize(-0.52 * l_key + 0.45 * right_s + 0.72 * up_s);
+    let l_key = G.light.xyz;
+    let up_s = G.up_s.xyz;
+    let v = G.view_dir.xyz;
+    let l_fill = G.l_fill.xyz;
+    let l_rim = G.l_rim.xyz;
 
     var n = in.nrm * inverseSqrt(n2);
     if (dot(n, v) < 0.0) {
@@ -156,8 +151,8 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     let refl = reflect(-v, n);
     let env_t = smoothstep(-0.35 - 0.55 * r, 0.45 + 0.45 * r, dot(refl, up_s));
     var env_col = mix(vec3<f32>(0.14, 0.14, 0.15), vec3<f32>(0.62, 0.68, 0.78), env_t);
-    let box1 = normalize(0.46 * l_key - 0.28 * right_s + 0.84 * up_s);
-    let box2 = normalize(0.20 * l_key + 0.72 * right_s + 0.36 * up_s);
+    let box1 = G.box1.xyz;
+    let box2 = G.box2.xyz;
     let lobe1 = pow(max(dot(refl, box1), 0.0), mix(22.0, 2.2, r));
     let lobe2 = pow(max(dot(refl, box2), 0.0), mix(14.0, 2.0, r));
     env_col += vec3<f32>(0.90, 0.89, 0.86) * lobe1 * mix(1.0, 0.30, r);

@@ -591,9 +591,11 @@ fn occluded_kind_tr(
         let tl = hit_aabb(nodes[l].bmin, nodes[l].bmax, o, inv_d, t_max);
         let t_r = hit_aabb(nodes[rc].bmin, nodes[rc].bmax, o, inv_d, t_max);
         if (tl < BIG && t_r < BIG) {
-            stack[sp] = rc;
+            let near = select(rc, l, tl <= t_r);
+            let far = select(l, rc, tl <= t_r);
+            stack[sp] = far;
             sp += 1u;
-            ni = l;
+            ni = near;
         } else if (tl < BIG) {
             ni = l;
         } else if (t_r < BIG) {

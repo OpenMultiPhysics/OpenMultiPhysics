@@ -29,21 +29,28 @@ const SRC_COMMON: &str = include_str!("shaders/pt_common.wgsl");
 const SRC_GEOM: &str = include_str!("shaders/pt_geom.wgsl");
 const SRC_TRACE_BVH: &str = include_str!("shaders/pt_trace_bvh.wgsl");
 const SRC_TRACE_RQ: &str = include_str!("shaders/pt_trace_rq.wgsl");
-const SRC_SHADING: [&str; 5] = [
+const SRC_SHADING: [&str; 6] = [
     include_str!("shaders/pt_surface.wgsl"),
     include_str!("shaders/pt_bsdf.wgsl"),
     include_str!("shaders/pt_light.wgsl"),
     include_str!("shaders/vol_track.wgsl"),
+    include_str!("shaders/pt_spectral.wgsl"),
     include_str!("shaders/pt_main.wgsl"),
 ];
 
 /// The source of the shader module of a tier: `None` is T1 (BVH traversal), `Some(procedural)` is T2 with the spheres and
-/// capsules as procedural box geometry (`true`) or on the BVH (`false`). The files are concatenated (WGSL has no import).
-pub(super) fn shader_source(rq: Option<bool>) -> String {
+/// capsules as procedural box geometry (`true`) or on the BVH (`false`). `spectral` specializes `SPEC_ON` at compile time so
+/// RGB pipelines dead-code-eliminate spectral math and arrays. The files are concatenated (WGSL has no import).
+pub(super) fn shader_source(rq: Option<bool>, spectral: bool) -> String {
     let mut parts: Vec<Cow<str>> = vec![];
     if rq.is_some() {
         parts.push(Cow::Borrowed("enable wgpu_ray_query;"));
     }
+    parts.push(Cow::Borrowed(if spectral {
+        "const SPEC_ON: bool = true;"
+    } else {
+        "const SPEC_ON: bool = false;"
+    }));
     parts.push(Cow::Borrowed(SRC_COMMON));
     parts.push(Cow::Borrowed(SRC_GEOM));
     parts.push(match rq {
@@ -59,7 +66,7 @@ pub(super) fn shader_source(rq: Option<bool>) -> String {
 /// Largest data-faithful shading factor: above it the colormap color is off by more than 2 delta-E.
 pub const S_MAX: f32 = 1.069;
 /// Roulette starts at this path depth.
-const RR_DEPTH: u32 = 3;
+const RR_DEPTH: u32 = 2;
 
 /// How the result is turned into pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +79,9 @@ pub enum ColorMode {
     DataFlat,
     /// AgX view transform with an exposure; the colors are not calibrated to the legend.
     Cinematic,
+    /// Physically based ISO 12232:2019 sensor calibration over absolute radiometric `[W/(m²·sr)]` values.
+    /// Bypasses `E_ref` normalization and AgX so highlights physically saturate to 1.0 and vacuum shadows crush to 0.0.
+    PhysicalSensor,
 }
 
 impl ColorMode {
@@ -80,8 +90,127 @@ impl ColorMode {
             "data" | "data_faithful" | "data-faithful" => Ok(ColorMode::DataFaithful),
             "flat" | "data_flat" | "data-flat" => Ok(ColorMode::DataFlat),
             "cinematic" | "agx" => Ok(ColorMode::Cinematic),
-            _ => Err(format!("unknown color mode '{s}' (data, flat or cinematic)")),
+            "physical" | "physical_sensor" | "physical-sensor" | "sensor" | "pbr" => Ok(ColorMode::PhysicalSensor),
+            _ => Err(format!("unknown color mode '{s}' (data, flat, cinematic or physical)")),
         }
+    }
+}
+
+/// Broadband solar luminous efficacy [lm/W] used to convert radiometric `W/(m²·sr)` to photometric `cd/m²`
+/// under ISO 12232:2019 exposure calibration (ASTM E490 AM0 reference).
+pub const K_RAD_TO_LUM: f32 = 93.0;
+
+/// Physical camera exposure & sensor settings (ISO 12232:2019 saturation-based speed calibration).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhysicalCameraSettings {
+    /// Lens f-number $N$ (e.g. `8.0` for `f/8`).
+    pub aperture_f_stop: f32,
+    /// Shutter exposure time [s] (e.g. `1.0 / 250.0`).
+    pub shutter_s: f32,
+    /// ISO film / sensor sensitivity speed (e.g. `100.0`).
+    pub iso: f32,
+    /// Full-frame horizontal sensor width [mm] (default `36.0`).
+    pub sensor_width_mm: f32,
+    /// Lens optical transmittance $T \in (0, 1]$ (default `0.90`).
+    pub lens_transmittance: f32,
+    /// Optical $\cos^4\theta$ vignetting strength in `[0, 1]` (default `0.35`).
+    pub vignetting: f32,
+    /// Optional focus distance [m] (`None`: hyperfocal / pinhole).
+    pub focus_dist_m: Option<f32>,
+    /// Apply shot + read sensor noise model in `ColorMode::PhysicalSensor`.
+    pub sensor_noise: bool,
+    /// Render the camera exposure badge pill (e.g. `"f/8 | 1/250 s | ISO 100"`) in exported frames.
+    pub show_hud: bool,
+}
+
+impl Default for PhysicalCameraSettings {
+    fn default() -> Self {
+        PhysicalCameraSettings {
+            aperture_f_stop: 8.0,
+            shutter_s: 1.0 / 250.0,
+            iso: 100.0,
+            sensor_width_mm: 36.0,
+            lens_transmittance: 0.90,
+            vignetting: 0.35,
+            focus_dist_m: None,
+            sensor_noise: false,
+            show_hud: true,
+        }
+    }
+}
+
+impl PhysicalCameraSettings {
+    /// Daylight / lunar vacuum solar calibration (`f/8 | 1/250 s | ISO 100`, 1361 W/m² AM0 reference).
+    pub const fn solar_daylight() -> Self {
+        PhysicalCameraSettings {
+            aperture_f_stop: 8.0,
+            shutter_s: 1.0 / 250.0,
+            iso: 100.0,
+            sensor_width_mm: 36.0,
+            lens_transmittance: 0.90,
+            vignetting: 0.35,
+            focus_dist_m: None,
+            sensor_noise: false,
+            show_hud: true,
+        }
+    }
+
+    /// Studio / indoor calibration (`f/2 | 1/60 s | ISO 400`, exposure gain ~1.41) for normalized
+    /// default / studio / HDRI lighting environments.
+    pub const fn studio_indoor() -> Self {
+        PhysicalCameraSettings {
+            aperture_f_stop: 2.0,
+            shutter_s: 1.0 / 60.0,
+            iso: 400.0,
+            sensor_width_mm: 36.0,
+            lens_transmittance: 0.90,
+            vignetting: 0.35,
+            focus_dist_m: None,
+            sensor_noise: false,
+            show_hud: true,
+        }
+    }
+
+    /// True when aperture, shutter, and ISO match [`Self::solar_daylight`].
+    pub fn is_solar_daylight(&self) -> bool {
+        (self.aperture_f_stop - 8.0).abs() < 0.05
+            && (self.shutter_s - 1.0 / 250.0).abs() < 1.0e-4
+            && (self.iso - 100.0).abs() < 1.0
+    }
+
+    /// True when aperture, shutter, and ISO match [`Self::studio_indoor`].
+    pub fn is_studio_indoor(&self) -> bool {
+        (self.aperture_f_stop - 2.0).abs() < 0.05
+            && (self.shutter_s - 1.0 / 60.0).abs() < 1.0e-3
+            && (self.iso - 400.0).abs() < 1.0
+    }
+
+    /// Linear radiometric-to-display gain according to ISO 12232:2019:
+    /// `K_rad_to_lum * (pi / 4 / 78.0) * (shutter_s * iso / aperture^2) * lens_transmittance`.
+    pub fn exposure_gain(&self) -> f32 {
+        let n = self.aperture_f_stop.max(0.5);
+        let t = self.shutter_s.max(1.0e-6);
+        let iso = self.iso.max(1.0);
+        let trans = self.lens_transmittance.clamp(0.05, 1.0);
+        K_RAD_TO_LUM * (std::f32::consts::FRAC_PI_4 / 78.0) * t * iso / (n * n) * trans
+    }
+
+    /// Compact exposure badge text (e.g. `"f/8 | 1/250 s | ISO 100"`).
+    pub fn hud_label(&self) -> String {
+        let f_str = if (self.aperture_f_stop - self.aperture_f_stop.round()).abs() < 0.05 {
+            format!("f/{:.0}", self.aperture_f_stop.round())
+        } else {
+            format!("f/{:.1}", self.aperture_f_stop)
+        };
+        let t = self.shutter_s.max(1.0e-6);
+        let s_str = if t < 0.5 {
+            let denom = (1.0 / t).round() as u32;
+            format!("1/{denom} s")
+        } else {
+            format!("{t:.1} s")
+        };
+        format!("{f_str} | {s_str} | ISO {:.0}", self.iso.round())
     }
 }
 
@@ -129,6 +258,10 @@ pub struct PtOptions {
     pub mode: ColorMode,
     /// exposure of the cinematic mode [EV]
     pub exposure_ev: f32,
+    /// enable 4-wavelength hero spectral transport across 380–780 nm (`FLAG_SPECTRAL`)
+    pub spectral: bool,
+    /// physical camera exposure settings used when `mode == ColorMode::PhysicalSensor`
+    pub phys_cam: PhysicalCameraSettings,
     /// starting tile edge [px]
     pub tile: u32,
     /// the tile shrinks while a dispatch takes longer [ms]
@@ -159,6 +292,8 @@ impl Default for PtOptions {
             seed: 1,
             mode: ColorMode::DataFaithful,
             exposure_ev: 0.0,
+            spectral: false,
+            phys_cam: PhysicalCameraSettings::default(),
             tile: 256,
             target_dispatch_ms: 15.0,
             time_budget_ms: None,
@@ -261,6 +396,7 @@ const FLAG_LIVE: u32 = 32;
 const FLAG_NO_SHADOW: u32 = 64;
 const FLAG_NO_AO: u32 = 128;
 const FLAG_TRANSMISSIVE: u32 = 256;
+const FLAG_SPECTRAL: u32 = 512;
 
 const _: () = assert!(FRAME_SIZE == 304);
 
@@ -287,6 +423,8 @@ pub struct PtScene {
     pub rq_error: Option<String>,
     /// the buffers moved by a refit and the acceleration structures of T2 are not rebuilt yet ([`PtScene::record_updates`])
     rq_dirty: bool,
+    /// latched ground height [render space] computed on full build/reset so vibrating animation parts never bounce the floor
+    ground_z: f32,
     /// what a later frame must match to be a refit of this scene
     sig: SceneSig,
 }
@@ -315,7 +453,7 @@ impl SceneSig {
                 _ => None,
             },
             textures: geom.textures.clone(),
-            tex_rec: geom.tex_records().1.len(),
+            tex_rec: geom.tex_record_count() * pt_scene::TEX_REC,
         }
     }
 
@@ -471,7 +609,7 @@ pub struct PtStats {
     /// tile edge at the end of the render [px]
     pub tile: u32,
     pub tile_changes: u32,
-    /// slowest single tile of the probe pass [ms]
+    /// mean per-tile time of the probe pass [ms]
     pub max_dispatch_ms: f64,
     pub dispatches: u64,
     pub tiles_per_pass: u32,
@@ -588,7 +726,9 @@ pub struct PathTracer {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
-    pt_pipe: wgpu::ComputePipeline,
+    pt_pipe_rgb: wgpu::ComputePipeline,
+    /// Spectral (`SPEC_ON = true`) T1 `pt_main` pipeline, compiled lazily on first spectral render.
+    pt_pipe_spec: OnceLock<Result<wgpu::ComputePipeline, String>>,
     /// Diagnostic `trace_main` pipeline, compiled lazily on first `trace_rays` / `occluded_rays` call.
     trace_pipe: OnceLock<Result<wgpu::ComputePipeline, String>>,
     pub compile_ms: f64,
@@ -728,13 +868,13 @@ impl PathTracer {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let source = shader_source(None);
-        let (module, pt_pipe) = with_error_scopes(&rd, || {
+        let source = shader_source(None, false);
+        let (module, pt_pipe_rgb) = with_error_scopes(&rd, || {
             let module = rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("pt"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
             });
-            let pt_pipe = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pt_pipe_rgb = rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("pt_main"),
                 layout: Some(&layout),
                 module: &module,
@@ -742,7 +882,7 @@ impl PathTracer {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            (module, pt_pipe)
+            (module, pt_pipe_rgb)
         })
         .map_err(|e| format!("pt_*.wgsl: {e}"))?;
         let rq_eligible = rd.request.ray_queries && !rd.caps.overrides.no_rq;
@@ -760,7 +900,8 @@ impl PathTracer {
             bgl,
             layout,
             module,
-            pt_pipe,
+            pt_pipe_rgb,
+            pt_pipe_spec: OnceLock::new(),
             trace_pipe: OnceLock::new(),
             compile_ms: t0.elapsed().as_secs_f64() * 1e3,
             rq_eligible,
@@ -953,6 +1094,13 @@ impl PathTracer {
             }
             None => (None, self.rq_error()),
         };
+        let lo_z = cpu
+            .roots
+            .iter()
+            .filter(|r| **r != NONE)
+            .map(|r| cpu.nodes[*r as usize].bmin[2])
+            .fold(f32::INFINITY, f32::min);
+        let ground_z = if lo_z.is_finite() { lo_z - 1.0e-3 } else { -1.0 };
         let scene = PtScene {
             light: lighting.derived(),
             lighting: lighting.clone(),
@@ -970,6 +1118,7 @@ impl PathTracer {
             rq,
             rq_error,
             rq_dirty: false,
+            ground_z,
             sig: SceneSig::of(geom, lighting),
         };
         rd.wait_timeout(Duration::from_secs(15))?;
@@ -1089,7 +1238,7 @@ impl PathTracer {
                 f.camera.width, f.camera.height, t.w, t.h
             ));
         }
-        let pt_pipe = self.pt_pipe(f.tier)?;
+        let pt_pipe = self.pt_pipe_for(f.tier, f.opts.spectral)?;
         let opts = PtOptions { live: true, ..f.opts.clone() };
         let frame = self.frame(f.scene, f.camera, &opts);
         rd.queue.write_buffer(&t.frame, 0, bytemuck::bytes_of(&frame));
@@ -1143,11 +1292,14 @@ impl PathTracer {
     fn frame(&self, sc: &PtScene, cam: &PtCamera, o: &PtOptions) -> FrameGpu {
         let l = &sc.light;
         let mut flags = 0;
-        if o.mode != ColorMode::Cinematic {
+        if matches!(o.mode, ColorMode::DataFaithful | ColorMode::DataFlat) {
             flags |= FLAG_DATA_FAITHFUL;
         }
         if o.mode == ColorMode::DataFlat {
             flags |= FLAG_FLAT;
+        }
+        if o.spectral {
+            flags |= FLAG_SPECTRAL;
         }
         if !o.jitter {
             flags |= FLAG_NO_JITTER;
@@ -1184,23 +1336,16 @@ impl PathTracer {
             pt_scene::Environment::Uniform(c) => [c[0], c[1], c[2], 0.0],
             pt_scene::Environment::Hdri(_) => [0.0, 0.0, 0.0, 1.0],
         };
-        // the accumulator stays scene-referred: the exposure of the cinematic mode is applied once, by the view transform in `to_rgba8`
-        let k_exp = l.k_exp;
-        // the ground just below the lowest point of the scene (the lowest corner of the three trees' root boxes)
+        // Bypass E_ref normalization completely in PhysicalSensor mode so absolute radiometric W/(m^2*sr) values drive pixel brightness.
+        let k_exp = if o.mode == ColorMode::PhysicalSensor { 1.0 } else { l.k_exp };
+        // Ground height latched on full scene build/reset so vibrating bodies do not bounce the floor plane.
         let stage = sc.lighting.stage;
         let ground_mode = match stage.ground {
             super::env::GroundMode::None => 0.0,
             super::env::GroundMode::Plane => 1.0,
             super::env::GroundMode::ShadowCatcher => 2.0,
         };
-        let lo_z = sc
-            .cpu
-            .roots
-            .iter()
-            .filter(|r| **r != NONE)
-            .map(|r| sc.cpu.nodes[*r as usize].bmin[2])
-            .fold(f32::INFINITY, f32::min);
-        let ground_z = if lo_z.is_finite() { lo_z - 1.0e-3 } else { -1.0 };
+        let ground_z = sc.ground_z;
         let (cp, lay) = (&sc.cpu, &sc.layout);
         FrameGpu {
             cam_o: [cam.o[0], cam.o[1], cam.o[2], 0.0],
@@ -1280,11 +1425,47 @@ impl PathTracer {
         }))
     }
 
-    /// The integrator (`pt_main`) compute pipeline of `tier`.
-    fn pt_pipe(&self, tier: Tier) -> Result<&wgpu::ComputePipeline, String> {
+    /// Lazily compiles and returns the T1 spectral (`SPEC_ON = true`) `pt_main` pipeline.
+    fn t1_spec_pipe(&self) -> Result<&wgpu::ComputePipeline, String> {
+        let res = self.pt_pipe_spec.get_or_init(|| {
+            let source = shader_source(None, true);
+            with_error_scopes(&self.rd, || {
+                let module = self.rd.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pt spec"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+                });
+                self.rd.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pt_main spec"),
+                    layout: Some(&self.layout),
+                    module: &module,
+                    entry_point: Some("pt_main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .map_err(|e| format!("pt_*.wgsl spectral: {e}"))
+        });
+        res.as_ref().map_err(|e| e.clone())
+    }
+
+    /// The integrator (`pt_main`) compute pipeline of `tier`, specialized for RGB (`false`) or spectral (`true`).
+    fn pt_pipe_for(&self, tier: Tier, spectral: bool) -> Result<&wgpu::ComputePipeline, String> {
         match tier {
-            Tier::T1 => Ok(&self.pt_pipe),
-            Tier::T2 => self.ensure_rq_pipes().map(|p| &p.pt_pipe).map_err(|e| format!("T2 is not available: {e}")),
+            Tier::T1 => {
+                if spectral {
+                    self.t1_spec_pipe()
+                } else {
+                    Ok(&self.pt_pipe_rgb)
+                }
+            }
+            Tier::T2 => {
+                let pipes = self.ensure_rq_pipes().map_err(|e| format!("T2 is not available: {e}"))?;
+                if spectral {
+                    pipes.pt_pipe_spec(&self.rd).map_err(|e| format!("T2 spectral is not available: {e}"))
+                } else {
+                    Ok(&pipes.pt_pipe_rgb)
+                }
+            }
         }
     }
 
@@ -1345,7 +1526,7 @@ impl PathTracer {
     /// One render with the pipelines of `tier` (no fallback).
     pub fn render_tier(&self, tier: Tier, sc: &PtScene, cam: &PtCamera, opts: &PtOptions) -> Result<PtRender, String> {
         let rd = &self.rd;
-        let pt_pipe = self.pt_pipe(tier)?;
+        let pt_pipe = self.pt_pipe_for(tier, opts.spectral)?;
         if let Some(why) = rd.lost() {
             return Err(format!("the graphics device was lost ({why}); use --preset raster"));
         }
@@ -1364,25 +1545,42 @@ impl PathTracer {
         let accum = buffer_empty(rd, "pt accum", storage_rw, accum_bytes);
         let counters = buffer_empty(rd, "pt counters", storage_rw, 16);
         let rayio = buffer_empty(rd, "pt rayio", storage_rw, 16);
+        const SAMPLE_BATCH: u32 = 8;
         let max_tiles = (w.div_ceil(64) * h.div_ceil(64)) as u64;
-        let tile_buf =
-            buffer_empty(rd, "pt tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, max_tiles * SLOT);
+        // Keep per-batch rays comfortably below u32::MAX on the device ray counter and stay within uniform buffer limits.
+        let max_bounces_est = if opts.max_depth < 16 { opts.max_depth as u64 + 6 } else { opts.max_depth as u64 };
+        let rays_per_sample =
+            (w as u64).saturating_mul(h as u64).saturating_mul(max_bounces_est.max(1) * 4 + 8).max(1);
+        let max_safe_batch = (2_000_000_000u64 / rays_per_sample).clamp(1, SAMPLE_BATCH as u64) as u32;
+        let max_buf_batch =
+            (rd.caps.limits.max_buffer_size / (max_tiles * SLOT).max(1)).clamp(1, SAMPLE_BATCH as u64) as u32;
+        let max_batch = max_safe_batch.min(max_buf_batch).max(1);
+        let tile_buf = buffer_empty(
+            rd,
+            "pt tiles",
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            max_tiles * max_batch as u64 * SLOT,
+        );
         let bind = self.bind(tier, &frame_buf, &tile_buf, &accum, &counters, sc, &rayio)?;
 
         let tiles_of = |tile: u32| (w.div_ceil(tile), h.div_ceil(tile));
-        let write_slots = |tile: u32, sample: u32| -> u32 {
+        let write_slots_batch = |tile: u32, sample0: u32, count: u32| -> u32 {
             let (tx, ty) = tiles_of(tile);
-            let mut bytes = vec![0u8; (tx * ty) as usize * SLOT as usize];
-            for j in 0..ty {
-                for i in 0..tx {
-                    let (x0, y0) = (i * tile, j * tile);
-                    let t = TileGpu { rect: [x0, y0, tile.min(w - x0), tile.min(h - y0)], smp: [sample, 0, 0, 0] };
-                    let off = (j * tx + i) as usize * SLOT as usize;
-                    bytes[off..off + TILE_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&t));
+            let n = tx * ty;
+            let mut bytes = vec![0u8; (n * count) as usize * SLOT as usize];
+            for s in 0..count {
+                let sample = sample0 + s;
+                for j in 0..ty {
+                    for i in 0..tx {
+                        let (x0, y0) = (i * tile, j * tile);
+                        let t = TileGpu { rect: [x0, y0, tile.min(w - x0), tile.min(h - y0)], smp: [sample, 0, 0, 0] };
+                        let off = ((s * n + j * tx + i) as usize) * SLOT as usize;
+                        bytes[off..off + TILE_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&t));
+                    }
                 }
             }
             rd.queue.write_buffer(&tile_buf, 0, &bytes);
-            tx * ty
+            n
         };
         let encode_tile = |enc: &mut wgpu::CommandEncoder, slot: u32, tile: u32| {
             let mut pass =
@@ -1398,7 +1596,7 @@ impl PathTracer {
             rd.queue.submit([enc.finish()]);
             rd.wait();
         };
-        // The ray counter is a u32 on the device and wraps within a large render: it is read and cleared after every pass and summed here.
+        // The ray counter is a u32 on the device and wraps within a large render: it is read and cleared after each batch and summed here.
         let mut rays_total = 0u64;
         let drain_rays = |total: &mut u64| -> Result<(), String> {
             let c: Vec<u32> = bytemuck::pod_collect_to_vec(&read_buffer(rd, &counters, 16)?);
@@ -1416,7 +1614,7 @@ impl PathTracer {
 
         let is_cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
 
-        // ---- probe: sample 0 with every tile alone; the slowest one decides the tile size
+        // ---- probe: sample 0 encoded into one submission and one wait; shrink only if mean per-tile time exceeds 2x target
         let spp = opts.spp.max(1);
         let target = opts.target_dispatch_ms.max(1.0);
         let mut tile = (opts.tile.clamp(64, 1024) / 8) * 8;
@@ -1425,26 +1623,25 @@ impl PathTracer {
         let mut tile_changes = 0u32;
         let (mut max_ms, mut mean_ms);
         loop {
-            let n = write_slots(tile, 0);
-            let mut times = Vec::with_capacity(n as usize);
-            for slot in 0..n {
-                if is_cancelled() {
-                    return Err(CANCELLED.to_string());
-                }
-                let mut enc =
-                    rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt probe") });
-                encode_tile(&mut enc, slot, tile);
-                let t = Instant::now();
-                rd.queue.submit([enc.finish()]);
-                rd.wait();
-                times.push(t.elapsed().as_secs_f64() * 1e3);
+            if is_cancelled() {
+                return Err(CANCELLED.to_string());
             }
-            gpu_ms += times.iter().sum::<f64>();
+            let n = write_slots_batch(tile, 0, 1);
+            let mut enc =
+                rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt probe") });
+            for slot in 0..n {
+                encode_tile(&mut enc, slot, tile);
+            }
+            let t = Instant::now();
+            rd.queue.submit([enc.finish()]);
+            rd.wait();
+            let pass0_ms = t.elapsed().as_secs_f64() * 1e3;
+            gpu_ms += pass0_ms;
             dispatches += n as u64;
-            max_ms = times.iter().cloned().fold(0.0, f64::max);
-            mean_ms = times.iter().sum::<f64>() / times.len().max(1) as f64;
-            if max_ms > target && tile > 64 {
-                tile = shrink(tile, max_ms, target);
+            mean_ms = pass0_ms / n.max(1) as f64;
+            max_ms = mean_ms;
+            if mean_ms > target * 2.0 && tile > 64 {
+                tile = shrink(tile, mean_ms, target);
                 tile_changes += 1;
                 reset();
                 continue;
@@ -1452,13 +1649,12 @@ impl PathTracer {
             break;
         }
         drain_rays(&mut rays_total)?;
-        let spread = (max_ms / mean_ms.max(1e-6)).max(1.0);
         let mut ntiles = tiles_of(tile).0 * tiles_of(tile).1;
         let mut pass_ms = Vec::with_capacity(spp as usize);
         pass_ms.push(mean_ms * ntiles as f64);
         let mut done = 1u32;
 
-        // ---- remaining samples: whole passes, tiles grouped into submissions of about the target time
+        // ---- remaining samples: batched across up to `max_batch` samples per wait and counter drain
         while done < spp {
             if is_cancelled() {
                 return Err(CANCELLED.to_string());
@@ -1468,19 +1664,27 @@ impl PathTracer {
             {
                 break;
             }
-            ntiles = write_slots(tile, done);
-            let est_tile = pass_ms.last().copied().unwrap_or(mean_ms) / ntiles.max(1) as f64 * spread;
-            let group = ((target / est_tile.max(0.02)).floor() as u32).clamp(1, ntiles.max(1));
+            let mut batch = (spp - done).min(max_batch);
+            if let Some(b) = opts.time_budget_ms {
+                let remain_ms = (b - t_all.elapsed().as_secs_f64() * 1e3).max(0.0);
+                let est_spp = pass_ms.last().copied().unwrap_or(mean_ms * ntiles.max(1) as f64).max(0.1);
+                let fit = (remain_ms / est_spp).floor() as u32;
+                batch = batch.min(fit.max(1));
+            }
+            ntiles = write_slots_batch(tile, done, batch);
+            let total_tiles = ntiles * batch;
+            let est_tile = pass_ms.last().copied().unwrap_or(mean_ms * ntiles.max(1) as f64) / ntiles.max(1) as f64;
+            let group = ((target / est_tile.max(0.02)).floor() as u32).clamp(1, total_tiles.max(1));
             let t = Instant::now();
-            let mut slot = 0;
-            while slot < ntiles {
+            let mut slot = 0u32;
+            while slot < total_tiles {
                 if is_cancelled() {
                     rd.wait();
                     return Err(CANCELLED.to_string());
                 }
                 let mut enc =
                     rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt pass") });
-                for s in slot..(slot + group).min(ntiles) {
+                for s in slot..(slot + group).min(total_tiles) {
                     encode_tile(&mut enc, s, tile);
                 }
                 rd.queue.submit([enc.finish()]);
@@ -1490,20 +1694,22 @@ impl PathTracer {
             if is_cancelled() {
                 return Err(CANCELLED.to_string());
             }
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            gpu_ms += ms;
-            dispatches += ntiles as u64;
-            pass_ms.push(ms);
+            let batch_ms = t.elapsed().as_secs_f64() * 1e3;
+            let per_spp_ms = batch_ms / batch as f64;
+            gpu_ms += batch_ms;
+            dispatches += total_tiles as u64;
+            for _ in 0..batch {
+                pass_ms.push(per_spp_ms);
+            }
             drain_rays(&mut rays_total)?;
-            done += 1;
+            done += batch;
             // the tile follows the measured time (the image does not depend on it)
-            if ms / ntiles as f64 * spread > target && tile > 64 {
-                tile = shrink(tile, ms / ntiles as f64 * spread, target);
+            if per_spp_ms / ntiles.max(1) as f64 > target * 2.0 && tile > 64 {
+                tile = shrink(tile, per_spp_ms / ntiles.max(1) as f64, target);
                 tile_changes += 1;
             }
         }
 
-        drain_rays(&mut rays_total)?;
         let c: Vec<u32> = bytemuck::pod_collect_to_vec(&read_buffer(rd, &counters, 16)?);
         let acc: Vec<f32> = bytemuck::pod_collect_to_vec(&read_buffer(rd, &accum, accum_bytes)?);
         let device_errors = rd.take_errors();
@@ -1650,6 +1856,48 @@ impl PathTracer {
 
 // ------------------------------------------------------------------------------------------------ image
 
+/// Shared ISO 12232:2019 physical-sensor pixel transform (cos^4 vignetting + optional shot/read noise + sRGB OETF).
+fn phys_pixel_srgb(
+    l: [f32; 3],
+    px_idx: usize,
+    w: u32,
+    h: u32,
+    phys_gain: f32,
+    phys_cam: &PhysicalCameraSettings,
+) -> [f32; 3] {
+    let g = if w > 1 && h > 1 {
+        let cx = 0.5 * w as f32;
+        let cy = 0.5 * h as f32;
+        let focal_est = w.max(h) as f32 * 0.9;
+        let x = (px_idx as u32 % w) as f32 + 0.5 - cx;
+        let y = (px_idx as u32 / w) as f32 + 0.5 - cy;
+        let dx = x / focal_est;
+        let dy = y / focal_est;
+        let cos2 = 1.0 / (1.0 + dx * dx + dy * dy);
+        let vig = 1.0 + (cos2 * cos2 - 1.0) * phys_cam.vignetting.clamp(0.0, 1.0);
+        phys_gain * vig
+    } else {
+        phys_gain
+    };
+    let mut dl = [l[0].max(0.0) * g, l[1].max(0.0) * g, l[2].max(0.0) * g];
+    if phys_cam.sensor_noise {
+        let hsh = |k: u32| -> f32 {
+            let mut v = (px_idx as u32)
+                .wrapping_mul(374_761_393)
+                .wrapping_add(k.wrapping_mul(668_265_263))
+                .wrapping_add(1_442_695_041);
+            v = (v ^ (v >> 13)).wrapping_mul(1_274_126_177);
+            v ^= v >> 16;
+            (v & 0xffff) as f32 / 32768.0 - 1.0
+        };
+        for ch in 0..3 {
+            let sigma = (dl[ch] * 1.0e-3).sqrt() + 0.002;
+            dl[ch] = (dl[ch] + hsh(ch as u32) * sigma).max(0.0);
+        }
+    }
+    dl.map(|v| linear_to_srgb(v.clamp(0.0, 1.0)))
+}
+
 impl PtRender {
     /// Mean linear RGB over the samples that hit geometry, of pixel `(x, y)`; `None` when none did.
     pub fn pixel_rgb(&self, x: u32, y: u32) -> Option<[f32; 3]> {
@@ -1661,9 +1909,23 @@ impl PtRender {
     /// The 8-bit RGBA image: the mean radiance of the samples that hit geometry through the tone curve of `mode` and the sRGB
     /// encoding, composited over the background `bg` (sRGB) with the fraction of samples that hit (anti-aliased edges).
     pub fn to_rgba8(&self, bg: [u8; 3], mode: ColorMode, exposure_ev: f32) -> Vec<u8> {
+        self.to_rgba8_phys(bg, mode, exposure_ev, &PhysicalCameraSettings::default())
+    }
+
+    /// As [`to_rgba8`](Self::to_rgba8), applying ISO 12232:2019 camera exposure calibration when `mode == ColorMode::PhysicalSensor`.
+    pub fn to_rgba8_phys(
+        &self,
+        bg: [u8; 3],
+        mode: ColorMode,
+        exposure_ev: f32,
+        phys_cam: &PhysicalCameraSettings,
+    ) -> Vec<u8> {
         let mut out = vec![255u8; (self.width * self.height * 4) as usize];
         let spp = self.spp.max(1) as f32;
         let bgf = bg.map(|c| c as f32 / 255.0);
+        let phys_gain = phys_cam.exposure_gain();
+        let w = self.width;
+        let h = self.height;
         out.par_chunks_mut(4).enumerate().for_each(|(i, px)| {
             let a = self.accum[4 * i + 3];
             // a shadow catcher's coverage is its shadow opacity, which a sample may estimate above 1
@@ -1673,6 +1935,7 @@ impl PtRender {
                 let l = [self.accum[4 * i] / a, self.accum[4 * i + 1] / a, self.accum[4 * i + 2] / a];
                 let d = match mode {
                     ColorMode::Cinematic => agx(l, 2f32.powf(exposure_ev)),
+                    ColorMode::PhysicalSensor => phys_pixel_srgb(l, i, w, h, phys_gain, phys_cam),
                     _ => l.map(linear_to_srgb),
                 };
                 c = [0, 1, 2].map(|k| cov * d[k] + (1.0 - cov) * bgf[k]);
@@ -1701,15 +1964,41 @@ impl PtRender {
 /// over the background `bg` (sRGB) with the covered fraction of the pixel; RGBA as `f32` in 0..1 with alpha 1. For the same
 /// render this is [`PtRender::to_rgba8`] before the quantization to 8 bits.
 pub fn display_from_linear(lin: &[f32], bg: [u8; 3], mode: ColorMode, exposure_ev: f32) -> Vec<f32> {
+    display_from_linear_phys(lin, bg, mode, exposure_ev, &PhysicalCameraSettings::default())
+}
+
+/// As [`display_from_linear`], applying ISO 12232:2019 camera exposure calibration when `mode == ColorMode::PhysicalSensor`.
+pub fn display_from_linear_phys(
+    lin: &[f32],
+    bg: [u8; 3],
+    mode: ColorMode,
+    exposure_ev: f32,
+    phys_cam: &PhysicalCameraSettings,
+) -> Vec<f32> {
+    display_from_linear_phys_sized(lin, (lin.len() / 4) as u32, 1, bg, mode, exposure_ev, phys_cam)
+}
+
+/// As [`display_from_linear_phys`], with explicit image dimensions so cos^4 vignetting matches [`PtRender::to_rgba8_phys`].
+pub fn display_from_linear_phys_sized(
+    lin: &[f32],
+    width: u32,
+    height: u32,
+    bg: [u8; 3],
+    mode: ColorMode,
+    exposure_ev: f32,
+    phys_cam: &PhysicalCameraSettings,
+) -> Vec<f32> {
     let bgf = bg.map(|c| c as f32 / 255.0);
+    let gain = phys_cam.exposure_gain();
     let mut out = vec![1.0f32; lin.len()];
-    out.par_chunks_mut(4).zip(lin.par_chunks(4)).for_each(|(o, p)| {
+    out.par_chunks_mut(4).zip(lin.par_chunks(4)).enumerate().for_each(|(i, (o, p))| {
         let cov = p[3].clamp(0.0, 1.0);
         let mut c = bgf;
         if cov > 0.0 {
             let l = [p[0] / cov, p[1] / cov, p[2] / cov];
             let d = match mode {
                 ColorMode::Cinematic => agx(l, 2f32.powf(exposure_ev)),
+                ColorMode::PhysicalSensor => phys_pixel_srgb(l, i, width, height, gain, phys_cam),
                 _ => l.map(linear_to_srgb),
             };
             c = [0, 1, 2].map(|k| cov * d[k] + (1.0 - cov) * bgf[k]);
@@ -1745,7 +2034,15 @@ impl PathTracer {
         let rd = &self.rd;
         let (w, h) = (cam.width.max(1), cam.height.max(1));
         let mut t = PtLiveTargets::new(rd, w, h)?;
-        let o = PtOptions { spp: 1, jitter: false, mode: ColorMode::DataFaithful, live: true, ..opts.clone() };
+        let o = PtOptions {
+            spp: 1,
+            max_depth: 1,
+            jitter: false,
+            mode: ColorMode::DataFaithful,
+            live: true,
+            spectral: false,
+            ..opts.clone()
+        };
         let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt aux") });
         self.encode_live(
             &mut enc,

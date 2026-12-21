@@ -15,6 +15,7 @@
 const SIGMA_Z: f32 = 3.0;
 const SIGMA_N: f32 = 0.0625;
 const SIGMA_U: f32 = 0.0078125;
+const KERN: array<f32, 5> = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
 
 @compute @workgroup_size(8, 8, 1)
 fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -104,7 +105,6 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_sc = select(2.5, 0.22, g2_w < -0.5);
     let sigma_c = clamp(2.5 * std_rel + spp_floor, 0.03, max_sc);
 
-    var kern = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
     var sum_s = vec3<f32>(0.0);
     var sum_w = 0.0;
     var sum_w2v = 0.0;
@@ -120,7 +120,7 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (q1.w != id) {
                 continue;
             }
-            let kk = kern[dx + 2] * kern[dy + 2];
+            let kk = KERN[dx + 2] * KERN[dy + 2];
             let q = inp[j];
             var wgt = kk;
             if (dx != 0 || dy != 0) {

@@ -27,6 +27,7 @@ pub mod pt_rq;
 pub mod pt_scene;
 pub mod raster;
 pub mod scene;
+pub mod spectral;
 pub mod sph_gpu;
 pub mod spike;
 pub mod util;

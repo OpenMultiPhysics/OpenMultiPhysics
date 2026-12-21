@@ -62,6 +62,8 @@ pub enum LivePreset {
     Enhanced,
     /// progressive path tracing
     Pt,
+    /// physically based spectral / ISO 12232:2019 camera sensor path tracing
+    Pbr,
 }
 
 /// What the user chooses for the live view.
@@ -80,6 +82,10 @@ pub struct LiveSettings {
     pub color_mode: ColorMode,
     /// exposure of the cinematic mode [EV]
     pub exposure_ev: f32,
+    /// enable 4-wavelength hero spectral transport across 380–780 nm (`FLAG_SPECTRAL`)
+    pub spectral: bool,
+    /// physical camera exposure settings used when `color_mode == ColorMode::PhysicalSensor` or `preset == LivePreset::Pbr`
+    pub phys_cam: super::pt::PhysicalCameraSettings,
     pub shadows: bool,
     /// ambient occlusion: the environment light is tested for occlusion
     pub ao: bool,
@@ -102,6 +108,8 @@ impl Default for LiveSettings {
             denoise: true,
             color_mode: ColorMode::DataFaithful,
             exposure_ev: 0.0,
+            spectral: false,
+            phys_cam: super::pt::PhysicalCameraSettings::default(),
             shadows: true,
             ao: true,
             reflections: true,
@@ -440,7 +448,15 @@ struct Controller {
 }
 
 impl Controller {
-    fn plan(&mut self, s: &LiveSettings, pt: bool, interacting: bool, metric_ms: Option<f32>, gpu: bool) -> Plan {
+    fn plan(
+        &mut self,
+        s: &LiveSettings,
+        pt: bool,
+        interacting: bool,
+        allow_scale_step: bool,
+        metric_ms: Option<f32>,
+        gpu: bool,
+    ) -> Plan {
         let (cap_move, cap_rest) = if pt { (4, 16) } else { (2, 8) };
         let cap = if interacting { cap_move } else { cap_rest };
         if !s.adaptive {
@@ -453,6 +469,11 @@ impl Controller {
                 4
             };
             return Plan { scale: 1.0, spp: self.spp };
+        }
+        if !allow_scale_step {
+            // Lock resolution scale during continuous scene animation (no active camera drag)
+            // so SCALE_STEPS transitions never trigger full-screen FL_RESET wipes mid-playback.
+            self.step = 0;
         }
         self.spp = self.spp.max(1);
         if let Some(m) = metric_ms {
@@ -472,7 +493,7 @@ impl Controller {
                 if over {
                     if self.spp > 1 {
                         self.spp = (self.spp / 2).max(1);
-                    } else if interacting && self.step + 1 < SCALE_STEPS.len() {
+                    } else if interacting && allow_scale_step && self.step + 1 < SCALE_STEPS.len() {
                         self.step += 1;
                     }
                     self.cooldown = 5;
@@ -481,7 +502,7 @@ impl Controller {
                         self.block = 90;
                     }
                 } else if room {
-                    if interacting && self.step > 0 {
+                    if interacting && allow_scale_step && self.step > 0 {
                         self.step -= 1;
                     } else if self.spp < cap {
                         self.spp = (self.spp * 2).min(cap);
@@ -493,7 +514,7 @@ impl Controller {
         }
         self.block = self.block.saturating_sub(1);
         self.spp = self.spp.clamp(1, cap);
-        Plan { scale: if interacting { SCALE_STEPS[self.step] } else { 1.0 }, spp: self.spp }
+        Plan { scale: if interacting && allow_scale_step { SCALE_STEPS[self.step] } else { 1.0 }, spp: self.spp }
     }
 }
 
@@ -509,6 +530,8 @@ struct Cfg {
     preset: LivePreset,
     mode: ColorMode,
     exposure_bits: u32,
+    spectral: bool,
+    phys_bits: [u32; 5],
     shadows: bool,
     ao: bool,
     reflections: bool,
@@ -1113,6 +1136,17 @@ impl LiveRenderer {
         Ok(())
     }
 
+    fn hold_traced_frame(&mut self, enc: &mut wgpu::CommandEncoder, tr: &Traced, msg: &str) -> Result<bool, String> {
+        if let (Some(live), Some(dn), Some(pipe)) = (&tr.live, &tr.dn, &self.blit_buf) {
+            self.encode_blit(enc, pipe, dn.result.as_entire_binding(), [live.w, live.h])?;
+            self.status.preparing = false;
+            self.status.note = msg.to_string();
+            self.status.converged = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn render_traced(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -1140,13 +1174,29 @@ impl LiveRenderer {
             }
         }
         // Poll any in-flight background scene rebuild before touching `self.traced`.
-        if let Some((job_rev, job_env, job)) = &self.scene_job {
+        if let Some((_job_rev, job_env, job)) = &self.scene_job {
             if let Some(res) = job.poll() {
                 self.scene_job = None;
-                let built = res?;
+                let mut built = res?;
                 if let Some(tr) = self.traced.as_mut() {
+                    let mut final_rev = built.revision;
+                    // If animation advanced while the fresh BVH topology was building, immediately
+                    // refit the newly built BVH onto the latest frame so playback never snaps back.
+                    if built.revision != self.revision
+                        && built.env == s.env
+                        && let Some(sc) = built.scene.as_mut()
+                    {
+                        let geom = PtGeometry::from_render_scene(scene, cam);
+                        if let Ok(lighting) = env::lighting(&s.env, scene.light, scene.base_dir.as_deref()) {
+                            let a = tr.tracer.try_refit(sc, &geom, &lighting);
+                            if matches!(a, RefitAttempt::Refit(_)) {
+                                sc.record_updates(&self.rd, enc);
+                                final_rev = self.revision;
+                            }
+                        }
+                    }
                     tr.scene = built.scene;
-                    tr.scene_rev = Some(built.revision);
+                    tr.scene_rev = Some(final_rev);
                     tr.empty = built.empty;
                     tr.tier = built.tier;
                     tr.force_t1 = built.force_t1;
@@ -1159,10 +1209,9 @@ impl LiveRenderer {
                     tr.env_note = built.env_note;
                     tr.need_reset = true;
                 }
-            } else if *job_rev == self.revision && *job_env == s.env {
-                return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
-            } else {
-                // Newer revision or environment arrived: cancel the superseded build and let traced_frame start a fresh one.
+            } else if *job_env != s.env {
+                // Only cancel when the environment itself changed; during animation let the in-flight
+                // BVH topology build finish so it can immediately be refitted onto the latest frame.
                 if let Some((_, _, old)) = self.scene_job.take() {
                     old.cancel();
                 }
@@ -1187,7 +1236,9 @@ impl LiveRenderer {
         cpu_ms: Option<f32>,
     ) -> Result<(), String> {
         let rd = self.rd.clone();
-        let pt = s.preset == LivePreset::Pt;
+        let pt = matches!(s.preset, LivePreset::Pt | LivePreset::Pbr);
+        let eff_mode = if s.preset == LivePreset::Pbr { ColorMode::PhysicalSensor } else { s.color_mode };
+        let eff_spectral = s.spectral || s.preset == LivePreset::Pbr;
 
         // the scene of this revision on the GPU: refitted when only the positions moved
         // a new environment replaces the lighting: the scene is updated (refit or rebuild) and the accumulation restarts
@@ -1252,11 +1303,21 @@ impl LiveRenderer {
                             SceneSync::Refit
                         }
                         RefitAttempt::Degraded => {
-                            self.start_scene_job(tr, scene, cam, &s.env, true)?;
-                            return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
+                            if self.scene_job.is_none() {
+                                self.start_scene_job(tr, scene, cam, &s.env, true)?;
+                            }
+                            // Once tr.scene is initialized, NEVER flash back to shadowless GpuRaster:
+                            // keep tracing against the existing valid BVH until the fresh rebuild finishes.
+                            tr.path = "BVH refit (rebuilding)".to_string();
+                            SceneSync::Refit
                         }
                         RefitAttempt::Incompatible => {
-                            self.start_scene_job(tr, scene, cam, &s.env, false)?;
+                            if self.scene_job.is_none() {
+                                self.start_scene_job(tr, scene, cam, &s.env, false)?;
+                            }
+                            if self.hold_traced_frame(enc, tr, "Updating GPU scene…")? {
+                                return Ok(());
+                            }
                             return self.render_preparing(enc, scene, cam, w, h, "Updating GPU scene…");
                         }
                     }
@@ -1300,7 +1361,12 @@ impl LiveRenderer {
         }
         let gpu_ms = self.ts.as_ref().and_then(|t| t.last_ms);
         let metric = gpu_ms.or(cpu_ms);
-        let plan = self.ctl.plan(s, pt, interacting, metric, gpu_ms.is_some());
+        let cam_moved = tr.prev_cam.as_ref().is_none_or(|prev| {
+            let p0 = PtCamera::from_cam(&pixel_cam(cam, prev.width, prev.height), &sc.space(), prev.width, prev.height);
+            p0.o != prev.o || p0.f != prev.f || p0.r != prev.r || p0.u != prev.u || p0.scale != prev.scale || p0.ortho != prev.ortho
+        });
+        let allow_scale_step = interacting && cam_moved;
+        let plan = self.ctl.plan(s, pt, interacting, allow_scale_step, metric, gpu_ms.is_some());
         let user_scale = s.resolution_scale.clamp(0.25, 1.0);
         let (ws, hs) = traced_size(w, h, user_scale * plan.scale);
         let (cap_w, cap_h) = traced_size(w, h, user_scale);
@@ -1321,14 +1387,23 @@ impl LiveRenderer {
         }
 
         // history: valid while the configuration, the render space and the surfaces stay; static: the same pixels
+        let phys_bits = [
+            s.phys_cam.aperture_f_stop.to_bits(),
+            s.phys_cam.shutter_s.to_bits(),
+            s.phys_cam.iso.to_bits(),
+            s.phys_cam.vignetting.to_bits(),
+            u32::from(s.phys_cam.sensor_noise),
+        ];
         let cfg = Cfg {
             w,
             h,
             ws,
             hs,
             preset: s.preset,
-            mode: s.color_mode,
+            mode: eff_mode,
             exposure_bits: s.exposure_ev.to_bits(),
+            spectral: eff_spectral,
+            phys_bits,
             shadows: s.shadows,
             ao: s.ao,
             reflections: s.reflections,
@@ -1352,8 +1427,15 @@ impl LiveRenderer {
         let converged = static_ && tr.acc_spp >= s.max_spp.max(1);
 
         let mut flags = denoise::FL_EDGE_BYPASS;
-        if s.color_mode == ColorMode::Cinematic {
-            flags |= denoise::FL_CINEMATIC;
+        match eff_mode {
+            ColorMode::Cinematic => flags |= denoise::FL_CINEMATIC,
+            ColorMode::PhysicalSensor => {
+                flags |= denoise::FL_PHYSICAL;
+                if s.phys_cam.sensor_noise {
+                    flags |= denoise::FL_SENSOR_NOISE;
+                }
+            }
+            _ => {}
         }
         if has_scattering_volume {
             // scattering media have no deterministic foreground separation: the frames are shown as they are and the running mean averages them
@@ -1379,8 +1461,10 @@ impl LiveRenderer {
                 (false, true) => 2,
             },
             seed: 1,
-            mode: s.color_mode,
+            mode: eff_mode,
             exposure_ev: s.exposure_ev,
+            spectral: eff_spectral,
+            phys_cam: s.phys_cam,
             tile: TILE,
             jitter: true,
             compensation: true,
@@ -1421,10 +1505,13 @@ impl LiveRenderer {
                 alpha_min,
                 history_cap,
                 exposure_ev: s.exposure_ev,
+                physical_gain: s.phys_cam.exposure_gain(),
+                vignetting: s.phys_cam.vignetting,
                 refine_count,
                 cur: &pcam,
                 prev: &prev,
                 parity,
+                interacting,
             },
             ts_end,
         )?;
@@ -1635,10 +1722,13 @@ fn self_test(
                 alpha_min: 1.0,
                 history_cap: 1.0,
                 exposure_ev: 0.0,
+                physical_gain: 1.0,
+                vignetting: 0.0,
                 refine_count: 0,
                 cur: &cam,
                 prev: &cam,
                 parity: 0,
+                interacting: false,
             },
             None,
         )?;
@@ -1678,6 +1768,12 @@ impl DenoisedFrame {
     }
 }
 
+/// Reusable path-tracer and denoiser buffers for headless sequences ([`render_denoised_cached`]).
+pub struct DenoisedTargets {
+    live: PtLiveTargets,
+    dn: DenoiseTargets,
+}
+
 /// One frame of `opts.spp` samples per pixel with the a-trous filter of the live renderer (no history: the spatial filter only),
 /// headless: submitted, read back and waited for. This is the `enhanced` still preset and the denoiser checks.
 /// With `denoise` off the frame is the plain mean of the samples (the unfiltered tracer output), so the two are comparable.
@@ -1689,16 +1785,47 @@ pub fn render_denoised(
     opts: &PtOptions,
     denoise: bool,
 ) -> Result<DenoisedFrame, String> {
+    let mut cache = None;
+    render_denoised_cached(tracer, denoiser, sc, cam, opts, denoise, &mut cache)
+}
+
+/// As [`render_denoised`], reusing `cache` across same-size frames (sequences).
+pub fn render_denoised_cached(
+    tracer: &PathTracer,
+    denoiser: &Denoiser,
+    sc: &PtScene,
+    cam: &PtCamera,
+    opts: &PtOptions,
+    denoise: bool,
+    cache: &mut Option<DenoisedTargets>,
+) -> Result<DenoisedFrame, String> {
     let t0 = Instant::now();
     let rd = &tracer.rd;
     let (w, h) = (cam.width, cam.height);
-    let mut t = PtLiveTargets::new(rd, w, h)?;
-    let dt = DenoiseTargets::new(rd, w, h)?;
+    let need_alloc = cache.as_ref().is_none_or(|c| c.live.w != w || c.live.h != h);
+    if need_alloc {
+        let mut live = PtLiveTargets::new(rd, w, h)?;
+        let mut dn = DenoiseTargets::new(rd, w, h)?;
+        if !live.set_size(w, h) || !dn.set_size(w, h) {
+            return Err(format!("denoised render: {w} x {h} pixels do not fit allocated buffers"));
+        }
+        *cache = Some(DenoisedTargets { live, dn });
+    }
+    let targets = cache.as_mut().ok_or("denoised render: no targets")?;
+    let t = &mut targets.live;
+    let dt = &targets.dn;
     let tier = tracer.tier_for(sc, opts.tier);
     let spp = opts.spp.max(1);
     let mut flags = denoise::FL_RESET | denoise::FL_EDGE_BYPASS;
-    if opts.mode == ColorMode::Cinematic {
-        flags |= denoise::FL_CINEMATIC;
+    match opts.mode {
+        ColorMode::Cinematic => flags |= denoise::FL_CINEMATIC,
+        ColorMode::PhysicalSensor => {
+            flags |= denoise::FL_PHYSICAL;
+            if opts.phys_cam.sensor_noise {
+                flags |= denoise::FL_SENSOR_NOISE;
+            }
+        }
+        _ => {}
     }
     if sc.has_scattering_volume() || !denoise {
         flags |= denoise::FL_RAW;
@@ -1708,14 +1835,14 @@ pub fn render_denoised(
     let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoised still") });
     tracer.encode_live(
         &mut enc,
-        &mut t,
+        t,
         &PtLiveFrame { scene: sc, camera: cam, opts, tier, sample0: 0, spp, gbuf_index: 0 },
         None,
     )?;
     denoiser.encode(
         rd,
         &mut enc,
-        &dt,
+        dt,
         &DenoiseInput { accum: &t.accum, gbuf: [&t.gbuf[0], &t.gbuf[1]] },
         &DenoiseFrame {
             w,
@@ -1725,10 +1852,13 @@ pub fn render_denoised(
             alpha_min: 1.0,
             history_cap: 1.0,
             exposure_ev: opts.exposure_ev,
+            physical_gain: opts.phys_cam.exposure_gain(),
+            vignetting: opts.phys_cam.vignetting,
             refine_count: 0,
             cur: cam,
             prev: cam,
             parity: 0,
+            interacting: false,
         },
         None,
     )?;

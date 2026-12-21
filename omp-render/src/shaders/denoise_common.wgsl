@@ -33,6 +33,8 @@ const FL_DENOISE: u32 = 8u;     // spatial filter (else the temporally accumulat
 const FL_REFINE: u32 = 16u;     // running mean of the displayed frames (jittered frames of a static view)
 const FL_EDGE_BYPASS: u32 = 32u; // with several samples per frame, edge pixels show the mean of the samples
 const FL_RAW: u32 = 64u;        // no demodulation (media): the radiance of the frame is shown
+const FL_PHYSICAL: u32 = 128u;  // ISO 12232:2019 physical camera exposure (bypasses AgX)
+const FL_SENSOR_NOISE: u32 = 256u; // optional shot + read noise in physical sensor mode
 
 @group(0) @binding(0) var<uniform> pa: Params;
 

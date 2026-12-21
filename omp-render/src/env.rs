@@ -23,6 +23,20 @@ pub enum EnvPreset {
     /// Image-based lighting: a bundled map id ([`bundled_hdris`]) or the path of a `.hdr` / `.exr` file (equirectangular,
     /// linear radiance). The map is seen in the background.
     Hdri(String),
+    /// Physically based airless solar vacuum (black `0 W/(m²·sr)` sky + physical sun disc, ASTM E490 AM0 `1361 W/m²`, `0.533°`).
+    SolarVacuum {
+        elevation_deg: f32,
+        azimuth_deg: f32,
+        irradiance_w_m2: f32,
+        angular_diam_deg: f32,
+    },
+    /// Physically based clear-sky atmosphere (Rayleigh + Mie spectral-derived sky dome + attenuated solar disc, Kasten–Young air mass).
+    PhysicalSky {
+        elevation_deg: f32,
+        azimuth_deg: f32,
+        turbidity: f32,
+        ground_albedo: f32,
+    },
 }
 
 /// What lies under the scene.
@@ -78,6 +92,14 @@ impl EnvSettings {
             EnvPreset::Default => "default".to_string(),
             EnvPreset::Studio => "studio".to_string(),
             EnvPreset::Hdri(s) => format!("hdri:{s}"),
+            EnvPreset::SolarVacuum { elevation_deg, azimuth_deg, irradiance_w_m2, angular_diam_deg } => {
+                format!(
+                    "vacuum,el={elevation_deg},az={azimuth_deg},irradiance={irradiance_w_m2},diam={angular_diam_deg}"
+                )
+            }
+            EnvPreset::PhysicalSky { elevation_deg, azimuth_deg, turbidity, ground_albedo } => {
+                format!("sky,el={elevation_deg},az={azimuth_deg},turbidity={turbidity},albedo={ground_albedo}")
+            }
         };
         let g = match self.ground {
             GroundMode::None => "none",
@@ -165,7 +187,27 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
             Some((k, v))
                 if matches!(
                     k.trim().to_ascii_lowercase().as_str(),
-                    "intensity" | "i" | "rot" | "rotation" | "rotation_deg" | "sun" | "ground"
+                    "intensity"
+                        | "i"
+                        | "rot"
+                        | "rotation"
+                        | "rotation_deg"
+                        | "sun"
+                        | "ground"
+                        | "el"
+                        | "elevation"
+                        | "elevation_deg"
+                        | "az"
+                        | "azimuth"
+                        | "azimuth_deg"
+                        | "irradiance"
+                        | "irradiance_w_m2"
+                        | "diam"
+                        | "angular_diam"
+                        | "angular_diam_deg"
+                        | "turbidity"
+                        | "albedo"
+                        | "ground_albedo"
                 ) =>
             {
                 opts.push((k.trim(), v.trim()))
@@ -174,7 +216,7 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
             _ if opts.is_empty() => path_extra.push(p),
             _ => {
                 return Err(format!(
-                    "environment option '{p}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)"
+                    "environment option '{p}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher, el=<deg>, az=<deg>, irradiance=<W/m2>, diam=<deg>, turbidity=<T>, albedo=<r>)"
                 ));
             }
         }
@@ -184,6 +226,20 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
         EnvPreset::Default
     } else if lower == "studio" {
         EnvPreset::Studio
+    } else if matches!(lower.as_str(), "vacuum" | "solar_vacuum" | "solar-vacuum") {
+        EnvPreset::SolarVacuum {
+            elevation_deg: 25.0,
+            azimuth_deg: 35.0,
+            irradiance_w_m2: 1361.0,
+            angular_diam_deg: 0.533,
+        }
+    } else if matches!(lower.as_str(), "sky" | "physical_sky" | "physical-sky") {
+        EnvPreset::PhysicalSky {
+            elevation_deg: 35.0,
+            azimuth_deg: 35.0,
+            turbidity: 2.5,
+            ground_albedo: 0.25,
+        }
     } else if let Some(rest) = head.strip_prefix("hdri:").or_else(|| head.strip_prefix("HDRI:")) {
         let mut src = rest.trim().to_string();
         for x in &path_extra {
@@ -198,27 +254,25 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
         EnvPreset::Hdri(head.to_string())
     } else {
         return Err(format!(
-            "unknown environment '{head}' (default, studio, hdri:<{}> or hdri:<file.hdr|.exr>)",
+            "unknown environment '{head}' (default, studio, vacuum, sky, hdri:<{}> or hdri:<file.hdr|.exr>)",
             ids()
         ));
     };
     if !path_extra.is_empty() && !matches!(e.preset, EnvPreset::Hdri(_)) {
         return Err(format!(
-            "environment option '{}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher)",
+            "environment option '{}' (one of intensity=<x>, rot=<deg>, sun=on|off, ground=none|plane|catcher, el=<deg>, az=<deg>, irradiance=<W/m2>, diam=<deg>, turbidity=<T>, albedo=<r>)",
             path_extra[0]
         ));
     }
+    let parse_f = |name: &str, v: &str| -> Result<f32, String> {
+        v.trim_end_matches("deg")
+            .parse::<f32>()
+            .map_err(|_| format!("environment {name} '{v}' is not a number"))
+    };
     for (k, v) in opts {
         match k.to_ascii_lowercase().as_str() {
-            "intensity" | "i" => {
-                e.intensity = v.parse::<f32>().map_err(|_| format!("environment intensity '{v}' is not a number"))?
-            }
-            "rot" | "rotation" | "rotation_deg" => {
-                e.rotation_deg = v
-                    .trim_end_matches("deg")
-                    .parse::<f32>()
-                    .map_err(|_| format!("environment rotation '{v}' is not a number [deg]"))?
-            }
+            "intensity" | "i" => e.intensity = parse_f("intensity", v)?,
+            "rot" | "rotation" | "rotation_deg" => e.rotation_deg = parse_f("rotation", v)?,
             "sun" => {
                 e.sun = match v.to_ascii_lowercase().as_str() {
                     "on" | "1" | "true" | "yes" => true,
@@ -226,7 +280,7 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
                     _ => return Err(format!("environment sun '{v}' (on or off)")),
                 }
             }
-            _ => {
+            "ground" => {
                 e.ground = match v.to_ascii_lowercase().as_str() {
                     "none" | "off" => GroundMode::None,
                     "plane" | "floor" => GroundMode::Plane,
@@ -234,6 +288,53 @@ pub fn parse_env(s: &str) -> Result<EnvSettings, String> {
                     _ => return Err(format!("environment ground '{v}' (none, plane or catcher)")),
                 }
             }
+            "el" | "elevation" | "elevation_deg" => {
+                let val = parse_f("elevation", v)?;
+                match &mut e.preset {
+                    EnvPreset::SolarVacuum { elevation_deg, .. } | EnvPreset::PhysicalSky { elevation_deg, .. } => {
+                        *elevation_deg = val;
+                    }
+                    _ => return Err("environment 'el' applies only to vacuum or sky presets".to_string()),
+                }
+            }
+            "az" | "azimuth" | "azimuth_deg" => {
+                let val = parse_f("azimuth", v)?;
+                match &mut e.preset {
+                    EnvPreset::SolarVacuum { azimuth_deg, .. } | EnvPreset::PhysicalSky { azimuth_deg, .. } => {
+                        *azimuth_deg = val;
+                    }
+                    _ => return Err("environment 'az' applies only to vacuum or sky presets".to_string()),
+                }
+            }
+            "irradiance" | "irradiance_w_m2" => {
+                let val = parse_f("irradiance", v)?;
+                match &mut e.preset {
+                    EnvPreset::SolarVacuum { irradiance_w_m2, .. } => *irradiance_w_m2 = val,
+                    _ => return Err("environment 'irradiance' applies only to vacuum preset".to_string()),
+                }
+            }
+            "diam" | "angular_diam" | "angular_diam_deg" => {
+                let val = parse_f("angular_diam", v)?;
+                match &mut e.preset {
+                    EnvPreset::SolarVacuum { angular_diam_deg, .. } => *angular_diam_deg = val,
+                    _ => return Err("environment 'diam' applies only to vacuum preset".to_string()),
+                }
+            }
+            "turbidity" => {
+                let val = parse_f("turbidity", v)?;
+                match &mut e.preset {
+                    EnvPreset::PhysicalSky { turbidity, .. } => *turbidity = val,
+                    _ => return Err("environment 'turbidity' applies only to sky preset".to_string()),
+                }
+            }
+            "albedo" | "ground_albedo" => {
+                let val = parse_f("albedo", v)?;
+                match &mut e.preset {
+                    EnvPreset::PhysicalSky { ground_albedo, .. } => *ground_albedo = val,
+                    _ => return Err("environment 'albedo' applies only to sky preset".to_string()),
+                }
+            }
+            _ => {}
         }
     }
     validate(e)
@@ -251,13 +352,43 @@ fn validate(mut e: EnvSettings) -> Result<EnvSettings, String> {
         return Err("environment rotation must be finite".to_string());
     }
     e.rotation_deg = e.rotation_deg.rem_euclid(360.0);
-    if let EnvPreset::Hdri(src) = &e.preset
-        && bundled(src).is_none()
-    {
-        let lower = src.to_ascii_lowercase();
-        if !(lower.ends_with(".hdr") || lower.ends_with(".exr")) {
-            return Err(format!("environment map '{src}': not a bundled map ({}) and not a .hdr / .exr file", ids()));
+    match &mut e.preset {
+        EnvPreset::Hdri(src) if bundled(src).is_none() => {
+            let lower = src.to_ascii_lowercase();
+            if !(lower.ends_with(".hdr") || lower.ends_with(".exr")) {
+                return Err(format!(
+                    "environment map '{src}': not a bundled map ({}) and not a .hdr / .exr file",
+                    ids()
+                ));
+            }
         }
+        EnvPreset::SolarVacuum { elevation_deg, azimuth_deg, irradiance_w_m2, angular_diam_deg } => {
+            if !elevation_deg.is_finite() || !azimuth_deg.is_finite() {
+                return Err("vacuum sun elevation and azimuth must be finite".to_string());
+            }
+            *elevation_deg = elevation_deg.clamp(-89.9, 89.9);
+            *azimuth_deg = azimuth_deg.rem_euclid(360.0);
+            if !irradiance_w_m2.is_finite() || *irradiance_w_m2 < 0.0 {
+                return Err("vacuum sun irradiance must be finite and >= 0 W/m^2".to_string());
+            }
+            if !angular_diam_deg.is_finite() || *angular_diam_deg <= 0.0 || *angular_diam_deg > 30.0 {
+                return Err("vacuum sun angular diameter must be in (0, 30] deg".to_string());
+            }
+        }
+        EnvPreset::PhysicalSky { elevation_deg, azimuth_deg, turbidity, ground_albedo } => {
+            if !elevation_deg.is_finite() || !azimuth_deg.is_finite() {
+                return Err("physical sky elevation and azimuth must be finite".to_string());
+            }
+            *elevation_deg = elevation_deg.clamp(-5.0, 89.9);
+            *azimuth_deg = azimuth_deg.rem_euclid(360.0);
+            if !turbidity.is_finite() || *turbidity < 1.0 {
+                return Err("physical sky turbidity must be finite and >= 1.0".to_string());
+            }
+            if !ground_albedo.is_finite() || !(0.0..=1.0).contains(ground_albedo) {
+                return Err("physical sky ground albedo must be in [0, 1]".to_string());
+            }
+        }
+        _ => {}
     }
     Ok(e)
 }
@@ -477,5 +608,176 @@ pub fn lighting(env: &EnvSettings, light_dir: [f64; 3], base_dir: Option<&Path>)
             stage.env_visible = true;
             Ok(PtLighting { sun: None, env: Environment::Hdri(map), stage })
         }
+        EnvPreset::SolarVacuum { elevation_deg, azimuth_deg, irradiance_w_m2, angular_diam_deg } => {
+            let dir = sun_dir_from_el_az(*elevation_deg, *azimuth_deg + env.rotation_deg);
+            let rad = (*angular_diam_deg as f64 * 0.5).to_radians();
+            let irr = (*irradiance_w_m2 as f64) * (k as f64);
+            let sun = env.sun.then(|| SunLight {
+                dir,
+                irradiance: irr,
+                radius: rad,
+                color: [1.0; 3],
+            });
+            stage.env_visible = true;
+            stage.e_ref = Some(irr.max(1e-6));
+            stage.e_ground = Some(irr * dir[2].max(0.0));
+            Ok(PtLighting { sun, env: Environment::Uniform([0.0; 3]), stage })
+        }
+        EnvPreset::PhysicalSky { elevation_deg, azimuth_deg, turbidity, ground_albedo } => {
+            let (map, sun_rgb, sun_irr, e_max_unit, e_ground_unit) =
+                prepared_physical_sky(*elevation_deg, *azimuth_deg, *turbidity, *ground_albedo);
+            let dir = sun_dir_from_el_az(*elevation_deg, *azimuth_deg + env.rotation_deg);
+            stage.env_scale = k;
+            stage.env_rot = env.rotation_deg.to_radians();
+            stage.env_visible = true;
+            let sun = (env.sun && sun_irr > 0.0).then(|| SunLight {
+                dir,
+                irradiance: sun_irr * (k as f64),
+                radius: 0.533_f64.to_radians() * 0.5,
+                color: sun_rgb,
+            });
+            let e_sun_ground = sun.as_ref().map_or(0.0, |s| s.irradiance * s.dir[2].max(0.0));
+            stage.e_ref = Some((e_max_unit + sun_irr).max(1e-6));
+            stage.e_ground = Some(e_ground_unit * k as f64 + e_sun_ground);
+            Ok(PtLighting { sun, env: Environment::Hdri(map), stage })
+        }
     }
+}
+
+/// Unit direction pointing toward the sun in Z-up world coordinates.
+pub fn sun_dir_from_el_az(elevation_deg: f32, azimuth_deg: f32) -> [f64; 3] {
+    let el = (elevation_deg as f64).to_radians();
+    let az = (azimuth_deg as f64).to_radians();
+    [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()]
+}
+
+/// Generates and caches a physical clear-sky Rayleigh + Mie equirectangular radiance map (`[W/(m²·sr)]`
+/// linear Rec.709 RGB) and matching atmospheric-transmitted solar irradiance using Kasten–Young (1989)
+/// optical air mass and ASTM E490 AM0 solar constant (`1361 W/m²`).
+fn prepared_physical_sky(
+    elevation_deg: f32,
+    azimuth_deg: f32,
+    turbidity: f32,
+    ground_albedo: f32,
+) -> (Arc<HdriMap>, [f32; 3], f64, f64, f64) {
+    struct SkyCache {
+        key: (u32, u32, u32, u32),
+        map: Arc<HdriMap>,
+        sun_rgb: [f32; 3],
+        sun_irr: f64,
+        e_max_unit: f64,
+        e_ground_unit: f64,
+    }
+    static CACHE: Mutex<Vec<SkyCache>> = Mutex::new(Vec::new());
+    let key = (
+        elevation_deg.to_bits(),
+        azimuth_deg.to_bits(),
+        turbidity.to_bits(),
+        ground_albedo.to_bits(),
+    );
+    if let Ok(c) = CACHE.lock()
+        && let Some(hit) = c.iter().find(|x| x.key == key)
+    {
+        return (hit.map.clone(), hit.sun_rgb, hit.sun_irr, hit.e_max_unit, hit.e_ground_unit);
+    }
+
+    let sun_dir = sun_dir_from_el_az(elevation_deg, azimuth_deg);
+    let mu_s = sun_dir[2].max(0.0);
+    // Kasten & Young (1989) relative optical air mass
+    let am = if elevation_deg > -2.0 {
+        let el_c = (elevation_deg as f64).max(0.2);
+        1.0 / (el_c.to_radians().sin() + 0.50572 * (el_c + 6.07995).powf(-1.6364))
+    } else {
+        40.0
+    };
+    // Representative Rayleigh (R/G/B ≈ 610/540/460 nm) and Mie aerosol optical depths (Gueymard / Kasten)
+    let tau_r = [0.068_f64, 0.112_f64, 0.208_f64];
+    let beta_a = (0.04608 * turbidity as f64 - 0.04586).max(0.0);
+    let tau_m = [
+        beta_a * (0.610_f64).powf(-1.3),
+        beta_a * (0.540_f64).powf(-1.3),
+        beta_a * (0.460_f64).powf(-1.3),
+    ];
+    let t_sun = [
+        (-(tau_r[0] + tau_m[0]) * am).exp(),
+        (-(tau_r[1] + tau_m[1]) * am).exp(),
+        (-(tau_r[2] + tau_m[2]) * am).exp(),
+    ];
+    // ASTM E490 AM0 solar constant integrated over broadband
+    const AM0_W_M2: f64 = 1361.0;
+    let sun_irr_rgb = [AM0_W_M2 * t_sun[0], AM0_W_M2 * t_sun[1], AM0_W_M2 * t_sun[2]];
+    let sun_irr = (0.2126 * sun_irr_rgb[0] + 0.7152 * sun_irr_rgb[1] + 0.0722 * sun_irr_rgb[2]).max(0.0);
+    let sun_rgb = if sun_irr > 1e-6 && elevation_deg > -0.5 {
+        [
+            (sun_irr_rgb[0] / sun_irr) as f32,
+            (sun_irr_rgb[1] / sun_irr) as f32,
+            (sun_irr_rgb[2] / sun_irr) as f32,
+        ]
+    } else {
+        [1.0; 3]
+    };
+    let sun_irr_final = if elevation_deg > -0.5 { sun_irr } else { 0.0 };
+
+    // Build 128 x 64 equirectangular sky radiance map [W/(m^2 * sr)]
+    let (w, h) = (128usize, 64usize);
+    let mut rgb = vec![0.0_f32; 3 * w * h];
+    let g_mie = 0.76_f64;
+    let g2 = g_mie * g_mie;
+    let inv_4pi = 1.0 / (4.0 * std::f64::consts::PI);
+    // Diffuse ground bounce radiance from sun + approximate sky dome
+    let sky_est = AM0_W_M2 * 0.14 * mu_s.powf(0.6);
+    let ground_rad = [
+        ((sun_irr_rgb[0] * mu_s + sky_est * 0.85) * ground_albedo as f64 / std::f64::consts::PI) as f32,
+        ((sun_irr_rgb[1] * mu_s + sky_est * 0.98) * ground_albedo as f64 / std::f64::consts::PI) as f32,
+        ((sun_irr_rgb[2] * mu_s + sky_est * 1.25) * ground_albedo as f64 / std::f64::consts::PI) as f32,
+    ];
+    for i in 0..h {
+        let v = (i as f64 + 0.5) / h as f64;
+        let theta = v * std::f64::consts::PI;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        for j in 0..w {
+            let u = (j as f64 + 0.5) / w as f64;
+            let phi = u * 2.0 * std::f64::consts::PI;
+            let dir = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
+            let k = 3 * (i * w + j);
+            if cos_t <= 0.0 {
+                rgb[k] = ground_rad[0].max(0.0);
+                rgb[k + 1] = ground_rad[1].max(0.0);
+                rgb[k + 2] = ground_rad[2].max(0.0);
+                continue;
+            }
+            let cos_g = (dir[0] * sun_dir[0] + dir[1] * sun_dir[1] + dir[2] * sun_dir[2]).clamp(-1.0, 1.0);
+            let p_rayleigh = 0.75 * (1.0 + cos_g * cos_g) * inv_4pi;
+            let p_mie = (1.0 - g2) / (4.0 * std::f64::consts::PI * (1.0 + g2 - 2.0 * g_mie * cos_g).powf(1.5));
+            let m_view = 1.0 / (cos_t.max(0.04) + 0.50572 * (cos_t.asin().to_degrees() + 6.07995).powf(-1.6364));
+            let horizon_lift = (1.0 - cos_t).powi(3);
+            let twilight = ((elevation_deg as f64 + 5.0) / 10.0).clamp(0.0, 1.0);
+            for ch in 0..3 {
+                let ssa_m = 0.90;
+                let tau_tot = tau_r[ch] + tau_m[ch];
+                let atten_v = (-tau_tot * m_view).exp();
+                let scatter = (tau_r[ch] * p_rayleigh + ssa_m * tau_m[ch] * p_mie)
+                    * (t_sun[ch] - atten_v).abs().max(1e-4)
+                    / (tau_tot * (am - m_view).abs().max(0.25));
+                // Include modest multiple-scattering floor so zenith never turns black
+                let ms_floor = (tau_r[ch] * 0.55 + tau_m[ch] * 0.45) * (0.35 + 0.65 * horizon_lift) * mu_s * inv_4pi;
+                let l_val = AM0_W_M2 * (scatter * (0.85 + 0.4 * mu_s) + ms_floor) * twilight;
+                rgb[k + ch] = (l_val.max(0.0)) as f32;
+            }
+        }
+    }
+    let map = HdriMap { w, h, rgb };
+    let e_max_unit =
+        PtLighting { sun: None, env: Environment::Hdri(Arc::new(map.clone())), stage: Stage::default() }.derived().e_ref;
+    let e = map.irradiance_z();
+    let e_ground_unit = lum([e[0] as f32, e[1] as f32, e[2] as f32]) as f64;
+    let map = Arc::new(map);
+    if let Ok(mut c) = CACHE.lock() {
+        if c.len() >= 8 {
+            c.remove(0);
+        }
+        c.push(SkyCache { key, map: map.clone(), sun_rgb, sun_irr: sun_irr_final, e_max_unit, e_ground_unit });
+    }
+    (map, sun_rgb, sun_irr_final, e_max_unit, e_ground_unit)
 }

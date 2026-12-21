@@ -16,6 +16,10 @@
 const FIREFLY_K: f32 = 4.0;
 const FIREFLY_BIAS: f32 = 0.1;
 
+// 12 x 12 shared tile covering the 8 x 8 workgroup plus a 2-pixel halo for the 5 x 5 firefly window.
+var<workgroup> tile_nrm_id: array<vec4<f32>, 144>;
+var<workgroup> tile_zl: array<vec2<f32>, 144>; // x: view depth, y: demodulated luminance
+
 fn sample_s(j: u32) -> vec3<f32> {
     let a = accum[j];
     let g2 = gcur[4u * j + 2u];
@@ -25,14 +29,45 @@ fn sample_s(j: u32) -> vec3<f32> {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn dn_temporal(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wgid: vec3<u32>,
+) {
     let w = pa.dims.x;
     let h = pa.dims.y;
+    let ox = i32(wgid.x * 8u) - 2;
+    let oy = i32(wgid.y * 8u) - 2;
+    // Cooperatively preload the 12 x 12 neighborhood before any non-uniform early return.
+    for (var k = li; k < 144u; k += 64u) {
+        let tx = i32(k % 12u);
+        let ty = i32(k / 12u);
+        let xi = ox + tx;
+        let yi = oy + ty;
+        if (xi >= 0 && yi >= 0 && xi < i32(w) && yi < i32(h)) {
+            let j = u32(yi) * w + u32(xi);
+            let q1 = gcur[4u * j + 1u];
+            tile_nrm_id[k] = q1;
+            if (q1.w >= 0.0) {
+                let q0 = gcur[4u * j];
+                tile_zl[k] = vec2<f32>(depth_of(pa.cur, q0.xyz), lum(sample_s(j)));
+            } else {
+                tile_zl[k] = vec2<f32>(0.0);
+            }
+        } else {
+            tile_nrm_id[k] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+            tile_zl[k] = vec2<f32>(0.0);
+        }
+    }
+    workgroupBarrier();
+
     if (gid.x >= w || gid.y >= h) {
         return;
     }
     let i = gid.y * w + gid.x;
-    let g1 = gcur[4u * i + 1u];
+    let ci = (lid.y + 2u) * 12u + (lid.x + 2u);
+    let g1 = tile_nrm_id[ci];
     if (g1.w < 0.0) {
         hs_out[i] = vec4<f32>(0.0);
         atr_out[i] = vec4<f32>(0.0);
@@ -45,24 +80,24 @@ fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // mean luminance of the 5 x 5 neighborhood on the same surface (firefly bound)
     var nb1 = 0.0;
     var nbn = 0.0;
-    let z0 = depth_of(pa.cur, pos);
+    let z0 = tile_zl[ci].x;
+    let tol = 0.02 * z0 + footprint(pa.cur, z0) * 4.0;
     for (var dy = -2; dy <= 2; dy++) {
+        let row = u32(i32(lid.y) + 2 + dy) * 12u;
         for (var dx = -2; dx <= 2; dx++) {
-            let xi = i32(gid.x) + dx;
-            let yi = i32(gid.y) + dy;
-            if ((dx == 0 && dy == 0) || xi < 0 || yi < 0 || xi >= i32(w) || yi >= i32(h)) {
+            if (dx == 0 && dy == 0) {
                 continue;
             }
-            let j = u32(yi) * w + u32(xi);
-            let q1 = gcur[4u * j + 1u];
+            let tk = row + u32(i32(lid.x) + 2 + dx);
+            let q1 = tile_nrm_id[tk];
             if (q1.w != id || dot(q1.xyz, nrm) < 0.8) {
                 continue;
             }
-            let q0 = gcur[4u * j];
-            if (abs(depth_of(pa.cur, q0.xyz) - z0) > 0.02 * z0 + footprint(pa.cur, z0) * 4.0) {
+            let q_zl = tile_zl[tk];
+            if (abs(q_zl.x - z0) > tol) {
                 continue;
             }
-            nb1 += lum(sample_s(j));
+            nb1 += q_zl.y;
             nbn += 1.0;
         }
     }

@@ -43,6 +43,8 @@ struct Uniforms {
     size: [f32; 2],
     center: [f32; 2],
     light: [f32; 4],
+    l_fill: [f32; 4],
+    l_rim: [f32; 4],
     axr: [f32; 4],
     axu: [f32; 4],
     axf: [f32; 4],
@@ -53,6 +55,8 @@ struct Uniforms {
     ortho_inv_far: f32,
     pad: [f32; 3],
 }
+
+const _: () = assert!(std::mem::size_of::<Uniforms>() == 144);
 
 /// Triangle vertex: world position relative to the eye, normal, color, field value (NaN: none), component, metallic and
 /// roughness (metallic < 0: plain diffuse), flags (1: shaded).
@@ -195,6 +199,7 @@ pub struct GpuRaster {
     bind: wgpu::BindGroup,
     ubuf: wgpu::Buffer,
     lut: wgpu::Buffer,
+    last_cmap: Option<Option<wbm::render::Colormap>>,
     pipes: Pipes,
     tri: Buf,
     sph: Buf,
@@ -289,6 +294,7 @@ impl GpuRaster {
             bind,
             ubuf,
             lut,
+            last_cmap: None,
             pipes,
             tri: Buf::default(),
             sph: Buf::default(),
@@ -371,13 +377,19 @@ impl GpuRaster {
         self.tri.upload(rd, bytemuck::cast_slice(&tris));
         self.sph.upload(rd, bytemuck::cast_slice(&sph));
         self.seg.upload(rd, bytemuck::cast_slice(&seg));
+        let norm3 = |v: [f32; 3]| -> [f32; 4] {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l, 0.0] } else { [0.0, 0.0, 1.0, 0.0] }
+        };
         let light = [cam.r, cam.u, cam.f]
             .map(|a| (a[0] * scene.light[0] + a[1] * scene.light[1] + a[2] * scene.light[2]) as f32);
         let axis = |a: [f64; 3]| [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
         let un = Uniforms {
             size: [w as f32, h as f32],
             center: [cam.c.x, cam.c.y],
-            light: [light[0], light[1], light[2], 0.0],
+            light: norm3(light),
+            l_fill: norm3([0.72, -0.12, -0.68]),
+            l_rim: norm3([0.42, 0.68, 0.60]),
             axr: axis(cam.r),
             axu: axis(cam.u),
             axf: axis(cam.f),
@@ -389,7 +401,10 @@ impl GpuRaster {
             pad: [0.0; 3],
         };
         rd.queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&un));
-        rd.queue.write_buffer(&self.lut, 0, bytemuck::cast_slice(&lut_of(scene.cmap)));
+        if self.last_cmap != Some(scene.cmap) {
+            rd.queue.write_buffer(&self.lut, 0, bytemuck::cast_slice(&lut_of(scene.cmap)));
+            self.last_cmap = Some(scene.cmap);
+        }
         if self.targets.as_ref().is_none_or(|t| t.w != w as u32 || t.h != h as u32) {
             self.targets = Some(Targets::new(rd, w as u32, h as u32, self.samples));
         }

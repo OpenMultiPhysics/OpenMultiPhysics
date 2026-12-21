@@ -316,14 +316,14 @@ fn sphere_grid(solid_block: bool) -> VolumeGrid {
 }
 
 fn iso_params(cam: &Camera, level: f32) -> GeoParams {
-    GeoParams {
-        mvp: cam.view_proj,
-        cam: [cam.eye[0], cam.eye[1], cam.eye[2], 0.0],
-        range: [level - 0.5, 1.0, 0.0, 0.0],
-        counts: [0; 4],
-        planes: cam.planes,
-        light: [SPIKE_LIGHT[0], SPIKE_LIGHT[1], SPIKE_LIGHT[2], 0.0],
-    }
+    GeoParams::new(
+        cam.view_proj,
+        [cam.eye[0], cam.eye[1], cam.eye[2], 0.0],
+        [level - 0.5, 1.0, 0.0, 0.0],
+        [0; 4],
+        cam.planes,
+        SPIKE_LIGHT,
+    )
 }
 
 /// GPU marching tetrahedra against the CPU `isosurface` on a synthetic sphere grid (also with a solid block), and the MS

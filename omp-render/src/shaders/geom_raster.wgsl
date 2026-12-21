@@ -11,7 +11,9 @@
 struct U {
     size: vec2<f32>,       // view size (pixels)
     center: vec2<f32>,     // screen position of the view axis (pixels)
-    light: vec4<f32>,      // light direction in camera coordinates
+    light: vec4<f32>,      // unit key light direction in camera coordinates
+    l_fill: vec4<f32>,     // unit fill light direction in camera coordinates
+    l_rim: vec4<f32>,      // unit rim light direction in camera coordinates
     axr: vec4<f32>,        // camera right, up and forward in world coordinates
     axu: vec4<f32>,
     axf: vec4<f32>,
@@ -28,6 +30,8 @@ struct U {
 @group(0) @binding(1) var<uniform> lut: array<vec4<f32>, 256>;
 
 const INV_PI: f32 = 0.318309886;
+const STUDIO_BOX1: vec3<f32> = vec3<f32>(-0.28061804, 0.84185412, -0.46101535);
+const STUDIO_BOX2: vec3<f32> = vec3<f32>(0.86803708, 0.43401854, -0.24112141);
 
 // AgX view transform (Sobotka's AgX, minimal polynomial fit of "Minimal AgX" by Benjamin Wrensch,
 // MIT License, Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch), see THIRD_PARTY_NOTICES.md; Rec. 2020 variant).
@@ -132,9 +136,9 @@ fn shade_studio_pbr(base_srgb: vec3<f32>, n_in: vec3<f32>, v: vec3<f32>, metalli
     let diff_albedo = albedo * (1.0 - m);
     let f0 = mix(vec3<f32>(0.04), albedo, m);
 
-    let l_key = u.light.xyz * inverseSqrt(max(dot(u.light.xyz, u.light.xyz), 1.0e-12));
-    let l_fill = normalize(vec3<f32>(0.72, -0.12, -0.68));
-    let l_rim = normalize(vec3<f32>(0.42, 0.68, 0.60));
+    let l_key = u.light.xyz;
+    let l_fill = u.l_fill.xyz;
+    let l_rim = u.l_rim.xyz;
 
     var lin = eval_ggx_light(n, v, l_key, ndotv, diff_albedo, f0, a2, vec3<f32>(2.15, 2.06, 1.94));
     lin += eval_ggx_light(n, v, l_fill, ndotv, diff_albedo, f0, a2, vec3<f32>(0.58, 0.65, 0.78));
@@ -151,10 +155,8 @@ fn shade_studio_pbr(base_srgb: vec3<f32>, n_in: vec3<f32>, v: vec3<f32>, metalli
     let refl = reflect(-v, n);
     let env_t = smoothstep(-0.35 - 0.55 * r, 0.45 + 0.45 * r, refl.y);
     var env_col = mix(vec3<f32>(0.14, 0.14, 0.15), vec3<f32>(0.62, 0.68, 0.78), env_t);
-    let box1 = normalize(vec3<f32>(-0.28, 0.84, -0.46));
-    let box2 = normalize(vec3<f32>(0.72, 0.36, -0.20));
-    let lobe1 = pow(max(dot(refl, box1), 0.0), mix(22.0, 2.2, r));
-    let lobe2 = pow(max(dot(refl, box2), 0.0), mix(14.0, 2.0, r));
+    let lobe1 = pow(max(dot(refl, STUDIO_BOX1), 0.0), mix(22.0, 2.2, r));
+    let lobe2 = pow(max(dot(refl, STUDIO_BOX2), 0.0), mix(14.0, 2.0, r));
     env_col += vec3<f32>(0.90, 0.89, 0.86) * lobe1 * mix(1.0, 0.30, r);
     env_col += vec3<f32>(0.42, 0.48, 0.58) * lobe2 * mix(1.0, 0.32, r);
     lin += env_col * f_env * mix(1.0, 0.45, r * r);
@@ -169,8 +171,8 @@ fn shade_colormap_linear(base_srgb: vec3<f32>, n_in: vec3<f32>, v: vec3<f32>) ->
     if (dot(n, v) < 0.0) {
         n = -n;
     }
-    let l_key = u.light.xyz * inverseSqrt(max(dot(u.light.xyz, u.light.xyz), 1.0e-12));
-    let l_fill = normalize(vec3<f32>(0.72, -0.12, -0.68));
+    let l_key = u.light.xyz;
+    let l_fill = u.l_fill.xyz;
     let ndotl_k = max(dot(n, l_key), 0.0);
     let ndotl_f = max(dot(n, l_fill), 0.0);
     let hemi = 0.34 + 0.14 * (0.5 * n.y + 0.5);

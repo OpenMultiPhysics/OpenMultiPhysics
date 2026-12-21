@@ -140,6 +140,7 @@ fn nee_direct(
     bs: Basis,
     wo_l: vec3<f32>,
     alb: vec3<f32>,
+    beta4: vec4<f32>,
     mat: Mat,
     diffuse_depth: u32,
     max_depth: u32,
@@ -207,19 +208,44 @@ fn nee_direct(
         if (!flag(FLAG_FLAT) && dot(s.ns, s.ng) < 0.9999) {
             cos_eff *= shadow_terminator(s.ng, s.ns, ls.wi);
         }
-        var contrib = vec3<f32>(0.0);
-        if (w_std > 0.0) {
-            let f_s = bsdf_eval(mat_std, alb, wo_l, wi_l);
-            let pb_s = bsdf_pdf(mat_std, alb, wo_l, wi_l);
-            let w_s = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + pb_s * pb_s, 1.0e-30), 1.0, ls.delta);
-            contrib += w_std * f_s * (w_s / ls.pdf);
+        if (SPEC_ON) {
+            var ls_4: vec4<f32>;
+            if (which == 0u) {
+                ls_4 = spec_sun_fast(ls.le);
+            } else {
+                ls_4 = spec_rgb_fast(ls.le);
+            }
+            let tr_4 = spec_rgb_fast(tr_sh);
+            let alb_4 = spec_rgb_fast(alb);
+            var contrib4 = vec4<f32>(0.0);
+            if (w_std > 0.0) {
+                let f_4 = bsdf_eval_spec4(mat_std, alb_4, wo_l, wi_l);
+                // MIS pdf uses un-spectralized alb so it matches bsdf_sample identically.
+                let pb_s = bsdf_pdf(mat_std, alb, wo_l, wi_l);
+                let w_s = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + pb_s * pb_s, 1.0e-30), 1.0, ls.delta);
+                contrib4 += w_std * f_4 * (w_s / ls.pdf);
+            }
+            if (p_tr > 0.0 && !smooth_diel) {
+                let fp = diel_refl(mat, wo_l, wi_l, eta, ecomp);
+                let w_d = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + fp.y * fp.y, 1.0e-30), 1.0, ls.delta);
+                contrib4 += p_tr * vec4<f32>(fp.x) * (w_d / ls.pdf);
+            }
+            total += spec_to_rec709_fast(beta4 * contrib4 * tr_4 * ls_4) * cos_eff;
+        } else {
+            var contrib = vec3<f32>(0.0);
+            if (w_std > 0.0) {
+                let f_s = bsdf_eval(mat_std, alb, wo_l, wi_l);
+                let pb_s = bsdf_pdf(mat_std, alb, wo_l, wi_l);
+                let w_s = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + pb_s * pb_s, 1.0e-30), 1.0, ls.delta);
+                contrib += w_std * f_s * (w_s / ls.pdf);
+            }
+            if (p_tr > 0.0 && !smooth_diel) {
+                let fp = diel_refl(mat, wo_l, wi_l, eta, ecomp);
+                let w_d = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + fp.y * fp.y, 1.0e-30), 1.0, ls.delta);
+                contrib += p_tr * vec3<f32>(fp.x) * (w_d / ls.pdf);
+            }
+            total += contrib * tr_sh * ls.le * cos_eff;
         }
-        if (p_tr > 0.0 && !smooth_diel) {
-            let fp = diel_refl(mat, wo_l, wi_l, eta, ecomp);
-            let w_d = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + fp.y * fp.y, 1.0e-30), 1.0, ls.delta);
-            contrib += p_tr * vec3<f32>(fp.x) * (w_d / ls.pdf);
-        }
-        total += contrib * tr_sh * ls.le * cos_eff;
     }
     return total;
 }
@@ -277,6 +303,10 @@ fn trace_bounce(
     var o = o_in;
     var d = d_in;
     var beta = beta_in;
+    var beta4 = vec4<f32>(1.0);
+    if (SPEC_ON) {
+        beta4 = spec_rgb_fast(beta_in);
+    }
     var eta_scale = eta_scale_in;
     var medium = medium_in;
     var prev_delta = prev_delta_in;
@@ -297,8 +327,13 @@ fn trace_bounce(
         if (any(medium > vec3<f32>(0.0))) {
             if (h.kind == NONE) {
                 beta = vec3<f32>(0.0);
+                beta4 = vec4<f32>(0.0);
             } else {
-                beta = beta * exp(-medium * h.t);
+                let att = exp(-medium * h.t);
+                beta = beta * att;
+                if (SPEC_ON) {
+                    beta4 = beta4 * spec_rgb_fast(att);
+                }
             }
             if (max3(beta) <= 0.0) {
                 break;
@@ -320,7 +355,13 @@ fn trace_bounce(
                     let pl = F.light.y * env_pdf(prev_ns, d);
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += clamp_indirect(beta * env_lookup(d) * w, bounce, data_faithful);
+                var env_c: vec3<f32>;
+                if (SPEC_ON) {
+                    env_c = spec_to_rec709_fast(beta4 * spec_rgb_fast(env_lookup(d))) * w;
+                } else {
+                    env_c = beta * env_lookup(d) * w;
+                }
+                l_sum += clamp_indirect(env_c, bounce, data_faithful);
             }
             if (has_sun() && F.sun_dir.w > 0.0 && in_sun_disc(d) && !passed_trans) {
                 var w = 1.0;
@@ -328,7 +369,13 @@ fn trace_bounce(
                     let pl = sun_pdf();
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += clamp_indirect(beta * F.sun_rad.rgb * w, bounce, data_faithful);
+                var sun_c: vec3<f32>;
+                if (SPEC_ON) {
+                    sun_c = spec_to_rec709_fast(beta4 * spec_sun_fast(F.sun_rad.rgb)) * w;
+                } else {
+                    sun_c = beta * F.sun_rad.rgb * w;
+                }
+                l_sum += clamp_indirect(sun_c, bounce, data_faithful);
             }
             break;
         }
@@ -344,9 +391,18 @@ fn trace_bounce(
         if (s.opacity < 1.0 && passes < 64u) {
             if (s.unlit || (s.cmap && data_faithful && flat_mode) || s.mat.kind == 2u) {
                 if (s.mat.kind == 2u) {
-                    l_sum += clamp_indirect(beta * s.opacity * s.mat.emit, bounce, data_faithful);
+                    var ec: vec3<f32>;
+                    if (SPEC_ON) {
+                        ec = spec_to_rec709_fast(beta4 * spec_rgb_fast(s.mat.emit)) * s.opacity;
+                    } else {
+                        ec = beta * s.opacity * s.mat.emit;
+                    }
+                    l_sum += clamp_indirect(ec, bounce, data_faithful);
                 }
                 beta = beta * (1.0 - s.opacity);
+                if (SPEC_ON) {
+                    beta4 = beta4 * (1.0 - s.opacity);
+                }
                 if (max3(beta) <= 1.0e-5) {
                     break;
                 }
@@ -356,7 +412,13 @@ fn trace_bounce(
             }
         }
         if (s.mat.kind == 2u) {
-            l_sum += clamp_indirect(beta * s.mat.emit, bounce, data_faithful);
+            var ec: vec3<f32>;
+            if (SPEC_ON) {
+                ec = spec_to_rec709_fast(beta4 * spec_rgb_fast(s.mat.emit));
+            } else {
+                ec = beta * s.mat.emit;
+            }
+            l_sum += clamp_indirect(ec, bounce, data_faithful);
             break;
         }
         var alb = s.albedo;
@@ -369,6 +431,7 @@ fn trace_bounce(
             mat.emit = vec3<f32>(0.0);
             mat.diffuse_rough = 0.0;
             mat.edge_tint = vec3<f32>(1.0);
+            mat.bsdf_kind = 0u;
             if (data_faithful) {
                 alb = vec3<f32>(lum(s.albedo));
             }
@@ -377,13 +440,23 @@ fn trace_bounce(
         var did_dir = false;
         if (s.opacity < 1.0 && passes < 64u) {
             if (mat.kind == 0u && max3(mat.emit) > 0.0) {
-                l_sum += clamp_indirect(beta * s.opacity * mat.emit, bounce, data_faithful);
+                var ec: vec3<f32>;
+                if (SPEC_ON) {
+                    ec = spec_to_rec709_fast(beta4 * spec_rgb_fast(mat.emit)) * s.opacity;
+                } else {
+                    ec = beta * s.opacity * mat.emit;
+                }
+                l_sum += clamp_indirect(ec, bounce, data_faithful);
             }
             if (can_bounce && mat.kind == 0u) {
                 let bs_tr = make_basis(s.ns);
                 let wo_tr = to_local(bs_tr, -d);
-                let nee_tr = nee_direct(px, s, bs_tr, wo_tr, alb, mat, diffuse_depth, max_depth, bounce, sidx, rays);
-                l_sum += clamp_indirect(beta * s.opacity * nee_tr, bounce, data_faithful);
+                let nee_tr = nee_direct(px, s, bs_tr, wo_tr, alb, beta4, mat, diffuse_depth, max_depth, bounce, sidx, rays);
+                if (SPEC_ON) {
+                    l_sum += clamp_indirect(s.opacity * nee_tr, bounce, data_faithful);
+                } else {
+                    l_sum += clamp_indirect(beta * s.opacity * nee_tr, bounce, data_faithful);
+                }
             }
             did_dir = true;
             let ur = rand4(px, sidx, 16u * bounce + 8u + (passes & 7u), seed).x;
@@ -391,6 +464,9 @@ fn trace_bounce(
             if (ur >= s.opacity || !can_bounce) {
                 if (!can_bounce) {
                     beta = beta * (1.0 - s.opacity);
+                    if (SPEC_ON) {
+                        beta4 = beta4 * (1.0 - s.opacity);
+                    }
                 }
                 if (max3(beta) <= 1.0e-5) {
                     break;
@@ -400,7 +476,13 @@ fn trace_bounce(
             }
         }
         if (!did_dir && mat.kind == 0u && max3(mat.emit) > 0.0) {
-            l_sum += clamp_indirect(beta * mat.emit, bounce, data_faithful);
+            var ec: vec3<f32>;
+            if (SPEC_ON) {
+                ec = spec_to_rec709_fast(beta4 * spec_rgb_fast(mat.emit));
+            } else {
+                ec = beta * mat.emit;
+            }
+            l_sum += clamp_indirect(ec, bounce, data_faithful);
         }
         if (!can_bounce) {
             break;
@@ -408,8 +490,12 @@ fn trace_bounce(
         let bs = make_basis(s.ns);
         let wo_l = to_local(bs, -d);
         if (!did_dir && mat.kind == 0u) {
-            let nee_sum = nee_direct(px, s, bs, wo_l, alb, mat, diffuse_depth, max_depth, bounce, sidx, rays);
-            l_sum += clamp_indirect(beta * nee_sum, bounce, data_faithful);
+            let nee_sum = nee_direct(px, s, bs, wo_l, alb, beta4, mat, diffuse_depth, max_depth, bounce, sidx, rays);
+            if (SPEC_ON) {
+                l_sum += clamp_indirect(nee_sum, bounce, data_faithful);
+            } else {
+                l_sum += clamp_indirect(beta * nee_sum, bounce, data_faithful);
+            }
         }
         var lobe: Lobe;
         lobe.diel = false;
@@ -440,10 +526,16 @@ fn trace_bounce(
             if (g.wi.z < 0.0) {
                 medium = vec3<f32>(0.0);
                 beta = beta * alb;
+                if (SPEC_ON) {
+                    beta4 = beta4 * spec_rgb_fast(alb);
+                }
                 is_refr = true;
             }
             wi_w = to_world(bs, g.wi);
             beta = beta * g.w;
+            if (SPEC_ON) {
+                beta4 = beta4 * g.w;
+            }
             eta_scale = eta_scale * g.eta2;
             new_delta = true;
             prev_pdf = 1.0;
@@ -458,6 +550,9 @@ fn trace_bounce(
             }
             wi_w = to_world(bs, ds.wi);
             beta = beta * ds.w;
+            if (SPEC_ON) {
+                beta4 = beta4 * spec_rgb_fast(ds.w);
+            }
             eta_scale = eta_scale * ds.eta2;
             prev_pdf = ds.pdf;
             new_delta = !ds.refl;
@@ -478,7 +573,12 @@ fn trace_bounce(
                 break;
             }
             wi_w = to_world(bs, bsmp.wi);
-            beta = beta * (bsmp.f * (bsmp.wi.z / bsmp.pdf));
+            let step_w = bsmp.f * (bsmp.wi.z / bsmp.pdf);
+            beta = beta * step_w;
+            if (SPEC_ON) {
+                let alb_4 = spec_rgb_fast(alb);
+                beta4 = beta4 * bsdf_eval_spec4(mat, alb_4, wo_l, bsmp.wi) * (bsmp.wi.z / bsmp.pdf);
+            }
             prev_pdf = bsmp.pdf;
         }
         if (is_refr && diffuse_depth > 0u) {
@@ -498,6 +598,9 @@ fn trace_bounce(
                 break;
             }
             beta = beta / p;
+            if (SPEC_ON) {
+                beta4 = beta4 / p;
+            }
         }
     }
     return l_sum;
@@ -514,6 +617,9 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
     let max_depth = F.cfg.x;
     let data_faithful = flag(FLAG_DATA_FAITHFUL);
     let flat_mode = flag(FLAG_FLAT);
+    if (SPEC_ON) {
+        spec_init_sample(spec_hero_wavelengths(rand4(px, sidx, 0x7fff0001u, seed).x));
+    }
     var o = o_in;
     let d = d_in;
     var passes = 0u;
@@ -550,7 +656,13 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
         }
         if (h.kind == NONE) {
             if (F.stage2.y > 0.5) {
-                res.rgb = env_lookup(d) * F.light.z;
+                var env_c: vec3<f32>;
+                if (SPEC_ON) {
+                    env_c = spec_to_rec709_fast(spec_rgb_fast(env_lookup(d)));
+                } else {
+                    env_c = env_lookup(d);
+                }
+                res.rgb = env_c * F.light.z;
                 res.hit = 1.0;
             }
             let out = vol_composite(res, vf_l, vf_tr);
@@ -567,7 +679,13 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             if (d.z < 0.0) {
                 let sh = catcher_shadow(px, vec3<f32>(p.x, p.y, F.stage.y), sidx, rays);
                 if (F.stage2.y > 0.5) {
-                    res.rgb = env_lookup(d) * F.light.z * (1.0 - sh);
+                    var env_c: vec3<f32>;
+                    if (SPEC_ON) {
+                        env_c = spec_to_rec709_fast(spec_rgb_fast(env_lookup(d)));
+                    } else {
+                        env_c = env_lookup(d);
+                    }
+                    res.rgb = env_c * F.light.z * (1.0 - sh);
                     res.hit = 1.0;
                 } else {
                     res.rgb = vec3<f32>(0.0);
@@ -619,7 +737,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                 g_pos = s.p;
                 g_val = s.val;
                 g_nrm = s.ns;
-                g_id = f32((h.kind << 16u) | s.mat_id);
+                g_id = f32((h.kind << 21u) | ((s.obj_id & 0x3ffu) << 11u) | (s.mat_id & 0x7ffu));
                 g_alb = select(vec3<f32>(1.0), s.albedo, s.mat.kind == 0u);
                 g_scalar = select(0.0, 1.0, s.cmap && data_faithful);
             }
@@ -648,6 +766,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             mat.emit = vec3<f32>(0.0);
             mat.diffuse_rough = 0.0;
             mat.edge_tint = vec3<f32>(1.0);
+            mat.bsdf_kind = 0u;
             if (data_faithful) {
                 alb = vec3<f32>(1.0);
             }
@@ -660,7 +779,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             g_pos = s.p;
             g_val = s.val;
             g_nrm = s.ns;
-            g_id = f32((h.kind << 16u) | s.mat_id);
+            g_id = f32((h.kind << 21u) | ((s.obj_id & 0x3ffu) << 11u) | (s.mat_id & 0x7ffu));
             if (mat.kind == 1u || (mat.kind == 0u && mat.trans > 0.0)) {
                 g_alb = vec3<f32>(1.0);
                 g_scalar = select(0.0, -1.0, is_smooth_refr);
@@ -677,7 +796,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             l_sum += mat.emit;
         }
         if (mat.kind == 0u) {
-            l_sum += nee_direct(px, s, bs, wo_l, alb, mat, 0u, max_depth, 0u, sidx, rays);
+            l_sum += nee_direct(px, s, bs, wo_l, alb, vec4<f32>(1.0), mat, 0u, max_depth, 0u, sidx, rays);
         }
 
         let u = rand4(px, sidx, 64u * passes, seed);
@@ -876,58 +995,73 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
     return out;
 }
 
+var<workgroup> wg_rays: atomic<u32>;
+
 @compute @workgroup_size(8, 8, 1)
-fn pt_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= T.rect.z || gid.y >= T.rect.w) {
-        return;
-    }
+fn pt_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let px = vec2<u32>(T.rect.x + gid.x, T.rect.y + gid.y);
-    if (px.x >= F.img.x || px.y >= F.img.y) {
-        return;
-    }
-    let sidx = T.smp.x;
-    var jit = vec2<f32>(0.5, 0.5);
-    if (!flag(FLAG_NO_JITTER)) {
-        jit = rand4(px, sidx, 0x7fff0000u, F.cfg.z).xy;
-    }
-    let sx = f32(px.x) + jit.x - F.cam_c.x;
-    let sy = F.cam_c.y - (f32(px.y) + jit.y);
-    var o = F.cam_o.xyz;
-    var d = F.cam_f.xyz;
-    if (F.cam_c.w > 0.5) {
-        o = o + (sx * F.cam_r.xyz + sy * F.cam_u.xyz) / F.cam_c.z;
-    } else {
-        d = normalize(F.cam_f.xyz * F.cam_c.z + sx * F.cam_r.xyz + sy * F.cam_u.xyz);
-    }
+    let in_bounds = (gid.x < T.rect.z) && (gid.y < T.rect.w) && (px.x < F.img.x) && (px.y < F.img.y);
     var rays = 0u;
-    g_id = -1.0;
-    g_fg_l = vec3<f32>(0.0);
-    g_fg_w = 0.0;
-    var r = radiance(px, o, d, sidx, &rays);
     var bad = 0u;
-    if (is_bad(r.rgb.x) || is_bad(r.rgb.y) || is_bad(r.rgb.z)) {
-        r.rgb = vec3<f32>(0.0);
-        bad = 1u;
-    }
-    let idx = px.y * F.img.x + px.x;
-    if (flag(FLAG_LIVE)) {
-        if (T.smp.y == 1u) {
-            rayio[4u * idx] = vec4<f32>(g_pos, g_val);
-            rayio[4u * idx + 1u] = vec4<f32>(g_nrm, g_id);
-            rayio[4u * idx + 2u] = vec4<f32>(g_alb, g_scalar);
-            rayio[4u * idx + 3u] = vec4<f32>(g_fg_l, g_fg_w);
+    var clipped = false;
+    if (in_bounds) {
+        let sidx = T.smp.x;
+        var jit = vec2<f32>(0.5, 0.5);
+        if (!flag(FLAG_NO_JITTER)) {
+            jit = rand4(px, sidx, 0x7fff0000u, F.cfg.z).xy;
+        }
+        let sx = f32(px.x) + jit.x - F.cam_c.x;
+        let sy = F.cam_c.y - (f32(px.y) + jit.y);
+        var o = F.cam_o.xyz;
+        var d = F.cam_f.xyz;
+        if (F.cam_c.w > 0.5) {
+            o = o + (sx * F.cam_r.xyz + sy * F.cam_u.xyz) / F.cam_c.z;
         } else {
-            rayio[4u * idx + 3u] = rayio[4u * idx + 3u] + vec4<f32>(g_fg_l, g_fg_w);
+            d = normalize(F.cam_f.xyz * F.cam_c.z + sx * F.cam_r.xyz + sy * F.cam_u.xyz);
+        }
+        g_id = -1.0;
+        g_fg_l = vec3<f32>(0.0);
+        g_fg_w = 0.0;
+        var r = radiance(px, o, d, sidx, &rays);
+        if (is_bad(r.rgb.x) || is_bad(r.rgb.y) || is_bad(r.rgb.z)) {
+            r.rgb = vec3<f32>(0.0);
+            bad = 1u;
+        }
+        clipped = r.clipped;
+        let idx = px.y * F.img.x + px.x;
+        if (flag(FLAG_LIVE)) {
+            if (T.smp.y == 1u) {
+                rayio[4u * idx] = vec4<f32>(g_pos, g_val);
+                rayio[4u * idx + 1u] = vec4<f32>(g_nrm, g_id);
+                rayio[4u * idx + 2u] = vec4<f32>(g_alb, g_scalar);
+                rayio[4u * idx + 3u] = vec4<f32>(g_fg_l, g_fg_w);
+            } else {
+                rayio[4u * idx + 3u] = rayio[4u * idx + 3u] + vec4<f32>(g_fg_l, g_fg_w);
+            }
+        }
+        accum[idx] = accum[idx] + vec4<f32>(r.rgb, r.hit);
+    }
+    if (lid == 0u) {
+        atomicStore(&wg_rays, 0u);
+    }
+    workgroupBarrier();
+    if (!flag(FLAG_LIVE)) {
+        if (rays != 0u) {
+            atomicAdd(&wg_rays, rays);
+        }
+        if (bad != 0u) {
+            atomicAdd(&counters[2], 1u);
+        }
+        if (clipped) {
+            atomicAdd(&counters[3], 1u);
         }
     }
-    accum[idx] = accum[idx] + vec4<f32>(r.rgb, r.hit);
-    atomicAdd(&counters[0], rays);
-    atomicAdd(&counters[1], 1u);
-    if (bad != 0u) {
-        atomicAdd(&counters[2], 1u);
-    }
-    if (r.clipped) {
-        atomicAdd(&counters[3], 1u);
+    workgroupBarrier();
+    if (!flag(FLAG_LIVE) && lid == 0u) {
+        let wr = atomicLoad(&wg_rays);
+        if (wr != 0u) {
+            atomicAdd(&counters[0], wr);
+        }
     }
 }
 

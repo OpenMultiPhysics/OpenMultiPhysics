@@ -152,9 +152,11 @@ pub struct Mag3dOpts {
     pub show_streamlines: bool,
     /// Target number of streamline seed points (4..=120).
     pub n_streamlines: usize,
-    /// Render a marching-tetrahedra |B| isosurface at `iso_frac * peak |B|`.
+    /// Render marching-tetrahedra |B| isosurfaces colored by field value.
     pub show_isosurface: bool,
-    /// Isosurface threshold fraction of peak |B| in (0.05..=0.95).
+    /// Number of contour levels to show (<= 1 uses single `iso_frac`; >= 2 distributes evenly).
+    pub iso_levels: usize,
+    /// Single isosurface threshold fraction of peak |B| in (0.05..=0.95) when `iso_levels <= 1`.
     pub iso_frac: f32,
     /// Isosurface opacity in (0.1..=1.0).
     pub iso_alpha: f32,
@@ -180,6 +182,7 @@ impl Default for Mag3dOpts {
             show_streamlines: false,
             n_streamlines: 24,
             show_isosurface: false,
+            iso_levels: 5,
             iso_frac: 0.35,
             iso_alpha: 0.55,
             animate_harmonic: false,
@@ -1328,6 +1331,13 @@ pub fn anchor_point(a: &Anchor, snap: &Snapshot) -> [f64; 3] {
     anchor_world(a, snap)
 }
 
+struct BodySizesEntry {
+    key: u64,
+    surfs: Vec<Weak<TriSurf>>,
+    sizes: Arc<HashMap<i32, f64>>,
+    fallback: f64,
+}
+
 /// Caches of the extraction, keyed by the shared buffers of the visuals (kept between frames by the viewer).
 #[derive(Default)]
 pub struct SceneCache {
@@ -1335,9 +1345,60 @@ pub struct SceneCache {
     surf: Mutex<HashMap<usize, (Weak<TriSurf>, Arc<SurfInfo>)>>,
     /// node -> triangle adjacency of FE meshes, by triangle list (and node count)
     adj: Mutex<HashMap<usize, (Weak<Vec<[u32; 3]>>, usize, Arc<Adjacency>)>>,
+    /// frame-invariant characteristic body sizes (recomputed only when body visuals change)
+    body_sizes: Mutex<Option<BodySizesEntry>>,
 }
 
 impl SceneCache {
+    /// Frame-invariant characteristic size [m] of each rigid body visual and fallback size, cached across frames.
+    fn body_sizes(&self, visuals: &[Visual], reference: &Snapshot) -> (Arc<HashMap<i32, f64>>, f64) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        visuals.len().hash(&mut h);
+        let mut surfs: Vec<Weak<TriSurf>> = Vec::new();
+        let mut has_body = false;
+        for v in visuals {
+            let Visual::Body { id, shape, dims, surf, .. } = v else { continue };
+            if *id < 0 {
+                continue;
+            }
+            has_body = true;
+            id.hash(&mut h);
+            shape.hash(&mut h);
+            for d in dims {
+                d.to_bits().hash(&mut h);
+            }
+            match surf {
+                Some(s) => {
+                    (Arc::as_ptr(s) as usize).hash(&mut h);
+                    s.verts.len().hash(&mut h);
+                    surfs.push(Arc::downgrade(s));
+                }
+                None => 0usize.hash(&mut h),
+            }
+        }
+        if !has_body {
+            let (sizes, fallback) = compute_body_sizes(visuals, reference);
+            return (Arc::new(sizes), fallback);
+        }
+        let key = h.finish();
+        if let Some(entry) = self.body_sizes.lock().unwrap().as_ref()
+            && entry.key == key
+            && entry.surfs.len() == surfs.len()
+            && entry.surfs.iter().zip(&surfs).all(|(a, b)| a.strong_count() > 0 && a.ptr_eq(b))
+        {
+            return (entry.sizes.clone(), entry.fallback);
+        }
+        let (sizes, fallback) = compute_body_sizes(visuals, reference);
+        let sizes = Arc::new(sizes);
+        if !sizes.is_empty() {
+            *self.body_sizes.lock().unwrap() = Some(BodySizesEntry { key, surfs, sizes: sizes.clone(), fallback });
+        }
+        (sizes, fallback)
+    }
+
     /// Normals and radius of a rigid surface, computed once (local frame).
     fn surf_info(&self, s: &Arc<TriSurf>) -> Arc<SurfInfo> {
         let key = Arc::as_ptr(s) as usize;
@@ -1466,7 +1527,7 @@ struct Ctx<'a> {
     dark: bool,
     tc: Color32,
     /// frame-invariant characteristic size [m] of each rigid body (for joint glyph & axis scaling)
-    body_sizes: HashMap<i32, f64>,
+    body_sizes: Arc<HashMap<i32, f64>>,
     /// frame-invariant fallback body size [m] when a joint is not attached to any sized body
     fallback_body_size: f64,
     dmax: f32,
@@ -2383,17 +2444,73 @@ impl<'a> Ctx<'a> {
                 sc.comp = *comp;
                 let hc = self.hl(*comp);
                 let base_col = match *kind {
-                    // Hydroelastic / contact patch marker: emerald green diamond
-                    'c' => Color32::from_rgb(90, 220, 120),
+                    // Camera: dark anodized slate body
+                    'c' => Color32::from_rgb(56, 64, 78),
+                    // LiDAR puck: metallic titanium grey
+                    'l' => Color32::from_rgb(138, 148, 162),
+                    // IMU chip: PCB forest green
+                    'i' => Color32::from_rgb(42, 130, 86),
+                    // GPS puck: ceramic off-white
+                    'g' => Color32::from_rgb(225, 228, 232),
+                    // Radar flat patch panel: matte charcoal-copper
+                    'r' => Color32::from_rgb(76, 82, 92),
+                    // Force / torque / load-cell disc: machined stainless steel
+                    'f' | 's' => Color32::from_rgb(176, 184, 196),
+                    // Thermocouple probe tip: copper-orange sheath
+                    't' => Color32::from_rgb(218, 134, 68),
+                    // Microphone capsule: satin nickel
+                    'm' => Color32::from_rgb(165, 170, 178),
                     // Spatial tendon pinhole / pulley waypoint: warm gold sphere
                     'p' => Color32::from_rgb(245, 175, 55),
-                    // Contact / physical sensor marker: bright cyan cube
-                    's' => Color32::from_rgb(75, 200, 250),
-                    // Legacy boundary condition / probe glyphs: sky-blue label
+                    // Probe crosshair / legacy boundary condition glyphs: sky-blue
                     _ => Color32::from_rgb(120, 200, 255),
                 };
                 let col = if hc { HL_COL } else { self.fixed.get(comp).copied().unwrap_or(base_col) };
                 let r = (self.attached_body_size(at, None) * 0.045).max(1e-4);
+
+                let emit_box = |sc: &mut RenderScene, c: [f64; 3], hx: f64, hy: f64, hz: f64, col: Color32| {
+                    let v = |sx: f64, sy: f64, sz: f64| [c[0] + sx * hx, c[1] + sy * hy, c[2] + sz * hz];
+                    sc.quad(v(-1., -1., -1.), v(-1., 1., -1.), v(1., 1., -1.), v(1., -1., -1.), col);
+                    sc.quad(v(-1., -1., 1.), v(1., -1., 1.), v(1., 1., 1.), v(-1., 1., 1.), col);
+                    sc.quad(v(-1., -1., -1.), v(1., -1., -1.), v(1., -1., 1.), v(-1., -1., 1.), col);
+                    sc.quad(v(-1., 1., -1.), v(-1., 1., 1.), v(1., 1., 1.), v(1., 1., -1.), col);
+                    sc.quad(v(-1., -1., -1.), v(-1., -1., 1.), v(-1., 1., 1.), v(-1., 1., -1.), col);
+                    sc.quad(v(1., -1., -1.), v(1., 1., -1.), v(1., 1., 1.), v(1., -1., 1.), col);
+                };
+                let emit_cyl_z = |sc: &mut RenderScene, c: [f64; 3], rad: f64, h: f64, n: usize, col: Color32| {
+                    let z0 = c[2] - 0.5 * h;
+                    let z1 = c[2] + 0.5 * h;
+                    let bot_c = [c[0], c[1], z0];
+                    let top_c = [c[0], c[1], z1];
+                    for k in 0..n {
+                        let a0 = (k as f64 / n as f64) * std::f64::consts::TAU;
+                        let a1 = ((k + 1) as f64 / n as f64) * std::f64::consts::TAU;
+                        let b0 = [c[0] + rad * a0.cos(), c[1] + rad * a0.sin(), z0];
+                        let b1 = [c[0] + rad * a1.cos(), c[1] + rad * a1.sin(), z0];
+                        let t0 = [c[0] + rad * a0.cos(), c[1] + rad * a0.sin(), z1];
+                        let t1 = [c[0] + rad * a1.cos(), c[1] + rad * a1.sin(), z1];
+                        sc.quad(b0, b1, t1, t0, col);
+                        sc.tri(top_c, t0, t1, shade_rgb(col, 1.08), true);
+                        sc.tri(bot_c, b1, b0, shade_rgb(col, 0.78), true);
+                    }
+                };
+                let emit_cyl_x = |sc: &mut RenderScene, c: [f64; 3], rad: f64, len: f64, n: usize, col: Color32| {
+                    let x0 = c[0];
+                    let x1 = c[0] + len;
+                    let c0 = [x0, c[1], c[2]];
+                    let c1 = [x1, c[1], c[2]];
+                    for k in 0..n {
+                        let a0 = (k as f64 / n as f64) * std::f64::consts::TAU;
+                        let a1 = ((k + 1) as f64 / n as f64) * std::f64::consts::TAU;
+                        let p0 = [x0, c[1] + rad * a0.cos(), c[2] + rad * a0.sin()];
+                        let p1 = [x0, c[1] + rad * a1.cos(), c[2] + rad * a1.sin()];
+                        let q0 = [x1, c[1] + rad * a0.cos(), c[2] + rad * a0.sin()];
+                        let q1 = [x1, c[1] + rad * a1.cos(), c[2] + rad * a1.sin()];
+                        sc.quad(p0, q0, q1, p1, col);
+                        sc.tri(c1, q0, q1, shade_rgb(col, 0.72), true);
+                        sc.tri(c0, p1, p0, shade_rgb(col, 0.85), true);
+                    }
+                };
                 let emit_octa = |sc: &mut RenderScene, c: [f64; 3], rad: f64, col: Color32| {
                     let px = [c[0] + rad, c[1], c[2]];
                     let nx = [c[0] - rad, c[1], c[2]];
@@ -2406,30 +2523,93 @@ impl<'a> Ctx<'a> {
                         sc.tri(b, a, nz, col, true);
                     }
                 };
+                let emit_cone_z = |sc: &mut RenderScene, base: [f64; 3], rad: f64, h: f64, n: usize, col: Color32| {
+                    let tip = [base[0], base[1], base[2] + h];
+                    for k in 0..n {
+                        let a0 = (k as f64 / n as f64) * std::f64::consts::TAU;
+                        let a1 = ((k + 1) as f64 / n as f64) * std::f64::consts::TAU;
+                        let b0 = [base[0] + rad * a0.cos(), base[1] + rad * a0.sin(), base[2]];
+                        let b1 = [base[0] + rad * a1.cos(), base[1] + rad * a1.sin(), base[2]];
+                        sc.tri(b0, b1, tip, col, true);
+                        sc.tri(base, b1, b0, shade_rgb(col, 0.8), true);
+                    }
+                };
+
                 match *kind {
-                    'c' => emit_octa(sc, p, r, col),
+                    'c' => {
+                        // Camera body + protruding cylindrical lens barrel (+X) + glass element
+                        emit_box(sc, p, r * 0.72, r * 0.95, r * 0.68, col);
+                        let barrel_col = if hc { HL_COL } else { Color32::from_rgb(36, 40, 48) };
+                        emit_cyl_x(sc, [p[0] + r * 0.68, p[1], p[2]], r * 0.44, r * 0.78, 12, barrel_col);
+                        let glass_col = if hc { HL_COL } else { Color32::from_rgb(65, 130, 190) };
+                        emit_cyl_x(sc, [p[0] + r * 1.44, p[1], p[2]], r * 0.34, r * 0.08, 12, glass_col);
+                    }
+                    'l' => {
+                        // LiDAR puck cylinder with dark optical scanning visor band
+                        emit_cyl_z(sc, [p[0], p[1], p[2] - r * 0.32], r * 1.05, r * 0.28, 14, col);
+                        let band = if hc { HL_COL } else { Color32::from_rgb(28, 34, 44) };
+                        emit_cyl_z(sc, p, r * 1.02, r * 0.46, 14, band);
+                        emit_cyl_z(sc, [p[0], p[1], p[2] + r * 0.34], r * 1.05, r * 0.24, 14, col);
+                    }
+                    'i' => {
+                        // IMU PCB + die package + subtle RGB local axis stubs
+                        emit_box(sc, p, r * 0.92, r * 0.92, r * 0.16, col);
+                        let die = if hc { HL_COL } else { Color32::from_rgb(38, 40, 46) };
+                        emit_box(sc, [p[0], p[1], p[2] + r * 0.22], r * 0.44, r * 0.44, r * 0.12, die);
+                        let ax_r = r * 0.08;
+                        emit_box(sc, [p[0] + r * 0.75, p[1], p[2] + r * 0.22], r * 0.42, ax_r, ax_r, Color32::from_rgb(215, 70, 70));
+                        emit_box(sc, [p[0], p[1] + r * 0.75, p[2] + r * 0.22], ax_r, r * 0.42, ax_r, Color32::from_rgb(70, 195, 85));
+                        emit_box(sc, [p[0], p[1], p[2] + r * 0.68], ax_r, ax_r, r * 0.38, Color32::from_rgb(75, 130, 235));
+                    }
+                    'g' => {
+                        // GPS puck: wide low cylinder + stepped dome cap
+                        emit_cyl_z(sc, p, r * 1.12, r * 0.38, 16, col);
+                        emit_cyl_z(sc, [p[0], p[1], p[2] + r * 0.28], r * 0.82, r * 0.18, 16, shade_rgb(col, 0.95));
+                        emit_cone_z(sc, [p[0], p[1], p[2] + r * 0.36], r * 0.82, r * 0.18, 16, shade_rgb(col, 0.92));
+                    }
+                    'r' => {
+                        // Radar flat patch panel + copper patch array elements
+                        emit_box(sc, p, r * 0.20, r * 1.25, r * 0.85, col);
+                        let patch = if hc { HL_COL } else { Color32::from_rgb(198, 146, 82) };
+                        for sy in [-0.55, 0.0, 0.55] {
+                            for sz in [-0.36, 0.36] {
+                                emit_box(sc, [p[0] + r * 0.22, p[1] + sy * r, p[2] + sz * r], r * 0.04, r * 0.18, r * 0.18, patch);
+                            }
+                        }
+                    }
+                    'f' | 's' => {
+                        // Load-cell / force-torque machined disc with central boss
+                        emit_cyl_z(sc, p, r * 1.10, r * 0.42, 16, col);
+                        emit_cyl_z(sc, [p[0], p[1], p[2] + r * 0.28], r * 0.46, r * 0.16, 12, shade_rgb(col, 0.86));
+                    }
+                    't' => {
+                        // Thermocouple probe sheath + conical sensing tip
+                        emit_cyl_z(sc, [p[0], p[1], p[2] + r * 0.25], r * 0.24, r * 1.25, 10, col);
+                        emit_cone_z(sc, [p[0], p[1], p[2] - r * 0.38], r * 0.24, -r * 0.65, 10, shade_rgb(col, 1.12));
+                    }
+                    'm' => {
+                        // Microphone capsule: slender cylinder + domed grille cap
+                        emit_cyl_z(sc, p, r * 0.36, r * 1.20, 12, col);
+                        let cap = if hc { HL_COL } else { Color32::from_rgb(92, 96, 104) };
+                        emit_cyl_z(sc, [p[0], p[1], p[2] + r * 0.72], r * 0.38, r * 0.30, 12, cap);
+                    }
                     'p' => {
                         if !sc.sphere(p, r, [1.0, 0.0, 0.0, 0.0], [col, shade_rgb(col, 0.84)]) {
                             emit_octa(sc, p, r, col);
                         }
                     }
-                    's' => {
-                        let h = r * 0.85;
-                        let c = |sx: f64, sy: f64, sz: f64| [p[0] + sx * h, p[1] + sy * h, p[2] + sz * h];
-                        // Six outward-wound faces
-                        sc.quad(c(-1., -1., -1.), c(-1., 1., -1.), c(1., 1., -1.), c(1., -1., -1.), col);
-                        sc.quad(c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.), col);
-                        sc.quad(c(-1., -1., -1.), c(1., -1., -1.), c(1., -1., 1.), c(-1., -1., 1.), col);
-                        sc.quad(c(-1., 1., -1.), c(-1., 1., 1.), c(1., 1., 1.), c(1., 1., -1.), col);
-                        sc.quad(c(-1., -1., -1.), c(-1., -1., 1.), c(-1., 1., 1.), c(-1., 1., -1.), col);
-                        sc.quad(c(1., -1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(1., -1., 1.), col);
+                    '⌖' => {
+                        // Probe 3-axis crosshair
+                        let th = r * 0.14;
+                        emit_box(sc, p, r * 1.05, th, th, col);
+                        emit_box(sc, p, th, r * 1.05, th, col);
+                        emit_box(sc, p, th, th, r * 1.05, col);
                     }
-                    _ => {}
+                    _ => emit_octa(sc, p, r * 0.75, col),
                 }
                 if sc.front(p) {
                     sc.anchors.push((*comp, p));
-                    sc.labels.push((p, kind.to_string(), col));
-                    if hc || o.show_names {
+                    if (hc || o.show_names) && !name.is_empty() {
                         sc.labels.push((p, name.clone(), if hc { HL_COL } else { tc }));
                     }
                 }
@@ -2560,7 +2740,7 @@ impl RenderScene {
                 _ => None,
             })
             .collect();
-        let (body_sizes, fallback_body_size) = compute_body_sizes(visuals, reference);
+        let (body_sizes, fallback_body_size) = cache.body_sizes(visuals, reference);
         let ctx = Ctx {
             cache,
             cam,
@@ -2607,8 +2787,9 @@ impl RenderScene {
             });
         }
         sc.no_shadow = false;
-        sc.blend = false;
+        let prev_mesh_blend = sc.blend;
         for (verts, tris, cols, nrm) in o.meshes.iter() {
+            sc.blend = cols.iter().any(|c| c.a() < 255);
             par_build(&mut sc, tris.len(), 8192, |sc, ti| {
                 let t = tris[ti];
                 let c = t.map(|k| cols.get(k as usize).copied().unwrap_or(Color32::TRANSPARENT));
@@ -2624,6 +2805,7 @@ impl RenderScene {
                 sc.tri_smooth(v, n, c);
             });
         }
+        sc.blend = prev_mesh_blend;
         // streamlines and arrows arrive as thousands of segments: projected in parallel chunks
         par_build(&mut sc, o.lines3d.len(), 4096, |sc, k| {
             let (a, b, c) = &o.lines3d[k];
@@ -3026,7 +3208,7 @@ fn append_mag3d(
 
         sc.no_shadow = false;
 
-        // 3. 3D |B| marching-tetrahedra isosurface
+        // 3. 3D |B| marching-tetrahedra isosurface(s) colored by field value
         if mag.show_isosurface && b_tet.len() >= dom.tets.len() {
             let mut b_sum = vec![0.0f32; dom.verts.len()];
             let mut b_cnt = vec![0u32; dom.verts.len()];
@@ -3042,80 +3224,95 @@ fn append_mag3d(
             }
             let b_node: Vec<f32> =
                 b_sum.iter().zip(&b_cnt).map(|(&s, &c)| if c > 0 { s / c as f32 } else { 0.0 }).collect();
-            let iso_frac = mag.iso_frac.clamp(0.02, 0.98);
-            let iso_val = iso_frac * bmax;
-            let alpha = (mag.iso_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
-            let iso_col = if field == Mag3dField::BMag {
-                cm_a(iso_val, alpha)
+            let levels: Vec<f32> = if mag.iso_levels <= 1 {
+                vec![mag.iso_frac.clamp(0.02, 0.98)]
             } else {
-                let c = colormap(iso_frac);
-                let [r, g, b, _] = c.to_srgba_unmultiplied();
-                Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                let n = mag.iso_levels.clamp(2, 12);
+                (0..n).map(|k| 0.15 + 0.70 * (k as f32 / (n - 1) as f32)).collect()
             };
-            sc.blend = alpha < 255;
+            let prev_iso_blend = sc.blend;
+            let base_alpha = mag.iso_alpha.clamp(0.1, 1.0);
+            for iso_frac in levels.iter().copied() {
+                let iso_val = iso_frac * bmax;
+                let level_alpha = if levels.len() > 1 {
+                    (base_alpha * (0.45 + 0.55 * iso_frac)).clamp(0.10, 1.0)
+                } else {
+                    base_alpha
+                };
+                let alpha = (level_alpha * 255.0).round() as u8;
+                let iso_col = if field == Mag3dField::BMag {
+                    cm_a(iso_val, alpha)
+                } else {
+                    let c = colormap(iso_frac);
+                    let [r, g, b, _] = c.to_srgba_unmultiplied();
+                    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+                };
+                sc.blend = alpha < 255;
 
-            for t in &dom.tets {
-                let idxs = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
-                if idxs.iter().any(|&i| i >= dom.verts.len() || i >= b_node.len()) {
-                    continue;
-                }
-                let ds = idxs.map(|i| (b_node[i] - iso_val) as f64);
-                let mut neg = [0usize; 4];
-                let mut pos = [0usize; 4];
-                let (mut nn, mut np) = (0usize, 0usize);
-                for (k, &d) in ds.iter().enumerate() {
-                    if d < 0.0 {
-                        neg[nn] = k;
-                        nn += 1;
-                    } else {
-                        pos[np] = k;
-                        np += 1;
+                for t in &dom.tets {
+                    let idxs = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
+                    if idxs.iter().any(|&i| i >= dom.verts.len() || i >= b_node.len()) {
+                        continue;
                     }
-                }
-                if nn == 0 || np == 0 {
-                    continue;
-                }
-                let pts = idxs.map(|i| {
-                    let p = dom.verts[i];
-                    [p[0] as f64, p[1] as f64, p[2] as f64]
-                });
-                // Outward orientation points from higher |B| (pos) toward lower |B| (neg)
-                let mut c_neg = [0.0; 3];
-                for &k in &neg[..nn] {
-                    c_neg = add(c_neg, scale(pts[k], 1.0 / nn as f64));
-                }
-                let mut c_pos = [0.0; 3];
-                for &k in &pos[..np] {
-                    c_pos = add(c_pos, scale(pts[k], 1.0 / np as f64));
-                }
-                let out_dir = sub(c_neg, c_pos);
-                let lerp_pt = |i: usize, j: usize| -> [f64; 3] {
-                    let den = ds[j] - ds[i];
-                    let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
-                    add(pts[i], scale(sub(pts[j], pts[i]), s))
-                };
-                let mut emit_iso_tri = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| {
-                    let mut n = cross(sub(p1, p0), sub(p2, p0));
-                    if dot(n, out_dir) < 0.0 {
-                        n = scale(n, -1.0);
+                    let ds = idxs.map(|i| (b_node[i] - iso_val) as f64);
+                    let mut neg = [0usize; 4];
+                    let mut pos = [0usize; 4];
+                    let (mut nn, mut np) = (0usize, 0usize);
+                    for (k, &d) in ds.iter().enumerate() {
+                        if d < 0.0 {
+                            neg[nn] = k;
+                            nn += 1;
+                        } else {
+                            pos[np] = k;
+                            np += 1;
+                        }
                     }
-                    sc.tri_smooth([p0, p1, p2], [n; 3], [iso_col; 3]);
-                };
-                if nn == 1 && np == 3 {
-                    let a = neg[0];
-                    emit_iso_tri(lerp_pt(a, pos[0]), lerp_pt(a, pos[1]), lerp_pt(a, pos[2]));
-                } else if nn == 3 && np == 1 {
-                    let a = pos[0];
-                    emit_iso_tri(lerp_pt(a, neg[0]), lerp_pt(a, neg[1]), lerp_pt(a, neg[2]));
-                } else if nn == 2 && np == 2 {
-                    let q0 = lerp_pt(neg[0], pos[0]);
-                    let q1 = lerp_pt(neg[0], pos[1]);
-                    let q2 = lerp_pt(neg[1], pos[1]);
-                    let q3 = lerp_pt(neg[1], pos[0]);
-                    emit_iso_tri(q0, q1, q2);
-                    emit_iso_tri(q0, q2, q3);
+                    if nn == 0 || np == 0 {
+                        continue;
+                    }
+                    let pts = idxs.map(|i| {
+                        let p = dom.verts[i];
+                        [p[0] as f64, p[1] as f64, p[2] as f64]
+                    });
+                    // Outward orientation points from higher |B| (pos) toward lower |B| (neg)
+                    let mut c_neg = [0.0; 3];
+                    for &k in &neg[..nn] {
+                        c_neg = add(c_neg, scale(pts[k], 1.0 / nn as f64));
+                    }
+                    let mut c_pos = [0.0; 3];
+                    for &k in &pos[..np] {
+                        c_pos = add(c_pos, scale(pts[k], 1.0 / np as f64));
+                    }
+                    let out_dir = sub(c_neg, c_pos);
+                    let lerp_pt = |i: usize, j: usize| -> [f64; 3] {
+                        let den = ds[j] - ds[i];
+                        let s = if den.abs() > 1e-18 { (-ds[i] / den).clamp(0.0, 1.0) } else { 0.5 };
+                        add(pts[i], scale(sub(pts[j], pts[i]), s))
+                    };
+                    let mut emit_iso_tri = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| {
+                        let mut n = cross(sub(p1, p0), sub(p2, p0));
+                        if dot(n, out_dir) < 0.0 {
+                            n = scale(n, -1.0);
+                        }
+                        sc.tri_smooth([p0, p1, p2], [n; 3], [iso_col; 3]);
+                    };
+                    if nn == 1 && np == 3 {
+                        let a = neg[0];
+                        emit_iso_tri(lerp_pt(a, pos[0]), lerp_pt(a, pos[1]), lerp_pt(a, pos[2]));
+                    } else if nn == 3 && np == 1 {
+                        let a = pos[0];
+                        emit_iso_tri(lerp_pt(a, neg[0]), lerp_pt(a, neg[1]), lerp_pt(a, neg[2]));
+                    } else if nn == 2 && np == 2 {
+                        let q0 = lerp_pt(neg[0], pos[0]);
+                        let q1 = lerp_pt(neg[0], pos[1]);
+                        let q2 = lerp_pt(neg[1], pos[1]);
+                        let q3 = lerp_pt(neg[1], pos[0]);
+                        emit_iso_tri(q0, q1, q2);
+                        emit_iso_tri(q0, q2, q3);
+                    }
                 }
             }
+            sc.blend = prev_iso_blend;
         }
 
         let need_b_vec = ((mag.show_vectors && !mag.vector_h) || mag.show_streamlines)

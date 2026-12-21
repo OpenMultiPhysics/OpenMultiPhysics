@@ -162,6 +162,16 @@ pub struct CameraInsetPanel {
     pub anchor: HudAnchor,
 }
 
+/// Compact camera exposure pill badge (e.g., `"f/8 | 1/250 s | ISO 100"`) rendered in physical sensor exports.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CameraExposureBadge {
+    /// Pre-formatted exposure readout text (e.g. from `PhysicalCameraSettings::hud_label`).
+    pub label: String,
+    /// Corner placement anchor (default: bottom-right).
+    #[serde(default = "default_bottom_right")]
+    pub anchor: HudAnchor,
+}
+
 /// Complete configuration for the synchronized telemetry HUD compositor ([`composite_hud_rgba`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HudConfig {
@@ -183,6 +193,9 @@ pub struct HudConfig {
     /// Optional camera inspection PiP inset panel.
     #[serde(default)]
     pub camera_inset: Option<CameraInsetPanel>,
+    /// Optional physical camera exposure badge pill (`"f/8 | 1/250 s | ISO 100"`).
+    #[serde(default)]
+    pub exposure_badge: Option<CameraExposureBadge>,
     /// Panel backdrop opacity in `[0.0, 1.0]` (default: `0.84`).
     #[serde(default = "default_opacity")]
     pub opacity: f32,
@@ -197,6 +210,7 @@ impl Default for HudConfig {
             plc: None,
             lidar_map: None,
             camera_inset: None,
+            exposure_badge: None,
             opacity: default_opacity(),
         }
     }
@@ -269,6 +283,58 @@ pub fn composite_hud_rgba(rgba: &mut [u8], width: u32, height: u32, frame_t: f64
             draw_lidar_map_panel(&mut canvas, rect, scale, bg_alpha, frame_t, lidar, res);
         }
     }
+
+    // 6. Physical camera exposure badge pill (e.g. "f/8 | 1/250 s | ISO 100").
+    if let Some(badge) = &cfg.exposure_badge {
+        draw_exposure_badge_impl(&mut canvas, scale, bg_alpha, margin, badge);
+    }
+}
+
+/// Stamps a standalone camera exposure badge pill directly onto an RGBA8 framebuffer
+/// (used by physical-sensor still/video exports without requiring a full `CaseResult`).
+pub fn draw_exposure_badge(rgba: &mut [u8], width: u32, height: u32, label: &str, anchor: HudAnchor) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 80 || h < 28 || rgba.len() < w.saturating_mul(h).saturating_mul(4) || label.is_empty() {
+        return;
+    }
+    let scale = if w >= 1400 && h >= 760 { 2 } else { 1 };
+    let margin = (10 * scale).min((w / 24).max(4));
+    let mut canvas = Canvas { rgba, w, h };
+    let badge = CameraExposureBadge { label: label.to_string(), anchor };
+    draw_exposure_badge_impl(&mut canvas, scale, 208, margin, &badge);
+}
+
+fn draw_exposure_badge_impl(canvas: &mut Canvas, scale: usize, bg_alpha: u8, margin: usize, badge: &CameraExposureBadge) {
+    if badge.label.is_empty() {
+        return;
+    }
+    let pad_x = 8 * scale;
+    let pad_y = 4 * scale;
+    let tw = text_width(&badge.label, scale).max(0) as usize;
+    let th = 7 * scale;
+    let pw = tw + 2 * pad_x;
+    let ph = th + 2 * pad_y;
+    if pw + 2 * margin > canvas.w || ph + 2 * margin > canvas.h {
+        return;
+    }
+    let (x, y) = match badge.anchor {
+        HudAnchor::TopLeft => (margin as i32, margin as i32),
+        HudAnchor::TopRight => ((canvas.w - margin - pw) as i32, margin as i32),
+        HudAnchor::BottomLeft => (margin as i32, (canvas.h - margin - ph) as i32),
+        HudAnchor::BottomRight => ((canvas.w - margin - pw) as i32, (canvas.h - margin - ph) as i32),
+    };
+    let rect = Rect { x, y, w: pw as i32, h: ph as i32 };
+    canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, [14, 18, 24, bg_alpha]);
+    canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, [110, 145, 190, 210]);
+    canvas.draw_text_clipped(
+        &badge.label,
+        x + pad_x as i32,
+        y + pad_y as i32,
+        scale,
+        [235, 240, 248, 255],
+        rect.right() - pad_x as i32 + 1,
+    );
 }
 
 // ------------------------------------------------------------------------------------ layout

@@ -1,7 +1,6 @@
 //! Animated GIF writer without external tools: a global palette of up to 256 colors by median cut, GIF LZW, endless loop.
 //! The exports of the 3D view (results viewer, [`super::export`]) use it, since the ffmpeg of the packages has no GIF encoder.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Writes the image files `frames` (PNG, any bit depth) as an endlessly looping animated GIF at `fps`: one global palette by
@@ -22,6 +21,10 @@ pub fn write_gif(frames: &[PathBuf], fps: f32, dest: &Path, alive: &mut dyn FnMu
     let key = |p: &image::Rgb<u8>| ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
     let mut hist = vec![0u32; 32768];
     let mut dims = (0u32, 0u32);
+    // Keep decoded frames within a bounded memory budget to avoid decoding PNGs twice.
+    const CACHE_BUDGET_BYTES: usize = 128 << 20;
+    let mut cached_bytes = 0usize;
+    let mut cache: Vec<Option<image::RgbImage>> = Vec::with_capacity(n);
     for i in 0..n {
         if !alive() {
             return Ok(false);
@@ -30,6 +33,13 @@ pub fn write_gif(frames: &[PathBuf], fps: f32, dest: &Path, alive: &mut dyn FnMu
         dims = img.dimensions();
         for p in img.pixels() {
             hist[key(p)] += 1;
+        }
+        let bytes = img.as_raw().len();
+        if cached_bytes + bytes <= CACHE_BUDGET_BYTES {
+            cached_bytes += bytes;
+            cache.push(Some(img));
+        } else {
+            cache.push(None);
         }
     }
     if n == 0 || dims.0 == 0 {
@@ -59,11 +69,15 @@ pub fn write_gif(frames: &[PathBuf], fps: f32, dest: &Path, alive: &mut dyn FnMu
     out.extend_from_slice(b"NETSCAPE2.0");
     out.extend_from_slice(&[3, 1, 0, 0, 0]);
     let delay = ((100.0 / fps.max(1.0)).round() as u16).max(2);
+    let mut lzw_dict = vec![u16::MAX; 4096 * 256];
     for i in 0..n {
         if !alive() {
             return Ok(false);
         }
-        let img = load(i)?;
+        let img = match cache[i].take() {
+            Some(im) => im,
+            None => load(i)?,
+        };
         if img.dimensions() != dims {
             return Err("the frames differ in size".into());
         }
@@ -77,7 +91,7 @@ pub fn write_gif(frames: &[PathBuf], fps: f32, dest: &Path, alive: &mut dyn FnMu
         out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
         out.push(0);
         out.push(8);
-        for chunk in lzw(&idx).chunks(255) {
+        for chunk in lzw(&idx, &mut lzw_dict).chunks(255) {
             out.push(chunk.len() as u8);
             out.extend_from_slice(chunk);
         }
@@ -149,7 +163,7 @@ fn median_cut(hist: &[u32]) -> Vec<[u8; 3]> {
 }
 
 /// GIF flavor of LZW (8-bit indices, LSB-first codes of 9 to 12 bits, clear code 256, end code 257).
-fn lzw(data: &[u8]) -> Vec<u8> {
+fn lzw(data: &[u8], dict: &mut [u16]) -> Vec<u8> {
     const CLEAR: u32 = 256;
     const END: u32 = 257;
     struct Bits {
@@ -171,7 +185,7 @@ fn lzw(data: &[u8]) -> Vec<u8> {
     let mut w = Bits { out: Vec::with_capacity(data.len() / 3), acc: 0, n: 0 };
     let mut size = 9u32;
     let mut next = END + 1;
-    let mut dict: HashMap<u32, u32> = HashMap::new();
+    dict.fill(u16::MAX);
     w.put(CLEAR, size);
     let Some(&first) = data.first() else {
         w.put(END, size);
@@ -179,21 +193,22 @@ fn lzw(data: &[u8]) -> Vec<u8> {
     };
     let mut cur = first as u32;
     for &b in &data[1..] {
-        let key = (cur << 8) | b as u32;
-        if let Some(&c) = dict.get(&key) {
-            cur = c;
+        let key = ((cur as usize) << 8) | b as usize;
+        let c = dict[key];
+        if c != u16::MAX {
+            cur = c as u32;
             continue;
         }
         w.put(cur, size);
         if next < 4096 {
-            dict.insert(key, next);
+            dict[key] = next as u16;
             next += 1;
             if next == (1 << size) + 1 && size < 12 {
                 size += 1;
             }
         } else {
             w.put(CLEAR, size);
-            dict.clear();
+            dict.fill(u16::MAX);
             size = 9;
             next = END + 1;
         }

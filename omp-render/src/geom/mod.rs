@@ -125,7 +125,7 @@ impl Camera {
     }
 }
 
-/// Uniform block of the geometry shaders (`GeoParams` in `geom_common.wgsl`).
+/// Uniform block of the geometry shaders (`GeoParams` in `geom_draw.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GeoParams {
@@ -136,8 +136,78 @@ pub struct GeoParams {
     /// meshlets, vertices, flags ([`CULL_FRUSTUM`], [`CULL_CONE`], [`NODE_VALUES`]), unused
     pub counts: [u32; 4],
     pub planes: [[f32; 4]; 6],
-    /// xyz direction towards the light (in the space of the vertices)
+    /// xyz normalized direction towards the key light (in the space of the vertices)
     pub light: [f32; 4],
+    /// precomputed orthonormal studio up vector
+    pub up_s: [f32; 4],
+    /// precomputed studio view direction
+    pub view_dir: [f32; 4],
+    /// precomputed studio fill light direction
+    pub l_fill: [f32; 4],
+    /// precomputed studio rim light direction
+    pub l_rim: [f32; 4],
+    /// precomputed softbox 1 reflection lobe direction
+    pub box1: [f32; 4],
+    /// precomputed softbox 2 reflection lobe direction
+    pub box2: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GeoParams>() == 320);
+
+impl GeoParams {
+    /// Builds [`GeoParams`] with normalized studio key/fill/rim/view/softbox basis vectors
+    /// precomputed on the CPU so `geom_frag.wgsl` avoids per-fragment orthonormalization.
+    pub fn new(
+        mvp: [[f32; 4]; 4],
+        cam: [f32; 4],
+        range: [f32; 4],
+        counts: [u32; 4],
+        planes: [[f32; 4]; 6],
+        light_raw: [f32; 3],
+    ) -> Self {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f32; 3], b: [f32; 3]| [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        let norm_or = |v: [f32; 3], fb: [f32; 3]| {
+            let l2 = dot(v, v);
+            if l2 > 1.0e-12 {
+                let inv = l2.sqrt().recip();
+                [v[0] * inv, v[1] * inv, v[2] * inv]
+            } else {
+                fb
+            }
+        };
+        let comb = |a: f32, u: [f32; 3], b: f32, v: [f32; 3], c: f32, w: [f32; 3]| {
+            [a * u[0] + b * v[0] + c * w[0], a * u[1] + b * v[1] + c * w[1], a * u[2] + b * v[2] + c * w[2]]
+        };
+        let l_key = norm_or(light_raw, [0.0, 0.0, 1.0]);
+        let up_ref = if l_key[2].abs() > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let right_s = norm_or(cross(up_ref, l_key), [1.0, 0.0, 0.0]);
+        let up_s = cross(l_key, right_s);
+        let view_dir = norm_or(comb(0.84, l_key, 0.32, right_s, -0.44, up_s), l_key);
+        let l_fill = norm_or(comb(0.55, l_key, 0.78, right_s, -0.25, up_s), right_s);
+        let l_rim = norm_or(comb(-0.52, l_key, 0.45, right_s, 0.72, up_s), up_s);
+        let box1 = norm_or(comb(0.46, l_key, -0.28, right_s, 0.84, up_s), up_s);
+        let box2 = norm_or(comb(0.20, l_key, 0.72, right_s, 0.36, up_s), right_s);
+        let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+        GeoParams {
+            mvp,
+            cam,
+            range,
+            counts,
+            planes,
+            light: v4(l_key),
+            up_s: v4(up_s),
+            view_dir: v4(view_dir),
+            l_fill: v4(l_fill),
+            l_rim: v4(l_rim),
+            box1: v4(box1),
+            box2: v4(box2),
+        }
+    }
 }
 
 /// Cull meshlets outside the frustum.
@@ -420,14 +490,14 @@ impl GeoMesh {
         flags: u32,
     ) -> GeoParams {
         let (lo, hi) = self.scalar_range;
-        GeoParams {
-            mvp: view_proj,
-            cam: [eye[0], eye[1], eye[2], 0.0],
-            range: [lo, 1.0 / (hi - lo).max(1e-30), disp_scale, self.max_disp],
-            counts: [self.meshlets.meshlets.len() as u32, self.rest.len() as u32, flags, 0],
+        GeoParams::new(
+            view_proj,
+            [eye[0], eye[1], eye[2], 0.0],
+            [lo, 1.0 / (hi - lo).max(1e-30), disp_scale, self.max_disp],
+            [self.meshlets.meshlets.len() as u32, self.rest.len() as u32, flags, 0],
             planes,
-            light: [self.light[0], self.light[1], self.light[2], 0.0],
-        }
+            self.light,
+        )
     }
 
     /// Per-frame data of the vertices: displacement (xyz) and node value (w). This is all that changes from frame to frame.

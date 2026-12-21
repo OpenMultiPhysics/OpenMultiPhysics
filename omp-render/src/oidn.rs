@@ -35,6 +35,7 @@ const RELEASE_URL: &str = "https://github.com/RenderKit/oidn/releases/download";
 // ---------------------------------------------------------------------------------------------------------------------
 
 type Device = *mut c_void; // OIDNDevice
+type Buffer = *mut c_void; // OIDNBuffer
 type Filter = *mut c_void; // OIDNFilter
 
 const OIDN_DEVICE_TYPE_DEFAULT: c_int = 0;
@@ -53,8 +54,15 @@ struct Api {
     get_device_int: unsafe extern "C" fn(Device, *const c_char) -> c_int, // int oidnGetDeviceInt(OIDNDevice, const char*)
     commit_device: unsafe extern "C" fn(Device),                          // void oidnCommitDevice(OIDNDevice)
     get_device_error: unsafe extern "C" fn(Device, *mut *const c_char) -> c_int, // OIDNError oidnGetDeviceError(OIDNDevice, const char**)
+    new_buffer: unsafe extern "C" fn(Device, usize) -> Buffer, // OIDNBuffer oidnNewBuffer(OIDNDevice, size_t byteSize)
+    release_buffer: unsafe extern "C" fn(Buffer),              // void oidnReleaseBuffer(OIDNBuffer)
+    get_buffer_data: unsafe extern "C" fn(Buffer) -> *mut c_void, // void* oidnGetBufferData(OIDNBuffer)
     new_filter: unsafe extern "C" fn(Device, *const c_char) -> Filter, // OIDNFilter oidnNewFilter(OIDNDevice, const char* type)
     release_filter: unsafe extern "C" fn(Filter),                      // void oidnReleaseFilter(OIDNFilter)
+    // void oidnSetFilterImage(OIDNFilter, const char* name, OIDNBuffer, OIDNFormat, size_t width, size_t height,
+    //                         size_t byteOffset, size_t pixelByteStride, size_t rowByteStride)
+    set_filter_image:
+        unsafe extern "C" fn(Filter, *const c_char, Buffer, c_int, usize, usize, usize, usize, usize),
     // void oidnSetSharedFilterImage(OIDNFilter, const char* name, void* devPtr, OIDNFormat, size_t width, size_t height,
     //                               size_t byteOffset, size_t pixelByteStride, size_t rowByteStride)
     set_shared_filter_image:
@@ -81,8 +89,12 @@ impl Api {
             get_device_int: sym!("oidnGetDeviceInt"),
             commit_device: sym!("oidnCommitDevice"),
             get_device_error: sym!("oidnGetDeviceError"),
+            new_buffer: sym!("oidnNewBuffer"),
+            release_buffer: sym!("oidnReleaseBuffer"),
+            get_buffer_data: sym!("oidnGetBufferData"),
             new_filter: sym!("oidnNewFilter"),
             release_filter: sym!("oidnReleaseFilter"),
+            set_filter_image: sym!("oidnSetFilterImage"),
             set_shared_filter_image: sym!("oidnSetSharedFilterImage"),
             set_filter_bool: sym!("oidnSetFilterBool"),
             commit_filter: sym!("oidnCommitFilter"),
@@ -106,14 +118,59 @@ impl Api {
     }
 }
 
+/// Reusable compiled filter and host-mapped buffers for one `(w, h, has_alb, has_nrm)` configuration.
+struct CachedFilter {
+    filter: Filter,
+    color: Buffer,
+    color_ptr: *mut c_void,
+    albedo: Option<(Buffer, *mut c_void)>,
+    normal: Option<(Buffer, *mut c_void)>,
+    w: u32,
+    h: u32,
+    has_alb: bool,
+    has_nrm: bool,
+    len_f32: usize,
+}
+
+// SAFETY: `CachedFilter` is only accessed while holding `Engine::run`.
+unsafe impl Send for CachedFilter {}
+
+impl CachedFilter {
+    fn matches(&self, w: u32, h: u32, has_alb: bool, has_nrm: bool) -> bool {
+        self.w == w && self.h == h && self.has_alb == has_alb && self.has_nrm == has_nrm
+    }
+
+    fn release(self, api: &Api) {
+        unsafe {
+            (api.release_filter)(self.filter);
+            (api.release_buffer)(self.color);
+            if let Some((b, _)) = self.albedo {
+                (api.release_buffer)(b);
+            }
+            if let Some((b, _)) = self.normal {
+                (api.release_buffer)(b);
+            }
+        }
+    }
+}
+
 /// A loaded library with its committed device.
 struct Engine {
     api: Api,
     device: Device,
     path: PathBuf,
     version: String,
-    /// Serializes the denoise calls (one device).
-    run: Mutex<()>,
+    /// Serializes denoise calls and caches the last compiled filter + device buffers across frames.
+    run: Mutex<Option<CachedFilter>>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(c) = self.run.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            c.release(&self.api);
+        }
+        unsafe { (self.api.release_device)(self.device) };
+    }
 }
 
 // SAFETY: the raw device handle is only used through `run` (denoise) or read-only after creation; OIDN's handles are not tied
@@ -262,7 +319,7 @@ fn create_engine(lib: libloading::Library, path: &Path) -> Result<Engine, String
         device,
         path: path.to_path_buf(),
         version: format!("{major}.{minor}.{patch}"),
-        run: Mutex::new(()),
+        run: Mutex::new(None),
     })
 }
 
@@ -317,12 +374,153 @@ pub fn denoise(
         }
     }
     let eng = engine()?;
-    let _run = eng.run.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cached_slot = eng.run.lock().unwrap_or_else(|e| e.into_inner());
     let api = &eng.api;
     let dev = eng.device;
     let (wu, hu) = (w as usize, h as usize);
+    let (has_alb, has_nrm) = (albedo.is_some(), normal.is_some());
+    let bytes = n.checked_mul(std::mem::size_of::<f32>()).ok_or("image too large")?;
 
-    // the filter is released on every path
+    // Fast path: reuse cached OIDNFilter + OIDNBuffer set across sequence frames.
+    let need_build = cached_slot.as_ref().is_none_or(|c| !c.matches(w, h, has_alb, has_nrm));
+    let mut use_shared_fallback = false;
+    if need_build {
+        if let Some(old) = cached_slot.take() {
+            old.release(api);
+        }
+        let alloc_buf = |api: &Api, dev: Device, bytes: usize| -> Result<Option<(Buffer, *mut c_void)>, String> {
+            let b = unsafe { (api.new_buffer)(dev, bytes) };
+            if b.is_null() {
+                return Err(api.error(dev).unwrap_or_else(|| "oidnNewBuffer failed".into()));
+            }
+            let ptr = unsafe { (api.get_buffer_data)(b) };
+            if ptr.is_null() {
+                unsafe { (api.release_buffer)(b) };
+                return Ok(None);
+            }
+            Ok(Some((b, ptr)))
+        };
+        let color_buf = alloc_buf(api, dev, bytes)?;
+        let mut built = None;
+        if let Some((cb, cptr)) = color_buf {
+            let alb_res = if has_alb { alloc_buf(api, dev, bytes) } else { Ok(None) };
+            let alb_opt = match alb_res {
+                Ok(v) if has_alb && v.is_none() => {
+                    unsafe { (api.release_buffer)(cb) };
+                    use_shared_fallback = true;
+                    None
+                }
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe { (api.release_buffer)(cb) };
+                    return Err(format!("denoise: {e}"));
+                }
+            };
+            if !use_shared_fallback {
+                let nrm_res = if has_nrm { alloc_buf(api, dev, bytes) } else { Ok(None) };
+                let nrm_opt = match nrm_res {
+                    Ok(v) if has_nrm && v.is_none() => {
+                        unsafe {
+                            if let Some((ab, _)) = alb_opt {
+                                (api.release_buffer)(ab);
+                            }
+                            (api.release_buffer)(cb);
+                        }
+                        use_shared_fallback = true;
+                        None
+                    }
+                    Ok(v) => v,
+                    Err(e) => {
+                        unsafe {
+                            if let Some((ab, _)) = alb_opt {
+                                (api.release_buffer)(ab);
+                            }
+                            (api.release_buffer)(cb);
+                        }
+                        return Err(format!("denoise: {e}"));
+                    }
+                };
+                if !use_shared_fallback {
+                    let filter = unsafe { (api.new_filter)(dev, c"RT".as_ptr()) };
+                    if filter.is_null() {
+                        unsafe {
+                            if let Some((nb, _)) = nrm_opt {
+                                (api.release_buffer)(nb);
+                            }
+                            if let Some((ab, _)) = alb_opt {
+                                (api.release_buffer)(ab);
+                            }
+                            (api.release_buffer)(cb);
+                        }
+                        return Err(api.error(dev).unwrap_or_else(|| "oidnNewFilter failed".into()));
+                    }
+                    let cf = CachedFilter {
+                        filter,
+                        color: cb,
+                        color_ptr: cptr,
+                        albedo: alb_opt,
+                        normal: nrm_opt,
+                        w,
+                        h,
+                        has_alb,
+                        has_nrm,
+                        len_f32: n,
+                    };
+                    let set_img = |name: &CStr, buf: Buffer| unsafe {
+                        // pixel and row strides 0: tightly packed
+                        (api.set_filter_image)(cf.filter, name.as_ptr(), buf, OIDN_FORMAT_FLOAT3, wu, hu, 0, 0, 0)
+                    };
+                    set_img(c"color", cf.color);
+                    if let Some((ab, _)) = cf.albedo {
+                        set_img(c"albedo", ab);
+                    }
+                    if let Some((nb, _)) = cf.normal {
+                        set_img(c"normal", nb);
+                    }
+                    set_img(c"output", cf.color); // in place, allowed by the filter
+                    unsafe {
+                        (api.set_filter_bool)(cf.filter, c"hdr".as_ptr(), true);
+                        if has_alb || has_nrm {
+                            (api.set_filter_bool)(cf.filter, c"cleanAux".as_ptr(), true);
+                        }
+                        (api.commit_filter)(cf.filter);
+                    }
+                    if let Some(e) = api.error(dev) {
+                        cf.release(api);
+                        return Err(format!("denoise: {e}"));
+                    }
+                    built = Some(cf);
+                }
+            }
+        } else {
+            use_shared_fallback = true;
+        }
+        *cached_slot = built;
+    }
+
+    if !use_shared_fallback
+        && let Some(cf) = cached_slot.as_ref()
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(color.as_ptr(), cf.color_ptr as *mut f32, cf.len_f32);
+            if let (Some(a), Some((_, aptr))) = (albedo, cf.albedo) {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), aptr as *mut f32, cf.len_f32);
+            }
+            if let (Some(nm), Some((_, nptr))) = (normal, cf.normal) {
+                std::ptr::copy_nonoverlapping(nm.as_ptr(), nptr as *mut f32, cf.len_f32);
+            }
+            (api.execute_filter)(cf.filter);
+        }
+        if let Some(e) = api.error(dev) {
+            return Err(format!("denoise: {e}"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(cf.color_ptr as *const f32, color.as_mut_ptr(), cf.len_f32);
+        }
+        return Ok(());
+    }
+
+    // Fallback path for devices whose buffers are not directly host-mapped.
     struct FilterGuard<'a>(&'a Api, Filter);
     impl Drop for FilterGuard<'_> {
         fn drop(&mut self) {
@@ -351,7 +549,7 @@ pub fn denoise(
     set_image(c"output", color_ptr); // in place, allowed by the filter
     unsafe {
         (api.set_filter_bool)(filter, c"hdr".as_ptr(), true);
-        if albedo.is_some() || normal.is_some() {
+        if has_alb || has_nrm {
             (api.set_filter_bool)(filter, c"cleanAux".as_ptr(), true);
         }
         (api.commit_filter)(filter);

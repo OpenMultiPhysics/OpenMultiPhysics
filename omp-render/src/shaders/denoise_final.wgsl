@@ -63,6 +63,13 @@ fn is_edge(x: u32, y: u32, id: f32, z: f32) -> bool {
     return false;
 }
 
+fn hash_noise(x: u32, y: u32, seed: u32) -> f32 {
+    var v = x * 374761393u + y * 668265263u + seed * 1442695041u;
+    v = (v ^ (v >> 13u)) * 1274126177u;
+    v = v ^ (v >> 16u);
+    return f32(v & 0xffffu) / 32768.0 - 1.0;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn dn_final(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pa.dims.x;
@@ -98,7 +105,26 @@ fn dn_final(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         var d: vec3<f32>;
-        if (flag(FL_CINEMATIC)) {
+        if (flag(FL_PHYSICAL)) {
+            // ISO 12232:2019 linear exposure gain is packed in pa.cfg.z; vignetting strength in bitcast<f32>(pa.prm.y).
+            let vig_k = bitcast<f32>(pa.prm.y);
+            let dx_c = (f32(gid.x) + 0.5 - pa.cur.c.x) / max(pa.cur.c.z, 1.0);
+            let dy_c = (f32(gid.y) + 0.5 - pa.cur.c.y) / max(pa.cur.c.z, 1.0);
+            let cos2 = 1.0 / (1.0 + dx_c * dx_c + dy_c * dy_c);
+            let vig = select(1.0, mix(1.0, cos2 * cos2, clamp(vig_k, 0.0, 1.0)), pa.cur.c.w < 0.5);
+            var d_lin = max(lin, vec3<f32>(0.0)) * pa.cfg.z * vig;
+            if (flag(FL_SENSOR_NOISE)) {
+                let sd = u32(max(pa.cfg.w, 0.0)) + 1u;
+                let nr = hash_noise(gid.x, gid.y, sd * 3u);
+                let ng = hash_noise(gid.x, gid.y, sd * 3u + 1u);
+                let nb = hash_noise(gid.x, gid.y, sd * 3u + 2u);
+                let nvec = vec3<f32>(nr, ng, nb);
+                // Shot noise (Poisson approximation) + sensor read floor.
+                let sigma = sqrt(d_lin * 1.0e-3) + vec3<f32>(0.002);
+                d_lin = max(d_lin + nvec * sigma, vec3<f32>(0.0));
+            }
+            d = srgb_oetf(clamp(d_lin, vec3<f32>(0.0), vec3<f32>(1.0)));
+        } else if (flag(FL_CINEMATIC)) {
             d = agx(lin, pa.cfg.z);
         } else {
             d = srgb_oetf(lin);

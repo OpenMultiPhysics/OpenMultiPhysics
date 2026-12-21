@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-20
+
 ### Added
 * **4-wavelength hero spectral PBR renderer (`omp-render/src/spectral.rs`, `pt_spectral.wgsl`):** Stratified hero-wavelength sampling across 380–780 nm, AM0/D65 solar spectra, Planck blackbody emission, Wyman–Sloan–Shirley (2013) CIE 1931 CMFs, Cauchy dispersion, thin-film iridescence, and Hapke planetary regolith BRDF (plus `pbr_lunar_south_pole_lander` demo).
 * **Compressible ideal-gas GPU LBM & precision CFD boundaries (`lbm/`):** `comp=1` shock-capturing ideal-gas Navier–Stokes–Fourier solver (`cfd_hypersonic_cylinder_2d`, `cfd_supersonic_wedge_2d`, `cfd_transonic_airfoil_2d`), Latt–Chopard (2006) regularized open boundaries, opt-in Bouzidi (2001) curved-wall interpolated bounce-back (`IBB`), and Kang & Hassan (2011) multi-direct-forcing (`MDF`) immersed boundaries.
@@ -100,7 +102,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 * Baseline public release of OpenMultiPhysics (`MIT OR Apache-2.0`): desktop GUI (`omp`), headless CLI (`omp-cli`), MCP server (`omp-mcp`), live streaming (`omp-stream`), remote worker (`omp-worker`), single-user web server (`omp-server`) and browser portal (`omp-web`), FMI 2.0/3.0 co-simulation (`omp-fmu`), Python SDK (`pyomp`), CubeCL GPU LBM (`omp-lbm`), WBM acoustics (`wbm`), embedded SolidCraft CAD (`omp-cad`), Project Chrono multibody/FEA bridge, and Cantera v3.2 chemical kinetics bridge.
 
-[Unreleased]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.0...v0.6.1

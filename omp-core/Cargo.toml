@@ -1,6 +1,6 @@
 [package]
 name = "omp-core"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 license.workspace = true
 description = "OpenMultiPhysics core physics solvers, model graph, CAD, and Chrono/Cantera C++ bridge (headless, no demos/render/GUI)"

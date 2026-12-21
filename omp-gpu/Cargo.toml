@@ -1,6 +1,6 @@
 [package]
 name = "omp-gpu"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 license.workspace = true
 description = "OpenMultiPhysics unified multi-call GPU solver helper (omp-lbm, omp-mpm, omp-vbd)"

@@ -32,7 +32,7 @@ use omp::render::scene::{
 };
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Component and depth per pixel of a software-rendered frame.
 pub(super) type CpuPick = PickBuffer;
@@ -95,10 +95,10 @@ impl Mag3dOptsUi for Mag3dOpts {
         if self.show_streamlines {
             ui.add(egui::Slider::new(&mut self.n_streamlines, 6..=96).text("seeds"));
         }
-        ui.checkbox(&mut self.show_isosurface, "|B| isosurface")
-            .on_hover_text("Marching-tetrahedra constant-|B| contour surface at a fraction of peak |B|");
+        ui.checkbox(&mut self.show_isosurface, "|B| isosurfaces")
+            .on_hover_text("Marching-tetrahedra constant-|B| contour surfaces colored by field value");
         if self.show_isosurface {
-            ui.add(egui::Slider::new(&mut self.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
+            ui.add(egui::Slider::new(&mut self.iso_levels, 2..=10).text("levels"));
             ui.add(egui::Slider::new(&mut self.iso_alpha, 0.1..=1.0).text("iso opacity").max_decimals(2));
         }
     }
@@ -253,6 +253,8 @@ pub struct View3D {
     pub(super) label_cache: Option<LabelCache>,
     /// per-legend user collapse override (keyed by legend label; absent = auto-fit to viewport height)
     pub(super) legend_collapsed: HashMap<String, bool>,
+    /// optional user-pinned `(min, max)` value range per legend label (in native field units)
+    pub legend_ranges: HashMap<String, (f32, f32)>,
     /// screen rects of rendered legend cards / collapsed side tabs on the last frame (for input exclusion)
     pub(super) legend_rects: Vec<Rect>,
     /// screen rect of the bottom-right render status readout on the last frame (overlays keep clear of it)
@@ -325,7 +327,7 @@ impl Default for View3D {
             tex: None,
             show_ground: true,
             show_axes: false,
-            show_glyphs: true,
+            show_glyphs: false,
             hidden_parts: HashSet::new(),
             scene_cache: Default::default(),
             frame: None,
@@ -336,7 +338,7 @@ impl Default for View3D {
             box_start: None,
             user_panned: false,
             ext_nav: false,
-            mag3d: Mag3dOpts::default(),
+            mag3d: Mag3dOpts { show_vectors: false, ..Default::default() },
             comp_appearances: HashMap::new(),
             model_dir: None,
             live: render_panel::default_settings(),
@@ -352,6 +354,7 @@ impl Default for View3D {
             nav: geom_nav::NavState::default(),
             label_cache: None,
             legend_collapsed: HashMap::new(),
+            legend_ranges: HashMap::new(),
             legend_rects: Vec::new(),
             perf_rect: None,
             retained: RetainedState::default(),
@@ -530,6 +533,92 @@ pub(super) struct Frame {
     live: bool,
 }
 
+/// Process-wide `Weak`-guarded content-hash caches for immutable `Visual::Mesh` and
+/// `Visual::Terrain` buffers so `frame_key` never re-hashes large geometry arrays each frame.
+struct MeshHashEntry {
+    nodes: Weak<Vec<i32>>,
+    tris: Weak<Vec<[u32; 3]>>,
+    tri_elem: Weak<Vec<u32>>,
+    lines: Weak<Vec<[u32; 2]>>,
+    hash: u64,
+}
+
+impl MeshHashEntry {
+    fn alive(&self) -> bool {
+        self.nodes.strong_count() > 0
+            && self.tris.strong_count() > 0
+            && self.tri_elem.strong_count() > 0
+            && self.lines.strong_count() > 0
+    }
+}
+
+static MESH_HASH_CACHE: OnceLock<Mutex<HashMap<[usize; 4], MeshHashEntry>>> = OnceLock::new();
+static TERRAIN_HASH_CACHE: OnceLock<Mutex<HashMap<usize, (Weak<Vec<f32>>, u64)>>> = OnceLock::new();
+
+fn cached_mesh_hash(
+    nodes: &Arc<Vec<i32>>,
+    tris: &Arc<Vec<[u32; 3]>>,
+    tri_elem: &Arc<Vec<u32>>,
+    lines: &Arc<Vec<[u32; 2]>>,
+) -> u64 {
+    let key = [
+        Arc::as_ptr(nodes) as usize,
+        Arc::as_ptr(tris) as usize,
+        Arc::as_ptr(tri_elem) as usize,
+        Arc::as_ptr(lines) as usize,
+    ];
+    let cache = MESH_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(e) = map.get(&key)
+        && e.alive()
+    {
+        return e.hash;
+    }
+    let mut kh = KeyHasher { h: 0x517C_C1B7_2722_0A95, seen: HashSet::new() };
+    kh.pod(nodes.as_slice());
+    kh.pod(tris.as_slice());
+    kh.pod(tri_elem.as_slice());
+    kh.pod(lines.as_slice());
+    let hash = kh.h;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 256 {
+            map.retain(|_, e| e.alive());
+        }
+        map.insert(
+            key,
+            MeshHashEntry {
+                nodes: Arc::downgrade(nodes),
+                tris: Arc::downgrade(tris),
+                tri_elem: Arc::downgrade(tri_elem),
+                lines: Arc::downgrade(lines),
+                hash,
+            },
+        );
+    }
+    hash
+}
+
+fn cached_terrain_hash(heights: &Arc<Vec<f32>>) -> u64 {
+    let key = Arc::as_ptr(heights) as usize;
+    let cache = TERRAIN_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some((w, h)) = map.get(&key)
+        && w.strong_count() > 0
+    {
+        return *h;
+    }
+    let mut kh = KeyHasher { h: 0x517C_C1B7_2722_0A95, seen: HashSet::new() };
+    kh.pod(heights.as_slice());
+    let hash = kh.h;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 256 {
+            map.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        map.insert(key, (Arc::downgrade(heights), hash));
+    }
+    hash
+}
+
 /// Fast 64-bit hash of the inputs of a frame (change detection, not security).
 struct KeyHasher {
     h: u64,
@@ -548,8 +637,7 @@ impl KeyHasher {
     fn f32(&mut self, x: f32) {
         self.u64(x.to_bits() as u64);
     }
-    fn bytes(&mut self, b: &[u8]) {
-        self.u64(b.len() as u64);
+    fn bytes_raw(&mut self, b: &[u8]) {
         let mut it = b.chunks_exact(8);
         for c in &mut it {
             self.u64(u64::from_le_bytes(c.try_into().unwrap()));
@@ -561,9 +649,33 @@ impl KeyHasher {
             self.u64(u64::from_le_bytes(w));
         }
     }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u64(b.len() as u64);
+        self.bytes_raw(b);
+    }
     /// Plain-data slices only (arrays of numbers with no padding bytes).
     fn pod<T: bytemuck::Pod>(&mut self, s: &[T]) {
         self.bytes(bytemuck::cast_slice(s));
+    }
+    /// O(1)-bounded hash for large plain-data slices: hashes pointer and length plus all elements
+    /// when `len <= 32`, or first, last, and 16 evenly spaced interior elements when `len > 32`
+    /// so in-place mutations are detected without scanning large buffers every frame.
+    fn pod_sampled<T: bytemuck::Pod>(&mut self, s: &[T]) {
+        let len = s.len();
+        self.u64(s.as_ptr() as usize as u64);
+        self.u64(len as u64);
+        if len <= 32 {
+            self.pod(s);
+            return;
+        }
+        self.bytes_raw(bytemuck::bytes_of(&s[0]));
+        self.bytes_raw(bytemuck::bytes_of(&s[len - 1]));
+        const SAMPLES: usize = 16;
+        let span = (len - 1) as u64;
+        for i in 1..=SAMPLES {
+            let idx = ((i as u64 * span) / (SAMPLES as u64 + 1)) as usize;
+            self.bytes_raw(bytemuck::bytes_of(&s[idx]));
+        }
     }
     fn colors(&mut self, cs: &[Color32]) {
         self.u64(cs.len() as u64);
@@ -573,15 +685,6 @@ impl KeyHasher {
     }
     fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
-    }
-    fn shared<T: bytemuck::Pod>(&mut self, ptr: usize, data: &[T]) {
-        self.u64(ptr as u64);
-        if self.seen.insert(ptr) {
-            self.pod(data);
-        }
-    }
-    fn arc<T: bytemuck::Pod>(&mut self, a: &Arc<Vec<T>>) {
-        self.shared(Arc::as_ptr(a) as usize, a.as_slice());
     }
     fn anchor(&mut self, a: &Anchor) {
         self.u64(a.body as u64);
@@ -650,10 +753,11 @@ impl KeyHasher {
                     NodeSrc::Global => u64::MAX,
                     NodeSrc::Mp(m) => *m as u64,
                 });
-                self.arc(nodes);
-                self.arc(tris);
-                self.arc(tri_elem);
-                self.arc(lines);
+                self.u64(Arc::as_ptr(nodes) as usize as u64);
+                self.u64(Arc::as_ptr(tris) as usize as u64);
+                self.u64(Arc::as_ptr(tri_elem) as usize as u64);
+                self.u64(Arc::as_ptr(lines) as usize as u64);
+                self.u64(cached_mesh_hash(nodes, tris, tri_elem, lines));
                 self.pod(color);
                 self.str(name);
                 self.u64(stress.map(|s| s as u64).unwrap_or(u64::MAX));
@@ -711,7 +815,8 @@ impl KeyHasher {
                 }
                 self.u64(*nx as u64);
                 self.u64(*ny as u64);
-                self.arc(heights);
+                self.u64(Arc::as_ptr(heights) as usize as u64);
+                self.u64(cached_terrain_hash(heights));
                 self.u64(*deformable as u64);
             }
             Visual::Particles { comp, cloud, radius, color, name } => {
@@ -726,30 +831,30 @@ impl KeyHasher {
     }
     fn snapshot(&mut self, s: &Snapshot, soil_hashes: &mut HashMap<usize, (Weak<Vec<f32>>, u64)>) {
         self.f64(s.t);
-        self.pod(&s.bodies);
-        self.pod(&s.nodes);
+        self.pod_sampled(&s.bodies);
+        self.pod_sampled(&s.nodes);
         self.u64(s.mp.len() as u64);
         for m in &s.mp {
-            self.pod(m);
+            self.pod_sampled(m);
         }
-        self.pod(&s.field);
+        self.pod_sampled(&s.field);
         self.u64(s.stress.len() as u64);
         for m in &s.stress {
-            self.pod(m);
+            self.pod_sampled(m);
         }
         self.u64(s.efield.len() as u64);
         for m in &s.efield {
-            self.pod(m);
+            self.pod_sampled(m);
         }
         self.u64(s.plastic.len() as u64);
         for m in &s.plastic {
-            self.pod(m);
+            self.pod_sampled(m);
         }
         self.u64(s.particles.len() as u64);
         for m in &s.particles {
-            self.pod(m);
+            self.pod_sampled(m);
         }
-        self.pod(&s.scalars);
+        self.pod_sampled(&s.scalars);
         self.u64(s.soil.len() as u64);
         for tiles in &s.soil {
             self.u64(tiles.len() as u64);
@@ -1097,13 +1202,14 @@ impl View3D {
                 _ => false,
             }
         };
+        let lod = self.live.preset == LivePreset::Raster;
         let has_custom = visuals.iter().any(intercept);
         if !has_custom {
             let mut so = self.scene_opts(o, reference, dark);
             if hidden_full_bounds.is_some() {
                 so.bounds = hidden_full_bounds.or(so.bounds);
             }
-            return RenderScene::extract(visuals, snap, &so, cam, true, &self.scene_cache);
+            return RenderScene::extract(visuals, snap, &so, cam, lod, &self.scene_cache);
         }
 
         // Keep full scene bounds (including intercepted & hidden visuals) so ground grid sizing stays identical
@@ -1111,7 +1217,7 @@ impl View3D {
         let pass_visuals: Vec<Visual> = visuals.iter().filter(|v| !intercept(v)).cloned().collect();
         let mut so = self.scene_opts(o, reference, dark);
         so.bounds = full_bounds;
-        let mut rs = RenderScene::extract(&pass_visuals, snap, &so, cam, true, &self.scene_cache);
+        let mut rs = RenderScene::extract(&pass_visuals, snap, &so, cam, lod, &self.scene_cache);
 
         let eff_cm = self.effective_colormap();
         let cm = |t: f32| Self::eval_colormap(eff_cm, t);
@@ -2193,14 +2299,17 @@ impl View3D {
         if std::ptr::eq(snap, reference) {
             k.u64(1);
         } else {
-            k.pod(&reference.bodies);
-            k.pod(&reference.nodes);
+            k.u64(2);
+            k.f64(reference.t);
+            k.pod_sampled(&reference.bodies);
+            k.pod_sampled(&reference.nodes);
+            k.u64(reference.mp.len() as u64);
             for m in &reference.mp {
-                k.pod(m);
+                k.pod_sampled(m);
             }
             k.u64(reference.particles.len() as u64);
             for p in &reference.particles {
-                k.pod(p);
+                k.pod_sampled(p);
             }
         }
         k.f32(o.t_range.0);
@@ -2361,6 +2470,7 @@ impl View3D {
             k.f32(self.mag3d.slice_alpha);
             k.u64(self.mag3d.max_vectors as u64);
             k.u64(self.mag3d.n_streamlines as u64);
+            k.u64(self.mag3d.iso_levels as u64);
             k.f32(self.mag3d.iso_frac);
             k.f32(self.mag3d.iso_alpha);
             k.u64(self.mag3d.active_domain.map(|i| i as u64 + 1).unwrap_or(0));
@@ -3001,6 +3111,28 @@ impl View3D {
                 perf_rect = Some(pill);
             }
         }
+        // PBR physical sensor exposure HUD badge (e.g. "f/8 | 1/250 s | ISO 100")
+        if (self.live.color_mode == omp::render::pt::ColorMode::PhysicalSensor
+            || self.live.preset == LivePreset::Pbr)
+            && self.live.phys_cam.show_hud
+            && rect.width() > 200.0
+        {
+            let hud_txt = self.live.phys_cam.hud_label();
+            if !hud_txt.is_empty() {
+                let g = painter.layout_no_wrap(hud_txt, FontId::monospace(theme::FONT_MIN), tc);
+                let pad = Vec2::new(8.0, 3.0);
+                let sz = g.size() + pad * 2.0;
+                let bot_y = perf_rect.map_or(rect.bottom() - 10.0, |p| p.top() - 6.0);
+                let hud_pill = Rect::from_min_size(Pos2::new(rect.right() - 10.0 - sz.x, bot_y - sz.y), sz);
+                painter.rect_filled(hud_pill, CornerRadius::same(theme::r_sm()), scrim);
+                painter.rect_stroke(hud_pill, CornerRadius::same(theme::r_sm()), scrim_stroke, StrokeKind::Inside);
+                painter.galley(hud_pill.min + pad, g, tc);
+                perf_rect = Some(match perf_rect {
+                    Some(pr) => pr.union(hud_pill),
+                    None => hud_pill,
+                });
+            }
+        }
         self.perf_rect = perf_rect;
 
         // Top-left overlay readout (multi-line safe, plated with themed scrim, positioned below render controls if shown)
@@ -3088,6 +3220,16 @@ impl View3D {
         }
         for (lab, lo, hi) in &o.legends {
             all_legends.push((lab.clone(), *lo, *hi));
+        }
+        for (lab, lo, hi) in &mut all_legends {
+            if let Some(&(clo, chi)) = self.legend_ranges.get(lab)
+                && clo.is_finite()
+                && chi.is_finite()
+                && chi > clo
+            {
+                *lo = clo;
+                *hi = chi;
+            }
         }
         let mut bottom_legend_rect: Option<Rect> = None;
         if !all_legends.is_empty() {
@@ -3194,8 +3336,15 @@ impl View3D {
                 let mut picked_cm: Option<omp::colormap::Colormap> = None;
                 let mut toggle_collapse = false;
                 let mut next_pos: Option<theme::LegendPos> = None;
+                let mut range_edit: Option<Option<(f32, f32)>> = None;
+                let cur_custom = self.legend_ranges.get(&lab).copied();
+                let unit_str = lab
+                    .rsplit_once('[')
+                    .and_then(|(_, r)| r.split_once(']').map(|(u, _)| u.trim()))
+                    .unwrap_or("");
+                let u_sel = super::viewkit::UnitSel::get(ui.ctx(), unit_str);
                 popup.show(|ui| {
-                    ui.set_min_width(184.0);
+                    ui.set_min_width(196.0);
                     ui.label(theme::semibold("Field legend").size(12.0));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -3221,12 +3370,55 @@ impl View3D {
                         }
                     });
                     ui.separator();
+                    let mut auto_r = cur_custom.is_none();
+                    if ui.checkbox(&mut auto_r, "Auto range").changed() {
+                        range_edit = Some(if auto_r { None } else { Some((lo, hi.max(lo + 1e-6))) });
+                    }
+                    if !auto_r {
+                        let (mut rlo, mut rhi) = cur_custom.unwrap_or((lo, hi));
+                        let mut dlo = u_sel.v(rlo as f64);
+                        let mut dhi = u_sel.v(rhi as f64);
+                        let mut changed = false;
+                        let step = ((dhi - dlo).abs() * 0.01).max(1e-6);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Min{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
+                            if ui.add(egui::DragValue::new(&mut dlo).speed(step).max_decimals(4)).changed() {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Max{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
+                            if ui.add(egui::DragValue::new(&mut dhi).speed(step).max_decimals(4)).changed() {
+                                changed = true;
+                            }
+                        });
+                        if changed && u_sel.a.abs() > 1e-30 {
+                            rlo = ((dlo - u_sel.b) / u_sel.a) as f32;
+                            rhi = ((dhi - u_sel.b) / u_sel.a) as f32;
+                            if rhi <= rlo {
+                                rhi = rlo + 1e-6;
+                            }
+                            range_edit = Some(Some((rlo, rhi)));
+                        }
+                    }
+                    ui.separator();
                     let col_lbl = if collapsed { "Expand legend" } else { "Minimize legend" };
                     if ui.button(col_lbl).clicked() {
                         toggle_collapse = true;
                         ui.close();
                     }
                 });
+                if let Some(re) = range_edit {
+                    match re {
+                        Some(pair) => {
+                            self.legend_ranges.insert(lab.clone(), pair);
+                        }
+                        None => {
+                            self.legend_ranges.remove(&lab);
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
                 if let Some(c) = picked_cm {
                     self.set_colormap(c);
                     self.colormap_manual = true;
@@ -3341,8 +3533,15 @@ impl View3D {
                         }
                         let mut picked_cm: Option<omp::colormap::Colormap> = None;
                         let mut next_pos: Option<theme::LegendPos> = None;
+                        let mut range_edit: Option<Option<(f32, f32)>> = None;
+                        let cur_custom = self.legend_ranges.get(&lab).copied();
+                        let unit_str = lab
+                            .rsplit_once('[')
+                            .and_then(|(_, r)| r.split_once(']').map(|(u, _)| u.trim()))
+                            .unwrap_or("");
+                        let u_sel = super::viewkit::UnitSel::get(ui.ctx(), unit_str);
                         rpop.show(|ui| {
-                            ui.set_min_width(184.0);
+                            ui.set_min_width(196.0);
                             ui.label(theme::semibold("Field legend").size(12.0));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -3367,7 +3566,50 @@ impl View3D {
                                     next_pos = Some(theme::LegendPos::Right);
                                 }
                             });
+                            ui.separator();
+                            let mut auto_r = cur_custom.is_none();
+                            if ui.checkbox(&mut auto_r, "Auto range").changed() {
+                                range_edit = Some(if auto_r { None } else { Some((lo, hi.max(lo + 1e-6))) });
+                            }
+                            if !auto_r {
+                                let (mut rlo, mut rhi) = cur_custom.unwrap_or((lo, hi));
+                                let mut dlo = u_sel.v(rlo as f64);
+                                let mut dhi = u_sel.v(rhi as f64);
+                                let mut changed = false;
+                                let step = ((dhi - dlo).abs() * 0.01).max(1e-6);
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Min{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
+                                    if ui.add(egui::DragValue::new(&mut dlo).speed(step).max_decimals(4)).changed() {
+                                        changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Max{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
+                                    if ui.add(egui::DragValue::new(&mut dhi).speed(step).max_decimals(4)).changed() {
+                                        changed = true;
+                                    }
+                                });
+                                if changed && u_sel.a.abs() > 1e-30 {
+                                    rlo = ((dlo - u_sel.b) / u_sel.a) as f32;
+                                    rhi = ((dhi - u_sel.b) / u_sel.a) as f32;
+                                    if rhi <= rlo {
+                                        rhi = rlo + 1e-6;
+                                    }
+                                    range_edit = Some(Some((rlo, rhi)));
+                                }
+                            }
                         });
+                        if let Some(re) = range_edit {
+                            match re {
+                                Some(pair) => {
+                                    self.legend_ranges.insert(lab.clone(), pair);
+                                }
+                                None => {
+                                    self.legend_ranges.remove(&lab);
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
                         if let Some(c) = picked_cm {
                             self.set_colormap(c);
                             self.colormap_manual = true;

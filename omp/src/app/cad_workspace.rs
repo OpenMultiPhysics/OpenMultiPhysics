@@ -32,7 +32,7 @@ use omp::materials::{self, MaterialState};
 use omp::model::Project;
 use omp::run::Snapshot;
 use serde_json::json;
-use solidcraft_embed::{BodyTessSi, EmbeddedCadEditor, JointSummarySi, SketchAreaSi, SolidCraftHost};
+use solidcraft_embed::{BodyTessSi, EmbeddedCadEditor, HostWorkspace, JointSummarySi, SketchAreaSi, SolidCraftHost};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
@@ -368,7 +368,26 @@ fn add_editor_document(st: &mut GeomEditorState, project: &mut Project) -> Strin
 /// Puts `json` (`None` or blank: an empty design) into the live editor, which is created on first use.
 fn load_editor(st: &mut GeomEditorState, json: Option<&str>, render_state: Option<&RenderState>) {
     let json = json.filter(|j| !j.trim().is_empty());
-    let ed = st.embedded_cad.get_or_insert_with(|| EmbeddedCadEditor::new(render_state));
+    let ed = st.embedded_cad.get_or_insert_with(|| {
+        let mut ed = EmbeddedCadEditor::new(render_state);
+        ed.set_host_workspaces(vec![
+            HostWorkspace {
+                id: "physics_setup".to_string(),
+                label: "Physics setup".to_string(),
+                icon: "gear".to_string(),
+                description: "Materials, physics roles, CAD joints, simulation prep and model conversion".to_string(),
+                tabs: "Assign · Mates · Prepare · Model · Exchange".to_string(),
+            },
+            HostWorkspace {
+                id: "mesh".to_string(),
+                label: "Mesh".to_string(),
+                icon: "mesh_body".to_string(),
+                description: "Finite-element mesh generation, quality diagnostics and persistent face interfaces".to_string(),
+                tabs: "Mesh · Interfaces · Regions · Check · Exchange".to_string(),
+            },
+        ]);
+        ed
+    });
     ed.ensure_wgpu(render_state);
     if let Some(j) = json {
         if let Err(e) = ed.load_design_json(j) {
@@ -924,18 +943,59 @@ pub fn refine_mesh_for_face(
     true
 }
 
-/// Renders the Design stage viewport:
-/// - Native `EmbeddedCadEditor::ui` when a `CadDocument` is active and `wgpu` is available.
-/// - Non-blocking warning banner + read-only software `View3D` preview when `!editor.has_wgpu()`.
-/// - Clean banner + `"Edit in CAD (convert to SolidCraft)"` CTA + OMP 3D preview when the project
-///   only has legacy `GeomOp` assets and no `CadDocument`.
+/// Whether the Geometry `Design` stage will render SolidCraft's own CAD ribbon directly below OMP's
+/// workspace tab bar (so OMP should collapse its command-groups row to avoid showing two stacked ribbons).
+pub fn uses_embedded_cad_ribbon(d: &Doc, has_wgpu: bool) -> bool {
+    if !has_wgpu
+        || d.workspace != super::ribbon::Workspace::Geometry
+        || !matches!(d.geom_sub, GeomSubView::Cad | GeomSubView::Sketch)
+    {
+        return false;
+    }
+    let effective_asset = d
+        .geom_editor
+        .selected_asset
+        .filter(|&id| d.project.geometry(id).is_some())
+        .or_else(|| {
+            (d.geom_editor.view_target == GeomViewTarget::Asset)
+                .then(|| d.project.geometries.first().map(|g| g.id))
+                .flatten()
+        });
+    let is_legacy_design = d.geom_editor.view_target == GeomViewTarget::Asset
+        && d.geom_editor.embedded_doc_id.is_none()
+        && effective_asset
+            .and_then(|id| d.project.geometry(id))
+            .is_some_and(|g| g.cad_source.is_none());
+    if is_legacy_design {
+        return false;
+    }
+    if let Some(ed) = d.geom_editor.embedded_cad.as_ref() {
+        return ed.has_wgpu();
+    }
+    let has_cad = resolve_active_cad_doc_id(&d.geom_editor, &d.project).is_some();
+    let blank = d.project.geometries.is_empty() && d.project.assemblies.is_empty();
+    has_cad || blank
+}
+
+/// Renders the Design stage viewport and invokes `draw_stage_strip` directly underneath the active
+/// main ribbon:
+/// - Native `EmbeddedCadEditor::ui_with_sub_ribbon` when a `CadDocument` (or blank scratch design)
+///   is active and `wgpu` is available, placing the Geometry stage/part strip right below SolidCraft's
+///   CAD ribbon and above its Browser, Timeline, and 3D viewport.
+/// - Non-blocking warning banner + read-only software `View3D` preview when `!editor.has_wgpu()`,
+///   with the stage/part strip directly below OMP's ribbon.
+/// - Returns `false` (after drawing the stage/part strip) when no CAD document can be shown so the
+///   caller can display the appropriate empty state.
 pub fn show_design_viewport(
     ui: &mut egui::Ui,
     d: &mut Doc,
     render_state: Option<&RenderState>,
+    sub_ribbon_h: f32,
+    draw_stage_strip: impl FnOnce(&mut egui::Ui, &mut Doc),
     out: &mut EditorOut,
-) -> bool {
+) -> (bool, Option<(GeomEditorStage, GeomSubView)>) {
     let dark = ui.visuals().dark_mode;
+    let mut draw_strip = Some(draw_stage_strip);
     let active_doc_id = {
         let Doc { project, geom_editor, .. } = d;
         ensure_embedded_editor(geom_editor, project, render_state)
@@ -943,7 +1003,10 @@ pub fn show_design_viewport(
     let blank = d.project.geometries.is_empty() && d.project.assemblies.is_empty();
     if active_doc_id.is_none() {
         if !blank || render_state.is_none() {
-            return false; // the caller shows the features of a geometry, or what to do next
+            if let Some(f) = draw_strip.take() {
+                f(ui, d);
+            }
+            return (false, None); // the caller shows the features of a geometry, or what to do next
         }
         if !d.geom_editor.cad_ui.scratch {
             load_editor(&mut d.geom_editor, None, render_state);
@@ -952,11 +1015,23 @@ pub fn show_design_viewport(
     }
 
     if d.geom_editor.embedded_cad.as_ref().is_some_and(|ed| ed.has_wgpu()) {
-        if let Some(ed) = d.geom_editor.embedded_cad.as_mut() {
+        let mut requested_stage = None;
+        if let Some(mut ed) = d.geom_editor.embedded_cad.take() {
             let themed = ed.set_theme(&cad_theme(dark));
             debug_assert!(themed.is_ok(), "{themed:?}");
-            ed.ui(ui);
-            d.geom_editor.last_selection = ed.selection();
+            ed.ui_with_sub_ribbon(ui, sub_ribbon_h, |ui| {
+                if let Some(f) = draw_strip.take() {
+                    f(ui, d);
+                }
+            });
+            requested_stage = ed.take_host_workspace_request().and_then(|id| match id.as_str() {
+                "physics_setup" => Some((GeomEditorStage::AssemblyMaterials, GeomSubView::Assembly)),
+                "mesh" => Some((GeomEditorStage::MeshingInterfaces, GeomSubView::Mesh)),
+                _ => None,
+            });
+            let selection = ed.selection();
+            d.geom_editor.embedded_cad = Some(ed);
+            d.geom_editor.last_selection = selection;
         }
         // A drag changes the design with every frame; the model follows when it ends.
         let rev = d.geom_editor.embedded_cad.as_ref().map(|ed| ed.revision());
@@ -971,9 +1046,12 @@ pub fn show_design_viewport(
                 out.discrete_commit = true;
             }
         }
-        return true;
+        return (true, requested_stage);
     }
-    let Some(doc_id) = active_doc_id else { return false };
+    if let Some(f) = draw_strip.take() {
+        f(ui, d);
+    }
+    let Some(doc_id) = active_doc_id else { return (false, None) };
 
     // Software fallback when wgpu is unavailable (e.g. OMP_RENDERER=glow):
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -1001,7 +1079,7 @@ pub fn show_design_viewport(
         }
         show_cad_software_preview(ui, d, &doc_id, dark);
     });
-    true
+    (true, None)
 }
 
 /// Renders the software `View3D` preview of the active `CadDocument`'s cached bodies (used for both

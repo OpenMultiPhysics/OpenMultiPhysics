@@ -74,6 +74,11 @@ impl Default for PdeView {
 }
 
 impl PdeView {
+    /// Refits the 2D PDE mesh camera to its data bounds.
+    pub fn reset_views(&mut self) {
+        self.cam.fitted = false;
+    }
+
     pub fn reset(&mut self) {
         self.comp = 0;
         self.bounds = None;
@@ -222,7 +227,14 @@ impl PdeView {
             fr.label.clone()
         } else {
             match f.axis.as_str() {
-                "t" => format!("t = {}", viewkit::fmt_time(fr.t)),
+                "t" => {
+                    let tf = viewkit::TimeFormat::for_span(
+                        f.frames.first().map_or(0.0, |x| x.t),
+                        f.frames.last().map_or(0.0, |x| x.t),
+                        f.frames.len(),
+                    );
+                    format!("t = {}", tf.fmt_with_unit(fr.t))
+                }
                 "mode" => format!("mode {}", fr.t as i64),
                 "f" => format!("f = {} Hz", fmt2(fr.t)),
                 _ => "static".into(),
@@ -288,11 +300,10 @@ impl PdeView {
                         // ------------------------------------------------ Top wide 2D PDE spatial field card
                         let card_title = format!("{} — {}", f.comp, f.field);
                         let card_sub = format!(
-                            "{} · {} {} of {}",
+                            "{} · {} {}",
                             caption,
                             axis_name(&f.axis),
-                            fi + 1,
-                            f.frames.len()
+                            viewkit::fmt_frame_progress(fi, f.frames.len()),
                         );
                         let mut next_comp: Option<usize> = None;
                         let mut do_fit = false;

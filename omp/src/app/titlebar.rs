@@ -1,4 +1,4 @@
-//! Custom 38 px application bar (replaces the OS title bar and menu bar): brand/Home button,
+//! Custom 30 px application bar (replaces the OS title bar and menu bar): brand/Home button,
 //! File menu, Save / Undo / Redo, model document tabs, `+`, Assistant toggle, Preferences,
 //! Help menu, and (on Windows / Linux) native-style window controls.
 
@@ -9,7 +9,7 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 
-pub const BAR_H: f32 = 38.0;
+pub const BAR_H: f32 = 30.0;
 /// macOS keeps its native window buttons (traffic lights) at the left of the bar.
 pub const MAC: bool = cfg!(target_os = "macos");
 const MAC_PAD: f32 = 76.0;
@@ -59,7 +59,7 @@ fn icon_button(ui: &mut egui::Ui, size: Vec2, enabled: bool, selected: bool, tip
         ink.gamma_multiply(0.88)
     };
     if enabled && (resp.hovered() || selected) {
-        let bg = Rect::from_center_size(rect.center(), vec2(size.x.min(30.0), 26.0));
+        let bg = Rect::from_center_size(rect.center(), vec2(size.x.min(30.0), 22.0));
         let f = if selected && !resp.hovered() {
             theme::bar_tab(dark)
         } else {
@@ -67,7 +67,7 @@ fn icon_button(ui: &mut egui::Ui, size: Vec2, enabled: bool, selected: bool, tip
         };
         ui.painter().rect_filled(bg, theme::r_sm() as f32, f);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, col);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(15.0)), icon, col);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
     } else {
@@ -86,17 +86,8 @@ fn window_button(ui: &mut egui::Ui, danger: bool, tip: &str, icon: Icon) -> egui
         ui.painter().rect_filled(rect, 0.0, bg);
     }
     let col = if hov && danger { theme::on_solid(err_bg) } else { theme::bar_ink(dark) };
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, col);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, col);
     resp.on_hover_text(tip)
-}
-
-/// Atoms of a bar button: the icon, followed by the text unless `compact`.
-fn icon_atoms(icon: Icon, text: &str, compact: bool) -> egui::Atoms<'static> {
-    let mut a = egui::Atoms::new(icons::atom(icon));
-    if !compact {
-        a.push_right(RichText::new(text).size(14.0));
-    }
-    a
 }
 
 /// Menu button of the bar (flat, opens a popup menu below it, with optional tooltip).
@@ -113,7 +104,7 @@ fn bar_menu<'a>(ui: &mut egui::Ui, w: f32, text: impl egui::IntoAtoms<'a>, tip: 
 
 fn vsep(ui: &mut egui::Ui) {
     ui.add_space(5.0);
-    let (r, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 15.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
     ui.add_space(5.0);
 }
@@ -147,7 +138,7 @@ fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> boo
     };
     if enabled && resp.hovered() {
         ui.painter().rect_filled(
-            Rect::from_center_size(rect.center(), vec2(rect.width(), 26.0)),
+            Rect::from_center_size(rect.center(), vec2(rect.width(), 22.0)),
             5.0,
             v.widgets.hovered.bg_fill.gamma_multiply(0.9),
         );
@@ -162,7 +153,7 @@ fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> boo
 /// One model tab on the top app bar. Long tab names truncate cleanly with an ellipsis.
 fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct {
     let resp = ui.interact(rect, egui::Id::unique(("tab", t.id)), Sense::click());
-    let close_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y + 1.0), vec2(17.0, 17.0));
+    let close_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y + 0.5), vec2(16.0, 16.0));
     let cresp = ui.interact(close_rect, egui::Id::unique(("tab_close", t.id)), Sense::click());
     let hov = resp.hovered() || cresp.hovered();
     let dark = ui.visuals().dark_mode;
@@ -184,28 +175,28 @@ fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct 
     };
     let mut x = rect.left() + 10.0;
     if t.running {
-        let r = Rect::from_center_size(pos2(x + 6.0, rect.center().y + 1.0), vec2(12.0, 12.0));
+        let r = Rect::from_center_size(pos2(x + 6.0, rect.center().y + 0.5), vec2(12.0, 12.0));
         egui::Spinner::new().size(12.0).color(theme::accent(dark)).paint_at(ui, r);
         x += 17.0;
     }
     if t.dirty {
-        ui.painter().circle_filled(pos2(x + 3.5, rect.center().y + 1.0), 3.0, theme::unsaved(dark));
+        ui.painter().circle_filled(pos2(x + 3.5, rect.center().y + 0.5), 3.0, theme::unsaved(dark));
         x += 10.0;
     }
     let text_right = (close_rect.left() - 3.0).max(x + 10.0);
     let text_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(text_right, rect.bottom()));
-    let font = if active { theme::font_medium(12.5) } else { egui::FontId::proportional(12.5) };
+    let font = if active { theme::font_medium(12.0) } else { egui::FontId::proportional(12.0) };
     let mut job = egui::text::LayoutJob::simple_singleline(t.title.clone(), font, col);
     job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(12.0));
     let galley = ui.painter().layout_job(job);
     ui.painter().with_clip_rect(text_rect).galley(
-        pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5 + 1.0),
+        pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5 + 0.5),
         galley,
         col,
     );
     if hov || active {
         if cresp.hovered() {
-            ui.painter().circle_filled(close_rect.center(), 8.0, theme::bar_hover(dark));
+            ui.painter().circle_filled(close_rect.center(), 7.5, theme::bar_hover(dark));
         }
         let xcol = if cresp.hovered() { theme::bar_ink(dark) } else { col };
         icons::paint(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)), ic::CLOSE, xcol);
@@ -268,14 +259,14 @@ impl OmpApp {
         ui.add_space(if MAC { MAC_PAD } else { 10.0 });
         // Brand button (logo + name -> Home)
         let brand_w = if compact { 32.0 } else { 146.0 };
-        let (br, bresp) = ui.allocate_exact_size(vec2(brand_w, 28.0), Sense::click());
+        let (br, bresp) = ui.allocate_exact_size(vec2(brand_w, 24.0), Sense::click());
         if self.home || bresp.hovered() {
             ui.painter().rect_filled(br, theme::r_sm() as f32, if self.home { theme::bar_tab(dark) } else { theme::bar_hover(dark) });
         }
-        let lr = Rect::from_center_size(pos2(br.left() + 15.0, br.center().y), vec2(20.0, 20.0));
+        let lr = Rect::from_center_size(pos2(br.left() + 15.0, br.center().y), vec2(18.0, 18.0));
         paint_logo(ui.painter(), lr);
         if !compact {
-            let g = ui.painter().layout_no_wrap("OpenMultiPhysics".into(), theme::font_semibold(12.5), bar_ink);
+            let g = ui.painter().layout_no_wrap("OpenMultiPhysics".into(), theme::font_semibold(12.0), bar_ink);
             ui.painter().galley(pos2(lr.right() + 7.0, br.center().y - g.size().y * 0.5), g, bar_ink);
         }
         if bresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Home: start, recent models, and example library").clicked() {
@@ -285,7 +276,7 @@ impl OmpApp {
         bar_menu(
             ui,
             40.0,
-            theme::medium("File").size(12.5).color(bar_ink),
+            theme::medium("File").size(12.0).color(bar_ink),
             "File actions: new, open, save, import, export",
             |ui| self.file_menu(ui),
         );
@@ -367,7 +358,7 @@ impl OmpApp {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 for (i, t) in tabs.iter().enumerate() {
                     let (slot, _) = ui.allocate_exact_size(vec2(tw, BAR_H), Sense::hover());
-                    let rect = Rect::from_min_max(pos2(slot.left(), bar.top() + 6.0), pos2(slot.right(), bar.bottom()));
+                    let rect = Rect::from_min_max(pos2(slot.left(), bar.top() + 3.0), pos2(slot.right(), bar.bottom()));
                     if scroll_to && i == active {
                         ui.scroll_to_rect(rect.expand2(vec2(30.0, 0.0)), None);
                     }
@@ -430,7 +421,7 @@ impl OmpApp {
         bar_menu(
             ui,
             30.0,
-            icons::atom_colored(ic::HELP, 16.0, bar_ink),
+            icons::atom_colored(ic::HELP, 15.0, bar_ink),
             "Help, documentation, keyboard shortcuts, and version info",
             |ui| {
                 if ui.add(icons::button(ic::BOOK, "Documentation")).clicked() {
@@ -483,14 +474,14 @@ impl OmpApp {
         // Assistant toggle (opens inside the right-hand inspector)
         let chat_on = self.inspector == super::ribbon::InspectorPage::Assistant || self.assistant.open;
         let chat_w = if compact { 30.0 } else { 92.0 };
-        let (cr, cresp) = ui.allocate_exact_size(vec2(chat_w, 26.0), Sense::click());
+        let (cr, cresp) = ui.allocate_exact_size(vec2(chat_w, 22.0), Sense::click());
         if chat_on || cresp.hovered() {
             ui.painter().rect_filled(cr, theme::r_sm() as f32, if chat_on { theme::bar_tab(dark) } else { theme::bar_hover(dark) });
         }
         let icon_c = if chat_on { theme::accent(dark) } else { bar_ink };
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(cr.left() + 14.0, cr.center().y), Vec2::splat(15.0)), ic::ASSISTANT, icon_c);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(cr.left() + 14.0, cr.center().y), Vec2::splat(14.0)), ic::ASSISTANT, icon_c);
         if !compact {
-            let g = ui.painter().layout_no_wrap("Assistant".into(), theme::font_medium(12.5), bar_ink);
+            let g = ui.painter().layout_no_wrap("Assistant".into(), theme::font_medium(12.0), bar_ink);
             ui.painter().galley(pos2(cr.left() + 26.0, cr.center().y - g.size().y * 0.5), g, bar_ink);
         }
         if cresp
@@ -508,7 +499,7 @@ impl OmpApp {
             }
         }
         if self.docs[self.active].recorder.recording {
-            let (rr, rresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+            let (rr, rresp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
             ui.painter().circle_filled(rr.center(), 4.5, theme::error(theme::bar_is_dark(dark)));
             if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Recording pyomp script — click to inspect or stop").clicked() {
                 self.show_script_window = true;

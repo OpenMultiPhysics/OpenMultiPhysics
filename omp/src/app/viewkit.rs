@@ -256,9 +256,28 @@ pub fn loop_toggle(ui: &mut egui::Ui, looping: &mut bool) {
     } else {
         "Looping off: playback stops at the last frame (click to loop)"
     };
-    if ui.add(egui::Button::selectable(*looping, icons::atom(super::icons::views::LOOP))).on_hover_text(tip).clicked() {
+    if ui
+        .add(
+            egui::Button::selectable(*looping, icons::atom(super::icons::views::LOOP))
+                .min_size(Vec2::new(26.0, 24.0)),
+        )
+        .on_hover_text(tip)
+        .clicked()
+    {
         *looping = !*looping;
     }
+}
+
+/// Uniform icon button used in playback transport bars so Skip / Step / Play / Loop buttons
+/// share identical dimensions and spacing across every viewer.
+pub fn transport_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: icons::Icon,
+    tip: &str,
+) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(icons::atom(icon)).min_size(Vec2::new(26.0, 24.0)))
+        .on_hover_text(tip)
 }
 
 /// True when Spacebar was pressed (without modifiers) to toggle playback in a result viewer,
@@ -360,11 +379,12 @@ fn paint_legend_plate(
     interactive: bool,
     cm: &dyn Fn(f32) -> Color32,
 ) -> LegendLayout {
-    let font = FontId::proportional(super::theme::FONT_MIN);
-    let g_title = painter.layout_no_wrap(label.to_string(), font.clone(), tc);
-    let g_hi = painter.layout_no_wrap(fmt2(hi as f64), font.clone(), tc);
-    let g_mid = painter.layout_no_wrap(fmt2(0.5 * (lo as f64 + hi as f64)), font.clone(), tc);
-    let g_lo = painter.layout_no_wrap(fmt2(lo as f64), font, tc);
+    let title_font = FontId::proportional(super::theme::FONT_MIN);
+    let tick_font = FontId::monospace(super::theme::FONT_MIN);
+    let g_title = painter.layout_no_wrap(label.to_string(), title_font, tc);
+    let g_hi = painter.layout_no_wrap(fmt2(hi as f64), tick_font.clone(), tc);
+    let g_mid = painter.layout_no_wrap(fmt2(0.5 * (lo as f64 + hi as f64)), tick_font.clone(), tc);
+    let g_lo = painter.layout_no_wrap(fmt2(lo as f64), tick_font, tc);
 
     let edge_pad = 8.0;
     let bar_w = 14.0;
@@ -659,6 +679,270 @@ pub fn fmt_time(t: f64) -> String {
     }
 }
 
+/// Fixed-unit, fixed-decimal, fixed-width time formatter anchored to a timeline span `[t_start, t_end]`.
+///
+/// Prevents unit switches (`0 s` → `12.5 ms` → `1 s`), disappearing trailing decimals, and width
+/// jitter during animation playback so scrubbers and neighboring controls stay completely stationary.
+#[derive(Clone, Copy, Debug)]
+pub struct TimeFormat {
+    scale: f64,
+    unit: &'static str,
+    decimals: usize,
+    val_width: usize,
+    sci: bool,
+}
+
+impl TimeFormat {
+    /// Builds a timeline-anchored formatter covering `[t_start, t_end]` over `n_frames` frames.
+    pub fn for_span(t_start: f64, t_end: f64, n_frames: usize) -> Self {
+        let max_abs = [t_start, t_end]
+            .into_iter()
+            .filter(|x| x.is_finite())
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if max_abs == 0.0 || !max_abs.is_finite() {
+            return Self { scale: 1.0, unit: "s", decimals: 2, val_width: 4, sci: false };
+        }
+        let has_neg = (t_start.is_finite() && t_start < 0.0) || (t_end.is_finite() && t_end < 0.0);
+        if max_abs >= 1e5 || max_abs < 1e-9 {
+            return Self {
+                scale: 1.0,
+                unit: "s",
+                decimals: 2,
+                val_width: if has_neg { 10 } else { 9 },
+                sci: true,
+            };
+        }
+        let (scale, unit) = if max_abs >= 1.0 {
+            (1.0, "s")
+        } else if max_abs >= 1e-3 {
+            (1e3, "ms")
+        } else if max_abs >= 1e-6 {
+            (1e6, "µs")
+        } else {
+            (1e9, "ns")
+        };
+        let max_scaled = max_abs * scale;
+        let step_scaled = if n_frames > 1 && t_start.is_finite() && t_end.is_finite() {
+            ((t_end - t_start).abs() / (n_frames - 1) as f64) * scale
+        } else {
+            0.0
+        };
+        let step_dec = if step_scaled > 0.0 && step_scaled.is_finite() {
+            (-step_scaled.log10()).ceil().clamp(0.0, 4.0) as usize
+        } else {
+            2
+        };
+        let min_dec = if max_scaled >= 100.0 { 1 } else { 2 };
+        let max_dec = if max_scaled >= 1000.0 {
+            2
+        } else if max_scaled >= 100.0 {
+            3
+        } else {
+            4
+        };
+        let decimals = step_dec.clamp(min_dec, max_dec);
+        let sample = format!("{max_scaled:.decimals$}");
+        let int_digits = sample.split('.').next().map_or(1, str::len);
+        let val_width = int_digits + if decimals > 0 { 1 + decimals } else { 0 } + usize::from(has_neg);
+        Self { scale, unit, decimals, val_width, sci: false }
+    }
+
+    /// Convenience constructor for timelines starting at `0` and ending at `total_s`.
+    pub fn for_total(total_s: f64, n_frames: usize) -> Self {
+        Self::for_span(0.0, total_s, n_frames)
+    }
+
+    /// Formats `t` in the anchored unit without appending the unit suffix, padded to constant width.
+    pub fn fmt_val(&self, t: f64) -> String {
+        if !t.is_finite() {
+            let s = fmt2(t);
+            return format!("{s:>w$}", w = self.val_width);
+        }
+        if self.sci {
+            let v = if t == 0.0 { 0.0 } else { t };
+            let s = format!("{v:.2e}");
+            return format!("{s:>w$}", w = self.val_width);
+        }
+        let raw = t * self.scale;
+        let eps = 0.5 * 10f64.powi(-(self.decimals as i32));
+        let v = if raw.abs() < eps { 0.0 } else { raw };
+        format!("{v:>w$.d$}", w = self.val_width, d = self.decimals)
+    }
+
+    /// Formats `t` with the anchored unit (`" 0.05 s"`), constant character width across the timeline.
+    pub fn fmt_with_unit(&self, t: f64) -> String {
+        format!("{} {}", self.fmt_val(t), self.unit)
+    }
+
+    /// Formats a timeline progress readout (`" 0.05 / 1.50 s"`), constant width across all frames.
+    pub fn fmt_progress(&self, t: f64, total: f64) -> String {
+        format!("{} / {} {}", self.fmt_val(t), self.fmt_val(total), self.unit)
+    }
+
+    /// Worst-case sample string for measuring a fixed-width monospace slot for [`fmt_with_unit`].
+    pub fn sample_value(&self, total: f64) -> String {
+        let zeros = "0".repeat(self.val_width);
+        let tot = self.fmt_val(total);
+        let max_tot = if tot.len() > self.val_width { tot } else { zeros };
+        format!("{max_tot} {}", self.unit)
+    }
+
+    /// Worst-case sample string for measuring a fixed-width monospace slot for [`fmt_progress`].
+    pub fn sample_progress(&self, total: f64) -> String {
+        let zeros = "0".repeat(self.val_width);
+        let tot = self.fmt_val(total);
+        let max_tot = if tot.len() > self.val_width { tot } else { zeros.clone() };
+        format!("{zeros} / {max_tot} {}", self.unit)
+    }
+}
+
+/// Request a one-frame reset of pan/zoom bounds across `viewkit::trace_plots_by` and `Cam`-based viewers.
+pub fn request_reset_views(ctx: &egui::Context) {
+    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_reset_views_flag"), true));
+}
+
+/// Read whether a one-frame "Reset views" pulse is active this frame.
+pub fn reset_views_active(ctx: &egui::Context) -> bool {
+    ctx.data(|m| m.get_temp::<bool>(egui::Id::unique("omp_reset_views_flag")).unwrap_or(false))
+}
+
+/// Clear the one-frame "Reset views" pulse at the end of `ResultsView::show`.
+pub fn clear_reset_views(ctx: &egui::Context) {
+    ctx.data_mut(|m| m.remove_temp::<bool>(egui::Id::unique("omp_reset_views_flag")));
+}
+
+/// Formats a 1-based frame counter with fixed width (`"  1 / 120"` .. `"120 / 120"`).
+pub fn fmt_frame_progress(frame: usize, n_frames: usize) -> String {
+    let w = n_frames.max(1).to_string().len();
+    let cur = if n_frames == 0 { 0 } else { (frame + 1).min(n_frames) };
+    format!("{cur:>w$} / {n_frames:>w$}")
+}
+
+/// Formats a live playback KPI value with fixed decimals so digits do not flicker in length
+/// (`12.00`, `12.30`, `12.34`) and sub-tolerance numerical noise around zero snaps cleanly to `0.00`.
+pub fn fmt_live(v: f64, scale_hint: f64) -> String {
+    if v.is_nan() {
+        return "–".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "∞".into() } else { "-∞".into() };
+    }
+    let has_hint = scale_hint.is_finite() && scale_hint > 0.0;
+    let scale = if has_hint { scale_hint.abs() } else { v.abs() };
+    let v = if scale > 0.0 && v.abs() < scale * 1e-6 { 0.0 } else { v };
+    let a = v.abs();
+    if a == 0.0 {
+        let dec = if scale >= 1000.0 {
+            1
+        } else if has_hint && scale < 1.0 {
+            (2 - scale.log10().floor() as i32).clamp(1, 4) as usize
+        } else {
+            2
+        };
+        return format!("{:.dec$}", 0.0);
+    }
+    if a >= 1e5 || (has_hint && scale < 1e-2) || (!has_hint && a < 1e-2) {
+        return format!("{v:.2e}");
+    }
+    let dec = if scale >= 1000.0 || a >= 1000.0 {
+        1
+    } else if has_hint && scale < 1.0 {
+        (2 - scale.log10().floor() as i32).clamp(1, 4) as usize
+    } else {
+        2
+    };
+    let eps = 0.5 * 10f64.powi(-(dec as i32));
+    let v = if v.abs() < eps { 0.0 } else { v };
+    format!("{v:.dec$}")
+}
+
+/// Fixed-width, fixed-decimal formatter for live sensor and telemetry readouts so digits, signs,
+/// and decimal points stay aligned without jittering or flipping to scientific notation per frame.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveNumFormat {
+    decimals: usize,
+    width: usize,
+    sci: bool,
+    zero_eps: f64,
+}
+
+impl LiveNumFormat {
+    /// Builds a formatter anchored to the expected or full-run peak magnitude `peak_abs`.
+    pub fn for_scale(peak_abs: f64, signed: bool) -> Self {
+        let scale = if peak_abs.is_finite() && peak_abs > 0.0 { peak_abs.abs() } else { 1.0 };
+        if scale >= 1e5 || scale < 1e-3 {
+            Self {
+                decimals: 2,
+                width: if signed { 10 } else { 9 },
+                sci: true,
+                zero_eps: scale * 1e-6,
+            }
+        } else {
+            let decimals = if scale >= 1000.0 {
+                1
+            } else if scale >= 1.0 {
+                2
+            } else if scale >= 0.01 {
+                3
+            } else {
+                4
+            };
+            let int_digits = if scale >= 1.0 { (scale.log10().floor() as usize) + 1 } else { 1 };
+            let width = usize::from(signed) + int_digits + 1 + decimals;
+            let zero_eps = (0.5 * 10f64.powi(-(decimals as i32))).max(scale * 1e-6);
+            Self { decimals, width, sci: false, zero_eps }
+        }
+    }
+
+    /// Formats `v` padded to constant width with fixed decimals (or scientific notation for extreme scales).
+    pub fn fmt(&self, v: f64) -> String {
+        if v.is_nan() {
+            return format!("{:>w$}", "–", w = self.width);
+        }
+        if v.is_infinite() {
+            let s = if v > 0.0 { "∞" } else { "-∞" };
+            return format!("{s:>w$}", w = self.width);
+        }
+        let v = if v.abs() < self.zero_eps { 0.0 } else { v };
+        if self.sci {
+            let s = format!("{v:.d$e}", d = self.decimals);
+            format!("{s:>w$}", w = self.width)
+        } else {
+            format!("{v:>w$.d$}", w = self.width, d = self.decimals)
+        }
+    }
+
+    /// Formats `v` followed by `unit` (or bare `v` when `unit` is empty).
+    pub fn fmt_with_unit(&self, v: f64, unit: &str) -> String {
+        if unit.is_empty() {
+            self.fmt(v)
+        } else {
+            format!("{} {unit}", self.fmt(v))
+        }
+    }
+}
+
+/// Paints `text` in a fixed-width monospace slot measured from `sample_max`, preventing controls to
+/// the right from ever shifting horizontally during playback.
+pub fn fixed_mono_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    sample_max: &str,
+    size: f32,
+    color: Color32,
+) -> egui::Response {
+    let font = FontId::monospace(size);
+    let sample_g = ui.painter().layout_no_wrap(sample_max.to_string(), font.clone(), color);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let w = sample_g.size().x.max(g.size().x).ceil();
+    let h = sample_g.size().y.max(g.size().y).max(ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let pos = Pos2::new((rect.right() - g.size().x).max(rect.left()), rect.center().y - g.size().y * 0.5);
+    ui.painter().galley(pos, g, color);
+    resp
+}
+
 /// A value with its unit ("12.5 V"); no unit for dimensionless values ("" or "-"), "s" goes through
 /// [`fmt_time`], degrees and percent attach as in [`fmt_deg`] / [`fmt_pct`].
 pub fn fmt_unit(v: f64, unit: &str) -> String {
@@ -814,12 +1098,11 @@ pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
     plot.show_crosshair(false).show_x(false).show_y(false).cursor_color(Color32::TRANSPARENT)
 }
 
-/// The plot every result view uses: [`quiet`] plus one consistent set of interactions. Dragging pans,
-/// the secondary-button drag zooms to a box, Ctrl + wheel / pinch zooms and a double click resets.
-/// The mouse wheel / trackpad scroll does NOT pan (it scrolls the page, a plot must not drift when
-/// the pointer merely passes over it). The axes (the strips below / left of the plot) are handled by
-/// [`axis_input`] instead of the plot's own axis drag, which does not keep zero in view. Names the legend only
-/// through [`with_legend`] and the axis units through [`axis_chips`].
+/// The plot every result view uses: [`quiet`] plus one consistent set of interactions. Left-dragging
+/// pans, right-dragging zooms to a box, dragging along an axis scales that axis (keeping zero in
+/// view), and double-clicking resets. Scrolling (mouse wheel or trackpad scroll/pinch) NEVER pans or
+/// zooms a plot so scrolling through dedicated results viewers never alters plot axis scales.
+/// Names the legend only through [`with_legend`] and the axis units through [`axis_chips`].
 ///
 /// Give a `salt` that contains the displayed units (`(name, x.shown, y.shown)`): the plot then starts
 /// fresh (auto bounds) when the unit changes instead of keeping bounds of the old unit.
@@ -837,10 +1120,11 @@ pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
         .y_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
 }
 
-/// Only the interaction settings of [`plot`] (no wheel panning, no built-in axis-drag zoom) for plots that keep
-/// the default crosshair read-out (audio waveform / spectrum).
+/// Only the interaction settings of [`plot`] (no scroll panning, no scroll/pinch axis zooming, no
+/// built-in axis-drag zoom; left-drag pan, right-drag box zoom, and double-click reset remain on)
+/// for plots that keep the default crosshair read-out (audio waveform / spectrum).
 pub fn calm(plot: Plot<'_>) -> Plot<'_> {
-    plot.allow_scroll(false).allow_axis_zoom_drag(false)
+    plot.allow_scroll(false).allow_zoom(false).allow_axis_zoom_drag(false)
 }
 
 /// Marker line at plot x `x` (the "now" cursor of the animations). Painted over the plot after `show`
@@ -1215,11 +1499,9 @@ pub fn axis_chips(
 }
 
 /// Mouse handling of the two axes of a plot (the strips below and left of the plot area); call it at the
-/// start of the plot closure ([`Hover::begin`] does). Scrolling across an axis (vertical on the x axis,
-/// horizontal on the y axis) zooms that axis around the pointer, scrolling along it pans, and dragging
-/// along it scales it around the point where the drag began. Scaling never leaves zero out of view
-/// when `keep0[d]` (the range is widened to include it, so a quantity far from zero cannot be zoomed in
-/// further than where zero is still on the axis). The wheel over an axis does not scroll the page.
+/// start of the plot closure ([`Hover::begin`] does). Left-dragging along an axis scales it around the
+/// point where the drag began, keeping zero in view when `keep0[d]` is true. Scroll wheel and trackpad
+/// scroll events are never intercepted so scrolling the surrounding viewer page stays unobstructed.
 pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
     let ctx = pu.ctx().clone();
     let tr = *pu.transform();
@@ -1231,15 +1513,13 @@ pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
         Rect::from_min_max(Pos2::new(frame.left(), frame.bottom()), Pos2::new(frame.right(), frame.bottom() + 18.0)),
         Rect::from_min_max(Pos2::new(frame.left() - 56.0, frame.top()), Pos2::new(frame.left(), frame.bottom())),
     ];
-    let (ptr, press, down, pressed, delta, scroll, pinch) = ctx.input(|i| {
+    let (ptr, press, down, pressed, delta) = ctx.input(|i| {
         (
             i.pointer.hover_pos(),
             i.pointer.press_origin(),
             i.pointer.primary_down(),
             i.pointer.primary_pressed(),
             i.pointer.delta(),
-            i.smooth_scroll_delta,
-            i.zoom_delta(),
         )
     });
     let key = pu.response().id.with("omp_axis_drag");
@@ -1281,21 +1561,8 @@ pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
         ctx.set_cursor_icon(if d == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
         let z = 1.0 + (0.02 * delta[d] as f64).clamp(-1.0, 1.0);
         zoom(&mut r, d, z, start);
-    } else if let (Some(d), Some(p)) = (over, ptr) {
+    } else if let Some(d) = over {
         ctx.set_cursor_icon(if d == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
-        // across the axis: zoom, along the axis: pan
-        let (across, along) = if d == 0 { (scroll.y, scroll.x) } else { (scroll.x, scroll.y) };
-        let z = (across as f64 * 0.004).exp() * pinch as f64;
-        zoom(&mut r, d, z, p);
-        if along != 0.0 {
-            let (span, px) = (r[d][1] - r[d][0], if d == 0 { frame.width() } else { frame.height() } as f64);
-            let shift = if d == 0 { -(along as f64) } else { along as f64 } * span / px;
-            r[d] = [r[d][0] + shift, r[d][1] + shift];
-            changed[d] = true;
-        }
-        if scroll != Vec2::ZERO {
-            ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-        }
     }
     if changed[0] {
         pu.set_plot_bounds_x(r[0][0]..=r[0][1]);
@@ -1923,19 +2190,20 @@ pub fn trace_plots_by(
     let ph = if rows > 1 { ((h - vgap * (rows as f32 - 1.0)) / rows as f32).max(110.0) } else { h };
     let w = ((ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32).max(150.0);
     let axis = egui::Id::unique((salt, "trace_axis", &xs.shown));
+    let reset_all = reset_views_active(&ctx);
     let draw = |ui: &mut egui::Ui| {
         for row in groups.chunks(per_row) {
             ui.horizontal(|ui| {
                 for (key, unit, ts) in row {
                     let ys = UnitSel::get(&ctx, unit);
-                    let resp = with_legend(
-                        ui,
-                        plot((salt, "trace", key.as_str(), &xs.shown, &ys.shown))
-                            .width(w)
-                            .height(ph)
-                            .link_axis(axis, [true, false]),
-                    )
-                    .show(ui, |pu| {
+                    let mut p = plot((salt, "trace", key.as_str(), &xs.shown, &ys.shown))
+                        .width(w)
+                        .height(ph)
+                        .link_axis(axis, [true, false]);
+                    if reset_all {
+                        p = p.reset();
+                    }
+                    let resp = with_legend(ui, p).show(ui, |pu| {
                         let mut hv = Hover::begin(pu, Some(axis));
                         for t in ts {
                             let col = super::theme::adapt_for_theme(t.color, dark);
@@ -2200,12 +2468,24 @@ pub fn unwrapped_phase(z: &[[f64; 2]]) -> Vec<f64> {
 
 /// Bode plot with explicit `reset` flag (resets zoom/pan bounds on both stacked plots when `true`).
 pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32, reset: bool) {
+    let _ = bode_ex_click(ui, salt, curves, now_f, h, reset);
+}
+
+/// Like [`bode_ex`], returning a clicked frequency in Hz (plain click or Alt+click) when the user picks a frequency on either plot.
+pub fn bode_ex_click(
+    ui: &mut egui::Ui,
+    salt: &str,
+    curves: &[FreqCurve],
+    now_f: Option<f64>,
+    h: f32,
+    reset: bool,
+) -> Option<f64> {
     if curves.is_empty() {
         ui.label(
             egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
                 .weak(),
         );
-        return;
+        return None;
     }
     let ctx = ui.ctx().clone();
     let dark = ui.visuals().dark_mode;
@@ -2217,6 +2497,7 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
     let hh = ((h - 8.0) * 0.5).max(70.0);
     let phase: Vec<Vec<f64>> = curves.iter().map(|c| unwrapped_phase(&c.z)).collect();
     let now = now_f.map(lx);
+    let mut clicked_hz: Option<f64> = None;
     for part in 0..2 {
         let name = if part == 0 { "magnitude [dB]" } else { "phase [deg]" };
         let mut base = plot((salt, "bode", part, &xs.shown))
@@ -2224,7 +2505,7 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
             .link_axis(axis, [true, false])
             .x_grid_spacer(log_marks)
             .x_axis_formatter(move |m, _| fmt2(unf(m.value)));
-        if reset {
+        if reset || reset_views_active(&ctx) {
             base = base.reset();
         }
         let base = if part == 0 { with_legend(ui, base) } else { base };
@@ -2249,6 +2530,18 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
         if let Some(x) = now {
             now_line(ui, &resp.transform, x, super::theme::cursor_now(dark));
         }
+        if resp.response.clicked()
+            && !resp.response.dragged()
+            && let Some(pos) = resp.response.interact_pointer_pos()
+            && resp.transform.frame().contains(pos)
+            && xs.a.abs() > 1e-30
+        {
+            let x_disp = unf(resp.transform.value_from_position(pos).x);
+            let f_hz = (x_disp - xs.b) / xs.a;
+            if f_hz.is_finite() && f_hz > 0.0 {
+                clicked_hz = Some(f_hz);
+            }
+        }
         resp.inner.paint_with(ui, &resp.transform, "f", &xs.shown, &unf, &|y| y);
         axis_chips(
             ui,
@@ -2258,6 +2551,7 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
             Some((name, "")),
         );
     }
+    clicked_hz
 }
 
 /// Bode plot: magnitude `20·log10 |z|` in dB above, unwrapped phase in degrees below, over a logarithmic
@@ -2278,12 +2572,26 @@ pub fn nyquist_ex(
     h: f32,
     reset: bool,
 ) {
+    let _ = nyquist_ex_click(ui, salt, curves, unit, now_f, w, h, reset);
+}
+
+/// Like [`nyquist_ex`], returning the frequency in Hz of the nearest curve point when clicked.
+pub fn nyquist_ex_click(
+    ui: &mut egui::Ui,
+    salt: &str,
+    curves: &[FreqCurve],
+    unit: &str,
+    now_f: Option<f64>,
+    w: f32,
+    h: f32,
+    reset: bool,
+) -> Option<f64> {
     if curves.is_empty() {
         ui.label(
             egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
                 .weak(),
         );
-        return;
+        return None;
     }
     let ctx = ui.ctx().clone();
     let dark = ui.visuals().dark_mode;
@@ -2292,7 +2600,7 @@ pub fn nyquist_ex(
     let conv = |c: &FreqCurve| -> Vec<[f64; 2]> { c.z.iter().map(|z| [ys.v(z[0]), ys.v(z[1])]).collect() };
     let data: Vec<Vec<[f64; 2]>> = curves.iter().map(conv).collect();
     let mut base = plot((salt, "nyquist", &ys.shown)).width(w).height(h).data_aspect(1.0);
-    if reset {
+    if reset || reset_views_active(&ctx) {
         base = base.reset();
     }
     let resp = with_legend(ui, base).show(ui, |pu| {
@@ -2332,6 +2640,7 @@ pub fn nyquist_ex(
             );
         }
     });
+    let mut clicked_hz: Option<f64> = None;
     let tr = &resp.transform;
     if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| tr.frame().contains(*p)) {
         let mut best: Option<(f32, usize, usize)> = None;
@@ -2350,6 +2659,12 @@ pub fn nyquist_ex(
             let painter = ui.painter_at(*tr.frame());
             let ring_col = if dark { Color32::WHITE } else { Color32::from_gray(30) };
             painter.circle_stroke(s, 6.0, Stroke::new(1.5, ring_col));
+            if resp.response.clicked() && !resp.response.dragged() {
+                let f = c.f[k];
+                if f.is_finite() && f > 0.0 {
+                    clicked_hz = Some(f);
+                }
+            }
             let mag = q[0].hypot(q[1]);
             let f_txt = fmt_unit(fs.v(c.f[k]), &fs.shown);
             let re_txt = fmt_unit(q[0], &ys.shown);
@@ -2369,6 +2684,7 @@ pub fn nyquist_ex(
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
+    clicked_hz
 }
 
 /// Nyquist plot: the complex response (real part against imaginary part, same scale on both axes, the
@@ -2916,7 +3232,7 @@ pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &st
                 egui::TextEdit::singleline(query)
                     .id(id)
                     .hint_text(hint)
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .desired_width((avail - reserve).max(80.0)),
             );
             if resp.changed() {
@@ -2963,11 +3279,13 @@ pub fn scrubber(ui: &mut egui::Ui, value: &mut usize, max: usize) -> egui::Respo
     .inner
 }
 
-/// Unified wrapping playback toolbar: Skip Start, Step -1, Play/Pause (with Spacebar shortcut),
-/// Step +1, Loop toggle, Speed selector, frame scrubber and tabular time readout.
+/// Unified single-row playback toolbar matching [`results::anim::ResultsView::bottom_transport_bar`]:
+/// Skip Start, Step -1, Play/Pause (Space), Step +1, fixed-width tabular time/frame readout,
+/// flexible frame scrubber, Speed selector, and Loop toggle.
 /// Returns `true` when the user changed the frame or toggled playback.
 pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
     let mut changed = false;
+    let dark = ui.visuals().dark_mode;
     let last = st.n_frames.saturating_sub(1);
     if *st.frame > last {
         *st.frame = last;
@@ -2981,79 +3299,118 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
         changed = true;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = super::theme::SP_XS;
+    let clip_r = ui.clip_rect().right();
+    let row_right = if clip_r.is_finite() { ui.max_rect().right().min(clip_r) } else { ui.max_rect().right() };
 
-        if ui
-            .add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(super::icons::views::SKIP_START)))
-            .on_hover_text("Jump to first frame")
-            .clicked()
+    let avail_w = (row_right - ui.cursor().min.x).max(0.0);
+    let compact = avail_w < 410.0;
+    let ultra_compact = avail_w < 300.0;
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { super::theme::SP_XS };
+
+        if !ultra_compact
+            && transport_button(ui, st.n_frames > 1, super::icons::views::SKIP_START, "Jump to first frame").clicked()
         {
             *st.frame = 0;
             changed = true;
         }
-
-        if ui
-            .add_enabled(st.n_frames > 1 && *st.frame > 0, egui::Button::new(icons::atom(ui::CHEVRON_LEFT)))
-            .on_hover_text("Previous frame")
-            .clicked()
+        if !compact
+            && transport_button(ui, st.n_frames > 1 && *st.frame > 0, ui::CHEVRON_LEFT, "Previous frame").clicked()
         {
             *st.playing = false;
             *st.frame = st.frame.saturating_sub(1);
             changed = true;
         }
-
         let play_icon = if *st.playing { ui::PAUSE } else { ui::PLAY };
         let play_tip = if *st.playing { "Pause playback (Space)" } else { "Play animation (Space)" };
-        if ui.add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(play_icon))).on_hover_text(play_tip).clicked()
-        {
+        if transport_button(ui, st.n_frames > 1, play_icon, play_tip).clicked() {
             if !*st.playing && *st.frame >= last && !*st.looping {
                 *st.frame = 0;
             }
             *st.playing = !*st.playing;
             changed = true;
         }
-
-        if ui
-            .add_enabled(st.n_frames > 1 && *st.frame < last, egui::Button::new(icons::atom(ui::CHEVRON_RIGHT)))
-            .on_hover_text("Next frame")
-            .clicked()
+        if !compact
+            && transport_button(ui, st.n_frames > 1 && *st.frame < last, ui::CHEVRON_RIGHT, "Next frame").clicked()
         {
             *st.playing = false;
             *st.frame = (*st.frame + 1).min(last);
             changed = true;
         }
 
-        loop_toggle(ui, st.looping);
+        if !compact {
+            ui.add_space(super::theme::SP_XS);
+        }
 
-        const SPEEDS: [f32; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0];
-        let spd_label = format!("{}×", fmt2(*st.speed as f64));
-        egui::ComboBox::from_id_salt(ui.scope_id().with("playback_speed"))
-            .width(56.0)
-            .selected_text(spd_label)
-            .show_ui(ui, |ui| {
-                for s in SPEEDS {
-                    if ui.selectable_label((*st.speed - s).abs() < 1e-4, format!("{}×", fmt2(s as f64))).clicked() {
-                        *st.speed = s;
-                    }
+        // Fixed-width tabular time / frame readout (anchored to total duration so units & width never jump)
+        let (readout, sample) = match (st.time_s, st.total_s) {
+            (Some(t), Some(tot)) => {
+                let tf = TimeFormat::for_total(tot, st.n_frames);
+                if ultra_compact {
+                    (tf.fmt_with_unit(t), tf.sample_value(tot))
+                } else {
+                    (tf.fmt_progress(t, tot), tf.sample_progress(tot))
                 }
-            });
+            }
+            (Some(t), None) => {
+                let tf = TimeFormat::for_total(t.abs().max(1.0), st.n_frames);
+                let txt = tf.fmt_with_unit(t);
+                (txt.clone(), txt)
+            }
+            (None, _) => {
+                let txt = fmt_frame_progress(*st.frame, st.n_frames);
+                let max_txt = fmt_frame_progress(st.n_frames.saturating_sub(1), st.n_frames);
+                (txt, max_txt)
+            }
+        };
+        fixed_mono_label(ui, &readout, &sample, super::theme::FONT_MIN, super::theme::ink_primary(dark));
 
+        if !compact {
+            ui.add_space(super::theme::SP_XS);
+        }
+
+        // Scrubber fills remaining space cleanly, reserving fixed width for speed combo + loop button + right margin
+        let show_speed = !ultra_compact;
+        let show_loop = avail_w >= 260.0;
         if st.n_frames > 1 {
+            let right_reserve = (if show_speed { 60.0 } else { 0.0 })
+                + (if show_loop { 28.0 } else { 0.0 })
+                + (if compact { 12.0 } else { 32.0 });
+            let rem = row_right - ui.cursor().min.x;
+            ui.spacing_mut().slider_width = (rem - right_reserve).max(40.0);
             let mut f_idx = *st.frame;
-            if scrubber(ui, &mut f_idx, last).on_hover_text("Scrub animation frame").changed()
-            {
+            if scrubber(ui, &mut f_idx, last).on_hover_text("Scrub animation frame").changed() {
                 *st.frame = f_idx;
                 changed = true;
             }
         }
 
-        let readout = match (st.time_s, st.total_s) {
-            (Some(t), Some(tot)) => format!("{} / {}", fmt_time(t), fmt_time(tot)),
-            (Some(t), None) => fmt_time(t),
-            (None, _) => format!("{} / {}", if st.n_frames == 0 { 0 } else { *st.frame + 1 }, st.n_frames),
-        };
-        ui.label(egui::RichText::new(readout).monospace());
+        if !compact {
+            ui.add_space(super::theme::SP_XS);
+        }
+
+        if show_speed {
+            const SPEEDS: [f32; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0];
+            let spd_label = egui::RichText::new(format!("{}×", fmt2(*st.speed as f64)))
+                .monospace()
+                .size(super::theme::FONT_MIN);
+            egui::ComboBox::from_id_salt(ui.scope_id().with("playback_speed"))
+                .width(if compact { 52.0 } else { 58.0 })
+                .selected_text(spd_label)
+                .show_ui(ui, |ui| {
+                    for s in SPEEDS {
+                        let lbl = egui::RichText::new(format!("{}×", fmt2(s as f64))).monospace();
+                        if ui.selectable_label((*st.speed - s).abs() < 1e-4, lbl).clicked() {
+                            *st.speed = s;
+                        }
+                    }
+                });
+        }
+
+        if show_loop {
+            loop_toggle(ui, st.looping);
+        }
     });
 
     changed
@@ -3208,88 +3565,6 @@ pub fn empty_state_cta(
         }
     });
     clicked
-}
-
-/// Options for [`field_row`]: 118 px label, tooltip on hover (no inline info icon), 5 px blue
-/// modified dot, violet expression accent + evaluated value below, and optional hover/focus `⋯` menu.
-pub struct FieldRowOpts<'a> {
-    pub label: &'a str,
-    pub tooltip: Option<&'a str>,
-    pub modified: bool,
-    pub is_expr: bool,
-    pub eval_preview: Option<&'a str>,
-}
-
-/// Renders one aligned inspector/form field row (`118 px` label column, flexible input widget,
-/// optional `⋯` action menu).
-pub fn field_row<R>(
-    ui: &mut egui::Ui,
-    opts: FieldRowOpts<'_>,
-    add_widget: impl FnOnce(&mut egui::Ui) -> R,
-    add_menu: Option<Box<dyn FnOnce(&mut egui::Ui) + '_>>,
-) -> R {
-    use super::theme;
-    let dark = ui.visuals().dark_mode;
-    let row_h = theme::ctl_h();
-    let has_menu = add_menu.is_some();
-    let out = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            // Fixed 118 px label column with optional 5 px blue modified dot.
-            let (lrect, lresp) = ui.allocate_exact_size(Vec2::new(118.0, row_h), egui::Sense::hover());
-            let mut text_x = lrect.left();
-            if opts.modified {
-                ui.painter().circle_filled(Pos2::new(text_x + 3.0, lrect.center().y), 2.5, theme::accent(dark));
-                text_x += 9.0;
-            }
-            let lcol = if opts.is_expr { theme::ctx_expr(dark) } else { theme::ink_secondary(dark) };
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                opts.label.to_string(),
-                FontId::proportional(theme::body_size() - 0.5),
-                lcol,
-            );
-            job.wrap = egui::text::TextWrapping::truncate_at_width((lrect.right() - text_x).max(20.0));
-            let g = ui.painter().layout_job(job);
-            ui.painter().galley(Pos2::new(text_x, lrect.center().y - g.size().y * 0.5), g, lcol);
-            if let Some(tip) = opts.tooltip {
-                lresp.on_hover_text(tip);
-            }
-
-            let menu_w = if has_menu { 20.0 } else { 0.0 };
-            let widget_w = (ui.available_width() - menu_w - 4.0).max(60.0);
-            let res = ui
-                .scope(|ui| {
-                    ui.set_width(widget_w);
-                    if opts.is_expr {
-                        ui.visuals_mut().extreme_bg_color = theme::ctx_expr_bg(dark);
-                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::ctx_expr(dark).gamma_multiply(0.55));
-                        ui.visuals_mut().widgets.active.bg_stroke = Stroke::new(1.2, theme::ctx_expr(dark));
-                    }
-                    add_widget(ui)
-                })
-                .inner;
-
-            if let Some(menu_fn) = add_menu {
-                let btn = ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("⋯").size(12.0).color(theme::ink_muted(dark)))
-                            .frame_when_inactive(false)
-                            .min_size(Vec2::new(18.0, row_h)),
-                    )
-                    .on_hover_text("Field options: parameter, expression, variable, or reset");
-                egui::Popup::menu(&btn).show(|ui| menu_fn(ui));
-            }
-            res
-        })
-        .inner;
-
-    if let Some(ev) = opts.eval_preview {
-        ui.horizontal(|ui| {
-            ui.add_space(124.0);
-            ui.label(egui::RichText::new(format!("= {ev}")).monospace().size(11.0).color(theme::ctx_expr(dark)));
-        });
-    }
-    out
 }
 
 /// Collapsible Results 3D filter card (`Slices`, `Iso-surface`, `Streamlines`, `Vectors`,
@@ -3500,97 +3775,6 @@ pub fn paint_viewport_backdrop(painter: &egui::Painter, rect: Rect, dark: bool) 
     painter.add(Shape::mesh(mesh));
 }
 
-/// Interactive floating colorbar legend for 3D and 2D field viewports.
-/// Places a compact horizontal bar at bottom-center (default) or vertical bar on the right edge
-/// according to `theme::prefs().legend_pos`.
-pub fn paint_floating_legend(
-    ui: &mut egui::Ui,
-    viewport_rect: Rect,
-    title: &str,
-    unit: &str,
-    lo: f64,
-    hi: f64,
-    cmap: omp::colormap::Colormap,
-) {
-    use super::theme;
-    let dark = ui.visuals().dark_mode;
-    let pos = theme::prefs().legend_pos;
-    let bg = theme::panel_fill(dark).gamma_multiply(0.92);
-    let border = theme::border_default(dark);
-    let ink = theme::ink_primary(dark);
-    let muted = theme::ink_muted(dark);
-    let lo_s = fmt2(lo);
-    let hi_s = fmt2(hi);
-    let hdr = if unit.is_empty() { title.to_string() } else { format!("{title} [{unit}]") };
-
-    match pos {
-        theme::LegendPos::Bottom => {
-            let w = 264.0_f32.min((viewport_rect.width() - 32.0).max(150.0));
-            let h = 44.0;
-            let rect = Rect::from_center_size(
-                Pos2::new(viewport_rect.center().x, viewport_rect.bottom() - h * 0.5 - 12.0),
-                Vec2::new(w, h),
-            );
-            let p = ui.painter();
-            p.rect(rect, theme::r_md() as f32, bg, Stroke::new(1.0, border), StrokeKind::Inside);
-            let g_hdr = p.layout_no_wrap(hdr, theme::font_medium(11.0), ink);
-            p.galley(Pos2::new(rect.left() + 8.0, rect.top() + 5.0), g_hdr, ink);
-
-            let bar = Rect::from_min_max(
-                Pos2::new(rect.left() + 8.0, rect.top() + 21.0),
-                Pos2::new(rect.right() - 8.0, rect.top() + 29.0),
-            );
-            let steps = 24usize;
-            for i in 0..steps {
-                let t0 = i as f32 / steps as f32;
-                let t1 = (i + 1) as f32 / steps as f32;
-                let [r, g, b] = omp::colormap::eval_rgb(cmap, ((t0 + t1) * 0.5) as f64);
-                let sr = Rect::from_min_max(
-                    Pos2::new(egui::lerp(bar.left()..=bar.right(), t0), bar.top()),
-                    Pos2::new(egui::lerp(bar.left()..=bar.right(), t1) + 0.5, bar.bottom()),
-                );
-                p.rect_filled(sr, 0.0, Color32::from_rgb(r, g, b));
-            }
-            p.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
-
-            let g_lo = p.layout_no_wrap(lo_s, FontId::monospace(10.5), muted);
-            let g_hi = p.layout_no_wrap(hi_s, FontId::monospace(10.5), muted);
-            p.galley(Pos2::new(bar.left(), bar.bottom() + 2.0), g_lo, muted);
-            p.galley(Pos2::new(bar.right() - g_hi.size().x, bar.bottom() + 2.0), g_hi, muted);
-        }
-        theme::LegendPos::Right => {
-            let w = 72.0;
-            let h = 186.0_f32.min((viewport_rect.height() - 40.0).max(100.0));
-            let rect = Rect::from_min_size(
-                Pos2::new(viewport_rect.right() - w - 12.0, viewport_rect.center().y - h * 0.5),
-                Vec2::new(w, h),
-            );
-            let p = ui.painter();
-            p.rect(rect, theme::r_md() as f32, bg, Stroke::new(1.0, border), StrokeKind::Inside);
-            let g_hi = p.layout_no_wrap(hi_s, FontId::monospace(10.5), ink);
-            let g_lo = p.layout_no_wrap(lo_s, FontId::monospace(10.5), ink);
-            p.galley(Pos2::new(rect.left() + 8.0, rect.top() + 6.0), g_hi, ink);
-            let bar = Rect::from_min_max(
-                Pos2::new(rect.left() + 10.0, rect.top() + 22.0),
-                Pos2::new(rect.left() + 22.0, rect.bottom() - 22.0),
-            );
-            let steps = 24usize;
-            for i in 0..steps {
-                let t0 = i as f32 / steps as f32;
-                let t1 = (i + 1) as f32 / steps as f32;
-                let [r, g, b] = omp::colormap::eval_rgb(cmap, (1.0 - (t0 + t1) * 0.5) as f64);
-                let sr = Rect::from_min_max(
-                    Pos2::new(bar.left(), egui::lerp(bar.top()..=bar.bottom(), t0)),
-                    Pos2::new(bar.right(), egui::lerp(bar.top()..=bar.bottom(), t1) + 0.5),
-                );
-                p.rect_filled(sr, 0.0, Color32::from_rgb(r, g, b));
-            }
-            p.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
-            p.galley(Pos2::new(rect.left() + 8.0, rect.bottom() - 18.0), g_lo, ink);
-        }
-    }
-}
-
 /// One KPI tile rendered by [`kpi_strip`].
 pub struct KpiItem<'a> {
     pub label: &'a str,
@@ -3624,6 +3808,8 @@ pub fn kpi_strip(ui: &mut egui::Ui, items: &[KpiItem<'_>]) {
     let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(110.0);
 
     for row in items.chunks(cols) {
+        let any_note = row.iter().any(|it| it.note.is_some());
+        let min_inner_h = if any_note { 50.0 } else { 36.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for item in row {
@@ -3635,34 +3821,48 @@ pub fn kpi_strip(ui: &mut egui::Ui, items: &[KpiItem<'_>]) {
                     .show(ui, |ui| {
                         ui.set_min_width((tile_w - 20.0).max(80.0));
                         ui.set_max_width((tile_w - 20.0).max(80.0));
+                        ui.set_min_height(min_inner_h);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                egui::RichText::new(item.label)
-                                    .size(11.0)
-                                    .color(theme::ink_muted(dark)),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(item.label)
+                                        .size(11.0)
+                                        .color(theme::ink_muted(dark)),
+                                )
+                                .truncate(),
                             );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    egui::RichText::new(&item.value)
-                                        .font(theme::font_semibold(17.5))
-                                        .color(theme::ink_primary(dark)),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&item.value)
+                                            .monospace()
+                                            .strong()
+                                            .size(16.0)
+                                            .color(theme::ink_primary(dark)),
+                                    )
+                                    .truncate(),
                                 );
                                 if !item.unit.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(item.unit)
-                                            .size(11.5)
-                                            .color(theme::ink_muted(dark)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(item.unit)
+                                                .size(11.5)
+                                                .color(theme::ink_muted(dark)),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             });
                             if let Some((note, col)) = item.note {
-                                ui.label(
-                                    egui::RichText::new(note)
-                                        .size(10.5)
-                                        .color(col.unwrap_or_else(|| theme::ink_muted(dark))),
-                                );
+                                let mut rt = egui::RichText::new(note)
+                                    .size(10.5)
+                                    .color(col.unwrap_or_else(|| theme::ink_muted(dark)));
+                                if note.bytes().any(|b| b.is_ascii_digit()) {
+                                    rt = rt.monospace();
+                                }
+                                ui.add(egui::Label::new(rt).truncate());
                             }
                         });
                     });
@@ -3717,7 +3917,11 @@ pub fn viz_card_with<S: ?Sized, R>(
                             |ui| {
                                 ui.label(theme::semibold(title).size(12.5).color(theme::ink_primary(dark)));
                                 if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
-                                    ui.label(egui::RichText::new(sub).size(11.0).color(theme::ink_muted(dark)));
+                                    let mut rt = egui::RichText::new(sub).size(11.0).color(theme::ink_muted(dark));
+                                    if sub.bytes().any(|b| b.is_ascii_digit()) {
+                                        rt = rt.monospace();
+                                    }
+                                    ui.label(rt);
                                 }
                             },
                             state,
@@ -3792,8 +3996,9 @@ pub fn bottom_transport_bar(ui: &mut egui::Ui, id_salt: &str, st: &mut PlaybackS
             let r = ui.max_rect();
             ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, theme::border_default(dark)));
             ui.horizontal_centered(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 changed = playback_bar(ui, st);
+                ui.add_space(10.0);
             });
         });
     changed
@@ -3860,6 +4065,28 @@ mod tests {
         assert_eq!(fmt_time(2e-9), "2 ns");
         assert_eq!(fmt_time(1e-12), "1e-12 s");
         assert_eq!(fmt_time(f64::NAN), "– s");
+    }
+
+    #[test]
+    fn timeline_format_is_fixed_width_and_unit() {
+        let tf = TimeFormat::for_span(0.0, 1.5, 151);
+        assert_eq!(tf.fmt_progress(0.0, 1.5), "0.00 / 1.50 s");
+        assert_eq!(tf.fmt_progress(0.01, 1.5), "0.01 / 1.50 s");
+        assert_eq!(tf.fmt_progress(1.5, 1.5), "1.50 / 1.50 s");
+
+        let ms = TimeFormat::for_span(0.0, 0.05, 51);
+        assert_eq!(ms.fmt_progress(0.0, 0.05), " 0.00 / 50.00 ms");
+        assert_eq!(ms.fmt_progress(0.005, 0.05), " 5.00 / 50.00 ms");
+        assert_eq!(ms.fmt_progress(0.05, 0.05), "50.00 / 50.00 ms");
+        assert_eq!(ms.fmt_progress(0.0, 0.05).len(), ms.fmt_progress(0.05, 0.05).len());
+
+        assert_eq!(fmt_frame_progress(0, 120), "  1 / 120");
+        assert_eq!(fmt_frame_progress(9, 120), " 10 / 120");
+        assert_eq!(fmt_frame_progress(119, 120), "120 / 120");
+
+        assert_eq!(fmt_live(-1e-16, 10.0), "0.00");
+        assert_eq!(fmt_live(12.3, 20.0), "12.30");
+        assert_eq!(fmt_live(-0.0001, 10.0), "0.00");
     }
 
     #[test]

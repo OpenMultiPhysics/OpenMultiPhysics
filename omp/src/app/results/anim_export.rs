@@ -2,8 +2,10 @@
 
 use eframe::egui::{self, ColorImage, Rect};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fmt {
@@ -28,6 +30,8 @@ enum Stage {
     Rendered,
     /// waiting for the screenshot (passes waited)
     Wait(u32),
+    /// waiting for room in the bounded frame-writer channel
+    Flush,
 }
 
 /// What the playback bar does with the shown frame this pass.
@@ -40,6 +44,117 @@ pub enum Step {
 }
 
 type Slot = Arc<Mutex<Option<Arc<ColorImage>>>>;
+
+const FRAME_WRITER_QUEUE: usize = 8;
+
+struct FrameJob {
+    path: PathBuf,
+    size: [usize; 2],
+    rgb: Vec<u8>,
+}
+
+enum EnqueueError {
+    Full(FrameJob),
+    Disconnected(String),
+}
+
+struct FrameWriter {
+    tx: Option<SyncSender<FrameJob>>,
+    handle: Option<JoinHandle<Result<(), String>>>,
+    cancel: Arc<AtomicBool>,
+    err: Arc<Mutex<Option<String>>>,
+}
+
+impl FrameWriter {
+    fn spawn() -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<FrameJob>(FRAME_WRITER_QUEUE);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cancel_w = cancel.clone();
+        let err_w = err.clone();
+        let handle = std::thread::Builder::new()
+            .name("omp-anim-writer".into())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    if cancel_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(e) = image::save_buffer(
+                        &frame.path,
+                        &frame.rgb,
+                        frame.size[0] as u32,
+                        frame.size[1] as u32,
+                        image::ExtendedColorType::Rgb8,
+                    ) {
+                        let msg = format!("could not write {}: {e}", frame.path.display());
+                        if let Ok(mut g) = err_w.lock()
+                            && g.is_none()
+                        {
+                            *g = Some(msg.clone());
+                        }
+                        return Err(msg);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("could not start frame writer thread: {e}"))?;
+        Ok(Self { tx: Some(tx), handle: Some(handle), cancel, err })
+    }
+
+    fn peek_err(&self) -> Option<String> {
+        self.err.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn try_enqueue(&self, job: FrameJob) -> Result<(), EnqueueError> {
+        if let Some(err) = self.peek_err() {
+            return Err(EnqueueError::Disconnected(err));
+        }
+        let Some(tx) = &self.tx else {
+            return Err(EnqueueError::Disconnected("frame writer closed".to_string()));
+        };
+        match tx.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(j)) => Err(EnqueueError::Full(j)),
+            Err(TrySendError::Disconnected(_)) => {
+                let msg = self.peek_err().unwrap_or_else(|| "frame writer stopped unexpectedly".to_string());
+                Err(EnqueueError::Disconnected(msg))
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.tx.take();
+        let join_res = match self.handle.take() {
+            Some(h) => h.join().unwrap_or_else(|_| Err("frame writer thread panicked".to_string())),
+            None => Ok(()),
+        };
+        if let Err(e) = join_res {
+            Err(e)
+        } else if let Some(e) = self.peek_err() {
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn abort(mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+}
 
 struct Job {
     fmt: Fmt,
@@ -59,7 +174,8 @@ struct Job {
     full_quality: bool,
     refine_spp: Option<(u32, u32)>,
     restore: (usize, bool),
-    pending: Arc<AtomicUsize>,
+    writer: FrameWriter,
+    pending_frame: Option<FrameJob>,
     written: usize,
 }
 
@@ -272,17 +388,15 @@ impl State {
     pub fn cancel(&mut self) -> Option<(usize, bool)> {
         let job = self.job.take()?;
         say(&self.status, false, "export cancelled");
-        // the frame files of a video / GIF export are not wanted any more (PNG files stay)
-        if job.fmt != Fmt::Png {
-            let (dir, pending) = (job.dir.clone(), job.pending.clone());
-            std::thread::spawn(move || {
-                while pending.load(Ordering::SeqCst) > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+        let (fmt, dir, writer, restore) = (job.fmt, job.dir, job.writer, job.restore);
+        std::thread::spawn(move || {
+            writer.abort();
+            // the frame files of a video / GIF export are not wanted any more (PNG files stay)
+            if fmt != Fmt::Png {
                 let _ = std::fs::remove_dir_all(dir);
-            });
-        }
-        Some(job.restore)
+            }
+        });
+        Some(restore)
     }
 
     /// Shows `text` in the status line next to the Export… menu.
@@ -335,6 +449,13 @@ impl State {
             say(&self.status, false, format!("export: cannot create {}: {e}", dir.display()));
             return;
         }
+        let writer = match FrameWriter::spawn() {
+            Ok(w) => w,
+            Err(e) => {
+                say(&self.status, false, format!("export: {e}"));
+                return;
+            }
+        };
         say(&self.status, false, "");
         self.job = Some(Job {
             fmt: self.fmt,
@@ -351,7 +472,8 @@ impl State {
             full_quality: self.full_quality && self.view_3d,
             refine_spp: None,
             restore: (frame, playing),
-            pending: Default::default(),
+            writer,
+            pending_frame: None,
             written: 0,
         });
     }
@@ -363,14 +485,19 @@ impl State {
             return Step::Done(restore.0, restore.1);
         }
         let Some(job) = self.job.as_mut() else { return Step::Idle };
-        ctx.request_repaint();
+        if let Some(err) = job.writer.peek_err() {
+            return self.abort(&format!("export failed: {err}"));
+        }
+        if !matches!(job.stage, Stage::Flush) {
+            ctx.request_repaint();
+        }
         job.rect = self.rect;
         let cur = job.frames[job.pos.min(job.frames.len() - 1)];
         match job.stage {
             Stage::Set => {
                 job.refine_spp = None;
                 job.stage = if job.full_quality { Stage::Refine } else { Stage::Rendered };
-                Step::Frame(cur)
+                return Step::Frame(cur);
             }
             Stage::Refine => {
                 if let Some(ls) = live_state
@@ -392,7 +519,7 @@ impl State {
                     }
                 });
                 job.stage = Stage::Wait(0);
-                Step::Frame(cur)
+                return Step::Frame(cur);
             }
             Stage::Rendered => {
                 if let Ok(mut g) = job.slot.lock() {
@@ -406,7 +533,7 @@ impl State {
                     }
                 });
                 job.stage = Stage::Wait(0);
-                Step::Frame(cur)
+                return Step::Frame(cur);
             }
             Stage::Wait(k) => {
                 let got = job.slot.lock().ok().and_then(|mut g| g.take());
@@ -423,25 +550,47 @@ impl State {
                 job.size = Some(size);
                 let path = job.dir.join(format!("frame_{:05}.png", job.written));
                 job.written += 1;
-                job.pending.fetch_add(1, Ordering::SeqCst);
-                let pending = job.pending.clone();
-                std::thread::spawn(move || {
-                    let _ =
-                        image::save_buffer(&path, &rgb, size[0] as u32, size[1] as u32, image::ExtendedColorType::Rgb8);
-                    pending.fetch_sub(1, Ordering::SeqCst);
-                });
-                job.pos += 1;
-                job.refine_spp = None;
-                if job.pos < job.frames.len() {
-                    job.stage = if job.full_quality { Stage::Refine } else { Stage::Rendered };
-                    return Step::Frame(job.frames[job.pos]);
+                match job.writer.try_enqueue(FrameJob { path, size, rgb }) {
+                    Ok(()) => {}
+                    Err(EnqueueError::Full(frame_job)) => {
+                        job.pending_frame = Some(frame_job);
+                        job.stage = Stage::Flush;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(4));
+                        return Step::Frame(cur);
+                    }
+                    Err(EnqueueError::Disconnected(msg)) => {
+                        return self.abort(&format!("export failed: {msg}"));
+                    }
                 }
-                let job = self.job.take().unwrap();
-                let restore = job.restore;
-                self.finish(job);
-                Step::Done(restore.0, restore.1)
+            }
+            Stage::Flush => {
+                if let Some(frame_job) = job.pending_frame.take() {
+                    match job.writer.try_enqueue(frame_job) {
+                        Ok(()) => {
+                            ctx.request_repaint();
+                        }
+                        Err(EnqueueError::Full(frame_job)) => {
+                            job.pending_frame = Some(frame_job);
+                            ctx.request_repaint_after(std::time::Duration::from_millis(4));
+                            return Step::Frame(cur);
+                        }
+                        Err(EnqueueError::Disconnected(msg)) => {
+                            return self.abort(&format!("export failed: {msg}"));
+                        }
+                    }
+                }
             }
         }
+        job.pos += 1;
+        job.refine_spp = None;
+        if job.pos < job.frames.len() {
+            job.stage = if job.full_quality { Stage::Refine } else { Stage::Rendered };
+            return Step::Frame(job.frames[job.pos]);
+        }
+        let job = self.job.take().unwrap();
+        let restore = job.restore;
+        self.finish(job);
+        Step::Done(restore.0, restore.1)
     }
 
     fn abort(&mut self, msg: &str) -> Step {
@@ -454,37 +603,37 @@ impl State {
     fn finish(&mut self, job: Job) {
         let status = self.status.clone();
         let ffmpeg = if job.fmt == Fmt::Mp4 { self.ffmpeg.get_or_insert_with(find_ffmpeg).clone() } else { None };
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = job.writer.cancel.clone();
         self.encode_cancel = Some(cancel.clone());
         say(&status, true, "encoding the export …");
+        let Job { fmt, dest, dir, fps, written: n, writer, .. } = job;
         std::thread::spawn(move || {
-            while job.pending.load(Ordering::SeqCst) > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let n = job.written;
+            let write_res = writer.finish();
             let was_cancelled = || cancel.load(Ordering::Relaxed);
-            let result = if was_cancelled() {
+            let result = if let Err(e) = write_res {
+                Err(e)
+            } else if was_cancelled() {
                 Ok(None)
             } else {
-                match job.fmt {
-                    Fmt::Png => Ok(Some(format!("{n} PNG frame(s) written to {}", job.dest.display()))),
-                    Fmt::Gif => write_gif(&job.dir, n, job.fps, &job.dest, &cancel)
-                        .map(|done| done.then(|| format!("saved {} ({n} frames)", job.dest.display()))),
+                match fmt {
+                    Fmt::Png => Ok(Some(format!("{n} PNG frame(s) written to {}", dest.display()))),
+                    Fmt::Gif => write_gif(&dir, n, fps, &dest, &cancel)
+                        .map(|done| done.then(|| format!("saved {} ({n} frames)", dest.display()))),
                     Fmt::Mp4 => match ffmpeg {
-                        Some(f) => run_ffmpeg(&f, &job.dir, job.fps, &job.dest, &cancel)
-                            .map(|done| done.then(|| format!("saved {} ({n} frames)", job.dest.display()))),
+                        Some(f) => run_ffmpeg(&f, &dir, fps, &dest, &cancel)
+                            .map(|done| done.then(|| format!("saved {} ({n} frames)", dest.display()))),
                         None => Err(NO_FFMPEG.to_string()),
                     },
                 }
             };
             let cancelled = matches!(result, Ok(None));
-            if cancelled && job.fmt != Fmt::Png {
-                let _ = std::fs::remove_file(&job.dest);
+            if cancelled && fmt != Fmt::Png {
+                let _ = std::fs::remove_file(&dest);
             }
-            if job.fmt != Fmt::Png {
+            if fmt != Fmt::Png {
                 // keep the frames of a failed video export: they can be encoded by hand
-                if result.is_ok() || job.fmt == Fmt::Gif {
-                    let _ = std::fs::remove_dir_all(&job.dir);
+                if result.is_ok() || fmt == Fmt::Gif {
+                    let _ = std::fs::remove_dir_all(&dir);
                 }
             }
             match result {
@@ -495,8 +644,8 @@ impl State {
                     false,
                     format!(
                         "export failed: {e}{}",
-                        if job.fmt == Fmt::Mp4 {
-                            format!(" (the PNG frames are in {})", job.dir.display())
+                        if fmt == Fmt::Mp4 {
+                            format!(" (the PNG frames are in {})", dir.display())
                         } else {
                             String::new()
                         }

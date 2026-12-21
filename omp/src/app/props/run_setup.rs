@@ -10,8 +10,8 @@ use super::expr_editor::{
     abs_tol_tag, attach_help, display_affine, num_edit, num_edit_aff, num_edit_range, num_with_unit, shown_unit,
     unit_selector, vec3_with_unit,
 };
-use eframe::egui::{self, Color32, RichText, Stroke};
-use omp::library;
+use eframe::egui::{self, Color32, FontId, RichText, Stroke};
+use omp::library::{self, Domain};
 use omp::model::{Integrator, Project, PsdInputUnit, StudyKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -161,17 +161,36 @@ fn rail_kv(ui: &mut egui::Ui, key: &str, val: &str, val_color: Option<Color32>) 
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
 }
 
-/// Small muted tag chip used for detected physics domains in the summary rail.
-fn domain_chip(ui: &mut egui::Ui, text: &str) {
+/// Domain-color-coded tag chip that measures its intrinsic width so `horizontal_wrapped`
+/// stacks chips cleanly across rows instead of squishing narrow trailing frames.
+fn domain_chip(ui: &mut egui::Ui, text: &str, domain: Domain) {
     let dark = ui.visuals().dark_mode;
-    egui::Frame::new()
-        .fill(theme::panel_alt_fill(dark))
-        .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
-        .corner_radius(theme::r_sm())
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(theme::ink_secondary(dark)));
-        });
+    let accent = theme::domain_color(domain, dark);
+    let fill = viewkit::mix(theme::panel_alt_fill(dark), accent, if dark { 0.16 } else { 0.10 });
+    let stroke = viewkit::mix(theme::border_subtle(dark), accent, if dark { 0.48 } else { 0.38 });
+    let text_col = viewkit::mix(theme::ink_primary(dark), accent, if dark { 0.38 } else { 0.52 });
+    let pad_x = 7.0;
+    let pad_y = 2.5;
+    let dot_r = 2.7;
+    let dot_gap = 5.0;
+    let max_text_w = (ui.max_rect().width() - pad_x * 2.0 - dot_r * 2.0 - dot_gap).max(40.0);
+    let galley = ui.painter().layout(text.to_owned(), FontId::proportional(11.0), text_col, max_text_w);
+    let size = egui::vec2(
+        galley.size().x + pad_x * 2.0 + dot_r * 2.0 + dot_gap,
+        (galley.size().y + pad_y * 2.0).max(20.0),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect(rect, theme::r_sm(), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        let dot_c = egui::pos2(rect.left() + pad_x + dot_r, rect.center().y);
+        p.circle_filled(dot_c, dot_r, accent);
+        let text_pos = egui::pos2(
+            rect.left() + pad_x + dot_r * 2.0 + dot_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, text_col);
+    }
 }
 
 /// Frequency range and number / spacing of the frequencies of the study sweep.
@@ -222,7 +241,7 @@ struct DetectedPhysics {
     has_control: bool,
     has_mech: bool,
     has_fe: bool,
-    labels: Vec<&'static str>,
+    labels: Vec<(&'static str, Domain)>,
 }
 
 fn detect_physics(project: &Project, scope: &omp::scope::RunScope) -> DetectedPhysics {
@@ -258,20 +277,20 @@ fn detect_physics(project: &Project, scope: &omp::scope::RunScope) -> DetectedPh
             && !omp::soft::cavity_link::is_soft(k)
     });
     let labels = [
-        (scope.mech, "Mechanics"),
-        (scope.circuit, "Electrical circuit"),
-        (scope.magnetic, "Magnetics"),
-        (scope.thermal, "Heat network"),
-        (scope.gas, "Gas dynamics"),
-        (has_cfd, "CFD / SPH"),
-        (has_hyd, "Hydraulics"),
-        (has_refrig, "Refrigerant"),
-        (has_control, "Control"),
-        (scope.wbm, "Acoustics"),
-        (scope.chem, "Chemistry"),
+        (scope.mech, "Mechanics", Domain::Mech),
+        (scope.circuit, "Electrical circuit", Domain::Electric),
+        (scope.magnetic, "Magnetics", Domain::Magnetic),
+        (scope.thermal, "Heat network", Domain::Heat),
+        (scope.gas, "Gas dynamics", Domain::Gas),
+        (has_cfd, "CFD / SPH", Domain::Fluid),
+        (has_hyd, "Hydraulics", Domain::Liquid),
+        (has_refrig, "Refrigerant", Domain::Refrigerant),
+        (has_control, "Control", Domain::Signal),
+        (scope.wbm, "Acoustics", Domain::Acoustic),
+        (scope.chem, "Chemistry", Domain::Vehicle),
     ]
     .into_iter()
-    .filter_map(|(on, n)| on.then_some(n))
+    .filter_map(|(on, n, d)| on.then_some((n, d)))
     .collect();
     DetectedPhysics { has_cfd, has_thermal, has_gas, has_hyd, has_refrig, has_mag, has_control, has_mech, has_fe, labels }
 }
@@ -1740,9 +1759,9 @@ fn run_summary_rail(
             ui.add_space(6.0);
             viewkit::section_header(ui, "Detected solvers", Some(&format!("{}", phys.labels.len())));
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                for lbl in &phys.labels {
-                    domain_chip(ui, lbl);
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                for &(lbl, dom) in &phys.labels {
+                    domain_chip(ui, lbl, dom);
                 }
             });
         }
@@ -2046,21 +2065,21 @@ fn outputs_cards(
                     }
                 });
 
-                let mut spatial_sources: Vec<&str> = Vec::new();
+                let mut spatial_sources: Vec<(&str, Domain)> = Vec::new();
                 if scope.bodies {
-                    spatial_sources.push("Rigid bodies (3D pose)");
+                    spatial_sources.push(("Rigid bodies (3D pose)", Domain::Mech));
                 }
                 if phys.has_fe {
-                    spatial_sources.push("Finite elements (nodal displacement & stress)");
+                    spatial_sources.push(("Finite elements (nodal displacement & stress)", Domain::Mech));
                 }
                 if phys.has_cfd {
-                    spatial_sources.push("CFD / SPH (velocity, pressure, particles)");
+                    spatial_sources.push(("CFD / SPH (velocity, pressure, particles)", Domain::Fluid));
                 }
                 if phys.has_mag {
-                    spatial_sources.push("Magnetics (flux density & field maps)");
+                    spatial_sources.push(("Magnetics (flux density & field maps)", Domain::Magnetic));
                 }
                 if scope.wbm {
-                    spatial_sources.push("Acoustics (pressure & sound level fields)");
+                    spatial_sources.push(("Acoustics (pressure & sound level fields)", Domain::Acoustic));
                 }
                 form_row(
                     ui,
@@ -2075,9 +2094,9 @@ fn outputs_cards(
                             );
                         } else {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                for src in &spatial_sources {
-                                    domain_chip(ui, src);
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                for &(src, dom) in &spatial_sources {
+                                    domain_chip(ui, src, dom);
                                 }
                             });
                         }

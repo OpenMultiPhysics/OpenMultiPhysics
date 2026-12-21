@@ -1,8 +1,10 @@
 //! Unified Geometry Workspace (`Design` | `Physics setup` | `Mesh`):
-//! - Compact top Geometry stage strip: segmented stage tabs (`Design` | `Physics setup` | `Mesh`),
-//!   active Geometry/CAD document switcher (`CadDocument`s, legacy `GeometryAsset`s with inline
-//!   `Convert to CAD`, `+ New CAD document`, `Import CAD file…`), and contextual face quick actions
-//!   (`Create interface`, `Assign material`, `Refine mesh here`).
+//! - Compact Geometry stage strip directly underneath the active main ribbon (SolidCraft's CAD
+//!   ribbon in `Design`, or OMP's ribbon in `Physics setup` / `Mesh` / fallbacks): segmented stage
+//!   tabs (`Design` | `Physics setup` | `Mesh`), active Geometry/CAD document switcher
+//!   (`CadDocument`s, legacy `GeometryAsset`s with inline `Convert to CAD`, `+ New CAD document`,
+//!   `Import CAD file…`), and contextual face quick actions (`Create interface`, `Assign material`,
+//!   `Refine mesh here`).
 //! - `Design`: native embedded SolidCraft `SolveApp` (`EmbeddedCadEditor`) when `wgpu` is active,
 //!   read-only software `View3D` fallback when `wgpu` is unavailable, or OMP 3D preview with lazy
 //!   `Edit in CAD (convert to SolidCraft)` conversion for legacy `GeomOp`-only models.
@@ -478,7 +480,7 @@ pub fn geom_editor_window(
     retain_cad_views(d, render_state);
 }
 
-const GEOM_BAR_H: f32 = 34.0;
+const GEOM_BAR_H: f32 = 30.0;
 const GEOM_STAGE_STRIP_H: f32 = 30.0;
 const MAC: bool = cfg!(target_os = "macos");
 const MAC_PAD: f32 = 76.0;
@@ -493,7 +495,7 @@ fn titlebar_window_button(ui: &mut egui::Ui, danger: bool, tip: &str, icon: Icon
         ui.painter().rect_filled(rect, 0.0, bg);
     }
     let col = if hov && danger { theme::on_solid(err_bg) } else { theme::ink_primary(dark) };
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(20.0)), icon, col);
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, col);
     resp.on_hover_text(tip)
 }
 
@@ -602,21 +604,35 @@ fn draw_detached_titlebar(ui: &mut egui::Ui, d: &mut Doc) {
         });
 }
 
-/// Compact ~30 px Geometry stage strip directly below OMP's tab strip:
+/// Deferred user actions collected while painting `omp_geom_stage_strip` so the strip can be
+/// rendered inside the embedded CAD editor's sub-ribbon slot without borrowing `embedded_cad`.
+#[derive(Default)]
+struct StageStripActions {
+    switch_stage: Option<(GeomEditorStage, GeomSubView)>,
+    switch_doc: Option<String>,
+    select_asset: Option<u32>,
+    convert_asset: Option<u32>,
+    select_asm: Option<usize>,
+    new_doc: bool,
+    import_step: bool,
+    import_file: bool,
+    refine_face: Option<(String, String)>,
+    assign_material: Option<(String, String, bool)>,
+    create_interface: Option<(String, String)>,
+    toggle_model_preview: bool,
+}
+
+/// Compact ~30 px Geometry stage strip directly underneath the active main ribbon:
 /// - Left: segmented stage tabs (`Design` | `Physics setup` | `Mesh`)
 /// - Center: active Geometry/CAD document dropdown switcher (`CadDocument`s, legacy `GeometryAsset`s
 ///   with inline `Convert to CAD`, `+ New CAD document`, `Import CAD file…`)
 /// - Right (contextual): when a face is selected, quick actions (`Create interface`, `Assign material`,
 ///   `Refine mesh here`).
-fn draw_geometry_stage_strip(
-    ui: &mut egui::Ui,
-    d: &mut Doc,
-    render_state: Option<&RenderState>,
-    out: &mut EditorOut,
-) {
+fn draw_geometry_stage_strip_ui(ui: &mut egui::Ui, d: &mut Doc, show_ws_dropdown: bool) -> StageStripActions {
     let dark = ui.visuals().dark_mode;
     let fill = theme::panel_alt_fill(dark);
     let border = theme::border_subtle(dark);
+    let mut actions = StageStripActions::default();
 
     egui::Panel::top("omp_geom_stage_strip")
         .exact_size(GEOM_STAGE_STRIP_H)
@@ -629,66 +645,59 @@ fn draw_geometry_stage_strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // ---- Left: Segmented stage tabs (Design | Physics setup | Mesh) ----
-                egui::Frame::new()
-                    .fill(theme::well_fill(dark))
-                    .corner_radius(theme::r_md())
-                    .inner_margin(egui::Margin::same(2))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (stage, label, sub, tip) in [
-                            (
-                                GeomEditorStage::SketchCad,
-                                "Design",
-                                GeomSubView::Cad,
-                                "Parametric 3D CAD and sketching (CAD engine based on SolidCraft, MIT OR Apache-2.0)",
-                            ),
-                            (
-                                GeomEditorStage::AssemblyMaterials,
-                                "Physics setup",
-                                GeomSubView::Assembly,
-                                "Materials, physics roles, CAD joints, auto-linked parameters, simulation prep, and model conversion",
-                            ),
-                            (
-                                GeomEditorStage::MeshingInterfaces,
-                                "Mesh",
-                                GeomSubView::Mesh,
-                                "Finite-element mesh generation, quality diagnostics, and persistent face interfaces",
-                            ),
-                        ] {
-                            let sel = d.geom_editor.stage == stage;
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(label).small().strong().color(if sel {
-                                        theme::tree_sel_fg(dark)
-                                    } else {
-                                        theme::ink_secondary(dark)
-                                    }))
-                                    .min_size(vec2(0.0, 20.0))
-                                    .stroke(Stroke::NONE)
-                                    .fill(if sel { theme::sel_bg(dark) } else { Color32::TRANSPARENT }),
-                                )
-                                .on_hover_text(tip)
-                                .clicked()
-                                && !sel
-                            {
-                                if d.geom_editor.stage == GeomEditorStage::SketchCad {
-                                    if cad_workspace::persist_cad_doc(d) {
-                                        out.changed = true;
-                                        out.discrete_commit = true;
+                if show_ws_dropdown {
+                    // ---- Left: Workspace dropdown (Design | Physics setup | Mesh) ----
+                    let cur_label = match d.geom_editor.stage {
+                        GeomEditorStage::SketchCad => "Design",
+                        GeomEditorStage::AssemblyMaterials => "Physics setup",
+                        GeomEditorStage::MeshingInterfaces => "Mesh",
+                    };
+                    ui.menu_button(
+                        (
+                            icons::atom_sized(ic::SLIDERS, 13.0),
+                            RichText::new(format!("{cur_label} ▾")).small().strong(),
+                        ),
+                        |ui| {
+                            ui.set_min_width(240.0);
+                            ui.label(RichText::new("Workspace").small().strong().color(theme::ink_muted(dark)));
+                            ui.separator();
+                            for (stage, label, sub, desc) in [
+                                (
+                                    GeomEditorStage::SketchCad,
+                                    "Design",
+                                    GeomSubView::Cad,
+                                    "Parametric 3D CAD and sketching",
+                                ),
+                                (
+                                    GeomEditorStage::AssemblyMaterials,
+                                    "Physics setup",
+                                    GeomSubView::Assembly,
+                                    "Materials, physics roles, joints, and model conversion",
+                                ),
+                                (
+                                    GeomEditorStage::MeshingInterfaces,
+                                    "Mesh",
+                                    GeomSubView::Mesh,
+                                    "Finite-element mesh generation and persistent interfaces",
+                                ),
+                            ] {
+                                let sel = d.geom_editor.stage == stage;
+                                let resp = ui.selectable_label(sel, RichText::new(label).strong()).on_hover_text(desc);
+                                if resp.clicked() {
+                                    if !sel {
+                                        actions.switch_stage = Some((stage, sub));
                                     }
-                                    retain_cad_views(d, render_state);
+                                    ui.close();
                                 }
-                                d.geom_editor.stage = stage;
-                                d.geom_sub = sub;
                             }
-                        }
-                    });
+                        },
+                    );
 
-                ui.separator();
+                    ui.separator();
+                }
 
                 // ---- Center: Active Geometry / CAD document dropdown switcher ----
-                draw_doc_switcher(ui, d, render_state, out, dark);
+                draw_doc_switcher(ui, d, dark, &mut actions);
 
                 // ---- What the last action did, for a few seconds ----
                 let cad_ui = &d.geom_editor.cad_ui;
@@ -712,7 +721,7 @@ fn draw_geometry_stage_strip(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if let Some((body_name, face_name)) = d.geom_editor.last_selection.faces.first().cloned() {
-                        draw_face_quick_actions(ui, d, &body_name, &face_name, out, dark);
+                        draw_face_quick_actions(ui, d, &body_name, &face_name, dark, &mut actions);
                     } else if d.geom_editor.stage != GeomEditorStage::SketchCad {
                         let preview_on = d.geom_editor.show_model_preview;
                         if ui
@@ -723,23 +732,152 @@ fn draw_geometry_stage_strip(
                             .on_hover_text("Overlay the full 3D model preview alongside the active geometry")
                             .clicked()
                         {
-                            d.geom_editor.show_model_preview = !preview_on;
-                            if d.geom_editor.show_model_preview {
-                                d.ensure_preview();
-                            }
+                            actions.toggle_model_preview = true;
                         }
                     }
                 });
             });
         });
+
+    actions
 }
 
-fn draw_doc_switcher(
+fn apply_stage_strip_actions(
+    ctx: &egui::Context,
+    d: &mut Doc,
+    render_state: Option<&RenderState>,
+    actions: StageStripActions,
+    out: &mut EditorOut,
+) {
+    let mut strip_dc = false;
+
+    if let Some((stage, sub)) = actions.switch_stage {
+        if d.geom_editor.stage == GeomEditorStage::SketchCad {
+            if cad_workspace::persist_cad_doc(d) {
+                out.changed = true;
+                strip_dc = true;
+            }
+            retain_cad_views(d, render_state);
+        }
+        d.geom_editor.stage = stage;
+        d.geom_sub = sub;
+        ctx.request_repaint();
+    }
+    if let Some(doc_id) = actions.switch_doc {
+        let Doc { project, geom_editor, .. } = d;
+        if cad_workspace::switch_cad_document(geom_editor, project, &doc_id, render_state) {
+            out.changed = true;
+            strip_dc = true;
+        }
+        geom_editor.view_target = GeomViewTarget::Asset;
+        geom_editor.fit_requested = true;
+    }
+    if let Some(aid) = actions.select_asset {
+        let cad_doc = d.project.geometry(aid).and_then(|g| g.cad_source.as_ref()).map(|s| s.doc_id.clone());
+        d.geom_editor.selected_asset = Some(aid);
+        d.geom_editor.view_target = GeomViewTarget::Asset;
+        d.geom_editor.reset_for_asset_switch();
+        d.geom_editor.fit_requested = true;
+        if let Some(doc_id) = cad_doc {
+            let Doc { project, geom_editor, .. } = d;
+            cad_workspace::switch_cad_document(geom_editor, project, &doc_id, render_state);
+        } else {
+            // Explicitly viewing a legacy GeometryAsset without converting yet.
+            d.geom_editor.embedded_doc_id = None;
+        }
+    }
+    if let Some(aid) = actions.convert_asset {
+        let Doc { project, geom_editor, .. } = d;
+        match cad_workspace::convert_legacy_asset_to_cad(geom_editor, project, aid, render_state) {
+            Ok(_) => {
+                out.changed = true;
+                strip_dc = true;
+            }
+            Err(e) => geom_editor.cad_ui.set_status(format!("Not opened in CAD: {e}"), true),
+        }
+    }
+    if let Some(ai) = actions.select_asm {
+        d.geom_editor.cad.selected_asm = ai;
+        d.geom_editor.view_target = GeomViewTarget::Assembly;
+        d.geom_editor.stage = GeomEditorStage::AssemblyMaterials;
+        d.geom_sub = GeomSubView::Assembly;
+        d.geom_editor.view3d.fitted = false;
+    }
+    if actions.new_doc {
+        let Doc { project, geom_editor, .. } = d;
+        cad_workspace::create_new_cad_document(geom_editor, project, render_state);
+        geom_editor.stage = GeomEditorStage::SketchCad;
+        d.geom_sub = GeomSubView::Cad;
+        out.changed = true;
+        strip_dc = true;
+    }
+    if actions.import_step {
+        let Doc { project, geom_editor, .. } = d;
+        match cad_workspace::import_into_cad(geom_editor, project, render_state) {
+            Ok(true) => {
+                out.changed = true;
+                strip_dc = true;
+            }
+            Ok(false) => {}
+            Err(e) => geom_editor.cad_ui.set_status(format!("Import failed: {e}"), true),
+        }
+    }
+    if actions.import_file {
+        let (ch, dc) = trigger_import_dialog(ctx, &mut d.project, &mut d.geom_editor);
+        out.changed |= ch;
+        strip_dc |= dc;
+    }
+    if let Some((body_name, face_name)) = actions.refine_face
+        && cad_workspace::refine_mesh_for_face(d, &body_name, &face_name)
+    {
+        out.changed = true;
+        strip_dc = true;
+    }
+    if let Some((body_name, mid, adopt)) = actions.assign_material {
+        let Doc { project, geom_editor, .. } = d;
+        if cad_workspace::assign_material_to_body(geom_editor, project, &body_name, &mid, adopt) {
+            out.changed = true;
+            strip_dc = true;
+        }
+    }
+    if let Some((body_name, face_name)) = actions.create_interface {
+        let Doc { project, geom_editor, .. } = d;
+        if cad_workspace::create_interface_for_face(geom_editor, project, &body_name, &face_name).is_some() {
+            out.changed = true;
+            strip_dc = true;
+        }
+    }
+    if actions.toggle_model_preview {
+        d.geom_editor.show_model_preview = !d.geom_editor.show_model_preview;
+        if d.geom_editor.show_model_preview {
+            d.ensure_preview();
+        }
+    }
+
+    if strip_dc {
+        out.discrete_commit = true;
+        if d.geom_editor.stage == GeomEditorStage::SketchCad {
+            d.geom_editor.cad_ui.model_edits += 1;
+            d.geom_editor.cad_ui.model_undone = 0;
+        }
+    }
+}
+
+fn draw_geometry_stage_strip(
     ui: &mut egui::Ui,
     d: &mut Doc,
     render_state: Option<&RenderState>,
     out: &mut EditorOut,
+) {
+    let actions = draw_geometry_stage_strip_ui(ui, d, true);
+    apply_stage_strip_actions(ui.ctx(), d, render_state, actions, out);
+}
+
+fn draw_doc_switcher(
+    ui: &mut egui::Ui,
+    d: &Doc,
     dark: bool,
+    actions: &mut StageStripActions,
 ) {
     let active_cad_id = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project);
     let current_label = if d.geom_editor.view_target == GeomViewTarget::Assembly
@@ -901,70 +1039,13 @@ fn draw_doc_switcher(
         },
     );
 
-    if let Some(doc_id) = action_switch_doc {
-        let Doc { project, geom_editor, .. } = d;
-        if cad_workspace::switch_cad_document(geom_editor, project, &doc_id, render_state) {
-            out.changed = true;
-            out.discrete_commit = true;
-        }
-        geom_editor.view_target = GeomViewTarget::Asset;
-        geom_editor.fit_requested = true;
-    }
-    if let Some(aid) = action_select_asset {
-        let cad_doc = d.project.geometry(aid).and_then(|g| g.cad_source.as_ref()).map(|s| s.doc_id.clone());
-        d.geom_editor.selected_asset = Some(aid);
-        d.geom_editor.view_target = GeomViewTarget::Asset;
-        d.geom_editor.reset_for_asset_switch();
-        d.geom_editor.fit_requested = true;
-        if let Some(doc_id) = cad_doc {
-            let Doc { project, geom_editor, .. } = d;
-            cad_workspace::switch_cad_document(geom_editor, project, &doc_id, render_state);
-        } else {
-            // Explicitly viewing a legacy GeometryAsset without converting yet.
-            d.geom_editor.embedded_doc_id = None;
-        }
-    }
-    if let Some(aid) = action_convert_asset {
-        let Doc { project, geom_editor, .. } = d;
-        match cad_workspace::convert_legacy_asset_to_cad(geom_editor, project, aid, render_state) {
-            Ok(_) => {
-                out.changed = true;
-                out.discrete_commit = true;
-            }
-            Err(e) => geom_editor.cad_ui.set_status(format!("Not opened in CAD: {e}"), true),
-        }
-    }
-    if let Some(ai) = action_select_asm {
-        d.geom_editor.cad.selected_asm = ai;
-        d.geom_editor.view_target = GeomViewTarget::Assembly;
-        d.geom_editor.stage = GeomEditorStage::AssemblyMaterials;
-        d.geom_sub = GeomSubView::Assembly;
-        d.geom_editor.view3d.fitted = false;
-    }
-    if action_new_doc {
-        let Doc { project, geom_editor, .. } = d;
-        cad_workspace::create_new_cad_document(geom_editor, project, render_state);
-        geom_editor.stage = GeomEditorStage::SketchCad;
-        d.geom_sub = GeomSubView::Cad;
-        out.changed = true;
-        out.discrete_commit = true;
-    }
-    if action_import_step {
-        let Doc { project, geom_editor, .. } = d;
-        match cad_workspace::import_into_cad(geom_editor, project, render_state) {
-            Ok(true) => {
-                out.changed = true;
-                out.discrete_commit = true;
-            }
-            Ok(false) => {}
-            Err(e) => geom_editor.cad_ui.set_status(format!("Import failed: {e}"), true),
-        }
-    }
-    if action_import_file {
-        let (ch, dc) = trigger_import_dialog(ui.ctx(), &mut d.project, &mut d.geom_editor);
-        out.changed |= ch;
-        out.discrete_commit |= dc;
-    }
+    actions.switch_doc = action_switch_doc;
+    actions.select_asset = action_select_asset;
+    actions.convert_asset = action_convert_asset;
+    actions.select_asm = action_select_asm;
+    actions.new_doc = action_new_doc;
+    actions.import_step = action_import_step;
+    actions.import_file = action_import_file;
 }
 
 /// Contextual quick actions shown at the right end of the Geometry stage strip whenever
@@ -974,8 +1055,8 @@ fn draw_face_quick_actions(
     d: &mut Doc,
     body_name: &str,
     face_name: &str,
-    out: &mut EditorOut,
     dark: bool,
+    actions: &mut StageStripActions,
 ) {
     // Note: laid out right-to-left, so add buttons in reverse visual order.
     if ui
@@ -983,10 +1064,7 @@ fn draw_face_quick_actions(
         .on_hover_text("Use smaller elements at this face, and show the mesh")
         .clicked()
     {
-        if cad_workspace::refine_mesh_for_face(d, body_name, face_name) {
-            out.changed = true;
-            out.discrete_commit = true;
-        }
+        actions.refine_face = Some((body_name.to_string(), face_name.to_string()));
     }
 
     let mat_rows: Vec<CachedMaterialRow> = cad_workspace::cached_material_rows(
@@ -1009,11 +1087,7 @@ fn draw_face_quick_actions(
         &mat_rows,
     );
     if let Some((mid, adopt)) = picked.and_then(|p| Some((p.id?, p.adopt))) {
-        let Doc { project, geom_editor, .. } = d;
-        if cad_workspace::assign_material_to_body(geom_editor, project, body_name, &mid, adopt) {
-            out.changed = true;
-            out.discrete_commit = true;
-        }
+        actions.assign_material = Some((body_name.to_string(), mid, adopt));
     }
 
     if ui
@@ -1023,11 +1097,7 @@ fn draw_face_quick_actions(
         ))
         .clicked()
     {
-        let Doc { project, geom_editor, .. } = d;
-        if cad_workspace::create_interface_for_face(geom_editor, project, body_name, face_name).is_some() {
-            out.changed = true;
-            out.discrete_commit = true;
-        }
+        actions.create_interface = Some((body_name.to_string(), face_name.to_string()));
     }
 
     ui.label(RichText::new(format!("Face of {body_name}")).small().color(theme::accent(dark)))
@@ -1102,8 +1172,7 @@ fn editor_contents_impl(
         draw_detached_titlebar(ui, d);
     }
 
-    // Compact Geometry stage strip (~30 px): Design | Physics setup | Mesh + doc switcher + face quick actions
-    draw_geometry_stage_strip(ui, d, render_state, &mut out);
+    // Track discrete project edits from file-watch / import / delete above before Design runs.
     if out.discrete_commit && d.geom_editor.stage == GeomEditorStage::SketchCad {
         d.geom_editor.cad_ui.model_edits += 1;
         d.geom_editor.cad_ui.model_undone = 0;
@@ -1122,9 +1191,25 @@ fn editor_contents_impl(
             .and_then(|id| d.project.geometry(id))
             .is_some_and(|g| g.cad_source.is_none());
 
-    // ---- STAGE 1: Design (Native embedded SolidCraft SolveApp or legacy GeomOp preview + CTA) ----
+    // ---- STAGE 1: Design (Native embedded SolidCraft SolveApp or software/empty fallback) ----
     if d.geom_editor.stage == GeomEditorStage::SketchCad && !is_legacy_design {
-        let rendered = cad_workspace::show_design_viewport(ui, d, render_state, &mut out);
+        // Place the Geometry stage/part strip underneath SolidCraft's CAD ribbon when live CAD is
+        // active, or directly underneath OMP's main ribbon / detached titlebar in fallback views.
+        let mut strip_actions = StageStripActions::default();
+        let show_strip_ws_dropdown = !cad_workspace::uses_embedded_cad_ribbon(d, render_state.is_some());
+        let (rendered, requested_stage) = cad_workspace::show_design_viewport(
+            ui,
+            d,
+            render_state,
+            GEOM_STAGE_STRIP_H,
+            |ui, d| {
+                strip_actions = draw_geometry_stage_strip_ui(ui, d, show_strip_ws_dropdown);
+            },
+            &mut out,
+        );
+        if let Some(req) = requested_stage {
+            strip_actions.switch_stage = Some(req);
+        }
         if !rendered {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 // Fallback when project has only legacy assemblies and no CadDocument / GeometryAssets
@@ -1146,10 +1231,15 @@ fn editor_contents_impl(
                 }
             });
         }
+        apply_stage_strip_actions(ui.ctx(), d, render_state, strip_actions, &mut out);
         cad_workspace::show_cad_convert_modal(ui.ctx(), d, &mut out);
         show_assembly_convert_modal(ui.ctx(), d, &mut out);
         return out;
     }
+
+    // Compact Geometry stage strip (~30 px) directly underneath OMP's main ribbon (or detached
+    // titlebar) for Physics setup, Mesh, and legacy feature-based Design preview.
+    draw_geometry_stage_strip(ui, d, render_state, &mut out);
 
     // Ensure synced GeometryAsset exists when entering Mesh stage for a CadDocument
     if d.geom_editor.stage == GeomEditorStage::MeshingInterfaces

@@ -63,19 +63,6 @@ impl Mag3dSliceField {
         }
     }
 
-    pub(super) fn signed(self) -> bool {
-        matches!(
-            self,
-            Mag3dSliceField::Bx
-                | Mag3dSliceField::By
-                | Mag3dSliceField::Bz
-                | Mag3dSliceField::Hx
-                | Mag3dSliceField::Hy
-                | Mag3dSliceField::Hz
-                | Mag3dSliceField::Phi
-        )
-    }
-
     pub(super) fn qfield(self, fr: &Mag3dFrame) -> &QField {
         match self {
             Mag3dSliceField::BMag => &fr.b_mag,
@@ -104,15 +91,6 @@ pub(super) enum CanvasMode {
     Slice3d,
     Net0d,
     Devices,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum SubPanel {
-    Dashboard,
-    Traces,
-    Quantities,
-    BhPsi,
-    Profile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,44 +160,29 @@ pub(super) fn build_groups(mag: &MagViz) -> Vec<DomainGroup<'_>> {
     out
 }
 
-/// Cached triangle bounding boxes & centroids for fast hover & air-gap sampling.
+/// Cached triangle bounding boxes for fast hover & air-gap sampling.
 pub(super) struct GeomCache {
     pub(super) key: (usize, usize),
     pub(super) lo: [f32; 2],
     pub(super) hi: [f32; 2],
-    /// Per member: element centroids `[x, y]` in local coordinates.
-    pub(super) centroids: Vec<Vec<[f32; 2]>>,
     pub(super) default_gap_r: f64,
 }
 
 /// One triangle produced by intersecting a 3D tetrahedron with an axis-aligned cut plane.
 pub(super) struct SliceTri {
     pub(super) pts: [[f32; 2]; 3],
-    pub(super) val: f32,
-    pub(super) v_vals: Option<[f32; 3]>,
-    pub(super) rid: u32,
     pub(super) b3: [f32; 3],
-    pub(super) h3: [f32; 3],
     pub(super) b_mag: f32,
     pub(super) h_mag: f32,
     pub(super) j_mag: f32,
-    pub(super) loss: f32,
-    pub(super) energy: f32,
 }
 
 /// Cached exact 3D tet-plane intersection triangles and bounds for one slice state.
 pub(super) struct Slice3dCache {
     pub(super) key: (usize, usize, usize, usize, i32, Mag3dSliceField),
-    pub(super) plane_val: f32,
-    pub(super) u_axis: usize,
-    pub(super) v_axis: usize,
     pub(super) lo_2d: [f32; 2],
     pub(super) hi_2d: [f32; 2],
-    pub(super) axis_lo: f32,
-    pub(super) axis_hi: f32,
     pub(super) tris: Vec<SliceTri>,
-    pub(super) val_lo: f32,
-    pub(super) val_hi: f32,
 }
 
 /// Cached `MagCaseFieldSummary` to avoid walking all elements on every frame repaint.
@@ -292,9 +255,7 @@ pub struct MagView {
     pub(super) cut3d_start: [f32; 2],
     pub(super) cut3d_end: [f32; 2],
 
-    // Bottom sub-panels & pop-out window
-    pub(super) sub_panel: SubPanel,
-    pub(super) quantities_popout: bool,
+    // Bottom panel state
     pub core_idx: usize,
     pub(super) psi_idx: usize,
     pub(super) bh_view_mode: BhViewMode,
@@ -342,8 +303,6 @@ impl Default for MagView {
             cut3d_custom: false,
             cut3d_start: [-0.02, 0.0],
             cut3d_end: [0.02, 0.0],
-            sub_panel: SubPanel::Dashboard,
-            quantities_popout: false,
             core_idx: 0,
             psi_idx: 0,
             bh_view_mode: BhViewMode::Both,
@@ -783,17 +742,13 @@ pub(super) fn barycentric(pt: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -
 }
 
 pub(super) struct HitSample<'a> {
-    pub(super) region: &'a str,
-    pub(super) kind: MagRegionKind,
     pub(super) bx: f32,
     pub(super) by: f32,
     pub(super) b_mag_override: Option<f32>,
     pub(super) hx: f32,
     pub(super) hy: f32,
     pub(super) jz: f32,
-    pub(super) az: f32,
-    pub(super) loss: Option<f32>,
-    pub(super) energy: Option<f32>,
+    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 pub(super) fn sample_at_point<'a>(
@@ -844,27 +799,15 @@ pub(super) fn sample_at_point<'a>(
                 let b_mag_override =
                     if phase.is_none() && !fr.b_mag.is_empty() { fr.b_mag.get(ei).copied() } else { None };
                 let jz = fr.j_mag.get(ei).copied().unwrap_or(0.0);
-                let az = if fr.potential.len() == d.nodes.len() {
-                    w[0] * phasor_eval(&fr.potential, &fr.potential_im, n[0], phase)
-                        + w[1] * phasor_eval(&fr.potential, &fr.potential_im, n[1], phase)
-                        + w[2] * phasor_eval(&fr.potential, &fr.potential_im, n[2], phase)
-                } else {
-                    0.0
-                };
-                let loss = if fr.loss_density.is_empty() { None } else { fr.loss_density.get(ei).copied() };
-                let energy = if fr.energy_density.is_empty() { None } else { fr.energy_density.get(ei).copied() };
+                let _ = (region, kind, w, n, d);
                 return Some(HitSample {
-                    region,
-                    kind,
                     bx: bv[0],
                     by: bv[1],
                     b_mag_override,
                     hx: hv[0],
                     hy: hv[1],
                     jz,
-                    az,
-                    loss,
-                    energy,
+                    _marker: std::marker::PhantomData,
                 });
             }
         }
@@ -916,11 +859,9 @@ pub(super) fn build_slice3d(
     let axis_lo = mn[axis];
     let axis_hi = mx[axis];
     let plane_val = axis_lo + slice_pos.clamp(0.005, 0.995) * (axis_hi - axis_lo);
-    let nodal_phi = field == Mag3dSliceField::Phi && fr.phi.len() == dom.verts.len() && !dom.verts.is_empty();
+    let _ = field;
 
     let mut tris = Vec::new();
-    let mut val_lo = f32::INFINITY;
-    let mut val_hi = f32::NEG_INFINITY;
 
     for (ei, tet) in dom.tets.iter().enumerate() {
         let vi = [tet[0] as usize, tet[1] as usize, tet[2] as usize, tet[3] as usize];
@@ -951,7 +892,6 @@ pub(super) fn build_slice3d(
         }
 
         let mut ipts = [[0.0f32; 2]; 4];
-        let mut iphi = [0.0f32; 4];
         let mut np = 0usize;
         for &ia in &neg[..n_neg] {
             for &ib in &pos[..n_pos] {
@@ -963,11 +903,6 @@ pub(super) fn build_slice3d(
                 let pb = dom.verts[vi[ib]];
                 if np < 4 {
                     ipts[np] = [pa[ua] + t * (pb[ua] - pa[ua]), pa[va] + t * (pb[va] - pa[va])];
-                    if nodal_phi {
-                        let fa = qget(&fr.phi, vi[ia]);
-                        let fb = qget(&fr.phi, vi[ib]);
-                        iphi[np] = fa + t * (fb - fa);
-                    }
                     np += 1;
                 }
             }
@@ -985,56 +920,14 @@ pub(super) fn build_slice3d(
         let hz = qget(&fr.hz, ei);
         let h_mag = if !fr.h_mag.is_empty() { qget(&fr.h_mag, ei) } else { (hx * hx + hy * hy + hz * hz).sqrt() };
         let j_mag = qget(&fr.j_mag, ei);
-        let loss = qget(&fr.loss_density, ei);
-        let energy = qget(&fr.energy_density, ei);
-        let rid = dom.elem_region.get(ei).copied().unwrap_or(0);
-
-        let elem_v = match field {
-            Mag3dSliceField::BMag => b_mag,
-            Mag3dSliceField::Bx => bx,
-            Mag3dSliceField::By => by,
-            Mag3dSliceField::Bz => bz,
-            Mag3dSliceField::HMag => h_mag,
-            Mag3dSliceField::Hx => hx,
-            Mag3dSliceField::Hy => hy,
-            Mag3dSliceField::Hz => hz,
-            Mag3dSliceField::JMag => j_mag,
-            Mag3dSliceField::Loss => loss,
-            Mag3dSliceField::Energy => energy,
-            Mag3dSliceField::Phi => {
-                if nodal_phi {
-                    0.0
-                } else {
-                    qget(&fr.phi, ei)
-                }
-            }
-        };
 
         if np == 3 {
-            let v_vals = nodal_phi.then_some([iphi[0], iphi[1], iphi[2]]);
-            if let Some(vv) = v_vals {
-                for &v in &vv {
-                    if v.is_finite() {
-                        val_lo = val_lo.min(v);
-                        val_hi = val_hi.max(v);
-                    }
-                }
-            } else if elem_v.is_finite() {
-                val_lo = val_lo.min(elem_v);
-                val_hi = val_hi.max(elem_v);
-            }
             tris.push(SliceTri {
                 pts: [ipts[0], ipts[1], ipts[2]],
-                val: elem_v,
-                v_vals,
-                rid,
                 b3: [bx, by, bz],
-                h3: [hx, hy, hz],
                 b_mag,
                 h_mag,
                 j_mag,
-                loss,
-                energy,
             });
         } else {
             // 4 points (2-vs-2 intersection): order cyclically around centroid
@@ -1047,58 +940,22 @@ pub(super) fn build_slice3d(
                 aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
             });
             for &(k0, k1, k2) in &[(order[0], order[1], order[2]), (order[0], order[2], order[3])] {
-                let v_vals = nodal_phi.then_some([iphi[k0], iphi[k1], iphi[k2]]);
-                if let Some(vv) = v_vals {
-                    for &v in &vv {
-                        if v.is_finite() {
-                            val_lo = val_lo.min(v);
-                            val_hi = val_hi.max(v);
-                        }
-                    }
-                } else if elem_v.is_finite() {
-                    val_lo = val_lo.min(elem_v);
-                    val_hi = val_hi.max(elem_v);
-                }
                 tris.push(SliceTri {
                     pts: [ipts[k0], ipts[k1], ipts[k2]],
-                    val: elem_v,
-                    v_vals,
-                    rid,
                     b3: [bx, by, bz],
-                    h3: [hx, hy, hz],
                     b_mag,
                     h_mag,
                     j_mag,
-                    loss,
-                    energy,
                 });
             }
         }
     }
 
-    if !val_lo.is_finite() {
-        val_lo = 0.0;
-        val_hi = 1.0;
-    } else if field.signed() {
-        let m = val_lo.abs().max(val_hi.abs()).max(1e-12);
-        val_lo = -m;
-        val_hi = m;
-    } else if val_hi - val_lo < 1e-12 {
-        val_hi = val_lo + 1.0;
-    }
-
     Slice3dCache {
         key,
-        plane_val,
-        u_axis: ua,
-        v_axis: va,
         lo_2d: [mn[ua], mn[va]],
         hi_2d: [mx[ua], mx[va]],
-        axis_lo,
-        axis_hi,
         tris,
-        val_lo,
-        val_hi,
     }
 }
 
@@ -1385,7 +1242,11 @@ pub(super) fn compute_kpi(
     } else if r.kind == StudyKind::Modal {
         "Modal · base state".into()
     } else {
-        format!("t = {}", viewkit::fmt_time(cur_t))
+        let n = r.sample_count();
+        let t0 = r.time_at(0).unwrap_or(0.0);
+        let t1 = r.time_at(n.saturating_sub(1)).unwrap_or(cur_t).max(cur_t);
+        let tf = viewkit::TimeFormat::for_span(t0, t1, n.max(2));
+        format!("t = {}", tf.fmt_with_unit(cur_t))
     };
 
     let mut peak_b_t = summary.map_or(0.0, |s| s.peak_b_t);
@@ -1505,15 +1366,6 @@ impl MagView {
             };
         }
 
-        let empty_mag = MagViz::default();
-        let mag = r.mag.as_ref().unwrap_or(&empty_mag);
-        let has_bh = has_bh_or_psi(r, mag);
-        match self.sub_panel {
-            SubPanel::BhPsi if !has_bh => self.sub_panel = SubPanel::Traces,
-            SubPanel::Profile if !(has_2d || has_3d) => self.sub_panel = SubPanel::Traces,
-            _ => {}
-        }
-
         // Default profile sub-mode based on active domain
         if self.mode == CanvasMode::Slice3d {
             self.profile_mode = ProfileSubMode::LineCut;
@@ -1581,15 +1433,6 @@ impl MagView {
             self.qs.ensure_defaults(0, qs);
         }
 
-        if let Some(m) = &r.mag {
-            if !has_2d && !has_3d && !has_0d && !has_dev && !m.cores.is_empty() {
-                self.sub_panel = SubPanel::BhPsi;
-            } else {
-                self.sub_panel = SubPanel::Dashboard;
-            }
-        } else {
-            self.sub_panel = SubPanel::Dashboard;
-        }
         self.validate_mode_and_panel(r);
     }
 
@@ -1610,7 +1453,6 @@ impl MagView {
         }
         let mut lo = [f32::INFINITY; 2];
         let mut hi = [f32::NEG_INFINITY; 2];
-        let mut centroids = Vec::with_capacity(members.len());
         let mut air_r_sum = 0.0f64;
         let mut air_r_cnt = 0usize;
         let mut r_all_max = 0.0f64;
@@ -1623,14 +1465,12 @@ impl MagView {
                 hi[1] = hi[1].max(p[1]);
                 r_all_max = r_all_max.max((p[0] as f64).hypot(p[1] as f64));
             }
-            let mut cs = Vec::with_capacity(d.tris.len());
             for (ei, tri) in d.tris.iter().enumerate() {
                 let p0 = d.nodes[tri[0] as usize];
                 let p1 = d.nodes[tri[1] as usize];
                 let p2 = d.nodes[tri[2] as usize];
                 let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
                 let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
-                cs.push([cx, cy]);
                 let rid = d.elem_region.get(ei).copied().unwrap_or(0) as usize;
                 let is_gap = d.region_names.get(rid).is_some_and(|n| {
                     let ln = n.to_ascii_lowercase();
@@ -1644,7 +1484,6 @@ impl MagView {
                     }
                 }
             }
-            centroids.push(cs);
         }
         if !lo[0].is_finite() {
             lo = [-0.05, -0.05];
@@ -1661,7 +1500,7 @@ impl MagView {
             self.cut_end = [hi[0], cy];
             self.cut_init = Some(key);
         }
-        self.geom_cache = Some(GeomCache { key, lo, hi, centroids, default_gap_r });
+        self.geom_cache = Some(GeomCache { key, lo, hi, default_gap_r });
     }
 
     pub(super) fn active_cut_endpoints(&self, wlo: [f32; 2], whi: [f32; 2], axi: bool) -> ([f32; 2], [f32; 2]) {

@@ -22,6 +22,9 @@ pub enum CaseSetupAction {
     RunDoe,
     RunOptimization,
     RunMonteCarlo,
+    SelectStudy,
+    SelectOptimization,
+    SelectMonteCarlo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +50,8 @@ pub fn case_setup_with_actions(
 ) -> (bool, CaseSetupAction) {
     let dark = ui.visuals().dark_mode;
     let tab_id = egui::Id::unique("cases_subtab");
-    let mut subtab = ui.data(|d| d.get_temp::<CasesSubTab>(tab_id)).unwrap_or(CasesSubTab::Cases);
+    let prev_subtab = ui.data(|d| d.get_temp::<CasesSubTab>(tab_id)).unwrap_or(CasesSubTab::Cases);
+    let mut subtab = prev_subtab;
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -64,11 +68,19 @@ pub fn case_setup_with_actions(
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
     ui.add_space(8.0);
 
-    match subtab {
+    let (changed, mut action) = match subtab {
         CasesSubTab::Cases => (case_setup_cases_tab(ui, project, new_param), CaseSetupAction::None),
         CasesSubTab::Optimization => opt_setup_ui(ui, project, opt_running, mc_running, opt_progress),
         CasesSubTab::MonteCarlo => mc_setup_ui(ui, project, opt_running, mc_running, mc_progress),
+    };
+    if action == CaseSetupAction::None && subtab != prev_subtab {
+        action = match subtab {
+            CasesSubTab::Cases => CaseSetupAction::SelectStudy,
+            CasesSubTab::Optimization => CaseSetupAction::SelectOptimization,
+            CasesSubTab::MonteCarlo => CaseSetupAction::SelectMonteCarlo,
+        };
     }
+    (changed, action)
 }
 
 /// Loads persistent resizable column widths for a table, matching the current column count.

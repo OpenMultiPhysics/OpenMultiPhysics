@@ -114,7 +114,9 @@ pub fn freq_slider(ui: &mut egui::Ui, h: &mut HarmonicView, harmonics: &[Harmoni
         let clip_r = ui.clip_rect().right();
         let row_right = if clip_r.is_finite() { ui.max_rect().right().min(clip_r) } else { ui.max_rect().right() };
         let rem = row_right - ui.cursor().min.x;
-        ui.spacing_mut().slider_width = (rem - 390.0).clamp(64.0, 420.0);
+        // Reserve space for next-chevron, counter label, readout, and optional case/play controls without clipping.
+        let right_reserve = if nf > 999 { 210.0 } else { 180.0 };
+        ui.spacing_mut().slider_width = (rem - right_reserve).clamp(56.0, 360.0);
         ui.add(egui::Slider::new(&mut k, 0..=nf - 1).custom_formatter(|v, _| {
             let i = (v as usize).min(nf - 1);
             format!("{} {}", viewkit::fmt2(hz.v(harmonics[i].freq)), hz.shown)

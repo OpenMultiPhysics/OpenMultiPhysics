@@ -176,7 +176,7 @@ impl ResultsView {
             return;
         }
         let enabled: Vec<&CaseResult> = enabled_pairs.iter().map(|(_, r)| *r).collect();
-        let cmp_id = egui::Id::new("res_summary_compare_all");
+        let cmp_id = egui::Id::unique("res_summary_compare_all");
         let mut compare_all = if enabled.len() > 1 {
             ui.ctx().data_mut(|d| d.get_temp::<bool>(cmp_id)).unwrap_or(false)
         } else {
@@ -445,6 +445,11 @@ impl ResultsView {
                 Some(format!("{} channels", active_case.channels.len()))
             },
         ));
+        if let Some(speed) = active_case.realtime_speedup() {
+            let fmt_spd = omp::run::format_realtime_speed(speed);
+            let note = if speed >= 1.0 { "faster than real time" } else { "slower than real time" };
+            kpi_storage.push(("Real-time speed".into(), fmt_spd, String::new(), Some(note.into())));
+        }
 
         let kpi_items: Vec<KpiItem<'_>> = kpi_storage
             .iter()

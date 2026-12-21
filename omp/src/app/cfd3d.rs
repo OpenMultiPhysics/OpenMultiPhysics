@@ -296,9 +296,11 @@ pub struct Cfg {
     pub surf_field: Option<VField>,
     pub vol_mode: VolMode,
     pub vol_field: VField,
-    /// isosurface level as a fraction of the quantity's range
-    pub iso_level: f32,
-    /// color of the isosurface by another quantity (None: the color of its level)
+    /// number of evenly spaced isosurface contour levels
+    pub iso_levels: usize,
+    /// base opacity for nested isosurfaces (higher levels appear more opaque)
+    pub iso_opacity: f32,
+    /// color of the isosurface by another quantity (None: the color of its level's field value)
     pub iso_color: Option<VField>,
     /// point cloud: shown from this fraction of the range (magnitude for signed quantities), dot size, opacity
     pub cloud_min: f32,
@@ -354,8 +356,9 @@ impl Default for Cfg {
             surf_field: Some(VField::Pressure),
             vol_mode: VolMode::None,
             vol_field: VField::Vorticity,
-            iso_level: 0.3,
-            iso_color: Some(VField::Speed),
+            iso_levels: 5,
+            iso_opacity: 0.45,
+            iso_color: None,
             cloud_min: 0.35,
             cloud_size: 4.0,
             cloud_alpha: 0.35,
@@ -944,6 +947,27 @@ fn streamline(g: &Grid, seed: [f64; 3], umax: f32) -> (Vec<[f64; 3]>, Vec<f32>) 
 
 type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<[f64; 3]>);
 
+/// Normalized contour level fractions in `(0, 1)` for multi-level isosurfaces.
+fn iso_level_fractions(n: usize, signed: bool) -> Vec<f32> {
+    let n = n.clamp(2, 10);
+    if !signed {
+        return (0..n).map(|k| 0.15 + 0.70 * (k as f32 / (n - 1) as f32)).collect();
+    }
+    let pairs = (n / 2).max(1);
+    let mut fracs = Vec::with_capacity(pairs * 2);
+    for j in 0..pairs {
+        let offset = if pairs == 1 {
+            0.25
+        } else {
+            0.14 + 0.24 * (j as f32 / (pairs - 1) as f32)
+        };
+        fracs.push(0.5 - offset);
+        fracs.push(0.5 + offset);
+    }
+    fracs.sort_by(|a, b| a.total_cmp(b));
+    fracs
+}
+
 /// Values with the blocks within two blocks of a solid or of a box face replaced by `fill` (below the level of an isosurface).
 fn away_from_walls(g: &Grid, v: &[f32], fill: f32) -> Vec<f32> {
     let n = g.n;
@@ -1255,7 +1279,7 @@ struct DrawnSlice {
 /// Keys of the cached colorings: what the colors depend on besides the geometry. The colormap is probed at three
 /// points (the draw function receives it as a closure).
 type CmProbe = [[u8; 4]; 3];
-type IsoColKey = ((usize, usize, VField, u32), Option<VField>, (u32, u32), CmProbe);
+type IsoColKey = ((usize, usize, VField, u32), Option<VField>, (u32, u32), u8, CmProbe);
 type LiquidMeshKey = (usize, usize, usize, LiquidAppearance, u32);
 type LiquidColKey = (LiquidMeshKey, VField, (u32, u32), CmProbe);
 type SphSphereKey =
@@ -2171,19 +2195,33 @@ impl Cfd3d {
                 match c.vol_mode {
                     VolMode::Iso => {
                         let is_phi = matches!(c.vol_field, VField::Extra(i) if extras.get(i as usize).is_some_and(|m| m.name == "fill fraction φ"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(egui::Slider::new(&mut c.iso_level, 0.0..=1.0).text("Iso level").max_decimals(2))
-                                .on_hover_text("Iso-surface level as a fraction of the field's range");
+                        let signed = c.vol_field.signed(extras) && !is_phi;
+                        let fracs = iso_level_fractions(c.iso_levels, signed);
+                        ui.add(egui::Slider::new(&mut c.iso_levels, 2..=10).text("Levels"))
+                            .on_hover_text("Number of nested contour surfaces colored by field value");
+                        ui.add(egui::Slider::new(&mut c.iso_opacity, 0.15..=1.0).text("Opacity").max_decimals(2))
+                            .on_hover_text("Base opacity for nested isosurfaces (stronger contours stay more opaque)");
+                        if let (Some(&f0), Some(&f1)) = (fracs.first(), fracs.last()) {
                             if is_phi {
-                                ui.label(RichText::new(format!("φ = {}", fmt2(c.iso_level as f64))).size(theme::FONT_MIN).weak());
+                                ui.label(RichText::new(format!("φ = {} … {}", fmt2(f0 as f64), fmt2(f1 as f64))).size(theme::FONT_MIN).weak());
                             } else if let Some(rg) = vol_rg {
-                                let phys = rg.0 + c.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0);
-                                ui.label(RichText::new(format!("= {}{}", fmt2(vf_unit.v(phys as f64)), vf_unit_suffix)).size(theme::FONT_MIN).weak());
+                                let p0 = rg.0 + f0 * (rg.1 - rg.0);
+                                let p1 = rg.0 + f1 * (rg.1 - rg.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} … {}{}",
+                                        fmt2(vf_unit.v(p0 as f64)),
+                                        fmt2(vf_unit.v(p1 as f64)),
+                                        vf_unit_suffix
+                                    ))
+                                    .size(theme::FONT_MIN)
+                                    .weak(),
+                                );
                             }
-                        });
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Color by");
-                            combo_opt_field(ui, "cfd3d_ic", &mut c.iso_color, ds, extras, "Iso level");
+                            combo_opt_field(ui, "cfd3d_ic", &mut c.iso_color, ds, extras, "Field value");
                         });
                     }
                     VolMode::Cloud => {
@@ -2348,11 +2386,11 @@ impl Cfd3d {
                 }
                 self.cfg.vol_mode = VolMode::None;
                 self.cfg.vol_field = VField::Vorticity;
-                self.cfg.iso_level = 0.3;
+                self.cfg.iso_levels = 5;
             } else if !ds.iter().any(|d| self.cfg.vol_field.available(d, &self.extras)) {
                 self.cfg.vol_mode = VolMode::None;
                 self.cfg.vol_field = VField::Vorticity;
-                self.cfg.iso_level = 0.3;
+                self.cfg.iso_levels = 5;
             }
         }
         // the default slice is the stored output plane: when it misses the immersed bodies (a body on the ground in a
@@ -2818,6 +2856,7 @@ impl Cfd3d {
         &mut self,
         r: &CaseResult,
         snap: &Snapshot,
+        t: f64,
         cm: &dyn Fn(f32) -> Color32,
         dark: bool,
         live_on: bool,
@@ -2831,7 +2870,6 @@ impl Cfd3d {
         self.extras = collect_extras(ds);
         out.extras = self.extras.clone();
         let extras = self.extras.clone();
-        let t = snap.t;
         let shown: Vec<(usize, usize)> = ds
             .iter()
             .enumerate()
@@ -3418,77 +3456,83 @@ impl Cfd3d {
                 match self.cfg.vol_mode {
                     VolMode::Iso => {
                         let is_phi = matches!(vf, VField::Extra(i) if extras.get(i as usize).is_some_and(|m| m.name == "fill fraction φ"));
+                        let signed = vf.signed(&extras) && !is_phi;
                         let rg = ranges[&vf];
-                        let level = if is_phi {
-                            self.cfg.iso_level.clamp(0.0, 1.0)
-                        } else {
-                            rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0)
-                        };
-                        let key = (di, fi, vf, level.to_bits());
-                        let mesh = self
-                            .cache
-                            .iso
-                            .entry(key)
-                            .or_insert_with(|| {
-                                // no surface in the layers next to the bodies and the box faces: there the boundary layers
-                                // (the highest vorticity) would hide the wake as shells and sheets; keep full volume for VOF φ
-                                let vals = g.values(vf, &extras);
-                                if is_phi {
-                                    Rc::new(isosurface(&g, vals, level))
-                                } else {
-                                    let v = away_from_walls(&g, vals, if vf.signed(&extras) { 0.0 } else { rg.0 });
-                                    Rc::new(isosurface(&g, &v, level))
-                                }
-                            })
-                            .clone();
-                        if self.cache.iso.len() > 8 {
-                            self.cache.iso.retain(|k, _| k.1 == fi);
-                        }
-                        let (verts, tris, nrm) = &*mesh;
-                        // vertex colors: cached with the mesh (locating every vertex in the grid is the costly part)
+                        let fracs = iso_level_fractions(self.cfg.iso_levels, signed);
                         let icf = self.cfg.iso_color.filter(|f| f.available(d, &extras));
                         let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
-                        let level_bits = if icf.is_none() {
-                            if is_phi { if dark { 1 } else { 2 } } else { self.cfg.iso_level.to_bits() }
-                        } else {
-                            0
-                        };
-                        let ckey: IsoColKey = (
-                            key,
-                            icf,
-                            icf.map_or((level_bits, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())),
-                            probe,
-                        );
                         let iso_fallback = super::viewkit::theme(dark).2;
-                        let cols = self
-                            .cache
-                            .iso_cols
-                            .entry(ckey)
-                            .or_insert_with(|| {
-                                Rc::new(match icf {
-                                    Some(cf) => {
-                                        let crg = ranges[&cf];
-                                        let v = g.values(cf, &extras);
-                                        verts
-                                            .iter()
-                                            .map(|p| {
-                                                g.locate(*p)
-                                                    .map(|l| cm(norm_in(g.at(v, l), crg)))
-                                                    .unwrap_or(iso_fallback)
-                                            })
-                                            .collect()
-                                    }
-                                    None => {
-                                        let c = if is_phi { theme::info(dark) } else { cm(self.cfg.iso_level) };
-                                        vec![c; verts.len()]
+                        let base_opacity = self.cfg.iso_opacity.clamp(0.15, 1.0);
+                        let cache_limit = (self.cfg.iso_levels * 3).max(24);
+                        for frac in fracs {
+                            let level = if is_phi {
+                                frac
+                            } else {
+                                rg.0 + frac * (rg.1 - rg.0)
+                            };
+                            let key = (di, fi, vf, level.to_bits());
+                            let mesh = self
+                                .cache
+                                .iso
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    // no surface in the layers next to the bodies and the box faces: there the boundary layers
+                                    // (the highest vorticity) would hide the wake as shells and sheets; keep full volume for VOF φ
+                                    let vals = g.values(vf, &extras);
+                                    if is_phi {
+                                        Rc::new(isosurface(&g, vals, level))
+                                    } else {
+                                        let v = away_from_walls(&g, vals, if vf.signed(&extras) { 0.0 } else { rg.0 });
+                                        Rc::new(isosurface(&g, &v, level))
                                     }
                                 })
-                            })
-                            .clone();
-                        if self.cache.iso_cols.len() > 8 {
-                            self.cache.iso_cols.retain(|k, _| k.0.1 == fi);
+                                .clone();
+                            if self.cache.iso.len() > cache_limit {
+                                self.cache.iso.retain(|k, _| k.1 == fi);
+                            }
+                            let (verts, tris, nrm) = &*mesh;
+                            let strength = if signed { (2.0 * frac - 1.0).abs() } else { frac };
+                            let alpha_u8 = ((base_opacity * (0.50 + 0.50 * strength)).clamp(0.12, 1.0) * 255.0).round() as u8;
+                            let ckey: IsoColKey = (
+                                key,
+                                icf,
+                                icf.map_or((frac.to_bits(), 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())),
+                                alpha_u8,
+                                probe,
+                            );
+                            let cols = self
+                                .cache
+                                .iso_cols
+                                .entry(ckey)
+                                .or_insert_with(|| {
+                                    Rc::new(match icf {
+                                        Some(cf) => {
+                                            let crg = ranges[&cf];
+                                            let v = g.values(cf, &extras);
+                                            verts
+                                                .iter()
+                                                .map(|p| {
+                                                    let c = g
+                                                        .locate(*p)
+                                                        .map(|l| cm(norm_in(g.at(v, l), crg)))
+                                                        .unwrap_or(iso_fallback);
+                                                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha_u8)
+                                                })
+                                                .collect()
+                                        }
+                                        None => {
+                                            let c = cm(frac);
+                                            let ca = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha_u8);
+                                            vec![ca; verts.len()]
+                                        }
+                                    })
+                                })
+                                .clone();
+                            if self.cache.iso_cols.len() > cache_limit {
+                                self.cache.iso_cols.retain(|k, _| k.0.1 == fi);
+                            }
+                            out.meshes.push((verts.clone(), tris.clone(), (*cols).clone(), nrm.clone()));
                         }
-                        out.meshes.push((verts.clone(), tris.clone(), (*cols).clone(), nrm.clone()));
                     }
                     VolMode::Cloud => {
                         let rg = ranges[&vf];
@@ -5027,7 +5071,7 @@ mod tests {
         for k in [other_range, other_map, other_field, other_seed] {
             assert!(!m.contains_key(&k), "a changed input reuses the cached segments");
         }
-        let iso: IsoColKey = ((0, 3, VField::Speed, 0.3f32.to_bits()), None, (0, 0), base.4);
+        let iso: IsoColKey = ((0, 3, VField::Speed, 0.3f32.to_bits()), None, (0, 0), 128, base.4);
         let mut mi: HashMap<IsoColKey, u32> = HashMap::new();
         mi.insert(iso, 7);
         assert_eq!(mi.get(&iso), Some(&7));

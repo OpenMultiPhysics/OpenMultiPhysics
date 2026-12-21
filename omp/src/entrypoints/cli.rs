@@ -832,9 +832,18 @@ fn show_spectrum_peaks(freq: &[f64], data: &[f64], max_peaks: usize) -> Vec<(f64
     peaks
 }
 
+fn fmt_case_rt_suffix(c: &crate::run::CaseResult) -> String {
+    match (c.solver_wall_time, c.realtime_speedup()) {
+        (Some(sw), Some(sp)) => format!(" (solve: {sw:.2} s, {} real-time)", crate::run::format_realtime_speed(sp)),
+        (None, Some(sp)) => format!(" ({} real-time)", crate::run::format_realtime_speed(sp)),
+        (Some(sw), None) => format!(" (solve: {sw:.2} s)"),
+        (None, None) => String::new(),
+    }
+}
+
 fn print_show_case(p: &Project, c: &crate::run::CaseResult) {
     println!(
-        "  {} [{}]: {} channels, {} samples, {} frames, {} modes, {} spectra, {} curves, {} visuals ({:.2} s wall)",
+        "  {} [{}]: {} channels, {} samples, {} frames, {} modes, {} spectra, {} curves, {} visuals ({:.2} s wall){}",
         c.case_name,
         c.kind.name(),
         c.channels.len(),
@@ -845,6 +854,7 @@ fn print_show_case(p: &Project, c: &crate::run::CaseResult) {
         c.curves.len(),
         c.visuals.len(),
         c.wall_time,
+        fmt_case_rt_suffix(c),
     );
     if let Some(err) = &c.error {
         println!("    error: {err}");
@@ -1305,6 +1315,82 @@ fn parse_size(s: &str) -> Option<(usize, usize)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn parse_camera_exposure(s: &str) -> Result<crate::render::pt::PhysicalCameraSettings, String> {
+    let mut cam = crate::render::pt::PhysicalCameraSettings::default();
+    let parse_on_off = |k: &str, v: &str| -> Result<bool, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" | "yes" => Ok(true),
+            "off" | "0" | "false" | "no" => Ok(false),
+            _ => Err(format!("--camera-exposure {k} expects on|off (got '{v}')")),
+        }
+    };
+    let parse_pos = |k: &str, v: &str| -> Result<f32, String> {
+        v.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| format!("--camera-exposure {k} expects a number > 0 (got '{v}')"))
+    };
+    for raw in s.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if let Some((k, v)) = low.split_once('=') {
+            match k.trim() {
+                "hud" => cam.show_hud = parse_on_off("hud", v)?,
+                "noise" => cam.sensor_noise = parse_on_off("noise", v)?,
+                "sensor_mm" => cam.sensor_width_mm = parse_pos("sensor_mm", v)?,
+                "focus" => {
+                    let vt = v.trim();
+                    cam.focus_dist_m = if matches!(vt, "none" | "inf" | "hyperfocal" | "0") {
+                        None
+                    } else {
+                        Some(parse_pos("focus", vt)?)
+                    };
+                }
+                "f" | "fstop" | "aperture" => cam.aperture_f_stop = parse_pos(k, v)?,
+                "shutter" => {
+                    let vt = v.trim();
+                    cam.shutter_s = if let Some((a, b)) = vt.split_once('/') {
+                        parse_pos("shutter num", a)? / parse_pos("shutter den", b)?
+                    } else {
+                        parse_pos("shutter", vt)?
+                    };
+                }
+                "iso" => cam.iso = parse_pos("iso", v)?,
+                "transmittance" => cam.lens_transmittance = parse_pos("transmittance", v)?.min(1.0),
+                "vignetting" => {
+                    let x = v
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                        .ok_or_else(|| format!("--camera-exposure vignetting expects 0..=1 (got '{v}')"))?;
+                    cam.vignetting = x;
+                }
+                other => return Err(format!("unknown --camera-exposure option '{other}'")),
+            }
+        } else if let Some(rest) = low.strip_prefix("f/") {
+            cam.aperture_f_stop = parse_pos("f-stop", rest)?;
+        } else if let Some(rest) = low.strip_prefix("iso") {
+            cam.iso = parse_pos("iso", rest)?;
+        } else if let Some((a, b)) = low.split_once('/') {
+            let num = parse_pos("shutter numerator", a)?;
+            let den = parse_pos("shutter denominator", b)?;
+            cam.shutter_s = num / den;
+        } else if let Some(rest) = low.strip_suffix('s') {
+            cam.shutter_s = parse_pos("shutter", rest)?;
+        } else {
+            return Err(format!(
+                "invalid --camera-exposure token '{tok}' (expected e.g. f/8,1/250,iso100[,hud=on|off,noise=on|off,sensor_mm=36,focus=3.0])"
+            ));
+        }
+    }
+    Ok(cam)
+}
+
 /// `omp-cli render`: stills of the 3D scene (see `crate::render::export`).
 fn render_command(args: &[String]) {
     use crate::render::export::{
@@ -1312,7 +1398,7 @@ fn render_command(args: &[String]) {
         Preset, StillRequest, StillSource, VideoFormat, VolumeSetting, render_mag_case, render_still, run_export,
         select_backend, write_still,
     };
-    const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--no-cfd-box] [--env default|studio|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
+    const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline|pbr] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic|physical] [--spectral] [--camera-exposure f/8,1/250,iso100[,hud=on|off,noise=on|off,sensor_mm=36,focus=3.0]] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--no-cfd-box] [--env default|studio|solar_vacuum|physical_sky|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
     fn die(msg: &str) -> ! {
         eprintln!("error: {msg}");
         std::process::exit(1)
@@ -1353,6 +1439,10 @@ fn render_command(args: &[String]) {
     let exposure_ev = flag("--exposure").map_or(0.0, |v| {
         v.parse::<f32>().unwrap_or_else(|_| die(&format!("--exposure expects EV as a number (got '{v}')")))
     });
+    let spectral = has("--spectral");
+    let phys_cam = flag("--camera-exposure")
+        .map(|s| parse_camera_exposure(&s).unwrap_or_else(|e| die(&e)))
+        .unwrap_or_default();
     if has("--camera") && has("--baseline-cam") {
         die("--camera and --baseline-cam exclude each other");
     }
@@ -1399,6 +1489,8 @@ fn render_command(args: &[String]) {
         seed,
         time_budget_ms,
         exposure_ev,
+        spectral,
+        phys_cam,
         volume: volume.clone(),
         env: env.clone(),
         show_cfd_box,
@@ -2460,7 +2552,13 @@ pub fn main() {
                 }
             });
             for r in &all {
-                println!("-- case '{}': {:.2} s wall, coords {:?}", r.case_name, r.wall_time, r.n_coords);
+                println!(
+                    "-- case '{}': {:.2} s wall{}, coords {:?}",
+                    r.case_name,
+                    r.wall_time,
+                    fmt_case_rt_suffix(r),
+                    r.n_coords
+                );
                 if !r.frames.is_empty() {
                     let nc = r.frames.iter().filter(|f| !f.contacts.is_empty()).count();
                     if nc > 0 {

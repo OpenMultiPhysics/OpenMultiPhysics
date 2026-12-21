@@ -318,8 +318,8 @@ pub(super) fn paint_device_schematic(
     let title = format!("{} ({}) · {stamp}", dev.comp, dev.kind.trim_start_matches("el_"));
     painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), tc);
 
-    // Schematic area (left) and live callouts column (right, widened so labels/values never collide)
-    let info_w = (rect.width() * 0.40).clamp(145.0, (rect.width() * 0.52).max(145.0));
+    // Schematic area (left) and live callouts column (right, capped so wide cards keep the schematic spacious)
+    let info_w = (rect.width() * 0.36).clamp(145.0, 320.0).min((rect.width() - 130.0).max(145.0));
     let draw_right = (rect.right() - info_w - 18.0).max(rect.left() + 110.0);
     let draw_r = Rect::from_min_max(
         Pos2::new(rect.left() + 10.0, rect.top() + 30.0),
@@ -646,22 +646,36 @@ pub(super) fn paint_device_schematic(
     let u_l = UnitSel::get(ctx, "H");
     let u_e = UnitSel::get(ctx, "J");
     let u_w = UnitSel::get(ctx, "W");
+    let peak_of = |f: fn(&MagDeviceFrame) -> f64| -> f64 {
+        dev.frames.iter().map(|fr| f(fr).abs()).fold(0.0f64, f64::max)
+    };
+    let fmt_row = |v: f64, peak: f64, unit: &str| -> String {
+        viewkit::LiveNumFormat::for_scale(peak.max(1e-2), true).fmt_with_unit(v, unit)
+    };
+    let max_v = peak_of(|fr| fr.voltage_v);
+    let max_wb = peak_of(|fr| fr.flux_wb);
+    let max_h = peak_of(|fr| fr.h_am);
+    let max_l = peak_of(|fr| fr.inductance_h);
+    let max_e = peak_of(|fr| fr.energy_j);
+    let max_cl = peak_of(|fr| fr.core_loss_w);
+    let max_cu = peak_of(|fr| fr.copper_loss_w);
     let rows: Vec<(&str, String)> = vec![
-        ("Current I", viewkit::fmt_unit(u_i.v(fr.current_a), &u_i.shown)),
-        ("Voltage V", viewkit::fmt_unit(u_v.v(fr.voltage_v), &u_v.shown)),
-        ("Flux ψ", viewkit::fmt_unit(u_wb.v(fr.flux_wb), &u_wb.shown)),
-        ("Field B", viewkit::fmt_unit(u_b.v(fr.b_t), &u_b.shown)),
-        ("Field H", viewkit::fmt_unit(u_h.v(fr.h_am), &u_h.shown)),
-        ("Inductance L", viewkit::fmt_unit(u_l.v(fr.inductance_h), &u_l.shown)),
-        ("Force F", viewkit::fmt_unit(u_f.v(fr.force_n), &u_f.shown)),
-        ("Torque T", viewkit::fmt_unit(u_t.v(fr.torque_nm), &u_t.shown)),
-        ("Energy W_m", viewkit::fmt_unit(u_e.v(fr.energy_j), &u_e.shown)),
-        ("Core Loss", viewkit::fmt_unit(u_w.v(fr.core_loss_w), &u_w.shown)),
-        ("Copper Loss", viewkit::fmt_unit(u_w.v(fr.copper_loss_w), &u_w.shown)),
+        ("Current I", fmt_row(u_i.v(fr.current_a), u_i.v(max_i).abs(), &u_i.shown)),
+        ("Voltage V", fmt_row(u_v.v(fr.voltage_v), u_v.v(max_v).abs(), &u_v.shown)),
+        ("Flux ψ", fmt_row(u_wb.v(fr.flux_wb), u_wb.v(max_wb).abs(), &u_wb.shown)),
+        ("Field B", fmt_row(u_b.v(fr.b_t), u_b.v(max_b).abs(), &u_b.shown)),
+        ("Field H", fmt_row(u_h.v(fr.h_am), u_h.v(max_h).abs(), &u_h.shown)),
+        ("Inductance L", fmt_row(u_l.v(fr.inductance_h), u_l.v(max_l).abs(), &u_l.shown)),
+        ("Force F", fmt_row(u_f.v(fr.force_n), u_f.v(max_f).abs(), &u_f.shown)),
+        ("Torque T", fmt_row(u_t.v(fr.torque_nm), u_t.v(max_t).abs(), &u_t.shown)),
+        ("Energy W_m", fmt_row(u_e.v(fr.energy_j), u_e.v(max_e).abs(), &u_e.shown)),
+        ("Core Loss", fmt_row(u_w.v(fr.core_loss_w), u_w.v(max_cl).abs(), &u_w.shown)),
+        ("Copper Loss", fmt_row(u_w.v(fr.copper_loss_w), u_w.v(max_cu).abs(), &u_w.shown)),
         ("Air Gap", if fr.gap_m > 0.0 { viewkit::fmt_length(fr.gap_m) } else { "–".into() }),
     ];
     let info_p = painter.with_clip_rect(info_r);
     let font = FontId::proportional(app_theme::FONT_MIN);
+    let val_font = FontId::monospace(app_theme::FONT_MIN);
     let mut y = info_r.top() + 2.0;
     let lh = 16.0f32;
     for (lbl, val) in rows {
@@ -669,7 +683,7 @@ pub(super) fn paint_device_schematic(
             continue;
         }
         let gl = info_p.layout_no_wrap(lbl.to_string(), font.clone(), tc.gamma_multiply(0.72));
-        let gv = info_p.layout_no_wrap(val, font.clone(), tc);
+        let gv = info_p.layout_no_wrap(val, val_font.clone(), tc);
         let fits_one_line = gl.size().x + gv.size().x + 8.0 <= info_r.width();
         let row_h = if fits_one_line { lh } else { lh * 1.85 };
         if y + row_h > info_r.bottom() {

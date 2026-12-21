@@ -596,6 +596,13 @@ impl OmpApp {
         if clicked {
             doc.canvas.placing = if sel { None } else { Some(d.kind) };
             doc.view = View::Map;
+            if doc.model_sub == super::ribbon::ModelSubView::View3d {
+                doc.model_sub = if doc.has_geometry() {
+                    super::ribbon::ModelSubView::Split
+                } else {
+                    super::ribbon::ModelSubView::Map
+                };
+            }
         }
     }
 

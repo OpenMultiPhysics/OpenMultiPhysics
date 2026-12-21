@@ -740,7 +740,12 @@ impl CircuitView {
         } else if stat {
             format!("{} · DC operating point ({})", r.case_name, if k == 0 { "initial" } else { "equilibrium" })
         } else {
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(circ.frames[k].t))
+            let tf = viewkit::TimeFormat::for_span(
+                circ.frames.first().map_or(0.0, |f| f.t),
+                circ.frames.last().map_or(0.0, |f| f.t),
+                circ.frames.len(),
+            );
+            format!("{} · t = {}", r.case_name, tf.fmt_with_unit(circ.frames[k].t))
         };
 
         let page_h = ui.available_height();
@@ -763,11 +768,19 @@ impl CircuitView {
                     };
                     let extra_note: String;
                     let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
-                        viewkit::KpiItem::new("Peak node voltage", fmt2(u_vol.v(frame_vmax)), &u_vol.shown)
-                            .with_note(&v_peak_note, None),
-                        viewkit::KpiItem::new("Peak branch current", fmt2(u_cur.v(frame_imax)), &u_cur.shown)
-                            .with_note(&i_peak_note, None),
-                        viewkit::KpiItem::new("Device loss", fmt2(u_pwr.v(total_loss_w)), &u_pwr.shown)
+                        viewkit::KpiItem::new(
+                            "Peak node voltage",
+                            viewkit::fmt_live(u_vol.v(frame_vmax), u_vol.v(cache_vmax as f64)),
+                            &u_vol.shown,
+                        )
+                        .with_note(&v_peak_note, None),
+                        viewkit::KpiItem::new(
+                            "Peak branch current",
+                            viewkit::fmt_live(u_cur.v(frame_imax), u_cur.v(cache_imax as f64)),
+                            &u_cur.shown,
+                        )
+                        .with_note(&i_peak_note, None),
+                        viewkit::KpiItem::new("Device loss", viewkit::fmt_live(u_pwr.v(total_loss_w), 0.0), &u_pwr.shown)
                             .with_note(&loss_note, None),
                     ];
                     if ac_mode {

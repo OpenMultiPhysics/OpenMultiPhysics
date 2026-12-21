@@ -8,7 +8,7 @@ use super::state::*;
 use crate::app::theme as app_theme;
 use crate::app::viewkit::{self, UnitSel, fmt2, legend_interactive, theme, tip};
 use eframe::egui::{
-    self, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
+    self, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2,
 };
 use omp::mag::viz::{MagViz, ReluctanceBranchViz};
 use omp::run::CaseResult;
@@ -384,77 +384,17 @@ impl MagView {
         }
         self.device_idx = self.device_idx.min(mag.devices.len() - 1);
         let dark = ui.visuals().dark_mode;
-        let total_w = ui.available_width();
-        let left_w = (total_w * 0.58).min((total_w - 180.0).max(160.0)).max(160.0);
-        let right_w = (total_w - left_w - 8.0).max(140.0);
-
-        ui.horizontal_top(|ui| {
-            // Left: Animated cross-section schematic of selected device with hover readout
-            let ctx = ui.ctx().clone();
-            let dev = &mag.devices[self.device_idx];
-            let fr = dev.frames.get(k).or_else(|| dev.frames.last()).cloned().unwrap_or_default();
-            let (resp, painter) = ui.allocate_painter(Vec2::new(left_w, canvas_h), Sense::hover());
-            paint_device_schematic(&ctx, &painter, resp.rect, dev, &fr, stamp, dark);
-            if let Some(hp) = resp.hover_pos()
-                && resp.rect.contains(hp)
-            {
-                let txt = format_device_tip(&ctx, dev, &fr);
-                tip(&painter, resp.rect, hp, &txt, dark);
-            }
-
-            // Right: All magnetic devices summary table (click row to select)
-            ui.allocate_ui_with_layout(Vec2::new(right_w, canvas_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                viewkit::card(ui, "Magnetic devices summary", None, |ui| {
-                    egui::ScrollArea::both()
-                        .id_salt("mag_dev_summary_scroll")
-                        .max_height((canvas_h - 46.0).max(100.0))
-                        .show(ui, |ui| {
-                            let mut picked = None;
-                            clean_grid(
-                                ui,
-                                "mag_dev_summary_grid",
-                                &["Device", "Kind", "I [A]", "ψ [Wb]", "|B| [T]", "L [H]", "F / T", "W_m [J]"],
-                                dark,
-                                |ui, row_ys| {
-                                    for (di, d) in mag.devices.iter().enumerate() {
-                                        if di > 0 {
-                                            row_ys.push(ui.cursor().top() - 2.0);
-                                        }
-                                        let f = d.frames.get(k).or_else(|| d.frames.last());
-                                        if ui.selectable_label(self.device_idx == di, &d.comp).clicked() {
-                                            picked = Some(di);
-                                        }
-                                        ui.label(RichText::new(d.kind.trim_start_matches("el_")).small().weak());
-                                        if let Some(f) = f {
-                                            ui.label(fmt2(f.current_a));
-                                            ui.label(fmt2(f.flux_wb));
-                                            ui.label(fmt2(f.b_t));
-                                            ui.label(fmt2(f.inductance_h));
-                                            let ft = if f.torque_nm.abs() > 1e-12 {
-                                                viewkit::fmt_unit(f.torque_nm, "N·m")
-                                            } else if f.force_n.abs() > 1e-12 {
-                                                viewkit::fmt_unit(f.force_n, "N")
-                                            } else {
-                                                "–".into()
-                                            };
-                                            ui.label(ft);
-                                            ui.label(fmt2(f.energy_j));
-                                        } else {
-                                            for _ in 0..6 {
-                                                ui.label("–");
-                                            }
-                                        }
-                                        ui.end_row();
-                                    }
-                                },
-                            );
-                            if let Some(di) = picked {
-                                self.device_idx = di;
-                                self.selected_comp = Some(mag.devices[di].comp.clone());
-                            }
-                        });
-                });
-            });
-        });
+        let total_w = ui.available_width().max(160.0);
+        let ctx = ui.ctx().clone();
+        let dev = &mag.devices[self.device_idx];
+        let fr = dev.frames.get(k).or_else(|| dev.frames.last()).cloned().unwrap_or_default();
+        let (resp, painter) = ui.allocate_painter(Vec2::new(total_w, canvas_h), Sense::hover());
+        paint_device_schematic(&ctx, &painter, resp.rect, dev, &fr, stamp, dark);
+        if let Some(hp) = resp.hover_pos()
+            && resp.rect.contains(hp)
+        {
+            let txt = format_device_tip(&ctx, dev, &fr);
+            tip(&painter, resp.rect, hp, &txt, dark);
+        }
     }
 }

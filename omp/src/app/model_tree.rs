@@ -5,7 +5,7 @@
 
 use super::canvas::{Canvas, Selection, comp_color_and_tag, comp_matches_search, comp_rect, components_bounds};
 use super::icons::{self, ui as ic};
-use super::{theme, viewkit};
+use super::theme;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::geom::GeomDim;
 use omp::library::{self, Cat};
@@ -24,26 +24,6 @@ pub struct TreeOut {
     pub open_model_info: bool,
 }
 
-fn cat_short_name(cat: Cat) -> &'static str {
-    match cat {
-        Cat::Rigid => "Rigid bodies",
-        Cat::Flexible => "Flexible / FEA",
-        Cat::Connection => "Joints & links",
-        Cat::Boundary => "Loads & BCs",
-        Cat::Analysis => "Analysis & fields",
-        Cat::Vehicle => "Vehicle",
-        Cat::Electric => "Electrical",
-        Cat::Thermal => "Thermal",
-        Cat::Gas => "Gas & engines",
-        Cat::Chemistry => "Chemistry",
-        Cat::Cfd => "CFD",
-        Cat::Refrigeration => "Refrigeration",
-        Cat::Valvetrain => "Valvetrain",
-        Cat::Hydraulics => "Hydraulics",
-        Cat::Magnetic => "Magnetics",
-    }
-}
-
 /// Paints a small disclosure triangle (`▸` or `▾`).
 fn paint_disclosure(painter: &egui::Painter, center: Pos2, open: bool, col: Color32) {
     let pts = if open {
@@ -59,6 +39,7 @@ struct RowRes {
     double_clicked: bool,
     toggled: bool,
     geom_clicked: bool,
+    rect: Rect,
 }
 
 /// Renders one compact tree row (optional disclosure arrow, icon, truncated
@@ -183,7 +164,7 @@ fn tree_row(
     } else if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
     }
-    RowRes { clicked, double_clicked, toggled, geom_clicked }
+    RowRes { clicked, double_clicked, toggled, geom_clicked, rect: pill_rect }
 }
 
 fn clip_text(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> String {
@@ -228,7 +209,7 @@ fn floating_panel_frame(dark: bool) -> egui::Frame {
 
 /// Draws the floating Navigator (minimap) overlay above the Model Tree in the same visual style.
 /// Returns the bottom screen-Y coordinate of the rendered Navigator window.
-fn show_navigator(
+pub(super) fn show_navigator(
     ctx: &egui::Context,
     doc_id: u64,
     canvas: &mut Canvas,
@@ -415,618 +396,6 @@ fn show_navigator(
     area.response.rect.bottom()
 }
 
-/// Draws the collapsible Model Tree overlay (with the floating Navigator window directly above it)
-/// anchored to the left side of the Model Map viewport (`canvas.last_rect`), including the live
-/// component search bar.
-pub fn show(ctx: &egui::Context, doc_id: u64, canvas: &mut Canvas, project: &Project, issues: &[Issue]) -> TreeOut {
-    let mut out = TreeOut::default();
-    let map_rect = canvas.last_rect;
-    if !map_rect.is_positive() || map_rect.width() < 120.0 || map_rect.height() < 80.0 {
-        return out;
-    }
-
-    // Cmd/Ctrl+F opens the Model Tree and focuses the map search input
-    let mut focus_search = false;
-    if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))) {
-        canvas.tree_open = true;
-        focus_search = true;
-    }
-
-    let query_lc = canvas.search.trim().to_lowercase();
-    let searching = !query_lc.is_empty();
-    let last_q_id = egui::Id::unique(("mt_last_search", doc_id));
-    let prev_q: Option<String> = ctx.data(|d| d.get_temp(last_q_id));
-    let search_changed = prev_q.as_deref() != Some(query_lc.as_str());
-    if search_changed {
-        ctx.data_mut(|d| d.insert_temp(last_q_id, query_lc.clone()));
-    }
-    let auto_expand = searching && search_changed;
-    let total_comps = project.components.len();
-    let matched_count = if searching {
-        project.components.iter().filter(|c| comp_matches_search(c, project, &query_lc)).count()
-    } else {
-        total_comps
-    };
-
-    let nav_anchor = map_rect.left_top() + Vec2::new(10.0, 10.0);
-    let tree_w = 240.0_f32.min((map_rect.width() - 28.0).max(160.0));
-    let nav_bottom = show_navigator(ctx, doc_id, canvas, project, issues, map_rect, nav_anchor, tree_w, &query_lc);
-
-    let anchor = Pos2::new(nav_anchor.x, nav_bottom + 8.0);
-    let bottom_margin = (canvas.last_hint_h + 10.0).max(42.0);
-    let max_h = (map_rect.bottom() - anchor.y - bottom_margin).max(90.0);
-
-    egui::Area::new(egui::Id::unique(("model_tree_overlay", doc_id)))
-        .order(egui::Order::Middle)
-        .fade_in(false)
-        .fixed_pos(anchor)
-        .constrain_to(map_rect.shrink(4.0))
-        .show(ctx, |ui| {
-            let dark = ui.visuals().dark_mode;
-            let frame = floating_panel_frame(dark);
-
-            frame.show(ui, |ui| {
-                if !canvas.tree_open {
-                    // Compact collapsed pill on the top-left of the map
-                    ui.set_max_width(tree_w);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let toggle = ui
-                            .add(
-                                egui::Button::new((
-                                    icons::atom_sized(ic::CHEVRON_RIGHT, 12.0),
-                                    RichText::new("Model Tree").strong().size(12.0),
-                                    RichText::new(format!("({total_comps})")).small().weak(),
-                                ))
-                                .frame_when_inactive(false),
-                            )
-                            .on_hover_text("Expand the Model Tree & component search (⌘/Ctrl+F)");
-                        if toggle.clicked() {
-                            canvas.tree_open = true;
-                        }
-                        if searching {
-                            ui.separator();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("\"{}\" · {matched_count}/{total_comps}", canvas.search.trim()))
-                                        .small()
-                                        .color(theme::tree_accent_for(dark)),
-                                )
-                                .truncate(),
-                            );
-                            if ui
-                                .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 11.0)).frame_when_inactive(false))
-                                .on_hover_text("Clear search filter")
-                                .clicked()
-                            {
-                                canvas.search.clear();
-                            }
-                        }
-                    });
-                    return;
-                }
-
-                ui.set_width(tree_w);
-                ui.set_max_width(tree_w);
-                ui.set_max_height(max_h);
-
-                // ---- Header bar (collapse toggle + truncated model name)
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let title = if project.name.trim().is_empty() { "Model Tree" } else { project.name.trim() };
-                    let count_str = format!("{total_comps}");
-                    let right_w = 22.0 + (count_str.len() as f32) * 7.5 + 8.0;
-                    let title_w = (tree_w - right_w).max(60.0);
-                    let hdr_tip = format!("{title}\nClick to collapse Model Tree");
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(title_w, 20.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_max_width(title_w);
-                            let hdr = ui
-                                .add(
-                                    egui::Button::new((
-                                        icons::atom_sized(ic::CHEVRON_DOWN, 12.0),
-                                        RichText::new(title).strong().size(12.5),
-                                    ))
-                                    .truncate()
-                                    .frame_when_inactive(false),
-                                )
-                                .on_hover_text(&hdr_tip);
-                            if hdr.clicked() {
-                                canvas.tree_open = false;
-                            }
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 12.0)).frame_when_inactive(false))
-                            .on_hover_text("Collapse Model Tree")
-                            .clicked()
-                        {
-                            canvas.tree_open = false;
-                        }
-                        ui.label(RichText::new(count_str).small().weak());
-                    });
-                });
-
-                ui.add_space(3.0);
-
-                // ---- Search box inside the Model Tree (highlights matching components and filters connections)
-                let search_id = egui::Id::unique(("model_tree_search", doc_id));
-                if focus_search {
-                    ctx.memory_mut(|m| m.request_focus(search_id));
-                }
-                let match_lbl = searching.then(|| format!("{matched_count}/{total_comps}"));
-                viewkit::search_box(
-                    ui,
-                    search_id,
-                    &mut canvas.search,
-                    "Search components & links…",
-                    match_lbl.as_deref(),
-                );
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(2.0);
-
-                // Map component issues: id -> (worst_is_error, issue_messages)
-                let mut comp_issue: HashMap<u32, (bool, Vec<String>)> = HashMap::new();
-                for is in issues {
-                    if let Some(cid) = is.comp {
-                        let e = comp_issue.entry(cid).or_insert_with(|| (false, Vec::new()));
-                        e.0 |= is.error;
-                        let tag = if is.error { "Error" } else { "Warning" };
-                        e.1.push(format!("{tag}: {}", is.msg));
-                    }
-                }
-
-                let scroll_h = (max_h - 86.0).max(60.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("model_tree_scroll", doc_id))
-                    .max_height(scroll_h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.5;
-
-                        // 1. Document / Study summary row
-                        if !searching {
-                            let n_cases = project.cases.cases.len().max(1);
-                            let study_lbl = format!(
-                                "Study: {} · {} {}",
-                                project.study.kind.name(),
-                                n_cases,
-                                if n_cases == 1 { "case" } else { "cases" }
-                            );
-                            let info_sel = !canvas.props_showing() && canvas.show_info;
-                            let r = tree_row(
-                                ui,
-                                0,
-                                None,
-                                ic::SETTINGS,
-                                ui.visuals().weak_text_color(),
-                                &study_lbl,
-                                None,
-                                info_sel,
-                                false,
-                                None,
-                                false,
-                                Some("Click to view Model Info"),
-                            );
-                            if r.clicked {
-                                out.open_model_info = true;
-                            }
-                        }
-
-                        let mut any_shown = false;
-
-                        // 2. Geometries folder
-                        let matching_geoms: Vec<&omp::geom::GeometryAsset> = project
-                            .geometries
-                            .iter()
-                            .filter(|g| !searching || g.name.to_lowercase().contains(&query_lc))
-                            .collect();
-                        if !matching_geoms.is_empty() {
-                            any_shown = true;
-                            let fid = egui::Id::unique(("mt_geoms", doc_id));
-                            let open = folder_open_state(ctx, fid, true, auto_expand);
-                            let cnt = format!("{}", matching_geoms.len());
-                            let fr = tree_row(
-                                ui,
-                                0,
-                                Some(open),
-                                ic::CUBE,
-                                theme::dim_badge(GeomDim::D3, dark).1,
-                                "Geometries",
-                                Some(&cnt),
-                                false,
-                                false,
-                                None,
-                                false,
-                                Some("Project geometry assets (click an asset to open Geometry Editor)"),
-                            );
-                            if fr.toggled || fr.clicked {
-                                toggle_folder(ctx, fid, open);
-                            }
-                            if open {
-                                for g in &matching_geoms {
-                                    let (dtag, dcol) = theme::dim_badge(g.dim, dark);
-                                    let used_by: Vec<&str> = project
-                                        .components
-                                        .iter()
-                                        .filter(|c| c.geom.as_ref().is_some_and(|gr| gr.asset_id == g.id))
-                                        .map(|c| c.name.as_str())
-                                        .collect();
-                                    let tip = if used_by.is_empty() {
-                                        format!("{} [{dtag}] (unused) — click to edit", g.name)
-                                    } else {
-                                        format!("{} [{dtag}] — used by: {} (click to edit)", g.name, used_by.join(", "))
-                                    };
-                                    let gname = if g.name.trim().is_empty() { "Geometry" } else { g.name.as_str() };
-                                    let gr = tree_row(
-                                        ui,
-                                        1,
-                                        None,
-                                        ic::CUBE,
-                                        dcol,
-                                        gname,
-                                        Some(dtag),
-                                        false,
-                                        true,
-                                        None,
-                                        false,
-                                        Some(&tip),
-                                    );
-                                    if gr.clicked || gr.double_clicked {
-                                        out.open_geom = Some(g.id);
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3. Subassemblies folder (placed instances on this level)
-                        let sub_comps: Vec<&omp::model::Component> = project
-                            .components
-                            .iter()
-                            .filter(|c| c.sub.is_some() && comp_matches_search(c, project, &query_lc))
-                            .collect();
-                        if !sub_comps.is_empty() {
-                            any_shown = true;
-                            let fid = egui::Id::unique(("mt_subs", doc_id));
-                            let open = folder_open_state(ctx, fid, true, auto_expand);
-                            let sub_col = theme::subassembly(dark);
-                            let cnt = format!("{}", sub_comps.len());
-                            let fr = tree_row(
-                                ui,
-                                0,
-                                Some(open),
-                                ic::FOLDER_OPEN,
-                                sub_col,
-                                "Subassemblies",
-                                Some(&cnt),
-                                false,
-                                false,
-                                None,
-                                false,
-                                Some("Placed subassembly instances at this level (double-click an instance to enter)"),
-                            );
-                            if fr.toggled || fr.clicked {
-                                toggle_folder(ctx, fid, open);
-                            }
-                            if open {
-                                for c in sub_comps {
-                                    let def_name = c.sub.as_ref().map(|s| s.def.as_str()).unwrap_or("");
-                                    let sub_def = project.subs.iter().find(|s| s.name == def_name);
-                                    let has_children = sub_def.is_some_and(|s| !s.components.is_empty());
-                                    let sid = egui::Id::unique(("mt_sub_item", doc_id, c.id));
-                                    let sopen = has_children && folder_open_state(ctx, sid, false, false);
-                                    let sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
-                                    let mut tip = format!("Subassembly '{def_name}' — click to select, double-click to enter");
-                                    if let Some((_, msgs)) = comp_issue.get(&c.id) {
-                                        for m in msgs {
-                                            tip.push_str(&format!("\n• {m}"));
-                                        }
-                                    }
-                                    let sr = tree_row(
-                                        ui,
-                                        1,
-                                        has_children.then_some(sopen),
-                                        ic::FOLDER_OPEN,
-                                        sub_col,
-                                        &c.name,
-                                        None,
-                                        sel,
-                                        true,
-                                        comp_issue.get(&c.id).map(|x| x.0),
-                                        false,
-                                        Some(&tip),
-                                    );
-                                    if sr.toggled {
-                                        toggle_folder(ctx, sid, sopen);
-                                    } else if sr.double_clicked {
-                                        out.enter_sub = Some(c.id);
-                                    } else if sr.clicked {
-                                        canvas.selected = Some(Selection::Comp(c.id));
-                                        canvas.props_open = true;
-                                        canvas.multi.clear();
-                                        canvas.focus_comp = Some(c.id);
-                                        canvas.focus_if_offscreen = true;
-                                    }
-                                    if sopen
-                                        && let Some(sd) = sub_def
-                                    {
-                                        for inner in &sd.components {
-                                            let ic_col = library::def(&inner.kind)
-                                                .map(|d| super::canvas::comp_color_and_tag(canvas.color_mode, inner, d, project, issues, dark).0)
-                                                .unwrap_or_else(|| ui.visuals().weak_text_color());
-                                            let inner_r = tree_row(
-                                                ui,
-                                                2,
-                                                None,
-                                                icons::kind(&inner.kind),
-                                                ic_col.gamma_multiply(0.8),
-                                                &inner.name,
-                                                None,
-                                                false,
-                                                true,
-                                                None,
-                                                false,
-                                                Some("Inside subassembly — double-click parent to edit"),
-                                            );
-                                            if inner_r.double_clicked {
-                                                out.enter_sub = Some(c.id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Components grouped by Category (folder hierarchy)
-                        for cat in Cat::ALL {
-                            let mut items: Vec<(&omp::model::Component, &'static omp::library::CompDef)> = project
-                                .components
-                                .iter()
-                                .filter(|c| c.sub.is_none() && comp_matches_search(c, project, &query_lc))
-                                .filter_map(|c| library::def(&c.kind).filter(|d| d.cat == cat).map(|d| (c, d)))
-                                .collect();
-                            if items.is_empty() {
-                                continue;
-                            }
-                            items.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()).then_with(|| a.0.id.cmp(&b.0.id)));
-                            any_shown = true;
-
-                            let fid = egui::Id::unique(("mt_cat", doc_id, cat));
-                            let open = folder_open_state(ctx, fid, true, auto_expand);
-                            let folder_col = items
-                                .first()
-                                .map(|(c, d)| super::canvas::comp_color_and_tag(canvas.color_mode, c, d, project, issues, dark).0)
-                                .unwrap_or_else(|| ui.visuals().weak_text_color());
-                            let cnt = format!("{}", items.len());
-                            let fr = tree_row(
-                                ui,
-                                0,
-                                Some(open),
-                                ic::FOLDER_OPEN,
-                                folder_col,
-                                cat_short_name(cat),
-                                Some(&cnt),
-                                false,
-                                false,
-                                None,
-                                false,
-                                Some(cat.name()),
-                            );
-                            if fr.toggled || fr.clicked {
-                                toggle_folder(ctx, fid, open);
-                            }
-                            if open {
-                                for (c, def) in items {
-                                    let sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
-                                    let geom_aid = c.geom.as_ref().map(|g| g.asset_id);
-                                    let mut tip = if let Some(aid) = geom_aid {
-                                        let gname = project.geometry(aid).map(|a| a.name.as_str()).unwrap_or("geometry");
-                                        format!("{} ({}) · Geometry: {gname}\nClick to select · Double-click to center · Cube icon edits geometry", def.name, def.dim.short())
-                                    } else {
-                                        format!("{} ({})\nClick to select · Double-click to center on map", def.name, def.dim.short())
-                                    };
-                                    if let Some((_, msgs)) = comp_issue.get(&c.id) {
-                                        for m in msgs {
-                                            tip.push_str(&format!("\n• {m}"));
-                                        }
-                                    }
-                                    let cr = tree_row(
-                                        ui,
-                                        1,
-                                        None,
-                                        icons::kind(def.kind),
-                                        super::canvas::comp_color_and_tag(canvas.color_mode, c, def, project, issues, dark).0,
-                                        &c.name,
-                                        None,
-                                        sel,
-                                        true,
-                                        comp_issue.get(&c.id).map(|x| x.0),
-                                        geom_aid.is_some(),
-                                        Some(&tip),
-                                    );
-                                    if cr.geom_clicked
-                                        && let Some(aid) = geom_aid
-                                    {
-                                        out.open_geom = Some(aid);
-                                    } else if cr.double_clicked {
-                                        canvas.selected = Some(Selection::Comp(c.id));
-                                        canvas.props_open = true;
-                                        canvas.multi.clear();
-                                        canvas.focus_comp = Some(c.id);
-                                        canvas.focus_if_offscreen = false;
-                                    } else if cr.clicked {
-                                        canvas.selected = Some(Selection::Comp(c.id));
-                                        canvas.props_open = true;
-                                        canvas.multi.clear();
-                                        canvas.focus_comp = Some(c.id);
-                                        canvas.focus_if_offscreen = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        // 5. Connections folder (default collapsed unless searching matches a connection)
-                        let matching_conns: Vec<(usize, String, String)> = project
-                            .connections
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(ci, conn)| {
-                                let na = project.comp(conn.a.comp).map(|c| c.name.as_str()).unwrap_or("?");
-                                let nb = project.comp(conn.b.comp).map(|c| c.name.as_str()).unwrap_or("?");
-                                let lbl = format!("{na} — {nb}");
-                                let tip = format!("{na}.{} ↔ {nb}.{}", conn.a.interface, conn.b.interface);
-                                if !searching
-                                    || lbl.to_lowercase().contains(&query_lc)
-                                    || tip.to_lowercase().contains(&query_lc)
-                                {
-                                    Some((ci, lbl, tip))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !matching_conns.is_empty() {
-                            any_shown = true;
-                            let fid = egui::Id::unique(("mt_conns", doc_id));
-                            let open = folder_open_state(ctx, fid, false, auto_expand);
-                            let cnt = format!("{}", matching_conns.len());
-                            let fr = tree_row(
-                                ui,
-                                0,
-                                Some(open),
-                                ic::LINK,
-                                ui.visuals().weak_text_color(),
-                                "Connections",
-                                Some(&cnt),
-                                false,
-                                false,
-                                None,
-                                false,
-                                Some("Connections wired between components at this level"),
-                            );
-                            if fr.toggled || fr.clicked {
-                                toggle_folder(ctx, fid, open);
-                            }
-                            if open {
-                                for (ci, lbl, tip) in matching_conns {
-                                    let sel = canvas.selected == Some(Selection::Conn(ci));
-                                    let cr = tree_row(
-                                        ui,
-                                        1,
-                                        None,
-                                        ic::LINK,
-                                        ui.visuals().weak_text_color(),
-                                        &lbl,
-                                        None,
-                                        sel,
-                                        true,
-                                        None,
-                                        false,
-                                        Some(&tip),
-                                    );
-                                    if cr.clicked || cr.double_clicked {
-                                        canvas.selected = Some(Selection::Conn(ci));
-                                        canvas.props_open = true;
-                                        canvas.multi.clear();
-                                    }
-                                }
-                            }
-                        }
-
-                        // 6. Notes folder (if any)
-                        let matching_notes: Vec<(usize, String, String)> = project
-                            .notes
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(ni, n)| {
-                                let first_line = n.text.lines().next().unwrap_or("Note").trim();
-                                let lbl = if first_line.is_empty() { "Note" } else { first_line };
-                                if !searching || n.text.to_lowercase().contains(&query_lc) {
-                                    let full = n.text.trim();
-                                    let tip = if full.is_empty() {
-                                        "Empty note — click to select and edit".to_string()
-                                    } else {
-                                        format!("{full}\n\nClick to select and edit")
-                                    };
-                                    Some((ni, lbl.to_string(), tip))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !matching_notes.is_empty() {
-                            any_shown = true;
-                            let fid = egui::Id::unique(("mt_notes", doc_id));
-                            let open = folder_open_state(ctx, fid, false, auto_expand);
-                            let cnt = format!("{}", matching_notes.len());
-                            let fr = tree_row(
-                                ui,
-                                0,
-                                Some(open),
-                                ic::EDIT,
-                                ui.visuals().weak_text_color(),
-                                "Notes",
-                                Some(&cnt),
-                                false,
-                                false,
-                                None,
-                                false,
-                                Some("Text annotations placed on the Model Map"),
-                            );
-                            if fr.toggled || fr.clicked {
-                                toggle_folder(ctx, fid, open);
-                            }
-                            if open {
-                                for (ni, lbl, tip) in matching_notes {
-                                    let sel = canvas.selected == Some(Selection::Note(ni));
-                                    let nr = tree_row(
-                                        ui,
-                                        1,
-                                        None,
-                                        ic::EDIT,
-                                        ui.visuals().weak_text_color(),
-                                        &lbl,
-                                        None,
-                                        sel,
-                                        true,
-                                        None,
-                                        false,
-                                        Some(&tip),
-                                    );
-                                    if nr.clicked || nr.double_clicked {
-                                        canvas.selected = Some(Selection::Note(ni));
-                                        canvas.props_open = true;
-                                        canvas.multi.clear();
-                                    }
-                                }
-                            }
-                        }
-
-                        if !any_shown {
-                            ui.add_space(6.0);
-                            ui.vertical_centered(|ui| {
-                                if searching {
-                                    ui.label(RichText::new("No matching components").small().weak());
-                                    if ui.small_button("Clear search").clicked() {
-                                        canvas.search.clear();
-                                    }
-                                } else {
-                                    ui.label(RichText::new("Empty model map").small().weak());
-                                }
-                            });
-                        }
-                    });
-            });
-        });
-
-    out
-}
-
 /// Maps a component definition's category to our unified visual [`theme::Category`].
 fn map_category(cat: Cat) -> theme::Category {
     match cat {
@@ -1155,6 +524,7 @@ pub fn show_project_tree(
         return out;
     }
 
+    let results_stale = !d.results.is_empty() && !d.results_belong_to_doc();
     let mut body = |ui: &mut egui::Ui| {
         // Header row: "Project" + `+` quick-add menu + collapse chevron
         ui.horizontal(|ui| {
@@ -1561,7 +931,13 @@ pub fn show_project_tree(
                     }
                     for (ci, case) in d.project.cases.cases.iter().enumerate() {
                         let done = d.results.get(ci).is_some();
-                        let tag = if done { "✓" } else if case.active { "○" } else { "–" };
+                        let glyph = if done {
+                            super::viewkit::StatusGlyph::Ok
+                        } else if case.active {
+                            super::viewkit::StatusGlyph::Running
+                        } else {
+                            super::viewkit::StatusGlyph::Inactive
+                        };
                         let rr = tree_row(
                             ui,
                             1,
@@ -1569,12 +945,18 @@ pub fn show_project_tree(
                             ic::CASES,
                             if done { theme::success(dark) } else { theme::ink_secondary(dark) },
                             &case.name,
-                            Some(tag),
+                            Some("  "),
                             d.workspace == Workspace::Study && d.study_sub == StudySubView::Cases,
                             false,
                             None,
                             false,
                             None,
+                        );
+                        super::viewkit::paint_status_glyph(
+                            ui.painter(),
+                            Pos2::new(rr.rect.right() - 11.0, rr.rect.center().y),
+                            glyph,
+                            dark,
                         );
                         if rr.clicked {
                             actions.push(RibbonAction::SetStudySub(StudySubView::Cases));
@@ -1639,6 +1021,15 @@ pub fn show_project_tree(
                             .get(ri)
                             .map(|c| c.name.as_str())
                             .unwrap_or("Run");
+                        let glyph = if res.error.is_some() {
+                            super::viewkit::StatusGlyph::Error
+                        } else if results_stale {
+                            super::viewkit::StatusGlyph::Stale
+                        } else if res.log.iter().any(|l| super::results::log_kind(l) == 1) {
+                            super::viewkit::StatusGlyph::Warning
+                        } else {
+                            super::viewkit::StatusGlyph::Ok
+                        };
                         let row = tree_row(
                             ui,
                             1,
@@ -1646,12 +1037,18 @@ pub fn show_project_tree(
                             ic::CHECK,
                             theme::success(dark),
                             name,
-                            Some(if res.error.is_some() { "err" } else { "ok" }),
+                            Some("  "),
                             d.workspace == Workspace::Results && d.rview.anim_case == ri,
                             false,
-                            res.error.as_ref().map(|_| true),
+                            None,
                             false,
                             None,
+                        );
+                        super::viewkit::paint_status_glyph(
+                            ui.painter(),
+                            Pos2::new(row.rect.right() - 11.0, row.rect.center().y),
+                            glyph,
+                            dark,
                         );
                         if row.clicked {
                             d.rview.anim_case = ri;

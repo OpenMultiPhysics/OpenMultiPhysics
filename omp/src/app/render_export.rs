@@ -115,6 +115,8 @@ pub struct RenderExport {
     budget_s: f64,
     color_mode: ColorMode,
     exposure_ev: f32,
+    spectral: bool,
+    phys_cam: omp::render::pt::PhysicalCameraSettings,
     env: omp::render::env::EnvSettings,
     format: Fmt,
     aovs: Aovs,
@@ -159,6 +161,8 @@ impl Default for RenderExport {
             budget_s: 10.0,
             color_mode: ColorMode::DataFaithful,
             exposure_ev: 0.0,
+            spectral: false,
+            phys_cam: omp::render::pt::PhysicalCameraSettings::default(),
             env: Default::default(),
             format: Fmt::Png8,
             aovs: Aovs::default(),
@@ -194,6 +198,7 @@ fn preset_label(p: Preset) -> &'static str {
         Preset::Enhanced => "Enhanced",
         Preset::Pt => "Path traced",
         Preset::Offline => "Offline",
+        Preset::Pbr => "Physically Based (Spectral)",
     }
 }
 
@@ -311,6 +316,8 @@ impl RenderExport {
         }
         self.color_mode = view.live.color_mode;
         self.exposure_ev = view.live.exposure_ev;
+        self.spectral = view.live.spectral;
+        self.phys_cam = view.live.phys_cam;
         self.env = view.live.env.clone();
         self.last = n.saturating_sub(1);
         self.first = self.first.min(self.last);
@@ -461,7 +468,7 @@ impl RenderExport {
         egui::Grid::new("render_export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Preset");
             egui::ComboBox::from_id_salt("rexp_preset").selected_text(preset_label(self.preset)).show_ui(ui, |ui| {
-                for p in [Preset::Raster, Preset::Enhanced, Preset::Pt, Preset::Offline] {
+                for p in [Preset::Raster, Preset::Enhanced, Preset::Pt, Preset::Offline, Preset::Pbr] {
                     ui.selectable_value(&mut self.preset, p, preset_label(p));
                 }
             });
@@ -520,7 +527,12 @@ impl RenderExport {
                     egui::ComboBox::from_id_salt("rexp_color").selected_text(color_label(self.color_mode)).show_ui(
                         ui,
                         |ui| {
-                            for c in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
+                            for c in [
+                                ColorMode::DataFaithful,
+                                ColorMode::DataFlat,
+                                ColorMode::Cinematic,
+                                ColorMode::PhysicalSensor,
+                            ] {
                                 ui.selectable_value(&mut self.color_mode, c, color_label(c));
                             }
                         },
@@ -530,8 +542,16 @@ impl RenderExport {
                             d.speed(0.05).suffix(" EV")
                         });
                     }
+                    ui.checkbox(&mut self.spectral, "Spectral 380–780 nm");
                 });
                 ui.end_row();
+                if self.color_mode == ColorMode::PhysicalSensor || self.preset == Preset::Pbr {
+                    ui.label("Camera");
+                    ui.vertical(|ui| {
+                        super::render_panel::phys_cam_controls(ui, &mut self.phys_cam, "rexp");
+                    });
+                    ui.end_row();
+                }
 
                 ui.label("Environment");
                 ui.vertical(|ui| {
@@ -1031,6 +1051,8 @@ impl RenderExport {
             mag3d: MagSetting::Custom(MagDisplay { opts: mag_opts, phase: None }),
             color_mode: Some(self.color_mode),
             exposure_ev: self.exposure_ev,
+            spectral: self.spectral || preset == Preset::Pbr,
+            phys_cam: self.phys_cam,
             time_budget_ms: (preset != Preset::Raster && self.samples == Samples::Budget)
                 .then_some(self.budget_s * 1000.0),
             volume: view.live.volume.clone(),

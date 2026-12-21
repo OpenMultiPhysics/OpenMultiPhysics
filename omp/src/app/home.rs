@@ -72,6 +72,8 @@ impl OmpApp {
         let mut go: Option<Go> = None;
         let dark = ui.visuals().dark_mode;
         if self.home_tab != HomeTab::Recent {
+            omp::demos::demo_physics_prefetch();
+            demo_component_index_prefetch();
             self.drain_thumbs(&ctx, dark);
         }
         self.examples.thumb_wanted.clear();
@@ -219,7 +221,7 @@ impl OmpApp {
         }
         ui.add_space(12.0);
         let n_recent = self.recent.iter().filter(|p| p.exists()).count();
-        let n_ex = omp::demos::demos().len();
+        let n_ex = omp::demos::demo_count();
         for (tab, icon, label, count) in [
             (HomeTab::Start, ic::HOME, "Start", None),
             (HomeTab::Recent, ic::RELOAD, "Recent", (n_recent > 0).then_some(n_recent)),
@@ -450,7 +452,7 @@ impl OmpApp {
         let phys: Option<&'static [Vec<Physics>]> = omp::demos::demo_physics_ready();
         let comp_idx = demo_component_index_ready();
         if phys.is_none() || (comp_idx.is_none() && !self.examples.components.is_empty()) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         let mut load = None;
         let dark = ui.visuals().dark_mode;
@@ -521,7 +523,14 @@ impl OmpApp {
                     }
                 }
                 None => {
-                    ui.label(RichText::new("sorting examples by physics…").weak());
+                    let (done, total) = omp::demos::demo_physics_progress();
+                    ui.spinner();
+                    let msg = if done > 0 && total > 0 {
+                        format!("Sorting examples by physics… ({done}/{total})")
+                    } else {
+                        "Sorting examples by physics…".to_string()
+                    };
+                    ui.label(RichText::new(msg).weak());
                 }
             }
         });
@@ -725,15 +734,21 @@ impl OmpApp {
             .show(ui, |ui| {
                 let Some(d) = demos.get(self.examples.selected) else { return };
                 let sel = self.examples.selected;
-                let (desc, nc, ncon) = self
-                    .examples
-                    .descriptions
-                    .entry(sel)
-                    .or_insert_with(|| {
-                        let p = (d.build)();
-                        (p.description.clone(), p.components.len(), p.connections.len())
-                    })
-                    .clone();
+                let (desc, nc, ncon): (std::borrow::Cow<'_, str>, usize, usize) =
+                    if let Some((raw_desc, nc, ncon)) = omp::demos::demo_summary_ready(sel) {
+                        (std::borrow::Cow::Borrowed(raw_desc), nc, ncon)
+                    } else {
+                        let (desc, nc, ncon) = self
+                            .examples
+                            .descriptions
+                            .entry(sel)
+                            .or_insert_with(|| {
+                                let p = omp::demos::build_raw(sel).unwrap_or_else(d.build);
+                                (p.description, p.components.len(), p.connections.len())
+                            })
+                            .clone();
+                        (std::borrow::Cow::Owned(desc), nc, ncon)
+                    };
                 egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
                     let wpx = ui.available_width();
                     let (r, resp) = ui.allocate_exact_size(vec2(wpx, wpx / THUMB_ASPECT), Sense::click());
@@ -1411,16 +1426,9 @@ static DEMO_COMP_INDEX: OnceLock<DemoComponentIndex> = OnceLock::new();
 /// pass shared with `omp::demos::demo_physics`.
 fn demo_component_index() -> &'static DemoComponentIndex {
     DEMO_COMP_INDEX.get_or_init(|| {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                let demos = omp::demos::demos();
-                let by_demo = omp::demos::demo_component_kinds().to_vec();
-                DemoComponentIndex::from_demo_kinds(&demos, by_demo)
-            })
-            .expect("spawn demo component index")
-            .join()
-            .unwrap_or_else(|_| DemoComponentIndex { by_demo: Vec::new(), by_kind: HashMap::new() })
+        let demos = omp::demos::demos();
+        let by_demo = omp::demos::demo_component_kinds().to_vec();
+        DemoComponentIndex::from_demo_kinds(&demos, by_demo)
     })
 }
 
@@ -1431,9 +1439,12 @@ pub(super) fn demo_component_index_ready() -> Option<&'static DemoComponentIndex
 
 /// Starts building the demo-component index on a background thread (once).
 pub(super) fn demo_component_index_prefetch() {
+    if DEMO_COMP_INDEX.get().is_some() {
+        return;
+    }
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        let _ = std::thread::Builder::new().spawn(|| {
+        let _ = std::thread::Builder::new().name("omp-demo-comp-idx".into()).stack_size(64 << 20).spawn(|| {
             let _ = demo_component_index();
         });
     });

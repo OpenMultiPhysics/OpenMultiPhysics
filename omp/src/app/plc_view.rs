@@ -17,7 +17,7 @@
 #![cfg(feature = "gui")]
 
 use super::theme as app_theme;
-use super::viewkit::{self, fmt_time, fmt2, theme};
+use super::viewkit::{self, fmt2, theme};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -194,6 +194,8 @@ pub struct PlcView {
     play_accum: f32,
     /// Optional external cursor timestamp synced from Plots / Animation tabs.
     synced_time: Option<f64>,
+    /// Last timestamp emitted back to `ResultsView::play_time` after user scrub or local playback.
+    dirty_time: Option<f64>,
     /// Case-insensitive filter for the DI/DO/AI/AO table.
     pub io_filter: String,
     /// Direction filter (`None` = all, `Some(dir)` = filter to one direction).
@@ -211,6 +213,7 @@ impl Default for PlcView {
             play_speed: 1.0,
             play_accum: 0.0,
             synced_time: None,
+            dirty_time: None,
             io_filter: String::new(),
             dir_filter: None,
         }
@@ -219,10 +222,16 @@ impl Default for PlcView {
 
 impl PlcView {
     /// Synchronize the monitor's time cursor to an external result timestamp `t` [s].
+    /// Call only when the canonical playhead changed externally so local scrubbing isn't overwritten.
     pub fn sync_time(&mut self, t: f64) {
         if t.is_finite() {
             self.synced_time = Some(t);
         }
+    }
+
+    /// Returns the new physical timestamp [s] if the user scrubbed or played inside `PlcView`.
+    pub fn take_time_update(&mut self) -> Option<f64> {
+        self.dirty_time.take()
     }
 
     /// Left sidebar tree showing PLC instances, live safety status, and quick filters.
@@ -311,6 +320,9 @@ impl PlcView {
                         self.cursor_idx = last;
                         self.playing = false;
                     }
+                    if let Some(t) = r.time_at(self.cursor_idx.min(last)) {
+                        self.dirty_time = Some(t);
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -325,7 +337,11 @@ impl PlcView {
                 time_s: t_cur,
                 total_s: t_end,
             };
-            let _ = viewkit::bottom_transport_bar(ui, "plc_transport", &mut pb);
+            if viewkit::bottom_transport_bar(ui, "plc_transport", &mut pb)
+                && let Some(t) = r.time_at(self.cursor_idx.min(n_samples - 1))
+            {
+                self.dirty_time = Some(t);
+            }
         }
 
         let k = self.cursor_idx.min(n_samples.saturating_sub(1));
@@ -391,10 +407,15 @@ impl PlcView {
                     } else {
                         ("Trip", "Interlock tripped", Some(app_theme::error(dark)))
                     };
+                    let t_fmt = viewkit::TimeFormat::for_span(
+                        r.time_at(0).unwrap_or(0.0),
+                        r.time_at(n_samples.saturating_sub(1)).unwrap_or(t_now),
+                        n_samples,
+                    );
                     let (prog_lbl, prog_val, prog_note) = if sfc_step >= 0 {
                         ("Active SFC step", format!("S{sfc_step}"), format!("{} energized rungs", rung_mask.count_ones()))
                     } else {
-                        ("Energized rungs", format!("{}", rung_mask.count_ones()), format!("t = {}", fmt_time(t_now)))
+                        ("Energized rungs", format!("{}", rung_mask.count_ones()), format!("t = {}", t_fmt.fmt_with_unit(t_now)))
                     };
                     let exec_note = format!("exec {:.3} ms", scan_ms);
                     let (ovr_note, ovr_col) = if overruns == 0 {
@@ -422,7 +443,7 @@ impl PlcView {
                     let cur_dir = self.dir_filter;
                     let io_filter_snap = self.io_filter.clone();
 
-                    let left_sub = format!("{} · power flow at {}", g.comp, fmt_time(t_now));
+                    let left_sub = format!("{} · power flow at {}", g.comp, t_fmt.fmt_with_unit(t_now));
                     let paint_left = |ui: &mut egui::Ui, w: f32, next_tab: &mut PlcSubTab| {
                         ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
                             viewkit::viz_card(

@@ -1889,7 +1889,13 @@ pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut 
     let mut changed = false;
     let cur = current_material_name(&comp.kind, &comp.params, &comp.material, project);
     const MATERIAL_HELP: &str = "Fills the physical attributes of this component from a material of the model or a built-in preset (at 293.15 K). The material is recognized again while the attributes still match it.";
-    ui.horizontal_wrapped(|ui| {
+    let layout = egui::Layout::left_to_right(egui::Align::Center)
+        .with_main_align(egui::Align::LEFT)
+        .with_main_wrap(true);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y),
+        layout,
+        |ui| {
         props::attach_help(ui.label(RichText::new("Material").small().strong()), MATERIAL_HELP);
         props::info(ui, MATERIAL_HELP);
         let mut chosen: Option<MaterialDef> = None;

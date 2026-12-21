@@ -371,7 +371,17 @@ impl MechView {
                 format!("{} · {}", r.case_name, super::results::static_caption(r, k))
             }
             (omp::model::StudyKind::Modal, _) => format!("{} · base state (modal study)", r.case_name),
-            _ => format!("{} · t = {}", r.case_name, r.time_at(k).map(viewkit::fmt_time).unwrap_or_default()),
+            _ => {
+                let n = r.sample_count();
+                let t0 = r.time_at(0).unwrap_or(0.0);
+                let t1 = r.time_at(n.saturating_sub(1)).unwrap_or(0.0);
+                let tf = viewkit::TimeFormat::for_span(t0, t1, n);
+                format!(
+                    "{} · t = {}",
+                    r.case_name,
+                    r.time_at(k).map(|t| tf.fmt_with_unit(t)).unwrap_or_default()
+                )
+            }
         };
 
         let is_freq = self.ftab_active(r);

@@ -40,10 +40,10 @@ pub const R_MD: u8 = 6;
 pub const R_LG: u8 = 10;
 
 /// Layout chrome heights and widths (in logical points).
-pub const H_APP: f32 = 38.0;
-pub const H_TABS: f32 = 32.0;
-pub const H_GROUPS_FULL: f32 = 86.0;
-pub const H_GROUPS_COMPACT: f32 = 42.0;
+pub const H_APP: f32 = 30.0;
+pub const H_TABS: f32 = 24.0;
+pub const H_GROUPS_FULL: f32 = 72.0;
+pub const H_GROUPS_COMPACT: f32 = 32.0;
 pub const H_STATUS: f32 = 26.0;
 pub const H_TRANSPORT: f32 = 42.0;
 pub const H_DRAWER: f32 = 216.0;

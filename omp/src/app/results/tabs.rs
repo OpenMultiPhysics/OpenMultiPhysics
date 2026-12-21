@@ -40,6 +40,7 @@ impl ResultsView {
         let kind = r.kind;
         let is_static_pair = kind == StudyKind::Static && times.len() == 2;
         if !is_static_pair && times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -64,7 +65,18 @@ impl ResultsView {
         let case = self.anim_case.min(results.len() - 1);
         let r = &results[case];
         let k = self.frame.min(r.flow_frames.len().saturating_sub(1));
-        self.flow_for_mut(r).show(ui, case, r, k);
+        let seek_t = {
+            let fv = self.flow_for_mut(r);
+            fv.show(ui, case, r, k);
+            fv.take_seek().and_then(|fi| r.flow_frames.get(fi).map(|fr| (fi, fr.t)))
+        };
+        if let Some((fi, t)) = seek_t {
+            self.frame = fi;
+            self.play_time = t;
+            self.play_t = t;
+            self.playing = false;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Engine view (cylinder indicators of the gas network) with pinned bottom transport bar.
@@ -81,12 +93,13 @@ impl ResultsView {
             return;
         }
         let times = crate::app::engine_view::times(r);
-        if times.len() > 1
-            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
-        {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);
@@ -109,12 +122,13 @@ impl ResultsView {
             return;
         }
         let times = crate::app::cfd_view::times(r);
-        if times.len() > 1
-            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
-        {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);
@@ -136,12 +150,13 @@ impl ResultsView {
             return;
         }
         let times = crate::app::nozzle_view::times(r);
-        if times.len() > 1
-            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
-        {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);
@@ -168,6 +183,7 @@ impl ResultsView {
         let kind = self.pde_mut().dom(r).map(|f| f.axis.clone()).unwrap_or_default();
         if axis.len() > 1 {
             if kind == "t" {
+                self.frame = Self::frame_for_time(&axis, self.play_time);
                 if let Some(new_case) = self.bottom_transport_bar(ui, &axis, true, results) {
                     self.select_anim_case(new_case, results);
                     ui.ctx().request_repaint();
@@ -177,16 +193,23 @@ impl ResultsView {
                 // Modes and frequencies are not a time line: compact top selector strip
                 self.frame = self.frame.min(axis.len() - 1);
                 tab_action_strip(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(if kind == "mode" { "Mode" } else { "Frequency" });
                     viewkit::scrubber(ui, &mut self.frame, axis.len() - 1);
-                    ui.label(
-                        RichText::new(if kind == "mode" {
-                            format!("{} of {}", self.frame + 1, axis.len())
-                        } else {
-                            format!("{} Hz", viewkit::fmt2(axis[self.frame]))
-                        })
-                        .monospace(),
-                    );
+                    let dark = ui.visuals().dark_mode;
+                    let (lbl, sample) = if kind == "mode" {
+                        (
+                            viewkit::fmt_frame_progress(self.frame, axis.len()),
+                            viewkit::fmt_frame_progress(axis.len().saturating_sub(1), axis.len()),
+                        )
+                    } else {
+                        let max_f = axis.iter().copied().filter(|x| x.is_finite()).fold(0.0_f64, |a, b| a.max(b.abs()));
+                        (
+                            format!("{} Hz", viewkit::fmt_live(axis[self.frame], max_f)),
+                            format!("{} Hz", viewkit::fmt_live(max_f, max_f)),
+                        )
+                    };
+                    viewkit::fixed_mono_label(ui, &lbl, &sample, theme::FONT_MIN, theme::ink_primary(dark));
                 });
             }
         }
@@ -213,12 +236,13 @@ impl ResultsView {
         let times = crate::app::mag_view::times(r);
         if r.kind == StudyKind::Static && times.len() == 2 {
             tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
-        } else if times.len() > 1
-            && let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results)
-        {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        } else if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);
@@ -240,7 +264,33 @@ impl ResultsView {
             return;
         }
         let case = self.anim_case;
-        self.timing_for_mut(results).show(ui, case, r);
+        let r = &results[case];
+        let ext_t = self.cursor_time(results);
+        let pushed = ext_t.is_some_and(|t| {
+            self.last_pushed_timing.is_none_or(|(pc, prev)| pc != case || (prev - t).abs() > 1e-12)
+        });
+        let prev_cursor = if let Some(t) = ext_t
+            && pushed
+        {
+            let tv = self.timing_for_mut(results);
+            tv.cursor_a = t;
+            self.last_pushed_timing = Some((case, t));
+            t
+        } else {
+            self.timing_for_mut(results).cursor_a
+        };
+        let after_cursor = {
+            let tv = self.timing_for_mut(results);
+            tv.show(ui, case, r);
+            tv.cursor_a
+        };
+        if (after_cursor - prev_cursor).abs() > 1e-12 && after_cursor.is_finite() {
+            self.play_time = after_cursor;
+            self.play_t = after_cursor;
+            self.last_pushed_timing = Some((case, after_cursor));
+            let t_arr = r.time_cow();
+            self.frame = Self::frame_for_time(&t_arr, after_cursor);
+        }
     }
 
     /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with bottom transport bar.
@@ -285,6 +335,7 @@ impl ResultsView {
         let kind = r.kind;
         let is_static_pair = kind == StudyKind::Static && times.len() == 2;
         if !is_static_pair && times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
                 self.select_anim_case(new_case, results);
                 ui.ctx().request_repaint();
@@ -346,12 +397,13 @@ impl ResultsView {
         let times = crate::app::vehicle_view::times(r);
         if r.kind == StudyKind::Static && times.len() == 2 {
             tab_action_strip(ui, |ui| self.state_toggle_inline(ui));
-        } else if times.len() > 1
-            && let Some(new_case) = self.bottom_transport_bar(ui, &times, false, results)
-        {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        } else if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, false, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);

@@ -168,6 +168,13 @@ impl Default for FieldView {
 }
 
 impl FieldView {
+    /// Resets cached view bounds/plots so the next frame refits to the active field.
+    pub fn reset_views(&mut self) {
+        self.data = None;
+        self.profile_cache = None;
+        self.hist_cache = None;
+    }
+
     /// Sets up the caches for the selected field (once per field).
     fn prepare(&mut self, case: usize, f: &FieldResult) {
         let id = format!("{case}/{}/{}/{}", f.comp, f.name, f.verts.len());

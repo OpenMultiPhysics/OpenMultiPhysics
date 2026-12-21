@@ -142,8 +142,13 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
         None => *v,
     };
     let mut bad: Option<f64> = refused.map(|p| p.bad);
+    let layout = if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        *ui.layout()
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::LEFT)
+    };
     let mut r = ui
-        .scope(|ui| {
+        .scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
             ui.add(cfg(egui::DragValue::new(&mut d).update_while_editing(false)))
         })
@@ -202,8 +207,13 @@ pub(super) fn checked_aff_unit(
     let stored = bad.unwrap_or(before);
     let mut d = to_display(stored, a, b);
     let speed = (d.abs() * 0.01).max(min_speed * a.abs());
+    let layout = if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        *ui.layout()
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::LEFT)
+    };
     let mut r = ui
-        .scope(|ui| {
+        .scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
             ui.add(
                 egui::DragValue::new(&mut d)
@@ -284,7 +294,11 @@ pub(super) fn bounded_range_pair(
     let mut d_hi = bad_hi.unwrap_or(before_hi);
     let eff_speed = speed.max(1e-12);
 
-    ui.horizontal(|ui| {
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::LEFT);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y),
+        layout,
+        |ui| {
         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
         let r_lo = ui.add(
             egui::DragValue::new(&mut d_lo)

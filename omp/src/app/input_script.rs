@@ -19,6 +19,8 @@ pub struct InputScript {
     read: usize,
     /// One entry per frame.
     queue: VecDeque<Step>,
+    /// Set when the script issued `quit`, so the app skips the unsaved-changes confirmation modal.
+    quit_requested: bool,
 }
 
 enum Step {
@@ -35,7 +37,12 @@ fn button(pos: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers)
 impl InputScript {
     pub fn from_env() -> Option<Self> {
         let path = std::env::var("OMP_INPUT_SCRIPT").ok()?;
-        Some(Self { path, read: 0, queue: VecDeque::new() })
+        Some(Self { path, read: 0, queue: VecDeque::new(), quit_requested: false })
+    }
+
+    /// Returns `true` once after the script executes a `quit` step.
+    pub fn take_quit_requested(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
     }
 
     /// Replaces the input of this frame by the next step of the script.
@@ -60,7 +67,10 @@ impl InputScript {
                     let _ = buf.save(&part).and_then(|()| Ok(std::fs::rename(&part, &path)?));
                 }
             }),
-            Some(Step::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(Step::Quit) => {
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Some(Step::Idle) | None => {}
         }
     }

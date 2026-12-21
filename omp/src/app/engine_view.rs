@@ -731,6 +731,11 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
 }
 
 impl EngineView {
+    /// Triggers a one-frame reset of plotted cylinder diagrams.
+    pub fn reset_views(&mut self) {
+        self.cache = None;
+    }
+
     /// New results: forgets the choices and shows the first cylinder.
     pub fn reset(&mut self, r: &CaseResult) {
         self.cache = None;
@@ -1023,16 +1028,26 @@ impl EngineView {
                 let play_cyc = c.cyls[i].cycles.iter().rposition(|y| y.s <= k).map(|idx| idx + 1).unwrap_or(1);
                 play_cyc_hint = Some(format!("Playback frame is in cycle {play_cyc}"));
             }
+            let tf = viewkit::TimeFormat::for_span(
+                c.t.first().copied().unwrap_or(0.0),
+                c.t.last().copied().unwrap_or(0.0),
+                c.t.len(),
+            );
             format!(
                 "{} · cycle {}/{}{} · t = {}",
                 r.case_name,
                 j + 1,
                 total_cyc,
                 if cy.st.is_none() { " (incomplete)" } else { "" },
-                viewkit::fmt_time(c.t[k]),
+                tf.fmt_with_unit(c.t[k]),
             )
         } else {
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(c.t[k]))
+            let tf = viewkit::TimeFormat::for_span(
+                c.t.first().copied().unwrap_or(0.0),
+                c.t.last().copied().unwrap_or(0.0),
+                c.t.len(),
+            );
+            format!("{} · t = {}", r.case_name, tf.fmt_with_unit(c.t[k]))
         };
 
         egui::Frame::new()

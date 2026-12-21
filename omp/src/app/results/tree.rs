@@ -241,7 +241,25 @@ impl ResultsView {
                                 * 1e-6
                         })
                         .unwrap_or(0.0);
-                    if case_peak_mpa > 0.0 {
+                    let has_3d_tensors = !results
+                        .get(anim_case.min(results.len().saturating_sub(1)))
+                        .is_none_or(|cr| cr.stress_tensors.is_empty());
+                    if has_3d_tensors {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(&mut sp.scl_manual_mode, false, "Sample 3D FEA stress tensors")
+                                .on_hover_text("Sample 6-component Cauchy stress tensors stored in r.stress_tensors / r.fe_volumes along A → B");
+                            ui.radio_value(&mut sp.scl_manual_mode, true, "Manual stress input");
+                        });
+                    } else {
+                        sp.scl_manual_mode = true;
+                        ui.label(
+                            RichText::new("No 3D FEA stress tensors stored in this case — using manual stress input.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    let use_manual = sp.scl_manual_mode || !has_3d_tensors;
+                    if use_manual && case_peak_mpa > 0.0 {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -285,43 +303,125 @@ impl ResultsView {
                         ui.label("Samples");
                         crate::app::numfield::bounded_drag(ui, &mut sp.scl_samples, 3.0, 201.0, |dv| dv);
                         ui.end_row();
-                        ui.label(format!("σ_m / σ_b / σ_F [{}]", str_u.shown))
-                            .on_hover_text("Membrane, bending, and quadratic peak stress profile sampled along the Stress Classification Line");
-                        ui.horizontal_wrapped(|ui| {
-                            let mut sm_d = str_u.v(sp.scl_mem_mpa);
-                            if crate::app::numfield::bounded_drag(ui, &mut sm_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_m ")).changed() {
-                                sp.scl_mem_mpa = unit_inv(&str_u, sm_d);
-                            }
-                            let mut sb_d = str_u.v(sp.scl_bend_mpa);
-                            if crate::app::numfield::bounded_drag(ui, &mut sb_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_b ")).changed() {
-                                sp.scl_bend_mpa = unit_inv(&str_u, sb_d);
-                            }
-                            let mut sf_d = str_u.v(sp.scl_peak_mpa);
-                            if crate::app::numfield::bounded_drag(ui, &mut sf_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_F ")).changed() {
-                                sp.scl_peak_mpa = unit_inv(&str_u, sf_d);
-                            }
-                        });
-                        ui.end_row();
+                        if use_manual {
+                            ui.label(format!("σ_m / σ_b / σ_F [{}]", str_u.shown))
+                                .on_hover_text("Manual membrane, bending, and quadratic peak stress profile along the Stress Classification Line");
+                            ui.horizontal_wrapped(|ui| {
+                                let mut sm_d = str_u.v(sp.scl_mem_mpa);
+                                if crate::app::numfield::bounded_drag(ui, &mut sm_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_m ")).changed() {
+                                    sp.scl_mem_mpa = unit_inv(&str_u, sm_d);
+                                }
+                                let mut sb_d = str_u.v(sp.scl_bend_mpa);
+                                if crate::app::numfield::bounded_drag(ui, &mut sb_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_b ")).changed() {
+                                    sp.scl_bend_mpa = unit_inv(&str_u, sb_d);
+                                }
+                                let mut sf_d = str_u.v(sp.scl_peak_mpa);
+                                if crate::app::numfield::bounded_drag(ui, &mut sf_d, -1e9, 1e9, |dv| dv.speed(1.0).prefix("σ_F ")).changed() {
+                                    sp.scl_peak_mpa = unit_inv(&str_u, sf_d);
+                                }
+                            });
+                            ui.end_row();
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Linearize SCL").clicked() {
                             let p0 = sp.scl_start;
                             let p1 = sp.scl_end;
-                            let dx = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                            let len2 = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).max(1e-24);
-                            let sm = sp.scl_mem_mpa * 1e6;
-                            let sb = sp.scl_bend_mpa * 1e6;
-                            let sf = sp.scl_peak_mpa * 1e6;
-                            sp.scl_result = Some(linearize_stress_path(p0, p1, sp.scl_samples, |pt| {
-                                let t_frac = ((pt[0] - p0[0]) * dx[0]
-                                    + (pt[1] - p0[1]) * dx[1]
-                                    + (pt[2] - p0[2]) * dx[2])
-                                    / len2;
-                                let xi = 2.0 * t_frac - 1.0;
-                                // Quadratic Legendre peak (3*xi^2 - 1)/2 has zero membrane & bending integral
-                                let sxx = sm + sb * xi + sf * 0.5 * (3.0 * xi * xi - 1.0);
-                                [sxx, 0.0, 0.0, 0.0, 0.0, 0.0]
-                            }));
+                            if !use_manual
+                                && let Some(cr) = results.get(anim_case.min(results.len().saturating_sub(1)))
+                                && let Some(snap_last) = cr.frame_at(cr.frame_count().saturating_sub(1))
+                            {
+                                // Build elemental centroid -> Voigt [f64; 6] samples from r.fe_volumes & r.stress_tensors
+                                let mut elem_pts: Vec<([f64; 3], [f64; 6])> = Vec::new();
+                                for vol in &cr.fe_volumes {
+                                    let Some(tf) = cr
+                                        .stress_tensors
+                                        .iter()
+                                        .rev()
+                                        .find(|tf| tf.part == vol.name)
+                                        .or_else(|| cr.stress_tensors.last())
+                                    else {
+                                        continue;
+                                    };
+                                    for ci in 0..vol.cell_count() {
+                                        let Some(lnodes) = vol.cell_nodes(ci) else { continue };
+                                        if lnodes.is_empty() {
+                                            continue;
+                                        }
+                                        let mut cen = [0.0; 3];
+                                        let mut cnt = 0usize;
+                                        for &ln in lnodes {
+                                            let pt = omp::render::scene::mesh_node(&snap_last, vol.src, &vol.nodes, ln);
+                                            if pt.iter().all(|x| x.is_finite()) {
+                                                cen[0] += pt[0];
+                                                cen[1] += pt[1];
+                                                cen[2] += pt[2];
+                                                cnt += 1;
+                                            }
+                                        }
+                                        if cnt == 0 {
+                                            continue;
+                                        }
+                                        let inv = 1.0 / cnt as f64;
+                                        cen = [cen[0] * inv, cen[1] * inv, cen[2] * inv];
+                                        let eid = vol.elem_ids.get(ci).copied().unwrap_or(ci as u32) as usize;
+                                        if let Some(sig) = tf.tensor_f64(eid).or_else(|| tf.tensor_f64(ci)) {
+                                            elem_pts.push((cen, sig));
+                                        }
+                                    }
+                                }
+                                if elem_pts.is_empty() {
+                                    sp.scl_result = Some(Err(
+                                        "No matching 3D FE volume cells found for stress tensor sampling.".into(),
+                                    ));
+                                } else {
+                                    sp.scl_result = Some(linearize_stress_path(p0, p1, sp.scl_samples, |pt| {
+                                        // Inverse-distance weighting over nearest sampled FE element centroids
+                                        let mut wsum = 0.0;
+                                        let mut acc = [0.0; 6];
+                                        let mut best_d2 = f64::INFINITY;
+                                        let mut best_s = [0.0; 6];
+                                        for &(cen, sig) in &elem_pts {
+                                            let d2 = (cen[0] - pt[0]).powi(2)
+                                                + (cen[1] - pt[1]).powi(2)
+                                                + (cen[2] - pt[2]).powi(2);
+                                            if d2 < best_d2 {
+                                                best_d2 = d2;
+                                                best_s = sig;
+                                            }
+                                            if d2 < 1e-18 {
+                                                return sig;
+                                            }
+                                            let w = 1.0 / d2;
+                                            wsum += w;
+                                            for k in 0..6 {
+                                                acc[k] += w * sig[k];
+                                            }
+                                        }
+                                        if wsum > 0.0 && best_d2 < 1.0 {
+                                            acc.map(|v| v / wsum)
+                                        } else {
+                                            best_s
+                                        }
+                                    }));
+                                }
+                            } else {
+                                let dx = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                                let len2 = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).max(1e-24);
+                                let sm = sp.scl_mem_mpa * 1e6;
+                                let sb = sp.scl_bend_mpa * 1e6;
+                                let sf = sp.scl_peak_mpa * 1e6;
+                                sp.scl_result = Some(linearize_stress_path(p0, p1, sp.scl_samples, |pt| {
+                                    let t_frac = ((pt[0] - p0[0]) * dx[0]
+                                        + (pt[1] - p0[1]) * dx[1]
+                                        + (pt[2] - p0[2]) * dx[2])
+                                        / len2;
+                                    let xi = 2.0 * t_frac - 1.0;
+                                    // Quadratic Legendre peak (3*xi^2 - 1)/2 has zero membrane & bending integral
+                                    let sxx = sm + sb * xi + sf * 0.5 * (3.0 * xi * xi - 1.0);
+                                    [sxx, 0.0, 0.0, 0.0, 0.0, 0.0]
+                                }));
+                            }
                         }
                         if let Some(Ok(r)) = &sp.scl_result {
                             let mut csv = format!("category,von_mises [{}],stress_intensity [{}]\n", str_u.shown, str_u.shown);
@@ -605,6 +705,11 @@ impl ResultsView {
                 self.selected.extend(matching_keys.iter().cloned());
                 self.user_cleared_selected = false;
             }
+            if ui.small_button("Key").on_hover_text("Select key varying primary channels across distinct units").clicked() {
+                self.selected.clear();
+                self.user_cleared_selected = false;
+                self.auto_select_channels(results);
+            }
             if ui.small_button("Clear").on_hover_text("Hide every quantity").clicked() {
                 self.selected.clear();
                 self.user_cleared_selected = true;
@@ -667,7 +772,11 @@ impl ResultsView {
             let nsel = keys.iter().filter(|k| selected.contains(*k)).count();
             let all = nsel == keys.len();
             let id = ui.make_persistent_id((id_tag, by_type, title));
-            let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !f.is_empty());
+            let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                !f.is_empty() || nsel > 0,
+            );
             let head = state.show_header(ui, |ui| {
                 let mut on = all;
                 let text = if nsel > 0 {
@@ -1667,6 +1776,13 @@ impl ResultsView {
                                 .size(crate::app::theme::FONT_MIN)
                                 .color(crate::app::theme::ink_muted(dark)),
                         );
+                        ui.add(
+                            egui::Slider::new(&mut self.deform_scale, 0.1..=10.0)
+                                .logarithmic(true)
+                                .text("Scale ×")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text("Mode shape displacement amplification factor");
                         let mut color_u = self.view.field == Field::Displacement;
                         if ui.checkbox(&mut color_u, "Color by displacement magnitude").changed() {
                             self.view.field = if color_u { Field::Displacement } else { Field::None };
@@ -1676,11 +1792,24 @@ impl ResultsView {
                         if ui.checkbox(&mut color_u, "Color by FEA displacement").changed() {
                             self.view.field = if color_u { Field::Displacement } else { Field::None };
                         }
-                        ui.label(
-                            RichText::new("Transient and static FEA meshes render at their true simulated nodal positions.")
-                                .size(crate::app::theme::FONT_MIN)
-                                .color(crate::app::theme::ink_muted(dark)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.deform_auto, "Auto").on_hover_text(
+                                "Auto-scale maximum FEA displacement to 10% of the model size",
+                            );
+                            if ui.small_button("1×").on_hover_text("True physical deformation scale").clicked() {
+                                self.deform_auto = false;
+                                self.deform_scale = 1.0;
+                            }
+                        });
+                        if !self.deform_auto {
+                            ui.add(
+                                egui::Slider::new(&mut self.deform_scale, 0.1..=1000.0)
+                                    .logarithmic(true)
+                                    .text("Amplification ×")
+                                    .max_decimals(2),
+                            )
+                            .on_hover_text("Amplify static/transient FEA nodal displacements relative to initial frame");
+                        }
                     }
                 },
             );
@@ -1881,61 +2010,138 @@ impl ResultsView {
     /// 2D Operating-Point Contour / Carpet Map rendered cleanly with `egui::Painter`:
     /// bilinear interpolation on regular tensor-product grids or normalized Shepard IDW on scattered
 
-    /// Mode table of every shown case; clicking a mode animates it.
+    /// Mode table of every shown case; clicking any cell in a row animates that mode.
     pub(super) fn mode_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let hz = viewkit::UnitSel::get(ui.ctx(), "Hz");
         for (ci, r) in results.iter().enumerate() {
-            if !self.case_on[ci] {
+            if !self.case_on[ci] && ci != self.anim_case {
                 continue;
             }
             ui.label(RichText::new(&r.case_name).strong());
             if r.modes.is_empty() {
                 ui.label(RichText::new(r.error.clone().unwrap_or_else(|| "no modes".into())).weak());
+                continue;
             }
             // buckling: Mode::freq holds the load factor λ (dimensionless); no damping or effective mass
             let buck = r.kind == StudyKind::Buckling;
             let has_eff = !buck && r.modes.iter().any(|m| m.eff_mass.iter().any(|&v| v.abs() > 0.0));
+            let tot_eff = [
+                r.modes.iter().map(|m| m.eff_mass[0].max(0.0)).sum::<f64>().max(1e-30),
+                r.modes.iter().map(|m| m.eff_mass[1].max(0.0)).sum::<f64>().max(1e-30),
+                r.modes.iter().map(|m| m.eff_mass[2].max(0.0)).sum::<f64>().max(1e-30),
+            ];
             let ncols = if buck {
                 2
             } else if has_eff {
-                4
+                5
             } else {
                 3
             };
-            egui::Grid::new(format!("modes_{ci}")).num_columns(ncols).spacing([12.0, 4.0]).show(ui, |ui| {
+            let mut cum = [0.0f64; 3];
+            egui::Grid::new(format!("modes_{ci}")).num_columns(ncols).spacing([10.0, 4.0]).show(ui, |ui| {
                 ui.label(RichText::new("Mode").strong());
-                ui.label(RichText::new(if buck { "Load factor λ" } else { "Frequency [Hz]" }).strong());
+                ui.label(
+                    RichText::new(if buck { "Load factor λ".into() } else { format!("Freq [{}]", hz.shown) }).strong(),
+                );
                 if !buck {
-                    ui.label(RichText::new("Damping ζ").strong());
+                    ui.label(RichText::new("ζ").strong());
                 }
                 if has_eff {
-                    ui.label(RichText::new("Eff. mass x/y/z [kg]").strong());
+                    ui.label(RichText::new("Eff. mass %").strong());
+                    ui.label(RichText::new("Cum. %").strong());
                 }
                 ui.end_row();
                 for (i, m) in r.modes.iter().enumerate() {
                     let sel = self.anim_case == ci && self.mode == i;
+                    let mut clicked = false;
                     if ui.selectable_label(sel, format!("{}", i + 1)).clicked() {
-                        self.anim_case = ci;
-                        self.mode = i;
+                        clicked = true;
                     }
-                    ui.label(viewkit::fmt2(m.freq));
+                    let f_txt = if buck { viewkit::fmt2(m.freq) } else { viewkit::fmt2(hz.v(m.freq)) };
+                    if ui.selectable_label(sel, f_txt).clicked() {
+                        clicked = true;
+                    }
                     if !buck {
-                        ui.label(viewkit::fmt2(m.damping));
+                        if ui.selectable_label(sel, viewkit::fmt2(m.damping)).clicked() {
+                            clicked = true;
+                        }
                     }
                     if has_eff {
-                        if m.eff_mass.iter().any(|&v| v.abs() > 0.0) {
-                            ui.label(format!(
-                                "{} / {} / {}",
+                        let pct = [
+                            100.0 * m.eff_mass[0].max(0.0) / tot_eff[0],
+                            100.0 * m.eff_mass[1].max(0.0) / tot_eff[1],
+                            100.0 * m.eff_mass[2].max(0.0) / tot_eff[2],
+                        ];
+                        for ax in 0..3 {
+                            cum[ax] += pct[ax];
+                        }
+                        if ui
+                            .selectable_label(sel, format!("{:.0}/{:.0}/{:.0}", pct[0], pct[1], pct[2]))
+                            .on_hover_text(format!(
+                                "Effective mass [kg]: x={}, y={}, z={}",
                                 viewkit::fmt2(m.eff_mass[0]),
                                 viewkit::fmt2(m.eff_mass[1]),
                                 viewkit::fmt2(m.eff_mass[2])
-                            ));
-                        } else {
-                            ui.label("–");
+                            ))
+                            .clicked()
+                        {
+                            clicked = true;
                         }
+                        if ui
+                            .selectable_label(sel, format!("{:.0}/{:.0}/{:.0}", cum[0], cum[1], cum[2]))
+                            .clicked()
+                        {
+                            clicked = true;
+                        }
+                    }
+                    if clicked {
+                        self.anim_case = ci;
+                        self.mode = i;
                     }
                     ui.end_row();
                 }
             });
+            // Show 6-DOF participation factors & per-part modal strain energy bars when stored as metrics/channels
+            let active_m = self.mode.min(r.modes.len().saturating_sub(1));
+            let prefix = format!("mode {} participation factor ", active_m + 1);
+            let pfactors: Vec<(String, f64)> = r
+                .metrics
+                .iter()
+                .filter(|(_, n, v, _)| n.starts_with(&prefix) && v.is_finite())
+                .map(|(_, n, v, _)| (n.trim_start_matches(&prefix).to_string(), *v))
+                .collect();
+            if !pfactors.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Mode {} participation factors (6-DOF)", active_m + 1)).small().strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (dof, val) in pfactors {
+                        ui.label(RichText::new(format!("{dof}: {}", viewkit::fmt2(val))).small().monospace());
+                    }
+                });
+            }
+            let mse_prefix = format!("mode {} strain energy", active_m + 1);
+            let mse_parts: Vec<(&str, f64)> = r
+                .metrics
+                .iter()
+                .filter(|(_, n, v, _)| n.to_ascii_lowercase().contains(&mse_prefix) && v.is_finite() && *v > 0.0)
+                .map(|(c, _, v, _)| (c.as_str(), *v))
+                .collect();
+            if !mse_parts.is_empty() {
+                let sum_mse: f64 = mse_parts.iter().map(|x| x.1).sum::<f64>().max(1e-30);
+                ui.add_space(4.0);
+                ui.label(RichText::new("Modal strain energy % by part").small().strong());
+                for (part, val) in mse_parts {
+                    let frac = (val / sum_mse).clamp(0.0, 1.0) as f32;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(part).small());
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(110.0)
+                                .text(format!("{:.1}%", frac * 100.0)),
+                        );
+                    });
+                }
+            }
             ui.add_space(8.0);
         }
         ui.label(

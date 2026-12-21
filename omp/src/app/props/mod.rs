@@ -3,6 +3,7 @@
 //! Semiconductor Import), FE geometry binding, Run Setup, and Case Setup / Optimization / MC editors.
 
 mod case_setup;
+mod custom_defs;
 mod expr_editor;
 mod opt_mc_setup;
 mod run_setup;
@@ -18,7 +19,8 @@ use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot};
 use expr_editor::{
     FnExprs, NewParam, OptPromote, apply_new_params, expr_edit_help, expr_eval_summary, file_pick, fn_field,
-    is_plain_ident, num_edit_resp, open_expr_modal, shift_table_exprs, show_attr_expr_modal_help, vec3_with_unit_help,
+    is_plain_ident, num_edit_resp, open_expr_modal, shift_table_exprs, show_attr_expr_modal_help,
+    take_promote_request, vec3_with_unit_help_w,
 };
 use omp::expr::Verdict;
 use omp::fe::ElemShape;
@@ -70,7 +72,7 @@ fn read_table_header_cached(path: &str, force_refresh: bool) -> Vec<String> {
 // Helpers: modification detection, unit strings, element shape labels, modal keys
 // ---------------------------------------------------------------------------------------------
 
-fn is_value_modified(cur: &Value, def: &Value) -> bool {
+pub(super) fn is_value_modified(cur: &Value, def: &Value) -> bool {
     match (cur, def) {
         (Value::Num(a), Value::Num(b)) => (a - b).abs() > 1e-12 * b.abs().max(1.0),
         (Value::Vec3(a), Value::Vec3(b)) => (0..3).any(|i| (a[i] - b[i]).abs() > 1e-12 * b[i].abs().max(1.0)),
@@ -146,6 +148,24 @@ fn func_modal_id() -> egui::Id {
 // Attribute editor (`value_edit`) — compact single-menu design + responsive narrow layout
 // ---------------------------------------------------------------------------------------------
 
+/// Estimated horizontal width reserved for a trailing unit selector / unit label in a single-column value row.
+fn unit_reserve_w(unit: &str) -> f32 {
+    if !omp::units::alternatives(unit).is_empty() {
+        48.0
+    } else if !unit.is_empty() && unit != "-" {
+        (unit.chars().count() as f32 * 6.8 + 8.0).clamp(18.0, 58.0)
+    } else {
+        0.0
+    }
+}
+
+/// Single-row left-aligned container for component input controls.
+fn input_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let initial_size = egui::vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::LEFT);
+    ui.allocate_ui_with_layout(initial_size, layout, add)
+}
+
 fn value_edit(
     ui: &mut egui::Ui,
     id: &str,
@@ -166,11 +186,12 @@ fn value_edit(
 
     match kind {
         ParamKind::Num(unit) => {
-            ui.horizontal_wrapped(|ui| {
+            input_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                let u_w = unit_reserve_w(unit);
                 match val {
                     Value::Param(name) => {
-                        let ew = (ui.available_width() - 54.0).clamp(64.0, 160.0);
+                        let ew = (ui.available_width() - u_w - 28.0).max(72.0);
                         changed |= expr_edit_help(ui, name, ex, unit, ew, "name or expression", help);
                         if !unit.is_empty() && *unit != "-" {
                             ui.label(RichText::new(*unit).weak()).on_hover_text(format!("Expected unit: {unit}"));
@@ -222,6 +243,17 @@ fn value_edit(
                         if show_attr_expr_modal_help(ui.ctx(), &modal_key, key, name, ex, unit, false, help) {
                             changed = true;
                         }
+                        if let Some(pname) = take_promote_request(ui.ctx(), &modal_key) {
+                            let cur_val = ex.cases.eval_attr(name, ex.case, unit).unwrap_or(0.0);
+                            project_params.push(NewParam::Num(
+                                pname.clone(),
+                                cur_val,
+                                unit.to_string(),
+                                OptPromote::CaseOnly,
+                            ));
+                            *val = Value::Param(pname);
+                            changed = true;
+                        }
                         if reset_def {
                             *val = default_val.clone();
                             changed = true;
@@ -231,25 +263,47 @@ fn value_edit(
                         }
                     }
                     Value::Num(v) => {
+                        let dv_w = (ui.available_width() - u_w - 28.0).max(72.0);
                         if *unit == "s" && matches!(key, "step" | "ts") {
                             let (a, b) = display_affine(unit, disp);
                             let u = shown_unit(unit, disp);
-                            let r = numfield::checked_aff_unit(
-                                ui,
-                                v,
-                                a,
-                                b,
-                                1e-4,
-                                omp::model::MIN_CIRCUIT_STEP,
-                                f64::INFINITY,
-                                true,
-                                &u,
-                            );
+                            let r = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().interact_size.x = dv_w;
+                                    numfield::checked_aff_unit(
+                                        ui,
+                                        v,
+                                        a,
+                                        b,
+                                        1e-4,
+                                        omp::model::MIN_CIRCUIT_STEP,
+                                        f64::INFINITY,
+                                        true,
+                                        &u,
+                                    )
+                                })
+                                .inner;
                             changed |= attach_help(r, help).changed();
                             unit_selector(ui, format!("{id}_unit"), unit, disp);
                         } else {
-                            let r = num_with_unit(ui, format!("{id}_unit"), v, unit, disp);
+                            let r = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().interact_size.x = dv_w;
+                                    let (a, b) = display_affine(unit, disp);
+                                    numfield::checked_aff(
+                                        ui,
+                                        v,
+                                        a,
+                                        b,
+                                        1e-4,
+                                        f64::NEG_INFINITY,
+                                        f64::INFINITY,
+                                        false,
+                                    )
+                                })
+                                .inner;
                             changed |= attach_help(r, help).changed();
+                            unit_selector(ui, format!("{id}_unit"), unit, disp);
                         }
                         let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                         let cur_val = *v;
@@ -315,8 +369,15 @@ fn value_edit(
                 _ => 1,
             };
             let min_i = if matches!(default_val, Value::Int(d) if *d < 0) || i < 0 { -1 } else { 0 };
-            ui.horizontal(|ui| {
-                let r = numfield::bounded_drag(ui, &mut i, min_i as f64, 100000.0, |dv| dv);
+            input_row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let dv_w = (ui.available_width() - if modified { 26.0 } else { 2.0 }).max(72.0);
+                let r = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().interact_size.x = dv_w;
+                        numfield::bounded_drag(ui, &mut i, min_i as f64, 100000.0, |dv| dv)
+                    })
+                    .inner;
                 if attach_help(r, help).changed() {
                     *val = Value::Int(i);
                     changed = true;
@@ -332,9 +393,10 @@ fn value_edit(
                 let mut t = text.clone();
                 let mut to_fixed = false;
                 let mut reset_def = false;
-                ui.horizontal_wrapped(|ui| {
+                input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let ew = (ui.available_width() - 54.0).clamp(72.0, 180.0);
+                    let u_w = unit_reserve_w(unit);
+                    let ew = (ui.available_width() - u_w - 28.0).max(72.0);
                     changed |= expr_edit_help(ui, &mut t, ex, unit, ew, "x; y; z", help);
                     if !unit.is_empty() && *unit != "-" {
                         ui.label(RichText::new(*unit).weak()).on_hover_text(format!("Expected unit: {unit}"));
@@ -377,9 +439,11 @@ fn value_edit(
                 let mut switched_to_param: Option<String> = None;
                 let mut open_modal = false;
                 let mut reset_def = false;
-                ui.horizontal_wrapped(|ui| {
+                input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    changed |= vec3_with_unit_help(ui, format!("{id}_unit"), &mut v, unit, disp, help);
+                    let u_w = unit_reserve_w(unit);
+                    let comp_w = ((ui.available_width() - u_w - 28.0 - 12.0) / 3.0).max(46.0);
+                    changed |= vec3_with_unit_help_w(ui, format!("{id}_unit"), &mut v, unit, disp, help, comp_w);
                     let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                     ui.menu_button(icons::atom_sized(ic::SLIDERS, 12.5), |ui| {
                         if ui.button("Write expression (x; y; z)…").clicked() {
@@ -455,7 +519,7 @@ fn value_edit(
         }
         ParamKind::Bool => {
             let mut b = matches!(val, Value::Bool(true));
-            ui.horizontal(|ui| {
+            input_row(ui, |ui| {
                 if attach_help(ui.checkbox(&mut b, ""), help).changed() {
                     *val = Value::Bool(b);
                     changed = true;
@@ -473,9 +537,9 @@ fn value_edit(
                 let mut revert_to: Option<String> = None;
                 let mut reset_def = false;
                 ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let te_w = (ui.available_width() - 30.0).clamp(68.0, 150.0);
+                    input_row(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let te_w = (ui.available_width() - 28.0).max(72.0);
                         let te = ui
                             .scope(|ui| {
                                 let v = ui.visuals_mut();
@@ -485,6 +549,7 @@ fn value_edit(
                                 v.widgets.active.bg_stroke = egui::Stroke::new(1.2, theme::ctx_expr(dark));
                                 ui.add(
                                     egui::TextEdit::singleline(name)
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .desired_width(te_w)
                                         .hint_text("choice parameter"),
                                 )
@@ -575,11 +640,9 @@ fn value_edit(
                 let mut make_param_name: Option<String> = None;
                 let mut bind_existing: Option<String> = None;
                 let mut reset_def = false;
-                ui.horizontal_wrapped(|ui| {
+                input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let avail = (ui.available_width() - 28.0).max(72.0);
-                    let ideal = (cur.chars().count() as f32 * 7.0 + 32.0).clamp(76.0, 200.0);
-                    let combo_w = ideal.min(avail);
+                    let combo_w = (ui.available_width() - 28.0).max(72.0);
                     let cb = egui::ComboBox::from_id_salt(id).selected_text(&cur).width(combo_w).show_ui(ui, |ui| {
                         for o in opts.iter() {
                             if ui.selectable_label(cur == *o, *o).clicked() {
@@ -642,9 +705,14 @@ fn value_edit(
                 Value::Text(s) | Value::Choice(s) => s.clone(),
                 other => other.display(),
             };
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - if modified { 24.0 } else { 4.0 }).clamp(72.0, 200.0);
-                let te = ui.add(egui::TextEdit::singleline(&mut s).desired_width(w));
+            input_row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = (ui.available_width() - if modified { 26.0 } else { 2.0 }).max(72.0);
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut s)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(w),
+                );
                 if attach_help(te, help).changed() {
                     *val = Value::Text(s);
                     changed = true;
@@ -669,9 +737,10 @@ fn value_edit(
             if let Value::Param(name) = val {
                 let mut to_fn = None;
                 let mut reset_def = false;
-                ui.horizontal_wrapped(|ui| {
+                input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let ew = (ui.available_width() - 54.0).clamp(64.0, 150.0);
+                    let u_w = unit_reserve_w(yl);
+                    let ew = (ui.available_width() - u_w - 28.0).max(72.0);
                     changed |= expr_edit_help(ui, name, ex, yl, ew, "name or expression", help);
                     if !yl.is_empty() && *yl != "-" {
                         ui.label(RichText::new(*yl).weak()).on_hover_text(format!("Expected unit: {yl}"));
@@ -1554,14 +1623,19 @@ fn component_name_edit(
     let notice_id = egui::Id::unique(("comp_name_reject", id));
     let mut draft: String = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| comp.name.clone());
     let mut changed = false;
-    let te = ui
-        .horizontal(|ui| {
-            label_info(ui, "Name", help);
-            let nw = (ui.available_width() - 8.0).clamp(100.0, 220.0);
-            let te = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(nw));
-            attach_help(te, help)
-        })
-        .inner;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let lbl = ui.label(RichText::new("Name").size(theme::body_size() - 0.5).color(theme::ink_secondary(dark)));
+        attach_help(lbl, help);
+    });
+    let te = attach_help(
+        ui.add(
+            egui::TextEdit::singleline(&mut draft)
+                .align(egui::Align2::LEFT_CENTER)
+                .desired_width(f32::INFINITY),
+        ),
+        help,
+    );
 
     let pressed_esc = (te.has_focus() || te.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
 
@@ -1628,7 +1702,168 @@ fn component_name_edit(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Component editor (narrow inspector UX + collapsible secondary groups + rich search)
+// Single-column stacked input rows (label above full-width value control)
+// ---------------------------------------------------------------------------------------------
+
+pub(super) struct StackedFieldOpts<'a> {
+    pub label: &'a str,
+    pub tooltip: Option<&'a str>,
+    pub modified: bool,
+    pub is_expr: bool,
+    pub eval_preview: Option<&'a str>,
+    pub eval_error: Option<(&'a str, Color32)>,
+    pub wired_iface: Option<&'a str>,
+}
+
+/// Renders one single-column stacked inspector input: field name (with optional modified
+/// indicator, expression/wired tag, and hover tooltip) directly above the full-width value widget.
+pub(super) fn stacked_field<R>(
+    ui: &mut egui::Ui,
+    opts: StackedFieldOpts<'_>,
+    add_widget: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let dark = ui.visuals().dark_mode;
+    let out = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Header row: modified dot + full field label + subtle right-side indicator
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if opts.modified {
+                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 14.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 2.5, theme::accent(dark));
+                }
+                let lcol = if opts.wired_iface.is_some() {
+                    theme::ink_muted(dark)
+                } else if opts.is_expr {
+                    theme::ctx_expr(dark)
+                } else {
+                    theme::ink_secondary(dark)
+                };
+                let lbl = ui.add(
+                    egui::Label::new(
+                        RichText::new(opts.label).size(theme::body_size() - 0.5).color(lcol),
+                    )
+                    .wrap(),
+                );
+                if let Some(tip) = opts.tooltip {
+                    attach_help(lbl, tip);
+                }
+                if opts.is_expr {
+                    ui.label(
+                        RichText::new("fx")
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::ctx_expr(dark)),
+                    )
+                    .on_hover_text("Driven by a parameter or expression");
+                }
+                if let Some(iface) = opts.wired_iface {
+                    ui.label(
+                        RichText::new(format!("(from '{iface}')"))
+                            .size(10.5)
+                            .color(theme::ink_muted(dark)),
+                    )
+                    .on_hover_text(format!("Ignored: the '{iface}' interface is wired."));
+                }
+            });
+
+            // Value control row: full inspector width
+            let full_w = ui.available_width().max(80.0);
+            let res = ui
+                .add_enabled_ui(opts.wired_iface.is_none(), |ui| {
+                    ui.scope(|ui| {
+                        ui.set_width(full_w);
+                        if opts.is_expr {
+                            ui.visuals_mut().extreme_bg_color = theme::ctx_expr_bg(dark);
+                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                egui::Stroke::new(1.0, theme::ctx_expr(dark).gamma_multiply(0.55));
+                            ui.visuals_mut().widgets.active.bg_stroke =
+                                egui::Stroke::new(1.2, theme::ctx_expr(dark));
+                        }
+                        add_widget(ui)
+                    })
+                    .inner
+                });
+            if let Some(iface) = opts.wired_iface {
+                let tip = match opts.tooltip {
+                    Some(t) if !t.is_empty() => format!("Ignored: the '{iface}' interface is wired.\n\n{t}"),
+                    _ => format!("Ignored: the '{iface}' interface is wired."),
+                };
+                res.response.on_hover_text(&tip).on_disabled_hover_text(&tip);
+            }
+
+            if let Some(ev) = opts.eval_preview {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("= {ev}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::ctx_expr(dark)),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some((err_msg, col)) = opts.eval_error {
+                ui.add(egui::Label::new(RichText::new(err_msg).small().color(col)).wrap());
+            }
+            res.inner
+        })
+        .inner;
+    ui.add_space(5.0);
+    out
+}
+
+/// Compact single-row boolean toggle for single-column component editors (keeps checkboxes crisp
+/// without wasting a separate label row above an empty checkbox).
+pub(super) fn stacked_bool_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    val: &mut Value,
+    default_val: &Value,
+    modified: bool,
+    wired_iface: Option<&str>,
+) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let mut b = matches!(val, Value::Bool(true));
+    let mut changed = false;
+    let resp = ui.add_enabled_ui(wired_iface.is_none(), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if modified {
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 2.5, theme::accent(dark));
+            }
+            let lcol = if wired_iface.is_some() { theme::ink_muted(dark) } else { theme::ink_primary(dark) };
+            let cb = ui.checkbox(&mut b, RichText::new(label).size(theme::body_size() - 0.5).color(lcol));
+            if attach_help(cb, tooltip).changed() {
+                *val = Value::Bool(b);
+                changed = true;
+            }
+            if let Some(iface) = wired_iface {
+                ui.label(RichText::new(format!("(from '{iface}')")).size(10.5).color(theme::ink_muted(dark)));
+            }
+            if modified && icons::tool_button(ui, ic::RESET, 12.0, "Reset to default").clicked() {
+                *val = default_val.clone();
+                changed = true;
+            }
+        });
+    });
+    if let Some(iface) = wired_iface {
+        let tip = if tooltip.is_empty() {
+            format!("Ignored: the '{iface}' interface is wired.")
+        } else {
+            format!("Ignored: the '{iface}' interface is wired.\n\n{tooltip}")
+        };
+        resp.response.on_hover_text(&tip).on_disabled_hover_text(&tip);
+    }
+    ui.add_space(4.0);
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Component editor (single-column stacked inspector + collapsible groups + rich search)
 // ---------------------------------------------------------------------------------------------
 
 fn is_primary_group(idx: usize, group: &str) -> bool {
@@ -1637,6 +1872,138 @@ fn is_primary_group(idx: usize, group: &str) -> bool {
             group,
             "Main" | "Geometry" | "Material" | "General" | "Electrical" | "Mechanical" | "Thermal" | "Dimensions"
         )
+}
+
+fn is_control_channel_field(kind: &str, key: &str) -> bool {
+    (matches!(kind, "ctl_pid" | "ctl_sensor") && key == "meas")
+        || matches!(key, "q_meas" | "qd_meas" | "f_meas")
+}
+
+fn is_control_target_field(kind: &str, key: &str) -> bool {
+    matches!(kind, "ctl_pid" | "ctl_actuator") && key == "target"
+}
+
+fn channel_picker_button(
+    ui: &mut egui::Ui,
+    field_id: &str,
+    project: &Project,
+    self_id: u32,
+    val: &mut Value,
+    append: bool,
+) -> bool {
+    let mut changed = false;
+    let search_id = egui::Id::unique(("ctl_ch_pick_search", field_id));
+    let mut q = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+    let label = if append { "Add channel…" } else { "Pick channel…" };
+    ui.menu_button(RichText::new(label).small(), |ui| {
+        ui.set_min_width(250.0);
+        viewkit::search_box(ui, search_id.with("box"), &mut q, "Filter components…", None);
+        ui.ctx().data_mut(|d| d.insert_temp(search_id, q.clone()));
+        let ql = q.trim().to_ascii_lowercase();
+        let mut comps: Vec<(&str, &str)> = project
+            .components
+            .iter()
+            .filter(|c| c.id != self_id)
+            .filter(|c| ql.is_empty() || c.name.to_ascii_lowercase().contains(&ql) || c.kind.to_ascii_lowercase().contains(&ql))
+            .map(|c| (c.name.as_str(), c.kind.as_str()))
+            .collect();
+        comps.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        egui::ScrollArea::vertical().id_salt(("ctl_ch_pick_scroll", field_id)).max_height(260.0).show(ui, |ui| {
+            if comps.is_empty() {
+                ui.label(RichText::new("No matching components").small().weak());
+            }
+            for (cname, ckind) in comps {
+                ui.menu_button(cname, |ui| {
+                    ui.set_min_width(220.0);
+                    match omp::mcp::channels::channels_of(ckind) {
+                        Some(chs) if !chs.is_empty() => {
+                            let mut sorted = chs;
+                            sorted.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                            egui::ScrollArea::vertical()
+                                .id_salt(("ctl_ch_list", field_id, cname))
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for (ch_name, ch_unit) in sorted {
+                                        let txt = if ch_unit.trim().is_empty() || ch_unit.trim() == "-" {
+                                            ch_name.clone()
+                                        } else {
+                                            format!("{ch_name} [{ch_unit}]")
+                                        };
+                                        if ui.button(txt).clicked() {
+                                            let spec = format!("{cname} | {ch_name}");
+                                            let next = if append {
+                                                let cur = match val {
+                                                    Value::Text(s) => s.trim().to_string(),
+                                                    _ => String::new(),
+                                                };
+                                                if cur.is_empty() { spec } else { format!("{cur}; {spec}") }
+                                            } else {
+                                                spec
+                                            };
+                                            *val = Value::Text(next);
+                                            changed = true;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        }
+                        _ => {
+                            ui.label(RichText::new("No probed channels; type 'Component | channel' manually.").small().weak());
+                        }
+                    }
+                });
+            }
+        });
+    })
+    .response
+    .on_hover_text("Choose a component and channel (free-text entry above remains editable)");
+    changed
+}
+
+fn target_picker_button(
+    ui: &mut egui::Ui,
+    field_id: &str,
+    project: &Project,
+    self_id: u32,
+    val: &mut Value,
+) -> bool {
+    let mut changed = false;
+    let search_id = egui::Id::unique(("ctl_tgt_pick_search", field_id));
+    let mut q = ui.ctx().data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+    ui.menu_button(RichText::new("Pick target…").small(), |ui| {
+        ui.set_min_width(260.0);
+        viewkit::search_box(ui, search_id.with("box"), &mut q, "Filter controllable inputs…", None);
+        ui.ctx().data_mut(|d| d.insert_temp(search_id, q.clone()));
+        let ql = q.trim().to_ascii_lowercase();
+        let mut items: Vec<(String, &'static str, &'static str)> = Vec::new();
+        for c in project.components.iter().filter(|c| c.id != self_id) {
+            for &(tk, key, desc) in omp::control::TARGETS {
+                if tk == c.kind {
+                    let hay = format!("{} {} {}", c.name, key, desc).to_ascii_lowercase();
+                    if ql.is_empty() || hay.contains(&ql) {
+                        items.push((c.name.clone(), key, desc));
+                    }
+                }
+            }
+        }
+        items.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()).then_with(|| a.1.cmp(b.1)));
+        egui::ScrollArea::vertical().id_salt(("ctl_tgt_pick_scroll", field_id)).max_height(260.0).show(ui, |ui| {
+            if items.is_empty() {
+                ui.label(RichText::new("No matching controllable components").small().weak());
+            }
+            for (cname, key, desc) in items {
+                let lbl = format!("{cname} | {key}  ({desc})");
+                if ui.button(lbl).clicked() {
+                    *val = Value::Text(format!("{cname} | {key}"));
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    })
+    .response
+    .on_hover_text("Choose a controllable component attribute (free-text entry above remains editable)");
+    changed
 }
 
 /// Attribute editor of a component. Returns true when the project changed.
@@ -1672,6 +2039,16 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
             .show(ui, |ui| {
                 ui.label(RichText::new(def.description).small());
             });
+    }
+    if comp.kind == "ctl_pid" {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Wireless PID: binds directly via 'Component | channel' and 'Component | attribute' with no signal wires. For wired Signal-domain diagrams use ctl_pid_gs, ctl_sum, ctl_sensor, and ctl_actuator.",
+            )
+            .small()
+            .weak(),
+        );
     }
     for i in ctx.issues.iter().filter(|i| i.comp == Some(id)) {
         let col = if i.error { theme::error(dark) } else { theme::warn(dark) };
@@ -1757,10 +2134,40 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
         }
         changed |= material_preset_section(ui, id, project, &mut comp);
     }
-    if q.is_empty() || "spice model datasheet import semiconductor".contains(&q) {
-        changed |= semiconductor_import_section(ui, id, &mut comp);
+    if q.is_empty() || "custom spice model datasheet import export json semiconductor igbt mosfet diode".contains(&q) {
+        if custom_defs::is_semiconductor_kind(&comp.kind) {
+            any_input_shown = true;
+        }
+        changed |= custom_defs::semiconductor_custom_section(ui, id, &mut comp);
+    }
+    if q.is_empty() || "custom preset machine motor lut json".contains(&q) {
+        if custom_defs::is_machine_preset_kind(&comp.kind) {
+            any_input_shown = true;
+        }
+        changed |= custom_defs::machine_custom_section(ui, id, &mut comp);
+    }
+    if q.is_empty() || "custom life preset library json duty power module".contains(&q) {
+        if omp::life::is_life(&comp.kind) {
+            any_input_shown = true;
+        }
+        changed |= custom_defs::life_custom_presets_section(ui, id, &mut comp);
+    }
+    if q.is_empty() || "custom lut table json flux force 2d 3d".contains(&q) {
+        if matches!(comp.kind.as_str(), "el_solenoid" | "ctl_lut3d") {
+            any_input_shown = true;
+        }
+        changed |= custom_defs::inline_json_lut_section(ui, id, &mut comp);
     }
     let hide_mag_regions = matches!(comp.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d");
+    // Note: omp-core's ParamDef::when is conjunctive-only (AND), while converter bridges share
+    // these 16 custom-only datasheet keys across both mosfet == "Custom" and igbt == "Custom".
+    let bridge_custom_active = custom_defs::is_converter_bridge_kind(&comp.kind)
+        && str_param(&comp, "model") == "Switching (PWM, power devices)"
+        && match str_param(&comp, "device").as_str() {
+            "MOSFET" => str_param(&comp, "mosfet") == "Custom",
+            "IGBT" => str_param(&comp, "igbt") == "Custom",
+            _ => false,
+        };
     for (g_idx, group) in def.groups().into_iter().enumerate() {
         let is_geom_group = group == "Geometry";
         let group_lc = group.to_lowercase();
@@ -1768,8 +2175,30 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
             .params
             .iter()
             .filter(|p| {
+                let hide_bridge_shared = custom_defs::is_converter_bridge_kind(&comp.kind)
+                    && !bridge_custom_active
+                    && matches!(
+                        p.key,
+                        "vth"
+                            | "vf"
+                            | "rd"
+                            | "use_curve"
+                            | "curve"
+                            | "eon"
+                            | "eoff"
+                            | "err"
+                            | "i_ref"
+                            | "v_ref"
+                            | "ke"
+                            | "kv"
+                            | "tc_e"
+                            | "rth_jc"
+                            | "tau1"
+                            | "tau2"
+                    );
                 if p.group != group
                     || (hide_mag_regions && p.key == "regions")
+                    || hide_bridge_shared
                     || !p.visible_in_cases(&comp, Some(project.study.kind), Some(&project.cases))
                 {
                     return false;
@@ -1851,171 +2280,142 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                         let is_stacked =
                             tables_window::is_stacked_table_field(&comp.kind, p.key, &p.kind) || is_script;
                         let eval_ok = eval_info.as_ref().and_then(|(s, _, ok)| ok.then_some(s.as_str()));
+                        let eval_err =
+                            eval_info.as_ref().and_then(|(s, col, ok)| (!ok).then_some((s.as_str(), *col)));
 
-                        let res = viewkit::field_row(
-                            ui,
-                            viewkit::FieldRowOpts {
-                                label: p.label,
-                                tooltip: Some(&lbl_tip),
-                                modified: is_mod,
-                                is_expr,
-                                eval_preview: eval_ok,
-                            },
-                            |ui| {
-                                ui.add_enabled_ui(wired_iface.is_none(), |ui| {
+                        let edited = if matches!(p.kind, ParamKind::Bool)
+                            && !is_stacked
+                            && auto_hint.is_none()
+                            && !is_expr
+                        {
+                            stacked_bool_field(ui, p.label, &lbl_tip, &mut val, &p.default, is_mod, wired_iface)
+                        } else {
+                            stacked_field(
+                                ui,
+                                StackedFieldOpts {
+                                    label: p.label,
+                                    tooltip: Some(&lbl_tip),
+                                    modified: is_mod,
+                                    is_expr,
+                                    eval_preview: eval_ok,
+                                    eval_error: eval_err,
+                                    wired_iface,
+                                },
+                                |ui| {
                                     let field_id = format!("{id}_{}", p.key);
-                                    if is_stacked || auto_hint.is_some() {
-                                        ui.vertical(|ui| {
-                                            let ed = if is_script {
-                                                let mut no_fn_exprs = std::collections::BTreeMap::new();
-                                                code_editor::script_field(
+                                    let ed = if is_control_channel_field(&comp.kind, p.key) {
+                                        let mut ch = value_edit(
+                                            ui,
+                                            &field_id,
+                                            &p.kind,
+                                            &mut val,
+                                            &mut new_params,
+                                            t_end,
+                                            p.key,
+                                            &mut disp,
+                                            &ex,
+                                            &mut comp.fn_exprs,
+                                            &p.default,
+                                            &help,
+                                        );
+                                        let append = p.key.ends_with("_meas");
+                                        ch |= channel_picker_button(
+                                            ui,
+                                            &field_id,
+                                            project,
+                                            id,
+                                            &mut val,
+                                            append,
+                                        );
+                                        ch
+                                    } else if is_control_target_field(&comp.kind, p.key) {
+                                        let mut ch = value_edit(
+                                            ui,
+                                            &field_id,
+                                            &p.kind,
+                                            &mut val,
+                                            &mut new_params,
+                                            t_end,
+                                            p.key,
+                                            &mut disp,
+                                            &ex,
+                                            &mut comp.fn_exprs,
+                                            &p.default,
+                                            &help,
+                                        );
+                                        ch |= target_picker_button(ui, &field_id, project, id, &mut val);
+                                        ch
+                                    } else if is_script {
+                                        let mut no_fn_exprs = std::collections::BTreeMap::new();
+                                        code_editor::script_field(
+                                            ui,
+                                            &field_id,
+                                            project,
+                                            &comp.kind,
+                                            &comp,
+                                            p.key,
+                                            &mut val,
+                                            |ui, val| {
+                                                value_edit(
                                                     ui,
                                                     &field_id,
-                                                    project,
-                                                    &comp.kind,
-                                                    &comp,
-                                                    p.key,
-                                                    &mut val,
-                                                    |ui, val| {
-                                                        value_edit(
-                                                            ui,
-                                                            &field_id,
-                                                            &p.kind,
-                                                            val,
-                                                            &mut new_params,
-                                                            t_end,
-                                                            p.key,
-                                                            &mut disp,
-                                                            &ex,
-                                                            &mut no_fn_exprs,
-                                                            &p.default,
-                                                            &help,
-                                                        )
-                                                    },
-                                                )
-                                            } else if is_stacked {
-                                                tables_window::table_field(
-                                                    ui,
-                                                    &field_id,
-                                                    project,
-                                                    &comp.kind,
-                                                    p.key,
                                                     &p.kind,
-                                                    &mut val,
-                                                    &mut comp.table_links,
-                                                    |ui, val| {
-                                                        value_edit(
-                                                            ui,
-                                                            &field_id,
-                                                            &p.kind,
-                                                            val,
-                                                            &mut new_params,
-                                                            t_end,
-                                                            p.key,
-                                                            &mut disp,
-                                                            &ex,
-                                                            &mut comp.fn_exprs,
-                                                            &p.default,
-                                                            &help,
-                                                        )
-                                                    },
+                                                    val,
+                                                    &mut new_params,
+                                                    t_end,
+                                                    p.key,
+                                                    &mut disp,
+                                                    &ex,
+                                                    &mut no_fn_exprs,
+                                                    &p.default,
+                                                    &help,
                                                 )
-                                            } else {
-                                                ui.horizontal(|ui| {
-                                                    tables_window::table_field(
-                                                        ui,
-                                                        &field_id,
-                                                        project,
-                                                        &comp.kind,
-                                                        p.key,
-                                                        &p.kind,
-                                                        &mut val,
-                                                        &mut comp.table_links,
-                                                        |ui, val| {
-                                                            value_edit(
-                                                                ui,
-                                                                &field_id,
-                                                                &p.kind,
-                                                                val,
-                                                                &mut new_params,
-                                                                t_end,
-                                                                p.key,
-                                                                &mut disp,
-                                                                &ex,
-                                                                &mut comp.fn_exprs,
-                                                                &p.default,
-                                                                &help,
-                                                            )
-                                                        },
-                                                    )
-                                                })
-                                                .inner
-                                            };
-                                            if let Some((short, detail)) = &auto_hint {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!("→ {short}"))
-                                                            .small()
-                                                            .monospace()
-                                                            .color(theme::info(dark)),
-                                                    )
-                                                    .wrap(),
-                                                )
-                                                .on_hover_text(detail);
-                                            }
-                                            ed
-                                        })
-                                        .inner
+                                            },
+                                        )
                                     } else {
-                                        ui.horizontal(|ui| {
-                                            tables_window::table_field(
-                                                ui,
-                                                &field_id,
-                                                project,
-                                                &comp.kind,
-                                                p.key,
-                                                &p.kind,
-                                                &mut val,
-                                                &mut comp.table_links,
-                                                |ui, val| {
-                                                    value_edit(
-                                                        ui,
-                                                        &field_id,
-                                                        &p.kind,
-                                                        val,
-                                                        &mut new_params,
-                                                        t_end,
-                                                        p.key,
-                                                        &mut disp,
-                                                        &ex,
-                                                        &mut comp.fn_exprs,
-                                                        &p.default,
-                                                        &help,
-                                                    )
-                                                },
+                                        tables_window::table_field(
+                                            ui,
+                                            &field_id,
+                                            project,
+                                            &comp.kind,
+                                            p.key,
+                                            &p.kind,
+                                            &mut val,
+                                            &mut comp.table_links,
+                                            |ui, val| {
+                                                value_edit(
+                                                    ui,
+                                                    &field_id,
+                                                    &p.kind,
+                                                    val,
+                                                    &mut new_params,
+                                                    t_end,
+                                                    p.key,
+                                                    &mut disp,
+                                                    &ex,
+                                                    &mut comp.fn_exprs,
+                                                    &p.default,
+                                                    &help,
+                                                )
+                                            },
+                                        )
+                                    };
+                                    if let Some((short, detail)) = &auto_hint {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("→ {short}"))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(theme::info(dark)),
                                             )
-                                        })
-                                        .inner
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(detail);
                                     }
-                                })
-                            },
-                            None,
-                        );
-                        if let Some((msg, col, false)) = &eval_info {
-                            ui.horizontal(|ui| {
-                                ui.add_space(124.0);
-                                ui.add(egui::Label::new(RichText::new(msg).small().color(*col)).wrap());
-                            });
-                        }
-                        let edited = res.inner;
-                        if let Some(iface) = wired_iface {
-                            let tip = if help.is_empty() {
-                                format!("Ignored: the '{iface}' interface is wired.")
-                            } else {
-                                format!("Ignored: the '{iface}' interface is wired.\n\n{help}")
-                            };
-                            res.response.on_hover_text(&tip).on_disabled_hover_text(&tip);
-                        }
+                                    ed
+                                },
+                            )
+                        };
                         if edited {
                             comp.params.insert(p.key.to_string(), val);
                             changed = true;
@@ -2028,7 +2428,6 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                             }
                             changed = true;
                         }
-                        ui.add_space(2.0);
                     }
                 }
                 if is_geom_group {
@@ -2155,367 +2554,6 @@ fn material_preset_section(ui: &mut egui::Ui, id: u32, project: &Project, comp: 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Semiconductor Device Importer modal
-// ---------------------------------------------------------------------------------------------
-
-fn is_semiconductor_kind(kind: &str) -> bool {
-    matches!(kind, "el_mosfet" | "el_igbt" | "el_nmos" | "el_pmos" | "el_npn" | "el_pnp" | "el_diode")
-}
-
-fn tdb_cli_kind_flag(kind: &str) -> &'static str {
-    match kind {
-        "el_mosfet" => "mosfet",
-        "el_igbt" => "igbt",
-        "el_diode" => "diode",
-        "el_nmos" => "nmos",
-        "el_pmos" => "pmos",
-        "el_npn" => "npn",
-        "el_pnp" => "pnp",
-        _ => "mosfet",
-    }
-}
-
-fn looks_like_raw_tdb_json(raw: &str) -> bool {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return false;
-    };
-    !map.contains_key("kind")
-        && (map.contains_key("switch")
-            || map.contains_key("c_oss")
-            || map.contains_key("housing_type")
-            || map.contains_key("manufacturer")
-            || map.contains_key("v_abs_max"))
-}
-
-fn imported_kind_label(dev: &omp::circuit::devices::ImportedDevice) -> &'static str {
-    use omp::circuit::devices::{ImportedDevice, SwitchKind};
-    match dev {
-        ImportedDevice::Switch { spec, .. } => match spec.kind {
-            SwitchKind::Mosfet => "power MOSFET",
-            SwitchKind::Igbt => "IGBT",
-            SwitchKind::Diode => "diode",
-            SwitchKind::Ideal => "ideal switch",
-        },
-        ImportedDevice::LogicMos { spec, .. } => {
-            if spec.is_pmos {
-                "PMOS"
-            } else {
-                "NMOS"
-            }
-        }
-        ImportedDevice::Bjt { spec, .. } => {
-            if spec.is_pnp {
-                "PNP BJT"
-            } else {
-                "NPN BJT"
-            }
-        }
-    }
-}
-
-fn apply_imported_device(
-    comp: &mut Component,
-    imported: omp::circuit::devices::ImportedDevice,
-) -> Result<String, String> {
-    use omp::circuit::devices::{ImportedDevice, SwitchKind};
-    let set_num = |comp: &mut Component, k: &str, v: f64| {
-        comp.params.insert(k.to_string(), Value::Num(v));
-    };
-    let set_bool = |comp: &mut Component, k: &str, v: bool| {
-        comp.params.insert(k.to_string(), Value::Bool(v));
-    };
-    let set_choice = |comp: &mut Component, k: &str, v: &str| {
-        comp.params.insert(k.to_string(), Value::Choice(v.to_string()));
-    };
-    let apply_power_losses_and_thermal =
-        |comp: &mut Component, spec: &omp::circuit::devices::SwitchSpec, is_diode: bool| {
-            set_num(comp, "eon", if is_diode { 0.0 } else { spec.loss.e_on * 1e3 });
-            set_num(comp, "eoff", if is_diode { 0.0 } else { spec.loss.e_off * 1e3 });
-            set_num(comp, "err", spec.loss.e_rr * 1e3);
-            set_num(comp, "i_ref", spec.loss.i_ref);
-            set_num(comp, "v_ref", spec.loss.v_ref);
-            set_num(comp, "ke", spec.loss.ke);
-            set_num(comp, "kv", spec.loss.kv);
-            set_num(comp, "tc_e", spec.loss.tc_e);
-            if spec.thermal.r_jc > 0.0 {
-                set_bool(comp, "thermal", true);
-                set_num(comp, "rth_jc", spec.thermal.r_jc);
-                set_num(comp, "tau1", spec.thermal.tau1);
-                set_num(comp, "tau2", spec.thermal.tau2);
-                if spec.thermal.r_ca > 0.0 {
-                    set_num(comp, "r_ca", spec.thermal.r_ca);
-                }
-            } else {
-                set_bool(comp, "thermal", false);
-            }
-        };
-
-    let comp_kind = comp.kind.clone();
-    match (comp_kind.as_str(), imported) {
-        ("el_mosfet", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Mosfet => {
-            set_choice(comp, "preset", "Custom");
-            set_bool(comp, "use_curve", false);
-            set_num(comp, "vth", spec.v_th);
-            set_num(comp, "rds_on", spec.r_on);
-            set_num(comp, "tc_r", spec.tc_r);
-            if let Some(d) = spec.diode {
-                set_num(comp, "vf", d.vf);
-                set_num(comp, "rd", d.rd);
-            }
-            apply_power_losses_and_thermal(comp, &spec, false);
-            Ok(name)
-        }
-        ("el_igbt", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Igbt => {
-            set_choice(comp, "preset", "Custom");
-            set_bool(comp, "use_curve", false);
-            set_num(comp, "vth", spec.v_th);
-            set_num(comp, "vce0", spec.v_ce0);
-            set_num(comp, "rce", spec.r_ce);
-            set_num(comp, "tc_vce", spec.tc_vce);
-            if let Some(d) = spec.diode {
-                set_num(comp, "vf", d.vf);
-                set_num(comp, "rd", d.rd);
-            }
-            apply_power_losses_and_thermal(comp, &spec, false);
-            Ok(name)
-        }
-        ("el_diode", ImportedDevice::Switch { name, spec }) if spec.kind == SwitchKind::Diode => {
-            set_choice(comp, "mode", "Piecewise linear (V_f + r_d)");
-            set_choice(comp, "preset", "Custom");
-            set_bool(comp, "use_curve", false);
-            if let Some(d) = spec.diode {
-                set_num(comp, "vf", d.vf);
-                set_num(comp, "rd", d.rd);
-                set_num(comp, "tc_vf", d.tc_vf);
-            }
-            apply_power_losses_and_thermal(comp, &spec, true);
-            Ok(name)
-        }
-        (k @ ("el_nmos" | "el_pmos"), ImportedDevice::LogicMos { name, spec }) => {
-            let is_pmos = k == "el_pmos";
-            if spec.is_pmos != is_pmos {
-                return Err(format!(
-                    "device JSON is {}, but this component is {} ({k})",
-                    if spec.is_pmos { "PMOS" } else { "NMOS" },
-                    if is_pmos { "PMOS" } else { "NMOS" }
-                ));
-            }
-            set_choice(comp, "preset", "Custom");
-            comp.params.insert("device_json".to_string(), Value::Text(String::new()));
-            set_num(comp, "w", spec.w);
-            set_num(comp, "l", spec.l);
-            set_num(comp, "vth0", if is_pmos { -spec.vth0.abs() } else { spec.vth0.abs() });
-            set_num(comp, "mu0", spec.mu0);
-            set_num(comp, "tox", spec.tox);
-            set_num(comp, "gamma", spec.gamma);
-            set_num(comp, "phi_f", if spec.phi_f < 0.55 { 2.0 * spec.phi_f } else { spec.phi_f });
-            set_num(comp, "lambda", spec.lambda);
-            set_num(comp, "vsat", spec.vsat);
-            set_num(comp, "theta", spec.theta);
-            set_num(comp, "dibl", spec.dibl);
-            set_num(comp, "alpha_vth", if is_pmos { -spec.alpha_vth } else { spec.alpha_vth });
-            set_num(comp, "k_mu", spec.k_mu.abs());
-            let cj0_area = if spec.cj0 > 0.0 && spec.cj0 < 1e-8 {
-                spec.cj0 / (3.0 * spec.w * spec.l).max(1e-18)
-            } else if spec.cj0 >= 1e-8 {
-                spec.cj0
-            } else {
-                1.0e-3
-            };
-            set_num(comp, "cj0", cj0_area);
-            set_num(comp, "cgso", spec.cgso);
-            set_num(comp, "cgdo", spec.cgdo);
-            set_num(comp, "cgbo", spec.cgbo);
-            if spec.thermal.r_jc > 0.0 {
-                set_bool(comp, "thermal", true);
-                set_num(comp, "rth_jc", spec.thermal.r_jc);
-                if spec.thermal.r_ca > 0.0 {
-                    set_num(comp, "r_ca", spec.thermal.r_ca);
-                }
-                if spec.thermal.tau1 > 0.0 {
-                    set_num(comp, "c_th", spec.thermal.tau1 / spec.thermal.r_jc);
-                }
-            } else {
-                set_bool(comp, "thermal", false);
-            }
-            Ok(name)
-        }
-        (k @ ("el_npn" | "el_pnp"), ImportedDevice::Bjt { name, spec }) => {
-            let is_pnp = k == "el_pnp";
-            if spec.is_pnp != is_pnp {
-                return Err(format!(
-                    "device JSON is {}, but this component is {} ({k})",
-                    if spec.is_pnp { "PNP" } else { "NPN" },
-                    if is_pnp { "PNP" } else { "NPN" }
-                ));
-            }
-            set_choice(comp, "preset", "Custom");
-            comp.params.insert("device_json".to_string(), Value::Text(String::new()));
-            set_num(comp, "is", spec.is);
-            set_num(comp, "bf", spec.bf);
-            set_num(comp, "br", spec.br);
-            set_num(comp, "nf", spec.nf);
-            set_num(comp, "nr", spec.nr);
-            set_num(comp, "vaf", spec.vaf);
-            set_num(comp, "var", spec.var);
-            set_num(comp, "ikf", spec.ikf);
-            set_num(comp, "rb", spec.rb);
-            set_num(comp, "rc", spec.rc);
-            set_num(comp, "re", spec.re);
-            set_num(comp, "cje", spec.cje);
-            set_num(comp, "cjc", spec.cjc);
-            set_num(comp, "tf", spec.tf);
-            set_num(comp, "tr", spec.tr);
-            set_num(comp, "eg", spec.eg);
-            set_num(comp, "xti", spec.xti);
-            set_num(comp, "xtb", spec.xtb);
-            if spec.thermal.r_jc > 0.0 {
-                set_bool(comp, "thermal", true);
-                set_num(comp, "rth_jc", spec.thermal.r_jc);
-                if spec.thermal.r_ca > 0.0 {
-                    set_num(comp, "r_ca", spec.thermal.r_ca);
-                }
-                if spec.thermal.tau1 > 0.0 {
-                    set_num(comp, "c_th", spec.thermal.tau1 / spec.thermal.r_jc);
-                }
-            } else {
-                set_bool(comp, "thermal", false);
-            }
-            Ok(name)
-        }
-        (k, other) => {
-            Err(format!("device JSON is a {}, incompatible with component kind '{k}'", imported_kind_label(&other)))
-        }
-    }
-}
-
-/// Compact semiconductor import trigger in Properties opening a dedicated Semiconductor Device Importer modal.
-fn semiconductor_import_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool {
-    if !is_semiconductor_kind(&comp.kind) {
-        return false;
-    }
-    let mut changed = false;
-    let dark = ui.visuals().dark_mode;
-    let msg_id = egui::Id::unique(("semi_device_import_msg", id));
-    let open_id = egui::Id::unique(("semi_importer_modal_open", id));
-    let mut modal_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    let tdb_flag = tdb_cli_kind_flag(&comp.kind);
-    let tdb_cmd = format!("python3 scripts/import_tdb.py <tdb_export.json> --kind {tdb_flag} -o device_omp.json");
-
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button("Import device…")
-            .on_hover_text("Open the Semiconductor Device Importer (omp-device/v1 JSON & Transistor DB instructions)")
-            .clicked()
-        {
-            modal_open = true;
-            ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
-        }
-        if let Some((ok, text)) = ui.ctx().data(|d| d.get_temp::<(bool, String)>(msg_id)) {
-            let col = if ok { theme::success(dark) } else { theme::error(dark) };
-            icons::show(ui, if ok { ic::CHECK } else { ic::ERROR }, 13.0, col);
-            ui.label(RichText::new(&text).small().color(col));
-        }
-    });
-
-    if modal_open {
-        let mut open = true;
-        let mut close_clicked = false;
-        let win_title = format!("Semiconductor device importer — {}", comp.name);
-        detach::styled_window(ui.ctx(), ("semi_importer_win", id), &win_title, [500.0, 380.0], &mut open, |ui| {
-                ui.label("Load an omp-device/v1 JSON file (conduction curves, switching losses, Foster thermal network, or compact transistor parameters) and apply it to this component.");
-                ui.add_space(6.0);
-                let bg = theme::solid_accent_bg(dark);
-                let ink = theme::on_solid(bg);
-                if ui
-                    .add(egui::Button::new(theme::semibold("Browse omp-device/v1 JSON…").color(ink)).fill(bg))
-                    .on_hover_text("Select an omp-device/v1 JSON file to load device parameters into this component")
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title("Import device JSON (omp-device/v1)")
-                        .add_filter("Device JSON", &["json"])
-                        .pick_file()
-                {
-                    let file_label = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                    let res: Result<String, String> = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not read {file_label}: {e}"))
-                        .and_then(|raw| {
-                            let parsed = omp::circuit::devices::import_device_json(&raw).map_err(|e| {
-                                if looks_like_raw_tdb_json(&raw) {
-                                    format!("{e} — looks like a raw transistordatabase export; convert it first with `{tdb_cmd}`.")
-                                } else {
-                                    e
-                                }
-                            })?;
-                            apply_imported_device(comp, parsed)
-                        });
-                    match res {
-                        Ok(dev_name) => {
-                            changed = true;
-                            let summary = if dev_name.trim().is_empty() {
-                                format!("Imported device parameters from {file_label} (switched to Custom).")
-                            } else {
-                                format!("Imported '{dev_name}' from {file_label} (switched to Custom).")
-                            };
-                            ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, summary)));
-                        }
-                        Err(err) => {
-                            ui.ctx().data_mut(|d| d.insert_temp(msg_id, (false, err)));
-                        }
-                    }
-                }
-
-                if let Some((ok, text)) = ui.ctx().data(|d| d.get_temp::<(bool, String)>(msg_id)) {
-                    ui.add_space(6.0);
-                    viewkit::status_banner(
-                        ui,
-                        if ok { viewkit::Severity::Success } else { viewkit::Severity::Error },
-                        &text,
-                    );
-                }
-
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style())
-                    .fill(theme::panel_alt_fill(dark))
-                    .stroke(egui::Stroke::new(1.0, theme::border_default(dark)))
-                    .corner_radius(theme::r_md())
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Converting transistor database (upb-lea/transistordatabase) exports").strong());
-                        ui.label(
-                            RichText::new("Convert a locally exported transistordatabase JSON file to omp-device/v1 using the standalone Python script, then import the resulting file above:")
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&tdb_cmd).small().monospace().color(theme::info(dark)));
-                        ui.add_space(4.0);
-                        if ui
-                            .small_button("Copy command")
-                            .on_hover_text("Copy the transistordatabase conversion command to the clipboard")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(tdb_cmd.clone());
-                            ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, "Copied scripts/import_tdb.py command to clipboard.".to_string())));
-                        }
-                    });
-
-                ui.add_space(8.0);
-                if ui.button("Close").clicked() {
-                    close_clicked = true;
-                }
-            });
-
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
-        }
-    }
-    ui.add_space(4.0);
-    changed
-}
-
-// ---------------------------------------------------------------------------------------------
 // Wired overrides & geometry binding
 // ---------------------------------------------------------------------------------------------
 
@@ -2539,7 +2577,7 @@ fn wired_override_ifaces(kind: &str, key: &str) -> &'static [&'static str] {
     }
 }
 
-fn str_param(comp: &Component, k: &str) -> String {
+pub(super) fn str_param(comp: &Component, k: &str) -> String {
     match comp.params.get(k) {
         Some(Value::Choice(s)) | Some(Value::Text(s)) => s.clone(),
         _ => library::def(&comp.kind)
@@ -2818,28 +2856,39 @@ fn component_geometry_controls(
         None => "(none)".to_string(),
     };
 
-    ui.horizontal(|ui| {
-        const ASSET_HELP: &str =
-            "Geometry asset bound to this component (defines CAD shape, regions, interfaces, and mesh).";
-        label_info(ui, "Asset", ASSET_HELP);
-        let cw = (ui.available_width() - 8.0).clamp(110.0, 200.0);
-        let cb = egui::ComboBox::from_id_salt(format!("geom_asset_{id}")).selected_text(&cur_label).width(cw).show_ui(
-            ui,
-            |ui| {
-                if spec.optional && ui.selectable_label(comp.geom.is_none(), "(none / unbound)").clicked() {
-                    try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
-                }
-                for (aid, aname, adim) in &candidates {
-                    let sel = comp.geom.as_ref().is_some_and(|g| g.asset_id == *aid);
-                    let lbl = format!("[{}] {}", theme::dim_badge(*adim, dark).0, aname);
-                    if ui.selectable_label(sel, &lbl).clicked() {
-                        try_geom_rebind(ui, project, comp, confirm_id, Some(*aid), lbl, &mut changed);
+    const ASSET_HELP: &str =
+        "Geometry asset bound to this component (defines CAD shape, regions, interfaces, and mesh).";
+    stacked_field(
+        ui,
+        StackedFieldOpts {
+            label: "Asset",
+            tooltip: Some(ASSET_HELP),
+            modified: comp.geom.is_some(),
+            is_expr: false,
+            eval_preview: None,
+            eval_error: None,
+            wired_iface: None,
+        },
+        |ui| {
+            let cw = ui.available_width().max(110.0);
+            let cb = egui::ComboBox::from_id_salt(format!("geom_asset_{id}")).selected_text(&cur_label).width(cw).show_ui(
+                ui,
+                |ui| {
+                    if spec.optional && ui.selectable_label(comp.geom.is_none(), "(none / unbound)").clicked() {
+                        try_geom_rebind(ui, project, comp, confirm_id, None, "(none / unbound)".to_string(), &mut changed);
                     }
-                }
-            },
-        );
-        attach_help(cb.response, ASSET_HELP);
-    });
+                    for (aid, aname, adim) in &candidates {
+                        let sel = comp.geom.as_ref().is_some_and(|g| g.asset_id == *aid);
+                        let lbl = format!("[{}] {}", theme::dim_badge(*adim, dark).0, aname);
+                        if ui.selectable_label(sel, &lbl).clicked() {
+                            try_geom_rebind(ui, project, comp, confirm_id, Some(*aid), lbl, &mut changed);
+                        }
+                    }
+                },
+            );
+            attach_help(cb.response, ASSET_HELP);
+        },
+    );
 
     ui.horizontal_wrapped(|ui| {
         if ui.button("+ New…").on_hover_text("Create a new Geometry Asset and bind it to this component").clicked() {
@@ -2882,24 +2931,36 @@ fn component_geometry_controls(
     {
         let eff_regs = asset.effective_regions();
         if eff_regs.len() > 1 || gr.region.is_some() {
-            ui.horizontal(|ui| {
-                const REGION_HELP: &str = "Select a specific named region of the bound Geometry Asset, or '(all regions)' to use the entire asset.";
-                label_info(ui, "Region", REGION_HELP);
-                let cur_r = gr.region.clone().unwrap_or_else(|| "(all regions)".into());
-                let cb = egui::ComboBox::from_id_salt(format!("geom_reg_{id}")).selected_text(cur_r).show_ui(ui, |ui| {
-                    if ui.selectable_label(gr.region.is_none(), "(all regions)").clicked() {
-                        gr.region = None;
-                        changed = true;
-                    }
-                    for (_, rn) in &eff_regs {
-                        if ui.selectable_label(gr.region.as_deref() == Some(rn.as_str()), rn).clicked() {
-                            gr.region = Some(rn.clone());
+            const REGION_HELP: &str = "Select a specific named region of the bound Geometry Asset, or '(all regions)' to use the entire asset.";
+            stacked_field(
+                ui,
+                StackedFieldOpts {
+                    label: "Region",
+                    tooltip: Some(REGION_HELP),
+                    modified: gr.region.is_some(),
+                    is_expr: false,
+                    eval_preview: None,
+                    eval_error: None,
+                    wired_iface: None,
+                },
+                |ui| {
+                    let cur_r = gr.region.clone().unwrap_or_else(|| "(all regions)".into());
+                    let cw = ui.available_width().max(110.0);
+                    let cb = egui::ComboBox::from_id_salt(format!("geom_reg_{id}")).selected_text(cur_r).width(cw).show_ui(ui, |ui| {
+                        if ui.selectable_label(gr.region.is_none(), "(all regions)").clicked() {
+                            gr.region = None;
                             changed = true;
                         }
-                    }
-                });
-                attach_help(cb.response, REGION_HELP);
-            });
+                        for (_, rn) in &eff_regs {
+                            if ui.selectable_label(gr.region.as_deref() == Some(rn.as_str()), rn).clicked() {
+                                gr.region = Some(rn.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+                    attach_help(cb.response, REGION_HELP);
+                },
+            );
         }
 
         let open_profiles: Vec<String> = asset
@@ -2912,24 +2973,36 @@ fn component_geometry_controls(
             .map(|f| f.name.clone())
             .collect();
         if spec.show_profile || gr.profile.is_some() || (!open_profiles.is_empty() && asset.dim == GeomDim::D2) {
-            ui.horizontal(|ui| {
-                const PROFILE_HELP: &str = "Open 2D curve or profile feature in the bound Geometry Asset used as the contour (or '(auto)' to detect automatically).";
-                label_info(ui, "Profile", PROFILE_HELP);
-                let cur_p = gr.profile.clone().unwrap_or_else(|| "(auto)".into());
-                let cb = egui::ComboBox::from_id_salt(format!("geom_prof_{id}")).selected_text(cur_p).show_ui(ui, |ui| {
-                    if ui.selectable_label(gr.profile.is_none(), "(auto)").clicked() {
-                        gr.profile = None;
-                        changed = true;
-                    }
-                    for pn in &open_profiles {
-                        if ui.selectable_label(gr.profile.as_deref() == Some(pn.as_str()), pn).clicked() {
-                            gr.profile = Some(pn.clone());
+            const PROFILE_HELP: &str = "Open 2D curve or profile feature in the bound Geometry Asset used as the contour (or '(auto)' to detect automatically).";
+            stacked_field(
+                ui,
+                StackedFieldOpts {
+                    label: "Profile",
+                    tooltip: Some(PROFILE_HELP),
+                    modified: gr.profile.is_some(),
+                    is_expr: false,
+                    eval_preview: None,
+                    eval_error: None,
+                    wired_iface: None,
+                },
+                |ui| {
+                    let cur_p = gr.profile.clone().unwrap_or_else(|| "(auto)".into());
+                    let cw = ui.available_width().max(110.0);
+                    let cb = egui::ComboBox::from_id_salt(format!("geom_prof_{id}")).selected_text(cur_p).width(cw).show_ui(ui, |ui| {
+                        if ui.selectable_label(gr.profile.is_none(), "(auto)").clicked() {
+                            gr.profile = None;
                             changed = true;
                         }
-                    }
-                });
-                attach_help(cb.response, PROFILE_HELP);
-            });
+                        for pn in &open_profiles {
+                            if ui.selectable_label(gr.profile.as_deref() == Some(pn.as_str()), pn).clicked() {
+                                gr.profile = Some(pn.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+                    attach_help(cb.response, PROFILE_HELP);
+                },
+            );
         }
 
         let mesh_txt = match &asset.mesh_spec {
@@ -3032,7 +3105,14 @@ fn commit_text(
 ) -> Option<String> {
     let id = egui::Id::unique(("commit_text", key));
     let mut buf: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.to_string());
-    let r = attach_help(ui.add(egui::TextEdit::singleline(&mut buf).desired_width(width)), help);
+    let r = attach_help(
+        ui.add(
+            egui::TextEdit::singleline(&mut buf)
+                .align(egui::Align2::LEFT_CENTER)
+                .desired_width(width),
+        ),
+        help,
+    );
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(id));
         return (buf != current).then_some(buf);
@@ -3130,95 +3210,114 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
     });
     ui.separator();
     if !variant_names.is_empty() {
-        egui::Grid::new(format!("sub_fid_{id}")).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            const FIDELITY_HELP: &str = "Swappable-fidelity implementation for this subassembly instance (stored in params[\"fidelity\"]). Choose a named variant, 'default', or bind to a Case Setup choice parameter [name].";
-            label_info(ui, "Fidelity variant", FIDELITY_HELP);
-            let cur_val = comp.params.get("fidelity").cloned();
-            let is_param = matches!(cur_val, Some(Value::Param(_)));
-            ui.horizontal_wrapped(|ui| {
-                let mut use_param = is_param;
-                if ui
-                    .selectable_label(use_param, "[p]")
-                    .on_hover_text("Toggle between direct variant selection and a Case Setup choice parameter [name]")
-                    .clicked()
-                {
-                    use_param = !use_param;
-                    if use_param {
-                        let first_cp = project
-                            .cases
-                            .choice_params
-                            .first()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "fidelity".into());
-                        comp.params.insert("fidelity".into(), Value::Param(first_cp));
-                    } else {
-                        comp.params.remove("fidelity");
-                    }
-                    changed = true;
-                }
-                if use_param {
-                    let mut pname = match comp.params.get("fidelity") {
-                        Some(Value::Param(s)) => s.clone(),
-                        _ => String::new(),
-                    };
-                    let te = ui.add(egui::TextEdit::singleline(&mut pname).desired_width(110.0).hint_text("param name"));
-                    if attach_help(
-                        te,
-                        "Case Setup choice parameter name selecting the fidelity variant for each case.",
-                    )
-                    .changed()
+        const FIDELITY_HELP: &str = "Swappable-fidelity implementation for this subassembly instance (stored in params[\"fidelity\"]). Choose a named variant, 'default', or bind to a Case Setup choice parameter [name].";
+        let cur_val = comp.params.get("fidelity").cloned();
+        let is_param = matches!(cur_val, Some(Value::Param(_)));
+        stacked_field(
+            ui,
+            StackedFieldOpts {
+                label: "Fidelity variant",
+                tooltip: Some(FIDELITY_HELP),
+                modified: cur_val.is_some(),
+                is_expr: is_param,
+                eval_preview: None,
+                eval_error: None,
+                wired_iface: None,
+            },
+            |ui| {
+                input_row(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut use_param = is_param;
+                    if ui
+                        .selectable_label(use_param, "[p]")
+                        .on_hover_text("Toggle between direct variant selection and a Case Setup choice parameter [name]")
+                        .clicked()
                     {
-                        comp.params.insert("fidelity".into(), Value::Param(pname.clone()));
+                        use_param = !use_param;
+                        if use_param {
+                            let first_cp = project
+                                .cases
+                                .choice_params
+                                .first()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "fidelity".into());
+                            comp.params.insert("fidelity".into(), Value::Param(first_cp));
+                        } else {
+                            comp.params.remove("fidelity");
+                        }
                         changed = true;
                     }
-                    if !project.cases.choice_params.is_empty() {
-                        let cb = egui::ComboBox::from_id_salt(("sub_fid_cp", id))
-                            .selected_text("Pick")
-                            .width(42.0)
+                    if use_param {
+                        let mut pname = match comp.params.get("fidelity") {
+                            Some(Value::Param(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let pick_w = if project.cases.choice_params.is_empty() { 0.0 } else { 52.0 };
+                        let tw = (ui.available_width() - pick_w - 4.0).max(72.0);
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut pname)
+                                .align(egui::Align2::LEFT_CENTER)
+                                .desired_width(tw)
+                                .hint_text("param name"),
+                        );
+                        if attach_help(
+                            te,
+                            "Case Setup choice parameter name selecting the fidelity variant for each case.",
+                        )
+                        .changed()
+                        {
+                            comp.params.insert("fidelity".into(), Value::Param(pname.clone()));
+                            changed = true;
+                        }
+                        if !project.cases.choice_params.is_empty() {
+                            let cb = egui::ComboBox::from_id_salt(("sub_fid_cp", id))
+                                .selected_text("Pick")
+                                .width(46.0)
+                                .show_ui(ui, |ui| {
+                                    for cp in &project.cases.choice_params {
+                                        if ui.selectable_label(pname == cp.name, format!("[{}]", cp.name)).clicked() {
+                                            comp.params.insert("fidelity".into(), Value::Param(cp.name.clone()));
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            attach_help(
+                                cb.response,
+                                "Pick an existing Case setup choice parameter to drive this fidelity variant.",
+                            );
+                        }
+                    } else {
+                        let cur_name = match comp.params.get("fidelity") {
+                            Some(Value::Choice(s)) | Some(Value::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                            _ => "default".to_string(),
+                        };
+                        let def_label = if default_fidelity.is_empty() {
+                            "default".to_string()
+                        } else {
+                            format!("default ({default_fidelity})")
+                        };
+                        let shown = if cur_name == "default" { def_label.clone() } else { cur_name.clone() };
+                        let cw = (ui.available_width() - 4.0).max(80.0);
+                        let cb = egui::ComboBox::from_id_salt(("sub_fid_combo", id))
+                            .selected_text(shown)
+                            .width(cw)
                             .show_ui(ui, |ui| {
-                                for cp in &project.cases.choice_params {
-                                    if ui.selectable_label(pname == cp.name, format!("[{}]", cp.name)).clicked() {
-                                        comp.params.insert("fidelity".into(), Value::Param(cp.name.clone()));
+                                if ui.selectable_label(cur_name == "default", &def_label).clicked() {
+                                    comp.params.remove("fidelity");
+                                    changed = true;
+                                }
+                                for vname in &variant_names {
+                                    if ui.selectable_label(cur_name == *vname, vname).clicked() {
+                                        comp.params.insert("fidelity".into(), Value::Choice(vname.clone()));
                                         changed = true;
                                     }
                                 }
                             });
-                        attach_help(
-                            cb.response,
-                            "Pick an existing Case setup choice parameter to drive this fidelity variant.",
-                        );
+                        attach_help(cb.response, FIDELITY_HELP);
                     }
-                } else {
-                    let cur_name = match comp.params.get("fidelity") {
-                        Some(Value::Choice(s)) | Some(Value::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
-                        _ => "default".to_string(),
-                    };
-                    let def_label = if default_fidelity.is_empty() {
-                        "default".to_string()
-                    } else {
-                        format!("default ({default_fidelity})")
-                    };
-                    let shown = if cur_name == "default" { def_label.clone() } else { cur_name.clone() };
-                    let cb = egui::ComboBox::from_id_salt(("sub_fid_combo", id))
-                        .selected_text(shown)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(cur_name == "default", &def_label).clicked() {
-                                comp.params.remove("fidelity");
-                                changed = true;
-                            }
-                            for vname in &variant_names {
-                                if ui.selectable_label(cur_name == *vname, vname).clicked() {
-                                    comp.params.insert("fidelity".into(), Value::Choice(vname.clone()));
-                                    changed = true;
-                                }
-                            }
-                        });
-                    attach_help(cb.response, FIDELITY_HELP);
-                }
-            });
-            ui.end_row();
-        });
+                });
+            },
+        );
         ui.separator();
     }
     let mut new_params: Vec<NewParam> = vec![];
@@ -3258,59 +3357,62 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
                         _ => None,
                     };
                     let eval_ok = eval_info.as_ref().and_then(|(s, _, ok)| ok.then_some(s.as_str()));
+                    let eval_err =
+                        eval_info.as_ref().and_then(|(s, col, ok)| (!ok).then_some((s.as_str(), *col)));
 
-                    viewkit::field_row(
-                        ui,
-                        viewkit::FieldRowOpts {
-                            label: sp_label,
-                            tooltip: Some(sp_help),
-                            modified: is_mod,
-                            is_expr,
-                            eval_preview: eval_ok,
-                        },
-                        |ui| match kind {
-                            Some(kind) => {
-                                let mut disp = comp.units.get(&sp.name).cloned().unwrap_or_default();
-                                let disp_before = disp.clone();
-                                if value_edit(
-                                    ui,
-                                    &format!("{id}_{}", sp.name),
-                                    kind,
-                                    &mut val,
-                                    &mut new_params,
-                                    t_end,
-                                    &sp.name,
-                                    &mut disp,
-                                    &ex,
-                                    &mut comp.fn_exprs,
-                                    &sp.default,
-                                    sp_help,
-                                ) {
-                                    comp.params.insert(sp.name.clone(), val);
-                                    changed = true;
-                                }
-                                if disp != disp_before {
-                                    if disp.is_empty() {
-                                        comp.units.remove(&sp.name);
-                                    } else {
-                                        comp.units.insert(sp.name.clone(), disp);
+                    if matches!(kind, Some(ParamKind::Bool)) && !is_expr {
+                        if stacked_bool_field(ui, sp_label, sp_help, &mut val, &sp.default, is_mod, None) {
+                            comp.params.insert(sp.name.clone(), val);
+                            changed = true;
+                        }
+                    } else {
+                        stacked_field(
+                            ui,
+                            StackedFieldOpts {
+                                label: sp_label,
+                                tooltip: Some(sp_help),
+                                modified: is_mod,
+                                is_expr,
+                                eval_preview: eval_ok,
+                                eval_error: eval_err,
+                                wired_iface: None,
+                            },
+                            |ui| match kind {
+                                Some(kind) => {
+                                    let mut disp = comp.units.get(&sp.name).cloned().unwrap_or_default();
+                                    let disp_before = disp.clone();
+                                    if value_edit(
+                                        ui,
+                                        &format!("{id}_{}", sp.name),
+                                        kind,
+                                        &mut val,
+                                        &mut new_params,
+                                        t_end,
+                                        &sp.name,
+                                        &mut disp,
+                                        &ex,
+                                        &mut comp.fn_exprs,
+                                        &sp.default,
+                                        sp_help,
+                                    ) {
+                                        comp.params.insert(sp.name.clone(), val);
+                                        changed = true;
                                     }
-                                    changed = true;
+                                    if disp != disp_before {
+                                        if disp.is_empty() {
+                                            comp.units.remove(&sp.name);
+                                        } else {
+                                            comp.units.insert(sp.name.clone(), disp);
+                                        }
+                                        changed = true;
+                                    }
                                 }
-                            }
-                            None => {
-                                ui.label(RichText::new("(no attribute is tied to it)").weak());
-                            }
-                        },
-                        None,
-                    );
-                    if let Some((msg, col, false)) = &eval_info {
-                        ui.horizontal(|ui| {
-                            ui.add_space(124.0);
-                            ui.add(egui::Label::new(RichText::new(msg).small().color(*col)).wrap());
-                        });
+                                None => {
+                                    ui.label(RichText::new("(no attribute is tied to it)").weak());
+                                }
+                            },
+                        );
                     }
-                    ui.add_space(2.0);
                 }
             });
     }
@@ -3393,6 +3495,10 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
 
     let open_id = egui::Id::unique(("sub_exposure_modal_open", id));
     let mut modal_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("omp_open_sub_exposure"))).unwrap_or(false) {
+        modal_open = true;
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+    }
 
     ui.add_space(4.0);
     egui::Frame::group(ui.style())

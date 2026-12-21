@@ -169,6 +169,31 @@ pub(super) fn vec3_with_unit_help(
     c
 }
 
+/// [`vec3_with_unit_help`] with explicit width per component DragValue for full-width single-column rows.
+pub(super) fn vec3_with_unit_help_w(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut [f64; 3],
+    base_unit: &str,
+    display_unit: &mut String,
+    help: &str,
+    comp_w: f32,
+) -> bool {
+    let (a, b) = display_affine(base_unit, display_unit);
+    let mut c = false;
+    for val in v {
+        let r = ui
+            .scope(|ui| {
+                ui.spacing_mut().interact_size.x = comp_w;
+                num_edit_aff(ui, val, a, b)
+            })
+            .inner;
+        c |= attach_help(r, help).changed();
+    }
+    unit_selector(ui, id_salt, base_unit, display_unit);
+    c
+}
+
 /// [`num_edit`] restricted to `lo..=hi`: dragged values are clamped, a typed value is checked when the field
 /// loses focus and an out-of-range one is shown with a red frame and not stored (see `numfield`).
 pub(super) fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
@@ -203,8 +228,14 @@ pub(super) fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &
     let mut changed = false;
     let tip = if help.is_empty() { "Path to the selected file" } else { help };
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 28.0).clamp(72.0, 220.0);
-        let r = ui.add(egui::TextEdit::singleline(path).desired_width(w).hint_text("file path"));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = (ui.available_width() - 30.0).max(72.0);
+        let r = ui.add(
+            egui::TextEdit::singleline(path)
+                .align(egui::Align2::LEFT_CENTER)
+                .desired_width(w)
+                .hint_text("file path"),
+        );
         changed |= attach_help(r, tip).changed();
         if ui
             .add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small())
@@ -451,7 +482,13 @@ pub(super) fn expr_edit_help(
                 egui::Stroke::new(1.0, if ok_verdict { accent.gamma_multiply(0.65) } else { accent });
             v.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, accent);
             v.widgets.active.bg_stroke = egui::Stroke::new(1.4, accent);
-            ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).layouter(&mut layouter))
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width(width)
+                    .hint_text(hint)
+                    .layouter(&mut layouter),
+            )
         })
         .inner;
     if !ok_verdict {
@@ -487,6 +524,16 @@ pub(super) fn expr_edit_help(
 
 fn expr_modal_id() -> egui::Id {
     egui::Id::unique("omp_expr_editor_modal_active")
+}
+
+fn expr_promote_req_id(modal_key: &str) -> egui::Id {
+    egui::Id::unique(("omp_expr_promote_req", modal_key))
+}
+
+/// Returns a requested case-parameter name emitted by "Promote to Case Parameter…" inside
+/// [`show_attr_expr_modal_help`] for `modal_key`.
+pub(super) fn take_promote_request(ctx: &egui::Context, modal_key: &str) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(expr_promote_req_id(modal_key)))
 }
 
 /// Opens the Expression Editor modal for `modal_key`.
@@ -682,11 +729,62 @@ pub(super) fn show_attr_expr_modal_help(
             ui.add_space(6.0);
             ui.label(RichText::new(expr_help(unit)).small().weak());
             ui.add_space(6.0);
+            let promo_open_id = egui::Id::unique(("omp_expr_promo_open", modal_key));
+            let promo_buf_id = egui::Id::unique(("omp_expr_promo_name", modal_key));
+            let can_promote = !is_vec3
+                && !text.trim().is_empty()
+                && !is_plain_ident(text)
+                && ex.cases.eval_attr(text, ex.case, unit).is_ok_and(|v| v.is_finite());
+            let mut promo_open = ctx.data(|d| d.get_temp::<bool>(promo_open_id)).unwrap_or(false);
+            if promo_open && can_promote {
+                let mut pname = ctx.data(|d| d.get_temp::<String>(promo_buf_id)).unwrap_or_else(|| {
+                    let s: String = title
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let s = s.trim_matches('_').to_string();
+                    if s.is_empty() || s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        format!("p_{s}")
+                    } else {
+                        s
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Name:").small());
+                    ui.add(egui::TextEdit::singleline(&mut pname).desired_width(140.0).hint_text("param_name"));
+                    let ok = is_plain_ident(&pname) && !ex.known(pname.trim());
+                    if ui
+                        .add_enabled(ok, egui::Button::new("Create"))
+                        .on_hover_text("Create a case parameter with the evaluated value and replace this expression")
+                        .clicked()
+                    {
+                        ctx.data_mut(|d| d.insert_temp(expr_promote_req_id(modal_key), pname.trim().to_string()));
+                        promo_open = false;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        promo_open = false;
+                    }
+                });
+                ctx.data_mut(|d| {
+                    d.insert_temp(promo_open_id, promo_open);
+                    d.insert_temp(promo_buf_id, pname);
+                });
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 let bg = theme::solid_accent_bg(dark);
                 let ink = theme::on_solid(bg);
                 if ui.add(egui::Button::new(theme::semibold("Done").color(ink)).fill(bg)).clicked() {
                     close_clicked = true;
+                }
+                if can_promote && !promo_open {
+                    if ui
+                        .button("Promote to Case Parameter…")
+                        .on_hover_text("Promote this expression's current value to a named Case Setup parameter")
+                        .clicked()
+                    {
+                        ctx.data_mut(|d| d.insert_temp(promo_open_id, true));
+                    }
                 }
             });
         });

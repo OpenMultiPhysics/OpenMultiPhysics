@@ -41,35 +41,6 @@ impl ContourStat {
             Self::Rms => "RMS",
         }
     }
-
-    /// Evaluates this statistic over the finite samples of `data`.
-    pub fn eval(self, data: &[f64]) -> Option<f64> {
-        match self {
-            Self::Final => data.iter().rev().copied().find(|v| v.is_finite()),
-            Self::Max => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::max),
-            Self::Min => data.iter().copied().filter(|v| v.is_finite()).reduce(f64::min),
-            Self::Mean => {
-                let (mut sum, mut n) = (0.0, 0usize);
-                for &v in data {
-                    if v.is_finite() {
-                        sum += v;
-                        n += 1;
-                    }
-                }
-                (n > 0).then(|| sum / n as f64)
-            }
-            Self::Rms => {
-                let (mut sum2, mut n) = (0.0, 0usize);
-                for &v in data {
-                    if v.is_finite() {
-                        sum2 += v * v;
-                        n += 1;
-                    }
-                }
-                (n > 0).then(|| (sum2 / n as f64).sqrt())
-            }
-        }
-    }
 }
 
 /// Z-axis quantity selected for the 2D Contour / Carpet Map.
@@ -216,7 +187,7 @@ pub enum RTab {
 /// load-case combination, and Modal Assurance Criterion matrix) in the results inspector.
 pub struct StructPostState {
     /// Detached Structural Post-Processing window visibility.
-    pub(super) open: bool,
+    pub(in crate::app) open: bool,
     // ASME Sec. VIII Div. 2 Stress Classification Line (SCL)
     pub(super) scl_start: [f64; 3],
     pub(super) scl_end: [f64; 3],
@@ -224,6 +195,8 @@ pub struct StructPostState {
     pub(super) scl_mem_mpa: f64,
     pub(super) scl_bend_mpa: f64,
     pub(super) scl_peak_mpa: f64,
+    /// When true (or when no 3D FEA stress tensors exist), linearizes the manually entered `σ_m / σ_b / σ_F` profile.
+    pub(super) scl_manual_mode: bool,
     pub(super) scl_result: Option<Result<StressLinearizationResult, String>>,
     // Multi-case load combination
     pub(super) comb_rule: CombinationRule,
@@ -247,6 +220,7 @@ impl Default for StructPostState {
             scl_mem_mpa: 100.0,
             scl_bend_mpa: 45.0,
             scl_peak_mpa: 15.0,
+            scl_manual_mode: false,
             scl_result: None,
             comb_rule: CombinationRule::Linear,
             comb_factors: Vec::new(),
@@ -280,7 +254,13 @@ pub struct ResultsView {
     /// wrap to the first frame when playback reaches the last one (default on)
     pub loop_play: bool,
     pub speed: f32,
+    /// Canonical physical playhead timestamp [s] synchronized across all result viewers.
+    pub play_time: f64,
     pub(super) play_t: f64,
+    /// Last `(case_idx, play_time)` pushed externally into sub-viewers with independent internal cursors.
+    pub(super) last_pushed_plc: Option<(usize, f64)>,
+    pub(super) last_pushed_sensor: Option<(usize, f64)>,
+    pub(super) last_pushed_timing: Option<(usize, f64)>,
     pub mode: usize,
     pub(super) mode_phase: f64,
     pub anim_case: usize,
@@ -374,12 +354,19 @@ pub struct ResultsView {
     pub(super) case_params: Vec<CaseParam>,
     /// snapshot of project case names for index fallback
     pub(super) case_names: Vec<String>,
+    /// Lightweight snapshot containing `ctl_plc` components for rendering Ladder/SFC diagrams in `RTab::Plc`.
+    pub(super) plc_project: Option<omp::model::Project>,
+    /// True when host chrome displays only the Results ribbon tab header, requesting a compact wrapping pill strip.
+    pub(super) ribbon_tabs_only: bool,
+    /// FEA deformation amplification controls for Static/Transient 3D views.
+    pub(super) deform_auto: bool,
+    pub(super) deform_scale: f32,
     /// video / GIF / PNG frame export of the animations (see [`playback`](ResultsView::playback))
     pub(super) export: anim_export::State,
     /// dialog of the render export (headless renderer) of the 3D animation tab
     pub(super) render_export: crate::app::render_export::RenderExport,
     /// compact structural post-processing utility (ASME / load comb / MAC)
-    pub(super) struct_post: StructPostState,
+    pub(in crate::app) struct_post: StructPostState,
     /// robotics TCP trajectory & live continuum/contact HUD overlay state
     pub(super) robotics_ov: crate::app::robotics_viz::RoboticsOverlayState,
     /// Per-tab isolated search filters (self.filter serves Plots channel tree)
@@ -612,9 +599,9 @@ pub struct ForceOpts {
 impl Default for ForceOpts {
     fn default() -> Self {
         ForceOpts {
-            forces: true,
+            forces: false,
             moments: false,
-            contacts: true,
+            contacts: false,
             auto: true,
             factor: 1.0,
             manual: 1e-3,
@@ -635,7 +622,11 @@ impl Default for ResultsView {
             playing: false,
             loop_play: true,
             speed: 1.0,
+            play_time: 0.0,
             play_t: 0.0,
+            last_pushed_plc: None,
+            last_pushed_sensor: None,
+            last_pushed_timing: None,
             mode: 0,
             mode_phase: 0.0,
             anim_case: 0,
@@ -687,6 +678,10 @@ impl Default for ResultsView {
             contour: Contour2dState::default(),
             case_params: vec![],
             case_names: vec![],
+            plc_project: None,
+            ribbon_tabs_only: false,
+            deform_auto: false,
+            deform_scale: 1.0,
             export: Default::default(),
             render_export: Default::default(),
             struct_post: StructPostState::default(),
@@ -825,6 +820,35 @@ impl ResultsView {
         })
     }
 
+    /// Supplies per-frame host context (lightweight PLC metadata snapshot + ribbon strip mode).
+    /// Call right before [`ResultsView::show`].
+    pub fn set_frame_context(&mut self, project: Option<&omp::model::Project>, ribbon_tabs_only: bool) {
+        self.ribbon_tabs_only = ribbon_tabs_only;
+        let Some(p) = project else {
+            self.plc_project = None;
+            return;
+        };
+        let plc_comps: Vec<&omp::model::Component> =
+            p.components.iter().filter(|c| c.kind == "ctl_plc").collect();
+        if plc_comps.is_empty() {
+            self.plc_project = None;
+            return;
+        }
+        let unchanged = self.plc_project.as_ref().is_some_and(|cached| {
+            cached.components.len() == plc_comps.len()
+                && cached
+                    .components
+                    .iter()
+                    .zip(&plc_comps)
+                    .all(|(a, b)| a.id == b.id && a.name == b.name && a.params == b.params)
+        });
+        if !unchanged {
+            let mut snap = omp::model::Project::default();
+            snap.components = plc_comps.into_iter().cloned().collect();
+            self.plc_project = Some(snap);
+        }
+    }
+
     /// Updates the cached numeric case parameters from `project.cases` for the 2D Contour / Carpet Map.
     /// Call right before [`ResultsView::show`].
     pub fn set_cases(&mut self, cases: &CaseSetup) {
@@ -893,6 +917,9 @@ impl ResultsView {
         let mut varying: Vec<(usize, &str, &str, &str)> = Vec::new();
         let mut fallback: Vec<(usize, &str, &str, &str)> = Vec::new();
         for (k, ch) in r.channels.iter().enumerate() {
+            if ch.comp.eq_ignore_ascii_case("Solver convergence") {
+                continue;
+            }
             let is_varying = match r.channel_summary(k) {
                 Some(cs) if cs.finite_count > 1 => (cs.max - cs.min).abs() > 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0),
                 Some(cs) if cs.finite_count == 1 => cs.final_val.abs() > 1e-12,
@@ -1016,6 +1043,9 @@ impl ResultsView {
     pub(super) fn select_anim_case(&mut self, i: usize, results: &[CaseResult]) {
         let Some(r) = results.get(i) else { return };
         self.anim_case = i;
+        self.last_pushed_plc = None;
+        self.last_pushed_sensor = None;
+        self.last_pushed_timing = None;
         self.mode = self.mode.min(r.modes.len().saturating_sub(1));
         self.view.fitted = false;
         if let Some(v) = &mut self.flow {
@@ -1107,7 +1137,13 @@ impl ResultsView {
             .unwrap_or(0);
         self.ee.clear();
         self.spec_ref = None;
+        self.play_time = 0.0;
         self.play_t = 0.0;
+        self.last_pushed_plc = None;
+        self.last_pushed_sensor = None;
+        self.last_pushed_timing = None;
+        self.deform_auto = false;
+        self.deform_scale = 1.0;
         self.mode = 0;
         self.anim_case = 0;
         self.view.fitted = false;
@@ -1178,7 +1214,7 @@ impl ResultsView {
             self.view.track = None;
         }
         let avail: Vec<Field> = r_fields(r).into_iter().map(|x| x.0).collect();
-        self.view.field = [Field::Scalar, Field::EField, Field::MagB, Field::Temperature, Field::Displacement]
+        self.view.field = [Field::Scalar, Field::EField, Field::MagB, Field::Temperature, Field::Stress, Field::Displacement]
             .into_iter()
             .find(|f| avail.contains(f))
             .unwrap_or(Field::None);
@@ -1237,8 +1273,7 @@ impl ResultsView {
                 }
             }
             StudyKind::Static => {
-                if arc_load_factor(r).is_some() && has_animation(r) {
-                    // arc-length path: one frame per converged point, shown as an animation
+                if has_animation(r) {
                     RTab::Animation
                 } else if !has_vis && crate::app::pde_view::has_data(r) {
                     RTab::PdeField
@@ -1249,37 +1284,34 @@ impl ResultsView {
                 }
             }
             StudyKind::Transient => {
-                if crate::app::cfd_view::has_data(r) {
+                let has_3d_fea_or_mbd = has_vis && has_animation(r);
+                if has_3d_fea_or_mbd || crate::app::cfd3d::has_data(r) {
+                    RTab::Animation
+                } else if crate::app::cfd_view::has_data(r) {
                     RTab::Cfd
                 } else if crate::app::motor_view::has_data(r) {
                     RTab::Motor
-                } else if !has_vis {
-                    if crate::app::nozzle_view::has_data(r) {
-                        RTab::Nozzle
-                    } else if crate::app::mag_view::has_data(r) && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty())
-                    {
-                        RTab::Magnetics
-                    } else if crate::app::engine_view::has_data(r) {
-                        RTab::Engine
-                    } else if r.flow.is_some() && !r.flow_frames.is_empty() {
-                        RTab::Flow
-                    } else if crate::app::thermal_view::has_loop(r) {
-                        RTab::Thermal
-                    } else if crate::app::circuit_view::has_data(r) {
-                        RTab::Circuit
-                    } else if omp::mag::viz::has_primary_mag(&r.mag, &r.mag_3d) {
-                        RTab::Magnetics
-                    } else if crate::app::mech_view::has_data(r) {
-                        RTab::Mechanics
-                    } else if crate::app::thermal_view::has_data(r) {
-                        RTab::Thermal
-                    } else {
-                        RTab::Plots
-                    }
-                } else if self.tab == RTab::Flow && r.flow.is_none() {
-                    RTab::Animation
+                } else if crate::app::nozzle_view::has_data(r) {
+                    RTab::Nozzle
+                } else if crate::app::mag_view::has_data(r) && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty())
+                {
+                    RTab::Magnetics
+                } else if crate::app::engine_view::has_data(r) {
+                    RTab::Engine
+                } else if r.flow.is_some() && !r.flow_frames.is_empty() {
+                    RTab::Flow
+                } else if crate::app::thermal_view::has_loop(r) {
+                    RTab::Thermal
+                } else if crate::app::circuit_view::has_data(r) {
+                    RTab::Circuit
+                } else if omp::mag::viz::has_primary_mag(&r.mag, &r.mag_3d) {
+                    RTab::Magnetics
+                } else if crate::app::mech_view::has_data(r) {
+                    RTab::Mechanics
+                } else if crate::app::thermal_view::has_data(r) {
+                    RTab::Thermal
                 } else {
-                    self.tab
+                    RTab::Plots
                 }
             }
             StudyKind::DcSweep => {
@@ -1442,7 +1474,88 @@ impl ResultsView {
 
     /// Collapsible Parts tree in the Animation sidebar allowing users to toggle visibility of
 
+    /// Ordered tab list used for compact ribbon-tabs-only pill strip and `Alt+[` / `Alt+]` cycling.
+    pub(super) const ALL_TABS: [RTab; 24] = [
+        RTab::Animation,
+        RTab::Modes,
+        RTab::Plots,
+        RTab::Spectra,
+        RTab::Curves,
+        RTab::Chemistry,
+        RTab::Fields,
+        RTab::Flow,
+        RTab::Engine,
+        RTab::Cfd,
+        RTab::Nozzle,
+        RTab::PdeField,
+        RTab::Magnetics,
+        RTab::Timing,
+        RTab::Plc,
+        RTab::Circuit,
+        RTab::Motor,
+        RTab::Mechanics,
+        RTab::Thermal,
+        RTab::Vehicle,
+        RTab::Sensors,
+        RTab::Audio,
+        RTab::DesignSpace,
+        RTab::Table,
+    ];
+
+    pub(super) fn tab_label(t: RTab) -> &'static str {
+        match t {
+            RTab::Plots => "Plots",
+            RTab::Animation => "3D view",
+            RTab::Modes => "Modes",
+            RTab::Spectra => "Spectra",
+            RTab::Curves => "Curves",
+            RTab::Chemistry => "Chemistry",
+            RTab::Fields => "Fields",
+            RTab::Flow => "Flow",
+            RTab::Engine => "Engine",
+            RTab::Cfd => "CFD",
+            RTab::Nozzle => "Nozzle",
+            RTab::PdeField => "PDE field",
+            RTab::Magnetics => "Magnetics",
+            RTab::Timing => "Timing",
+            RTab::Plc => "PLC",
+            RTab::Circuit => "Circuit",
+            RTab::Motor => "Motor",
+            RTab::Mechanics => "Mechanics",
+            RTab::Thermal => "Thermal",
+            RTab::Vehicle => "Vehicle",
+            RTab::Sensors => "Sensors",
+            RTab::Audio => "Audio",
+            RTab::Table => "Summary",
+            RTab::Log => "Log",
+            RTab::DesignSpace => "Design space",
+        }
+    }
+
+    /// Maps a canonical physical timestamp `t` [s] to the nearest frame index via `partition_point`.
+    pub(super) fn frame_for_time(times: &[f64], t: f64) -> usize {
+        if times.is_empty() {
+            return 0;
+        }
+        let i = times.partition_point(|&x| x < t);
+        if i == 0 {
+            0
+        } else if i >= times.len() {
+            times.len() - 1
+        } else if (times[i] - t).abs() < (t - times[i - 1]).abs() {
+            i
+        } else {
+            i - 1
+        }
+    }
+
     pub(super) fn cursor_time(&self, results: &[CaseResult]) -> Option<f64> {
+        if results.is_empty() {
+            return None;
+        }
+        if self.play_time.is_finite() {
+            return Some(self.play_time);
+        }
         results.get(self.anim_case).and_then(|r| r.time_at(self.frame))
     }
 
@@ -1582,7 +1695,9 @@ impl ResultsView {
             "nozzle" => RTab::Nozzle,
             "pde" | "pde_field" | "pde_fields" => RTab::PdeField,
             "magnetics" | "mag" => RTab::Magnetics,
-            "timing" | "logic" => RTab::Timing,
+            "timing" => RTab::Timing,
+            "plc" | "logic" => RTab::Plc,
+            "sensors" | "sensor" => RTab::Sensors,
             "table" | "summary" => RTab::Table,
             "log" => RTab::Log,
             "design_space" | "designspace" | "opt" => RTab::DesignSpace,

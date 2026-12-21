@@ -555,7 +555,8 @@ impl DesignSpaceView {
             DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => {
                 has_opt
             }
-            DsTab::Sensitivity | DsTab::MonteCarlo => has_mc,
+            DsTab::Sensitivity => has_mc || has_opt,
+            DsTab::MonteCarlo => has_mc,
             DsTab::TopologyMorph => topopt.is_some(),
         };
         if ribbon_sub.is_none() && !tab_ok(self.tab) {
@@ -922,6 +923,8 @@ impl DesignSpaceView {
                             ui.add_space(2.0);
                         }
                         self.show_sensitivity(ui, mc);
+                    } else if let Some(opt) = active_opt {
+                        self.show_opt_sensitivity(ui, opt);
                     }
                 }
                 DsTab::ResponseSurface => {

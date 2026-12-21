@@ -2,9 +2,9 @@
 //!
 //! Layout structure:
 //! - Left: 92 px Study Type selector block (always visible, opens study kind menu)
-//! - Center: 32 px tab strip (`Geometry`, `Model`, `Study`, `Optimize`, `Results`, `Live`, plus
+//! - Center: 24 px tab strip (`Geometry`, `Model`, `Study`, `Optimize`, `Results`, `Live`, plus
 //!   contextual `Sketch` / `Sub-assembly` tabs and `Search commands ⌘K`) over a responsive
-//!   command-groups row (86 px full, 42 px compact, 0 px tabs-only; collapses groups from the right
+//!   command-groups row (72 px full, 32 px compact, 0 px tabs-only; collapses groups from the right
 //!   into dropdown buttons without ever crowding the Run group)
 //! - Right: Run / Stop split button with case count & time-span readout (never collapses)
 //! - Bottom: 26 px status bar with Model check / Log / Jobs drawer triggers, live progress bar,
@@ -153,9 +153,11 @@ pub enum RibbonAction {
     OpenCommandPalette,
     ToggleDrawer(BottomTab),
     // Run actions
+    RunSelected,
     RunStudy,
     RunLive,
     RunOptimization,
+    RunDoe,
     RunMonteCarlo,
     StopRun,
     // Model map actions
@@ -170,14 +172,17 @@ pub enum RibbonAction {
     AddNote,
     EnterSubassembly,
     FinishSubassembly,
+    OpenSubExposure,
     SetMapColorMode(MapColorMode),
     // Study & automation actions
     AddCase,
     AddParameter,
     ToggleRecordScript,
     OpenScriptDialog,
+    OpenHardware,
     OpenRemoteWorkers,
     // Geometry / CAD actions
+    AddGeometry,
     CadCommand(&'static str),
     ImportGeometry,
     GenerateMesh,
@@ -185,6 +190,7 @@ pub enum RibbonAction {
     AddGeomToMap,
     // Results 3D filters & plot actions
     ToggleResultFilter(&'static str),
+    TogglePlotFft,
     OpenRenderExport,
     CopyScreenshot,
     ExportReport,
@@ -330,7 +336,7 @@ pub fn rtab_meta(tab: RTab) -> (&'static str, Icon) {
     match tab {
         RTab::Plots => ("Plots", vi::PLOT),
         RTab::Animation => ("3D view", ic::CUBE),
-        RTab::Cfd => ("CFD 3D", ic::PHYS_CFD),
+        RTab::Cfd => ("CFD traces", ic::PHYS_CFD),
         RTab::Nozzle => ("Nozzle", vi::NOZZLE),
         RTab::Fields => ("Fields", vi::FIELD),
         RTab::Modes => ("Modes", vi::MODES),
@@ -382,18 +388,21 @@ fn ribbon_result_tabs(avail: &[RTab], active: RTab, max_inline: usize) -> Vec<RT
 
 /// Returns the ordered list of Results viewers that have data in `d`'s current run.
 pub fn available_result_tabs(d: &Doc) -> Vec<RTab> {
-    if d.results.is_empty() {
+    let has_opt_mc =
+        !d.opt_results.is_empty() || !d.mc_results.is_empty() || d.results.iter().any(|r| r.topopt.is_some());
+    if d.results.is_empty() && !has_opt_mc {
         return vec![RTab::Plots, RTab::Animation, RTab::Table, RTab::Log];
     }
     ALL_RESULT_TABS
         .iter()
         .copied()
-        .filter(|&tab| super::results::tab_available_full(tab, &d.results, false))
+        .filter(|&tab| super::results::tab_available_full(tab, &d.results, has_opt_mc))
         .collect()
 }
 
 const ALL_RESULT_TABS: &[RTab] = &[
     RTab::Plots,
+    RTab::DesignSpace,
     RTab::Animation,
     RTab::Cfd,
     RTab::Nozzle,
@@ -497,7 +506,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         "Check",
                         vec![
                             RItem::small(ic::WARNING, "Bad elements", "Highlight skewed or inverted elements", RibbonAction::CadCommand("mesh.check")),
-                            RItem::small(vi::SECTION, "Cut mesh", "Inspect interior elements with section cut", RibbonAction::CadCommand("inspect.section")),
+                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section")),
                         ],
                     ),
                     exchange_group,
@@ -510,8 +519,8 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     RGroup::new(
                         "Expose",
                         vec![
-                            RItem::large(ic::LINK, "Interface", "Expose internal interface on the sub-assembly block", RibbonAction::ToggleConnectMode),
-                            RItem::large(ic::PARAM, "Parameter", "Expose parameter to parent model", RibbonAction::SetStudySub(StudySubView::Cases)),
+                            RItem::large(ic::LINK, "Interface", "Expose internal interface on the sub-assembly block", RibbonAction::OpenSubExposure),
+                            RItem::large(ic::PARAM, "Parameter", "Expose parameter to parent model", RibbonAction::OpenSubExposure),
                         ],
                     ),
                     RGroup::new(
@@ -540,14 +549,27 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                 vec![
                     RGroup::new(
                         "View",
-                        vec![
-                            RItem::large(ic::MAP, "Map", "2D system diagram canvas", RibbonAction::SetModelSub(ModelSubView::Map))
-                                .sel(d.model_sub == ModelSubView::Map),
-                            RItem::large(ic::SPLIT, "Split", "Side-by-side Model Map and live 3D preview", RibbonAction::SetModelSub(ModelSubView::Split))
-                                .sel(d.model_sub == ModelSubView::Split),
-                            RItem::large(ic::CUBE, "3D", "Full-canvas 3D assembly preview", RibbonAction::SetModelSub(ModelSubView::View3d))
-                                .sel(d.model_sub == ModelSubView::View3d),
-                        ],
+                        if d.has_geometry() {
+                            vec![
+                                RItem::large(ic::MAP, "Map", "2D system diagram canvas", RibbonAction::SetModelSub(ModelSubView::Map))
+                                    .sel(d.model_sub == ModelSubView::Map),
+                                RItem::large(ic::SPLIT, "Split", "Side-by-side Model Map and live 3D preview", RibbonAction::SetModelSub(ModelSubView::Split))
+                                    .sel(d.model_sub == ModelSubView::Split),
+                                RItem::large(ic::CUBE, "3D", "Full-canvas 3D assembly preview", RibbonAction::SetModelSub(ModelSubView::View3d))
+                                    .sel(d.model_sub == ModelSubView::View3d),
+                            ]
+                        } else {
+                            vec![
+                                RItem::large(ic::MAP, "Map", "2D system diagram canvas", RibbonAction::SetModelSub(ModelSubView::Map))
+                                    .sel(d.model_sub == ModelSubView::Map),
+                                RItem::large(
+                                    icons::GEOM,
+                                    "Add\ngeometry",
+                                    "Create or import 3D CAD geometry in the Geometry workspace",
+                                    RibbonAction::AddGeometry,
+                                ),
+                            ]
+                        },
                     ),
                     RGroup::new(
                         "Insert",
@@ -555,7 +577,8 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                             RItem::large(ic::LIBRARY, "Components", "Browse and drag components onto the map", RibbonAction::ToggleInspector(InspectorPage::Library))
                                 .sel(inspector == InspectorPage::Library),
                             RItem::large(ic::COPY, "Sub-assembly", "Group selection into or edit a sub-assembly", RibbonAction::EnterSubassembly),
-                            RItem::large(ic::EDIT, "Note", "Place an annotation note on the map", RibbonAction::AddNote),
+                            RItem::small(ic::IMPORT, "Import robot", "Import MJCF, URDF, or UsdPhysics robot model", RibbonAction::OpenRobotImport),
+                            RItem::small(ic::EDIT, "Note", "Place an annotation note on the map", RibbonAction::AddNote),
                         ],
                     )
                     .with_more(),
@@ -630,7 +653,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
             RGroup::new(
                 "Compute",
                 vec![
-                    RItem::large(ic::COMPUTE, "Hardware", "Review local CPU/GPU compute settings", RibbonAction::OpenSheet(ActiveSheet::Preferences)),
+                    RItem::large(ic::COMPUTE, "Hardware", "Configure local CPU, GPU, and memory compute settings", RibbonAction::OpenHardware),
                     RItem::large(ic::SEND, "Remote\nworkers", "Configure remote omp-worker pool", RibbonAction::OpenRemoteWorkers),
                     RItem::large(ic::SAVE, "Export", "Export model or solver input", RibbonAction::OpenSheet(ActiveSheet::Export)),
                 ],
@@ -703,17 +726,40 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
         ],
         Workspace::Results => {
             let avail = available_result_tabs(d);
-            let viewer_items: Vec<RItem> = ribbon_result_tabs(&avail, d.rview.tab, 8)
+            let shown = ribbon_result_tabs(&avail, d.rview.tab, 8);
+            let hidden_count = avail.len().saturating_sub(shown.len());
+            let mut viewer_items: Vec<RItem> = shown
                 .into_iter()
                 .map(|tab| {
                     let (lbl, icon) = rtab_meta(tab);
                     RItem::large(icon, lbl, lbl, RibbonAction::SetResultsTab(tab)).sel(d.rview.tab == tab)
                 })
                 .collect();
+            if hidden_count > 0 {
+                let more_lbl: &'static str = match hidden_count {
+                    1 => "+1 more ▾",
+                    2 => "+2 more ▾",
+                    3 => "+3 more ▾",
+                    4 => "+4 more ▾",
+                    5 => "+5 more ▾",
+                    6 => "+6 more ▾",
+                    7 => "+7 more ▾",
+                    8 => "+8 more ▾",
+                    9 => "+9 more ▾",
+                    10 => "+10 more ▾",
+                    11 => "+11 more ▾",
+                    12 => "+12 more ▾",
+                    _ => "More ▾",
+                };
+                viewer_items.push(
+                    RItem::small(ic::CHEVRON_DOWN, more_lbl, "Browse all result viewers", RibbonAction::SetResultsTab(d.rview.tab))
+                        .with_menu(ItemMenu::ResultsViewers),
+                );
+            }
             let mut viewers_grp = RGroup::new("Viewers", viewer_items).with_more();
             viewers_grp.viewers_menu = true;
 
-            let is_3d = matches!(d.rview.tab, RTab::Animation | RTab::Cfd | RTab::Nozzle | RTab::Fields);
+            let is_3d = matches!(d.rview.tab, RTab::Animation | RTab::Modes);
             let mut groups = vec![viewers_grp];
             if is_3d {
                 let cfd = d.rview.cfd3.as_deref().map(|c| &c.cfg);
@@ -744,15 +790,23 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     .with_more(),
                 );
             } else {
+                let has_spectra = d.results.iter().any(|r| !r.spectra.is_empty());
+                let has_curves = super::curves::has_curves(&d.results);
+                let fft_sel = if has_spectra {
+                    d.rview.tab == RTab::Spectra
+                } else {
+                    d.rview.tab == RTab::Plots && d.rview.fft
+                };
                 groups.push(RGroup::new(
                     "Plot",
                     vec![
-                        RItem::small(vi::SPECTRUM, "FFT", "Switch to FFT spectrum view", RibbonAction::SetResultsTab(RTab::Spectra))
-                            .sel(d.rview.tab == RTab::Spectra),
+                        RItem::small(vi::SPECTRUM, "FFT", if has_spectra { "Switch to FFT spectrum view" } else { "Toggle FFT on Plots" }, RibbonAction::TogglePlotFft)
+                            .sel(fft_sel),
                         RItem::small(vi::TABLE, "Summary", "Channel min / max / RMS table", RibbonAction::SetResultsTab(RTab::Table))
                             .sel(d.rview.tab == RTab::Table),
                         RItem::small(vi::CURVES, "Curves", "Parametric curves and maps", RibbonAction::SetResultsTab(RTab::Curves))
-                            .sel(d.rview.tab == RTab::Curves),
+                            .sel(d.rview.tab == RTab::Curves)
+                            .enabled_or(has_curves, "No curve data in the current results"),
                     ],
                 ));
             }
@@ -825,14 +879,15 @@ pub fn show_ribbon(
     ui: &mut egui::Ui,
     d: &Doc,
     inspector: InspectorPage,
+    has_wgpu: bool,
     actions: &mut Vec<RibbonAction>,
 ) {
     let dark = ui.visuals().dark_mode;
     let prefs = theme::prefs();
-    // Hybrid ribbon: in Geometry Design stage, collapse OMP's command-groups row so the embedded
-    // SolidCraft ribbon runs directly below OMP's workspace tab strip and compact stage strip.
-    let collapse_for_design =
-        d.workspace == Workspace::Geometry && matches!(d.geom_sub, GeomSubView::Cad | GeomSubView::Sketch);
+    // Hybrid ribbon: when Geometry Design renders the live embedded CAD ribbon, collapse OMP's
+    // command-groups row so the CAD ribbon runs directly below OMP's workspace tab strip and the
+    // compact Geometry stage/part strip always sits underneath the main ribbon.
+    let collapse_for_design = super::cad_workspace::uses_embedded_cad_ribbon(d, has_wgpu);
     let groups_h = if collapse_for_design { 0.0 } else { theme::ribbon_groups_h() };
     let total_h = theme::H_TABS + groups_h + 1.0;
     let panel_bg = theme::panel_fill(dark);
@@ -863,7 +918,7 @@ pub fn show_ribbon(
             // 2) Right: Run / Stop split button + cases/time metadata (never collapses)
             draw_run_block(ui, run_rect, d, dark, actions);
 
-            // 3) Center: Tab strip (32 px) + Groups row (86 / 42 / 0 px)
+            // 3) Center: Tab strip (24 px) + Groups row (72 / 32 / 0 px)
             let tabs_rect = Rect::from_min_max(center_rect.min, pos2(center_rect.right(), (center_rect.top() + theme::H_TABS).min(center_rect.bottom())));
             draw_tabs_row(ui, tabs_rect, d, dark, actions);
 
@@ -890,22 +945,25 @@ fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions:
     let acc = theme::accent(dark);
     if compact {
         let lbl = format!("{} ▾", short_study_name(d.project.study.kind));
-        let g = child.painter().layout_no_wrap(lbl, theme::font_medium(11.5), ink);
+        let g = child.painter().layout_no_wrap(lbl, theme::font_medium(11.0), ink);
         child.painter().galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, ink);
     } else {
-        let icon_r = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 18.0), Vec2::splat(24.0));
+        let icon_r = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 16.0), Vec2::splat(22.0));
         icons::paint_duotone(child.painter(), icon_r, vi::TIMING, acc);
         let name = short_study_name(d.project.study.kind);
-        let g1 = child.painter().layout_no_wrap(name.to_string(), theme::font_semibold(12.0), ink);
-        child.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, rect.center().y + 2.0), g1, ink);
-        let g2 = child.painter().layout_no_wrap("Study ▾".to_string(), FontId::proportional(11.0), muted);
-        child.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, rect.center().y + 18.0), g2, muted);
+        let g1 = child.painter().layout_no_wrap(name.to_string(), theme::font_semibold(11.5), ink);
+        child.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, rect.center().y + 1.0), g1, ink);
+        let g2 = child.painter().layout_no_wrap("Study ▾".to_string(), FontId::proportional(10.5), muted);
+        child.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, rect.center().y + 16.0), g2, muted);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change study type or open Study settings");
     egui::Popup::menu(&resp).show(|ui| {
         ui.label(theme::semibold("Study type").size(11.5).color(theme::ink_muted(dark)));
         ui.separator();
-        for kind in StudyKind::ALL {
+        let scope = omp::scope::RunScope::of(&d.project);
+        let allowed = scope.study_kinds();
+        let kinds: &[StudyKind] = if allowed.is_empty() { &StudyKind::ALL } else { &allowed };
+        for &kind in kinds {
             let sel = d.project.study.kind == kind;
             if ui.selectable_label(sel, kind.name()).clicked() {
                 actions.push(RibbonAction::SetStudyKind(kind));
@@ -937,8 +995,8 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
     let running = d.running() || d.rt_running();
     let compact = rect.height() < 70.0;
     let pad = 8.0;
-    let btn_h = if compact { 24.0 } else { 32.0 };
-    let btn_y = if compact { rect.center().y - btn_h * 0.5 } else { rect.top() + 14.0 };
+    let btn_h = if compact { (rect.height() - 4.0).clamp(18.0, 24.0) } else { 28.0 };
+    let btn_y = if compact { rect.center().y - btn_h * 0.5 } else { (rect.center().y - 31.0).max(rect.top() + 8.0) };
     let split_w = 24.0;
     let full_w = (rect.width() - 2.0 * pad).max(60.0);
     let main_rect = Rect::from_min_size(pos2(rect.left() + pad, btn_y), vec2((full_w - split_w).max(40.0), btn_h));
@@ -1014,8 +1072,8 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
 
     // Horizontally centered icon + label inside main_rect
     let label = if running { "Stop" } else { "Run" };
-    let g = ui.painter().layout_no_wrap(label.into(), theme::font_semibold(13.0), ink);
-    let icon_sz = 13.0;
+    let g = ui.painter().layout_no_wrap(label.into(), theme::font_semibold(12.5), ink);
+    let icon_sz = 12.0;
     let gap = 6.0;
     let total_w = icon_sz + gap + g.size().x;
     let start_x = main_rect.center().x - total_w * 0.5;
@@ -1024,31 +1082,62 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
     ui.painter().galley(pos2(start_x + icon_sz + gap, main_rect.center().y - g.size().y * 0.5), g, ink);
     icons::paint(ui.painter(), Rect::from_center_size(drop_rect.center(), Vec2::splat(11.0)), ic::CHEVRON_DOWN, ink);
 
+    let mode = d.effective_run_mode();
+    let study_name = short_study_name(d.project.study.kind);
+    let has_topopt_only = !omp::scope::RunScope::of(&d.project).has_study()
+        && d.project.components.iter().any(|c| omp::topopt::comps::is_topopt_comp(&c.kind));
+    let study_mode_label = if has_topopt_only { "Topology" } else { study_name };
+    let mode_title = match mode {
+        super::doc::RunMode::Study => study_mode_label,
+        super::doc::RunMode::Live => "Live",
+        super::doc::RunMode::Optimization => "Optimization",
+        super::doc::RunMode::Doe => "DOE",
+        super::doc::RunMode::MonteCarlo => "Monte Carlo",
+    };
+
+    let main_tip = if running {
+        "Stop active run".to_string()
+    } else {
+        match mode {
+            super::doc::RunMode::Study => format!("Run {study_mode_label} study (F5)"),
+            super::doc::RunMode::Live => "Run live real-time simulation (F5)".into(),
+            super::doc::RunMode::Optimization => "Run parametric optimization (F5)".into(),
+            super::doc::RunMode::Doe => "Run design of experiments (F5)".into(),
+            super::doc::RunMode::MonteCarlo => "Run Monte Carlo UQ (F5)".into(),
+        }
+    };
     let main_resp = main_resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if running { "Stop active run" } else { "Run study (F5)" });
+        .on_hover_text(main_tip);
     if main_resp.clicked() {
-        actions.push(if running { RibbonAction::StopRun } else { RibbonAction::RunStudy });
+        actions.push(if running { RibbonAction::StopRun } else { RibbonAction::RunSelected });
     }
-    let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Run options");
+    let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Select study run mode");
     egui::Popup::menu(&drop_resp).show(|ui| {
-        if ui.add(icons::button(ic::PLAY, "Run study").shortcut_text("F5")).clicked() {
-            actions.push(RibbonAction::RunStudy);
-            ui.close();
+        use super::doc::RunMode;
+        let mut mode_btn = |ui: &mut egui::Ui, m: RunMode, icon: icons::Icon, label: String, act: RibbonAction| {
+            let sel = mode == m;
+            let mut b = icons::button(icon, label);
+            if sel {
+                b = b.shortcut_text("F5").selected(true);
+            }
+            if ui.add(b).clicked() {
+                actions.push(act);
+                ui.close();
+            }
+        };
+        mode_btn(ui, RunMode::Study, ic::PLAY, format!("Run {study_mode_label} study"), RibbonAction::RunStudy);
+        if d.live_supported() {
+            mode_btn(ui, RunMode::Live, ic::VEHICLE, "Run live".into(), RibbonAction::RunLive);
         }
-        if ui.add(icons::button(ic::VEHICLE, "Run live")).clicked() {
-            actions.push(RibbonAction::RunLive);
-            ui.close();
-        }
-        if ui.add(icons::button(vi::OPTIMIZE, "Run optimization")).clicked() {
-            actions.push(RibbonAction::RunOptimization);
-            ui.close();
-        }
-        if ui.add(icons::button(vi::HIST, "Run Monte Carlo")).clicked() {
-            actions.push(RibbonAction::RunMonteCarlo);
-            ui.close();
-        }
+        mode_btn(ui, RunMode::Optimization, vi::OPTIMIZE, "Run optimization".into(), RibbonAction::RunOptimization);
+        mode_btn(ui, RunMode::Doe, ic::PATTERN, "Run DOE".into(), RibbonAction::RunDoe);
+        mode_btn(ui, RunMode::MonteCarlo, vi::HIST, "Run Monte Carlo".into(), RibbonAction::RunMonteCarlo);
         ui.separator();
+        if ui.add(icons::button(ic::COMPUTE, "Hardware settings…")).clicked() {
+            actions.push(RibbonAction::OpenHardware);
+            ui.close();
+        }
         if ui.add(icons::button(ic::SEND, "Remote workers…")).clicked() {
             actions.push(RibbonAction::OpenRemoteWorkers);
             ui.close();
@@ -1056,31 +1145,97 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
     });
 
     if !compact {
+        use super::doc::RunMode;
+        let max_w = (rect.width() - 10.0).max(40.0);
         let active_cases = d.project.cases.cases.iter().filter(|c| c.active).count().max(1);
-        let line1 = if d.rt_running() {
-            if d.rt.paused { "Live · paused".to_string() } else { "Live running".to_string() }
+        let cases_short = format!("{active_cases} {}", if active_cases == 1 { "case" } else { "cases" });
+
+        let (dot_col, line1) = if d.rt_running() {
+            (
+                theme::success(dark),
+                if d.rt.paused { "Live · paused".to_string() } else { "Live running".to_string() },
+            )
+        } else if d.opt_rx.is_some() {
+            let txt = match &d.opt_progress {
+                Some((a, b, _)) if *b > 0 => format!("Opt · {a}/{b}"),
+                _ => "Optimizing…".to_string(),
+            };
+            (theme::info(dark), txt)
+        } else if d.mc_rx.is_some() {
+            let txt = match &d.mc_progress {
+                Some((a, b, _)) if *b > 0 => format!("MC · {a}/{b}"),
+                _ => "Monte Carlo…".to_string(),
+            };
+            (theme::info(dark), txt)
         } else if running {
-            match run_frac.filter(|&f| f > 0.001) {
-                Some(frac) => format!("Running · {:.0}%", frac * 100.0),
-                None => "Running…".to_string(),
-            }
+            let txt = match run_frac.filter(|&f| f > 0.001) {
+                Some(frac) => format!("{study_mode_label} · {:.0}%", frac * 100.0),
+                None => format!("{study_mode_label}…"),
+            };
+            (theme::info(dark), txt)
         } else {
-            format!("{active_cases} {}", if active_cases == 1 { "case" } else { "cases" })
+            let col = match mode {
+                RunMode::Study => theme::accent(dark),
+                RunMode::Live => theme::success(dark),
+                RunMode::Optimization | RunMode::Doe => theme::domain_color(omp::library::Domain::Acoustic, dark),
+                RunMode::MonteCarlo => theme::domain_color(omp::library::Domain::Gas, dark),
+            };
+            (col, mode_title.to_string())
         };
-        let line2 = match d.project.study.kind {
-            StudyKind::Transient => format!("0 to {} s", super::viewkit::fmt2(d.project.study.t_end)),
-            StudyKind::Frequency => {
-                format!("{}–{} Hz", super::viewkit::fmt2(d.project.study.f_min), super::viewkit::fmt2(d.project.study.f_max))
-            }
-            StudyKind::Modal => format!("{} modes", d.project.study.n_modes),
-            StudyKind::Buckling => format!("{} modes", d.project.study.n_modes),
-            _ => d.project.study.kind.name().to_string(),
+
+        let line2 = match mode {
+            RunMode::Study => match d.project.study.kind {
+                _ if has_topopt_only => cases_short,
+                StudyKind::Transient => format!("{cases_short} · 0–{} s", super::viewkit::fmt2(d.project.study.t_end)),
+                StudyKind::Frequency => format!(
+                    "{cases_short} · {}–{} Hz",
+                    super::viewkit::fmt2(d.project.study.f_min),
+                    super::viewkit::fmt2(d.project.study.f_max),
+                ),
+                StudyKind::Modal | StudyKind::Buckling => {
+                    format!("{cases_short} · {} modes", d.project.study.n_modes)
+                }
+                StudyKind::RandomVibration => format!(
+                    "{cases_short} · {}–{} Hz",
+                    super::viewkit::fmt2(d.project.study.psd_f_min),
+                    super::viewkit::fmt2(d.project.study.psd_f_max),
+                ),
+                StudyKind::DcSweep => format!("{cases_short} · {} pts", d.project.study.dc_sweep.steps),
+                StudyKind::Static => cases_short,
+            },
+            RunMode::Live => "Real-time".to_string(),
+            RunMode::Optimization => match d.project.opt.as_ref() {
+                Some(opt) if !opt.vars.is_empty() => {
+                    format!("{} vars · {} obj", opt.vars.len(), opt.objectives.len())
+                }
+                _ => "Setup required".to_string(),
+            },
+            RunMode::Doe => match d.project.opt.as_ref() {
+                Some(opt) => format!("{} samples", opt.settings.doe_samples),
+                None => "Design sweep".to_string(),
+            },
+            RunMode::MonteCarlo => match d.project.mc.as_ref() {
+                Some(mc) => format!("{} samples", mc.settings.n_samples),
+                None => "Uncertainty".to_string(),
+            },
         };
-        let g1 = ui.painter().layout_no_wrap(line1, FontId::proportional(11.5), theme::ink_secondary(dark));
-        let g2 = ui.painter().layout_no_wrap(line2, FontId::proportional(11.0), theme::ink_muted(dark));
-        let y1 = main_rect.bottom() + 8.0;
-        ui.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, y1), g1, theme::ink_secondary(dark));
-        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y1 + 15.0), g2, theme::ink_muted(dark));
+
+        let dot_r = 2.8;
+        let dot_gap = 5.0;
+        let mut job1 = egui::text::LayoutJob::simple_singleline(line1, theme::font_semibold(11.0), theme::ink_primary(dark));
+        job1.wrap = egui::text::TextWrapping::truncate_at_width((max_w - dot_r * 2.0 - dot_gap).max(24.0));
+        let g1 = ui.painter().layout_job(job1);
+
+        let mut job2 = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(10.0), theme::ink_muted(dark));
+        job2.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let g2 = ui.painter().layout_job(job2);
+
+        let y1 = main_rect.bottom() + 6.0;
+        let row1_w = dot_r * 2.0 + dot_gap + g1.size().x;
+        let row1_x = rect.center().x - row1_w * 0.5;
+        ui.painter().circle_filled(pos2(row1_x + dot_r, y1 + g1.size().y * 0.5), dot_r, dot_col);
+        ui.painter().galley(pos2(row1_x + dot_r * 2.0 + dot_gap, y1), g1, theme::ink_primary(dark));
+        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y1 + 14.0), g2, theme::ink_muted(dark));
     }
 }
 
@@ -1096,29 +1251,38 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
     let mut x = rect.left() + 8.0;
     let in_subasm = d.workspace == Workspace::Model && (!d.project.nav.is_empty() || d.model_sub == ModelSubView::Subassembly);
 
+    let show_geom_tab = d.has_geometry() || d.workspace == Workspace::Geometry || d.geom_editor.cad_ui.scratch;
+    let show_live_tab = d.live_supported() || d.rt_running();
+
     for ws in Workspace::ALL {
+        if ws == Workspace::Geometry && !show_geom_tab {
+            continue;
+        }
+        if ws == Workspace::Live && !show_live_tab {
+            continue;
+        }
         let active = d.workspace == ws && !(ws == Workspace::Model && in_subasm);
         let live_on = ws == Workspace::Live && d.rt_running();
         let dot_extra = if live_on { 12.0 } else { 0.0 };
-        let font = if active { theme::font_semibold(12.5) } else { theme::font_medium(12.5) };
+        let font = if active { theme::font_semibold(12.0) } else { theme::font_medium(12.0) };
         let col = if active { theme::accent(dark) } else { theme::ink_secondary(dark) };
         let g = child.painter().layout_no_wrap(ws.label().into(), font, col);
-        let tab_w = g.size().x + 20.0 + dot_extra;
+        let tab_w = g.size().x + 18.0 + dot_extra;
         if x + tab_w > tabs_right {
             break;
         }
-        let tr = Rect::from_min_max(pos2(x, rect.top() + 2.0), pos2(x + tab_w, rect.bottom()));
-        let resp = child.interact(tr, egui::Id::new(("rtab", ws)), Sense::click());
+        let tr = Rect::from_min_max(pos2(x, rect.top() + 1.0), pos2(x + tab_w, rect.bottom()));
+        let resp = child.interact(tr, egui::Id::unique(("rtab", ws)), Sense::click());
         if resp.hovered() && !active {
-            child.painter().rect_filled(tr.shrink2(vec2(0.0, 2.0)), theme::r_sm() as f32, theme::hover_fill(dark));
+            child.painter().rect_filled(tr.shrink2(vec2(0.0, 1.5)), theme::r_sm() as f32, theme::hover_fill(dark));
         }
-        let mut tx = tr.left() + 10.0;
+        let mut tx = tr.left() + 9.0;
         if live_on {
             child.painter().circle_filled(pos2(tx + 3.0, tr.center().y), 3.5, theme::success(dark));
             tx += 12.0;
         }
         let fg = if active { theme::accent(dark) } else if resp.hovered() { theme::ink_primary(dark) } else { col };
-        let g2 = child.painter().layout_no_wrap(ws.label().into(), if active { theme::font_semibold(12.5) } else { theme::font_medium(12.5) }, fg);
+        let g2 = child.painter().layout_no_wrap(ws.label().into(), if active { theme::font_semibold(12.0) } else { theme::font_medium(12.0) }, fg);
         child.painter().galley(pos2(tx, tr.center().y - g2.size().y * 0.5), g2, fg);
         if active {
             child.painter().rect_filled(
@@ -1152,10 +1316,10 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
         None
     };
     if let Some((lbl, fg, bg)) = ctx_tab {
-        let g = child.painter().layout_no_wrap(lbl.into(), theme::font_semibold(12.5), fg);
-        let tw = g.size().x + 20.0;
+        let g = child.painter().layout_no_wrap(lbl.into(), theme::font_semibold(12.0), fg);
+        let tw = g.size().x + 18.0;
         if x + tw <= tabs_right {
-            let tr = Rect::from_min_max(pos2(x + 4.0, rect.top() + 3.0), pos2(x + 4.0 + tw, rect.bottom()));
+            let tr = Rect::from_min_max(pos2(x + 4.0, rect.top() + 2.0), pos2(x + 4.0 + tw, rect.bottom()));
             child.painter().rect_filled(tr, CornerRadius { nw: theme::r_sm(), ne: theme::r_sm(), sw: 0, se: 0 }, bg);
             child.painter().galley(pos2(tr.center().x - g.size().x * 0.5, tr.center().y - g.size().y * 0.5), g, fg);
             child.painter().rect_filled(
@@ -1168,15 +1332,15 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
 
     // Search commands pill at right end of tab row.
     if search_w > 0.0 {
-        let sr = Rect::from_center_size(pos2(rect.right() - search_w * 0.5 - 6.0, rect.center().y), vec2(search_w, 22.0));
-        let sresp = child.interact(sr, egui::Id::new("ribbon_search_pill"), Sense::click());
+        let sr = Rect::from_center_size(pos2(rect.right() - search_w * 0.5 - 6.0, rect.center().y), vec2(search_w, 18.0));
+        let sresp = child.interact(sr, egui::Id::unique("ribbon_search_pill"), Sense::click());
         let sbg = if sresp.hovered() { theme::hover_fill(dark) } else { theme::well_fill(dark) };
         child.painter().rect(sr, theme::r_sm() as f32, sbg, Stroke::new(1.0, theme::border_default(dark)), StrokeKind::Inside);
-        icons::paint(child.painter(), Rect::from_center_size(pos2(sr.left() + 12.0, sr.center().y), Vec2::splat(13.0)), ic::SEARCH, theme::ink_muted(dark));
+        icons::paint(child.painter(), Rect::from_center_size(pos2(sr.left() + 11.0, sr.center().y), Vec2::splat(12.0)), ic::SEARCH, theme::ink_muted(dark));
         if search_w > 100.0 {
-            let g = child.painter().layout_no_wrap("Search app".into(), FontId::proportional(11.5), theme::ink_muted(dark));
-            child.painter().galley(pos2(sr.left() + 24.0, sr.center().y - g.size().y * 0.5), g, theme::ink_muted(dark));
-            let k = child.painter().layout_no_wrap(format!("{m}K"), FontId::monospace(10.5), theme::ink_muted(dark));
+            let g = child.painter().layout_no_wrap("Search app".into(), FontId::proportional(11.0), theme::ink_muted(dark));
+            child.painter().galley(pos2(sr.left() + 23.0, sr.center().y - g.size().y * 0.5), g, theme::ink_muted(dark));
+            let k = child.painter().layout_no_wrap(format!("{m}K"), FontId::monospace(10.0), theme::ink_muted(dark));
             child.painter().galley(pos2(sr.right() - k.size().x - 7.0, sr.center().y - k.size().y * 0.5), k, theme::ink_muted(dark));
         }
         if sresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Search commands, components, and settings ({m}K)")).clicked() {
@@ -1198,29 +1362,56 @@ fn draw_groups_row(
     child.set_clip_rect(rect);
 
     if compact_mode {
-        // Compact 42 px single-row strip: icon + short label per command, collapsing right groups.
+        // Compact 32 px single-row strip: icon + short label per command, collapsing right groups.
         let mut x = rect.left() + 6.0;
         let max_x = rect.right() - 6.0;
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 && x + 8.0 < max_x {
-                child.painter().vline(x + 2.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), Stroke::new(1.0, theme::border_subtle(dark)));
+                child.painter().vline(x + 2.0, (rect.top() + 5.0)..=(rect.bottom() - 5.0), Stroke::new(1.0, theme::border_subtle(dark)));
                 x += 8.0;
             }
+            let overflow_item = g
+                .items
+                .iter()
+                .enumerate()
+                .find(|(_, it)| matches!(it.menu_kind, Some(ItemMenu::ResultsViewers)));
+            let overflow_w = overflow_item.map(|(_, it)| (it.label.len() as f32 * 5.8 + 30.0).clamp(72.0, 112.0)).unwrap_or(0.0);
+            let mut overflow_drawn = false;
             for (ii, item) in g.items.iter().enumerate() {
+                let is_overflow = matches!(item.menu_kind, Some(ItemMenu::ResultsViewers));
+                if is_overflow && overflow_drawn {
+                    continue;
+                }
                 let lbl = item.label.replace('\n', " ");
-                let tw = (lbl.len() as f32 * 5.8 + 30.0).clamp(62.0, 124.0);
-                if x + tw > max_x {
+                let tw = if is_overflow {
+                    overflow_w
+                } else {
+                    (lbl.len() as f32 * 5.8 + 30.0).clamp(62.0, 124.0)
+                };
+                let limit_x = if !is_overflow && overflow_item.is_some() { max_x - overflow_w - 3.0 } else { max_x };
+                if x + tw > limit_x {
+                    if let Some((oi, oit)) = overflow_item
+                        && !overflow_drawn
+                        && x + overflow_w <= max_x
+                    {
+                        let br = Rect::from_center_size(pos2(x + overflow_w * 0.5, rect.center().y), vec2(overflow_w, 24.0));
+                        draw_small_ribbon_btn(&mut child, br, oit, d, dark, actions, ("rcmp", gi, oi));
+                        x += overflow_w + 3.0;
+                    }
                     break;
                 }
-                let br = Rect::from_center_size(pos2(x + tw * 0.5, rect.center().y), vec2(tw, 28.0));
+                let br = Rect::from_center_size(pos2(x + tw * 0.5, rect.center().y), vec2(tw, 24.0));
                 draw_small_ribbon_btn(&mut child, br, item, d, dark, actions, ("rcmp", gi, ii));
                 x += tw + 3.0;
+                if is_overflow {
+                    overflow_drawn = true;
+                }
             }
         }
         return;
     }
 
-    // Full 86 px ribbon: collapse groups from the right one at a time until everything fits.
+    // Full 72 px ribbon: collapse groups from the right one at a time until everything fits.
     let avail_w = (rect.width() - 12.0).max(60.0);
     let mut collapsed = vec![false; groups.len()];
     let total_w = |coll: &[bool]| -> f32 {
@@ -1240,7 +1431,7 @@ fn draw_groups_row(
     let mut x = rect.left() + 6.0;
     for (gi, g) in groups.iter().enumerate() {
         let gw = if collapsed[gi] { g.collapsed_width() } else { g.estimated_width() };
-        let gr = Rect::from_min_max(pos2(x, rect.top() + 2.0), pos2((x + gw).min(rect.right()), rect.bottom() - 2.0));
+        let gr = Rect::from_min_max(pos2(x, rect.top() + 1.0), pos2((x + gw).min(rect.right()), rect.bottom() - 1.0));
         if collapsed[gi] {
             draw_collapsed_group(&mut child, gr, g, d, dark, actions, gi);
         } else {
@@ -1248,7 +1439,7 @@ fn draw_groups_row(
         }
         x += gw + 4.0;
         if gi + 1 < groups.len() && x < rect.right() - 4.0 {
-            child.painter().vline(x, (rect.top() + 8.0)..=(rect.bottom() - 8.0), Stroke::new(1.0, theme::border_subtle(dark)));
+            child.painter().vline(x, (rect.top() + 6.0)..=(rect.bottom() - 6.0), Stroke::new(1.0, theme::border_subtle(dark)));
             x += 5.0;
         }
     }
@@ -1263,7 +1454,7 @@ fn draw_expanded_group(
     actions: &mut Vec<RibbonAction>,
     gi: usize,
 ) {
-    let label_h = 15.0;
+    let label_h = 12.0;
     let items_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - label_h));
     let label_rect = Rect::from_min_max(pos2(rect.left(), items_rect.bottom()), rect.max);
 
@@ -1273,18 +1464,18 @@ fn draw_expanded_group(
             continue;
         }
         let bw = (item.label.len() as f32 * 5.2 + 22.0).clamp(54.0, 82.0);
-        let br = Rect::from_min_max(pos2(x, items_rect.top() + 2.0), pos2(x + bw, items_rect.bottom() - 1.0));
+        let br = Rect::from_min_max(pos2(x, items_rect.top() + 1.0), pos2(x + bw, items_rect.bottom() - 1.0));
         draw_large_ribbon_btn(ui, br, item, g.finish_accent, d, dark, actions, ("rlg", gi, ii));
         x += bw + 2.0;
     }
 
     let smalls: Vec<(usize, &RItem)> = g.items.iter().enumerate().filter(|(_, i)| i.small).collect();
-    let row_h = (items_rect.height() / 3.0).floor().clamp(19.0, 22.0);
+    let row_h = ((items_rect.height() - 2.0) / 3.0).floor().clamp(17.0, 20.0);
     for (col_idx, chunk) in smalls.chunks(3).enumerate() {
         let max_l = chunk.iter().map(|(_, i)| i.label.len()).max().unwrap_or(6);
         let cw = (max_l as f32 * 6.2 + 30.0).clamp(76.0, 128.0);
         for (ri, (ii, item)) in chunk.iter().enumerate() {
-            let y0 = items_rect.top() + 2.0 + ri as f32 * row_h;
+            let y0 = items_rect.top() + 1.0 + ri as f32 * row_h;
             let br = Rect::from_min_size(pos2(x, y0), vec2(cw, row_h - 1.0));
             draw_small_ribbon_btn(ui, br, item, d, dark, actions, ("rsm", gi, col_idx * 10 + *ii));
         }
@@ -1294,19 +1485,19 @@ fn draw_expanded_group(
     // Group label below (opens dropdown menu when `g.more || g.viewers_menu`)
     let lcol = theme::ink_muted(dark);
     if g.more || g.viewers_menu {
-        let resp = ui.interact(label_rect, egui::Id::new(("rgrp_lbl", gi, g.name)), Sense::click());
+        let resp = ui.interact(label_rect, egui::Id::unique(("rgrp_lbl", gi, g.name)), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(label_rect.shrink(1.0), 3.0, theme::hover_fill(dark));
         }
         let txt = format!("{} ▾", g.name);
-        let gl = ui.painter().layout_no_wrap(txt, FontId::proportional(11.0), if resp.hovered() { theme::ink_primary(dark) } else { lcol });
+        let gl = ui.painter().layout_no_wrap(txt, FontId::proportional(10.0), if resp.hovered() { theme::ink_primary(dark) } else { lcol });
         ui.painter().galley(pos2(label_rect.center().x - gl.size().x * 0.5, label_rect.center().y - gl.size().y * 0.5), gl, lcol);
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("All {} commands", g.name.to_lowercase()));
         egui::Popup::menu(&resp).show(|ui| {
             show_group_menu(ui, g, d, dark, actions);
         });
     } else {
-        let gl = ui.painter().layout_no_wrap(g.name.into(), FontId::proportional(11.0), lcol);
+        let gl = ui.painter().layout_no_wrap(g.name.into(), FontId::proportional(10.0), lcol);
         ui.painter().galley(pos2(label_rect.center().x - gl.size().x * 0.5, label_rect.center().y - gl.size().y * 0.5), gl, lcol);
     }
 }
@@ -1322,8 +1513,8 @@ fn draw_collapsed_group(
 ) {
     let any_sel = g.items.iter().any(|i| i.selected);
     let rep = g.items.iter().find(|i| i.selected).or_else(|| g.items.first());
-    let br = rect.shrink2(vec2(2.0, 4.0));
-    let resp = ui.interact(br, egui::Id::new(("rgrp_coll", gi, g.name)), Sense::click());
+    let br = rect.shrink2(vec2(2.0, 2.0));
+    let resp = ui.interact(br, egui::Id::unique(("rgrp_coll", gi, g.name)), Sense::click());
     let bg = if any_sel {
         theme::sel_bg(dark)
     } else if resp.hovered() {
@@ -1337,11 +1528,11 @@ fn draw_collapsed_group(
     let accent = g.finish_accent.unwrap_or_else(|| theme::accent(dark));
     let icon_col = if any_sel { accent } else { theme::ink_primary(dark) };
     if let Some(it) = rep {
-        icons::paint_duotone(ui.painter(), Rect::from_center_size(pos2(br.center().x, br.top() + 20.0), Vec2::splat(24.0)), it.icon, icon_col);
+        icons::paint_duotone(ui.painter(), Rect::from_center_size(pos2(br.center().x, br.top() + 17.0), Vec2::splat(20.0)), it.icon, icon_col);
     }
     let lbl = format!("{} ▾", g.name);
-    let gl = ui.painter().layout_no_wrap(lbl, FontId::proportional(11.5), if any_sel { accent } else { theme::ink_secondary(dark) });
-    ui.painter().galley(pos2(br.center().x - gl.size().x * 0.5, br.bottom() - gl.size().y - 6.0), gl, icon_col);
+    let gl = ui.painter().layout_no_wrap(lbl, FontId::proportional(10.5), if any_sel { accent } else { theme::ink_secondary(dark) });
+    ui.painter().galley(pos2(br.center().x - gl.size().x * 0.5, br.bottom() - gl.size().y - 4.0), gl, icon_col);
 
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(g.name);
     egui::Popup::menu(&resp).show(|ui| {
@@ -1349,31 +1540,35 @@ fn draw_collapsed_group(
     });
 }
 
+fn show_results_viewers_menu(ui: &mut egui::Ui, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
+    let avail = available_result_tabs(d);
+    ui.label(theme::semibold("In this run").size(11.0).color(theme::ink_muted(dark)));
+    for &tab in &avail {
+        let (lbl, icon) = rtab_meta(tab);
+        if ui.add(icons::selectable(d.rview.tab == tab, icon, lbl)).clicked() {
+            actions.push(RibbonAction::SetResultsTab(tab));
+            ui.close();
+        }
+    }
+    let others: Vec<RTab> = ALL_RESULT_TABS.iter().copied().filter(|t| !avail.contains(t)).collect();
+    if !others.is_empty() {
+        ui.separator();
+        ui.label(theme::semibold("Needs other components").size(11.0).color(theme::ink_muted(dark)));
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            for tab in others {
+                let (lbl, icon) = rtab_meta(tab);
+                if ui.add(icons::selectable(d.rview.tab == tab, icon, RichText::new(lbl).weak())).clicked() {
+                    actions.push(RibbonAction::SetResultsTab(tab));
+                    ui.close();
+                }
+            }
+        });
+    }
+}
+
 fn show_group_menu(ui: &mut egui::Ui, g: &RGroup, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
     if g.viewers_menu {
-        let avail = available_result_tabs(d);
-        ui.label(theme::semibold("In this run").size(11.0).color(theme::ink_muted(dark)));
-        for &tab in &avail {
-            let (lbl, icon) = rtab_meta(tab);
-            if ui.add(icons::selectable(d.rview.tab == tab, icon, lbl)).clicked() {
-                actions.push(RibbonAction::SetResultsTab(tab));
-                ui.close();
-            }
-        }
-        let others: Vec<RTab> = ALL_RESULT_TABS.iter().copied().filter(|t| !avail.contains(t)).collect();
-        if !others.is_empty() {
-            ui.separator();
-            ui.label(theme::semibold("Needs other components").size(11.0).color(theme::ink_muted(dark)));
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for tab in others {
-                    let (lbl, icon) = rtab_meta(tab);
-                    if ui.add(icons::selectable(d.rview.tab == tab, icon, RichText::new(lbl).weak())).clicked() {
-                        actions.push(RibbonAction::SetResultsTab(tab));
-                        ui.close();
-                    }
-                }
-            });
-        }
+        show_results_viewers_menu(ui, d, dark, actions);
         return;
     }
     for item in &g.items {
@@ -1435,23 +1630,23 @@ fn draw_large_ribbon_btn(
         theme::ink_primary(dark)
     };
 
-    let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 18.0), Vec2::splat(24.0));
+    let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 14.0), Vec2::splat(20.0));
     icons::paint_duotone(ui.painter(), icon_rect, item.icon, icon_col);
 
-    // Label: up to 2 centered lines in 11.5 pt
+    // Label: up to 2 centered lines in 10.5 pt
     let mut lines = item.label.split('\n');
     let l1 = lines.next().unwrap_or("");
     let l2 = lines.next();
-    let font = if item.selected { theme::font_medium(11.5) } else { FontId::proportional(11.5) };
+    let font = if item.selected { theme::font_medium(10.5) } else { FontId::proportional(10.5) };
     if let Some(second) = l2 {
         let g1 = ui.painter().layout_no_wrap(l1.into(), font.clone(), text_col);
         let g2 = ui.painter().layout_no_wrap(second.into(), font, text_col);
-        let y0 = rect.top() + 34.0;
+        let y0 = rect.top() + 27.0;
         ui.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, y0), g1, text_col);
-        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y0 + 13.0), g2, text_col);
+        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y0 + 12.0), g2, text_col);
     } else {
         let g1 = ui.painter().layout_no_wrap(l1.into(), font, text_col);
-        let y0 = rect.top() + 39.0;
+        let y0 = rect.top() + 33.0;
         ui.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, y0), g1, text_col);
     }
 
@@ -1500,12 +1695,12 @@ fn draw_small_ribbon_btn(
         theme::ink_primary(dark)
     };
 
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), Vec2::splat(14.0)), item.icon, icon_col);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), Vec2::splat(13.0)), item.icon, icon_col);
     let lbl = item.label.replace('\n', " ");
-    let mut job = egui::text::LayoutJob::simple_singleline(lbl, FontId::proportional(11.5), text_col);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 24.0).max(16.0));
+    let mut job = egui::text::LayoutJob::simple_singleline(lbl, FontId::proportional(11.0), text_col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 22.0).max(16.0));
     let g = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(rect.left() + 22.0, rect.center().y - g.size().y * 0.5), g, text_col);
+    ui.painter().galley(pos2(rect.left() + 20.0, rect.center().y - g.size().y * 0.5), g, text_col);
 
     let resp = if item.enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1549,7 +1744,9 @@ fn handle_ribbon_item_click(resp: egui::Response, item: &RItem, d: &Doc, actions
                     }
                 }
             }
-            ItemMenu::ResultsViewers => {}
+            ItemMenu::ResultsViewers => {
+                show_results_viewers_menu(ui, d, ui.visuals().dark_mode, actions);
+            }
         });
     } else if item.enabled && resp.clicked() {
         if let Some(act) = &item.action {
@@ -1683,7 +1880,20 @@ pub fn show_status_bar(
                     let hx = ui.cursor().left() + ((hint_w - hg.size().x) * 0.5).max(8.0);
                     ui.painter().galley(pos2(hx, r.center().y - hg.size().y * 0.5), hg, theme::ink_muted(dark));
                 }
-                ui.painter().galley(pos2(r.right() - right_g.size().x - 10.0, r.center().y - right_g.size().y * 0.5), right_g, theme::ink_muted(dark));
+                let right_pos = pos2(r.right() - right_g.size().x - 10.0, r.center().y - right_g.size().y * 0.5);
+                let hw_rect = Rect::from_min_size(pos2(right_pos.x - 4.0, r.top() + 2.0), vec2(right_g.size().x + 8.0, r.height() - 4.0));
+                let hw_resp = ui
+                    .interact(hw_rect, egui::Id::unique("status_hw_btn"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open Hardware & Compute settings");
+                if hw_resp.hovered() {
+                    ui.painter().rect_filled(hw_rect, theme::r_sm() as f32, theme::hover_fill(dark));
+                }
+                let right_col = if hw_resp.hovered() { theme::ink_primary(dark) } else { theme::ink_muted(dark) };
+                ui.painter().galley(right_pos, right_g, right_col);
+                if hw_resp.clicked() {
+                    actions.push(RibbonAction::OpenHardware);
+                }
             });
         });
 }

@@ -963,7 +963,13 @@ impl TimingView {
             self.bus_cache_key = Some(bkey);
         }
 
-        let card_sub = format!("window {} – {}  ({})", fmt_time(self.t_view.0), fmt_time(self.t_view.1), t_sel.shown);
+        let t_fmt = viewkit::TimeFormat::for_span(t_min, t_max, n_play);
+        let card_sub = format!(
+            "window {} – {}  ({})",
+            t_fmt.fmt_with_unit(self.t_view.0),
+            t_fmt.fmt_with_unit(self.t_view.1),
+            t_sel.shown
+        );
         let page_h = ui.available_height();
         let mut fit_req = false;
         let mut next_lane_mode = self.lane_mode;
@@ -1054,7 +1060,15 @@ impl TimingView {
                             )
                             .on_hover_text(format!("Cursor B ({})", fmt_time(self.cursor_b)));
                             ui.label(RichText::new(&t_sel.shown).small().color(app_theme::ink_muted(dark)));
-                            ui.label(RichText::new(format!("Δt = {}{f_ab}", fmt_time(dt_ab))).monospace().strong());
+                            let dt_lbl = format!("Δt = {}{f_ab}", t_fmt.fmt_with_unit(dt_ab));
+                            let dt_sample = format!("Δt = {} (999.99 kHz)", t_fmt.fmt_with_unit(t_span));
+                            viewkit::fixed_mono_label(
+                                ui,
+                                &dt_lbl,
+                                &dt_sample,
+                                app_theme::FONT_MIN,
+                                app_theme::ink_primary(dark),
+                            );
                             ui.separator();
 
                             let label_of = |idx: Option<usize>| -> String {
@@ -1862,9 +1876,9 @@ impl TimingView {
                 let avg_dt = t_span / (r_time.len().saturating_sub(1).max(1) as f64);
                 let dt_ab = (self.cursor_b - self.cursor_a).abs();
                 let cursor_note = if dt_ab > 1e-18 {
-                    format!("Δt = {}", fmt_time(dt_ab))
+                    format!("Δt = {}", t_fmt.fmt_with_unit(dt_ab))
                 } else {
-                    format!("span {}", fmt_time(t_span))
+                    format!("span {}", t_fmt.fmt_with_unit(t_span))
                 };
                 let freq_val: String;
                 let freq_unit: &str;
@@ -1928,7 +1942,7 @@ impl TimingView {
                 };
 
                 let kpis = [
-                    viewkit::KpiItem::new("Playhead A", fmt_time(self.cursor_a), "").with_note(&cursor_note, None),
+                    viewkit::KpiItem::new("Playhead A", t_fmt.fmt_with_unit(self.cursor_a), "").with_note(&cursor_note, None),
                     viewkit::KpiItem::new(freq_lbl, freq_val, freq_unit).with_note(&freq_note, None),
                     viewkit::KpiItem::new(edge_lbl, edge_val, "").with_note(&edge_note, None),
                     viewkit::KpiItem::new("Timing violations", format!("{n_viol}"), "events")

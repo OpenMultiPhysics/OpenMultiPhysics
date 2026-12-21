@@ -549,14 +549,42 @@ impl ResultsView {
                             }
                         }
 
-                        if let Some(t) = cursor
+                        let has_multi_time = results
+                            .get(self.anim_case.min(results.len().saturating_sub(1)))
+                            .is_some_and(|r| r.sample_count() > 1);
+                        if has_multi_time
                             && self.tab == RTab::Plots
-                            && self.frame > 0
                             && !self.fft
                             && !static_x
                             && !xy_mode
                         {
-                            viewkit::now_line_themed(ui, &resp.transform, xs.v(t));
+                            let t_line = if self.play_time.is_finite() {
+                                self.play_time
+                            } else {
+                                cursor.unwrap_or(0.0)
+                            };
+                            viewkit::now_line_themed(ui, &resp.transform, xs.v(t_line));
+                            // Alt+click on time-domain plots seeks the canonical physical playhead
+                            let alt_click = resp.response.clicked()
+                                && !resp.response.dragged()
+                                && ui.input(|i| i.modifiers.alt);
+                            if alt_click
+                                && let Some(pos) = resp.response.interact_pointer_pos()
+                                && resp.transform.frame().contains(pos)
+                                && xs.a.abs() > 1e-30
+                            {
+                                let x_disp = resp.transform.value_from_position(pos).x;
+                                let t_seek = (x_disp - xs.b) / xs.a;
+                                if t_seek.is_finite() {
+                                    self.play_time = t_seek;
+                                    self.play_t = t_seek;
+                                    let ci = self.anim_case.min(results.len().saturating_sub(1));
+                                    let t_arr = results[ci].time_cow();
+                                    self.frame = Self::frame_for_time(&t_arr, t_seek);
+                                    self.playing = false;
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                         viewkit::order_lines(ui, &resp.transform, &ord, &xs);
 
@@ -991,14 +1019,16 @@ impl ResultsView {
                     ui.checkbox(&mut self.contour.show_markers, "Cases")
                         .on_hover_text("Show simulated operating-point markers (click a marker to select that case)");
                     ui.checkbox(&mut self.contour.show_labels, "Labels").on_hover_text("Show inline iso-contour level values");
-                    if (self.contour.zoom - 1.0).abs() > 1e-3
-                        || self.contour.pan[0].abs() > 1e-4
-                        || self.contour.pan[1].abs() > 1e-4
-                    {
-                        if ui.small_button("Fit").on_hover_text("Reset pan and zoom (or double-click map)").clicked() {
-                            self.contour.pan = [0.0, 0.0];
-                            self.contour.zoom = 1.0;
-                        }
+                    ui.separator();
+                    if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                        self.contour.zoom = (self.contour.zoom / 1.25).clamp(0.5, 16.0);
+                    }
+                    if ui.small_button("+").on_hover_text("Zoom in (or pinch / Ctrl+scroll / right-drag box)").clicked() {
+                        self.contour.zoom = (self.contour.zoom * 1.25).clamp(0.5, 16.0);
+                    }
+                    if ui.small_button("Fit").on_hover_text("Reset pan and zoom (or double-click map)").clicked() {
+                        self.contour.pan = [0.0, 0.0];
+                        self.contour.zoom = 1.0;
                     }
                 });
             });
@@ -1251,24 +1281,61 @@ impl ResultsView {
             return;
         }
 
-        // Interactive pan & zoom on the 2D contour canvas
+        // Interactive zoom (pinch / Ctrl+Cmd+scroll), right-drag box zoom, left-drag pan & double-click reset
         if resp.double_clicked() {
             self.contour.pan = [0.0, 0.0];
             self.contour.zoom = 1.0;
         }
-        if resp.dragged() {
+        if resp.hovered() {
+            let zd = ui.input(|i| i.zoom_delta());
+            if zd.is_finite() && (zd - 1.0).abs() > 1e-3 {
+                self.contour.zoom = (self.contour.zoom * zd as f64).clamp(0.5, 16.0);
+            }
+        }
+        let box_id = egui::Id::unique("contour_box_zoom_start");
+        if resp.drag_started_by(egui::PointerButton::Secondary)
+            && let Some(p) = resp.interact_pointer_pos()
+            && plot_rect.contains(p)
+        {
+            ui.ctx().data_mut(|m| m.insert_temp(box_id, p));
+        }
+        let box_start = ui.ctx().data(|m| m.get_temp::<Pos2>(box_id));
+        if let Some(p0) = box_start {
+            if let Some(p1) = ui.input(|i| i.pointer.interact_pos()) {
+                let b = Rect::from_two_pos(p0, p1).intersect(plot_rect);
+                if resp.drag_stopped_by(egui::PointerButton::Secondary) {
+                    ui.ctx().data_mut(|m| m.remove_temp::<Pos2>(box_id));
+                    if b.width() > 8.0 && b.height() > 8.0 {
+                        let frac_w = (b.width() / plot_rect.width()) as f64;
+                        let frac_h = (b.height() / plot_rect.height()) as f64;
+                        let cur_span = 1.0 / zoom;
+                        let cu = (b.center().x - plot_rect.left()) as f64 / plot_rect.width() as f64;
+                        let cv = 1.0 - (b.center().y - plot_rect.top()) as f64 / plot_rect.height() as f64;
+                        let u_center = (0.5 - 0.5 * cur_span + self.contour.pan[0]) + cu * cur_span;
+                        let v_center = (0.5 - 0.5 * cur_span + self.contour.pan[1]) + cv * cur_span;
+                        self.contour.pan[0] = (u_center - 0.5).clamp(-0.6, 0.6);
+                        self.contour.pan[1] = (v_center - 0.5).clamp(-0.6, 0.6);
+                        let new_zoom = zoom / frac_w.max(frac_h).max(0.05);
+                        self.contour.zoom = new_zoom.clamp(0.5, 16.0);
+                    }
+                } else {
+                    painter.rect_stroke(
+                        b,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5, theme::accent(dark)),
+                        StrokeKind::Inside,
+                    );
+                    painter.rect_filled(b, CornerRadius::ZERO, theme::accent(dark).gamma_multiply(0.12));
+                }
+            } else {
+                ui.ctx().data_mut(|m| m.remove_temp::<Pos2>(box_id));
+            }
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             self.contour.pan[0] =
                 (self.contour.pan[0] - (d.x as f64 / plot_rect.width() as f64) / zoom).clamp(-0.6, 0.6);
             self.contour.pan[1] =
                 (self.contour.pan[1] + (d.y as f64 / plot_rect.height() as f64) / zoom).clamp(-0.6, 0.6);
-        }
-        if resp.hovered() {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                let factor = (1.0 + scroll_y as f64 * 0.0025).clamp(0.75, 1.35);
-                self.contour.zoom = (self.contour.zoom * factor).clamp(0.5, 16.0);
-            }
         }
 
         let zoom = self.contour.zoom.clamp(0.5, 16.0);
@@ -1625,7 +1692,7 @@ impl ResultsView {
         if !has_pairs {
             self.spec_mode = SpecMode::Amplitude;
         }
-        let scale_id = egui::Id::new("res_spec_amp_scale");
+        let scale_id = egui::Id::unique("res_spec_amp_scale");
         let mut amp_scale = ui.ctx().data_mut(|d| d.get_temp::<SpecAmpScale>(scale_id)).unwrap_or_default();
 
         // Compact dashboard header bar
@@ -1710,6 +1777,63 @@ impl ResultsView {
             });
         ui.add_space(10.0);
 
+        let has_harm_3d = results
+            .get(self.anim_case.min(results.len().saturating_sub(1)))
+            .is_some_and(|r| !r.harmonics.is_empty() && !r.visuals.is_empty());
+        if has_harm_3d {
+            viewkit::in_3d_row(ui, &[("Harmonic response", "displacement")]);
+            ui.add_space(6.0);
+        }
+        // Campbell RPM–Order / Gear Whine section when gear_nvh or order curves are present
+        let campbell_curves: Vec<(&str, &omp::run::Curve)> = results
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| self.case_on.get(*ci).copied().unwrap_or(true))
+            .flat_map(|(_, r)| r.curves.iter().map(move |c| (r.case_name.as_str(), c)))
+            .filter(|(_, c)| {
+                let comp = c.comp.to_ascii_lowercase();
+                let name = c.name.to_ascii_lowercase();
+                let x = c.x_name.to_ascii_lowercase();
+                comp.contains("nvh")
+                    || comp.contains("campbell")
+                    || name.contains("campbell")
+                    || name.contains("order")
+                    || name.contains("whine")
+                    || (x.contains("rpm") && (name.contains("hz") || name.contains("db") || name.contains("gmf")))
+            })
+            .collect();
+        if !campbell_curves.is_empty() {
+            viewkit::chart_card(
+                ui,
+                "Campbell RPM–Order / Gear Whine",
+                Some("order & whine response curves"),
+                |_| {},
+                |ui| {
+                    let resp = viewkit::with_legend(ui, viewkit::plot("campbell_rpm_order").height(240.0)).show(
+                        ui,
+                        |pu| {
+                            let mut hv = Hover::begin(pu, None);
+                            for (idx, (cname, c)) in campbell_curves.iter().enumerate() {
+                                let pts: Vec<[f64; 2]> = c
+                                    .x
+                                    .iter()
+                                    .zip(&c.y)
+                                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                    .map(|(&x, &y)| [x, y])
+                                    .collect();
+                                if !pts.is_empty() {
+                                    let lbl = format!("{cname} · {}: {}", c.comp, c.name);
+                                    hv.line(pu, lbl, theme::series_line(idx, dark), 1.8, LineStyle::Solid, &c.unit, pts);
+                                }
+                            }
+                            hv
+                        },
+                    );
+                    resp.inner.paint(ui, &resp.transform, "RPM", "rpm");
+                },
+            );
+            ui.add_space(10.0);
+        }
         if has_pairs && self.spec_mode != SpecMode::Amplitude {
             self.spectra_complex(ui, results, reset);
             return;
@@ -2014,7 +2138,7 @@ impl ResultsView {
             h.finish()
         };
 
-        let wf_id = egui::Id::new("res_spec_waterfall_cache");
+        let wf_id = egui::Id::unique("res_spec_waterfall_cache");
         let cached = ui.ctx().data_mut(|d| d.get_temp::<WaterfallCache>(wf_id));
         let wf = if let Some(hit) = cached.filter(|c| c.key == cache_key) {
             hit
@@ -2295,7 +2419,13 @@ impl ResultsView {
         }
         let ref_sub = self.spec_ref.as_ref().map(|(c, b)| format!("ref: {c} · {b}"));
         let h = (ui.available_height() - 56.0).max(260.0);
+        let active_ci = self.anim_case.min(results.len().saturating_sub(1));
+        let now_f: Option<f64> = self
+            .harm
+            .as_ref()
+            .and_then(|hv| results.get(active_ci)?.harmonics.get(hv.freq).map(|hm| hm.freq));
         let mut card_reset = false;
+        let mut clicked_f: Option<f64> = None;
         if self.spec_mode == SpecMode::Bode {
             egui::ScrollArea::vertical().id_salt("spec_bode_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 viewkit::chart_card(
@@ -2307,7 +2437,9 @@ impl ResultsView {
                             card_reset = true;
                         }
                     },
-                    |ui| viewkit::bode_ex(ui, "spec_bode", &curves, None, h, reset),
+                    |ui| {
+                        clicked_f = viewkit::bode_ex_click(ui, "spec_bode", &curves, now_f, h, reset);
+                    },
                 );
             });
         } else {
@@ -2326,9 +2458,32 @@ impl ResultsView {
                     }
                 },
                 |ui| {
-                    viewkit::nyquist_ex(ui, "spec_nyq", &curves, &unit, None, ui.available_width().min(h * 1.5), h, reset);
+                    clicked_f = viewkit::nyquist_ex_click(
+                        ui,
+                        "spec_nyq",
+                        &curves,
+                        &unit,
+                        now_f,
+                        ui.available_width().min(h * 1.5),
+                        h,
+                        reset,
+                    );
                 },
             );
+        }
+        if let Some(f_hz) = clicked_f
+            && let Some(r) = results.get(active_ci)
+            && !r.harmonics.is_empty()
+        {
+            let best_i = r
+                .harmonics
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1.freq - f_hz).abs().total_cmp(&(b.1.freq - f_hz).abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.harm.get_or_insert_with(Default::default).freq = best_i;
+            ui.ctx().request_repaint();
         }
         if card_reset {
             self.reset_plots = true;

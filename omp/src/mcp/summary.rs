@@ -106,8 +106,14 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     let mut s = String::new();
     let n_samples = r.sample_count();
     let last = n_samples.saturating_sub(1);
+    let rt_suffix = match (r.solver_wall_time, r.realtime_speedup()) {
+        (Some(sw), Some(sp)) => format!(" (solve: {sw:.2} s, {} real-time)", crate::run::format_realtime_speed(sp)),
+        (None, Some(sp)) => format!(" ({} real-time)", crate::run::format_realtime_speed(sp)),
+        (Some(sw), None) => format!(" (solve: {sw:.2} s)"),
+        (None, None) => String::new(),
+    };
     s += &format!(
-        "case [{}] '{}' ({}): {} in {:.2} s wall; {} samples{}\n",
+        "case [{}] '{}' ({}): {} in {:.2} s wall{rt_suffix}; {} samples{}\n",
         r.case,
         r.case_name,
         r.kind.key(),

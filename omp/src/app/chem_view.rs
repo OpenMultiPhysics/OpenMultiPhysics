@@ -1700,7 +1700,8 @@ impl ChemView {
                         self.at_ign = false;
                     }
                     if !self.at_ign {
-                        ui.label(RichText::new(format!("({})", viewkit::fmt_time(t_of(self.at)))).weak());
+                        let tf = viewkit::TimeFormat::for_span(t_of(0.0), t_of(1.0), 200);
+                        ui.label(RichText::new(format!("({})", tf.fmt_with_unit(t_of(self.at)))).monospace().weak());
                     } else {
                         ui.label(RichText::new("(at ignition)").color(theme::info(dark)));
                     }

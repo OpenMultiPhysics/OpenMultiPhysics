@@ -416,7 +416,7 @@ impl Default for MagOverlay3d {
             hide_air: false,
             show_contours: true,
             n_contours: 14,
-            show_vectors: true,
+            show_vectors: false,
             vector_h: false,
             vector_density: 14,
             log_scale: false,
@@ -793,7 +793,8 @@ impl MagOverlay3d {
 
             let mut on = m3d_opts.show_isosurface;
             viewkit::filter_card(ui, "r3d_mag_iso", views::ISO, "Iso-surface |B|", &mut on, false, |ui| {
-                ui.add(egui::Slider::new(&mut m3d_opts.iso_frac, 0.05..=0.95).text("|B| / B_max").max_decimals(2));
+                ui.add(egui::Slider::new(&mut m3d_opts.iso_levels, 2..=10).text("Levels"))
+                    .on_hover_text("Number of nested |B| contour surfaces colored by field value");
                 ui.add(egui::Slider::new(&mut m3d_opts.iso_alpha, 0.1..=1.0).text("Opacity").max_decimals(2));
             });
             m3d_opts.show_isosurface = on;

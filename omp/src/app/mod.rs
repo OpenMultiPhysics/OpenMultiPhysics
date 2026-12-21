@@ -26,6 +26,7 @@ mod fields3d;
 mod flow;
 mod geom_editor;
 mod geom_nav;
+mod hardware_prefs;
 mod harmonic;
 mod home;
 mod icons;
@@ -102,6 +103,7 @@ pub(crate) enum BottomTab {
 pub(super) enum PrefsTab {
     Appearance,
     Canvas,
+    Hardware,
     Shortcuts,
     RemoteWorkers,
 }
@@ -738,6 +740,7 @@ fn active_gpu_line(cc: &eframe::CreationContext<'_>) -> Option<String> {
 impl OmpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        hardware_prefs::init();
         icons::register_all_kit_icons();
         theme::sync_solidcraft(cc.egui_ctx.global_style().visuals.dark_mode);
         // Share the GUI's single wgpu adapter/device/queue with omp-render (pde_gpu, sph_gpu,
@@ -912,7 +915,16 @@ impl OmpApp {
                 d.set_loaded_results(results);
                 // OMP_FRAME=<n>: result frame shown at start-up (scripted checks)
                 if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
-                    d.rview.frame = f;
+                    if let Some(r0) = d.results.first() {
+                        if let Some(snap) = r0.frames.get(f.min(r0.frames.len().saturating_sub(1))) {
+                            d.rview.frame = f.min(r0.frames.len().saturating_sub(1));
+                            d.rview.play_time = snap.t;
+                        } else {
+                            d.rview.frame = f;
+                        }
+                    } else {
+                        d.rview.frame = f;
+                    }
                 }
             }
             if has_opt_mc {
@@ -945,6 +957,10 @@ impl OmpApp {
         if let Ok(panel) = std::env::var("OMP_OPEN_PANEL") {
             match panel.to_ascii_lowercase().as_str() {
                 "prefs" | "preferences" => app.sheet = ribbon::ActiveSheet::Preferences,
+                "hardware" | "compute" => {
+                    app.prefs_tab = PrefsTab::Hardware;
+                    app.sheet = ribbon::ActiveSheet::Preferences;
+                }
                 "export" => app.sheet = ribbon::ActiveSheet::Export,
                 "materials" => app.sheet = ribbon::ActiveSheet::Materials,
                 "tables" => app.sheet = ribbon::ActiveSheet::Tables,
@@ -964,6 +980,7 @@ impl OmpApp {
         }
         if app.docs[0].canvas.selected.is_some() {
             app.inspector = ribbon::InspectorPage::Selection;
+            app.lib_open = false;
         }
         if app.show_geom_editor {
             app.docs[0].set_workspace(ribbon::Workspace::Geometry);
@@ -1032,6 +1049,9 @@ impl OmpApp {
                             d.touch();
                             d.commit();
                         }
+                        if !d.has_geometry() {
+                            d.geom_editor.cad_ui.scratch = false;
+                        }
                         geom_editor::retain_cad_views(d, self.render_state.as_ref());
                     }
                     d.set_workspace(ws);
@@ -1057,18 +1077,17 @@ impl OmpApp {
                 RibbonAction::SetStudySub(sub) => {
                     self.close_active_sheet(ctx);
                     let d = &mut self.docs[self.active];
-                    d.set_workspace(Workspace::Study);
                     d.study_sub = sub;
-                    d.view = match sub {
-                        StudySubView::Cases => View::Cases,
-                        StudySubView::Run | StudySubView::Outputs => View::RunSetup,
-                    };
+                    d.set_workspace(Workspace::Study);
+                    if matches!(sub, StudySubView::Run | StudySubView::Outputs) {
+                        d.run_mode = doc::RunMode::Study;
+                    }
                 }
                 RibbonAction::SetOptSub(sub) => {
                     self.close_active_sheet(ctx);
                     let d = &mut self.docs[self.active];
-                    d.set_workspace(Workspace::Optimize);
                     d.opt_sub = sub;
+                    d.set_workspace(Workspace::Optimize);
                 }
                 RibbonAction::SetResultsTab(tab) => {
                     self.close_active_sheet(ctx);
@@ -1078,9 +1097,18 @@ impl OmpApp {
                 }
                 RibbonAction::SetStudyKind(k) => {
                     let d = &mut self.docs[self.active];
+                    d.run_mode = doc::RunMode::Study;
                     if d.project.study.kind != k {
                         d.project.study.kind = k;
                         d.touch();
+                        if !d.live_supported() {
+                            if d.rt_running() {
+                                d.stop_run();
+                            }
+                            if d.workspace == Workspace::Live {
+                                d.set_workspace(Workspace::Model);
+                            }
+                        }
                     }
                 }
                 RibbonAction::OpenSheet(s) => {
@@ -1131,10 +1159,27 @@ impl OmpApp {
                         self.open_msgs(tab);
                     }
                 }
-                RibbonAction::RunStudy => self.run_clicked(),
-                RibbonAction::RunLive => self.realtime_clicked(ctx),
-                RibbonAction::RunOptimization => self.request_run(doc::RunKind::Optimization),
-                RibbonAction::RunMonteCarlo => self.request_run(doc::RunKind::MonteCarlo),
+                RibbonAction::RunSelected => self.run_selected(ctx),
+                RibbonAction::RunStudy => {
+                    self.docs[self.active].run_mode = doc::RunMode::Study;
+                    self.run_clicked();
+                }
+                RibbonAction::RunLive => {
+                    self.docs[self.active].run_mode = doc::RunMode::Live;
+                    self.realtime_clicked(ctx);
+                }
+                RibbonAction::RunOptimization => {
+                    self.docs[self.active].run_mode = doc::RunMode::Optimization;
+                    self.request_run(doc::RunKind::Optimization);
+                }
+                RibbonAction::RunDoe => {
+                    self.docs[self.active].run_mode = doc::RunMode::Doe;
+                    self.request_run(doc::RunKind::Doe);
+                }
+                RibbonAction::RunMonteCarlo => {
+                    self.docs[self.active].run_mode = doc::RunMode::MonteCarlo;
+                    self.request_run(doc::RunKind::MonteCarlo);
+                }
                 RibbonAction::StopRun => self.docs[self.active].stop_run(),
                 RibbonAction::ToggleConnectMode => {
                     let d = &mut self.docs[self.active];
@@ -1170,23 +1215,8 @@ impl OmpApp {
                 }
                 RibbonAction::AlignSelected => {
                     let d = &mut self.docs[self.active];
-                    if d.canvas.multi.len() > 1 {
-                        let ys: Vec<f32> = d
-                            .project
-                            .components
-                            .iter()
-                            .filter(|c| d.canvas.multi.contains(&c.id))
-                            .map(|c| c.pos[1])
-                            .collect();
-                        if !ys.is_empty() {
-                            let avg_y = (ys.iter().sum::<f32>() / ys.len() as f32 / 10.0).round() * 10.0;
-                            for c in &mut d.project.components {
-                                if d.canvas.multi.contains(&c.id) {
-                                    c.pos[1] = avg_y;
-                                }
-                            }
-                            d.touch();
-                        }
+                    if d.canvas.align_selected(&mut d.project) {
+                        d.touch();
                     }
                 }
                 RibbonAction::ZoomFitMap => {
@@ -1204,6 +1234,7 @@ impl OmpApp {
                     d.canvas.selected = Some(Selection::Note(idx));
                     d.canvas.props_open = true;
                     self.inspector = InspectorPage::Selection;
+                    self.lib_open = false;
                     d.touch();
                 }
                 RibbonAction::EnterSubassembly => {
@@ -1226,6 +1257,21 @@ impl OmpApp {
                         d.touch();
                     } else {
                         d.model_sub = ModelSubView::Map;
+                    }
+                }
+                RibbonAction::OpenSubExposure => {
+                    let d = &mut self.docs[self.active];
+                    if matches!(d.canvas.selected, Some(Selection::Comp(_))) {
+                        d.canvas.props_open = true;
+                        d.canvas.props_decided = true;
+                        self.inspector = InspectorPage::Selection;
+                        self.lib_open = false;
+                        ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_open_sub_exposure"), true));
+                    } else {
+                        d.messages.push((
+                            false,
+                            "Select a component inside the subassembly to expose its interfaces or parameters.".into(),
+                        ));
                     }
                 }
                 RibbonAction::SetMapColorMode(mode) => {
@@ -1258,8 +1304,23 @@ impl OmpApp {
                 RibbonAction::OpenScriptDialog => {
                     self.show_script_window = !self.show_script_window;
                 }
+                RibbonAction::OpenHardware => {
+                    if self.sheet == ActiveSheet::Preferences && self.prefs_tab == PrefsTab::Hardware {
+                        self.close_active_sheet(ctx);
+                    } else {
+                        self.open_prefs(PrefsTab::Hardware);
+                    }
+                }
                 RibbonAction::OpenRemoteWorkers => {
                     worker_status::set_open(ctx, !worker_status::is_open(ctx));
+                }
+                RibbonAction::AddGeometry => {
+                    self.close_active_sheet(ctx);
+                    self.home = false;
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Geometry);
+                    d.geom_sub = GeomSubView::Cad;
+                    d.geom_editor.stage = geom_editor::GeomEditorStage::SketchCad;
                 }
                 RibbonAction::CadCommand(cmd) => {
                     let d = &mut self.docs[self.active];
@@ -1341,6 +1402,16 @@ impl OmpApp {
                     }
                     ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_result_filter_focus"), filter.to_string()));
                     self.inspector = InspectorPage::Selection;
+                    self.lib_open = false;
+                }
+                RibbonAction::TogglePlotFft => {
+                    let d = &mut self.docs[self.active];
+                    if d.results.iter().any(|r| !r.spectra.is_empty()) {
+                        d.rview.tab = results::RTab::Spectra;
+                    } else {
+                        d.rview.tab = results::RTab::Plots;
+                        d.rview.fft = !d.rview.fft;
+                    }
                 }
                 RibbonAction::OpenRenderExport => {
                     let d = &mut self.docs[self.active];
@@ -1348,11 +1419,32 @@ impl OmpApp {
                     ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_open_render_export"), true));
                 }
                 RibbonAction::CopyScreenshot => {
-                    ctx.request_screenshot(|_| {});
+                    let ctx_cb = ctx.clone();
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let dir = std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join("Pictures"))
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let out_path = dir.join(format!("openmultiphysics_{ts}.png"));
+                    ctx.request_screenshot(move |img| {
+                        let [w, h] = img.size;
+                        let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                        let msg = match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                            Some(buf) => match buf.save(&out_path) {
+                                Ok(()) => (false, format!("Saved screenshot to {}", out_path.display())),
+                                Err(e) => (true, format!("Failed to save screenshot: {e}")),
+                            },
+                            None => (true, "Failed to encode screenshot image buffer".to_string()),
+                        };
+                        ctx_cb.data_mut(|m| m.insert_temp(egui::Id::unique("omp_shot_msg"), msg));
+                        ctx_cb.request_repaint();
+                    });
                 }
                 RibbonAction::ExportReport => {
                     self.close_active_sheet(ctx);
-                    export_menu::open(ctx, export_menu::ExportKind::Vtu);
                     self.sheet = ActiveSheet::Export;
                 }
                 RibbonAction::OpenCalibration => {
@@ -1365,7 +1457,8 @@ impl OmpApp {
                     reliability_window::set_open(ctx, !reliability_window::is_open(ctx));
                 }
                 RibbonAction::OpenStructuralCodes => {
-                    fatigue_window::set_open(ctx, true);
+                    let d = &mut self.docs[self.active];
+                    d.rview.struct_post.open = !d.rview.struct_post.open;
                 }
                 RibbonAction::OpenRobotImport => {
                     self.import_robot_dialog();
@@ -1397,6 +1490,7 @@ impl OmpApp {
 
     /// An empty model in a new tab (auto-opens the Component Library so building can start immediately).
     fn new_tab(&mut self) {
+        self.inspector = ribbon::InspectorPage::Library;
         self.lib_open = true;
         let cur = &self.docs[self.active];
         if cur.pristine() && cur.project == Project::default() {
@@ -1422,7 +1516,10 @@ impl OmpApp {
     pub(super) fn import_robot_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Import Robot (MJCF / URDF / UsdPhysics)")
-            .add_filter("Robot models (MJCF, URDF, UsdPhysics)", &["xml", "mjcf", "urdf", "usda"])
+            .add_filter(
+                "Robot models (MJCF, URDF, UsdPhysics)",
+                &["xml", "mjcf", "urdf", "usd", "usda", "usdc", "usdz"],
+            )
             .pick_file()
         {
             let default_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported Robot").to_string();
@@ -1444,7 +1541,7 @@ impl OmpApp {
             let ext = dlg.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
             let fmt_lbl = match ext.as_str() {
                 "urdf" => "URDF",
-                "usda" | "usd" => "UsdPhysics",
+                "usda" | "usd" | "usdc" | "usdz" => "UsdPhysics",
                 "mjcf" => "MJCF",
                 "xml" => "MJCF / URDF XML",
                 _ => "Auto-detect",
@@ -1529,7 +1626,27 @@ impl OmpApp {
                     add_contact_sensors: dlg.add_contact_sensors,
                     model_name,
                 };
-                match omp::robotics::import_robot_from_path(&dlg.path, &opts) {
+                let path_for_thread = dlg.path.clone();
+                let import_res = std::thread::Builder::new()
+                    .name("omp-robot-import".into())
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn(move || {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            omp::robotics::import_robot_from_path(&path_for_thread, &opts)
+                        }))
+                        .unwrap_or_else(|payload| {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unexpected internal panic");
+                            Err(format!("internal error during robot import: {msg}"))
+                        })
+                    })
+                    .map_err(|e| format!("failed to spawn robot import worker: {e}"))
+                    .and_then(|h| h.join().map_err(|_| "robot import worker terminated unexpectedly".to_string()))
+                    .and_then(|inner| inner);
+                match import_res {
                     Ok((p, rep)) => {
                         let mut d = Doc::new(p, None);
                         d.messages.push((
@@ -1544,6 +1661,9 @@ impl OmpApp {
                                 rep.contact_sensors.len()
                             ),
                         ));
+                        for note in rep.notes {
+                            d.messages.push((false, note));
+                        }
                         self.add_doc(d, true);
                     }
                     Err(e) => {
@@ -1808,7 +1928,7 @@ impl OmpApp {
         }) else {
             return;
         };
-        if blocked {
+        if blocked || !omp::exec::hardware_settings().preflight_warnings {
             self.launch_run_cases(doc_idx, kind, cases);
             return;
         }
@@ -1842,6 +1962,17 @@ impl OmpApp {
     /// The Run button / F5: asks first when any active case already has up-to-date results.
     fn run_clicked(&mut self) {
         self.request_run(doc::RunKind::Regular);
+    }
+
+    /// Launches whichever study mode is currently selected on the active document's Run button.
+    fn run_selected(&mut self, ctx: &egui::Context) {
+        match self.docs[self.active].effective_run_mode() {
+            doc::RunMode::Study => self.request_run(doc::RunKind::Regular),
+            doc::RunMode::Live => self.realtime_clicked(ctx),
+            doc::RunMode::Optimization => self.request_run(doc::RunKind::Optimization),
+            doc::RunMode::Doe => self.request_run(doc::RunKind::Doe),
+            doc::RunMode::MonteCarlo => self.request_run(doc::RunKind::MonteCarlo),
+        }
     }
 
     /// The Real-Time button: assesses model suitability and either launches immediately,
@@ -1970,7 +2101,7 @@ impl OmpApp {
         }
         let run = ctx.input_mut(|i| i.consume_key(M::NONE, Key::F5));
         if run {
-            self.run_clicked();
+            self.run_selected(ctx);
         }
         // Workspace switching: Cmd/Ctrl+1..6 follow the six ribbon tabs in workflow order
         let (w1, w2, w3, w4, w5, w6) = ctx.input_mut(|i| {
@@ -1984,7 +2115,8 @@ impl OmpApp {
             )
         });
         let ws_target = if w1 {
-            Some(ribbon::Workspace::Geometry)
+            let d = &self.docs[self.active];
+            (d.has_geometry() || d.workspace == ribbon::Workspace::Geometry).then_some(ribbon::Workspace::Geometry)
         } else if w2 {
             Some(ribbon::Workspace::Model)
         } else if w3 {
@@ -1994,7 +2126,8 @@ impl OmpApp {
         } else if w5 {
             Some(ribbon::Workspace::Results)
         } else if w6 {
-            Some(ribbon::Workspace::Live)
+            let d = &self.docs[self.active];
+            (d.live_supported() || d.rt_running()).then_some(ribbon::Workspace::Live)
         } else {
             None
         };
@@ -2005,6 +2138,9 @@ impl OmpApp {
                 if cad_workspace::persist_cad_doc(d) {
                     d.touch();
                     d.commit();
+                }
+                if !d.has_geometry() {
+                    d.geom_editor.cad_ui.scratch = false;
                 }
                 geom_editor::retain_cad_views(d, self.render_state.as_ref());
             }
@@ -3388,6 +3524,7 @@ impl OmpApp {
                 for (tab, icon, label) in [
                     (PrefsTab::Appearance, ic::SUN, "Appearance"),
                     (PrefsTab::Canvas, ic::MAP, "Canvas"),
+                    (PrefsTab::Hardware, ic::COMPUTE, "Hardware"),
                     (PrefsTab::Shortcuts, ic::HELP, "Shortcuts"),
                     (PrefsTab::RemoteWorkers, ic::SLIDERS, "Remote workers"),
                 ] {
@@ -3609,6 +3746,29 @@ impl OmpApp {
                             }
                         });
                     }
+                    PrefsTab::Hardware => {
+                        let hw_act = {
+                            let d = &mut self.docs[self.active];
+                            let act = hardware_prefs::show_contents(
+                                ui,
+                                &mut d.project,
+                                &self.hw_label,
+                                &self.version_lines,
+                            );
+                            if act.project_changed {
+                                d.touch();
+                            }
+                            act
+                        };
+                        if hw_act.open_study_setup {
+                            self.sheet = ribbon::ActiveSheet::None;
+                            self.show_prefs = false;
+                            self.home = false;
+                            let d = &mut self.docs[self.active];
+                            d.study_sub = ribbon::StudySubView::Run;
+                            d.set_workspace(ribbon::Workspace::Study);
+                        }
+                    }
                     PrefsTab::Shortcuts => {
                         egui::ScrollArea::vertical().id_salt("prefs_shortcuts").show(ui, |ui| {
                             ui.heading("Keyboard Shortcuts");
@@ -3704,13 +3864,28 @@ impl OmpApp {
         let mut entries: Vec<Entry> = Vec::new();
 
         // 1. Workspaces, actions & tools
-        let builtin: &[(&str, icons::Icon, &str, String, Cmd)] = &[
-            ("Workspace", icons::GEOM, "Geometry", format!("{m}1"), Cmd::Workspace(ribbon::Workspace::Geometry)),
+        let (pal_has_geom, pal_live_ok) = if self.home {
+            (true, true)
+        } else {
+            let d = &self.docs[self.active];
+            (d.has_geometry() || d.workspace == ribbon::Workspace::Geometry, d.live_supported() || d.rt_running())
+        };
+        let mut builtin: Vec<(&str, icons::Icon, &str, String, Cmd)> = Vec::new();
+        if pal_has_geom {
+            builtin.push(("Workspace", icons::GEOM, "Geometry", format!("{m}1"), Cmd::Workspace(ribbon::Workspace::Geometry)));
+        } else {
+            builtin.push(("Action", icons::GEOM, "Add Geometry", "CAD".into(), Cmd::ToggleGeom));
+        }
+        builtin.extend([
             ("Workspace", ic::MAP, "Model", format!("{m}2"), Cmd::Workspace(ribbon::Workspace::Model)),
             ("Workspace", ic::SLIDERS, "Study", format!("{m}3"), Cmd::Workspace(ribbon::Workspace::Study)),
             ("Workspace", icons::views::OPTIMIZE, "Optimize", format!("{m}4"), Cmd::Workspace(ribbon::Workspace::Optimize)),
             ("Workspace", ic::CHART, "Results", format!("{m}5"), Cmd::Workspace(ribbon::Workspace::Results)),
-            ("Workspace", ic::VEHICLE, "Live", format!("{m}6"), Cmd::Workspace(ribbon::Workspace::Live)),
+        ]);
+        if pal_live_ok {
+            builtin.push(("Workspace", ic::VEHICLE, "Live", format!("{m}6"), Cmd::Workspace(ribbon::Workspace::Live)));
+        }
+        builtin.extend([
             ("Action", ic::PLAY, "Run Study", "F5".into(), Cmd::RunStudy),
             ("Action", ic::FIT, "Fit Model Map", "F".into(), Cmd::FitMap),
             ("Action", ic::COPY, "Copy Selected Component(s)", format!("{m}C"), Cmd::CopySelected),
@@ -3754,6 +3929,13 @@ impl OmpApp {
             ),
             (
                 "Tool",
+                ic::COMPUTE,
+                "Hardware & Compute Settings",
+                "Preferences".into(),
+                Cmd::OpenPrefs(PrefsTab::Hardware),
+            ),
+            (
+                "Tool",
                 ic::SLIDERS,
                 "Remote Workers Configuration",
                 "Preferences".into(),
@@ -3765,7 +3947,7 @@ impl OmpApp {
             ("File", ic::FOLDER_OPEN, "Open Model…", format!("{m}O"), Cmd::OpenFile),
             ("File", ic::SAVE, "Save", format!("{m}S"), Cmd::Save),
             ("File", ic::SAVE, "Save As…", format!("{m}⇧S"), Cmd::SaveAs),
-        ];
+        ]);
         for (grp, icon, lbl, det, cmd) in builtin {
             if q.is_empty()
                 || lbl.to_lowercase().contains(&q)
@@ -3774,7 +3956,7 @@ impl OmpApp {
             {
                 entries.push(Entry {
                     group: grp,
-                    icon: *icon,
+                    icon,
                     label: (*lbl).into(),
                     detail: det.clone(),
                     cmd: cmd.clone(),
@@ -3930,7 +4112,7 @@ impl OmpApp {
                 }
                 Cmd::RunStudy => {
                     self.home = false;
-                    self.run_clicked();
+                    self.run_selected(ctx);
                 }
                 Cmd::FitMap => {
                     self.home = false;
@@ -3966,7 +4148,12 @@ impl OmpApp {
                 Cmd::ToggleLib => {
                     self.home = false;
                     self.docs[self.active].view = View::Map;
-                    self.lib_open = !self.lib_open;
+                    if self.inspector == ribbon::InspectorPage::Library {
+                        self.inspector = ribbon::InspectorPage::None;
+                    } else {
+                        self.inspector = ribbon::InspectorPage::Library;
+                    }
+                    self.lib_open = self.inspector == ribbon::InspectorPage::Library;
                 }
                 Cmd::TogglePreview => self.show_preview = !self.show_preview,
                 Cmd::ToggleGeom => {
@@ -4006,7 +4193,17 @@ impl OmpApp {
                 Cmd::SaveAs => self.save_active(true, false),
                 Cmd::JumpComp(id) => {
                     self.home = false;
+                    self.inspector = ribbon::InspectorPage::Selection;
+                    self.lib_open = false;
                     let d = &mut self.docs[self.active];
+                    d.set_workspace(ribbon::Workspace::Model);
+                    if d.model_sub == ribbon::ModelSubView::View3d {
+                        d.model_sub = if d.has_geometry() {
+                            ribbon::ModelSubView::Split
+                        } else {
+                            ribbon::ModelSubView::Map
+                        };
+                    }
                     d.view = View::Map;
                     d.canvas.selected = Some(Selection::Comp(id));
                     d.canvas.multi.clear();
@@ -4018,6 +4215,14 @@ impl OmpApp {
                 Cmd::InsertKind(kind) => {
                     self.home = false;
                     let d = &mut self.docs[self.active];
+                    d.set_workspace(ribbon::Workspace::Model);
+                    if d.model_sub == ribbon::ModelSubView::View3d {
+                        d.model_sub = if d.has_geometry() {
+                            ribbon::ModelSubView::Split
+                        } else {
+                            ribbon::ModelSubView::Map
+                        };
+                    }
                     d.view = View::Map;
                     d.canvas.placing = Some(kind);
                     d.canvas.placing_sub = None;
@@ -4513,6 +4718,9 @@ impl eframe::App for OmpApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(script) = &mut self.input_script {
             script.feed(ctx, raw);
+            if script.take_quit_requested() {
+                self.allow_close = true;
+            }
         }
     }
 
@@ -4565,9 +4773,16 @@ impl eframe::App for OmpApp {
         {
             self.pending_after_save = None;
         }
+        if let Some(shot_msg) = ctx.data_mut(|m| m.remove_temp::<(bool, String)>(egui::Id::unique("omp_shot_msg"))) {
+            self.docs[self.active].messages.push(shot_msg);
+        }
         if !self.docs[self.active].saving() {
-            for job in self.assistant.take_jobs() {
-                self.docs[self.active].run_job(job);
+            let jobs = self.assistant.take_jobs();
+            if !jobs.is_empty() {
+                self.home = false;
+                for job in jobs {
+                    self.docs[self.active].run_job(job);
+                }
             }
         }
         {
@@ -4638,6 +4853,7 @@ impl eframe::App for OmpApp {
                     if d.canvas.selected.is_some() && d.canvas.selected != self.msgs_seen.2 && !d.canvas.props_decided {
                         d.canvas.props_open = true;
                         self.inspector = ribbon::InspectorPage::Selection;
+                        self.lib_open = false;
                     }
                     if nerr_msgs > self.msgs_seen.1
                         && !(self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels))
@@ -4655,8 +4871,21 @@ impl eframe::App for OmpApp {
                 d.canvas.props_decided = false;
                 self.msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             }
+            // Leave Live workspace if the selected study no longer supports it.
+            {
+                let d = &mut self.docs[self.active];
+                if d.workspace == ribbon::Workspace::Live && !d.live_supported() && !d.rt_running() {
+                    d.set_workspace(ribbon::Workspace::Model);
+                }
+            }
             // 3) Workflow ribbon (Study block | Tabs + Groups | Run block)
-            ribbon::show_ribbon(ui, &self.docs[self.active], self.inspector, &mut ribbon_actions);
+            ribbon::show_ribbon(
+                ui,
+                &self.docs[self.active],
+                self.inspector,
+                self.render_state.is_some(),
+                &mut ribbon_actions,
+            );
             let modal_open = self.pending.is_some()
                 || self.doc_kind.is_some()
                 || self.cmd_palette_open
@@ -4680,23 +4909,34 @@ impl eframe::App for OmpApp {
                 tree_auto_closed,
                 assistant,
                 render_state,
+                sheet,
                 ..
             } = self;
+            // Strict single-source sync between lib_open and InspectorPage::Library.
+            *lib_open = *inspector == ribbon::InspectorPage::Library;
             // 4) Collapsible 216 px bottom drawer above the status bar (Model check / Log / Jobs / Open models)
             if *msgs_open {
                 let max_h = (ctx.content_rect().height() * 0.45).max(160.0);
                 let mut close = false;
                 let mut goto = None;
+                let mut issue_focus = None;
                 egui::Panel::bottom("diagnostics_drawer")
                     .default_size(theme::H_DRAWER.min(max_h))
                     .min_size(120.0)
                     .max_size(max_h)
                     .resizable(true)
                     .show(ui, |ui| {
-                        (goto, close) = model_info::bottom_drawer(ui, docs, *active, bottom);
+                        (goto, close, issue_focus) = model_info::bottom_drawer(ui, docs, *active, bottom);
                     });
                 if let Some(i) = goto {
                     *active = i;
+                }
+                if let Some(focus) = issue_focus {
+                    *sheet = ribbon::ActiveSheet::None;
+                    if focus == model_info::IssueFocus::Selection {
+                        *inspector = ribbon::InspectorPage::Selection;
+                        *lib_open = false;
+                    }
                 }
                 if close {
                     *msgs_open = false;
@@ -4731,6 +4971,7 @@ impl eframe::App for OmpApp {
                     d.canvas.multi.clear();
                     d.canvas.show_info = true;
                     *inspector = ribbon::InspectorPage::ModelInfo;
+                    *lib_open = false;
                 }
             }
             // Compute unobstructed free canvas rectangle for camera/map fitting.
@@ -4786,7 +5027,9 @@ impl eframe::App for OmpApp {
                     geom_editor::show_embedded(ui, d, render_state.as_ref());
                 }
                 ribbon::Workspace::Model => {
-                    if *lib_open || *inspector == ribbon::InspectorPage::Library {
+                    if *inspector == ribbon::InspectorPage::Assistant {
+                        // Inline Assistant occupies the single right-hand inspector slot.
+                    } else if *inspector == ribbon::InspectorPage::Library {
                         let lib_max = (ctx.content_rect().width() * 0.40).max(260.0);
                         let mut open_flag = true;
                         egui::Panel::right(egui::Id::unique("library_inspector_panel"))
@@ -4797,9 +5040,7 @@ impl eframe::App for OmpApp {
                             .show(ui, |ui| Self::library_panel(ui, d, lib_filter, lib_physics, &mut open_flag));
                         if !open_flag {
                             *lib_open = false;
-                            if *inspector == ribbon::InspectorPage::Library {
-                                *inspector = ribbon::InspectorPage::None;
-                            }
+                            *inspector = ribbon::InspectorPage::None;
                         }
                     } else if d.canvas.props_showing()
                         || d.canvas.show_info
@@ -4829,6 +5070,11 @@ impl eframe::App for OmpApp {
                             }
                             if !d.results.is_empty() {
                                 d.canvas.rlt_toolbar(ui, &d.results);
+                            }
+                            if !d.has_geometry()
+                                && matches!(d.model_sub, ribbon::ModelSubView::Split | ribbon::ModelSubView::View3d)
+                            {
+                                d.model_sub = ribbon::ModelSubView::Map;
                             }
                             match d.model_sub {
                                 ribbon::ModelSubView::View3d => {
@@ -4908,6 +5154,31 @@ impl eframe::App for OmpApp {
                                     if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
                                         d.touch();
                                     }
+                                    let map_rect = d.canvas.last_rect;
+                                    if map_rect.is_positive() && map_rect.width() >= 220.0 && map_rect.height() >= 140.0 {
+                                        let nav_w = if d.canvas.nav_open { 188.0 } else { 116.0 };
+                                        let est_h = if d.canvas.nav_open {
+                                            (map_rect.height() * 0.22).clamp(64.0, 124.0) + 46.0
+                                        } else {
+                                            34.0
+                                        };
+                                        let anchor = egui::pos2(
+                                            (map_rect.right() - nav_w - 14.0).max(map_rect.left() + 8.0),
+                                            (map_rect.bottom() - est_h - 46.0).max(map_rect.top() + 8.0),
+                                        );
+                                        let q = d.canvas.search.trim().to_lowercase();
+                                        let _ = model_tree::show_navigator(
+                                            ui.ctx(),
+                                            d.id,
+                                            &mut d.canvas,
+                                            &d.project,
+                                            &issues,
+                                            map_rect,
+                                            anchor,
+                                            nav_w,
+                                            &q,
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -4935,9 +5206,27 @@ impl eframe::App for OmpApp {
                                 }
                                 match action {
                                     props::CaseSetupAction::None => {}
-                                    props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
-                                    props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
-                                    props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
+                                    props::CaseSetupAction::RunDoe => {
+                                        d.run_mode = doc::RunMode::Doe;
+                                        req_run = Some(doc::RunKind::Doe);
+                                    }
+                                    props::CaseSetupAction::RunOptimization => {
+                                        d.run_mode = doc::RunMode::Optimization;
+                                        req_run = Some(doc::RunKind::Optimization);
+                                    }
+                                    props::CaseSetupAction::RunMonteCarlo => {
+                                        d.run_mode = doc::RunMode::MonteCarlo;
+                                        req_run = Some(doc::RunKind::MonteCarlo);
+                                    }
+                                    props::CaseSetupAction::SelectStudy => {
+                                        d.run_mode = doc::RunMode::Study;
+                                    }
+                                    props::CaseSetupAction::SelectOptimization => {
+                                        d.run_mode = doc::RunMode::Optimization;
+                                    }
+                                    props::CaseSetupAction::SelectMonteCarlo => {
+                                        d.run_mode = doc::RunMode::MonteCarlo;
+                                    }
                                 }
                             }
                             ribbon::StudySubView::Run => {
@@ -4982,9 +5271,27 @@ impl eframe::App for OmpApp {
                                     }
                                     match action {
                                         props::CaseSetupAction::None => {}
-                                        props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
-                                        props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
-                                        props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
+                                        props::CaseSetupAction::RunDoe => {
+                                            d.run_mode = doc::RunMode::Doe;
+                                            req_run = Some(doc::RunKind::Doe);
+                                        }
+                                        props::CaseSetupAction::RunOptimization => {
+                                            d.run_mode = doc::RunMode::Optimization;
+                                            req_run = Some(doc::RunKind::Optimization);
+                                        }
+                                        props::CaseSetupAction::RunMonteCarlo => {
+                                            d.run_mode = doc::RunMode::MonteCarlo;
+                                            req_run = Some(doc::RunKind::MonteCarlo);
+                                        }
+                                        props::CaseSetupAction::SelectStudy => {
+                                            d.run_mode = doc::RunMode::Study;
+                                        }
+                                        props::CaseSetupAction::SelectOptimization => {
+                                            d.run_mode = doc::RunMode::Optimization;
+                                        }
+                                        props::CaseSetupAction::SelectMonteCarlo => {
+                                            d.run_mode = doc::RunMode::MonteCarlo;
+                                        }
                                     }
                                 }
                                 ribbon::OptSubView::Surface => {
@@ -5047,6 +5354,23 @@ impl eframe::App for OmpApp {
                                 .get(d.rview.anim_case)
                                 .and_then(|r| r.topopt.as_ref())
                                 .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
+                            d.rview.set_frame_context(
+                                Some(&d.project),
+                                theme::prefs().ribbon == theme::RibbonMode::TabsOnly,
+                            );
+                            if d.rview.tab == results::RTab::Animation
+                                && Self::exportable_3d_case(ui.ctx(), d).is_some()
+                            {
+                                egui::Frame::new()
+                                    .fill(theme::panel_fill(ui.visuals().dark_mode))
+                                    .inner_margin(egui::Margin::symmetric(10, 3))
+                                    .show(ui, |ui| {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let _ = Self::results_3d_export_toolbar(ui, d);
+                                        });
+                                    });
+                            }
                             if let Some(action) = d.rview.show(ui, &results_arc, running, &opt_shown_vec, &d.mc_results, topopt_shown) {
                                 match action {
                                     opt_view::DesignSpaceAction::ApplyToModel { case, cand } => d.apply_candidate(case, cand),

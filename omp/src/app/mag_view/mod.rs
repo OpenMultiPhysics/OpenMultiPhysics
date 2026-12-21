@@ -284,7 +284,7 @@ impl MagView {
                     let right_w = if wide { (avail_w - left_w - gap).max(300.0) } else { avail_w };
                     let tall_h = (page_h - 140.0).clamp(420.0, 660.0);
 
-                    // 2. Left tall schematic card (0D reluctance network or devices)
+                    // 2. Row 1: schematic card (0D reluctance network or devices) + Overview cards
                     let paint_left = |this: &mut Self, ui: &mut egui::Ui, w: f32| {
                         let Some(cur_sch) = sch else { return };
                         let (card_title, card_sub) = match cur_sch {
@@ -366,106 +366,67 @@ impl MagView {
                         }
                     };
 
-                    // 3. Right column: mode switcher + stacked cards (Overview) or full dedicated sub-panel
-                    let paint_right = |this: &mut Self, ui: &mut egui::Ui, w: f32| {
-                        ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(w);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.selectable_value(&mut this.sub_panel, SubPanel::Dashboard, "Overview");
-                                    ui.selectable_value(&mut this.sub_panel, SubPanel::Traces, "Traces");
-                                    ui.selectable_value(&mut this.sub_panel, SubPanel::Quantities, "Quantities");
-                                    if has_bh_tab {
-                                        ui.selectable_value(&mut this.sub_panel, SubPanel::BhPsi, "B-H & ψ-i");
-                                    }
-                                    if has_2d || has_3d {
-                                        ui.selectable_value(&mut this.sub_panel, SubPanel::Profile, "Profile");
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add(icons::button(icons::ui::POP_OUT, "Pop out…"))
-                                        .on_hover_text(
-                                            "Open all magnetics tables (energy, windings, regions, forces, magnets, probes, devices) in a detached window",
-                                        )
-                                        .clicked()
-                                    {
-                                        this.quantities_popout = true;
-                                    }
-                                });
-                                ui.add_space(6.0);
-
-                                let panel_h = (tall_h - 32.0).max(320.0);
-                                match this.sub_panel {
-                                    SubPanel::Dashboard => {
-                                        this.show_dashboard_right(ui, r, mag, &groups, k, cur_t, cur_freq, panel_h);
-                                    }
-                                    SubPanel::Traces => {
-                                        let sel_name = this.selected_comp.clone();
-                                        viewkit::viz_card_with(
-                                            ui,
-                                            "Checked quantities",
-                                            None,
-                                            this,
-                                            |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
-                                            |ui, this| {
-                                                this.show_traces(ui, r, mag, cur_t, cur_freq, (panel_h - 46.0).max(200.0));
-                                            },
-                                        );
-                                    }
-                                    SubPanel::Quantities => {
-                                        viewkit::viz_card(ui, "Quantities breakdown", None, |_| {}, |ui| {
-                                            this.show_quantities(ui, r, mag, k, (panel_h - 46.0).max(200.0));
-                                        });
-                                    }
-                                    SubPanel::BhPsi => {
-                                        viewkit::viz_card(ui, "Core B–H & winding ψ–i", None, |_| {}, |ui| {
-                                            this.show_bh_psi(ui, r, mag, k, cur_t, (panel_h - 46.0).max(200.0));
-                                        });
-                                    }
-                                    SubPanel::Profile => {
-                                        viewkit::viz_card(ui, "Air-gap & line profile", None, |_| {}, |ui| {
-                                            this.show_profile_airgap(ui, r, mag, k, (panel_h - 46.0).max(200.0));
-                                        });
-                                    }
-                                }
-                            });
-                        });
-                    };
-
-                    if wide {
+                    let has_overview = self.has_overview_content(r, mag, k);
+                    if wide && has_overview {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             paint_left(self, ui, left_w);
-                            paint_right(self, ui, right_w);
+                            ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(right_w);
+                                    self.show_dashboard_right(ui, r, mag, k, cur_t, tall_h);
+                                });
+                            });
                         });
+                        ui.add_space(gap);
                     } else {
                         if sch.is_some() {
                             paint_left(self, ui, avail_w);
                             ui.add_space(gap);
                         }
-                        paint_right(self, ui, avail_w);
+                        if has_overview {
+                            self.show_dashboard_right(ui, r, mag, k, cur_t, tall_h);
+                            ui.add_space(gap);
+                        }
                     }
+
+                    // 3. Traces area
+                    let sel_name = self.selected_comp.clone();
+                    viewkit::viz_card_with(
+                        ui,
+                        "Traces",
+                        None,
+                        self,
+                        |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
+                        |ui, this| {
+                            this.show_traces(ui, r, mag, cur_t, cur_freq, 260.0);
+                        },
+                    );
+                    ui.add_space(gap);
+
+                    // 4. Core B–H & winding ψ–i area
+                    if has_bh_tab {
+                        viewkit::viz_card(ui, "Core B–H & winding ψ–i", None, |_| {}, |ui| {
+                            self.show_bh_psi(ui, r, mag, k, cur_t, 280.0);
+                        });
+                        ui.add_space(gap);
+                    }
+
+                    // 5. Air-gap & line profile area
+                    if has_2d || has_3d {
+                        viewkit::viz_card(ui, "Air-gap & line profile", None, |_| {}, |ui| {
+                            self.show_profile_airgap(ui, r, mag, k, 300.0);
+                        });
+                        ui.add_space(gap);
+                    }
+
+                    // 6. Quantities breakdown area (horizontal scroll only; vertical scroll flows with page)
+                    viewkit::viz_card(ui, "Quantities breakdown", None, |_| {}, |ui| {
+                        egui::ScrollArea::horizontal().id_salt("mag_quantities_hscroll").show(ui, |ui| {
+                            self.show_quantities_contents(ui, r, mag, k, "inline");
+                        });
+                    });
                 });
             });
-
-        // 4. Detached Quantities Window
-        if self.quantities_popout {
-            let mut open = self.quantities_popout;
-            let title = format!("Magnetics quantities · {} · {}", r.case_name, kpi.stamp);
-            crate::app::detach::native_window(
-                ui.ctx(),
-                "mag_quantities_popout",
-                &title,
-                [920.0, 620.0],
-                &mut open,
-                |ui| {
-                    egui::ScrollArea::both().id_salt("mag_quantities_popout_scroll").show(ui, |ui| {
-                        self.show_quantities_contents(ui, r, mag, k, "pop");
-                    });
-                },
-            );
-            self.quantities_popout = open;
-        }
     }
 }

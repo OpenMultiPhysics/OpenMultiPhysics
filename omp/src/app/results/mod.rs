@@ -23,8 +23,9 @@
 //! number) mark the frequency axis, which can also be shown in orders. The Plots tab can list RMS / mean / ripple / THD
 //! read-outs of the selected channels.
 //!
-//! Plot interactions (all plots, see `viewkit::plot`): drag pans, secondary-button drag zooms to a box,
-//! Ctrl + wheel / pinch zooms, scrolling across an axis (below / left of the plot) zooms only that axis and scrolling along it pans, dragging along an axis scales it (zero always stays in view), double click resets; the wheel never pans a plot. The axis label of
+//! Plot interactions (all plots, see `viewkit::plot`): left-drag pans, right-drag zooms to a box,
+//! dragging along an axis scales it (keeping zero in view), and double click resets; mouse wheel and
+//! trackpad scroll never pan or zoom a plot so page scrolling stays smooth. The axis label of
 //! every plot is a chip showing the displayed unit: click it to pick another unit of the family (data,
 //! hover read-out and the Plots-tab CSV follow; the choice is kept per unit for the session). The
 //! right-click menu of a plot offers "Show legend" and "X unit" / "Y unit" as well; the toolbars of
@@ -106,6 +107,49 @@ impl ResultsView {
         let can_contour = results.len() >= 2 && self.case_params.len() >= 2;
         if !can_contour && self.plot_mode == PlotMode::Contour2d {
             self.plot_mode = PlotMode::TimeSweep;
+        }
+        // Keyboard tab cycling: Alt+[ / Alt+]
+        let (cycle_prev, cycle_next) = ui.input(|i| {
+            let alt = i.modifiers.alt;
+            (alt && i.key_pressed(egui::Key::OpenBracket), alt && i.key_pressed(egui::Key::CloseBracket))
+        });
+        if cycle_prev || cycle_next {
+            let mut avail: Vec<RTab> =
+                ResultsView::ALL_TABS.iter().copied().filter(|&t| tab_available_full(t, results, has_opt_mc)).collect();
+            if tab_available_full(RTab::Log, results, has_opt_mc) {
+                avail.push(RTab::Log);
+            }
+            if avail.len() > 1 {
+                let pos = avail.iter().position(|&t| t == self.tab).unwrap_or(0);
+                let next_pos = if cycle_next { (pos + 1) % avail.len() } else { (pos + avail.len() - 1) % avail.len() };
+                self.tab = avail[next_pos];
+            }
+        }
+        // Compact wrapping viewer pill strip when host shows only the Results ribbon tab header
+        if self.ribbon_tabs_only {
+            let mut avail: Vec<RTab> =
+                ResultsView::ALL_TABS.iter().copied().filter(|&t| tab_available_full(t, results, has_opt_mc)).collect();
+            if tab_available_full(RTab::Log, results, has_opt_mc) {
+                avail.push(RTab::Log);
+            }
+            if avail.len() > 1 {
+                let dark_strip = ui.visuals().dark_mode;
+                egui::Frame::new()
+                    .fill(crate::app::theme::panel_fill(dark_strip))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                            for t in avail {
+                                let sel = self.tab == t;
+                                if ui.selectable_label(sel, ResultsView::tab_label(t)).clicked() && !sel {
+                                    self.tab = t;
+                                }
+                            }
+                        });
+                    });
+                ui.separator();
+            }
         }
         if running && !results.is_empty() {
             egui::Panel::top("res_live").show(ui, |ui| {
@@ -215,11 +259,22 @@ impl ResultsView {
                                 | RTab::DesignSpace
                                 | RTab::Audio
                                 | RTab::PdeField
+                                | RTab::Fields
+                                | RTab::Flow
+                                | RTab::Engine
+                                | RTab::Vehicle
+                                | RTab::Cfd
+                                | RTab::Magnetics
+                                | RTab::Circuit
+                                | RTab::Motor
+                                | RTab::Mechanics
+                                | RTab::Thermal
                         ) && ui
                             .button("Reset views")
                             .on_hover_text("Fit every plot / viewport back to its data (undo panning and zooming)")
                             .clicked()
                         {
+                            viewkit::request_reset_views(ui.ctx());
                             match self.tab {
                                 RTab::Plots if self.plot_mode == PlotMode::Contour2d => {
                                     self.contour.pan = [0.0, 0.0];
@@ -240,7 +295,57 @@ impl ResultsView {
                                 RTab::Audio => self.audio.reset_plots = true,
                                 RTab::PdeField => {
                                     if let Some(v) = &mut self.pde {
-                                        v.cam.fitted = false;
+                                        v.reset_views();
+                                    }
+                                }
+                                RTab::Fields => {
+                                    if let Some(v) = &mut self.fields {
+                                        v.reset_views();
+                                    }
+                                }
+                                RTab::Flow => {
+                                    if let Some(v) = &mut self.flow {
+                                        v.reset_views();
+                                    }
+                                }
+                                RTab::Engine => {
+                                    if let Some(v) = &mut self.engine {
+                                        v.reset_views();
+                                    }
+                                }
+                                RTab::Vehicle => {
+                                    if let Some(v) = &mut self.vehicle {
+                                        v.refit_view();
+                                    }
+                                }
+                                RTab::Magnetics => {
+                                    if let Some(v) = &mut self.mag {
+                                        v.refit();
+                                    }
+                                }
+                                RTab::Circuit => {
+                                    if let Some(v) = &mut self.circuit {
+                                        v.refit();
+                                    }
+                                }
+                                RTab::Motor => {
+                                    if let Some(v) = &mut self.motor {
+                                        v.refit();
+                                    }
+                                }
+                                RTab::Mechanics => {
+                                    if let Some(v) = &mut self.mechanics {
+                                        v.refit();
+                                    }
+                                }
+                                RTab::Thermal => {
+                                    if let Some(v) = &mut self.thermal {
+                                        v.refit();
+                                    }
+                                }
+                                RTab::Cfd => {
+                                    if let Some(v) = &mut self.cfd {
+                                        v.reset();
                                     }
                                 }
                                 _ => {}
@@ -378,19 +483,56 @@ impl ResultsView {
             RTab::Timing => self.timing_tab(ui, results),
             RTab::Plc => {
                 let c = self.anim_case.min(results.len() - 1);
-                if let Some(t) = self.cursor_time(results) {
+                let ext_t = self.cursor_time(results);
+                let pushed = ext_t.is_some_and(|t| {
+                    self.last_pushed_plc.is_none_or(|(pc, prev)| pc != c || (prev - t).abs() > 1e-12)
+                });
+                let plc_proj = self.plc_project.clone();
+                if let Some(t) = ext_t
+                    && pushed
+                {
                     self.plc_mut().sync_time(t);
+                    self.last_pushed_plc = Some((c, t));
                 }
-                self.plc_mut().show(ui, c, &results[c], None);
+                let updated = {
+                    let plc = self.plc_mut();
+                    plc.show(ui, c, &results[c], plc_proj.as_ref());
+                    plc.take_time_update()
+                };
+                if let Some(t) = updated {
+                    self.play_time = t;
+                    self.play_t = t;
+                    self.last_pushed_plc = Some((c, t));
+                    let times = results[c].time_cow();
+                    self.frame = Self::frame_for_time(&times, t);
+                }
             }
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Vehicle => self.vehicle_tab(ui, results),
             RTab::Sensors => {
                 let c = self.anim_case.min(results.len() - 1);
-                if let Some(t) = self.cursor_time(results) {
+                let ext_t = self.cursor_time(results);
+                let pushed = ext_t.is_some_and(|t| {
+                    self.last_pushed_sensor.is_none_or(|(pc, prev)| pc != c || (prev - t).abs() > 1e-12)
+                });
+                if let Some(t) = ext_t
+                    && pushed
+                {
                     self.sensor_mut().sync_anim_time(t);
+                    self.last_pushed_sensor = Some((c, t));
                 }
-                self.sensor_mut().show(ui, results, c);
+                let updated = {
+                    let sv = self.sensor_mut();
+                    sv.show(ui, results, c);
+                    sv.take_time_update()
+                };
+                if let Some(t) = updated {
+                    self.play_time = t;
+                    self.play_t = t;
+                    self.last_pushed_sensor = Some((c, t));
+                    let times = results[c].time_cow();
+                    self.frame = Self::frame_for_time(&times, t);
+                }
             }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -483,6 +625,7 @@ impl ResultsView {
                 self.struct_post.open = open;
             }
         }
+        viewkit::clear_reset_views(ui.ctx());
         ds_action
     }
 }

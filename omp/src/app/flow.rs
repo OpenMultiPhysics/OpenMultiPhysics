@@ -258,6 +258,16 @@ impl PathS {
 }
 
 impl FlowView {
+    /// Returns and clears any pending frame seek requested by clicking/dragging the x–t diagram.
+    pub fn take_seek(&mut self) -> Option<usize> {
+        self.seek_k.take()
+    }
+
+    pub fn reset_views(&mut self) {
+        self.fitted = false;
+        self.cam.fitted = false;
+        self.detail_cam.fitted = false;
+    }
     fn ensure_cache(&mut self, case: usize, r: &CaseResult) {
         let key = (case, r.flow_frames.len(), r.flow_frames.as_ptr() as usize);
         if self.cache.as_ref().map(|c| c.key) == Some(key) {
@@ -681,10 +691,15 @@ impl FlowView {
         }
         let dark = ui.visuals().dark_mode;
         let vp_h = ui.available_height();
+        let tf = viewkit::TimeFormat::for_span(
+            r.flow_frames.first().map_or(0.0, |f| f.t),
+            r.flow_frames.last().map_or(0.0, |f| f.t),
+            r.flow_frames.len(),
+        );
         let subtitle = if self.seek_k.is_some() {
-            format!("{} · {} · t = {} (x–t seek)", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t))
+            format!("{} · {} · t = {} (x–t seek)", r.case_name, self.field.name(l), tf.fmt_with_unit(fr.t))
         } else {
-            format!("{} · {} · t = {}", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t))
+            format!("{} · {} · t = {}", r.case_name, self.field.name(l), tf.fmt_with_unit(fr.t))
         };
         let mut all_fields = vec![
             FField::Pressure,
@@ -2117,14 +2132,20 @@ impl FlowView {
                 has_mdot = true;
             }
         }
-        let p_val = if p_max.is_finite() { fmt2(u_bar.v(p_max * 1e-5)) } else { "–".into() };
+        let p_val = if p_max.is_finite() { viewkit::fmt_live(u_bar.v(p_max * 1e-5), 0.0) } else { "–".into() };
         let p_note = if p_min.is_finite() && p_max.is_finite() {
-            format!("min {} {} · ΔP {} {}", fmt2(u_bar.v(p_min * 1e-5)), u_bar.shown, fmt2(u_bar.v((p_max - p_min) * 1e-5)), u_bar.shown)
+            format!(
+                "min {} {} · ΔP {} {}",
+                viewkit::fmt_live(u_bar.v(p_min * 1e-5), u_bar.v(p_max * 1e-5)),
+                u_bar.shown,
+                viewkit::fmt_live(u_bar.v((p_max - p_min) * 1e-5), u_bar.v(p_max * 1e-5)),
+                u_bar.shown
+            )
         } else {
             String::new()
         };
-        let t_val = if t_max.is_finite() { fmt2(u_t.v(t_max)) } else { "–".into() };
-        let mach_note = format!("max |u| {} {}", fmt2(u_vel.v(u_max)), u_vel.shown);
+        let t_val = if t_max.is_finite() { viewkit::fmt_live(u_t.v(t_max), 0.0) } else { "–".into() };
+        let mach_note = format!("max |u| {} {}", viewkit::fmt_live(u_vel.v(u_max), 0.0), u_vel.shown);
         let net_note = format!("{} pipes · {} vols", l.pipes.len(), l.vols.len());
 
         let mut k1 = KpiItem::new("Peak pressure", p_val, &u_bar.shown);
@@ -2133,11 +2154,11 @@ impl FlowView {
         }
         let k2 = KpiItem::new("Peak temperature", t_val, &u_t.shown);
         let k3 = if has_mdot {
-            KpiItem::new("Peak mass flow", fmt2(mdot_max), "kg/s").with_note(&net_note, None)
+            KpiItem::new("Peak mass flow", viewkit::fmt_live(mdot_max, 0.0), "kg/s").with_note(&net_note, None)
         } else {
             KpiItem::new("Network", format!("{} pipes", l.pipes.len()), "").with_note(&net_note, None)
         };
-        let k4 = KpiItem::new("Max Mach", fmt2(mach_max), "").with_note(&mach_note, None);
+        let k4 = KpiItem::new("Max Mach", viewkit::fmt_live(mach_max, 1.0), "").with_note(&mach_note, None);
         viewkit::kpi_strip(ui, &[k1, k2, k3, k4]);
         ui.add_space(4.0);
     }
@@ -2214,7 +2235,12 @@ impl FlowView {
         let old_cmap = self.cmap;
         let mut hdr_cmap = self.cmap;
         let card_title = format!("{} — to scale", p.comp);
-        let card_sub = format!("{} · {} · t = {}", r.case_name, self.field.name(l), viewkit::fmt_time(fr.t));
+        let tf = viewkit::TimeFormat::for_span(
+            r.flow_frames.first().map_or(0.0, |f| f.t),
+            r.flow_frames.last().map_or(0.0, |f| f.t),
+            r.flow_frames.len(),
+        );
+        let card_sub = format!("{} · {} · t = {}", r.case_name, self.field.name(l), tf.fmt_with_unit(fr.t));
 
         egui::Frame::new()
             .fill(theme::page_fill(dark))
@@ -2695,9 +2721,14 @@ impl FlowView {
                         ys.xy(&xs, (0..p.n).map(|c| (x(c), hi[c]))),
                     );
                 }
+                let tf_prof = viewkit::TimeFormat::for_span(
+                    frames.first().map_or(0.0, |f| f.t),
+                    frames.last().map_or(0.0, |f| f.t),
+                    frames.len(),
+                );
                 hv.line(
                     pu,
-                    format!("t = {}", viewkit::fmt_time(frames[k].t)),
+                    format!("t = {}", tf_prof.fmt_with_unit(frames[k].t)),
                     viewkit::pal_for(0, dark),
                     2.2,
                     LineStyle::Solid,

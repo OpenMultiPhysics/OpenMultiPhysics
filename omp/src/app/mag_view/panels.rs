@@ -164,12 +164,6 @@ impl MagView {
     // Sub-Panel 4B: Dedicated Magnetic Quantities Breakdown
     // =============================================================================================
 
-    pub(super) fn show_quantities(&self, ui: &mut egui::Ui, r: &CaseResult, mag: &MagViz, k: usize, h: f32) {
-        egui::ScrollArea::both().id_salt("mag_quantities_scroll").max_height(h).show(ui, |ui| {
-            self.show_quantities_contents(ui, r, mag, k, "tab");
-        });
-    }
-
     pub(super) fn show_quantities_contents(
         &self,
         ui: &mut egui::Ui,
@@ -287,14 +281,36 @@ impl MagView {
         }
 
         // 2. Windings
+        let ctx = ui.ctx().clone();
+        let u_i = UnitSel::get(&ctx, "A");
+        let u_v = UnitSel::get(&ctx, "V");
+        let u_wb = UnitSel::get(&ctx, "Wb");
+        let u_h = UnitSel::get(&ctx, "H");
+        let u_w = UnitSel::get(&ctx, "W");
+        let u_j = UnitSel::get(&ctx, "J");
+        let u_t = UnitSel::get(&ctx, "T");
+        let u_am = UnitSel::get(&ctx, "A/m");
+        let u_am2 = UnitSel::get(&ctx, "A/m²");
+        let u_n = UnitSel::get(&ctx, "N");
         if let Some(s) = summary
             && !s.windings.is_empty()
         {
             viewkit::section_header(ui, "Windings", None);
+            let hdrs = [
+                "Winding".to_string(),
+                format!("I [{}]", u_i.shown),
+                format!("V [{}]", u_v.shown),
+                format!("Ψ [{}]", u_wb.shown),
+                format!("L [{}]", u_h.shown),
+                format!("Back-EMF [{}]", u_v.shown),
+                format!("P_cu [{}]", u_w.shown),
+                format!("P_eddy [{}]", u_w.shown),
+            ];
+            let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
             clean_grid(
                 ui,
                 ("mag_qty_windings", salt),
-                &["Winding", "I [A]", "V [V]", "Ψ [Wb]", "L [H]", "Back-EMF [V]", "P_cu [W]", "P_eddy [W]"],
+                &hdr_refs,
                 dark,
                 |ui, row_ys| {
                     for (ri, w) in s.windings.iter().enumerate() {
@@ -302,13 +318,13 @@ impl MagView {
                             row_ys.push(ui.cursor().top() - 2.0);
                         }
                         ui.label(&w.comp);
-                        ui.label(fmt2(w.current_a));
-                        ui.label(fmt2(w.voltage_v));
-                        ui.label(fmt2(w.flux_linkage_wb));
-                        ui.label(fmt2(w.inductance_h));
-                        ui.label(fmt2(w.back_emf_v));
-                        ui.label(fmt2(w.copper_loss_w));
-                        ui.label(fmt2(w.eddy_loss_w));
+                        ui.label(fmt2(u_i.v(w.current_a)));
+                        ui.label(fmt2(u_v.v(w.voltage_v)));
+                        ui.label(fmt2(u_wb.v(w.flux_linkage_wb)));
+                        ui.label(fmt2(u_h.v(w.inductance_h)));
+                        ui.label(fmt2(u_v.v(w.back_emf_v)));
+                        ui.label(fmt2(u_w.v(w.copper_loss_w)));
+                        ui.label(fmt2(u_w.v(w.eddy_loss_w)));
                         ui.end_row();
                     }
                 },
@@ -323,19 +339,21 @@ impl MagView {
             let has_regions = s.domains.iter().any(|d| !d.regions.is_empty());
             if has_regions {
                 viewkit::section_header(ui, "FE region field statistics", None);
+                let hdrs = [
+                    "Domain / Region".to_string(),
+                    "Elems".to_string(),
+                    format!("Mean |B| [{}]", u_t.shown),
+                    format!("Peak |B| [{}]", u_t.shown),
+                    format!("Mean |H| [{}]", u_am.shown),
+                    format!("Peak |J| [{}]", u_am2.shown),
+                    format!("Energy [{}]", u_j.shown),
+                    format!("Loss [{}]", u_w.shown),
+                ];
+                let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
                 clean_grid(
                     ui,
                     ("mag_qty_regions", salt),
-                    &[
-                        "Domain / Region",
-                        "Elems",
-                        "Mean |B| [T]",
-                        "Peak |B| [T]",
-                        "Mean |H| [A/m]",
-                        "Peak |J| [A/m²]",
-                        "Energy [J]",
-                        "Loss [W]",
-                    ],
+                    &hdr_refs,
                     dark,
                     |ui, row_ys| {
                         let mut ri = 0usize;
@@ -346,12 +364,12 @@ impl MagView {
                                 }
                                 ui.label(format!("{} · {}", dom.comp, reg.region));
                                 ui.label(reg.elem_count.to_string());
-                                ui.label(fmt2(reg.mean_b_t));
-                                ui.label(fmt2(reg.peak_b_t));
-                                ui.label(reg.mean_h_am.map(fmt2).unwrap_or_else(|| "–".into()));
-                                ui.label(reg.peak_j_am2.map(fmt2).unwrap_or_else(|| "–".into()));
-                                ui.label(reg.stored_energy_j.map(fmt2).unwrap_or_else(|| "–".into()));
-                                ui.label(reg.loss_w.map(fmt2).unwrap_or_else(|| "–".into()));
+                                ui.label(fmt2(u_t.v(reg.mean_b_t)));
+                                ui.label(fmt2(u_t.v(reg.peak_b_t)));
+                                ui.label(reg.mean_h_am.map(|v| fmt2(u_am.v(v))).unwrap_or_else(|| "–".into()));
+                                ui.label(reg.peak_j_am2.map(|v| fmt2(u_am2.v(v))).unwrap_or_else(|| "–".into()));
+                                ui.label(reg.stored_energy_j.map(|v| fmt2(u_j.v(v))).unwrap_or_else(|| "–".into()));
+                                ui.label(reg.loss_w.map(|v| fmt2(u_w.v(v))).unwrap_or_else(|| "–".into()));
                                 ui.end_row();
                                 ri += 1;
                             }
@@ -364,10 +382,20 @@ impl MagView {
             let has_branches = s.domains.iter().any(|d| !d.branches.is_empty());
             if has_branches {
                 viewkit::section_header(ui, "0D reluctance network branches", None);
+                let hdrs = [
+                    "Branch".to_string(),
+                    "Kind".to_string(),
+                    format!("Flux Φ [{}]", u_wb.shown),
+                    format!("|B| [{}]", u_t.shown),
+                    format!("|H| [{}]", u_am.shown),
+                    format!("Force [{}]", u_n.shown),
+                    format!("Energy [{}]", u_j.shown),
+                ];
+                let hdr_refs: Vec<&str> = hdrs.iter().map(String::as_str).collect();
                 clean_grid(
                     ui,
                     ("mag_qty_branches", salt),
-                    &["Branch", "Kind", "Flux Φ", "|B| [T]", "|H| [A/m]", "Force [N]", "Energy [J]"],
+                    &hdr_refs,
                     dark,
                     |ui, row_ys| {
                         let mut ri = 0usize;
@@ -379,15 +407,18 @@ impl MagView {
                                 ui.label(&br.comp);
                                 ui.label(&br.kind);
                                 let flux_txt = if br.flux_im_wb.abs() > 1e-18 {
-                                    viewkit::phasor_text([br.flux_wb as f32, br.flux_im_wb as f32], "Wb")
+                                    viewkit::phasor_text(
+                                        [u_wb.v(br.flux_wb) as f32, u_wb.v(br.flux_im_wb) as f32],
+                                        &u_wb.shown,
+                                    )
                                 } else {
-                                    viewkit::fmt_unit(br.flux_wb, "Wb")
+                                    viewkit::fmt_unit(u_wb.v(br.flux_wb), &u_wb.shown)
                                 };
                                 ui.label(flux_txt);
-                                ui.label(fmt2(br.b_t));
-                                ui.label(fmt2(br.h_am));
-                                ui.label(fmt2(br.force_n));
-                                ui.label(fmt2(br.energy_j));
+                                ui.label(fmt2(u_t.v(br.b_t)));
+                                ui.label(fmt2(u_am.v(br.h_am)));
+                                ui.label(fmt2(u_n.v(br.force_n)));
+                                ui.label(fmt2(u_j.v(br.energy_j)));
                                 ui.end_row();
                                 ri += 1;
                             }
@@ -1367,188 +1398,13 @@ impl MagView {
     }
 
     // =============================================================================================
-    // Dashboard Right Column: Stacked Air-Gap / Profile, Torque & Traces, Harmonics / Loss Cards
+    // Overview Right Column: Torque / Force Trace & Energy / Loss Breakdown Cards
     // =============================================================================================
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_dashboard_right(
-        &mut self,
-        ui: &mut egui::Ui,
+    fn overview_mech_traces(
         r: &CaseResult,
-        mag: &MagViz,
-        groups: &[DomainGroup<'_>],
-        k: usize,
-        cur_t: f64,
-        cur_freq: Option<f64>,
-        total_h: f32,
-    ) {
-        let dark = ui.visuals().dark_mode;
-        let ctx = ui.ctx().clone();
-        let gap = 10.0;
-        let card_h = ((total_h - 2.0 * gap) / 3.0).clamp(145.0, 220.0);
-        let plot_h = (card_h - 42.0).max(105.0);
-
-        let is_2d_planar = self.mode == CanvasMode::Field2d && groups.get(self.domain).is_some_and(|g| !g.axisymmetric);
-
-        // Precompute air-gap Br/Btheta + harmonic FFT once when in 2D planar mode
-        struct AirGapData {
-            br_pts: Vec<[f64; 2]>,
-            bt_pts: Vec<[f64; 2]>,
-            amps: Vec<f64>,
-            fund_m: usize,
-            fund_a: f64,
-            thd_pct: Option<f64>,
-            max_r: f64,
-            default_r: Option<f64>,
-        }
-        let air_gap: Option<AirGapData> = if is_2d_planar
-            && let Some(g) = groups.get(self.domain)
-        {
-            let frames: Vec<&MagFrame> =
-                g.members.iter().filter_map(|d| d.frames.get(k).or_else(|| d.frames.last())).collect();
-            if frames.len() == g.members.len() {
-                let max_r = self
-                    .geom_cache
-                    .as_ref()
-                    .map(|gc| (gc.hi[0].abs().max(gc.lo[0].abs())).hypot(gc.hi[1].abs().max(gc.lo[1].abs())) as f64)
-                    .unwrap_or(0.2)
-                    .max(1e-3);
-                let default_r = self.geom_cache.as_ref().map(|gc| gc.default_gap_r);
-                let n = self.gap_n_pts.max(36);
-                let mut br_pts = Vec::with_capacity(n);
-                let mut bt_pts = Vec::with_capacity(n);
-                let mut br_vals = Vec::with_capacity(n);
-                for i in 0..n {
-                    let th = (i as f64) * TAU / (n as f64);
-                    let (s, c) = th.sin_cos();
-                    let wp = [(self.gap_radius * c) as f32, (self.gap_radius * s) as f32];
-                    let (bx, by) = sample_at_point(&g.members, &frames, wp, None)
-                        .map(|hit| (hit.bx as f64, hit.by as f64))
-                        .unwrap_or((0.0, 0.0));
-                    let br = bx * c + by * s;
-                    let bt = -bx * s + by * c;
-                    let deg = th.to_degrees();
-                    br_pts.push([deg, br]);
-                    bt_pts.push([deg, bt]);
-                    br_vals.push(br);
-                }
-                let nh = 24usize.min(n / 2);
-                let mut amps = Vec::with_capacity(nh + 1);
-                for m in 0..=nh {
-                    let (mut re, mut im) = (0.0, 0.0);
-                    for (i, &val) in br_vals.iter().enumerate() {
-                        let ang = (m as f64) * (i as f64) * TAU / (n as f64);
-                        re += val * ang.cos();
-                        im -= val * ang.sin();
-                    }
-                    let scale = if m == 0 { 1.0 } else { 2.0 } / (n as f64);
-                    amps.push((re * re + im * im).sqrt() * scale);
-                }
-                let mut fund_m = 1usize;
-                let mut fund_a = 0.0f64;
-                for (m, &a) in amps.iter().enumerate().skip(1) {
-                    if a > fund_a {
-                        fund_a = a;
-                        fund_m = m;
-                    }
-                }
-                let thd_pct = if fund_a > 1e-12 {
-                    let harm_sq: f64 =
-                        amps.iter().enumerate().skip(1).filter(|(m, _)| *m != fund_m).map(|(_, &a)| a * a).sum();
-                    Some(100.0 * harm_sq.sqrt() / fund_a)
-                } else {
-                    None
-                };
-                Some(AirGapData { br_pts, bt_pts, amps, fund_m, fund_a, thd_pct, max_r, default_r })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // ------------------------------------------------------------------------- Card 1: Air-gap / Profile / B-H
-        if let Some(ref ag) = air_gap {
-            let xs_deg = UnitSel::get(&ctx, "deg");
-            let ys_b = UnitSel::get(&ctx, "T");
-            let mut next_gap_r = self.gap_radius;
-            let max_r = ag.max_r;
-            let default_r = ag.default_r;
-            viewkit::chart_card(
-                ui,
-                "Air-gap flux density",
-                Some(&ys_b.shown),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if let Some(dr) = default_r
-                        && ui.small_button("auto").clicked()
-                    {
-                        next_gap_r = dr;
-                    }
-                    crate::app::numfield::bounded_drag(ui, &mut next_gap_r, 1e-5, max_r, |dv| dv.speed(max_r * 0.005));
-                    ui.label(RichText::new("r_gap [m]").small().color(app_theme::ink_muted(dark)));
-                },
-                |ui| {
-                    let w = ui.available_width().max(160.0);
-                    let w_resp = viewkit::with_legend(
-                        ui,
-                        viewkit::plot(("mag_dash_gap_wave", &xs_deg.shown, &ys_b.shown)).width(w).height(plot_h),
-                    )
-                    .show(ui, |pu| {
-                        let mut hv = Hover::begin(pu, None);
-                        hv.line(
-                            pu,
-                            "B_r(θ)",
-                            viewkit::pal_for(0, dark),
-                            1.8,
-                            LineStyle::Solid,
-                            &ys_b.shown,
-                            ys_b.xy(&xs_deg, ag.br_pts.iter().map(|p| (p[0], p[1]))),
-                        );
-                        hv.line(
-                            pu,
-                            "B_θ(θ)",
-                            viewkit::pal_for(1, dark),
-                            1.5,
-                            LineStyle::Solid,
-                            &ys_b.shown,
-                            ys_b.xy(&xs_deg, ag.bt_pts.iter().map(|p| (p[0], p[1]))),
-                        );
-                        hv
-                    });
-                    w_resp.inner.paint(ui, &w_resp.transform, "θ", &xs_deg.shown);
-                    viewkit::axis_chips(ui, &w_resp.response, &w_resp.transform, Some(("θ", "deg")), Some(("B", "T")));
-                },
-            );
-            self.gap_radius = next_gap_r;
-        } else if self.mode == CanvasMode::Field2d && !groups.is_empty() {
-            let ys_b = UnitSel::get(&ctx, "T");
-            viewkit::chart_card(ui, "Field line profile", Some(&ys_b.shown), |_| {}, |ui| {
-                self.show_2d_line_profile(ui, groups, k, plot_h);
-            });
-        } else if self.mode == CanvasMode::Slice3d && self.slice3d_cache.is_some() {
-            let ys_b = UnitSel::get(&ctx, "T");
-            viewkit::chart_card(ui, "3D slice line profile", Some(&ys_b.shown), |_| {}, |ui| {
-                self.show_3d_line_profile(ui, r, k, plot_h + 24.0);
-            });
-        } else if has_bh_or_psi(r, mag) {
-            let cores = collect_bh_cores(mag);
-            let psi_list = collect_psi_i_series(r, mag);
-            viewkit::viz_card(ui, "Core B–H & flux linkage", None, |_| {}, |ui| {
-                let w = ui.available_width().max(160.0);
-                if !cores.is_empty() {
-                    self.core_idx = self.core_idx.min(cores.len() - 1);
-                    paint_bh_plot(ui, &cores[self.core_idx], k, cur_t, w, plot_h + 16.0);
-                } else if !psi_list.is_empty() {
-                    self.psi_idx = self.psi_idx.min(psi_list.len() - 1);
-                    paint_psi_i_plot(ui, &psi_list[self.psi_idx], k, cur_t, w, plot_h + 16.0);
-                }
-            });
-        }
-
-        ui.add_space(gap);
-
-        // ------------------------------------------------------------------------- Card 2: Torque / Force or Traces
+        dark: bool,
+    ) -> (Vec<Trace>, Option<String>) {
         let mut mech_traces: Vec<Trace> = Vec::new();
         let mut mech_unit: Option<String> = None;
         if r.kind != StudyKind::Static && r.kind != StudyKind::Frequency && r.sample_count() > 1 {
@@ -1580,8 +1436,62 @@ impl MagView {
                 }
             }
         }
-        if !mech_traces.is_empty()
-            && let Some(ref mu) = mech_unit
+        (mech_traces, mech_unit)
+    }
+
+    fn overview_energy_losses(&self, mag: &MagViz, k: usize) -> (f64, f64, f64, f64) {
+        let summary = self.summary_cache.as_ref().and_then(|c| c.summary.as_ref());
+        let mut tot_e = summary.map_or(0.0, |s| s.total_stored_energy_j);
+        let mut p_core = summary.map_or(0.0, |s| s.total_core_loss_w);
+        let p_eddy = summary.map_or(0.0, |s| s.total_eddy_loss_w);
+        let mut p_cu = summary.map_or(0.0, |s| s.total_copper_loss_w);
+        if summary.is_none_or(|s| s.domains.is_empty()) {
+            for d in &mag.devices {
+                if let Some(fr) = d.frames.get(k).or_else(|| d.frames.last()) {
+                    tot_e += fr.energy_j.max(0.0);
+                    p_core += fr.core_loss_w.max(0.0);
+                    p_cu += fr.copper_loss_w.max(0.0);
+                }
+            }
+        }
+        (tot_e, p_core, p_eddy, p_cu)
+    }
+
+    pub(super) fn has_overview_content(&self, r: &CaseResult, mag: &MagViz, k: usize) -> bool {
+        let (mech_traces, _) = Self::overview_mech_traces(r, true);
+        let (tot_e, p_core, p_eddy, p_cu) = self.overview_energy_losses(mag, k);
+        !mech_traces.is_empty() || tot_e > 0.0 || (p_core + p_eddy + p_cu) > 0.0
+    }
+
+    pub(super) fn show_dashboard_right(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &CaseResult,
+        mag: &MagViz,
+        k: usize,
+        cur_t: f64,
+        total_h: f32,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let gap = 10.0;
+        let (mech_traces, mech_unit) = Self::overview_mech_traces(r, dark);
+        let (tot_e, p_core, p_eddy, p_cu) = self.overview_energy_losses(mag, k);
+        let tot_loss = p_core + p_eddy + p_cu;
+        let has_mech = !mech_traces.is_empty() && mech_unit.is_some();
+        let has_eb = tot_loss > 0.0 || tot_e > 0.0;
+        let n_cards = usize::from(has_mech) + usize::from(has_eb);
+        if n_cards == 0 {
+            return;
+        }
+        let plot_h = if has_eb {
+            (total_h - gap - 180.0).clamp(150.0, 280.0)
+        } else {
+            (total_h - 60.0).clamp(180.0, 320.0)
+        };
+
+        if let Some(ref mu) = mech_unit
+            && !mech_traces.is_empty()
         {
             let title = if mu == "N·m" { "Torque trace" } else { "Force trace" };
             let xs = UnitSel::get(&ctx, "s");
@@ -1612,70 +1522,13 @@ impl MagView {
                 resp.inner.paint(ui, &resp.transform, "time", &xs.shown);
                 viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("time", "s")), Some(("", mu.as_str())));
             });
-        } else {
-            viewkit::chart_card(ui, "Traces", None, |_| {}, |ui| {
-                self.show_traces(ui, r, mag, cur_t, cur_freq, plot_h);
-            });
+            if has_eb {
+                ui.add_space(gap);
+            }
         }
 
-        ui.add_space(gap);
-
-        // ------------------------------------------------------------------------- Card 3: Air-gap harmonics / Loss breakdown
-        if let Some(ref ag) = air_gap {
-            let ys_b = UnitSel::get(&ctx, "T");
-            let bar_pts: Vec<[f64; 2]> = ag.amps.iter().enumerate().map(|(m, &a)| [m as f64, ys_b.v(a)]).collect();
-            let bars: Vec<Bar> = bar_pts.iter().map(|&[x, y]| Bar::new(x, y).width(0.65)).collect();
-            let bar_col = viewkit::pal_for(5, dark);
-            let harm_note = ag.thd_pct.map(|thd| {
-                format!("order {} ({}) · THD {}", ag.fund_m, viewkit::fmt_unit(ag.fund_a, "T"), viewkit::fmt_pct(thd))
-            });
-            viewkit::chart_card(
-                ui,
-                "Air-gap harmonics",
-                Some(&ys_b.shown),
-                |ui| {
-                    if let Some(ref note) = harm_note {
-                        ui.label(RichText::new(note).small().color(app_theme::ink_muted(dark)));
-                    }
-                },
-                |ui| {
-                    let w = ui.available_width().max(160.0);
-                    let f_resp = viewkit::with_legend(
-                        ui,
-                        viewkit::plot(("mag_dash_gap_fft", &ys_b.shown)).width(w).height(plot_h),
-                    )
-                    .show(ui, |pu| {
-                        let mut hv = Hover::begin(pu, None);
-                        hv.track(pu, "Spatial FFT |B_r|", bar_col, &ys_b.shown, &bar_pts);
-                        pu.bar_chart(BarChart::new("Spatial FFT |B_r|", bars.clone()).color(bar_col));
-                        hv
-                    });
-                    f_resp.inner.paint(ui, &f_resp.transform, "order n", "");
-                    viewkit::axis_chips(
-                        ui,
-                        &f_resp.response,
-                        &f_resp.transform,
-                        Some(("harmonic order n", "")),
-                        Some(("|B_r,n|", "T")),
-                    );
-                },
-            );
-        } else {
+        if has_eb {
             let summary = self.summary_cache.as_ref().and_then(|c| c.summary.as_ref());
-            let mut tot_e = summary.map_or(0.0, |s| s.total_stored_energy_j);
-            let mut p_core = summary.map_or(0.0, |s| s.total_core_loss_w);
-            let p_eddy = summary.map_or(0.0, |s| s.total_eddy_loss_w);
-            let mut p_cu = summary.map_or(0.0, |s| s.total_copper_loss_w);
-            if summary.is_none_or(|s| s.domains.is_empty()) {
-                for d in &mag.devices {
-                    if let Some(fr) = d.frames.get(k).or_else(|| d.frames.last()) {
-                        tot_e += fr.energy_j.max(0.0);
-                        p_core += fr.core_loss_w.max(0.0);
-                        p_cu += fr.copper_loss_w.max(0.0);
-                    }
-                }
-            }
-            let tot_loss = p_core + p_eddy + p_cu;
             viewkit::viz_card(ui, "Energy & loss breakdown", None, |_| {}, |ui| {
                 if tot_loss > 0.0 {
                     ui.label(
@@ -1733,13 +1586,6 @@ impl MagView {
                         }
                     }
                     paint_stacked_bar(ui, &segs, "J", dark);
-                }
-                if tot_loss <= 0.0 && tot_e <= 0.0 {
-                    ui.label(
-                        RichText::new("Switch to Quantities or Pop out… to inspect detailed winding, region, and probe tables.")
-                            .small()
-                            .color(app_theme::ink_muted(dark)),
-                    );
                 }
             });
         }

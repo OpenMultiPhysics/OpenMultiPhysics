@@ -566,24 +566,24 @@ impl VehicleView {
             .collect();
 
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![{
-            let spd_s = val("speed").map(|s| fmt2(u_spd.v(s))).unwrap_or_else(|| "–".into());
+            let spd_s = val("speed").map(|s| viewkit::fmt_live(u_spd.v(s), 0.0)).unwrap_or_else(|| "–".into());
             let item = viewkit::KpiItem::new("Speed", spd_s, &u_spd.shown);
             if !gear_note.is_empty() { item.with_note(&gear_note, None) } else { item }
         }];
         if let Some(a_lat) = val("lateral acceleration") {
-            let item = viewkit::KpiItem::new("Lateral acceleration", fmt2(u_alat.v(a_lat)), &u_alat.shown);
+            let item = viewkit::KpiItem::new("Lateral acceleration", viewkit::fmt_live(u_alat.v(a_lat), 10.0), &u_alat.shown);
             kpis.push(if !along_note.is_empty() { item.with_note(&along_note, None) } else { item });
         }
         if let Some(yr) = val("yaw rate") {
-            kpis.push(viewkit::KpiItem::new("Yaw rate", fmt2(u_yawr.v(yr)), &u_yawr.shown));
+            kpis.push(viewkit::KpiItem::new("Yaw rate", viewkit::fmt_live(u_yawr.v(yr), 1.0), &u_yawr.shown));
         }
         if let Some(rl) = val("roll") {
-            kpis.push(viewkit::KpiItem::new("Roll", fmt2(u_roll.v(rl)), &u_roll.shown));
+            kpis.push(viewkit::KpiItem::new("Roll", viewkit::fmt_live(u_roll.v(rl), 1.0), &u_roll.shown));
         }
         if let Some(sl) = val("sideslip angle") {
-            kpis.push(viewkit::KpiItem::new("Sideslip", fmt2(u_slip.v(sl)), &u_slip.shown));
+            kpis.push(viewkit::KpiItem::new("Sideslip", viewkit::fmt_live(u_slip.v(sl), 1.0), &u_slip.shown));
         } else if let Some(d) = val("distance travelled") {
-            kpis.push(viewkit::KpiItem::new("Distance", fmt2(u_dist.v(d)), &u_dist.shown));
+            kpis.push(viewkit::KpiItem::new("Distance", viewkit::fmt_live(u_dist.v(d), 0.0), &u_dist.shown));
         }
         if kpis.len() < 5 {
             for (lbl, val_s, unit_s) in &extra_kpi_disp {
@@ -596,7 +596,13 @@ impl VehicleView {
 
         let sub_title = match r.kind {
             StudyKind::Static => format!("{} · {}", v.name, super::results::static_caption(r, k)),
-            _ => format!("{} · t = {}", v.name, viewkit::fmt_time(r.time_at(k).unwrap_or(0.0))),
+            _ => {
+                let n = r.sample_count();
+                let t0 = r.time_at(0).unwrap_or(0.0);
+                let t1 = r.time_at(n.saturating_sub(1)).unwrap_or(0.0);
+                let tf = viewkit::TimeFormat::for_span(t0, t1, n);
+                format!("{} · t = {}", v.name, tf.fmt_with_unit(r.time_at(k).unwrap_or(0.0)))
+            }
         };
         let well_r = CornerRadius::same(theme::r_sm());
         let well_border = theme::border_subtle(dark);

@@ -114,6 +114,8 @@ pub struct RealtimeView {
     /// Column-major ring buffers for watched/plotted channels (time axis + per-channel value queues).
     history_time: VecDeque<f64>,
     history_cols: HashMap<usize, VecDeque<f64>>,
+    /// Observed peak absolute value per channel index for stable fixed-decimal readout formatting.
+    channel_peak: Vec<f64>,
     window_s: f64,
     default_window_s: f64,
     split_by_unit: bool,
@@ -140,6 +142,10 @@ pub struct RealtimeView {
     stream_inputs: u64,
     stream_error: Option<String>,
     stream_copied: bool,
+    /// Smoothed / rate-limited HUD readouts so RTF and FPS stay calm and readable during playback.
+    hud_rtf: f64,
+    hud_fps: f64,
+    hud_updated_at: Option<Instant>,
 }
 
 impl Default for RealtimeView {
@@ -173,6 +179,7 @@ impl Default for RealtimeView {
             channel_filter: String::new(),
             history_time: VecDeque::new(),
             history_cols: HashMap::new(),
+            channel_peak: Vec::new(),
             window_s: 10.0,
             default_window_s: 10.0,
             split_by_unit: true,
@@ -195,6 +202,9 @@ impl Default for RealtimeView {
             stream_inputs: 0,
             stream_error: None,
             stream_copied: false,
+            hud_rtf: 0.0,
+            hud_fps: 0.0,
+            hud_updated_at: None,
         }
     }
 }
@@ -211,6 +221,7 @@ impl RealtimeView {
     fn clear_history(&mut self) {
         self.history_time.clear();
         self.history_cols.clear();
+        self.channel_peak.clear();
     }
 
     /// Starts a new real-time simulation session on a background worker thread.
@@ -437,6 +448,15 @@ impl RealtimeView {
             for (dom, fr) in m3.domains.iter_mut().zip(frame.mag_3d_frames.drain(..)) {
                 dom.frames.clear();
                 dom.frames.push(fr);
+            }
+        }
+        // Track observed peak absolute value per channel for stable live readout formatting.
+        if self.channel_peak.len() < frame.sample.len() {
+            self.channel_peak.resize(frame.sample.len(), 0.0);
+        }
+        for (i, &v) in frame.sample.iter().enumerate() {
+            if v.is_finite() {
+                self.channel_peak[i] = self.channel_peak[i].max(v.abs());
             }
         }
         // Track observed peak engine RPM per vehicle for dynamic HUD redline scaling
@@ -1363,16 +1383,27 @@ impl RealtimeView {
         };
 
         let dt_hint = self.init.as_ref().map(|i| i.dt).unwrap_or(1e-3);
+        if let Some(fr) = &self.frame {
+            let now = Instant::now();
+            let due = self.hud_updated_at.is_none_or(|t0| now.duration_since(t0) >= Duration::from_millis(200));
+            if due || self.paused {
+                self.hud_rtf = fr.rtf;
+                self.hud_fps = fr.fps;
+                self.hud_updated_at = Some(now);
+            }
+        }
+        let disp_rtf = self.hud_rtf;
+        let disp_fps = self.hud_fps;
         let meta_tip = match (&self.frame, &self.init) {
             (Some(fr), Some(init)) if init.has_3d => format!(
-                "Step wall time: {} ms · {} bodies · {} DOFs",
-                fmt2(fr.step_ms),
+                "Step wall time: {:.1} ms · {} bodies · {} DOFs",
+                fr.step_ms,
                 init.body_count,
                 init.dof_count
             ),
             (Some(fr), Some(init)) => {
                 let dom_lbl = if init.domains.is_empty() { "Non-mechanical".to_string() } else { init.domains.join(" · ") };
-                format!("Step wall time: {} ms · {dom_lbl} · {} channels", fmt2(fr.step_ms), init.channels.len())
+                format!("Step wall time: {:.1} ms · {dom_lbl} · {} channels", fr.step_ms, init.channels.len())
             }
             _ => String::new(),
         };
@@ -1400,7 +1431,7 @@ impl RealtimeView {
             }
             if let Some(fr) = frame {
                 pills.push(Pill::Time(format!("t = {}", fmt_sim_time(fr.sim_time, dt_hint))));
-                let ratio = if fr.target_speed > 0.0 { fr.rtf / fr.target_speed } else { 1.0 };
+                let ratio = if fr.target_speed > 0.0 { disp_rtf / fr.target_speed } else { 1.0 };
                 let rtf_col = if paused {
                     theme::ink_muted(dark)
                 } else if ratio >= 0.9 {
@@ -1410,8 +1441,8 @@ impl RealtimeView {
                 } else {
                     theme::error(dark)
                 };
-                pills.push(Pill::Rtf(format!("RTF {}", fmt_speed(fr.rtf)), rtf_col));
-                pills.push(Pill::Fps(format!("{:.0} FPS", fr.fps)));
+                pills.push(Pill::Rtf(format!("RTF {}", fmt_rtf_fixed(disp_rtf)), rtf_col));
+                pills.push(Pill::Fps(format!("{:3.0} FPS", disp_fps.clamp(0.0, 999.0))));
                 pills.push(Pill::Dt(format!("dt {}", fmt_span(dt_hint)), meta_tip.clone()));
             }
             if let Some(t) = tap {
@@ -1445,14 +1476,14 @@ impl RealtimeView {
                             *toggle_pause_clicked = true;
                         }
                     }
-                    Pill::Time(txt) => status_chip(ui, &txt, theme::ink_primary(dark), dark, None),
-                    Pill::Rtf(txt, col) => status_chip(ui, &txt, col, dark, None),
-                    Pill::Fps(txt) => status_chip(ui, &txt, theme::ink_secondary(dark), dark, None),
+                    Pill::Time(txt) => status_chip(ui, &txt, theme::ink_primary(dark), dark, None, 108.0),
+                    Pill::Rtf(txt, col) => status_chip(ui, &txt, col, dark, None, 86.0),
+                    Pill::Fps(txt) => status_chip(ui, &txt, theme::ink_secondary(dark), dark, None, 60.0),
                     Pill::Dt(txt, tip) => {
                         let tip_ref = (!tip.is_empty()).then_some(tip.as_str());
-                        status_chip(ui, &txt, theme::ink_muted(dark), dark, tip_ref);
+                        status_chip(ui, &txt, theme::ink_muted(dark), dark, tip_ref, 0.0);
                     }
-                    Pill::Stream(txt, col) => status_chip(ui, &txt, col, dark, None),
+                    Pill::Stream(txt, col) => status_chip(ui, &txt, col, dark, None, 0.0),
                 }
             }
         };
@@ -2241,13 +2272,20 @@ impl RealtimeView {
                 self.history_time.clear();
                 self.history_cols.clear();
             }
-            if interactive_plots
-                && ui
+            if interactive_plots {
+                if ui
                     .add(icons::button(ic::RESET, "Reset zoom"))
                     .on_hover_text("Fit plot bounds to recorded history")
                     .clicked()
-            {
-                reset_now = true;
+                {
+                    reset_now = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new("Pause (P) to zoom/pan")
+                        .size(theme::FONT_MIN)
+                        .color(theme::ink_muted(dark)),
+                );
             }
             viewkit::legend_checkbox(ui);
             if expanded && multi_unit {
@@ -2280,9 +2318,13 @@ impl RealtimeView {
                         for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
                             let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
                             let col = theme::series_line(trace_i, dark);
+                            let peak = self.channel_peak.get(ch_idx).copied().unwrap_or(0.0);
                             let val_txt = latest
                                 .and_then(|s| s.get(ch_idx).copied())
-                                .map(|v| fmt_unit(v, unit))
+                                .map(|v| {
+                                    viewkit::LiveNumFormat::for_scale(peak.max(1e-2), true)
+                                        .fmt_with_unit(v, unit)
+                                })
                                 .unwrap_or_else(|| "–".into());
                             egui::Frame::new()
                                 .fill(theme::panel_alt_fill(dark))
@@ -2321,13 +2363,13 @@ impl RealtimeView {
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::semibold("Magnetics:").size(theme::FONT_MIN).color(theme::ink_secondary(dark)));
                 ui.label(
-                    RichText::new(format!("|B|_pk = {}", fmt_unit(mt.peak_b_t, "T")))
+                    RichText::new(format!("|B|_pk = {} T", viewkit::fmt_live(mt.peak_b_t, 1.0)))
                         .monospace()
                         .size(theme::FONT_MIN)
                         .color(theme::ink_primary(dark)),
                 );
                 ui.label(
-                    RichText::new(format!("W_m = {}", fmt_unit(mt.stored_energy_j, "J")))
+                    RichText::new(format!("W_m = {} J", viewkit::fmt_live(mt.stored_energy_j, 1.0)))
                         .monospace()
                         .size(theme::FONT_MIN)
                         .color(theme::ink_primary(dark)),
@@ -2335,7 +2377,7 @@ impl RealtimeView {
                 let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
                 if p_loss > 1e-9 {
                     ui.label(
-                        RichText::new(format!("P_loss = {}", fmt_unit(p_loss, "W")))
+                        RichText::new(format!("P_loss = {} W", viewkit::fmt_live(p_loss, 1.0)))
                             .monospace()
                             .size(theme::FONT_MIN)
                             .color(theme::ink_primary(dark)),
@@ -2343,10 +2385,13 @@ impl RealtimeView {
                 }
                 if mt.max_em_force_or_torque > 1e-9 {
                     ui.label(
-                        RichText::new(format!("F/T_em = {}", fmt2(mt.max_em_force_or_torque)))
-                            .monospace()
-                            .size(theme::FONT_MIN)
-                            .color(theme::ink_primary(dark)),
+                        RichText::new(format!(
+                            "F/T_em = {}",
+                            viewkit::fmt_live(mt.max_em_force_or_torque, 1.0)
+                        ))
+                        .monospace()
+                        .size(theme::FONT_MIN)
+                        .color(theme::ink_primary(dark)),
                     );
                 }
             });
@@ -2388,9 +2433,10 @@ impl RealtimeView {
                             ui,
                             viewkit::plot(("rt_live_plot_grp", gi, unit_lbl.as_str())).height(each_h),
                         )
-                        .allow_scroll(interactive_plots)
+                        .allow_scroll(false)
                         .allow_drag(interactive_plots)
-                        .allow_zoom(interactive_plots);
+                        .allow_boxed_zoom(interactive_plots)
+                        .allow_zoom(false);
                         if reset_now {
                             plot = plot.reset();
                         }
@@ -2450,9 +2496,10 @@ impl RealtimeView {
                 |ui| {
                     let h = (ui.available_height() - 8.0).max(96.0);
                     let mut plot = viewkit::with_legend(ui, viewkit::plot("rt_live_plot").height(h))
-                        .allow_scroll(interactive_plots)
+                        .allow_scroll(false)
                         .allow_drag(interactive_plots)
-                        .allow_zoom(interactive_plots);
+                        .allow_boxed_zoom(interactive_plots)
+                        .allow_zoom(false);
                     if reset_now {
                         plot = plot.reset();
                     }
@@ -2816,18 +2863,43 @@ fn send_vehicle_cmd(cmd: Option<&Sender<RtCmd>>, vehicle_index: usize, st: &mut 
     }
 }
 
-fn status_chip(ui: &mut egui::Ui, text: &str, color: Color32, dark: bool, tip: Option<&str>) {
+fn status_chip(ui: &mut egui::Ui, text: &str, color: Color32, dark: bool, tip: Option<&str>, min_w: f32) {
     let resp = egui::Frame::new()
         .fill(theme::panel_fill(dark))
         .stroke(Stroke::new(1.0, theme::border_default(dark)))
         .corner_radius(CornerRadius::same(theme::r_sm()))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).monospace().size(theme::FONT_MIN).color(color));
+            if min_w > 0.0 {
+                ui.set_min_width((min_w - 12.0).max(0.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(text).monospace().size(theme::FONT_MIN).color(color));
+                });
+            } else {
+                ui.label(RichText::new(text).monospace().size(theme::FONT_MIN).color(color));
+            }
         })
         .response;
     if let Some(t) = tip {
         resp.on_hover_text(t);
+    }
+}
+
+/// Fixed-width RTF readout (`"0.98×"`, `"12.4×"`) so live telemetry pills never jump horizontally.
+fn fmt_rtf_fixed(sp: f64) -> String {
+    if !sp.is_finite() || sp <= 0.0 {
+        return "0.00×".into();
+    }
+    if sp >= 1000.0 {
+        format!("{:.1}k×", sp / 1000.0)
+    } else if sp >= 100.0 {
+        format!("{sp:4.0}×")
+    } else if sp >= 10.0 {
+        format!("{sp:4.1}×")
+    } else if sp >= 0.01 {
+        format!("{sp:4.2}×")
+    } else {
+        format!("{sp:.1e}×")
     }
 }
 
@@ -2875,18 +2947,23 @@ fn fmt_compact_unit(v: f64, unit: &str) -> String {
     format!("{} {unit}", fmt2(v))
 }
 
-/// Formats the live simulation clock `t` at a resolution appropriate for `dt`.
+/// Formats the live simulation clock `t` at a fixed resolution appropriate for `dt` (no unit or decimal jitter).
 fn fmt_sim_time(t: f64, dt: f64) -> String {
+    if !t.is_finite() {
+        return "– s".into();
+    }
     if t >= 3600.0 {
         let h = (t / 3600.0).floor() as i64;
         let m = ((t % 3600.0) / 60.0).floor() as i64;
         format!("{h}h {m:02}m")
+    } else if dt < 1e-6 && t.abs() < 1e-3 {
+        format!("{:6.2} µs", t * 1e6)
     } else if dt < 1e-4 && t.abs() < 1.0 {
-        viewkit::fmt_time(t)
+        format!("{:6.2} ms", t * 1e3)
     } else if dt < 1e-3 {
-        format!("{t:.3} s")
+        format!("{t:6.3} s")
     } else {
-        format!("{t:.2} s")
+        format!("{t:6.2} s")
     }
 }
 
@@ -3132,7 +3209,7 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     painter.text(
         Pos2::new(bl.left() + 12.0, bl.top() + 38.0),
         Align2::LEFT_TOP,
-        format!("{} m/s", fmt2(t.speed_mps)),
+        viewkit::LiveNumFormat::for_scale(100.0, true).fmt_with_unit(t.speed_mps, "m/s"),
         FontId::monospace(theme::FONT_MIN),
         weak,
     );
@@ -3163,17 +3240,18 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
         FontId::monospace(theme::FONT_MIN),
         tc,
     );
+    let g_fmt = viewkit::LiveNumFormat::for_scale(10.0, true);
     painter.text(
         Pos2::new(bl.right() - 12.0, bl.top() + 70.0),
         Align2::RIGHT_TOP,
-        format!("{}g / {}g", fmt2(t.a_long / 9.81), fmt2(t.a_lat / 9.81)),
+        format!("{}g / {}g", g_fmt.fmt(t.a_long / 9.81), g_fmt.fmt(t.a_lat / 9.81)),
         FontId::monospace(theme::FONT_MIN),
         weak,
     );
     painter.text(
         Pos2::new(bl.left() + 12.0, bl.top() + 87.0),
         Align2::LEFT_TOP,
-        format!("{} N·m", fmt2(t.engine_torque)),
+        viewkit::LiveNumFormat::for_scale(1000.0, true).fmt_with_unit(t.engine_torque, "N·m"),
         FontId::monospace(theme::FONT_MIN),
         weak,
     );
@@ -3295,13 +3373,15 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
     let accent = theme::accent(dark);
 
     let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
-    let mut lines: Vec<(&str, String)> =
-        vec![("Peak |B|", fmt_unit(mt.peak_b_t, "T")), ("Energy W_m", fmt_unit(mt.stored_energy_j, "J"))];
+    let mut lines: Vec<(&str, String)> = vec![
+        ("Peak |B|", format!("{} T", viewkit::fmt_live(mt.peak_b_t, 1.0))),
+        ("Energy W_m", format!("{} J", viewkit::fmt_live(mt.stored_energy_j, 1.0))),
+    ];
     if p_loss > 1e-9 {
-        lines.push(("Losses", fmt_unit(p_loss, "W")));
+        lines.push(("Losses", format!("{} W", viewkit::fmt_live(p_loss, 1.0))));
     }
     if mt.max_em_force_or_torque > 1e-9 {
-        lines.push(("EM force/torque", fmt2(mt.max_em_force_or_torque)));
+        lines.push(("EM force/torque", format!("{} N / N·m", viewkit::fmt_live(mt.max_em_force_or_torque, 1.0))));
     }
     let pad = 12.0;
     let w = 196.0;

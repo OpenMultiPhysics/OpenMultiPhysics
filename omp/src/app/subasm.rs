@@ -2,7 +2,6 @@
 //! the list of subassemblies in the component library panel. The model operations are in `omp::subassembly`; the
 //! canvas (`canvas.rs`) has the block drawing, the multiple selection and the context menu, `props.rs` the panels.
 
-use super::canvas::Selection;
 use super::doc::Doc;
 use super::icons::{self, ui as ic};
 use super::{View, props, theme};
@@ -65,113 +64,6 @@ pub fn breadcrumb(ui: &mut egui::Ui, d: &mut Doc) -> bool {
         }
         None => false,
     }
-}
-
-/// Buttons of the map toolbar: create a subassembly from the selection, edit the inside of the selected block, ungroup
-/// it, insert one. Returns true when the model changed.
-pub fn buttons(ui: &mut egui::Ui, d: &mut Doc) -> bool {
-    let mut changed = false;
-    // what is selected: several components, one component, one instance
-    let multi: Vec<u32> = d.canvas.multi.clone();
-    let single = match d.canvas.selected {
-        Some(Selection::Comp(id)) => d.project.comp(id).map(|c| (id, c.sub.is_some())),
-        _ => None,
-    };
-    let group_ids: Vec<u32> = if multi.len() >= 2 {
-        multi
-    } else {
-        match single {
-            Some((id, false)) => vec![id],
-            _ => vec![],
-        }
-    };
-    let instance = single.and_then(|(id, is_inst)| is_inst.then_some(id));
-    ui.separator();
-    ui.menu_button((RichText::new("Subassembly"), icons::atom_sized(ic::CHEVRON_DOWN, 11.0)), |ui| {
-        ui.set_min_width(185.0);
-        if ui
-            .add_enabled(!group_ids.is_empty(), egui::Button::new("Create subassembly"))
-            .on_hover_text("Group the selected components (shift+click or shift+drag to select several) into one block. The connections that leave the group become its interfaces. Double-click the block to edit its inside.")
-            .clicked()
-        {
-            changed |= d.canvas.group(&mut d.project, &group_ids);
-            ui.close();
-        }
-        if ui
-            .add_enabled(instance.is_some(), egui::Button::new("Edit inside"))
-            .on_hover_text("Open the selected subassembly on the map (or double-click its block)")
-            .clicked()
-            && let Some(id) = instance
-        {
-            changed |= d.canvas.enter_instance(&mut d.project, id);
-            ui.close();
-        }
-        if ui
-            .add_enabled(instance.is_some(), egui::Button::new("Explode"))
-            .on_hover_text("Replace the selected block by the components it contains")
-            .clicked()
-            && let Some(id) = instance
-        {
-            match omp::subassembly::explode(&mut d.project, id) {
-                Ok(ids) => {
-                    d.canvas.selected = None;
-                    d.canvas.multi = if ids.len() >= 2 { ids } else { vec![] };
-                    changed = true;
-                }
-                Err(e) => d.canvas.message = Some(e),
-            }
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("Insert subassembly", |ui| {
-            changed |= insert_menu(ui, d);
-        })
-        .response
-        .on_hover_text("Place an instance of a subassembly of this model, of your library or of a file");
-    })
-    .response
-    .on_hover_text("Create, edit, explode, or insert subassemblies");
-    if changed {
-        // the level may have changed under the selection
-        d.canvas.multi.retain(|id| d.project.comp(*id).is_some());
-    }
-    changed
-}
-
-/// Contents of the "Insert subassembly" menu.
-fn insert_menu(ui: &mut egui::Ui, d: &mut Doc) -> bool {
-    let mut changed = false;
-    let defs: Vec<String> = omp::subassembly::rooted(&d.project).subs.iter().map(|s| s.name.clone()).collect();
-    if !defs.is_empty() {
-        ui.label(RichText::new("In this model").small().weak());
-        for n in &defs {
-            if ui.button(n).clicked() {
-                d.canvas.placing_sub = Some(n.clone());
-                d.canvas.placing = None;
-                d.view = View::Map;
-                ui.close();
-            }
-        }
-        ui.separator();
-    }
-    let lib = user_library(ui);
-    if !lib.is_empty() {
-        ui.label(RichText::new("Your library").small().weak());
-        for (n, path) in &lib {
-            if ui.button(n).on_hover_text(path.display().to_string()).clicked() {
-                changed |= insert_file(d, path);
-                ui.close();
-            }
-        }
-        ui.separator();
-    }
-    if ui.button("From a file…").clicked() {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).pick_file() {
-            changed |= insert_file(d, &path);
-        }
-        ui.close();
-    }
-    changed
 }
 
 /// Adds the subassembly of a file to the model and arms the placing of an instance.

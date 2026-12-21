@@ -133,6 +133,7 @@ pub fn preset_name(p: LivePreset) -> &'static str {
         LivePreset::Raster => "Raster",
         LivePreset::Enhanced => "Enhanced",
         LivePreset::Pt => "Path traced",
+        LivePreset::Pbr => "Physically Based",
     }
 }
 
@@ -144,6 +145,9 @@ fn preset_help(p: LivePreset) -> &'static str {
         }
         LivePreset::Pt => {
             "Progressive path tracing: soft shadows and reflections that refine while the camera rests; a volume of the CFD / magnetics panel"
+        }
+        LivePreset::Pbr => {
+            "Physically based spectral path tracing with ISO 12232:2019 camera exposure and radiometric lighting"
         }
     }
 }
@@ -177,11 +181,16 @@ pub fn status_line(preset: LivePreset, s: &LiveStatus) -> String {
 }
 
 /// Unified user-facing label for a [`ColorMode`] shared across live render settings and render export.
+pub fn is_solar_env(p: &EnvPreset) -> bool {
+    matches!(p, EnvPreset::SolarVacuum { .. } | EnvPreset::PhysicalSky { .. })
+}
+
 pub fn color_mode_label(m: ColorMode) -> &'static str {
     match m {
         ColorMode::DataFaithful => "Data-faithful",
         ColorMode::DataFlat => "Data-flat (unshaded)",
         ColorMode::Cinematic => "Cinematic (AgX)",
+        ColorMode::PhysicalSensor => "Physical sensor (ISO)",
     }
 }
 
@@ -192,8 +201,19 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
         egui::ComboBox::from_id_salt((salt, "preset")).selected_text(preset_name(st.preset)).width(104.0).show_ui(
             ui,
             |ui| {
-                for p in [LivePreset::Raster, LivePreset::Enhanced, LivePreset::Pt] {
-                    ui.selectable_value(&mut st.preset, p, preset_name(p)).on_hover_text(preset_help(p));
+                for p in [LivePreset::Raster, LivePreset::Enhanced, LivePreset::Pt, LivePreset::Pbr] {
+                    if ui.selectable_value(&mut st.preset, p, preset_name(p)).on_hover_text(preset_help(p)).changed() {
+                        if p == LivePreset::Pbr {
+                            st.color_mode = ColorMode::PhysicalSensor;
+                            st.spectral = true;
+                            if !is_solar_env(&st.env.preset) && st.phys_cam.is_solar_daylight() {
+                                st.phys_cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
+                            }
+                        } else if st.color_mode == ColorMode::PhysicalSensor {
+                            st.color_mode = ColorMode::DataFaithful;
+                            st.spectral = false;
+                        }
+                    }
                 }
             },
         );
@@ -245,13 +265,22 @@ fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
     ui.horizontal(|ui| {
         ui.label("Colors");
         egui::ComboBox::from_id_salt((salt, "color_mode")).selected_text(color_mode_label(st.color_mode)).width(165.0).show_ui(ui, |ui| {
-            for m in [ColorMode::DataFaithful, ColorMode::DataFlat, ColorMode::Cinematic] {
+            for m in [
+                ColorMode::DataFaithful,
+                ColorMode::DataFlat,
+                ColorMode::Cinematic,
+                ColorMode::PhysicalSensor,
+            ] {
                 ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
             }
         });
     });
-    if st.color_mode == ColorMode::Cinematic {
+    ui.checkbox(&mut st.spectral, "Spectral 380–780 nm")
+        .on_hover_text("Enable 4-wavelength stratified hero spectral transport across 380–780 nm");
+    if st.color_mode == ColorMode::Cinematic && st.preset != LivePreset::Pbr {
         ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("Exposure (EV)").max_decimals(1));
+    } else if st.color_mode == ColorMode::PhysicalSensor || st.preset == LivePreset::Pbr {
+        phys_cam_controls(ui, &mut st.phys_cam, salt);
     } else {
         ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
     }
@@ -260,6 +289,7 @@ fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
     ui.checkbox(&mut st.ao, "Ambient occlusion");
     ui.checkbox(&mut st.reflections, "Reflections");
     ui.separator();
+    let env_before = st.env.preset.clone();
     if !traced {
         ui.label(RichText::new("Environment (HDRI, sun, ground) applies to the Enhanced and Path traced presets.").small().weak());
     } else {
@@ -267,12 +297,104 @@ fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
             env_controls(ui, &mut st.env, salt);
         });
     }
+    if st.env.preset != env_before {
+        let was_solar = is_solar_env(&env_before);
+        let now_solar = is_solar_env(&st.env.preset);
+        if !was_solar && now_solar && st.phys_cam.is_studio_indoor() {
+            st.phys_cam = omp::render::pt::PhysicalCameraSettings::solar_daylight();
+        } else if was_solar && !now_solar && st.phys_cam.is_solar_daylight() {
+            st.phys_cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
+        }
+    }
+}
+
+/// Physical camera exposure controls (ISO 12232:2019 aperture / shutter / ISO stop pickers, vignetting, noise, HUD).
+pub fn phys_cam_controls(
+    ui: &mut egui::Ui,
+    cam: &mut omp::render::pt::PhysicalCameraSettings,
+    salt: &str,
+) -> bool {
+    let before = *cam;
+    const F_STOPS: [f32; 9] = [1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0, 22.0];
+    const SHUTTERS: [(&str, f32); 9] = [
+        ("1/4000 s", 1.0 / 4000.0),
+        ("1/2000 s", 1.0 / 2000.0),
+        ("1/1000 s", 1.0 / 1000.0),
+        ("1/500 s", 1.0 / 500.0),
+        ("1/250 s", 1.0 / 250.0),
+        ("1/125 s", 1.0 / 125.0),
+        ("1/60 s", 1.0 / 60.0),
+        ("1/30 s", 1.0 / 30.0),
+        ("1/15 s", 1.0 / 15.0),
+    ];
+    const ISOS: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt((salt, "fstop"))
+            .selected_text(format!("f/{:.1}", cam.aperture_f_stop).trim_end_matches(".0").to_string())
+            .width(64.0)
+            .show_ui(ui, |ui| {
+                for f in F_STOPS {
+                    let lbl = if (f - f.round()).abs() < 0.05 { format!("f/{:.0}", f) } else { format!("f/{f:.1}") };
+                    ui.selectable_value(&mut cam.aperture_f_stop, f, lbl);
+                }
+            });
+        let cur_shutter = SHUTTERS
+            .iter()
+            .min_by(|a, b| (a.1 - cam.shutter_s).abs().total_cmp(&(b.1 - cam.shutter_s).abs()))
+            .map_or("1/250 s", |(l, _)| *l);
+        egui::ComboBox::from_id_salt((salt, "shutter"))
+            .selected_text(cur_shutter)
+            .width(78.0)
+            .show_ui(ui, |ui| {
+                for (lbl, t) in SHUTTERS {
+                    ui.selectable_value(&mut cam.shutter_s, t, lbl);
+                }
+            });
+        egui::ComboBox::from_id_salt((salt, "iso"))
+            .selected_text(format!("ISO {:.0}", cam.iso))
+            .width(76.0)
+            .show_ui(ui, |ui| {
+                for iso in ISOS {
+                    ui.selectable_value(&mut cam.iso, iso, format!("ISO {iso:.0}"));
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut cam.sensor_noise, "Sensor noise");
+        ui.checkbox(&mut cam.show_hud, "Exposure HUD");
+        ui.separator();
+        if ui
+            .small_button("Studio")
+            .on_hover_text("f/2 | 1/60 s | ISO 400 — calibrated for normalized studio / HDRI lighting")
+            .clicked()
+        {
+            let keep_noise = cam.sensor_noise;
+            let keep_hud = cam.show_hud;
+            *cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
+            cam.sensor_noise = keep_noise;
+            cam.show_hud = keep_hud;
+        }
+        if ui
+            .small_button("Solar")
+            .on_hover_text("f/8 | 1/250 s | ISO 100 — calibrated for 1361 W/m² direct sunlight / vacuum")
+            .clicked()
+        {
+            let keep_noise = cam.sensor_noise;
+            let keep_hud = cam.show_hud;
+            *cam = omp::render::pt::PhysicalCameraSettings::solar_daylight();
+            cam.sensor_noise = keep_noise;
+            cam.show_hud = keep_hud;
+        }
+    });
+    *cam != before
 }
 
 fn env_label(p: &EnvPreset) -> String {
     match p {
         EnvPreset::Default => "Default".into(),
         EnvPreset::Studio => "Studio".into(),
+        EnvPreset::SolarVacuum { .. } => "Solar vacuum".into(),
+        EnvPreset::PhysicalSky { .. } => "Physical sky".into(),
         EnvPreset::Hdri(id) => match bundled_hdris().iter().find(|(i, _)| i == id) {
             Some((_, label)) => (*label).to_string(),
             None => {
@@ -301,6 +423,24 @@ pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> boo
             |ui| {
                 ui.selectable_value(&mut env.preset, EnvPreset::Default, "Default");
                 ui.selectable_value(&mut env.preset, EnvPreset::Studio, "Studio");
+                let is_vac = matches!(env.preset, EnvPreset::SolarVacuum { .. });
+                if ui.selectable_label(is_vac, "Solar vacuum (AM0)").clicked() {
+                    env.preset = EnvPreset::SolarVacuum {
+                        elevation_deg: 25.0,
+                        azimuth_deg: 35.0,
+                        irradiance_w_m2: 1361.0,
+                        angular_diam_deg: 0.533,
+                    };
+                }
+                let is_sky = matches!(env.preset, EnvPreset::PhysicalSky { .. });
+                if ui.selectable_label(is_sky, "Physical sky (Rayleigh/Mie)").clicked() {
+                    env.preset = EnvPreset::PhysicalSky {
+                        elevation_deg: 35.0,
+                        azimuth_deg: 35.0,
+                        turbidity: 2.5,
+                        ground_albedo: 0.25,
+                    };
+                }
                 for (id, label) in bundled_hdris() {
                     let cur = matches!(&env.preset, EnvPreset::Hdri(c) if c == id);
                     if ui.selectable_label(cur, *label).clicked() {
@@ -319,7 +459,22 @@ pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> boo
             },
         );
     });
-    let hdri = matches!(env.preset, EnvPreset::Hdri(_));
+    let hdri = matches!(env.preset, EnvPreset::Hdri(_) | EnvPreset::PhysicalSky { .. } | EnvPreset::SolarVacuum { .. });
+    match &mut env.preset {
+        EnvPreset::SolarVacuum { elevation_deg, azimuth_deg, irradiance_w_m2, angular_diam_deg } => {
+            ui.add(egui::Slider::new(elevation_deg, -10.0..=89.0).text("sun elevation").suffix("°").max_decimals(1));
+            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("sun azimuth").suffix("°").max_decimals(0));
+            ui.add(egui::Slider::new(irradiance_w_m2, 0.0..=2500.0).text("irradiance").suffix(" W/m²").max_decimals(0));
+            ui.add(egui::Slider::new(angular_diam_deg, 0.1..=5.0).text("sun diameter").suffix("°").max_decimals(3));
+        }
+        EnvPreset::PhysicalSky { elevation_deg, azimuth_deg, turbidity, ground_albedo } => {
+            ui.add(egui::Slider::new(elevation_deg, 0.0..=89.0).text("sun elevation").suffix("°").max_decimals(1));
+            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("sun azimuth").suffix("°").max_decimals(0));
+            ui.add(egui::Slider::new(turbidity, 1.0..=10.0).text("turbidity").max_decimals(1));
+            ui.add(egui::Slider::new(ground_albedo, 0.0..=1.0).text("ground albedo").max_decimals(2));
+        }
+        _ => {}
+    }
     ui.add(egui::Slider::new(&mut env.intensity, 0.0..=10.0).text("intensity").max_decimals(2));
     ui.add_enabled(
         hdri,

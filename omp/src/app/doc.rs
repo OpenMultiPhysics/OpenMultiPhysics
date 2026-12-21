@@ -185,6 +185,17 @@ impl UndoSnapshot {
     }
 }
 
+/// Active study execution target bound to the main Run button and `F5`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunMode {
+    #[default]
+    Study,
+    Live,
+    Optimization,
+    Doe,
+    MonteCarlo,
+}
+
 /// Execution category for per-case fingerprinting, result preservation, and overwrite warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -337,6 +348,8 @@ pub struct Doc {
     pub model_split: f32,
     pub study_sub: StudySubView,
     pub opt_sub: OptSubView,
+    /// Selected execution mode for the primary Run button and `F5`.
+    pub run_mode: RunMode,
     pub canvas: Canvas,
     pub results: Arc<Vec<CaseResult>>,
     pub results_name: String,
@@ -442,6 +455,7 @@ impl Doc {
             model_split: 0.5,
             study_sub: StudySubView::Run,
             opt_sub: OptSubView::Problem,
+            run_mode: RunMode::Study,
             canvas: Canvas::default(),
             results: Arc::new(vec![]),
             results_project: None,
@@ -482,7 +496,7 @@ impl Doc {
             preview: None,
             preview_rev: 0,
             preview_rx: None,
-            preview_view: View3D { field: view3d::Field::None, ..Default::default() },
+            preview_view: View3D { field: view3d::Field::None, show_glyphs: true, ..Default::default() },
             geom_editor: GeomEditorState::default(),
             geom_rev: 1,
             rt: RealtimeView::default(),
@@ -514,11 +528,23 @@ impl Doc {
         self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some()
     }
 
-    /// Requests cooperative cancellation of any active simulation, optimization, or Monte Carlo run.
+    /// Requests cooperative cancellation of any active simulation, optimization, Monte Carlo, or live run.
     pub fn stop_run(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
+        if self.rt_running() {
+            self.rt.stop(false);
+        }
+    }
+
+    /// Returns the effective Run button mode, falling back to `Study` if `Live` is unsupported.
+    pub fn effective_run_mode(&self) -> RunMode {
+        if self.run_mode == RunMode::Live && !self.live_supported() {
+            RunMode::Study
+        } else {
+            self.run_mode
+        }
     }
 
     /// Switches the active workflow workspace and keeps legacy `self.view` synchronized.
@@ -534,6 +560,21 @@ impl Doc {
             Workspace::Results => View::Results,
             Workspace::Live => View::Realtime,
         };
+        match ws {
+            Workspace::Live if self.live_supported() => self.run_mode = RunMode::Live,
+            Workspace::Optimize => {
+                self.run_mode = match self.opt_sub {
+                    OptSubView::Uncertainty => RunMode::MonteCarlo,
+                    OptSubView::Topology => RunMode::Study,
+                    _ if self.project.opt.is_some() => RunMode::Optimization,
+                    _ => self.run_mode,
+                };
+            }
+            Workspace::Study if matches!(self.study_sub, StudySubView::Run | StudySubView::Outputs) => {
+                self.run_mode = RunMode::Study;
+            }
+            _ => {}
+        }
     }
 
     /// Switches workspace when internal solver callbacks update legacy `self.view`.
@@ -604,6 +645,27 @@ impl Doc {
 
     pub fn rt_running(&self) -> bool {
         self.rt.is_running()
+    }
+
+    /// True when the model contains or references any geometry, CAD document, or assembly.
+    pub fn has_geometry(&self) -> bool {
+        !self.project.geometries.is_empty()
+            || !self.project.cad_documents.is_empty()
+            || !self.project.assemblies.is_empty()
+            || self.project.components.iter().any(|c| c.geom.is_some())
+    }
+
+    /// True when interactive Live mode is supported for the selected study and physics.
+    pub fn live_supported(&self) -> bool {
+        if self.project.study.kind != omp::model::StudyKind::Transient {
+            return false;
+        }
+        let scope = omp::scope::RunScope::of(&self.project);
+        if scope.empty {
+            return true;
+        }
+        !omp::chem::has_chem(&self.project)
+            && (scope.mech || scope.circuit || scope.magnetic || scope.thermal || scope.gas)
     }
 
     /// First active case index of the project (falls back to 0).
@@ -942,6 +1004,7 @@ impl Doc {
         self.can_undo_flag = !self.undo.is_empty();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.project != self.base
     }
@@ -1056,6 +1119,7 @@ impl Doc {
 
     /// Renames component `id` while enforcing non-empty, unique component names, committing an
     /// undo snapshot when the name actually changes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rename_component(&mut self, id: u32, new_name: &str) -> Result<String, super::props::RenameError> {
         let before = self.project.comp(id).map(|c| c.name.clone());
         let renamed = super::props::rename_component_unique(&mut self.project, id, new_name)?;

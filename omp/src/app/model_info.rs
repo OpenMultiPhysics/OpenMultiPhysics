@@ -115,25 +115,88 @@ pub(super) fn diagnostics_summary(ui: &mut egui::Ui, d: &Doc, tab: &mut BottomTa
     });
 }
 
+/// Outcome of clicking a Model Check issue inside the bottom Diagnostics drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IssueFocus {
+    Selection,
+    Study,
+}
+
+fn is_study_issue(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    [
+        "study",
+        "solver",
+        "time span",
+        "end time",
+        "t_end",
+        "step size",
+        "dt ",
+        "tolerance",
+        "case ",
+        "sweep",
+        "frequency range",
+        "freq ",
+        "modal",
+        "harmonic",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
 /// Selects and focuses the component or connection of `issue` on `doc`, opening Properties and
-/// switching to Model Map while keeping the bottom Diagnostics drawer open.
-fn focus_issue(doc: &mut Doc, comp: Option<u32>, conn: Option<usize>) {
+/// switching to Model Map (or Split from full 3D) while keeping the bottom Diagnostics drawer open.
+/// Non-component study issues are routed to the Study workspace.
+fn focus_issue(doc: &mut Doc, comp: Option<u32>, conn: Option<usize>, msg: &str) -> Option<IssueFocus> {
     let sel = comp.map(Selection::Comp).or(conn.map(Selection::Conn));
     let focus_id = comp.or_else(|| conn.and_then(|ci| doc.project.connections.get(ci).map(|c| c.a.comp)));
     if let Some(s) = sel {
         doc.canvas.selected = Some(s);
         doc.canvas.multi.clear();
         doc.canvas.props_open = true;
-        doc.canvas.props_decided = true;
+        doc.canvas.props_decided = false;
+        doc.canvas.show_info = false;
+        doc.set_workspace(super::ribbon::Workspace::Model);
+        if doc.model_sub == super::ribbon::ModelSubView::View3d {
+            doc.model_sub = if doc.has_geometry() {
+                super::ribbon::ModelSubView::Split
+            } else {
+                super::ribbon::ModelSubView::Map
+            };
+        } else if doc.model_sub != super::ribbon::ModelSubView::Split
+            && doc.model_sub != super::ribbon::ModelSubView::Subassembly
+        {
+            doc.model_sub = super::ribbon::ModelSubView::Map;
+        }
         doc.view = View::Map;
+        if let Some(cid) = focus_id {
+            doc.canvas.focus_comp = Some(cid);
+            doc.canvas.focus_if_offscreen = false;
+        }
+        return Some(IssueFocus::Selection);
     }
-    if let Some(cid) = focus_id {
-        doc.canvas.focus_comp = Some(cid);
-        doc.canvas.focus_if_offscreen = false;
+    if is_study_issue(msg) {
+        doc.set_workspace(super::ribbon::Workspace::Study);
+        return Some(IssueFocus::Study);
+    }
+    None
+}
+
+fn issue_tooltip(i: &omp::validate::Issue, switch_model: bool) -> Option<&'static str> {
+    if i.comp.is_some() || i.conn.is_some() {
+        Some(if switch_model {
+            "Click to switch to this model, select component, open Properties, and center on map"
+        } else {
+            "Click to select, inspect in Properties, and center on the Model Map"
+        })
+    } else if is_study_issue(&i.msg) {
+        Some("Click to open the Study workspace")
+    } else {
+        None
     }
 }
 
-fn checks_list(ui: &mut egui::Ui, d: &mut Doc) {
+fn checks_list(ui: &mut egui::Ui, d: &mut Doc) -> Option<IssueFocus> {
     let dark = ui.visuals().dark_mode;
     if d.issues.is_empty() {
         ui.horizontal(|ui| {
@@ -141,41 +204,44 @@ fn checks_list(ui: &mut egui::Ui, d: &mut Doc) {
             icons::show(ui, ic::CHECK, 15.0, ok);
             ui.label(RichText::new("No issues — the model is ready to run.").color(ok));
         });
-        return;
+        return None;
     }
-    let mut target: Option<(Option<u32>, Option<usize>)> = None;
+    let mut target: Option<(Option<u32>, Option<usize>, String)> = None;
     for i in &d.issues {
         let col = if i.error { theme::error(dark) } else { theme::warn(dark) };
         let icon = if i.error { ic::ERROR } else { ic::WARNING };
-        let r = ui
-            .selectable_label(
-                false,
-                (icons::atom_colored(icon, 14.0, col), RichText::new(i.text(&d.project)).color(col)),
-            )
-            .on_hover_text("Click to select, inspect in Properties, and center on the Model Map");
+        let mut r = ui.selectable_label(
+            false,
+            (icons::atom_colored(icon, 14.0, col), RichText::new(i.text(&d.project)).color(col)),
+        );
+        if let Some(tip) = issue_tooltip(i, false) {
+            r = r.on_hover_text(tip);
+        }
         if r.clicked() {
-            target = Some((i.comp, i.conn));
+            target = Some((i.comp, i.conn, i.msg.clone()));
         }
     }
-    if let Some((comp, conn)) = target {
-        focus_issue(d, comp, conn);
+    if let Some((comp, conn, msg)) = target {
+        return focus_issue(d, comp, conn, &msg);
     }
+    None
 }
 
 /// Persistent collapsible bottom Diagnostics & Console drawer consolidating Model Check, Run Log,
 /// and All Models messages. Never competes with the right Properties panel and stays open when
 /// clicking errors to inspect components.
 ///
-/// Returns `(tab_to_switch_to, should_close)`.
+/// Returns `(tab_to_switch_to, should_close, issue_focus)`.
 pub(super) fn bottom_drawer(
     ui: &mut egui::Ui,
     docs: &mut [Doc],
     active: usize,
     tab: &mut BottomTab,
-) -> (Option<usize>, bool) {
+) -> (Option<usize>, bool, Option<IssueFocus>) {
     let dark = ui.visuals().dark_mode;
     let mut goto: Option<usize> = None;
     let mut close = false;
+    let mut focused: Option<IssueFocus> = None;
 
     let (nerr, nwarn, nmsg) = {
         let d = &docs[active];
@@ -277,7 +343,7 @@ pub(super) fn bottom_drawer(
     match *tab {
         BottomTab::Checks => {
             egui::ScrollArea::vertical().id_salt("drawer_checks_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                checks_list(ui, &mut docs[active]);
+                focused = checks_list(ui, &mut docs[active]);
             });
         }
         BottomTab::Messages => {
@@ -308,145 +374,13 @@ pub(super) fn bottom_drawer(
             });
         }
         BottomTab::AllModels => {
-            goto = all_models_body(ui, docs, active);
+            let (g, f) = all_models_body(ui, docs, active);
+            goto = g;
+            focused = f;
         }
     }
 
-    (goto, close)
-}
-
-/// Slim single-row minimized bottom bar for Diagnostics & Console.
-/// Shows expand button, unread error / message counts, Model Check status, and latest message snippet.
-/// Returns `true` when the user clicks to expand the drawer (and updates `tab` accordingly).
-pub(super) fn minimized_bar(
-    ui: &mut egui::Ui,
-    docs: &[Doc],
-    active: usize,
-    tab: &mut BottomTab,
-    unseen_err: usize,
-) -> bool {
-    let dark = ui.visuals().dark_mode;
-    let d = &docs[active];
-    let nerr = d.issues.iter().filter(|i| i.error).count();
-    let nwarn = d.issues.len() - nerr;
-    let nmsg = d.messages.len();
-    let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
-    let other_errors: usize = docs
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != active)
-        .map(|(_, doc)| doc.issues.iter().filter(|x| x.error).count() + doc.messages.iter().filter(|m| m.0).count())
-        .sum();
-    let mut expand = false;
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        let msg_col = if unseen_err > 0 || nerr_msgs > 0 { theme::error(dark) } else { ui.visuals().text_color() };
-        let msg_lbl = if unseen_err > 0 {
-            format!("Messages ({nmsg} · {unseen_err} new error{})", if unseen_err == 1 { "" } else { "s" })
-        } else if nmsg > 0 {
-            format!("Messages ({nmsg})")
-        } else {
-            "Messages".to_string()
-        };
-        let mut msg_rt = RichText::new(msg_lbl).small().color(msg_col);
-        if unseen_err > 0 {
-            msg_rt = msg_rt.strong();
-        }
-        if ui
-            .add(
-                egui::Button::new((icons::atom_colored(ic::CHEVRON_UP, 11.0, msg_col), msg_rt))
-                    .frame_when_inactive(false),
-            )
-            .on_hover_text("Expand Diagnostics & Console drawer (Run Log)")
-            .clicked()
-        {
-            *tab = BottomTab::Messages;
-            expand = true;
-        }
-
-        let chk_col = if nerr > 0 {
-            theme::error(dark)
-        } else if nwarn > 0 {
-            theme::warn(dark)
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let chk_icon = if nerr > 0 {
-            ic::ERROR
-        } else if nwarn > 0 {
-            ic::WARNING
-        } else {
-            ic::CHECK
-        };
-        let chk_lbl =
-            if nerr == 0 && nwarn == 0 { "Model Check".to_string() } else { format!("{nerr} err, {nwarn} warn") };
-        if ui
-            .add(
-                egui::Button::new((
-                    icons::atom_colored(chk_icon, 12.0, chk_col),
-                    RichText::new(chk_lbl).small().color(chk_col),
-                ))
-                .frame_when_inactive(false),
-            )
-            .on_hover_text("Expand Diagnostics & Console drawer (Model Check)")
-            .clicked()
-        {
-            *tab = BottomTab::Checks;
-            expand = true;
-        }
-
-        if docs.len() > 1 && other_errors > 0 {
-            let err_col = theme::error(dark);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(format!("Other tabs: {other_errors} err")).small().color(err_col))
-                        .frame_when_inactive(false),
-                )
-                .on_hover_text("Expand All Models tab to inspect errors in other open models")
-                .clicked()
-            {
-                *tab = BottomTab::AllModels;
-                expand = true;
-            }
-        }
-
-        if let Some((is_err, latest)) = d.messages.last() {
-            ui.separator();
-            let line = latest.lines().next().unwrap_or(latest.as_str()).trim();
-            let snippet_col = if *is_err { theme::error(dark) } else { ui.visuals().weak_text_color() };
-            let avail = (ui.available_width() - 26.0).max(0.0);
-            if avail > 40.0 {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(avail, 18.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(RichText::new(line).small().color(snippet_col))
-                                    .sense(egui::Sense::click())
-                                    .truncate(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(latest);
-                        if resp.clicked() {
-                            *tab = BottomTab::Messages;
-                            expand = true;
-                        }
-                    },
-                );
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::tool_button(ui, ic::CHEVRON_UP, 12.0, "Expand Diagnostics & Console drawer").clicked() {
-                expand = true;
-            }
-        });
-    });
-
-    expand
+    (goto, close, focused)
 }
 
 /// Renders the Jobs tab inside the bottom drawer (running and completed jobs across open models).
@@ -528,10 +462,11 @@ fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Opti
     }
 }
 
-fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option<usize> {
+fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> (Option<usize>, Option<IssueFocus>) {
     let dark = ui.visuals().dark_mode;
     let mut goto = None;
-    let mut focus_target: Option<(usize, Option<u32>, Option<usize>)> = None;
+    let mut focused = None;
+    let mut focus_target: Option<(usize, Option<u32>, Option<usize>, String)> = None;
 
     let mut order: Vec<usize> =
         (0..docs.len()).filter(|&i| !docs[i].messages.is_empty() || !docs[i].issues.is_empty()).collect();
@@ -625,19 +560,18 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
                 for x in &d.issues {
                     let col = if x.error { theme::error(dark) } else { theme::warn(dark) };
                     let icon = if x.error { ic::ERROR } else { ic::WARNING };
-                    let r = ui
-                        .selectable_label(
-                            false,
-                            (
-                                icons::atom_colored(icon, 13.0, col),
-                                RichText::new(x.text(&d.project)).small().color(col),
-                            ),
-                        )
-                        .on_hover_text(
-                            "Click to switch to this model, select component, open Properties, and center on map",
-                        );
+                    let mut r = ui.selectable_label(
+                        false,
+                        (
+                            icons::atom_colored(icon, 13.0, col),
+                            RichText::new(x.text(&d.project)).small().color(col),
+                        ),
+                    );
+                    if let Some(tip) = issue_tooltip(x, true) {
+                        r = r.on_hover_text(tip);
+                    }
                     if r.clicked() {
-                        focus_target = Some((i, x.comp, x.conn));
+                        focus_target = Some((i, x.comp, x.conn, x.msg.clone()));
                     }
                 }
                 if !d.issues.is_empty() && !d.messages.is_empty() {
@@ -664,11 +598,11 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
         },
     );
 
-    if let Some((idx, comp, conn)) = focus_target {
+    if let Some((idx, comp, conn, msg)) = focus_target {
         goto = Some(idx);
-        focus_issue(&mut docs[idx], comp, conn);
+        focused = focus_issue(&mut docs[idx], comp, conn, &msg);
     }
-    goto
+    (goto, focused)
 }
 
 /// Opening files dropped from the system file manager.
@@ -698,6 +632,16 @@ impl super::OmpApp {
                 "json" | "ompr" | "vtkhdf" | "h5" | "hdf5" => {
                     self.home = false;
                     self.open_path(path);
+                }
+                "usd" | "usda" | "usdc" | "usdz" | "urdf" | "mjcf" => {
+                    let default_name =
+                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported Robot").to_string();
+                    self.robot_import = Some(super::RobotImportDialog {
+                        path,
+                        controller: omp::robotics::RobotControllerKind::None,
+                        add_contact_sensors: true,
+                        model_name: default_name,
+                    });
                 }
                 e if super::geom_editor::GEOMETRY_IMPORT_EXTS.contains(&e) => {
                     let d = &mut self.docs[self.active];

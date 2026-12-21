@@ -2,7 +2,7 @@
 
 use super::anim_export;
 use super::state::*;
-use crate::app::icons::{self, ui, views};
+use crate::app::icons::{ui, views};
 use crate::app::view3d::{DrawOpts, Field};
 use crate::app::viewkit::{self, UnitSel};
 use eframe::egui::{self, Color32, RichText};
@@ -29,22 +29,6 @@ pub(super) fn moment_text_col(dark: bool) -> Color32 {
 }
 
 impl ResultsView {
-    /// Camera controls of the 3D views (everything else is in the tree on the left).
-    pub(super) fn anim_controls(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        ui.horizontal_wrapped(|ui| {
-            self.anim_controls_inline(ui, results);
-        });
-    }
-
-    pub(super) fn anim_controls_inline(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
-        if let Some(r) = results.get(self.anim_case.min(results.len() - 1)) {
-            self.view.follow_menu(ui, "anim_follow", &r.visuals);
-        }
-        if ui.button("Fit").on_hover_text("Fit the camera to the model").clicked() {
-            self.view.fitted = false;
-        }
-    }
-
     /// Force / moment / contact arrows of a frame: (point, vector [m], color, moment). The
     /// automatic scale is taken over the run frames (or `override_frame` for synthetic harmonic amplitudes).
     pub(super) fn arrows(
@@ -185,12 +169,14 @@ impl ResultsView {
         let r = &results[self.anim_case];
         let has_m3d = omp::mag::viz::has_mag3d_frames(&r.mag_3d);
         let has_mag_ov = crate::app::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref());
+        let has_cfd3 = crate::app::cfd3d::has_data(r);
+        let has_nozzle = crate::app::nozzle_view::has_data(r);
         let n_frames = r.frame_count();
         let has_fields3 = crate::app::fields3d::has_data(r);
         if (n_frames == 0 && !has_m3d && !has_mag_ov && !has_fields3)
             || (r.visuals.is_empty()
-                && !crate::app::cfd3d::has_data(r)
-                && !crate::app::nozzle_view::has_data(r)
+                && !has_cfd3
+                && !has_nozzle
                 && !has_m3d
                 && !has_mag_ov
                 && !has_fields3)
@@ -205,19 +191,58 @@ impl ResultsView {
         self.export.render_ok = true;
         self.export.view_3d = true;
         self.view.live_ui = true;
-        let mag_times = if has_m3d || has_mag_ov { crate::app::mag_view::times(r) } else { vec![] };
-        let times: Vec<f64> = if n_frames > 1 || (n_frames == 1 && mag_times.len() <= 1) {
+        let aux_times = if n_frames <= 1 {
+            if has_cfd3 {
+                crate::app::cfd_view::times(r)
+            } else if has_nozzle {
+                crate::app::nozzle_view::times(r)
+            } else if has_m3d || has_mag_ov {
+                crate::app::mag_view::times(r)
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        let times: Vec<f64> = if n_frames > 1 || (n_frames == 1 && aux_times.len() <= 1) {
             r.frame_times()
-        } else if !mag_times.is_empty() {
-            mag_times
+        } else if !aux_times.is_empty() {
+            aux_times
         } else {
             vec![0.0]
         };
-        let short = n_frames <= 1 && (has_m3d || has_mag_ov || has_fields3);
-        if let Some(new_case) = self.bottom_transport_bar(ui, &times, short, results) {
-            self.select_anim_case(new_case, results);
-            ui.ctx().request_repaint();
-            return;
+        let short = has_cfd3 || has_nozzle || (n_frames <= 1 && (has_m3d || has_mag_ov || has_fields3));
+        let is_static_pair = r.kind == StudyKind::Static && n_frames == 2;
+        if is_static_pair {
+            let mut st_idx = self.frame.min(1);
+            egui::Panel::bottom("res_3d_static_pair")
+                .exact_size(crate::app::theme::H_TRANSPORT)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(crate::app::theme::panel_fill(ui.visuals().dark_mode)))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Static state:").small().weak());
+                        if ui.selectable_label(st_idx == 0, "Initial").clicked() {
+                            st_idx = 0;
+                        }
+                        if ui.selectable_label(st_idx == 1, "Equilibrium").clicked() {
+                            st_idx = 1;
+                        }
+                        if st_idx != self.frame {
+                            self.frame = st_idx;
+                            self.play_t = times.get(st_idx).copied().unwrap_or(st_idx as f64);
+                            self.play_time = self.play_t;
+                        }
+                    });
+                });
+        } else if times.len() > 1 {
+            self.frame = Self::frame_for_time(&times, self.play_time);
+            if let Some(new_case) = self.bottom_transport_bar(ui, &times, short, results) {
+                self.select_anim_case(new_case, results);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         let r = &results[self.anim_case.min(results.len() - 1)];
         let n_frames = r.frame_count();
@@ -245,8 +270,14 @@ impl ResultsView {
             }
             self.soil_snap = soil;
         }
-        let snap: &Snapshot = self.soil_snap.as_ref().map(|(_, s)| s).or(snap_ref.as_deref()).unwrap_or(&dummy_snap);
+        let raw_snap: &Snapshot = self.soil_snap.as_ref().map(|(_, s)| s).or(snap_ref.as_deref()).unwrap_or(&dummy_snap);
         let ref_snap: &Snapshot = ref_snap_ref.as_deref().unwrap_or(&dummy_snap);
+        let amp_snap = if (self.deform_auto || (self.deform_scale - 1.0).abs() > 1e-4) && n_frames > 1 {
+            Some(amplify_snapshot(raw_snap, ref_snap, self.deform_auto, self.deform_scale, r.size))
+        } else {
+            None
+        };
+        let snap: &Snapshot = amp_snap.as_ref().unwrap_or(raw_snap);
         let m3d_freq = r
             .mag_3d
             .as_ref()
@@ -270,6 +301,11 @@ impl ResultsView {
                 })
             });
         let t_now = times.get(self.frame.min(times.len().saturating_sub(1))).copied().unwrap_or(snap.t);
+        let t_fmt = viewkit::TimeFormat::for_span(
+            times.first().copied().unwrap_or(0.0),
+            times.last().copied().unwrap_or(t_now),
+            times.len(),
+        );
         let overlay = if let Some(fhz) = m3d_freq {
             format!("{} · {} Hz", r.case_name, viewkit::fmt2(fhz))
         } else if r.kind == StudyKind::DcSweep
@@ -277,7 +313,7 @@ impl ResultsView {
         {
             format!("{} · {} = {}", r.case_name, m.sweep_name, viewkit::fmt_unit(t_now, &m.sweep_unit))
         } else {
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(t_now))
+            format!("{} · t = {}", r.case_name, t_fmt.fmt_with_unit(t_now))
         };
         let dark = ui.visuals().dark_mode;
         let (mut arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() {
@@ -339,7 +375,7 @@ impl ResultsView {
         let hide_primary = has_cfd3 && !self.cfd3.get_or_insert_with(Default::default).cfg.vis.primary;
         let live_on = self.view.live_active();
         let mut cfd = if has_cfd3 {
-            self.cfd3.get_or_insert_with(Default::default).frame(r, snap, &cm, dark, live_on)
+            self.cfd3.get_or_insert_with(Default::default).frame(r, snap, t_now, &cm, dark, live_on)
         } else {
             Default::default()
         };
@@ -392,11 +428,24 @@ impl ResultsView {
             Some(t) => format!("{overlay}\n{t}"),
             None => overlay,
         };
-        let sensor_ov = if crate::app::sensor_view::has_data(r) {
-            self.sensor.get_or_insert_with(Default::default).anim_overlay(r, t_now, &cm)
+        let mut sensor_ov = if crate::app::sensor_view::has_data(r) {
+            self.sensor.get_or_insert_with(Default::default).anim_overlay(r, snap, t_now, &cm)
         } else {
             Default::default()
         };
+        // Draw ASME Stress Classification Line (A -> B) in the 3D scene when open or computed
+        let mut scl_lines: Vec<([f64; 3], [f64; 3], Color32)> = Vec::new();
+        let mut scl_dots: Vec<([f64; 3], Color32, f32)> = Vec::new();
+        let mut scl_tags: Vec<(Option<u32>, String, Color32)> = Vec::new();
+        if self.struct_post.open || self.struct_post.scl_result.is_some() {
+            let p0 = self.struct_post.scl_start;
+            let p1 = self.struct_post.scl_end;
+            let scl_col = Color32::from_rgb(245, 158, 11);
+            scl_lines.push((p0, p1, scl_col));
+            scl_dots.push((p0, Color32::from_rgb(16, 185, 129), 7.0));
+            scl_dots.push((p1, Color32::from_rgb(239, 68, 68), 7.0));
+            scl_tags.push((None, "SCL A → B".to_string(), scl_col));
+        }
         let base_legend = cfd.legend.take().or(noz.legend.clone());
         let had_base_legend = base_legend.is_some();
         let main_legend = base_legend.or(mag_out.legend.clone()).or(sensor_ov.legend.clone());
@@ -425,9 +474,17 @@ impl ResultsView {
                 .chain(noz.lines)
                 .chain(mag_out.lines3d)
                 .chain(fld.lines)
+                .chain(std::mem::take(&mut sensor_ov.lines3d))
+                .chain(scl_lines)
                 .collect(),
             points: fld.points,
-            polylines: mag_out.polylines.into_iter().chain(rob_ov.polylines).collect(),
+            polylines: mag_out
+                .polylines
+                .into_iter()
+                .chain(rob_ov.polylines)
+                .chain(std::mem::take(&mut sensor_ov.polylines))
+                .collect(),
+            tags: std::mem::take(&mut sensor_ov.tags).into_iter().chain(scl_tags).collect(),
             legend: main_legend,
             legends: std::mem::take(&mut cfd.legends)
                 .into_iter()
@@ -444,6 +501,7 @@ impl ResultsView {
                 .chain(mag_out.dots)
                 .chain(sensor_ov.dots)
                 .chain(rob_ov.dots)
+                .chain(scl_dots)
                 .collect(),
             spheres: std::mem::take(&mut cfd.spheres),
             sphere_batches: std::mem::take(&mut cfd.sphere_batches),
@@ -477,10 +535,25 @@ impl ResultsView {
         }
         let ev = self.view.show(ui, visuals, snap, &o);
         self.view.field = shown_field;
+        // Clicking a 3D sensor marker highlights/selects that sensor inside SensorView
+        if let Some(clicked_comp) = ev.clicked
+            && crate::app::sensor_view::has_data(r)
+            && let Some(cname) = visuals.iter().find_map(|v| match v {
+                omp::assemble::Visual::Marker { comp, name, .. }
+                | omp::assemble::Visual::Body { comp, name, .. }
+                    if *comp == clicked_comp =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+        {
+            self.sensor.get_or_insert_with(Default::default).select_by_comp(r, cname);
+        }
         if crate::app::sensor_view::has_data(r) {
             self.sensor.get_or_insert_with(Default::default).draw_camera_pip(ui, view_rect, r, anim_case, t_now);
         }
-        // read-out of the flow or magnetic quantity under the pointer
+        // read-out of the flow, magnetic, complex-field, or FEA/Thermal surface quantity under the pointer
         let cur_frame = self.frame;
         if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && view_rect.contains(pos)
@@ -499,6 +572,7 @@ impl ResultsView {
                         .flatten()
                 })
                 .or_else(|| self.fields3.as_ref().and_then(|f| f.readout(p)))
+                .or_else(|| probe_fe_surface(ui.ctx(), r.visuals.as_slice(), raw_snap, ref_snap, p, self.view.field, &r.field_name, r.size))
         {
             crate::app::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
         }
@@ -532,6 +606,7 @@ impl ResultsView {
                     self.frame = f.min(n - 1);
                     self.playing = p;
                     self.play_t = times[self.frame];
+                    self.play_time = self.play_t;
                 }
                 anim_export::Step::Idle => {}
             }
@@ -546,8 +621,10 @@ impl ResultsView {
         let idx_time = |k: usize| -> f64 { if uniform_idx { k as f64 } else { times[k] } };
         let rate = if uniform_idx {
             if n <= 6 { 1.0 } else { ((n - 1) as f64 / 6.0).max(0.5) }
-        } else if span > 20.0 || (short && span < 3.0) {
-            span / if short { 6.0 } else { 10.0 }
+        } else if span > 20.0 {
+            span / 10.0
+        } else if span < 1.0 || (short && span < 3.0) {
+            span / 6.0
         } else {
             1.0
         };
@@ -566,31 +643,30 @@ impl ResultsView {
                 let clip_r = ui.clip_rect().right();
                 let row_right = if clip_r.is_finite() { r.right().min(clip_r) } else { r.right() };
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if n > 1 {
-                        if ui
-                            .button(icons::atom(views::SKIP_START))
-                            .on_hover_text("Jump to start (frame 0)")
-                            .clicked()
-                        {
+                        if viewkit::transport_button(ui, true, views::SKIP_START, "Jump to start (frame 0)").clicked() {
                             self.frame = 0;
                             self.play_t = idx_time(0);
+                            self.play_time = self.play_t;
                             self.playing = false;
                         }
-                        if ui
-                            .add_enabled(self.frame > 0, egui::Button::new(icons::atom(ui::CHEVRON_LEFT)))
-                            .on_hover_text("Step back one frame")
+                        if viewkit::transport_button(ui, self.frame > 0, ui::CHEVRON_LEFT, "Step back one frame")
                             .clicked()
                         {
                             self.frame = self.frame.saturating_sub(1);
                             self.play_t = idx_time(self.frame);
+                            self.play_time = self.play_t;
                             self.playing = false;
                         }
-                        if ui
-                            .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
-                            .on_hover_text("Play / Pause (Space)")
-                            .clicked()
+                        if viewkit::transport_button(
+                            ui,
+                            true,
+                            if self.playing { ui::PAUSE } else { ui::PLAY },
+                            "Play / Pause (Space)",
+                        )
+                        .clicked()
                             || (!exporting && viewkit::playback_space_pressed(ui))
                         {
                             self.playing = !self.playing;
@@ -598,72 +674,88 @@ impl ResultsView {
                                 self.frame = 0;
                             }
                             self.play_t = idx_time(self.frame);
+                            self.play_time = self.play_t;
                         }
-                        if ui
-                            .add_enabled(self.frame + 1 < n, egui::Button::new(icons::atom(ui::CHEVRON_RIGHT)))
-                            .on_hover_text("Step forward one frame")
+                        if viewkit::transport_button(ui, self.frame + 1 < n, ui::CHEVRON_RIGHT, "Step forward one frame")
                             .clicked()
                         {
                             self.frame = (self.frame + 1).min(n - 1);
                             self.play_t = idx_time(self.frame);
+                            self.play_time = self.play_t;
                             self.playing = false;
                         }
 
-                        // Current time / end time readout
-                        let t_lbl = if uniform_idx {
-                            format!("{} / {}", self.frame + 1, n)
+                        ui.add_space(4.0);
+
+                        // Fixed-width tabular time / frame readout (anchored to timeline span so scrubber never shifts)
+                        let (t_lbl, t_sample) = if uniform_idx {
+                            (
+                                viewkit::fmt_frame_progress(self.frame, n),
+                                viewkit::fmt_frame_progress(n.saturating_sub(1), n),
+                            )
                         } else {
-                            format!("{} / {}", viewkit::fmt_time(times[self.frame]), viewkit::fmt_time(times[n - 1]))
+                            let tf = viewkit::TimeFormat::for_span(times[0], times[n - 1], n);
+                            (tf.fmt_progress(times[self.frame], times[n - 1]), tf.sample_progress(times[n - 1]))
                         };
-                        ui.label(
-                            RichText::new(t_lbl)
-                                .monospace()
-                                .size(crate::app::theme::FONT_MIN)
-                                .color(crate::app::theme::ink_primary(dark)),
+                        viewkit::fixed_mono_label(
+                            ui,
+                            &t_lbl,
+                            &t_sample,
+                            crate::app::theme::FONT_MIN,
+                            crate::app::theme::ink_primary(dark),
                         );
 
+                        ui.add_space(4.0);
+
                         // Scrubber slider fills remaining space cleanly
-                        let case_reserve = if results.len() > 1 { 124.0 } else { 0.0 };
+                        let case_reserve = if results.len() > 1 { 126.0 } else { 0.0 };
                         let export_reserve = if self.export.full_quality_active() {
-                            220.0
+                            224.0
                         } else if self.export.active() || self.export.is_encoding() {
-                            170.0
+                            174.0
                         } else {
-                            82.0
+                            84.0
                         };
-                        let right_controls_w = 136.0 + case_reserve + export_reserve;
+                        let right_controls_w = 158.0 + case_reserve + export_reserve;
                         let rem = row_right - ui.cursor().min.x;
                         let mut f = self.frame;
                         ui.spacing_mut().slider_width = (rem - right_controls_w).max(56.0);
                         if viewkit::scrubber(ui, &mut f, n - 1).changed() {
                             self.frame = f;
                             self.play_t = idx_time(f);
+                            self.play_time = self.play_t;
                             self.playing = false;
                         }
 
+                        ui.add_space(4.0);
+
                         // Speed + loop
-                        ui.spacing_mut().slider_width = 52.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.speed, 0.05..=20.0)
-                                .logarithmic(true)
-                                .suffix("×")
-                                .max_decimals(2),
-                        )
-                        .on_hover_text(if uniform_idx {
-                            format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
-                        } else if (rate - 1.0).abs() > 1e-12 {
-                            format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
-                        } else {
-                            "Playback speed (1× = real time)".into()
+                        ui.scope(|ui| {
+                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                            ui.spacing_mut().slider_width = 52.0;
+                            ui.add(
+                                egui::Slider::new(&mut self.speed, 0.05..=20.0)
+                                    .logarithmic(true)
+                                    .suffix("×")
+                                    .max_decimals(2),
+                            )
+                            .on_hover_text(if uniform_idx {
+                                format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
+                            } else if (rate - 1.0).abs() > 1e-12 {
+                                format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
+                            } else {
+                                "Playback speed (1× = real time)".into()
+                            });
                         });
                         viewkit::loop_toggle(ui, &mut self.loop_play);
 
                         // Case selector
                         if results.len() > 1 {
+                            ui.add_space(4.0);
                             let cur_case = self.anim_case.min(results.len() - 1);
                             egui::ComboBox::from_id_salt("r3d_case_sel")
                                 .selected_text(&results[cur_case].case_name)
-                                .width(110.0)
+                                .width(114.0)
                                 .show_ui(ui, |ui| {
                                     for (ci, cr) in results.iter().enumerate() {
                                         if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
@@ -672,8 +764,11 @@ impl ResultsView {
                                     }
                                 });
                         }
+                        ui.add_space(4.0);
                         if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
                             self.frame = f.min(n - 1);
+                            self.play_t = idx_time(self.frame);
+                            self.play_time = self.play_t;
                             self.playing = p;
                         }
                     } else {
@@ -698,7 +793,7 @@ impl ResultsView {
                                 });
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 });
             });
 
@@ -709,167 +804,44 @@ impl ResultsView {
             }
             if self.playing {
                 let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+                if self.play_t < idx_time(0) {
+                    self.play_t = idx_time(0);
+                }
                 self.play_t += dt * self.speed as f64 * rate;
                 if uniform_idx {
-                    self.frame = (self.play_t.floor().max(0.0) as usize).min(n - 1);
-                } else {
-                    while self.frame + 1 < n && times[self.frame + 1] <= self.play_t {
-                        self.frame += 1;
-                    }
-                }
-                if self.frame + 1 >= n && !self.export.active() {
-                    if self.loop_play && n > 1 {
-                        self.frame = 0;
-                        self.play_t = idx_time(0);
-                    } else {
+                    if self.play_t >= n as f64 && !self.export.active() {
+                        if self.loop_play && n > 1 {
+                            self.play_t = self.play_t.rem_euclid(n as f64);
+                        } else {
+                            self.play_t = (n - 1) as f64;
+                            self.playing = false;
+                        }
+                    } else if self.play_t >= (n - 1) as f64 && self.export.active() {
+                        self.play_t = (n - 1) as f64;
                         self.playing = false;
                     }
-                } else if self.frame + 1 >= n {
-                    self.playing = false;
+                    self.frame = (self.play_t.floor().max(0.0) as usize).min(n - 1);
+                } else {
+                    let t0 = times[0];
+                    let t_end = times[n - 1];
+                    if self.play_t >= t_end && !self.export.active() {
+                        if self.loop_play && n > 1 && span > 0.0 {
+                            self.play_t = t0 + (self.play_t - t0).rem_euclid(span);
+                        } else {
+                            self.play_t = t_end;
+                            self.playing = false;
+                        }
+                    } else if self.play_t >= t_end && self.export.active() {
+                        self.play_t = t_end;
+                        self.playing = false;
+                    }
+                    self.frame = Self::frame_for_time(times, self.play_t);
                 }
+                self.play_time = idx_time(self.frame);
                 ui.ctx().request_repaint();
             }
         }
         picked_case
-    }
-
-    /// Play / pause, speed and frame slider over frames at `times`. `short` runs (gas dynamics:
-    /// milliseconds) play in slow motion: the whole run takes a few seconds at speed 1. The bar also
-    /// carries the "Export…" menu (PNG frames, GIF, MP4) that captures the viewer below it frame by frame,
-    /// so every animated viewer that shows this bar can be exported.
-    pub(super) fn playback(&mut self, ui: &mut egui::Ui, times: &[f64], short: bool) {
-        self.playback_with(ui, times, short, |_, _| {});
-    }
-
-    /// Single-row playback bar with optional leading viewer controls (e.g. camera / Fit) placed on the same row.
-    pub(super) fn playback_with(
-        &mut self,
-        ui: &mut egui::Ui,
-        times: &[f64],
-        short: bool,
-        prefix: impl FnOnce(&mut Self, &mut egui::Ui),
-    ) {
-        let n = times.len();
-        if n == 0 {
-            return;
-        }
-        self.export.touched = true;
-        self.export.cyclic = false;
-        let live_state = self.export.view_3d.then(|| self.view.live_export_state());
-        match self.export.pre(ui.ctx(), live_state) {
-            anim_export::Step::Frame(k) => {
-                self.frame = k.min(n - 1);
-                self.playing = false;
-            }
-            anim_export::Step::Done(f, p) => {
-                self.frame = f.min(n - 1);
-                self.playing = p;
-                self.play_t = times[self.frame];
-            }
-            anim_export::Step::Idle => {}
-        }
-        let exporting = self.export.active();
-        let locked_frame = self.frame;
-        self.frame = self.frame.min(n - 1);
-        let span = times[n - 1] - times[0];
-        let uniform_idx = !(span > 0.0);
-        let idx_time = |k: usize| -> f64 { if uniform_idx { k as f64 } else { times[k] } };
-        // long simulations (e.g. thermal) play in ~10 s, very short ones (shock waves) in ~6 s
-        let rate = if uniform_idx {
-            if n <= 6 { 1.0 } else { ((n - 1) as f64 / 6.0).max(0.5) }
-        } else if span > 20.0 || (short && span < 3.0) {
-            span / if short { 6.0 } else { 10.0 }
-        } else {
-            1.0
-        };
-        let clip_r = ui.clip_rect().right();
-        let row_right = if clip_r.is_finite() { ui.max_rect().right().min(clip_r) } else { ui.max_rect().right() };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            prefix(self, ui);
-            if ui
-                .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
-                .on_hover_text("Play / Pause (Space)")
-                .clicked()
-                || (!exporting && viewkit::playback_space_pressed(ui))
-            {
-                self.playing = !self.playing;
-                if self.frame + 1 >= n {
-                    self.frame = 0;
-                }
-                self.play_t = idx_time(self.frame);
-            }
-            if ui.button(icons::atom(views::SKIP_START)).on_hover_text("Jump to first frame").clicked() {
-                self.frame = 0;
-                self.playing = false;
-            }
-            viewkit::loop_toggle(ui, &mut self.loop_play);
-            ui.spacing_mut().slider_width = 56.0;
-            ui.add(egui::Slider::new(&mut self.speed, 0.05..=20.0).logarithmic(true).text("×").max_decimals(2))
-                .on_hover_text(if uniform_idx {
-                    format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
-                } else if (rate - 1.0).abs() > 1e-12 {
-                    format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
-                } else {
-                    "Playback speed (1× = real time)".into()
-                });
-            let mut f = self.frame;
-            let export_reserve = if self.export.full_quality_active() {
-                240.0
-            } else if self.export.active() || self.export.is_encoding() {
-                185.0
-            } else {
-                84.0
-            };
-            // Measure remaining width on the current line (not full container width) so the slider
-            // never pushes Export… or the 3D viewport's right-side legends/controls off-screen.
-            let rem = row_right - ui.cursor().min.x;
-            ui.spacing_mut().slider_width = (rem - export_reserve - 104.0).max(44.0);
-            if ui.add(egui::Slider::new(&mut f, 0..=n - 1).text("frame")).changed() {
-                self.frame = f;
-                self.playing = false;
-            }
-            if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
-                self.frame = f.min(n - 1);
-                self.playing = p;
-            }
-        });
-        if exporting && self.export.active() {
-            // the bar is locked while frames are captured
-            self.frame = locked_frame.min(n - 1);
-            self.playing = false;
-        }
-        // the viewer below the bar is what an export captures
-        self.export.set_area(ui);
-        if self.playing {
-            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
-            self.play_t += dt * self.speed as f64 * rate;
-            if uniform_idx {
-                self.frame = (self.play_t.floor().max(0.0) as usize).min(n - 1);
-            } else {
-                while self.frame + 1 < n && times[self.frame + 1] <= self.play_t {
-                    self.frame += 1;
-                }
-            }
-            if self.frame + 1 >= n && !self.export.active() {
-                if self.loop_play && n > 1 {
-                    self.frame = 0;
-                    self.play_t = idx_time(0);
-                } else {
-                    self.playing = false;
-                }
-            } else if self.frame + 1 >= n {
-                self.playing = false;
-            }
-            ui.ctx().request_repaint();
-        }
-    }
-
-    /// Initial / equilibrium switch of the schematic views of a static study.
-    pub(super) fn state_toggle(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            self.state_toggle_inline(ui);
-        });
     }
 
     pub(super) fn state_toggle_inline(&mut self, ui: &mut egui::Ui) {
@@ -912,27 +884,52 @@ impl ResultsView {
                     egui::Stroke::new(1.0, crate::app::theme::border_default(dark_bar)),
                 );
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add_space(10.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let h = self.harm.get_or_insert_with(Default::default);
-                    if ui
-                        .button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY }))
-                        .on_hover_text("Time-harmonic animation over one period (Space)")
-                        .clicked()
+                    if viewkit::transport_button(
+                        ui,
+                        true,
+                        if h.animate { ui::PAUSE } else { ui::PLAY },
+                        "Time-harmonic animation over one period (Space)",
+                    )
+                    .clicked()
                         || (!exporting && viewkit::playback_space_pressed(ui))
                     {
                         h.animate = !h.animate;
                     }
+                    ui.add_space(4.0);
                     harmonic::freq_slider(ui, h, &r.harmonics);
-                    ui.spacing_mut().slider_width = 52.0;
-                    ui.add(egui::Slider::new(&mut h.anim_speed, 0.05..=3.0).logarithmic(true).suffix(" cyc/s").max_decimals(2))
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        ui.spacing_mut().slider_width = 52.0;
+                        ui.add(
+                            egui::Slider::new(&mut h.anim_speed, 0.05..=3.0)
+                                .logarithmic(true)
+                                .suffix(" cyc/s")
+                                .max_decimals(2),
+                        )
                         .on_hover_text("Harmonic animation speed in cycles per second");
+                    });
+                    ui.add_space(4.0);
                     let mut deg = h.phase.to_degrees();
-                    if crate::app::numfield::bounded_drag(ui, &mut deg, (0.0) as f64, (360.0) as f64, |dv| dv.suffix("°").prefix("ωt ").max_decimals(2)).changed() {
+                    let phase_changed = ui
+                        .scope(|ui| {
+                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                            ui.spacing_mut().interact_size.x = 84.0;
+                            crate::app::numfield::bounded_drag(ui, &mut deg, 0.0, 360.0, |dv| {
+                                dv.prefix("ωt ").suffix("°").custom_formatter(|v, _| format!("{v:5.1}"))
+                            })
+                            .changed()
+                        })
+                        .inner;
+                    if phase_changed {
                         h.phase = deg.to_radians();
                         h.animate = false;
                     }
                     if results.len() > 1 {
+                        ui.add_space(4.0);
                         let cur_case = self.anim_case.min(results.len() - 1);
                         egui::ComboBox::from_id_salt("r3d_harm_case")
                             .selected_text(&results[cur_case].case_name)
@@ -945,10 +942,11 @@ impl ResultsView {
                                 }
                             });
                     }
+                    ui.add_space(4.0);
                     if let Some(f) = self.export.cycle_controls(ui, h.phase / std::f64::consts::TAU) {
                         h.phase = f * std::f64::consts::TAU;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 });
             });
         if let Some(ci) = picked_case {
@@ -1005,10 +1003,10 @@ impl ResultsView {
         let freq_u = UnitSel::get(ui.ctx(), "Hz");
         let len_u = UnitSel::get(ui.ctx(), "m");
         let mut overlay = format!(
-            "{} · {} · ωt = {} · deformation ×{}",
+            "{} · {} · ωt = {:5.1}° · deformation ×{}",
             r.case_name,
             viewkit::fmt_unit(freq_u.v(hk.freq), &freq_u.shown),
-            viewkit::fmt_deg(h.phase.to_degrees()),
+            h.phase.to_degrees(),
             viewkit::fmt2(s)
         );
         if dmax > 0.0 {
@@ -1096,32 +1094,41 @@ impl ResultsView {
                     egui::Stroke::new(1.0, crate::app::theme::border_default(dark_bar)),
                 );
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if ui
-                        .button(icons::atom(views::SKIP_START))
-                        .on_hover_text("Reset phase to 0")
-                        .clicked()
-                    {
+                    ui.add_space(10.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if viewkit::transport_button(ui, true, views::SKIP_START, "Reset phase to 0").clicked() {
                         self.mode_phase = 0.0;
                         self.playing = false;
                     }
-                    if ui
-                        .button(icons::atom(if self.playing { ui::PAUSE } else { ui::PLAY }))
-                        .on_hover_text("Play / Pause (Space)")
-                        .clicked()
+                    if viewkit::transport_button(
+                        ui,
+                        true,
+                        if self.playing { ui::PAUSE } else { ui::PLAY },
+                        "Play / Pause (Space)",
+                    )
+                    .clicked()
                         || (!exporting && viewkit::playback_space_pressed(ui))
                     {
                         self.playing = !self.playing;
                     }
-                    ui.spacing_mut().slider_width = 72.0;
-                    ui.add(egui::Slider::new(&mut self.speed, 0.05..=5.0).logarithmic(true).suffix("×").max_decimals(2))
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        ui.spacing_mut().slider_width = 72.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.speed, 0.05..=5.0)
+                                .logarithmic(true)
+                                .suffix("×")
+                                .max_decimals(2),
+                        )
                         .on_hover_text("Mode animation speed");
+                    });
                     if results.len() > 1 {
+                        ui.add_space(4.0);
                         let cur_case = self.anim_case.min(results.len() - 1);
                         egui::ComboBox::from_id_salt("r3d_mode_case")
                             .selected_text(&results[cur_case].case_name)
-                            .width(110.0)
+                            .width(114.0)
                             .show_ui(ui, |ui| {
                                 for (ci, cr) in results.iter().enumerate() {
                                     if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
@@ -1130,10 +1137,65 @@ impl ResultsView {
                                 }
                             });
                     }
+                    // Mode picker in bottom transport bar
+                    ui.add_space(4.0);
+                    let hz = viewkit::UnitSel::get(ui.ctx(), "Hz");
+                    let cur_mode_lbl = if r.kind == StudyKind::Buckling {
+                        format!("Mode {} (λ={})", self.mode + 1, viewkit::fmt2(m.freq))
+                    } else {
+                        format!("Mode {} ({} {})", self.mode + 1, viewkit::fmt2(hz.v(m.freq)), hz.shown)
+                    };
+                    egui::ComboBox::from_id_salt("r3d_mode_pick")
+                        .selected_text(cur_mode_lbl)
+                        .width(136.0)
+                        .show_ui(ui, |ui| {
+                            for (mi, mm) in r.modes.iter().enumerate() {
+                                let lbl = if r.kind == StudyKind::Buckling {
+                                    format!("Mode {} · λ = {}", mi + 1, viewkit::fmt2(mm.freq))
+                                } else {
+                                    format!("Mode {} · {} {}", mi + 1, viewkit::fmt2(hz.v(mm.freq)), hz.shown)
+                                };
+                                if ui.selectable_label(self.mode == mi, lbl).clicked() {
+                                    self.mode = mi;
+                                }
+                            }
+                        });
+                    // 0°–360° phase slider
+                    ui.add_space(4.0);
+                    let mut deg = (self.mode_phase * 360.0) % 360.0;
+                    if deg < 0.0 {
+                        deg += 360.0;
+                    }
+                    ui.scope(|ui| {
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        ui.spacing_mut().slider_width = 76.0;
+                        if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).suffix("°").max_decimals(0))
+                            .on_hover_text("Mode shape harmonic phase angle (0°–360°)")
+                            .changed()
+                        {
+                            self.mode_phase = deg / 360.0;
+                            self.playing = false;
+                        }
+                    });
+                    // Smooth mode-shape amplitude scaling slider
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        ui.spacing_mut().slider_width = 62.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.deform_scale, 0.1..=10.0)
+                                .logarithmic(true)
+                                .prefix("amp ")
+                                .suffix("×")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text("Mode shape displacement amplification factor");
+                    });
+                    ui.add_space(4.0);
                     if let Some(f) = self.export.cycle_controls(ui, self.mode_phase) {
                         self.mode_phase = f;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 });
             });
         if let Some(ci) = picked_case {
@@ -1147,10 +1209,45 @@ impl ResultsView {
             self.mode_phase = (self.mode_phase + dt * self.speed as f64) % 1.0;
             ui.ctx().request_repaint();
         }
-        let k = ((self.mode_phase * m.frames.len() as f64) as usize).min(m.frames.len() - 1);
-        let snap: &Snapshot = &m.frames[k];
         let ref0 = r.frame_at(0);
-        let reference = ref0.as_deref().unwrap_or(snap);
+        let reference = ref0.as_deref().unwrap_or(&m.frames[0]);
+        let phase_sin = (std::f64::consts::TAU * self.mode_phase).sin();
+        let peak_frame = m
+            .frames
+            .iter()
+            .max_by(|a, b| {
+                let da = a
+                    .nodes
+                    .iter()
+                    .zip(&reference.nodes)
+                    .map(|(p, q)| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
+                    .fold(0.0f32, f32::max);
+                let db = b
+                    .nodes
+                    .iter()
+                    .zip(&reference.nodes)
+                    .map(|(p, q)| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
+                    .fold(0.0f32, f32::max);
+                da.total_cmp(&db)
+            })
+            .unwrap_or(&m.frames[0]);
+        let mode_amp = (phase_sin as f32) * self.deform_scale.clamp(0.1, 1000.0);
+        let mut mode_snap = peak_frame.clone();
+        if mode_snap.nodes.len() == reference.nodes.len() {
+            for (n, n0) in mode_snap.nodes.iter_mut().zip(&reference.nodes) {
+                for ax in 0..3 {
+                    n[ax] = n0[ax] + mode_amp * (n[ax] - n0[ax]);
+                }
+            }
+        }
+        if mode_snap.bodies.len() == reference.bodies.len() {
+            for (b, b0) in mode_snap.bodies.iter_mut().zip(&reference.bodies) {
+                for ax in 0..3 {
+                    b[ax] = b0[ax] + (mode_amp as f64) * (b[ax] - b0[ax]);
+                }
+            }
+        }
+        let snap: &Snapshot = &mode_snap;
         let overlay = if r.kind == StudyKind::Buckling {
             format!("{} · buckling mode {} · load factor λ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq))
         } else {
@@ -1185,4 +1282,142 @@ impl ResultsView {
         }
         self.view.show(ui, &r.visuals, snap, &o);
     }
+}
+
+/// Amplifies FE nodal and multiphysics displacements relative to `reference`.
+/// When `auto` is true, scales the maximum displacement to 10% of the model size `size`.
+fn amplify_snapshot(snap: &Snapshot, reference: &Snapshot, auto: bool, scale: f32, size: f64) -> Snapshot {
+    let mut out = snap.clone();
+    let k = if auto {
+        let mut max_d = 0.0f64;
+        for (a, b) in snap.nodes.iter().zip(&reference.nodes) {
+            let d = ((a[0] - b[0]) as f64).powi(2)
+                + ((a[1] - b[1]) as f64).powi(2)
+                + ((a[2] - b[2]) as f64).powi(2);
+            if d.is_finite() {
+                max_d = max_d.max(d.sqrt());
+            }
+        }
+        for (ma, mb) in snap.mp.iter().zip(&reference.mp) {
+            for (a, b) in ma.iter().zip(mb) {
+                let d = ((a[0] - b[0]) as f64).powi(2)
+                    + ((a[1] - b[1]) as f64).powi(2)
+                    + ((a[2] - b[2]) as f64).powi(2);
+                if d.is_finite() {
+                    max_d = max_d.max(d.sqrt());
+                }
+            }
+        }
+        if max_d > 1e-12 && size.is_finite() && size > 0.0 {
+            ((0.10 * size / max_d) as f32).clamp(0.1, 1000.0)
+        } else {
+            1.0
+        }
+    } else {
+        scale.clamp(0.1, 1000.0)
+    };
+    if (k - 1.0).abs() <= 1e-5 {
+        return out;
+    }
+    for (a, b) in out.nodes.iter_mut().zip(&reference.nodes) {
+        for ax in 0..3 {
+            a[ax] = b[ax] + k * (a[ax] - b[ax]);
+        }
+    }
+    for (ma, mb) in out.mp.iter_mut().zip(&reference.mp) {
+        for (a, b) in ma.iter_mut().zip(mb) {
+            for ax in 0..3 {
+                a[ax] = b[ax] + k * (a[ax] - b[ax]);
+            }
+        }
+    }
+    out
+}
+
+/// Nearest-triangle / vertex hover probe readout for 3D FEA, Thermal, and Modal surfaces.
+fn probe_fe_surface(
+    ctx: &egui::Context,
+    visuals: &[omp::assemble::Visual],
+    snap: &Snapshot,
+    reference: &Snapshot,
+    p: [f64; 3],
+    field: Field,
+    field_label: &str,
+    model_size: f64,
+) -> Option<String> {
+    if field == Field::None {
+        return None;
+    }
+    let max_d2 = (model_size.max(1e-3) * 0.06).powi(2);
+    let mut best_d2 = max_d2;
+    let mut best_label: Option<String> = None;
+
+    for v in visuals {
+        let omp::assemble::Visual::Mesh { src, nodes, tris, tri_elem, stress, name, .. } = v else { continue };
+        if tris.is_empty() {
+            continue;
+        }
+        let n_verts = match src {
+            omp::assemble::NodeSrc::Global => nodes.len(),
+            omp::assemble::NodeSrc::Mp(m) => snap.mp.get(*m).map_or(0, Vec::len),
+        };
+        if n_verts == 0 {
+            continue;
+        }
+        // Scan triangles with a cheap proximity check
+        let mut best_tri: Option<(usize, usize)> = None;
+        for (ti, tri) in tris.iter().enumerate() {
+            let mut best_vi = tri[0] as usize;
+            let mut local_best = f64::INFINITY;
+            for &vi in tri {
+                let pt = omp::render::scene::mesh_node(snap, *src, nodes, vi);
+                let d2 = (pt[0] - p[0]).powi(2) + (pt[1] - p[1]).powi(2) + (pt[2] - p[2]).powi(2);
+                if d2 < local_best {
+                    local_best = d2;
+                    best_vi = vi as usize;
+                }
+            }
+            if local_best < best_d2 {
+                best_d2 = local_best;
+                best_tri = Some((ti, best_vi));
+            }
+        }
+        if let Some((ti, vi)) = best_tri {
+            let txt = match field {
+                Field::Displacement => {
+                    let cur = omp::render::scene::mesh_node(snap, *src, nodes, vi as u32);
+                    let r0 = omp::render::scene::mesh_node(reference, *src, nodes, vi as u32);
+                    let du = ((cur[0] - r0[0]).powi(2) + (cur[1] - r0[1]).powi(2) + (cur[2] - r0[2]).powi(2)).sqrt();
+                    let u = viewkit::UnitSel::get(ctx, "m");
+                    format!("{name}\n|u| = {}", viewkit::fmt_unit(u.v(du), &u.shown))
+                }
+                Field::Stress => {
+                    let Some(sp_idx) = *stress else { continue };
+                    let elem = tri_elem.get(ti).copied().unwrap_or(ti as u32) as usize;
+                    let s_pa = snap.stress.get(sp_idx).and_then(|arr| arr.get(elem)).copied().unwrap_or(0.0) as f64;
+                    let u = viewkit::UnitSel::get(ctx, "MPa");
+                    format!("{name}\nσ_vM = {}", viewkit::fmt_unit(u.v(s_pa * 1e-6), &u.shown))
+                }
+                Field::Temperature => {
+                    if let omp::assemble::NodeSrc::Mp(m) = *src
+                        && let Some(pt) = snap.mp.get(m).and_then(|arr| arr.get(vi))
+                    {
+                        let u = viewkit::UnitSel::get(ctx, "K");
+                        format!("{name}\nT = {}", viewkit::fmt_unit(u.v(pt[3] as f64), &u.shown))
+                    } else {
+                        continue;
+                    }
+                }
+                Field::Scalar => {
+                    let gidx = nodes.get(vi).copied().unwrap_or(-1);
+                    let val = if gidx >= 0 { snap.field.get(gidx as usize).copied().unwrap_or(f32::NAN) } else { f32::NAN };
+                    let lbl = if field_label.is_empty() { "field" } else { field_label };
+                    format!("{name}\n{lbl} = {}", viewkit::fmt2(val as f64))
+                }
+                _ => continue,
+            };
+            best_label = Some(txt);
+        }
+    }
+    best_label
 }

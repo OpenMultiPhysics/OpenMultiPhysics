@@ -678,6 +678,16 @@ impl AudioView {
             }
         }
 
+        if self.sel.is_none()
+            && let Some((ci, src)) = results
+                .get(case)
+                .and_then(|r| audio::sources(r).into_iter().next().map(|s| (case, s)))
+                .or_else(|| {
+                    results.iter().enumerate().find_map(|(i, r)| audio::sources(r).into_iter().next().map(|s| (i, s)))
+                })
+        {
+            self.sel = Some((ci, src.label()));
+        }
         let Some((c, r, src)) = self.current(results, case) else {
             egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());

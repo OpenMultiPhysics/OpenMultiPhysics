@@ -1128,9 +1128,14 @@ impl ThermView {
                                     .style(LineStyle::dashed_loose())
                                     .allow_hover(false),
                             );
+                            let tf_ring = viewkit::TimeFormat::for_span(
+                                t.first().copied().unwrap_or(0.0),
+                                t.last().copied().unwrap_or(0.0),
+                                t.len(),
+                            );
                             pu.line(
                                 Line::new(
-                                    format!("t = {}", viewkit::fmt_time(t.get(k).copied().unwrap_or(0.0))),
+                                    format!("t = {}", tf_ring.fmt_with_unit(t.get(k).copied().unwrap_or(0.0))),
                                     PlotPoints::from(now.clone()),
                                 )
                                 .color(now_col)
@@ -1274,14 +1279,17 @@ impl ThermView {
             }
             let n_samples = r.sample_count();
             if n_samples > 1 {
+                let t0 = r.time_at(0).unwrap_or(0.0);
                 let tf = r.time_at(n_samples - 1).unwrap_or(0.0);
                 let tk = r.time_at(k).unwrap_or(tf);
+                let tfmt = viewkit::TimeFormat::for_span(t0, tf, n_samples);
                 ui.label(
                     RichText::new(format!(
                         "KPIs at playback t = {} · p–h / T–s cycle curve recorded at final state t = {}",
-                        viewkit::fmt_time(tk),
-                        viewkit::fmt_time(tf),
+                        tfmt.fmt_with_unit(tk),
+                        tfmt.fmt_with_unit(tf),
                     ))
+                    .monospace()
                     .small()
                     .color(app_theme::info(dark)),
                 );
@@ -2199,7 +2207,11 @@ fn state_title(r: &CaseResult, k: usize) -> String {
             format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "equilibrium" })
         }
         omp::model::StudyKind::Transient => {
-            format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time_at(k).unwrap_or(0.0)))
+            let n = r.sample_count();
+            let t0 = r.time_at(0).unwrap_or(0.0);
+            let t1 = r.time_at(n.saturating_sub(1)).unwrap_or(0.0);
+            let tf = viewkit::TimeFormat::for_span(t0, t1, n);
+            format!("{} · t = {}", r.case_name, tf.fmt_with_unit(r.time_at(k).unwrap_or(0.0)))
         }
         _ => format!("{} · base state", r.case_name),
     }

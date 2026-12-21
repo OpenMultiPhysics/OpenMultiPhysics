@@ -349,10 +349,35 @@ impl CfdView {
         self.init = Some(key);
         self.qs.reset();
         self.sel = None;
+        let mut any_default = false;
         for (i, o) in d.objects.iter().enumerate() {
             let q = qtys(r, o);
             // bodies and rotors: their main loads; probes only on request
             if q.iter().any(|x| x.key == "drag" || x.key == "thrust") {
+                self.qs.ensure_defaults(i, &q);
+                any_default = true;
+            }
+        }
+        if !any_default {
+            for (i, o) in d.objects.iter().enumerate() {
+                let q = qtys(r, o);
+                if q.iter().any(|x| {
+                    let k = x.key.to_ascii_lowercase();
+                    k.contains("max speed")
+                        || k.contains("max_speed")
+                        || k.contains("kinetic energy")
+                        || k.contains("kinetic_energy")
+                        || k.contains("mass flow")
+                        || k.contains("mass_flow")
+                }) {
+                    self.qs.ensure_defaults(i, &q);
+                    any_default = true;
+                    break;
+                }
+            }
+            if !any_default
+                && let Some((i, q)) = d.objects.iter().enumerate().map(|(i, o)| (i, qtys(r, o))).find(|(_, q)| !q.is_empty())
+            {
                 self.qs.ensure_defaults(i, &q);
             }
         }
@@ -555,9 +580,14 @@ impl CfdView {
                 } else {
                     ("–".into(), String::new())
                 };
-                let when = format!("t = {}", viewkit::fmt_time(fr.t));
+                let tf_cfd = viewkit::TimeFormat::for_span(
+                    d.frames.first().map_or(0.0, |x| x.t),
+                    d.frames.last().map_or(0.0, |x| x.t),
+                    d.frames.len(),
+                );
+                let when = format!("t = {}", tf_cfd.fmt_with_unit(fr.t));
                 let u_force = kpi_force.as_ref().map(|(_, _, u)| UnitSel::get(ui.ctx(), if u == "-" { "" } else { u.as_str() }));
-                let mut kpis = vec![KpiItem::new("Max velocity", fmt2(u_vel.v(kpi_umax as f64)), &u_vel.shown)];
+                let mut kpis = vec![KpiItem::new("Max velocity", viewkit::fmt_live(u_vel.v(kpi_umax as f64), 0.0), &u_vel.shown)];
                 let mut k2 = KpiItem::new("Pressure span", dp_val, &u_p.shown);
                 if !dp_note.is_empty() {
                     k2 = k2.with_note(&dp_note, None);

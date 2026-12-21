@@ -240,7 +240,12 @@ impl MotorView {
         let state_sub = if r.kind == omp::model::StudyKind::Static {
             format!("{} · {}", m.comp, if k == 0 { "initial" } else { "equilibrium" })
         } else {
-            format!("{} · t = {}", m.comp, viewkit::fmt_time(times.get(k).copied().unwrap_or(0.0)))
+            let tf = viewkit::TimeFormat::for_span(
+                times.first().copied().unwrap_or(0.0),
+                times.last().copied().unwrap_or(0.0),
+                times.len(),
+            );
+            format!("{} · t = {}", m.comp, tf.fmt_with_unit(times.get(k).copied().unwrap_or(0.0)))
         };
 
         // Precompute KPI tile strings so borrowed notes outlive kpi_strip
@@ -270,11 +275,15 @@ impl MotorView {
             "Open loop".to_string()
         };
 
+        let trq_scale = u_trq.v(ranges.t_max.abs().max(ranges.t_min.abs()) as f64);
+        let spd_scale = u_rpm.v((ranges.w_max.abs().max(ranges.w_min.abs()) * rpm_f) as f64);
+        let pwr_scale = u_pwr.v(ranges.p_max as f64);
+        let cur_scale = u_cur.v(ranges.i_amp as f64);
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
-            viewkit::KpiItem::new("Torque", fmt2(u_trq.v(cur.te as f64)), &u_trq.shown)
+            viewkit::KpiItem::new("Torque", viewkit::fmt_live(u_trq.v(cur.te as f64), trq_scale), &u_trq.shown)
                 .with_note(&load_note, None),
-            viewkit::KpiItem::new("Speed", fmt2(u_rpm.v((cur.w * rpm_f) as f64)), &u_rpm.shown),
-            viewkit::KpiItem::new("Shaft power", fmt2(u_pwr.v(cur.p_mech as f64)), &u_pwr.shown)
+            viewkit::KpiItem::new("Speed", viewkit::fmt_live(u_rpm.v((cur.w * rpm_f) as f64), spd_scale), &u_rpm.shown),
+            viewkit::KpiItem::new("Shaft power", viewkit::fmt_live(u_pwr.v(cur.p_mech as f64), pwr_scale), &u_pwr.shown)
                 .with_note(&elec_note, None),
             match eta_val {
                 Some(e) => {
@@ -285,20 +294,24 @@ impl MotorView {
                     } else {
                         None
                     };
-                    viewkit::KpiItem::new("Efficiency", fmt2(e), "%").with_note(&loss_note, col)
+                    viewkit::KpiItem::new("Efficiency", viewkit::fmt_live(e, 100.0), "%").with_note(&loss_note, col)
                 }
                 None => viewkit::KpiItem::new("Efficiency", "–", "%").with_note(&loss_note, None),
             },
             {
-                let item = viewkit::KpiItem::new(cur_label, fmt2(u_cur.v(i_disp)), &u_cur.shown);
+                let item = viewkit::KpiItem::new(
+                    cur_label,
+                    viewkit::fmt_live(u_cur.v(i_disp), cur_scale),
+                    &u_cur.shown,
+                );
                 if m.kind != "dcm" { item.with_note(&peak_cur_note, None) } else { item }
             },
         ];
         if let Some(pf) = pf_val {
-            kpis.push(viewkit::KpiItem::new("Power factor", fmt2(pf), ""));
+            kpis.push(viewkit::KpiItem::new("Power factor", viewkit::fmt_live(pf, 1.0), ""));
         }
         if let Some(temp) = cur.temp {
-            kpis.push(viewkit::KpiItem::new("Winding temp", fmt2(u_tmp.v(temp as f64)), &u_tmp.shown));
+            kpis.push(viewkit::KpiItem::new("Winding temp", viewkit::fmt_live(u_tmp.v(temp as f64), 0.0), &u_tmp.shown));
         }
 
         let t_now = times.get(k).copied().unwrap_or(0.0);

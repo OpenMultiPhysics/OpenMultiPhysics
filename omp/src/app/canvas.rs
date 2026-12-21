@@ -620,9 +620,7 @@ pub struct Canvas {
     pub info: Option<String>,
     /// live search filter for components placed on the map (entered in the Model Tree)
     pub search: String,
-    /// whether the Model Tree overlay on the left of the map is expanded
-    pub tree_open: bool,
-    /// whether the Navigator (minimap) overlay above the Model Tree is expanded
+    /// whether the Navigator (minimap) overlay on the map is expanded
     pub nav_open: bool,
     /// one-shot request to pan/center the map onto this component id
     pub focus_comp: Option<u32>,
@@ -686,8 +684,7 @@ impl Default for Canvas {
             placing_sub: None,
             info: None,
             search: String::new(),
-            tree_open: true,
-            nav_open: true,
+            nav_open: false,
             focus_comp: None,
             focus_if_offscreen: false,
             last_rect: Rect::NOTHING,
@@ -1144,16 +1141,21 @@ fn paint_signal_link(painter: &egui::Painter, a: Rect, b: Rect, col: Color32, zo
     let p0 = rect_exit(a, cb) + off;
     let p1 = rect_exit(b, ca) + off;
     let len = p0.distance(p1);
-    if len < 8.0 || (p1 - p0).dot(dir) <= 0.0 {
+    if !len.is_finite() || len < 8.0 || (p1 - p0).dot(dir) <= 0.0 {
         return;
     }
     let stroke = Stroke::new(1.2, col);
-    let (dash, gap) = (6.0, 4.0);
-    let mut s = 0.0;
+    let (dash, gap) = (6.0_f32, 4.0_f32);
+    let period = dash + gap;
+    let mut s = 0.0_f32;
     while s < len {
         let e = (s + dash).min(len);
         painter.line_segment([p0 + dir * s, p0 + dir * e], stroke);
-        s += dash + gap;
+        let next_s = s + period;
+        if next_s <= s {
+            break;
+        }
+        s = next_s;
     }
     let head = (7.0 * zoom.sqrt()).clamp(5.0, 10.0);
     let n = Vec2::new(-dir.y, dir.x);
@@ -2262,47 +2264,78 @@ fn snap_resize_rect(top_left: Pos2, raw_size: Vec2, targets: &[Rect], tol: f32) 
 
 /// Paints a dashed overlay along segment `a -> b`.
 fn paint_dashed_seg(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let dash = dash.max(1.0);
+    let gap = gap.max(1.0);
+    if !dash.is_finite() || !gap.is_finite() {
+        return;
+    }
     let v = b - a;
     let len = v.length();
-    if len < 1.0 {
+    if !len.is_finite() || len < 1.0 {
         return;
     }
     let dir = v / len;
-    let mut s = 0.0;
+    let period = dash + gap;
+    let mut s = 0.0_f32;
     while s < len {
         let e = (s + dash).min(len);
         painter.line_segment([a + dir * s, a + dir * e], stroke);
-        s += dash + gap;
+        let next_s = s + period;
+        if next_s <= s {
+            break;
+        }
+        s = next_s;
     }
 }
 
-/// Paints a dashed polyline while preserving dash/gap phase across corners.
-fn paint_dashed_polyline(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
-    let period = (dash + gap).max(1.0);
-    let mut phase = 0.0_f32;
+/// Emits dash segments along a polyline while preserving dash/gap phase across corners.
+///
+/// Uses an explicit two-state `(in_dash, rem)` stepper instead of `phase % period` so non-dyadic
+/// `f32` dash/gap lengths (e.g. `7.5 * zoom.sqrt()`) can never stall on ULP rounding.
+fn for_each_dashed_polyline_seg(pts: &[Pos2], dash: f32, gap: f32, mut emit: impl FnMut(Pos2, Pos2)) {
+    let dash = dash.max(1.0);
+    let gap = gap.max(1.0);
+    if !dash.is_finite() || !gap.is_finite() {
+        return;
+    }
+    let mut in_dash = true;
+    let mut rem = dash;
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let v = b - a;
         let len = v.length();
-        if len < 0.5 {
+        if !len.is_finite() || len < 0.5 {
             continue;
         }
         let dir = v / len;
         let mut s = 0.0_f32;
         while s < len {
-            let in_cycle = phase % period;
-            if in_cycle < dash {
-                let step = (dash - in_cycle).min(len - s);
-                painter.line_segment([a + dir * s, a + dir * (s + step)], stroke);
-                s += step;
-                phase += step;
+            let left = len - s;
+            let take = rem.min(left);
+            if in_dash && take > 0.0 {
+                emit(a + dir * s, a + dir * (s + take));
+            }
+            if rem <= left {
+                let next_s = s + rem;
+                if next_s <= s {
+                    break;
+                }
+                s = next_s;
+                in_dash = !in_dash;
+                rem = if in_dash { dash } else { gap };
             } else {
-                let step = (period - in_cycle).min(len - s);
-                s += step;
-                phase += step;
+                rem -= left;
+                break;
             }
         }
     }
+}
+
+/// Paints a dashed polyline while preserving dash/gap phase across corners.
+fn paint_dashed_polyline(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
+    for_each_dashed_polyline_seg(pts, dash, gap, |p0, p1| {
+        painter.line_segment([p0, p1], stroke);
+    });
 }
 
 /// Paints a `canvas_fill` crossing under-stroke beneath a wire polyline, trimming slightly at both
@@ -2394,6 +2427,70 @@ impl Canvas {
         changed
     }
 
+    /// Aligns the multi-selected components into a vertical column (when `y_span > x_span`) or a
+    /// horizontal row (when `x_span >= y_span`), separating overlapping boxes and keeping attached
+    /// orthogonal wire routes in sync. Returns true if any component moved.
+    pub(super) fn align_selected(&mut self, project: &mut Project) -> bool {
+        if self.multi.len() < 2 {
+            return false;
+        }
+        let ids: Vec<u32> = self.multi.clone();
+        let entries: Vec<(u32, [f32; 2], Vec2)> = project
+            .components
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| (c.id, c.pos, comp_size(c)))
+            .collect();
+        if entries.len() < 2 {
+            return false;
+        }
+        let min_x = entries.iter().map(|e| e.1[0]).fold(f32::INFINITY, f32::min);
+        let max_x = entries.iter().map(|e| e.1[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = entries.iter().map(|e| e.1[1]).fold(f32::INFINITY, f32::min);
+        let max_y = entries.iter().map(|e| e.1[1]).fold(f32::NEG_INFINITY, f32::max);
+        let x_span = max_x - min_x;
+        let y_span = max_y - min_y;
+        let old_ends = conn_ends_and_sides(project);
+        let gap = 24.0;
+        let mut order: Vec<(u32, [f32; 2], Vec2)> = entries;
+        if y_span > x_span {
+            // Vertical column: align X centers
+            let avg_x = (order.iter().map(|e| e.1[0]).sum::<f32>() / order.len() as f32 / 10.0).round() * 10.0;
+            order.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
+            let mut prev_bottom = f32::NEG_INFINITY;
+            for (id, pos, sz) in &order {
+                let mut ny = pos[1];
+                let min_center_y = prev_bottom + gap + sz.y * 0.5;
+                if ny < min_center_y {
+                    ny = (min_center_y / 10.0).ceil() * 10.0;
+                }
+                if let Some(c) = project.comp_mut(*id) {
+                    c.pos = [avg_x, ny];
+                }
+                prev_bottom = ny + sz.y * 0.5;
+            }
+        } else {
+            // Horizontal row: align Y centers
+            let avg_y = (order.iter().map(|e| e.1[1]).sum::<f32>() / order.len() as f32 / 10.0).round() * 10.0;
+            order.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then_with(|| a.0.cmp(&b.0)));
+            let mut prev_right = f32::NEG_INFINITY;
+            for (id, pos, sz) in &order {
+                let mut nx = pos[0];
+                let min_center_x = prev_right + gap + sz.x * 0.5;
+                if nx < min_center_x {
+                    nx = (min_center_x / 10.0).ceil() * 10.0;
+                }
+                if let Some(c) = project.comp_mut(*id) {
+                    c.pos = [nx, avg_y];
+                }
+                prev_right = nx + sz.x * 0.5;
+            }
+        }
+        let new_ends = conn_ends_and_sides(project);
+        sync_ortho_after_box_change(project, &old_ends, &new_ends, &ids, None, true);
+        true
+    }
+
     /// Connects `a` and `b` (optionally with fixed interfaces): directly when the interface pair is
     /// obvious, else through the interface-choice popup. Returns true if the project changed.
     pub fn request_connection(
@@ -2408,7 +2505,7 @@ impl Canvas {
     ) -> bool {
         let (ends, auto_sides) = if self.tidy_lines { (None, true) } else { (ends, auto_sides) };
         let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
-        let pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
+        let mut pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
             // explain with the reason of the most likely pair
             let why = match (pa, pb) {
@@ -2434,6 +2531,24 @@ impl Canvas {
             self.message = None;
             return finish_connection(project, a, &x, b, &y, ends, auto_sides);
         }
+        let ifaces_a = project.comp(a).map(library::interfaces_of).unwrap_or_default();
+        let ifaces_b = project.comp(b).map(library::interfaces_of).unwrap_or_default();
+        let pair_rank = |(x, y): &(String, String)| -> (u8, u8) {
+            let dir = match (x.as_str(), y.as_str()) {
+                ("out", "in") | ("p", "n") | ("pos", "neg") | ("a", "b") | ("A", "B") => 0,
+                ("in", "out") | ("n", "p") | ("neg", "pos") | ("b", "a") | ("B", "A") => 1,
+                _ => 2,
+            };
+            let dom_a = ifaces_a.iter().find(|it| it.name == *x).map(|it| it.domain);
+            let dom_b = ifaces_b.iter().find(|it| it.name == *y).map(|it| it.domain);
+            let secondary = matches!(x.as_str(), "heat" | "thermal" | "sense")
+                || matches!(y.as_str(), "heat" | "thermal" | "sense")
+                || matches!(dom_a, Some(Domain::Heat))
+                || matches!(dom_b, Some(Domain::Heat));
+            let sec_rank = if secondary { 1 } else { 0 };
+            (sec_rank, dir)
+        };
+        pairs.sort_by_key(pair_rank);
         let (x, y) = pairs[0].clone();
         self.pending = Some(PendingConn { a, b, pairs, pa: x, pb: y, ends, auto_sides });
         self.message = None;
@@ -3465,6 +3580,7 @@ impl Canvas {
             let (pos, _) = place_pos(cp, project);
             let id = project.add(kind, pos);
             self.selected = Some(Selection::Comp(id));
+            self.props_decided = true;
             self.placing = None;
             self.snap_guides.clear();
             changed = true;
@@ -3479,6 +3595,7 @@ impl Canvas {
                     Ok(id) => {
                         self.selected = Some(Selection::Comp(id));
                         self.multi.clear();
+                        self.props_decided = true;
                         self.placing = None;
                         self.placing_sub = None;
                         self.message = None;
@@ -3511,6 +3628,7 @@ impl Canvas {
                 match omp::subassembly::add_instance(project, &def, pos, None) {
                     Ok(id) => {
                         self.selected = Some(Selection::Comp(id));
+                        self.props_decided = true;
                         self.message = None;
                         changed = true;
                     }
@@ -3521,6 +3639,7 @@ impl Canvas {
                 let (pos, _) = place_pos(cp, project);
                 let id = project.add(kind, pos);
                 self.selected = Some(Selection::Comp(id));
+                self.props_decided = true;
                 changed = true;
             } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn && resp.clicked()) {
                 // edit-connections mode: first click picks, second click connects
@@ -4191,11 +4310,27 @@ impl Canvas {
                 );
             }
         }
-        let wiring_from = match &self.drag {
-            Drag::Wire(f, _) => Some(f.comp),
-            Drag::WireComp(c, _) => Some(*c),
-            _ => None,
+        let (wiring_from, wiring_iface): (Option<u32>, Option<&str>) = match &self.drag {
+            Drag::Wire(f, _) => (Some(f.comp), Some(f.interface.as_str())),
+            Drag::WireComp(c, _) => (Some(*c), None),
+            _ => (None, None),
         };
+        let mut compat_comps: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut compat_ports: std::collections::HashSet<InterfaceRef> = std::collections::HashSet::new();
+        if let Some(src_id) = wiring_from {
+            for c in &project.components {
+                if c.id == src_id {
+                    continue;
+                }
+                let pairs = omp::validate::interface_pairs(project, src_id, wiring_iface, c.id, None);
+                if !pairs.is_empty() {
+                    compat_comps.insert(c.id);
+                    for (_, tgt_if) in pairs {
+                        compat_ports.insert(InterfaceRef { comp: c.id, interface: tgt_if });
+                    }
+                }
+            }
+        }
         if let Drag::WireComp(_, start) = &self.drag
             && let Some(p) = pointer
         {
@@ -4203,13 +4338,15 @@ impl Canvas {
         }
         // target box of a connection being drawn
         if let (Some(from), Some(p)) = (wiring_from, pointer)
-            && let Some(r) =
-                hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1)
+            && let Some((tid, r)) =
+                hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).copied()
         {
+            let ok = compat_comps.contains(&tid);
+            let col = if ok { super::theme::success(dark) } else { super::theme::error(dark).gamma_multiply(0.75) };
             painter.rect_stroke(
                 r.expand(3.0),
                 CornerRadius::same(super::theme::r_md().saturating_add(2)),
-                Stroke::new(2.0, super::theme::success(dark)),
+                Stroke::new(2.0, col),
                 StrokeKind::Outside,
             );
         }
@@ -4285,7 +4422,8 @@ impl Canvas {
                 Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
             let sel = self.selected == Some(Selection::Comp(c.id)) || self.multi.contains(&c.id);
             let is_match = !search_active || matched_ids.contains(&c.id);
-            let dimmed = search_active && !is_match;
+            let wire_dim = wiring_from.is_some_and(|src| c.id != src && !compat_comps.contains(&c.id));
+            let dimmed = (search_active && !is_match) || wire_dim;
             let search_hl = search_active && is_match;
             let rlt_hit = if rlt_active {
                 self.rlt_values.get(&c.name).and_then(|rv| {
@@ -4532,11 +4670,21 @@ impl Canvas {
         let mut hovered_interface: Option<String> = None;
         let mut iface_callouts: Vec<(Pos2, Vec2, String, Color32, bool)> = Vec::new();
         for (pr, p, dom, owner, dir) in &interfaces {
-            let iface_dim = search_active && !matched_ids.contains(&pr.comp);
+            let wire_dim = wiring_from.is_some_and(|src| pr.comp != src && !compat_ports.contains(pr));
+            let iface_dim = (search_active && !matched_ids.contains(&pr.comp)) || wire_dim;
+            let wire_ok = wiring_from.is_some() && compat_ports.contains(pr);
             let dom_col = super::theme::domain_color(*dom, dark);
             let col = if iface_dim { dim_color(dom_col, bg, 0.78) } else { dom_col };
             let is_con = connected.contains(pr);
             let iface_stroke = (1.5 * self.zoom).max(0.6);
+            if wire_ok {
+                let ok_col = super::theme::success(dark);
+                painter.circle_stroke(
+                    *p,
+                    interface_r + 3.5 * self.zoom.max(0.5),
+                    Stroke::new((1.8 * self.zoom).max(1.0), ok_col),
+                );
+            }
             if *owner {
                 let r = Rect::from_center_size(*p, Vec2::splat(interface_r * 1.8));
                 painter.rect_filled(r, (1.0 * self.zoom).max(0.5), if is_con { col } else { bg });
@@ -5419,5 +5567,29 @@ mod tests {
         assert!(merge_band_selection(&[], None, vec![], true).is_empty());
         // a duplicate inside the rectangle list is not repeated either
         assert_eq!(merge_band_selection(&[], None, vec![3, 3, 4], true), [3, 4]);
+    }
+
+    #[test]
+    fn dashed_polyline_terminates_for_non_dyadic_zooms() {
+        let pts = [Pos2::new(0.0, 0.0), Pos2::new(240.0, 0.0), Pos2::new(240.0, 180.0)];
+        let total_len = 420.0_f32;
+        for iz in 30..=160 {
+            let zoom = iz as f32 * 0.01;
+            let dash = (7.5 * zoom.sqrt()).max(4.5);
+            let gap = (4.5 * zoom.sqrt()).max(3.0);
+            let max_expected = (total_len / (dash + gap)).ceil() as usize + pts.len() + 2;
+            let mut count = 0usize;
+            for_each_dashed_polyline_seg(&pts, dash, gap, |_, _| {
+                count += 1;
+                assert!(count <= max_expected, "dash count exceeded bound at zoom={zoom}");
+            });
+            assert!(count > 0, "expected at least one dash at zoom={zoom}");
+        }
+        // Non-finite inputs must not loop
+        let mut bad = 0usize;
+        for_each_dashed_polyline_seg(&[Pos2::new(0.0, 0.0), Pos2::new(f32::INFINITY, 0.0)], 7.5, 4.5, |_, _| {
+            bad += 1;
+        });
+        assert_eq!(bad, 0);
     }
 }

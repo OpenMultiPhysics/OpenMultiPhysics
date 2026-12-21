@@ -36,17 +36,23 @@ fn camera_schema() -> Json {
 }
 
 fn env_schema() -> Json {
-    json!({"type": ["string", "object"], "description": "lighting environment of the path tracer presets: 'default', 'studio', 'hdri:<id|path>[,intensity=k,rot=deg,sun=off,ground=plane|catcher|none]' (bundled ids: studio, overcast, sunny, industrial; a path is a .hdr or .exr file), or an object {preset: 'default' | 'studio' | {Hdri: id-or-path}, intensity, rotation_deg, sun, ground: 'None' | 'Plane' | 'ShadowCatcher'} (omp-cli render --env)"})
+    json!({"type": ["string", "object"], "description": "lighting environment of the path tracer presets: 'default', 'studio', 'vacuum,el=25,az=35,irradiance=1361', 'sky,el=35,az=35,turbidity=2.5', 'hdri:<id|path>[,intensity=k,rot=deg,sun=off,ground=plane|catcher|none]' (bundled ids: studio, overcast, sunny, industrial; a path is a .hdr or .exr file), or an object EnvSettings JSON (omp-cli render --env)"})
 }
 
 fn common_props() -> serde_json::Map<String, Json> {
     let p = json!({
-        "preset": st("raster (default; software rasterizer, works without a GPU) | enhanced | pt | offline (path tracers: need a GPU compute device)"),
+        "preset": st("raster (default; software rasterizer, works without a GPU) | enhanced | pt | offline | pbr (spectral + ISO 12232:2019 physical camera sensor)"),
         "width": int("image width [px] (default 1600, max 4096)"),
         "height": int("image height [px] (default 900, max 4096)"),
-        "spp": int("samples per pixel of the path tracer presets (default: 16 enhanced, 64 pt, 256 offline; ignored by raster; max 8192)"),
+        "spp": int("samples per pixel of the path tracer presets (default: 16 enhanced, 64 pt/pbr, 256 offline; ignored by raster; max 8192)"),
         "camera": camera_schema(),
-        "color_mode": st("path tracer color pipeline: data (colormapped fields, default when the scene has a field) | flat | cinematic"),
+        "color_mode": st("path tracer color pipeline: data | flat | cinematic | physical (ISO 12232:2019 radiometric camera sensor)"),
+        "spectral": bo("enable 4-wavelength stratified hero spectral transport across 380-780 nm (default true for preset=pbr, false otherwise)"),
+        "aperture_f_stop": nu("physical camera f-number N (default 8.0)"),
+        "shutter_s": nu("physical camera shutter speed [s] (default 0.004 = 1/250 s)"),
+        "iso": nu("physical camera ISO sensitivity (default 100)"),
+        "sensor_noise": bo("enable shot + read noise in physical sensor mode (default false)"),
+        "show_hud": bo("render exposure badge pill (e.g. 'f/8 | 1/250 s | ISO 100') in physical sensor exports (default true)"),
         "env": env_schema(),
         "volume": st("path tracer: scalar volume of CFD / 3D magnetics results as omp-cli render --volume: a quantity name, 'none', or inline JSON {field, opacity, tf, liquid, ...}"),
         "source": st("what to draw: 'auto' (default: the stored result of 'case' when there is one, else the model's initial state), 'model' (initial state, ignores results) or 'results'"),
@@ -139,6 +145,23 @@ fn request(a: &Json) -> Result<StillRequest, String> {
         Some(v) => return Err(format!("'spp' = {v} is out of range: use 1 to {MAX_SPP}")),
     };
     let color_mode = s_arg(a, "color_mode").map(ColorMode::parse).transpose()?;
+    let spectral = b_arg(a, "spectral")?.unwrap_or(preset == Preset::Pbr);
+    let mut phys_cam = crate::render::pt::PhysicalCameraSettings::default();
+    if let Some(v) = f_arg(a, "aperture_f_stop")? {
+        phys_cam.aperture_f_stop = (v as f32).clamp(0.5, 64.0);
+    }
+    if let Some(v) = f_arg(a, "shutter_s")? {
+        phys_cam.shutter_s = (v as f32).clamp(1.0e-6, 60.0);
+    }
+    if let Some(v) = f_arg(a, "iso")? {
+        phys_cam.iso = (v as f32).clamp(1.0, 102_400.0);
+    }
+    if let Some(v) = b_arg(a, "sensor_noise")? {
+        phys_cam.sensor_noise = v;
+    }
+    if let Some(v) = b_arg(a, "show_hud")? {
+        phys_cam.show_hud = v;
+    }
     let volume = match s_arg(a, "volume") {
         Some(v) => VolumeSetting::parse(v)?,
         None => match arg(a, "volume") {
@@ -151,7 +174,7 @@ fn request(a: &Json) -> Result<StillRequest, String> {
         Some(Json::String(s)) => crate::render::env::parse_env(s)?,
         Some(o @ Json::Object(_)) => crate::render::env::parse_env(&o.to_string())?,
         Some(_) => {
-            return Err("'env' must be a string ('default', 'studio', 'hdri:<id|path>[,...]') or an object".into());
+            return Err("'env' must be a string ('default', 'studio', 'vacuum,...', 'sky,...', 'hdri:<id|path>[,...]') or an object".into());
         }
     };
     Ok(StillRequest {
@@ -161,6 +184,8 @@ fn request(a: &Json) -> Result<StillRequest, String> {
         spp,
         camera: parse_camera(a)?,
         color_mode,
+        spectral,
+        phys_cam,
         volume,
         env,
         ..Default::default()

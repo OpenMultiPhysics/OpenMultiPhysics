@@ -1439,14 +1439,6 @@ fn has_fe_meshes(res: &CaseResult, domain: &Option<String>) -> bool {
     has_fe_meshes_mode(res, domain, None)
 }
 
-fn build_fe_vtk(
-    res: &CaseResult,
-    frame_opt: Option<usize>,
-    domain: &Option<String>,
-) -> Result<(VtkGrid, f64, String), String> {
-    build_fe_vtk_mode(res, frame_opt, domain, None)
-}
-
 fn build_fe_vtk_mode(
     res: &CaseResult,
     frame_opt: Option<usize>,
@@ -1476,7 +1468,6 @@ fn build_fe_vtk_mode(
     let last_snap: Option<&Snapshot> = last_snap_ref.as_deref();
 
     struct MeshPart<'a> {
-        name: &'a str,
         src: NodeSrc,
         nodes: &'a [i32],
         tris: &'a [[u32; 3]],
@@ -1499,7 +1490,6 @@ fn build_fe_vtk_mode(
                 used_vols[vi] = true;
                 let fv = &res.fe_volumes[vi];
                 parts.push(MeshPart {
-                    name: name.as_str(),
                     src: fv.src,
                     nodes: fv.nodes.as_slice(),
                     tris: tris.as_slice(),
@@ -1513,7 +1503,6 @@ fn build_fe_vtk_mode(
                 });
             } else if !nodes.is_empty() && (!tris.is_empty() || !lines.is_empty()) {
                 parts.push(MeshPart {
-                    name: name.as_str(),
                     src: *src,
                     nodes: nodes.as_slice(),
                     tris: tris.as_slice(),
@@ -1531,7 +1520,6 @@ fn build_fe_vtk_mode(
     for (vi, fv) in res.fe_volumes.iter().enumerate() {
         if !used_vols[vi] && !fv.nodes.is_empty() && !fv.vtk_types.is_empty() && domain_matches(domain, &fv.name) {
             parts.push(MeshPart {
-                name: fv.name.as_str(),
                 src: fv.src,
                 nodes: fv.nodes.as_slice(),
                 tris: &[],
@@ -5878,6 +5866,8 @@ mod tests {
             arrows: vec![],
             fields: vec![],
             metrics: vec![("R1".into(), "power".into(), 0.025, "W".into())],
+            solver_wall_time: None,
+            simulated_time: None,
             size: 1.0,
             log: vec![],
             error: None,
@@ -6089,6 +6079,7 @@ mod tests {
             max_vm: 0.0,
             max_elem: 0,
             max_pos: [0.0; 3],
+            ..Default::default()
         });
         res.stress_tensors.push(crate::result::StressTensorFrame {
             part: "SolidBlock".into(),
@@ -6101,10 +6092,11 @@ mod tests {
             max_vm: 100.0e6,
             max_elem: 0,
             max_pos: [0.25, 0.25, 0.25],
+            ..Default::default()
         });
 
         // 1. Direct VtkGrid & VTU XML verification
-        let (grid, t, note) = build_fe_vtk(&res, Some(1), &None).unwrap();
+        let (grid, t, note) = build_fe_vtk_mode(&res, Some(1), &None, None).unwrap();
         assert!((t - 0.25).abs() < 1e-12);
         assert!(note.contains("FE volume mesh"), "note = {note}");
         assert_eq!(grid.points.len(), 12);
@@ -6191,7 +6183,7 @@ mod tests {
         let mp_nodes: Vec<[f32; 4]> = (0..n_pts).map(|i| [i as f32, 0.0, 0.0, 300.0 + 10.0 * i as f32]).collect();
         res.frames.push(Snapshot { t: 0.0, mp: vec![mp_nodes], ..Default::default() });
 
-        let (grid, _, _) = build_fe_vtk(&res, Some(0), &None).unwrap();
+        let (grid, _, _) = build_fe_vtk_mode(&res, Some(0), &None, None).unwrap();
         assert_eq!(grid.types, vec![VTK_PYRAMID, VTK_WEDGE, VTK_QUADRATIC_TETRA, VTK_QUADRATIC_HEXAHEDRON]);
         assert_eq!(grid.offsets, vec![5, 11, 21, 41]);
         let pt_temp = grid.point_f32.iter().find(|a| a.name == "temperature").unwrap();

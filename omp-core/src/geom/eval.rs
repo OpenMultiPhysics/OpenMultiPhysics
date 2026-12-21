@@ -1696,7 +1696,7 @@ pub(crate) fn eval_2d_features(asset: &GeometryAsset, env: &ParamEnv) -> Result<
                 reg_map.entry(reg_id).or_default().push(FeFeature { op: fe_op, shape: FeShape::Polygon { pts: poly } });
             }
             EvaluatedOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => {
-                let pts_raw = crate::cfd::geom::naca4(&code, chord, n_pts)?;
+                let pts_raw = super::naca4(&code, chord, n_pts)?;
                 let pts: Vec<P> = pts_raw.into_iter().map(|p| orient_2d_pt(p, origin, angle_deg)).collect();
                 g2_feats.push(G2Feature {
                     name: feat.name.clone(),

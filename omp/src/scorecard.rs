@@ -12,7 +12,7 @@
 //! 1. **FEA / Solids (`csg_bracket`)**: Static equilibrium resultant reaction on the clamped bore,
 //!    $\mathbf{R} = (-500, 0, +2000)\text{ N}$, $|R| = \sqrt{F_x^2 + F_z^2} = 2061.5528\text{ N}$.
 //! 2. **FEA / Beams (`beams_static`)**: Timoshenko cantilever tip deflection under tip load $F$,
-//!    $\delta = \frac{F L^3}{3 E I} + \frac{F L}{\kappa G A}$ with $\kappa = 5/6$,
+//!    $\delta = \frac{F L^3}{3 E I} + \frac{F L}{\kappa G A}$ with Cowper's $\kappa = 10(1+\nu)/(12+11\nu)$,
 //!    $G = E / (2(1 + \nu))$, $I = w_y w_z^3 / 12$, $A = w_y w_z$ ($\delta = 3.05356\text{ mm}$).
 //! 3. **Modal (`cantilever_modal`)**: First weak-axis Euler–Bernoulli cantilever bending mode,
 //!    $f_1 = \frac{\beta_1^2}{2\pi L^2}\sqrt{\frac{E I}{\rho A}}$ with $\beta_1 = 1.8751040687$
@@ -43,8 +43,8 @@
 //!     $Q_{\text{gas cooler}} = Q_{\text{evaporator}} + (1 - f_{\text{loss}})\, P_{\text{shaft}}$.
 //! 13. **Structural Post**: ASME BPVC Sec. VIII Div. 2 SCL membrane ($P_m$), bending ($P_b$), and
 //!     quadratic peak ($F$) stress linearization.
-//! 14. **Psychoacoustics**: ISO 532-1:2017 Zwicker free-field loudness for a 1 kHz 60 dB SPL tone
-//!     (4.00 sone reference).
+//! 14. **Psychoacoustics**: ISO 532-1:2017 normative Zwicker (4.099 sone) and ISO 532-2:2017
+//!     Moore–Glasberg (4.000 sone) free-field loudness for a 1 kHz 60 dB SPL tone.
 //! 15. **Chemistry**: Cantera ROP identity, H2/O2 CVODES sensitivity, and stoichiometric CH4/air
 //!     steady finite-rate PSR ($\tau = 50\text{ ms}$) with HP equilibrium bound, enthalpy
 //!     conservation, and species balance residual.
@@ -306,7 +306,7 @@ fn eval_beams_static(_p: &Project, r: &CaseResult) -> Result<(f64, f64), String>
     let area = wy * wz;
     let i_y = wy * wz.powi(3) / 12.0;
     let g = e / (2.0 * (1.0 + nu));
-    let kappa = 5.0 / 6.0;
+    let kappa = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
     let reference = f * l.powi(3) / (3.0 * e * i_y) + f * l / (kappa * g * area);
     Ok((measured, reference))
 }
@@ -371,11 +371,73 @@ fn eval_spring_mass_period() -> Result<(f64, f64), String> {
         }
         let z_eq = -l0 + m * g_z / k;
         // Same-direction (upward) crossings of exact static equilibrium z_eq eliminate mean bias.
-        let crossings: Vec<f64> = pts
-            .windows(2)
-            .filter(|w| (w[0].1 - z_eq) < 0.0 && (w[1].1 - z_eq) >= 0.0 && (w[1].1 - w[0].1) > 1e-12)
-            .map(|w| w[0].0 + (w[1].0 - w[0].0) * (z_eq - w[0].1) / (w[1].1 - w[0].1))
-            .collect();
+        // Local 4-point cubic Lagrange interpolation with safeguarded bisection inside the bracket.
+        let mut crossings: Vec<f64> = Vec::new();
+        let n_pts = pts.len();
+        for i in 0..n_pts - 1 {
+            let y1 = pts[i].1 - z_eq;
+            let y2 = pts[i + 1].1 - z_eq;
+            if !(y1 < 0.0 && y2 >= 0.0 && (y2 - y1) > 1e-12) {
+                continue;
+            }
+            let t1 = pts[i].0;
+            let t2 = pts[i + 1].0;
+            let dt = t2 - t1;
+            let t_cross = if n_pts >= 4 && dt > 1e-15 {
+                let i0 = i.saturating_sub(1).min(n_pts - 4);
+                let ts = [pts[i0].0 - t1, pts[i0 + 1].0 - t1, pts[i0 + 2].0 - t1, pts[i0 + 3].0 - t1];
+                let ys = [
+                    pts[i0].1 - z_eq,
+                    pts[i0 + 1].1 - z_eq,
+                    pts[i0 + 2].1 - z_eq,
+                    pts[i0 + 3].1 - z_eq,
+                ];
+                let poly = |u: f64| -> f64 {
+                    let mut sum = 0.0;
+                    for a in 0..4 {
+                        let mut li = 1.0;
+                        for b in 0..4 {
+                            if a != b {
+                                let den = ts[a] - ts[b];
+                                if den.abs() < 1e-15 {
+                                    return f64::NAN;
+                                }
+                                li *= (u - ts[b]) / den;
+                            }
+                        }
+                        sum += ys[a] * li;
+                    }
+                    sum
+                };
+                let (mut lo, mut hi) = (0.0_f64, dt);
+                let mut f_lo = poly(lo);
+                let f_hi = poly(hi);
+                if f_lo.is_finite() && f_hi.is_finite() && f_lo < 0.0 && f_hi >= 0.0 {
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        let fm = poly(mid);
+                        if !fm.is_finite() || fm == 0.0 || hi - lo <= 1e-15 * (dt + 1.0) {
+                            lo = mid;
+                            hi = mid;
+                            break;
+                        }
+                        if fm < 0.0 {
+                            lo = mid;
+                            f_lo = fm;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let _ = f_lo;
+                    t1 + (0.5 * (lo + hi)).clamp(0.0, dt)
+                } else {
+                    t1 + dt * (-y1) / (y2 - y1)
+                }
+            } else {
+                t1 + dt * (-y1) / (y2 - y1)
+            };
+            crossings.push(t_cross);
+        }
         if crossings.len() < 3 {
             return Err(format!("case {ci} (k = {k}): too few upward z_eq crossings ({})", crossings.len()));
         }
@@ -384,9 +446,9 @@ fn eval_spring_mass_period() -> Result<(f64, f64), String> {
         let zeta = c / (2.0 * (k * m).sqrt());
         let reference = 2.0 * PI / (wn * (1.0 - zeta * zeta).sqrt());
         let rel_err_pct = (measured - reference).abs() / reference * 100.0;
-        if rel_err_pct > 0.5 {
+        if rel_err_pct > 0.15 {
             return Err(format!(
-                "case {ci} (k = {k} N/m): period {measured:.6} s vs exact {reference:.6} s (err {rel_err_pct:.4}% > 0.5%)"
+                "case {ci} (k = {k} N/m): period {measured:.6} s vs exact {reference:.6} s (err {rel_err_pct:.4}% > 0.15%)"
             ));
         }
         if ci == 0 {
@@ -596,15 +658,24 @@ fn eval_asme_sec_viii() -> Result<(f64, f64), String> {
     Ok((res.bending.von_mises, ref_pb))
 }
 
-/// 14. ISO 532-1:2017 Zwicker free-field loudness on 1 kHz pure tone @ 60 dB SPL (4.00 sone reference).
+/// 14. ISO 532-1:2017 normative Zwicker (4.09924 sone) and ISO 532-2:2017 Moore–Glasberg
+///     (4.000 sone) free-field loudness on a 1 kHz pure tone @ 60 dB SPL.
 fn eval_iso532_1_loudness() -> Result<(f64, f64), String> {
     let fs = 48_000.0_f64;
     let n = 48_000usize;
     let p_rms = 20e-6 * 10.0_f64.powf(60.0 / 20.0);
     let amp = p_rms * 2.0_f64.sqrt();
     let samples: Vec<f64> = (0..n).map(|i| amp * (2.0 * PI * 1000.0 * (i as f64) / fs).sin()).collect();
+    let mg = crate::psychoacoustics::moore_glasberg_loudness(&samples, fs, crate::psychoacoustics::FieldType::Free);
+    let mg_err_pct = (mg.loudness_sone - 4.0).abs() / 4.0 * 100.0;
+    if !mg.loudness_sone.is_finite() || mg_err_pct >= 0.1 {
+        return Err(format!(
+            "ISO 532-2 Moore–Glasberg 1 kHz 60 dB loudness = {:.5} sone vs 4.000 sone (err {mg_err_pct:.4}% >= 0.1%)",
+            mg.loudness_sone
+        ));
+    }
     let out = crate::psychoacoustics::zwicker_loudness(&samples, fs, crate::psychoacoustics::FieldType::Free);
-    Ok((out.loudness_sone, 4.0))
+    Ok((out.loudness_sone, 4.09924))
 }
 
 /// 15. Cantera v3.2 kinetics: H2/O2 CVODES sensitivity ranks H + O2 <=> O + OH #1 and steady CH4/air
@@ -925,7 +996,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Timoshenko cantilever tip deflection",
         quantity: "-Cantilever | end B displacement z",
         unit: "m",
-        tol_pct: 1.0,
+        tol_pct: 0.02,
         formula: "F*L^3/(3*E*I) + F*L/(kappa*G*A)",
         needs_cantera: false,
         eval: eval_beams_static,
@@ -939,7 +1010,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Cantilever first bending frequency",
         quantity: "modes[0].freq",
         unit: "Hz",
-        tol_pct: 1.0,
+        tol_pct: 0.02,
         formula: "1.8751^2/(2*pi*L^2)*sqrt(E*I/(rho*A))",
         needs_cantera: false,
         eval: eval_cantilever_modal,
@@ -953,7 +1024,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Damped spring-mass oscillation period (all 3 cases)",
         quantity: "Mass | position z (period, t > 0.6 s)",
         unit: "s",
-        tol_pct: 0.5,
+        tol_pct: 0.15,
         formula: "2*pi/(omega_n*sqrt(1 - zeta^2))",
         needs_cantera: false,
         eval: eval_noop,
@@ -967,7 +1038,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "RC step response at t = tau",
         quantity: "C1 | voltage @ t = 1 ms",
         unit: "V",
-        tol_pct: 0.5,
+        tol_pct: 0.01,
         formula: "V*(1 - exp(-1)) = 3.160603 V",
         needs_cantera: false,
         eval: eval_rc_step,
@@ -981,7 +1052,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Series RLC AC resonant impedance",
         quantity: "min(Zin | |Z|)",
         unit: "Ohm",
-        tol_pct: 0.1,
+        tol_pct: 0.01,
         formula: "|Z(f0)| = R = 10.0 Ohm",
         needs_cantera: false,
         eval: eval_rlc_ac_zmin,
@@ -995,7 +1066,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Saturable M19 C-core flux density",
         quantity: "Core | flux density (steady)",
         unit: "T",
-        tol_pct: 0.5,
+        tol_pct: 0.01,
         formula: "H_M19(Bc)*lc + Bc*ks*Ac*g/(mu0*Ag) = NI",
         needs_cantera: false,
         eval: eval_mag_ccore,
@@ -1009,7 +1080,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "3D Helmholtz coil centerline Bz(0)",
         quantity: "CenterProbe | Bz",
         unit: "T",
-        tol_pct: 1.0,
+        tol_pct: 0.05,
         formula: "(4/5)^(3/2)*mu0*N*I/R = 2.24794 mT",
         needs_cantera: false,
         eval: eval_mag_helmholtz,
@@ -1037,7 +1108,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Expansion chamber muffler peak TL (lossless)",
         quantity: "max(Source | transmission loss, f <= 450 Hz)",
         unit: "dB",
-        tol_pct: 0.1,
+        tol_pct: 0.01,
         formula: "10*log10(1 + 0.25*(m - 1/m)^2) = 13.1709 dB",
         needs_cantera: false,
         eval: eval_noop,
@@ -1065,7 +1136,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Transcritical CO2 first-law balance (90 bar)",
         quantity: "GasCooler | heat rejected",
         unit: "W",
-        tol_pct: 0.5,
+        tol_pct: 0.01,
         formula: "Q_gc = Q_ev + (1 - f_loss)*P_shaft",
         needs_cantera: true,
         eval: eval_refrig_co2_first_law,
@@ -1090,11 +1161,11 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         domain: "Psychoacoustics",
         demo_id: "",
         case_idx: 0,
-        title: "ISO 532-1 Zwicker loudness (1 kHz @ 60 dB)",
+        title: "ISO 532-1 & 532-2 loudness (1 kHz @ 60 dB)",
         quantity: "loudness_sone (Free field)",
         unit: "sone",
-        tol_pct: 2.5,
-        formula: "ISO 532-1:2017 ref = 4.00 sone (<0.1 sone)",
+        tol_pct: 0.25,
+        formula: "ISO 532-1:2017 normative = 4.099 sone (ISO 532-2 = 4.000 sone)",
         needs_cantera: false,
         eval: eval_noop,
         standalone: Some(eval_iso532_1_loudness),
@@ -1107,7 +1178,7 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Cantera ROP, sensitivity & CH4 PSR",
         quantity: "T_psr (stoich CH4/air, tau=50 ms)",
         unit: "K",
-        tol_pct: 0.1,
+        tol_pct: 0.01,
         formula: "h_NASA7(T, Y_out) = h_NASA7(300 K, Y_in); T_eq vs Turns/CEA 2226 K",
         needs_cantera: true,
         eval: eval_noop,

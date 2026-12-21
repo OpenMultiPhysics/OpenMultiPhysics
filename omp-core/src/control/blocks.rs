@@ -1169,12 +1169,252 @@ fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
+/// Zero-allocation compiled scalar expression node for plain `ctl_math` expressions (no `table()`,
+/// `mat()`, or `[unit]` annotations).
+#[derive(Clone, Debug)]
+enum FastExpr {
+    Const(f64),
+    U1,
+    U2,
+    T,
+    Neg(Box<FastExpr>),
+    Bin(crate::expr::Op, Box<FastExpr>, Box<FastExpr>),
+    Unary(UnaryFn, Box<FastExpr>),
+    Binary(BinaryFn, Box<FastExpr>, Box<FastExpr>),
+    If(Box<FastExpr>, Box<FastExpr>, Box<FastExpr>),
+    Min(Box<[FastExpr]>),
+    Max(Box<[FastExpr]>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnaryFn {
+    Sqrt,
+    Abs,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Exp,
+    Ln,
+    Log10,
+    Floor,
+    Ceil,
+    Round,
+    Sign,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinaryFn {
+    Atan2,
+    Pow,
+    Hypot,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+impl FastExpr {
+    fn compile(node: &crate::expr::Node, params: &[(String, f64, String)]) -> Option<Self> {
+        use crate::expr::Node;
+        match node {
+            Node::Num(v) | Node::Const(v) => Some(FastExpr::Const(*v)),
+            Node::Var(name) => match name.as_str() {
+                "u1" | "u" => Some(FastExpr::U1),
+                "u2" => Some(FastExpr::U2),
+                "t" => Some(FastExpr::T),
+                _ => {
+                    if let Some((_, v, _)) = params.iter().find(|p| p.0 == *name) {
+                        Some(FastExpr::Const(*v))
+                    } else if name == "e" {
+                        Some(FastExpr::Const(std::f64::consts::E))
+                    } else {
+                        None
+                    }
+                }
+            },
+            Node::Neg(a) => {
+                let fa = Self::compile(a, params)?;
+                if let FastExpr::Const(v) = fa {
+                    Some(FastExpr::Const(-v))
+                } else {
+                    Some(FastExpr::Neg(Box::new(fa)))
+                }
+            }
+            Node::Bin(op, a, b) => {
+                let fa = Self::compile(a, params)?;
+                let fb = Self::compile(b, params)?;
+                if let (FastExpr::Const(x), FastExpr::Const(y)) = (&fa, &fb) {
+                    let v = match op {
+                        crate::expr::Op::Add => x + y,
+                        crate::expr::Op::Sub => x - y,
+                        crate::expr::Op::Mul => x * y,
+                        crate::expr::Op::Div => x / y,
+                        crate::expr::Op::Pow => x.powf(*y),
+                    };
+                    return Some(FastExpr::Const(v));
+                }
+                Some(FastExpr::Bin(*op, Box::new(fa), Box::new(fb)))
+            }
+            Node::Call(name, args) => {
+                if name == "table" || name == "mat" {
+                    return None;
+                }
+                let unary = match name.as_str() {
+                    "sqrt" => Some(UnaryFn::Sqrt),
+                    "abs" => Some(UnaryFn::Abs),
+                    "sin" => Some(UnaryFn::Sin),
+                    "cos" => Some(UnaryFn::Cos),
+                    "tan" => Some(UnaryFn::Tan),
+                    "asin" => Some(UnaryFn::Asin),
+                    "acos" => Some(UnaryFn::Acos),
+                    "atan" => Some(UnaryFn::Atan),
+                    "sinh" => Some(UnaryFn::Sinh),
+                    "cosh" => Some(UnaryFn::Cosh),
+                    "tanh" => Some(UnaryFn::Tanh),
+                    "exp" => Some(UnaryFn::Exp),
+                    "ln" => Some(UnaryFn::Ln),
+                    "log10" => Some(UnaryFn::Log10),
+                    "floor" => Some(UnaryFn::Floor),
+                    "ceil" => Some(UnaryFn::Ceil),
+                    "round" => Some(UnaryFn::Round),
+                    "sign" => Some(UnaryFn::Sign),
+                    _ => None,
+                };
+                if let Some(u) = unary {
+                    let a = Self::compile(args.first()?, params)?;
+                    return Some(FastExpr::Unary(u, Box::new(a)));
+                }
+                let binary = match name.as_str() {
+                    "atan2" => Some(BinaryFn::Atan2),
+                    "pow" => Some(BinaryFn::Pow),
+                    "hypot" => Some(BinaryFn::Hypot),
+                    "eq" => Some(BinaryFn::Eq),
+                    "ne" => Some(BinaryFn::Ne),
+                    "lt" => Some(BinaryFn::Lt),
+                    "gt" => Some(BinaryFn::Gt),
+                    "le" => Some(BinaryFn::Le),
+                    "ge" => Some(BinaryFn::Ge),
+                    _ => None,
+                };
+                if let Some(bf) = binary {
+                    let a = Self::compile(args.first()?, params)?;
+                    let b = Self::compile(args.get(1)?, params)?;
+                    return Some(FastExpr::Binary(bf, Box::new(a), Box::new(b)));
+                }
+                match name.as_str() {
+                    "if" => Some(FastExpr::If(
+                        Box::new(Self::compile(args.first()?, params)?),
+                        Box::new(Self::compile(args.get(1)?, params)?),
+                        Box::new(Self::compile(args.get(2)?, params)?),
+                    )),
+                    "min" => {
+                        let compiled: Option<Vec<FastExpr>> = args.iter().map(|a| Self::compile(a, params)).collect();
+                        Some(FastExpr::Min(compiled?.into_boxed_slice()))
+                    }
+                    "max" => {
+                        let compiled: Option<Vec<FastExpr>> = args.iter().map(|a| Self::compile(a, params)).collect();
+                        Some(FastExpr::Max(compiled?.into_boxed_slice()))
+                    }
+                    _ => None,
+                }
+            }
+            Node::Unit(..) | Node::Str(_) => None,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, u1: f64, u2: f64, t: f64) -> f64 {
+        match self {
+            FastExpr::Const(v) => *v,
+            FastExpr::U1 => u1,
+            FastExpr::U2 => u2,
+            FastExpr::T => t,
+            FastExpr::Neg(a) => -a.eval(u1, u2, t),
+            FastExpr::Bin(op, a, b) => {
+                let x = a.eval(u1, u2, t);
+                let y = b.eval(u1, u2, t);
+                match op {
+                    crate::expr::Op::Add => x + y,
+                    crate::expr::Op::Sub => x - y,
+                    crate::expr::Op::Mul => x * y,
+                    crate::expr::Op::Div => x / y,
+                    crate::expr::Op::Pow => x.powf(y),
+                }
+            }
+            FastExpr::Unary(f, a) => {
+                let x = a.eval(u1, u2, t);
+                match f {
+                    UnaryFn::Sqrt => x.sqrt(),
+                    UnaryFn::Abs => x.abs(),
+                    UnaryFn::Sin => x.sin(),
+                    UnaryFn::Cos => x.cos(),
+                    UnaryFn::Tan => x.tan(),
+                    UnaryFn::Asin => x.asin(),
+                    UnaryFn::Acos => x.acos(),
+                    UnaryFn::Atan => x.atan(),
+                    UnaryFn::Sinh => x.sinh(),
+                    UnaryFn::Cosh => x.cosh(),
+                    UnaryFn::Tanh => x.tanh(),
+                    UnaryFn::Exp => x.exp(),
+                    UnaryFn::Ln => x.ln(),
+                    UnaryFn::Log10 => x.log10(),
+                    UnaryFn::Floor => x.floor(),
+                    UnaryFn::Ceil => x.ceil(),
+                    UnaryFn::Round => x.round(),
+                    UnaryFn::Sign => {
+                        if x > 0.0 {
+                            1.0
+                        } else if x < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                }
+            }
+            FastExpr::Binary(f, a, b) => {
+                let x = a.eval(u1, u2, t);
+                let y = b.eval(u1, u2, t);
+                match f {
+                    BinaryFn::Atan2 => x.atan2(y),
+                    BinaryFn::Pow => x.powf(y),
+                    BinaryFn::Hypot => x.hypot(y),
+                    BinaryFn::Eq => f64::from((x - y).abs() < 1e-9),
+                    BinaryFn::Ne => f64::from((x - y).abs() >= 1e-9),
+                    BinaryFn::Lt => f64::from(x < y),
+                    BinaryFn::Gt => f64::from(x > y),
+                    BinaryFn::Le => f64::from(x <= y),
+                    BinaryFn::Ge => f64::from(x >= y),
+                }
+            }
+            FastExpr::If(c, a, b) => {
+                if c.eval(u1, u2, t) != 0.0 {
+                    a.eval(u1, u2, t)
+                } else {
+                    b.eval(u1, u2, t)
+                }
+            }
+            FastExpr::Min(args) => args.iter().fold(f64::INFINITY, |acc, a| acc.min(a.eval(u1, u2, t))),
+            FastExpr::Max(args) => args.iter().fold(f64::NEG_INFINITY, |acc, a| acc.max(a.eval(u1, u2, t))),
+        }
+    }
+}
+
 /// A parsed `ctl_math` custom expression with what its evaluation needs besides `u1`, `u2` and `t`:
 /// the case parameters it refers to (value and unit text, resolved for the case of the run) and the
 /// project tables / materials read by `table()` / `mat()`.
 #[derive(Clone, Debug)]
 pub struct CustomExpr {
     node: crate::expr::Node,
+    fast: Option<FastExpr>,
     params: Vec<(String, f64, String)>,
     tables: Vec<crate::materials::TableAsset>,
     materials: Vec<crate::materials::MaterialDef>,
@@ -1193,7 +1433,7 @@ impl CustomExpr {
         let uses_assets = text.contains("table") || text.contains("mat(");
         let (tables, materials) =
             if uses_assets { (project.tables.clone(), project.materials.clone()) } else { (vec![], vec![]) };
-        let mut ce = CustomExpr { node, params: vec![], tables, materials };
+        let mut ce = CustomExpr { node, fast: None, params: vec![], tables, materials };
         let lk = project.cases.lookup(case);
         for name in crate::expr::names(text) {
             let block_var = matches!(name.as_str(), "u" | "u1" | "u2" | "t");
@@ -1210,6 +1450,9 @@ impl CustomExpr {
         let a = ce.analyze(0.0, 0.0, 0.0);
         if let Some(n) = a.unknown.first() {
             return Err(format!("unknown identifier '{n}' (use u1, u2, t, pi, e or a case parameter)"));
+        }
+        if !uses_assets && !crate::expr::has_units(&ce.node) {
+            ce.fast = FastExpr::compile(&ce.node, &ce.params);
         }
         Ok(ce)
     }
@@ -1237,6 +1480,14 @@ impl CustomExpr {
     /// Value at `u1`, `u2` and time `t`; `Err` with the reason when the result is not finite (division by
     /// zero, `sqrt` or `ln` of a negative number, a `table()` argument outside its axis, ...).
     pub fn eval(&self, u1: f64, u2: f64, t: f64) -> Result<f64, String> {
+        if let Some(fast) = &self.fast {
+            let v = fast.eval(u1, u2, t);
+            return if v.is_finite() {
+                Ok(v)
+            } else {
+                Err("division by zero, or sqrt / ln of a negative number".into())
+            };
+        }
         let a = self.analyze(u1, u2, t);
         if a.value.is_finite() {
             Ok(a.value)
@@ -1255,7 +1506,7 @@ impl CustomExpr {
 /// unknown identifier; a non-finite result is an error.
 pub fn eval_math_expr(expr: &str, u1: f64, u2: f64, t: f64) -> Result<f64, String> {
     let node = crate::expr::parse(expr).map_err(|e| e.msg)?;
-    let ce = CustomExpr { node, params: vec![], tables: vec![], materials: vec![] };
+    let ce = CustomExpr { node, fast: None, params: vec![], tables: vec![], materials: vec![] };
     let a = ce.analyze(u1, u2, t);
     if let Some(n) = a.unknown.first() {
         return Err(format!("unknown identifier '{n}'"));

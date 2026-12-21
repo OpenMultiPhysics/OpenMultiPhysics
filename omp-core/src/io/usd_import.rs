@@ -65,8 +65,12 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Maximum recursion depth for OpenUSD `subLayers` and `references` / `payload` composition.
+/// Maximum recursion depth for OpenUSD `subLayers` and `references` / `payload` composition arcs.
 const MAX_COMPOSITION_DEPTH: usize = 16;
+/// Maximum prim hierarchy traversal depth (guards against stack overflow on deep or malformed trees).
+const MAX_PRIM_TREE_DEPTH: usize = 128;
+/// Maximum syntactic nesting depth in ASCII `.usda` parser (prims, dicts, tuples, arrays).
+const MAX_PARSE_DEPTH: usize = 128;
 
 /// Options controlling how OpenUSD scenes and asset packs are imported into an OMP [`Project`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -888,11 +892,24 @@ fn take_cow(cow: &mut Cow<'_, str>) -> String {
 struct Parser<'a> {
     toks: Vec<Token<'a>>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(toks: Vec<Token<'a>>) -> Self {
-        Self { toks, pos: 0 }
+        Self { toks, pos: 0, depth: 0 }
+    }
+
+    fn enter_nested(&mut self, what: &str) -> Result<(), String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!("line {}: maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded in {what}", self.line()));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_nested(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> Option<&Token<'a>> {
@@ -1078,6 +1095,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prim(&mut self, parent_path: &str) -> Result<UsdPrim, String> {
+        self.enter_nested("prim")?;
+        let res = self.parse_prim_inner(parent_path);
+        self.leave_nested();
+        res
+    }
+
+    fn parse_prim_inner(&mut self, parent_path: &str) -> Result<UsdPrim, String> {
         let specifier = match self.next_ident() {
             Some(s) if matches!(s, "def" | "over" | "class") => s.to_string(),
             other => {
@@ -1314,30 +1338,53 @@ impl<'a> Parser<'a> {
                 Ok(v)
             }
             Step::LParen => {
+                self.enter_nested("tuple")?;
                 self.pos += 1;
                 let mut elems = Vec::new();
                 while !self.eat(&TokKind::RParen) {
                     if self.peek().is_none() {
+                        self.leave_nested();
                         return Err(format!("line {line}: unclosed '(' tuple"));
                     }
-                    elems.push(self.parse_value()?);
+                    match self.parse_value() {
+                        Ok(v) => elems.push(v),
+                        Err(e) => {
+                            self.leave_nested();
+                            return Err(e);
+                        }
+                    }
                     self.eat(&TokKind::Comma);
                 }
+                self.leave_nested();
                 Ok(UsdValue::Tuple(elems))
             }
             Step::LBracket => {
+                self.enter_nested("array")?;
                 self.pos += 1;
                 let mut elems = Vec::new();
                 while !self.eat(&TokKind::RBracket) {
                     if self.peek().is_none() {
+                        self.leave_nested();
                         return Err(format!("line {line}: unclosed '[' array"));
                     }
-                    elems.push(self.parse_value()?);
+                    match self.parse_value() {
+                        Ok(v) => elems.push(v),
+                        Err(e) => {
+                            self.leave_nested();
+                            return Err(e);
+                        }
+                    }
                     self.eat(&TokKind::Comma);
                 }
+                self.leave_nested();
                 Ok(UsdValue::Array(elems))
             }
-            Step::LBrace => self.parse_dict(),
+            Step::LBrace => {
+                self.enter_nested("dictionary")?;
+                let res = self.parse_dict();
+                self.leave_nested();
+                res
+            }
             Step::Unexpected => {
                 Err(format!("line {line}: unexpected token {:?} where value was expected", self.toks[pos].kind))
             }
@@ -1549,6 +1596,13 @@ fn find_usdz_root_entry(entries: &[ZipEntry]) -> Option<String> {
 /// Rewrites `prim.path` and all descendant paths from `old_prefix` to `new_prefix`,
 /// also remapping any relationship/attribute `UsdValue::Path` pointing inside `old_prefix`.
 fn remap_prim_paths(prim: &mut UsdPrim, old_prefix: &str, new_prefix: &str) {
+    remap_prim_paths_rec(prim, old_prefix, new_prefix, 0);
+}
+
+fn remap_prim_paths_rec(prim: &mut UsdPrim, old_prefix: &str, new_prefix: &str, depth: usize) {
+    if depth >= MAX_PRIM_TREE_DEPTH {
+        return;
+    }
     fn remap_path_str(p: &str, old_p: &str, new_p: &str) -> String {
         if p == old_p {
             new_p.to_string()
@@ -1561,18 +1615,21 @@ fn remap_prim_paths(prim: &mut UsdPrim, old_prefix: &str, new_prefix: &str) {
         }
     }
 
-    fn remap_val(v: &mut UsdValue, old_p: &str, new_p: &str) {
+    fn remap_val(v: &mut UsdValue, old_p: &str, new_p: &str, vdepth: usize) {
+        if vdepth >= 32 {
+            return;
+        }
         match v {
             UsdValue::Path(p) => *p = remap_path_str(p, old_p, new_p),
             UsdValue::AssetRef { prim_path: Some(p), .. } => *p = remap_path_str(p, old_p, new_p),
             UsdValue::Array(items) | UsdValue::Tuple(items) => {
                 for item in items {
-                    remap_val(item, old_p, new_p);
+                    remap_val(item, old_p, new_p, vdepth + 1);
                 }
             }
             UsdValue::Dict(map) => {
                 for val in map.values_mut() {
-                    remap_val(val, old_p, new_p);
+                    remap_val(val, old_p, new_p, vdepth + 1);
                 }
             }
             _ => {}
@@ -1582,24 +1639,31 @@ fn remap_prim_paths(prim: &mut UsdPrim, old_prefix: &str, new_prefix: &str) {
     prim.path = remap_path_str(&prim.path, old_prefix, new_prefix);
     prim.name = prim.path.rsplit('/').next().unwrap_or(&prim.name).to_string();
     for val in prim.metadata.values_mut() {
-        remap_val(val, old_prefix, new_prefix);
+        remap_val(val, old_prefix, new_prefix, 0);
     }
     for attr in prim.attrs.values_mut() {
         if let Some(ref mut v) = attr.value {
-            remap_val(v, old_prefix, new_prefix);
+            remap_val(v, old_prefix, new_prefix, 0);
         }
         for val in attr.metadata.values_mut() {
-            remap_val(val, old_prefix, new_prefix);
+            remap_val(val, old_prefix, new_prefix, 0);
         }
     }
     for c in &mut prim.children {
-        remap_prim_paths(c, old_prefix, new_prefix);
+        remap_prim_paths_rec(c, old_prefix, new_prefix, depth + 1);
     }
 }
 
 /// Merges `weaker` prim opinions underneath `stronger` prim (stronger attributes, metadata,
 /// and child prim opinions win; missing entries are inherited from `weaker`).
 fn merge_prim_under(stronger: &mut UsdPrim, weaker: UsdPrim) {
+    merge_prim_under_rec(stronger, weaker, 0);
+}
+
+fn merge_prim_under_rec(stronger: &mut UsdPrim, weaker: UsdPrim, depth: usize) {
+    if depth >= MAX_PRIM_TREE_DEPTH {
+        return;
+    }
     if stronger.specifier == "over" && weaker.specifier == "def" {
         stronger.specifier = "def".to_string();
     }
@@ -1619,7 +1683,7 @@ fn merge_prim_under(stronger: &mut UsdPrim, weaker: UsdPrim) {
     }
     for wchild in weaker.children {
         if let Some(schild) = stronger.children.iter_mut().find(|c| c.name == wchild.name) {
-            merge_prim_under(schild, wchild);
+            merge_prim_under_rec(schild, wchild, depth + 1);
         } else {
             stronger.children.push(wchild);
         }
@@ -1656,16 +1720,21 @@ fn merge_stage_under(stronger: &mut UsdStage, weaker: UsdStage) {
 }
 
 fn find_prim_by_path<'a>(prims: &'a [UsdPrim], target_path: &str) -> Option<&'a UsdPrim> {
-    let clean = target_path.trim();
-    for p in prims {
-        if p.path == clean {
-            return Some(p);
+    fn search<'a>(prims: &'a [UsdPrim], clean: &str, depth: usize) -> Option<&'a UsdPrim> {
+        if depth >= MAX_PRIM_TREE_DEPTH {
+            return None;
         }
-        if let Some(found) = find_prim_by_path(&p.children, clean) {
-            return Some(found);
+        for p in prims {
+            if p.path == clean {
+                return Some(p);
+            }
+            if let Some(found) = search(&p.children, clean, depth + 1) {
+                return Some(found);
+            }
         }
+        None
     }
-    None
+    search(prims, target_path.trim(), 0)
 }
 
 fn take_target_prim(mut stage: UsdStage, prim_path: Option<&str>) -> Option<UsdPrim> {
@@ -1694,23 +1763,29 @@ fn take_target_prim(mut stage: UsdStage, prim_path: Option<&str>) -> Option<UsdP
 }
 
 fn has_internal_reference(prims: &[UsdPrim]) -> bool {
-    for p in prims {
-        for key in ["references", "payload"] {
-            if let Some(v) = p.metadata.get(key)
-                && v.as_asset_refs().iter().any(|(a, pp)| a.is_empty() && pp.is_some())
-            {
+    fn walk(prims: &[UsdPrim], depth: usize) -> bool {
+        if depth >= MAX_PRIM_TREE_DEPTH {
+            return false;
+        }
+        for p in prims {
+            for key in ["references", "payload", "inheritPaths"] {
+                if let Some(v) = p.metadata.get(key)
+                    && v.as_asset_refs().iter().any(|(a, pp)| a.is_empty() && pp.is_some())
+                {
+                    return true;
+                }
+            }
+            if walk(&p.children, depth + 1) {
                 return true;
             }
         }
-        if has_internal_reference(&p.children) {
-            return true;
-        }
+        false
     }
-    false
+    walk(prims, 0)
 }
 
-/// Loads and composes `subLayers` and prim-level `references` / `payload` arcs recursively
-/// with cycle detection and `MAX_COMPOSITION_DEPTH` cap.
+/// Loads and composes `subLayers` and prim-level `references` / `payload` / `inheritPaths` arcs
+/// recursively with cycle detection and `MAX_COMPOSITION_DEPTH` cap.
 fn compose_stage(
     mut stage: UsdStage,
     source: &LayerSource<'_>,
@@ -1722,7 +1797,7 @@ fn compose_stage(
     }
 
     // 1. Sublayers (earlier sublayer is stronger; all sublayers are weaker than local stage)
-    if let Some(sub_val) = stage.metadata.get("subLayers").cloned() {
+    if let Some(sub_val) = stage.metadata.remove("subLayers") {
         let sub_refs = sub_val.as_asset_refs();
         for (asset_path, _) in sub_refs {
             if asset_path.is_empty() {
@@ -1741,11 +1816,13 @@ fn compose_stage(
         }
     }
 
-    // 2. Prim-level `references` and `payload` arcs (avoid cloning large stages when no internal refs exist)
+    // 2. Prim-level `references`, `payload`, and internal `inheritPaths` arcs
+    // (avoid cloning large stages when no internal refs exist)
     let stage_mpu = stage.meters_per_unit;
     let stage_snapshot = if has_internal_reference(&stage.prims) { stage.prims.clone() } else { Vec::new() };
+    let mut active_internal = HashSet::new();
     for prim in &mut stage.prims {
-        resolve_prim_references(prim, &stage_snapshot, stage_mpu, source, active_layers, depth)?;
+        resolve_prim_references(prim, &stage_snapshot, stage_mpu, source, active_layers, &mut active_internal, depth, 0)?;
     }
 
     Ok(stage)
@@ -1778,37 +1855,50 @@ fn load_and_compose_bytes(
     compose_stage(raw_stage, source, active_layers, depth)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_prim_references(
     prim: &mut UsdPrim,
     stage_snapshot: &[UsdPrim],
     stage_mpu: f64,
     source: &LayerSource<'_>,
     active_layers: &mut HashSet<String>,
-    depth: usize,
+    active_internal: &mut HashSet<String>,
+    comp_depth: usize,
+    tree_depth: usize,
 ) -> Result<(), String> {
-    if depth >= MAX_COMPOSITION_DEPTH {
+    if comp_depth >= MAX_COMPOSITION_DEPTH || tree_depth >= MAX_PRIM_TREE_DEPTH {
         return Ok(());
     }
 
     let mut refs: Vec<(String, Option<String>)> = Vec::new();
-    for key in ["references", "payload"] {
-        if let Some(v) = prim.metadata.get(key) {
+    for key in ["references", "payload", "inheritPaths"] {
+        if let Some(v) = prim.metadata.remove(key) {
             refs.extend(v.as_asset_refs());
         }
     }
 
+    let mut any_unresolved = false;
+    let mut newly_added_internal: Vec<String> = Vec::new();
     for (asset_path, prim_path) in refs {
         if asset_path.is_empty() {
-            // Internal reference within the same stage
+            // Internal reference / inherit within the same stage
             if let Some(tp) = prim_path.as_deref() {
-                if tp == prim.path || prim.path.starts_with(&format!("{tp}/")) {
-                    continue; // prevent self-containment cycle
+                if tp == prim.path
+                    || prim.path.starts_with(&format!("{tp}/"))
+                    || !active_internal.insert(tp.to_string())
+                {
+                    continue; // prevent self-containment and mutual A->B->A cycles
                 }
+                newly_added_internal.push(tp.to_string());
                 if let Some(target) = find_prim_by_path(stage_snapshot, tp) {
                     let mut cloned = target.clone();
                     let old_p = cloned.path.clone();
                     let new_p = prim.path.clone();
                     remap_prim_paths(&mut cloned, &old_p, &new_p);
+                    // Clear already-resolved arcs on cloned target to avoid redundant re-expansion
+                    cloned.metadata.remove("references");
+                    cloned.metadata.remove("payload");
+                    cloned.metadata.remove("inheritPaths");
                     merge_prim_under(prim, cloned);
                 }
             }
@@ -1820,7 +1910,7 @@ fn resolve_prim_references(
             if !active_layers.insert(visit_key.clone()) {
                 continue; // cycle detected
             }
-            let loaded = load_and_compose_bytes(&bytes, &child_src, active_layers, depth + 1);
+            let loaded = load_and_compose_bytes(&bytes, &child_src, active_layers, comp_depth + 1);
             active_layers.remove(&visit_key);
             if let Ok(ref_stage) = loaded {
                 let ref_mpu = ref_stage.meters_per_unit;
@@ -1861,12 +1951,32 @@ fn resolve_prim_references(
                     }
                     merge_prim_under(prim, target);
                 }
+            } else {
+                any_unresolved = true;
             }
+        } else {
+            any_unresolved = true;
         }
+    }
+    if any_unresolved {
+        prim.metadata.insert("__omp_unresolved_arc".into(), UsdValue::Bool(true));
     }
 
     for c in &mut prim.children {
-        resolve_prim_references(c, stage_snapshot, stage_mpu, source, active_layers, depth + 1)?;
+        resolve_prim_references(
+            c,
+            stage_snapshot,
+            stage_mpu,
+            source,
+            active_layers,
+            active_internal,
+            comp_depth,
+            tree_depth + 1,
+        )?;
+    }
+
+    for tp in newly_added_internal {
+        active_internal.remove(&tp);
     }
     Ok(())
 }
@@ -1915,17 +2025,14 @@ fn qconj(q: [f64; 4]) -> [f64; 4] {
     [q[0], -q[1], -q[2], -q[3]]
 }
 
-fn wrap_pi(mut a: f64) -> f64 {
+fn wrap_pi(a: f64) -> f64 {
     if !a.is_finite() {
         return 0.0;
     }
-    while a > std::f64::consts::PI {
-        a -= std::f64::consts::TAU;
-    }
-    while a < -std::f64::consts::PI {
-        a += std::f64::consts::TAU;
-    }
-    a
+    // O(1) modular wrap — avoids infinite loop when PhysX/USD authors huge finite sentinels (e.g. f32::MAX).
+    let pi = std::f64::consts::PI;
+    let w = (a + pi).rem_euclid(TAU) - pi;
+    if w.is_finite() { w } else { 0.0 }
 }
 
 fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
@@ -2059,11 +2166,19 @@ fn euler_order_quat(deg: [f64; 3], kind: &str) -> [f64; 4] {
     qnorm(q)
 }
 
+fn sanitize_v3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    [
+        if v[0].is_finite() { v[0] } else { fallback[0] },
+        if v[1].is_finite() { v[1] } else { fallback[1] },
+        if v[2].is_finite() { v[2] } else { fallback[2] },
+    ]
+}
+
 fn decompose_mat4(m: [[f64; 4]; 4]) -> ([f64; 3], [f64; 4], [f64; 3]) {
-    let pos = [m[0][3], m[1][3], m[2][3]];
-    let c0 = [m[0][0], m[1][0], m[2][0]];
-    let c1 = [m[0][1], m[1][1], m[2][1]];
-    let c2 = [m[0][2], m[1][2], m[2][2]];
+    let pos = sanitize_v3([m[0][3], m[1][3], m[2][3]], [0.0; 3]);
+    let c0 = sanitize_v3([m[0][0], m[1][0], m[2][0]], [1.0, 0.0, 0.0]);
+    let c1 = sanitize_v3([m[0][1], m[1][1], m[2][1]], [0.0, 1.0, 0.0]);
+    let c2 = sanitize_v3([m[0][2], m[1][2], m[2][2]], [0.0, 0.0, 1.0]);
     let sx = v3_norm(c0).max(1e-12);
     let sy = v3_norm(c1).max(1e-12);
     let mut sz = v3_norm(c2).max(1e-12);
@@ -2091,7 +2206,7 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
     let kind = kind.split(':').next().unwrap_or(kind);
     match kind {
         "translate" => {
-            let t = val.as_vec3().unwrap_or([0.0; 3]);
+            let t = sanitize_v3(val.as_vec3().unwrap_or([0.0; 3]), [0.0; 3]);
             mat4_translate(if invert { [-t[0], -t[1], -t[2]] } else { t })
         }
         "orient" => {
@@ -2102,7 +2217,7 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
             mat4_rot(q)
         }
         "rotateXYZ" | "rotateXZY" | "rotateYXZ" | "rotateYZX" | "rotateZXY" | "rotateZYX" => {
-            let d = val.as_vec3().unwrap_or([0.0; 3]);
+            let d = sanitize_v3(val.as_vec3().unwrap_or([0.0; 3]), [0.0; 3]);
             let mut q = euler_order_quat(d, kind);
             if invert {
                 q = [q[0], -q[1], -q[2], -q[3]];
@@ -2110,19 +2225,19 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
             mat4_rot(q)
         }
         "rotateX" => {
-            let a = val.as_f64().unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
+            let a = val.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
             mat4_rot(euler_quat([a, 0.0, 0.0]))
         }
         "rotateY" => {
-            let a = val.as_f64().unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
+            let a = val.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
             mat4_rot(euler_quat([0.0, a, 0.0]))
         }
         "rotateZ" => {
-            let a = val.as_f64().unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
+            let a = val.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0) * if invert { -1.0 } else { 1.0 };
             mat4_rot(euler_quat([0.0, 0.0, a]))
         }
         "scale" => {
-            let s = val.as_vec3().unwrap_or([1.0; 3]);
+            let s = sanitize_v3(val.as_vec3().unwrap_or([1.0; 3]), [1.0; 3]);
             if invert {
                 mat4_scale([
                     if s[0].abs() > 1e-12 { 1.0 / s[0] } else { 1.0 },
@@ -2135,7 +2250,9 @@ fn eval_xform_op(prim: &UsdPrim, op_name: &str) -> [[f64; 4]; 4] {
         }
         "transform" => {
             // OpenUSD `matrix4d` uses row-vector convention; transpose to column-vector form.
-            if let Some(rm) = val.as_mat4() {
+            if let Some(rm) = val.as_mat4()
+                && rm.iter().all(|row| row.iter().all(|v| v.is_finite()))
+            {
                 let mut cm = [[0.0; 4]; 4];
                 for i in 0..4 {
                     for j in 0..4 {
@@ -2372,12 +2489,32 @@ fn find_preview_surface_shader<'a>(mat_prim: &'a UsdPrim, all_prims: &'a [UsdPri
     mat_prim.children.iter().find(|c| c.type_name == "Shader" && c.attrs.contains_key("inputs:diffuseColor"))
 }
 
+/// Returns `false` when a prim is explicitly deactivated via `active = false` metadata.
+fn prim_is_active(prim: &UsdPrim) -> bool {
+    prim.metadata.get("active").and_then(UsdValue::as_bool) != Some(false)
+}
+
+/// Returns `true` when a prim is explicitly marked as a non-render collision/guide proxy
+/// (`purpose = "guide" | "proxy"` or `visibility = "invisible"`).
+fn is_hidden_or_guide_prim(prim: &UsdPrim) -> bool {
+    let hidden_purpose = prim
+        .attr_val("purpose")
+        .and_then(UsdValue::as_str)
+        .is_some_and(|p| matches!(p, "guide" | "proxy"));
+    let hidden_vis = prim.attr_val("visibility").and_then(UsdValue::as_str) == Some("invisible");
+    hidden_purpose || hidden_vis
+}
+
 fn collect_materials(
     prim: &UsdPrim,
     all_prims: &[UsdPrim],
     phys_out: &mut HashMap<String, PhysMaterial>,
     shade_out: &mut HashMap<String, ShadeMaterial>,
+    depth: usize,
 ) {
+    if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+        return;
+    }
     if prim.has_api("PhysicsMaterialAPI") || prim.type_name == "Material" {
         let df = prim.attr_val("physics:dynamicFriction").and_then(UsdValue::as_f64);
         let sf = prim.attr_val("physics:staticFriction").and_then(UsdValue::as_f64);
@@ -2509,7 +2646,7 @@ fn collect_materials(
         }
     }
     for c in &prim.children {
-        collect_materials(c, all_prims, phys_out, shade_out);
+        collect_materials(c, all_prims, phys_out, shade_out, depth + 1);
     }
 }
 
@@ -2809,7 +2946,9 @@ fn extract_points_mesh(
 /// Returns true when a prim declares an external `references`/`payload` arc that left it with
 /// no resolved geometry children (e.g. missing offline `.usdc`/`.usd` asset).
 fn prim_has_unresolved_arc(prim: &UsdPrim) -> bool {
-    (prim.metadata.contains_key("references") || prim.metadata.contains_key("payload"))
+    (prim.metadata.contains_key("references")
+        || prim.metadata.contains_key("payload")
+        || prim.metadata.contains_key("__omp_unresolved_arc"))
         && prim.children.is_empty()
         && !is_geom_shape(&prim.type_name)
 }
@@ -2820,7 +2959,11 @@ fn find_extent_fallback<'a>(
     prim: &'a UsdPrim,
     rel_mat: [[f64; 4]; 4],
     is_root: bool,
+    depth: usize,
 ) -> Option<(&'a UsdPrim, [[f64; 4]; 4], [f64; 3], [f64; 3])> {
+    if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+        return None;
+    }
     if !is_root && prim.has_api("PhysicsRigidBodyAPI") {
         return None;
     }
@@ -2828,11 +2971,11 @@ fn find_extent_fallback<'a>(
         return Some((prim, rel_mat, lo, hi));
     }
     for c in &prim.children {
-        if c.has_api("PhysicsRigidBodyAPI") {
+        if c.has_api("PhysicsRigidBodyAPI") || !prim_is_active(c) {
             continue;
         }
         let (cl, _) = local_xform_mat(c);
-        if let Some(found) = find_extent_fallback(c, mat4_mul(rel_mat, cl), false) {
+        if let Some(found) = find_extent_fallback(c, mat4_mul(rel_mat, cl), false, depth + 1) {
             return Some(found);
         }
     }
@@ -2859,6 +3002,9 @@ fn compact_mesh(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> (Vec<[f64; 3]>, Vec<[u
     let mut out_v: Vec<[f64; 3]> = Vec::new();
     let mut out_t: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
     for &[a, b, c] in tris {
+        if (a as usize) >= verts.len() || (b as usize) >= verts.len() || (c as usize) >= verts.len() {
+            continue;
+        }
         let mut map_v = |old: u32| -> u32 {
             let idx = old as usize;
             let cur = remap[idx];
@@ -2979,7 +3125,10 @@ fn extract_mesh_geometry_partitioned(
             continue;
         }
         let cnt = cnt_raw as usize;
-        if cursor + cnt > fvi.len() {
+        let Some(next_cursor) = cursor.checked_add(cnt) else {
+            break;
+        };
+        if next_cursor > fvi.len() {
             break;
         }
         if cnt >= 3 {
@@ -3105,7 +3254,10 @@ fn extract_mesh_geometry(
             continue;
         }
         let cnt = cnt_raw as usize;
-        if cursor + cnt > fvi.len() {
+        let Some(next_cursor) = cursor.checked_add(cnt) else {
+            break;
+        };
+        if next_cursor > fvi.len() {
             break;
         }
         if cnt >= 3 {
@@ -3574,27 +3726,33 @@ fn extract_collider_contact(prim: &UsdPrim, materials: &HashMap<String, PhysMate
 }
 
 /// Collects all descendant `Mesh` prims belonging to one rigid body (stopping at nested rigid bodies),
-/// along with any material binding inherited from ancestor Xforms.
+/// along with any material binding and hidden/guide flag inherited from ancestor Xforms.
 fn collect_body_meshes<'a>(
     prim: &'a UsdPrim,
     rel_mat: [[f64; 4]; 4],
     is_root: bool,
     inherited_mat: Option<&'a str>,
-    out: &mut Vec<(&'a UsdPrim, [[f64; 4]; 4], Option<&'a str>)>,
+    inherited_hidden: bool,
+    depth: usize,
+    out: &mut Vec<(&'a UsdPrim, [[f64; 4]; 4], Option<&'a str>, bool)>,
 ) {
+    if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+        return;
+    }
     if !is_root && prim.has_api("PhysicsRigidBodyAPI") {
         return;
     }
     let cur_mat = prim_direct_shade_mat(prim).or(inherited_mat);
+    let cur_hidden = inherited_hidden || is_hidden_or_guide_prim(prim);
     if prim.type_name == "Mesh" {
-        out.push((prim, rel_mat, cur_mat));
+        out.push((prim, rel_mat, cur_mat, cur_hidden));
     }
     for c in &prim.children {
-        if c.has_api("PhysicsRigidBodyAPI") {
+        if c.has_api("PhysicsRigidBodyAPI") || !prim_is_active(c) {
             continue;
         }
         let (cl, _) = local_xform_mat(c);
-        collect_body_meshes(c, mat4_mul(rel_mat, cl), false, cur_mat, out);
+        collect_body_meshes(c, mat4_mul(rel_mat, cl), false, cur_mat, cur_hidden, depth + 1, out);
     }
 }
 
@@ -3603,7 +3761,11 @@ fn find_body_collider<'a>(
     prim: &'a UsdPrim,
     rel_mat: [[f64; 4]; 4],
     is_root: bool,
+    depth: usize,
 ) -> Option<(&'a UsdPrim, [[f64; 4]; 4])> {
+    if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+        return None;
+    }
     if !is_root && prim.has_api("PhysicsRigidBodyAPI") {
         return None;
     }
@@ -3613,12 +3775,12 @@ fn find_body_collider<'a>(
         return Some((prim, rel_mat));
     }
     for c in &prim.children {
-        if c.has_api("PhysicsRigidBodyAPI") {
+        if c.has_api("PhysicsRigidBodyAPI") || !prim_is_active(c) {
             continue;
         }
         let (cl, _) = local_xform_mat(c);
         let cm = mat4_mul(rel_mat, cl);
-        if let Some(found) = find_body_collider(c, cm, false) {
+        if let Some(found) = find_body_collider(c, cm, false, depth + 1) {
             return Some(found);
         }
     }
@@ -3627,7 +3789,7 @@ fn find_body_collider<'a>(
         return Some((prim, rel_mat));
     }
     for c in &prim.children {
-        if c.has_api("PhysicsRigidBodyAPI") {
+        if c.has_api("PhysicsRigidBodyAPI") || !prim_is_active(c) {
             continue;
         }
         let (cl, _) = local_xform_mat(c);
@@ -3769,7 +3931,10 @@ impl<'a> ImportCtx<'a> {
         id
     }
 
-    fn walk_scene_and_bodies(&mut self, prim: &UsdPrim, parent_mat: [[f64; 4]; 4], inside_rigid_body: bool) {
+    fn walk_scene_and_bodies(&mut self, prim: &UsdPrim, parent_mat: [[f64; 4]; 4], inside_rigid_body: bool, depth: usize) {
+        if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+            return;
+        }
         let (local_mat, reset_stack) = local_xform_mat(prim);
         let world_mat = if reset_stack { local_mat } else { mat4_mul(parent_mat, local_mat) };
 
@@ -3785,10 +3950,16 @@ impl<'a> ImportCtx<'a> {
                 .and_then(UsdValue::as_vec3)
                 .map(|d| v3_unit(d, def_dir))
                 .unwrap_or(def_dir);
-            let g_mag_stage =
-                prim.attr_val("physics:gravityMagnitude").and_then(UsdValue::as_f64).unwrap_or(9.81 / self.unit_scale);
+            let g_mag_stage = prim
+                .attr_val("physics:gravityMagnitude")
+                .and_then(UsdValue::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(9.81 / self.unit_scale);
             let g_si_stage = v3_scale(g_dir, g_mag_stage * self.unit_scale);
-            self.proj.study.gravity = qrot(self.q_stage, g_si_stage);
+            let g_z = qrot(self.q_stage, g_si_stage);
+            if g_z.iter().all(|v| v.is_finite()) {
+                self.proj.study.gravity = g_z;
+            }
         }
 
         let is_rb = prim.has_api("PhysicsRigidBodyAPI");
@@ -3806,21 +3977,21 @@ impl<'a> ImportCtx<'a> {
             self.import_body(prim, world_mat, is_rb);
             // Still traverse children in case of nested articulated rigid bodies (e.g. Xform hierarchies)
             for c in &prim.children {
-                self.walk_scene_and_bodies(c, world_mat, true);
+                self.walk_scene_and_bodies(c, world_mat, true, depth + 1);
             }
             return;
         }
 
         for c in &prim.children {
-            self.walk_scene_and_bodies(c, world_mat, inside_rigid_body);
+            self.walk_scene_and_bodies(c, world_mat, inside_rigid_body, depth + 1);
         }
     }
 
     fn import_body(&mut self, prim: &UsdPrim, world_mat: [[f64; 4]; 4], is_rb: bool) {
         let (pos_stage, quat_stage, body_scale) = decompose_mat4(world_mat);
-        let pos_z = qrot(self.q_stage, v3_scale(pos_stage, self.unit_scale));
+        let pos_z = sanitize_v3(qrot(self.q_stage, v3_scale(pos_stage, self.unit_scale)), [0.0; 3]);
         let quat_z = qnorm(qmul(self.q_stage, quat_stage));
-        let rot_deg = quat_euler(quat_z);
+        let rot_deg = sanitize_v3(quat_euler(quat_z), [0.0; 3]);
         let canvas_pos = [100.0 + (self.body_count as f32) * 180.0, 120.0];
         self.body_count += 1;
 
@@ -3841,30 +4012,47 @@ impl<'a> ImportCtx<'a> {
         let root_scale_mat = mat4_scale(body_scale);
         let geom_label = format!("{unique_name} Geometry");
         let cache_dir = self.opts.mesh_cache_dir.as_deref();
-        let primary_hit = find_body_collider(prim, root_scale_mat, true);
+        let primary_hit = find_body_collider(prim, root_scale_mat, true, 0);
         let mut pending_trans: Vec<(String, Vec<[f64; 3]>, Vec<[u32; 3]>)> = Vec::new();
         let collider: Option<ColliderExtract> = if let Some((cprim, primary_rmat)) = primary_hit
             && cprim.type_name == "Mesh"
         {
             let mut all_meshes = Vec::new();
-            collect_body_meshes(prim, root_scale_mat, true, None, &mut all_meshes);
+            collect_body_meshes(prim, root_scale_mat, true, None, false, 0, &mut all_meshes);
+            let has_visible_mesh = all_meshes.iter().any(|&(_, _, _, hidden)| !hidden);
             let mut opaque_verts: Vec<[f64; 3]> = Vec::new();
             let mut opaque_tris: Vec<[u32; 3]> = Vec::new();
             let mut opaque_mat_counts: BTreeMap<String, usize> = BTreeMap::new();
             let mut trans_buckets: BTreeMap<String, (Vec<[f64; 3]>, Vec<[u32; 3]>)> = BTreeMap::new();
-            let (mut any_collide, friction, restitution) = extract_collider_contact(cprim, &self.materials);
+            let (mut any_collide, mut friction, mut restitution) = extract_collider_contact(cprim, &self.materials);
             let mut disp_hit: Option<[u8; 4]> = extract_display_color(cprim);
-            for (mp, rmat, inh_mat) in all_meshes {
+            for (mp, rmat, inh_mat, is_hidden) in all_meshes {
+                let (c_on, c_mu, c_e) = extract_collider_contact(mp, &self.materials);
+                if c_on {
+                    if !any_collide {
+                        friction = c_mu;
+                        restitution = c_e;
+                    }
+                    any_collide = true;
+                }
+                // Skip guide/invisible collision proxy meshes when the body already has visible render meshes
+                // (avoids doubling triangle counts on Isaac Sim robot links with separate visuals/ & collisions/).
+                if has_visible_mesh && is_hidden {
+                    continue;
+                }
                 if let Some(pm) =
                     extract_mesh_geometry_partitioned(mp, rmat, self.unit_scale, inh_mat, &self.shade_materials)
                 {
                     if !pm.opaque_tris.is_empty() {
                         let (cv, ct) = compact_mesh(&pm.verts, &pm.opaque_tris);
-                        let base = opaque_verts.len() as u32;
-                        opaque_verts.extend(cv);
-                        opaque_tris.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
-                        for (mpath, cnt) in pm.opaque_mat_counts {
-                            *opaque_mat_counts.entry(mpath).or_insert(0) += cnt;
+                        if let Ok(base) = u32::try_from(opaque_verts.len())
+                            && opaque_verts.len().checked_add(cv.len()).is_some_and(|n| n <= u32::MAX as usize)
+                        {
+                            opaque_verts.extend(cv);
+                            opaque_tris.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+                            for (mpath, cnt) in pm.opaque_mat_counts {
+                                *opaque_mat_counts.entry(mpath).or_insert(0) += cnt;
+                            }
                         }
                     }
                     for (mpath, ttris) in pm.trans_tris {
@@ -3873,14 +4061,12 @@ impl<'a> ImportCtx<'a> {
                         }
                         let (cv, ct) = compact_mesh(&pm.verts, &ttris);
                         let (bv, bt) = trans_buckets.entry(mpath).or_default();
-                        let base = bv.len() as u32;
-                        bv.extend(cv);
-                        bt.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
-                    }
-                    if mp.has_api("PhysicsCollisionAPI")
-                        && mp.attr_val("physics:collisionEnabled").and_then(UsdValue::as_bool).unwrap_or(true)
-                    {
-                        any_collide = true;
+                        if let Ok(base) = u32::try_from(bv.len())
+                            && bv.len().checked_add(cv.len()).is_some_and(|n| n <= u32::MAX as usize)
+                        {
+                            bv.extend(cv);
+                            bt.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+                        }
                     }
                     if disp_hit.is_none() {
                         disp_hit = extract_display_color(mp);
@@ -3953,7 +4139,7 @@ impl<'a> ImportCtx<'a> {
                 .or_else(|| {
                     // Fallback proxy when a rigid body or unresolved external reference/payload has
                     // no child UsdGeom shape but carries an authored `extent` bounding box.
-                    let (eprim, emat, lo, hi) = find_extent_fallback(prim, root_scale_mat, true)?;
+                    let (eprim, emat, lo, hi) = find_extent_fallback(prim, root_scale_mat, true, 0)?;
                     let asset = extent_proxy_box(&geom_label, lo, hi, emat, self.unit_scale);
                     let (collide, friction, restitution) = extract_collider_contact(eprim, &self.materials);
                     Some(ColliderExtract {
@@ -4010,10 +4196,18 @@ impl<'a> ImportCtx<'a> {
         let fixed = !is_rb || !rb_enabled || kinematic;
         self.proj.set(cid, "fixed", Value::Bool(fixed));
 
-        if let Some(v_stage) = prim.attr_val("physics:velocity").and_then(UsdValue::as_vec3) {
+        if let Some(v_stage) = prim
+            .attr_val("physics:velocity")
+            .and_then(UsdValue::as_vec3)
+            .filter(|v| v.iter().all(|x| x.is_finite()))
+        {
             self.proj.set(cid, "vel", Value::Vec3(qrot(self.q_stage, v3_scale(v_stage, self.unit_scale))));
         }
-        if let Some(w_deg_stage) = prim.attr_val("physics:angularVelocity").and_then(UsdValue::as_vec3) {
+        if let Some(w_deg_stage) = prim
+            .attr_val("physics:angularVelocity")
+            .and_then(UsdValue::as_vec3)
+            .filter(|w| w.iter().all(|x| x.is_finite()))
+        {
             let w_rad_stage = [w_deg_stage[0].to_radians(), w_deg_stage[1].to_radians(), w_deg_stage[2].to_radians()];
             self.proj.set(cid, "angvel", Value::Vec3(qrot(self.q_stage, w_rad_stage)));
         }
@@ -4083,12 +4277,13 @@ impl<'a> ImportCtx<'a> {
         let diag_attr = prim
             .attr_val("physics:diagonalInertia")
             .and_then(UsdValue::as_vec3)
-            .filter(|i| i[0] > 0.0 && i[1] > 0.0 && i[2] > 0.0)
+            .filter(|i| i.iter().all(|v| v.is_finite() && *v > 0.0))
             .map(|i| v3_scale(i, ms * s * s));
         // `physics:centerOfMass` is authored in the prim's local space (scaled by body_scale * metersPerUnit).
         let com_attr = prim
             .attr_val("physics:centerOfMass")
             .and_then(UsdValue::as_vec3)
+            .filter(|c| c.iter().all(|v| v.is_finite()))
             .map(|c| [c[0] * body_scale[0] * s, c[1] * body_scale[1] * s, c[2] * body_scale[2] * s]);
         let prin_q = prim
             .attr_val("physics:principalAxes")
@@ -4299,7 +4494,10 @@ impl<'a> ImportCtx<'a> {
         }
     }
 
-    fn walk_joints(&mut self, prim: &UsdPrim) {
+    fn walk_joints(&mut self, prim: &UsdPrim, depth: usize) {
+        if depth >= MAX_PRIM_TREE_DEPTH || !prim_is_active(prim) {
+            return;
+        }
         if matches!(
             prim.type_name.as_str(),
             "PhysicsRevoluteJoint"
@@ -4311,7 +4509,7 @@ impl<'a> ImportCtx<'a> {
             self.import_joint(prim);
         }
         for c in &prim.children {
-            self.walk_joints(c);
+            self.walk_joints(c, depth + 1);
         }
     }
 
@@ -4394,6 +4592,9 @@ impl<'a> ImportCtx<'a> {
 
         let b0_cid = b0.as_ref().map(|b| b.comp_id).unwrap_or_else(|| self.ensure_world_ground());
         let b1_cid = b1.as_ref().map(|b| b.comp_id).unwrap_or_else(|| self.ensure_world_ground());
+        if b0_cid == b1_cid {
+            return;
+        }
 
         let canvas_pos = [140.0 + (self.joint_count as f32) * 180.0, 280.0];
         self.joint_count += 1;
@@ -4619,8 +4820,10 @@ impl<'a> ImportCtx<'a> {
     fn finite_limits(&self, prim: &UsdPrim, is_angular: bool, offset: f64) -> Option<(f64, f64)> {
         let lo_raw = prim.attr_val("physics:lowerLimit").and_then(UsdValue::as_f64);
         let hi_raw = prim.attr_val("physics:upperLimit").and_then(UsdValue::as_f64);
-        let lo_fin = lo_raw.filter(|v| v.is_finite());
-        let hi_fin = hi_raw.filter(|v| v.is_finite());
+        // PhysX / Isaac Sim uses ±FLT_MAX (~±3.4e38) or huge finite sentinels for unlimited joints.
+        let max_sentinel = if is_angular { 1e6 } else { 1e9 };
+        let lo_fin = lo_raw.filter(|v| v.is_finite() && v.abs() < max_sentinel);
+        let hi_fin = hi_raw.filter(|v| v.is_finite() && v.abs() < max_sentinel);
         if lo_fin.is_none() && hi_fin.is_none() {
             return None;
         }
@@ -4656,7 +4859,9 @@ impl<'a> ImportCtx<'a> {
         if !has_drive {
             return None;
         }
-        let get = |name: &str| prim.attr_val(&format!("{prefix}{name}")).and_then(UsdValue::as_f64);
+        let get = |name: &str| {
+            prim.attr_val(&format!("{prefix}{name}")).and_then(UsdValue::as_f64).filter(|v| v.is_finite())
+        };
         let stiff = get("stiffness").unwrap_or(0.0);
         let damp = get("damping").unwrap_or(0.0);
         let tpos = get("targetPosition").unwrap_or(0.0);
@@ -4671,7 +4876,7 @@ impl<'a> ImportCtx<'a> {
             return Some(("Speed", conv(tvel)));
         }
         if let Some(mode_s) = prim.custom_data("omp:motorMode").and_then(UsdValue::as_str) {
-            let v = prim.custom_data("omp:motorValue").and_then(UsdValue::as_f64).unwrap_or(max_f);
+            let v = prim.custom_data("omp:motorValue").and_then(UsdValue::as_f64).filter(|x| x.is_finite()).unwrap_or(max_f);
             if mode_s == "Torque" && is_angular {
                 return Some(("Torque", v));
             }
@@ -4679,7 +4884,8 @@ impl<'a> ImportCtx<'a> {
                 return Some(("Force", v));
             }
         }
-        if max_f.is_finite() && max_f > 0.0 {
+        // Ignore PhysX FLT_MAX (~3.4e38) sentinel for unlimited maxForce
+        if max_f.is_finite() && max_f > 0.0 && max_f < 1e20 {
             let f_scale = if is_angular {
                 self.mass_scale * self.unit_scale * self.unit_scale
             } else {
@@ -4692,15 +4898,24 @@ impl<'a> ImportCtx<'a> {
 }
 
 fn stage_has_physics_bodies(prims: &[UsdPrim]) -> bool {
-    for p in prims {
-        if p.has_api("PhysicsRigidBodyAPI") || p.has_api("PhysicsCollisionAPI") {
-            return true;
+    fn walk(prims: &[UsdPrim], depth: usize) -> bool {
+        if depth >= MAX_PRIM_TREE_DEPTH {
+            return false;
         }
-        if stage_has_physics_bodies(&p.children) {
-            return true;
+        for p in prims {
+            if !prim_is_active(p) {
+                continue;
+            }
+            if p.has_api("PhysicsRigidBodyAPI") || p.has_api("PhysicsCollisionAPI") {
+                return true;
+            }
+            if walk(&p.children, depth + 1) {
+                return true;
+            }
         }
+        false
     }
-    false
+    walk(prims, 0)
 }
 
 /// Converts a composed [`UsdStage`] into an OpenMultiPhysics [`Project`] with custom [`UsdImportOptions`].
@@ -4721,7 +4936,7 @@ pub fn stage_to_project_with_options(stage: &UsdStage, opts: &UsdImportOptions) 
     let mut materials = HashMap::new();
     let mut shade_materials = HashMap::new();
     for p in &stage.prims {
-        collect_materials(p, &stage.prims, &mut materials, &mut shade_materials);
+        collect_materials(p, &stage.prims, &mut materials, &mut shade_materials, 0);
     }
 
     let visual_only = !stage_has_physics_bodies(&stage.prims);
@@ -4746,10 +4961,10 @@ pub fn stage_to_project_with_options(stage: &UsdStage, opts: &UsdImportOptions) 
     };
 
     for p in &stage.prims {
-        ctx.walk_scene_and_bodies(p, mat4_id(), false);
+        ctx.walk_scene_and_bodies(p, mat4_id(), false, 0);
     }
     for p in &stage.prims {
-        ctx.walk_joints(p);
+        ctx.walk_joints(p, 0);
     }
     ctx.finalize_glass_companions();
 
@@ -4868,14 +5083,18 @@ pub fn import_usdz_file(path: &Path) -> Result<Project, String> {
     Ok(proj)
 }
 
-/// Reads an OpenUSD file (`.usda`, `.usdc`, or `.usdz`) from disk, resolving relative sublayers
-/// and references, and converts it into an OMP [`Project`].
-pub fn import_usd_physics_file(path: &Path) -> Result<Project, String> {
+/// Reads an OpenUSD file (`.usda`, `.usdc`, or `.usdz`) from disk with custom [`UsdImportOptions`],
+/// resolving relative sublayers and references, and converts it into an OMP [`Project`].
+pub fn import_usd_physics_file_with_options(path: &Path, opts: &UsdImportOptions) -> Result<Project, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut proj = if is_zip_bytes(&bytes)
         || path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("usdz"))
     {
-        import_usdz_bytes(&bytes)?
+        let entries = zipio::read_zip(&bytes)?;
+        let root_name = find_usdz_root_entry(&entries)
+            .ok_or_else(|| "USDZ archive contains no .usda, .usdc, or .usd root layer".to_string())?;
+        let (p, _) = import_usd_from_zip_entries_with_options(&entries, &root_name, opts)?;
+        p
     } else {
         let base_dir = path.parent();
         let mut active = HashSet::new();
@@ -4887,7 +5106,7 @@ pub fn import_usd_physics_file(path: &Path) -> Result<Project, String> {
             None => LayerSource::None,
         };
         let stage = load_and_compose_bytes(&bytes, &src, &mut active, 0)?;
-        stage_to_project(&stage)?
+        stage_to_project_with_options(&stage, opts)?
     };
     if proj.name == "untitled" || proj.name == "World" {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -4895,6 +5114,12 @@ pub fn import_usd_physics_file(path: &Path) -> Result<Project, String> {
         }
     }
     Ok(proj)
+}
+
+/// Reads an OpenUSD file (`.usda`, `.usdc`, or `.usdz`) from disk, resolving relative sublayers
+/// and references, and converts it into an OMP [`Project`].
+pub fn import_usd_physics_file(path: &Path) -> Result<Project, String> {
+    import_usd_physics_file_with_options(path, &UsdImportOptions::default())
 }
 
 // --------------------------------------------------------------------------- Tests
@@ -5807,5 +6032,102 @@ def Xform "World"
             1e-4,
             "MissingPayloadBody center",
         );
+    }
+
+    #[test]
+    fn isaac_sim_flt_max_sentinels_mutual_ref_cycle_inactive_and_guide_collision_mesh() {
+        let usda = r#"#usda 1.0
+(
+    defaultPrim = "h1"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "h1" (
+    prepend apiSchemas = ["PhysicsArticulationRootAPI"]
+) {
+    def Xform "pelvis" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    ) {
+        float physics:mass = 5.39
+        float3 physics:diagonalInertia = (0.049, 0.047, 0.009)
+        def Xform "visuals" {
+            def Mesh "pelvis_vis" {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (0.2, 0, 0), (0, 0.2, 0)]
+            }
+        }
+        def Xform "collisions" {
+            token purpose = "guide"
+            def Mesh "pelvis_col" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {
+                int[] faceVertexCounts = [3, 3]
+                int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+                point3f[] points = [(0, 0, 0), (0.2, 0, 0), (0.2, 0.2, 0), (0, 0.2, 0)]
+            }
+        }
+    }
+
+    def Xform "left_hip_yaw_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    ) {
+        double3 xformOp:translate = (0, 0.0875, -0.1742)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float physics:mass = 2.244
+        float3 physics:diagonalInertia = (0.0029, 0.0024, 0.0014)
+    }
+
+    # Deactivated prim must be skipped completely
+    def Xform "InactiveSensor" (
+        active = false
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    ) {
+        float physics:mass = 1.0
+    }
+
+    # Mutual internal reference cycle A <-> B must not explode exponentially
+    def Xform "CycleA" (
+        prepend references = </h1/CycleB>
+    ) {}
+    def Xform "CycleB" (
+        prepend references = </h1/CycleA>
+    ) {}
+
+    # Revolute joint with PhysX FLT_MAX sentinels (previously infinite-looped in wrap_pi!)
+    def PhysicsRevoluteJoint "left_hip_yaw_joint" (
+        prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+    ) {
+        rel physics:body0 = </h1/pelvis>
+        rel physics:body1 = </h1/left_hip_yaw_link>
+        uniform token physics:axis = "Z"
+        float physics:lowerLimit = -3.4028235e38
+        float physics:upperLimit = 3.4028235e38
+        float drive:angular:physics:stiffness = 200.0
+        float drive:angular:physics:damping = 5.0
+        float drive:angular:physics:maxForce = 3.4028235e38
+        float drive:angular:physics:targetPosition = 3.4028235e38
+    }
+
+    # Self-joint (body0 == body1) must be ignored
+    def PhysicsFixedJoint "SelfWeld" {
+        rel physics:body0 = </h1/pelvis>
+        rel physics:body1 = </h1/pelvis/collisions/pelvis_col>
+    }
+}
+"#;
+        let proj = import_usd_physics_str(usda).expect("import H1-like Isaac Sim stage");
+        assert!(!proj.components.iter().any(|c| c.name == "InactiveSensor"));
+        assert!(!proj.components.iter().any(|c| c.name == "SelfWeld"));
+        // pelvis keeps collide = true from collisions/pelvis_col while keeping only visible 1-tri visual mesh
+        assert!(get_bool(&proj, "pelvis", "collide"));
+        let pelvis = proj.components.iter().find(|c| c.name == "pelvis").unwrap();
+        let asset = proj.geometry(pelvis.geom.as_ref().unwrap().asset_id).unwrap();
+        let outcome = crate::geom::eval::eval_asset_cached(asset, &crate::geom::eval::empty_env(), Some(&proj.geometries))
+            .expect("eval pelvis mesh");
+        assert_eq!(outcome.preview.tris.len(), 1, "guide collision mesh must not duplicate visual triangles");
+        // FLT_MAX limits must be treated as unbounded (no _Limits companion)
+        assert!(proj.components.iter().any(|c| c.name == "left_hip_yaw_joint"));
+        assert!(!proj.components.iter().any(|c| c.name == "left_hip_yaw_joint_Limits"));
     }
 }

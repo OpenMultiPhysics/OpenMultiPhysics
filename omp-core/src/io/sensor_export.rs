@@ -294,6 +294,34 @@ pub fn export_sensor_capture(dir: &Path, capture: &SensorRawCapture) -> Result<S
                 report.frames_exported += 1;
             }
         }
+        SensorRawData::Radar(scans) => {
+            if scans.is_empty() {
+                report.warnings.push(format!("sensor '{}' has no captured radar scans", capture.comp));
+            }
+            for (si, scan) in scans.iter().enumerate() {
+                let csv_p = dir.join(format!("{tag}_{si:04}_radar.csv"));
+                let mut csv = String::from("range_m,azimuth_deg,elevation_deg,radial_speed_m_s,amplitude,wx,wy,wz\n");
+                for tgt in &scan.targets {
+                    csv.push_str(&format!(
+                        "{},{},{},{},{},{},{},{}\n",
+                        tgt.range_m,
+                        tgt.azimuth_deg,
+                        tgt.elevation_deg,
+                        tgt.radial_speed_m_s,
+                        tgt.amplitude,
+                        tgt.world_pos[0],
+                        tgt.world_pos[1],
+                        tgt.world_pos[2]
+                    ));
+                }
+                let bytes = csv.into_bytes();
+                std::fs::write(&csv_p, &bytes)
+                    .map_err(|e| format!("cannot write radar CSV {}: {e}", csv_p.display()))?;
+                report.files.push(csv_p);
+                report.bytes += bytes.len();
+                report.frames_exported += 1;
+            }
+        }
     }
     Ok(report)
 }
@@ -384,6 +412,8 @@ mod tests {
                 [4.0, 0.0, 1.25, 0.45],
                 [-3.5, 2.0, 0.125, 0.8],
             ],
+            sensor_pos: [0.0; 3],
+            sensor_quat: [1.0, 0.0, 0.0, 0.0],
         };
 
         let ply = encode_lidar_ply(&scan);
@@ -428,6 +458,15 @@ mod tests {
                     height: 1,
                     rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
                 }]),
+                comp_id: 0,
+                body_idx: -1,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
+                fov_deg: 0.0,
+                aspect: 0.0,
+                max_range: 0.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
             SensorRawCapture {
                 comp: "Depth Cam".into(),
@@ -438,6 +477,15 @@ mod tests {
                     height: 1,
                     depth: vec![1.0, 2.0],
                 }]),
+                comp_id: 0,
+                body_idx: -1,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
+                fov_deg: 0.0,
+                aspect: 0.0,
+                max_range: 0.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
             SensorRawCapture {
                 comp: "Roof Lidar".into(),
@@ -445,7 +493,18 @@ mod tests {
                 data: SensorRawData::Lidar(vec![LidarPointCloud {
                     t: 0.0,
                     points: vec![[1.0, 2.0, 3.0, 0.5]],
+                    sensor_pos: [0.0; 3],
+                    sensor_quat: [1.0, 0.0, 0.0, 0.0],
                 }]),
+                comp_id: 0,
+                body_idx: -1,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
+                fov_deg: 0.0,
+                aspect: 0.0,
+                max_range: 0.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
         ];
 

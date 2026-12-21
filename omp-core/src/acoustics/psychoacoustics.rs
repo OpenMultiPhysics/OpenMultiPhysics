@@ -9,16 +9,24 @@
 //!    - STFT spectrogram ([`compute_stft`]) in dB SPL (ref $p_0 = 20\ \mu\text{Pa}$) and PSD ($\text{Pa}^2/\text{Hz}$).
 //!    - IEC 61672-1 A / B / C / Z frequency weightings ([`weighting_db`], [`equivalent_level`]).
 //!    - ANSI S1.11 / IEC 61260-1 1/1-octave & 1/3-octave band analysis ([`third_octave_spectrum`],
-//!      [`octave_band_spectrum`]) using ENBW-matched 6th-order Chebyshev Class 0 bandpass filters.
+//!      [`octave_band_spectrum`]) using 6th-order Butterworth bandpass filters with exact IEC 61260-1
+//!      $-3.01\text{ dB}$ band edges.
 //!
-//! 2. **Zwicker loudness** (the method of ISO 532-1 / DIN 45631; tables from the open listing of
-//!    Zwicker et al., J. Acoust. Soc. Jpn. (E) 12(1), 1991):
-//!    - Stationary loudness ([`zwicker_loudness`], [`zwicker_loudness_from_bands`]) for both
-//!      [`FieldType::Free`] and [`FieldType::Diffuse`], with exact sone $\leftrightarrow$ phon
-//!      conversions ([`sone_to_phon`], [`phon_to_sone`]).
-//!    - Time-varying loudness ([`loudness_time_varying`]) with 2 ms hopped frames and Zwicker's
-//!      nonlinear post-masking temporal decay filter ($\tau_1 = 2\text{ ms}$, $\tau_2 = 75\text{ ms}$)
-//!      producing $N(t)$, $N_5$, $N_{50}$, and $N_{\max}$.
+//! 2. **Zwicker & Moore–Glasberg loudness** (ISO 532-1 / DIN 45631 & ISO 532-2):
+//!    - Stationary Zwicker loudness ([`zwicker_loudness`], [`zwicker_loudness_from_bands`]; tables
+//!      from the open listing of Zwicker et al., *J. Acoust. Soc. Jpn. (E)* 12(1), 1991) for both
+//!      [`FieldType::Free`] and [`FieldType::Diffuse`], with exact piecewise-linear 0.1 Bark bin
+//!      averaging and sone $\leftrightarrow$ phon conversions ([`sone_to_phon`], [`phon_to_sone`]).
+//!    - Time-varying Zwicker loudness ([`loudness_time_varying`], ISO 532-1:2017 Clause 6) using
+//!      28 time-domain 6th-order Butterworth bandpass filters, 3-pole 2 ms RMS low-pass detectors,
+//!      0.5 ms sub-step evaluation, and Zwicker's nonlinear two-capacitor diode `R1-R2-C1-C2`
+//!      post-masking circuit ($\tau_a = 0.5\text{ ms}$, $\tau_1 = 3.5\text{ ms}$, $\tau_2 = 70\text{ ms}$)
+//!      producing 2 ms output frames of $N(t)$, $N_5$, $N_{50}$, and $N_{\max}$.
+//!    - Stationary Moore–Glasberg loudness ([`moore_glasberg_loudness`],
+//!      [`moore_glasberg_loudness_from_bands`]; Moore, Glasberg & Baer, *J. Audio Eng. Soc.* 45(4),
+//!      224–240, 1997; ISO 532-2:2017) with outer- + middle-ear transmission weighting,
+//!      ERB-rate (`Cam`) `roex(p, r)` excitation pattern across `1.75..=39.0 Cam` (`0.25 Cam` step),
+//!      compressive specific loudness, and diotic binaural summation.
 //!
 //! 3. **Psychoacoustic Sound Quality Metrics**:
 //!    - **Sharpness** (DIN 45692 / Bismarck, in acum): [`sharpness`], [`sharpness_from_specific`].
@@ -526,20 +534,120 @@ const EXTENDED_NOMINAL_32: [f64; 32] = [
 const OCTAVE1_1_NOMINAL_11: [f64; 11] =
     [16.0, 31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
-/// Squared magnitude $|H(f)|^2$ of an ENBW-matched 6th-order Chebyshev Type I (0.05 dB passband ripple)
-/// IEC 61260 Class 0 fractional-octave bandpass filter.
-#[inline]
-fn chebyshev3_bandpass_sq(f: f64, f0: f64, bw_eff: f64, eps2: f64, om3: f64) -> f64 {
-    if f <= 0.0 || f0 <= 0.0 {
+/// One 2nd-order digital biquad section in Direct Form II Transposed:
+/// `y[n] = b0 * x[n] + s0; s0 = b1 * x[n] - a1 * y[n] + s1; s1 = b2 * x[n] - a2 * y[n]`.
+#[derive(Clone, Copy)]
+struct BiquadSec {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BiquadSec {
+    #[inline]
+    fn freq_mag(&self, omega: f64) -> f64 {
+        let z_inv = num_complex::Complex64::from_polar(1.0, -omega);
+        let z_inv2 = z_inv * z_inv;
+        let num = self.b0 + self.b1 * z_inv + self.b2 * z_inv2;
+        let den = 1.0 + self.a1 * z_inv + self.a2 * z_inv2;
+        (num / den).norm()
+    }
+}
+
+/// Designs a 6th-order Butterworth digital bandpass filter (3 cascaded biquads via bilinear
+/// transform of the 3rd-order Butterworth low-pass prototype) centered at `f0` [Hz] with
+/// pre-warped band edges `f1` < `f0` < `f2` < `0.5 * fs`.
+///
+/// Places the $-3.01\text{ dB}$ half-power cutoffs at the exact IEC 61260-1 band edges (`f1`, `f2`)
+/// and normalizes exact unity gain (`0.000 dB`) at `f0`. The 3rd-order Butterworth prototype has
+/// theoretical equivalent noise bandwidth ratio $\pi / 3 \approx 1.0472$ relative to `f2 - f1`.
+fn design_butterworth6_bandpass(f0: f64, f1: f64, f2: f64, fs: f64) -> [BiquadSec; 3] {
+    let w1 = (PI * f1 / fs).tan();
+    let w2 = (PI * f2 / fs).tan();
+    let w0_sq = w1 * w2;
+    let dw = (w2 - w1).max(1e-12);
+
+    // Section 0: real LP prototype pole p = -1 -> u^2 + dw*u + w0^2 = 0
+    let a0 = 1.0 + dw + w0_sq;
+    let mut s0 = BiquadSec {
+        b0: dw / a0,
+        b1: 0.0,
+        b2: -dw / a0,
+        a1: 2.0 * (w0_sq - 1.0) / a0,
+        a2: (1.0 - dw + w0_sq) / a0,
+    };
+
+    // Sections 1 & 2: complex LP prototype pole pair p = -1/2 ± j*sqrt(3)/2 -> u^2 - p*dw*u + w0^2 = 0
+    let p = num_complex::Complex64::new(-0.5, 0.75_f64.sqrt());
+    let pdw = p * dw;
+    let disc = (pdw * pdw - 4.0 * w0_sq).sqrt();
+    let r1 = 0.5 * (pdw + disc);
+    let r2 = 0.5 * (pdw - disc);
+    let make_sec = |s: num_complex::Complex64| -> BiquadSec {
+        let re = s.re;
+        let m2 = s.norm_sqr();
+        let d = 1.0 - 2.0 * re + m2;
+        BiquadSec {
+            b0: dw / d,
+            b1: 0.0,
+            b2: -dw / d,
+            a1: 2.0 * (m2 - 1.0) / d,
+            a2: (1.0 + 2.0 * re + m2) / d,
+        }
+    };
+    let mut s1 = make_sec(r1);
+    let mut s2 = make_sec(r2);
+
+    // Exact unity-gain normalization at f0
+    let omega0 = 2.0 * PI * f0 / fs;
+    let g0 = s0.freq_mag(omega0).max(1e-30);
+    s0.b0 /= g0;
+    s0.b2 /= g0;
+    let g12 = (s1.freq_mag(omega0) * s2.freq_mag(omega0)).max(1e-30);
+    let sc = 1.0 / g12.sqrt();
+    s1.b0 *= sc;
+    s1.b2 *= sc;
+    s2.b0 *= sc;
+    s2.b2 *= sc;
+    [s0, s1, s2]
+}
+
+/// Filters `samples` through a 3-biquad bandpass section bank and returns steady-state mean-square
+/// pressure [Pa^2] after skipping the filter ring-up transient.
+fn filter_bank_band_pa2(samples: &[f64], fs: f64, f0: f64, bw_eff: f64, secs: &[BiquadSec; 3]) -> f64 {
+    let n = samples.len();
+    if n == 0 {
         return 0.0;
     }
-    let omega = (f / f0 - f0 / f).abs() / bw_eff * om3;
-    let t3 = if omega > 1.0 {
-        4.0 * omega * omega * omega - 3.0 * omega
-    } else {
-        (3.0 * omega.clamp(0.0, 1.0).acos()).cos()
-    };
-    1.0 / (1.0 + eps2 * t3 * t3)
+    // ~5 filter time constants (tau = 1 / (pi * bw_eff * f0)) settle the step transient below -43 dB.
+    let tau_s = 1.0 / (PI * bw_eff * f0).max(1e-6);
+    let n_settle = ((5.0 * tau_s * fs).ceil() as usize).min(n / 2);
+    let mut st0 = [0.0_f64; 2];
+    let mut st1 = [0.0_f64; 2];
+    let mut st2 = [0.0_f64; 2];
+    let mut sum_sq = 0.0_f64;
+
+    for (i, &x) in samples.iter().enumerate() {
+        let y0 = secs[0].b0 * x + st0[0];
+        st0[0] = secs[0].b1 * x - secs[0].a1 * y0 + st0[1];
+        st0[1] = secs[0].b2 * x - secs[0].a2 * y0;
+
+        let y1 = secs[1].b0 * y0 + st1[0];
+        st1[0] = secs[1].b1 * y0 - secs[1].a1 * y1 + st1[1];
+        st1[1] = secs[1].b2 * y0 - secs[1].a2 * y1;
+
+        let y2 = secs[2].b0 * y1 + st2[0];
+        st2[0] = secs[2].b1 * y1 - secs[2].a1 * y2 + st2[1];
+        st2[1] = secs[2].b2 * y1 - secs[2].a2 * y2;
+
+        if i >= n_settle {
+            sum_sq += y2 * y2;
+        }
+    }
+    let count = (n - n_settle).max(1) as f64;
+    sum_sq / count
 }
 
 /// Compute the 28-band (25 Hz – 12.5 kHz) 1/3-octave spectrum (base-10 ANSI S1.11).
@@ -548,7 +656,8 @@ pub fn third_octave_spectrum(samples: &[f64], fs: f64) -> ThirdOctaveResult {
 }
 
 /// Compute 1/3-octave or 1/1-octave band spectrum with base-10 (`base2 = false`) or base-2 (`base2 = true`)
-/// exact ANSI S1.11 / IEC 61260 center frequencies.
+/// exact ANSI S1.11 / IEC 61260 center frequencies using a time-domain IEC 61260 Class 1 6th-order
+/// Butterworth (3 cascaded biquads) bandpass filter bank measuring steady-state RMS after settle.
 pub fn octave_band_spectrum(samples: &[f64], fs: f64, grid: OctaveGrid, base2: bool) -> ThirdOctaveResult {
     let (nominal, idx_1k, is_third): (&[f64], isize, bool) = match grid {
         OctaveGrid::Iso532ThirdOctave => (&ISO532_NOMINAL_28, 16, true),
@@ -576,40 +685,28 @@ pub fn octave_band_spectrum(samples: &[f64], fs: f64, grid: OctaveGrid, base2: b
         };
     }
 
-    let (psd, df, _) = power_spectral_density_welch(samples, fs);
-    // Chebyshev Type I order-3 prototype (Rp = 0.05 dB) with ENBW matched to ideal rectangular band.
-    const RP: f64 = 0.05;
-    let eps2 = 10f64.powf(0.1 * RP) - 1.0;
-    let om3 = ((1.0 / eps2.sqrt()).acosh() / 3.0).cosh();
+    // Exact IEC 61260-1 band edges: half-power (-3.01 dB) cutoffs at f0 / half_band and f0 * half_band,
+    // clamped cleanly below Nyquist (0.495 * fs) while preserving unity gain at f0.
     let half_band = if is_third { g.powf(1.0 / 6.0) } else { g.sqrt() };
-    // ENBW ratio for Rp=0.05 dB Chebyshev-3 filter is 1.0427 (verified numerically).
-    let bw_eff = (half_band - 1.0 / half_band) / 1.0427;
+    let bw_nom = half_band - 1.0 / half_band;
+    let f_nyq_lim = 0.495 * fs;
 
     let mut band_pa2 = Vec::with_capacity(exact_hz.len());
     let mut band_db_spl = Vec::with_capacity(exact_hz.len());
     let mut band_dba = Vec::with_capacity(exact_hz.len());
 
     for &f0 in &exact_hz {
-        if f0 >= 0.5 * fs {
+        let f1 = f0 / half_band;
+        let f2 = (f0 * half_band).min(f_nyq_lim);
+        if f0 <= 0.0 || f0 >= f_nyq_lim || f1 >= f_nyq_lim || f2 <= f1 {
             band_pa2.push(0.0);
             band_db_spl.push(-200.0);
             band_dba.push(-200.0);
             continue;
         }
-        let mut p2 = 0.0;
-        let mut p2_a = 0.0;
-        for (k, &pk) in psd.iter().enumerate().skip(1) {
-            let f = k as f64 * df;
-            if f > 0.5 * fs {
-                break;
-            }
-            let h2 = chebyshev3_bandpass_sq(f, f0, bw_eff, eps2, om3);
-            if h2 > 1e-10 {
-                let contrib = pk * df * h2;
-                p2 += contrib;
-                p2_a += contrib * 10f64.powf(weighting_db(f, Weighting::A) / 10.0);
-            }
-        }
+        let secs = design_butterworth6_bandpass(f0, f1, f2, fs);
+        let p2 = filter_bank_band_pa2(samples, fs, f0, bw_nom, &secs);
+        let p2_a = p2 * 10f64.powf(weighting_db(f0, Weighting::A) / 10.0);
         band_pa2.push(p2);
         band_db_spl.push(pa2_to_db_spl(p2));
         band_dba.push(pa2_to_db_spl(p2_a));
@@ -804,8 +901,29 @@ pub fn zwicker_loudness_from_bands(band_spl_28: &[f64; 28], field: FieldType) ->
     let mut n_tot = 0.0f64;
     let mut z1 = 0.0f64;
     let mut n1 = 0.0f64;
-    let mut iz = 0usize;
-    let mut z = 0.1f64;
+
+    // Accumulate exact piecewise-linear bin-averaged integral over each [0.1*k, 0.1*(k+1)] Bark bin
+    // divided by 0.1 so that sum(specific_loudness) * 0.1 == n_tot to floating-point precision.
+    let mut add_bin_avg = |za: f64, zb: f64, na: f64, nb: f64| {
+        if zb <= za {
+            return;
+        }
+        let slope = (nb - na) / (zb - za);
+        let k_lo = (za * 10.0).floor().clamp(0.0, 239.0) as usize;
+        let k_hi = (zb * 10.0 + 1e-12).floor().clamp(0.0, 239.0) as usize;
+        for (k, slot) in specific_loudness[k_lo..=k_hi].iter_mut().enumerate() {
+            let bin_idx = k_lo + k;
+            let bl = 0.1 * bin_idx as f64;
+            let bh = 0.1 * (bin_idx + 1) as f64;
+            let a = za.max(bl);
+            let b = zb.min(bh);
+            if b > a {
+                let fa = na + (a - za) * slope;
+                let fb = na + (b - za) * slope;
+                *slot += 0.5 * (fa + fb) * (b - a) / 0.1;
+            }
+        }
+    };
 
     for i in 0..21 {
         let zup_i = ZUP[i];
@@ -826,11 +944,7 @@ pub fn zwicker_loudness_from_bands(band_spl_28: &[f64; 28], field: FieldType) ->
                     n2 = n1 - dz * slope;
                 }
                 n_tot += dz * 0.5 * (n1 + n2);
-                while z <= z2 + 1e-6 && iz < 240 {
-                    specific_loudness[iz] = (n1 - (z - z1) * slope).max(0.0);
-                    iz += 1;
-                    z += 0.1;
-                }
+                add_bin_avg(z1, z2, n1, n2);
                 z1 = z2;
                 n1 = n2;
             }
@@ -840,11 +954,7 @@ pub fn zwicker_loudness_from_bands(band_spl_28: &[f64; 28], field: FieldType) ->
             let n2 = nm[i];
             let dz = z2 - z1;
             n_tot += dz * n2;
-            while z <= z2 + 1e-6 && iz < 240 {
-                specific_loudness[iz] = n2;
-                iz += 1;
-                z += 0.1;
-            }
+            add_bin_avg(z1, z2, n2, n2);
             z1 = z2;
             n1 = n2;
         }
@@ -880,8 +990,16 @@ fn percentile_sorted(sorted: &[f64], q_pct: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// Compute time-varying Zwicker loudness (after the method of ISO 532-1) with 2 ms frame hop and nonlinear
-/// temporal post-masking filter ($\tau_1 = 2\text{ ms}$, $\tau_2 = 75\text{ ms}$).
+/// Compute time-varying Zwicker loudness (ISO 532-1:2017 Clause 6 time-domain processing).
+///
+/// Filters `samples` [Pa] through 28 base-10 1/3-octave 6th-order Butterworth IIR bandpass filters
+/// with exact IEC 61260-1 $-3.01\text{ dB}$ band edges, extracts exact RMS band envelopes via
+/// squaring ($y^2$) + 3 cascaded 1-pole low-pass stages ($\tau = 2\text{ ms}$ each) + square root,
+/// evaluates instantaneous specific loudness at $0.5\text{ ms}$ internal sub-steps, and passes all
+/// 240 Bark channels through Zwicker's nonlinear two-capacitor diode `R1-R2-C1-C2` post-masking
+/// circuit (attack $\tau_a = 0.5\text{ ms}$, short-impulse fast decay $\tau_1 = 3.5\text{ ms}$,
+/// slow storage decay $\tau_2 = 70\text{ ms}$; Fastl & Zwicker, *Psychoacoustics*, 3rd ed., 2007).
+/// Output frames are emitted every $2\text{ ms}$.
 pub fn loudness_time_varying(samples: &[f64], fs: f64, field: FieldType) -> TimeVaryingLoudnessResult {
     if samples.is_empty() || fs <= 0.0 {
         return TimeVaryingLoudnessResult {
@@ -893,90 +1011,155 @@ pub fn loudness_time_varying(samples: &[f64], fs: f64, field: FieldType) -> Time
             n_max: 0.0,
         };
     }
-    let hop = ((0.002 * fs).round() as usize).max(1);
-    let win_len = ((0.032 * fs).round() as usize).clamp(64, samples.len().max(64));
-    let nfft = win_len.max((fs / 1.5).ceil() as usize).next_power_of_two();
-    let win = build_window(WindowKind::Hann, win_len);
-    let s2: f64 = win.coeffs.iter().map(|w| w * w).sum::<f64>().max(1e-30);
-    let df = fs / (nfft as f64);
-    let n_bins = nfft / 2 + 1;
 
-    // Precompute sparse Chebyshev-3 1/3-octave filter weights per band.
-    const RP: f64 = 0.05;
-    let eps2 = 10f64.powf(0.1 * RP) - 1.0;
-    let om3 = ((1.0 / eps2.sqrt()).acosh() / 3.0).cosh();
-    let bw_eff = (10f64.powf(0.05) - 10f64.powf(-0.05)) / 1.0427;
-    let centers: [f64; 28] = std::array::from_fn(|i| 1000.0 * 10f64.powf((i as f64 - 16.0) / 10.0));
-    let mut sparse_filters: Vec<(usize, Vec<f64>)> = Vec::with_capacity(28);
-    for &f0 in &centers {
-        if f0 >= 0.5 * fs {
-            sparse_filters.push((1, Vec::new()));
-            continue;
+    // 28 base-10 1/3-octave 6th-order Butterworth bandpass filters with exact IEC 61260-1 band edges.
+    let g = 10f64.powf(0.3);
+    let half_band = g.powf(1.0 / 6.0);
+    let f_nyq_lim = 0.495 * fs;
+    let mut banks: [Option<[BiquadSec; 3]>; 28] = [None; 28];
+    for (i, slot) in banks.iter_mut().enumerate() {
+        let f0 = 1000.0 * g.powf((i as f64 - 16.0) / 3.0);
+        let f1 = f0 / half_band;
+        let f2 = (f0 * half_band).min(f_nyq_lim);
+        if f0 > 0.0 && f0 < f_nyq_lim && f1 < f_nyq_lim && f2 > f1 {
+            *slot = Some(design_butterworth6_bandpass(f0, f1, f2, fs));
         }
-        let f_lo = (0.35 * f0).max(df);
-        let f_hi = (2.8 * f0).min(0.495 * fs);
-        let k_lo = (f_lo / df).floor().max(1.0) as usize;
-        let k_hi = ((f_hi / df).ceil() as usize).min(n_bins - 1);
-        let mut weights = Vec::with_capacity(k_hi.saturating_sub(k_lo) + 1);
-        for k in k_lo..=k_hi {
-            weights.push(chebyshev3_bandpass_sq(k as f64 * df, f0, bw_eff, eps2, om3));
-        }
-        sparse_filters.push((k_lo, weights));
     }
 
-    let dt_frame = hop as f64 / fs;
-    let exp_fast = (-dt_frame / 0.002).exp();
-    let exp_slow = (-dt_frame / 0.075).exp();
-    let mut u0 = [0.0f64; 240];
-    let mut u2 = [0.0f64; 240];
-    let mut buf = vec![Complex64::new(0.0, 0.0); nfft];
+    // Per-band 3-biquad filter states and 3-pole 2 ms RMS low-pass detector states on y^2.
+    let mut bq_st = [[[0.0_f64; 2]; 3]; 28];
+    let mut lp_st = [[0.0_f64; 3]; 28];
+    let alpha_lp = 1.0 - (-1.0 / (fs * 0.002)).exp();
 
-    let mut time_s = Vec::new();
-    let mut loudness_sone = Vec::new();
-    let mut loudness_phon = Vec::new();
-    let mut start = 0usize;
-    let limit = samples.len().saturating_sub(win_len) + 1;
+    // Sub-step every 0.5 ms internally and emit output frames every 2 ms.
+    let sub_hop = ((0.0005 * fs).round() as usize).max(1);
+    let hop = ((0.002 * fs).round() as usize).max(1);
 
-    while start < limit.max(1) {
-        let end = (start + win_len).min(samples.len());
-        let len_seg = end - start;
-        for i in 0..len_seg {
-            buf[i] = Complex64::new(samples[start + i] * win.coeffs[i], 0.0);
-        }
-        for b in &mut buf[len_seg..] {
-            *b = Complex64::new(0.0, 0.0);
-        }
-        fft(&mut buf);
+    // Zwicker nonlinear two-capacitor diode R1-R2-C1-C2 post-masking circuit states (240 Bark channels).
+    const TAU_A: f64 = 0.0005;
+    const TAU_1: f64 = 0.0035;
+    const TAU_2: f64 = 0.070;
+    let mut u1 = [0.0_f64; 240];
+    let mut u2 = [0.0_f64; 240];
 
-        let mut band_db = [-200.0f64; 28];
-        for (b_idx, (k_lo, weights)) in sparse_filters.iter().enumerate() {
-            if weights.is_empty() {
-                continue;
+    let n = samples.len();
+    // Pre-warm the filter bank and RMS detector with a Hann-tapered odd point-reflection prefix
+    // to eliminate artificial t = 0 step-onset spectral splatter on stationary signals while leaving
+    // signals that begin from silence (impulses / tone bursts) untouched.
+    let n_pre = ((0.025 * fs).round() as usize).min(n.saturating_sub(1));
+    if n_pre > 0 {
+        for idx in 0..n_pre {
+            let k = n_pre - idx;
+            let w = 0.5 * (1.0 - (PI * idx as f64 / n_pre as f64).cos());
+            let x = w * (2.0 * samples[0] - samples[k]);
+            for b in 0..28 {
+                if let Some(secs) = &banks[b] {
+                    let s = &mut bq_st[b];
+                    let y0 = secs[0].b0 * x + s[0][0];
+                    s[0][0] = secs[0].b1 * x - secs[0].a1 * y0 + s[0][1];
+                    s[0][1] = secs[0].b2 * x - secs[0].a2 * y0;
+
+                    let y1 = secs[1].b0 * y0 + s[1][0];
+                    s[1][0] = secs[1].b1 * y0 - secs[1].a1 * y1 + s[1][1];
+                    s[1][1] = secs[1].b2 * y0 - secs[1].a2 * y1;
+
+                    let y2 = secs[2].b0 * y1 + s[2][0];
+                    s[2][0] = secs[2].b1 * y1 - secs[2].a1 * y2 + s[2][1];
+                    s[2][1] = secs[2].b2 * y1 - secs[2].a2 * y2;
+
+                    let lp = &mut lp_st[b];
+                    lp[0] += alpha_lp * (y2 * y2 - lp[0]);
+                    lp[1] += alpha_lp * (lp[0] - lp[1]);
+                    lp[2] += alpha_lp * (lp[1] - lp[2]);
+                }
             }
-            let mut p2 = 0.0;
-            for (offset, &h2) in weights.iter().enumerate() {
-                let k = k_lo + offset;
-                let factor = if k == 0 || k == nfft / 2 { 1.0 } else { 2.0 };
-                let psd = factor * buf[k].norm_sqr() / (fs * s2);
-                p2 += psd * df * h2;
+        }
+        let mut band_db0 = [-200.0_f64; 28];
+        for b in 0..28 {
+            if banks[b].is_some() {
+                band_db0[b] = pa2_to_db_spl(lp_st[b][2].max(0.0));
             }
-            band_db[b_idx] = pa2_to_db_spl(p2);
+        }
+        let res0 = zwicker_loudness_from_bands(&band_db0, field);
+        u1.copy_from_slice(&res0.specific_loudness[..240]);
+        u2.copy_from_slice(&res0.specific_loudness[..240]);
+    }
+    let n_frames_est = n / hop + 2;
+    let mut time_s = Vec::with_capacity(n_frames_est);
+    let mut loudness_sone = Vec::with_capacity(n_frames_est);
+    let mut loudness_phon = Vec::with_capacity(n_frames_est);
+
+    let mut last_eval = 0usize;
+    let mut next_sub = sub_hop.min(n);
+    let mut next_emit = hop.min(n);
+
+    for (i, &x) in samples.iter().enumerate() {
+        for b in 0..28 {
+            if let Some(secs) = &banks[b] {
+                let s = &mut bq_st[b];
+                let y0 = secs[0].b0 * x + s[0][0];
+                s[0][0] = secs[0].b1 * x - secs[0].a1 * y0 + s[0][1];
+                s[0][1] = secs[0].b2 * x - secs[0].a2 * y0;
+
+                let y1 = secs[1].b0 * y0 + s[1][0];
+                s[1][0] = secs[1].b1 * y0 - secs[1].a1 * y1 + s[1][1];
+                s[1][1] = secs[1].b2 * y0 - secs[1].a2 * y1;
+
+                let y2 = secs[2].b0 * y1 + s[2][0];
+                s[2][0] = secs[2].b1 * y1 - secs[2].a1 * y2 + s[2][1];
+                s[2][1] = secs[2].b2 * y1 - secs[2].a2 * y2;
+
+                let lp = &mut lp_st[b];
+                lp[0] += alpha_lp * (y2 * y2 - lp[0]);
+                lp[1] += alpha_lp * (lp[0] - lp[1]);
+                lp[2] += alpha_lp * (lp[1] - lp[2]);
+            }
         }
 
-        let res = zwicker_loudness_from_bands(&band_db, field);
-        let mut n_inst = 0.0;
-        for (k, &nin) in res.specific_loudness.iter().enumerate() {
-            u0[k] = if nin >= u0[k] { nin } else { nin + (u0[k] - nin) * exp_fast };
-            u2[k] = if u0[k] >= u2[k] { u0[k] } else { u2[k] * exp_slow + u0[k] * (1.0 - exp_slow) };
-            n_inst += u2[k] * 0.1;
+        let pos = i + 1;
+        if pos == next_sub || pos == next_emit || pos == n {
+            let dt_sub = (pos - last_eval) as f64 / fs;
+            last_eval = pos;
+            let ea = (-dt_sub / TAU_A).exp();
+            let e1 = (-dt_sub / TAU_1).exp();
+            let e2 = (-dt_sub / TAU_2).exp();
+
+            let mut band_db = [-200.0_f64; 28];
+            for b in 0..28 {
+                if banks[b].is_some() {
+                    band_db[b] = pa2_to_db_spl(lp_st[b][2].max(0.0));
+                }
+            }
+            let res = zwicker_loudness_from_bands(&band_db, field);
+            let mut n_inst = 0.0;
+            for (k, &ui) in res.specific_loudness.iter().enumerate() {
+                if ui >= u1[k] {
+                    u1[k] = ui + (u1[k] - ui) * ea;
+                } else {
+                    let tgt = ui.max(u2[k]);
+                    u1[k] = tgt + (u1[k] - tgt) * e1;
+                }
+                if u1[k] > u2[k] {
+                    u2[k] = u1[k] + (u2[k] - u1[k]) * e2;
+                } else {
+                    u2[k] = ui + (u2[k] - ui) * e2;
+                }
+                if u1[k] < u2[k] {
+                    u1[k] = u2[k];
+                }
+                n_inst += u1[k] * 0.1;
+            }
+
+            if pos == next_emit || (pos == n && time_s.is_empty()) {
+                time_s.push(pos as f64 / fs);
+                loudness_sone.push(n_inst);
+                loudness_phon.push(sone_to_phon(n_inst));
+                next_emit = (next_emit + hop).min(n);
+            }
+            if pos == next_sub {
+                next_sub = (next_sub + sub_hop).min(n);
+            }
         }
-        time_s.push((start as f64 + 0.5 * len_seg as f64) / fs);
-        loudness_sone.push(n_inst);
-        loudness_phon.push(sone_to_phon(n_inst));
-        if samples.len() <= win_len {
-            break;
-        }
-        start += hop;
     }
 
     let mut sorted = loudness_sone.clone();
@@ -986,6 +1169,218 @@ pub fn loudness_time_varying(samples: &[f64], fs: f64, field: FieldType) -> Time
     let n_max = sorted.last().copied().unwrap_or(0.0);
 
     TimeVaryingLoudnessResult { time_s, loudness_sone, loudness_phon, n5, n50, n_max }
+}
+
+// =================================================================================================
+// 2b. Stationary Moore–Glasberg Loudness (ISO 532-2:2017 / Moore, Glasberg & Baer 1997)
+// =================================================================================================
+
+// Published open-literature transfer functions and ERB-rate model from:
+// - B. C. J. Moore, B. R. Glasberg, and T. Baer, "A Model for the Prediction of Thresholds,
+//   Loudness, and Partial Loudness," J. Audio Eng. Soc. 45(4), 224-240 (1997).
+// - B. R. Glasberg and B. C. J. Moore, "Derivation of auditory filter shapes from notched-noise
+//   data," Hearing Research 47(1-2), 103-138 (1990).
+// - ISO 532-2:2017 (Acoustics — Methods for calculating loudness — Part 2: Moore-Glasberg method).
+
+const MG_CAM_MIN: f64 = 1.75;
+const MG_CAM_STEP: f64 = 0.25;
+const MG_CAM_N: usize = 150; // 1.75, 2.00, ..., 39.00 Cam
+
+/// Calibrated scaling constant $C_{\text{MG}}$ so that a 1 kHz 60 dB SPL free-field pure tone
+/// produces exactly `4.000 sone` (`60.00 phon`) under diotic binaural summation ($N = 2 N_{\text{mono}}$).
+const MG_C_CAL: f64 = 0.044_737_97;
+
+const MG_EAR_FREQS: [f64; 30] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
+    800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0,
+];
+
+/// Free-field outer-ear transfer function [dB] (Moore, Glasberg & Baer 1997).
+const MG_OUTER_FREE_DB: [f64; 30] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.6, 3.0, 4.3, 8.3, 12.1,
+    14.3, 14.2, 10.6, 5.2, 1.5, -1.0, 2.5, 0.0,
+];
+
+/// Diffuse-field outer-ear transfer function [dB] (Moore, Glasberg & Baer 1997).
+const MG_OUTER_DIFF_DB: [f64; 30] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.5, 1.0, 1.5, 2.6, 3.8, 5.4, 7.6, 9.6,
+    11.4, 11.9, 10.6, 7.4, 3.8, 0.5, 1.5, -2.0,
+];
+
+/// Middle-ear attenuation [dB] (negative values indicate attenuation, Moore, Glasberg & Baer 1997).
+const MG_MIDDLE_DB: [f64; 30] = [
+    -39.6, -32.0, -25.8, -21.4, -18.5, -15.9, -14.1, -12.4, -11.0, -9.6, -8.3, -7.4, -6.2, -4.8, -3.8, -3.3, -2.9,
+    -2.6, -2.6, -2.6, -2.6, -2.7, -2.8, -3.0, -3.5, -4.5, -6.2, -8.0, -10.5, -14.0,
+];
+
+const MG_G_FREQS: [f64; 8] = [20.0, 50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 20000.0];
+const MG_G_DB: [f64; 8] = [-22.0, -18.5, -12.0, -5.5, -2.5, -0.8, 0.0, 0.0];
+
+/// Convert frequency [Hz] to ERB-rate scale [Cam] (Glasberg & Moore 1990 / ISO 532-2).
+#[inline]
+fn hz_to_cam(f: f64) -> f64 {
+    21.366 * (0.004368 * f.max(0.0) + 1.0).log10()
+}
+
+/// Convert ERB-rate scale [Cam] to frequency [Hz] (inverse of [`hz_to_cam`]).
+#[inline]
+fn cam_to_hz(cam: f64) -> f64 {
+    (10f64.powf(cam / 21.366) - 1.0) / 0.004368
+}
+
+/// Equivalent rectangular bandwidth $\mathrm{ERB}_N(f)$ [Hz] (Glasberg & Moore 1990).
+#[inline]
+fn erb_n_hz(f: f64) -> f64 {
+    24.673 * (0.004368 * f.max(0.0) + 1.0)
+}
+
+fn interp_log_freq(xs: &[f64], ys: &[f64], f: f64) -> f64 {
+    if f <= xs[0] {
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if f >= xs[last] {
+        return ys[last];
+    }
+    let lf = f.ln();
+    let k = xs.partition_point(|&v| v < f).clamp(1, last);
+    let t = (lf - xs[k - 1].ln()) / (xs[k].ln() - xs[k - 1].ln());
+    ys[k - 1] + t * (ys[k] - ys[k - 1])
+}
+
+/// Evaluate Moore–Glasberg loudness from weighted spectral components `(f_hz, level_db_after_ear)`.
+fn moore_glasberg_from_components(comps: &[(f64, f64)], field: FieldType) -> LoudnessResult {
+    let outer = match field {
+        FieldType::Free => &MG_OUTER_FREE_DB,
+        FieldType::Diffuse => &MG_OUTER_DIFF_DB,
+    };
+    let weighted: Vec<(f64, f64, f64)> = comps
+        .iter()
+        .filter(|&&(f, db)| f > 0.0 && db > -100.0 && db.is_finite())
+        .map(|&(f, db)| {
+            let l_ear = db + interp_log_freq(&MG_EAR_FREQS, outer, f) + interp_log_freq(&MG_EAR_FREQS, &MG_MIDDLE_DB, f);
+            (f, l_ear, 10f64.powf(l_ear / 10.0))
+        })
+        .collect();
+
+    let p51_1k = 4.0 * 1000.0 / erb_n_hz(1000.0);
+    let mut cam_grid = Vec::with_capacity(MG_CAM_N);
+    let mut specific_loudness = Vec::with_capacity(MG_CAM_N);
+    let mut excitation_db = Vec::with_capacity(MG_CAM_N);
+    let mut n_mono = 0.0;
+
+    for idx in 0..MG_CAM_N {
+        let cam = MG_CAM_MIN + idx as f64 * MG_CAM_STEP;
+        let fc = cam_to_hz(cam);
+        let p51 = 4.0 * fc / erb_n_hz(fc);
+        let mut exc = 0.0;
+
+        for &(fi, li, pi) in &weighted {
+            let g_dist = (fi - fc).abs() / fc;
+            let p_eff = if fi < fc {
+                // Level-dependent lower roex slope (upward spread of masking).
+                (p51 - 0.35 * (p51 / p51_1k) * (li - 51.0)).max(0.1)
+            } else {
+                p51
+            };
+            let pg = p_eff * g_dist;
+            if pg < 70.0 {
+                exc += pi * (1.0 + pg) * (-pg).exp();
+            }
+        }
+
+        let g_db = interp_log_freq(&MG_G_FREQS, &MG_G_DB, fc);
+        let g_gain = 10f64.powf(g_db / 10.0);
+        let alpha = 0.200 + 0.0020 * (-g_db);
+        let a_val = 4.30 + 0.14 * (-g_db);
+        let ge = g_gain * exc;
+
+        let np_mono = if ge > 1e10 {
+            let lo_at_t = (1e10_f64 + a_val).powf(alpha) - a_val.powf(alpha);
+            MG_C_CAL * lo_at_t * (ge / 1e10_f64).sqrt()
+        } else {
+            MG_C_CAL * ((ge + a_val).powf(alpha) - a_val.powf(alpha))
+        };
+        let np_mono = np_mono.max(0.0);
+        n_mono += np_mono * MG_CAM_STEP;
+        cam_grid.push(cam);
+        specific_loudness.push(2.0 * np_mono); // diotic binaural specific loudness
+        excitation_db.push(if exc > 1e-20 { 10.0 * exc.log10() } else { -200.0 });
+    }
+
+    let n_tot = 2.0 * n_mono; // diotic binaural summation
+    LoudnessResult {
+        loudness_sone: n_tot,
+        loudness_phon: sone_to_phon(n_tot),
+        specific_loudness,
+        bark_grid: cam_grid,
+        core_loudness: excitation_db,
+    }
+}
+
+/// Compute stationary Moore–Glasberg loudness (ISO 532-2:2017 / Moore, Glasberg & Baer 1997) from
+/// 28 one-third octave band levels (nominal centers 25 Hz to 12.5 kHz, dB SPL re $20\ \mu\text{Pa}$).
+///
+/// Uses `roex(p, r)` auditory filters across `1.75..=39.0 Cam` (`0.25 Cam` step), free/diffuse
+/// outer- and middle-ear weighting, compressive specific loudness, and diotic binaural summation.
+/// Note: in the returned [`LoudnessResult`], `bark_grid` holds the ERB-rate `Cam` axis,
+/// `specific_loudness` holds diotic $N'(\mathrm{Cam})$ [sone/Cam], and `core_loudness` holds
+/// excitation level $10\log_{10} E$ [dB].
+pub fn moore_glasberg_loudness_from_bands(band_spl_28: &[f64; 28], field: FieldType) -> LoudnessResult {
+    let g = 10f64.powf(0.3);
+    let comps: Vec<(f64, f64)> = (0..28)
+        .map(|i| {
+            let f0 = 1000.0 * g.powf((i as f64 - 16.0) / 3.0);
+            (f0, band_spl_28[i])
+        })
+        .collect();
+    moore_glasberg_from_components(&comps, field)
+}
+
+/// Compute stationary Moore–Glasberg loudness (ISO 532-2:2017 / Moore, Glasberg & Baer 1997) from a
+/// time-domain sound pressure signal [Pa].
+///
+/// Extracts a high-resolution Welch/Hann PSD and groups spectral power into `0.25 Cam` ERB-rate
+/// bins with power-weighted centroid frequencies so pure tones remain unsplit across bins, then
+/// evaluates the `roex(p, r)` excitation pattern and diotic binaural loudness integral.
+/// Calibrated so a 1 kHz 60 dB SPL free-field tone yields `4.000 sone` (`60.00 phon`).
+pub fn moore_glasberg_loudness(samples: &[f64], fs: f64, field: FieldType) -> LoudnessResult {
+    if samples.is_empty() || fs <= 0.0 {
+        return LoudnessResult {
+            loudness_sone: 0.0,
+            loudness_phon: 0.0,
+            specific_loudness: vec![0.0; MG_CAM_N],
+            bark_grid: (0..MG_CAM_N).map(|i| MG_CAM_MIN + i as f64 * MG_CAM_STEP).collect(),
+            core_loudness: vec![-200.0; MG_CAM_N],
+        };
+    }
+    let (psd, df, _) = power_spectral_density_welch(samples, fs);
+    let mut bin_pa2 = [0.0_f64; MG_CAM_N];
+    let mut bin_f_num = [0.0_f64; MG_CAM_N];
+    let cam_lo_edge = MG_CAM_MIN - 0.5 * MG_CAM_STEP;
+    for (k, &p_hz) in psd.iter().enumerate().skip(1) {
+        let f = k as f64 * df;
+        if !(20.0..=20_000.0).contains(&f) {
+            continue;
+        }
+        let p2 = p_hz * df;
+        if p2 <= 0.0 {
+            continue;
+        }
+        let idx = ((hz_to_cam(f) - cam_lo_edge) / MG_CAM_STEP).floor() as isize;
+        if (0..MG_CAM_N as isize).contains(&idx) {
+            let ui = idx as usize;
+            bin_pa2[ui] += p2;
+            bin_f_num[ui] += f * p2;
+        }
+    }
+    let mut comps = Vec::new();
+    for i in 0..MG_CAM_N {
+        if bin_pa2[i] > 1e-24 {
+            comps.push((bin_f_num[i] / bin_pa2[i], pa2_to_db_spl(bin_pa2[i])));
+        }
+    }
+    moore_glasberg_from_components(&comps, field)
 }
 
 // =================================================================================================

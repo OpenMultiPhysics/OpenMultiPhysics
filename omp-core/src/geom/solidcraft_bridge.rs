@@ -2554,7 +2554,7 @@ fn emit_2d_op_into_sketch(
             let org = super::eval_v2(origin, env, "m")?;
             let ang = angle_deg.eval_unit(env, "deg")?;
             let (sn, cs) = ang.to_radians().sin_cos();
-            let pts_raw = crate::cfd::geom::naca4(code, ch, (*n_pts).max(16))?;
+            let pts_raw = super::naca4(code, ch, (*n_pts).max(16))?;
             let pts_mm: Vec<[f64; 2]> = pts_raw
                 .into_iter()
                 .map(|p| {

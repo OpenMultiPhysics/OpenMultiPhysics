@@ -4502,6 +4502,14 @@ struct SensorFrameBinMeta {
     height: u32,
     offset: u64,
     len: u64,
+    #[serde(default)]
+    sensor_pos: [f64; 3],
+    #[serde(default = "default_unit_quat")]
+    sensor_quat: [f64; 4],
+}
+
+fn default_unit_quat() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4510,6 +4518,24 @@ struct SensorCaptureBinMeta {
     kind: String,
     variant: String,
     frames: Vec<SensorFrameBinMeta>,
+    #[serde(default)]
+    comp_id: u32,
+    #[serde(default)]
+    body_idx: i32,
+    #[serde(default)]
+    mount_offset: [f64; 3],
+    #[serde(default = "default_unit_quat")]
+    mount_quat: [f64; 4],
+    #[serde(default)]
+    fov_deg: f64,
+    #[serde(default)]
+    aspect: f64,
+    #[serde(default)]
+    max_range: f64,
+    #[serde(default)]
+    exposure_label: String,
+    #[serde(default)]
+    vision_overlays: Vec<crate::sensors::VisionOverlayFrame>,
 }
 
 fn write_sensor_raw_hdf5<W: Write + Seek>(
@@ -4539,7 +4565,15 @@ fn write_sensor_raw_hdf5<W: Write + Seek>(
                 for f in frames {
                     stream.push_rows(w, &f.rgba)?;
                     let len = f.rgba.len() as u64;
-                    metas.push(SensorFrameBinMeta { t: f.t, width: f.width, height: f.height, offset: off, len });
+                    metas.push(SensorFrameBinMeta {
+                        t: f.t,
+                        width: f.width,
+                        height: f.height,
+                        offset: off,
+                        len,
+                        sensor_pos: [0.0; 3],
+                        sensor_quat: default_unit_quat(),
+                    });
                     off += len;
                 }
                 stream.finish(w)?;
@@ -4559,7 +4593,15 @@ fn write_sensor_raw_hdf5<W: Write + Seek>(
                 for f in frames {
                     stream.push_rows(w, &f32_le_bytes(&f.depth))?;
                     let len = f.depth.len() as u64;
-                    metas.push(SensorFrameBinMeta { t: f.t, width: f.width, height: f.height, offset: off, len });
+                    metas.push(SensorFrameBinMeta {
+                        t: f.t,
+                        width: f.width,
+                        height: f.height,
+                        offset: off,
+                        len,
+                        sensor_pos: [0.0; 3],
+                        sensor_quat: default_unit_quat(),
+                    });
                     off += len;
                 }
                 stream.finish(w)?;
@@ -4585,14 +4627,79 @@ fn write_sensor_raw_hdf5<W: Write + Seek>(
                     }
                     stream.push_rows(w, &raw)?;
                     let len = (s.points.len() * 4) as u64;
-                    metas.push(SensorFrameBinMeta { t: s.t, width: 0, height: 0, offset: off, len });
+                    metas.push(SensorFrameBinMeta {
+                        t: s.t,
+                        width: 0,
+                        height: 0,
+                        offset: off,
+                        len,
+                        sensor_pos: s.sensor_pos,
+                        sensor_quat: s.sensor_quat,
+                    });
                     off += len;
                 }
                 stream.finish(w)?;
                 ("lidar".to_string(), metas)
             }
+            crate::sensors::SensorRawData::Radar(scans) => {
+                let mut stream = ResizableChunkStream::new(
+                    &format!("{sdir}/data"),
+                    DType::F32,
+                    &[],
+                    Some(BIN_FRAME_CHUNK_BYTES / 4),
+                    BIN_FRAME_DEFLATE_LEVEL,
+                    vec![],
+                )?;
+                let mut metas = Vec::with_capacity(scans.len());
+                let mut off = 0u64;
+                for s in scans {
+                    let mut raw = Vec::with_capacity(s.targets.len() * 32);
+                    for tgt in &s.targets {
+                        for v in [
+                            tgt.range_m,
+                            tgt.azimuth_deg,
+                            tgt.elevation_deg,
+                            tgt.radial_speed_m_s,
+                            tgt.amplitude,
+                            tgt.world_pos[0],
+                            tgt.world_pos[1],
+                            tgt.world_pos[2],
+                        ] {
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    stream.push_rows(w, &raw)?;
+                    let len = (s.targets.len() * 8) as u64;
+                    metas.push(SensorFrameBinMeta {
+                        t: s.t,
+                        width: 0,
+                        height: 0,
+                        offset: off,
+                        len,
+                        sensor_pos: s.sensor_pos,
+                        sensor_quat: s.sensor_quat,
+                    });
+                    off += len;
+                }
+                stream.finish(w)?;
+                ("radar".to_string(), metas)
+            }
         };
-        let meta = SensorCaptureBinMeta { comp: cap.comp.clone(), kind: cap.kind.clone(), variant, frames: frames_meta };
+        let meta = SensorCaptureBinMeta {
+            comp: cap.comp.clone(),
+            kind: cap.kind.clone(),
+            variant,
+            frames: frames_meta,
+            comp_id: cap.comp_id,
+            body_idx: cap.body_idx,
+            mount_offset: cap.mount_offset,
+            mount_quat: cap.mount_quat,
+            fov_deg: cap.fov_deg,
+            aspect: cap.aspect,
+            max_range: cap.max_range,
+            exposure_label: cap.exposure_label.clone(),
+            vision_overlays: cap.vision_overlays.clone(),
+        };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| format!("serialize sensor_raw meta: {e}"))?;
         w.write_dataset_auto(&format!("{sdir}/meta_json"), DType::U8, &[meta_bytes.len() as u64], &meta_bytes, &[])?;
     }
@@ -4664,13 +4771,62 @@ fn read_sensor_raw_hdf5<S: Hdf5Source>(
                     };
                     let points: Vec<[f32; 4]> =
                         flat.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-                    scans.push(crate::sensors::LidarPointCloud { t: fm.t, points });
+                    scans.push(crate::sensors::LidarPointCloud {
+                        t: fm.t,
+                        points,
+                        sensor_pos: fm.sensor_pos,
+                        sensor_quat: fm.sensor_quat,
+                    });
                 }
                 crate::sensors::SensorRawData::Lidar(scans)
             }
+            "radar" => {
+                let idx = if reader.exists(&data_path) { Some(reader.index_dataset(&data_path)?) } else { None };
+                let mut scans = Vec::with_capacity(meta.frames.len());
+                for fm in meta.frames {
+                    let s = usize::try_from(fm.offset).map_err(|_| "sensor radar offset overflow")?;
+                    let e = s.checked_add(usize::try_from(fm.len).map_err(|_| "sensor radar len overflow")?)
+                        .ok_or("sensor radar end overflow")?;
+                    let flat = match &idx {
+                        Some(di) if e > s => reader.read_f32_slice(di, s..e)?,
+                        _ => Vec::new(),
+                    };
+                    let targets: Vec<crate::sensors::RadarTargetReturn> = flat
+                        .chunks_exact(8)
+                        .map(|c| crate::sensors::RadarTargetReturn {
+                            range_m: c[0],
+                            azimuth_deg: c[1],
+                            elevation_deg: c[2],
+                            radial_speed_m_s: c[3],
+                            amplitude: c[4],
+                            world_pos: [c[5], c[6], c[7]],
+                        })
+                        .collect();
+                    scans.push(crate::sensors::RadarScanFrame {
+                        t: fm.t,
+                        sensor_pos: fm.sensor_pos,
+                        sensor_quat: fm.sensor_quat,
+                        targets,
+                    });
+                }
+                crate::sensors::SensorRawData::Radar(scans)
+            }
             other => return Err(format!("unsupported sensor_raw variant '{other}' in '{sdir}'")),
         };
-        out.push(crate::sensors::SensorRawCapture { comp: meta.comp, kind: meta.kind, data });
+        out.push(crate::sensors::SensorRawCapture {
+            comp: meta.comp,
+            kind: meta.kind,
+            data,
+            comp_id: meta.comp_id,
+            body_idx: meta.body_idx,
+            mount_offset: meta.mount_offset,
+            mount_quat: meta.mount_quat,
+            fov_deg: meta.fov_deg,
+            aspect: meta.aspect,
+            max_range: meta.max_range,
+            exposure_label: meta.exposure_label,
+            vision_overlays: meta.vision_overlays,
+        });
     }
     Ok(out)
 }
@@ -5033,6 +5189,8 @@ mod tests {
             case: 0,
             case_name: "Nominal".into(),
             kind: StudyKind::Transient,
+            solver_wall_time: None,
+            simulated_time: None,
             channels: vec![
                 ChannelMeta { comp: "R1".into(), name: "voltage".into(), unit: "V".into() },
                 ChannelMeta { comp: "R1".into(), name: "current [probe]".into(), unit: "A".into() },
@@ -5290,6 +5448,7 @@ mod tests {
                 max_vm: 2.0 * s as f64,
                 max_elem: 1,
                 max_pos: [2.5, 0.5, 0.5],
+                ..Default::default()
             });
         }
 
@@ -5397,6 +5556,15 @@ mod tests {
                     height: 1,
                     rgba: vec![255, 0, 128, 255, 10, 20, 30, 255],
                 }]),
+                comp_id: 0,
+                body_idx: -1,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
+                fov_deg: 0.0,
+                aspect: 0.0,
+                max_range: 0.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
             crate::sensors::SensorRawCapture {
                 comp: "Lidar1".into(),
@@ -5404,7 +5572,18 @@ mod tests {
                 data: crate::sensors::SensorRawData::Lidar(vec![crate::sensors::LidarPointCloud {
                     t: 0.02,
                     points: vec![[1.0, 2.0, 3.0, 0.75], [-0.5, 0.0, 4.0, 0.5]],
+                    sensor_pos: [0.0; 3],
+                    sensor_quat: [1.0, 0.0, 0.0, 0.0],
                 }]),
+                comp_id: 0,
+                body_idx: -1,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
+                fov_deg: 0.0,
+                aspect: 0.0,
+                max_range: 0.0,
+                exposure_label: String::new(),
+                vision_overlays: Vec::new(),
             },
         ];
         r0.mag = Some(crate::mag::viz::MagViz {

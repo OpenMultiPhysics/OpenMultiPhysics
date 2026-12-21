@@ -35,6 +35,20 @@ pub const USDC_MAGIC: &[u8; 8] = b"PXR-USDC";
 /// Minimum array element count at which Crate enables integer compression for numeric arrays.
 const MIN_COMPRESSED_ARRAY_SIZE: usize = 16;
 
+/// Maximum uncompressed buffer size allowed from a single Crate LZ4 decompression (512 MiB).
+const MAX_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum number of entries in a structural Crate table (`TOKENS`, `STRINGS`, `FIELDS`, `PATHS`, `SPECS`).
+const MAX_TABLE_ENTRIES: usize = 16_000_000;
+/// Maximum number of elements allowed in a single decoded Crate array or vector.
+const MAX_ARRAY_ELEMS: usize = 64_000_000;
+/// Maximum nesting depth when unpacking recursive `ValueRep` structures (`VtDictionary`, `TimeSamples`).
+const MAX_VALUE_DEPTH: usize = 32;
+/// Maximum prim tree recursion depth when assembling the `UsdStage`.
+const MAX_PRIM_DEPTH: usize = 128;
+
+// OpenUSD SdfSpecType enum values
+const SPEC_VARIANT: u32 = 10;
+
 /// Returns `true` when `bytes` begins with the OpenUSD Crate binary magic `"PXR-USDC"`.
 pub fn is_usdc_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[..8] == USDC_MAGIC
@@ -137,7 +151,8 @@ pub fn lz4_decompress_block(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Re
         if lit_end > src.len() {
             return Err("LZ4: literal slice exceeds compressed block".into());
         }
-        if out.len().saturating_sub(start_len) + lit_len > max_out {
+        let written = out.len().saturating_sub(start_len);
+        if written.checked_add(lit_len).is_none_or(|t| t > max_out) {
             return Err("LZ4: decompressed literal exceeds output budget".into());
         }
         out.extend_from_slice(&src[ip..lit_end]);
@@ -153,8 +168,9 @@ pub fn lz4_decompress_block(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Re
         }
         let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
         ip += 2;
-        if offset == 0 || offset > out.len() {
-            return Err(format!("LZ4: invalid match offset {offset} at output len {}", out.len()));
+        let written_now = out.len().saturating_sub(start_len);
+        if offset == 0 || offset > written_now {
+            return Err(format!("LZ4: invalid match offset {offset} at chunk output len {written_now}"));
         }
 
         let mut match_len = ((token & 0x0F) as usize) + 4;
@@ -168,7 +184,7 @@ pub fn lz4_decompress_block(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Re
                 }
             }
         }
-        if out.len().saturating_sub(start_len) + match_len > max_out {
+        if written_now.checked_add(match_len).is_none_or(|t| t > max_out) {
             return Err("LZ4: decompressed match exceeds output budget".into());
         }
         out.reserve(match_len);
@@ -180,17 +196,19 @@ pub fn lz4_decompress_block(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Re
     Ok(())
 }
 
-/// Decompresses an OpenUSD Crate `TfFastCompression` buffer into `expected_len` bytes.
+/// Decompresses an OpenUSD Crate `TfFastCompression` buffer into at most `expected_len` bytes.
 fn crate_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if expected_len == 0 {
         return Ok(Vec::new());
     }
     let (&n_chunks, rest) = src.split_first().ok_or("USDC: empty compressed buffer")?;
-    // Cap allocation to guard against malformed headers
-    if expected_len > 512 * 1024 * 1024 {
+    // Cap output budget to guard against malformed headers
+    if expected_len > MAX_UNCOMPRESSED_BYTES {
         return Err(format!("USDC: uncompressed buffer size {expected_len} exceeds 512 MiB limit"));
     }
-    let mut out = Vec::with_capacity(expected_len);
+    // Pre-allocate conservatively based on compressed input size so upper-bound budgets don't over-reserve.
+    let init_cap = expected_len.min(src.len().saturating_mul(16).max(4096));
+    let mut out = Vec::with_capacity(init_cap);
     if n_chunks == 0 {
         lz4_decompress_block(rest, &mut out, expected_len)?;
     } else {
@@ -240,13 +258,23 @@ pub(crate) fn crate_compress_literals(raw: &[u8]) -> Vec<u8> {
 // --------------------------------------------------------------------------- Integer Coding
 
 /// Upper bound of the encoded 32-bit integer buffer before LZ4 compression.
-fn encoded_int32_buffer_max_size(n: usize) -> usize {
-    4 + (n * 2).div_ceil(8) + n * 4
+fn encoded_int32_buffer_max_size(n: usize) -> Result<usize, String> {
+    if n > MAX_ARRAY_ELEMS {
+        return Err(format!("USDC: integer array count {n} exceeds limit"));
+    }
+    let codes = n.checked_mul(2).ok_or("USDC: int32 codes size overflow")?.div_ceil(8);
+    let vals = n.checked_mul(4).ok_or("USDC: int32 values size overflow")?;
+    4usize.checked_add(codes).and_then(|v| v.checked_add(vals)).ok_or_else(|| "USDC: int32 buffer size overflow".into())
 }
 
 /// Upper bound of the encoded 64-bit integer buffer before LZ4 compression.
-fn encoded_int64_buffer_max_size(n: usize) -> usize {
-    8 + (n * 2).div_ceil(8) + n * 8
+fn encoded_int64_buffer_max_size(n: usize) -> Result<usize, String> {
+    if n > MAX_ARRAY_ELEMS {
+        return Err(format!("USDC: int64 array count {n} exceeds limit"));
+    }
+    let codes = n.checked_mul(2).ok_or("USDC: int64 codes size overflow")?.div_ceil(8);
+    let vals = n.checked_mul(8).ok_or("USDC: int64 values size overflow")?;
+    8usize.checked_add(codes).and_then(|v| v.checked_add(vals)).ok_or_else(|| "USDC: int64 buffer size overflow".into())
 }
 
 /// Decodes `n` prefix-delta 2-bit-coded 32-bit signed integers from an uncompressed encoded buffer.
@@ -254,8 +282,11 @@ fn decode_encoded_i32(buf: &[u8], n: usize) -> Result<Vec<i32>, String> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let codes_len = (n * 2).div_ceil(8);
-    if buf.len() < 4 + codes_len {
+    if n > MAX_ARRAY_ELEMS {
+        return Err(format!("USDC: decoded i32 count {n} exceeds limit"));
+    }
+    let codes_len = n.checked_mul(2).ok_or("USDC: i32 codes overflow")?.div_ceil(8);
+    if buf.len() < 4usize.saturating_add(codes_len) {
         return Err("USDC: truncated integer-coded 32-bit buffer".into());
     }
     let common = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -300,8 +331,11 @@ fn decode_encoded_i64(buf: &[u8], n: usize) -> Result<Vec<i64>, String> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let codes_len = (n * 2).div_ceil(8);
-    if buf.len() < 8 + codes_len {
+    if n > MAX_ARRAY_ELEMS {
+        return Err(format!("USDC: decoded i64 count {n} exceeds limit"));
+    }
+    let codes_len = n.checked_mul(2).ok_or("USDC: i64 codes overflow")?.div_ceil(8);
+    if buf.len() < 8usize.saturating_add(codes_len) {
         return Err("USDC: truncated integer-coded 64-bit buffer".into());
     }
     let common = i64::from_le_bytes(buf[0..8].try_into().unwrap());
@@ -374,6 +408,27 @@ impl<'a> Cursor<'a> {
         Ok(Self { data, pos })
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// Validates an uncompressed element count against both `max_elems` and remaining cursor bytes.
+    fn check_count(&self, n: usize, min_elem_bytes: usize, max_elems: usize, label: &str) -> Result<usize, String> {
+        if n > max_elems {
+            return Err(format!("USDC: {label} count {n} exceeds limit {max_elems}"));
+        }
+        if min_elem_bytes > 0 {
+            let need = n.checked_mul(min_elem_bytes).ok_or_else(|| format!("USDC: {label} size overflow"))?;
+            if need > self.remaining() {
+                return Err(format!(
+                    "USDC: {label} count {n} requires {need} bytes, only {} remaining",
+                    self.remaining()
+                ));
+            }
+        }
+        Ok(n)
+    }
+
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(n).ok_or("USDC: cursor overflow")?;
         if end > self.data.len() {
@@ -429,9 +484,10 @@ impl<'a> Cursor<'a> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let comp_len = self.read_u64()? as usize;
+        let max_len = encoded_int32_buffer_max_size(n)?;
+        let comp_len = usize::try_from(self.read_u64()?).map_err(|_| "USDC: compressed i32 length overflow")?;
         let comp = self.read_bytes(comp_len)?;
-        let encoded = crate_decompress(comp, encoded_int32_buffer_max_size(n))?;
+        let encoded = crate_decompress(comp, max_len)?;
         decode_encoded_i32(&encoded, n)
     }
 
@@ -443,9 +499,10 @@ impl<'a> Cursor<'a> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let comp_len = self.read_u64()? as usize;
+        let max_len = encoded_int64_buffer_max_size(n)?;
+        let comp_len = usize::try_from(self.read_u64()?).map_err(|_| "USDC: compressed i64 length overflow")?;
         let comp = self.read_bytes(comp_len)?;
-        let encoded = crate_decompress(comp, encoded_int64_buffer_max_size(n))?;
+        let encoded = crate_decompress(comp, max_len)?;
         decode_encoded_i64(&encoded, n)
     }
 }
@@ -493,9 +550,11 @@ impl<'a> CrateFile<'a> {
         if version.0 != 0 || version.1 > 12 {
             return Err(format!("unsupported .usdc Crate version {}.{}.{}", version.0, version.1, version.2));
         }
-        let toc_offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let toc_offset = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
+            .map_err(|_| "USDC: TOC offset overflow")?;
         let mut toc_cur = Cursor::new(bytes, toc_offset)?;
-        let n_sections = toc_cur.read_u64()? as usize;
+        let n_sections_raw = usize::try_from(toc_cur.read_u64()?).map_err(|_| "USDC: section count overflow")?;
+        let n_sections = toc_cur.check_count(n_sections_raw, 32, 4096, "TOC sections")?;
         let mut sections: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for _ in 0..n_sections {
             let name_raw = toc_cur.read_bytes(16)?;
@@ -503,25 +562,36 @@ impl<'a> CrateFile<'a> {
             let name = String::from_utf8_lossy(&name_raw[..name_end]).to_string();
             let start = toc_cur.read_i64()?;
             let size = toc_cur.read_i64()?;
-            if start < 0 || size < 0 || (start as usize).saturating_add(size as usize) > bytes.len() {
+            if start < 0 || size < 0 {
+                return Err(format!("USDC: section '{name}' has negative bounds ({start}, {size})"));
+            }
+            let start_u = usize::try_from(start).map_err(|_| format!("USDC: section '{name}' start overflow"))?;
+            let size_u = usize::try_from(size).map_err(|_| format!("USDC: section '{name}' size overflow"))?;
+            if start_u.checked_add(size_u).is_none_or(|end| end > bytes.len()) {
                 return Err(format!("USDC: section '{name}' bounds ({start}..+{size}) out of range"));
             }
-            sections.insert(name, (start as usize, size as usize));
+            sections.insert(name, (start_u, size_u));
         }
 
         // 1. TOKENS
         let tokens = if let Some(&(start, _)) = sections.get("TOKENS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_tokens = cur.read_u64()? as usize;
-            let uncomp_len = cur.read_u64()? as usize;
+            let num_tokens = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: token count overflow")?;
+            if num_tokens > MAX_TABLE_ENTRIES {
+                return Err(format!("USDC: token count {num_tokens} exceeds limit"));
+            }
+            let uncomp_len = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: token uncomp_len overflow")?;
             let raw = if version >= (0, 4, 0) {
-                let comp_len = cur.read_u64()? as usize;
+                let comp_len = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: token comp_len overflow")?;
                 let comp = cur.read_bytes(comp_len)?;
                 crate_decompress(comp, uncomp_len)?
             } else {
+                if uncomp_len > MAX_UNCOMPRESSED_BYTES {
+                    return Err(format!("USDC: uncompressed TOKENS size {uncomp_len} exceeds limit"));
+                }
                 cur.read_bytes(uncomp_len)?.to_vec()
             };
-            let mut toks = Vec::with_capacity(num_tokens);
+            let mut toks = Vec::with_capacity(num_tokens.min(raw.len()));
             let mut s = 0usize;
             for (i, &b) in raw.iter().enumerate() {
                 if b == 0 {
@@ -540,7 +610,8 @@ impl<'a> CrateFile<'a> {
         // 2. STRINGS
         let strings = if let Some(&(start, _)) = sections.get("STRINGS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_strings = cur.read_u64()? as usize;
+            let num_strings_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: string count overflow")?;
+            let num_strings = cur.check_count(num_strings_raw, 4, MAX_TABLE_ENTRIES, "STRINGS")?;
             let mut out = Vec::with_capacity(num_strings);
             for _ in 0..num_strings {
                 let tidx = cur.read_u32()? as usize;
@@ -554,24 +625,29 @@ impl<'a> CrateFile<'a> {
         // 3. FIELDS
         let fields = if let Some(&(start, _)) = sections.get("FIELDS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_fields = cur.read_u64()? as usize;
+            let num_fields = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: field count overflow")?;
+            if num_fields > MAX_TABLE_ENTRIES {
+                return Err(format!("USDC: field count {num_fields} exceeds limit"));
+            }
             let tok_indices = if version >= (0, 4, 0) {
                 cur.read_compressed_u32(num_fields)?
             } else {
+                cur.check_count(num_fields, 4, MAX_TABLE_ENTRIES, "FIELDS tokens")?;
                 let mut v = Vec::with_capacity(num_fields);
                 for _ in 0..num_fields {
                     v.push(cur.read_u32()?);
                 }
                 v
             };
+            let reps_bytes = num_fields.checked_mul(8).ok_or("USDC: FIELDS reps size overflow")?;
             let reps_raw = if version >= (0, 4, 0) {
-                let comp_len = cur.read_u64()? as usize;
+                let comp_len = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: FIELDS comp_len overflow")?;
                 let comp = cur.read_bytes(comp_len)?;
-                crate_decompress(comp, num_fields * 8)?
+                crate_decompress(comp, reps_bytes)?
             } else {
-                cur.read_bytes(num_fields * 8)?.to_vec()
+                cur.read_bytes(reps_bytes)?.to_vec()
             };
-            if reps_raw.len() < num_fields * 8 {
+            if reps_raw.len() < reps_bytes {
                 return Err("USDC: truncated FIELDS ValueRep table".into());
             }
             let mut out = Vec::with_capacity(num_fields);
@@ -587,10 +663,14 @@ impl<'a> CrateFile<'a> {
         // 4. FIELDSETS
         let fieldsets = if let Some(&(start, _)) = sections.get("FIELDSETS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_indices = cur.read_u64()? as usize;
+            let num_indices = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: fieldsets count overflow")?;
+            if num_indices > MAX_ARRAY_ELEMS {
+                return Err(format!("USDC: fieldsets count {num_indices} exceeds limit"));
+            }
             if version >= (0, 4, 0) {
                 cur.read_compressed_u32(num_indices)?
             } else {
+                cur.check_count(num_indices, 4, MAX_ARRAY_ELEMS, "FIELDSETS")?;
                 let mut v = Vec::with_capacity(num_indices);
                 for _ in 0..num_indices {
                     v.push(cur.read_u32()?);
@@ -604,8 +684,14 @@ impl<'a> CrateFile<'a> {
         // 5. PATHS
         let paths = if let Some(&(start, _)) = sections.get("PATHS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_paths = cur.read_u64()? as usize;
-            let num_encoded = cur.read_u64()? as usize;
+            let num_paths = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: path count overflow")?;
+            if num_paths > MAX_TABLE_ENTRIES {
+                return Err(format!("USDC: path count {num_paths} exceeds limit"));
+            }
+            let num_encoded = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: encoded path count overflow")?;
+            if num_encoded > MAX_TABLE_ENTRIES {
+                return Err(format!("USDC: encoded path count {num_encoded} exceeds limit"));
+            }
             let path_indexes = cur.read_compressed_u32(num_encoded)?;
             let elem_tokens = cur.read_compressed_i32(num_encoded)?;
             let jumps = cur.read_compressed_i32(num_encoded)?;
@@ -613,8 +699,9 @@ impl<'a> CrateFile<'a> {
             if num_encoded > 0 {
                 let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
                 let mut visited = 0usize;
+                let max_visits = num_encoded.saturating_mul(2).saturating_add(16);
                 while let Some((idx, parent)) = stack.pop() {
-                    if idx >= num_encoded || visited > num_encoded * 2 + 16 {
+                    if idx >= num_encoded || visited > max_visits {
                         continue;
                     }
                     visited += 1;
@@ -624,11 +711,14 @@ impl<'a> CrateFile<'a> {
                     let is_prop = elem < 0;
                     let tidx = elem.unsigned_abs() as usize;
                     let tok = tokens.get(tidx).map(String::as_str).unwrap_or("");
+                    let is_variant_sel = !is_prop && tok.starts_with('{');
                     let cur_path = if parent.is_empty() {
                         if tok.is_empty() {
                             "/".to_string()
                         } else if is_prop {
                             format!("/.{tok}")
+                        } else if is_variant_sel {
+                            format!("/{tok}")
                         } else {
                             format!("/{tok}")
                         }
@@ -636,6 +726,8 @@ impl<'a> CrateFile<'a> {
                         if is_prop { format!("/.{tok}") } else { format!("/{tok}") }
                     } else if is_prop {
                         format!("{parent}.{tok}")
+                    } else if is_variant_sel {
+                        format!("{parent}{tok}")
                     } else {
                         format!("{parent}/{tok}")
                     };
@@ -645,11 +737,18 @@ impl<'a> CrateFile<'a> {
                     let has_child = jump > 0 || jump == -1;
                     let has_sibling = jump > 0 || jump == -2;
                     if has_sibling {
-                        let sib = if jump == -2 { idx + 1 } else { idx + jump as usize };
-                        stack.push((sib, parent));
+                        let sib_opt = if jump == -2 { idx.checked_add(1) } else { idx.checked_add(jump as usize) };
+                        if let Some(sib) = sib_opt
+                            && sib < num_encoded
+                        {
+                            stack.push((sib, parent));
+                        }
                     }
-                    if has_child {
-                        stack.push((idx + 1, cur_path));
+                    if has_child
+                        && let Some(ch) = idx.checked_add(1)
+                        && ch < num_encoded
+                    {
+                        stack.push((ch, cur_path));
                     }
                 }
             }
@@ -661,7 +760,10 @@ impl<'a> CrateFile<'a> {
         // 6. SPECS
         let specs = if let Some(&(start, _)) = sections.get("SPECS") {
             let mut cur = Cursor::new(bytes, start)?;
-            let num_specs = cur.read_u64()? as usize;
+            let num_specs = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: spec count overflow")?;
+            if num_specs > MAX_TABLE_ENTRIES {
+                return Err(format!("USDC: spec count {num_specs} exceeds limit"));
+            }
             let p_idx = cur.read_compressed_u32(num_specs)?;
             let fs_idx = cur.read_compressed_u32(num_specs)?;
             let st_idx = cur.read_compressed_u32(num_specs)?;
@@ -674,7 +776,7 @@ impl<'a> CrateFile<'a> {
     }
 
     fn unpack_value(&self, rep: u64, depth: usize) -> Result<UsdValue, String> {
-        if depth > 16 {
+        if depth > MAX_VALUE_DEPTH {
             return Ok(UsdValue::NoneVal);
         }
         let is_array = (rep & REP_IS_ARRAY) != 0;
@@ -688,12 +790,14 @@ impl<'a> CrateFile<'a> {
         }
 
         if is_array {
-            return self.unpack_array(ty, payload as usize, is_compressed);
+            let off = usize::try_from(payload).map_err(|_| "USDC: array offset overflow")?;
+            return self.unpack_array(ty, off, is_compressed);
         }
         if is_inlined {
             return Ok(self.unpack_inlined(ty, payload));
         }
-        let mut cur = Cursor::new(self.bytes, payload as usize)?;
+        let off = usize::try_from(payload).map_err(|_| "USDC: value offset overflow")?;
+        let mut cur = Cursor::new(self.bytes, off)?;
         self.unpack_out_of_line(ty, &mut cur, depth)
     }
 
@@ -734,6 +838,20 @@ impl<'a> CrateFile<'a> {
             TY_VEC4D | TY_VEC4F | TY_VEC4H | TY_VEC4I => {
                 let vals = (0..4).map(|k| UsdValue::Num(((payload >> (8 * k)) as i8) as f64)).collect();
                 UsdValue::Tuple(vals)
+            }
+            TY_MATRIX2D => {
+                let d: [f64; 2] = std::array::from_fn(|k| ((payload >> (8 * k)) as i8) as f64);
+                let rows = (0..2)
+                    .map(|r| UsdValue::Tuple((0..2).map(|c| UsdValue::Num(if r == c { d[r] } else { 0.0 })).collect()))
+                    .collect();
+                UsdValue::Tuple(rows)
+            }
+            TY_MATRIX3D => {
+                let d: [f64; 3] = std::array::from_fn(|k| ((payload >> (8 * k)) as i8) as f64);
+                let rows = (0..3)
+                    .map(|r| UsdValue::Tuple((0..3).map(|c| UsdValue::Num(if r == c { d[r] } else { 0.0 })).collect()))
+                    .collect();
+                UsdValue::Tuple(rows)
             }
             TY_MATRIX4D => {
                 let d: [f64; 4] = std::array::from_fn(|k| ((payload >> (8 * k)) as i8) as f64);
@@ -914,7 +1032,8 @@ impl<'a> CrateFile<'a> {
                 }
             }
             TY_PATH_VECTOR => {
-                let n = cur.read_u64()? as usize;
+                let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: path vector count overflow")?;
+                let n = cur.check_count(n_raw, 4, MAX_ARRAY_ELEMS, "path vector")?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(UsdValue::Path(self.path(cur.read_u32()?).to_string()));
@@ -922,7 +1041,8 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(v))
             }
             TY_TOKEN_VECTOR => {
-                let n = cur.read_u64()? as usize;
+                let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: token vector count overflow")?;
+                let n = cur.check_count(n_raw, 4, MAX_ARRAY_ELEMS, "token vector")?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(UsdValue::Str(self.token(cur.read_u32()?).to_string()));
@@ -930,7 +1050,8 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(v))
             }
             TY_STRING_VECTOR => {
-                let n = cur.read_u64()? as usize;
+                let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: string vector count overflow")?;
+                let n = cur.check_count(n_raw, 4, MAX_ARRAY_ELEMS, "string vector")?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(UsdValue::Str(self.string(cur.read_u32()?).to_string()));
@@ -938,7 +1059,8 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(v))
             }
             TY_DOUBLE_VECTOR => {
-                let n = cur.read_u64()? as usize;
+                let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: double vector count overflow")?;
+                let n = cur.check_count(n_raw, 8, MAX_ARRAY_ELEMS, "double vector")?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(UsdValue::Num(cur.read_f64()?));
@@ -946,7 +1068,8 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(v))
             }
             TY_VARIANT_SELECTION_MAP => {
-                let n = cur.read_u64()? as usize;
+                let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: variant map count overflow")?;
+                let n = cur.check_count(n_raw, 8, MAX_TABLE_ENTRIES, "variant selection map")?;
                 let mut map = BTreeMap::new();
                 for _ in 0..n {
                     let k = self.string(cur.read_u32()?).to_string();
@@ -956,19 +1079,32 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Dict(map))
             }
             TY_TIME_SAMPLES => {
-                // Relative offset to times ValueRep, then relative offset to values list
+                // Relative offset to `times` ValueRep (when `times_rel >= 8`, inline times payload +
+                // 8-byte ValueRep immediately precede `vals_rel`; when `times_rel < 0`, `times` was
+                // deduplicated earlier and `vals_rel` immediately follows `times_rel`).
                 let times_pos = cur.pos;
-                let _times_rel = cur.read_i64()?;
+                let times_rel = cur.read_i64()?;
+                if times_rel >= 8 {
+                    let after_times = (times_pos as i64)
+                        .checked_add(times_rel)
+                        .and_then(|p| p.checked_add(8))
+                        .ok_or("USDC: TimeSamples times offset overflow")?;
+                    if after_times < 0 || (after_times as usize) > self.bytes.len() {
+                        return Ok(UsdValue::NoneVal);
+                    }
+                    cur.pos = after_times as usize;
+                } else if times_rel > 0 {
+                    return Ok(UsdValue::NoneVal);
+                }
                 let vals_pos = cur.pos;
                 let vals_rel = cur.read_i64()?;
-                let _ = times_pos;
                 let target = (vals_pos as i64).checked_add(vals_rel).ok_or("USDC: TimeSamples offset overflow")?;
                 if target < 0 || (target as usize) > self.bytes.len() {
                     return Ok(UsdValue::NoneVal);
                 }
                 let mut vcur = Cursor::new(self.bytes, target as usize)?;
-                let n_vals = vcur.read_u64()? as usize;
-                if n_vals == 0 {
+                let n_vals = usize::try_from(vcur.read_u64()?).map_err(|_| "USDC: TimeSamples count overflow")?;
+                if n_vals == 0 || vcur.remaining() < 8 {
                     return Ok(UsdValue::NoneVal);
                 }
                 let first_rep = vcur.read_u64()?;
@@ -980,14 +1116,59 @@ impl<'a> CrateFile<'a> {
     }
 
     fn read_dictionary(&self, cur: &mut Cursor<'a>, depth: usize) -> Result<UsdValue, String> {
-        let n = cur.read_u64()? as usize;
+        if depth > MAX_VALUE_DEPTH {
+            return Ok(UsdValue::Dict(BTreeMap::new()));
+        }
+        let n_raw = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: dictionary count overflow")?;
+        // Each entry takes at least 4 (StringIndex) + 8 (int64 relative offset) = 12 bytes.
+        let n = cur.check_count(n_raw, 12, MAX_TABLE_ENTRIES, "dictionary")?;
         let mut map = BTreeMap::new();
         for _ in 0..n {
             let key = self.string(cur.read_u32()?).to_string();
-            let word = cur.read_u64()?;
-            // Standard OpenUSD Crate prefixes each dictionary value with `uint64_t size (= 8)` before ValueRep.
-            let rep = if word == 8 { cur.read_u64()? } else { word };
-            let val = self.unpack_value(rep, depth + 1)?;
+            // OpenUSD Crate `_Write(VtDictionary)` writes each value via recursive relative offset:
+            //   pos0:      int64_t rel_offset (from pos0 to ValueRep)
+            //   pos0 + 8:  [K bytes out-of-line value payload, if rel_offset > 8]
+            //   rep_pos:   uint64_t ValueRep (at pos0 + rel_offset)
+            //   next:      pos0 + rel_offset + 8 (for rel_offset >= 8) or pos0 + 8 (for rel_offset <= 0)
+            let pos0 = cur.pos;
+            let rel_offset = cur.read_i64()?;
+            let rep_opt: Option<u64> = if rel_offset == 0 {
+                None
+            } else if rel_offset >= 8 {
+                let rep_pos_i = (pos0 as i64).checked_add(rel_offset).ok_or("USDC: dictionary offset overflow")?;
+                let rep_pos = usize::try_from(rep_pos_i).map_err(|_| "USDC: dictionary offset negative")?;
+                let next_pos = rep_pos.checked_add(8).ok_or("USDC: dictionary next offset overflow")?;
+                if next_pos > self.bytes.len() {
+                    return Err(format!("USDC: dictionary entry offset {rep_pos}..{next_pos} out of bounds"));
+                }
+                let mut rcur = Cursor::new(self.bytes, rep_pos)?;
+                let mut rep = rcur.read_u64()?;
+                // Fallback sanity check: standard ValueRep reserves bits 56..60 as zero and ty <= 64.
+                let is_plausible_rep = |r: u64| (r & 0x1F00_0000_0000_0000) == 0 && ((r >> 48) & 0xFF) <= 64;
+                if rel_offset > 8 && !is_plausible_rep(rep) && pos0 + 16 <= self.bytes.len() {
+                    let mut alt_cur = Cursor::new(self.bytes, pos0 + 8)?;
+                    let alt_rep = alt_cur.read_u64()?;
+                    if is_plausible_rep(alt_rep) {
+                        rep = alt_rep;
+                    }
+                }
+                cur.pos = next_pos;
+                Some(rep)
+            } else if rel_offset < 0 {
+                let rep_pos_i = (pos0 as i64).checked_add(rel_offset).ok_or("USDC: dictionary neg offset overflow")?;
+                if rep_pos_i < 0 {
+                    return Err("USDC: dictionary negative offset before start of file".into());
+                }
+                let rep_pos = rep_pos_i as usize;
+                let mut rcur = Cursor::new(self.bytes, rep_pos)?;
+                Some(rcur.read_u64()?)
+            } else {
+                return Err(format!("USDC: invalid dictionary relative offset {rel_offset}"));
+            };
+            let val = match rep_opt {
+                Some(rep) => self.unpack_value(rep, depth + 1).unwrap_or(UsdValue::NoneVal),
+                None => UsdValue::NoneVal,
+            };
             map.insert(key, val);
         }
         Ok(UsdValue::Dict(map))
@@ -1000,19 +1181,23 @@ impl<'a> CrateFile<'a> {
         let h = cur.read_u8()?;
         let is_explicit = (h & 0x01) != 0;
         let read_vec = |c: &mut Cursor<'a>, f: &mut F| -> Result<Vec<UsdValue>, String> {
-            let n = c.read_u64()? as usize;
+            let n_raw = usize::try_from(c.read_u64()?).map_err(|_| "USDC: ListOp count overflow")?;
+            // Every ListOp item consumes at least 4 bytes (index or int32).
+            let n = c.check_count(n_raw, 4, MAX_TABLE_ENTRIES, "ListOp items")?;
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
                 v.push(f(c)?);
             }
             Ok(v)
         };
+        // OpenUSD Crate serializes SdfListOp vectors in the order:
+        //   explicit (0x02), added (0x04), prepended (0x20), appended (0x40), deleted (0x08), ordered (0x10).
         let explicit = if (h & 0x02) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
         let added = if (h & 0x04) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
-        let _deleted = if (h & 0x08) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
-        let ordered = if (h & 0x10) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
         let prepended = if (h & 0x20) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
         let appended = if (h & 0x40) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
+        let _deleted = if (h & 0x08) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
+        let ordered = if (h & 0x10) != 0 { read_vec(cur, &mut read_item)? } else { Vec::new() };
 
         let mut combined = if is_explicit {
             explicit
@@ -1036,19 +1221,24 @@ impl<'a> CrateFile<'a> {
         if n == 0 {
             return Ok(UsdValue::Array(Vec::new()));
         }
+        if n > MAX_ARRAY_ELEMS {
+            return Err(format!("USDC: array length {n} exceeds limit {MAX_ARRAY_ELEMS}"));
+        }
         match ty {
             TY_INT => {
                 let vals: Vec<i32> = if is_compressed && n >= MIN_COMPRESSED_ARRAY_SIZE {
                     cur.read_compressed_i32(n)?
                 } else {
+                    cur.check_count(n, 4, MAX_ARRAY_ELEMS, "int[]")?;
                     (0..n).map(|_| cur.read_i32()).collect::<Result<_, _>>()?
                 };
-                Ok(UsdValue::Array(vals.into_iter().map(|v| UsdValue::Num(v as f64)).collect()))
+                Ok(UsdValue::IntArray(vals))
             }
             TY_UINT => {
                 let vals: Vec<u32> = if is_compressed && n >= MIN_COMPRESSED_ARRAY_SIZE {
                     cur.read_compressed_u32(n)?
                 } else {
+                    cur.check_count(n, 4, MAX_ARRAY_ELEMS, "uint[]")?;
                     (0..n).map(|_| cur.read_u32()).collect::<Result<_, _>>()?
                 };
                 Ok(UsdValue::Array(vals.into_iter().map(|v| UsdValue::Num(v as f64)).collect()))
@@ -1057,6 +1247,7 @@ impl<'a> CrateFile<'a> {
                 let vals: Vec<i64> = if is_compressed && n >= MIN_COMPRESSED_ARRAY_SIZE {
                     cur.read_compressed_i64(n)?
                 } else {
+                    cur.check_count(n, 8, MAX_ARRAY_ELEMS, "int64[]")?;
                     (0..n).map(|_| cur.read_i64()).collect::<Result<_, _>>()?
                 };
                 Ok(UsdValue::Array(vals.into_iter().map(|v| UsdValue::Num(v as f64)).collect()))
@@ -1065,6 +1256,7 @@ impl<'a> CrateFile<'a> {
                 let vals: Vec<u64> = if is_compressed && n >= MIN_COMPRESSED_ARRAY_SIZE {
                     cur.read_compressed_i64(n)?.into_iter().map(|v| v as u64).collect()
                 } else {
+                    cur.check_count(n, 8, MAX_ARRAY_ELEMS, "uint64[]")?;
                     (0..n).map(|_| cur.read_u64()).collect::<Result<_, _>>()?
                 };
                 Ok(UsdValue::Array(vals.into_iter().map(|v| UsdValue::Num(v as f64)).collect()))
@@ -1090,6 +1282,7 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(raw.into_iter().map(|b| UsdValue::Num(b as f64)).collect()))
             }
             TY_TOKEN => {
+                cur.check_count(n, 4, MAX_ARRAY_ELEMS, "token[]")?;
                 let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
                     out.push(UsdValue::Str(self.token(cur.read_u32()?).to_string()));
@@ -1097,6 +1290,7 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(out))
             }
             TY_STRING => {
+                cur.check_count(n, 4, MAX_ARRAY_ELEMS, "string[]")?;
                 let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
                     out.push(UsdValue::Str(self.string(cur.read_u32()?).to_string()));
@@ -1104,6 +1298,7 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(out))
             }
             TY_ASSET_PATH => {
+                cur.check_count(n, 4, MAX_ARRAY_ELEMS, "asset[]")?;
                 let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
                     out.push(UsdValue::Asset(self.token(cur.read_u32()?).to_string()));
@@ -1111,6 +1306,7 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(out))
             }
             TY_PATH => {
+                cur.check_count(n, 4, MAX_ARRAY_ELEMS, "path[]")?;
                 let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
                     out.push(UsdValue::Path(self.path(cur.read_u32()?).to_string()));
@@ -1118,7 +1314,7 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(out))
             }
             TY_VEC2F => self.read_vec_array_f32(&mut cur, n, 2, is_compressed),
-            TY_VEC3F => self.read_vec_array_f32(&mut cur, n, 3, is_compressed),
+            TY_VEC3F => self.read_vec3_array_f32_compact(&mut cur, n, is_compressed),
             TY_VEC4F => self.read_vec_array_f32(&mut cur, n, 4, is_compressed),
             TY_VEC2D => self.read_vec_array_f64(&mut cur, n, 2, is_compressed),
             TY_VEC3D => self.read_vec_array_f64(&mut cur, n, 3, is_compressed),
@@ -1130,8 +1326,9 @@ impl<'a> CrateFile<'a> {
             TY_VEC3I => self.read_vec_array_i32(&mut cur, n, 3, is_compressed),
             TY_VEC4I => self.read_vec_array_i32(&mut cur, n, 4, is_compressed),
             TY_QUATF => {
-                let raw = self.read_maybe_compressed_bytes(&mut cur, n * 16, is_compressed)?;
-                let mut out = Vec::with_capacity(n);
+                let bytes_len = n.checked_mul(16).ok_or("USDC: quatf[] size overflow")?;
+                let raw = self.read_maybe_compressed_bytes(&mut cur, bytes_len, is_compressed)?;
+                let mut out = Vec::with_capacity(raw.len() / 16);
                 for chunk in raw.chunks_exact(16) {
                     let ix = f32::from_le_bytes(chunk[0..4].try_into().unwrap()) as f64;
                     let iy = f32::from_le_bytes(chunk[4..8].try_into().unwrap()) as f64;
@@ -1147,8 +1344,9 @@ impl<'a> CrateFile<'a> {
                 Ok(UsdValue::Array(out))
             }
             TY_QUATD => {
-                let raw = self.read_maybe_compressed_bytes(&mut cur, n * 32, is_compressed)?;
-                let mut out = Vec::with_capacity(n);
+                let bytes_len = n.checked_mul(32).ok_or("USDC: quatd[] size overflow")?;
+                let raw = self.read_maybe_compressed_bytes(&mut cur, bytes_len, is_compressed)?;
+                let mut out = Vec::with_capacity(raw.len() / 32);
                 for chunk in raw.chunks_exact(32) {
                     let ix = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
                     let iy = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
@@ -1173,8 +1371,11 @@ impl<'a> CrateFile<'a> {
         uncomp_len: usize,
         is_compressed: bool,
     ) -> Result<Vec<u8>, String> {
+        if uncomp_len > MAX_UNCOMPRESSED_BYTES {
+            return Err(format!("USDC: array byte length {uncomp_len} exceeds 512 MiB limit"));
+        }
         if is_compressed {
-            let comp_len = cur.read_u64()? as usize;
+            let comp_len = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: compressed length overflow")?;
             let comp = cur.read_bytes(comp_len)?;
             crate_decompress(comp, uncomp_len)
         } else {
@@ -1190,7 +1391,7 @@ impl<'a> CrateFile<'a> {
         elem_bytes: usize,
     ) -> Result<Vec<f64>, String> {
         let decode_raw = |raw: &[u8], count: usize| -> Result<Vec<f64>, String> {
-            let mut out = Vec::with_capacity(count);
+            let mut out = Vec::with_capacity(count.min(raw.len() / elem_bytes.max(1)));
             match elem_bytes {
                 2 => {
                     for c in raw.chunks_exact(2).take(count) {
@@ -1211,8 +1412,9 @@ impl<'a> CrateFile<'a> {
             Ok(out)
         };
 
+        let raw_bytes = n.checked_mul(elem_bytes).ok_or("USDC: float[] byte size overflow")?;
         if !is_compressed || n < MIN_COMPRESSED_ARRAY_SIZE {
-            let raw = cur.read_bytes(n * elem_bytes)?;
+            let raw = cur.read_bytes(raw_bytes)?;
             return decode_raw(raw, n);
         }
 
@@ -1224,22 +1426,23 @@ impl<'a> CrateFile<'a> {
         let code = cur.read_i8()?;
         match code {
             0 => {
-                let raw = cur.read_bytes(n * elem_bytes)?;
+                let raw = cur.read_bytes(raw_bytes)?;
                 decode_raw(raw, n)
             }
             1 => {
-                let comp_len = cur.read_u64()? as usize;
+                let comp_len = usize::try_from(cur.read_u64()?).map_err(|_| "USDC: float[] comp_len overflow")?;
                 let comp = cur.read_bytes(comp_len)?;
-                let raw = crate_decompress(comp, n * elem_bytes)?;
+                let raw = crate_decompress(comp, raw_bytes)?;
                 decode_raw(&raw, n)
             }
             2 | 116 => {
                 // 't' (LookupTable)
                 let lut_len = cur.read_u32()? as usize;
-                let lut_raw = cur.read_bytes(lut_len * elem_bytes)?;
+                let lut_bytes = lut_len.checked_mul(elem_bytes).ok_or("USDC: float LUT size overflow")?;
+                let lut_raw = cur.read_bytes(lut_bytes)?;
                 let lut = decode_raw(lut_raw, lut_len)?;
                 let indices = cur.read_compressed_u32(n)?;
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(indices.len());
                 for idx in indices {
                     out.push(lut.get(idx as usize).copied().unwrap_or(0.0));
                 }
@@ -1254,6 +1457,37 @@ impl<'a> CrateFile<'a> {
         }
     }
 
+    /// Decodes `point3f[]` / `vec3f[]` / `color3f[]` directly into compact [`UsdValue::Vec3Array`]
+    /// (`12 B/elem`, single allocation) instead of boxed `UsdValue::Tuple` nodes (`~208 B/elem`).
+    fn read_vec3_array_f32_compact(
+        &self,
+        cur: &mut Cursor<'a>,
+        n: usize,
+        is_compressed: bool,
+    ) -> Result<UsdValue, String> {
+        let bytes_len = n.checked_mul(12).ok_or("USDC: vec3f[] size overflow")?;
+        if !is_compressed {
+            let raw = cur.read_bytes(bytes_len)?;
+            let mut out = Vec::with_capacity(n);
+            for chunk in raw.chunks_exact(12) {
+                let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                out.push([x, y, z]);
+            }
+            return Ok(UsdValue::Vec3Array(out));
+        }
+        let raw = self.read_maybe_compressed_bytes(cur, bytes_len, true)?;
+        let mut out = Vec::with_capacity(raw.len() / 12);
+        for chunk in raw.chunks_exact(12) {
+            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            out.push([x, y, z]);
+        }
+        Ok(UsdValue::Vec3Array(out))
+    }
+
     fn read_vec_array_f32(
         &self,
         cur: &mut Cursor<'a>,
@@ -1261,8 +1495,9 @@ impl<'a> CrateFile<'a> {
         k: usize,
         is_compressed: bool,
     ) -> Result<UsdValue, String> {
-        let raw = self.read_maybe_compressed_bytes(cur, n * k * 4, is_compressed)?;
-        let mut out = Vec::with_capacity(n);
+        let bytes_len = n.checked_mul(k).and_then(|v| v.checked_mul(4)).ok_or("USDC: vecf[] size overflow")?;
+        let raw = self.read_maybe_compressed_bytes(cur, bytes_len, is_compressed)?;
+        let mut out = Vec::with_capacity(raw.len() / (k * 4));
         for chunk in raw.chunks_exact(k * 4) {
             let mut tup = Vec::with_capacity(k);
             for j in 0..k {
@@ -1281,8 +1516,9 @@ impl<'a> CrateFile<'a> {
         k: usize,
         is_compressed: bool,
     ) -> Result<UsdValue, String> {
-        let raw = self.read_maybe_compressed_bytes(cur, n * k * 8, is_compressed)?;
-        let mut out = Vec::with_capacity(n);
+        let bytes_len = n.checked_mul(k).and_then(|v| v.checked_mul(8)).ok_or("USDC: vecd[] size overflow")?;
+        let raw = self.read_maybe_compressed_bytes(cur, bytes_len, is_compressed)?;
+        let mut out = Vec::with_capacity(raw.len() / (k * 8));
         for chunk in raw.chunks_exact(k * 8) {
             let mut tup = Vec::with_capacity(k);
             for j in 0..k {
@@ -1301,8 +1537,9 @@ impl<'a> CrateFile<'a> {
         k: usize,
         is_compressed: bool,
     ) -> Result<UsdValue, String> {
-        let raw = self.read_maybe_compressed_bytes(cur, n * k * 2, is_compressed)?;
-        let mut out = Vec::with_capacity(n);
+        let bytes_len = n.checked_mul(k).and_then(|v| v.checked_mul(2)).ok_or("USDC: vech[] size overflow")?;
+        let raw = self.read_maybe_compressed_bytes(cur, bytes_len, is_compressed)?;
+        let mut out = Vec::with_capacity(raw.len() / (k * 2));
         for chunk in raw.chunks_exact(k * 2) {
             let mut tup = Vec::with_capacity(k);
             for j in 0..k {
@@ -1321,8 +1558,9 @@ impl<'a> CrateFile<'a> {
         k: usize,
         is_compressed: bool,
     ) -> Result<UsdValue, String> {
-        let raw = self.read_maybe_compressed_bytes(cur, n * k * 4, is_compressed)?;
-        let mut out = Vec::with_capacity(n);
+        let bytes_len = n.checked_mul(k).and_then(|v| v.checked_mul(4)).ok_or("USDC: veci[] size overflow")?;
+        let raw = self.read_maybe_compressed_bytes(cur, bytes_len, is_compressed)?;
+        let mut out = Vec::with_capacity(raw.len() / (k * 4));
         for chunk in raw.chunks_exact(k * 4) {
             let mut tup = Vec::with_capacity(k);
             for j in 0..k {
@@ -1335,21 +1573,120 @@ impl<'a> CrateFile<'a> {
     }
 
     /// Reads all `(field_name, decoded_value)` pairs belonging to fieldset starting at `fs_idx`.
-    fn fieldset_fields(&self, fs_idx: u32) -> Result<BTreeMap<String, UsdValue>, String> {
+    /// Non-critical field decode failures degrade to [`UsdValue::NoneVal`] so newer Crate/Omniverse
+    /// custom metadata fields never abort import of valid geometry and physics specs.
+    fn fieldset_fields(&self, fs_idx: u32) -> BTreeMap<String, UsdValue> {
         let mut out = BTreeMap::new();
         let mut i = fs_idx as usize;
-        while let Some(&fidx) = self.fieldsets.get(i) {
+        let max_fields = self.fieldsets.len().saturating_sub(i);
+        for _ in 0..max_fields {
+            let Some(&fidx) = self.fieldsets.get(i) else { break };
             if fidx == u32::MAX {
                 break;
             }
             if let Some(&(tidx, rep)) = self.fields.get(fidx as usize) {
                 let name = self.token(tidx).to_string();
-                let val = self.unpack_value(rep, 0)?;
+                let val = self.unpack_value(rep, 0).unwrap_or(UsdValue::NoneVal);
                 out.insert(name, val);
             }
             i += 1;
         }
-        Ok(out)
+        out
+    }
+}
+
+/// Returns `true` for large shading/skinning mesh attributes that OMP does not consume and can
+/// skip unpacking entirely during binary Crate decoding (avoiding multi-hundred-MB allocations).
+fn is_skippable_usdc_attr(prop_name: &str) -> bool {
+    matches!(
+        prop_name,
+        "normals"
+            | "primvars:normals"
+            | "primvars:st"
+            | "primvars:st:indices"
+            | "primvars:st0"
+            | "primvars:st0:indices"
+            | "primvars:st1"
+            | "primvars:st1:indices"
+            | "primvars:uv"
+            | "primvars:uv:indices"
+            | "primvars:UVMap"
+            | "primvars:UVMap:indices"
+            | "primvars:tangents"
+            | "primvars:bitangents"
+            | "velocities"
+            | "accelerations"
+            | "primvars:ial_wear"
+            | "skel:jointIndices"
+            | "skel:jointWeights"
+    )
+}
+
+/// Resolves variant selection brackets `{set=sel}` inside a Crate spec path against authored
+/// `variantSelection` maps. Returns `Some(clean_path)` when all bracketed variant selections match
+/// the active selection (or when no brackets are present), and `None` for unselected variant branches.
+fn resolve_variant_path(path: &str, selections: &BTreeMap<String, BTreeMap<String, String>>) -> Option<String> {
+    if !path.contains('{') {
+        return Some(path.to_string());
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(open) = rest.find('{') {
+        let prefix_part = &rest[..open];
+        out.push_str(prefix_part);
+        let after_open = &rest[open + 1..];
+        let close = after_open.find('}')?;
+        let inner = &after_open[..close];
+        let (vset, vsel) = inner.split_once('=')?;
+        if vsel.is_empty() {
+            return None;
+        }
+        let host_path = out.trim_end_matches('/');
+        let selected = selections.get(host_path).and_then(|m| m.get(vset)).map(String::as_str);
+        if selected != Some(vsel) {
+            return None;
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Merges weaker metadata/apiSchemas from a selected `SPEC_VARIANT` underneath a prim spec.
+fn merge_variant_fields_under(prim: &mut UsdPrim, mut fields: BTreeMap<String, UsdValue>) {
+    if prim.type_name.is_empty()
+        && let Some(tn) = fields.remove("typeName").and_then(|v| v.as_str().map(str::to_string))
+    {
+        prim.type_name = tn;
+    } else {
+        fields.remove("typeName");
+    }
+    fields.remove("specifier");
+    fields.remove("primChildren");
+    fields.remove("properties");
+    if let Some(apis) = fields.get("apiSchemas").map(UsdValue::as_str_array) {
+        for api in apis {
+            if !prim.api_schemas.contains(&api) {
+                prim.api_schemas.push(api);
+            }
+        }
+    }
+    for (k, v) in fields {
+        if matches!(k.as_str(), "references" | "payload" | "apiSchemas")
+            && let Some(existing) = prim.metadata.get_mut(&k)
+        {
+            let mut merged = match std::mem::replace(existing, UsdValue::NoneVal) {
+                UsdValue::Array(arr) => arr,
+                other => vec![other],
+            };
+            match v {
+                UsdValue::Array(more) => merged.extend(more),
+                other => merged.push(other),
+            }
+            *existing = UsdValue::Array(merged);
+        } else {
+            prim.metadata.entry(k).or_insert(v);
+        }
     }
 }
 
@@ -1362,14 +1699,32 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
     let mut stage_meta: BTreeMap<String, UsdValue> = BTreeMap::new();
     let mut prim_map: BTreeMap<String, UsdPrim> = BTreeMap::new();
     let mut prop_entries: Vec<(String, String, bool, UsdAttr)> = Vec::new();
+    let mut variant_prop_entries: Vec<(String, String, bool, UsdAttr)> = Vec::new();
     let mut child_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut variant_selections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut pending_variant_specs: Vec<(String, u32, u32)> = Vec::new();
 
+    // Pass 1: decode non-variant specs and collect prim `variantSelection` maps.
     for &(pidx, fs_idx, spec_ty) in &cf.specs {
-        let path = cf.path(pidx).to_string();
+        if !matches!(spec_ty, SPEC_PSEUDO_ROOT | SPEC_PRIM | SPEC_ATTRIBUTE | SPEC_RELATIONSHIP | SPEC_VARIANT) {
+            continue;
+        }
+        let path = cf.path(pidx);
         if path.is_empty() {
             continue;
         }
-        let mut fields = cf.fieldset_fields(fs_idx)?;
+        if path.contains('{') {
+            pending_variant_specs.push((path.to_string(), fs_idx, spec_ty));
+            continue;
+        }
+        if spec_ty == SPEC_ATTRIBUTE
+            && let Some((_, prop_name)) = path.rsplit_once('.')
+            && is_skippable_usdc_attr(prop_name)
+        {
+            continue;
+        }
+        let path = path.to_string();
+        let mut fields = cf.fieldset_fields(fs_idx);
         match spec_ty {
             SPEC_PSEUDO_ROOT => {
                 if let Some(UsdValue::Array(children)) = fields.remove("primChildren") {
@@ -1379,6 +1734,14 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
                 stage_meta.extend(fields);
             }
             SPEC_PRIM => {
+                if let Some(UsdValue::Dict(vsel)) = fields.get("variantSelection") {
+                    let entry = variant_selections.entry(path.clone()).or_default();
+                    for (k, v) in vsel {
+                        if let Some(s) = v.as_str() {
+                            entry.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
                 let specifier = fields
                     .remove("specifier")
                     .and_then(|v| v.as_str().map(str::to_string))
@@ -1433,6 +1796,86 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
         }
     }
 
+    // Pass 2: merge active variant specs (`SPEC_VARIANT` and descendants inside selected variants),
+    // discarding unselected variant branches so they never duplicate prims or break paths.
+    if !pending_variant_specs.is_empty() && !variant_selections.is_empty() {
+        for (raw_path, fs_idx, spec_ty) in pending_variant_specs {
+            let Some(clean_path) = resolve_variant_path(&raw_path, &variant_selections) else {
+                continue;
+            };
+            if clean_path.is_empty() || clean_path == "/" {
+                continue;
+            }
+            if spec_ty == SPEC_ATTRIBUTE
+                && let Some((_, prop_name)) = clean_path.rsplit_once('.')
+                && is_skippable_usdc_attr(prop_name)
+            {
+                continue;
+            }
+            let mut fields = cf.fieldset_fields(fs_idx);
+            match spec_ty {
+                SPEC_VARIANT | SPEC_PRIM => {
+                    if let Some(UsdValue::Array(children)) = fields.get("primChildren") {
+                        let order: Vec<String> =
+                            children.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                        child_order.entry(clean_path.clone()).or_insert(order);
+                    }
+                    if let Some(existing) = prim_map.get_mut(&clean_path) {
+                        merge_variant_fields_under(existing, fields);
+                    } else if spec_ty == SPEC_PRIM {
+                        let specifier = fields
+                            .remove("specifier")
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "def".to_string());
+                        let type_name =
+                            fields.remove("typeName").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                        let api_schemas = fields.get("apiSchemas").map(UsdValue::as_str_array).unwrap_or_default();
+                        fields.remove("primChildren");
+                        fields.remove("properties");
+                        let name = clean_path.rsplit('/').next().unwrap_or("").to_string();
+                        prim_map.insert(
+                            clean_path.clone(),
+                            UsdPrim {
+                                specifier,
+                                type_name,
+                                name,
+                                path: clean_path,
+                                api_schemas,
+                                metadata: fields,
+                                attrs: BTreeMap::new(),
+                                children: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                SPEC_ATTRIBUTE | SPEC_RELATIONSHIP => {
+                    let Some((prim_path, prop_name)) = clean_path.rsplit_once('.') else { continue };
+                    let is_rel = spec_ty == SPEC_RELATIONSHIP;
+                    let type_name = if is_rel {
+                        "rel".to_string()
+                    } else {
+                        fields.remove("typeName").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+                    };
+                    let value = if is_rel {
+                        fields.remove("targetPaths")
+                    } else {
+                        fields
+                            .remove("default")
+                            .or_else(|| fields.remove("timeSamples"))
+                            .or_else(|| fields.remove("connectionPaths"))
+                    };
+                    variant_prop_entries.push((
+                        prim_path.to_string(),
+                        prop_name.to_string(),
+                        is_rel,
+                        UsdAttr { type_name, is_rel, value, metadata: fields },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Ensure any implicit ancestor prims exist so tree assembly never orphans deep specs.
     let existing_paths: Vec<String> = prim_map.keys().cloned().collect();
     for p in &existing_paths {
@@ -1461,15 +1904,24 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
         }
     }
 
+    // Local prim opinions are stronger than variant opinions (insert local first, variant with `or_insert`).
     for (prim_path, prop_name, _is_rel, attr) in prop_entries {
         if let Some(prim) = prim_map.get_mut(&prim_path) {
             prim.attrs.insert(prop_name, attr);
+        }
+    }
+    for (prim_path, prop_name, _is_rel, attr) in variant_prop_entries {
+        if let Some(prim) = prim_map.get_mut(&prim_path) {
+            prim.attrs.entry(prop_name).or_insert(attr);
         }
     }
 
     // Group child paths by parent path and assemble nested `UsdPrim` tree bottom-up.
     let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in prim_map.keys() {
+        if p == "/" {
+            continue;
+        }
         let parent = match p.rsplit_once('/') {
             Some(("", _)) => "/".to_string(),
             Some((par, _)) => par.to_string(),
@@ -1490,11 +1942,15 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
         path: &str,
         prim_map: &mut BTreeMap<String, UsdPrim>,
         children_by_parent: &BTreeMap<String, Vec<String>>,
+        depth: usize,
     ) -> Option<UsdPrim> {
+        if depth >= MAX_PRIM_DEPTH {
+            return None;
+        }
         let mut prim = prim_map.remove(path)?;
         if let Some(kids) = children_by_parent.get(path) {
             for k in kids {
-                if let Some(child) = build_prim(k, prim_map, children_by_parent) {
+                if let Some(child) = build_prim(k, prim_map, children_by_parent, depth + 1) {
                     prim.children.push(child);
                 }
             }
@@ -1505,7 +1961,7 @@ pub fn parse_usdc(bytes: &[u8]) -> Result<UsdStage, String> {
     let mut root_prims = Vec::new();
     if let Some(roots) = children_by_parent.get("/").cloned() {
         for r in roots {
-            if let Some(p) = build_prim(&r, &mut prim_map, &children_by_parent) {
+            if let Some(p) = build_prim(&r, &mut prim_map, &children_by_parent, 0) {
                 root_prims.push(p);
             }
         }
@@ -1541,7 +1997,7 @@ pub(crate) mod test_writer {
 
     /// Minimal in-memory OpenUSD Crate v0.8 binary builder for clean-room unit testing.
     pub struct CrateBuilder {
-        buf: Vec<u8>,
+        pub(crate) buf: Vec<u8>,
         tokens: Vec<String>,
         strings: Vec<u32>,
         fields: Vec<(u32, u64)>,
@@ -2082,5 +2538,113 @@ mod tests {
         let hinge = proj.components.iter().find(|c| c.name == "Hinge").expect("Hinge joint");
         assert_eq!(hinge.kind, "revolute");
         assert_eq!(hinge.params.get("axis"), Some(&Value::Vec3([0.0, 1.0, 0.0])));
+    }
+
+    #[test]
+    fn nested_dictionary_timesamples_listop_order_and_corrupt_counts_do_not_panic() {
+        // 1. Nested VtDictionary (out-of-line entry rel_offset > 8 followed by inline entry rel_offset == 8)
+        //    + SdfListOp with BOTH prepended (0x20) and deleted (0x08) items
+        //    + TimeSamples with non-deduplicated inline times (times_rel >= 8)
+        let mut b = CrateBuilder::new();
+        let paths = b.set_paths(&["/", "/h1", "/h1.physics:mass"]);
+
+        // Write an outer dictionary directly into the builder buffer using OpenUSD Crate's
+        // recursive relative-offset layout:
+        //   entry 0 ("cameraSettings"): nested VtDictionary with 1 inlined string entry
+        //   entry 1 ("source"):         inlined string "unitree_h1"
+        let k_cam = b.str_idx("cameraSettings");
+        let k_mode = b.str_idx("mode");
+        let v_persp = b.rep_string("Perspective");
+        let k_src = b.str_idx("source");
+        let v_h1 = b.rep_string("unitree_h1");
+
+        // Build inner dict bytes at current buf offset
+        let outer_dict_off = b.buf.len() as u64;
+        b.buf.extend_from_slice(&2u64.to_le_bytes()); // 2 entries in outer dict
+        // Entry 0: key = "cameraSettings", placeholder rel_offset
+        b.buf.extend_from_slice(&k_cam.to_le_bytes());
+        let rel0_pos = b.buf.len();
+        b.buf.extend_from_slice(&0i64.to_le_bytes());
+        // Out-of-line nested dictionary payload right after rel0_pos + 8
+        let inner_dict_off = b.buf.len() as u64;
+        b.buf.extend_from_slice(&1u64.to_le_bytes()); // 1 entry
+        b.buf.extend_from_slice(&k_mode.to_le_bytes());
+        b.buf.extend_from_slice(&8i64.to_le_bytes()); // inlined value
+        b.buf.extend_from_slice(&v_persp.to_le_bytes());
+        let inner_rep = ((TY_DICTIONARY as u64) << 48) | (inner_dict_off & REP_PAYLOAD_MASK);
+        let rep0_pos = b.buf.len();
+        b.buf.extend_from_slice(&inner_rep.to_le_bytes());
+        let rel0 = (rep0_pos - rel0_pos) as i64;
+        b.buf[rel0_pos..rel0_pos + 8].copy_from_slice(&rel0.to_le_bytes());
+        // Entry 1: key = "source", inlined string (rel_offset = 8)
+        b.buf.extend_from_slice(&k_src.to_le_bytes());
+        b.buf.extend_from_slice(&8i64.to_le_bytes());
+        b.buf.extend_from_slice(&v_h1.to_le_bytes());
+
+        let r_custom_layer = ((TY_DICTIONARY as u64) << 48) | (outer_dict_off & REP_PAYLOAD_MASK);
+        let r_up = b.rep_token("Z");
+        let fs_root = b.add_fieldset(&[("upAxis", r_up), ("customLayerData", r_custom_layer)]);
+        b.add_spec(paths["/"], fs_root, SPEC_PSEUDO_ROOT);
+
+        // /h1 with apiSchemas ListOp having BOTH prepended (0x20) and deleted (0x08) items
+        // OpenUSD order: prepended FIRST, then deleted.
+        let t_rb = b.tok("PhysicsRigidBodyAPI");
+        let t_old = b.tok("DeletedLegacyAPI");
+        let mut lop = Vec::new();
+        lop.push(0x20u8 | 0x08u8); // has_prepended | has_deleted
+        lop.extend_from_slice(&1u64.to_le_bytes());
+        lop.extend_from_slice(&t_rb.to_le_bytes());
+        lop.extend_from_slice(&1u64.to_le_bytes());
+        lop.extend_from_slice(&t_old.to_le_bytes());
+        let r_apis = b.rep_out_of_line(TY_TOKEN_LIST_OP, false, false, &lop);
+        let r_def = CrateBuilder::rep_inline(TY_SPECIFIER, 0);
+        let r_xform = b.rep_token("Xform");
+        let fs_h1 = b.add_fieldset(&[("specifier", r_def), ("typeName", r_xform), ("apiSchemas", r_apis)]);
+        b.add_spec(paths["/h1"], fs_h1, SPEC_PRIM);
+
+        // /h1.physics:mass as TimeSamples with inline non-deduplicated times array
+        let ts_off = b.buf.len() as u64;
+        let times_rel_pos = b.buf.len();
+        b.buf.extend_from_slice(&0i64.to_le_bytes()); // placeholder times_rel
+        let times_arr_off = b.buf.len() as u64;
+        b.buf.extend_from_slice(&1u64.to_le_bytes()); // 1 time sample
+        b.buf.extend_from_slice(&0.0f64.to_le_bytes());
+        let times_rep = REP_IS_ARRAY | ((TY_DOUBLE as u64) << 48) | (times_arr_off & REP_PAYLOAD_MASK);
+        let times_rep_pos = b.buf.len();
+        b.buf.extend_from_slice(&times_rep.to_le_bytes());
+        let times_rel = (times_rep_pos - times_rel_pos) as i64;
+        b.buf[times_rel_pos..times_rel_pos + 8].copy_from_slice(&times_rel.to_le_bytes());
+        // Now vals_rel pointing immediately to [n_vals=1, ValueRep(47.0f32)]
+        b.buf.extend_from_slice(&8i64.to_le_bytes());
+        b.buf.extend_from_slice(&1u64.to_le_bytes());
+        let r_mass_val = b.rep_f32(47.0);
+        b.buf.extend_from_slice(&r_mass_val.to_le_bytes());
+        let r_ts = ((TY_TIME_SAMPLES as u64) << 48) | (ts_off & REP_PAYLOAD_MASK);
+        let fs_mass = b.add_fieldset(&[("timeSamples", r_ts)]);
+        b.add_spec(paths["/h1.physics:mass"], fs_mass, SPEC_ATTRIBUTE);
+
+        let bytes = b.finish();
+        let stage = parse_usdc(&bytes).expect("parse nested dict + listOp + timeSamples");
+        let Some(UsdValue::Dict(cld)) = stage.metadata.get("customLayerData") else {
+            panic!("expected customLayerData dict");
+        };
+        assert_eq!(cld.get("source").and_then(UsdValue::as_str), Some("unitree_h1"));
+        let Some(UsdValue::Dict(cam)) = cld.get("cameraSettings") else {
+            panic!("expected nested cameraSettings dict");
+        };
+        assert_eq!(cam.get("mode").and_then(UsdValue::as_str), Some("Perspective"));
+        let h1 = stage.prims.iter().find(|p| p.name == "h1").expect("h1 prim");
+        assert!(h1.has_api("PhysicsRigidBodyAPI"), "prepended API schema must be preserved");
+        assert!(!h1.has_api("DeletedLegacyAPI"), "deleted API schema must not be active");
+        assert_eq!(h1.attr_val("physics:mass").and_then(UsdValue::as_f64), Some(47.0));
+
+        // 2. Malformed / hostile TOC section count must return Err instead of panicking with OOM.
+        let mut bad = vec![0u8; 128];
+        bad[..8].copy_from_slice(USDC_MAGIC);
+        bad[8] = 0;
+        bad[9] = 9;
+        bad[16..24].copy_from_slice(&88u64.to_le_bytes());
+        bad[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_usdc(&bad).is_err());
     }
 }

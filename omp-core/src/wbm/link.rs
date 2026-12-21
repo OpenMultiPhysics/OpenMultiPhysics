@@ -1098,7 +1098,14 @@ fn solve_freqs(
     let f_max = fs.iter().copied().fold(0.0_f64, f64::max);
     let (nfe, n_wb, est_bytes) = est_solve_bytes(&prep0, f_max, n_trunc);
     let host = crate::preflight::host_capabilities();
-    let max_env_gb = std::env::var("OMP_WBM_MAX_GB").ok().and_then(|v| v.parse::<f64>().ok());
+    let max_env_gb = std::env::var("OMP_WBM_MAX_GB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .or_else(|| {
+            let cfg_gb = crate::exec::hardware_settings().wbm_max_gb;
+            (cfg_gb > 0.0 && cfg_gb.is_finite()).then_some(cfg_gb)
+        });
     let hard_limit_bytes = if let Some(gb) = max_env_gb {
         gb * 1e9
     } else if host.total_ram_bytes > 0 {
@@ -1520,7 +1527,15 @@ fn domain_fluid(project: &Project, case: usize, comp: &crate::model::Component) 
 /// Limit [GB] of the dense wave based system a rotor model may need before the analysis stops with an error
 /// (environment variable `OMP_WBM_MAX_GB`, default 16).
 fn memory_limit_gb() -> f64 {
-    std::env::var("OMP_WBM_MAX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(16.0)
+    std::env::var("OMP_WBM_MAX_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f64| *v > 0.0 && v.is_finite())
+        .or_else(|| {
+            let cfg_gb = crate::exec::hardware_settings().wbm_max_gb;
+            (cfg_gb > 0.0 && cfg_gb.is_finite()).then_some(cfg_gb)
+        })
+        .unwrap_or(16.0)
 }
 
 /// Unknowns of the dense wave based system of `model` at frequency `f` and the memory its assembly and

@@ -1616,11 +1616,38 @@ async function startThreeViewer(THREE, OrbitControls, RoomEnvironment, config, m
         metalness: 0.72,
         roughness: 0.28,
       });
-      const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+      const turns = 8;
+      const nSeg = turns * 10;
+      const nRad = 6;
+      const nVerts = (nSeg + 1) * (nRad + 1);
+      const posArr = new Float32Array(nVerts * 3);
+      const nrmArr = new Float32Array(nVerts * 3);
+      const indices = [];
+      for (let i = 0; i < nSeg; i++) {
+        for (let j = 0; j < nRad; j++) {
+          const a = i * (nRad + 1) + j;
+          const b = (i + 1) * (nRad + 1) + j;
+          const cIdx = (i + 1) * (nRad + 1) + j + 1;
+          const d = i * (nRad + 1) + j + 1;
+          indices.push(a, b, d, b, cIdx, d);
+        }
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(nrmArr, 3));
+      geom.setIndex(indices);
+      const mesh = new THREE.Mesh(geom, mat);
       mesh.castShadow = true;
       mesh.name = lk.name || 'Spring';
       grp.add(mesh);
-      linkItems.push({ spec: lk, style, r, endpoints, mesh });
+      linkItems.push({
+        spec: lk,
+        style,
+        r,
+        endpoints,
+        mesh,
+        springMeta: { turns, nSeg, nRad, wireR: r * 0.42, coilR: r * 2.2 },
+      });
     } else if (style === 'actuator') {
       const matOuter = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(c[0], c[1], c[2]),
@@ -2945,36 +2972,82 @@ async function startThreeViewer(THREE, OrbitControls, RoomEnvironment, config, m
         orientCylinderBetween(lk.outer, ax, ay, az, mx, my, mz, lk.r * 1.25);
         orientCylinderBetween(lk.inner, ax + (bx - ax) * 0.35, ay + (by - ay) * 0.35, az + (bz - az) * 0.35, bx, by, bz, lk.r * 0.72);
       } else if (lk.style === 'spring') {
-        // 8-turn helix between A and B
+        // Update 8-turn helix vertices and normals in-place (constant topology, zero dispose/alloc).
         _vA.set(ax, ay, az);
         _vB.set(bx, by, bz);
         _vDir.subVectors(_vB, _vA);
         const len = _vDir.length();
         if (len < 1e-6) continue;
         _vDir.divideScalar(len);
-        const ref = Math.abs(_vDir.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
-        const u = new THREE.Vector3().crossVectors(_vDir, ref).normalize();
-        const v = new THREE.Vector3().crossVectors(_vDir, u).normalize();
-        const turns = 8;
-        const nPts = turns * 10 + 1;
-        const pts = [];
-        const coilR = lk.r * 2.2;
-        for (let k = 0; k < nPts; k++) {
-          const t = k / (nPts - 1);
+        const refX = Math.abs(_vDir.z) < 0.9 ? 0 : 1;
+        const refY = 0;
+        const refZ = Math.abs(_vDir.z) < 0.9 ? 1 : 0;
+        // u = normalize(dir x ref)
+        let ux = _vDir.y * refZ - _vDir.z * refY;
+        let uy = _vDir.z * refX - _vDir.x * refZ;
+        let uz = _vDir.x * refY - _vDir.y * refX;
+        const ul = Math.hypot(ux, uy, uz) || 1;
+        ux /= ul; uy /= ul; uz /= ul;
+        // v = dir x u
+        const vx = _vDir.y * uz - _vDir.z * uy;
+        const vy = _vDir.z * ux - _vDir.x * uz;
+        const vz = _vDir.x * uy - _vDir.y * ux;
+        const meta = lk.springMeta;
+        const turns = meta ? meta.turns : 8;
+        const nSeg = meta ? meta.nSeg : turns * 10;
+        const nRad = meta ? meta.nRad : 6;
+        const coilR = meta ? meta.coilR : lk.r * 2.2;
+        const wireR = meta ? meta.wireR : lk.r * 0.42;
+        const posAttr = lk.mesh.geometry.getAttribute('position');
+        const nrmAttr = lk.mesh.geometry.getAttribute('normal');
+        if (!posAttr || !nrmAttr) continue;
+        const posArr = posAttr.array;
+        const nrmArr = nrmAttr.array;
+        const dAng = (turns * Math.PI * 2) / nSeg;
+        let ptr = 0;
+        for (let i = 0; i <= nSeg; i++) {
+          const t = i / nSeg;
           const ang = t * turns * Math.PI * 2;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
           const endTaper = Math.min(1, t * 12, (1 - t) * 12);
           const rr = coilR * endTaper;
-          pts.push(
-            new THREE.Vector3(
-              ax + _vDir.x * (t * len) + rr * (Math.cos(ang) * u.x + Math.sin(ang) * v.x),
-              ay + _vDir.y * (t * len) + rr * (Math.cos(ang) * u.y + Math.sin(ang) * v.y),
-              az + _vDir.z * (t * len) + rr * (Math.cos(ang) * u.z + Math.sin(ang) * v.z)
-            )
-          );
+          const cx = ax + _vDir.x * (t * len) + rr * (ca * ux + sa * vx);
+          const cy = ay + _vDir.y * (t * len) + rr * (ca * uy + sa * vy);
+          const cz = az + _vDir.z * (t * len) + rr * (ca * uz + sa * vz);
+          // Radial outward vector from helix axis (normal1) and approximate binormal along axis.
+          const r1x = ca * ux + sa * vx;
+          const r1y = ca * uy + sa * vy;
+          const r1z = ca * uz + sa * vz;
+          // Tangent of helix: dir*(len/nSeg) + coilR*dAng*(-sa*u + ca*v)
+          let tx = _vDir.x * (len / nSeg) + rr * dAng * (-sa * ux + ca * vx);
+          let ty = _vDir.y * (len / nSeg) + rr * dAng * (-sa * uy + ca * vy);
+          let tz = _vDir.z * (len / nSeg) + rr * dAng * (-sa * uz + ca * vz);
+          const tl = Math.hypot(tx, ty, tz) || 1;
+          tx /= tl; ty /= tl; tz /= tl;
+          // Binormal = normalize(t x r1)
+          let bxv = ty * r1z - tz * r1y;
+          let byv = tz * r1x - tx * r1z;
+          let bzv = tx * r1y - ty * r1x;
+          const bl = Math.hypot(bxv, byv, bzv) || 1;
+          bxv /= bl; byv /= bl; bzv /= bl;
+          for (let j = 0; j <= nRad; j++) {
+            const th = (j / nRad) * Math.PI * 2;
+            const ct = Math.cos(th), st = Math.sin(th);
+            const nx = ct * r1x + st * bxv;
+            const ny = ct * r1y + st * byv;
+            const nz = ct * r1z + st * bzv;
+            posArr[ptr] = cx + wireR * nx;
+            posArr[ptr + 1] = cy + wireR * ny;
+            posArr[ptr + 2] = cz + wireR * nz;
+            nrmArr[ptr] = nx;
+            nrmArr[ptr + 1] = ny;
+            nrmArr[ptr + 2] = nz;
+            ptr += 3;
+          }
         }
-        const curve = new THREE.CatmullRomCurve3(pts);
-        lk.mesh.geometry.dispose();
-        lk.mesh.geometry = new THREE.TubeGeometry(curve, nPts, lk.r * 0.42, 6, false);
+        posAttr.needsUpdate = true;
+        nrmAttr.needsUpdate = true;
+        lk.mesh.geometry.computeBoundingSphere();
       }
     }
   }

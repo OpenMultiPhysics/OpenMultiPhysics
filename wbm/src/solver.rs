@@ -819,7 +819,7 @@ fn solve_impl(
                 let w = c1 - c0;
                 if w < r_batch.ncols() {
                     // Drop the larger buffer before allocating the smaller tail batch.
-                    r_batch = Mat::<C64>::zeros(0, 0);
+                    drop(r_batch);
                     r_batch = Mat::<C64>::zeros(nfe, w);
                 } else if c0 > 0 {
                     for j in 0..w {

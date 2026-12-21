@@ -43,6 +43,7 @@ use crate::geom::convert::box3d;
 use crate::model::{FnSpec, Note, Project, Value};
 use crate::robotics::MAX_DOF;
 use crate::tendon::{WaypointKind, WaypointSpec};
+use crate::usd_crate::is_usdc_bytes;
 use crate::usd_import::{
     UsdStage, UsdValue, import_usd_from_zip_entries, import_usd_physics_file, import_usd_physics_str, is_zip_bytes,
 };
@@ -172,14 +173,14 @@ pub struct RobotImportReport {
 /// Detects the robot description format from an optional file path extension and raw file bytes
 /// (supports binary `.usdc` Crate and `.usdz` ZIP archives in addition to UTF-8 text formats).
 pub fn detect_robot_format_bytes(path: Option<&Path>, bytes: &[u8]) -> Result<RobotFormat, String> {
-    if crate::usd_crate::is_usdc_bytes(bytes) {
+    if is_usdc_bytes(bytes) {
         return Ok(RobotFormat::UsdPhysics);
     }
     if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) {
         if matches!(ext.as_str(), "usda" | "usdc" | "usdz") {
             return Ok(RobotFormat::UsdPhysics);
         }
-        if ext == "usd" && (crate::usd_crate::is_usdc_bytes(bytes) || is_zip_bytes(bytes)) {
+        if ext == "usd" && (is_usdc_bytes(bytes) || is_zip_bytes(bytes)) {
             return Ok(RobotFormat::UsdPhysics);
         }
     }
@@ -193,7 +194,7 @@ pub fn detect_robot_format_bytes(path: Option<&Path>, bytes: &[u8]) -> Result<Ro
 
 /// Detects the robot description format from an optional file path extension and document text.
 pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFormat, String> {
-    let trimmed = content.trim_start();
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
     if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) {
         match ext.as_str() {
             "usda" | "usdc" | "usdz" => return Ok(RobotFormat::UsdPhysics),
@@ -222,15 +223,48 @@ pub fn detect_robot_format(path: Option<&Path>, content: &str) -> Result<RobotFo
     if trimmed.contains("<robot") {
         return Ok(RobotFormat::Urdf);
     }
-    Err("could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usda/.usdc/.usdz)"
+    Err("could not detect robot format (supported: MJCF .xml, URDF .urdf, OpenUSD UsdPhysics .usd/.usda/.usdc/.usdz)"
         .to_string())
 }
 
-/// Reads a robot file (`.xml` MJCF, `.urdf` URDF, or `.usda`/`.usdc`/`.usdz` OpenUSD) from disk
+/// Reads a robot file (`.xml` MJCF, `.urdf` URDF, or `.usd`/`.usda`/`.usdc`/`.usdz` OpenUSD) from disk
 /// and builds a turnkey validated OMP [`Project`].
 pub fn import_robot_from_path(path: &Path, opts: &RobotImportOptions) -> Result<(Project, RobotImportReport), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
-    let format = detect_robot_format_bytes(Some(path), &bytes)?;
+    // Sniff up to 8 KiB first so large binary `.usd`/`.usdc`/`.usdz` files are not loaded into RAM twice.
+    let mut sniff = vec![0u8; 8192];
+    let n = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
+        f.read(&mut sniff).map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?
+    };
+    sniff.truncate(n);
+    let format = if is_usdc_bytes(&sniff) || is_zip_bytes(&sniff) {
+        RobotFormat::UsdPhysics
+    } else {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("usda" | "usdc" | "usdz")) {
+            RobotFormat::UsdPhysics
+        } else {
+            let bytes = std::fs::read(path).map_err(|e| format!("cannot read robot file {}: {e}", path.display()))?;
+            let detected = detect_robot_format_bytes(Some(path), &bytes)?;
+            let mut eff_opts = opts.clone();
+            if eff_opts.model_name.is_none() {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let trimmed = stem.trim();
+                    if !trimmed.is_empty() {
+                        eff_opts.model_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+            if detected == RobotFormat::UsdPhysics {
+                let proj = import_usd_physics_file(path)?;
+                return finalize_imported_robot(proj, detected, 0, Vec::new(), &eff_opts);
+            }
+            let text =
+                String::from_utf8(bytes).map_err(|_| format!("robot file {} is not valid UTF-8", path.display()))?;
+            return import_robot_from_str(&text, detected, &eff_opts);
+        }
+    };
     let mut eff_opts = opts.clone();
     if eff_opts.model_name.is_none() {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -240,12 +274,8 @@ pub fn import_robot_from_path(path: &Path, opts: &RobotImportOptions) -> Result<
             }
         }
     }
-    if format == RobotFormat::UsdPhysics {
-        let proj = import_usd_physics_file(path)?;
-        return finalize_imported_robot(proj, format, 0, Vec::new(), &eff_opts);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| format!("robot file {} is not valid UTF-8", path.display()))?;
-    import_robot_from_str(&text, format, &eff_opts)
+    let proj = import_usd_physics_file(path)?;
+    finalize_imported_robot(proj, format, 0, Vec::new(), &eff_opts)
 }
 
 /// Convenience alias for [`import_robot_from_path`] supporting `.xml`, `.urdf`, `.usda`, `.usdc`,
@@ -325,6 +355,12 @@ fn finalize_imported_robot(
     let bodies = proj.components.iter().filter(|c| c.kind == "body").count();
     let joints = proj.components.iter().filter(|c| is_kinematic_joint(&c.kind)).count();
     let motors = proj.components.iter().filter(|c| matches!(c.kind.as_str(), "motor_rot" | "motor_lin")).count();
+    if bodies == 0 && resolved == RobotFormat::UsdPhysics {
+        notes.push(
+            "Imported OpenUSD stage produced 0 rigid bodies (verify referenced sublayers/payloads exist alongside this file)."
+                .into(),
+        );
+    }
 
     let report = RobotImportReport {
         format: resolved.as_str().to_string(),
@@ -1077,14 +1113,20 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
         }
     }
 
-    // DFS to find the longest simple serial chain (capped at MAX_DOF).
+    // DFS to find the longest simple serial chain (capped at MAX_DOF and bounded visit budget).
+    const MAX_DFS_STEPS: usize = 50_000;
     fn dfs(
         cur: Option<u32>,
         adj: &HashMap<Option<u32>, Vec<(Option<u32>, (Option<u32>, Option<u32>))>>,
         visited: &mut HashSet<Option<u32>>,
         path: &mut Vec<(Option<u32>, u32, (Option<u32>, Option<u32>))>,
         best: &mut Vec<(Option<u32>, u32, (Option<u32>, Option<u32>))>,
+        steps: &mut usize,
     ) {
+        if *steps >= MAX_DFS_STEPS {
+            return;
+        }
+        *steps += 1;
         if path.len() > best.len() {
             *best = path.clone();
         }
@@ -1093,26 +1135,30 @@ fn discover_serial_chain(proj: &Project) -> Vec<DiscoveredJoint> {
         }
         let Some(nexts) = adj.get(&cur) else { return };
         for &(nbr, edge_key) in nexts {
+            if *steps >= MAX_DFS_STEPS || best.len() >= MAX_DOF {
+                return;
+            }
             let Some(child_id) = nbr else { continue };
             if !visited.insert(Some(child_id)) {
                 continue;
             }
             path.push((cur, child_id, edge_key));
-            dfs(Some(child_id), adj, visited, path, best);
+            dfs(Some(child_id), adj, visited, path, best, steps);
             path.pop();
             visited.remove(&Some(child_id));
         }
     }
 
     let mut best_path: Vec<(Option<u32>, u32, (Option<u32>, Option<u32>))> = Vec::new();
+    let mut dfs_steps = 0usize;
     for root in roots {
+        if dfs_steps >= MAX_DFS_STEPS || best_path.len() >= MAX_DOF {
+            break;
+        }
         let mut visited = HashSet::new();
         visited.insert(root);
         let mut path = Vec::new();
-        dfs(root, &adj, &mut visited, &mut path, &mut best_path);
-        if best_path.len() >= MAX_DOF {
-            break;
-        }
+        dfs(root, &adj, &mut visited, &mut path, &mut best_path, &mut dfs_steps);
     }
 
     let mut out = Vec::with_capacity(best_path.len());

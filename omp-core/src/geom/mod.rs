@@ -17,6 +17,41 @@ pub mod solidcraft_bridge;
 pub mod sync;
 pub mod watch;
 
+/// Closed 4-digit NACA airfoil contour (chord `c`, quarter chord at origin), ordered from the
+/// trailing edge over the upper surface to the leading edge and back along the lower surface.
+pub fn naca4(code: &str, c: f64, n: usize) -> Result<Vec<[f64; 2]>, String> {
+    let d: Vec<u32> = code.trim().chars().filter_map(|ch| ch.to_digit(10)).collect();
+    if d.len() != 4 {
+        return Err(format!("'{code}' is not a NACA 4-digit code"));
+    }
+    let (mc, pc, t) = (d[0] as f64 / 100.0, d[1] as f64 / 10.0, (d[2] * 10 + d[3]) as f64 / 100.0);
+    if t <= 0.0 {
+        return Err("the NACA thickness must be positive".into());
+    }
+    let n = n.max(8);
+    let pt = |x: f64, upper: bool| -> [f64; 2] {
+        // closed trailing edge
+        let yt = 5.0 * t * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3) - 0.1036 * x.powi(4));
+        let (yc, dy) = if mc == 0.0 || pc == 0.0 {
+            (0.0, 0.0)
+        } else if x < pc {
+            (mc / (pc * pc) * (2.0 * pc * x - x * x), 2.0 * mc / (pc * pc) * (pc - x))
+        } else {
+            (
+                mc / ((1.0 - pc) * (1.0 - pc)) * (1.0 - 2.0 * pc + 2.0 * pc * x - x * x),
+                2.0 * mc / ((1.0 - pc) * (1.0 - pc)) * (pc - x),
+            )
+        };
+        let th = dy.atan();
+        let s = if upper { 1.0 } else { -1.0 };
+        [c * (x - s * yt * th.sin() - 0.25), c * (yc + s * yt * th.cos())]
+    };
+    let xs: Vec<f64> = (0..=n).map(|i| 0.5 * (1.0 - (std::f64::consts::PI * i as f64 / n as f64).cos())).collect();
+    let mut v: Vec<[f64; 2]> = xs.iter().rev().map(|x| pt(*x, true)).collect();
+    v.extend(xs.iter().skip(1).take(n - 1).map(|x| pt(*x, false)));
+    Ok(v)
+}
+
 use crate::chrono::cad::CadMassProps;
 use crate::expr::{self, Check};
 use crate::fe::{BoolOp, ElemShape, PartDim, Plane, select::DEFAULT_CREASE_ANGLE};

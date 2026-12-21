@@ -59,8 +59,8 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
     let per = n / banks;
     let pitch = if ecu { 215.0 } else { 150.0 };
     // columns
-    let (xr, xi, xc, xs, xp) = (640.0, 780.0, 920.0, 930.0, 1100.0);
-    let x_dp = 1290.0;
+    let (xr, xi, xc, xp, x_dp) =
+        if ecu { (620.0, 844.0, 984.0, 1226.0, 1416.0) } else { (640.0, 780.0, 920.0, 1100.0, 1290.0) };
     let height = (n as f32 - 1.0) * pitch + if banks == 2 { 90.0 } else { 0.0 };
     let ymid = height / 2.0;
     h.row(&["AirIntake", "AirFilterPipe", "Throttle"], 0.0, ymid, 140.0);
@@ -109,13 +109,16 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
     h.at("Dyno", xc + 200.0, ylast + 190.0);
     h.at("GasSetup", 0.0, ylast + 190.0);
     if ecu {
-        h.size("ECU", 520.0, 64.0);
-        h.at("ECU", (xi + xs) / 2.0 + 20.0, -250.0);
-        // control lines drop along offset vertical channels (left of the injectors, right of the spark plugs)
+        // Place the ECU above both banks with dedicated 15 px-pitch vertical channels
+        // (left of injectors: 680..785, right of cylinders/spark plugs: 1060..1165).
+        // Pitch 15 px exceeds layout_flow's 14 px minimum port spacing so ports do not shift.
+        h.size("ECU", 580.0, 64.0);
+        h.at("ECU", (680.0 + 1165.0) / 2.0, -250.0);
         for k in 0..n {
             let (s, y) = (k + 1, row_y(k) - 100.0);
-            let x_inj = xi - 54.0 - 5.0 * k as f32;
-            let x_spk = xc + 62.0 + 7.0 * k as f32;
+            let r = if banks == 2 { (k % 2) * per + (k / 2) } else { k };
+            let x_inj = 680.0 + 15.0 * (n - 1 - r) as f32;
+            let x_spk = 1060.0 + 15.0 * r as f32;
             h.via("ECU", &format!("Injector{s}"), &[(x_inj, y)]);
             h.via("ECU", &format!("SparkPlug{s}"), &[(x_spk, y)]);
         }
@@ -288,10 +291,11 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                     yk + 112.0,
                 );
                 h.via(&format!("ESC {k}"), "GND", &[(490.0 - 8.0 * k as f32, yk), (490.0 - 8.0 * k as f32, 1120.0)]);
-                h.via(&format!("Motor {k}"), "Airframe", &[(860.0, yk - 64.0)]);
+                h.via(&format!("Motor {k}"), "Airframe", &[(860.0, yk - 50.0)]);
             }
             h.at("Airframe", 1520.0, 345.0).size("Airframe", 70.0, 940.0);
             h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0);
+            h.at("FlightControllerIMU", 1740.0, 360.0).size("FlightControllerIMU", 112.0, 52.0);
             h.at("Height", 1740.0, 600.0).at("Guide rail", 1520.0, 1120.0).at("Ground", 1520.0, 1270.0).at(
                 "Launch pad",
                 1740.0,
@@ -561,12 +565,14 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("CarGuide", 1430.0, 20.0).size("CarGuide", 92.0, 64.0);
             h.at("CounterweightGuide", 1430.0, 500.0).size("CounterweightGuide", 104.0, 64.0);
             h.at("Frame", 1620.0, 260.0).size("Frame", 48.0, 560.0);
+            h.at("HoistwayRails", 1760.0, 260.0).size("HoistwayRails", 104.0, 56.0);
             h.at("Energy", 70.0, 520.0).size("Energy", 64.0, 52.0);
         }
         "app_washing_machine" => {
             // drive on the left (supply, inverter, FOC, motor), shaft to the drum with the laundry above, bearing to the tub, suspension (springs, dampers, plane joint) between tub and cabinet
-            h.at("Vdc", 70.0, 260.0).size("Vdc", 88.0, 64.0);
-            h.at("Inverter", 260.0, 260.0).size("Inverter", 112.0, 98.0);
+            h.at("Vdc", 50.0, 260.0).size("Vdc", 88.0, 64.0);
+            h.at("BusCurrent", 155.0, 260.0).size("BusCurrent", 60.0, 48.0);
+            h.at("Inverter", 275.0, 260.0).size("Inverter", 112.0, 98.0);
             h.at("GND", 165.0, 440.0).size("GND", 64.0, 52.0);
             h.at("SpeedControl", 360.0, 100.0).size("SpeedControl", 116.0, 64.0);
             h.at("Motor", 470.0, 260.0).size("Motor", 112.0, 80.0);
@@ -577,12 +583,15 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Laundry", 1000.0, 20.0).size("Laundry", 92.0, 64.0);
             h.at("DrumBearing", 1160.0, 260.0).size("DrumBearing", 92.0, 64.0);
             h.at("Tub", 1380.0, 260.0).size("Tub", 230.0, 88.0);
+            h.at("TubIMU", 1320.0, 130.0).size("TubIMU", 64.0, 48.0);
+            h.at("TubOrbit", 1440.0, 130.0).size("TubOrbit", 60.0, 48.0);
             h.at("SpringL", 1170.0, 450.0).size("SpringL", 80.0, 60.0);
             h.at("DamperL", 1265.0, 450.0).size("DamperL", 80.0, 60.0);
             h.at("DrumPlane", 1360.0, 450.0).size("DrumPlane", 88.0, 60.0);
             h.at("DamperR", 1455.0, 450.0).size("DamperR", 80.0, 60.0);
             h.at("SpringR", 1550.0, 450.0).size("SpringR", 80.0, 60.0);
             h.at("Cabinet", 1370.0, 640.0).size("Cabinet", 560.0, 44.0);
+            h.at("WasherCabinet", 1760.0, 640.0).size("WasherCabinet", 112.0, 56.0);
         }
         "gas_engine_cooling" => {
             // crankshaft lane above the gas path driving the coolant pump directly, gas path in the middle row,
@@ -677,6 +686,86 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                     h.size(&format!("Rod{n}{tag}"), 70.0, 40.0).at(&format!("Rod{n}{tag}"), 730.0, y + dy);
                 }
             }
+        }
+        "gearbox_housing_cms_nvh" => {
+            // Lane 1 (drivetrain): stator -> drive motor -> input shaft -> helical stage -> output shaft -> load.
+            h.at("Stator", 0.0, 120.0).size("Stator", 60.0, 48.0);
+            h.at("DriveMotor", 170.0, 120.0).size("DriveMotor", 84.0, 64.0);
+            h.at("InputShaft", 350.0, 120.0).size("InputShaft", 80.0, 56.0);
+            h.at("HelicalStage", 540.0, 120.0).size("HelicalStage", 104.0, 76.0);
+            h.at("OutputShaft", 730.0, 120.0).size("OutputShaft", 84.0, 56.0);
+            h.at("OutputLoad", 910.0, 120.0).size("OutputLoad", 84.0, 60.0);
+            // Lane 2 (housing & CMS NVH shell): probe -> housing body -> bearing tie -> CMS shell -> support.
+            h.at("HousingProbe", 350.0, 290.0).size("HousingProbe", 68.0, 48.0);
+            h.at("HousingBody", 540.0, 290.0).size("HousingBody", 92.0, 64.0);
+            h.at("BearingTie", 730.0, 290.0).size("BearingTie", 84.0, 56.0);
+            h.at("HousingShellCMS", 920.0, 290.0).size("HousingShellCMS", 124.0, 76.0);
+            h.at("Support8", 1110.0, 290.0).size("Support8", 64.0, 48.0);
+            // Optional/bottom probes aligned under their parent bodies.
+            h.at("HousingVibrationIMU", 540.0, 440.0).size("HousingVibrationIMU", 116.0, 52.0);
+            h.at("ShellEdgeProbe", 920.0, 440.0).size("ShellEdgeProbe", 76.0, 48.0);
+        }
+        "wind_gearbox_grid_fault_wec" => {
+            // Lane 1 (control, grid fault, PLL/Park, phase monitors).
+            h.at("LVRTGridFault", 80.0, 140.0).size("LVRTGridFault", 124.0, 84.0);
+            h.at("GridPLL", 340.0, 40.0).size("GridPLL", 112.0, 60.0);
+            h.at("GridPark", 560.0, 40.0).size("GridPark", 112.0, 60.0);
+            h.at("ActVA", 340.0, 140.0).at("ActVB", 340.0, 230.0).at("ActVC", 340.0, 320.0);
+            h.at("StatorCurrentMonitor", 740.0, 140.0).size("StatorCurrentMonitor", 128.0, 52.0);
+            // Lane 2 (3-phase grid -> generator -> 3-stage drivetrain shaft line -> rotor).
+            h.at("GridNeutral", 60.0, 540.0).size("GridNeutral", 76.0, 56.0);
+            h.at("GridA", 240.0, 440.0).at("GridB", 240.0, 540.0).at("GridC", 240.0, 640.0);
+            h.at("WindGenerator", 480.0, 540.0).size("WindGenerator", 112.0, 84.0);
+            h.at("HSSShaft", 720.0, 540.0);
+            h.at("HighSpeedStage", 920.0, 540.0).size("HighSpeedStage", 104.0, 72.0);
+            h.at("InterShaft2", 1120.0, 540.0);
+            h.at("InterGearStage", 1320.0, 540.0).size("InterGearStage", 104.0, 72.0);
+            h.at("InterShaft1", 1520.0, 540.0);
+            h.at("PlanetaryStage", 1720.0, 540.0).size("PlanetaryStage", 108.0, 76.0);
+            h.at("RotorHub", 1920.0, 540.0);
+            h.at("KaimalWindRotor", 2120.0, 540.0);
+            h.at("RingHousing", 1720.0, 400.0);
+            // Lane 3 (3D Chrono bodies, shaft couplers, bearings, and wide GearboxHousing bus).
+            h.at("HSSCouple", 720.0, 740.0);
+            h.at("HSSRotor3D", 920.0, 860.0);
+            h.at("BrakeDiscMount", 920.0, 990.0).at("BrakeDisc", 920.0, 1120.0);
+            h.at("RollerBearingA", 1090.0, 860.0).at("RollerBearingB", 1260.0, 860.0);
+            h.at("BrakeCaliper3D", 1430.0, 860.0).at("CaliperMount", 1430.0, 990.0);
+            h.at("GeneratorStator3D", 1610.0, 860.0).size("GeneratorStator3D", 124.0, 60.0);
+            h.at("GenStatorMount", 1610.0, 990.0);
+            h.at("PlanetaryStage3D", 1810.0, 860.0);
+            h.at("PlanetaryCarrierBearing", 1810.0, 990.0).size("PlanetaryCarrierBearing", 132.0, 60.0);
+            h.at("LSSCouple", 1920.0, 740.0);
+            h.at("GearboxCasing3D", 2030.0, 860.0).at("CasingMount", 2030.0, 990.0);
+            h.at("GearboxHousing", 1560.0, 1120.0).size("GearboxHousing", 1060.0, 56.0);
+            // Lane 4 (thermal oil cooling loop + life/fatigue monitors + optional housing IMU).
+            h.at("OilSump", 120.0, 1280.0).at("LubePump", 320.0, 1280.0);
+            h.at("GearboxOilCooler", 520.0, 1280.0).size("GearboxOilCooler", 116.0, 60.0);
+            h.at("GearboxThermalMass", 740.0, 1280.0).size("GearboxThermalMass", 136.0, 64.0);
+            h.at("OilAirCooler", 320.0, 1420.0);
+            h.at("RollerLifeWecMonitor", 1500.0, 1280.0).size("RollerLifeWecMonitor", 136.0, 60.0);
+            h.at("GearToothFatigue", 1700.0, 1280.0).size("GearToothFatigue", 116.0, 60.0);
+            h.at("GearboxHousingIMU", 1900.0, 1280.0).size("GearboxHousingIMU", 124.0, 52.0);
+            // Explicit orthogonal routing for cross-lane signal, electrical, bearing, and heat buses.
+            h.via("LVRTGridFault", "GridPark", &[(190.0, 140.0), (190.0, -20.0), (560.0, -20.0)]);
+            h.via("LVRTGridFault", "GridPLL", &[(205.0, 40.0)]);
+            h.via("LVRTGridFault", "ActVB", &[(205.0, 230.0)]);
+            h.via("LVRTGridFault", "ActVC", &[(205.0, 320.0)]);
+            h.via("GridA", "WindGenerator", &[(360.0, 440.0), (360.0, 520.0)]);
+            h.via("GridC", "WindGenerator", &[(360.0, 640.0), (360.0, 560.0)]);
+            h.via("GridA", "GridNeutral", &[(135.0, 440.0), (135.0, 525.0)]);
+            h.via("GridC", "GridNeutral", &[(135.0, 640.0), (135.0, 555.0)]);
+            h.via("HSSCouple", "HSSRotor3D", &[(720.0, 860.0)]);
+            h.via("LSSCouple", "PlanetaryStage3D", &[(1810.0, 740.0)]);
+            h.via("HSSRotor3D", "RollerBearingB", &[(920.0, 775.0), (1260.0, 775.0)]);
+            h.via("RollerBearingA", "GearboxHousing", &[(1090.0, 1120.0)]);
+            h.via("RollerBearingB", "GearboxHousing", &[(1260.0, 1120.0)]);
+            h.via("WindGenerator", "GearboxThermalMass", &[(480.0, 635.0), (585.0, 635.0), (585.0, 1180.0), (770.0, 1180.0)]);
+            h.via("HighSpeedStage", "GearboxThermalMass", &[(920.0, 622.0), (600.0, 622.0), (600.0, 1195.0), (750.0, 1195.0)]);
+            h.via("InterGearStage", "GearboxThermalMass", &[(1320.0, 636.0), (615.0, 636.0), (615.0, 1210.0), (730.0, 1210.0)]);
+            h.via("PlanetaryStage", "GearboxThermalMass", &[(1720.0, 650.0), (630.0, 650.0), (630.0, 1225.0), (710.0, 1225.0)]);
+            h.via("OilSump", "OilAirCooler", &[(120.0, 1420.0)]);
+            h.via("GearboxOilCooler", "OilAirCooler", &[(520.0, 1420.0)]);
         }
         _ => return false,
     }

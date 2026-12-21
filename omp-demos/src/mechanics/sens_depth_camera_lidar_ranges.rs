@@ -44,21 +44,21 @@ pub fn build() -> Project {
         "Depth camera",
         340.0,
         50.0,
-        &[("rate", n(10.0)), ("mode", ch("Depth")), ("width", i(64)), ("height", i(48)), ("fov", n(60.0)), ("offset", v3(0.3, 0.0, 0.0))],
+        &[("rate", n(10.0)), ("mode", ch("Depth")), ("width", i(64)), ("height", i(48)), ("fov", n(60.0)), ("store_raw", yes()), ("offset", v3(0.3, 0.0, 0.0))],
     );
     let tilt = b.add(
         "sens_camera",
         "Yawed depth camera",
         340.0,
         140.0,
-        &[("rate", n(10.0)), ("mode", ch("Depth")), ("width", i(32)), ("height", i(24)), ("fov", n(20.0)), ("offset", v3(0.3, 0.0, 0.0)), ("yaw", n(20.0))],
+        &[("rate", n(10.0)), ("mode", ch("Depth")), ("width", i(32)), ("height", i(24)), ("fov", n(20.0)), ("store_raw", yes()), ("offset", v3(0.3, 0.0, 0.0)), ("yaw", n(20.0))],
     );
     let color = b.add(
         "sens_camera",
         "Colour camera",
         340.0,
         230.0,
-        &[("rate", n(10.0)), ("mode", ch("Color (RGBA)")), ("width", i(64)), ("height", i(48)), ("fov", n(60.0)), ("offset", v3(0.3, 0.0, 0.0)), ("light", v3(0.0, 0.0, 20.0))],
+        &[("rate", n(10.0)), ("mode", ch("Color (RGBA)")), ("width", i(64)), ("height", i(48)), ("fov", n(60.0)), ("store_raw", yes()), ("offset", v3(0.3, 0.0, 0.0)), ("light", v3(0.0, 0.0, 20.0))],
     );
     b.con(depth, "body", mast, "frame");
     b.con(tilt, "body", mast, "frame");
@@ -96,6 +96,7 @@ pub fn build() -> Project {
             ("v_max", n(3.0)),
             ("v_min", n(-3.0)),
             ("max_dist", n(100.0)),
+            ("store_raw", yes()),
             ("offset", v3(0.3, 0.0, 0.0)),
             ("yaw", n(0.0)),
             ("pitch", n(0.0)),

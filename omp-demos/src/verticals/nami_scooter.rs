@@ -1,5 +1,65 @@
 use crate::prelude::*;
-use omp_core::geom::ImportSource;
+use omp_core::geom::{ImportSource, RegionTag};
+use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+
+fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
+    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
+    m.id = id.into();
+    m.name = name.into();
+    m.color = app.color;
+    m.appearance = Some(app);
+    m
+}
+
+fn rider_silhouette_asset() -> GeometryAsset {
+    let mut asset = GeometryAsset {
+        name: "Rider".into(),
+        dim: GeomDim::D3,
+        regions: vec![
+            RegionTag { name: "rider_jacket_navy".into(), color: Some([38, 56, 88]), note: "Touring jacket torso and arms".into() },
+            RegionTag { name: "rider_pants_slate".into(), color: Some([62, 68, 78]), note: "Slate riding trousers".into() },
+            RegionTag { name: "rider_boots_dark".into(), color: Some([34, 34, 38]), note: "Flat-sole riding boots".into() },
+            RegionTag { name: "rider_helmet_white".into(), color: Some([234, 236, 240]), note: "Gloss full-face safety helmet".into() },
+        ],
+        ..Default::default()
+    };
+    let mut add = |fname: &str, region: &str, shape: GeomOp| {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature {
+            id,
+            name: fname.into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: Some(region.into()),
+            shape,
+        });
+    };
+
+    // Staggered stance boots resting cleanly on the deck (z_loc = -0.375)
+    add("LeftBoot", "rider_boots_dark", GeomOp::Box { center: pv3([0.08, 0.08, -0.345]), size: pv3([0.24, 0.095, 0.06]), rot_deg: pv3([0.0, 0.0, 10.0]) });
+    add("RightBoot", "rider_boots_dark", GeomOp::Box { center: pv3([-0.12, -0.08, -0.345]), size: pv3([0.24, 0.095, 0.06]), rot_deg: pv3([0.0, 0.0, -8.0]) });
+    // Calves and thighs (slightly flexed athletic stance)
+    add("LeftShin", "rider_pants_slate", GeomOp::Cylinder { a: pv3([0.06, 0.08, -0.32]), b: pv3([0.11, 0.085, 0.06]), radius: pnum(0.056) });
+    add("RightShin", "rider_pants_slate", GeomOp::Cylinder { a: pv3([-0.14, -0.08, -0.32]), b: pv3([-0.05, -0.085, 0.06]), radius: pnum(0.056) });
+    add("LeftThigh", "rider_pants_slate", GeomOp::Cylinder { a: pv3([0.11, 0.085, 0.06]), b: pv3([0.01, 0.09, 0.44]), radius: pnum(0.074) });
+    add("RightThigh", "rider_pants_slate", GeomOp::Cylinder { a: pv3([-0.05, -0.085, 0.06]), b: pv3([-0.02, -0.09, 0.44]), radius: pnum(0.074) });
+    // Hip block and leaning torso
+    add("Pelvis", "rider_pants_slate", GeomOp::Box { center: pv3([-0.01, 0.0, 0.46]), size: pv3([0.20, 0.30, 0.14]), rot_deg: pv3([0.0, 8.0, 0.0]) });
+    add("Torso", "rider_jacket_navy", GeomOp::Box { center: pv3([0.04, 0.0, 0.76]), size: pv3([0.22, 0.36, 0.48]), rot_deg: pv3([0.0, 14.0, 0.0]) });
+    add("Shoulders", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.09, -0.22, 0.96]), b: pv3([0.09, 0.22, 0.96]), radius: pnum(0.082) });
+    // Arms reaching forward toward the handlebar grips (overlapping cylinders + shoulder/elbow spheres for watertight union)
+    add("LeftUpperArm", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.09, 0.20, 0.95]), b: pv3([0.22, 0.22, 0.74]), radius: pnum(0.056) });
+    add("RightUpperArm", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.09, -0.20, 0.95]), b: pv3([0.22, -0.22, 0.74]), radius: pnum(0.056) });
+    add("LeftElbow", "rider_jacket_navy", GeomOp::Sphere { center: pv3([0.22, 0.22, 0.74]), radius: pnum(0.054) });
+    add("RightElbow", "rider_jacket_navy", GeomOp::Sphere { center: pv3([0.22, -0.22, 0.74]), radius: pnum(0.054) });
+    add("LeftForearm", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.20, 0.22, 0.74]), b: pv3([0.39, 0.21, 0.68]), radius: pnum(0.046) });
+    add("RightForearm", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.20, -0.22, 0.74]), b: pv3([0.39, -0.21, 0.68]), radius: pnum(0.046) });
+    // Neck and glossy full-face helmet
+    add("Neck", "rider_jacket_navy", GeomOp::Cylinder { a: pv3([0.10, 0.0, 0.98]), b: pv3([0.12, 0.0, 1.08]), radius: pnum(0.052) });
+    add("HelmetShell", "rider_helmet_white", GeomOp::Ellipsoid { center: pv3([0.13, 0.0, 1.18]), semi: pv3([0.135, 0.115, 0.125]) });
+    add("HelmetVisor", "rider_boots_dark", GeomOp::Box { center: pv3([0.245, 0.0, 1.19]), size: pv3([0.045, 0.16, 0.068]), rot_deg: pv3([0.0, 10.0, 0.0]) });
+    asset
+}
 
 // Nami Burn-E scooter over a bump: interface of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
 //
@@ -76,8 +136,70 @@ pub fn build() -> Project {
          The steering column is a chain of seven IGA Cosserat-rod segments (4140 steel) carried by two bearing bushings; its loads are the reaction of the steerer bushing (channels of 'SteererLink'; \
          the original's fx fy fz mx my mz = -Fx, Fz, Fy, -Tx, Tz, Ty in the bushing frame, mz = Ty is the bending moment about the lateral axis) and the peak column stress (BeamStress, Pa, ignored for t < 0.15 s). \
          Case parameters: rider_kg, speed_kph, bump_h (m), bump_len (m); only the active round bump is instantiated for crisp 3D camera framing. \
-         The scooter starts 0.25 s of travel (~2.8 m at 40 kph) before the bump and completes approach, front/rear wheel impact, and suspension settle within 0.80 s.",
+         The scooter starts 0.25 s of travel (~2.8 m at 40 kph) before the bump and completes approach, front/rear wheel impact, and suspension settle within 0.80 s. \
+         Analytic checks (nominal 75 kg rider): sprung mass m_sprung = 35.0 + 0.59 + 75.0 = 110.6 kg (total 119.7 kg), static wheel load W_wheel ≈ 587 N; \
+         trailing-arm spring lever ratio r_s/r_w ≈ 0.177 converts k = 315.2 kN/m to effective wheel rate k_w ≈ 9.8 kN/m (combined k_eff ≈ 19.6 kN/m), giving \
+         sprung heave natural frequency f_n = sqrt(k_eff / m_sprung) / (2*pi) ≈ 2.12 Hz. Nominal 1g steering-column bending moment at the lower bearing \
+         (axle offset ~0.206 m) is M_col ≈ 121 N*m (for r = 25 mm, I = pi/4*r^4 = 3.07e-7 m^4, nominal fiber stress at c = r/2 is ~4.9 MPa). \
+         `DeckIMU` and `HandlebarIMU` record sprung deck vs. steerer acceleration across the bump impact.",
     );
+
+    b.p.materials.extend([
+        custom_mat(
+            "cfrp_t300_epoxy",
+            "matte_carbon_deck",
+            "Matte Carbon-Weave Scooter Deck",
+            MaterialAppearance { color: [32, 35, 42, 255], metallic: 0.15, roughness: 0.48, ..Default::default() },
+        ),
+        custom_mat(
+            "al_6061_t6",
+            "anodized_gunmetal_frame",
+            "Anodized Gunmetal Swingarm & Steerer Alloy",
+            MaterialAppearance { color: [72, 78, 88, 255], metallic: 0.86, roughness: 0.30, ..Default::default() },
+        ),
+        custom_mat(
+            "natural_rubber_ogden",
+            "vulcanized_tire_rubber",
+            "Vulcanized Pneumatic Tire Rubber",
+            MaterialAppearance { color: [28, 30, 34, 255], metallic: 0.02, roughness: 0.86, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "asphalt_road",
+            "Weathered Asphalt Road Surface",
+            MaterialAppearance { color: [58, 60, 64, 255], metallic: 0.0, roughness: 0.92, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "safety_yellow_curb",
+            "Safety-Yellow Speed Bump",
+            MaterialAppearance { color: [232, 186, 28, 255], metallic: 0.05, roughness: 0.56, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "rider_jacket_navy",
+            "Navy Touring Jacket",
+            MaterialAppearance { color: [38, 56, 88, 255], metallic: 0.04, roughness: 0.72, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "rider_pants_slate",
+            "Slate Riding Trousers",
+            MaterialAppearance { color: [62, 68, 78, 255], metallic: 0.02, roughness: 0.78, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "rider_boots_dark",
+            "Dark Riding Boots & Visor",
+            MaterialAppearance { color: [34, 34, 38, 255], metallic: 0.10, roughness: 0.62, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "rider_helmet_white",
+            "Gloss White Full-Face Helmet",
+            MaterialAppearance { color: [234, 236, 240, 255], metallic: 0.12, roughness: 0.24, ..Default::default() },
+        ),
+    ]);
     const V: &str = "(speed_kph*0.2777778)";
     const X_BUMP: &str = "(0.25*speed_kph*0.2777778)";
     const LAT: [f64; 3] = [0.0, 1.0, 0.0];
@@ -134,6 +256,7 @@ pub fn build() -> Project {
         [-0.000153205702430964, 0.13205571060813, z0],
         [1.0, 0.0, 0.0, 0.0],
     );
+    b.p.comp_mut(chassis).unwrap().material = Some("matte_carbon_deck".into());
     let steerer = mesh_body(
         &mut b,
         "Steerer",
@@ -147,6 +270,7 @@ pub fn build() -> Project {
         [-0.533100845563019, 0.251188617380884, z0],
         [0.992546151641322, -2.98027677727551e-30, -2.42724065253796e-29, -0.121869343405147],
     );
+    b.p.comp_mut(steerer).unwrap().material = Some("anodized_gunmetal_frame".into());
     let arm_f = mesh_body(
         &mut b,
         "ArmFront",
@@ -160,6 +284,7 @@ pub fn build() -> Project {
         [-0.542475205968921, 0.0888700952345957, 0.0449373620117023],
         [0.99599140243737, 1.2065499730998e-31, 7.73304171792115e-31, 0.0894490149238171],
     );
+    b.p.comp_mut(arm_f).unwrap().material = Some("anodized_gunmetal_frame".into());
     let arm_r = mesh_body(
         &mut b,
         "ArmRear",
@@ -173,6 +298,7 @@ pub fn build() -> Project {
         [0.543529533816517, 0.0884153213366434, 0.0460400901315811],
         [-7.611333537688e-18, 0.0718605555926285, 0.997414688356813, 6.07574444692394e-17],
     );
+    b.p.comp_mut(arm_r).unwrap().material = Some("anodized_gunmetal_frame".into());
     let wheel = |b: &mut B, name: &str, x: f32, y: f32, pos: [f64; 3], q: [f64; 4], i6: [f64; 3]| {
         let id = b.add(
             "body",
@@ -195,12 +321,13 @@ pub fn build() -> Project {
             ],
         );
         b.set_geom(id, cyl_asset(name, [0.0, 0.0, -0.038], [0.0, 0.0, 0.038], 0.14));
+        b.p.comp_mut(id).unwrap().material = Some("vulcanized_tire_rubber".into());
         id
     };
     // wheel-4 is the rear wheel (x = +0.54 in the original), wheel-5 the front wheel
     let wheel_r = wheel(&mut b, "WheelRear", 700.0, 440.0, [0.543529533816521, 0.0884153213366514, -0.000809687736752623], [0.966918087669092, 1.11542102956911e-32, 3.95704827193645e-17, -0.255087066975857], [0.000649249945254573, -0.000338930230322529, 0.000158608401534427]);
     let wheel_f = wheel(&mut b, "WheelFront", 100.0, 440.0, [-0.542475205968926, 0.088870095234598, -0.00190907502865676], [0.999969000258921, 2.10655117921466e-33, -1.22144403593345e-18, 0.00787391396792193], [-3.90251912334428e-36, -1.0549013599092e-21, -3.19417347876837e-18]);
-    // 75 kg rider: a 0.75 m tall, 0.2 m radius cylinder
+    // 75 kg rider: multi-feature standing silhouette (non-colliding visual CSG; mass/COM/scaled inertia preserved)
     let rider = b.add(
         "body",
         "Rider",
@@ -213,7 +340,8 @@ pub fn build() -> Project {
             ("vel", fwd()),
         ],
     );
-    b.set_geom(rider, cyl_asset("Rider", [0.0, 0.0, -0.375], [0.0, 0.0, 0.375], 0.2));
+    b.set_geom(rider, rider_silhouette_asset());
+    b.p.comp_mut(rider).unwrap().material = Some("rider_jacket_navy".into());
     // accelerometer (1 g, unit inertia) welded to the steerer; like every moving body it starts with the scooter's speed
     // (a body at rest welded to a body that moves at 11 m/s makes the first steps jump)
     let point = |b: &mut B, name: &str, x: f32, y: f32, p: [f64; 3]| {
@@ -223,6 +351,12 @@ pub fn build() -> Project {
     let acc_fix = b.add("fixed_joint", "AccelerometerMount", 200.0, 60.0, &[("pos", mv(-0.50238, 0.37442, z0))]);
     b.con(acc_fix, "A", steerer, "frame");
     b.con(acc_fix, "B", accel, "frame");
+
+    // 3-axis IMUs comparing unsprung-adjacent steerer shock against sprung chassis deck response
+    let deck_imu = b.add("sens_imu", "DeckIMU", 520.0, 220.0, &[("rate", n(500.0)), ("offset", v3(0.0, 0.0, 0.05))]);
+    let bar_imu = b.add("sens_imu", "HandlebarIMU", 310.0, 100.0, &[("rate", n(500.0)), ("offset", v3(-0.03, 0.0, 0.12))]);
+    b.con(deck_imu, "body", chassis, "frame");
+    b.con(bar_imu, "body", steerer, "frame");
 
     // ------------------------------------------------------------------ road (floor) and active round bump (fixed body)
     let l = "bump_len";
@@ -241,6 +375,7 @@ pub fn build() -> Project {
             ..Default::default()
         },
     );
+    b.p.comp_mut(road_floor).unwrap().material = Some("asphalt_road".into());
     // Active round speed bump placed 0.25 s ahead of the scooter (~2.78 m at 40 kph)
     let rr = format!("(0.125/max(abs({h}),0.0001)*{l}^2+0.5*{h}^2)");
     let bump = b.add(
@@ -272,6 +407,7 @@ pub fn build() -> Project {
             ..Default::default()
         },
     );
+    b.p.comp_mut(bump).unwrap().material = Some("safety_yellow_curb".into());
 
     // ------------------------------------------------------------------ joints, drive, suspension
     let gnd = b.add("ground", "Ground", 400.0, 480.0, &[]);
@@ -376,6 +512,7 @@ pub fn build() -> Project {
         );
         let (p0, p1) = (at(*s0), at(*s1));
         b.set_geom(id, line_asset(vec![p0, p1], areas, h));
+        b.p.comp_mut(id).unwrap().material = Some("anodized_gunmetal_frame".into());
         col.push(id);
     }
     for k in 0..6 {

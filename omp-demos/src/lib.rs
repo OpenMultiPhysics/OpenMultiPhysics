@@ -193,6 +193,11 @@ fn all_entries() -> &'static [&'static DemoEntry] {
     ALL_ENTRIES.get_or_init(|| GROUPS.iter().flat_map(|g| g.iter()).collect::<Vec<_>>().into_boxed_slice())
 }
 
+/// Total number of registered example models, in O(1) without allocating a `Vec<Demo>`.
+pub fn demo_count() -> usize {
+    all_entries().len()
+}
+
 /// All example models, in library order.
 pub fn demos() -> Vec<Demo> {
     all_entries()
@@ -483,7 +488,10 @@ pub fn topic_default_physics(topic: &str) -> &'static [omp_core::library::Physic
 /// Lazily computed metadata for a single demo (skips model-map layout).
 struct SingleDemoMeta {
     physics: Vec<omp_core::library::Physics>,
+    raw_description: String,
     description: String,
+    n_components: usize,
+    n_connections: usize,
     component_kinds: std::collections::HashSet<String>,
 }
 
@@ -549,6 +557,7 @@ pub fn collect_component_kinds(project: &Project) -> std::collections::HashSet<S
 static PER_DEMO_META: std::sync::OnceLock<Box<[std::sync::OnceLock<SingleDemoMeta>]>> = std::sync::OnceLock::new();
 static DEMO_INDEX_BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> =
     std::sync::OnceLock::new();
+static DEMO_META_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn demo_index(id: &str) -> Option<usize> {
     DEMO_INDEX_BY_ID.get_or_init(|| all_entries().iter().enumerate().map(|(i, e)| (e.id, i)).collect()).get(id).copied()
@@ -569,46 +578,465 @@ fn demo_meta_at(idx: usize) -> &'static SingleDemoMeta {
         }
         v.sort();
         let component_kinds = collect_component_kinds(&p);
-        SingleDemoMeta { physics: v, description: p.description.to_lowercase(), component_kinds }
+        let n_components = p.components.len();
+        let n_connections = p.connections.len();
+        let raw_description = p.description;
+        let description = raw_description.to_lowercase();
+        SingleDemoMeta { physics: v, raw_description, description, n_components, n_connections, component_kinds }
     })
 }
 
 /// Lazily computes and caches the physics groups of a single demo by id (skips layout and does
 /// not construct any other demo).
 pub fn demo_physics_for(id: &str) -> Option<&'static [omp_core::library::Physics]> {
-    demo_index(id).map(|i| demo_meta_at(i).physics.as_slice())
+    let i = demo_index(id)?;
+    if let Some(info) = DEMO_INFO.get() {
+        return info.physics.get(i).map(Vec::as_slice);
+    }
+    Some(demo_meta_at(i).physics.as_slice())
 }
 
 /// Lazily computes and caches the lower-case model description of a single demo by id (skips
 /// layout and does not construct any other demo).
 pub fn demo_description_for(id: &str) -> Option<&'static str> {
-    demo_index(id).map(|i| demo_meta_at(i).description.as_str())
+    let i = demo_index(id)?;
+    if let Some(info) = DEMO_INFO.get() {
+        return info.descriptions.get(i).map(String::as_str);
+    }
+    Some(demo_meta_at(i).description.as_str())
 }
 
-/// Per-demo data derived from the built models: physics groups, descriptions, and component kinds.
+/// Per-demo data derived from the built models: physics groups, descriptions, counts, and component kinds.
 struct DemoInfo {
     physics: Vec<Vec<omp_core::library::Physics>>,
+    /// original-case model descriptions (for the example details panel)
+    raw_descriptions: Vec<String>,
     /// model descriptions, lower case (for the text search of the example library)
     descriptions: Vec<String>,
+    /// `(n_components, n_connections)` per demo (for the example details panel)
+    counts: Vec<(usize, usize)>,
     /// component kinds used by each demo (for the component filter tree)
     component_kinds: Vec<std::collections::HashSet<String>>,
 }
 
 static DEMO_INFO: std::sync::OnceLock<DemoInfo> = std::sync::OnceLock::new();
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn physics_to_bits(list: &[omp_core::library::Physics]) -> u16 {
+    let mut bits = 0u16;
+    for (i, &p) in omp_core::library::Physics::ALL.iter().enumerate() {
+        if i < 16 && list.contains(&p) {
+            bits |= 1u16 << i;
+        }
+    }
+    bits
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn physics_from_bits(bits: u16) -> Vec<omp_core::library::Physics> {
+    let mut out = Vec::new();
+    for (i, &p) in omp_core::library::Physics::ALL.iter().enumerate() {
+        if i < 16 && (bits & (1u16 << i)) != 0 {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod meta_cache {
+    use super::{DemoInfo, all_entries, physics_from_bits, physics_to_bits};
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::time::UNIX_EPOCH;
+
+    const CACHE_SCHEMA: u32 = 2;
+    const MAX_CACHE_FILES: usize = 4;
+
+    #[derive(Serialize, Deserialize)]
+    struct CachedDemoRow {
+        id: String,
+        phys_bits: u16,
+        raw_description: String,
+        n_components: usize,
+        n_connections: usize,
+        component_kinds: Vec<String>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CachedDemoInfo {
+        schema: u32,
+        key_hi: u64,
+        key_lo: u64,
+        rows: Vec<CachedDemoRow>,
+    }
+
+    struct Fnv128 {
+        hi: u64,
+        lo: u64,
+    }
+
+    impl Fnv128 {
+        const fn new() -> Self {
+            Self { hi: 0xcbf2_9ce4_8422_2325, lo: 0x8422_2325_cbf2_9ce4 }
+        }
+        fn write_bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.hi ^= u64::from(b);
+                self.hi = self.hi.wrapping_mul(0x0100_0000_01b3);
+                self.lo ^= u64::from(b).wrapping_add(0x9e);
+                self.lo = self.lo.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        fn write_u64(&mut self, v: u64) {
+            self.write_bytes(&v.to_le_bytes());
+        }
+        fn write_str(&mut self, s: &str) {
+            self.write_u64(s.len() as u64);
+            self.write_bytes(s.as_bytes());
+        }
+    }
+
+    fn cache_disabled() -> bool {
+        matches!(
+            std::env::var("OMP_NO_DEMO_CACHE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    }
+
+    fn cache_dir() -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")?;
+            Some(PathBuf::from(home).join("Library/Caches/omp/demo_meta"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                return Some(PathBuf::from(local).join("omp").join("demo_meta"));
+            }
+            let home = std::env::var_os("USERPROFILE")?;
+            Some(PathBuf::from(home).join(".cache").join("omp").join("demo_meta"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let base = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+            Some(base.join("omp").join("demo_meta"))
+        }
+    }
+
+    fn mtime_pair(meta: &std::fs::Metadata) -> (u64, u32) {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+    }
+
+    /// Computes a binary- and environment-keyed fingerprint for the on-disk metadata cache.
+    /// Any rebuild of the binary, change to the demo registry, change to library physics, or change
+    /// to local FabKit ZIP archives produces a distinct key so stale metadata is never reused.
+    pub(super) fn cache_key() -> Option<(u64, u64)> {
+        if cache_disabled() {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        let exe_meta = std::fs::metadata(&exe).ok()?;
+        let (exe_sec, exe_nsec) = mtime_pair(&exe_meta);
+
+        let mut h = Fnv128::new();
+        h.write_str("omp-demo-meta-v2");
+        h.write_str(env!("CARGO_PKG_VERSION"));
+        h.write_u64(exe_meta.len());
+        h.write_u64(exe_sec);
+        h.write_u64(u64::from(exe_nsec));
+
+        let entries = all_entries();
+        h.write_u64(entries.len() as u64);
+        for e in entries {
+            h.write_str(e.id);
+            h.write_str(e.dim);
+            h.write_str(e.topic);
+            h.write_str(e.name);
+            h.write_str(e.chrono);
+            h.write_u64(u64::from(e.complexity as u8));
+        }
+
+        let lib = omp_core::library::library();
+        h.write_u64(lib.len() as u64);
+        for def in lib {
+            h.write_str(def.kind);
+            h.write_u64(u64::from(physics_to_bits(&def.physics())));
+        }
+
+        for &(extra_id, ph) in super::PHYSICS_EXTRA {
+            h.write_str(extra_id);
+            h.write_u64(u64::from(physics_to_bits(&[ph])));
+        }
+
+        if let Some(fk_dir) = omp_core::geom::fabkit::fabkit_cache_dir() {
+            h.write_u64(1);
+            let mut zips: Vec<(String, u64, u64, u32)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&fk_dir) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".zip")
+                        && let Ok(m) = ent.metadata()
+                    {
+                        let (s, ns) = mtime_pair(&m);
+                        zips.push((name, m.len(), s, ns));
+                    }
+                }
+            }
+            zips.sort_by(|a, b| a.0.cmp(&b.0));
+            h.write_u64(zips.len() as u64);
+            for (name, len, s, ns) in zips {
+                h.write_str(&name);
+                h.write_u64(len);
+                h.write_u64(s);
+                h.write_u64(u64::from(ns));
+            }
+        } else {
+            h.write_u64(0);
+        }
+
+        Some((h.hi, h.lo))
+    }
+
+    fn cache_file_path(dir: &Path, key: (u64, u64)) -> PathBuf {
+        dir.join(format!("demo_meta_v{CACHE_SCHEMA}_{:016x}{:016x}.json.gz", key.0, key.1))
+    }
+
+    pub(super) fn load(key: (u64, u64)) -> Option<DemoInfo> {
+        let dir = cache_dir()?;
+        let path = cache_file_path(&dir, key);
+        let compressed = std::fs::read(&path).ok()?;
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice()).read_to_end(&mut raw).ok()?;
+        let cached: CachedDemoInfo = serde_json::from_slice(&raw).ok()?;
+        let entries = all_entries();
+        if cached.schema != CACHE_SCHEMA
+            || cached.key_hi != key.0
+            || cached.key_lo != key.1
+            || cached.rows.len() != entries.len()
+        {
+            return None;
+        }
+        for (row, e) in cached.rows.iter().zip(entries.iter()) {
+            if row.id != e.id {
+                return None;
+            }
+        }
+
+        let n = cached.rows.len();
+        let mut physics = Vec::with_capacity(n);
+        let mut raw_descriptions = Vec::with_capacity(n);
+        let mut descriptions = Vec::with_capacity(n);
+        let mut counts = Vec::with_capacity(n);
+        let mut component_kinds = Vec::with_capacity(n);
+        for row in cached.rows {
+            physics.push(physics_from_bits(row.phys_bits));
+            descriptions.push(row.raw_description.to_lowercase());
+            raw_descriptions.push(row.raw_description);
+            counts.push((row.n_components, row.n_connections));
+            component_kinds.push(row.component_kinds.into_iter().collect::<HashSet<String>>());
+        }
+        Some(DemoInfo { physics, raw_descriptions, descriptions, counts, component_kinds })
+    }
+
+    pub(super) fn save(key: (u64, u64), info: &DemoInfo) {
+        let Some(dir) = cache_dir() else { return };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let entries = all_entries();
+        if info.physics.len() != entries.len() {
+            return;
+        }
+        let mut rows = Vec::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            let mut kinds: Vec<String> = info.component_kinds[i].iter().cloned().collect();
+            kinds.sort();
+            rows.push(CachedDemoRow {
+                id: e.id.to_string(),
+                phys_bits: physics_to_bits(&info.physics[i]),
+                raw_description: info.raw_descriptions[i].clone(),
+                n_components: info.counts[i].0,
+                n_connections: info.counts[i].1,
+                component_kinds: kinds,
+            });
+        }
+        let payload = CachedDemoInfo { schema: CACHE_SCHEMA, key_hi: key.0, key_lo: key.1, rows };
+        let Ok(json) = serde_json::to_vec(&payload) else { return };
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        if enc.write_all(&json).is_err() {
+            return;
+        }
+        let Ok(compressed) = enc.finish() else { return };
+
+        let final_path = cache_file_path(&dir, key);
+        let tmp_path = dir.join(format!("demo_meta_v{CACHE_SCHEMA}_{:016x}.tmp.{}", key.0, std::process::id()));
+        if std::fs::write(&tmp_path, &compressed).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+        prune_old_caches(&dir, &final_path);
+    }
+
+    fn prune_old_caches(dir: &Path, keep: &Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut files: Vec<(PathBuf, (u64, u32))> = Vec::new();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with("demo_meta_") && name.ends_with(".json.gz") {
+                let mt = ent.metadata().ok().map(|m| mtime_pair(&m)).unwrap_or((0, 0));
+                files.push((p, mt));
+            }
+        }
+        if files.len() <= MAX_CACHE_FILES {
+            return;
+        }
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        for (p, _) in files.into_iter().skip(MAX_CACHE_FILES) {
+            if p != keep {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn demo_meta_thread_count() -> usize {
+    // Anti-oversubscription / UI-responsiveness performance tuning (never a licensing limit):
+    // defaults to leaving one core free for the interactive GUI thread; override with
+    // `OMP_DEMO_META_THREADS`.
+    if let Ok(val) = std::env::var("OMP_DEMO_META_THREADS")
+        && let Ok(n) = val.trim().parse::<usize>()
+        && n >= 1
+    {
+        return n;
+    }
+    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    avail.saturating_sub(1).max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prewarm_shared_fabkit_templates() {
+    use rayon::prelude::*;
+    if omp_core::geom::fabkit::fabkit_cache_dir().is_none() {
+        return;
+    }
+    // Assets referenced by multiple manufacturing demos: load each once in parallel so concurrent
+    // demo builders hit the in-memory template cache without racing on first-time STL extraction
+    // or duplicating OpenUSD ZIP parsing.
+    const SHARED_FABKIT_ASSETS: &[&str] = &[
+        "cobot_6axis",
+        "mdr_accumulation_conveyor",
+        "vision_inspection_tunnel",
+        "welding_table",
+        "lifting_amr",
+        "kit_sheet_metal_enclosure",
+    ];
+    let present: Vec<&str> = SHARED_FABKIT_ASSETS
+        .iter()
+        .copied()
+        .filter(|id| omp_core::geom::fabkit::fabkit_zip_path(id).is_some())
+        .collect();
+    present.into_par_iter().for_each(|id| {
+        let _ = omp_core::geom::fabkit::load_fabkit_template(id);
+    });
+}
+
+fn build_demo_info_all() -> DemoInfo {
+    use std::sync::atomic::Ordering;
+    let n = all_entries().len();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        let n_threads = demo_meta_thread_count();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .stack_size(64 << 20)
+            .thread_name(|i| format!("omp-demo-meta-{i}"))
+            .build();
+        // Reverse registry order schedules the heaviest groups (`verticals`, `manufacturing`,
+        // `topopt`, `opt`) first (longest-processing-time-first) with `with_max_len(1)` so
+        // work-stealing avoids tail stragglers while keeping nested Rayon calls inside this pool.
+        let order: Vec<usize> = (0..n).rev().collect();
+        match pool {
+            Ok(pool) => pool.install(|| {
+                prewarm_shared_fabkit_templates();
+                order.into_par_iter().with_max_len(1).for_each(|idx| {
+                    let _ = demo_meta_at(idx);
+                    DEMO_META_DONE.fetch_add(1, Ordering::Relaxed);
+                });
+            }),
+            Err(_) => {
+                for idx in order {
+                    let _ = demo_meta_at(idx);
+                    DEMO_META_DONE.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        for idx in 0..n {
+            let _ = demo_meta_at(idx);
+            DEMO_META_DONE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut physics = Vec::with_capacity(n);
+    let mut raw_descriptions = Vec::with_capacity(n);
+    let mut descriptions = Vec::with_capacity(n);
+    let mut counts = Vec::with_capacity(n);
+    let mut component_kinds = Vec::with_capacity(n);
+    for idx in 0..n {
+        let m = demo_meta_at(idx);
+        physics.push(m.physics.clone());
+        raw_descriptions.push(m.raw_description.clone());
+        descriptions.push(m.description.clone());
+        counts.push((m.n_components, m.n_connections));
+        component_kinds.push(m.component_kinds.clone());
+    }
+    DEMO_META_DONE.store(n, Ordering::Relaxed);
+    DemoInfo { physics, raw_descriptions, descriptions, counts, component_kinds }
+}
+
 fn demo_info() -> &'static DemoInfo {
     DEMO_INFO.get_or_init(|| {
         let n = all_entries().len();
-        let mut physics = Vec::with_capacity(n);
-        let mut descriptions = Vec::with_capacity(n);
-        let mut component_kinds = Vec::with_capacity(n);
-        for idx in 0..n {
-            let m = demo_meta_at(idx);
-            physics.push(m.physics.clone());
-            descriptions.push(m.description.clone());
-            component_kinds.push(m.component_kinds.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let key = meta_cache::cache_key();
+            if let Some(k) = key
+                && let Some(cached) = meta_cache::load(k)
+            {
+                DEMO_META_DONE.store(n, std::sync::atomic::Ordering::Relaxed);
+                return cached;
+            }
+            let info = build_demo_info_all();
+            if let Some(k) = key {
+                meta_cache::save(k, &info);
+            }
+            info
         }
-        DemoInfo { physics, descriptions, component_kinds }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = n;
+            build_demo_info_all()
+        }
     })
 }
 
@@ -618,9 +1046,10 @@ pub fn demo_component_kinds() -> &'static [std::collections::HashSet<String>] {
     &demo_info().component_kinds
 }
 
-/// Physics groups of every demo (same order as [`demos`]). Builds each uncached demo's raw model
-/// once without layout; use [`demo_physics_for`] for single-demo lookup, [`topic_default_physics`]
-/// for O(1) topic filtering, or [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
+/// Physics groups of every demo (same order as [`demos`]). Loads from a binary-keyed disk cache
+/// when available, otherwise builds each uncached demo's raw model in parallel without layout.
+/// Use [`demo_physics_for`] for single-demo lookup, [`topic_default_physics`] for O(1) topic
+/// filtering, or [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
 pub fn demo_physics() -> &'static [Vec<omp_core::library::Physics>] {
     &demo_info().physics
 }
@@ -636,22 +1065,34 @@ pub fn demo_descriptions_ready() -> Option<&'static [String]> {
     DEMO_INFO.get().map(|i| i.descriptions.as_slice())
 }
 
-/// Starts computing the physics groups, descriptions, and component kinds in a low-priority
-/// background thread (once).
+/// Original-case description and `(n_components, n_connections)` of demo `idx` if metadata is
+/// already ready (O(1), avoids rebuilding the demo on the UI thread).
+pub fn demo_summary_ready(idx: usize) -> Option<(&'static str, usize, usize)> {
+    let info = DEMO_INFO.get()?;
+    let desc = info.raw_descriptions.get(idx)?.as_str();
+    let &(nc, ncon) = info.counts.get(idx)?;
+    Some((desc, nc, ncon))
+}
+
+/// Progress `(done, total)` of the background metadata pass.
+pub fn demo_physics_progress() -> (usize, usize) {
+    let total = all_entries().len();
+    if DEMO_INFO.get().is_some() {
+        return (total, total);
+    }
+    (DEMO_META_DONE.load(std::sync::atomic::Ordering::Relaxed).min(total), total)
+}
+
+/// Starts loading or computing the physics groups, descriptions, and component kinds on a
+/// background coordinator thread (once) using a dedicated parallel worker pool at normal priority.
 pub fn demo_physics_prefetch() {
+    if DEMO_INFO.get().is_some() {
+        return;
+    }
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         let _ = std::thread::Builder::new().name("omp-demo-meta".into()).stack_size(64 << 20).spawn(|| {
-            #[cfg(target_os = "macos")]
-            {
-                unsafe extern "C" {
-                    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-                }
-                unsafe {
-                    pthread_set_qos_class_self_np(0x09, 0);
-                }
-            }
-            demo_physics();
+            let _ = demo_physics();
         });
     });
 }
@@ -1076,5 +1517,23 @@ mod tests {
         assert!(!desc.is_empty());
         assert!(demo_physics_for("__unknown_demo__").is_none());
         assert!(demo_description_for("__unknown_demo__").is_none());
+    }
+
+    #[test]
+    fn physics_bitmask_round_trip_preserves_sorted_order() {
+        let cases: &[&[Physics]] = &[
+            &[],
+            &[Physics::Acoustics],
+            &[Physics::Thermal],
+            &[Physics::Mechanics, Physics::Electric, Physics::Cfd],
+            &Physics::ALL,
+        ];
+        for &input in cases {
+            let mut expected = input.to_vec();
+            expected.sort();
+            expected.dedup();
+            assert_eq!(physics_from_bits(physics_to_bits(input)), expected);
+        }
+        assert_eq!(demo_count(), demos().len());
     }
 }

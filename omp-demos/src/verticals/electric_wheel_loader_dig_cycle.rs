@@ -669,6 +669,7 @@ pub fn build() -> Project {
             ("v_max", n(10.0)),
             ("v_min", n(-15.0)),
             ("max_dist", n(50.0)),
+            ("store_raw", yes()),
             ("offset", v3(1.4, 0.0, 1.15)),
             ("yaw", n(0.0)),
             ("pitch", n(5.0)),
@@ -682,12 +683,20 @@ pub fn build() -> Project {
         &[
             ("rate", n(10.0)),
             ("mode", ch("Color (RGBA)")),
-            ("width", i(64)),
-            ("height", i(48)),
+            ("width", i(128)),
+            ("height", i(96)),
             ("fov", n(60.0)),
+            ("store_raw", yes()),
             ("offset", v3(1.5, 0.0, 1.05)),
             ("light", v3(2.0, -4.0, 14.0)),
         ],
+    );
+    let bucket_force = b.add(
+        "sensor_contact",
+        "BucketForce",
+        1260.0,
+        240.0,
+        &[("rate", n(0.0))],
     );
 
     b.con(crowd_tx, "shaft", wheel_eq, "shaft");
@@ -702,6 +711,7 @@ pub fn build() -> Project {
     b.con(imu, "body", chassis, "frame");
     b.con(lidar, "body", chassis, "frame");
     b.con(cam, "body", chassis, "frame");
+    b.con(bucket_force, "body", bucket, "frame");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

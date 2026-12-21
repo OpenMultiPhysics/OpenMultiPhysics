@@ -209,7 +209,9 @@ pub fn build() -> Project {
          the seabed (radial tangent stiffness {km:.1} kN/m); flexible 15 MW tower fundamental fore-aft \
          frequency f_1 = (1/2π)√(3EI/(L³(M_RNA+0.24·m_t))) = {f1:.2} Hz; rated rotor output \
          P_aero = {paero:.2} MW, thrust F_T = {ft_mn:.2} MN (Cp = {cp:.3}, Ct = {ct:.3}), giving \
-         static aerodynamic pitch tilt θ_5 ≈ F_T·(z_hub - z_G)/C_55 ≈ {th5:.2} deg.",
+         static aerodynamic pitch tilt θ_5 ≈ F_T·(z_hub - z_G)/C_55 ≈ {th5:.2} deg. \
+         `NacelleIMU` records fore-aft tower-top acceleration while `FloaterMotionProbe` tracks surge, heave, \
+         and pitch motion at the semi-submersible platform CG.",
         mdisp = hydro.displaced_mass * 1e-3,
         awp = hydro.waterplane_area,
         zb = hydro.center_of_buoyancy[2],
@@ -268,6 +270,17 @@ pub fn build() -> Project {
                 ..Default::default()
             },
         ),
+        custom_mat(
+            "steel_s355",
+            "dark_ocean_steel_hub",
+            "Dark Offshore Marine Steel Rotor Hub & Plates",
+            MaterialAppearance {
+                color: [42, 52, 66, 255],
+                metallic: 0.88,
+                roughness: 0.34,
+                ..Default::default()
+            },
+        ),
     ]);
     b.note(
         40.0,
@@ -313,11 +326,29 @@ pub fn build() -> Project {
         hull_ops.push(("PerimeterLowerBrace", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([cx, cy, -17.0]), b: pv3([nx, ny, -17.0]), radius: pnum(1.5) }));
         hull_ops.push(("PerimeterUpperBrace", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([cx, cy, 8.0]), b: pv3([nx, ny, 8.0]), radius: pnum(1.1) }));
     }
-    b.set_geom(
-        floater,
-        compound_asset("SemiSubFloater", "offshore_safety_yellow", [238, 182, 24], hull_ops),
-    );
+    let mut floater_asset = compound_asset("SemiSubFloater", "offshore_safety_yellow", [238, 182, 24], hull_ops);
+    floater_asset.regions.push(RegionTag {
+        name: "dark_ocean_steel_hub".into(),
+        color: Some([42, 52, 66]),
+        note: "Submerged marine steel heave damping plates and flange ring".into(),
+    });
+    for f in floater_asset.features.iter_mut() {
+        if f.name == "HeaveDampingPlate" || f.name == "TransitionFlangeRing" {
+            f.region = Some("dark_ocean_steel_hub".into());
+        } else {
+            f.region = Some("offshore_safety_yellow".into());
+        }
+    }
+    b.set_geom(floater, floater_asset);
     b.p.comp_mut(floater).unwrap().material = Some("offshore_safety_yellow".into());
+    let floater_probe = b.add(
+        "point_probe",
+        "FloaterMotionProbe",
+        420.0,
+        350.0,
+        &[("point", v3(cog[0], cog[1], cog[2]))],
+    );
+    b.con(floater_probe, "at", floater, "frame");
 
     if let Some(ref h5_path) = tdpf_h5_path {
         // Real Chrono::FSI-TDPF hydrodynamic body: applies exact Archimedes buoyancy, 6-DOF hydrostatic
@@ -514,11 +545,29 @@ pub fn build() -> Project {
         ("YawBearingCollar", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.0, 0.0, -5.2]), b: pv3([0.0, 0.0, -3.2]), radius: pnum(3.4) }),
         ("MainShaftHousing", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-12.5, 0.0, 0.0]), b: pv3([-7.5, 0.0, 0.0]), radius: pnum(3.2) }),
     ];
-    b.set_geom(
-        rna,
-        compound_asset("NacelleRNA", "turbine_matte_white", [242, 245, 248], rna_ops),
-    );
+    let mut rna_asset = compound_asset("NacelleRNA", "turbine_matte_white", [242, 245, 248], rna_ops);
+    rna_asset.regions.push(RegionTag {
+        name: "dark_ocean_steel_hub".into(),
+        color: Some([42, 52, 66]),
+        note: "Marine steel yaw bearing collar and main shaft housing".into(),
+    });
+    for f in rna_asset.features.iter_mut() {
+        if f.name == "YawBearingCollar" || f.name == "MainShaftHousing" {
+            f.region = Some("dark_ocean_steel_hub".into());
+        } else {
+            f.region = Some("turbine_matte_white".into());
+        }
+    }
+    b.set_geom(rna, rna_asset);
     b.p.comp_mut(rna).unwrap().material = Some("turbine_matte_white".into());
+    let nacelle_imu = b.add(
+        "sens_imu",
+        "NacelleIMU",
+        780.0,
+        490.0,
+        &[("rate", n(25.0)), ("offset", v3(0.0, 0.0, 2.0))],
+    );
+    b.con(nacelle_imu, "body", rna, "frame");
 
     // Rotating 3D rotor hub + revolved nosecone spinner + three tapered NACA-airfoil 115 m blades
     let rotor_body = b.add(
@@ -630,10 +679,20 @@ pub fn build() -> Project {
             },
         ));
     }
-    b.set_geom(
-        rotor_body,
-        compound_asset("RotorHubBlades", "turbine_matte_white", [242, 245, 248], rotor_ops),
-    );
+    let mut rotor_asset = compound_asset("RotorHubBlades", "turbine_matte_white", [242, 245, 248], rotor_ops);
+    rotor_asset.regions.push(RegionTag {
+        name: "dark_ocean_steel_hub".into(),
+        color: Some([42, 52, 66]),
+        note: "Dark marine steel nosecone spinner hub".into(),
+    });
+    for f in rotor_asset.features.iter_mut() {
+        if f.name == "AeroNoseSpinner" {
+            f.region = Some("dark_ocean_steel_hub".into());
+        } else {
+            f.region = Some("turbine_matte_white".into());
+        }
+    }
+    b.set_geom(rotor_body, rotor_asset);
     b.p.comp_mut(rotor_body).unwrap().material = Some("turbine_matte_white".into());
 
     let main_bearing = b.add(

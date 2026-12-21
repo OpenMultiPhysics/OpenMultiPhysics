@@ -93,7 +93,9 @@ pub fn build() -> Project {
          ISO 281 L10m bearing life monitor and an ASTM E1049 rainflow S-N tooth-root fatigue monitor, while \
          a pumped dielectric-oil lubrication loop cools direct meshing losses wired from the `heat` \
          interfaces of all three gearbox stages (PlanetaryStage, InterGearStage, HighSpeedStage) and \
-         generator losses. Analytic checks: \
+         generator losses. `StatorCurrentMonitor` measures phase-A stator current and `GearboxHousingIMU` \
+         monitors 3-axis gearbox casing acceleration. Cases compare Case 0 (75% LVRT grid voltage dip, \
+         v_rem = 0.25) against Case 1 (nominal healthy grid, v_rem = 1.0). Analytic checks: \
          total gear ratio = 3.5 × 2.0 × 3.0 = 21.0 (rotor ~7.48 rad/s -> HSS 157.08 rad/s / 1500 rpm; \
          nominal λ = 5.75, Cp = 0.351, P_aero ≈ 1.52 kW, T_LSS ≈ 203 N·m); \
          dq0 direct voltage steps from v_d = {vpk:.1} V to {vdip:.1} V during LVRT; static roller bearing \
@@ -127,7 +129,7 @@ pub fn build() -> Project {
             ("phase0_deg", n(0.0)),
             ("t_fault", n(0.25)),
             ("t_clear", n(0.45)),
-            ("v_rem", n(0.25)),
+            ("v_rem", Value::Param("v_rem".into())),
             ("v_neg", n(0.0)),
             ("phase_jump_deg", n(0.0)),
         ],
@@ -192,9 +194,13 @@ pub fn build() -> Project {
         grid.push(src);
     }
     let genr = b.add("el_induction", "WindGenerator", 440.0, 260.0, &[]);
-    for (k, ph) in ["a", "b", "c"].iter().enumerate() {
-        b.con(grid[k], "p", genr, ph);
-        b.con(grid[k], "n", gnd_e, "p");
+    let stator_am = b.add("el_ammeter", "StatorCurrentMonitor", 340.0, 180.0, &[]);
+    b.con(grid[0], "p", stator_am, "p");
+    b.con(stator_am, "n", genr, "a");
+    b.con(grid[0], "n", gnd_e, "p");
+    for (k, ph) in ["b", "c"].iter().enumerate() {
+        b.con(grid[k + 1], "p", genr, ph);
+        b.con(grid[k + 1], "n", gnd_e, "p");
     }
 
     // ------------------------------------------------------------------ 3-stage 1:21 wind gearbox (Planetary + 2 Parallel)
@@ -254,6 +260,7 @@ pub fn build() -> Project {
     push_pbr_mat(&mut b, "steel_s355", "wind_marine_blue", "Marine-Blue Cast-Iron Gearbox Housing", [38, 96, 152, 255], 0.55, 0.38);
     push_pbr_mat(&mut b, "steel_s355", "wind_chrome_steel", "Hardened Chrome-Steel Gear & Shaft", [178, 188, 200, 255], 0.92, 0.20);
     push_pbr_mat(&mut b, "steel_s355", "wind_brake_crimson", "Crimson Emergency Brake Disc & Caliper", [206, 42, 46, 255], 0.48, 0.32);
+    push_pbr_mat(&mut b, "cu_c11000", "generator_copper_coil", "Varnished Copper Stator End-Windings", [204, 118, 64, 255], 0.94, 0.24);
 
     let housing = b.add("ground", "GearboxHousing", 1160.0, 440.0, &[]);
     // Exact original cylinder inertia preserved: m = 120 kg, r = 0.06 m, L = 0.50 m -> Ixx = 0.216, Iyy = Izz = 2.608 kg*m^2
@@ -332,7 +339,9 @@ pub fn build() -> Project {
         ("PedestalWebA", GeomOp::Box { center: pv3([-0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
         ("PedestalWebB", GeomOp::Box { center: pv3([0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_mounted_casing(&mut b, "GearboxCasing3D", "CasingMount", 1720.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
+    let casing_body = add_mounted_casing(&mut b, "GearboxCasing3D", "CasingMount", 1720.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
+    let housing_imu = b.add("sens_imu", "GearboxHousingIMU", 1840.0, 260.0, &[("rate", n(500.0)), ("offset", v3(0.0, 0.22, -0.05))]);
+    b.con(housing_imu, "body", casing_body, "frame");
 
     // Rotating upstream Stage-1 planetary carrier, 3 planet gears & rotor hub coupled to LSS RotorHub shaft
     let plan_body = b.add(
@@ -388,7 +397,7 @@ pub fn build() -> Project {
         ("StatorEndTurnR", GeomOp::Torus { center: pv3([0.75, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.132), minor: pnum(0.024) }),
         ("GeneratorFoot", GeomOp::Box { center: pv3([0.56, 0.0, -0.21]), size: pv3([0.34, 0.30, 0.07]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_mounted_casing(&mut b, "GeneratorStator3D", "GenStatorMount", 1720.0, 500.0, "cu_c11000", cad_union("GeneratorStator3D", gen_feats));
+    add_mounted_casing(&mut b, "GeneratorStator3D", "GenStatorMount", 1720.0, 500.0, "generator_copper_coil", cad_union("GeneratorStator3D", gen_feats));
 
     // Rotating crimson emergency brake disc welded to the spinning 1500 rpm HSSRotor3D shaft
     let brake_disc = b.add(
@@ -556,6 +565,17 @@ pub fn build() -> Project {
     b.con(lube_pump, "out", oil_jacket, "in");
     b.con(oil_jacket, "out", oil_hx, "in");
     b.con(oil_hx, "out", oil_sump, "node");
+
+    b.p.cases.cases = vec![
+        Case { name: "75% LVRT Grid Voltage Dip (v_rem = 0.25)".into(), active: true },
+        Case { name: "Nominal Healthy Grid (v_rem = 1.0)".into(), active: false },
+    ];
+    b.p.cases.params = vec![CaseParam {
+        name: "v_rem".into(),
+        unit: "-".into(),
+        description: "Remaining positive-sequence grid voltage fraction during t = 0.25–0.45 s".into(),
+        values: vec![0.25, 1.0],
+    }];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

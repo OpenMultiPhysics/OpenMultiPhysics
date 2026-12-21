@@ -1,4 +1,15 @@
 use crate::prelude::*;
+use omp_core::materials::{MaterialAppearance, find_builtin_material};
+
+fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
+    if let Some(mut m) = find_builtin_material(base_id) {
+        m.id = id.into();
+        m.name = name.into();
+        m.color = app.color;
+        m.appearance = Some(app);
+        b.p.materials.push(m);
+    }
+}
 
 /// Coupled 5-stage CMOS ring oscillator on a 3D FE silicon die cooled by a heatsink and 3D CFD airflow.
 ///
@@ -6,13 +17,43 @@ use crate::prelude::*;
 /// `f_osc ~ 1 MHz`) dissipate `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 15.6 W` into the painted `hotspot`
 /// face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`, `k = 148 W/(m*K)`,
 /// `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`). Heat conducts through a `2.0 K/W` TIM (`th_conduction`)
-/// into a `1e-4 J/K` heatsink mass cooled by `5 m/s` 3D `omp-lbm` airflow (`cfd_body` correlation,
-/// `h*A ~ 1.4 W/K`). As `T_j` rises by `Delta T_j = P * R_th ~ 40 K`, carrier mobility drops as
+/// into a `1e-4 J/K` heatsink mass cooled by 3D `omp-lbm` airflow (`cfd_body` correlation,
+/// `h*A ~ 1.4 W/K` at nominal 5 m/s). As `T_j` rises by `Delta T_j = P * R_th ~ 40 K`, carrier mobility drops as
 /// `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`), measurably slowing `f_osc(T_j)` relative to the `t = 0` isothermal start.
+/// Cases compare nominal forced-air cooling (`u_inf = 5.0 m/s`) against a degraded airflow / fan-fault case (`u_inf = 0.5 m/s`).
 pub fn build() -> Project {
     let mut b = B::new(
         "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling",
-        "Electro-thermal-fluid co-simulation: a 5-stage 180 nm CMOS ring oscillator (W_n = 10 µm, W_p = 30 µm, C_L = 500 pF, V_DD = 2.5 V, f_osc ≈ 1 MHz, P ≈ 15.6 W) injects switching losses via all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a micro-heatsink cooled by 5 m/s 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K). Analytic check: ΔT_j ≈ P·R_th ≈ 40 K lowers carrier mobility μ(T) ∝ T^(−1.5), measurably reducing f_osc(T_j) compared to the t = 0 cold baseline.",
+        "Electro-thermal-fluid co-simulation: a 5-stage 180 nm CMOS ring oscillator (W_n = 10 µm, W_p = 30 µm, C_L = 500 pF, V_DD = 2.5 V, f_osc ≈ 1 MHz, P ≈ 15.6 W) injects switching losses via all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a C11000 copper micro-fin heatsink cooled by 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s nominal). Analytic check: ΔT_j ≈ P·R_th ≈ 40 K lowers carrier mobility μ(T) ∝ T^(−1.5), measurably reducing f_osc(T_j) compared to the t = 0 cold baseline. Cases compare: (1) Nominal Forced-Air Cooling (u_inf = 5.0 m/s, original defaults) and (2) Degraded Airflow / Fan Fault Thermal Throttling (u_inf = 0.5 m/s).",
+    );
+    // Microelectronics PBR material palette: iridescent dark-gray silicon die, C11000 copper micro-fin heatsink, green FR-4 solder mask, gold bond pads
+    push_pbr_mat(
+        &mut b,
+        "silicon",
+        "iridescent_silicon_die",
+        "Iridescent Dark-Gray Monocrystalline Silicon Die",
+        MaterialAppearance { color: [48, 56, 68, 255], metallic: 0.88, roughness: 0.14, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "cu_c11000",
+        "c11000_microfin_heatsink",
+        "C11000 Copper Heat Spreader / Micro-Fin Heatsink",
+        MaterialAppearance { color: [206, 130, 82, 255], metallic: 0.94, roughness: 0.22, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "fr4_tg170",
+        "fr4_soldermask_green",
+        "Solder-Mask Green FR-4 PCB Substrate",
+        MaterialAppearance { color: [26, 98, 52, 255], metallic: 0.02, roughness: 0.44, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "cu_c11000",
+        "gold_bond_pads",
+        "Electroless Gold Wire-Bond Pads",
+        MaterialAppearance { color: [228, 184, 68, 255], metallic: 0.96, roughness: 0.16, ..Default::default() },
     );
 
     let vdd = b.add("el_vsource", "Vdd", 80.0, 60.0, &[("wave", ch("DC")), ("dc", n(2.5))]);
@@ -93,6 +134,9 @@ pub fn build() -> Project {
         2.5e-4,
         1.3,
     );
+    if let Some(c) = b.p.comp_mut(die) {
+        c.material = Some("iridescent_silicon_die".into());
+    }
 
     let tim = b.add("th_conduction", "TIM", 640.0, 640.0, &[("mode", ch("Thermal resistance")), ("r", n(2.0))]);
     let hs = b.add("th_mass", "Heatsink", 820.0, 640.0, &[("mode", ch("Heat capacity")), ("c", n(1e-4)), ("T0", n(298.15))]);
@@ -117,6 +161,9 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(air, box_asset("Airflow", [0.0; 3], [0.04, 0.02, 0.02], [0.0; 3]));
+    if let Some(c) = b.p.comp_mut(air) {
+        c.fn_exprs.insert("u_inf.const.v".into(), "u_air".into());
+    }
 
     let sink_cfd = b.add(
         "cfd_body",
@@ -131,6 +178,9 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(sink_cfd, box_asset("HeatsinkFlow", [0.0; 3], [0.01, 0.005, 0.005], [0.0; 3]));
+    if let Some(c) = b.p.comp_mut(sink_cfd) {
+        c.material = Some("c11000_microfin_heatsink".into());
+    }
 
     // Electrical connections
     b.con(vdd, "p", idd, "p");
@@ -160,6 +210,17 @@ pub fn build() -> Project {
     b.con(tim, "b", hs, "node");
     b.con(sink_cfd, "heat", hs, "node");
     b.con(sink_cfd, "domain", air, "objects");
+
+    b.p.cases.cases = vec![
+        Case { name: "Nominal forced-air cooling (5.0 m/s)".into(), active: true },
+        Case { name: "Degraded airflow / fan fault thermal throttling (0.5 m/s)".into(), active: true },
+    ];
+    b.p.cases.params = vec![CaseParam {
+        name: "u_air".into(),
+        unit: "m/s".into(),
+        description: "free-stream heatsink cooling air speed".into(),
+        values: vec![5.0, 0.5],
+    }];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

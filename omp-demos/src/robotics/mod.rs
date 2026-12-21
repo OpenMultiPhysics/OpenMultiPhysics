@@ -3,7 +3,7 @@
 crate::demo_group! {
     robot_two_link_pd: "3D", "Robotics", "Two-link arm - PD control with gravity compensation", "";
     robot_scara: "3D", "Robotics", "SCARA robot pick and place", "";
-    robot_arm6_pick_place: "0D+3D", "Robotics", "Six-axis robot pick and place (PMSM joint drives)", "", Advanced;
+    robot_arm6_pick_place: "0D+3D", "Robotics", "Six-axis robot pick and place (PMSM joint drives)", "", Flagship;
     robot_delta: "3D", "Robotics", "Delta robot pick and place (parallelogram forearms)", "";
     robot_diff_drive: "0D+3D", "Robotics", "Differential-drive robot - PMSM wheel drives", "";
     robot_cartpole_lqr: "0D+3D", "Robotics", "Cart-pole stabilization - LQR state-space feedback", "";

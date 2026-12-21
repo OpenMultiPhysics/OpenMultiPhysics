@@ -14,6 +14,16 @@
 //! the FabKit cache is absent.
 use crate::prelude::*;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
+use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+
+fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
+    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
+    m.id = id.into();
+    m.name = name.into();
+    m.color = app.color;
+    m.appearance = Some(app);
+    m
+}
 
 // Shared SMC Hertz elastomer-jaw contact parameters:
 const E_SMC: f64 = 4.0e7; // elastomer fingertip contact modulus [Pa]
@@ -340,8 +350,12 @@ pub fn build() -> Project {
          for slip-free vertical lift (+{FK_Z_LIFT:.2} m) and transit; after release at 3 mm above \
          `PlacePedestal` and arm retreat to home, `Workpiece` rests squarely on `PlacePedestal` at \
          ({qx:.3}, {qy:.3}, {zw:.3}) m (Δy = +{dy:.3} m, z ≈ {zw:.3} m), while each joint FOC \
-         speed integrator carries exact static gravity torque ∂U/∂q at dwell. Inspect `Workpiece | \
-         position x / y / z`, `JawL_Contact | fn`, and `J1..J6` rotation and motor torque channels.",
+         speed integrator carries exact static gravity torque ∂U/∂q at dwell. Instrumentation includes \
+         eye-in-hand `WristCam` (`sens_camera`), end-effector `ToolCenterIMU` (`sens_imu`), and shared \
+         DC-bus `DcBusAmmeter` (`el_ammeter`). Cases compare Case 0 (nominal 1.50 kg brass workpiece, \
+         W = 14.7 N, grip SF = 12.7) against Case 1 (heavy 3.20 kg steel workpiece, W = 31.4 N, \
+         grip SF = 6.0). Inspect `Workpiece | position x / y / z`, `JawL_Contact | fn`, \
+         `DcBusAmmeter | current`, and `J1..J6` rotation and motor torque channels.",
         px = pick_xy[0],
         py = pick_xy[1],
         qx = place_xy[0],
@@ -352,6 +366,46 @@ pub fn build() -> Project {
 
     let mut b = B::new("Six-axis robot pick and place (PMSM joint drives)", &desc);
 
+    // Industrial robotics cell PBR materials
+    b.p.materials.extend([
+        custom_mat(
+            "al_6061_t6",
+            "robot_safety_orange",
+            "Satin Robotics-Orange Cast Arm Housing",
+            MaterialAppearance { color: [228, 92, 24, 255], metallic: 0.35, roughness: 0.34, ..Default::default() },
+        ),
+        custom_mat(
+            "steel_s355",
+            "robot_graphite_joint",
+            "Anodized Dark-Graphite Joint & Base Housing",
+            MaterialAppearance { color: [44, 48, 56, 255], metallic: 0.78, roughness: 0.36, ..Default::default() },
+        ),
+        custom_mat(
+            "al_6061_t6",
+            "gripper_machined_al",
+            "Machined Aluminum Parallel-Jaw Gripper",
+            MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.90, roughness: 0.24, ..Default::default() },
+        ),
+        custom_mat(
+            "brass_c360",
+            "workpiece_polished_brass",
+            "Polished Brass Payload Workpiece",
+            MaterialAppearance { color: [216, 174, 68, 255], metallic: 0.96, roughness: 0.16, ..Default::default() },
+        ),
+        custom_mat(
+            "steel_s355",
+            "worktable_powder_steel",
+            "Dark Powder-Coated Steel Pedestal",
+            MaterialAppearance { color: [54, 60, 68, 255], metallic: 0.45, roughness: 0.52, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "workcell_floor_slate",
+            "Matte Industrial Workcell Floor",
+            MaterialAppearance { color: [78, 82, 88, 255], metallic: 0.05, roughness: 0.78, ..Default::default() },
+        ),
+    ]);
+
     // Grounded workcell floor (z = 0)
     let floor = b.add(
         "floor",
@@ -361,6 +415,7 @@ pub fn build() -> Project {
         &[("young", n(E_SMC)), ("friction", n(MU_PAD)), ("restitution", n(E_REST))],
     );
     b.set_geom(floor, box_asset("Floor", [0.80, 0.0, -0.05], [3.6, 3.6, 0.10], [0.0; 3]));
+    b.p.comp_mut(floor).unwrap().material = Some("workcell_floor_slate".into());
 
     let robot_fk = merge_fabkit_into_project(
         &mut b.p,
@@ -376,13 +431,31 @@ pub fn build() -> Project {
         },
     );
 
-    let t_end = if let Some(robot) = robot_fk {
+    let (t_end, case_masses, case_labels) = if let Some(robot) = robot_fk {
+        // Assign industrial PBR appearances to merged FabKit robot links
+        for (link_name, mat_id) in [
+            ("SixAxisArticulatedRobot", "robot_graphite_joint"),
+            ("Turret", "robot_safety_orange"),
+            ("LowerArm", "robot_safety_orange"),
+            ("ArmHousing", "robot_safety_orange"),
+            ("Forearm", "robot_safety_orange"),
+            ("Wrist", "robot_graphite_joint"),
+            ("ToolFlange", "robot_graphite_joint"),
+        ] {
+            if let Some(id) = robot.body(link_name) {
+                if let Some(c) = b.p.comp_mut(id) {
+                    c.material = Some(mat_id.into());
+                }
+            }
+        }
         // Wire all 6 real FabKit revolute joints (`Turret`, `LowerArm`, `ArmHousing`, `Forearm`, `Wrist`, `ToolFlange`)
         // to 540 V / 2.2 kW PMSM FOC drives + gearboxes + PID position loops.
         let (times, rows) = fabkit_pick_place_trajectory();
         let t_end = *times.last().unwrap();
         let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(540.0))]);
+        let dc_am = b.add("el_ammeter", "DcBusAmmeter", 130.0, 60.0, &[]);
         let gnd = b.add("el_ground", "GND", 60.0, 200.0, &[]);
+        b.con(vdc, "p", dc_am, "p");
         b.con(vdc, "n", gnd, "p");
 
         let fk_joints: [(&str, &str, &str, [f64; 3], f64, f64, f64, f64); 6] = [
@@ -464,7 +537,7 @@ pub fn build() -> Project {
                     ("u_max", n(2500.0)),
                 ],
             );
-            b.con(vdc, "p", inv, "dcp");
+            b.con(dc_am, "n", inv, "dcp");
             b.con(inv, "dcn", gnd, "p");
             b.con(inv, "a", pm, "a");
             b.con(inv, "b", pm, "b");
@@ -523,10 +596,39 @@ pub fn build() -> Project {
                     ..Default::default()
                 },
             );
-            b.p.comp_mut(ee).unwrap().material = Some("cfrp_t300_epoxy".into());
+            b.p.comp_mut(ee).unwrap().material = Some("gripper_machined_al".into());
             let weld = b.add("fixed_joint", "ToolWeld", 1120.0, 1980.0, &[("pos", v3(p_tf[0], p_tf[1], p_tf[2]))]);
             b.con(weld, "A", ee, "frame");
             b.con(weld, "B", tf_id, "frame");
+
+            // Eye-in-hand camera and tool-center IMU mounted on GripperFlange
+            let wrist_cam = b.add(
+                "sens_camera",
+                "WristCam",
+                1260.0,
+                1920.0,
+                &[
+                    ("rate", n(5.0)),
+                    ("mode", ch("Color (RGBA)")),
+                    ("width", i(128)),
+                    ("height", i(96)),
+                    ("fov", n(58.0)),
+                    ("yaw", n(0.0)),
+                    ("pitch", n(0.0)),
+                    ("offset", v3(0.06, 0.0, 0.075)),
+                    ("store_raw", yes()),
+                    ("light", v3(2.0, -2.0, 4.0)),
+                ],
+            );
+            let tcp_imu = b.add(
+                "sens_imu",
+                "ToolCenterIMU",
+                1260.0,
+                2200.0,
+                &[("rate", n(200.0)), ("offset", v3(0.0, 0.0, 0.0))],
+            );
+            b.con(wrist_cam, "body", ee, "frame");
+            b.con(tcp_imu, "body", ee, "frame");
 
             let p_jawl = tf_pt([FK_D_JAW, FK_JAW_Y0, 0.0]);
             let p_jawr = tf_pt([FK_D_JAW, -FK_JAW_Y0, 0.0]);
@@ -547,7 +649,7 @@ pub fn build() -> Project {
                 ],
             );
             b.bind_geom(jaw_l, jaw_geom);
-            b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
+            b.p.comp_mut(jaw_l).unwrap().material = Some("gripper_machined_al".into());
 
             let jaw_r = b.add(
                 "body",
@@ -565,7 +667,7 @@ pub fn build() -> Project {
                 ],
             );
             b.bind_geom(jaw_r, jaw_geom);
-            b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
+            b.p.comp_mut(jaw_r).unwrap().material = Some("gripper_machined_al".into());
 
             let jaw_l_act = b.add(
                 "motor_lin",
@@ -668,7 +770,7 @@ pub fn build() -> Project {
                 ],
             );
             b.set_geom(tbl, box_asset(name, [0.0; 3], [0.42, 0.42, z_ped_top], [0.0; 3]));
-            b.p.comp_mut(tbl).unwrap().material = Some("steel_s355".into());
+            b.p.comp_mut(tbl).unwrap().material = Some("worktable_powder_steel".into());
         }
 
         // Dynamic brass Workpiece resting flush on PickPedestal, aligned face-to-face with JawL/JawR at pick
@@ -678,7 +780,7 @@ pub fn build() -> Project {
             1620.0,
             2320.0,
             &[
-                ("mass", n(FK_M_WP)),
+                ("mass", Value::Param("m_wp".into())),
                 ("pos", v3(pick_xy[0], pick_xy[1], z_wp_rest)),
                 ("rot", v3(0.0, 0.0, -FK_AZ_DEG)),
                 ("collide", yes()),
@@ -688,9 +790,9 @@ pub fn build() -> Project {
             ],
         );
         b.set_geom(wp, box_asset("Workpiece", [0.0; 3], [FK_CUBE_L; 3], [0.0; 3]));
-        b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());
+        b.p.comp_mut(wp).unwrap().material = Some("workpiece_polished_brass".into());
 
-        t_end
+        (t_end, vec![FK_M_WP, 3.20], ("Nominal 1.5 kg Brass Workpiece", "Heavy 3.2 kg Steel Workpiece"))
     } else {
         // Offline fallback when the FabKit cache is absent: synthetic 0.9 m reach 48 V UR5-class arm
         // with the same force-capped SMC parallel-jaw gripper and dynamic brass workpiece.
@@ -740,11 +842,20 @@ pub fn build() -> Project {
                 ..Default::default()
             },
         );
-        b.p.comp_mut(base_ped).unwrap().material = Some("steel_s355".into());
+        b.p.comp_mut(base_ped).unwrap().material = Some("robot_graphite_joint".into());
         let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(48.0))]);
+        let dc_am = b.add("el_ammeter", "DcBusAmmeter", 130.0, 60.0, &[]);
         let gnd = b.add("el_ground", "GND", 60.0, 200.0, &[]);
+        b.con(vdc, "p", dc_am, "p");
         b.con(vdc, "n", gnd, "p");
-        let link_mats = ["steel_s355", "al_6061_t6", "steel_aisi304", "al_6061_t6", "steel_s355", "cfrp_t300_epoxy"];
+        let link_mats = [
+            "robot_safety_orange",
+            "robot_safety_orange",
+            "robot_safety_orange",
+            "robot_graphite_joint",
+            "robot_graphite_joint",
+            "gripper_machined_al",
+        ];
         let mut link = vec![];
         for k in 0..6 {
             let mut p: Vec<(&str, Value)> = vec![("mass", n(MASS[k])), ("pos", v3(centers[k][0], centers[k][1], centers[k][2]))];
@@ -924,7 +1035,7 @@ pub fn build() -> Project {
                     ("u_max", n(6000.0)),
                 ],
             );
-            b.con(vdc, "p", inv, "dcp");
+            b.con(dc_am, "n", inv, "dcp");
             b.con(inv, "dcn", gnd, "p");
             b.con(inv, "a", pm, "a");
             b.con(inv, "b", pm, "b");
@@ -944,6 +1055,33 @@ pub fn build() -> Project {
 
         // Parallel colliding SMC jaws mounted on Tool (rot = [0, 90, 0] -> local +X points straight down -Z)
         let tool = link[5];
+        let wrist_cam = b.add(
+            "sens_camera",
+            "WristCam",
+            1480.0,
+            560.0,
+            &[
+                ("rate", n(5.0)),
+                ("mode", ch("Color (RGBA)")),
+                ("width", i(128)),
+                ("height", i(96)),
+                ("fov", n(58.0)),
+                ("yaw", n(0.0)),
+                ("pitch", n(0.0)),
+                ("offset", v3(0.02, 0.0, 0.055)),
+                ("store_raw", yes()),
+                ("light", v3(2.0, -2.0, 4.0)),
+            ],
+        );
+        let tcp_imu = b.add(
+            "sens_imu",
+            "ToolCenterIMU",
+            1480.0,
+            440.0,
+            &[("rate", n(200.0)), ("offset", v3(0.0, 0.0, 0.0))],
+        );
+        b.con(wrist_cam, "body", tool, "frame");
+        b.con(tcp_imu, "body", tool, "frame");
         let z_jaw0 = HOME[2] + 0.0115; // x_loc = +0.0635 -> bottom +10 mm above PickPad at Z_DOWN
         let jaw_geom = b.add_geom(box_asset("Jaw", [0.0; 3], [FB_JAW_LEN, FB_JAW_THICK, FB_JAW_WIDTH], [0.0; 3]));
         let jaw_l = b.add(
@@ -962,7 +1100,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(jaw_l, jaw_geom);
-        b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
+        b.p.comp_mut(jaw_l).unwrap().material = Some("gripper_machined_al".into());
 
         let jaw_r = b.add(
             "body",
@@ -980,7 +1118,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(jaw_r, jaw_geom);
-        b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
+        b.p.comp_mut(jaw_r).unwrap().material = Some("gripper_machined_al".into());
 
         let jaw_l_act = b.add(
             "motor_lin",
@@ -1080,7 +1218,7 @@ pub fn build() -> Project {
                 ],
             );
             b.set_geom(pad, box_asset(name, [0.0; 3], [0.16, 0.16, 0.02], [0.0; 3]));
-            b.p.comp_mut(pad).unwrap().material = Some("steel_s355".into());
+            b.p.comp_mut(pad).unwrap().material = Some("worktable_powder_steel".into());
         }
         let wp = b.add(
             "body",
@@ -1088,7 +1226,7 @@ pub fn build() -> Project {
             1480.0,
             960.0,
             &[
-                ("mass", n(FB_M_WP)),
+                ("mass", Value::Param("m_wp".into())),
                 ("pos", v3(PICK[0], PICK[1], 0.02 + 0.5 * FB_WP_H)),
                 ("rot", v3(0.0, 0.0, pick_yaw)),
                 ("collide", yes()),
@@ -1098,10 +1236,21 @@ pub fn build() -> Project {
             ],
         );
         b.set_geom(wp, box_asset("Workpiece", [0.0; 3], [FB_WP_W, FB_WP_W, FB_WP_H], [0.0; 3]));
-        b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());
+        b.p.comp_mut(wp).unwrap().material = Some("workpiece_polished_brass".into());
 
-        t_end
+        (t_end, vec![FB_M_WP, 0.64], ("Nominal 0.30 kg Brass Workpiece", "Heavy 0.64 kg Steel Workpiece"))
     };
+
+    b.p.cases.cases = vec![
+        Case { name: case_labels.0.into(), active: true },
+        Case { name: case_labels.1.into(), active: false },
+    ];
+    b.p.cases.params = vec![CaseParam {
+        name: "m_wp".into(),
+        unit: "kg".into(),
+        description: "Workpiece payload mass".into(),
+        values: case_masses,
+    }];
 
     let st = &mut b.p.study;
     st.kind = StudyKind::Transient;

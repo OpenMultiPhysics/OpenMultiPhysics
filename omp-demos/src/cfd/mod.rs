@@ -8,6 +8,9 @@ crate::demo_group! {
     cfd_porous_filter_2d: "2D", "Flow past bodies", "Porous filter and inline axial fan in a 2D duct (Darcy-Forchheimer, cases)", "";
     cfd_carreau_yasuda_duct_2d: "2D", "Flow past bodies", "Non-Newtonian shear-thinning flow in a 2D duct (Carreau-Yasuda vs. Newtonian, cases)", "";
     cfd_fwh_sphere_wake_3d: "3D", "Flow past bodies", "Sphere wake noise (3D CFD + FW-H surface)", "", Advanced;
+    cfd_transonic_airfoil_2d: "2D", "Flow past bodies", "Transonic NACA-0012 airfoil - supercritical pocket and wave drag (Ma = 0.82)", "";
+    cfd_supersonic_wedge_2d: "2D", "Flow past bodies", "Supersonic wedge oblique shock - theta-beta-Mach jump relations (Ma = 2.0)", "";
+    cfd_hypersonic_cylinder_2d: "2D", "Flow past bodies", "Hypersonic blunt cylinder bow shock and aerodynamic heating (Ma = 5.5)", "", Advanced;
     fvm_cavity_re100: "2D", "Internal flow (finite volume)", "Lid-driven cavity at Re = 100 - steady SIMPLEC versus Ghia et al. (1982)", "", Simple;
     fvm_backstep_sst: "2D", "Internal flow (finite volume)", "Turbulent backward-facing step - k-omega SST reattachment (Driver & Seegmiller)", "", Advanced;
     fvm_backstep_models: "2D", "Internal flow (finite volume)", "Backward-facing step - k-omega SST, GEKO and Reynolds-stress model compared", "", Advanced;

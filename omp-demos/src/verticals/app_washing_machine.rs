@@ -1,6 +1,57 @@
 //! Washing machine spin cycle: direct-drive PMSM spins an unbalanced drum in a tub suspended on
 //! springs and dampers.
 use crate::prelude::*;
+use omp_core::geom::RegionTag;
+use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+
+fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
+    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
+    m.id = id.into();
+    m.name = name.into();
+    m.color = app.color;
+    m.appearance = Some(app);
+    m
+}
+
+fn washer_cabinet_asset() -> GeometryAsset {
+    let mut asset = GeometryAsset {
+        name: "WasherCabinet".into(),
+        dim: GeomDim::D3,
+        regions: vec![
+            RegionTag { name: "washer_white_enamel".into(), color: Some([238, 240, 242]), note: "White-enamel outer steel appliance cabinet".into() },
+            RegionTag { name: "washer_porthole_glass".into(), color: Some([195, 222, 236]), note: "Translucent tempered glass loading door porthole".into() },
+            RegionTag { name: "cast_concrete_cw".into(), color: Some([144, 146, 142]), note: "Cast concrete balance counterweight surround".into() },
+            RegionTag { name: "rubber_bellows_boot".into(), color: Some([44, 46, 52]), note: "Dark molded rubber door bellows and damper boots".into() },
+        ],
+        ..Default::default()
+    };
+    let mut add = |fname: &str, region: &str, shape: GeomOp| {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature {
+            id,
+            name: fname.into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: Some(region.into()),
+            shape,
+        });
+    };
+
+    // White-enamel open-front cabinet frame (clears the 25 mm resonance orbit and keeps the spinning drum, laundry, and dampers clearly visible)
+    add("CabinetBase", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.0, -0.45]), size: pv3([0.74, 0.58, 0.04]), rot_deg: pv3([0.0; 3]) });
+    add("CabinetTop", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.0, 0.43]), size: pv3([0.74, 0.58, 0.035]), rot_deg: pv3([0.0; 3]) });
+    add("CabinetPostFL", "washer_white_enamel", GeomOp::Box { center: pv3([-0.355, -0.275, -0.01]), size: pv3([0.03, 0.03, 0.86]), rot_deg: pv3([0.0; 3]) });
+    add("CabinetPostFR", "washer_white_enamel", GeomOp::Box { center: pv3([0.355, -0.275, -0.01]), size: pv3([0.03, 0.03, 0.86]), rot_deg: pv3([0.0; 3]) });
+    add("CabinetBack", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.28, -0.01]), size: pv3([0.74, 0.025, 0.86]), rot_deg: pv3([0.0; 3]) });
+    add("ControlFascia", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, -0.275, 0.355]), size: pv3([0.74, 0.035, 0.115]), rot_deg: pv3([0.0; 3]) });
+    // Front door rubber bezel ring (open porthole so the spinning stainless drum and blue laundry stay visible)
+    add("DoorRubberBoot", "rubber_bellows_boot", GeomOp::Torus { center: pv3([0.0, -0.20, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.245), minor: pnum(0.024) });
+    // Cast concrete counterweight collar frame & lower damper rubber boots (tucked inside cabinet footprint)
+    add("CounterweightRing", "cast_concrete_cw", GeomOp::Torus { center: pv3([0.0, -0.175, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.320), minor: pnum(0.026) });
+    add("DamperBootL", "rubber_bellows_boot", GeomOp::Cylinder { a: pv3([-0.33, 0.0, -0.35]), b: pv3([-0.26, 0.0, -0.28]), radius: pnum(0.026) });
+    add("DamperBootR", "rubber_bellows_boot", GeomOp::Cylinder { a: pv3([0.33, 0.0, -0.35]), b: pv3([0.26, 0.0, -0.28]), radius: pnum(0.026) });
+    asset
+}
 
 // Sizing (front loader, 7 kg load, 1200 rpm spin; the whole machine weighs about 65 kg with its cabinet,
 // the suspended assembly is the part modelled here):
@@ -28,6 +79,7 @@ pub fn build() -> Project {
     );
     // electrical row
     let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(540.0))]);
+    let am = b.add("el_ammeter", "BusCurrent", 135.0, 60.0, &[]);
     let g = b.add("el_ground", "GND", 60.0, 180.0, &[]);
     let inv = b.add("el_inverter3", "Inverter", 210.0, 60.0, &[("fsw", n(10e3)), ("vdc_nom", n(540.0))]);
     let profile = FnSpec::Table { pts: vec![[0.0, 0.0], [0.2, 0.0], [12.2, 1200.0], [15.5, 1200.0]] };
@@ -45,6 +97,82 @@ pub fn build() -> Project {
     b.set_geom(drum, cyl_asset("Drum", [0.0, -0.15, 0.0], [0.0, 0.15, 0.0], 0.25));
     let lump = b.add("body", "Laundry", 960.0, 180.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.5)), ("pos", v3(0.18, 0.0, 0.0))]);
     b.set_geom(lump, sphere_asset("Laundry", [0.0; 3], 0.07));
+
+    // PBR material appearances (existing body mass, inertia, suspension, and Case 0 physics strictly preserved)
+    b.p.materials.extend([
+        custom_mat(
+            "steel_aisi304",
+            "drum_brushed_stainless",
+            "Brushed Stainless Steel Inner Spin Basket",
+            MaterialAppearance { color: [204, 210, 216, 255], metallic: 0.92, roughness: 0.24, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "polymer_outer_tub",
+            "Molded Gray Polymer Outer Tub",
+            MaterialAppearance { color: [112, 118, 126, 255], metallic: 0.06, roughness: 0.56, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "cast_concrete_cw",
+            "Cast Concrete Counterweight Collar",
+            MaterialAppearance { color: [144, 146, 142, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
+        ),
+        custom_mat(
+            "natural_rubber_ogden",
+            "rubber_bellows_boot",
+            "Dark Molded Rubber Suspension & Door Boots",
+            MaterialAppearance { color: [44, 46, 52, 255], metallic: 0.02, roughness: 0.82, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "washer_white_enamel",
+            "White-Enamel Outer Washer Cabinet",
+            MaterialAppearance { color: [238, 240, 242, 255], metallic: 0.14, roughness: 0.28, ..Default::default() },
+        ),
+        custom_mat(
+            "polycarbonate",
+            "washer_porthole_glass",
+            "Translucent Tempered Glass Porthole",
+            MaterialAppearance {
+                color: [195, 222, 236, 255],
+                metallic: 0.0,
+                roughness: 0.06,
+                opacity: 0.30,
+                transmission: 0.82,
+                ior: 1.50,
+                ..Default::default()
+            },
+        ),
+        custom_mat(
+            "abs",
+            "laundry_cotton_blue",
+            "Wet Cotton Laundry Bundle",
+            MaterialAppearance { color: [82, 122, 168, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
+        ),
+    ]);
+    b.p.comp_mut(drum).unwrap().material = Some("drum_brushed_stainless".into());
+    b.p.comp_mut(tub).unwrap().material = Some("polymer_outer_tub".into());
+    b.p.comp_mut(lump).unwrap().material = Some("laundry_cotton_blue".into());
+
+    // Stationary visual-only outer cabinet & glass porthole (fixed=true, collide=false: zero added DOFs or warnings)
+    let cab_vis = b.add(
+        "body",
+        "WasherCabinet",
+        1110.0,
+        360.0,
+        &[
+            ("fixed", yes()),
+            ("collide", no()),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(22.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(2.0, 2.0, 2.0)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
+    );
+    b.set_geom(cab_vis, washer_cabinet_asset());
+    b.p.comp_mut(cab_vis).unwrap().material = Some("washer_white_enamel".into());
     let weld = b.add("fixed_joint", "LaundryOnDrum", 960.0, 300.0, &[("loc_mode", ch("Relative to A"))]);
     let hinge = b.add("revolute", "DrumBearing", 810.0, 300.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     // the tub translates in the drum plane without rocking: with the springs and dampers pointing at the
@@ -72,7 +200,12 @@ pub fn build() -> Project {
         );
         susp.push(id);
     }
-    b.con(vdc, "p", inv, "dcp");
+    let tub_imu = b.add("sens_imu", "TubIMU", 510.0, 240.0, &[("rate", n(500.0)), ("offset", v3(0.0, 0.175, 0.30))]);
+    let tub_orbit = b.add("point_probe", "TubOrbit", 510.0, 320.0, &[("point", v3(0.0, 0.0, 0.0))]);
+    b.con(vdc, "p", am, "p");
+    b.con(am, "n", inv, "dcp");
+    b.con(tub_imu, "body", tub, "frame");
+    b.con(tub_orbit, "at", tub, "frame");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
     b.con(inv, "a", m, "a");

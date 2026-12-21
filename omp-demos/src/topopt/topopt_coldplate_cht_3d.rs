@@ -3,6 +3,23 @@
 use crate::prelude::*;
 use omp_core::geom::convert::box_face_interfaces;
 use omp_core::library::Domain;
+use omp_core::materials::{MaterialAppearance, find_builtin_material};
+
+fn push_pbr_mat(
+    b: &mut B,
+    base_id: &str,
+    id: &str,
+    name: &str,
+    app: MaterialAppearance,
+) {
+    if let Some(mut m) = find_builtin_material(base_id) {
+        m.id = id.into();
+        m.name = name.into();
+        m.color = app.color;
+        m.appearance = Some(app);
+        b.p.materials.push(m);
+    }
+}
 
 fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
     if let Some(c) = b.p.comp_mut(id) {
@@ -60,6 +77,35 @@ Splitter (West inlet dividing evenly across East and North 3D outlets while mini
 power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar 1980).",
     );
 
+    // Realistic C11000 micro-fin copper cold plate and translucent polycarbonate manifold cover PBR materials.
+    push_pbr_mat(
+        &mut b,
+        "cu_c11000",
+        "c11000_microfin_copper",
+        "C11000 Micro-Fin Copper Cold Plate",
+        MaterialAppearance {
+            color: [204, 128, 82, 255],
+            metallic: 0.92,
+            roughness: 0.24,
+            ..Default::default()
+        },
+    );
+    push_pbr_mat(
+        &mut b,
+        "polycarbonate",
+        "polycarbonate_manifold_cover",
+        "Translucent Polycarbonate Manifold Cover",
+        MaterialAppearance {
+            color: [195, 224, 244, 108],
+            metallic: 0.0,
+            roughness: 0.08,
+            opacity: 0.36,
+            transmission: 0.72,
+            ior: 1.585,
+            ..Default::default()
+        },
+    );
+
     // 1. Primary 3D water CFD domain (0.06 x 0.04 x 0.02 m)
     let dom = b.add(
         "cfd_domain",
@@ -93,6 +139,9 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
         Some(Domain::Fluid),
     );
     b.set_geom(dom, dom_asset);
+    if let Some(c) = b.p.comp_mut(dom) {
+        c.material = Some("polycarbonate_manifold_cover".into());
+    }
     set_size(&mut b, dom, 138.0, 76.0);
 
     // 2. Coolant inlet on West face (x = 0)
@@ -129,6 +178,9 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
             [0.0; 3],
         ),
     );
+    if let Some(c) = b.p.comp_mut(baseplate) {
+        c.material = Some("c11000_microfin_copper".into());
+    }
     set_size(&mut b, baseplate, 124.0, 60.0);
 
     // 4. Lumped thermal node + 120 W baseplate heat source (50 kW/m^2 over 60 x 40 mm)

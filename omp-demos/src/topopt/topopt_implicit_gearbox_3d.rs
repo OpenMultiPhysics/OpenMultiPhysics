@@ -2,8 +2,32 @@
 use crate::prelude::*;
 use omp_core::geom::implicit::GearboxHousingParams;
 use omp_core::geom::solidcraft_bridge;
+use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::model::CadLink;
 use omp_core::topopt::gearbox_params_to_solidcraft_host;
+
+fn push_pbr_mat(
+    b: &mut B,
+    base_id: &str,
+    id: &str,
+    name: &str,
+    color: [u8; 4],
+    metallic: f32,
+    roughness: f32,
+) {
+    if let Some(mut m) = find_builtin_material(base_id) {
+        m.id = id.into();
+        m.name = name.into();
+        m.color = color;
+        m.appearance = Some(MaterialAppearance {
+            color,
+            metallic,
+            roughness,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
+}
 
 /// 3D lights-out implicit multi-physics topology optimization (`topopt_implicit_housing`) wired on
 /// the model map to a 3D FE Solid Part (`Housing_Envelope`, `0.26 x 0.17 x 0.13 m` CAD-linked to
@@ -61,6 +85,26 @@ watertight SDF rebuilds with zero inverted Tet4 elements, positive definite stra
 C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constraints.",
     );
 
+    // Realistic die-cast aluminum housing and machined bearing steel PBR finishes.
+    push_pbr_mat(
+        &mut b,
+        "al_6061_t6",
+        "die_cast_alsi10mg",
+        "Die-Cast AlSi10Mg Gearbox Housing",
+        [178, 184, 192, 255],
+        0.84,
+        0.38,
+    );
+    push_pbr_mat(
+        &mut b,
+        "steel_s355",
+        "machined_bearing_steel",
+        "Machined Bearing Steel (Bore / Flange)",
+        [146, 152, 160, 255],
+        0.94,
+        0.22,
+    );
+
     if let Ok(mut host) =
         gearbox_params_to_solidcraft_host(&GearboxHousingParams::default(), "EV_Gearbox_CAD")
     {
@@ -89,6 +133,7 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
     );
     if let Some(c) = b.p.comp_mut(part) {
         c.size = Some([136.0, 78.0]);
+        c.material = Some("die_cast_alsi10mg".into());
         c.cad_link = Some(CadLink {
             assembly_id: "EV_Gearbox_CAD".into(),
             instance_id: None,

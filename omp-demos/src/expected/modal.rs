@@ -12,7 +12,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(0),
         0.070949,
-        Tol::Rel(5e-3),
+        Tol::Rel(5e-4),
         "Euler-Bernoulli 1st weak-axis bending mode",
     ),
     ex(
@@ -22,7 +22,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(1),
         0.425695,
-        Tol::Rel(5e-3),
+        Tol::Rel(5e-4),
         "Euler-Bernoulli 1st strong-axis bending mode (6 x weak)",
     ),
     ex(
@@ -32,7 +32,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(2),
         0.444631,
-        Tol::Rel(1e-2),
+        Tol::Rel(2e-3),
         "Euler-Bernoulli 2nd weak-axis bending mode",
     ),
     ex(
@@ -42,7 +42,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(3),
         1.244981,
-        Tol::Rel(1.5e-2),
+        Tol::Rel(5e-3),
         "Euler-Bernoulli 3rd weak-axis bending mode (shear softens higher modes)",
     ),
     // --- Craig-Bampton reduced 10 m Euler cantilever (0.1 x 0.2 m, E = 1 GPa, rho = 1000 kg/m^3):
@@ -54,7 +54,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(0),
         0.16154,
-        Tol::Rel(5e-3),
+        Tol::Rel(5e-4),
         "Euler-Bernoulli 1st weak-axis mode of 10 m Craig-Bampton cantilever",
     ),
     ex(
@@ -64,11 +64,11 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(1),
         0.32308,
-        Tol::Rel(5e-3),
+        Tol::Rel(5e-4),
         "Euler-Bernoulli 1st strong-axis mode (2 x weak)",
     ),
-    ex("modal_reduction", 0, "", "", Stat::ModeFreq(2), 1.0124, Tol::Rel(1e-2), "Euler-Bernoulli 2nd weak-axis mode"),
-    ex("modal_reduction", 0, "", "", Stat::ModeFreq(3), 2.0247, Tol::Rel(1e-2), "Euler-Bernoulli 2nd strong-axis mode"),
+    ex("modal_reduction", 0, "", "", Stat::ModeFreq(2), 1.0124, Tol::Rel(2e-3), "Euler-Bernoulli 2nd weak-axis mode"),
+    ex("modal_reduction", 0, "", "", Stat::ModeFreq(3), 2.0247, Tol::Rel(2e-3), "Euler-Bernoulli 2nd strong-axis mode"),
     // --- two identical 2 m steel cantilevers (50 x 50 mm, E = 210 GPa, rho = 7800 kg/m^3), full FE vs Herting reduced:
     // both beams in both planes give four identical fundamental modes at f_1 = 10.477 Hz (Timoshenko shear shifts slightly to 10.453 Hz).
     ex(
@@ -78,7 +78,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(0),
         10.4774,
-        Tol::Rel(5e-3),
+        Tol::Rel(1e-3),
         "Euler-Bernoulli 1st bending mode (full/Herting pair 1)",
     ),
     ex(
@@ -88,7 +88,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(3),
         10.4774,
-        Tol::Rel(5e-3),
+        Tol::Rel(1e-3),
         "Euler-Bernoulli 1st bending mode (full/Herting pair 4 coincides)",
     ),
     ex(
@@ -98,7 +98,7 @@ pub const ENTRIES: &[Expected] = &[
         "",
         Stat::ModeFreq(4),
         65.6606,
-        Tol::Rel(2e-2),
+        Tol::Rel(5e-3),
         "Euler-Bernoulli 2nd bending mode (rotary inertia and shear lower by ~1.2 %)",
     ),
     // --- two identical 0.6 x 0.4 x 0.004 m aluminium plates (E = 70 GPa, nu = 0.33, rho = 2700 kg/m^3), full Reissner shell vs Herting reduced:

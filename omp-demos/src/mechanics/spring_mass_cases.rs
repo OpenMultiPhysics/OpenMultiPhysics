@@ -32,6 +32,7 @@ pub fn build() -> Project {
         omp_core::model::CaseParam { name: "c".into(), unit: "N·s/m".into(), description: "damping".into(), values: vec![20.0, 20.0, 20.0] },
     ];
     let s = &mut b.p.study;
+    s.integrator = omp_core::model::Integrator::Hht;
     s.t_end = 3.0;
     s.dt = 1e-3;
     s.out_dt = 5e-3;

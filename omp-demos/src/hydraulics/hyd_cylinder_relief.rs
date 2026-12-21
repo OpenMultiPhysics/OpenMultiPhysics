@@ -24,6 +24,10 @@ pub fn build() -> Project {
     b.con(ja, "node", relief, "in");
     b.con(relief, "out", tank, "node");
     b.con(jb, "node", tank, "node");
+    b.add("ctl_sensor", "CapPressureBar", 320.0, 140.0, &[("meas", txt("Cylinder | pressure A")), ("scale", n(1e-5))]);
+    b.add("ctl_sensor", "RodPressureBar", 460.0, 140.0, &[("meas", txt("Cylinder | pressure B")), ("scale", n(1e-5))]);
+    b.add("ctl_sensor", "StrokeMm", 600.0, 140.0, &[("meas", txt("Cylinder | position"))]);
+    b.add("ctl_sensor", "SpeedMs", 740.0, 140.0, &[("meas", txt("Cylinder | speed"))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 5.0;

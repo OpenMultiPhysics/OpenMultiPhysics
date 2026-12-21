@@ -20,7 +20,18 @@ use crate::prelude::*;
 use omp_core::geom::asset_kit::{build_kit_asset, connect_assembly_ports};
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_core::geom::kit::{make_box_part, place_part};
+use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::plc::bind_plc_io_profile;
+
+fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
+    if let Some(mut m) = find_builtin_material(base_id) {
+        m.id = id.into();
+        m.name = name.into();
+        m.color = app.color;
+        m.appearance = Some(app);
+        b.p.materials.push(m);
+    }
+}
 use omp_cad::{AssemblyAsset, CableRouteSpec, PartInstance, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoSignal, PlcIoType, SizePreset, Transform3D, route_cable_around_assembly, route_to_cad_part};
 use std::collections::BTreeMap;
 
@@ -339,6 +350,50 @@ pub fn build() -> Project {
         &desc,
     );
 
+    // Industrial robotic welding cell PBR material palette
+    push_pbr_mat(
+        &mut b,
+        "steel_s355",
+        "weld_brushed_s355",
+        "Brushed S355 Structural Steel Workpiece",
+        MaterialAppearance { color: [164, 170, 178, 255], metallic: 0.88, roughness: 0.30, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "safety_orange",
+        "weld_robot_orange",
+        "Industrial Safety-Orange Robot Enamel",
+        MaterialAppearance { color: [232, 92, 24, 255], metallic: 0.25, roughness: 0.28, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "cu_c11000",
+        "weld_torch_copper",
+        "Copper-Alloy MIG/Laser Torch Nozzle",
+        MaterialAppearance { color: [208, 128, 76, 255], metallic: 0.92, roughness: 0.22, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "steel_s355",
+        "clamp_anodized_dark_steel",
+        "Anodized Dark-Steel Pneumatic Clamp",
+        MaterialAppearance { color: [52, 58, 66, 255], metallic: 0.82, roughness: 0.36, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "safety_yellow",
+        "bollard_safety_yellow",
+        "Safety-Yellow Perimeter Bollard",
+        MaterialAppearance { color: [236, 192, 24, 255], metallic: 0.14, roughness: 0.38, ..Default::default() },
+    );
+    push_pbr_mat(
+        &mut b,
+        "granite",
+        "factory_concrete_floor",
+        "Matte Industrial Concrete Floor",
+        MaterialAppearance { color: [112, 114, 118, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
+    );
+
     b.note(
         40.0,
         20.0,
@@ -536,7 +591,7 @@ pub fn build() -> Project {
             },
         );
         if let Some(c) = b.p.comp_mut(pos_table) {
-            c.material = Some("steel_s355".into());
+            c.material = Some("weld_brushed_s355".into());
         }
         let pos_drive = b.add(
             "motor_rot",
@@ -646,7 +701,7 @@ pub fn build() -> Project {
             },
         );
         if let Some(c) = b.p.comp_mut(upper_arm) {
-            c.material = Some("safety_orange".into());
+            c.material = Some("weld_robot_orange".into());
         }
         let sh_joint = b.add(
             "revolute",
@@ -707,7 +762,7 @@ pub fn build() -> Project {
             },
         );
         if let Some(c) = b.p.comp_mut(forearm) {
-            c.material = Some("safety_orange".into());
+            c.material = Some("weld_robot_orange".into());
         }
         let elbow_drive = b.add(
             "motor_rot",
@@ -1139,6 +1194,9 @@ pub fn build() -> Project {
             ("T0", n(T_INIT_K)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(weld_plate) {
+        c.material = Some("weld_brushed_s355".into());
+    }
     b.set_geom_mesh(
         weld_plate,
         solid_box_asset(
@@ -1245,7 +1303,7 @@ pub fn build() -> Project {
         box_asset("PullBar", [0.0; 3], [0.04, 0.34, 0.06], [0.0; 3]),
     );
     if let Some(c) = b.p.comp_mut(pull_bar) {
-        c.material = Some("al_6061_t6".into());
+        c.material = Some("clamp_anodized_dark_steel".into());
     }
     let tarp_rail = b.add(
         "prismatic",
@@ -1326,7 +1384,7 @@ pub fn build() -> Project {
         box_asset("FixtureFloor", [0.25, -0.30, -0.05], [8.5, 8.2, 0.10], [0.0; 3]),
     );
     if let Some(c) = b.p.comp_mut(fixture_floor) {
-        c.material = Some("abs".into());
+        c.material = Some("factory_concrete_floor".into());
     }
 
     let bolt = b.add(
@@ -1570,7 +1628,7 @@ pub fn build() -> Project {
         );
         b.set_geom(bol, cyl_asset(name, [0.0, 0.0, -0.45], [0.0, 0.0, 0.45], 0.08));
         if let Some(c) = b.p.comp_mut(bol) {
-            c.material = Some("brass_c360".into());
+            c.material = Some("bollard_safety_yellow".into());
         }
     }
 
@@ -1640,7 +1698,7 @@ pub fn build() -> Project {
         box_asset("FixtureBacking", [0.0; 3], [0.28, 0.22, 0.008], [0.0; 3]),
     );
     if let Some(c) = b.p.comp_mut(fix_backing) {
-        c.material = Some("natural_rubber_mr".into());
+        c.material = Some("weld_brushed_s355".into());
     }
 
     let cam_mount = b.add(
@@ -1668,7 +1726,7 @@ pub fn build() -> Project {
         box_asset("CamMount", [0.0; 3], [0.07, 0.07, 0.05], [0.0; 3]),
     );
     if let Some(c) = b.p.comp_mut(cam_mount) {
-        c.material = Some("steel_s355".into());
+        c.material = Some("clamp_anodized_dark_steel".into());
     }
 
     let weld_cam = b.add(
@@ -1756,6 +1814,26 @@ pub fn build() -> Project {
         bind_plc_io_profile(plc_comp, &cell_plc_profile, "cell");
         bind_plc_io_profile(plc_comp, &andon_plc_profile, "andon");
         bind_plc_io_profile(plc_comp, &plant_io, "");
+    }
+
+    // Apply PBR finishes to FabKit-merged welding cell links, torch nozzle, and clamps (when present).
+    for c in &mut b.p.components {
+        match c.name.as_str() {
+            "Cell_RobotToolFlange" | "Cell_RobotToolFlange_2" => {
+                c.material = Some("weld_torch_copper".into());
+            }
+            n if n.starts_with("Cell_Robot") => {
+                c.material = Some("weld_robot_orange".into());
+            }
+            "Cell_FixtureA" | "Cell_FixtureB" | "Cell_FixtureA_2" | "Cell_FixtureB_2"
+            | "Cell_StationTurntable" | "Cell_StationTurntable_2" => {
+                c.material = Some("clamp_anodized_dark_steel".into());
+            }
+            "HmiPedestal" | "HmiBasePlate" => {
+                c.material = Some("weld_brushed_s355".into());
+            }
+            _ => {}
+        }
     }
 
     // =========================================================================

@@ -55,11 +55,13 @@ pub fn build() -> Project {
         "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, airframe, motor cooling (electric + mechanics + thermal + 3D CFD)",
         "A 0.8 kg quadcopter on a vertical guide rail takes off. Electric: a 4S battery (14.8 V, 30 mΩ) feeds four three-phase ESCs (averaged inverters) whose field-oriented controllers ramp the motors to 6500 rpm in 0.12 s; the 920 KV outrunner PMSMs (7 pole pairs) draw the battery current. Mechanics: each motor drives its rotor shaft (propeller + bell inertia); the airframe is a Chrono body on a vertical prismatic guide, resting on a launch pad (contact) and loaded by gravity and by the propeller thrust. CFD: the four 10 × 4.5 in propellers (two clockwise, two counter-clockwise) are actuator disks (blade element theory with the inflow of the lattice) in an `omp-lbm` D3Q19 lattice (≈ 1.3 M cells, 32 cells per diameter) that moves with the airframe, so the far field sees the climb speed and the rotor wakes interact with the frame; their aerodynamic torque loads the motor shafts and their thrust lifts the frame; the frame and the motor housings are immersed bodies too. Thermal: the motor copper losses heat the motor housings (self-heating model on the heat interface), which are cooled by convection in the local propeller wash (correlation with the flow speed sampled by the CFD). Thrust ≈ 4 × 3.2 N > weight 7.8 N, so the drone climbs: see the frame height and speed, thrust, torque, electrical power, battery current (ammeter positive on discharge, from the battery through the ESCs) and voltage sag, motor temperatures and the rotor tones (Gutin) at 1.5 m. The motor stators are wired to the airframe ('housing' interface), so the airframe takes the reaction torques of the motors: here the guide rail holds the yaw (balanced by the two pairs of opposite rotors anyway); on a free airframe a speed difference between the pairs yaws the drone. Housing temperatures rise slowly (thermal time constants of minutes): extend the end time to see them settle.",
     );
-    // PBR materials for carbon airframe, vibrant launch pad, aluminum motor bells & high-vis propellers
-    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "drone_carbon", "Matte Carbon-Fiber Quadcopter Airframe", [36, 40, 46, 255], 0.25, 0.32);
+    // PBR materials for woven matte carbon airframe, vibrant launch pad, anodized motor bells, LiPo pack & high-vis orange/black propellers
+    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "drone_carbon", "Woven Matte Carbon-Fiber Quadcopter Airframe", [34, 38, 44, 255], 0.22, 0.42);
     push_pbr_mat(&mut b, "al_6061_t6", "drone_crimson_pad", "High-Visibility Crimson Helipad", [224, 62, 42, 255], 0.35, 0.34);
     push_pbr_mat(&mut b, "abs", "drone_prop_orange", "High-Vis Safety-Orange Propeller", [238, 102, 28, 255], 0.12, 0.30);
-    push_pbr_mat(&mut b, "abs", "drone_prop_white", "Aviation-White Propeller", [236, 240, 246, 255], 0.10, 0.28);
+    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "drone_prop_black", "Matte Black Carbon-Composite Propeller", [28, 30, 34, 255], 0.18, 0.38);
+    push_pbr_mat(&mut b, "al_6061_t6", "drone_motor_anodized", "Hard-Anodized Slate-Blue Motor Bell", [56, 78, 108, 255], 0.88, 0.28);
+    push_pbr_mat(&mut b, "battery_cell_nmc", "drone_lipo_pack", "4S LiPo Battery Pack (Heat-Shrink Wrap)", [30, 62, 138, 255], 0.10, 0.46);
 
     let gnd = b.add("ground", "Ground", 60.0, 720.0, &[]);
     // Exact original physical mass, COM & inertia preserved: m = 0.8 kg, box 0.14x0.14x0.04 m -> Ixx=Iyy=0.0014133, Izz=0.0026133 kg*m^2
@@ -122,6 +124,14 @@ pub fn build() -> Project {
     b.con(guide, "B", gnd, "frame");
     let probe = b.add("point_probe", "Height", 520.0, 760.0, &[]);
     b.con(probe, "at", frame, "frame");
+    let imu = b.add(
+        "sens_imu",
+        "FlightControllerIMU",
+        640.0,
+        600.0,
+        &[("rate", n(100.0)), ("offset", v3(0.0, 0.0, 0.012))],
+    );
+    b.con(imu, "body", frame, "frame");
     // battery and DC bus
     let bat = b.add("el_vsource", "Battery", 60.0, 300.0, &[("dc", n(14.8))]);
     let ri = b.add("el_resistor", "Battery Ri", 60.0, 180.0, &[("r", n(0.03))]);
@@ -200,7 +210,7 @@ pub fn build() -> Project {
                 ("mic_angle", n(100.0)),
             ],
         );
-        b.p.comp_mut(prop).unwrap().material = Some(if k < 2 { "drone_prop_orange" } else { "drone_prop_white" }.into());
+        b.p.comp_mut(prop).unwrap().material = Some(if k < 2 { "drone_prop_orange" } else { "drone_prop_black" }.into());
         let cool = b.add(
             "cfd_body",
             &format!("Motor {} housing", k + 1),
@@ -215,7 +225,7 @@ pub fn build() -> Project {
             ("SpinnerCone", GeomOp::Cone { a: pv3([x, y, 0.045]), b: pv3([x, y, 0.058]), ra: pnum(0.010), rb: pnum(0.003) }),
         ];
         b.set_geom(cool, cad_union(&format!("Motor {} housing", k + 1), bell_feats));
-        b.p.comp_mut(cool).unwrap().material = Some("al_6061_t6".into());
+        b.p.comp_mut(cool).unwrap().material = Some("drone_motor_anodized".into());
         b.con(am, "n", esc, "dcp");
         b.con(esc, "dcn", eg, "p");
         for ph in ["a", "b", "c"] {

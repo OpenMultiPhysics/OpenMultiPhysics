@@ -47,8 +47,12 @@ pub fn build() -> Project {
     b.con(ba, "B", gnd, "frame");
     b.con(bb, "A", rotor, "frame");
     b.con(bb, "B", gnd, "frame");
+    let probe = b.add("point_probe", "BearingProbe", 580.0, 140.0, &[("point", v3(-0.15, 0.0, 0.0))]);
+    let imu = b.add("sens_imu", "RotorIMU", 580.0, 60.0, &[("rate", n(1000.0)), ("offset", v3(-0.15, 0.0, 0.0))]);
     b.con(mot, "rotor", rotor, "frame");
     b.con(mot, "stator", gnd, "frame");
+    b.con(probe, "at", rotor, "frame");
+    b.con(imu, "body", rotor, "frame");
     b.add(
         "ctl_life_bearing",
         "LifeA",

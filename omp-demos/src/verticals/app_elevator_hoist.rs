@@ -1,5 +1,55 @@
 //! Traction elevator / hoist: PMSM under FOC speed control → 20:1 gear → drum → car and counterweight.
 use crate::prelude::*;
+use omp_core::geom::RegionTag;
+use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+
+fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
+    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
+    m.id = id.into();
+    m.name = name.into();
+    m.color = app.color;
+    m.appearance = Some(app);
+    m
+}
+
+fn hoistway_rails_asset() -> GeometryAsset {
+    let mut asset = GeometryAsset {
+        name: "HoistwayRails".into(),
+        dim: GeomDim::D3,
+        regions: vec![
+            RegionTag { name: "elevator_rail_steel".into(), color: Some([48, 52, 60]), note: "Dark steel T-profile hoistway guide rails and machine beam".into() },
+            RegionTag { name: "elevator_safety_yellow".into(), color: Some([224, 176, 32]), note: "Pit buffer pedestals and safety stops".into() },
+        ],
+        ..Default::default()
+    };
+    let mut add = |fname: &str, region: &str, shape: GeomOp| {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature {
+            id,
+            name: fname.into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: Some(region.into()),
+            shape,
+        });
+    };
+    // Car guide rails flanking the car at x = -0.75 (car width 1.0 in X, 1.0 in Y -> rails at y = ±0.56)
+    for &sy in &[-0.56_f64, 0.56_f64] {
+        add("CarGuideRailWeb", "elevator_rail_steel", GeomOp::Box { center: pv3([-0.75, sy, -1.6]), size: pv3([0.08, 0.03, 5.6]), rot_deg: pv3([0.0; 3]) });
+        add("CarGuideRailFlange", "elevator_rail_steel", GeomOp::Box { center: pv3([-0.75, sy + sy.signum() * 0.028, -1.6]), size: pv3([0.12, 0.022, 5.6]), rot_deg: pv3([0.0; 3]) });
+    }
+    // Counterweight guide rails flanking the counterweight at x = 0.40 (cw width 0.6 in Y -> rails at y = ±0.35)
+    for &sy in &[-0.35_f64, 0.35_f64] {
+        add("CwGuideRailWeb", "elevator_rail_steel", GeomOp::Box { center: pv3([0.40, sy, -1.6]), size: pv3([0.07, 0.025, 5.6]), rot_deg: pv3([0.0; 3]) });
+    }
+    // Overhead machine-room header beam and pit sill frame
+    add("MachineBeam", "elevator_rail_steel", GeomOp::Box { center: pv3([-0.18, 0.0, -0.34]), size: pv3([1.85, 1.38, 0.09]), rot_deg: pv3([0.0; 3]) });
+    add("PitFloorSlab", "elevator_rail_steel", GeomOp::Box { center: pv3([-0.18, 0.0, -4.45]), size: pv3([2.10, 1.55, 0.12]), rot_deg: pv3([0.0; 3]) });
+    // Safety-yellow elastomeric pit buffers under car and counterweight
+    add("CarPitBuffer", "elevator_safety_yellow", GeomOp::Cylinder { a: pv3([-0.75, 0.0, -4.39]), b: pv3([-0.75, 0.0, -4.12]), radius: pnum(0.09) });
+    add("CwPitBuffer", "elevator_safety_yellow", GeomOp::Cylinder { a: pv3([0.40, 0.0, -4.39]), b: pv3([0.40, 0.0, -4.15]), radius: pnum(0.075) });
+    asset
+}
 
 // Sizing (small goods lift / home elevator class):
 //  * car + load 400 kg, counterweight 350 kg (car + ~40 % of the rated load is usual; here the car
@@ -37,6 +87,62 @@ pub fn build() -> Project {
     b.set_geom(car, box_asset("Car", [0.0; 3], [1.0, 1.0, 2.0], [0.0; 3]));
     let cw = b.add("body", "Counterweight", 1260.0, 180.0, &[("mass", n(350.0)), ("pos", v3(0.4, 0.0, -2.0))]);
     b.set_geom(cw, box_asset("Counterweight", [0.0; 3], [0.3, 0.6, 1.0], [0.0; 3]));
+
+    // PBR material appearances (existing body mass, inertia, and Case 0 physics strictly preserved)
+    b.p.materials.extend([
+        custom_mat(
+            "steel_aisi304",
+            "elevator_brushed_stainless",
+            "Brushed Stainless Steel Elevator Cab",
+            MaterialAppearance { color: [198, 204, 210, 255], metallic: 0.90, roughness: 0.26, ..Default::default() },
+        ),
+        custom_mat(
+            "steel_s355",
+            "elevator_sheave_iron",
+            "Cast-Iron Grooved Traction Sheave",
+            MaterialAppearance { color: [76, 82, 90, 255], metallic: 0.80, roughness: 0.44, ..Default::default() },
+        ),
+        custom_mat(
+            "steel_s355",
+            "elevator_cw_painted",
+            "Painted Steel Counterweight Blocks",
+            MaterialAppearance { color: [110, 128, 146, 255], metallic: 0.42, roughness: 0.46, ..Default::default() },
+        ),
+        custom_mat(
+            "steel_s355",
+            "elevator_rail_steel",
+            "Dark Steel Hoistway Guide Rails",
+            MaterialAppearance { color: [48, 52, 60, 255], metallic: 0.86, roughness: 0.36, ..Default::default() },
+        ),
+        custom_mat(
+            "abs",
+            "elevator_safety_yellow",
+            "Safety-Yellow Pit Buffer Accents",
+            MaterialAppearance { color: [224, 176, 32, 255], metallic: 0.08, roughness: 0.50, ..Default::default() },
+        ),
+    ]);
+    b.p.comp_mut(car).unwrap().material = Some("elevator_brushed_stainless".into());
+    b.p.comp_mut(drum).unwrap().material = Some("elevator_sheave_iron".into());
+    b.p.comp_mut(cw).unwrap().material = Some("elevator_cw_painted".into());
+
+    // Stationary visual-only hoistway guide rails & pit frame (fixed=true, collide=false: zero added DOFs or warnings)
+    let rails = b.add(
+        "body",
+        "HoistwayRails",
+        1410.0,
+        360.0,
+        &[
+            ("fixed", yes()),
+            ("collide", no()),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(120.0)),
+            ("com", v3(0.0, 0.0, -2.0)),
+            ("inertia", v3(10.0, 10.0, 10.0)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
+    );
+    b.set_geom(rails, hoistway_rails_asset());
+    b.p.comp_mut(rails).unwrap().material = Some("elevator_rail_steel".into());
     let rope1 = b.add("rack_pinion", "CarRope", 1110.0, 60.0, &[("radius", n(0.25)), ("pinion_axis", v3(0.0, 1.0, 0.0)), ("rack_dir", v3(0.0, 0.0, 1.0))]);
     let rope2 = b.add("rack_pinion", "CounterweightRope", 1260.0, 60.0, &[("radius", n(0.25)), ("pinion_axis", v3(0.0, 1.0, 0.0)), ("rack_dir", v3(0.0, 0.0, 1.0))]);
     let g1 = b.add("prismatic", "CarGuide", 1110.0, 300.0, &[("loc_mode", ch("Relative to A")), ("axis", v3(0.0, 0.0, 1.0))]);

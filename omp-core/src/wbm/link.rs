@@ -115,6 +115,11 @@ fn bc_params(group: &'static str) -> Vec<ParamDef> {
         "Constant harmonic normal surface velocity amplitude [m/s] prescribed on the vibrating boundary.",
         "Time-domain normal surface velocity v_n(t) [m/s] Fourier-transformed over the WBM analysis window to obtain per-frequency complex boundary amplitudes.",
     ));
+    v.push(
+        vec3("vn_dir", "Vibration direction (0: local normal)", group, "-", [0.0; 3])
+            .when("bc", NORMAL_VELOCITY)
+            .help("3D hybrid FE–WB obstacle/wall: when non-zero, prescribes a translational velocity vector V = vn · (vn_dir / |vn_dir|) projected onto each surface element's local outward normal (V · n), preserving exact projected piston volume velocity across curved 3D cones/diaphragms. Leave [0, 0, 0] for uniform normal pulsation."),
+    );
     v
 }
 
@@ -479,6 +484,9 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         }
         ("ac_obstacle", "vn") | ("ac_wall", "vn") => {
             "Amplitude of the prescribed normal velocity (positive out of the fluid region's boundary into the fluid)."
+        }
+        ("ac_obstacle", "vn_dir") | ("ac_wall", "vn_dir") => {
+            "3D hybrid FE–WB: optional translational vibration direction vector (normalized); each face projects V = vn · dir onto its local outward normal (0, 0, 0 uses uniform normal pulsation)."
         }
         ("ac_wall", "s0") | ("ac_wall", "s1") => {
             "Extent of the strip along the baffle (x coordinate in 2D); strips of one baffle must not overlap, the rest of the baffle is rigid."
@@ -849,6 +857,37 @@ fn field_values_unchecked(sol: &wbm::solver::Solution, g: &FieldGeo) -> Vec<[f32
         out[i] = [p.re as f32, p.im as f32];
     }
     out
+}
+
+thread_local! {
+    /// Notes of the last analysis on this thread (patches lost in the hybrid FE mesh), drained by [`take_notes`].
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the notes that the last WBM analysis on this thread left for the run log.
+pub fn take_notes() -> Vec<String> {
+    NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+/// Notes the vibrating patches that the hybrid FE mesh of `prep` could not resolve.
+fn note_lost_patches(prep: &wbm::model::Prepared) {
+    if let Some(fe) = prep.fe.as_ref()
+        && !fe.lost_patches.is_empty()
+    {
+        let msg = format!(
+            "{} vibrating surface patch{} ('{}') {} thinner or smaller than the FE element size h = {:.4} m and \
+             radiate{} nothing; the neighbouring patches take their place. Reduce the near-field element size \
+             'fe_h' to include {}",
+            fe.lost_patches.len(),
+            if fe.lost_patches.len() > 1 { "es" } else { "" },
+            fe.lost_patches.join("', '"),
+            if fe.lost_patches.len() > 1 { "are" } else { "is" },
+            fe.cell[0],
+            if fe.lost_patches.len() > 1 { "" } else { "s" },
+            if fe.lost_patches.len() > 1 { "them" } else { "it" },
+        );
+        NOTES.with(|n| n.borrow_mut().push(msg));
+    }
 }
 
 /// One frequency-domain result curve.
@@ -1276,11 +1315,34 @@ fn sweep(
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<Spectrum>, String> {
     let mut preps = Vec::with_capacity(models.len());
-    for m in models {
+    if models.len() > 1 && models[0].fe.is_some() && models[0].subdomains.is_empty() {
+        // Hybrid FE–WB frequency sweep: mesh the 3D FE region once on models[0] and share both
+        // the mesh and symbolic SolverCache across all frequencies via Prepared::with_patches.
+        // Only the sources, the incident waves and the FE patch conditions are taken from the other
+        // models: anything else that would change with frequency must be copied here as well.
         if cancel.load(Ordering::Relaxed) {
             return Err(STOPPED.to_string());
         }
-        preps.push(Arc::new(m.prepare()?));
+        let p0 = Arc::new(models[0].prepare()?);
+        note_lost_patches(&p0);
+        preps.push(p0.clone());
+        for m in &models[1..] {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(STOPPED.to_string());
+            }
+            let patches = m.fe.as_ref().map(|fe| fe.patches.as_slice()).unwrap_or(&[]);
+            let mut pi = p0.with_patches(patches);
+            pi.model.sources = m.sources.clone();
+            pi.model.incident = m.incident.clone();
+            preps.push(Arc::new(pi));
+        }
+    } else {
+        for m in models {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(STOPPED.to_string());
+            }
+            preps.push(Arc::new(m.prepare()?));
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED.to_string());
@@ -1310,17 +1372,16 @@ fn sweep(
             .iter()
             .map(|w| if w.is_finite() { 10.0 * (w.max(1e-30) / 1e-12).log10() } else { f64::NAN })
             .collect();
-        let sigma: Vec<f64> = power
+        let (sigma_f, sigma): (Vec<f64>, Vec<f64>) = power
             .iter()
             .enumerate()
-            .map(|(i, &w)| {
+            .filter_map(|(i, &w)| {
                 let prep = &preps[if preps.len() == fs.len() { i } else { 0 }];
-                match velocity_ref_power(prep) {
-                    Some(pref) if w.is_finite() => w / pref,
-                    _ => f64::NAN,
-                }
+                let f = fs[i];
+                let s = velocity_ref_power(prep).filter(|_| w.is_finite()).map(|pref| w / pref)?;
+                (f.is_finite() && s.is_finite()).then_some((f, s))
             })
-            .collect();
+            .unzip();
         out.push(Spectrum {
             comp: comp.into(),
             name: "radiated power".into(),
@@ -1335,12 +1396,12 @@ fn sweep(
             freq: fs.to_vec(),
             data: lw,
         });
-        if sigma.iter().any(|s| s.is_finite()) {
+        if !sigma.is_empty() {
             out.push(Spectrum {
                 comp: comp.into(),
                 name: "radiation efficiency".into(),
                 unit: "-".into(),
-                freq: fs.to_vec(),
+                freq: sigma_f,
                 data: sigma,
             });
         }
@@ -1671,6 +1732,7 @@ fn body_surface(
     dims: [f64; 3],
     pos: [f64; 3],
     quat: [f64; 4],
+    surf: Option<&crate::assemble::TriSurf>,
     k: usize,
 ) -> (String, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<f64>) {
     let rot = |v: [f64; 3]| qrot(quat, v);
@@ -1678,6 +1740,49 @@ fn body_surface(
         let r = rot(v);
         [r[0] + pos[0], r[1] + pos[1], r[2] + pos[2]]
     };
+    if shape == 4
+        && let Some(ts) = surf
+        && !ts.verts.is_empty()
+        && !ts.tris.is_empty()
+    {
+        let wverts: Vec<[f64; 3]> = ts
+            .verts
+            .iter()
+            .map(|v| w([v[0] as f64, v[1] as f64, v[2] as f64]))
+            .collect();
+        let fx = FlexSurface {
+            name: "body".into(),
+            verts: wverts.clone(),
+            tris: ts.tris.clone(),
+            freqs: Vec::new(),
+            vel: Vec::new(),
+        };
+        let (obj, of_tri, np) = fx.patches(24 * k.max(1) * k.max(1));
+        let mut p_area = vec![0.0f64; np];
+        let mut p_cent = vec![[0.0f64; 3]; np];
+        let mut p_norm = vec![[0.0f64; 3]; np];
+        for (t, &pi) in ts.tris.iter().zip(&of_tri) {
+            let (a, b, c) = (wverts[t[0] as usize], wverts[t[1] as usize], wverts[t[2] as usize]);
+            let ar = tri_area(a, b, c);
+            let n = tri_normal(a, b, c);
+            p_area[pi] += ar;
+            for d in 0..3 {
+                p_cent[pi][d] += ar * (a[d] + b[d] + c[d]) / 3.0;
+                p_norm[pi][d] += ar * n[d];
+            }
+        }
+        for pi in 0..np {
+            let ar = p_area[pi].max(1e-30);
+            for d in 0..3 {
+                p_cent[pi][d] /= ar;
+            }
+            let nl = (p_norm[pi][0].powi(2) + p_norm[pi][1].powi(2) + p_norm[pi][2].powi(2))
+                .sqrt()
+                .max(1e-30);
+            p_norm[pi] = [p_norm[pi][0] / nl, p_norm[pi][1] / nl, p_norm[pi][2] / nl];
+        }
+        return (obj, p_cent, p_norm, p_area);
+    }
     let mut obj = String::new();
     let mut nv = 0usize;
     let mut cents = vec![];
@@ -1821,6 +1926,7 @@ pub enum Radiator<'a> {
         dims: [f64; 3],
         pos: [f64; 3],
         quat: [f64; 4],
+        surf: Option<&'a crate::assemble::TriSurf>,
         hist: Option<&'a BodyHistory>,
         harmonic: Option<&'a (Vec<f64>, Vec<[C64; 6]>)>,
     },
@@ -2162,7 +2268,7 @@ pub fn run_with_options(
             // and per-frequency integral int_S |v_n|^2 dS [m^4/s^2] (peak amplitude) for sigma_rad.
             let (obj, names, center, ext, fs, vns, vel, vn2_int, label) = match rad {
                 Radiator::None => return Err("connect the 'body' interface to a rigid body or an FE Solid Part".into()),
-                Radiator::Rigid { shape, dims, pos, quat, hist, harmonic } => {
+                Radiator::Rigid { shape, dims, pos, quat, surf, hist, harmonic } => {
                     // complex velocity amplitudes [V; Ω] per frequency
                     let (fs, amps): (Vec<f64>, Vec<[C64; 6]>) = match (harmonic, hist) {
                         (Some((f, v)), _) => (f.clone(), v.clone()),
@@ -2182,7 +2288,7 @@ pub fn run_with_options(
                         }
                         (None, None) => return Err("radiation needs a transient or a frequency-domain study".into()),
                     };
-                    let (obj, cents, normals, pareas) = body_surface(shape, dims, pos, quat, k);
+                    let (obj, cents, normals, pareas) = body_surface(shape, dims, pos, quat, surf, k);
                     let names: Vec<String> =
                         obj.lines().filter(|l| l.starts_with("g ")).map(|l| l[2..].to_string()).collect();
                     // half extents of the world-space bounding box about the body center (orientation included)
@@ -2316,6 +2422,8 @@ pub fn run_with_options(
                 analytic: None,
                 defaults: Defaults::default(),
             };
+            // no note of lost patches here: the patches are clusters of the FE surface that sample its velocity
+            // field more finely than the acoustic voxels, so a voxel face takes the velocity of the nearest one
             let prep0 = model.prepare()?;
             let picks: Vec<usize> = if store { (0..fs.len()).collect() } else { vec![] };
             let geo = (!picks.is_empty()).then(|| field_geometry(&prep0, res));
@@ -2349,18 +2457,21 @@ pub fn run_with_options(
                 .map(|w| if w.is_finite() { 10.0 * (w.max(1e-30) / 1e-12).log10() } else { f64::NAN })
                 .collect();
             // Radiation efficiency sigma_rad = W_rad / (rho * c * S * <v_n^2>), with <v_n^2> = 0.5 * |v_n_peak|^2.
-            let sigma: Vec<f64> = power
+            let (sigma_f, sigma): (Vec<f64>, Vec<f64>) = fs
                 .iter()
+                .copied()
+                .zip(&power)
                 .zip(&vn2_int)
-                .map(|(&w, &ms)| {
+                .filter_map(|((f, &w), &ms)| {
                     let denom = 0.5 * rho_f * c_snd * ms;
-                    if w.is_finite() && denom > 1e-30 { w / denom } else { f64::NAN }
+                    let s = (w.is_finite() && denom > 1e-30).then(|| w / denom)?;
+                    (f.is_finite() && s.is_finite()).then_some((f, s))
                 })
-                .collect();
+                .unzip();
             out.push(spec(&c.name, "radiated power".into(), "W", fs.clone(), power));
             out.push(spec(&c.name, "sound power level".into(), "dB", fs.clone(), lw));
-            if sigma.iter().any(|s| s.is_finite()) {
-                out.push(spec(&c.name, "radiation efficiency".into(), "-", fs, sigma));
+            if !sigma.is_empty() {
+                out.push(spec(&c.name, "radiation efficiency".into(), "-", sigma_f, sigma));
             }
             Ok((out, field))
         }

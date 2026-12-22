@@ -20,7 +20,7 @@ pub fn build() -> Project {
             ("n_freq", i(4)),
             ("spacing", ch("Logarithmic")),
             ("n_trunc", n(1.5)),
-            ("store_fields", Value::Bool(false)),
+            ("store_fields", Value::Bool(true)),
         ],
     );
     // without a 'mics' attribute the microphones are the probes of the chosen example

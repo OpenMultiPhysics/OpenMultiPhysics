@@ -19,9 +19,12 @@
 //! 4. `c = 0.2286 m` (9 in),  `U = 71.3 m/s`, `alpha = 0 deg` (1.25 kHz – 12.5 kHz, 11 bands)
 //!
 //! Tolerance: 3.0 dB per 1/3-octave band (the standard BPM semi-empirical scatter band reported in
-//! NASA RP-1218 Section 5; measured max error across all 58 bands is 2.88 dB, mean error 0.87–1.45 dB),
-//! 1.0 % on the boundary-layer displacement thickness `delta*_s`, and 1.5 dB on band-summed OASPL.
+//! NASA RP-1218 Section 5; observed maximum error across all 58 bands 2.89 dB, at 12.5 kHz of case 4; 10 bands
+//! exceed 2 dB, so no smaller round bound holds), 0.3 % on the boundary-layer displacement thickness `delta*_s`
+//! (observed 0.12 to 0.15 %, the fit of the method against the printed thickness) and 1.5 dB on band-summed
+//! OASPL (observed +0.43, -0.16, -0.07 and -1.11 dB).
 
+use crate::common::measure;
 use omp::acoustics1d::bpm::{
     BoundaryLayerTrip, BpmAir, BpmObserver, BpmSegment, THIRD_OCTAVE_28_HZ, evaluate_segment_bpm,
     naca0012_boundary_layer,
@@ -152,7 +155,7 @@ fn bpm_matches_nasa_rp1218_naca0012_measured_spectra() {
     let span_m = 0.4572;
     let obs = BpmObserver { distance_m: 1.22, theta_deg: 90.0, phi_deg: 90.0 };
 
-    for case in RP1218_CASES {
+    for (ci, case) in RP1218_CASES.iter().enumerate() {
         let bl = naca0012_boundary_layer(
             case.chord_m,
             case.velocity_mps,
@@ -161,8 +164,9 @@ fn bpm_matches_nasa_rp1218_naca0012_measured_spectra() {
             BoundaryLayerTrip::HeavyTrip,
         );
         let dstar_rel = (bl.delta_star_s_m - case.meas_dstar_s_m).abs() / case.meas_dstar_s_m;
+        measure(&format!("rp1218_case{ci}_dstar_s_m"), bl.delta_star_s_m, case.meas_dstar_s_m);
         assert!(
-            dstar_rel < 0.01,
+            dstar_rel < 0.003,
             "{}: delta*_s = {:.6} m vs NASA RP-1218 {:.6} m (rel = {:.4})",
             case.label,
             bl.delta_star_s_m,
@@ -192,6 +196,7 @@ fn bpm_matches_nasa_rp1218_naca0012_measured_spectra() {
             let meas_spl = sspl_db + scale_db;
             let pred_spl = sp.total_spl_db[k];
             let err_db = (pred_spl - meas_spl).abs();
+            measure(&format!("rp1218_case{ci}_{f_hz:.0}hz_spl_db"), pred_spl, meas_spl);
             assert!(
                 err_db <= 3.0,
                 "{} @ {f_hz:.0} Hz: BPM = {pred_spl:.2} dB vs NASA RP-1218 = {meas_spl:.2} dB (|err| = {err_db:.2} dB > 3.0 dB)",
@@ -203,6 +208,7 @@ fn bpm_matches_nasa_rp1218_naca0012_measured_spectra() {
 
         let oaspl_meas = db_sum(&meas_bands);
         let oaspl_pred = db_sum(&pred_bands);
+        measure(&format!("rp1218_case{ci}_oaspl_db"), oaspl_pred, oaspl_meas);
         assert!(
             (oaspl_pred - oaspl_meas).abs() <= 1.5,
             "{}: band-summed OASPL = {oaspl_pred:.2} dB vs NASA RP-1218 = {oaspl_meas:.2} dB",

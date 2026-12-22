@@ -1,7 +1,10 @@
 //! Acoustics (WBM) radiation from a flexible FE Solid Part: a free, very stiff FE box shaken by a
 //! harmonic force in the frequency-domain study moves as a rigid body, so the sound it radiates
 //! (from its surface node velocities) matches that of a rigid box of the same size and mass
-//! under the same force (from its body velocity).
+//! under the same force (from its body velocity). The SPL spectra are compared at two microphones. The difference
+//! left is the elastic motion of the box at E = 1e12 Pa (relative size (f / f1)^2 <= 1.4e-5 at 300 Hz, with the first
+//! elastic mode f1 about sqrt(E / rho) / 2L = 79 kHz) and the surface-velocity path of the radiation: 1.7e-5 dB
+//! observed, so the bound is 4e-5 dB.
 
 use crate::common::*;
 
@@ -68,10 +71,16 @@ fn flexible_radiation_matches_rigid() {
             .data
             .clone()
     };
+    let mut worst = 0.0_f64;
     for mic in ["0, 0, 1", "0.6, 0, 0.8"] {
         let (a, b2) = (spl(&rr, mic), spl(&rf, mic));
+        assert_eq!(a.len(), 3, "three frequencies expected");
+        assert_eq!(a.len(), b2.len());
         for (x, y) in a.iter().zip(&b2) {
-            assert!(x.is_finite() && (x - y).abs() <= 0.5, "mic ({mic}): rigid {x} dB vs flexible {y} dB");
+            assert!(x.is_finite() && y.is_finite(), "mic ({mic}): rigid {x} dB, flexible {y} dB not finite");
+            worst = worst.max((x - y).abs());
         }
     }
+    measure("max_spl_difference_db", worst, 0.0);
+    assert!(worst <= 4e-5, "rigid and flexible radiation differ by {worst} dB (bound 4e-5 dB)");
 }

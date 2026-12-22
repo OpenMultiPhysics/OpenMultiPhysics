@@ -75,7 +75,7 @@ pub fn build() -> Project {
             ("window", ch("Hann")),
             ("t_from", n(0.0)),
             ("n_trunc", n(1.5)),
-            ("store_fields", Value::Bool(false)),
+            ("store_fields", Value::Bool(true)),
         ],
     );
     for c in [ball, src, mic] {

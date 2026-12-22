@@ -43,7 +43,7 @@ pub fn engine_features() -> Vec<GeomFeature> {
 pub fn build() -> Project {
     let mut m = B::new(
         "Engine block radiation",
-        "Vibro-acoustics of an inline-four engine (the geometry of the WBM application's engine block example, rebuilt from solid primitives in an FE Solid Part, aluminium, tetrahedral mesh; the block is solid, not cast with thin walls and water jackets, so it is stiffer than a real engine). The engine rests on its two mount pads (vertical supports) and is shaken by its second-order inertia force (vertical, 800 N, along the crank axis). The steady-state frequency-domain study computes its forced vibration from 50 to 600 Hz; the Acoustics (WBM) analysis is wired to the FE part and turns the surface normal velocities into the radiated sound (hybrid FE–wave based method): SPL at four microphones, radiated power and pressure fields.",
+        "Vibro-acoustics of an inline-four engine (the geometry of the WBM application's engine block example, rebuilt from solid primitives in an FE Solid Part, aluminium, tetrahedral mesh; the block is solid, not cast with thin walls and water jackets, so it is stiffer than a real engine). The engine rests on its two mount pads (vertical supports) and is shaken by its second-order inertia force (vertical, 800 N, along the crank axis). The steady-state frequency-domain study computes its forced vibration at 24 logarithmically spaced frequencies from 50 to 600 Hz (a step of 11.4 %, fine enough to catch the structural resonances of the block); the Acoustics (WBM) analysis is wired to the FE part and turns the surface normal velocities into the radiated sound (hybrid FE–wave based method): SPL at four microphones, radiated power and pressure fields.",
     );
     let interfaces = vec![
         geom_iface("surface", GeomEntityKind::Face, GeomSelector::All),
@@ -80,7 +80,8 @@ pub fn build() -> Project {
     s.gravity = [0.0; 3];
     s.f_min = 50.0;
     s.f_max = 600.0;
-    s.n_freq = 8;
+    s.n_freq = 24;
+    s.freq_log = true;
     s.loss_factor = 0.02;
     m.p
 }

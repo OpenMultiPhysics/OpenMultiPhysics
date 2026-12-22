@@ -283,11 +283,18 @@ fn run_chain(
             x_unit: "Hz".into(),
             unit: unit.into(),
             x: freqs.clone(),
-            y,
+            y: y.clone(),
             log_x: st.freq_log,
             log_y,
             domain: CurveDomain::Other,
-        })
+        });
+        res.spectra.push(Spectrum {
+            comp: name.clone(),
+            name: what.into(),
+            unit: unit.into(),
+            freq: freqs.clone(),
+            data: y,
+        });
     };
     push("transmission loss", "dB", tl.clone(), false);
     push("insertion loss", "dB", il.clone(), false);

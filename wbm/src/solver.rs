@@ -160,7 +160,8 @@ pub fn build_sets(prep: &Prepared, k: C64, s: &Settings) -> Result<Vec<WaveSet>,
                         "fluid damping (complex sound speed) is not supported together with an unbounded domain".into(),
                     );
                 }
-                let nmax = ((s.n_ext * k.re * radius).ceil() as usize).max(s.min_ext_order);
+                let kr = k.re.abs() * radius;
+                let nmax = ((s.n_ext * kr).ceil() as usize).max((kr + 4.0).ceil() as usize).max(s.min_ext_order);
                 let ws = if dim3 {
                     WaveSet::sph_hankel3d(*center, *radius, k.re, nmax)
                 } else {

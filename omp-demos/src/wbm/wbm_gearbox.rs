@@ -18,7 +18,7 @@ fn cyl(a: [f64; 3], b: [f64; 3], r: f64) -> GeomFeature {
 pub fn build() -> Project {
     let mut m = B::new(
         "Ribbed gearbox housing",
-        "Vibro-acoustics of a gearbox housing (the geometry of the WBM application's ribbed gearbox example — casing with ten stiffening ribs, bearing bosses, shafts, inspection cover and base flange — rebuilt from solid primitives in an FE Solid Part, cast iron, tetrahedral mesh; the casing is solid, not a thin-walled shell, so it is far stiffer than a real housing and its wall modes are missing). The base flange is bolted down; the gear-mesh force (300 N on the input boss, 300 N in anti-phase on the output boss) excites the housing. The steady-state frequency-domain study computes the forced vibration from 100 to 800 Hz, and the Acoustics (WBM) analysis wired to the FE part computes the sound it radiates (SPL at four microphones, sound power, pressure fields).",
+        "Vibro-acoustics of a gearbox housing (the geometry of the WBM application's ribbed gearbox example — casing with ten stiffening ribs, bearing bosses, shafts, inspection cover and base flange — rebuilt from solid primitives in an FE Solid Part, cast iron, tetrahedral mesh; the casing is solid, not a thin-walled shell, so it is far stiffer than a real housing and its wall modes are missing). The base flange is bolted down; the gear-mesh force (300 N on the input boss, 300 N in anti-phase on the output boss) excites the housing. The steady-state frequency-domain study computes the forced vibration at 20 logarithmically spaced frequencies from 100 to 800 Hz (a step of 11.5 %, so the structural resonances of the housing are not stepped over as with a coarse linear grid), and the Acoustics (WBM) analysis wired to the FE part computes the sound it radiates (SPL at four microphones, sound power, pressure fields).",
     );
     let mut f = vec![bx([-0.20, -0.14, -0.15], [0.20, 0.14, 0.12]), bx([-0.12, -0.09, 0.12], [0.12, 0.09, 0.16])];
     for x in [-0.16, -0.08, 0.0, 0.08, 0.16] {
@@ -58,7 +58,8 @@ pub fn build() -> Project {
     s.gravity = [0.0; 3];
     s.f_min = 100.0;
     s.f_max = 800.0;
-    s.n_freq = 8;
+    s.n_freq = 20;
+    s.freq_log = true;
     s.loss_factor = 0.02;
     m.p
 }

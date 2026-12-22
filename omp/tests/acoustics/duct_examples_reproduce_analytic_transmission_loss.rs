@@ -4,7 +4,13 @@
 //!     peak 13.17 dB, zero TL at c/(2L) = 572 Hz; insertion loss equals transmission loss (anechoic ends).
 //!   * Side branches: the Helmholtz resonator peak (>= 25 dB) is within 2 Hz of f0 = c/(2π)·sqrt(S_n/(V l_eff)) = 141.2 Hz and
 //!     the quarter-wave tube peak (>= 30 dB) within 2 Hz of c/(4L) = 343.2 Hz.
-//!   * Silencers: both chains passive (TL >= 0), the extended-tube chamber has a peak above 15 dB.
+//!   * Silencers: both chains passive (TL >= 0). The extended inlet / outlet tubes (0.1 m into the chamber) leave closed
+//!     annular quarter-wave branches of length 0.1 m around them, a short circuit of the duct at f = c/(4 x 0.1 m) =
+//!     858.1 Hz, so the lossless chain A has its unbounded peak there (within 2 Hz, TL >= 60 dB on the 1 Hz grid, which
+//!     samples at 0.1 Hz from the singularity).
+//!   * Plate (1,1) of the radiation example: at the lowest frequency (50 Hz, k L = 0.31) it radiates as a monopole of
+//!     volume velocity Q = 4 Lx Ly v0 / pi^2, W = w^2 rho Q^2 / (4 pi c) (rho = 1.204 kg/m3, c = 343.2 m/s), to 0.5 %
+//!     (the Rayleigh-integral test of the same plate gives 0.14 % at 50 Hz, plus 0.1 % from the air constants).
 //!   * LNS tube: the example matches the Muffler built directly from the same element (1e-9 dB), and the LNS tube at 100 Hz
 //!     is lossier than the Kirchhoff one (3.24 dB against 2.09 dB).
 
@@ -66,7 +72,18 @@ fn silencer_example_chains_are_passive_and_resonant() {
         assert!(c.y.iter().all(|y| y.is_finite() && *y >= -1e-6), "{}: TL < 0 or not finite", c.comp);
     }
     let a = tls.iter().find(|c| c.comp.contains('A')).unwrap();
-    assert!(peak_in(a, 20.0, 1000.0).1 > 15.0, "extended chamber peak");
+    let c = Gas::air(293.15, 101325.0).c;
+    let (fq, tq) = peak_in(a, 800.0, 900.0);
+    // The depth of the notch of a lossless short circuit is set by how close the grid point lies to the exact
+    // resonance (104.7 dB observed at 0.09 Hz from it), so there is no reference for it: only a floor of 60 dB.
+    measure("extended_chamber_peak_db", tq, f64::NAN);
+    // observed 858.0 Hz against 858.09 Hz: the grid point nearest the resonance, 2 Hz is the grid-scale bound
+    measure("extended_chamber_peak_hz", fq, c / (4.0 * 0.1));
+    assert!(
+        (fq - c / (4.0 * 0.1)).abs() < 2.0 && tq >= 60.0,
+        "extended chamber peak {tq} dB at {fq} Hz, expected the annulus quarter-wave short circuit near {} Hz",
+        c / 0.4
+    );
 }
 
 #[test]
@@ -109,4 +126,16 @@ fn radiation_example_gives_piston_closed_form_spectra() {
     }
     let w = s("Plate", "radiated power");
     assert!(w.data.iter().all(|x| x.is_finite() && *x > 0.0));
+    let (rho, c, q) = (1.204, 343.2, 4.0 * 0.3 * 0.2 / (PI * PI));
+    let om = 2.0 * PI * w.freq[0];
+    let mono = om * om * rho * q * q / (4.0 * PI * c);
+    // observed +0.14 % (the radiation of a 0.3 x 0.2 m plate in the example against the point source: the finite size
+    // and the discretisation), so a 0.3 % bound
+    measure("plate_power_over_monopole_50hz", w.data[0], mono);
+    assert!(
+        (w.data[0] / mono - 1.0).abs() < 0.003,
+        "plate (1,1) power at {} Hz: {} W vs monopole {mono} W",
+        w.freq[0],
+        w.data[0]
+    );
 }

@@ -332,8 +332,10 @@ pub fn sources(r: &CaseResult) -> Vec<Source> {
             resolved,
         });
     }
-    if r.kind == crate::model::StudyKind::Transient && r.time.len() > 16 {
-        let span = r.time[r.time.len() - 1] - r.time[0];
+    let n_samp = r.sample_count();
+    if r.kind == crate::model::StudyKind::Transient && n_samp > 16 {
+        let t_vec = r.time_cow();
+        let span = t_vec[t_vec.len() - 1] - t_vec[0];
         // a component of the gas network
         let gas_comp = |c: &str| {
             r.flow.as_ref().is_some_and(|l| {
@@ -355,7 +357,7 @@ pub fn sources(r: &CaseResult) -> Vec<Source> {
             {
                 continue;
             }
-            let rate = (r.time.len() - 1) as f64 / span.max(1e-300);
+            let rate = (n_samp - 1) as f64 / span.max(1e-300);
             v.push(Source {
                 comp: ch.comp.clone(),
                 name: ch.name.clone(),
@@ -550,7 +552,12 @@ pub fn render(r: &CaseResult, src: &Source, s: &Settings) -> Result<Clip, String
             }
         }
         SourceKind::Channel(i) => {
-            let (t0, dt, x) = uniform(&r.time, r.data.get(i).ok_or("no such channel")?)?;
+            if i >= r.channels.len() {
+                return Err("no such channel".into());
+            }
+            let tv = r.time_cow();
+            let cv = r.channel_cow(i);
+            let (t0, dt, x) = uniform(&tv, &cv)?;
             time_clip(t0, dt, &x, fs, speed, s, None)?
         }
         SourceKind::Spectrum { amp, phase } => {

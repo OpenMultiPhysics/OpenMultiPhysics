@@ -114,10 +114,19 @@ impl Primitive {
                 bb.add(V3::from_arr(*max));
             }
             Primitive::Cylinder { a, b, r } => {
-                for e in [a, b] {
-                    let p = V3::from_arr(*e);
-                    bb.add(p - V3::new(*r, *r, *r));
-                    bb.add(p + V3::new(*r, *r, *r));
+                // exact box of a capped cylinder: the end disks reach r·sqrt(1 − d_k²) along axis k (d: unit axis)
+                let (pa, pb) = (V3::from_arr(*a), V3::from_arr(*b));
+                let len = (pb - pa).norm();
+                let ext = if len > 0.0 {
+                    let d = (pb - pa) * (1.0 / len);
+                    let e = |k: usize| r * (1.0 - d.get(k) * d.get(k)).max(0.0).sqrt();
+                    V3::new(e(0), e(1), e(2))
+                } else {
+                    V3::new(*r, *r, *r)
+                };
+                for p in [pa, pb] {
+                    bb.add(p - ext);
+                    bb.add(p + ext);
                 }
             }
             Primitive::Sphere { c, r } => {
@@ -605,6 +614,8 @@ pub struct FeMesh {
     pub outer: Vec<BFace>,
     pub patch_names: Vec<String>,
     pub n_solid_voxels: usize,
+    /// Vibrating patches of the spec that received no face (thinner or smaller than h): they radiate nothing.
+    pub lost_patches: Vec<String>,
 }
 
 /// Face description of the core box: (normal axis, sign).
@@ -823,6 +834,26 @@ impl FeMesh {
                 }
             }
         }
+        // A vibrating patch that received no voxel face radiates nothing: a feature thinner than the
+        // element size keeps no voxel centre inside the solid, and a small patch next to a larger one
+        // loses its faces to the closest-patch assignment. If no vibrating patch is left the result
+        // would be silence, so that is an error; otherwise the lost patches are reported.
+        let vibrating: Vec<&str> =
+            spec.patches.iter().filter(|pb| matches!(pb.bc, Bc::Velocity { .. })).map(|pb| pb.name.as_str()).collect();
+        let lost_patches: Vec<String> =
+            vibrating.iter().filter(|n| !patch_names.iter().any(|p| p == *n)).map(|n| n.to_string()).collect();
+        if !vibrating.is_empty() && lost_patches.len() == vibrating.len() {
+            return Err(format!(
+                "the vibrating surface{} '{}' {} no faces in the FE near field: thinner or smaller than the \
+                 FE element size h = {:.4} m (voxels are kept as solid only when their centre lies inside it). \
+                 Model it as a solid at least 2·h thick, for example the equivalent piston of a thin cone or \
+                 panel, or reduce h",
+                if lost_patches.len() > 1 { "s" } else { "" },
+                lost_patches.join("', '"),
+                if lost_patches.len() > 1 { "have" } else { "has" },
+                spec.h
+            ));
+        }
         // outer faces: top face of the last shell layer
         let mut outer = Vec::new();
         for ids in &shell_elem {
@@ -848,6 +879,7 @@ impl FeMesh {
             outer,
             patch_names,
             n_solid_voxels: n_solid,
+            lost_patches,
         })
     }
 
@@ -1312,6 +1344,15 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_bbox_is_exact() {
+        // a piston along x: no padding by the radius along its own axis
+        let c = Primitive::Cylinder { a: [-0.03, 0.0, 0.0], b: [0.01, 0.0, 0.0], r: 0.0648 };
+        let bb = c.bbox();
+        assert!((bb.min.get(0) + 0.03).abs() < 1e-12 && (bb.max.get(0) - 0.01).abs() < 1e-12);
+        assert!((bb.max.get(1) - 0.0648).abs() < 1e-12 && (bb.min.get(2) + 0.0648).abs() < 1e-12);
+    }
+
+    #[test]
     fn mesh_volume_and_locate() {
         let mesh = FeMesh::build(&spec_sphere(0.15), V3::ZERO, 0.6).unwrap();
         // total volume = ball volume − solid voxels volume
@@ -1334,6 +1375,25 @@ mod tests {
             assert!(q.dist(p) < 1e-9, "{p:?} -> {q:?}");
         }
         assert!(mesh.locate(V3::ZERO).is_none());
+    }
+
+    #[test]
+    fn vibrating_patch_thinner_than_voxels_is_an_error() {
+        let plate = |t: f64| FeSpec {
+            parts: vec![Part {
+                shape: Primitive::Box { min: [-0.5 * t, -0.2, -0.2], max: [0.5 * t, 0.2, 0.2] },
+                patch: "panel".into(),
+            }],
+            patches: vec![PatchBc { name: "panel".into(), bc: Bc::Velocity { vn: C64::new(1e-3, 0.0) }, vel: None }],
+            ..spec_sphere(0.1)
+        };
+        // 4 mm panel on 60 mm voxels (centres at ±30 mm): no voxel is solid, the source would vanish
+        let err = FeMesh::build(&plate(0.004), V3::ZERO, 0.6).err().expect("thin vibrating panel must be rejected");
+        assert!(err.contains("'panel'") && err.contains("FE element size"), "{err}");
+        // 200 mm panel: resolved, and the patch gets faces
+        let mesh = FeMesh::build(&plate(0.2), V3::ZERO, 0.6).unwrap();
+        let pid = mesh.patch_names.iter().position(|n| n == "panel").unwrap();
+        assert!(mesh.bfaces.iter().any(|f| f.patch == pid));
     }
 
     #[test]

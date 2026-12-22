@@ -1,16 +1,44 @@
-//! Loudspeaker in an infinite baffle, amplifier -> voice coil -> cone (Chrono shaft and body) -> WBM
-//! radiation: the on-axis SPL at 1 m for 1 W into R_e at 300 Hz (mass-controlled band, ka ≈ 0.36)
-//! against:
-//! 1. Exact steady-state electro-mechanical cone velocity u_exact = |V_peak / (Z_e Z_m / Bl + Bl)| = 0.12815 m/s
-//!    and baffled small-piston radiation p_rms = rho * f * S_d * u / (sqrt(2) * r) -> 86.690 dB SPL
-//!    (Kinsler et al., *Fundamentals of Acoustics*).
-//! 2. Thiele-Small reference efficiency eta_0 = (4 pi^2 / c^3) * f_s^3 * V_as / Q_es -> 86.599 dB SPL
-//!    (Thiele 1971; Small 1972; differs by 0.091 dB from the full electro-mechanical model at 300 Hz due
-//!    to finite L_e, K_ms, and R_ms).
-//! One-way coupling: the radiation load does not act back on the cone.
+//! Loudspeaker in a closed cabinet, amplifier -> voice coil -> cone (Chrono shaft and body) -> hybrid FE / wave based
+//! radiation: the on-axis SPL at 1 m for 1 W into R_e at 300 Hz (mass-controlled band, ka = 0.356 for the cone radius
+//! a = 64.8 mm) against:
+//! 1. Exact steady-state electro-mechanical cone velocity with the radiation load of a baffled circular piston,
+//!    u = |V_peak / (Z_e Z_m / Bl + Bl)|, Z_m = R_ms + j(w M_ms - K_ms / w) + Z_r, with the exact piston impedance
+//!    Z_r = rho c S (1 - 2 J1(2ka) / (2ka) + j 2 H1(2ka) / (2ka)) (Kinsler et al., *Fundamentals of Acoustics*,
+//!    radiation impedance of a baffled piston; H1 the Struve function): R_r = 0.338 N s/m, M_r = 0.84 g, so
+//!    u = 0.12230 m/s (0.12815 m/s without the air load).
+//! 2. The radiated SPL of the cabinet lies between the free-space monopole of the cone's volume velocity
+//!    Q = S_d u, p = rho w Q / (4 pi r) (80.3 dB at 1 m), and the infinite-baffle half-space value p = rho f Q / r
+//!    (86.3 dB): the 0.22 x 0.24 x 0.30 m cabinet is in its baffle-step transition at 300 Hz (corner about
+//!    c / (pi W) = 400 Hz for the 0.27 m front). A margin of 0.5 dB covers the finite-size directivity.
 
 use crate::common::*;
 use num_complex::Complex64 as C;
+
+/// Bessel function J1 by its power series (converges quickly for the argument 0.7 of this test).
+fn bessel_j1(x: f64) -> f64 {
+    let (mut term, mut sum) = (x / 2.0, x / 2.0);
+    for m in 1..30 {
+        term *= -(x / 2.0) * (x / 2.0) / (m as f64 * (m as f64 + 1.0));
+        sum += term;
+    }
+    sum
+}
+
+/// Struve function H1 by its power series, H1(x) = sum (-1)^m (x/2)^(2m+2) / (Gamma(m + 3/2) Gamma(m + 5/2)).
+fn struve_h1(x: f64) -> f64 {
+    // Gamma(3/2) = sqrt(pi) / 2, Gamma(5/2) = 3 sqrt(pi) / 4, and Gamma(m + 3/2 + 1) = (m + 3/2) Gamma(m + 3/2)
+    let (g1, g2) = (std::f64::consts::PI.sqrt() / 2.0, 3.0 * std::f64::consts::PI.sqrt() / 4.0);
+    let (mut gm1, mut gm2, mut sum) = (g1, g2, 0.0);
+    let h = x / 2.0;
+    let mut pw = h * h;
+    for m in 0..30 {
+        sum += (if m % 2 == 0 { 1.0 } else { -1.0 }) * pw / (gm1 * gm2);
+        gm1 *= m as f64 + 1.5;
+        gm2 *= m as f64 + 2.5;
+        pw *= h * h;
+    }
+    sum
+}
 
 #[test]
 fn loudspeaker_radiated_spl() {
@@ -22,36 +50,32 @@ fn loudspeaker_radiated_spl() {
     });
     let k = spl.freq.iter().position(|f| (*f - 300.0).abs() < 1e-6).expect("300 Hz line");
     let got = spl.data[k];
-    // Simulated cone velocity amplitude over the last whole periods vs exact electro-mechanical steady state
-    // (tolerance 2%: Euler implicit dt = 20 us at 300 Hz plus discrete out_dt = 100 us peak sampling ~0.44%)
+    // Simulated cone velocity amplitude over the last whole periods vs the exact loaded electro-mechanical steady
+    // state. Euler implicit with dt = 0.5 us is 0.02 % at 300 Hz; the largest error is the peak sampling of the 33
+    // samples per period (out_dt = 100 us): 1 - cos(w out_dt / 2) = 0.44 %, so 0.6 %.
     let w = std::f64::consts::TAU * 300.0;
     let v_peak = (2.0 * re).sqrt();
     let ze = C::new(re, w * le);
-    let zm = C::new(rms, w * mms - kms / w);
+    let a_cone = 0.0648f64;
+    let ka2 = 2.0 * w / c * a_cone;
+    let area = std::f64::consts::PI * a_cone * a_cone;
+    let z_r = rho * c * area * C::new(1.0 - 2.0 * bessel_j1(ka2) / ka2, 2.0 * struve_h1(ka2) / ka2);
+    let zm = C::new(rms, w * mms - kms / w) + z_r;
     let u_exact = (C::new(v_peak, 0.0) / (ze * zm / bl + bl)).norm();
     let u = channel(&res, "Woofer", "velocity");
     let k0 = res.time.iter().position(|t| *t >= 0.15).unwrap();
     let u_amp = u[k0..].iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    assert!(rel(u_amp, u_exact) < 0.02, "cone velocity amplitude {u_amp:.5} m/s vs exact {u_exact:.5} m/s");
-    // Baffled small piston from exact analytical velocity (independent of simulated u_amp) and from u_amp:
-    // 0.2 dB accounts for time-stepping amplitude attenuation (~0.08 dB) and weak scattering off the 2 cm dummy sphere (ka ~ 0.11)
-    let spl_piston_exact = 20.0 * (rho * 300.0 * sd * u_exact / 2f64.sqrt() / 2e-5).log10();
+    measure("loudspeaker_cone_velocity_ms", u_amp, u_exact);
+    assert!(rel(u_amp, u_exact) < 0.006, "cone velocity amplitude {u_amp:.5} m/s vs exact {u_exact:.5} m/s");
+    // On-axis SPL at 1 m between the free-space monopole and the infinite-baffle half-space limits of Q = S_d u.
+    let q = sd * u_exact;
+    let spl_free = 20.0 * (rho * w * q / (4.0 * std::f64::consts::PI) / 2f64.sqrt() / 2e-5).log10();
+    let spl_baffle = 20.0 * (rho * 300.0 * q / 2f64.sqrt() / 2e-5).log10();
+    measure("loudspeaker_spl_db", got, 0.5 * (spl_free + spl_baffle));
     assert!(
-        (got - spl_piston_exact).abs() < 0.2,
-        "SPL {got:.3} dB vs exact baffled piston {spl_piston_exact:.3} dB (limit 0.2 dB)"
+        got > spl_free - 0.5 && got < spl_baffle + 0.5,
+        "SPL {got:.3} dB outside the free-space {spl_free:.3} dB .. infinite-baffle {spl_baffle:.3} dB limits"
     );
-    let spl_piston_sim = 20.0 * (rho * 300.0 * sd * u_amp / 2f64.sqrt() / 2e-5).log10();
-    assert!(
-        (got - spl_piston_sim).abs() < 0.2,
-        "SPL {got:.3} dB vs baffled piston (sim u) {spl_piston_sim:.3} dB (limit 0.2 dB)"
-    );
-    // Thiele-Small mass-controlled sensitivity (theoretical offset +0.091 dB at 300 Hz from finite Le, Kms, Rms)
-    let fs = (kms / mms).sqrt() / std::f64::consts::TAU;
-    let vas = rho * c * c * sd * sd / kms;
-    let qes = std::f64::consts::TAU * fs * mms * re / (bl * bl);
-    let eta0 = 4.0 * std::f64::consts::PI.powi(2) / c.powi(3) * fs.powi(3) * vas / qes;
-    let spl_ts = 10.0 * (rho * c * eta0 / (2.0 * std::f64::consts::PI) / 4e-10).log10();
-    assert!((got - spl_ts).abs() < 0.25, "SPL {got:.3} dB vs Thiele-Small sensitivity {spl_ts:.3} dB (limit 0.25 dB)");
     // Neighbouring analysis lines carry (almost) nothing: the tone sits on the 300 Hz bin
     assert!(spl.data[k] - spl.data[k - 1] > 20.0);
 }

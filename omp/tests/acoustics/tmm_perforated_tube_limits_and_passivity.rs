@@ -10,8 +10,10 @@
 //!   t = 2/(A + B/Z0 + Z0 C + D), r = (A + B/Z0 − Z0 C − D)/(A + B/Z0 + Z0 C + D) between matched ducts,
 //!   |t|² + |r|² = 1 to 1e-8, while a resistive wall (ζ real) absorbs: |t|² + |r|² = 0.66 / 0.37 / 0.22 / 0.13
 //!   at 90 / 410 / 777 / 1500 Hz for ζ = 2;
-//! * the closed-cavity resonance condition kL = nπ of an uncoupled cavity does not produce NaN (frequency nudge).
+//! * the closed-cavity resonance condition kL = nπ of an uncoupled cavity does not produce NaN (frequency nudge) and
+//!   the element stays reciprocal there (det T = 1 to 1e-6).
 
+use crate::common::measure;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
@@ -123,7 +125,35 @@ fn uncoupled_cavity_resonance_does_not_break_the_element() {
     let cx = Ctx { gas: g, w: 2.0 * PI * f, q_mean: 0.0 };
     let t = perf(Some(C::new(1.0e9, 0.0))).matrix(&cx);
     match t {
-        Ok(t) => assert!(t.iter().all(|x| x.re.is_finite() && x.im.is_finite())),
+        Ok(t) => {
+            assert!(t.iter().all(|x| x.re.is_finite() && x.im.is_finite()));
+            // the element stays reciprocal at the singular frequency (det T = 1; 1e-6 allows for the conditioning of
+            // the nearly singular cavity equations, 1e-8 holds away from it)
+            let d = det(t);
+            assert!((d - C::new(1.0, 0.0)).norm() < 1e-6, "det T = {d} at the cavity resonance {f} Hz");
+
+            // With ζ = 1e9 the wall is rigid, so the element is the plain 50 mm duct there too; a finite but wrong
+            // matrix (for example from the frequency nudge) would pass the finiteness and det checks above. The
+            // elements are compared on the impedance scale of the tube, ‖T_ij - T_duct,ij‖ / scale < 1e-3.
+            let z0 = g.rho * g.c / (PI * 0.05 * 0.05 / 4.0);
+            let tp = duct(0.3).matrix(&cx).unwrap();
+            let sc = [1.0, z0, 1.0 / z0, 1.0];
+            let worst = (0..4).map(|i| (t[i] - tp[i]).norm() / sc[i]).fold(0.0_f64, f64::max);
+            measure("perforated_resonance_vs_plain_duct", worst, 0.0);
+            // observed 1.2e-8 (the 1e9 Pa s/m impedance of the wall is not infinite): 1e-7
+            assert!(worst < 1e-7, "rigid-wall element at the cavity resonance deviates from the duct by {worst:.3e}");
+
+            // Continuity: T(f) lies within the change a plain duct has over ±0.1 Hz (k L changes by 5.5e-4 rad, so
+            // every entry on the tube impedance scale moves by at most that, 5.5e-4 for the 0.3 m tube; observed
+            // 5.49e-4); 5.6e-4 leaves 2 % for the rest.
+            for df in [-0.1, 0.1] {
+                let cxn = Ctx { gas: g, w: 2.0 * PI * (f + df), q_mean: 0.0 };
+                let tn = perf(Some(C::new(1.0e9, 0.0))).matrix(&cxn).unwrap();
+                let jump = (0..4).map(|i| (t[i] - tn[i]).norm() / sc[i]).fold(0.0_f64, f64::max);
+                measure("perforated_resonance_jump_per_0p1hz", jump, 0.0);
+                assert!(jump < 5.6e-4, "T jumps by {jump:.3e} between {f} Hz and {} Hz", f + df);
+            }
+        }
         Err(e) => panic!("{e}"),
     }
 }

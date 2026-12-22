@@ -578,6 +578,21 @@ impl<'a> Env<'a> {
         })
     }
 
+    /// Optional 3D translational velocity vector `V = vn · (vn_dir / |vn_dir|)` for `PatchBc::vel`
+    /// on hybrid FE–WB vibrating obstacles/walls.
+    fn bc_vel(&self, c: &'a Component, bc: &Bc) -> Result<Option<[C64; 3]>, String> {
+        let Bc::Velocity { vn } = *bc else {
+            return Ok(None);
+        };
+        let d = self.q(c).vec3("vn_dir").unwrap_or([0.0; 3]);
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l > 1e-12 {
+            Ok(Some([vn * (d[0] / l), vn * (d[1] / l), vn * (d[2] / l)]))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The Acoustic Walls wired to `parent` (on any interface), returning `(wall_comp, parent_iface)`.
     fn wired_walls(&self, parent: &Component) -> Vec<(&'a Component, String)> {
         let mut out: Vec<(&'a Component, String)> = Vec::new();
@@ -1394,7 +1409,8 @@ impl<'a> Env<'a> {
             exact_cuts.extend(obs_cuts);
             let bc = self.bc(o)?;
             if bc != Bc::Rigid {
-                patches.push(PatchBc { name: o.name.clone(), bc, vel: None });
+                let vel = self.bc_vel(o, &bc)?;
+                patches.push(PatchBc { name: o.name.clone(), bc, vel });
             }
         }
 
@@ -1416,7 +1432,8 @@ impl<'a> Env<'a> {
                 let base_bc = self.bc(o)?;
                 let base_patch = format!("obs_{oi}");
                 if base_bc != Bc::Rigid {
-                    patches.push(PatchBc { name: base_patch.clone(), bc: base_bc, vel: None });
+                    let vel = self.bc_vel(o, &base_bc)?;
+                    patches.push(PatchBc { name: base_patch.clone(), bc: base_bc, vel });
                 }
                 let walls = self.wired_walls(o);
                 let mut wall_info: Vec<(String, String, Bc, Option<u32>)> = Vec::with_capacity(walls.len());
@@ -1424,7 +1441,8 @@ impl<'a> Env<'a> {
                     let pname = format!("obs_{oi}_wall_{wi}");
                     let wbc = self.bc(w)?;
                     if wbc != Bc::Rigid {
-                        patches.push(PatchBc { name: pname.clone(), bc: wbc.clone(), vel: None });
+                        let vel = self.bc_vel(w, &wbc)?;
+                        patches.push(PatchBc { name: pname.clone(), bc: wbc.clone(), vel });
                     }
                     let nearest_fid = asset.interfaces.iter().find(|i| i.name == *iface).and_then(|idef| {
                         idef.selectors.iter().find_map(|s| {

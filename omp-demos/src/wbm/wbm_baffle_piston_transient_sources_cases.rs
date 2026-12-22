@@ -75,7 +75,7 @@ pub fn build() -> Project {
             ("window", ch("Hann")),
             ("t_from", n(0.0)),
             ("n_trunc", n(3.0)),
-            ("store_fields", Value::Bool(false)),
+            ("store_fields", Value::Bool(true)),
         ],
     );
     b.con(baffle, "domain", dom, "boundaries");

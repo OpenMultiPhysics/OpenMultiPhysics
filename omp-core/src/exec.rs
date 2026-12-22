@@ -36,7 +36,7 @@ impl SphGpuMode {
 pub struct HardwareSettings {
     /// Default CPU thread cap across solvers (`0` = automatic).
     pub default_threads: usize,
-    /// Allow efficiency cores on hybrid CPUs (Apple Silicon / Intel big.LITTLE).
+    /// Allow efficiency cores on hybrid CPUs (Apple Silicon, Intel hybrid, ARM big.LITTLE).
     pub use_efficiency_cores: bool,
     /// Maximum parametric cases executed concurrently (`0` = automatic).
     pub max_parallel_cases: usize,
@@ -312,10 +312,15 @@ pub fn hw_perf_cores() -> usize {
 
 /// Performance cores available for compute-bound parallel passes.
 ///
-/// On hybrid CPUs (Apple Silicon, Intel big.LITTLE), efficiency cores can stall barrier-heavy
-/// parallel loops; this tuning default queries `hw.perflevel0.physicalcpu` on macOS and falls back
-/// to `std::thread::available_parallelism()` elsewhere. Override explicitly with
-/// `OMP_PERF_CORES=<N>` or opt into all logical cores with `OMP_USE_EFFICIENCY_CORES=1`
+/// On hybrid CPUs, efficiency cores can stall barrier-heavy parallel loops; this tuning default counts
+/// the physical performance cores the operating system reports:
+/// * macOS: `hw.perflevel0.physicalcpu`;
+/// * Linux: the Intel hybrid `cpu_core` cpulist, else the highest per-CPU `cpu_capacity` (ARM big.LITTLE);
+/// * Windows: the cores of the highest `EfficiencyClass`;
+/// * otherwise (other platforms, or the query failed) `std::thread::available_parallelism()`.
+///
+/// On a CPU that is not hybrid the Linux and Windows queries return the physical core count. Override
+/// explicitly with `OMP_PERF_CORES=<N>` or opt into all logical cores with `OMP_USE_EFFICIENCY_CORES=1`
 /// (or [`HardwareSettings::use_efficiency_cores`]).
 pub fn performance_cores() -> usize {
     static ENV_PERF: OnceLock<Option<usize>> = OnceLock::new();

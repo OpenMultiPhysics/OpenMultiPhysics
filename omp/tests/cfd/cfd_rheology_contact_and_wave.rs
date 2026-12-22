@@ -10,7 +10,8 @@
 //!    same pressure gradient `Δp_0/L`, the Carreau–Yasuda fluid shear-thins, matching the exact 1D
 //!    Carreau–Yasuda Poiseuille centerline speed within 8 % (`U_CY > 2.5·U_Newt`) with hydraulic
 //!    resistance `(Δp/U)_CY < 0.40·(Δp/U)_Newt`.
-//! 2. **VOF contact angle (`45°` vs `135°`) + regular Airy wave maker** (`48 × 24` D2Q9, `dx = 0.01 m`,
+//! 2. **VOF contact angle (`45°` vs `135°`) + periodic wave maker (only the elevation swing is checked, there is no
+//!    comparison with the Airy wavelength or celerity)** (`48 × 24` D2Q9, `dx = 0.01 m`,
 //!    `σ = 0.3 N/m`, `g = 9.81 m/s²`, `a = 0.02 m`, `T = 0.40 s`, 2 periods):
 //!    both hydrophilic (`45°`) and hydrophobic (`135°`) tanks run cleanly with finite positive
 //!    liquid mass and measurable free-surface wave elevation variation (`max η − min η > 0.005 m`
@@ -20,11 +21,13 @@
 //!    `R = 0.03 m`, `ρ_body = 750 kg/m³ < ρ_water = 1000 kg/m³` on a vertical prismatic rail,
 //!    `free_surface = true`, `gravity = true`, study step `Δt = 1 ms` for a stable staggered coupling):
 //!    under VOF, no analytical buoyancy is added — wetted-boundary momentum exchange alone yields
-//!    upward Archimedes buoyancy `F_y > 0` (within `[0.4, 1.4] × ρ_w·g·πR²`, accounting for upward
-//!    added-mass reaction `−m_a·a` and drag) and lifts the buoyant body upward (`y_end > y_0`).
+//!    upward Archimedes buoyancy `F_y > 0`; Newton's law of the body on its rail, `F_y = m (g + dv/dt)`,
+//!    holds for the mean fluid force over the window after the start-up (5 % of the body weight), the force stays
+//!    smooth while voxels flip as the body moves (RMS < 0.2 W, largest deviation < 0.5 W), and the buoyant body
+//!    rises (`y_end > y_0`).
 //!
-//! Source: Bird, Armstrong & Hassager (1987) Carreau–Yasuda model; Airy linear wave theory &
-//! Young's wetting law; Archimedes' principle. Skipped without `omp-lbm` or a compute device.
+//! Source: Bird, Armstrong & Hassager (1987) Carreau–Yasuda model; Young's wetting law;
+//! Archimedes' principle and Newton's law for the floating body. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 use omp::geom::convert::rect_edge_interfaces;
@@ -189,13 +192,14 @@ fn wave_tank_model(contact_angle_deg: f64) -> Project {
         120.0,
         &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.06, 0.0)), ("size", v3(lx, 0.12, 1.0))],
     );
+    let mode = ("cfd_inlet", "mode", "Wave maker (regular / JONSWAP)");
     let wave = bld.add(
-        "cfd_inlet",
+        mode.0,
         "WaveMaker",
         -150.0,
         0.0,
         &[
-            ("mode", ch("Wave maker (regular / JONSWAP)")),
+            (mode.1, ch(mode.2)),
             ("wave_amp", n(0.02)),
             ("wave_period", n(0.40)),
             ("wave_depth", n(0.0)),
@@ -215,7 +219,7 @@ fn wave_tank_model(contact_angle_deg: f64) -> Project {
     p
 }
 
-fn floating_body_vof_model(rho_w: f64, rho_body: f64, rad: f64, y0: f64) -> Project {
+pub(crate) fn floating_body_vof_model(rho_w: f64, rho_body: f64, rad: f64, y0: f64) -> Project {
     let mut bld = B::new("2-way VOF floating rigid body", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
     let dom = bld.add(
@@ -267,11 +271,12 @@ fn floating_body_vof_model(rho_w: f64, rho_body: f64, rad: f64, y0: f64) -> Proj
     p.study.gravity = [0.0, -9.81, 0.0];
     p.study.t_end = 0.12;
     // The body is lighter than the fluid it moves (m_a / m = ρ_w / ρ_b = 1.33), and a re-voxelized solid in a VOF
-    // lattice has only the staggered coupling. With Δt = 4 ms (about 41 LBM steps per exchange) the lattice's
-    // one-exchange feedback makes it diverge in a period-2 sawtooth even at load relaxation 0.4; with Δt = 1 ms
-    // (about 10 LBM steps per exchange) it is stable and converged (mean force 21.2 N at 1 ms and at 0.5 ms).
+    // lattice has only the staggered coupling. Without the bulk viscosity of the free-surface collision, Δt = 4 ms
+    // (about 41 LBM steps per exchange) diverged in a period-2 sawtooth even at load relaxation 0.4; that case is
+    // the regression test `cfd_vof_floating_body_stability`. Δt = 1 ms (about 10 LBM steps per exchange) keeps
+    // the 1 ms output that the smoothness check below reads.
     p.study.dt = 0.001;
-    p.study.out_dt = 0.004;
+    p.study.out_dt = 0.001;
     p
 }
 
@@ -377,6 +382,7 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
             eta_max = eta_max.max(eta);
         }
         let swing = eta_max - eta_min;
+        measure(&format!("wave_swing_over_2a_{}deg", theta_deg as i64), swing, 2.0 * 0.02);
         assert!(
             swing > 0.005,
             "θ_w = {theta_deg}°: wave surface elevation swing {swing:.4} m <= 0.005 m \
@@ -405,24 +411,66 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
     let fy = channel(&r_flt, "Floater flow", "force y");
     let i_settle = r_flt.time.iter().position(|t| *t >= 0.04 - 1e-9).expect("settling sample index");
     let fy_post = &fy[i_settle..];
-    let fy_mean = fy_post.iter().sum::<f64>() / (fy_post.len() as f64);
+    let t_post = &r_flt.time[i_settle..];
+    let mut fy_int = 0.0;
+    for k in 1..t_post.len() {
+        fy_int += 0.5 * (fy_post[k] + fy_post[k - 1]) * (t_post[k] - t_post[k - 1]);
+    }
+    let (t0, t1) = (t_post[0], *t_post.last().expect("time samples"));
+    let fy_mean = fy_int / (t1 - t0);
     let f_buoy_exact = rho_w * 9.81 * PI * rad * rad; // 27.74 N
 
     assert!(
         fy_mean.is_finite() && fy_mean > 0.0,
         "2-way VOF floating body must feel upward buoyancy (force y > 0), got mean {fy_mean:.3} N"
     );
-    // The fluid force is F_y = F_B − m_a·a − F_drag = W + m·a: in this viscous fluid (ν = 0.02 m²/s) the cylinder
-    // creeps up at about 0.013 m/s, so F_y ≈ W = 0.75·F_B = 20.8 N (21.2 N on the lattice); the band
-    // [0.4, 1.4] × ρ_w·g·V covers the added-mass reaction, viscous drag and the 12-cell voxelization
-    assert!(
-        (0.4 * f_buoy_exact..=1.4 * f_buoy_exact).contains(&fy_mean),
-        "VOF wetted-boundary force y = {fy_mean:.3} N outside [0.4, 1.4] × Archimedes ρgV = {f_buoy_exact:.3} N"
-    );
     let y_end = last(&r_flt, "Floater", "position y");
     assert!(
         y_end > y0 + 5e-4,
         "buoyant body (ρ_body = {rho_body} < ρ_w = {rho_w}) failed to rise under VOF buoyancy: \
          y_end = {y_end:.5} m vs y0 = {y0:.5} m"
+    );
+    // Newton's law of the body on its vertical rail: m dv/dt = F_y - m g, so the mean fluid force over the window is
+    // F_y = m (g + dv/dt) with dv/dt taken from the body's velocity at the ends of the same window. This holds
+    // whatever the added-mass reaction and the viscous drag are, because both are part of the fluid force. The
+    // channel is the force on the body, so the check is a statement about the coupling: the force handed to the
+    // rigid body must be the one that accelerates it. Tolerance 5 % of the body weight W = m g = 20.80 N (1.04 N, a
+    // velocity change of 0.039 m/s over the 0.08 s window), which covers the end-point difference quotient of the
+    // 1 ms output samples. The Archimedes force rho_w g V = 27.74 N is the force only on a body at rest.
+    let w_body = rho_body * 9.81 * PI * rad * rad;
+    let m_body = rho_body * PI * rad * rad;
+    let vy = channel(&r_flt, "Floater", "velocity y");
+    let accel = (*vy.last().expect("velocity samples") - vy[i_settle]) / (t1 - t0);
+    let (f_min, f_max) = fy_post.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, v| (m.0.min(*v), m.1.max(*v)));
+    let f_newton = m_body * (9.81 + accel);
+    measure("floating_force_y_vs_newton", fy_mean, f_newton);
+    measure("floating_force_y_vs_weight", fy_mean, w_body);
+    println!(
+        "VOF floating body: mean F_y = {fy_mean:.3} N, m(g + a) = {f_newton:.3} N (a = {accel:.3} m/s2), W = {w_body:.3} N, \
+         rho_w g V = {f_buoy_exact:.3} N, \
+         F_y range [{f_min:.2}, {f_max:.2}] N"
+    );
+    assert!(
+        (fy_mean - f_newton).abs() < 0.05 * w_body,
+        "VOF force on the floating body {fy_mean:.3} N vs m(g + dv/dt) = {f_newton:.3} N (a = {accel:.3} m/s²)"
+    );
+    // The force must also be smooth. The rising body covers and uncovers cells of its staircase shape one at a
+    // time; that volume change goes to the free surface. If it instead compressed the liquid around the body, every
+    // flip would send a pressure pulse that comes back from the surface as a force spike two orders of magnitude
+    // above the weight. Measured over the window (1 ms samples, wgpu/Metal): RMS about the mean 0.56 N (0.027 W),
+    // largest deviation 1.55 N (0.074 W), range [20.01, 22.45] N; with the BGK collision (no bulk viscosity) they
+    // were 1.80 N, 4.87 N and [16.40, 25.70] N, and with the spikes 106 N, 220 N and [-215, 241] N. Bounds: RMS
+    // < 0.2 W and largest deviation < 0.5 W, twice the BGK values, so that the check stays one of spikes.
+    let fy_rms = (fy_post.iter().map(|f| (f - fy_mean).powi(2)).sum::<f64>() / fy_post.len() as f64).sqrt();
+    let fy_dev = fy_post.iter().fold(0.0_f64, |m, f| m.max((f - fy_mean).abs()));
+    measure("floating_force_y_rms_over_weight", fy_rms / w_body, 0.0);
+    assert!(
+        fy_rms < 0.2 * w_body,
+        "VOF floating-body force fluctuates: RMS {fy_rms:.2} N about the mean {fy_mean:.2} N (W = {w_body:.2} N)"
+    );
+    assert!(
+        fy_dev < 0.5 * w_body,
+        "VOF floating-body force spike: largest deviation {fy_dev:.2} N from the mean {fy_mean:.2} N \
+         (W = {w_body:.2} N, range [{f_min:.2}, {f_max:.2}] N)"
     );
 }

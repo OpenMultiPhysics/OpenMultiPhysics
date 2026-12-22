@@ -21,7 +21,7 @@ dT/dx = -4 kappa sigma (T^4 - T_w^4) / (rho c_p u_c) gives about 900 K at the pr
 computed value somewhat higher), and the 'total wall heat flow (conduction + radiation)' is larger than the convective wall heat flow \
 without radiation. The 'radiation power balance \
 error' (net emission of the medium minus the net flux into the boundaries) is zero to the radiation solver tolerance. Fields: temperature, \
-incident radiation G and the radiative source.",
+incident radiation G and the radiative source. The CFD Gas Inlet mass flow rho u H = 0.03 kg/s per metre of depth sets the mean inlet speed 1 m/s and its temperature the inlet temperature 1500 K; the Fluid Domain supplies c_p, k and T0.",
     );
     let params = |radiation: &str| -> Vec<(&'static str, Value)> {
         vec![

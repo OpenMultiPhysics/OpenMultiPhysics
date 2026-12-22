@@ -60,6 +60,6 @@ pub fn build() -> Project {
     s.gravity = [0.0; 3];
     s.t_end = 0.06;
     s.dt = 1e-5;
-    s.out_dt = 1e-4;
+    s.out_dt = 2e-5; // resolves the 0.1 ms needle ramps
     b.p
 }

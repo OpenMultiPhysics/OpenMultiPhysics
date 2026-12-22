@@ -3,17 +3,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-/// Returns `true` when Cantera is linked. Otherwise panics if `OMP_REQUIRE_CANTERA=1`,
-/// or logs a skip message and returns `false`.
+/// Gate for a test that needs Cantera: see `common::require_cantera` (visible skip, or a failure when
+/// `OMP_REQUIRE_CANTERA` is set).
 pub(crate) fn require_cantera() -> bool {
-    if omp::gas::cantera::available() {
-        return true;
-    }
-    if std::env::var("OMP_REQUIRE_CANTERA").as_deref() == Ok("1") {
-        panic!("Cantera is not available (OMP_REQUIRE_CANTERA=1)");
-    }
-    eprintln!("skipped: Cantera not available");
-    false
+    common::require_cantera()
 }
 
 /// Switches every `ref_compressor` in `p` to the given refrigerant choice label (e.g. a native
@@ -50,3 +43,4 @@ mod refrig_shaft_flywheel_energy;
 mod refrig_shaft_power;
 mod refrig_spin_up_ramp_is_continuous;
 mod refrigerator_pulldown_balance;
+mod ref_pump_and_turbine_rankine_orc;

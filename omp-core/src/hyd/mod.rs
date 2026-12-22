@@ -143,8 +143,8 @@ pub fn num_of(c: &Component, key: &str) -> Option<f64> {
 /// Branches of a component as pairs of liquid interfaces (flow from the first to the second interface).
 pub fn branch_ends(c: &Component) -> Vec<(&'static str, &'static str)> {
     match c.kind.as_str() {
-        "hyd_pipe" | "hyd_pump" | "hyd_valve_2way" | "hyd_cold_plate" | "hyd_orifice" | "hyd_check_valve"
-        | "hyd_relief_valve" | "hyd_plunger" => vec![("in", "out")],
+        "hyd_pipe" | "hyd_pump" | "hyd_turbine" | "hyd_valve_2way" | "hyd_cold_plate" | "hyd_orifice"
+        | "hyd_check_valve" | "hyd_relief_valve" | "hyd_plunger" => vec![("in", "out")],
         "hyd_valve_3way" => vec![("common", "a"), ("common", "b")],
         "hyd_thermostat" => vec![("common", "rad"), ("common", "byp")],
         "hyd_valve_4way" => vec![("p", "a"), ("b", "t"), ("p", "b"), ("a", "t")],
@@ -299,6 +299,41 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     );
                 }
             }
+            "hyd_turbine" => {
+                if choice_of(c, "drive") == defs::TURBINE_DRIVES[1] && !wired(c.id, "shaft") {
+                    err(
+                        out,
+                        Some(c.id),
+                        "the shaft drive needs a shaft wired to the 'shaft' interface (a generator or load on it)"
+                            .into(),
+                    );
+                }
+                if choice_of(c, "drive") != defs::TURBINE_DRIVES[1] && wired(c.id, "shaft") {
+                    warn(
+                        out,
+                        Some(c.id),
+                        format!(
+                            "the 'shaft' interface is wired, but 'Drive' is '{}' — the shaft connection is ignored (switch 'Drive' to '{}' to use it)",
+                            choice_of(c, "drive"),
+                            defs::TURBINE_DRIVES[1]
+                        ),
+                    );
+                }
+                for (k, what) in [("h_r", "rated head"), ("q_r", "rated flow"), ("n_rated", "rated speed")] {
+                    if num_of(c, k).is_some_and(|v| v <= 0.0) {
+                        err(out, Some(c.id), format!("the turbine {what} must be positive"));
+                    }
+                }
+                if num_of(c, "eta_max").is_some_and(|v| !(0.05..=0.98).contains(&v)) {
+                    warn(out, Some(c.id), "the efficiency at the rated point is limited to 0.05 … 0.98".into());
+                }
+                if let (Some(y), Some(Value::Func(crate::model::FnSpec::Const { v: g }))) =
+                    (num_of(c, "y_rated"), c.params.get("gate"))
+                    && *g > y * 1.5
+                {
+                    warn(out, Some(c.id), "the commanded gate opening is far above the rated opening: the flow exceeds 1.5 times the rated flow".into());
+                }
+            }
             "hyd_hx" => {
                 if choice_of(c, "secondary") == defs::HX_SECONDARY[1] && (wired(c.id, "in2") || wired(c.id, "out2")) {
                     warn(
@@ -346,6 +381,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     }
                     if !wired(c.id, "heat") && !(1..=defs::MAX_SUB).any(|j| wired(c.id, &format!("heat_{j}"))) {
                         warn(out, Some(c.id), "the heat transfer module has no effect: no 'heat' interface of the pipe is wired to a thermal node".into());
+                    }
+                    if choice_of(c, "wall_bc") != friction::WALL_BCS[0] || bool_of(c, "entry_length") {
+                        warn(out, Some(c.id), "'Wall thermal condition' and 'Thermal entry length' have no effect: the film coefficient comes from the user-code module".into());
                     }
                 }
             }

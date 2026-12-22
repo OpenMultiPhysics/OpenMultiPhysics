@@ -53,19 +53,23 @@ fn droplet_d2_law_in_domain() {
         ],
     );
     bld.set_geom(dom, box_asset("Chamber", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
+    let rows = [
+        ("cfd_particles", "mode", "Droplets (one-way parcels: evaporation, erosion)"),
+        ("cfd_particles", "evaporation", "Isothermal droplet (d²-law)"),
+    ];
     let ps = bld.add(
-        "cfd_particles",
+        rows[0].0,
         "Droplet",
         0.0,
         100.0,
         &[
-            ("mode", ch("Droplets (one-way parcels: evaporation, erosion)")),
+            (rows[0].1, ch(rows[0].2)),
             ("count", i(1)),
             ("rho_p", n(rho_l)),
             ("diameter", n(d0)),
             ("region", ch("Point / single particle")),
             ("center", v3(0.0, 0.0, 0.0)),
-            ("evaporation", ch("Isothermal droplet (d²-law)")),
+            (rows[1].1, ch(rows[1].2)),
             ("t_drop", n(t_d)),
             ("t_boil", n(t_b)),
             ("h_lv", n(l_v)),

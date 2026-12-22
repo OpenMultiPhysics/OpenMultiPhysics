@@ -26,7 +26,7 @@ pub fn build() -> Project {
             ("T_cut_out", n(251.15)),
         ],
     );
-    let cond = b.add("ref_condenser", "Condenser", 150.0, 0.0, &[("ua", n(700.0)), ("ua1", n(0.45)), ("vol", n(1.5)), ("flow", n(1.2)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: t_amb }))]);
+    let cond = b.add("ref_condenser", "Condenser", 150.0, 0.0, &[("ua", n(700.0)), ("ua1", n(0.45)), ("vol", n(1.5)), ("flow", n(1.2)), ("cp", n(1006.0))]);
     let rec = b.add("ref_receiver", "Receiver", 300.0, 0.0, &[("vol", n(3.0))]);
     let txv = b.add("ref_valve", "TXV", 450.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(6.0))]);
     let evap = b.add("ref_evaporator", "UnitCooler", 600.0, 0.0, &[("ua", n(650.0)), ("ua1", n(0.4)), ("vol", n(2.5)), ("flow", n(1.2)), ("cp", n(1006.0))]);
@@ -49,6 +49,8 @@ pub fn build() -> Project {
     door.push([8.0 * 3600.0, 0.0]);
     let doors = b.add("th_heat_source", "DoorOpenings", 450.0, 240.0, &[("P", f(FnSpec::Table { pts: door }))]);
     b.con(walls, "a", outdoor, "node");
+    // condenser air enters at the outdoor temperature node (single source for the 30 C ambient)
+    b.con(cond, "heat", outdoor, "node");
     b.con(walls, "b", room, "node");
     b.con(doors, "node", room, "node");
     b.con(evap, "heat", room, "node");

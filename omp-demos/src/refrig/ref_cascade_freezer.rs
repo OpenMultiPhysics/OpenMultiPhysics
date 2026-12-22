@@ -65,7 +65,7 @@ pub fn build() -> Project {
         ],
     );
     let ht_evap = b.add("ref_evaporator", "CascadeEvaporator", 450.0, 540.0, &[("ua", n(300.0)), ("ua1", n(0.4)), ("vol", n(0.8)), ("secondary", ch("Wall at the heat interface temperature"))]);
-    let ht_cond = b.add("ref_condenser", "AirCondenser", 450.0, 780.0, &[("ua", n(260.0)), ("ua1", n(0.4)), ("vol", n(1.5)), ("flow", n(0.9)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: t_amb }))]);
+    let ht_cond = b.add("ref_condenser", "AirCondenser", 450.0, 780.0, &[("ua", n(260.0)), ("ua1", n(0.4)), ("vol", n(1.5)), ("flow", n(0.9)), ("cp", n(1006.0))]);
     let ht_rec = b.add("ref_receiver", "R134aReceiver", 750.0, 780.0, &[]);
     let ht_valve = b.add("ref_valve", "R134aValve", 750.0, 660.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
     b.con(ht, "out", ht_cond, "in");
@@ -74,6 +74,8 @@ pub fn build() -> Project {
     b.con(ht_valve, "out", ht_evap, "in");
     b.con(ht_evap, "out", ht, "in");
     b.con(ht_evap, "heat", wall, "node");
+    // condenser air enters at the outdoor temperature node (single source for the 30 C ambient)
+    b.con(ht_cond, "heat", ambient, "node");
     b.con(ht, "sensor", wall, "node");
 
     let s = &mut b.p.study;

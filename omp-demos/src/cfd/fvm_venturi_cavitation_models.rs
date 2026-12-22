@@ -19,9 +19,9 @@ Bernoulli check of the pressure minimum: the peak speed at the throat is about 3
 inlet (computed 5.3 kPa, 3.49 kPa below the outlet), and cavitation sets in once the ambient pressure drops below p_v + 3.49 kPa = 5.83 kPa. At 4 kPa the \
 'minimum absolute pressure' is 0.51 kPa (below the vapour pressure), the 'cavitation number sigma' is 0.83, and both models form about 7.5e-4 m^3 of vapour per metre of \
 depth (Schnerr-Sauer 7.85e-4, Zwart-Gerber-Belamri 7.41e-4, about 10 % of the 8e-3 m^3 domain) with a maximum vapour fraction of 1. The flow is the same in the three cases \
-(one-way coupling: the model prints a warning when the vapour fraction exceeds 0.1 and the flow would change).",
+(one-way coupling: the model prints a warning when the vapour fraction exceeds 0.1 and the flow would change). The CFD Gas Inlet mass flow rho u H = 79.84 kg/s per metre of depth sets the inlet speed 2 m/s and the CFD Flow Probe sets the probe point (0.08, 0.03) m.",
     );
-    let inlet = b.add("cfd_inlet", "WaterInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 998.0 * 2.0 * 0.04 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let inlet = b.add("cfd_inlet", "WaterInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 998.0 * 2.0 * 0.04 }))]);
     let probe = b.add("cfd_probe", "ThroatProbe", 100.0, 230.0, &[("pos", v3(0.08, 0.03, 0.0))]);
     let dom = b.add(
         "cfd_domain",

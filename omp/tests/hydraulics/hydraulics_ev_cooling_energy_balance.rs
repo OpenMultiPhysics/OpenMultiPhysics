@@ -1,9 +1,9 @@
 //! EV battery cooling loop (example hyd_ev_battery_cooling): energy balance and pump operating point at steady state.
 //!
-//! The pack dissipates 3000 W into the cold plate; the pump heats the liquid by its shaft power (losses and
+//! The pack cells (equivalent-circuit battery, charged at 90.7 A) dissipate about 3 kW into the cold plate; the pump heats the liquid by its shaft power (losses and
 //! hydraulic power end up as heat). At steady state
-//!   Q_radiator = 3000 W + P_shaft,
-//!   m_dot c_p (T_out - T_in) of the plate = 3000 W + dissipation of the plate (dp Q),
+//!   Q_radiator = Q_cells + P_shaft,
+//!   m_dot c_p (T_out - T_in) of the plate = Q_cells + dissipation of the plate (dp Q),
 //!   Q_pump = flow of the plate (mass conservation of the loop),
 //! and the pump head equals the head the loop needs: the pump pressure rise is above the plate pressure drop.
 //! c_p = 4180 J/(kg K) and rho = 994 kg/m3 at 35 C (tables).
@@ -25,7 +25,9 @@ fn ev_cooling_energy_balance() {
     );
     let q_rad = last(&r, "Radiator", "heat from side 1 to side 2");
     let p_shaft = last(&r, "Pump", "shaft power");
-    assert!(rel(q_rad, 3000.0 + p_shaft) < 0.015, "radiator {q_rad} W vs {} W", 3000.0 + p_shaft);
+    let q_cells = last(&r, "PackCells", "heat generation");
+    assert!(rel(q_cells, 3000.0) < 0.05, "cell heat {q_cells} W, expected about 3 kW");
+    assert!(rel(q_rad, q_cells + p_shaft) < 0.015, "radiator {q_rad} W vs {} W", q_cells + p_shaft);
     let q_pump = last(&r, "Pump", "flow");
     // volume flows at the densities of their branches: the plate liquid is 0.4 K warmer than the pump liquid (beta =
     // 3.5e-4 1/K) and 0.1 bar apart in pressure (1/B = 4.5e-10 1/Pa), which separates them by 2e-4; the mass flows are
@@ -39,7 +41,7 @@ fn ev_cooling_energy_balance() {
     let dp = last(&r, "ColdPlate", "pressure drop");
     let d_t = last(&r, "ColdPlate", "outlet temperature") - last(&r, "ColdPlate", "inlet temperature");
     let heat = q * 994.0 * 4180.0 * d_t;
-    assert!(rel(heat, 3000.0 + dp * q) < 0.02, "plate: {heat} W vs {} W", 3000.0 + dp * q);
+    assert!(rel(heat, q_cells + dp * q) < 0.02, "plate: {heat} W vs {} W", q_cells + dp * q);
     let rise = last(&r, "Pump", "pressure rise");
     assert!(rise > dp, "pump pressure rise {rise} Pa must exceed the plate drop {dp} Pa");
     let eta = last(&r, "Pump", "efficiency");

@@ -435,7 +435,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_compressor",
         "Turbo Compressor",
         "⟴",
-        "Centrifugal / axial compressor with a Moore–Greitzer pressure-rise characteristic Ψ(Φ) scaled with the tip speed of the shaft, duct inertia (surge and rotating-stall dynamics with a plenum) and a parabolic efficiency island. The shaft interface takes the absorbed power from a mechanical shaft (turbocharger, gas-turbine spool); unconnected it turns at the given speed.",
+        "Centrifugal / axial compressor with a Moore–Greitzer pressure-rise characteristic Ψ(Φ) scaled with the tip speed of the shaft, duct inertia (surge and rotating-stall dynamics with a plenum) and a parabolic efficiency island. The shaft interface takes the absorbed power from a mechanical shaft (turbocharger, gas-turbine spool); unconnected it turns at the given speed. Results: corrected mass flow ṁ·√(T01/288.15 K)/(p01/101325 Pa), corrected speed, tip speed and the surge margin (Φ − 2W)/(2W); curves give the compressor map (pressure ratio against corrected flow on speed lines of the characteristic at 50–110 % of the largest corrected speed reached, the surge line Φ = 2W and the operating trajectory).",
         vec![g("in", Side::Left), g("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), housing_interface(Side::Top)],
         GasCompressorParams::param_defs(),
     ));
@@ -443,7 +443,7 @@ pub fn defs() -> Vec<CompDef> {
         "gas_turbine",
         "Turbine",
         "⟳",
-        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the mechanical shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed. The efficiency (and so the torque) vanishes at standstill: a gas-turbine spool needs a starter torque to light up.",
+        "Radial or axial turbine: swallowing capacity of an equivalent nozzle (choked at high expansion ratios), isentropic efficiency over the blade-speed ratio U/c_s. The power drives the mechanical shaft wired to 'shaft' (turbocharger, gas-turbine spool, free power turbine); unconnected it turns at the given speed. The efficiency (and so the torque) vanishes at standstill: a gas-turbine spool needs a starter torque to light up. Optional bearing and windage loss (mechanical efficiency, speed-squared drag torque). Results: corrected mass flow and speed, blade-speed ratio U/c_s, expansion ratio and mechanical loss.",
         vec![g("in", Side::Left), g("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), housing_interface(Side::Top)],
         GasTurbineParams::param_defs(),
     ));

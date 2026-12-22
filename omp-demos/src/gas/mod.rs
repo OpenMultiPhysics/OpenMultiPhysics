@@ -37,6 +37,9 @@ crate::demo_group! {
     gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system - cylinder wall heat, coolant loop and radiator", "", Advanced;
     gas_turbojet: "0D+3D", "Propulsion", "Turbojet - compressor, combustor, turbine spool, thrust", "", Advanced;
     gas_microturbine_genset: "0D+1D", "Applications", "Micro gas-turbine genset - spool-up, shaft power balance and electrical output", "", Advanced;
+    gas_turboshaft_free_power_turbine: "0D+1D", "Applications", "Two-shaft turboshaft - free power turbine, generator load step and speed governor", "", Advanced;
+    gas_turbo_engine_boost_control_cases: "0D+1D", "Engines", "Turbocharged engine - turbo lag, wastegate boost control and compressor surge margin (cases)", "", Advanced;
+    gas_compressor_surge_greitzer_b_cases: "0D", "Gas dynamics", "Centrifugal compressor surge - Greitzer B-parameter study (plenum volume cases)", "", Advanced;
     gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2-air)", "", Advanced;
     gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
     rocket_nozzle: "1D", "Propulsion", "Rocket nozzle - H2-O2 bell, start-up, chemistry and shock position (cases)", "", Advanced;

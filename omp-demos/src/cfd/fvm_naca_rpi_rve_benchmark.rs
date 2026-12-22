@@ -73,11 +73,11 @@ suction peak and trailing-edge downwash.",
         130.0,
         180.0,
         &[
-            ("dim", ch("2D")),
-            ("fluid", ch("Air")),
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
             ("rho", n(1.225)),
             ("nu", n(1.8e-5 / 1.225)),
-            ("u_inf", v3(15.0, 0.0, 0.0)),
+            ("u_inf", f(FnSpec::Const { v: 15.0 })),
         ],
     );
     b.set_geom(dom, rect_asset("WindTunnelBox", [0.5 * tunnel_w, 0.0], [tunnel_w, tunnel_h], 0.0));

@@ -25,7 +25,7 @@ step and drops below 0.5 in the separated shear layer behind the step edge (hand
 (WALE vanishes in pure shear); (3) the probe at x = 3 h, y = h ('u probe', 'v probe') settles in the URANS run, while in the DDES-shielded run the \
 shear layer rolls up into resolved vortices and the probe velocity keeps fluctuating. The 'Courant number max' channel should stay \
 below about 1 (hand estimate 0.3 from U dt / dx with dx = 0.75 mm). A 2D model resolves only 2D vortices: use it to see how the shielding and the subgrid model behave, not for the \
-reattachment length or turbulence statistics, which need a 3D mesh and synthetic inflow turbulence.",
+reattachment length or turbulence statistics, which need a 3D mesh and synthetic inflow turbulence. The CFD Gas Inlet mass flow rho u (H - h) = 5.39 kg/s per metre of depth sets the inlet speed 44.2 m/s of both components.",
     );
     let params = |hybrid: &str| -> Vec<(&'static str, Value)> {
         vec![
@@ -80,7 +80,6 @@ reattachment length or turbulence statistics, which need a 3D mesh and synthetic
         &[
             ("mode", ch("Gas jet")),
             ("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })),
-            ("T", f(FnSpec::Const { v: 293.15 })),
         ],
     );
     let urans = bld.add("fvm_flow_2d", "Step URANS", 480.0, 120.0, &params("RANS"));

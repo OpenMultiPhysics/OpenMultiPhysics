@@ -20,9 +20,9 @@ derivatives of the pressure drop, the wall forces and the outlet non-uniformity 
 Check: in case 'a = 0' the metric 'adjoint pressure drop inlet-outlet' is 0.69912 Pa and 'd(adjoint pressure drop \
 inlet-outlet)/d(bump_h)' is 0.40340 Pa/m (prototype of the same discretisation); the central difference of the pressure drop over \
 the cases, (J(+5 mm) - J(-5 mm)) / 0.01 m, agrees with it to about 1e-3 relative (the truncation error of the difference). The \
-adjoint is how define_optimization / run_optimization get the gradient of this objective for the bump parameters.",
+adjoint is how define_optimization / run_optimization get the gradient of this objective for the bump parameters. The CFD Gas Inlet mass flow rho u_mean H = 1 kg/s per metre of depth sets the mean inlet speed 1 m/s and the CFD Flow Probe sets the probe point (1.5, 0.5) m.",
     );
-    let inlet = b.add("cfd_inlet", "ChannelInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let inlet = b.add("cfd_inlet", "ChannelInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 1.0 }))]);
     let probe = b.add("cfd_probe", "MidProbe", 100.0, 230.0, &[("pos", v3(1.5, 0.5, 0.0))]);
     let dom = b.add(
         "cfd_domain",

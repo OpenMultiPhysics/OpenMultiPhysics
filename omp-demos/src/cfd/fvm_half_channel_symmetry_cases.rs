@@ -20,9 +20,9 @@ Check against plane Poiseuille flow, -dp/dx = 12 mu U / G^2 for the gap G: the w
 7.5 Pa/m (4 times less), and its 'u probe' on the symmetry plane at x = 0.28 m tends to 1.5 U = 1.5 m/s (computed 1.489 m/s). \
 The 'pressure drop inlet-outlet' over the 0.3 m includes the inlet development of the uniform profile (about 0.67 rho U^2 / 2 = 0.34 Pa, Shah & London 1978): \
 9.34 Pa expected and about 9.50 Pa computed for the wall, 2.59 Pa expected and 2.86 Pa computed for the symmetry plane (the shear on the single wall of \
-the half channel is 0.054 N per metre of depth against 0.188 N on the two walls of the narrow channel). Every cell conserves mass to 1e-12.",
+the half channel is 0.054 N per metre of depth against 0.188 N on the two walls of the narrow channel). Every cell conserves mass to 1e-12. The CFD Gas Inlet mass flow rho u H = 0.02 kg/s per metre of depth (H = 20 mm) sets the inlet speed 1 m/s and the CFD Flow Probe sets the probe point (0.28, 0.0199) m.",
     );
-    let inlet = b.add("cfd_inlet", "ChannelInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.02 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let inlet = b.add("cfd_inlet", "ChannelInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.02 }))]);
     let probe = b.add("cfd_probe", "OutletProbe", 100.0, 230.0, &[("pos", v3(0.28, 0.0199, 0.0))]);
     let dom = b.add(
         "cfd_domain",

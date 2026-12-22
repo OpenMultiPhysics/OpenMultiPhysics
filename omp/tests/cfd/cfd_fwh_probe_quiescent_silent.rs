@@ -41,13 +41,14 @@ fn fwh_surface_in_quiescent_box_is_silent() {
         ],
     );
     bld.set_geom(dom, box_asset("Box", [0.0; 3], [1.2, 1.2, 1.2], [0.0; 3]));
+    let mode = ("cfd_probe", "mode", "FW-H surface (far-field noise)");
     let pr = bld.add(
-        "cfd_probe",
+        mode.0,
         "Noise",
         0.0,
         100.0,
         &[
-            ("mode", ch("FW-H surface (far-field noise)")),
+            (mode.1, ch(mode.2)),
             ("pos", v3(0.0, 0.0, 0.0)),
             ("fwh_radius", n(0.3)),
             ("fwh_panels", i(8)),

@@ -21,7 +21,7 @@ leading edge (C_f well above Blasius from the start). With the gamma model C_f s
 free-stream turbulence raises laminar C_f slightly) up to the measured start of transition at Re_x = 1.4e5, rises to the turbulent curve \
 by Re_x = 3e5 and then follows Schlichting within about 5-10 %. The metric 'transition onset Re_x (C_f > 1.3 Blasius)' should be about \
 1.4-1.7e5 (measured start 1.4e5). Fields: intermittency gamma (0 in the laminar boundary layer, 1 in the free stream and the turbulent \
-boundary layer) and turbulent kinetic energy.",
+boundary layer) and turbulent kinetic energy. The CFD Gas Inlet mass flow rho u H = 0.972 kg/s per metre of depth sets the inlet speed 5.4 m/s of both components.",
     );
     let params = |transition: bool| -> Vec<(&'static str, Value)> {
         vec![
@@ -73,7 +73,6 @@ boundary layer) and turbulent kinetic energy.",
         &[
             ("mode", ch("Gas jet")),
             ("flow", f(FnSpec::Const { v: 1.2 * 5.4 * 0.15 })),
-            ("T", f(FnSpec::Const { v: 293.15 })),
         ],
     );
     let sst = bld.add("fvm_flow_2d", "Plate SST", 480.0, 120.0, &params(false));

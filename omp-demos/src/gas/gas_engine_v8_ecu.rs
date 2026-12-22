@@ -39,7 +39,7 @@ pub fn build() -> Project {
     }
     ek::exhaust(&mut b, "L", 1100.0, 660.0, &left, Some(ecu), 0.055, eng.fuel);
     ek::exhaust(&mut b, "R", 1100.0, 1980.0, &right, None, 0.055, eng.fuel);
-    ek::finish(&mut b, 3.0, 5e-4);
+    ek::finish(&mut b, 3.0, 3e-4);
     // coarse pipe grid (half the run time); the manifold starts at its idle pressure
     for c in b.p.components.iter_mut() {
         if c.kind == "gas_pipe" {

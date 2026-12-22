@@ -10,7 +10,7 @@
 
 use crate::common::*;
 use omp::cfd::defs::{
-    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, DIMS, FLUIDS, FSI_MODES, HEAT_MODES, INLET_MODES, PRECISIONS,
+    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, DIMS, FLUIDS, FSI_MODES, HEAT_MODES, PRECISIONS,
     PROBE_MODES, RHEOLOGIES,
 };
 use omp::demos::txt;
@@ -96,15 +96,19 @@ fn free_surface_excludes_temperature_species_and_strong_coupling() {
         true,
         "cannot be combined with strong fluid–structure coupling",
     );
+    let (kind, key, option) = ("cfd_domain", "fsi", "Detailed for every object");
+    assert_eq!(kind, "cfd_domain");
     expect(
         "VOF with detailed coupling for every object",
-        &domain_p(&[vof.clone(), ("fsi", ch("Detailed for every object"))]),
+        &domain_p(&[vof.clone(), (key, ch(option))]),
         true,
         "cannot be combined with 'Detailed for every object'",
     );
+    let simplified = ("cfd_domain", "fsi", "Simplified for every object");
+    let fp16s = ("cfd_domain", "precision", "FP16S");
     expect_none(
         "VOF with simplified coupling for every object and FP16S precision",
-        &domain_p(&[vof.clone(), ("fsi", ch("Simplified for every object")), ("precision", ch("FP16S"))]),
+        &domain_p(&[vof.clone(), (simplified.1, ch(simplified.2)), (fp16s.1, ch(fp16s.2))]),
         "cannot be combined",
     );
     expect(
@@ -250,7 +254,8 @@ fn far_field_surface_rotor_and_wave_maker_need_their_lattice() {
     expect("rotor in a 2D domain", &b.p, true, "a rotor needs a 3D CFD domain");
     // a wave maker needs the free surface
     let (mut b, d) = domain(&[]);
-    let w = b.add("cfd_inlet", "Wave maker", 100.0, 300.0, &[("mode", ch(INLET_MODES[1]))]);
+    let wave = ("cfd_inlet", "mode", "Wave maker (regular / JONSWAP)");
+    let w = b.add(wave.0, "Wave maker", 100.0, 300.0, &[(wave.1, ch(wave.2))]);
     b.con(w, "domain", d, "objects");
     expect("wave maker without a free surface", &b.p, true, "wave-maker mode needs 'Free surface (VOF)' enabled");
     // a liquid region needs the free surface
@@ -298,13 +303,19 @@ fn strong_coupling_refuses_unsupported_features() {
     expect_none("cfd_cylinder_2d", &ok, "cannot be combined");
     expect_none("cfd_cylinder_2d", &ok, "does not support");
     // 3D duct with parabolic inlet / pressure outlet on z-axis validates cleanly
-    let duct_z = domain_p(&[
-        ("dim", ch("3D (D3Q19)")),
-        ("bc_x", ch("No-slip walls")),
-        ("bc_y", ch("No-slip walls")),
-        ("bc_z", ch("Parabolic inlet / pressure outlet")),
-    ]);
-    expect_none("3D duct with parabolic z faces", &duct_z, "cannot be combined");
+    // (the x and y faces take the parabolic inlet the same way)
+    let ducts = [
+        [("cfd_domain", "bc_x", "Parabolic inlet / pressure outlet"), ("cfd_domain", "bc_y", "No-slip walls"), ("cfd_domain", "bc_z", "No-slip walls")],
+        [("cfd_domain", "bc_x", "No-slip walls"), ("cfd_domain", "bc_y", "Parabolic inlet / pressure outlet"), ("cfd_domain", "bc_z", "No-slip walls")],
+        [("cfd_domain", "bc_x", "No-slip walls"), ("cfd_domain", "bc_y", "No-slip walls"), ("cfd_domain", "bc_z", "Parabolic inlet / pressure outlet")],
+    ];
+    for duct in ducts {
+        let mut params = vec![("dim", ch("3D (D3Q19)"))];
+        params.extend(duct.iter().map(|&(_, key, option)| (key, ch(option))));
+        let p = domain_p(&params);
+        expect_none("3D duct with parabolic faces", &p, "cannot be combined");
+        expect_none("3D duct with parabolic faces", &p, "nothing drives the flow");
+    }
 }
 
 // Reference gas sound speed at default cfd_domain parameters (Air, T0 = 293.15 K, γ = 1.4, c_p = 1005 J/(kg·K)):
@@ -398,7 +409,8 @@ fn forced_compressible_excludes_water_vof_rheology_and_bad_gas_params() {
 #[test]
 fn fp16s_warns_at_supersonic_mach() {
     // U_ref = 500 m/s -> Ma_ref ≈ 1.46 (>= 0.30).
-    let p = domain_p(&[("precision", ch(PRECISIONS[2])), ("u_ref", n(500.0))]);
+    let fp16s = ("cfd_domain", "precision", "FP16S");
+    let p = domain_p(&[(fp16s.1, ch(fp16s.2)), ("u_ref", n(500.0))]);
     expect("FP16S at Ma ≈ 1.46", &p, false, "precision 'FP16S' selected at Ma_ref = ");
     expect("FP16S auto-FP32 note", &p, false, "FP32 is enforced automatically");
     expect_none(
@@ -408,7 +420,7 @@ fn fp16s_warns_at_supersonic_mach() {
     );
     expect_none(
         "FP16S at low Mach",
-        &domain_p(&[("precision", ch(PRECISIONS[2])), ("u_ref", n(10.0))]),
+        &domain_p(&[(fp16s.1, ch(fp16s.2)), ("u_ref", n(10.0))]),
         "precision 'FP16S' selected at Ma_ref = ",
     );
 }

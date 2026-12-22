@@ -6,7 +6,7 @@
 //! of the closing ports starts the delivery a little before the geometric port closure (≈ +6 mm³ at 600 rpm), and the
 //! 2 µm clearance leaks ≈ 0.5 mm³. A lumped single-chamber model of the element (independent
 //! Python calculation) gives 172.4 mm³ at 600 rpm (170.3 at 300 rpm, 176.4 at 1500 rpm).
-//! Tolerance 5 % (delivery-valve dynamics and the line node are not in the lumped estimate). Conservation: the
+//! Tolerance 5 % (observed −2.5 %; delivery-valve dynamics and the line node are not in the lumped estimate). Conservation: the
 //! volume the plunger delivers in a stroke enters the rail through the delivery valve (1 %, the valve's own
 //! volume change is nil and the junction is rigid).
 
@@ -22,13 +22,19 @@ fn plunger_delivery_per_stroke() {
     // Closed-form geometric displacement A_p·(h_spill − h_close) = (π/4)·8²·3.5 = 175.93 mm³ and compressibility bound
     let v_geom = 0.25 * std::f64::consts::PI * 8.0_f64.powi(2) * 3.5;
     let v_comp = 476.0 * (300.0 - 4.0) * 1e5 / 1.5e9; // V(h_close)·Δp/B ≈ 9.4 mm³
+    measure("delivery_vs_lumped_model", v3, 172.4);
+    measure("delivery_vs_geometric", v3, v_geom);
     assert!(
         v3 > v_geom - v_comp - 5.0 && v3 < v_geom + 4.0,
         "delivery per stroke {v3} mm³ outside physical band around geometric {v_geom:.2} mm³ (comp {v_comp:.2} mm³)"
     );
     // Regression guard (origin: independent lumped single-chamber Python ODE model at 600 rpm including port throttling
-    // pre-delivery ≈ +6 mm³ and 2 µm clearance leakage ≈ −0.5 mm³; 5 % tolerance covers delivery-valve dynamics)
+    // pre-delivery ≈ +6 mm³ and 2 µm clearance leakage ≈ −0.5 mm³; the run gives 168.2 mm³, −2.5 %, and 5 % is twice
+    // that: delivery-valve dynamics and the line node are not in the lumped model)
     assert!(rel(v3, 172.4) < 0.05, "delivery per stroke {v3} mm³ vs regression-guard lumped model 172.4 mm³");
+    // the trapped liquid is compressed (about 9 mm³ lost) more than the early closure of the ports adds (about 6 mm³):
+    // the delivery is below the geometric stroke
+    assert!(v_geom - v3 > 0.5, "delivery per stroke {v3} mm³ not below the geometric stroke {v_geom:.2} mm³");
     let i2 = r.time.iter().position(|&t| t >= 0.205).unwrap();
     assert!(
         rel(per_stroke[i2], v3) < 0.01,

@@ -97,6 +97,6 @@ pub fn build() -> Project {
     s.gravity = [0.0; 3];
     s.t_end = 2.0;
     s.dt = 2e-5;
-    s.out_dt = 2e-3;
+    s.out_dt = 4e-4;
     b.p
 }

@@ -27,7 +27,7 @@ const GRAD_E2: [f64; 3] = [2.0e15, -1.0e15, 0.0];
 fn build_dep_box(
     title: &str,
     coupled: bool,
-    cm_mode: &str,
+    cm_row: (&str, &str, &str),
     cm_re: f64,
     sigma_p: f64,
     eps_r_p: f64,
@@ -58,7 +58,7 @@ fn build_dep_box(
     bld.set_geom(dom, rect_asset("Chamber", [0.0, 0.0], [0.002, 0.002], 0.0));
     let mode_str = if coupled { "Two-way coupled (Schiller–Naumann drag)" } else { "Passive tracers (one-way)" };
     let ps = bld.add(
-        "cfd_particles",
+        cm_row.0,
         "Cell",
         0.0,
         120.0,
@@ -71,7 +71,7 @@ fn build_dep_box(
             ("region", ch("Point / single particle")),
             ("center", v3(0.0, 0.0, 0.0)),
             ("dep", b(true)),
-            ("dep_cm_mode", ch(cm_mode)),
+            (cm_row.1, ch(cm_row.2)),
             ("dep_cm_re", n(cm_re)),
             ("dep_eps_r_m", n(78.5)),
             ("dep_sigma_m", n(1.0e-3)),
@@ -106,7 +106,7 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     let alpha_direct = 2.0 * PI * R_P.powi(3) * eps_m * cm_direct;
     let v_exact_p =
         [alpha_direct * GRAD_E2[0] / (6.0 * PI * MU * R_P), alpha_direct * GRAD_E2[1] / (6.0 * PI * MU * R_P)];
-    let r_pass = run(&build_dep_box("DEP passive", false, "Direct Re[f_CM]", cm_direct, 0.0, 2.5, 1e5, t_end), 0);
+    let r_pass = run(&build_dep_box("DEP passive", false, ("cfd_particles", "dep_cm_mode", "Direct Re[f_CM]"), cm_direct, 0.0, 2.5, 1e5, t_end), 0);
     let vx_p = last(&r_pass, "Cell", "mean vx");
     let vy_p = last(&r_pass, "Cell", "mean vy");
     let x_p = last(&r_pass, "Cell", "mean x");
@@ -129,7 +129,7 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     let v_exact_ndep =
         [alpha_ndep * GRAD_E2[0] / (6.0 * PI * MU * R_P), alpha_ndep * GRAD_E2[1] / (6.0 * PI * MU * R_P)];
     let r_ndep = run(
-        &build_dep_box("DEP nDEP CM", false, "Clausius–Mossotti from ε_r, σ, f", 0.0, 1.0e-2, 2.5, 1.0e7, t_end),
+        &build_dep_box("DEP nDEP CM", false, ("cfd_particles", "dep_cm_mode", "Clausius–Mossotti from ε_r, σ, f"), 0.0, 1.0e-2, 2.5, 1.0e7, t_end),
         0,
     );
     let vx_n = last(&r_ndep, "Cell", "mean vx");
@@ -139,7 +139,7 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     assert!(rel(vy_n, v_exact_ndep[1]) < 1e-4);
 
     // 3. Two-way coupled particle: relative velocity v_p - u_f(X_p) matches F_DEP / (6 pi mu r)
-    let r_cpl = run(&build_dep_box("DEP coupled", true, "Direct Re[f_CM]", cm_direct, 0.0, 2.5, 1e5, 0.02), 0);
+    let r_cpl = run(&build_dep_box("DEP coupled", true, ("cfd_particles", "dep_cm_mode", "Direct Re[f_CM]"), cm_direct, 0.0, 2.5, 1e5, 0.02), 0);
     let px = last(&r_cpl, "Cell", "mean x");
     let py = last(&r_cpl, "Cell", "mean y");
     let vx_c = last(&r_cpl, "Cell", "mean vx");

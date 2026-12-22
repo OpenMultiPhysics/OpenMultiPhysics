@@ -37,7 +37,7 @@ without bound in the subcooled core (about 0.14 already at 0.98 m).",
         120.0,
         180.0,
         &[
-            ("dim", ch("3D")),
+            ("dim", ch("3D (D3Q19)")),
             ("fluid", ch("Custom")),
             ("rho", n(788.0)),
             ("nu", n(1.0e-4 / 788.0)),

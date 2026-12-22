@@ -126,3 +126,49 @@ fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
         (melted * (H_IF + CP_ICE * 15.0) + step_energy) / 1e3
     );
 }
+
+
+// Merged from thermal/options_thermal.rs
+mod merged_timed_defrost_option {
+    use crate::common::*;
+
+    fn channel_of(r: &CaseResult, comp: &str, name: &str) -> Vec<f64> {
+        channel(r, comp, name)
+    }
+
+    #[test]
+    fn timed_defrost_starts_on_the_interval_and_melts_the_frost_with_the_heater_energy() {
+        let rows = [("th_moist_coil", "defrost", "Timed (interval)")];
+        for (kind, key, option) in rows {
+            let mut p = demo_id("th_moist_coil_defrost_modes_cases");
+            set_attr(&mut p, kind, key, ch(option));
+            p.study.t_end = 2400.0;
+            let r = run(&p, 0);
+            let (t, d) = (r.time.clone(), channel_of(&r, "FrostCoil", "defrosting"));
+            let frost = channel_of(&r, "FrostCoil", "frost mass");
+            let e_h = channel_of(&r, "FrostCoil", "defrost heater energy");
+            let t_s = channel_of(&r, "FrostCoil", "frost surface temperature");
+            let start = d.iter().position(|v| *v > 0.5).expect("a defrost starts");
+            let end = (start..d.len()).find(|&k| d[k] < 0.5).expect("the defrost ends");
+            measure("timed_defrost_start_s", t[start], 1800.0);
+            assert!(t[start] >= 1800.0 - 1e-9 && t[start] <= 1800.0 + 10.0, "defrost starts at {} s, the interval is 1800 s", t[start]);
+            assert!(d[..start].iter().all(|v| *v < 0.5), "no defrost before the interval");
+            // the defrost ends because the frost has melted, before the longest defrost of 300 s
+            assert!(t[end] - t[start] < 300.0, "defrost lasts {} s", t[end] - t[start]);
+            assert!(frost[end] < 1e-4 * frost[start - 1].max(1e-12) + 1e-9, "frost left after the defrost: {} kg of {} kg", frost[end], frost[start - 1]);
+            // energy of melting: eta E_heater = m (h_sf + c_ice (273.15 - T_frost))
+            let m_frost = frost[start - 1];
+            let e_def = e_h[end] - e_h[start - 1];
+            let eta = 0.7;
+            let q_need = m_frost * (333.55e3 + 2100.0 * (273.15 - t_s[start - 1]));
+            measure("timed_defrost_energy_ratio", eta * e_def / q_need, 1.0);
+            assert!((eta * e_def / q_need - 1.0).abs() < 0.03, "defrost heater energy {e_def} J x 0.7 against {q_need} J to melt {m_frost} kg of frost");
+            // moisture balance, exact: removed from the air = frost + condensate drained
+            let removed = *channel_of(&r, "FrostCoil", "moisture removed").last().unwrap();
+            let drained = *channel_of(&r, "FrostCoil", "condensate drained").last().unwrap();
+            let held = *frost.last().unwrap();
+            assert!((removed - held - drained).abs() < 1e-6 * removed, "moisture removed {removed} kg against frost {held} + condensate {drained} kg");
+        }
+    }
+
+}

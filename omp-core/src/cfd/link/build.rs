@@ -2019,6 +2019,10 @@ pub(crate) fn build(
                         guess: None,
                         f_app: [0.0; 3],
                         tq_app: [0.0; 3],
+                        f_sent: [0.0; 3],
+                        amp_m: 0.0,
+                        amp_a: [0.0; 3],
+                        amp_v: None,
                         g: [0.0; 3],
                         disp: None,
                         f_buoy: [0.0; 3],
@@ -2497,7 +2501,7 @@ pub(crate) fn build(
                         // fluid the structure moves (equivalent ellipsoid / ellipse / plate, potential flow) against its
                         // mass, and the impulse the lattice gives within one exchange (forcing band, pressure wave,
                         // viscous layer: coupling::stability); the scheme holds while ω·(1 + 0.7·k_imp/m_s) < 2 (a rigid body
-                        // re-voxelized in a free-surface tank needs 0.7·k_imp/m_s < coupling::R0_VOF_BODY at any relaxation)
+                        // re-voxelized in a free-surface tank: added-mass partitioning beyond coupling::AMP_R0_MIN)
                         if obj.apply {
                             // mass of an FE part from its density and the coupled geometry (shells: thickness, lines: section)
                             let fe_mass = obj.flex.as_ref().and_then(|fx| {
@@ -2680,12 +2684,37 @@ pub(crate) fn build(
                                 obj.r0 = stab.r0;
                                 obj.m_s = ms;
                                 m_struct = Some(ms);
-                                // a rigid body re-voxelized at every exchange in a free-surface tank: the walls and the surface
-                                // return the pressure waves, a lagged load feeds them, so ω·(1 + r₀) < 2 does not hold
-                                // (coupling::R0_VOF_BODY); the strong coupling refuses re-voxelized solids
+                                // a rigid body re-voxelized at every exchange in a free-surface tank (the strong coupling
+                                // refuses re-voxelized solids): beyond the feedback ratio coupling::AMP_R0_MIN it is coupled
+                                // by added-mass partitioning, which holds up to coupling::R0_VOF_BODY
                                 let vof_body =
                                     free_surface && !det && obj.flex.is_none() && matches!(src, Src::Body(_));
                                 let steps = (st.dt / dt).round().max(1.0);
+                                // (or below it, when the load relaxation is too high for the plain scheme: ω·(1 + r₀) ≥ 1.6)
+                                let amp = coupling::amp_applies(vof_body, fsi_iter, &stab);
+                                if amp && let Src::Body(b) = src {
+                                    let mt = coupling::amp_mass(&stab, ms);
+                                    cx.sim
+                                        .added_mass_add(b, [mt, mt, if dim3 { mt } else { 0.0 }, 0.0, 0.0, 0.0], false)
+                                        .map_err(|e| mctx(format!("added mass of the partitioned coupling: {e}")))?;
+                                    obj.amp_m = mt;
+                                    let relax_note = if obj.relax < 1.0 {
+                                        format!(" (its load relaxation {} is not used: it would lag the loads)", fmt(obj.relax))
+                                    } else {
+                                        String::new()
+                                    };
+                                    obj.relax = 1.0;
+                                    cx.log.push(format!(
+                                        "{mname}: added-mass partitioned coupling: the fluid it moves ({} kg, equivalent ellipse) is {} times its mass ({} kg), and the lattice's feedback within one exchange of {} s ({} LBM steps) is {} times its mass; {} kg of added mass (the larger of the two) act in Chrono's mass matrix and the same mass times the body's last acceleration is added to the fluid load{relax_note}",
+                                        fmt(stab.m_a),
+                                        fmt(stab.r),
+                                        fmt(ms),
+                                        fmt(st.dt),
+                                        fmt(steps),
+                                        fmt(stab.r0),
+                                        fmt(mt)
+                                    ));
+                                }
                                 if fsi_iter > 1 {
                                     if stab.r0 > 0.3 {
                                         cx.log.push(format!(
@@ -2697,21 +2726,20 @@ pub(crate) fn build(
                                             fsi_iter
                                         ));
                                     }
-                                } else if vof_body && stab.r0 > coupling::R0_VOF_BODY {
-                                    let remedy = match coupling::max_step(&am, ms, false, det, dim3, rho, nu, dx, dt, st.dt, coupling::R0_VOF_BODY) {
-                                        Some(t) => format!("use a Run Setup step of {} s or less ({} LBM steps per exchange; the load relaxation does not cure it, it lags the loads and keeps the waves going)", fmt(t), fmt((t / dt).round())),
-                                        None => "even one LBM step per exchange exceeds it: make the body denser or the cells coarser".to_string(),
-                                    };
-                                    cx.log.push(format!(
-                                        "{mname}: warning: the fluid it moves ({} kg, equivalent ellipse) is {} times its mass ({} kg), and the lattice's feedback within one exchange of {} s ({} LBM steps) is {} times its mass: this body is re-voxelized at every exchange in a free-surface tank, where the walls and the surface return the pressure waves, and the staggered fluid–structure coupling is unstable (added mass) when that feedback exceeds {} (the loads grow as a sawtooth at any load relaxation); {remedy}",
-                                        fmt(stab.m_a),
-                                        fmt(stab.r),
-                                        fmt(ms),
-                                        fmt(st.dt),
-                                        fmt(steps),
-                                        fmt(stab.r0),
-                                        fmt(coupling::R0_VOF_BODY)
-                                    ));
+                                } else if amp {
+                                    if stab.r0 > coupling::R0_VOF_BODY {
+                                        let remedy = match coupling::max_step(&am, ms, false, det, dim3, rho, nu, dx, dt, st.dt, coupling::R0_VOF_BODY) {
+                                            Some(t) => format!("use a Run Setup step of {} s or less ({} LBM steps per exchange)", fmt(t), fmt((t / dt).round())),
+                                            None => "even one LBM step per exchange exceeds it: make the body denser or the cells coarser".to_string(),
+                                        };
+                                        cx.log.push(format!(
+                                            "{mname}: warning: the lattice's feedback within one exchange of {} s ({} LBM steps) is {} times its mass; a body re-voxelized in a free-surface tank stays stable with the added-mass partitioned coupling up to {} (beyond that the pressure waves the walls and the surface return outgrow the correction, and the loads grow as a sawtooth); {remedy}",
+                                            fmt(st.dt),
+                                            fmt(steps),
+                                            fmt(stab.r0),
+                                            fmt(coupling::R0_VOF_BODY)
+                                        ));
+                                    }
                                 } else if stab.warn {
                                     // strong coupling needs the detailed coupling for a body or FE part
                                     let strong = if det {

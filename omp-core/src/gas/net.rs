@@ -250,6 +250,76 @@ pub struct Track {
     pub hist: Vec<(f64, f64)>,
 }
 
+/// Reference state of corrected turbomachine parameters (ISA sea level).
+pub const TURBO_T_REF: f64 = 288.15;
+pub const TURBO_P_REF: f64 = 101_325.0;
+
+/// Post-processing state of a compressor or turbine: inlet stagnation state, speed and the history that the
+/// corrected-parameter channels and the compressor map are computed from. Corrected mass flow
+/// ṁ·√(T01/T_ref)/(p01/p_ref) and corrected speed N/√(T01/T_ref) follow Saravanamuttoo et al., *Gas Turbine Theory*.
+#[derive(Clone, Debug, Default)]
+pub struct TurboDiag {
+    /// inlet stagnation temperature [K] and pressure [Pa] at the last evaluation
+    pub t01: f64,
+    pub p01: f64,
+    /// gas constant of the inlet mixture [J/(kg K)]
+    pub r_gas: f64,
+    /// shaft speed magnitude [rad/s]
+    pub w: f64,
+    /// blade-speed ratio U/c_s (turbine) [-]
+    pub bsr: f64,
+    /// mechanical loss (bearing, windage) [W] (turbine)
+    pub loss: f64,
+    /// largest corrected speed seen at the output samples [rpm]
+    pub n_corr_max: f64,
+    /// operating trajectory samples (corrected mass flow [kg/s], pressure ratio [-], corrected speed [rpm])
+    pub hist: Vec<[f64; 3]>,
+    stride: usize,
+    count: usize,
+}
+
+impl TurboDiag {
+    fn theta(&self) -> f64 {
+        if self.t01 > 0.0 { self.t01 / TURBO_T_REF } else { 1.0 }
+    }
+    fn delta(&self) -> f64 {
+        if self.p01 > 0.0 { self.p01 / TURBO_P_REF } else { 1.0 }
+    }
+    /// Corrected mass flow ṁ·√θ/δ [kg/s].
+    pub fn corr_flow(&self, mdot: f64) -> f64 {
+        mdot * self.theta().sqrt() / self.delta()
+    }
+    /// Corrected speed N/√θ [rpm].
+    pub fn corr_rpm(&self) -> f64 {
+        self.w * 30.0 / std::f64::consts::PI / self.theta().sqrt()
+    }
+    /// Records one output sample (the history is thinned to at most 2000 points).
+    fn sample(&mut self, mdot: f64, pr: f64) {
+        let n = self.corr_rpm();
+        if n > self.n_corr_max {
+            self.n_corr_max = n;
+        }
+        if self.stride == 0 {
+            self.stride = 1;
+        }
+        self.count += 1;
+        if self.count % self.stride == 0 {
+            self.hist.push([self.corr_flow(mdot), pr, n]);
+            if self.hist.len() >= 2000 {
+                let kept: Vec<[f64; 3]> = self.hist.iter().step_by(2).copied().collect();
+                self.hist = kept;
+                self.stride *= 2;
+            }
+        }
+    }
+    fn set_inlet(&mut self, t01: f64, p01: f64, r: f64, w: f64) {
+        self.t01 = t01;
+        self.p01 = p01;
+        self.r_gas = r;
+        self.w = w;
+    }
+}
+
 pub enum FlowKind {
     Orifice {
         area: f64,
@@ -288,6 +358,7 @@ pub enum FlowKind {
         power_int: f64,
         power_mean: f64,
         phi: f64,
+        diag: TurboDiag,
     },
     Turbine {
         area: f64,
@@ -295,11 +366,15 @@ pub enum FlowKind {
         eta_max: f64,
         bsr_opt: f64,
         shaft: usize,
+        /// mechanical efficiency (shaft power = η_m · gas power) and speed-squared drag coefficient [N·m·s²]
+        eta_mech: f64,
+        c_drag: f64,
         eta: f64,
         pr: f64,
         power: f64,
         power_int: f64,
         power_mean: f64,
+        diag: TurboDiag,
     },
     Injector {
         flow: FnSpec,
@@ -2177,6 +2252,7 @@ impl Runtime {
                     power_int: 0.0,
                     power_mean: 0.0,
                     phi: 0.0,
+                    diag: TurboDiag::default(),
                 }
             }
             k => k,
@@ -3089,8 +3165,9 @@ impl Runtime {
                     *mm = me;
                 }
             }
-            FlowKind::Turbine { area, r_tip, eta_max, bsr_opt, shaft, .. } => {
+            FlowKind::Turbine { area, r_tip, eta_max, bsr_opt, shaft, eta_mech, c_drag, .. } => {
                 let (area, r_tip, eta_max, bsr_opt, shaft) = (*area, *r_tip, *eta_max, *bsr_opt, *shaft);
+                let (eta_mech, c_drag) = (*eta_mech, *c_drag);
                 let (a, b) = (self.flows[fi].a, self.flows[fi].b.unwrap());
                 let (ua, ub) = (self.up(a), self.up(b));
                 let (_, w) = self.shafts[shaft].at(tau);
@@ -3114,25 +3191,38 @@ impl Runtime {
                     let wsp = wsp_ideal * w.abs() / w_eff;
                     let power = md * wsp;
                     let sgn = if w < 0.0 { -1.0 } else { 1.0 };
-                    if let FlowKind::Turbine { eta: e, pr, power: pw, .. } = &mut self.flows[fi].kind {
+                    // bearing / windage loss: (1 − η_m)·P_gas plus the speed-squared drag c·ω²
+                    let drag = c_drag * w * w.abs();
+                    let loss = (1.0 - eta_mech) * power + c_drag * w.abs().powi(3);
+                    if let FlowKind::Turbine { eta: e, pr, power: pw, diag, .. } = &mut self.flows[fi].kind {
                         *e = eta;
                         *pr = ua.p0 / ub.p;
                         *pw = power;
+                        diag.set_inlet(ua.t0, ua.p0, ua.r, w.abs());
+                        diag.bsr = bsr;
+                        diag.loss = loss;
                     }
                     self.flows[fi].mdot = md;
                     self.flows[fi].g_a = k * slope_up / ua.p0;
                     self.flows[fi].g_b = k * slope_dn / ua.p0;
                     self.transfer(a, Some(b), md, ua.h0, ua.h0 - wsp);
-                    self.shaft_torque(shaft, sgn * md * wsp_ideal / w_eff);
+                    self.shaft_torque(shaft, sgn * eta_mech * md * wsp_ideal / w_eff - drag);
                 } else {
                     // reverse flow: a plain restriction
                     let (psi, slope_up, slope_dn) = orifice_psi(ua.p / ub.p0, ub.gamma);
                     let k = cd * area * ub.p0 / (ub.r * ub.t0).sqrt();
                     let md = k * psi;
-                    if let FlowKind::Turbine { eta: e, pr, power: pw, .. } = &mut self.flows[fi].kind {
+                    let drag = c_drag * w * w.abs();
+                    if let FlowKind::Turbine { eta: e, pr, power: pw, diag, .. } = &mut self.flows[fi].kind {
                         *e = 0.0;
                         *pr = ua.p / ub.p0.max(1.0);
                         *pw = 0.0;
+                        diag.set_inlet(ub.t0, ub.p0, ub.r, w.abs());
+                        diag.bsr = 0.0;
+                        diag.loss = c_drag * w.abs().powi(3);
+                    }
+                    if drag != 0.0 {
+                        self.shaft_torque(shaft, -drag);
                     }
                     self.flows[fi].mdot = -md;
                     self.flows[fi].g_a = k * slope_dn / ub.p0;
@@ -3195,11 +3285,12 @@ impl Runtime {
                 self.flows[fi].mdot = md;
                 self.flows[fi].g_a = g;
                 self.flows[fi].g_b = g;
-                if let FlowKind::Compressor { eta: e, pr, power: pw, phi: ph, .. } = &mut self.flows[fi].kind {
+                if let FlowKind::Compressor { eta: e, pr, power: pw, phi: ph, diag, .. } = &mut self.flows[fi].kind {
                     *e = eta;
                     *pr = ub.p / ua.p0;
                     *pw = power;
                     *ph = if phi.is_finite() { phi } else { 0.0 };
+                    diag.set_inlet(ua.t0, ua.p0, ua.r, w.abs());
                 }
                 // inertia of the duct column: ω_duct² = (A/L)·(γ p / m) bounds the step
                 let _ = len;
@@ -4991,8 +5082,8 @@ impl Runtime {
             y_no2: x_or(cat.i_no2, cat.default_y_no2),
             y_nh3: x_or(cat.i_nh3, cat.default_y_nh3),
             y_o2: x_or(cat.i_o2, 0.10),
-            y_h2o: x_or(cat.i_h2o, 0.05),
-            y_co2: x_or(cat.i_co2, 0.05),
+            y_h2o: x_or(cat.i_h2o, 0.0),
+            y_co2: x_or(cat.i_co2, 0.0),
             soot_conc_kg_m3: 2.0e-5,
         };
 
@@ -6318,13 +6409,25 @@ impl Runtime {
                         ("efficiency", "-"),
                         ("power", "W"),
                         ("flow coefficient", "-"),
+                        ("corrected mass flow", "kg/s"),
+                        ("corrected speed", "rpm"),
+                        ("tip speed", "m/s"),
+                        ("surge margin", "-"),
                     ] {
                         lab(&mut v, c, "", n, u);
                     }
                 }
                 FlowKind::Turbine { .. } => {
-                    for (n, u) in [("mass flow", "kg/s"), ("pressure ratio", "-"), ("efficiency", "-"), ("power", "W")]
-                    {
+                    for (n, u) in [
+                        ("mass flow", "kg/s"),
+                        ("pressure ratio", "-"),
+                        ("efficiency", "-"),
+                        ("power", "W"),
+                        ("corrected mass flow", "kg/s"),
+                        ("corrected speed", "rpm"),
+                        ("blade-speed ratio", "-"),
+                        ("mechanical loss", "W"),
+                    ] {
                         lab(&mut v, c, "", n, u);
                     }
                 }
@@ -6634,6 +6737,11 @@ impl Runtime {
             }
         }
         let _ = ns;
+        for f in self.flows.iter_mut() {
+            if let FlowKind::Compressor { pr, diag, .. } = &mut f.kind {
+                diag.sample(f.mdot_mean, *pr);
+            }
+        }
         for f in &self.flows {
             if !f.report {
                 continue;
@@ -6652,11 +6760,31 @@ impl Runtime {
                     o.push(*ue);
                     o.push(*me);
                 }
-                FlowKind::Compressor { pr, eta, power_mean, phi, .. } => {
-                    o.extend([f.mdot_mean, *pr, *eta, *power_mean, *phi]);
+                FlowKind::Compressor { pr, eta, power_mean, phi, w: ww, r_tip, diag, .. } => {
+                    let phi_surge = 2.0 * *ww;
+                    o.extend([
+                        f.mdot_mean,
+                        *pr,
+                        *eta,
+                        *power_mean,
+                        *phi,
+                        diag.corr_flow(f.mdot_mean),
+                        diag.corr_rpm(),
+                        diag.w * *r_tip,
+                        (*phi - phi_surge) / phi_surge,
+                    ]);
                 }
-                FlowKind::Turbine { pr, eta, power_mean, .. } => {
-                    o.extend([f.mdot_mean, *pr, *eta, *power_mean]);
+                FlowKind::Turbine { pr, eta, power_mean, diag, .. } => {
+                    o.extend([
+                        f.mdot_mean,
+                        *pr,
+                        *eta,
+                        *power_mean,
+                        diag.corr_flow(f.mdot_mean),
+                        diag.corr_rpm(),
+                        diag.bsr,
+                        diag.loss,
+                    ]);
                 }
                 FlowKind::Injector { total, .. } => {
                     o.push(f.mdot_mean);
@@ -6939,6 +7067,7 @@ impl Runtime {
     /// at both the final instant and the instant of peak pressure.
     pub fn curves(&self, out: &mut Vec<crate::result::Curve>) {
         use crate::result::{Curve, CurveDomain};
+        self.compressor_map_curves(out);
         for p in &self.pipes {
             if !p.report || p.n == 0 || p.prim.len() != p.n {
                 continue;
@@ -6970,6 +7099,70 @@ impl Runtime {
                     log_y: false,
                     domain: CurveDomain::Other,
                 });
+            }
+        }
+    }
+
+    /// Compressor map of every reported `gas_compressor` that turned during the run: pressure ratio against corrected
+    /// mass flow along the speed lines of its own Moore–Greitzer characteristic (50, 70, 85, 100 and 110 % of the largest
+    /// corrected speed reached), the surge line (locus of Φ = 2W, the peak of the cubic) and the operating trajectory
+    /// sampled at the result frames. The speed lines use the inlet reference state (288.15 K, 101325 Pa) of the
+    /// corrected parameters: ṁ_c = ρ_ref·A·U·Φ and PR = 1 + (ρ_ref·U²·Ψ(Φ) − ρ_ref·v²/4)/p_ref with U = N_c·R_tip.
+    fn compressor_map_curves(&self, out: &mut Vec<crate::result::Curve>) {
+        use crate::result::{Curve, CurveDomain};
+        for f in &self.flows {
+            let FlowKind::Compressor { r_tip, area, psi0, hh, w: ww, diag, .. } = &f.kind else { continue };
+            if !f.report || diag.n_corr_max <= 1.0 {
+                continue;
+            }
+            let r_gas = if diag.r_gas > 1.0 { diag.r_gas } else { 287.05 };
+            let rho_ref = TURBO_P_REF / (r_gas * TURBO_T_REF);
+            let (r_tip, area, psi0, hh, ww) = (*r_tip, *area, *psi0, *hh, ww.max(1e-3));
+            // total-pressure rise ratio at flow coefficient `phi` and corrected speed `n` [rpm]
+            let pr_at = |phi: f64, n: f64| {
+                let u = n * std::f64::consts::PI / 30.0 * r_tip;
+                let s = phi / ww - 1.0;
+                let psi = psi0 + hh * (1.0 + 1.5 * s - 0.5 * s * s * s);
+                1.0 + (rho_ref * u * u * psi - 0.25 * rho_ref * (phi * u) * (phi * u)) / TURBO_P_REF
+            };
+            let flow_at = |phi: f64, n: f64| rho_ref * area * n * std::f64::consts::PI / 30.0 * r_tip * phi;
+            let mk = |name: String, x_name: &str, x: Vec<f64>, y: Vec<f64>| Curve {
+                comp: f.comp.clone(),
+                name,
+                x_name: x_name.into(),
+                x_unit: "kg/s".into(),
+                unit: "-".into(),
+                x,
+                y,
+                log_x: false,
+                log_y: false,
+                domain: CurveDomain::Other,
+            };
+            for pct in [50.0, 70.0, 85.0, 100.0, 110.0] {
+                let n = diag.n_corr_max * pct / 100.0;
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                for k in 0..=80 {
+                    let phi = 4.0 * ww * k as f64 / 80.0;
+                    let pr = pr_at(phi, n);
+                    if k > 0 && pr < 1.0 {
+                        break;
+                    }
+                    x.push(flow_at(phi, n));
+                    y.push(pr);
+                }
+                out.push(mk(format!("map {pct:.0} % speed"), "corrected mass flow", x, y));
+            }
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            for k in 0..=24 {
+                let n = diag.n_corr_max * (0.3 + 0.8 * k as f64 / 24.0);
+                x.push(flow_at(2.0 * ww, n));
+                y.push(pr_at(2.0 * ww, n));
+            }
+            out.push(mk("surge line".into(), "corrected mass flow", x, y));
+            if !diag.hist.is_empty() {
+                let x: Vec<f64> = diag.hist.iter().map(|h| h[0]).collect();
+                let y: Vec<f64> = diag.hist.iter().map(|h| h[1]).collect();
+                out.push(mk("operating trajectory".into(), "corrected mass flow", x, y));
             }
         }
     }

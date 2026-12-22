@@ -71,6 +71,18 @@ A refrigerant **loop** is a closed unbranched ring of refrigerant interfaces sta
 * **Transient vs. Static:** Default **Dynamic** mode (`dynamic.rs`) stores refrigerant mass and energy in every exchanger cell and vessel with rated or tube-and-fin pressure drops, resolving off-cycle pressure equalization (through valve `bleed` or compressor `leak`) and refrigerant migration to cold parts; components at differing **Elevation** (`elevation`) include gravitational static head (switchable via `ref_compressor` `gravity`). **Quasi-steady cycle** solves the steady Newton cycle (`cycle.rs`) at each Run Setup step. The **Static** study iterates the steady cycle and thermal network to a common equilibrium.
 * **Results:** Pressures, saturation temperatures, superheat, subcooling, vapor quality, heat flows, mass flow, shaft/electrical power, torque, and COP per element; run metrics (mean COP, energies, duty cycle); and **$p\text{--}h$ and $T\text{--}s$ diagrams** with the saturation dome in the **Curves** tab.
 
+### Power cycles: Rankine and organic Rankine (`ref_pump`, `ref_turbine`, `rankine.rs`)
+
+A **Feed Pump** (`ref_pump`) can own the loop instead of a compressor: pump → [recuperator cold side] → evaporator (boiler / superheater against a hot stream, exhaust gas, thermal oil or a thermal node) → **Turbine / Expander** (`ref_turbine`) → [recuperator hot side] → condenser → [receiver] → pump. There is no expansion valve; the same segmented condensers, evaporators, recuperators (`ref_ihx`) and receivers are used unchanged.
+
+* **Pressure closure.** The pump flow is imposed (displacement $\dot m = \eta_v\rho V_d n$, or a centrifugal head curve $\Delta p = \Delta p_0[(n/n_r)^2 - (Q/Q_{max})^2]$, shaft power $\dot m (h_{2s}-h_1)/\eta_{is}$). The turbine swallows it at the high pressure given by Stodola's cone law (Dixon & Hall, *Fluid Mechanics and Thermodynamics of Turbomachinery*, ch. 8)
+  $$\frac{\dot m\sqrt{T_{in}}}{p_{in}} = K\sqrt{1-(p_{out}/p_{in})^2}$$
+  (or the density form $\dot m/\sqrt{p_{in}\rho_{in}} = K\sqrt{\cdot}$ for organic vapors near the dome), with $K$ fixed by one design point. The low pressure follows from a receiver (saturated liquid), the condenser subcooling, or the charge of the exchangers.
+* **Expansion.** Adiabatic: $h_{out} = h_{in} - \eta_{is}(h_{in}-h_{out,s})$, $P = \dot m (h_{in}-h_{out})$, with a constant $\eta_{is}$ or the parabola $\eta = \eta_d[1 - c(\nu/\nu_d - 1)^2]$ over the velocity ratio $\nu/\nu_d = (n/n_d)\sqrt{\Delta h_{s,d}/\Delta h_s}$, which gives a finite stall torque and a runaway speed. A wet-expansion warning is logged below a set outlet quality.
+* **Shaft.** The turbine drives a Chrono shaft with the torque $P/\omega$ (reaction on the body wired to `housing`) or runs at a given speed; the generator is a separate `el_` machine on the shaft.
+* **Results.** The pump reports the cycle's net power, heat input, heat rejected, thermal efficiency, back-work ratio, and the Carnot and Curzon-Ahlborn efficiencies of the source and sink inlet temperatures; the turbine its flow, pressures, temperatures, outlet quality, efficiency, power and torque; the p-h and T-s diagrams are in the Curves tab. The cycle is quasi-steady (no refrigerant storage).
+* **Examples.** `ref_orc_waste_heat_r1233zd` (organic Rankine cycle with a generator), `ref_steam_rankine_cycle` (steam Rankine cycle against the hand-calculated efficiency).
+
 ---
 
 ## 3. AHRI 540 compressor maps (`omp-core/src/refrig/ahri.rs`)

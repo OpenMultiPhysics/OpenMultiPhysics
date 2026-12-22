@@ -14,7 +14,7 @@ pub fn build() -> Project {
 Check against the benchmark of Ghia, Ghia & Shin (1982): the metrics 'max |u/U - Ghia 1982|' and 'max |v/U - Ghia 1982|' are \
 about 0.004 and 0.009 (curves 'u / U on the vertical centreline' with the Ghia points overlaid); the minimum centreline \
 velocity is -0.213 U (Ghia -0.211 U); every cell conserves mass to about 1e-11 of its throughput. The Fields view shows speed, \
-velocity components and pressure: the primary vortex sits at about (0.062, 0.074) m.",
+velocity components and pressure: the primary vortex sits at about (0.062, 0.074) m. The CFD Flow Probe sets the probe point (0.05, 0.05) m.",
     );
     let dom = b.add(
         "cfd_domain",

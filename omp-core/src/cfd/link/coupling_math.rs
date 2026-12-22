@@ -1291,7 +1291,8 @@ mod tests {
         assert!(!water.use_compressible);
 
         let sc = comp_lattice_scaling(1.4, 2.0, true, 0.01, sup.c0);
-        let cfl = (2.0 + sup.theta_stag.sqrt().max(1.0)) * sc.c0_lat;
+        let theta_stag_2: f64 = 1.0 + 0.5 * (1.4 - 1.0) * 2.0 * 2.0;
+        let cfl = (2.0 + theta_stag_2.sqrt().max(1.0)) * sc.c0_lat;
         assert!(cfl <= 0.26 + 1e-12);
         assert!((sc.theta0 - sc.c0_lat * sc.c0_lat / 1.4).abs() < 1e-15);
         assert!((sc.u_ref_lat - 2.0 * sc.c0_lat).abs() < 1e-15);

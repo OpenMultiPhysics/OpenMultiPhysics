@@ -25,6 +25,9 @@ const V: f64 = 0.01;
 const P0: f64 = 2.0e6;
 const C: f64 = 100.0;
 const HA: f64 = 2.5;
+/// `(kind, key, option)` rows of the unfuelled combustor; `run_case` passes exactly these to the model.
+const COMBUSTOR_FROZEN: (&str, &str, &str) = ("gas_combustor", "chem", "None (frozen)");
+const COMBUSTOR_WALL: (&str, &str, &str) = ("gas_combustor", "wall", "Heat transfer (h·A)");
 
 struct Out {
     time: Vec<f64>,
@@ -54,7 +57,7 @@ fn run_case(kind: &str, tg0: f64, tw0: f64, dt: f64) -> Out {
         )
     } else {
         b.add(
-            "gas_combustor",
+            COMBUSTOR_FROZEN.0,
             "Vessel",
             0.0,
             0.0,
@@ -62,9 +65,9 @@ fn run_case(kind: &str, tg0: f64, tw0: f64, dt: f64) -> Out {
                 ("v", n(V)),
                 ("p0", n(P0)),
                 ("T0", n(tg0)),
-                ("chem", ch("None (frozen)")),
+                (COMBUSTOR_FROZEN.1, ch(COMBUSTOR_FROZEN.2)),
                 ("fuel_flow", f(FnSpec::Const { v: 0.0 })),
-                ("wall", ch("Heat transfer (h·A)")),
+                (COMBUSTOR_WALL.1, ch(COMBUSTOR_WALL.2)),
                 ("h_wall", n(HA / 0.05)),
                 ("a_wall", n(0.05)),
                 ("T_wall", n(999.0)),

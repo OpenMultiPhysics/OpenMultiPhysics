@@ -321,10 +321,13 @@ impl CfdRt {
                     put(&o.comp, "tonal OASPL", "dB", acoustic::oaspl(&r.noise));
                     put(&o.comp, "SPL BPF1 Gutin (far field, free)", "dB", acoustic::spl(r.gutin1));
                 } else {
+                    // For 2-way coupled rigid bodies publish the actual hydrodynamic force handed to Chrono
+                    // (relaxed `f_app` or Robin-adjusted `f_flow`); 1-way / fixed obstacles keep raw `o.f`.
+                    let f_pub = if o.flex.is_none() && o.loads.is_some() && o.apply { o.f_sent } else { o.f };
                     for (k, a) in ["x", "y", "z"].iter().enumerate() {
-                        put(&o.comp, &format!("force {a}"), "N", o.f[k]);
+                        put(&o.comp, &format!("force {a}"), "N", f_pub[k]);
                     }
-                    put(&o.comp, "force magnitude", "N", norm(o.f));
+                    put(&o.comp, "force magnitude", "N", norm(f_pub));
                     for (k, a) in ["x", "y", "z"].iter().enumerate() {
                         put(&o.comp, &format!("torque {a}"), "N·m", o.tq[k]);
                     }
@@ -1262,6 +1265,20 @@ impl CfdRt {
                 out.push((o.comp.clone(), "mean lift/drag ratio L/D (second half)".into(), l / dr, "-".into()));
             }
         }
+    }
+
+    /// Collects step-rate audio tracks and narrowband SPL/amplitude spectra from all active FW-H observers.
+    pub fn fwh_audio_and_spectra(
+        &self,
+    ) -> (Vec<crate::acoustics::audio::Track>, Vec<crate::wbm_link::Spectrum>) {
+        let mut tracks = Vec::new();
+        let mut spectra = Vec::new();
+        for f in self.domains.iter().flat_map(|d| d.fwh.iter()) {
+            let (mut ft, mut fs) = f.audio_and_spectra();
+            tracks.append(&mut ft);
+            spectra.append(&mut fs);
+        }
+        (tracks, spectra)
     }
 
     /// Engine console lines printed since the last call (run log).

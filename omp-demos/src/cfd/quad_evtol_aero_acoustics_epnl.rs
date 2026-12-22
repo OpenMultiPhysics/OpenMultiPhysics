@@ -64,17 +64,22 @@ pub fn build() -> Project {
          480 kg 3D airframe and heat interfaces shared with ESC_1..4 and MotorHousing_1..4 rotor-wash \
          convection so combined motor + ESC temperatures and resistances evolve live) up to 1200 rpm. Four 3-blade 1.50 m actuator-disk CFD rotors (two CW, \
          two CCW at ±1.10 m arms) interact in a 6.4 x 6.4 x 6.0 m D3Q19 lattice (64 x 64 x 60 cells, \
-         dx = 0.10 m, 15 cells/diameter, passive temperature field for propeller-wash cooling of all \
-         four motor housings). Aerodynamic rotor torques load the motor shafts while total lift acts \
+         dx = 0.10 m, 15 cells/diameter, which is coarse for the wash: the actuator disks and the wake are \
+         smeared over a few cells, and a finer lattice is limited by the run time; passive temperature field for propeller-wash cooling of all \
+         four motor housings; the airframe and the helipad deck are immersed walls, so the wash is stopped by the deck). Aerodynamic rotor torques load the motor shafts while total lift acts \
          on the guided airframe resting on the helipad. Acoustics: each rotor computes compact FW-H \
          blade-passing tones (BPF1 = 60 Hz, combined 'tonal OASPL (all rotors)' on Airspace), while \
          a spherical permeable Farassat 1A FW-H surface (R = 2.55 m, enclosing all four rotor disks) \
          propagates near-field pressure and wake fluctuations to three far-field observers (15 m \
          sideline, 50 m beneath). \
-         Brooks–Pope–Marcolini (NASA RP-1218) broadband reference at 50 m hover (75 deg elevation): \
-         OASPL = {oa:.2} dB, A-weighted = {la:.2} dBA, Zwicker loudness = {sone:.2} sone \
-         ({phon:.2} phon); 45 m/s flyover at 120 m altitude gives EPNL = {epnl:.2} EPNdB \
-         (peak PNLTM = {pnltm:.2} TPNdB).",
+         Build-time reference estimate, not a result of this run and not shown in a result viewer (it is \
+         evaluated when the example is built, with the default rotor data of the Brooks–Pope–Marcolini \
+         broadband model (NASA RP-1218) at {om:.1} rad/s = 1200 rpm and 6 m/s inflow, not with this model's rotor \
+         and not from the simulated flow): at 50 m hover (75 deg elevation) OASPL = {oa:.2} dB, \
+         A-weighted = {la:.2} dBA, Zwicker loudness = {sone:.2} sone \
+         ({phon:.2} phon); a 45 m/s flyover at 120 m altitude gives EPNL = {epnl:.2} EPNdB \
+         (peak PNLTM = {pnltm:.2} TPNdB). The tonal levels computed by the run are the 'tonal OASPL' channels and the FW-H observers.",
+        om = omega_hover,
         oa = spec.oaspl_db,
         la = spec.oaspl_dba,
         sone = zw.loudness_sone,
@@ -273,7 +278,7 @@ pub fn build() -> Project {
         "body",
         "CockpitCanopy",
         760.0,
-        840.0,
+        940.0,
         &[
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(12.0)),
@@ -293,7 +298,7 @@ pub fn build() -> Project {
         ),
     );
     b.p.comp_mut(canopy).unwrap().material = Some("evtol_cockpit_glass".into());
-    let canopy_weld = b.add("fixed_joint", "CanopyMount", 660.0, 840.0, &[]);
+    let canopy_weld = b.add("fixed_joint", "CanopyMount", 660.0, 940.0, &[]);
     b.con(canopy_weld, "A", canopy, "frame");
     b.con(canopy_weld, "B", airframe, "frame");
 
@@ -394,6 +399,15 @@ pub fn build() -> Project {
     b.p.comp_mut(body_flow).unwrap().material = Some("evtol_carbon_frame".into());
     b.con(body_flow, "body", airframe, "frame");
     b.con(body_flow, "domain", dom, "objects");
+    // the helipad deck is an immersed wall too: the rotor wash stops at it (ground effect) instead of passing through
+    let pad_flow = b.add("cfd_body", "HelipadFlow", 760.0, 840.0, &[("source", ch("Wired body"))]);
+    b.con(pad_flow, "body", pad, "frame");
+    b.con(pad_flow, "domain", dom, "objects");
+    // the cockpit canopy (welded to the airframe) stands in the flow too: it is a separate immersed body
+    let canopy_flow = b.add("cfd_body", "CanopyFlow", 900.0, 940.0, &[("source", ch("Wired body"))]);
+    b.p.comp_mut(canopy_flow).unwrap().material = Some("evtol_cockpit_glass".into());
+    b.con(canopy_flow, "body", canopy, "frame");
+    b.con(canopy_flow, "domain", dom, "objects");
 
     // Permeable Farassat 1A FW-H acoustic surface enclosing all 4 rotors (outer tip r = 2.33 m < 2.55 m)
     let fwh = b.add(

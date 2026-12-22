@@ -17,14 +17,14 @@ region between WALE (Nicoud & Ducros 1999, C_w = 0.325) and Smagorinsky (1963, C
 of about 7e-5 m^2/s in the pure shear of the separated layer (Delta = 1 mm, |S| = 2 U / h = 7 000 1/s), while WALE vanishes in pure shear: see the field \
 nu_t in the Fields view. The bulk metrics of the two cases agree within about 1 %: 'u probe' 30.2 (WALE) and 30.3 m/s (Smagorinsky), reattachment length \
 3.63 h and 3.64 h, pressure drop -201.5 and -201.7 Pa (a 2D model resolves only 2D vortices, so use it to compare the closures, not for the reattachment \
-length of the experiment). The Courant number stays below 1.",
+length of the experiment). The Courant number stays below 1. The CFD Gas Inlet mass flow rho u (H - h) = 5.39 kg/s per metre of depth sets the inlet speed 44.2 m/s and the CFD Flow Probe sets the probe point (0.0381, 0.0127) m.",
     );
     let inlet = b.add(
         "cfd_inlet",
         "InletFlow",
         100.0,
         120.0,
-        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })), ("T", f(FnSpec::Const { v: 293.15 }))],
+        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) }))],
     );
     let probe = b.add("cfd_probe", "ShearProbe", 100.0, 230.0, &[("pos", v3(0.0381, 0.0127, 0.0))]);
     let dom = b.add(

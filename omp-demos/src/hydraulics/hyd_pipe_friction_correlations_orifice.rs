@@ -24,7 +24,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.t_end = 1.0;
     s.dt = 0.1;
-    s.out_dt = 0.5;
+    s.out_dt = 0.1;
     s.gravity = [0.0; 3];
     b.p
 }

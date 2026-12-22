@@ -62,9 +62,14 @@ pub(super) struct FwhRt {
     mean: Vec<f64>,
     m2: Vec<f64>,
     peak: Vec<f64>,
+    // step-rate acoustic history since the surface is fully heard (for audio tracks and narrowband spectra)
+    t_hist: Vec<f64>,
+    p_hist: Vec<Vec<f64>>,
 }
 
 impl FwhRt {
+    const MAX_HIST_SAMPLES: usize = 200_000;
+
     pub fn new(comp: &str, panels: Vec<FwhPanel>, obs: Vec<V3>, rho0: f64, c0: f64, tau: f64) -> FwhRt {
         let r_max =
             obs.iter().map(|x| panels.iter().map(|p| norm(sub(*x, p.pos))).fold(0.0, f64::max)).fold(0.0, f64::max);
@@ -81,6 +86,8 @@ impl FwhRt {
             mean: vec![0.0; no],
             m2: vec![0.0; no],
             peak: vec![0.0; no],
+            t_hist: Vec::new(),
+            p_hist: vec![Vec::new(); no],
         }
     }
 
@@ -125,8 +132,85 @@ impl FwhRt {
         }
         if t >= t_valid {
             self.n += 1.0;
+            if self.t_hist.len() < Self::MAX_HIST_SAMPLES {
+                self.t_hist.push(t);
+                for (i, &v) in self.p_obs.iter().enumerate() {
+                    self.p_hist[i].push(v);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Exports step-rate acoustic `audio::Track`s and narrowband SPL / pressure spectra for all
+    /// FW-H observers using the samples recorded once the retarded surface is fully heard.
+    pub fn audio_and_spectra(
+        &self,
+    ) -> (Vec<crate::acoustics::audio::Track>, Vec<crate::wbm_link::Spectrum>) {
+        let mut tracks = Vec::new();
+        let mut spectra = Vec::new();
+        let m = self.t_hist.len();
+        if m <= 16 {
+            return (tracks, spectra);
+        }
+        let t0 = self.t_hist[0];
+        let span = self.t_hist[m - 1] - t0;
+        let dt = span / ((m - 1) as f64);
+        if !(dt > 0.0 && dt.is_finite()) {
+            return (tracks, spectra);
+        }
+        for (i, p_raw) in self.p_hist.iter().enumerate() {
+            if p_raw.len() != m {
+                continue;
+            }
+            let offset = self.mean.get(i).copied().unwrap_or(0.0);
+            let data_f32: Vec<f32> = p_raw.iter().map(|&v| (v - offset) as f32).collect();
+            tracks.push(crate::acoustics::audio::Track {
+                comp: self.comp.clone(),
+                name: format!("FW-H observer {} sound pressure", i + 1),
+                unit: "Pa".into(),
+                t0,
+                dt,
+                offset,
+                data: data_f32,
+            });
+            // Hann-windowed narrowband single-sided amplitude and SPL spectra (dB re 20 uPa).
+            let mean = p_raw.iter().sum::<f64>() / (m as f64);
+            let mut win_sum = 0.0;
+            let mut xw = Vec::with_capacity(m);
+            for (k, &v) in p_raw.iter().enumerate() {
+                let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (k as f64) / ((m - 1) as f64)).cos());
+                win_sum += w;
+                xw.push((v - mean) * w);
+            }
+            let scale = if win_sum > 0.0 { (m as f64) / win_sum } else { 1.0 };
+            let (freq, amp_raw) = super::fwh::amplitude_spectrum(&xw, dt);
+            let amp: Vec<f64> = amp_raw.into_iter().map(|a| a * scale).collect();
+            let spl: Vec<f64> = amp
+                .iter()
+                .map(|&a| {
+                    let prms = a / std::f64::consts::SQRT_2;
+                    crate::psychoacoustics::pa2_to_db_spl(prms * prms)
+                })
+                .collect();
+            if freq.len() >= 2 {
+                spectra.push(crate::wbm_link::Spectrum {
+                    comp: self.comp.clone(),
+                    name: format!("FW-H observer {} pressure amplitude", i + 1),
+                    unit: "Pa".into(),
+                    freq: freq.clone(),
+                    data: amp,
+                });
+                spectra.push(crate::wbm_link::Spectrum {
+                    comp: self.comp.clone(),
+                    name: format!("FW-H observer {} SPL", i + 1),
+                    unit: "dB".into(),
+                    freq,
+                    data: spl,
+                });
+            }
+        }
+        (tracks, spectra)
     }
 
     /// Overall sound pressure level of observer `i` [dB re 20 µPa] since the surface is fully heard (0 before).

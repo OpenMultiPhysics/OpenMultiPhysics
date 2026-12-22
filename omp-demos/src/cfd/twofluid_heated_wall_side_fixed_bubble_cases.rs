@@ -13,7 +13,7 @@ fixed bubble diameter of 1 mm ('Bubble diameter: Fixed'). Five cases choose the 
 P = 200 W per 2 kW/m2 per wall (metric 'wall heat': 0, 200, 200, 400 W) and T_out - T_in = P / (rho_c c_p Q) = 0.0475 K per wall (Q = 1e-3 m3/s): the outlet liquid temperature is 363.1500, 363.1975, 363.1975 and 363.2451 K in the first four cases (run: 363.1500, 363.1975, 363.1975, 363.2451). \
 The wall is hotter than the bulk by q''/h_c with the Dittus-Boelter coefficient h_c = 0.023 Re^0.8 Pr^0.4 k/D_h = 447 W/(m2 K) (Re = 20 000 for D_h = 2 W, Pr = 6.2): q''/h_c = 4.47 K, so the hottest wall cell is at about 367.7 K; the run gives 367.81 K (+3 %, the first wall cell of the mesh is not at the bulk temperature). \
 The unheated wall does not matter: Left and Right give the same result, and Both is twice Left. The model check (which looks at the first case) warns that boiling is on without a heated wall: that is the unheated reference case, where only bulk condensation could act and the column stays at the inlet temperature. The fifth case heats the left wall at 10 kW/m2: the wall (374.50 K) exceeds saturation (373.12 K), the wall boils and a small vapour fraction (hold-up 7e-6) leaves with the liquid; the energy balance closes: the wall heat (1000 W) is the sum of the liquid and vapour enthalpy outflow \
-(999.98 W + 0.02 W, residual 6e-9 W). Each case runs in about 1 s.",
+(999.98 W + 0.02 W, residual 6e-9 W). Each case runs in about 1 s. The CFD Gas Inlet mass flow 0.998 kg/s (rho_c j_c A) sets j_c = 0.1 m/s and its temperature 363.15 K the liquid inlet temperature.",
     );
     let inlet = b.add("cfd_inlet", "WaterInlet", 100.0, 160.0, &[("flow", f(FnSpec::Const { v: 0.998 })), ("T", f(FnSpec::Const { v: 363.15 }))]);
     let dom = b.add(

@@ -19,7 +19,7 @@ pub fn build() -> Project {
         0.0,
         100.0,
         &[
-            ("speed", Value::Param("w".into())),
+            ("speed", Value::Param("rpm * 0.10471975512".into())),
         ],
     );
     let crankshaft = b.add(
@@ -30,7 +30,7 @@ pub fn build() -> Project {
         &[
             ("inertia", n(0.1)),
             ("angle0", n(0.0)),
-            ("speed0", Value::Param("w".into())),
+            ("speed0", Value::Param("rpm * 0.10471975512".into())),
         ],
     );
     let actuator_a = b.add(
@@ -146,7 +146,6 @@ pub fn build() -> Project {
     b.p.cases.cases = vec![Case { name: "1500 rpm".into(), active: true }, Case { name: "3000 rpm".into(), active: true }, Case { name: "4500 rpm".into(), active: true }];
     b.p.cases.params = vec![
         CaseParam { name: "rpm".into(), unit: "rpm".into(), description: String::new(), values: vec![1500.0, 3000.0, 4500.0] },
-        CaseParam { name: "w".into(), unit: "rad/s".into(), description: String::new(), values: vec![157.0796327, 314.1592654, 471.238898] },
     ];
     let s = &mut b.p.study;
 s.kind = StudyKind::Transient;

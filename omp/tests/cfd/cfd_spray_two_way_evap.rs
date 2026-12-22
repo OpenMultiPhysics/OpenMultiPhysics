@@ -50,13 +50,17 @@ fn build_spray_box(two_way: bool, dt: f64) -> Project {
         ],
     );
     bld.set_geom(dom, box_asset("Chamber", [0.0; 3], [0.08, 0.08, 0.08], [0.0; 3]));
+    let rows = [
+        ("cfd_particles", "mode", "Droplets (one-way parcels: evaporation, erosion)"),
+        ("cfd_particles", "evaporation", "Isothermal droplet (d²-law)"),
+    ];
     let ps = bld.add(
-        "cfd_particles",
+        rows[0].0,
         "Spray",
         0.0,
         120.0,
         &[
-            ("mode", ch("Droplets (one-way parcels: evaporation, erosion)")),
+            (rows[0].1, ch(rows[0].2)),
             ("count", i(32)),
             ("rho_p", n(997.0)),
             ("diameter", n(60e-6)),
@@ -64,7 +68,7 @@ fn build_spray_box(two_way: bool, dt: f64) -> Project {
             ("region", ch("Box / rectangle")),
             ("center", v3(-0.01, 0.0, 0.0)),
             ("size", v3(0.036, 0.04, 0.04)),
-            ("evaporation", ch("Isothermal droplet (d²-law)")),
+            (rows[1].1, ch(rows[1].2)),
             ("t_drop", n(335.0)),
             ("t_boil", n(373.15)),
             ("h_lv", n(2.26e6)),

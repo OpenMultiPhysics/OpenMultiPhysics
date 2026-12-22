@@ -1,4 +1,4 @@
-//! Two-way CFD–DEM momentum conservation for `particle_cloud` with `cfd_two_way = true` (J25).
+//! Two-way CFD–DEM momentum conservation for `particle_cloud` with `cfd_two_way = true`.
 //!
 //! A closed, periodic 3D CFD box (`16 × 16 × 16` cells, `0.08 × 0.08 × 0.08 m`, `Δx = 5 mm`,
 //! `ρ = 1000 kg/m³`, `ν = 5×10⁻⁴ m²/s`, zero gravity, `t_ramp = 0`) is initialized with uniform

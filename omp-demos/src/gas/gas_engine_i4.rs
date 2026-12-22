@@ -65,7 +65,7 @@ pub fn build() -> Project {
     let helm = b.add("gas_helmholtz", "Resonator", 1240.0, 460.0, &[("v", n(1.5e-3)), ("neck_l", n(0.06)), ("neck_d", n(0.03)), ("T0", n(550.0))]);
     let tail = b.add("gas_pipe", "TailPipe", 1240.0, 300.0, &[("length", n(0.8)), ("d_a", n(0.048)), ("d_b", n(0.048)), ("dx", n(0.025)), ("T0", n(450.0)), ("comp", ch("Air (Gas Setup oxidizer)")), ("probes", Value::Text("0.4".into()))]);
     let out = b.add("gas_ambient", "Atmosphere", 1400.0, 300.0, &[]);
-    let mic = b.add("gas_mic", "TailMic", 1400.0, 460.0, &[("r", n(0.5))]);
+    let mic = b.add("gas_mic", "TailMic", 1400.0, 460.0, &[("r", n(0.5)), ("half_space", Value::Bool(true))]);
     b.con(down, "b", muf, "in");
     b.con(muf, "out", tail, "a");
     b.con(helm, "node", tail, "a");

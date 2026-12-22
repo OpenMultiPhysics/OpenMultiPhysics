@@ -57,6 +57,21 @@ impl ExhaustGas {
         self.pressure_pa.max(1e3) / (R_GAS * self.temp_k.max(100.0))
     }
 
+    /// Mean molar mass $\bar M = \sum y_i M_i$ [kg/mol] of the listed species, the remainder taken as N2.
+    pub fn mean_molar_mass_kg_mol(&self) -> f64 {
+        let listed = self.y_co + self.y_hc + self.y_no + self.y_no2 + self.y_nh3 + self.y_o2 + self.y_h2o + self.y_co2;
+        let m = self.y_co * 0.028010
+            + self.y_hc * 0.042081 // C3H6
+            + self.y_no * 0.030006
+            + self.y_no2 * 0.046006
+            + self.y_nh3 * 0.017031
+            + self.y_o2 * 0.031998
+            + self.y_h2o * 0.018015
+            + self.y_co2 * 0.044009
+            + (1.0 - listed).max(0.0) * 0.0280134;
+        m.max(1e-3)
+    }
+
     /// Approximate exhaust gas density [kg/m³] using mean molar mass $\approx 28.9\,\text{g/mol}$.
     pub fn density(&self) -> f64 {
         self.total_molar_conc() * 0.0289
@@ -294,6 +309,10 @@ impl CatalystBrick {
         let mut exotherm_w = 0.0;
         let mut wall_heat_in_w = 0.0;
         let flowing = inlet.mass_flow_kg_s > 1e-10;
+        // Inlet molar flow [mol/s]. The reaction heat of a cell is dH x (moles converted in the cell), with the moles
+        // converted given by the change of mole fraction across the cell times this flow, so that the exotherm
+        // telescopes to dH x n_dot x (y_in - y_out) over the brick, the species balance handed to the gas side.
+        let n_dot = inlet.mass_flow_kg_s / inlet.mean_molar_mass_kg_mol();
 
         // Enthalpies of reaction [J/mol]
         const DH_CO: f64 = 283_000.0;
@@ -376,9 +395,8 @@ impl CatalystBrick {
                             }
                         }
                     }
-                    let r_co_eff = (y_co_up - yc) * c_tot / residence.max(1e-6);
-                    let r_hc_eff = (y_hc_up - yh) * c_tot / residence.max(1e-6);
-                    q_rxn_vol = DH_CO * r_co_eff + DH_HC * r_hc_eff;
+                    let q_cell_w = n_dot * (DH_CO * (y_co_up - yc) + DH_HC * (y_hc_up - yh));
+                    q_rxn_vol = q_cell_w / v_cell;
                     self.y_co[i] = yc;
                     self.y_hc[i] = yh;
                     self.y_no[i] = yno;
@@ -430,7 +448,7 @@ impl CatalystBrick {
                     self.y_no2[i] = (y_no2_up - d_no2).max(0.0);
                     self.y_o2[i] = (y_o2_up - 0.25 * d_no).max(0.0);
 
-                    q_rxn_vol = DH_SCR * (d_no + d_no2) * c_tot / residence.max(1e-6);
+                    q_rxn_vol = DH_SCR * n_dot * (d_no + d_no2) / v_cell;
                     y_h2o_up += 1.5 * (d_no + d_no2).max(0.0);
                 }
                 }

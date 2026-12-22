@@ -650,19 +650,22 @@ impl Chem {
         // of the two delays (bisection), the multiplier from the delay at t1
         // delay at rate multiplier 1 (τ ∝ 1/A: evaluated at a multiplier that makes it ignite in a
         // resolvable window, then scaled back)
+        // The multiplier is searched in both directions: with a low trial activation energy the unscaled rate
+        // ignites faster than the shortest window resolves, with a high one slower than the longest.
         let delay = |t: f64, ea: f64| -> Option<f64> {
-            let mut scale = 1.0;
-            while scale < 1e30 {
-                let mut tm = 1e-7;
-                while tm < 1e2 {
-                    if let Some(d) = self.one_step_delay(t, p, y, scale, ea, tm)
-                        && d > 0.02 * tm
-                    {
-                        return Some(d * scale);
+            for k in 0..8 {
+                let up = 1e4_f64.powi(k);
+                for scale in if k == 0 { vec![1.0] } else { vec![up, 1.0 / up] } {
+                    let mut tm = 1e-7;
+                    while tm < 1e2 {
+                        if let Some(d) = self.one_step_delay(t, p, y, scale, ea, tm)
+                            && d > 0.02 * tm
+                        {
+                            return Some(d * scale);
+                        }
+                        tm *= 10.0;
                     }
-                    tm *= 10.0;
                 }
-                scale *= 1e4;
             }
             None
         };

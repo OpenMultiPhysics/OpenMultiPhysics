@@ -3,7 +3,7 @@
 //! element and the injector nozzle.
 
 use super::fluid::FLUIDS;
-use super::friction::{CORRELATIONS, USER_FRICTION};
+use super::friction::{CORRELATIONS, USER_FRICTION, WALL_BCS};
 use super::net::{ARRANGEMENTS, CHARACTERISTICS};
 use crate::comp_def::{
     Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side, choice, func, housing_interface, interface, num,
@@ -13,7 +13,9 @@ use crate::model::{Component, FnSpec, Value};
 pub const PIPE_MODES: &[&str] = &["Quasi-steady (incompressible)", "Wave (method of characteristics)"];
 /// The choice of `HTC_MODELS` that takes the film coefficient from a user-code module.
 pub const USER_HTC: &str = "User code (omp_htc)";
-pub const HTC_MODELS: &[&str] = &["Nusselt number (3.66 laminar, Gnielinski turbulent)", USER_HTC];
+/// The choice of `HTC_MODELS` that computes the film coefficient from the Nusselt number.
+pub const NUSSELT_HTC: &str = "Nusselt number (3.66 laminar, Gnielinski turbulent)";
+pub const HTC_MODELS: &[&str] = &[NUSSELT_HTC, USER_HTC];
 pub const HEAT_MODES: &[&str] = &["Single wall node (heat)", "Per subvolume (heat_1 … heat_N)"];
 pub const ANCHORING: &[&str] = &["Anchored (no axial motion)", "Anchored at the upstream end only"];
 pub const UNSTEADY: &[&str] =
@@ -28,6 +30,8 @@ pub const PLUNGER_DRIVES: &[&str] = &["Cam speed", "Shaft (shaft interface)"];
 pub const CAM_PROFILES: &[&str] = &["Harmonic (1 − cos)", "Table (cam angle, lift)"];
 pub const INJ_DRIVES: &[&str] = &["Needle lift over time", "Piezo stack (act interface)"];
 pub const PUMP_DRIVES: &[&str] = &["Speed over time", "Shaft (shaft interface)"];
+pub const TURBINE_TYPES: &[&str] = &["Francis (reaction)", "Kaplan / propeller (reaction)", "Pelton (impulse)"];
+pub const TURBINE_DRIVES: &[&str] = &["Speed over time", "Shaft (shaft interface)"];
 pub const PUMP_CURVES: &[&str] = &["Quadratic (shut-off head, free delivery)", "Table (flow, head)"];
 pub const COLD_PLATE_MODES: &[&str] = &["Geometry (Nusselt correlation)", "Bench (rated conductance)"];
 pub const HX_SECONDARY: &[&str] = &["Liquid (in2 → out2)", "Air stream"];
@@ -58,6 +62,9 @@ fn object(kind: &str) -> &'static str {
             "Hydraulic network: junction node (mass conservation, liquid mixing volume, optional vapour cavity / Rayleigh–Plesset nuclei)"
         }
         "hyd_pump" => "Hydraulic network: pump (head curve with affinity laws, efficiency, shaft or speed drive)",
+        "hyd_turbine" => {
+            "Hydraulic network: hydraulic turbine (Francis, Kaplan / propeller or Pelton; gate / needle, head-flow-speed characteristic, shaft drive)"
+        }
         "hyd_valve_2way" => "Hydraulic network: 2-way flow-control valve (Kv, opening characteristic)",
         "hyd_valve_3way" => "Hydraulic network: 3-way mixing / diverting valve (two Kv paths on one stem)",
         "hyd_valve_4way" => "Hydraulic network: 4-way spool valve (four metering edges, spool dynamics)",
@@ -165,6 +172,12 @@ crate::define_params! {
             .help("Numbers separated by ',' or ';' passed to the module's omp_init."),
         h_mult: num("Heat transfer multiplier", "Thermal", "-", 1.0)
             .help("Calibration factor on the film coefficient h (h = Nu·k/D, or the value of the user-code module)."),
+        wall_bc: choice("Wall thermal condition", "Thermal", WALL_BCS, WALL_BCS[0])
+            .when("htc_model", &[NUSSELT_HTC])
+            .help("Thermal boundary condition of the laminar Nusselt number (Re < 2300): uniform wall temperature (Nu = 3.66) or uniform wall heat flux (Nu = 48/11 = 4.364), both fully developed. Turbulent flow (Gnielinski, Re > 4000) does not depend on it; the Nusselt number is blended linearly in Re between."),
+        entry_length: boolean("Thermal entry length", "Thermal", false)
+            .when("htc_model", &[NUSSELT_HTC])
+            .help("Laminar flow only: replaces the fully developed Nusselt number by the mean over the thermal entry region of the pipe length L (Graetz problem, parabolic profile, heating starting at the inlet) from Gz = Re·Pr·D/L: Nu_m³ = Nu_fd³ + (a·Gz^(1/3) − c)³ with a = 1.615, c = 0.7 (uniform temperature) or a = 1.736, c = 0.6 (uniform heat flux), within about 1 % of the exact solution; it tends to the fully developed value for long pipes and low Gz and exceeds it for short pipes and high Re·Pr. The same film coefficient applies to every subvolume."),
         t0("T0"): num("Initial temperature", "Thermal", "K", 0.0)
             .help("Initial liquid temperature; 0: the temperature of the line's tank or ambient boundary."),
         bend_deg: num("Total bend angle", "Main", "deg", 0.0)
@@ -290,6 +303,60 @@ crate::define_params! {
 }
 
 crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `hyd_turbine`.
+    pub struct HydTurbineParams {
+        kind: choice("Type", "Main", TURBINE_TYPES, TURBINE_TYPES[0])
+            .help("Runner type. Francis and Kaplan / propeller are reaction turbines (flow q = G·√h with a decrease at higher unit speed, parabolic efficiency hill); Pelton is an impulse turbine (jet speed √(2·g·H), needle area ∝ opening, torque from the bucket-speed ratio u/c₁, flow independent of the runner speed). Kaplan (double regulated) has a quarter of the Francis speed effect on the flow and 0.3 of its part-load efficiency droop; Pelton 0 and 0.15."),
+        drive: choice("Drive", "Main", TURBINE_DRIVES, TURBINE_DRIVES[1])
+            .help("Runner speed source: the angular speed of a Chrono shaft wired to 'shaft' (the turbine drives it with its torque; a generator or load brakes it), or a prescribed Speed over time (the unit then runs at that speed, the torque is a result)."),
+        speed: func("Speed", "Main", "t [s]", "rpm", FnSpec::Const { v: 500.0 })
+            .when("drive", &["Speed over time"])
+            .help("Prescribed runner speed."),
+        h_r: num("Rated head", "Main", "m", 100.0)
+            .help("Rated net head H_r = Δp/(ρ·g) across the turbine (inlet minus outlet pressure) at the rated point (best efficiency, rated gate, rated speed)."),
+        q_r: num("Rated flow", "Main", "m³/s", 2.0)
+            .help("Flow Q_r at the rated head, speed and gate opening."),
+        n_rated: num("Rated speed", "Main", "rpm", 500.0)
+            .help("Rated runner speed n_r (synchronous speed of a grid-connected unit)."),
+        eta_max: num("Efficiency at the rated point", "Efficiency", "-", 0.92)
+            .help("Hydraulic-mechanical efficiency at the rated point, which is the peak of the hill: P_r = ρ·g·Q_r·H_r·η_max."),
+        y_rated: num("Gate opening at the rated flow", "Main", "-", 0.8)
+            .help("Gate (wicket gate / needle) opening y of the rated point; the flow is proportional to the gate G = y/y_rated at a given head and speed, so the gate can open up to 1/y_rated times the rated flow."),
+        gate: func("Gate opening", "Main", "t [s]", "-", FnSpec::Const { v: 0.8 })
+            .help("Commanded gate opening y in [0, 1] (0 closed, 1 fully open) over time; a governor drives it ('Turbine | gate'). The gate follows its command through the servo below."),
+        tau: num("Servo time constant", "Dynamics", "s", 0.2)
+            .help("First-order lag of the gate behind its command (0: none)."),
+        t_open: num("Opening time", "Dynamics", "s", 0.0)
+            .help("Fastest full-stroke opening time (0 → 1): the gate opens at most at 1/t_open per second (0: unlimited)."),
+        t_close: num("Closing time", "Dynamics", "s", 0.0)
+            .help("Fastest full-stroke closing time (1 → 0): the gate closes at most at 1/t_close per second (0: unlimited). Sets the water-hammer pressure rise of a load rejection."),
+        k_flow: num("Speed effect on the flow", "Efficiency", "-", 0.2)
+            .when("kind", &["Francis (reaction)", "Kaplan / propeller (reaction)"])
+            .help("Decrease of the flow with the unit speed ν = n/√H (relative to rated): q = G·√h·(1 + k − k·ν). Francis 0.1–0.4 (the runner pumps), Kaplan about a quarter of that."),
+        q_nl: num("No-load flow", "Efficiency", "-", 0.05)
+            .help("Flow, as a fraction of the rated flow, at which the unit idles at the rated speed and head without torque (speed-no-load gate; mechanical and disc friction): the torque follows the flow above it, (q − q_nl)/(1 − q_nl). Francis 0.05–0.12, Pelton about 0.01."),
+        n_run: num("Runaway speed ratio", "Efficiency", "-", 1.8)
+            .when("kind", &["Francis (reaction)", "Kaplan / propeller (reaction)"])
+            .help("Runaway unit speed over the rated one (torque zero at that ν = n/√H ratio, rated gate): Francis 1.6–2.0, Kaplan 2.0–2.8. The torque is linear in the speed (Euler turbine equation), so the efficiency is a parabola in ν through η_max at the rated point."),
+        a_gate: num("Part-load efficiency droop", "Efficiency", "-", 0.35)
+            .help("Efficiency factor 1 − a·(G − 1)² against the gate opening G = y/y_rated (Francis 0.2–0.5; Kaplan and Pelton use a fraction of it, see Type)."),
+        x_best: num("Bucket-speed ratio at rated point", "Efficiency", "-", 0.47)
+            .when("kind", &["Pelton (impulse)"])
+            .help("u/c₁ of the rated point with the jet speed c₁ = √(2·g·H) (best efficiency near 0.45–0.5); sets the pitch circle diameter D = 2·x·c₁/ω."),
+        x_run: num("Runaway bucket-speed ratio", "Efficiency", "-", 1.0)
+            .when("kind", &["Pelton (impulse)"])
+            .help("u/c₁ at which the torque is zero (no load): ≈ 0.9–1.0, linear torque between standstill and runaway."),
+        d_runner: num("Runner diameter", "Efficiency", "m", 1.4)
+            .when("kind", &["Francis (reaction)", "Kaplan / propeller (reaction)"])
+            .help("Reference diameter for the unit speed n11 = n·D/√H result channel only (does not change the characteristic)."),
+        vol: num("Liquid volume", "Main", "L", 200.0)
+            .help("Liquid mixing volume of the casing for the thermal energy balance; the hydraulic loss (1 − η) heats it."),
+        housing_axis: vec3("Shaft axis in the housing frame", "Main", "-", [0.0, 0.0, 1.0])
+            .help("Direction of positive shaft rotation in the frame of the body wired to the 'housing' interface: the reaction of the shaft torque acts on that body about this axis. Unused while the housing interface is open (the reaction goes to the ground)."),
+    }
+}
+
+crate::define_params! {
     /// Typed parameter schema and runtime accessor for `hyd_cold_plate`.
     pub struct HydColdPlateParams {
         mode: choice("Wall conductance", "Main", COLD_PLATE_MODES, COLD_PLATE_MODES[0])
@@ -388,6 +455,12 @@ crate::define_params! {
         n_poly: num("Polytropic exponent", "Main", "-", 1.2)
             .when("vented", &["false"])
             .help("1 isothermal (slow cycling), 1.4 adiabatic (fast)."),
+        surge: boolean("Open surge shaft (free surface)", "Main", false)
+            .when("vented", &["false"])
+            .help("Replaces the gas cushion by an open standpipe (surge tank) of constant cross-section open to the atmosphere: the liquid level z follows A·dz/dt = Q_in with the node pressure p = p_atm + ρ·g·z (a linear storage C = A/(ρ·g)); the gas cushion, tank volume and liquid fraction are not used. The level above the connection is the result 'level'. Wire it to the junction of a tunnel and a penstock to damp the water hammer and the mass oscillation."),
+        area: num("Shaft cross-section", "Main", "m²", 20.0)
+            .when("surge", &["true"])
+            .help("Constant cross-section A of the open surge shaft."),
         t0("T0"): num("Liquid temperature", "Thermal", "K", 293.15)
             .help("Initial temperature of the liquid of the whole line."),
     }
@@ -600,7 +673,7 @@ fn kind_defs() -> Vec<CompDef> {
         "hyd_pipe",
         "Pipe / Hose",
         "━",
-        "Liquid line of length L and inner diameter D: Darcy–Weisbach friction with the Colebrook, Churchill or Haaland friction factor, minor losses and a rise (static head). With N subvolumes the liquid is transported through N cells in series (upwind); each cell exchanges heat with a wall through the Nusselt number of the flow ('heat' interface: the pipe wall as one thermal node, or one 'heat_i' interface per subvolume to resolve a temperature field of a wall or FE part along the pipe). In the wave mode the pipe is compressible (method of characteristics): pressure waves, water hammer, column separation or a bubbly mixture (Hydraulic Settings), frequency-dependent friction (Zielke, Vardy–Brown), elastic or flexible-hose walls with viscoelastic (Kelvin–Voigt) creep; bends add the Crane bend loss. The friction factor and the film coefficient can come from sandboxed user-code modules (omp_friction, omp_htc: custom correlations without recompiling).",
+        "Liquid line of length L and inner diameter D: Darcy–Weisbach friction with the Colebrook, Churchill or Haaland friction factor, minor losses and a rise (static head). With N subvolumes the liquid is transported through N cells in series (upwind); each cell exchanges heat with a wall through the Nusselt number of the flow (laminar: 3.66 for a uniform wall temperature or 48/11 for a uniform wall heat flux, optionally the mean over the thermal entry region of the pipe length; turbulent: Gnielinski) ('heat' interface: the pipe wall as one thermal node, or one 'heat_i' interface per subvolume to resolve a temperature field of a wall or FE part along the pipe). In the wave mode the pipe is compressible (method of characteristics): pressure waves, water hammer, column separation or a bubbly mixture (Hydraulic Settings), frequency-dependent friction (Zielke, Vardy–Brown), elastic or flexible-hose walls with viscoelastic (Kelvin–Voigt) creep; bends add the Crane bend loss. The friction factor and the film coefficient can come from sandboxed user-code modules (omp_friction, omp_htc: custom correlations without recompiling).",
         vec![lq("in", Side::Left), lq("out", Side::Right), ht("heat", Side::Top)],
         HydPipeParams::param_defs(),
     ));
@@ -623,6 +696,16 @@ fn kind_defs() -> Vec<CompDef> {
         "Centrifugal or positive-displacement pump: pressure rise ρ·g·H(Q, n) from the head curve at the rated speed with the affinity laws (H ∝ n², Q ∝ n), a stalled or stopped pump is a flow resistance. The speed comes from a function of time or from the Chrono shaft wired to the 'shaft' interface (the pump loads the shaft with its torque P_shaft/ω, a motor drives it); the electric power is the shaft power over the motor efficiency. Losses (shaft power minus hydraulic power) heat the liquid.",
         vec![lq("in", Side::Left), lq("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), housing_interface(Side::Bottom)],
         HydPumpParams::param_defs(),
+    ));
+
+    // ------------------------------------------------------------------------------------------- turbine
+    v.push(ch(
+        "hyd_turbine",
+        "Hydraulic Turbine",
+        "◎",
+        "Hydraulic turbine (Francis, Kaplan / propeller, Pelton) between the penstock 'in' and the tailrace 'out'. Reaction turbines pass q = G·√h·(1 + k − k·ν) (per unit of rated flow, head, speed; gate G = y/y_rated, unit speed ν = n/√H) and give the torque T = T_r·(q − q_nl)/(1 − q_nl)·E_g·(ν_run·√h − n̂)/(ν_run − 1): linear in the speed (Euler equation), so η is a parabola in the unit speed with η_max at the rated point (P_r = ρ·g·Q_r·H_r·η_max), zero torque at runaway and a finite stall torque. A Pelton jet speed √(2·g·H) with the needle area ∝ opening passes q = G·√h independently of the runner speed and gives the torque linear in the bucket-speed ratio u/c₁ (zero at the runaway ratio). The runner speed is the speed of the Chrono shaft wired to 'shaft' (the turbine drives it, the reaction acts on 'housing') or a function of time; the gate opening follows a command (function of time, or a governor: 'Turbine | gate') through a servo with a lag and stroke-time limits. The head is the pressure difference over the turbine, so the water column of the penstock (wave pipe) sees the gate closure as a valve: water hammer, surge. The loss (1 − η) heats the liquid. Based on the nonlinear IEEE working group turbine model (1992).",
+        vec![lq("in", Side::Left), lq("out", Side::Right), interface("shaft", Domain::Shaft, false, Side::Bottom), housing_interface(Side::Bottom)],
+        HydTurbineParams::param_defs(),
     ));
 
     // ------------------------------------------------------------------------------------------- valves
@@ -701,7 +784,7 @@ fn kind_defs() -> Vec<CompDef> {
         "hyd_tank",
         "Tank / Accumulator",
         "▭",
-        "Pressure reference of a liquid line. Vented (expansion tank with cap, reservoir): the node is held at the pressure p. With a gas cushion: the gas volume follows p·Vⁿ = const as liquid flows in and out (accumulator, closed expansion tank), so the node pressure is a state. The liquid in the tank mixes (volume for the temperature balance). The 'fluid' of a line is the one named by its tank or ambient boundary.",
+        "Pressure reference of a liquid line. Vented (expansion tank with cap, reservoir): the node is held at the pressure p. With a gas cushion: the gas volume follows p·Vⁿ = const as liquid flows in and out (accumulator, closed expansion tank), so the node pressure is a state; or an open surge shaft (free surface of constant area: surge tank of a hydro plant). The liquid in the tank mixes (volume for the temperature balance). The 'fluid' of a line is the one named by its tank or ambient boundary.",
         vec![lq("node", Side::Top)],
         HydTankParams::param_defs(),
     ));
@@ -862,5 +945,5 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_hyd(kind) {
         return "";
     }
-    "A liquid line is a network of nodes and branches. Wire the liquid interfaces (blue) of pipes, valves, pumps, heat exchangers and cylinders to each other or to a Junction; every wire joins the interfaces to one node. Each line needs a pressure reference, a Tank (vented, or with a gas cushion) or an Ambient (reservoir), which also names the liquid. Hydraulic Settings is optional.\n\nHydraulics: at every node the mass flows add up to zero; every branch is a pressure drop that increases with the flow (pipe: Darcy–Weisbach with Colebrook / Churchill / Haaland friction; valve: Kv; pump: head curve with affinity laws, a stalled pump is a resistance). The node pressures follow from a Newton iteration with line search. Static head: the 'rise' of pipes with standard gravity. Temperature-dependent properties (water, glycols, oils) at the upstream temperature.\n\nEnergy: the liquid is carried through nodes and fluid cells in series (backward Euler, upwind). Pipe friction, valve losses and the pump's shaft losses heat the liquid. Wall heat exchange (pipes, cold plates) uses the Nusselt number of the flow; heat interfaces wire to the thermal network, which takes the wall heat flow implicitly (conductance and fluid temperature of the cells) so that the pair is stable and conserves energy. Heat exchangers use ε-NTU; side 2 is a second liquid line or an air stream.\n\nTime stepping: one hydraulic network step per study step; the network is substepped when poppets, cylinders or wave pipes need shorter steps (multi-rate). Wave pipes (method of characteristics) fix the substep to Δx/a and carry pressure waves: water hammer, column separation (Hydraulic Settings: vapour cavities), unsteady friction (Zielke / Trikha / Vardy–Brown weights), hoses (volumetric expansion), viscoelastic walls (Kelvin–Voigt creep) and bubbly liquids (Rayleigh–Plesset nuclei with gas release and absorption).\n\nInjection equipment: a Plunger Pump Element is a chamber node whose volume the cam changes, with fill / spill ports, a delivery bore and the gap leakage; an Injector Nozzle passes the needle seat and holes in series to a back pressure, or into an Engine Cylinder ('cyl'), and its needle can follow a Piezo Stack Actuator of the circuit ('act'). These exchanges with the circuit and the gas network lag by one study step.\n\nResults: flows, pressure drops, pressures, temperatures, heat flows, pump power, valve openings, cylinder position and force, plunger delivery per stroke and cam torque, injection rate and injected mass."
+    "A liquid line is a network of nodes and branches. Wire the liquid interfaces (blue) of pipes, valves, pumps, heat exchangers and cylinders to each other or to a Junction; every wire joins the interfaces to one node. Each line needs a pressure reference, a Tank (vented, or with a gas cushion) or an Ambient (reservoir), which also names the liquid. Hydraulic Settings is optional.\n\nHydraulics: at every node the mass flows add up to zero; every branch is a pressure drop that increases with the flow (pipe: Darcy–Weisbach with Colebrook / Churchill / Haaland friction; valve: Kv; pump: head curve with affinity laws, a stalled pump is a resistance). The node pressures follow from a Newton iteration with line search. Static head: the 'rise' of pipes with standard gravity. Temperature-dependent properties (water, glycols, oils) at the upstream temperature.\n\nEnergy: the liquid is carried through nodes and fluid cells in series (backward Euler, upwind). Pipe friction, valve losses and the pump's shaft losses heat the liquid. Wall heat exchange (pipes, cold plates) uses the Nusselt number of the flow; heat interfaces wire to the thermal network, which takes the wall heat flow implicitly (conductance and fluid temperature of the cells) so that the pair is stable and conserves energy. Heat exchangers use ε-NTU; side 2 is a second liquid line or an air stream.\n\nTime stepping: one hydraulic network step per study step; the network is substepped when poppets, cylinders or wave pipes need shorter steps (multi-rate). Wave pipes (method of characteristics) fix the substep to Δx/a and carry pressure waves: water hammer, column separation (Hydraulic Settings: vapour cavities), unsteady friction (Zielke / Trikha / Vardy–Brown weights), hoses (volumetric expansion), viscoelastic walls (Kelvin–Voigt creep) and bubbly liquids (Rayleigh–Plesset nuclei with gas release and absorption).\n\nInjection equipment: a Plunger Pump Element is a chamber node whose volume the cam changes, with fill / spill ports, a delivery bore and the gap leakage; an Injector Nozzle passes the needle seat and holes in series to a back pressure, or into an Engine Cylinder ('cyl'), and its needle can follow a Piezo Stack Actuator of the circuit ('act'). These exchanges with the circuit and the gas network lag by one study step.\n\nHydraulic turbines: a Hydraulic Turbine (Francis, Kaplan / propeller, Pelton) is a branch whose flow depends on the head, the gate opening and the runner speed (rated point H_r, Q_r, n_r, η_max); wire 'shaft' to a Shaft line with a generator or load (the turbine drives it with its torque). The gate follows a function of time or a governor ('Turbine | gate') through a servo with a lag and stroke-time limits; a wave pipe upstream (penstock) then carries the water hammer of the gate closure, and a Tank with an open surge shaft (free surface) damps the mass oscillation of a long tunnel.\n\nResults: flows, pressure drops, pressures, temperatures, heat flows, pump and turbine power, gate and valve openings, cylinder position and force, plunger delivery per stroke and cam torque, injection rate and injected mass."
 }

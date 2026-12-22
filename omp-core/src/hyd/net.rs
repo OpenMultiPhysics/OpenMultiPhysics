@@ -51,6 +51,10 @@ use std::f64::consts::PI;
 pub const G: f64 = 9.80665;
 /// Flow [m³/s] used to regularize pump curves and numerical derivatives near zero flow.
 pub const Q_REG: f64 = 2e-6;
+/// Linear regularization of the turbine head law near zero flow (in units of the rated head per unit of `x`).
+pub const TURB_REG: f64 = 1e-3;
+/// Smallest gate opening relative to the rated opening: the closed gate leaks like a closed valve.
+pub const GATE_MIN: f64 = 2e-4;
 /// Regularization pressure drop [Pa] for turbulent orifice / valve / poppet laws near zero flow.
 ///
 /// Setting $k_1 = \sqrt{\rho_0\,c\,\Delta p_{\text{reg}}}$ in $\Delta p = \rho\,c\,Q|Q| + k_1 Q$
@@ -143,6 +147,10 @@ pub enum Law {
     /// Pump with a tabulated head curve H₀(Q') at the rated speed (Q' = Q/s), quadratic extension `k_ext`
     /// outside the table.
     PumpTable { q: Vec<f64>, h: Vec<f64>, k_ext: f64, s: f64, rev: f64 },
+    /// Turbine: head `H = H_r·ĥ` that the flow `Q = Q_r·G·[(1 + k)·√ĥ − k·n̂]` takes from the liquid, solved for the head
+    /// (`x = q̂/G + k·n̂`, `ĥ = x|x|/(1 + k)² + ε·x`; `G` gate relative to the rated opening, `n̂` runner speed relative to
+    /// the rated speed, `k` the speed effect on the flow, ε a small regularization at zero flow). See [`TurbineDev`].
+    Turbine { h_r: f64, q_r: f64, gate: f64, k: f64, n: f64 },
 }
 
 impl Law {
@@ -175,6 +183,10 @@ impl Law {
                 };
                 let kl = 2.0 * k_ext * Q_REG;
                 -fs.rho * G * (se * se * h0 - kl * q) + rev * q.min(0.0)
+            }
+            Law::Turbine { h_r, q_r, gate, k, n } => {
+                let x = q / (q_r * gate) + k * n;
+                fs.rho * G * h_r * (x * x.abs() / ((1.0 + k) * (1.0 + k)) + TURB_REG * x)
             }
         }
     }
@@ -230,6 +242,11 @@ impl Law {
                         return (0.0, 1.0 / (b_fwd + 0.5 * *rev).max(1e-12));
                     }
                 }
+            }
+            Law::Turbine { h_r, q_r, gate, k, n } => {
+                let scale = fs.rho * G * *h_r;
+                let (x, dxdy) = solve_signed_quad(1.0 / ((1.0 + *k) * (1.0 + *k)), TURB_REG, dp / scale);
+                return (q_r * gate * (x - k * n), q_r * gate * dxdy / scale);
             }
             Law::Pipe { len, d, rough, k_minor, corr, user: None, f_mult } => {
                 let area = PI * *d * *d / 4.0;
@@ -510,6 +527,194 @@ impl PumpDev {
     }
 }
 
+/// Runner type of a [`TurbineDev`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurbineKind {
+    Francis,
+    Kaplan,
+    Pelton,
+}
+
+/// Hydraulic turbine (quasi-steady characteristic of the unit) on a branch.
+///
+/// Per-unit quantities are relative to the rated point: `q̂ = Q/Q_r`, `ĥ = H/H_r`, `n̂ = n/n_r`, `G = y/y_r` (gate `y`
+/// against the opening of the rated point). Reaction turbines (Francis, Kaplan / propeller) follow the nonlinear
+/// model of the IEEE working group (1992) generalized to the unit speed `ν = n̂/√ĥ` (∝ n11 = n·D/√H):
+///
+/// * flow `q̂ = G·[(1 + k)·√ĥ − k·n̂] = G·√ĥ·(1 + k − k·ν)` (`k` the flow decrease with unit speed: the runner pumps);
+/// * torque `T = T_r·q_e·E_g·(ν_run·√ĥ − n̂)/(ν_run − 1)` with `T_r = ρ·g·Q_r·H_r·η_max/ω_r`, the effective flow
+///   `q_e = (q̂ − q_nl)/(1 − q_nl)` (no-load flow `q_nl`: the unit idles at the speed-no-load gate) and the part-load factor
+///   `E_g = 1 − a_g·(G − 1)²`. By the Euler turbine equation the torque is linear in the speed at fixed flow, so
+///   `η = T·ω/(ρ·g·Q·H) = η_max·E_g·ν·(ν_run − ν)/(ν_run − 1)` is a parabola in the unit speed through `η_max` at the
+///   rated point, the torque is zero at the runaway unit speed `ν_run` and finite at standstill;
+/// * mechanical power `P = T·ω` (`= ρ·g·Q_r·H_r·η_max` at the rated point).
+///
+/// Pelton (impulse): the jet speed is `c₁ = √(2·g·H)` and the jet area follows the needle (`q̂ = G·√ĥ`, independent of
+/// the runner speed, `k = 0`); the bucket-speed ratio is `u/c₁ = x_best·ν` and the torque is linear in it, zero at the
+/// runaway ratio `x_run` (`ν_run = x_run/x_best`).
+///
+/// A flow against the sign of the head (the runner pumps) takes the shaft power `ρ·g·Q·H` (no loss, `η = 1`); reverse flow
+/// through the turbine gives no torque. References: IEEE Working Group on Prime Mover and Energy Supply Models for System
+/// Dynamic Performance Studies, "Hydraulic turbine and turbine control models for system dynamic studies", IEEE Trans.
+/// Power Systems 7(1), 1992; Kundur, "Power System Stability and Control" (1994), ch. 9; Wylie & Streeter, "Fluid
+/// Transients in Systems" (1993), ch. 8 (turbine boundary conditions).
+#[derive(Clone, Debug)]
+pub struct TurbineDev {
+    pub kind: TurbineKind,
+    /// rated net head [m], flow [m³/s], speed [rpm]; current speed [rpm]
+    pub h_r: f64,
+    pub q_r: f64,
+    pub n_rated: f64,
+    pub n: f64,
+    /// efficiency at the rated point
+    pub eta_max: f64,
+    /// gate opening of the rated point
+    pub y_rated: f64,
+    /// effective decrease of the flow with unit speed
+    pub k_flow: f64,
+    /// no-load flow (fraction of the rated flow)
+    pub q_nl: f64,
+    /// runaway unit speed relative to the rated one
+    pub nu_run: f64,
+    /// effective part-load droop of the efficiency
+    pub a_gate: f64,
+    /// bucket-speed ratio u/c₁ at the rated point (Pelton) and runner diameter [m] (reaction n11)
+    pub x_best: f64,
+    pub d_runner: f64,
+    /// servo: lag [s] and full-stroke opening / closing times [s] (0: unlimited)
+    pub tau: f64,
+    pub t_open: f64,
+    pub t_close: f64,
+    /// gate opening and its command (0 … 1)
+    pub y: f64,
+    pub cmd: f64,
+    // results
+    pub head: f64,
+    pub p_hyd: f64,
+    pub p_shaft: f64,
+    pub eta: f64,
+    pub torque: f64,
+    pub nu: f64,
+}
+
+/// Smooth positive part with the width `eps`.
+fn soft_pos(x: f64, eps: f64) -> f64 {
+    0.5 * (x + (x * x + eps * eps).sqrt())
+}
+
+impl TurbineDev {
+    /// Gate opening relative to the rated one, floored at the leakage of the closed gate.
+    pub fn gate_rel(&self) -> f64 {
+        (self.y / self.y_rated.max(1e-6)).max(GATE_MIN)
+    }
+
+    /// Pressure–flow law at the current gate and speed.
+    pub fn law(&self) -> Law {
+        Law::Turbine {
+            h_r: self.h_r,
+            q_r: self.q_r,
+            gate: self.gate_rel(),
+            k: self.k_flow,
+            n: (self.n / self.n_rated.max(1e-9)).max(0.0),
+        }
+    }
+
+    /// Unit speed relative to the rated one, ν = n̂/√ĥ, at the head `head` [m].
+    pub fn unit_speed_ratio(&self, head: f64) -> f64 {
+        let hh = (head / self.h_r).max(1e-6);
+        (self.n / self.n_rated.max(1e-9)).max(0.0) / hh.sqrt()
+    }
+
+    /// Torque [N·m] on the shaft at the flow `q` [m³/s] and net head `head` [m] of liquid density `rho`, at the speed `n`.
+    pub fn torque_at(&self, q: f64, head: f64, rho: f64) -> f64 {
+        let (qh, hh) = (q / self.q_r, head / self.h_r);
+        let nh = (self.n / self.n_rated.max(1e-9)).max(0.0);
+        let t_r = rho * G * self.q_r * self.h_r * self.eta_max / (self.n_rated.max(1e-9) * PI / 30.0);
+        let that = if qh > 0.0 && hh > 0.0 {
+            let qe = soft_pos((qh - self.q_nl) / (1.0 - self.q_nl), 5e-3) / soft_pos(1.0, 5e-3);
+            let g = self.gate_rel();
+            let eg = (1.0 - self.a_gate * (g - 1.0) * (g - 1.0)).max(0.1);
+            qe * eg * (self.nu_run * hh.sqrt() - nh) / (self.nu_run - 1.0)
+        } else if qh * hh < 0.0 {
+            // the runner pumps (or holds back the reverse flow): P = ρ·g·Q·H
+            (qh * hh / (nh.max(1e-2) * self.eta_max)).max(-5.0)
+        } else {
+            0.0
+        };
+        t_r * that
+    }
+
+    /// Advances the gate over `h` towards its command: first-order lag, limited by the opening / closing times.
+    pub fn advance_gate(&mut self, h: f64) {
+        let cmd = self.cmd.clamp(0.0, 1.0);
+        let mut dy = if self.tau > 0.0 { (cmd - self.y) * (1.0 - (-h / self.tau).exp()) } else { cmd - self.y };
+        if self.t_open > 0.0 {
+            dy = dy.min(h / self.t_open);
+        }
+        if self.t_close > 0.0 {
+            dy = dy.max(-h / self.t_close);
+        }
+        self.y = (self.y + dy).clamp(0.0, 1.0);
+    }
+}
+
+impl TurbineDev {
+    /// Turbine of the given type at the rated point (`h_r` [m], `q_r` [m³/s], `n_rated` [rpm], `eta_max`, opening
+    /// `y_rated`). `k_flow`, `a_gate` are the Francis values (Kaplan: 0.25 and 0.3 times, Pelton: 0 and 0.15 times);
+    /// `nu_run` the runaway unit speed ratio of the reaction types, `x_best` / `x_run` the bucket-speed ratios of the
+    /// Pelton runner at the rated point and at runaway.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        kind: TurbineKind,
+        (h_r, q_r, n_rated, eta_max, y_rated): (f64, f64, f64, f64, f64),
+        (k_flow, q_nl, nu_run, a_gate): (f64, f64, f64, f64),
+        (x_best, x_run, d_runner): (f64, f64, f64),
+        (tau, t_open, t_close): (f64, f64, f64),
+        y0: f64,
+    ) -> TurbineDev {
+        let x_best = x_best.clamp(0.05, 0.95);
+        let (k_eff, a_eff, nu) = match kind {
+            TurbineKind::Francis => (k_flow, a_gate, nu_run),
+            TurbineKind::Kaplan => (0.25 * k_flow, 0.3 * a_gate, nu_run),
+            TurbineKind::Pelton => (0.0, 0.15 * a_gate, x_run / x_best),
+        };
+        TurbineDev {
+            kind,
+            h_r: h_r.max(1e-6),
+            q_r: q_r.max(1e-12),
+            n_rated: n_rated.max(1e-6),
+            n: n_rated,
+            eta_max: eta_max.clamp(0.05, 0.98),
+            y_rated: y_rated.clamp(0.05, 1.0),
+            k_flow: k_eff.clamp(0.0, 0.9),
+            q_nl: q_nl.clamp(0.0, 0.5),
+            nu_run: nu.max(1.05),
+            a_gate: a_eff.max(0.0),
+            x_best,
+            d_runner,
+            tau: tau.max(0.0),
+            t_open: t_open.max(0.0),
+            t_close: t_close.max(0.0),
+            y: y0.clamp(0.0, 1.0),
+            cmd: y0.clamp(0.0, 1.0),
+            head: 0.0,
+            p_hyd: 0.0,
+            p_shaft: 0.0,
+            eta: 0.0,
+            torque: 0.0,
+            nu: 1.0,
+        }
+    }
+
+    /// Bucket-speed ratio u/c₁ of a Pelton runner, or the unit speed n11 [rpm·m/√m] of a reaction runner with a diameter.
+    pub fn unit_speed(&self) -> f64 {
+        match self.kind {
+            TurbineKind::Pelton => self.x_best * self.nu,
+            _ => self.n * self.d_runner / self.head.abs().max(1e-6).sqrt(),
+        }
+    }
+}
+
 /// Device attached to a branch.
 #[derive(Clone, Debug)]
 pub enum Dev {
@@ -517,6 +722,7 @@ pub enum Dev {
     Valve(Valve),
     Poppet(Poppet),
     Pump(PumpDev),
+    Turbine(TurbineDev),
 }
 
 /// A fluid cell of a branch (energy storage with a wall conductance).
@@ -597,15 +803,124 @@ impl Arr {
                 }
             }
             Arr::Parallel => (1.0 - (-ntu * (1.0 + cr)).exp()) / (1.0 + cr),
-            Arr::Cross => {
-                if cr < 1e-9 {
-                    1.0 - (-ntu).exp()
-                } else {
-                    1.0 - ((ntu.powf(0.22) / cr) * ((-cr * ntu.powf(0.78)).exp() - 1.0)).exp()
-                }
-            }
+            Arr::Cross => cross_unmixed_effectiveness(ntu, cr),
         }
     }
+}
+
+/// ln(k!): the exact product up to k = 20, the Stirling series with four correction terms above (error < 1e-15).
+fn ln_factorial(k: usize) -> f64 {
+    if k <= 20 {
+        (2..=k).map(|i| i as f64).product::<f64>().ln()
+    } else {
+        let kf = k as f64;
+        let i = 1.0 / kf;
+        let i2 = i * i;
+        let corr = i * (1.0 / 12.0 - i2 * (1.0 / 360.0 - i2 * (1.0 / 1260.0 - i2 / 1680.0)));
+        kf * kf.ln() - kf + 0.5 * (2.0 * PI * kf).ln() + corr
+    }
+}
+
+/// Poisson probability e^(-x)·x^k / k! for x > 0. Near the mode of a large mean the exponent is evaluated as
+/// k·(ln(1+z) - z) - ½ln(2πk) - (Stirling correction) with z = (x - k)/k, which avoids the cancellation of the
+/// large terms -x and k·ln x - ln k!.
+fn poisson_pmf(x: f64, k: usize) -> f64 {
+    let kf = k as f64;
+    if k <= 20 || !(0.5 * kf < x && x < 2.0 * kf) {
+        (-x + kf * x.ln() - ln_factorial(k)).exp()
+    } else {
+        let z = (x - kf) / kf;
+        let i = 1.0 / kf;
+        let i2 = i * i;
+        let corr = i * (1.0 / 12.0 - i2 * (1.0 / 360.0 - i2 * (1.0 / 1260.0 - i2 / 1680.0)));
+        (kf * (z.ln_1p() - z) - 0.5 * (2.0 * PI * kf).ln() - corr).exp()
+    }
+}
+
+/// Effectiveness of a cross-flow heat exchanger with both fluids unmixed, from the exact solution of Nusselt (1911)
+/// in the form of the double series of Mason (1955):
+///
+/// ε(NTU, C_r) = 1/(C_r·NTU) · Σ_{n≥1} P(n, NTU)·P(n, C_r·NTU),  P(n, x) = 1 − e^(−x)·Σ_{j<n} x^j/j!
+///
+/// (Mason, J. L. (1955), "Heat transfer in cross-flow", Proc. 2nd U.S. National Congress of Applied Mechanics, ASME;
+/// Kays & London, *Compact Heat Exchangers*, 3rd ed., 1984, ch. 2; Incropera et al., *Fundamentals of Heat and Mass
+/// Transfer*, Table 11.3 gives the common approximation). NTU and C_r = C_min/C_max refer to the smaller capacity rate.
+///
+/// P(n, x) is the probability that a Poisson variable A of mean x is at least n, so with A ~ Poisson(NTU) and
+/// B ~ Poisson(C_r·NTU) independent the sum is E[min(A, B)] and ε = E[min(A, B)] / E[B] = 1 − E[(B − A)⁺]/E[B]. The
+/// sum is evaluated in this form so that the work and the rounding error stay bounded for every NTU:
+///
+/// * NTU < 1: the series itself, from the positive Poisson tail sums (relative accuracy for tiny NTU and C_r).
+/// * NTU ≥ 1: 1 − S/(C_r·NTU) with S = Σ_n P(B ≥ n)·P(A < n). Only the window where both factors exceed 1e-18 matters:
+///   the lower tail of A is below e^(−43) for n < NTU − 9.3·√NTU and P(B ≥ n) is below 1e-18 for
+///   n > C_r·NTU + 28 + 9.2·√(C_r·NTU), so at most about 18·√NTU + 60 terms are summed (none when C_r is not close to
+///   1 and NTU is large: ε = 1 to round-off). P(B ≥ n) comes from the downward tail sums and P(A < n) from one upward
+///   pass of the Poisson recurrences; the starting probabilities use [`poisson_pmf`].
+///
+/// The result agrees with the direct series (summed to a term below 1e-17) within 3e-13 for NTU up to 500, and with
+/// the closed form ε = 1 − e^(−2·NTU)·(I₀(2·NTU) + I₁(2·NTU)) of C_r = 1 (Kays & London give 0.4762, 0.6143, 0.7509
+/// at NTU = 1, 2, 5). Limits: ε → 1 − e^(−NTU) for C_r → 0 and ε → NTU for NTU → 0. NTU is limited to 1e7 (a window of
+/// about 6e4 terms; ε(NTU = 1e7, C_r = 1) = 0.99982).
+fn cross_unmixed_effectiveness(ntu: f64, cr: f64) -> f64 {
+    const NTU_MAX: f64 = 1.0e7;
+    const K: usize = 25;
+    let ntu = ntu.min(NTU_MAX);
+    if cr < 1e-9 {
+        return -(-ntu).exp_m1();
+    }
+    if ntu < 1e-8 {
+        return ntu * (1.0 - 0.5 * (1.0 + cr) * ntu);
+    }
+    let (x1, x2) = (ntu, cr * ntu);
+    if x1 < 1.0 {
+        // upper tails Σ_{k≥n} p(k) of both Poisson distributions, k up to K (x^K/K! < 1e-25)
+        let tails = |x: f64| -> [f64; K + 2] {
+            let mut p = [0.0; K + 1];
+            p[0] = (-x).exp();
+            for k in 1..=K {
+                p[k] = p[k - 1] * x / k as f64;
+            }
+            let mut q = [0.0; K + 2];
+            for k in (0..=K).rev() {
+                q[k] = q[k + 1] + p[k];
+            }
+            q
+        };
+        let (q1, q2) = (tails(x1), tails(x2));
+        let s: f64 = (1..=K).map(|n| q1[n] * q2[n]).sum();
+        return (s / x2).min(1.0);
+    }
+    let k1s = (x1 - 9.3 * x1.sqrt()).floor().max(0.0) as usize;
+    let n_lo = k1s + 1;
+    let n_hi = (x2 + 28.0 + 9.2 * x2.sqrt()).ceil() as usize;
+    if n_lo > n_hi {
+        return 1.0;
+    }
+    // upward pass: L = P(A < n_hi) = Σ_{k<n_hi} p1(k) from k1s, p = p1(n_hi)
+    let mut p = poisson_pmf(x1, k1s);
+    let mut l = 0.0;
+    for k in k1s..n_hi {
+        l += p;
+        p *= x1 / (k + 1) as f64;
+    }
+    let mut pa = p * n_hi as f64 / x1; // p1(n - 1)
+    // downward pass over n: tail = P(B ≥ n) = Σ_{k≥n} p2(k) (the part above n_hi is below 1e-18), l = P(A < n)
+    let mut pb = poisson_pmf(x2, n_hi);
+    let mut tail = pb;
+    let mut s = 0.0;
+    let mut n = n_hi;
+    loop {
+        s += tail * l;
+        if n == n_lo {
+            break;
+        }
+        l -= pa;
+        pa *= (n - 1) as f64 / x1;
+        pb *= n as f64 / x2;
+        tail += pb;
+        n -= 1;
+    }
+    (1.0 - s / x2).clamp(0.0, 1.0)
 }
 
 /// An air stream on the secondary side of a liquid–air heat exchanger.
@@ -1344,6 +1659,23 @@ impl Net {
                         dp_drive * q
                     }
                 }
+                Dev::Turbine(td) => {
+                    let h_m = dp_drive / (br.fs.rho * G);
+                    td.head = h_m;
+                    td.p_hyd = dp_drive * q;
+                    let w = td.n * PI / 30.0;
+                    let mut tq = td.torque_at(q, h_m, br.fs.rho);
+                    if td.p_hyd > 0.0 && w > 1e-9 {
+                        // the shaft cannot take more than the liquid gives
+                        tq = tq.min(td.p_hyd / w);
+                    }
+                    td.torque = tq;
+                    td.p_shaft = tq * w;
+                    td.eta = if td.p_hyd > 1e-9 { (td.p_shaft / td.p_hyd).clamp(-1.0, 1.0) } else { 0.0 };
+                    td.nu = td.unit_speed_ratio(h_m);
+                    // energy taken from the liquid minus the shaft power heats it
+                    td.p_hyd - td.p_shaft
+                }
                 _ => dp_drive * q,
             };
             if !loss.is_finite() || loss < 0.0 {
@@ -1686,6 +2018,15 @@ impl Net {
         }
     }
 
+    /// Advances the gate servos of the turbines over the step `h`. Call [`Net::apply_devices`] afterwards.
+    pub fn update_turbines(&mut self, h: f64) {
+        for br in self.branches.iter_mut() {
+            if let Dev::Turbine(td) = &mut br.dev {
+                td.advance_gate(h);
+            }
+        }
+    }
+
     /// Sets the laws of valves and poppets from their states (flow areas), and the pump laws from their speeds.
     pub fn apply_devices(&mut self) {
         let masters: Vec<Option<f64>> = self
@@ -1730,6 +2071,7 @@ impl Net {
                         _ => {}
                     }
                 }
+                Dev::Turbine(td) => br.law = td.law(),
                 Dev::None => {}
             }
         }
@@ -1872,5 +2214,99 @@ mod tests {
         assert!(max_m_diff < 1e-11, "sparse vs dense mdot diff {max_m_diff:e} kg/s");
         assert!(net_sparse.scratch.newton_mat.as_ref().unwrap().is_sparse());
         assert_eq!(net_sparse.scratch.newton_mat.as_ref().unwrap().symbolic_builds(), 1);
+    }
+    fn test_turbine(kind: TurbineKind) -> TurbineDev {
+        TurbineDev::new(
+            kind,
+            (100.0, 2.0, 500.0, 0.92, 0.8),
+            (0.2, 0.05, 1.8, 0.35),
+            (0.47, 1.0, 1.4),
+            (0.0, 0.0, 0.0),
+            0.8,
+        )
+    }
+
+    #[test]
+    fn turbine_rated_point_gives_rated_power() {
+        let fs = Fs { rho: 998.0, mu: 1e-3 };
+        for kind in [TurbineKind::Francis, TurbineKind::Kaplan, TurbineKind::Pelton] {
+            let td = test_turbine(kind);
+            let p = td.torque_at(td.q_r, td.h_r, fs.rho) * td.n_rated * PI / 30.0;
+            let p_rated = fs.rho * G * td.q_r * td.h_r * td.eta_max;
+            assert!((p / p_rated - 1.0).abs() < 1e-12, "{kind:?}: P = {p}, rated {p_rated}");
+        }
+    }
+
+    #[test]
+    fn pelton_runaway_at_bucket_speed_ratio_one_has_zero_torque() {
+        let fs = Fs { rho: 998.0, mu: 1e-3 };
+        let mut td = test_turbine(TurbineKind::Pelton);
+        // u/c1 = x_best·ν = 1 at the rated head: ν = 1/x_best
+        td.n = td.n_rated / td.x_best;
+        assert!((td.unit_speed_ratio(td.h_r) * td.x_best - 1.0).abs() < 1e-12);
+        assert!(td.torque_at(td.q_r, td.h_r, fs.rho).abs() < 1e-9);
+        // stall torque finite and positive, braking beyond runaway
+        td.n = 0.0;
+        let t0 = td.torque_at(td.q_r, td.h_r, fs.rho);
+        assert!(t0.is_finite() && t0 > 0.0);
+        td.n = 1.2 * td.n_rated / td.x_best;
+        assert!(td.torque_at(td.q_r, td.h_r, fs.rho) < 0.0);
+    }
+
+    #[test]
+    fn reaction_turbine_flow_scales_with_square_root_of_head() {
+        let fs = Fs { rho: 998.0, mu: 1e-3 };
+        let mut td = test_turbine(TurbineKind::Francis);
+        let q_of = |h_m: f64, td: &mut TurbineDev| {
+            // constant unit speed: the runner speed follows √H
+            td.n = td.n_rated * (h_m / td.h_r).sqrt();
+            let law = td.law();
+            law.q_of_dp(fs.rho * G * h_m, fs, 0.0).0
+        };
+        let (q1, q2) = (q_of(100.0, &mut td), q_of(64.0, &mut td));
+        assert!((q2 / q1 - 0.8).abs() < 2e-3, "q ratio {}", q2 / q1);
+        // fixed runner speed and no speed effect: exact square root law (to the regularization)
+        let mut tp = test_turbine(TurbineKind::Pelton);
+        let (a, b) = (tp.law().q_of_dp(fs.rho * G * 100.0, fs, 0.0).0, tp.law().q_of_dp(fs.rho * G * 25.0, fs, 0.0).0);
+        assert!((b / a - 0.5).abs() < 2e-3);
+        // a half-open gate passes half the flow at the same head
+        tp.y = 0.4;
+        let c = tp.law().q_of_dp(fs.rho * G * 100.0, fs, 0.0).0;
+        assert!((c / a - 0.5).abs() < 2e-3);
+    }
+
+    #[test]
+    fn turbine_law_is_monotone_invertible_and_finite_in_reverse_flow() {
+        let fs = Fs { rho: 998.0, mu: 1e-3 };
+        for kind in [TurbineKind::Francis, TurbineKind::Pelton] {
+            let mut td = test_turbine(kind);
+            for n in [0.0, 250.0, 500.0, 900.0] {
+                td.n = n;
+                let law = td.law();
+                let mut q_prev = f64::NEG_INFINITY;
+                for i in -40..=40 {
+                    let dp = fs.rho * G * 100.0 * (i as f64) / 20.0;
+                    let (q, dq) = law.q_of_dp(dp, fs, 0.0);
+                    assert!(q.is_finite() && dq.is_finite() && dq > 0.0);
+                    assert!(q >= q_prev, "{kind:?} n = {n}: not monotone at dp = {dp}");
+                    q_prev = q;
+                    assert!((law.dp(q, fs) - dp).abs() <= 1e-6 * dp.abs() + 1e-3, "round trip at dp = {dp}");
+                    // torque never NaN, the shaft never gives more than the liquid
+                    let t = td.torque_at(q, dp / (fs.rho * G), fs.rho);
+                    assert!(t.is_finite());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turbine_gate_servo_respects_stroke_times() {
+        let mut td = test_turbine(TurbineKind::Francis);
+        td.t_close = 4.0;
+        td.cmd = 0.0;
+        for _ in 0..100 {
+            td.advance_gate(0.01);
+        }
+        assert!((td.y - (0.8 - 1.0 / 4.0)).abs() < 1e-9, "y = {}", td.y);
     }
 }

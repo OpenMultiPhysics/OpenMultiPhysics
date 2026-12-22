@@ -54,7 +54,7 @@ pub fn build() -> Project {
         ],
     );
     b.con(comp, "shaft", shaft, "shaft");
-    let cond = b.add("ref_condenser", "Condenser", 700.0, 240.0, &[("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.6)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: t_amb }))]);
+    let cond = b.add("ref_condenser", "Condenser", 700.0, 240.0, &[("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.6)), ("flow", n(0.6)), ("cp", n(1006.0))]);
     let rec = b.add("ref_receiver", "ReceiverDrier", 1000.0, 240.0, &[]);
     let txv = b.add("ref_valve", "TXV", 1000.0, 480.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(6.0))]);
     let evap = b.add("ref_evaporator", "Evaporator", 700.0, 480.0, &[("ua", n(200.0)), ("ua1", n(0.4)), ("vol", n(0.5)), ("flow", n(0.12)), ("cp", n(1006.0))]);
@@ -71,6 +71,8 @@ pub fn build() -> Project {
     b.con(evap, "heat", cabin, "node");
     b.con(body, "a", cabin, "node");
     b.con(body, "b", ambient, "node");
+    // condenser air enters at the ambient temperature node (single source for the 35 C ambient)
+    b.con(cond, "heat", ambient, "node");
     b.con(sun, "node", cabin, "node");
     b.con(mot_cool, "a", mot_case, "node");
     b.con(mot_cool, "b", ambient, "node");

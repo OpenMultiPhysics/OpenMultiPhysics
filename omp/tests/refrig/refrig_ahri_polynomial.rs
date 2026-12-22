@@ -31,7 +31,8 @@ fn polynomial_and_map_units() {
         let (a, b) = (poly(&c, s, d), hand(&c, s, d));
         assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "poly({s}, {d}) = {a} vs {b}");
     }
-    // the defaults at the quoted points
+    // the defaults at the quoted points: regression pins of the shipped synthetic default map (no independent
+    // reference exists for it; the polynomial evaluation itself is checked against `hand` above)
     for (s, d, m, p) in [(0.0, 45.0, 5.677e-3, 301.7), (-10.0, 50.0, 3.586e-3, 257.8)] {
         let (a, b) = (poly(&DEFAULT_MDOT, s, d), poly(&DEFAULT_POWER, s, d));
         assert!(

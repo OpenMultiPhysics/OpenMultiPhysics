@@ -15,8 +15,12 @@ use crate::prelude::*;
 ///   linearly with speed (`~13 -> 27 -> 40 g/s`), cooling capacity rises with speed while temperature
 ///   lift widens and COP peaks at part-load 1800 RPM (`COP ~ 4.5 -> 3.3 -> 2.6`).
 /// - Orbiting-scroll eccentric bearing (`e_orbit = 4.5 mm`, `C_dyn = 18.5 kN`, roller `p = 10/3`):
-///   radial gas load `F_r = T_shaft / 0.0045 + 150 N`; higher pressure-ratio torque and speed at
-///   5400 RPM reduce L10h substantially relative to 1800 RPM.
+///   radial gas load `F_r = T_shaft / e_orbit + 150 N`, i.e. the tangential gas force of the crank pin
+///   (`T = F e`, from the `ScrollCompressor | torque` channel scaled by `1 / e_orbit`) plus an assumed
+///   constant 150 N axial-compliance / preload term (not derived); higher pressure-ratio torque and
+///   speed at 5400 RPM reduce L10h substantially relative to 1800 RPM.
+/// - Scope: the compressor is the volumetric + isentropic-efficiency model (`disp`, `eta_is`, clearance
+///   `c`); internal leakage is lumped into those and there is no p-V diagram or leakage-flow output.
 pub fn build() -> Project {
     let mut b = B::new(
         "Variable-speed scroll compressor - PMSM FOC drive, R-134a EEV loop and bearing L10",
@@ -32,7 +36,10 @@ shaft speed across 1800, 3600, and 5400 RPM. Analytic checks: at 5400 RPM peak p
 p*omega*psi_f = 226.2 V < 296.2 V SVPWM limit; refrigerant mass flow scales near-linearly with RPM \
 (~13 to ~40 g/s), COP is highest at part-load 1800 RPM (smallest condenser-evaporator lift) and falls \
 toward 5400 RPM, and orbiting-scroll bearing L10h scales as (C_dyn / F_r)^(10/3) / n. Inspect shaft \
-speed/torque, motor dq currents, suction/discharge pressures, superheat/subcooling, COP, and bearing L10h.",
+speed/torque, motor dq currents, suction/discharge pressures, superheat/subcooling, COP, and bearing L10h. \
+Scope: bearing radial load F_r = T_shaft/e_orbit + 150 N (the T/e crank-pin gas force from the shaft torque channel plus an \
+assumed constant 150 N preload); the compressor is a volumetric + isentropic-efficiency model, so internal leakage is \
+lumped into eta_is and clearance and there is no p-V diagram or leakage output channel.",
     );
 
     // ------------------------------------------------------------------ electrical drive (top lane)
@@ -179,6 +186,8 @@ speed/torque, motor dq currents, suction/discharge pressures, superheat/subcooli
     b.con(heat_in, "node", chiller, "node");
 
     // ------------------------------------------------------------------ orbiting-scroll bearing L10 monitor
+    // F_r = T_shaft / e_orbit (tangential gas force on the crank pin) + 150 N assumed constant preload
+    let e_orbit = 0.0045;
     b.add(
         "ctl_life_bearing",
         "OrbitingScrollBearing",
@@ -186,7 +195,7 @@ speed/torque, motor dq currents, suction/discharge pressures, superheat/subcooli
         420.0,
         &[
             ("meas", txt("ScrollCompressor | torque")),
-            ("scale", n(222.22)),
+            ("scale", n(1.0 / e_orbit)),
             ("offset", n(150.0)),
             ("speed_meas", txt("ScrollCompressor | speed")),
             ("speed_scale", n(1.0)),

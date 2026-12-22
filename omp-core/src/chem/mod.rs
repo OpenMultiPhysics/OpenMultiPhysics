@@ -92,6 +92,22 @@ pub const MECHS: &[&str] = &[
     "nDodecane_Reitz.yaml (diesel surrogate: 100 species)",
     "Custom mechanism file",
 ];
+/// Phase of a preset mechanism file that Cantera's ideal-gas reactors, ignition and flame solvers can use ("" = the
+/// first phase of the file). The n-dodecane file lists a Redlich-Kwong real-gas phase first, which those solvers
+/// reject ("Incompatible phase type"); its ideal-gas phase of the same 100 species carries the same kinetics.
+pub fn preset_phase(file: &str) -> &'static str {
+    match file {
+        "nDodecane_Reitz.yaml" => "nDodecane_IG",
+        _ => "",
+    }
+}
+
+/// Whether the mechanism file is known to carry no transport data (no transport model for the phase, no
+/// Lennard-Jones parameters for the species), so that transport properties and flames cannot be computed.
+pub fn lacks_transport_data(file: &str) -> bool {
+    std::path::Path::new(file).file_name().and_then(|n| n.to_str()) == Some("nDodecane_Reitz.yaml")
+}
+
 pub const COMP_MODES: &[&str] = &[
     "Fuel–air mixture",
     "Air (oxidizer)",

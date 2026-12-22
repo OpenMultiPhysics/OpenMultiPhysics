@@ -80,7 +80,9 @@ pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
         };
         (f, ph)
     } else {
-        (m.split_whitespace().next().unwrap_or("gri30.yaml").to_string(), String::new())
+        let f = m.split_whitespace().next().unwrap_or("gri30.yaml").to_string();
+        let ph = preset_phase(&f).to_string();
+        (f, ph)
     };
     let mech = thermo::load(&file, &phase).map_err(|e| format!("{name}: {e}"))?;
     let mut t = if has(p, "T0") { p.num("T0")? } else { 300.0 };
@@ -864,9 +866,21 @@ struct Transport {
     sp: Vec<(String, usize)>,
 }
 
+/// Mixture of a study that needs transport properties: rejects a mechanism file without transport data.
+fn mixture_with_transport(p: &P) -> Result<Mixture, String> {
+    let m = mixture(p)?;
+    if lacks_transport_data(&m.file) {
+        return Err(format!(
+            "{}: the mechanism file '{}' has no transport data (no transport model and no species transport parameters), so viscosity, conductivity, diffusion and flame speeds cannot be computed with it; use a mechanism with transport data such as gri30.yaml or h2o2.yaml, or a custom file that carries it",
+            p.comp.name, m.file
+        ));
+    }
+    Ok(m)
+}
+
 impl Transport {
     fn parse(p: &P) -> Result<Self, String> {
-        let m = mixture(p)?;
+        let m = mixture_with_transport(p)?;
         let sw = Sweep::parse(p, false)?;
         let sp = species(&m.mech, &p.text("species"), &p.comp.name)?;
         Ok(Transport { name: p.comp.name.clone(), m, sw, sp })
@@ -1123,7 +1137,7 @@ struct Flame {
 impl Flame {
     fn parse(p: &P) -> Result<Self, String> {
         let name = p.comp.name.clone();
-        let m = mixture(p)?;
+        let m = mixture_with_transport(p)?;
         let mode = p.choice("flame_mode");
         let cfg = if mode == FLAME_BURNER {
             let mdot_flux = p.num("mdot_flux")?;

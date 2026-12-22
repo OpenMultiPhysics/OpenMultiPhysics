@@ -15,7 +15,7 @@ volumes (Flow 2D, backward-facing step). 1/7 power-law inlet profile with a 19 m
 intensity. Check: the metric 'reattachment length x_r / h' is about 6.5 (measured 6.26 +- 0.10; k-omega SST typically predicts \
 6.2-6.6); the curve 'wall shear stress tau_x along the bottom wall' is negative in the recirculation zone behind the step and \
 changes sign there. Converges in about 360 SIMPLEC iterations. Raise 'Cells across the step' to 30 (12 700 cells, about 1 060 iterations, \
-35 s, x_r about 6.7 h) for the mesh study.",
+35 s, x_r about 6.7 h) for the mesh study. The CFD Gas Inlet mass flow rho u (H - h) = 5.39 kg/s per metre of depth sets the inlet speed 44.2 m/s (u_in) and the CFD Flow Probe sets the probe point (0.0508, 0.00635) m.",
     );
     let mu_air = 1.2 * 44.2 * 0.0127 / 37400.0;
     let inlet = b.add(
@@ -23,7 +23,7 @@ changes sign there. Converges in about 360 SIMPLEC iterations. Raise 'Cells acro
         "InletFlow",
         100.0,
         120.0,
-        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })), ("T", f(FnSpec::Const { v: 293.15 }))],
+        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) }))],
     );
     let probe = b.add("cfd_probe", "WakeProbe", 100.0, 230.0, &[("pos", v3(0.0508, 0.00635, 0.0))]);
     let dom = b.add(

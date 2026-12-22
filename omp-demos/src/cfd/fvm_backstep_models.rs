@@ -18,7 +18,7 @@ Reynolds-stress model (six stress equations). Check: each component reports the 
 SST about 6.5 on this mesh); compare the 'wall shear stress tau_x along the bottom wall' curves. The Reynolds-stress step uses the velocity under-relaxation 0.5 (0.7 for the other two). The Reynolds-stress model also stores the \
 stress fields u'u', v'v', w'w' and u'v' (anisotropic normal stresses, where linear eddy-viscosity models give 2k/3 for all three). \
 Tune C_SEP (0.7 ... 2.5) to shift separation and reattachment (larger values separate earlier and reattach later), C_NW (-2 ... 2) for near-wall heat/shear, \
-C_MIX (0 ... 1) and C_JET (0 ... 1) for free shear and jets, C_CORNER (0 ... 1.5) for QCR2000 normal-stress anisotropy / corner vortices, and C_CURV (0 ... 1.5) for streamline curvature.",
+C_MIX (0 ... 1) and C_JET (0 ... 1) for free shear and jets, C_CORNER (0 ... 1.5) for QCR2000 normal-stress anisotropy / corner vortices, and C_CURV (0 ... 1.5) for streamline curvature. The CFD Gas Inlet mass flow rho u (H - h) = 5.39 kg/s per metre of depth sets the inlet speed 44.2 m/s of the three components.",
     );
     let params = |model: &str| -> Vec<(&'static str, Value)> {
         vec![
@@ -69,7 +69,6 @@ C_MIX (0 ... 1) and C_JET (0 ... 1) for free shear and jets, C_CORNER (0 ... 1.5
         &[
             ("mode", ch("Gas jet")),
             ("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })),
-            ("T", f(FnSpec::Const { v: 293.15 })),
         ],
     );
     let sst = b.add("fvm_flow_2d", "Step SST", 480.0, 100.0, &params("k-ω SST"));

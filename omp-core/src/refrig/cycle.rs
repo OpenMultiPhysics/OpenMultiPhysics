@@ -300,12 +300,12 @@ struct CycleSnapshot {
     ihx: Vec<(f64, (f64, f64), (f64, f64))>,
 }
 
-fn norm(r: &[f64]) -> f64 {
+pub(super) fn norm(r: &[f64]) -> f64 {
     r.iter().fold(0.0, |m, v| m.max(v.abs()))
 }
 
 /// Dense linear solve with partial pivoting; None when singular.
-fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+pub(super) fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     for k in 0..n {
         let piv =
@@ -569,7 +569,7 @@ impl Hx {
 
     /// March from (p, h_in): returns the outlet enthalpy; duty, mass, secondary outlet temperature and the
     /// linear conductance go into `self` (and the path and outlet state when `rec`).
-    fn march(&mut self, f: &Fluid, p: f64, h_in: f64, mdot: f64, rec: bool) -> f64 {
+    pub(super) fn march(&mut self, f: &Fluid, p: f64, h_in: f64, mdot: f64, rec: bool) -> f64 {
         let ts_in = self.t_sec;
         let (c_sec, arr) = match self.sec {
             Sec::Stream { c, arr } => (c * self.fan_now.max(0.0), Some(arr)),
@@ -627,7 +627,7 @@ impl Hx {
         if h >= sat.hv { f.state(p, h).t - sat.t } else { (h - sat.hv) / 2000.0 }
     }
 
-    fn subcooling(&self, f: &Fluid, p: f64, h: f64) -> f64 {
+    pub(super) fn subcooling(&self, f: &Fluid, p: f64, h: f64) -> f64 {
         let sat = f.sat(p);
         if h <= sat.hl {
             // below the bubble point (the dew point `sat.t` for blends with glide)

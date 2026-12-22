@@ -19,6 +19,7 @@ crate::demo_group! {
     hyd_plunger_pump: "0D", "Hydraulics", "Plunger pump element - port-and-helix metering into a 300 bar rail", "";
     hyd_plunger_shaft_driven_cycloidal_cam_table: "0D", "Hydraulics", "Plunger pump on a Chrono camshaft - tabulated cycloidal cam, delivery per stroke and cam torque", "";
     hyd_pump_shaft_motor_torque_affinity_cases: "0D", "Hydraulics", "Centrifugal pump on a Chrono shaft - shaft power, torque and the affinity laws (cases)", "";
+    hyd_hydro_plant_penstock_governor: "0D", "Hydraulics", "Hydro power plant - penstock water hammer, surge shaft and turbine governor (load rejection and acceptance cases)", "", Advanced;
     hyd_piezo_injector: "0D", "Hydraulics", "Piezo injector - stack actuator lifting the needle of a 1600 bar nozzle", "", Advanced;
     hyd_injector_cylinder: "0D", "Engines", "Injector into an engine cylinder - liquid fuel line coupled to the cylinder charge", "", Advanced;
     smr_passive_decay_heat_loop: "0D+1D", "Hydraulics", "Passive natural-circulation thermosyphon - point kinetics and decay-heat removal loop", "";

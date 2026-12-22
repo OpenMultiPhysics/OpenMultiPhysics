@@ -134,6 +134,10 @@ define_params! {
             .help("Peak total-to-static isentropic expansion efficiency η_max at the optimum blade-speed ratio."),
         bsr_opt: num("Blade-speed ratio at peak efficiency", "Efficiency", "-", 0.7)
             .help("Optimum blade-speed ratio (U/c_s)_opt where efficiency peaks along η = η_max·(1 − ((BSR − BSR_opt)/BSR_opt)²) (≈ 0.7 for radial turbines)."),
+        eta_mech: num("Mechanical efficiency", "Efficiency", "-", 1.0)
+            .help("Bearing and windage efficiency η_m: the shaft receives η_m times the gas power, the rest (1 − η_m)·P is lost as heat in the bearings. 1 means no loss."),
+        c_drag: num("Speed-squared drag coefficient", "Efficiency", "N·m·s²", 0.0)
+            .help("Parasitic drag torque c·ω² on the shaft (journal bearing, windage, seal friction); the loss power c·|ω|³ adds to the mechanical loss channel. 0 means no drag."),
         rpm: num("Speed (shaft interface open)", "Main", "rpm", 60000.0)
             .help("Constant rotational speed used when the 'shaft' interface is left unwired."),
         housing_axis: vec3("Shaft axis in the housing frame", "Main", "-", [0.0, 0.0, 1.0])

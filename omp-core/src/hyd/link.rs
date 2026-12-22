@@ -28,8 +28,8 @@ use super::bubble::Bubble;
 use super::defs::{
     self, AIR_MODELS, CAM_PROFILES, HEAT_MODES, HydAmbientParams, HydColdPlateParams, HydCylinderParams, HydHxParams,
     HydInjectorParams, HydJunctionParams, HydOrificeParams, HydPipeParams, HydPlungerParams, HydPumpParams,
-    HydSetupParams, HydTankParams, INJ_DRIVES, MAX_SUB, PIPE_MODES, PLUNGER_DRIVES, PUMP_CURVES, PUMP_DRIVES, UNSTEADY,
-    USER_HTC, WALL_MODELS,
+    HydSetupParams, HydTankParams, HydTurbineParams, INJ_DRIVES, MAX_SUB, PIPE_MODES, PLUNGER_DRIVES, PUMP_CURVES,
+    PUMP_DRIVES, TURBINE_DRIVES, TURBINE_TYPES, UNSTEADY, USER_HTC, WALL_MODELS,
 };
 use super::fluid::{self, Fluid, P_ATM, henry_bulk, mixture_bulk, wave_speed};
 use super::friction::{self, Corr, ErrSlot, USER_FRICTION, UserFriction, UserHtc};
@@ -356,6 +356,14 @@ struct PumpRt {
     energy: f64,
 }
 
+struct TurbineRt {
+    br: usize,
+    drive: Drive,
+    gate: FnSpec,
+    /// mechanical energy delivered to the shaft [J]
+    energy: f64,
+}
+
 struct ValveRt {
     brs: Vec<usize>,
     pos: FnSpec,
@@ -369,6 +377,9 @@ struct PipeRt {
     d: f64,
     h_mult: f64,
     wall: bool,
+    /// thermal wall condition of the laminar Nusselt number and whether its thermal entry region is modelled
+    wall_bc: friction::WallBc,
+    entry_length: bool,
     /// user-code film coefficient (None: Nusselt number of the flow)
     htc: Option<UserHtc>,
 }
@@ -449,9 +460,11 @@ struct CylRt {
 enum K {
     Pipe(PipeRt),
     Junction(usize, Option<RpRt>),
-    Tank(usize),
+    /// node and the cross-section [m²] of an open surge shaft (0: none)
+    Tank(usize, f64),
     Ambient(AmbRt),
     Pump(PumpRt),
+    Turbine(TurbineRt),
     Valve2(ValveRt),
     Valve3(ValveRt),
     Valve4(ValveRt),
@@ -864,7 +877,17 @@ pub(crate) fn build(
                         creep,
                     });
                 }
-                K::Pipe(PipeRt { br, moc: None, len, d, h_mult: pp.h_mult.max(0.0), wall, htc })
+                K::Pipe(PipeRt {
+                    br,
+                    moc: None,
+                    len,
+                    d,
+                    h_mult: pp.h_mult.max(0.0),
+                    wall,
+                    wall_bc: friction::WallBc::from_name(&pp.wall_bc),
+                    entry_length: pp.entry_length,
+                    htc,
+                })
             }
             "hyd_junction" => {
                 let n = node("node")?;
@@ -887,15 +910,18 @@ pub(crate) fn build(
                 let n = node("node")?;
                 let tp = HydTankParams::try_read(&p).map_err(&e)?;
                 let (pr, v_tank, fill) = (tp.p * 1e5, tp.v_tank * 1e-3, tp.fill.clamp(0.01, 0.99));
+                let mut surge = 0.0;
                 if tp.vented {
                     net.nodes[n].fixed = Some(pr);
+                } else if tp.surge {
+                    surge = tp.area.max(1e-6);
                 } else {
                     net.nodes[n].gas =
                         Some(Gas { p0: pr, v0: (1.0 - fill) * v_tank, n: tp.n_poly.max(1.0), v_tot: v_tank });
                 }
                 net.nodes[n].p = pr;
                 net.nodes[n].vol = (fill * v_tank).max(V_MIN);
-                K::Tank(n)
+                K::Tank(n, surge)
             }
             "hyd_ambient" => {
                 let n = node("node")?;
@@ -978,6 +1004,50 @@ pub(crate) fn build(
                 });
                 net.branches.push(br);
                 K::Pump(PumpRt { br: net.branches.len() - 1, drive, energy: 0.0 })
+            }
+            "hyd_turbine" => {
+                let (a, b) = (node("in")?, node("out")?);
+                let tp = HydTurbineParams::try_read(&p).map_err(&e)?;
+                let kind = if tp.kind == TURBINE_TYPES[2] {
+                    TurbineKind::Pelton
+                } else if tp.kind == TURBINE_TYPES[1] {
+                    TurbineKind::Kaplan
+                } else {
+                    TurbineKind::Francis
+                };
+                let drive = if tp.drive == TURBINE_DRIVES[1] {
+                    match shaft_interfaces.get(&(c.id, "shaft".to_string())) {
+                        Some(&sid) if Some(sid) != gs => {
+                            let g = cx.reaction_shaft(c.id, "housing", tp.housing_axis).map_err(&e)?;
+                            let item = cx.sim.shaft_couple_add(12, sid, g, -1, &[], -1, -1)?;
+                            Drive::Shaft(sid, item)
+                        }
+                        _ => return Err(e("the shaft drive needs a shaft wired to the 'shaft' interface".into())),
+                    }
+                } else {
+                    Drive::Speed(tp.speed)
+                };
+                let n_rated = tp.n_rated.max(1.0);
+                let y0 = tp.gate.eval(0.0).clamp(0.0, 1.0);
+                let mut td = TurbineDev::new(
+                    kind,
+                    (tp.h_r, tp.q_r, n_rated, tp.eta_max, tp.y_rated),
+                    (tp.k_flow, tp.q_nl, tp.n_run, tp.a_gate),
+                    (tp.x_best, tp.x_run, tp.d_runner),
+                    (tp.tau, tp.t_open, tp.t_close),
+                    y0,
+                );
+                td.n = match &drive {
+                    Drive::Speed(f) => f.eval(0.0).max(0.0),
+                    Drive::Shaft(..) => n_rated,
+                };
+                let t_init = net.nodes[a].t;
+                let law = td.law();
+                let mut br =
+                    Branch::new(&c.name, a, b, law, 0.0, net.nodes[a].fluid, vec![Cell::new(t_init, tp.vol * 1e-3)]);
+                br.dev = Dev::Turbine(td);
+                net.branches.push(br);
+                K::Turbine(TurbineRt { br: net.branches.len() - 1, drive, gate: tp.gate, energy: 0.0 })
             }
             "hyd_valve_2way" | "hyd_valve_3way" | "hyd_valve_4way" | "hyd_thermostat" => {
                 let ch = Char::from_name(&p.choice("characteristic"));
@@ -1784,6 +1854,7 @@ impl HydRt {
         let Some(ci) = self.comps.iter().position(|c| c.name == comp) else { return false };
         let k: &'static str = match (&self.comps[ci].kind, key) {
             (K::Pump(pr), "speed") if matches!(pr.drive, Drive::Speed(_)) => "speed",
+            (K::Turbine(_), "gate") => "gate",
             (K::Valve2(_) | K::Valve3(_) | K::Valve4(_), "position") => "position",
             (K::Hx(h), "air_flow") if h.br2.is_none() => "air_flow",
             (K::Ambient(_), "p") => "p",
@@ -1858,6 +1929,11 @@ impl HydRt {
                 K::Pump(pr) => {
                     if let Dev::Pump(pd) = &self.net.branches[pr.br].dev {
                         pr.energy += pd.p_shaft / pd.eta_motor.max(1e-3) * dt;
+                    }
+                }
+                K::Turbine(tr) => {
+                    if let Dev::Turbine(td) = &self.net.branches[tr.br].dev {
+                        tr.energy += td.p_shaft * dt;
                     }
                 }
                 K::Hx(hx) => {
@@ -1978,6 +2054,13 @@ impl HydRt {
                         let torque = if let Dev::Pump(pd) = &self.net.branches[pr.br].dev { pd.torque } else { 0.0 };
                         let sgn = if sim.shaft_get(sid)[1] < 0.0 { -1.0 } else { 1.0 };
                         sim.shaft_torque_set(item, -sgn * torque);
+                    }
+                }
+                K::Turbine(tr) => {
+                    if let Drive::Shaft(sid, item) = tr.drive {
+                        let torque = if let Dev::Turbine(td) = &self.net.branches[tr.br].dev { td.torque } else { 0.0 };
+                        let sgn = if sim.shaft_get(sid)[1] < 0.0 { -1.0 } else { 1.0 };
+                        sim.shaft_torque_set(item, sgn * torque);
                     }
                 }
                 K::Plunger(pl) => {
@@ -2198,6 +2281,13 @@ impl HydRt {
                         sim.shaft_torque_set(item, if dt.is_some() { -sgn * torque } else { 0.0 });
                     }
                 }
+                K::Turbine(tr) => {
+                    if let Drive::Shaft(sid, item) = tr.drive {
+                        let torque = if let Dev::Turbine(td) = &self.net.branches[tr.br].dev { td.torque } else { 0.0 };
+                        let sgn = if sim.shaft_get(sid)[1] < 0.0 { -1.0 } else { 1.0 };
+                        sim.shaft_torque_set(item, if dt.is_some() { sgn * torque } else { 0.0 });
+                    }
+                }
                 K::Plunger(pl) => {
                     if let PDrive::Shaft(_, item, _) = pl.drive {
                         // the mean cam torque of the step loads the shaft
@@ -2222,6 +2312,11 @@ impl HydRt {
                     K::Pump(pr) => {
                         if let Dev::Pump(pd) = &self.net.branches[pr.br].dev {
                             pr.energy += pd.p_shaft / pd.eta_motor.max(1e-3) * h;
+                        }
+                    }
+                    K::Turbine(tr) => {
+                        if let Dev::Turbine(td) = &self.net.branches[tr.br].dev {
+                            tr.energy += td.p_shaft * h;
                         }
                     }
                     K::Hx(hx) => {
@@ -2307,6 +2402,27 @@ impl HydRt {
                     };
                     if let Dev::Pump(pd) = &mut self.net.branches[br].dev {
                         pd.n = n.max(0.0);
+                    }
+                }
+                K::Turbine(tr) => {
+                    let br = tr.br;
+                    let n = match &tr.drive {
+                        Drive::Speed(f) => f.eval(t),
+                        Drive::Shaft(sid, _) => {
+                            if steady {
+                                if let Dev::Turbine(td) = &self.net.branches[br].dev { td.n_rated } else { 0.0 }
+                            } else {
+                                sim.shaft_get(*sid)[1].abs() * 30.0 / PI
+                            }
+                        }
+                    };
+                    let cmd = self.ov(ci, "gate", tr.gate.eval(t));
+                    if let Dev::Turbine(td) = &mut self.net.branches[br].dev {
+                        td.n = n.max(0.0);
+                        td.cmd = cmd.clamp(0.0, 1.0);
+                        if steady {
+                            td.y = td.cmd;
+                        }
                     }
                 }
                 K::Valve2(v) | K::Valve3(v) | K::Valve4(v) => {
@@ -2427,15 +2543,21 @@ impl HydRt {
             }
         }
         enum W {
-            Pipe { br: usize, d: f64, len: f64, hm: f64, htc: Option<UserHtc> },
+            Pipe { br: usize, d: f64, len: f64, hm: f64, bc: friction::WallBc, entry: bool, htc: Option<UserHtc> },
             Cold { br: usize, dh: f64, area: f64, n_ch: f64, ua: f64, expn: f64, m_rated: f64, geometry: bool },
         }
         let mut walls: Vec<W> = vec![];
         for c in &self.comps {
             match &c.kind {
-                K::Pipe(pr) if pr.wall => {
-                    walls.push(W::Pipe { br: pr.br, d: pr.d, len: pr.len, hm: pr.h_mult, htc: pr.htc.clone() })
-                }
+                K::Pipe(pr) if pr.wall => walls.push(W::Pipe {
+                    br: pr.br,
+                    d: pr.d,
+                    len: pr.len,
+                    hm: pr.h_mult,
+                    bc: pr.wall_bc,
+                    entry: pr.entry_length,
+                    htc: pr.htc.clone(),
+                }),
                 K::Cold(cr) if cr.wall => walls.push(W::Cold {
                     br: cr.br,
                     dh: cr.dh,
@@ -2464,11 +2586,11 @@ impl HydRt {
                 let pr = f.props(cell.t, P_ATM);
                 let g = match &w {
                     // film coefficient h = Nu·k/D (or the user-code correlation) over the wall area π·D·L
-                    W::Pipe { d, len, hm, htc, .. } => {
+                    W::Pipe { d, len, hm, bc, entry, htc, .. } => {
                         let re = 4.0 * mdot / (PI * d * pr.mu);
                         let h = match htc {
                             Some(u) => u.h(re, pr.pr, pr.k, *d, len / d, pr.mu / f.mu(cell.tw).max(1e-12)),
-                            None => friction::nusselt(re, pr.pr) * pr.k / d,
+                            None => friction::nusselt_pipe(re, pr.pr, *bc, entry.then_some(len / d)) * pr.k / d,
                         };
                         hm * h * PI * d * len
                     }
@@ -2614,6 +2736,11 @@ impl HydRt {
                         nd.piston += rate;
                     }
                 }
+                K::Tank(n, a) if *a > 0.0 => {
+                    // open surge shaft: dV/dp = A/(ρ·g)
+                    let nd = &mut self.net.nodes[*n];
+                    nd.cap += *a / (nd.rho.max(1.0) * G);
+                }
                 K::Plunger(pl) => {
                     // chamber V(θ) over the substep: growth rate (V₁ − V₀)/h and compliance V₁/B_eff
                     let (v0, v1) = (pl.volume(pl.theta), pl.volume(pl.theta + pl.omega * h));
@@ -2754,6 +2881,7 @@ impl HydRt {
         }
         self.net.update_poppets(h);
         self.net.update_valves(h);
+        self.net.update_turbines(h);
     }
 
     // ------------------------------------------------------------------------------------------ results
@@ -2839,9 +2967,12 @@ impl HydRt {
                         f(nm, "vapour volume", "mm³", cv.vol * 1e9);
                     }
                 }
-                K::Tank(n) => {
+                K::Tank(n, surge) => {
                     let nd = &net.nodes[*n];
                     f(nm, "pressure", "Pa", nd.p);
+                    if *surge > 0.0 {
+                        f(nm, "level", "m", (nd.p - P_ATM) / (nd.rho.max(1.0) * G));
+                    }
                     f(nm, "temperature", "K", nd.t);
                     if nd.fixed.is_some() {
                         f(
@@ -2886,6 +3017,34 @@ impl HydRt {
                         f(nm, "torque", "N·m", pd.torque);
                         f(nm, "outlet temperature", "K", branch_outlet_t(br));
                         f(nm, "electrical energy", "J", pr.energy);
+                    }
+                }
+                K::Turbine(tr) => {
+                    let br = &net.branches[tr.br];
+                    if let Dev::Turbine(td) = &br.dev {
+                        let pelton = td.kind == TurbineKind::Pelton;
+                        f(nm, "flow", "L/min", br.q * LPM);
+                        f(nm, "flow (m³/s)", "m³/s", br.q);
+                        f(nm, "head", "m", td.head);
+                        f(nm, "pressure drop", "Pa", td.head * br.fs.rho * G);
+                        f(nm, "inlet pressure", "Pa", node_p(br.a));
+                        f(nm, "outlet pressure", "Pa", node_p(br.b));
+                        f(nm, "gate opening", "-", td.y);
+                        f(nm, "gate command", "-", td.cmd);
+                        f(nm, "speed", "rpm", td.n);
+                        f(nm, "speed (per unit)", "-", td.n / td.n_rated.max(1e-9));
+                        f(nm, "hydraulic power", "W", td.p_hyd);
+                        f(nm, "mechanical power", "W", td.p_shaft);
+                        f(nm, "efficiency", "-", td.eta);
+                        f(nm, "torque", "N·m", td.torque);
+                        f(nm, "unit speed ratio", "-", td.nu);
+                        if pelton {
+                            f(nm, "bucket-speed ratio u/c1", "-", td.unit_speed());
+                        } else {
+                            f(nm, "unit speed n11", "rpm·m/√m", td.unit_speed());
+                        }
+                        f(nm, "outlet temperature", "K", branch_outlet_t(br));
+                        f(nm, "mechanical energy", "J", tr.energy);
                     }
                 }
                 K::Valve2(v) => {
@@ -3049,6 +3208,7 @@ impl HydRt {
             let mut m = |n: &str, v: f64, u: &str| out.push((c.name.clone(), n.to_string(), v, u.to_string()));
             match &c.kind {
                 K::Pump(pr) => m("electrical energy", pr.energy / 3.6e6, "kWh"),
+                K::Turbine(tr) => m("mechanical energy", tr.energy / 3.6e6, "kWh"),
                 K::Hx(hx) => m("heat transferred", hx.energy / 3.6e6, "kWh"),
                 K::Pipe(pr) => {
                     if let Some(mi) = pr.moc {
@@ -3094,6 +3254,19 @@ impl HydRt {
                         s += &format!(
                             "\n  {}: {:.0} rpm, {:.2} m head, {:.1} W hydraulic, {:.1} W shaft",
                             c.name, pd.n, pd.head, pd.p_hyd, pd.p_shaft
+                        );
+                    }
+                }
+                K::Turbine(tr) => {
+                    if let Dev::Turbine(td) = &self.net.branches[tr.br].dev {
+                        s += &format!(
+                            "\n  {}: {:.0} rpm, gate {:.3}, {:.2} m head, {:.1} kW shaft, efficiency {:.3}",
+                            c.name,
+                            td.n,
+                            td.y,
+                            td.head,
+                            td.p_shaft / 1e3,
+                            td.eta
                         );
                     }
                 }

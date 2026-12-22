@@ -1,4 +1,4 @@
-//! Gas-network to CFD inlet backflow conservation across a pressure reversal (J4 / J26).
+//! Gas-network to CFD inlet backflow conservation across a pressure reversal.
 //!
 //! A closed, adiabatic 3D CFD box (`40 × 24 × 24` cells, all no-slip adiabatic walls, thermal
 //! lattice enabled at `T0 = 300 K`, `p_amb = 101325 Pa`) is coupled via a `gas_orifice` and

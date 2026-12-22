@@ -5,10 +5,11 @@
 //! lock-in f/f_n ≈ 1 (Prasanth & Mittal 2008, "Vortex-induced vibrations of a circular cylinder at low Reynolds numbers";
 //! Placzek, Sigrist & Hamdouni 2009, "Numerical simulation of an oscillating cylinder in a cross-flow at low Reynolds
 //! number: forced and free oscillations"; the range quoted here is approximate), somewhat less with the mass-damping
-//! m*·ζ = 0.1 here. Measured (16 cells across, 6 % blockage): A/D = 0.464,
-//! f/f_n = 0.998, mean C_d = 2.2 (fixed cylinder 1.45). Before the moving-body re-placements were made conservative the
+//! m*·ζ = 0.1 here. Measured (16 cells across, 6 % blockage): A/D = 0.437,
+//! f/f_n = 0.990, mean C_d = 2.09 (fixed cylinder 1.45). Before the moving-body re-placements were made conservative the
 //! amplitude was 0.38 D (a spurious damping of the momentum the fluid got without the body paying for it). Bands: A/D
-//! 0.40–0.62, f/f_n within 5 %, the mean drag amplified above 1.8. Skipped without `omp-lbm` or a compute device.
+//! 0.40–0.62 (the literature range, kept; the measured amplitude sits in its lower part, as expected for the larger
+//! mass-damping product), f/f_n within 2 % (observed -1.0 %), the mean drag amplified above 1.8. Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -34,7 +35,10 @@ fn spring_mounted_cylinder_locks_in() {
     let cd_mean = cd.iter().sum::<f64>() / cd.len() as f64;
     let (d, f_n) = (0.01, 2.5);
     eprintln!("A/D {:.3}, f/f_n {:.3}, mean C_d {cd_mean:.3}", amp / d, f / f_n);
+    measure("viv_amplitude_over_d", amp / d, 0.55);
+    measure("viv_frequency_ratio", f / f_n, 1.0);
+    measure("viv_mean_cd", cd_mean, 2.2);
     assert!((0.40..0.62).contains(&(amp / d)), "amplitude A/D = {}", amp / d);
-    assert!(rel(f, f_n) < 0.05, "oscillation frequency {f} Hz vs natural frequency {f_n} Hz");
+    assert!(rel(f, f_n) < 0.02, "oscillation frequency {f} Hz vs natural frequency {f_n} Hz");
     assert!(cd_mean > 1.8, "mean drag coefficient {cd_mean} (fixed cylinder ≈ 1.45)");
 }

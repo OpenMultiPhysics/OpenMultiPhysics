@@ -47,6 +47,7 @@ impl Dom {
                 .map(|o| ObjSaved {
                     f_app: o.f_app,
                     tq_app: o.tq_app,
+                    f_sent: o.f_sent,
                     flex_loads: o.flex.as_ref().map(|fx| (fx.f_nodes.clone(), fx.t_nodes.clone())),
                     ibm_state: o.ibm.as_ref().map(|ib| (ib.enc_prev, ib.prev, ib.f_enc, ib.t_enc)),
                     heat_pending: o.heat_pending,
@@ -114,6 +115,7 @@ impl Dom {
             for (o, os) in self.objs.iter_mut().zip(&s.objs) {
                 o.f_app = os.f_app;
                 o.tq_app = os.tq_app;
+                o.f_sent = os.f_sent;
                 if let (Some(fx), Some((fnodes, tnodes))) = (o.flex.as_mut(), &os.flex_loads) {
                     fx.f_nodes.clone_from(fnodes);
                     fx.t_nodes.clone_from(tnodes);
@@ -417,6 +419,19 @@ impl Dom {
             }
             o.bond_v_lbm = v;
             o.bond_w_lbm = w;
+            // added-mass partitioning: what the structure got from the fluid over the last exchange is the applied load
+            // plus m̃·(a_n − a_{n+1}) (explicit correction minus the added mass's inertia force), with a_{n+1} from the
+            // velocity of the center of mass now
+            if o.amp_m > 0.0
+                && let (Src::Body(b), Some((v0, t_prev))) = (o.src, o.amp_v)
+                && t - t_prev > 1e-12
+            {
+                let s = sim.body_get(b);
+                let a_new = scale(sub([s[7], s[8], s[9]], v0), 1.0 / (t - t_prev));
+                if a_new.iter().all(|x| x.is_finite()) {
+                    o.bond_f_ext = add(o.bond_f_ext, scale(sub(o.amp_a, a_new), o.amp_m));
+                }
+            }
             pred_vel.push((v, w));
             o.c = c;
             o.q = q;
@@ -2556,6 +2571,7 @@ impl Dom {
                 r.side = split.side_force;
                 o.f_app = o.f;
                 o.tq_app = o.tq;
+                o.f_sent = o.f;
                 if let Some((_, item)) = r.shaft {
                     sim.shaft_torque_set(item, split.shaft_torque);
                 }
@@ -2655,8 +2671,28 @@ impl Dom {
                     o.f_app = add(scale(o.f, o.relax), scale(o.f_app, 1.0 - o.relax));
                     o.tq_app = add(scale(o.tq, o.relax), scale(o.tq_app, 1.0 - o.relax));
                 }
-                // Robin / impedance splitting for light rigid bodies under stiff drag
-                if o.flex.is_none() && o.loads.is_some() && o.apply {
+                // added-mass partitioning: the body's acceleration over the last exchange, from the velocity of its
+                // center of mass now (time t0) and at the last exchange (the added mass acts at the center of mass)
+                if o.amp_m > 0.0
+                    && let Src::Body(b) = o.src
+                {
+                    let s = sim.body_get(b);
+                    let vb = [s[7], s[8], s[9]];
+                    o.amp_a = match o.amp_v {
+                        Some((v0, t_prev)) if t0 - t_prev > 1e-12 && vb.iter().all(|x| x.is_finite()) => {
+                            scale(sub(vb, v0), 1.0 / (t0 - t_prev))
+                        }
+                        _ => [0.0; 3],
+                    };
+                    if !dim3 {
+                        o.amp_a[2] = 0.0;
+                    }
+                    o.amp_v = Some((vb, t0));
+                }
+                // Robin / impedance splitting for light rigid bodies under stiff drag (not in a free-surface tank: the
+                // lattice force holds the hydrostatic buoyancy there, which `drag_impedance` would read as drag on a
+                // body moving down)
+                if o.flex.is_none() && o.loads.is_some() && o.apply && !self.free_surface {
                     o.v_pred = v_lbm;
                     o.d_imp = coupling::drag_impedance(o.f_app, sub(v_lbm, u_ff_world), o.m_s, dt);
                 } else {

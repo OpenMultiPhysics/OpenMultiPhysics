@@ -14,4 +14,6 @@ crate::demo_group! {
     ref_r1233zd_high_temp_heat_pump: "0D", "Applications", "High-temperature heat pump with R-1233zd(E) - waste heat to 120 C process water", "", Advanced;
     ref_r454b_heat_pump_glide: "0D", "Refrigeration", "R-454B heat pump with temperature glide - next to R-32 with the same compressor and exchangers", "", Advanced;
     scroll_compressor_pv_leakage_map: "0D", "Refrigeration", "Variable-speed scroll compressor - PMSM FOC drive, R-134a EEV loop and bearing L10", "", Advanced;
+    ref_orc_waste_heat_r1233zd: "0D", "Applications", "Organic Rankine cycle with R-1233zd(E) - waste heat to electricity, turbine and generator on one shaft", "", Advanced;
+    ref_steam_rankine_cycle: "0D", "Refrigeration", "Steam Rankine cycle - superheated boiler, wet-expansion warning, hand-calculated efficiency", "";
 }

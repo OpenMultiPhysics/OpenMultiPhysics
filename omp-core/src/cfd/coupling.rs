@@ -29,13 +29,42 @@ const CAP_2D: f64 = 2.0;
 /// Part of the one-exchange impulse that acts as the feedback of the staggered scheme (light sphere on the helper:
 /// unstable at k_imp/m_s ≈ 1.3–1.5 with relaxation 1, where the one-degree-of-freedom model has 1).
 pub const KAPPA: f64 = 0.7;
-/// Largest feedback ratio r₀ = κ·k_imp/m_s a free-surface (VOF) tank tolerates when a rigid body is re-voxelized at
-/// every exchange (simplified coupling), whatever the load relaxation. The tank's walls and its free surface send the
-/// pressure waves back to the body, and a lagged load (ω < 1) feeds them: the one-degree-of-freedom bound
-/// ω·(1 + r₀) < 2 does not hold there. Floating cylinder (R = 35 mm, m_a/m = 1.33, 80 × 64 cells) and its 48 × 48 variant
-/// (R = 30 mm): stable at r₀ = 1.1 and 1.2 (relaxation 0.4–0.7), unstable at r₀ = 2.0 (relaxation 0.15–1) and 4.2
-/// (relaxation 0.4); there the loads grow as a sawtooth within a few tenths of a second.
-pub const R0_VOF_BODY: f64 = 1.4;
+/// Feedback ratio r₀ = κ·k_imp/m_s beyond which a rigid body re-voxelized at every exchange in a free-surface (VOF)
+/// tank is coupled by added-mass partitioning (Banks, Henshaw, Schwendeman & Tang 2017, J. Comput. Phys. 330:432; the
+/// added-mass instability of the staggered scheme: Causin, Gerbeau & Nobile 2005). An added mass m̃ ([`amp_mass`],
+/// isotropic) is put into the structure's mass matrix and m̃·a_n, the body's acceleration over the last exchange, is
+/// added to the fluid load, so that (m + m̃)·a_{n+1} = F_n + m̃·a_n. A lagged fluid force −m_a·a_n then gives
+/// a_{n+1} = (m̃ − m_a)/(m + m̃)·a_n instead of −(m_a/m)·a_n, and the steady state (a_{n+1} = a_n) is m·a = F as without
+/// it; the transient error of the load is m̃·(a_n − a_{n+1}), first order in the step. The load relaxation is not used
+/// (1). Up to this ratio the plain staggered scheme with load relaxation is stable in a free-surface lattice with its
+/// default bulk viscosity (floating cylinders of [`R0_VOF_BODY`], relaxation 0.4–0.5: stable up to r₀ = 2.4, unstable
+/// at r₀ = 4.5) and is left as it is; there the partitioning is not better (ν = 0.003 m²/s, 4 ms, r₀ = 2.1: a
+/// bounded 2 N oscillation on 21 N with it, 0.7 N without), unless the load relaxation ω is too high for it
+/// (`Stability::warn`).
+pub const AMP_R0_MIN: f64 = 2.5;
+/// Largest feedback ratio r₀ = κ·k_imp/m_s at which a rigid body re-voxelized at every exchange in a free-surface (VOF)
+/// tank was found stable with the added-mass partitioning ([`AMP_R0_MIN`]). Floating cylinders in the default
+/// free-surface lattice (bulk viscosity on): R = 30 mm, 48 × 48 cells, 0.53–8.5 kg (m_a/m = 0.33–5.3) and R = 35 mm,
+/// 80 × 64 cells, 2.9 kg (m_a/m = 1.33), exchange steps 0.5–4 ms, ν = 0.003–0.02 m²/s: stable up to r₀ = 8.9
+/// (0.53 kg, 2 ms); at r₀ = 9.7 (0.53 kg, 4 ms) the loads oscillate at 5 exchanges' period and grow by 0.8 % per
+/// exchange, at r₀ = 19 by 1.2 %. Beyond it the warning asks for a shorter step.
+pub const R0_VOF_BODY: f64 = 9.0;
+
+/// Added mass m̃ [kg] of the added-mass partitioned coupling ([`AMP_R0_MIN`]) of a body of mass `m_s` [kg]: the larger
+/// of the potential-flow added mass m_a and the staggered feedback κ·k_imp = r₀·m_s, which for long exchanges also
+/// holds the lattice's acoustic (piston) response to the body's motion.
+pub fn amp_mass(stab: &Stability, m_s: f64) -> f64 {
+    stab.m_a.max(stab.r0 * m_s)
+}
+
+/// Whether an object is coupled by added-mass partitioning ([`AMP_R0_MIN`]): `vof_body`, a rigid body re-voxelized at
+/// every exchange in a free-surface tank (simplified coupling, which the strong coupling refuses); `fsi_iter`, the
+/// coupling iterations of the domain (more than one: the strong coupling handles the added mass); `stab`, its
+/// [`stability`] at the load relaxation it was given. Applies beyond the feedback ratio [`AMP_R0_MIN`] or when the
+/// load relaxation is too high for the plain scheme (`Stability::warn`).
+pub fn amp_applies(vof_body: bool, fsi_iter: usize, stab: &Stability) -> bool {
+    vof_body && fsi_iter <= 1 && (stab.r0 > AMP_R0_MIN || stab.warn)
+}
 /// Bound of the added-mass ratio of the first wet mode of an FE part over that of its rigid translation
 /// (`flag_lowrank.py`).
 const FE_MODE_FACTOR: f64 = 1.1;
@@ -702,11 +731,11 @@ mod tests {
         assert!(st(0.2).warn && !st(1.0).warn);
     }
 
-    #[test]
-    fn floating_cylinder_step_limit() {
-        // R = 35 mm cylinder (ρ_b = 750) in water on 5 mm cells, 8.834e-5 s per LBM step (cfd_floating_buoy_2d): r₀ is
-        // 1.1 at 1 ms (stable on the helper) and 2.0 at 2 ms (unstable at every load relaxation)
-        let (r, rho, nu, dx, dtl) = (0.035, 1000.0, 0.015, 0.005, 8.834e-5);
+    /// The R = 35 mm cylinder of `cfd_floating_buoy_2d` (ρ_b = 750 kg/m³ in water, ν = 0.015 m²/s, 5 mm cells,
+    /// 8.834e-5 s per LBM step), voxelized (no forcing band): its added mass, its one-exchange impulse and the stability
+    /// estimate of the staggered scheme.
+    fn buoy_cylinder() -> (AddedMass, f64) {
+        let r = 0.035;
         let poly: Vec<[f64; 2]> = (0..64)
             .map(|i| {
                 let a = 2.0 * PI * i as f64 / 64.0;
@@ -720,13 +749,100 @@ mod tests {
                 [q[1] - p[1], -(q[0] - p[0]), 0.0]
             })
             .collect();
-        let am = estimate(&Shape::Section { a, m2, span: 1.0 }, rho, &elems);
-        let ms = 750.0 * a;
-        let r0 = |dt: f64| stability(&am, ms, false, false, false, rho, nu, dx, dtl, dt, 0.4).r0;
-        assert!((r0(1e-3) - 1.1).abs() < 0.1 && (r0(2e-3) - 2.0).abs() < 0.15, "{} {}", r0(1e-3), r0(2e-3));
+        (estimate(&Shape::Section { a, m2, span: 1.0 }, 1000.0, &elems), 750.0 * a)
+    }
+
+    #[test]
+    fn floating_cylinder_step_limit() {
+        // A voxelized body (β = 0) in a plane lattice: k_imp(Δt) = ρ·A_w·√(ν·Δt) + min(ρ·c_s·Δt·A_p, 2·m_a), r₀ = κ·k_imp/m_s.
+        // For a circle (A_w = 2πR·L, A_p = πR·L, m_a = ρπR²·L, m_s = ρ_b·πR²·L):
+        //   r₀ = (κ·ρ/ρ_b)·(2·√(ν·Δt)/R + min(c_s·Δt, 2R)/R),
+        // with the acoustic term capped at Δt_cap = 2R/c_s = 2.14 ms (c_s = Δx/(√3·Δt_LBM) = 32.7 m/s). Below the cap r₀ is
+        // 1.08 at 1 ms and 2.04 at 2 ms; beyond it only the viscous term grows, so r₀ = AMP_R0_MIN = 2.5 is reached at
+        // Δt = (R/2·(2.5·ρ_b/(κ·ρ) − 2))²/ν = 9.40 ms and r₀ = R0_VOF_BODY = 9 only at 1.19 s: this buoy never needs a
+        // shorter step for the partitioned coupling, and gets it only when its load relaxation is too high for the
+        // plain scheme (see `amp_decision_follows_the_feedback_ratio`). A body 8 times lighter reaches r₀ = 9 below the
+        // cap, at the root of (c_s/R)·Δt + (2√ν/R)·√Δt = 9·ρ_b/(8κρ): 1.05 ms.
+        let (rho, nu, dx, dtl) = (1000.0, 0.015, 0.005, 8.834e-5);
+        let (am, ms) = buoy_cylinder();
+        let c_s = dx / (3f64.sqrt() * dtl);
+        let rad = 0.035;
+        let r0 = |m: f64, dt: f64| stability(&am, m, false, false, false, rho, nu, dx, dtl, dt, 0.4).r0;
+        // the estimate is the closed form above (the 64-gon departs from the circle by 0.2 %)
+        let r0_circle = |dt: f64| KAPPA * rho / 750.0 * (2.0 * (nu * dt).sqrt() / rad + (c_s * dt).min(2.0 * rad) / rad);
+        for dt in [1e-3, 2e-3, 4e-3, 9.4e-3] {
+            assert!((r0(ms, dt) / r0_circle(dt) - 1.0).abs() < 0.01, "dt = {dt}: r0 {} vs {}", r0(ms, dt), r0_circle(dt));
+        }
+        // inverse of r₀(Δt) from the estimate's own areas and added mass (largest direction)
+        let i = (0..3).max_by(|&a, &b| am.m[a].total_cmp(&am.m[b])).unwrap();
+        let (cap, a_p, a_w) = (2.0 * am.m[i], am.a_p[i], am.a_w);
+        let dt_for = |m: f64, r0_max: f64| -> f64 {
+            let k = r0_max * m / KAPPA;
+            let dt_cap = cap / (rho * c_s * a_p);
+            if k >= rho * a_w * (nu * dt_cap).sqrt() + cap {
+                ((k - cap) / (rho * a_w)).powi(2) / nu
+            } else {
+                // ρ·c_s·A_p·s² + ρ·A_w·√ν·s − k = 0, s = √Δt
+                let (qa, qb) = (rho * c_s * a_p, rho * a_w * nu.sqrt());
+                ((-qb + (qb * qb + 4.0 * qa * k).sqrt()) / (2.0 * qa)).powi(2)
+            }
+        };
+        // max_step returns the largest whole number of LBM steps within the bound: the exact root lies in [dt, dt + Δt_LBM)
+        let check = |m: f64, r0_max: f64, dt_max: f64, want: f64, label: &str| {
+            let dt = max_step(&am, m, false, false, false, rho, nu, dx, dtl, dt_max, r0_max).unwrap();
+            let exact = dt_for(m, r0_max);
+            assert!(dt <= exact * (1.0 + 1e-9) && exact < dt + dtl, "{label}: max_step {dt} s, root {exact} s");
+            assert!((exact / want - 1.0).abs() < 0.02, "{label}: root {exact} s vs the circle's {want} s");
+            assert!(r0(m, dt) <= r0_max && r0(m, dt + dtl) > r0_max, "{label}: {dt}");
+        };
+        check(ms, AMP_R0_MIN, 0.05, 9.40e-3, "buoy, AMP_R0_MIN");
+        check(ms, R0_VOF_BODY, 2.0, 1.193, "buoy, R0_VOF_BODY");
+        check(ms / 8.0, R0_VOF_BODY, 0.01, 1.048e-3, "buoy / 8, R0_VOF_BODY");
+        // the search stops at dt_max (rounded up to whole LBM steps) when the bound is not reached below it
         let dt = max_step(&am, ms, false, false, false, rho, nu, dx, dtl, 0.01, R0_VOF_BODY).unwrap();
-        assert!(dt > 1e-3 && dt < 2e-3 && r0(dt) <= R0_VOF_BODY && r0(dt + dtl) > R0_VOF_BODY, "{dt}");
+        assert!((dt - (0.01 / dtl).ceil() * dtl).abs() < 1e-12, "{dt}");
         assert!(max_step(&am, ms, false, false, false, rho, nu, dx, dtl, 0.01, 0.0).is_none());
+    }
+
+    #[test]
+    fn amp_mass_bounds_the_partitioned_feedback() {
+        // m̃ = max(m_a, r₀·m_s)
+        let st = |m_a: f64, r0: f64| Stability { m_a, r: 0.0, r_imp: r0 / KAPPA, r0, omega_max: 1.0, warn: false };
+        assert_eq!(amp_mass(&st(3.85, 1.0), 2.886), 3.85);
+        assert!((amp_mass(&st(3.85, 4.0), 2.886) - 4.0 * 2.886).abs() < 1e-12);
+        // one-degree-of-freedom model of the partitioned step: (m + m̃)·a_{n+1} = m̃·a_n − k·a_n with the lagged
+        // feedback k = r₀·m (or the potential-flow added mass m_a), so a_{n+1}/a_n = (m̃ − k)/(m + m̃): with m̃ ≥ k it
+        // lies in [0, 1) for every mass and feedback ratio (the plain staggered factor −k/m exceeds 1 in magnitude
+        // beyond k = m)
+        for m in [0.1, 1.0, 10.0] {
+            for m_a in [0.0, 0.5, 3.0, 30.0] {
+                for r0 in [0.0, 0.5, 2.5, 9.0, 40.0] {
+                    let mt = amp_mass(&st(m_a, r0), m);
+                    for k in [r0 * m, m_a] {
+                        let z = (mt - k) / (m + mt);
+                        assert!((0.0..1.0).contains(&z), "m {m}, m_a {m_a}, r0 {r0}: factor {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amp_decision_follows_the_feedback_ratio() {
+        let (rho, nu, dx, dtl) = (1000.0, 0.015, 0.005, 8.834e-5);
+        let (am, ms) = buoy_cylinder();
+        let st = |m: f64, dt: f64, omega: f64| stability(&am, m, false, false, false, rho, nu, dx, dtl, dt, omega);
+        // buoy (r₀ = 1.08 at 1 ms, 2.28 at 4 ms; floating_cylinder_step_limit): plain staggered scheme at 1 ms; at 4 ms
+        // with load relaxation 0.5 the plain scheme is past its margin (ω·(1 + r₀) = 1.64 ≥ 1.6), with 0.4 it is not
+        assert!(!amp_applies(true, 1, &st(ms, 1e-3, 0.5)));
+        assert!(st(ms, 4e-3, 0.5).warn && amp_applies(true, 1, &st(ms, 4e-3, 0.5)));
+        assert!(!st(ms, 4e-3, 0.4).warn && !amp_applies(true, 1, &st(ms, 4e-3, 0.4)));
+        // a body 4 times lighter: r₀ = 4.3 at 1 ms > AMP_R0_MIN, whatever the relaxation
+        let light = st(ms / 4.0, 1e-3, 0.1);
+        assert!(light.r0 > AMP_R0_MIN && !light.warn && amp_applies(true, 1, &light));
+        // not for objects other than re-voxelized rigid bodies in a free-surface tank, nor with coupling iterations
+        assert!(!amp_applies(false, 1, &light));
+        assert!(!amp_applies(true, 4, &light));
     }
 
     #[test]

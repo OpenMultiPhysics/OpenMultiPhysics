@@ -52,8 +52,8 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
     b.p.materials.extend([
         custom_mat(
             "cu_c11000",
-            "regen_chamber_copper",
-            "Copper-Alloy Regenerative Combustion Chamber",
+            "chamber_copper",
+            "Copper-Alloy Combustion Chamber",
             MaterialAppearance {
                 color: [198, 126, 78, 255],
                 metallic: 0.90,
@@ -155,7 +155,7 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
             ("pos", v3(0.186, 0.0, 0.0)),
         ],
     );
-    // Multi-feature regeneratively cooled H2/O2 combustion chamber upstream of throat (x = -0.186):
+    // Multi-feature H2/O2 combustion chamber (drawn with coolant manifold rings; no coolant circuit is modelled) upstream of throat (x = -0.186):
     // revolved chamber + ellipsoidal injector dome, coolant manifold rings, propellant ducts & TVC clevis lugs
     let chamber_xr: Vec<[f64; 2]> = vec![
         [-0.115, 0.0],
@@ -188,7 +188,7 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
         eng,
         compound_asset(
             "Engine",
-            "regen_chamber_copper",
+            "chamber_copper",
             [198, 126, 78],
             vec![
                 ("CombustionChamberDome", BoolOpOrMod::Union, chamber_revol),
@@ -205,7 +205,7 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
             ],
         ),
     );
-    b.p.comp_mut(eng).unwrap().material = Some("regen_chamber_copper".into());
+    b.p.comp_mut(eng).unwrap().material = Some("chamber_copper".into());
     let gnd = b.add("ground", "Ground", 120.0, 20.0, &[]);
     let gim = b.add("universal", "Gimbal", 270.0, 20.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let tp = b.add("rsda", "TVCpitch", 270.0, -90.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0)), ("k", n(1.0e7)), ("c", n(8.0e3))]);

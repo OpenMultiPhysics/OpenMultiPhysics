@@ -20,12 +20,20 @@
 //! 1. Finite-volume solver (`omp::pde::fvm::FlowSolver` on an unstructured triangular mesh of the
 //!    exact `[0, 2.2] × [0, 0.41]` channel with circular cutout) verifying `C_D`, `C_L`, `Δp`, and
 //!    mass conservation.
-//! 2. End-to-end `fvm_flow_2d` component (`shape = "Geometry"`, parabolic inlet) verifying steady
-//!    convergence, inflow rate `U_mean H = 0.082 m³/s`, mass balance, and stagnation probe pressure.
+//! 2. End-to-end `fvm_flow_2d` component (`shape = "Geometry"`, parabolic inlet, 13 000-cell mesh) verifying steady
+//!    convergence, inflow rate `U_mean H = 0.082 m³/s`, mass balance, the pressure difference between the front and
+//!    the rear surface point of the cylinder against the benchmark value (two runs, probe at either point; 6 %,
+//!    observed -3.3 %) and the momentum balance of the channel: the inlet-outlet pressure drop times the height equals
+//!    the wall shear of the two channel walls (integrated from the wall-shear curve, 0.0183 N/m, 42 % above the plane
+//!    Poiseuille value 0.0129 N/m because of the blockage) plus the benchmark drag of the cylinder (0.0112 N/m); 15 %,
+//!    observed -9.2 %.
 //! 3. Lattice Boltzmann solver (`cfd_domain`, D2Q9, gated by `require_lbm()`) in a no-slip channel
-//!    with an upstream entry length so Poiseuille flow develops ahead of the off-center cylinder,
-//!    verifying steady `C_D`, positive `C_L`, and `Δp` (normalized by the measured developed
-//!    channel bulk velocity).
+//!    with a 1.6 m upstream entry length, verifying steady `C_D`, `C_L` and `Δp`. The coefficients are normalised,
+//!    as the benchmark defines them, by the prescribed mean inflow velocity `U_mean = 0.2 m/s`. The far-field inflow
+//!    is uniform and not parabolic, so the flow is still developing at the cylinder (centerline velocity 0.279 m/s
+//!    0.4 m upstream against 0.30 m/s developed) and the results sit below the benchmark by that approach-speed
+//!    deficit; the tolerances account for it (see the comments at the assertions) and `Δp / C_D`, which does not
+//!    depend on the approach speed, is checked separately.
 
 use crate::common::*;
 use omp::demos::{pnum, pv2};
@@ -143,16 +151,21 @@ fn schaefer_turek_2d1_fvm_solver() {
         solver.mesh.n_cells()
     );
 
+    measure("fvm_cd", cd, CD_REF);
+    measure("fvm_cl", cl, CL_REF);
+    measure("fvm_dp", dp, DP_REF);
     // Unstructured Tri3 discretization (h = 25 mm, min_size = 2 mm on cylinder -> ~157 edges around circle):
-    // 4 % tolerance on C_D, 5 % on Δp, and ±0.004 absolute on the small asymmetry lift C_L (~0.2 % of drag).
-    assert!(rel(cd, CD_REF) < 0.04, "ST 2D-1 FVM C_D = {cd:.4} vs {CD_REF:.4} (rel {:.3e})", rel(cd, CD_REF));
-    assert!(cl > 0.0 && (cl - CL_REF).abs() < 0.004, "ST 2D-1 FVM C_L = {cl:.5} vs {CL_REF:.5}");
-    assert!(rel(dp, DP_REF) < 0.05, "ST 2D-1 FVM Δp = {dp:.5} vs {DP_REF:.5} (rel {:.3e})", rel(dp, DP_REF));
+    // Observed C_D -0.88 %, Δp -0.82 %, C_L -0.00084 (-7.96 % of the small asymmetry lift, 0.2 % of the drag); the
+    // tolerances are 1.5 % on C_D and Δp and ±0.002 absolute on C_L, about twice the observed deviations.
+    assert!(rel(cd, CD_REF) < 0.015, "ST 2D-1 FVM C_D = {cd:.4} vs {CD_REF:.4} (rel {:.3e})", rel(cd, CD_REF));
+    assert!(cl > 0.0 && (cl - CL_REF).abs() < 0.002, "ST 2D-1 FVM C_L = {cl:.5} vs {CL_REF:.5}");
+    assert!(rel(dp, DP_REF) < 0.015, "ST 2D-1 FVM Δp = {dp:.5} vs {DP_REF:.5} (rel {:.3e})", rel(dp, DP_REF));
     assert!(imb < 1e-10, "ST 2D-1 FVM mass imbalance {imb:.2e}");
 }
 
-#[test]
-fn schaefer_turek_2d1_fvm_component() {
+/// The `fvm_flow_2d` component of the 2D-1 channel with the pressure probe at `probe_x` on the axis of the cylinder
+/// (the probe reads the cell at that point: x = 0.15 m is the front, x = 0.25 m the rear surface point of the cylinder).
+fn st_component_run(probe_x: f64) -> CaseResult {
     let mut bld = B::new("Schaefer-Turek 2D-1 FVM component", "");
     let flow = bld.add(
         "fvm_flow_2d",
@@ -172,14 +185,14 @@ fn schaefer_turek_2d1_fvm_component() {
             ("bc_top", ch("Wall")),
             ("bc_other", ch("Wall")),
             ("u_in", n(U_MEAN)),
-            ("profile", ch("Parabolic")),
+            ("profile", ch("Parabolic (laminar, fully developed)")),
             ("p_out", n(0.0)),
             ("algorithm", ch("SIMPLEC")),
             ("scheme", ch("Linear upwind (2nd order)")),
             ("alpha_u", n(0.7)),
             ("max_iter", i(2000)),
             ("tol", n(1e-6)),
-            ("probe", v3(CX - R, CY, 0.0)),
+            ("probe", v3(probe_x, CY, 0.0)),
             ("profile_x", n(0.5)),
         ],
     );
@@ -205,22 +218,68 @@ fn schaefer_turek_2d1_fvm_component() {
     let mut p = bld.p;
     p.study.kind = StudyKind::Static;
     p.study.gravity = [0.0; 3];
-    let r = run(&p, 0);
+    run(&p, 0)
+}
+
+#[test]
+fn schaefer_turek_2d1_fvm_component() {
+    let r = st_component_run(CX - R);
+    let r_back = st_component_run(CX + R);
 
     let conv = metric(&r, "Channel", "converged");
     let q_in = metric(&r, "Channel", "inlet volume flow");
     let imb = metric(&r, "Channel", "mass imbalance (max cell, relative)");
     let p_front = metric(&r, "Channel", "p probe");
+    let p_back = metric(&r_back, "Channel", "p probe");
     let dp_io = metric(&r, "Channel", "pressure drop inlet-outlet");
+    let dp_cyl = p_front - p_back;
     println!(
-        "ST 2D-1 fvm_flow_2d: converged={conv}, Q_in={q_in:.6} m³/s (exact {:.6}), p_front={p_front:.5} Pa, Δp_io={dp_io:.5} Pa, imb={imb:.2e}",
+        "ST 2D-1 fvm_flow_2d: converged={conv}, Q_in={q_in:.6} m³/s (exact {:.6}), p_front={p_front:.5} Pa, \
+         p_back={p_back:.5} Pa, Δp_io={dp_io:.5} Pa, imb={imb:.2e}",
         U_MEAN * H
     );
     assert_eq!(conv, 1.0, "fvm_flow_2d did not converge");
     assert!(rel(q_in, U_MEAN * H) < 1e-6, "inlet flow {q_in} vs {}", U_MEAN * H);
     assert!(imb < 1e-10, "mass imbalance {imb:.2e}");
-    assert!(p_front > 0.09 && p_front < 0.12, "front stagnation gauge pressure {p_front:.5} Pa out of physical band");
-    assert!(dp_io > 0.07 && dp_io < 0.10, "channel inlet-outlet pressure drop {dp_io:.5} Pa out of physical band");
+
+    // (1) Pressure difference between the front and the rear surface points of the cylinder, the benchmark quantity
+    // (0.1175 Pa). This 13 000-cell component mesh (h = 25 mm, 5 mm on the cylinder, 63 elements around it) gives
+    // 0.1136 Pa, -3.3 %; 6 % is about twice that.
+    measure("component_dp_front_back_vs_benchmark", dp_cyl, DP_REF);
+    assert!(
+        rel(dp_cyl, DP_REF) < 0.06,
+        "front-rear pressure difference {dp_cyl:.5} Pa vs benchmark {DP_REF:.5} Pa (p_front {p_front:.5}, p_back {p_back:.5})"
+    );
+
+    // (2) Momentum balance of the channel between the inlet and the outlet plane for the steady flow with equal
+    // (parabolic) profiles at both: the pressure drop times the height carries the shear on the two channel walls and
+    // the drag of the cylinder, dp H = W_walls + F_D with F_D = C_D rho U_mean^2 D / 2 per unit depth (C_D = 5.5795:
+    // 0.01116 N/m). The wall shear is not that of the plane Poiseuille flow alone (0.01288 N/m = 12 mu U L / H): the
+    // blockage speeds the flow in the two gaps beside the cylinder and raises the wall shear there to 2.4 times its
+    // developed value, 0.01827 N/m in all. W_walls is therefore integrated from the wall-shear curve of the bottom wall,
+    // taken twice (the cylinder is 5 mm off the axis, so the top wall carries a little less; at most 1 % of F_D). The
+    // pressure drop of the plain parabolic channel of the same length reproduces 12 mu U L / H^2 to 0.3 % in the
+    // same component, so the definition of the channel is not an issue. Observed: dp H - W_walls = 0.01013 N/m,
+    // -9.2 % of the benchmark drag; 15 % covers the drag of this coarse mesh (the benchmark pressure difference above
+    // is 3.3 % low) and the 5 mm eccentricity.
+    let shear = r
+        .curves
+        .iter()
+        .find(|c| c.comp == "Channel" && c.name == "wall shear stress τ_x along the bottom wall")
+        .expect("bottom wall shear curve");
+    let mut pts: Vec<(f64, f64)> = shear.x.iter().copied().zip(shear.y.iter().copied()).collect();
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let w_bottom: f64 = pts.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum();
+    let f_balance = dp_io * H - 2.0 * w_bottom;
+    let f_d = CD_REF * RHO * U_MEAN * U_MEAN * D / 2.0;
+    measure("component_momentum_balance_drag", f_balance, f_d);
+    assert!(
+        rel(f_balance, f_d) < 0.15,
+        "channel dp H - wall shear = {f_balance:.5} N/m vs benchmark drag {f_d:.5} N/m (dp_io {dp_io:.5} Pa, bottom wall shear {w_bottom:.5} N/m)"
+    );
+    // The wall shear exceeds the plane Poiseuille value 12 mu U L / H (blockage can only raise it).
+    let w_plain = 12.0 * MU * U_MEAN * L / H;
+    assert!(2.0 * w_bottom > w_plain, "wall shear {:.5} N/m below the plane Poiseuille value {w_plain:.5} N/m", 2.0 * w_bottom);
 }
 
 #[test]
@@ -284,33 +343,45 @@ fn schaefer_turek_2d1_lbm() {
     let dp_raw = last(&r, "FrontProbe", "gauge pressure") - last(&r, "BackProbe", "gauge pressure");
     let u_center = last(&r, "UpCenter", "velocity x");
 
-    // In a no-slip channel between fixed-density far-field ends, the viscous pressure drop reduces
-    // the developed bulk speed slightly (~7 %, U_center ~ 0.279 m/s vs 0.30 m/s); normalize by U_eff = (2/3) U_center.
+    // Coefficients as the benchmark defines them: normalised by the prescribed mean inflow velocity U_mean = 0.2 m/s
+    // (q = rho U_mean^2 D / 2), not by a velocity inferred from a probe. The far-field inflow is uniform, not the
+    // parabolic profile of the benchmark, and it develops over 1.2 m (about 12 D) of no-slip channel before the
+    // cylinder; the centerline probe 0.4 m upstream of the cylinder therefore reads below the developed 1.5 U_mean
+    // = 0.30 m/s, and the approach speed of the cylinder is lower than in the benchmark. `u_eff` is only a diagnostic.
     let u_eff = (2.0 / 3.0) * u_center;
     let re_eff = u_eff * D / (MU / RHO);
-    let q_eff = 0.5 * RHO * u_eff * u_eff * D;
-    let cd_eff = drag / q_eff;
-    let cl_eff = lift / q_eff;
-    let dp_scaled = dp_raw * (U_MEAN / u_eff).powi(2);
+    let q_ref = 0.5 * RHO * U_MEAN * U_MEAN * D;
+    let cd = drag / q_ref;
+    let cl = lift / q_ref;
 
     println!(
-        "ST 2D-1 LBM: U_c={u_center:.4} m/s (Re_eff={re_eff:.2}), C_D_nom={cd_nom:.4}, C_D_eff={cd_eff:.4} (ref {CD_REF:.4}), \
-         C_L_nom={cl_nom:.5}, C_L_eff={cl_eff:.5} (ref {CL_REF:.5}), Δp_scaled={dp_scaled:.5} (ref {DP_REF:.5})"
+        "ST 2D-1 LBM: U_c={u_center:.4} m/s (2/3 U_c = {u_eff:.4}, Re_eff={re_eff:.2}), C_D={cd:.4} (ref {CD_REF:.4}, \
+         channel value {cd_nom:.4}), C_L={cl:.5} (ref {CL_REF:.5}, channel value {cl_nom:.5}), Δp={dp_raw:.5} (ref {DP_REF:.5})"
     );
+    measure("lbm_two_thirds_centerline_vs_umean", u_eff, U_MEAN);
+    measure("lbm_cd_prescribed_normalisation", cd, CD_REF);
+    measure("lbm_cl_prescribed_normalisation", cl, CL_REF);
+    measure("lbm_dp", dp_raw, DP_REF);
+    measure("lbm_cd_channel_value", cd_nom, CD_REF);
 
-    // 30-cell/D staircase bounce-back + slight Re_eff offset (~18.6 vs 20, where C_D scales ~Re^-0.7 -> +5 %):
-    // 10 % band on C_D_eff and Δp_scaled, positive C_L within [0.006, 0.018] around 0.01062.
-    assert!(u_center > 0.25 && u_center < 0.32, "developed centerline velocity {u_center:.4} m/s");
+    // The benchmark values are for a parabolic inflow. With the uniform far-field inflow of this model the centerline
+    // approach speed is measured at 0.279 m/s, 7 % below the developed 0.30 m/s, and the drag and the pressure
+    // difference of the creeping-to-laminar regime (Re 20) follow the approach speed roughly linearly. The 30-cell/D
+    // staircase bounce-back adds a few percent. Bands:
+    //  - C_D: 10 % (observed -9.1 %, the approach-speed deficit plus staircase);
+    //  - C_L: the lift is the small difference of two large forces, [0.006, 0.018] around 0.01062;
+    //  - delta p: 25 % (observed -17 %: the 7 % approach deficit plus the probes sitting 3 mm outside the benchmark
+    //    points and 5 mm off the axis);
+    //  - delta p / C_D, which removes the approach speed: 13 % (observed -8.7 %, the probe offsets and staircase).
+    assert!(u_center > 0.25 && u_center < 0.32, "centerline velocity 0.4 m upstream {u_center:.4} m/s");
+    assert!(rel(cd, CD_REF) < 0.10, "ST 2D-1 LBM C_D = {cd:.4} vs {CD_REF:.4} (channel value {cd_nom:.4})");
+    assert!((0.006..0.018).contains(&cl), "ST 2D-1 LBM C_L = {cl:.5} outside [0.006, 0.018] (ref {CL_REF:.5})");
+    assert!(rel(dp_raw, DP_REF) < 0.25, "ST 2D-1 LBM Δp = {dp_raw:.5} vs {DP_REF:.5}");
+    let dp_over_cd = (dp_raw / q_ref) / cd;
+    let dp_over_cd_ref = (DP_REF / q_ref) / CD_REF;
+    measure("lbm_dp_over_cd", dp_over_cd, dp_over_cd_ref);
     assert!(
-        rel(cd_eff, CD_REF) < 0.10,
-        "ST 2D-1 LBM C_D(U_eff) = {cd_eff:.4} vs {CD_REF:.4} (nominal C_D = {cd_nom:.4})"
-    );
-    assert!(
-        (0.006..0.018).contains(&cl_eff),
-        "ST 2D-1 LBM C_L(U_eff) = {cl_eff:.5} outside [0.006, 0.018] (ref {CL_REF:.5})"
-    );
-    assert!(
-        rel(dp_scaled, DP_REF) < 0.10,
-        "ST 2D-1 LBM Δp_scaled = {dp_scaled:.5} vs {DP_REF:.5} (raw Δp = {dp_raw:.5})"
+        rel(dp_over_cd, dp_over_cd_ref) < 0.13,
+        "ST 2D-1 LBM (Δp/q)/C_D = {dp_over_cd:.3} vs benchmark {dp_over_cd_ref:.3}"
     );
 }

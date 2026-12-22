@@ -20,7 +20,7 @@ temperature 400 K + 250 K x/L, centre-line temperature T_b - 0.139 q'' (H/2)/k, 
 wall flux, 'total wall heat flow' stays 1000 W); the gas exchanges radiation with the black inlet (400 K) and outlet (650 K) openings and absorbs a net 5.0 W (S4) \
 or 6.0 W (S8) ('net radiative emission of the medium' is negative), which raises the probe to 619.6 K (S4) and 620.0 K (S8). The 'radiation power balance error' \
 (net emission minus the net flux into the boundaries) is below 1e-3 W in both radiating cases; the 20 % spread between S4 and S8 in the net absorption is the \
-ray effect of a coarse quadrature in a thin medium.",
+ray effect of a coarse quadrature in a thin medium. The CFD Gas Inlet mass flow rho u H = 0.004 kg/s per metre of depth sets the mean inlet speed 0.2 m/s and its temperature the inlet temperature 400 K; the Fluid Domain supplies c_p, k and T0.",
     );
     let inlet = b.add(
         "cfd_inlet",

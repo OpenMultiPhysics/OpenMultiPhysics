@@ -3,16 +3,26 @@
 //! 1. **Live magnetics $\mathbf{B}$ driving MHD Hartmann braking (`cfd_domain.mag` ← `mag_domain_2d.domain`)**:
 //!    A 2D air-gap electromagnet (`mag_domain_2d` with opposing coil windings at $x = \pm 25\;\mathrm{mm}$)
 //!    generates a vertical field $B_y$ across the periodic Hartmann liquid-metal channel. Comparing
-//!    low ($I = 150\;\mathrm{A}$) and high ($I = 600\;\mathrm{A}$) coil excitation verifies that
-//!    `cfd_domain` receives live `MHD B y` scaling linearly ($4\times$) with coil current, brakes
-//!    channel flow velocity in agreement with Hartmann theory, and converges under step halving.
+//!    low ($I = 100\;\mathrm{A}$) and high ($I = 800\;\mathrm{A}$) coil excitation verifies that
+//!    `cfd_domain` receives live `MHD B y` scaling linearly ($8\times$, 2 %) with coil current, that the flow
+//!    is braked (centre velocity at 800 A below 0.35 of that at 100 A: a threshold, not a comparison with the
+//!    Hartmann profile, since the 1.6 s run is of the order of the viscous diffusion time a²/ν ≈ 2 s and the flow has
+//!    not reached the steady Hartmann state), and that the centre velocity ratio u(800 A)/u(100 A) at t = 1.6 s is
+//!    the one of the transient channel flow with the Lorentz damping rate k = σ B²/ρ (short-circuited walls,
+//!    `mhd_wall_c = -1`, E = 0): ∂u/∂t = G/ρ + ν ∂²u/∂y² − k u, no-slip at y = ±a (a = 13 cells = 13 mm of the 26 fluid
+//!    rows), whose centre velocity from rest is u_c(t) = Σ_n (−1)ⁿ 4/((2n+1)π) (G/ρ) (1 − e^(−λ_n t))/λ_n with
+//!    λ_n = ν β_n² + k, β_n = (2n+1) π/(2a); the forcing G cancels in the ratio, and k follows from the sampled B_y
+//!    (0.5 %, observed +0.15 %), and that the result converges under step halving (2 %).
 //! 2. **Live electrostatic $\nabla|\mathbf{E}|^2$ driving DEP particle drift (`cfd_particles.electro` ← `fe_solid.electro`)**:
 //!    An electrostatic `fe_solid` chamber (`V = V_0` on a narrow strip electrode at $x = -1\;\mathrm{mm}$,
 //!    grounded right face at $x = +1\;\mathrm{mm}$) creates a strongly inhomogeneous field inside
 //!    the quiescent CFD microchannel (`[-1, 1] × [-1, 1] mm`). Seeding a dielectric particle with
 //!    $\operatorname{Re}[f_{\mathrm{CM}}] = 0.8$ produces zero drift at $V_0 = 0$, $x < 0$ pDEP drift
-//!    toward the high-field electrode at $V_0 = 50\;\mathrm{V}$, quadratic $\approx 4\times$ scaling
-//!    at $V_0 = 100\;\mathrm{V}$, and convergence under step halving ($\Delta t = 2 \to 1\;\mathrm{ms}$).
+//!    toward the high-field electrode at $V_0 = 300\;\mathrm{V}$, a drift ratio of 4 at
+//!    $V_0 = 600\;\mathrm{V}$ (the force, and with it the Stokes-drag drift velocity of the particle whose
+//!    relaxation time 9 µs is far below the step, scales with $V_0^2$, so the drift ratio is $4 \pm 1.5\,\%$ (observed +0.7 %) while the
+//!    displacement is small against the field length scale), and convergence under step
+//!    halving ($\Delta t = 2 \to 1\;\mathrm{ms}$, 5 %).
 //! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
@@ -161,6 +171,28 @@ fn live_mag_domain_b_field_drives_hartmann_mhd_braking() {
     let u_high_c = last(&r_high_c, "CenterProbe", "velocity x");
     let u_high_f = last(&r_high_f, "CenterProbe", "velocity x");
     assert!(u_low > 0.0 && u_high_f > 0.0, "expected positive forward channel velocity: low={u_low}, high={u_high_f}");
+    // Transient Lorentz-damped channel flow (see the header): centre velocity from rest at t = 1.6 s
+    let (a_half, nu, rho, sigma, t_run) = (0.013_f64, 1.0e-4_f64, 1000.0_f64, 1000.0_f64, 1.6_f64);
+    let u_c = |b_y: f64| -> f64 {
+        let k = sigma * b_y * b_y / rho;
+        (0..400)
+            .map(|nn| {
+                let beta = (2 * nn + 1) as f64 * std::f64::consts::PI / (2.0 * a_half);
+                let lam = nu * beta * beta + k;
+                let sign = if nn % 2 == 0 { 1.0 } else { -1.0 };
+                sign * 4.0 / ((2 * nn + 1) as f64 * std::f64::consts::PI) * (1.0 - (-lam * t_run).exp()) / lam
+            })
+            .sum()
+    };
+    let ratio_ref = u_c(by_high) / u_c(by_low);
+    let ratio_sim = u_high_f / u_low;
+    measure("hartmann_centre_velocity_ratio", ratio_sim, ratio_ref);
+    // Observed +0.15 % (the 26-row lattice channel against the series); 0.5 %.
+    assert!(
+        rel(ratio_sim, ratio_ref) < 0.005,
+        "centre velocity ratio u(800 A)/u(100 A) = {ratio_sim:.4} vs transient Lorentz-damped channel flow {ratio_ref:.4} \
+         (B_y {by_low:.4} T and {by_high:.4} T)"
+    );
     assert!(
         u_high_f < 0.35 * u_low,
         "8x live B must strongly brake Hartmann flow: u(800A)={u_high_f:.5} vs u(100A)={u_low:.5}"
@@ -271,9 +303,11 @@ fn live_electro_fe_drives_dep_particle_drift() {
     // High |E| is at the narrow tip electrode on the left (x = -1 mm), so pDEP pulls in -x direction
     assert!(dx1 < -1e-7, "expected negative x pDEP drift toward narrow tip electrode, got {dx1:e} m");
     let ratio = dx2_f / dx1;
+    measure("dep_drift_ratio_600v_300v", ratio, 4.0);
+    measure("dep_drift_300v", dx1, f64::NAN);
     assert!(
-        ratio > 2.5 && ratio < 5.5,
-        "doubling electrode voltage should scale DEP drift ~4x (V^2): dx(600V)/dx(300V) = {ratio:.3} ({dx2_f:e} vs {dx1:e})"
+        rel(ratio, 4.0) < 0.015,
+        "doubling electrode voltage should scale DEP drift 4x (V^2, 1.5 %): dx(600V)/dx(300V) = {ratio:.3} ({dx2_f:e} vs {dx1:e})"
     );
     assert!(rel(dx2_c, dx2_f) < 0.05, "live DEP step-halving check: {dx2_c:e} vs {dx2_f:e}");
 }

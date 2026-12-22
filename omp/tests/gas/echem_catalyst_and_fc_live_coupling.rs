@@ -1,6 +1,8 @@
-//! J28 live two-way multiphysics coupling tests for:
+//! Live two-way multiphysics coupling tests for:
 //! 1. `echem_catalyst_brick`: live gas-network flow resistance + Voltz DOC light-off + exotherm
-//!    enthalpy + wall heat exchange with `th_mass` + mass/species balance + step-halving.
+//!    enthalpy + wall heat exchange with `th_mass` + mass/species balance + step-halving. Checked quantitatively:
+//!    the CO -> CO2 mole balance in the outlet plenum, the adiabatic temperature-rise limit of the outlet gas, the
+//!    flow balance and step halving; the light-off itself (conversion thresholds, wall heating) is a qualitative check.
 //! 2. `echem_fuel_cell`: live electrical bus (`el_resistor`) + Faraday H2 depletion of `gas_volume`
 //!    tank with two-way Nernst pressure feedback + waste-heat rejection to `th_mass` + exact HHV
 //!    energy balance + step-halving.
@@ -93,6 +95,9 @@ fn echem_catalyst_brick_live_gas_lightoff_balance_and_step_halving() {
     let conv_end = *conv_ch.last().unwrap();
     let t_solid_end = *t_solid_ch.last().unwrap();
     let t_out_end = *t_out_ch.last().unwrap();
+    measure("conv_early", conv_early, f64::NAN);
+    measure("conv_end", conv_end, f64::NAN);
+    measure("t_out_end", t_out_end, f64::NAN);
     assert!(conv_early < 0.25, "expected low initial CO conversion on cold monolith, got {conv_early}");
     assert!(conv_end > 0.80, "expected high CO conversion after light-off, got {conv_end}");
     // Reaction exotherm heats outlet gas and monolith above 620 K inlet supply temperature
@@ -121,7 +126,55 @@ fn echem_catalyst_brick_live_gas_lightoff_balance_and_step_halving() {
     let t_plenum_end = last(&r_fine, "OutletPlenum", "temperature");
     assert!(t_plenum_end > 625.0, "expected exotherm-heated gas in OutletPlenum, got {t_plenum_end} K");
     let x_co2_end = last(&r_fine, "OutletPlenum", "X CO2");
-    assert!(x_co2_end > 0.008, "expected CO -> CO2 conversion product in OutletPlenum, got X CO2 = {x_co2_end}");
+    // CO + 1/2 O2 -> CO2 mole balance: with x_CO,in = 0.015 and conversion c the outlet carries c x_CO,in mol of CO2 per mol
+    // of inlet gas and the total moles drop by half of that, so X_CO2 = c x / (1 - c x / 2). The plenum (V = 20 L, gas
+    // 0.5-0.6 kg/m3, flow > 0.02 kg/s: residence time <= about 0.6 s) delays the brick outlet, so the plenum value is
+    // compared with the band spanned by the conversion over the last 1.5 s (1 % margin).
+    let x_co_in = 0.015;
+    let x_co2_of = |c: f64| c * x_co_in / (1.0 - 0.5 * c * x_co_in);
+    let t_last = *r_fine.time.last().unwrap();
+    let k_win = r_fine.time.iter().position(|&t| t >= t_last - 1.5).unwrap();
+    let c_lo = conv_ch[k_win..].iter().cloned().fold(f64::INFINITY, f64::min);
+    let c_hi = conv_ch[k_win..].iter().cloned().fold(0.0, f64::max);
+    assert!(
+        x_co2_end >= 0.99 * x_co2_of(c_lo) && x_co2_end <= 1.01 * x_co2_of(c_hi),
+        "CO mole balance: plenum X CO2 = {x_co2_end:.5} vs [{:.5}, {:.5}] from conversion {c_lo:.4}..{c_hi:.4}",
+        x_co2_of(c_lo),
+        x_co2_of(c_hi)
+    );
+    // First law: the gas cannot be heated by more than the adiabatic rise c x_CO,in dH / cp. dH(CO + 1/2 O2 -> CO2) =
+    // -283.0 kJ/mol at 298 K (JANAF), and the molar cp of this N2/O2/CO mixture is > 29 J/(mol K) between 620 and 800 K
+    // (N2 29.6-31.4, O2 31.1-33.0), so the rise is at most c x 283000/29; wall losses only lower it.
+    let rise_max = conv_end * x_co_in * 283_000.0 / 29.0;
+    assert!(
+        t_out_end - 620.0 <= rise_max + 1.0,
+        "outlet gas rise {:.1} K exceeds the adiabatic limit {rise_max:.1} K at CO conversion {conv_end:.3}",
+        t_out_end - 620.0
+    );
+
+    // Exotherm power. All CO converted releases dH(CO + 1/2 O2 -> CO2) = 283.0 kJ/mol (JANAF, 298 K): with the CO mole
+    // flow of the feed, m_dot x_CO / W_mix (W_mix = 28.41 g/mol for CO:0.015, O2:0.10, N2:0.885, no hydrocarbon in
+    // the feed), the reaction heat is P = m_dot c x_CO dH / W_mix at every instant and its time integral is the
+    // cumulative exotherm. The model integrates its own steps; the reference uses the sampled mass flow and
+    // conversion (trapezoid, 0.25 s samples).
+    let w_mix = 0.015 * 28.010 + 0.10 * 31.998 + 0.885 * 28.0134; // g/mol
+    let dh_per_kg = x_co_in * 283_000.0 / (w_mix * 1e-3); // J per kg of feed gas per unit conversion
+    let mdot_ch = channel(&r_fine, "DocBrick", "mass flow");
+    let exo_ch = channel(&r_fine, "DocBrick", "exotherm power");
+    let k_last = conv_ch.len() - 1;
+    let p_ref = mdot_ch[k_last] * conv_ch[k_last] * dh_per_kg;
+    measure("exotherm_power_end", exo_ch[k_last], p_ref);
+    // The model reports exactly the enthalpy of the converted CO (observed deviation 0); 1e-3 allows for the rounding of
+    // the molar masses.
+    assert_rel_close(exo_ch[k_last], p_ref, 1e-3, "DOC exotherm power vs m_dot c x_CO dH / W");
+    let tf = &r_fine.time;
+    let e_ref: f64 =
+        (1..tf.len()).map(|k| 0.5 * (tf[k] - tf[k - 1]) * (mdot_ch[k - 1] * conv_ch[k - 1] + mdot_ch[k] * conv_ch[k]) * dh_per_kg).sum();
+    let e_cum = last(&r_fine, "DocBrick", "cumulative exotherm");
+    measure("exotherm_cumulative", e_cum, e_ref);
+    // Observed +0.6 %: the reference is a trapezoid over the 0.25 s samples of a conversion that is still rising, the
+    // model integrates its own steps; 1 %.
+    assert_rel_close(e_cum, e_ref, 0.01, "DOC cumulative exotherm vs integral of m_dot c x_CO dH / W");
 
     // 4. Step-halving convergence (dt = 0.5 s vs dt = 0.25 s)
     let t_solid_coarse = last(&r_coarse, "DocBrick", "monolith temperature");

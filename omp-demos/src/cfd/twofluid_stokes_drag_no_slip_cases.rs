@@ -15,9 +15,9 @@ marched in time for 300 s (Eulerian two-fluid model with the drag law as case pa
 u_r = (rho_c - rho_d) g d^2 / (18 mu_c): 5.4326 mm/s for d = 100 um (Re = 0.54) and 1.3581 mm/s for d = 50 um (metric 'terminal slip (single bubble)', equal to the run), and each phase conserves its volume flow, so the hold-up solves j_d/alpha - j_c/(1 - alpha) = u_r (Zuber and Findlay 1965, C0 = 1): \
 alpha = 0.04538 (100 um) and 0.04704 (50 um); the metric 'hold-up / drift-flux hold-up' is 1.000000 in both cases. With Schiller-Naumann drag, C_D = 24/Re (1 + 0.15 Re^0.687), the 100 um bubbles slip at 4.972 mm/s (Re = 0.50), 8.5 % slower than Stokes (which has no finite-Re correction), and the hold-up is 0.04556, again 1.000000 of the drift-flux value. \
 The fourth case turns the side walls to 'No slip (liquid), free slip (dispersed)': the liquid sticks to the walls while the bubbles slide, so the velocity profile is no longer uniform and the closed form (which assumes uniform phases) does not apply; the developed hold-up (upper half) is 0.04468, 1.5 % below the uniform value. \
-The inlet fractions of the cases are the equilibrium ones (otherwise the column needs several transit times to settle). Each case runs in about 2 s.",
+The inlet fractions of the cases are the equilibrium ones (otherwise the column needs several transit times to settle). Each case runs in about 2 s. The CFD Gas Inlet mass flow 0.1996 kg/s (rho_c j_c A with A = 0.02 m x 0.1 m) sets the liquid superficial velocity j_c = 0.1 m/s, and the CFD Flow Probe adds the channels of the gas fraction, the phase velocities and the pressure at (0.01, 0.75) m.",
     );
-    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.1996 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.1996 }))]);
     let probe = b.add("cfd_probe", "ColumnProbe", 100.0, 230.0, &[("pos", v3(0.01, 0.75, 0.0))]);
     let dom = b.add(
         "cfd_domain",

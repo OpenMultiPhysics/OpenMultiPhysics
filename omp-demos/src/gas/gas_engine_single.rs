@@ -47,7 +47,7 @@ pub fn build() -> Project {
     let muf = b.add("gas_muffler", "Muffler", 740.0, 120.0, &[("length", n(0.30)), ("d", n(0.14)), ("T0", n(600.0))]);
     let tail = b.add("gas_pipe", "TailPipe", 900.0, 120.0, &[("length", n(0.7)), ("d_a", n(0.036)), ("d_b", n(0.036)), ("dx", n(0.02)), ("T0", n(450.0)), ("comp", ch("Air (Gas Setup oxidizer)"))]);
     let out = b.add("gas_ambient", "Atmosphere", 1060.0, 120.0, &[]);
-    let mic = b.add("gas_mic", "TailMic", 1060.0, 260.0, &[("r", n(0.5))]);
+    let mic = b.add("gas_mic", "TailMic", 1060.0, 260.0, &[("r", n(0.5)), ("half_space", Value::Bool(true))]);
     b.add("gas_setup", "GasSetup", 560.0, 340.0, &[("species_out", Value::Text("O2, CO2, H2O".into()))]);
     // crank, flywheel, dyno
     let fw = b.add("shaft", "Flywheel", 400.0, 380.0, &[("inertia", n(0.12)), ("angle0", n(-2.0 * std::f64::consts::PI)), ("speed0", n(314.16))]);

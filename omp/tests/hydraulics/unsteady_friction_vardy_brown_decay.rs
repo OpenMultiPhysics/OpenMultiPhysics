@@ -166,14 +166,18 @@ fn vardy_brown_weighting_function_and_turbulent_peak_decay() {
     let nu = water.mu(293.15) / water.rho(293.15, 30.0e5);
     let dsig_ref = vb_extra_decay_rate(w1, 0.05, nu, 1.0e5);
 
+    measure("sigma_ratio_vb_qs", sig_vb / sig_qs, 1.0 + dsig_ref / sig_qs);
+    measure("dsigma_vb", dsig_sim, dsig_ref);
     assert!(
         sig_vb > sig_qs * 1.4,
         "Vardy-Brown must damp turbulent transients markedly more than quasi-steady ({sig_vb:.4} vs {sig_qs:.4} 1/s)"
     );
-    // 25 % tolerance covers the finite 10 ms valve closure, nonlinear steady/unsteady cross-coupling
-    // of a square-wave transient, and 20-term exponential discretization of W(τ).
+    // Observed -3.0 % (the extra decay of the run is slightly below the first-order Laplace-domain value). The
+    // reference is a first-order perturbation, and the run has the finite 10 ms valve closure, the steady/unsteady
+    // cross-coupling of a square-wave transient and the 20-term exponential discretization of W(tau); 6 % is twice
+    // the observed deviation.
     assert!(
-        rel(dsig_sim, dsig_ref) < 0.25,
+        rel(dsig_sim, dsig_ref) < 0.06,
         "Vardy-Brown extra fundamental decay Δσ = {dsig_sim:.4} 1/s vs analytic Laplace-domain {dsig_ref:.4} 1/s (σ_VB={sig_vb:.4}, σ_QS={sig_qs:.4})"
     );
 }
@@ -284,7 +288,10 @@ fn pump_curve_table_and_affinity_laws() {
 fn glycol_and_diesel_property_points_and_laminar_pipe_viscosity() {
     // 1. Melinder (2010) / ASHRAE Handbook Fundamentals reference points at 20 °C (293.15 K) and 1 atm
     //    for aqueous ethylene glycol (MEG) and propylene glycol (MPG) solutions (30 % and 50 % mass).
-    //    Tolerances: 2 % on ρ, c_p, k; 10 % on dynamic viscosity μ (accounts for slight literature fit differences).
+    //    Observed deviations of the model from these points (20 °C): ρ -0.57 % to -0.28 %, c_p within 1.04 %, k +1.0 %
+    //    to +4.5 % (ethylene glycol 30 %), μ -11 % (ethylene glycol 50 %), -7.8 % (ethylene glycol 30 %), -4.4 % and
+    //    -0.9 % for the propylene glycol solutions. Tolerances used: 1 % on ρ, 1.5 % on c_p, 5 % on k and 12 % on μ; the
+    //    ethylene glycol viscosity is the least well reproduced point (see the report).
     let glycols = [
         // (name, rho [kg/m³], cp [J/(kg·K)], k [W/(m·K)], mu [mPa·s])
         ("Ethylene glycol 30 %", 1041.0, 3680.0, 0.445, 2.35),
@@ -292,12 +299,16 @@ fn glycol_and_diesel_property_points_and_laminar_pipe_viscosity() {
         ("Propylene glycol 30 %", 1027.0, 3860.0, 0.435, 3.10),
         ("Propylene glycol 50 %", 1043.0, 3550.0, 0.356, 6.45),
     ];
-    for &(name, rho_ref, cp_ref, k_ref, mu_mpa_ref) in &glycols {
+    for (gi, &(name, rho_ref, cp_ref, k_ref, mu_mpa_ref)) in glycols.iter().enumerate() {
         let fl = fluid(name).unwrap_or_else(|e| panic!("fluid {name}: {e}"));
         let pr20 = fl.props(293.15, P_ATM);
         let pr60 = fl.props(333.15, P_ATM);
-        assert_rel_close(pr20.rho, rho_ref, 0.02, &format!("{name} rho(20°C)"));
-        assert_rel_close(pr20.cp, cp_ref, 0.03, &format!("{name} cp(20°C)"));
+        measure(&format!("glycol{gi}_rho"), pr20.rho, rho_ref);
+        measure(&format!("glycol{gi}_cp"), pr20.cp, cp_ref);
+        measure(&format!("glycol{gi}_k"), pr20.k, k_ref);
+        measure(&format!("glycol{gi}_mu"), pr20.mu * 1e3, mu_mpa_ref);
+        assert_rel_close(pr20.rho, rho_ref, 0.01, &format!("{name} rho(20°C)"));
+        assert_rel_close(pr20.cp, cp_ref, 0.015, &format!("{name} cp(20°C)"));
         assert_rel_close(pr20.k, k_ref, 0.05, &format!("{name} k(20°C)"));
         assert_rel_close(pr20.mu * 1e3, mu_mpa_ref, 0.12, &format!("{name} mu(20°C)"));
         // Physical temperature trends: heating lowers density and viscosity and raises cp.
@@ -316,8 +327,15 @@ fn glycol_and_diesel_property_points_and_laminar_pipe_viscosity() {
 
     // 3. End-to-end component verification: laminar Hagen–Poiseuille pressure drop Δp = 128·μ·L·Q / (π·D⁴)
     //    confirms that `hyd_ambient` fluid selection propagates the true viscosity of Ethylene glycol 50 %
-    //    and Diesel fuel into `hyd_pipe`.
-    for &(name, t_k) in &[("Ethylene glycol 50 %", 293.15), ("Diesel fuel (ISO 4113 test oil)", 313.15)] {
+    //    and Diesel fuel into `hyd_pipe`. The four glycol rows also compare Δp with the Hagen–Poiseuille value of the
+    //    published viscosity of part 1 (12 %, the tolerance of that table).
+    for &(kind, key, name, t_k, mu_pub_mpa) in &[
+        ("hyd_ambient", "fluid", "Ethylene glycol 30 %", 293.15, Some(2.35)),
+        ("hyd_ambient", "fluid", "Ethylene glycol 50 %", 293.15, Some(4.15)),
+        ("hyd_ambient", "fluid", "Propylene glycol 30 %", 293.15, Some(3.10)),
+        ("hyd_ambient", "fluid", "Propylene glycol 50 %", 293.15, Some(6.45)),
+        ("hyd_ambient", "fluid", "Diesel fuel (ISO 4113 test oil)", 313.15, None),
+    ] {
         let fl = fluid(name).unwrap();
         let mu = fl.mu(t_k);
         let (l, d): (f64, f64) = (5.0, 0.010);
@@ -327,19 +345,19 @@ fn glycol_and_diesel_property_points_and_laminar_pipe_viscosity() {
 
         let mut b = B::new("fluid_laminar_check", "");
         let src = b.add(
-            "hyd_ambient",
+            kind,
             "In",
             0.0,
             0.0,
-            &[("fluid", ch(name)), ("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: t_k }))],
+            &[(key, ch(name)), ("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: t_k }))],
         );
         let pipe = b.add("hyd_pipe", "Pipe", 200.0, 0.0, &[("len", n(l)), ("d", n(d * 1e3)), ("corr", ch("Colebrook–White"))]);
         let dst = b.add(
-            "hyd_ambient",
+            kind,
             "Out",
             400.0,
             0.0,
-            &[("fluid", ch(name)), ("mode", ch("Pressure (reservoir)")), ("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: t_k }))],
+            &[(key, ch(name)), ("mode", ch("Pressure (reservoir)")), ("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: t_k }))],
         );
         b.con(src, "node", pipe, "in");
         b.con(pipe, "out", dst, "node");
@@ -355,5 +373,10 @@ fn glycol_and_diesel_property_points_and_laminar_pipe_viscosity() {
         let re_sim = last(&r, "Pipe", "Reynolds number");
         assert!(re_sim < 2000.0, "{name}: expected laminar flow, got Re = {re_sim}");
         assert_rel_close(dp_sim, dp_exact, 0.005, &format!("{name}: Hagen-Poiseuille Δp"));
+        if let Some(mu_pub) = mu_pub_mpa {
+            let dp_pub = 128.0 * (mu_pub * 1e-3) * l * q_m3s / (PI * d.powi(4));
+            measure(&format!("hyd_ambient_dp_{name}"), dp_sim, dp_pub);
+            assert_rel_close(dp_sim, dp_pub, 0.12, &format!("{name}: Δp against the published viscosity"));
+        }
     }
 }

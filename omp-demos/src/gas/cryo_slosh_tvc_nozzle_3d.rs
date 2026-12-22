@@ -1,5 +1,6 @@
 //! 3D VOF cryogenic LH2 propellant sloshing, gimballed TVC nozzle with closed-loop PID attitude
-//! stabilization, and orbital MLI thermal radiation boil-off.
+//! stabilization, and the orbital MLI radiation heat load on the LH2 bulk (a lumped thermal mass: the temperature rises, there is no
+//! phase change and no boil-off mass loss; the nozzle thrust is a prescribed constant force, not a combustor and nozzle flow).
 use crate::prelude::*;
 use omp_core::chem::cryo_tank::{CryogenKind, CryogenProps, cylindrical_slosh_modes};
 use omp_core::geom::{ExtrudeTarget, RegionTag};
@@ -75,10 +76,12 @@ pub fn build() -> Project {
     let desc = format!(
         "3D Volume-of-Fluid (VOF) cryogenic LH2 propellant sloshing coupled with an upper-stage \
          gimballed thrust-vector-control (TVC) nozzle under closed-loop PID attitude stabilization \
-         and orbital MLI thermal radiation (Transient study, 1.5 s, HHT + omp-lbm VOF). \
-         Top lane (orbital space thermal radiation): liquid hydrogen bulk ({ml:.1} kg at 20.27 K) \
+         and the orbital MLI radiation heat load (Transient study, 1.5 s, HHT + omp-lbm VOF). \
+         Top lane (orbital space thermal radiation): the liquid hydrogen of the sloshing tank ({ml:.1} kg at 20.27 K, \
+         the mass of the VOF tank) is a lumped thermal mass that \
          receives 12 W penetration heat plus MLI radiation (epsilon = 0.03, area 16 m^2) between \
-         Earth albedo/solar sink (250 K) and deep space (2.7 K). \
+         Earth albedo/solar sink (250 K) and deep space (2.7 K); about 65 W heat 6.6 kg of LH2 by ~1 mK/s, so the temperature \
+         rise over the 1.5 s run is only a few mK, and there is no phase change (no boil-off mass loss is modelled). \
          Middle lane (3D VOF cryogenic sloshing): a closed 0.80 x 0.40 x 0.80 m tank (24 x 12 x 24 \
          D3Q19 FP32 lattice, dx = 33.3 mm, rho = {rho:.2} kg/m^3, sigma = 1.9 mN/m, wetting contact \
          angle 5 deg, No-slip walls on x/y/z) is two-way coupled to the UpperStage body via its \
@@ -91,10 +94,12 @@ pub fn build() -> Project {
          between SloshProbeR and SloshProbeL; full-scale R = 1.1 m cylindrical tank reference \
          f_1 = {f1r:.3} Hz, Bo = {bo:.2e}). \
          Bottom lane (3D TVC attitude control): an 800 kg upper stage on a compliant pitch pivot \
-         is disturbed by a 2.5 kN lateral impulse (0.05–0.25 s) while a 15 kN gimballed TVC nozzle \
+         is disturbed by a 2.5 kN lateral impulse (0.05–0.25 s) while a gimballed TVC nozzle carrying a \
+         quasi-1D H2 Rao bell rocket nozzle (gas_rocket_nozzle, p_c = 2.5 MPa, T_c = 300 K, r_t = 32 mm, \
+         eps = 10, Bartz wall heat coupled back to LH2Bulk through NozzleWall + RegenBarrier, R = 10 K/W) \
          driven by a torque-controlled rotary motor and PID controller (measuring StandPivot angle) \
          actively damps stage pitch back toward zero.",
-        ml = slosh_ref.total_liquid_mass_kg,
+        ml = m_lh2_vof,
         rho = fluid.rho_l_nbp,
         h = h_mean,
         mvof = m_lh2_vof,
@@ -178,7 +183,7 @@ pub fn build() -> Project {
         60.0,
         &[
             ("mode", ch("Mass × specific heat")),
-            ("m", n(slosh_ref.total_liquid_mass_kg)),
+            ("m", n(m_lh2_vof)),
             ("cp", n(fluid.cp_l)),
             ("T0", n(fluid.t_nbp_k)),
         ],
@@ -482,20 +487,95 @@ pub fn build() -> Project {
             ("c", n(250.0)),
         ],
     );
-    let thrust = b.add(
-        "force",
-        "NozzleThrust",
-        910.0,
-        460.0,
+    // Quasi-1D H2 rocket nozzle coupled thermally to LH2Bulk (Bartz 1957 regenerative cooling jacket)
+    // and mechanically to TVCNozzle (`mount` interface delivers real gas-dynamic thrust along +z).
+    b.add(
+        "gas_setup",
+        "GasSetup",
+        740.0,
+        20.0,
+        &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")), ("T_amb", n(300.0))],
+    );
+    let chamber_feed = b.add(
+        "gas_ambient",
+        "ChamberFeed",
+        880.0,
+        60.0,
+        &[("p", fc(2.6e6)), ("T", fc(2600.0)), ("comp", ch("Mole fractions")), ("x", txt("H2O:0.75, H2:0.25"))],
+    );
+    let feed_orifice = b.add(
+        "gas_orifice",
+        "FeedOrifice",
+        880.0,
+        140.0,
+        &[("d", n(0.124)), ("cd", n(0.95))],
+    );
+    let chamber_plenum = b.add(
+        "gas_volume",
+        "ChamberPlenum",
+        880.0,
+        240.0,
         &[
-            ("type", ch("Force")),
-            ("mode", ch("Direction × f(t)")),
-            ("dir", v3(0.0, 0.0, 1.5e4)),
-            ("fn", fc(1.0)),
-            ("point", v3(0.0, 0.0, -0.25)),
-            ("local", yes()),
+            ("v", n(0.015)),
+            ("p0", n(2.5e6)),
+            ("T0", n(2600.0)),
+            ("comp", ch("Mole fractions")),
+            ("x", txt("H2O:0.75, H2:0.25")),
         ],
     );
+    let space_exhaust = b.add(
+        "gas_ambient",
+        "SpaceExhaust",
+        1120.0,
+        140.0,
+        &[("p", fc(15_000.0)), ("T", fc(600.0)), ("comp", ch("Mole fractions")), ("x", txt("H2O:0.75, H2:0.25"))],
+    );
+    let regen_noz = b.add(
+        "gas_rocket_nozzle",
+        "RegenNozzle",
+        980.0,
+        360.0,
+        &[
+            ("shape", ch("Rao thrust-optimized parabolic bell")),
+            ("r_t", n(0.032)),
+            ("eps", n(10.0)),
+            ("cr", n(4.0)),
+            ("chem", ch("Frozen (chamber composition)")),
+            ("ncells", i(20)),
+            ("p0", n(2.5e6)),
+            ("T0", n(2600.0)),
+            ("comp", ch("Mole fractions")),
+            ("x", txt("H2O:0.75, H2:0.25")),
+            ("steady", no()),
+            ("kinetic", no()),
+            ("dir", v3(0.0, 0.0, 1.0)),
+            ("wall_heat", ch("Bartz (1957)")),
+            ("pr0", n(0.72)),
+            ("r_curv_ratio", n(1.5)),
+        ],
+    );
+    let noz_wall = b.add(
+        "th_mass",
+        "NozzleWall",
+        820.0,
+        110.0,
+        &[("mode", ch("Heat capacity")), ("c", n(5000.0)), ("T0", n(250.0))],
+    );
+    let regen_barrier = b.add(
+        "th_conduction",
+        "RegenBarrier",
+        680.0,
+        60.0,
+        &[("mode", ch("Thermal resistance")), ("r", n(80.0))],
+    );
+    b.con(chamber_feed, "node", feed_orifice, "a");
+    b.con(feed_orifice, "b", chamber_plenum, "a");
+    b.con(chamber_plenum, "b", regen_noz, "in");
+    b.con(regen_noz, "out", space_exhaust, "node");
+    b.con(regen_noz, "mount", nozzle, "frame");
+    b.con(regen_noz, "heat", noz_wall, "node");
+    b.con(noz_wall, "node", regen_barrier, "a");
+    b.con(regen_barrier, "b", t_cryo, "node");
 
     // Closed-loop TVC attitude stabilizer: positive pitch angle commands positive gimbal torque
     // tilting thrust toward +x to create restoring -y moment on the upper stage
@@ -531,7 +611,6 @@ pub fn build() -> Project {
     b.con(gimbal, "stator", stage, "frame");
     b.con(gim_spring, "A", nozzle, "frame");
     b.con(gim_spring, "B", stage, "frame");
-    b.con(thrust, "to", nozzle, "frame");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

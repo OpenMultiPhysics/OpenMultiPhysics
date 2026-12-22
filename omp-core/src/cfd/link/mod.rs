@@ -22,7 +22,7 @@ pub use validate::{device_info_list, validate};
 pub(crate) use validate::lattice_demand;
 
 use super::fsi::{Flex, FlexKind, Markers};
-use super::geom::{V3, add, cross, dot, norm, qmul, qrot, scale, sub};
+use super::geom::{V3, add, cross, dot, norm, qconj, qmul, qrot, scale, sub};
 use super::helper::{self, Helper};
 use super::viz::{DomainViz, ExtraMeta};
 use super::{acoustic, coupling, post, react};
@@ -302,6 +302,15 @@ struct Obj {
     /// loads applied in the last exchange (relaxed): force and torque about the reference point (rigid bodies)
     f_app: V3,
     tq_app: V3,
+    /// hydrodynamic force actually handed to Chrono in the last exchange or substep (world frame, excl. buoyancy)
+    f_sent: V3,
+    /// added-mass partitioned coupling of a rigid body (Banks, Henshaw, Schwendeman & Tang 2017, J. Comput. Phys.
+    /// 330:432; see `coupling::AMP_R0_MIN`): added mass m̃ [kg] in Chrono's mass matrix (0: off), the body's
+    /// acceleration over the last exchange a_n [m/s²] in the explicit correction m̃·a_n of the applied load, and the
+    /// body velocity [m/s] and time [s] of the last exchange it is taken from
+    amp_m: f64,
+    amp_a: V3,
+    amp_v: Option<(V3, f64)>,
     /// gravity acting on the fluid around the object (zero: switched off here or in the domain)
     g: V3,
     /// displaced volume [m³] (2D: area × span) and its centroid (object-local) of a rigid body with buoyancy
@@ -392,7 +401,7 @@ impl Obj {
             (self.f_buoy, self.p_buoy) = body_buoyancy_wrench(self.c, self.q, v, c, rho, self.g);
         }
         if let Some(fns) = self.loads {
-            let (fl, tl) = rigid_body_local_wrench(
+            let (mut fl, tl) = rigid_body_local_wrench(
                 self.f_app,
                 self.tq_app,
                 self.c,
@@ -401,9 +410,17 @@ impl Obj {
                 self.body_pos,
                 self.body_q,
             );
+            if self.amp_m > 0.0 && self.apply {
+                // explicit part of the added-mass partitioning: m̃·a_n at the center of mass (the implicit −m̃·a_{n+1}
+                // is the added mass in Chrono's mass matrix), so (m + m̃)·a_{n+1} = F + m̃·a_n
+                fl = add(fl, qrot(qconj(self.body_q), scale(self.amp_a, self.amp_m)));
+            }
             for k in 0..3 {
                 sim.function_set_const(fns[k], fl[k]);
                 sim.function_set_const(fns[3 + k], tl[k]);
+            }
+            if self.apply {
+                self.f_sent = self.f_app;
             }
         }
         Ok(())
@@ -435,6 +452,7 @@ impl Obj {
         if !dim3 {
             f_flow[2] = 0.0;
         }
+        self.f_sent = f_flow;
         if let Some((v, com)) = self.disp {
             (self.f_buoy, self.p_buoy) = body_buoyancy_wrench(c, q, v, com, rho, self.g);
         }
@@ -899,6 +917,7 @@ struct PartSet {
 struct ObjSaved {
     f_app: V3,
     tq_app: V3,
+    f_sent: V3,
     flex_loads: Option<(Vec<V3>, Vec<V3>)>,
     ibm_state: Option<(Option<(V3, V3)>, Option<(V3, V3)>, V3, V3)>,
     heat_pending: f64,

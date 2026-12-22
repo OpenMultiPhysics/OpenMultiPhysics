@@ -27,7 +27,7 @@ pub fn build() -> Project {
             ("T_wall", n(300.0)),
             ("p0", n(100000.0)),
             ("T0", n(300.0)),
-            ("comp", ch("Air")),
+            ("comp", ch("Air (Gas Setup oxidizer)")),
             ("iv_lift", n(0.0)),
             ("ev_lift", n(0.0)),
         ],

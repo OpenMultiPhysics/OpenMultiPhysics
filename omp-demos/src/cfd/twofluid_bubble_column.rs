@@ -20,9 +20,9 @@ slip equals the terminal velocity of one bubble, 3/4 C_D rho_c u_r^2 / d = (rho_
 'terminal slip (single bubble)'), and each phase conserves its volume flow, so the hold-up solves j_d/alpha - j_c/(1 - alpha) = \
 u_r (drift flux, Zuber & Findlay 1965 with C0 = 1): alpha = 0.06349 (metric 'drift-flux hold-up (analytic)'). The metric \
 'hold-up / drift-flux hold-up' (upper half of the column) is 1 to about 1e-6, the curve 'slip velocity u_d - u_c along y' \
-settles at 0.2082 m/s within a few cells of the inlet, and the phase fractions sum to one to about 1e-12 (log).",
+settles at 0.2082 m/s within a few cells of the inlet, and the phase fractions sum to one to about 1e-12 (log). The CFD Gas Inlet mass flow 0.998 kg/s (rho_c j_c A with A = 0.1 m x 0.1 m) sets the liquid superficial velocity j_c = 0.1 m/s, and the CFD Flow Probe adds the channels of the gas fraction, the phase velocities and the pressure at (0.05, 0.75) m.",
     );
-    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.998 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.998 }))]);
     let probe = b.add("cfd_probe", "ColumnProbe", 100.0, 230.0, &[("pos", v3(0.05, 0.75, 0.0))]);
     let dom = b.add(
         "cfd_domain",

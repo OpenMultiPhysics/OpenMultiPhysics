@@ -45,6 +45,9 @@ enum Backend {
 
 #[derive(Clone, Copy)]
 struct FluidCase {
+    /// Component kind, attribute key and dropdown option of the row; `run_loop` passes exactly these to the model.
+    kind: &'static str,
+    key: &'static str,
     label: &'static str,
     backend: Backend,
     t_evap_in: f64,
@@ -68,6 +71,8 @@ const CRYO_COUNTER: (f64, f64, f64, f64, f64, &str) = (150.0, 150.0, 0.15, 0.30,
 const H2_COUNTER: (f64, f64, f64, f64, f64, &str) = (500.0, 500.0, 0.15, 0.30, 4180.0, "Counter flow");
 
 const fn case(
+    kind: &'static str,
+    key: &'static str,
     label: &'static str,
     backend: Backend,
     t_evap_in: f64,
@@ -80,6 +85,8 @@ const fn case(
     min_md: f64,
 ) -> FluidCase {
     FluidCase {
+        kind,
+        key,
         label,
         backend,
         t_evap_in,
@@ -100,38 +107,38 @@ const fn case(
 
 const CASES: &[FluidCase] = &[
     // --- Native multiparameter Helmholtz EOS pure / pseudo-pure fluids (12) ---
-    case("R-134a (Tillner-Roth EOS)", Backend::Eos { id: "R134a", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-290 (propane)", Backend::Eos { id: "R290", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-600a (isobutane)", Backend::Eos { id: "R600a", sat_tol: 0.01 }, 300.0, 308.15, 20.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-32 (difluoromethane)", Backend::Eos { id: "R32", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-1234yf", Backend::Eos { id: "R1234yf", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-1234ze(E)", Backend::Eos { id: "R1234ze(E)", sat_tol: 0.01 }, 300.0, 308.15, 15.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-717 (ammonia)", Backend::Eos { id: "R717", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-410A (pseudo-pure)", Backend::Eos { id: "R410A", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-1233zd(E)", Backend::Eos { id: "R1233zd(E)", sat_tol: 0.01 }, 340.0, 365.0, 30.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-1336mzz(Z)", Backend::Eos { id: "R1336mzz(Z)", sat_tol: 0.01 }, 350.0, 375.0, 40.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-744 (Span-Wagner EOS)", Backend::Eos { id: "R744", sat_tol: 0.01 }, 265.0, 280.0, 5.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-718 (IAPWS-95)", Backend::Eos { id: "R718", sat_tol: 0.02 }, 380.0, 410.0, 200.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-134a (Tillner-Roth EOS)", Backend::Eos { id: "R134a", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-290 (propane)", Backend::Eos { id: "R290", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-600a (isobutane)", Backend::Eos { id: "R600a", sat_tol: 0.01 }, 300.0, 308.15, 20.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-32 (difluoromethane)", Backend::Eos { id: "R32", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-1234yf", Backend::Eos { id: "R1234yf", sat_tol: 0.01 }, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-1234ze(E)", Backend::Eos { id: "R1234ze(E)", sat_tol: 0.01 }, 300.0, 308.15, 15.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-717 (ammonia)", Backend::Eos { id: "R717", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-410A (pseudo-pure)", Backend::Eos { id: "R410A", sat_tol: 0.01 }, 281.15, 303.15, 10.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-1233zd(E)", Backend::Eos { id: "R1233zd(E)", sat_tol: 0.01 }, 340.0, 365.0, 30.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-1336mzz(Z)", Backend::Eos { id: "R1336mzz(Z)", sat_tol: 0.01 }, 350.0, 375.0, 40.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-744 (Span-Wagner EOS)", Backend::Eos { id: "R744", sat_tol: 0.01 }, 265.0, 280.0, 5.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-718 (IAPWS-95)", Backend::Eos { id: "R718", sat_tol: 0.02 }, 380.0, 410.0, 200.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
     // --- Native multi-fluid refrigerant blends (4) ---
-    case("R-454B (R-32/R-1234yf blend)", Backend::Blend { id: "R454B", glide_min: 1.2, glide_max: 1.6 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
-    case("R-454C (R-32/R-1234yf blend)", Backend::Blend { id: "R454C", glide_min: 5.0, glide_max: 8.5 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
-    case("R-513A (R-1234yf/R-134a blend)", Backend::Blend { id: "R513A", glide_min: 0.0, glide_max: 0.05 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
-    case("R-515B (R-1234ze(E)/R-227ea blend)", Backend::Blend { id: "R515B", glide_min: 0.0, glide_max: 0.05 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
+    case("ref_compressor", "fluid", "R-454B (R-32/R-1234yf blend)", Backend::Blend { id: "R454B", glide_min: 1.2, glide_max: 1.6 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
+    case("ref_compressor", "fluid", "R-454C (R-32/R-1234yf blend)", Backend::Blend { id: "R454C", glide_min: 5.0, glide_max: 8.5 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
+    case("ref_compressor", "fluid", "R-513A (R-1234yf/R-134a blend)", Backend::Blend { id: "R513A", glide_min: 0.0, glide_max: 0.05 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
+    case("ref_compressor", "fluid", "R-515B (R-1234ze(E)/R-227ea blend)", Backend::Blend { id: "R515B", glide_min: 0.0, glide_max: 0.05 }, 281.15, 303.15, 20.0, 5.0, 3.0, WATER_COUNTER, 1000.0, 1e-3),
     // --- Cantera TPX pure fluids (7) ---
-    case("R-134a (HFC-134a)", Backend::Cantera, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
-    case("R-744 (carbon dioxide)", Backend::Cantera, 265.0, 280.0, 5.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-718 (water)", Backend::Cantera, 380.0, 410.0, 200.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
-    case("R-50 (methane)", Backend::Cantera, 135.0, 150.0, 10.0, 5.0, 3.0, CRYO_COUNTER, 400.0, 1e-3),
-    case("R-728 (nitrogen)", Backend::Cantera, 90.0, 100.0, 10.0, 3.0, 2.0, CRYO_COUNTER, 400.0, 1e-3),
-    case("R-732 (oxygen)", Backend::Cantera, 105.0, 120.0, 10.0, 3.0, 2.0, CRYO_COUNTER, 400.0, 1e-3),
-    case("R-702 (hydrogen)", Backend::Cantera, 19.0, 21.5, 10.0, 1.0, 0.5, H2_COUNTER, 100.0, 1e-4),
+    case("ref_compressor", "fluid", "R-134a (HFC-134a)", Backend::Cantera, 300.0, 308.15, 10.0, 5.0, 3.0, AIR_CROSS, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-744 (carbon dioxide)", Backend::Cantera, 265.0, 280.0, 5.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-718 (water)", Backend::Cantera, 380.0, 410.0, 200.0, 5.0, 3.0, WATER_COUNTER, 500.0, 1e-3),
+    case("ref_compressor", "fluid", "R-50 (methane)", Backend::Cantera, 135.0, 150.0, 10.0, 5.0, 3.0, CRYO_COUNTER, 400.0, 1e-3),
+    case("ref_compressor", "fluid", "R-728 (nitrogen)", Backend::Cantera, 90.0, 100.0, 10.0, 3.0, 2.0, CRYO_COUNTER, 400.0, 1e-3),
+    case("ref_compressor", "fluid", "R-732 (oxygen)", Backend::Cantera, 105.0, 120.0, 10.0, 3.0, 2.0, CRYO_COUNTER, 400.0, 1e-3),
+    case("ref_compressor", "fluid", "R-702 (hydrogen)", Backend::Cantera, 19.0, 21.5, 10.0, 1.0, 0.5, H2_COUNTER, 100.0, 1e-4),
 ];
 
 fn run_loop(fc: &FluidCase, extra_comp: &[(&str, Value)], arr_override: Option<&str>) -> CaseResult {
     let arr = arr_override.unwrap_or(fc.arr);
     let mut b = B::new(fc.label, "");
     let mut comp_params: Vec<(&str, Value)> = vec![
-        ("fluid", ch(fc.label)),
+        (fc.key, ch(fc.label)),
         ("disp", n(fc.disp)),
         ("eta_is", n(0.7)),
         ("f_loss", n(0.0)),
@@ -146,7 +153,7 @@ fn run_loop(fc: &FluidCase, extra_comp: &[(&str, Value)], arr_override: Option<&
             comp_params.push((*k, v.clone()));
         }
     }
-    let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &comp_params);
+    let comp = b.add(fc.kind, "Compressor", 0.0, 0.0, &comp_params);
     let cond = b.add(
         "ref_condenser",
         "Condenser",
@@ -392,6 +399,9 @@ fn steady_cycle_closes_the_energy_balance() {
     }
 }
 
+/// The imperial-units option of the AHRI 540 map, `(kind, key, option)`; the test passes these values to the model.
+const AHRI_IMPERIAL: (&str, &str, &str) = ("ref_compressor", "ahri_units", "AHRI imperial (°F, lb/h, W)");
+
 /// Converts an AHRI 540 ten-coefficient bicubic polynomial from SI (°C) to imperial (°F) coordinates
 /// via T_C = (5/9)·T_F − 160/9, multiplying the polynomial value by `scale` (e.g. 3600 / 0.45359237
 /// for kg/s → lb/h, 1.0 for W → W).
@@ -471,6 +481,7 @@ fn steady_cycle_options_parallel_const_etav_and_imperial_ahri() {
         flow_evap: 0.30,
         cp_sec: 4180.0,
         arr: "Counter flow",
+        kind: AHRI_IMPERIAL.0,
         ..*r134a
     };
     let imp_m = si_ahri_to_imperial(&DEFAULT_MDOT, 3600.0 / 0.453_592_37);
@@ -487,7 +498,7 @@ fn steady_cycle_options_parallel_const_etav_and_imperial_ahri() {
         &ahri_base,
         &[
             ("perf", ch("AHRI 540 map (10-coefficient polynomials)")),
-            ("ahri_units", ch("AHRI imperial (°F, lb/h, W)")),
+            (AHRI_IMPERIAL.1, ch(AHRI_IMPERIAL.2)),
             ("ahri_m", Value::Text(format_coeffs(&imp_m))),
             ("ahri_p", Value::Text(format_coeffs(&imp_p))),
         ],

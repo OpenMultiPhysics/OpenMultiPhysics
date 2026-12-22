@@ -95,10 +95,9 @@ fn ignition_sensitivities_match_central_finite_differences_of_the_rate_constants
         return;
     }
     let path = std::path::Path::new(&omp::gas::cantera::data_dir()).join("h2o2.yaml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("skipped: mechanism file {} not readable", path.display());
-        return;
-    };
+    // Cantera is linked here, so its data directory must hold the bundled mechanism: a missing file is a failure
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("mechanism file {} not readable: {e}", path.display()));
     let mech = thermo::load("h2o2.yaml", "").expect("load h2o2.yaml thermo");
     let kg = KineticsGas::new("h2o2.yaml", "").expect("load h2o2.yaml KineticsGas");
     let gas = Gas::new("h2o2.yaml", "").expect("load h2o2.yaml Gas");

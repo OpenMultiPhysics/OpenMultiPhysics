@@ -12,6 +12,10 @@
 //! * Thermal & mechanical closure: all four rotors deliver `> 350 kW` combined indicated power and
 //!   heat the coupled aluminum housing (`HousingThermal`), while `Integrator::Hht` keeps the 1:3
 //!   planetary epitrochoid joints free of constraint drift (`AuditStatus::Pass`).
+//!
+//! Only the displacement, dyno law and firing cadence / fundamental are analytic checks. The thresholds on rpm band,
+//! IMEP (> 9 bar), combined indicated power (> 350 kW), exhaust level (> 130 dB) and housing temperature rise
+//! (> 15 K) are plausibility (smoke) checks, not comparisons with a reference.
 
 use crate::common::*;
 use omp::audit::{AuditStatus, audit_case};
@@ -57,9 +61,11 @@ fn wankel_4rotor_tuned_exhaust_wot_sweep_orders_and_dyno_law() {
         let imep = channel(&r, &format!("Rotor{k}"), "IMEP");
         let p_max = p_ind.iter().copied().fold(0.0_f64, f64::max);
         let imep_max = imep.iter().copied().fold(0.0_f64, f64::max);
+        measure(&format!("rotor{k}_imep_max_pa"), imep_max, f64::NAN);
         assert!(imep_max > 9.0e5, "Rotor{k} peak IMEP {imep_max:.0} Pa < 9 bar");
         peak_ind_power_total += p_max;
     }
+    measure("peak_indicated_power_total_w", peak_ind_power_total, f64::NAN);
     assert!(peak_ind_power_total > 3.5e5, "combined 4-rotor peak indicated power {peak_ind_power_total:.0} W < 350 kW");
 
     // Quadratic water-brake dynamometer law at peak speed: T = -3.5e-4 * omega^2
@@ -77,10 +83,12 @@ fn wankel_4rotor_tuned_exhaust_wot_sweep_orders_and_dyno_law() {
     // Housing thermal node absorbs Woschni wall heat
     let t_housing = channel(&r, "HousingThermal", "temperature");
     let dt_housing = *t_housing.last().unwrap() - t_housing[0];
+    measure("housing_temperature_rise_k", dt_housing, f64::NAN);
     assert!(dt_housing > 15.0, "housing temperature rose only {dt_housing:.2} K");
 
     // Far-field exhaust acoustic level and 4th-order firing fundamental f_1 = 4 * RPM / 60 at WOT
     let spl = metric(&r, "TailMic", "overall sound pressure level");
+    measure("exhaust_spl_db", spl, f64::NAN);
     assert!(spl > 130.0, "exhaust SPL at 1 m = {spl:.1} dB (expected > 130 dB)");
 
     let p_mic = channel(&r, "TailMic", "sound pressure");

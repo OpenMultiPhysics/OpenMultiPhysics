@@ -196,6 +196,9 @@ pub struct RotaryGeo {
     pub pos: [f32; 2],
     pub interfaces: [[f32; 2]; 2],
     pub vd: f64,
+    /// geometric compression ratio (0 in result files written before it was recorded)
+    #[serde(default)]
+    pub rc: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -543,6 +546,7 @@ pub(super) fn layout(
             pos,
             interfaces: [pi, pe],
             vd: r.geom.vd,
+            rc: r.geom.rc,
         });
     }
 

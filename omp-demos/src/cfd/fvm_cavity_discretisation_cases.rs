@@ -19,7 +19,7 @@ direct sparse LU pressure solver. Check against Ghia, Ghia & Shin (1982), the Re
 and 'max |v/U - Ghia 1982|' are about 0.003 / 0.007 for the second-order schemes (cases 1, 2, 4, 5) and about 0.023 / 0.021 for the numerically \
 diffusive first-order upwind scheme (case 3); the minimum centreline u/U is -0.211 (Ghia -0.2109) for linear upwind and -0.188 for first-order \
 upwind. Every case conserves mass to 1e-11 of its throughput. SIMPLE needs about 138 iterations against 141 for SIMPLEC at alpha_u = 0.9 here; the \
-pressure solvers give the same flow to round-off of the solver tolerance (they differ only in cost and, in SIMPLE, in the arbitrary pressure level).",
+pressure solvers give the same flow to round-off of the solver tolerance (they differ only in cost and, in SIMPLE, in the arbitrary pressure level). The CFD Flow Probe sets the probe point (0.05, 0.05) m of every case.",
     );
     let probe = b.add("cfd_probe", "CenterProbe", 100.0, 160.0, &[("pos", v3(0.05, 0.05, 0.0))]);
     let dom = b.add(

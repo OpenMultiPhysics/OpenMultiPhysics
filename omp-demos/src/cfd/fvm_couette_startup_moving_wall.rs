@@ -22,7 +22,7 @@ BDF2. Check against the closed-form start-up series of Couette flow (Bird, Stewa
 2/(n pi) sin(n pi y/H) exp(-n^2 pi^2 nu t / H^2), which gives u = 0.4116 m/s at mid-gap at t = 0.02 s (nu t / H^2 = 0.2). The 'u probe' at \
 the gap centre is about 0.396 m/s with Euler and 0.401 m/s with BDF2 (the remaining -2.6 to -3.8 % is mostly the time-stepping error of the \
 impulsive start: with dt = 0.125 ms both approach 0.407 m/s); the steady state is the linear profile u = 0.5 m/s at mid-gap. Mass is conserved \
-in every cell to round-off.",
+in every cell to round-off. The CFD Flow Probe sets the probe point (0.01, 0.005) m.",
     );
     let probe = b.add("cfd_probe", "GapProbe", 100.0, 160.0, &[("pos", v3(0.01, 0.005, 0.0))]);
     let dom = b.add(

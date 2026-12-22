@@ -74,8 +74,40 @@ fn bubbly_mixture_wave_speed() {
         let radius = (3.0 * alpha_eq / (n_nuc * 4.0 * std::f64::consts::PI)).cbrt();
         alpha_eq = theta_eq * p_atm / (p_min + 2.0 * sigma / radius);
     }
+    // Independent estimate of the release: the free gas of the node at the lowest pressure relaxes first-order
+    // towards theta_eq(p) = theta_tot - B p/p_atm with the release time (50 ms) when it is supersaturated and the
+    // absorption time (100 s) otherwise, driven by the recorded minimum-pressure history of the line; the void
+    // fraction then follows from the same bubble-equilibrium iteration as above.
+    let t_min_series = channel(&r, "Line2", "minimum pressure");
+    let (tau_rel, tau_abs) = (0.05, 100.0);
+    let mut th = 0.002;
+    let mut alpha_est_peak = 0.0_f64;
+    for k in 1..r.time.len() {
+        let h = r.time[k] - r.time[k - 1];
+        let pk = t_min_series[k];
+        let eq = (theta_tot - bunsen * pk / p_atm).max(0.0);
+        let tau = if eq > th { tau_rel } else { tau_abs };
+        th = eq + (th - eq) * (-h / tau).exp();
+        let mut al = th * p_atm / pk;
+        for _ in 0..50 {
+            let rad = (3.0 * al / (n_nuc * 4.0 * std::f64::consts::PI)).cbrt();
+            al = th * p_atm / (pk + 2.0 * sigma / rad);
+        }
+        alpha_est_peak = alpha_est_peak.max(al);
+    }
+    measure("void_peak_vs_release_estimate", vmax, alpha_est_peak);
+    measure("void_peak_vs_henry_equilibrium", vmax, alpha_eq);
+    // Observed -0.23 %: the estimate integrates the same first-order release (50 ms) from the recorded minimum
+    // pressure with the output interval of the run as step; 1 % allows for the interval and for the minimum pressure of
+    // the line being taken for the whole of it.
     assert!(
-        vmax > 0.5 * alpha_eq,
+        rel(vmax, alpha_est_peak) < 0.01,
+        "largest void fraction {vmax} vs first-order release estimate {alpha_est_peak} (Henry equilibrium {alpha_eq})"
+    );
+    // The release is first order with a 50 ms time constant, so the peak void reaches 87 % of the Henry equilibrium at
+    // the lowest pressure (observed -12.6 %); the bound is 75 %.
+    assert!(
+        vmax > 0.75 * alpha_eq,
         "largest void fraction {vmax} vs the Henry equilibrium {alpha_eq} at {p_min} Pa: no gaseous cavitation"
     );
     assert!(
@@ -84,5 +116,6 @@ fn bubbly_mixture_wave_speed() {
     );
     assert!(vmax > 3.0 * void[0], "largest void fraction {vmax} not above the rest value {}", void[0]);
     let theta2 = last(&r, "Line2", "free gas content");
+    measure("theta_end", theta2, th);
     assert!(theta2 > 0.0021, "free gas content after cavitation {theta2} (initial 0.002): no gas release");
 }

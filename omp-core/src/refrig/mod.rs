@@ -11,6 +11,8 @@
 //! * [`cycle`]: the quasi-steady cycle of one loop (Newton solve of the ring of components): the Static
 //!   study, the quasi-steady Transient model and the design cycle that sizes the dynamic model.
 //! * [`dynamic`]: the dynamic loop (mass and energy storage, pressure drops, equalization).
+//! * [`rankine`]: the power cycle (Rankine / organic Rankine) of one loop owned by a feed pump: turbine with
+//!   Stodola swallowing, pump, and the same heat exchangers.
 //! * [`link`]: building the loops from the model, co-simulation with the thermal network and Chrono, channels.
 //! * [`eev`]: electronic expansion valve (stepper, characteristic, superheat setpoint).
 //! * [`ahri`]: AHRI 540 ten-coefficient compressor maps.
@@ -25,6 +27,7 @@ pub mod fluid;
 pub mod frost;
 pub mod hxgeom;
 pub mod link;
+pub mod rankine;
 pub mod safety;
 pub mod scop;
 
@@ -52,6 +55,11 @@ pub const VALVES: &[&str] = &[
 pub const EEV_CHARACT: &[&str] = &["Linear", "Equal percentage"];
 pub const PERF: &[&str] = &["Displacement and efficiencies", "AHRI 540 map (10-coefficient polynomials)"];
 pub const AHRI_UNITS: &[&str] = &["SI (°C, kg/s, W)", "AHRI imperial (°F, lb/h, W)"];
+pub const PUMP_PERF: &[&str] = &["Displacement (positive-displacement pump)", "Head curve (centrifugal pump)"];
+pub const PWR_DRIVES: &[&str] = &["Speed over time", "Shaft (shaft interface)"];
+pub const TURB_ETA: &[&str] = &["Constant", "Velocity-ratio curve"];
+pub const STODOLA: &[&str] = &["Temperature form (ṁ·√T/p)", "Density form (ṁ/√(p·ρ))"];
+pub const POWER_FLUID: &str = "R-1233zd(E)";
 pub const GEOMETRY: &[&str] = &["Lumped (volume and pressure drop given)", "Tube and fin geometry"];
 
 /// Coefficients as the text of an attribute.
@@ -132,6 +140,8 @@ fn object(kind: &str) -> &'static str {
         "ref_valve" => {
             "Refrigerant cycle: isenthalpic expansion device (thermostatic, orifice / capillary or high-pressure control)"
         }
+        "ref_pump" => "Power cycle: feed pump owning an organic Rankine / steam loop",
+        "ref_turbine" => "Power cycle: turbine / expander (Stodola swallowing, isentropic efficiency, shaft power)",
         "ref_receiver" => "Refrigerant cycle: liquid receiver (saturated liquid outlet)",
         "ref_accumulator" => "Refrigerant cycle: suction accumulator (saturated vapor outlet)",
         "ref_ihx" => "Refrigerant cycle: internal (suction-line) heat exchanger of given effectiveness",
@@ -389,6 +399,92 @@ crate::define_params! {
     }
 }
 
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ref_pump`.
+    pub struct RefPumpParams {
+        fluid: choice("Working fluid", "Power cycle", fluid::FLUIDS, POWER_FLUID)
+            .help("Real-fluid equation of state of the power cycle (see the refrigerant list of the compressor). Organic Rankine cycles: R-1233zd(E) (heat sources up to about 150 °C), R-1336mzz(Z), R-600a, R-290, R-1234ze(E); steam Rankine cycles: R-718 (IAPWS-95)."),
+        closure: choice("Low-side closure (no receiver)", "Power cycle", CLOSURES, CLOSURES[0])
+            .help("Without a liquid receiver the low (condensing) pressure follows from either the subcooling at the condenser outlet or the refrigerant mass in the heat exchangers. With a receiver after the condenser the pump inlet is saturated liquid and this setting is not used."),
+        subcool: num("Condenser outlet subcooling", "Power cycle", "K", 3.0)
+            .when("closure", &["Condenser subcooling"])
+            .help("Liquid subcooling below the bubble point at the condenser outlet, which keeps the pump from cavitating (sets the condensing pressure when no receiver is present)."),
+        charge: num("Refrigerant charge (heat exchangers)", "Power cycle", "kg", 1.0)
+            .when("closure", &["Refrigerant charge"])
+            .help("Mass of working fluid in the internal volumes of the condensers and evaporators (sets the condensing pressure)."),
+        perf: choice("Performance model", "Pump", PUMP_PERF, PUMP_PERF[0])
+            .help("Displacement: ṁ = η_v·ρ·V_d·n (diaphragm, gear, piston pumps; the flow does not depend on the pressure rise). Head curve: centrifugal pump with Δp = Δp_0·[(n/n_r)² − (Q/Q_max)²], so the flow follows from the pressure rise the turbine needs."),
+        disp: num("Displacement", "Pump", "cm³", 5.0)
+            .when("perf", &["Displacement (positive-displacement pump)"])
+            .help("Swept volume per revolution."),
+        eta_v: num("Volumetric efficiency η_v", "Pump", "-", 0.95)
+            .when("perf", &["Displacement (positive-displacement pump)"])
+            .help("ṁ = η_v·ρ_suction·V_d·n; ≈ 0.9 to 0.98 for liquids."),
+        dp0: num("Shut-off pressure rise Δp_0", "Pump", "bar", 25.0)
+            .when("perf", &["Head curve (centrifugal pump)"])
+            .help("Pressure rise at zero flow and the rated speed."),
+        q_max: num("Free-delivery flow Q_max", "Pump", "L/s", 0.2)
+            .when("perf", &["Head curve (centrifugal pump)"])
+            .help("Volume flow at zero pressure rise and the rated speed."),
+        n_ref: num("Rated speed", "Pump", "rpm", 3000.0)
+            .when("perf", &["Head curve (centrifugal pump)"])
+            .help("Speed of the head curve (affinity laws: Q ∝ n, Δp ∝ n²)."),
+        eta_is: num("Isentropic efficiency", "Pump", "-", 0.65)
+            .help("Overall: shaft power = ṁ·(h_2s − h_1)/η_is, with h_2s the isentropic enthalpy at the discharge pressure."),
+        eta_motor: num("Motor efficiency", "Pump", "-", 0.9)
+            .help("Electrical input = shaft power / η for a speed-driven pump (the net-power channels use shaft power)."),
+        drive: choice("Drive", "Drive", PWR_DRIVES, PWR_DRIVES[0])
+            .help("Pump speed source: a prescribed speed over time, or a Chrono shaft wired to 'shaft' (motor), which it loads with its torque."),
+        rpm: func("Speed", "Drive", "t [s]", "rpm", FnSpec::Const { v: 3000.0 })
+            .when("drive", &["Speed over time"])
+            .help("Prescribed pump speed over time (0 stops the cycle; PID-controllable). Setting the flow sets the high pressure of the cycle."),
+        rpm_static: num("Speed in the Static study", "Drive", "rpm", 3000.0)
+            .when("drive", &["Shaft (shaft interface)"])
+            .help("Pump speed used in the Static study when the drive is a Chrono shaft."),
+        tau: num("Start-up time constant", "Drive", "s", 0.0)
+            .help("First-order lag of the speed after a speed step; 0 instant."),
+        housing_axis: vec3("Shaft axis in the housing frame", "Drive", "-", [0.0, 0.0, 1.0])
+            .help("Direction of positive shaft rotation in the frame of the body wired to 'housing': the reaction of the shaft torque acts on that body about this axis. Unused while the housing interface is open (the reaction goes to the ground)."),
+    }
+}
+
+crate::define_params! {
+    /// Typed parameter schema and runtime accessor for `ref_turbine`.
+    pub struct RefTurbineParams {
+        mdot_d: num("Design mass flow", "Swallowing (design point)", "kg/s", 0.1)
+            .help("Mass flow at the design point of Stodola's law: ṁ√T_in/p_in = K·√(1 − (p_out/p_in)²), with K fixed by this point."),
+        p_in_d: num("Design inlet pressure", "Swallowing (design point)", "bar", 15.0)
+            .help("Inlet pressure of the design point."),
+        t_in_d: num("Design inlet temperature", "Swallowing (design point)", "K", 395.0)
+            .help("Inlet temperature of the design point (superheated vapor: above the saturation temperature at the design inlet pressure)."),
+        p_out_d: num("Design outlet pressure", "Swallowing (design point)", "bar", 2.0)
+            .help("Outlet pressure of the design point."),
+        stodola: choice("Swallowing law", "Swallowing (design point)", STODOLA, STODOLA[0])
+            .help("Temperature form ṁ√T/p = K√(1 − π²) (ideal-gas-like vapors, steam); density form ṁ/√(p·ρ) = K√(1 − π²) (organic vapors close to the dome, where the real density departs from p/(R·T))."),
+        eta_is: num("Isentropic efficiency", "Turbine", "-", 0.75)
+            .help("h_out = h_in − η_is·(h_in − h_out,s); constant, or the value at the design speed for the velocity-ratio curve. Typical: 0.7–0.85 (ORC expanders, small steam turbines)."),
+        eta_model: choice("Efficiency model", "Turbine", TURB_ETA, TURB_ETA[0])
+            .help("Constant, or a parabola over the velocity ratio ν = u/√(2·Δh_s) of the wheel: η = η_d·(1 − c·(ν/ν_d − 1)²), with ν/ν_d = (n/n_d)·√(Δh_s,d/Δh_s). It gives the turbine a finite stall torque and a runaway speed (η = 0)."),
+        c_nu: num("Velocity-ratio curvature c", "Turbine", "-", 1.0)
+            .when("eta_model", &["Velocity-ratio curve"])
+            .help("1: the classic η/η_d = 2·(ν/ν_d) − (ν/ν_d)² of a single stage; smaller: a flatter curve."),
+        rpm_d: num("Design speed", "Turbine", "rpm", 6000.0)
+            .help("Speed of the design point (reference of the velocity ratio; also the default of the prescribed speed)."),
+        x_wet: num("Wet-expansion warning below quality", "Turbine", "-", 0.9)
+            .help("A warning is logged when the outlet vapor quality falls below this value (blade erosion of steam turbines); 0 disables it. Dry organic fluids leave superheated."),
+        drive: choice("Drive", "Drive", PWR_DRIVES, PWR_DRIVES[0])
+            .help("Shaft speed source: a prescribed speed over time, or the Chrono shaft wired to 'shaft' (a generator, a load), which the turbine drives with its torque P/ω (finite stall torque with the velocity-ratio curve)."),
+        rpm: func("Speed", "Drive", "t [s]", "rpm", FnSpec::Const { v: 6000.0 })
+            .when("drive", &["Speed over time"])
+            .help("Prescribed turbine speed over time."),
+        rpm_static: num("Speed in the Static study", "Drive", "rpm", 6000.0)
+            .when("drive", &["Shaft (shaft interface)"])
+            .help("Speed used in the Static study when the drive is a Chrono shaft."),
+        housing_axis: vec3("Shaft axis in the housing frame", "Drive", "-", [0.0, 0.0, 1.0])
+            .help("Direction of positive shaft rotation in the frame of the body wired to 'housing': the reaction of the shaft torque acts on that body about this axis. Unused while the housing interface is open (the reaction goes to the ground)."),
+    }
+}
+
 pub fn defs() -> Vec<CompDef> {
     vec![
         cr(
@@ -404,6 +500,32 @@ pub fn defs() -> Vec<CompDef> {
                 crate::comp_def::housing_interface(Side::Bottom),
             ],
             RefCompressorParams::param_defs(),
+        ),
+        cr(
+            "ref_pump",
+            "Feed Pump",
+            "⊚",
+            "Feed pump that owns a power-cycle loop (Rankine / organic Rankine): the ring from its discharge 'out' through [the cold side of a recuperator,] the evaporators, the turbine, [the hot side of the recuperator,] the condensers [and a receiver] back to its suction 'in'. Displacement pump ṁ = η_v·ρ·V_d·n or centrifugal head curve, shaft power ṁ·(h_2s − h_1)/η_is. The pump flow fixes the high pressure (the turbine swallows it, Stodola's law); the working fluid and the low-side closure are set here. Reports the cycle's net power, thermal efficiency, back-work ratio and heat flows. Quasi-steady cycle at every step (no storage); drive: a speed over time or a Chrono shaft.",
+            vec![
+                rp("in", Side::Left),
+                rp("out", Side::Right),
+                interface("shaft", Domain::Shaft, false, Side::Bottom),
+                crate::comp_def::housing_interface(Side::Bottom),
+            ],
+            RefPumpParams::param_defs(),
+        ),
+        cr(
+            "ref_turbine",
+            "Turbine / Expander",
+            "◔",
+            "Turbine or expander of a power cycle: adiabatic expansion from the high to the low pressure with the isentropic efficiency (constant, or a parabola over the velocity ratio), ṁ from Stodola's law ṁ√T_in/p_in = K·√(1 − (p_out/p_in)²) fixed by a design point, shaft power ṁ·(h_in − h_out). Drives a Chrono shaft with the torque P/ω ('shaft', reaction on the body wired to 'housing') or runs at a prescribed speed. Warns of wet expansion below the set outlet quality.",
+            vec![
+                rp("in", Side::Left),
+                rp("out", Side::Right),
+                interface("shaft", Domain::Shaft, false, Side::Bottom),
+                crate::comp_def::housing_interface(Side::Top),
+            ],
+            RefTurbineParams::param_defs(),
         ),
         cr(
             "ref_condenser",
@@ -476,7 +598,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_refrig(kind) {
         return "";
     }
-    "A refrigerant loop is the ring of refrigerant interfaces (teal) from a compressor's discharge 'out' through the condensers / gas cooler, a receiver, an internal heat exchanger, exactly one expansion valve, the evaporators and an accumulator back to its suction 'in'. Wire every 'out' to the next 'in'. The elements between the compressor and the valve are the high side, the others the low side.\n\nTransient study, dynamic model (default): every exchanger cell and vessel stores refrigerant mass and energy, each component has a rated pressure drop, controlled valves follow their setpoint with a sensor lag, and while the compressor stands the pressures equalize through the expansion device and the refrigerant migrates. The total charge is conserved. Gravity: the Run Setup's gravity adds the static head of the refrigerant between components of different 'Elevation' (liquid columns, risers, thermosiphon loops); switch it off with 'Gravity' on the compressor. Quasi-steady model (compressor attribute, and always in the Static study): the steady cycle at every step, without pressure drops. Cold rooms, cabinets, products, water tanks and exchanger walls are Thermal Masses wired to the heat interfaces of the evaporators and condensers.\n\nClosures (steady cycle, and the design cycle that sizes the dynamic model): the low pressure follows from the valve (superheat setpoint, or the orifice flow) or a suction accumulator; the high pressure from a receiver, a high-pressure control valve, or the compressor's subcooling / charge setting.\n\nCascades: wire the condenser of the low stage and the evaporator of the high stage (both 'Wall' secondary sides) to one Thermal Mass, the cascade heat exchanger wall.\n\nResults: channels of every element (pressures, temperatures, superheat, subcooling, quality, heat flows, COP), and the p–h and T–s diagrams of the last running state of every loop in the Curves tab.\n\nRefrigerant properties come from Cantera's pure fluids (needs a build with Cantera)."
+    "A refrigerant loop is the ring of refrigerant interfaces (teal) from a compressor's discharge 'out' through the condensers / gas cooler, a receiver, an internal heat exchanger, exactly one expansion valve, the evaporators and an accumulator back to its suction 'in'. Wire every 'out' to the next 'in'. The elements between the compressor and the valve are the high side, the others the low side.\n\nTransient study, dynamic model (default): every exchanger cell and vessel stores refrigerant mass and energy, each component has a rated pressure drop, controlled valves follow their setpoint with a sensor lag, and while the compressor stands the pressures equalize through the expansion device and the refrigerant migrates. The total charge is conserved. Gravity: the Run Setup's gravity adds the static head of the refrigerant between components of different 'Elevation' (liquid columns, risers, thermosiphon loops); switch it off with 'Gravity' on the compressor. Quasi-steady model (compressor attribute, and always in the Static study): the steady cycle at every step, without pressure drops. Cold rooms, cabinets, products, water tanks and exchanger walls are Thermal Masses wired to the heat interfaces of the evaporators and condensers.\n\nClosures (steady cycle, and the design cycle that sizes the dynamic model): the low pressure follows from the valve (superheat setpoint, or the orifice flow) or a suction accumulator; the high pressure from a receiver, a high-pressure control valve, or the compressor's subcooling / charge setting.\n\nCascades: wire the condenser of the low stage and the evaporator of the high stage (both 'Wall' secondary sides) to one Thermal Mass, the cascade heat exchanger wall.\n\nResults: channels of every element (pressures, temperatures, superheat, subcooling, quality, heat flows, COP), and the p–h and T–s diagrams of the last running state of every loop in the Curves tab.\n\nPower cycles (Rankine / organic Rankine): a Feed Pump (ref_pump) owns the loop instead of a compressor. Wire pump out → [recuperator cold side] → Evaporator (boiler) → Turbine (ref_turbine) → [recuperator hot side] → Condenser → [Liquid Receiver] → pump in; no expansion valve. The pump flow is imposed and the turbine swallows it at the high pressure its Stodola law gives (ṁ√T/p = K√(1 − (p_out/p_in)²), K from a design point); the low pressure follows from the receiver, the condenser subcooling or the charge. The cycle is quasi-steady at every step (no refrigerant storage; the dynamics come from the thermal nodes and the shafts). The pump reports the net power, thermal efficiency and back-work ratio. The turbine drives a Chrono shaft (generator) or runs at a prescribed speed.\n\nRefrigerant properties come from Cantera's pure fluids (needs a build with Cantera)."
 }
 
 // ------------------------------------------------------------------------------------- topology
@@ -490,12 +612,22 @@ pub enum Role {
     Accum,
     IhxHot,
     IhxCold,
+    /// turbine / expander of a power cycle
+    Turbine,
 }
 
-/// Elements of a loop in flow order from the compressor discharge: (component id, role).
+/// Elements of a loop in flow order from the discharge of its owner (compressor, or feed pump of a power cycle):
+/// (component id, role).
 pub struct Topo {
+    /// the owner of the loop: a `ref_compressor`, or a `ref_pump` when `power`
     pub comp: u32,
     pub seq: Vec<(u32, Role)>,
+    /// power cycle (owned by a feed pump)
+    pub power: bool,
+}
+
+fn is_owner(kind: &str) -> bool {
+    matches!(kind, "ref_compressor" | "ref_pump")
 }
 
 fn outlet(interface: &str) -> bool {
@@ -542,7 +674,7 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
                     return Err((
                         Some(c.id),
                         format!(
-                            "refrigerant interface '{}' is not connected: every element sits in a closed loop (compressor out → condenser → expansion valve → evaporator → compressor in); wire it to the next element's 'in' or the previous element's 'out'",
+                            "refrigerant interface '{}' is not connected: every element sits in a closed loop (compressor out → condenser → expansion valve → evaporator → compressor in, or pump out → evaporator → turbine → condenser → pump in); wire it to the next element's 'in' or the previous element's 'out'",
                             pt.name
                         ),
                     ));
@@ -559,7 +691,8 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
     }
     let mut seen: HashSet<(u32, String)> = HashSet::new();
     let mut loops = vec![];
-    for c in p.components.iter().filter(|c| c.kind == "ref_compressor") {
+    for c in p.components.iter().filter(|c| is_owner(&c.kind)) {
+        let power = c.kind == "ref_pump";
         let mut seq = vec![];
         let mut cur = (c.id, "out".to_string());
         loop {
@@ -570,10 +703,10 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
                 break;
             }
             let Some(nc) = p.comp(nid) else { return Err((Some(c.id), "broken refrigerant connection".into())) };
-            if nc.kind == "ref_compressor" {
+            if is_owner(&nc.kind) {
                 return Err((
                     Some(c.id),
-                    format!("the loop reaches a second compressor ({}): each loop has one compressor", nc.name),
+                    format!("the loop reaches a second compressor or pump ({}): each loop has one", nc.name),
                 ));
             }
             if !seen.insert((nid, pin.clone())) || seq.len() > 4 * p.components.len() {
@@ -582,6 +715,7 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
             let role = match (nc.kind.as_str(), pin.as_str()) {
                 ("ref_condenser" | "ref_evaporator", _) => Role::Hx,
                 ("ref_valve", _) => Role::Valve,
+                ("ref_turbine", _) => Role::Turbine,
                 ("ref_receiver", _) => Role::Receiver,
                 ("ref_accumulator", _) => Role::Accum,
                 ("ref_ihx", "hot_in") => Role::IhxHot,
@@ -597,6 +731,26 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
             cur = (nid, out.to_string());
         }
         let valves = seq.iter().filter(|(_, r)| *r == Role::Valve).count();
+        let turbines = seq.iter().filter(|(_, r)| *r == Role::Turbine).count();
+        if power {
+            if valves > 0 || seq.iter().any(|(_, r)| *r == Role::Accum) {
+                return Err((
+                    Some(c.id),
+                    "a power cycle has no expansion valve or suction accumulator: the turbine sets the pressure drop and a receiver after the condenser sets the low pressure".into(),
+                ));
+            }
+            if turbines != 1 {
+                return Err((
+                    Some(c.id),
+                    format!("a power cycle has exactly one turbine ({turbines} in the loop): wire pump out → evaporator → turbine → condenser → pump in"),
+                ));
+            }
+            loops.push(Topo { comp: c.id, seq, power: true });
+            continue;
+        }
+        if turbines > 0 {
+            return Err((Some(c.id), "a turbine belongs in a power cycle: give the loop a Feed Pump (ref_pump) instead of a compressor".into()));
+        }
         if valves == 0 {
             return Err((Some(c.id), "the loop has no expansion valve: add an Expansion Valve (ref_valve) between the condenser outlet (or receiver) and the evaporator inlet".into()));
         }
@@ -608,17 +762,150 @@ pub fn topology(p: &Project) -> Result<Vec<Topo>, (Option<u32>, String)> {
                 ),
             ));
         }
-        loops.push(Topo { comp: c.id, seq });
+        loops.push(Topo { comp: c.id, seq, power: false });
     }
-    for c in p.components.iter().filter(|c| is_refrig(&c.kind) && c.kind != "ref_compressor") {
+    for c in p.components.iter().filter(|c| is_refrig(&c.kind) && !is_owner(&c.kind)) {
         let ins: Vec<&str> = if c.kind == "ref_ihx" { vec!["hot_in", "cold_in"] } else { vec!["in"] };
         for i in ins {
             if !seen.contains(&(c.id, i.to_string())) {
-                return Err((Some(c.id), "not in a refrigerant loop with a compressor".into()));
+                return Err((Some(c.id), "not in a refrigerant loop with a compressor or feed pump".into()));
             }
         }
     }
     Ok(loops)
+}
+
+/// Model checks of one power loop (owned by a feed pump).
+fn validate_power(p: &Project, l: &Topo, out: &mut Vec<Issue>) {
+    let err = |out: &mut Vec<Issue>, id: Option<u32>, m: String| {
+        out.push(Issue { error: true, comp: id, conn: None, msg: m })
+    };
+    let first_case = p.cases.cases.iter().position(|cs| cs.active).unwrap_or(0);
+    let num_of = |id: u32, key: &str| -> Option<f64> {
+        let c = p.comp(id)?;
+        match c.params.get(key) {
+            Some(crate::model::Value::Num(v)) => Some(*v),
+            Some(crate::model::Value::Param(name)) => p.cases.value(name, first_case),
+            None => crate::library::def(&c.kind)
+                .and_then(|d| d.param(key))
+                .and_then(|d| if let crate::model::Value::Num(v) = d.default { Some(v) } else { None }),
+            _ => None,
+        }
+    };
+    let choice_of = |id: u32, key: &str| -> String {
+        let c = p.comp(id);
+        match c.and_then(|c| c.params.get(key)) {
+            Some(crate::model::Value::Choice(s)) => s.clone(),
+            _ => c
+                .and_then(|c| crate::library::def(&c.kind))
+                .and_then(|d| d.param(key))
+                .map(|d| d.default.display())
+                .unwrap_or_default(),
+        }
+    };
+    let wired = |id: u32, interface: &str| {
+        p.connections
+            .iter()
+            .any(|x| (x.a.comp == id && x.a.interface == interface) || (x.b.comp == id && x.b.interface == interface))
+    };
+    let kind_of = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
+    let t_idx = l.seq.iter().position(|(_, r)| *r == Role::Turbine).unwrap_or(0);
+    let turbine = l.seq[t_idx].0;
+    for (i, (id, r)) in l.seq.iter().enumerate() {
+        let high = i < t_idx;
+        match r {
+            Role::Hx if high && kind_of(*id) == "ref_condenser" => {
+                err(out, Some(*id), "a condenser belongs after the turbine (low-pressure side) of a power cycle".into())
+            }
+            Role::Hx if !high && kind_of(*id) == "ref_evaporator" => err(
+                out,
+                Some(*id),
+                "an evaporator belongs between the pump and the turbine (high-pressure side); reheat is not supported"
+                    .into(),
+            ),
+            Role::Receiver if high => {
+                err(out, Some(*id), "a liquid receiver belongs after the condenser (low-pressure side) of a power cycle".into())
+            }
+            Role::IhxHot if high => err(
+                out,
+                Some(*id),
+                "the hot side of a recuperator takes the turbine exhaust: wire 'hot_in' after the turbine and 'cold_in' to the pump discharge".into(),
+            ),
+            Role::IhxCold if !high => err(
+                out,
+                Some(*id),
+                "the cold side of a recuperator takes the pump discharge liquid: wire 'cold_in' ahead of the evaporator".into(),
+            ),
+            _ => {}
+        }
+    }
+    let has = |high: bool, kind: &str| {
+        l.seq.iter().enumerate().any(|(i, (id, r))| *r == Role::Hx && (i < t_idx) == high && kind_of(*id) == kind)
+    };
+    if !has(true, "ref_evaporator") {
+        err(out, Some(l.comp), "the power cycle needs an evaporator between the pump and the turbine".into());
+    }
+    if !has(false, "ref_condenser") {
+        err(out, Some(l.comp), "the power cycle needs a condenser between the turbine and the pump".into());
+    }
+    let pump = l.comp;
+    let bad = |id: u32, key: &str, lo: f64, hi: f64| num_of(id, key).is_some_and(|v| !(v > lo && v <= hi));
+    if choice_of(pump, "perf") == PUMP_PERF[0] {
+        if bad(pump, "disp", 0.0, f64::INFINITY) {
+            err(out, Some(pump), "pump displacement must be positive".into());
+        }
+        if bad(pump, "eta_v", 0.0, 1.0) {
+            err(out, Some(pump), "pump volumetric efficiency must lie in (0, 1]".into());
+        }
+    } else if bad(pump, "dp0", 0.0, f64::INFINITY)
+        || bad(pump, "q_max", 0.0, f64::INFINITY)
+        || bad(pump, "n_ref", 0.0, f64::INFINITY)
+    {
+        err(out, Some(pump), "the pump head curve needs a positive shut-off pressure rise, free-delivery flow and rated speed".into());
+    }
+    if bad(pump, "eta_is", 0.0, 1.0) || bad(pump, "eta_motor", 0.0, 1.0) {
+        err(out, Some(pump), "pump isentropic and motor efficiencies must lie in (0, 1]".into());
+    }
+    if num_of(pump, "tau").is_some_and(|v| v < 0.0) {
+        err(out, Some(pump), "pump start-up time constant cannot be negative".into());
+    }
+    if bad(turbine, "mdot_d", 0.0, f64::INFINITY)
+        || bad(turbine, "p_in_d", 0.0, f64::INFINITY)
+        || bad(turbine, "t_in_d", 0.0, f64::INFINITY)
+        || bad(turbine, "p_out_d", 0.0, f64::INFINITY)
+        || bad(turbine, "rpm_d", 0.0, f64::INFINITY)
+    {
+        err(out, Some(turbine), "the design point of the swallowing law (mass flow, pressures, temperature, speed) must be positive".into());
+    }
+    if let (Some(pi), Some(po)) = (num_of(turbine, "p_in_d"), num_of(turbine, "p_out_d"))
+        && po >= pi
+    {
+        err(out, Some(turbine), "the design outlet pressure must lie below the design inlet pressure".into());
+    }
+    if bad(turbine, "eta_is", 0.0, 1.0) {
+        err(out, Some(turbine), "turbine isentropic efficiency must lie in (0, 1]".into());
+    }
+    if num_of(turbine, "c_nu").is_some_and(|v| v < 0.0) {
+        err(out, Some(turbine), "the velocity-ratio curvature cannot be negative".into());
+    }
+    for id in [pump, turbine] {
+        let drive = choice_of(id, "drive");
+        let shaft = drive == PWR_DRIVES[1];
+        if shaft && !wired(id, "shaft") {
+            err(out, Some(id), "the shaft drive needs a shaft wired to the 'shaft' interface".into());
+        }
+        if !shaft && wired(id, "shaft") {
+            out.push(Issue {
+                error: false,
+                comp: Some(id),
+                conn: None,
+                msg: format!(
+                    "the 'shaft' interface is wired, but 'Drive' is '{drive}' — the shaft connection is ignored (switch 'Drive' to '{}' to use it)",
+                    PWR_DRIVES[1]
+                ),
+            });
+        }
+    }
 }
 
 /// Model checks of the refrigerant loops.
@@ -659,6 +946,10 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
     };
     for l in &loops {
+        if l.power {
+            validate_power(p, l, out);
+            continue;
+        }
         let valve = l.seq.iter().position(|(_, r)| *r == Role::Valve).unwrap_or(0);
         let vmode = choice(l.seq[valve].0, "mode");
         let accs = l.seq.iter().filter(|(_, r)| *r == Role::Accum).count();

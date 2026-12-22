@@ -59,6 +59,7 @@ pub fn setup(project: &Project, case: usize) -> Result<Setup, String> {
             }
         } else {
             s.file = sp.mech.split_whitespace().next().unwrap_or("gri30.yaml").to_string();
+            s.phase = crate::chem::preset_phase(&s.file).to_string();
         }
         (s.oxidizer, s.p_amb, s.t_amb) = (sp.oxidizer, sp.p_amb, sp.t_amb);
         (s.cfl, s.chem_tmin, s.rtol, s.atol, s.species_out) =
@@ -72,14 +73,36 @@ pub fn composition(p: &P, mech: &Mech, oxidizer: &str) -> Result<Vec<f64>, Strin
     let name = &p.comp.name;
     let r = match p.choice("comp").as_str() {
         m if m == COMP_MODES[1] => mech.fuel_air(&p.text("fuel"), oxidizer, p.num("phi")?),
-        m if m == COMP_MODES[2] => {
-            mech.fuel_air(&p.text("fuel"), oxidizer, p.num("phi")?).and_then(|y| mech.complete_combustion(&y))
-        }
+        m if m == COMP_MODES[2] => burned_composition(mech, &p.text("fuel"), oxidizer, p.num("phi")?),
         m if m == COMP_MODES[3] => mech.y_of_x(&p.text("x")),
         m if m == COMP_MODES[4] => mech.y_of_y(&p.text("x")),
         _ => mech.y_of_x(oxidizer),
     };
     r.map_err(|e| format!("{name}: {e}"))
+}
+
+/// Mass fractions of the complete-combustion products of the fuel-air mixture at equivalence ratio `phi`, in the species
+/// of `mech`. A compacted mechanism keeps only the products of such a component (the fuel is not an active species), so
+/// the mixture and its stoichiometry are evaluated on the full mechanism and the products are mapped by species name.
+fn burned_composition(mech: &Mech, fuel: &str, oxidizer: &str, phi: f64) -> Result<Vec<f64>, String> {
+    let burn = |m: &Mech| m.fuel_air(fuel, oxidizer, phi).and_then(|y| m.complete_combustion(&y));
+    if mech.n() >= mech.full_n {
+        return burn(mech);
+    }
+    let full = thermo::load(&mech.file, &mech.phase)?;
+    let yf = burn(&full)?;
+    let mut y = vec![0.0; mech.n()];
+    for (k, &yk) in yf.iter().enumerate() {
+        if yk <= 0.0 {
+            continue;
+        }
+        let sp = &full.species[k].name;
+        match mech.index(sp) {
+            Some(j) => y[j] = yk,
+            None => return Err(format!("burned mixture species {sp} is not an active species of the compacted mechanism")),
+        }
+    }
+    Ok(y)
 }
 
 /// Role of a gas interface.
@@ -1122,6 +1145,7 @@ pub(crate) fn build(
                         power_int: 0.0,
                         power_mean: 0.0,
                         phi: 0.0,
+                        diag: Default::default(),
                     },
                 );
             }
@@ -1140,11 +1164,14 @@ pub(crate) fn build(
                         eta_max: tp.eta_max.clamp(1e-3, 1.0),
                         bsr_opt: tp.bsr_opt.max(1e-3),
                         shaft: si,
+                        eta_mech: tp.eta_mech.clamp(0.0, 1.0),
+                        c_drag: tp.c_drag.max(0.0),
                         eta: 0.0,
                         pr: 1.0,
                         power: 0.0,
                         power_int: 0.0,
                         power_mean: 0.0,
+                        diag: Default::default(),
                     },
                 );
             }

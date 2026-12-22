@@ -59,7 +59,8 @@ pub fn build() -> Project {
         180.0,
         &[
             ("mode", ch("Reactivity step (ROS2 + feedback)")),
-            ("p0", n(1.0e6)),
+            // the thermal power P0 comes from the wired CorePower and the sink temperature from the T0 of the wired
+            // CoolantDomain (they override the attributes p0 and t_sink of this component); hx_ua has no wired source
             ("rho_step_dollars", n(0.25)),
             ("alpha_fuel", n(-2.5e-5)),
             ("alpha_coolant", n(-1.5e-4)),
@@ -69,7 +70,6 @@ pub fn build() -> Project {
             ("flow_area", n(0.05)),
             ("k_loss", n(12.0)),
             ("hx_ua", n(5.0e4)),
-            ("t_sink", n(313.15)),
             ("duration", n(30.0)),
             ("dt", n(0.1)),
         ],

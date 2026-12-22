@@ -21,6 +21,8 @@ use crate::run::CaseResult;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
+mod power;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drive {
     Speed,
@@ -67,7 +69,7 @@ pub struct LoopRt {
 /// implicit step, so over a step it gives a little more or less than the refrigerant received; the
 /// difference is handed back in the next step.
 #[derive(Clone, Copy, Debug, Default)]
-struct Settle {
+pub(super) struct Settle {
     /// heat into the refrigerant [W] handed to the thermal node in the last published step, and that step's length [s] (0: none)
     q: f64,
     dt: f64,
@@ -98,6 +100,8 @@ fn smoothstep(x: f64) -> f64 {
 /// Refrigerant loops of a model.
 pub struct RefRt {
     pub loops: Vec<LoopRt>,
+    /// power cycles (loops owned by a feed pump)
+    power: Vec<power::PowerRt>,
     pub out: Vec<f64>,
     /// models without Chrono parts (refrigerant, thermal and circuit components only)
     pub pure: bool,
@@ -135,7 +139,7 @@ pub(crate) fn build(
         .then(|| crate::thermal_net::HeatNets::new(project));
     let mut loops = vec![];
     let mut dyn_specs: Vec<Option<(DynSpec, Vec<ElemSpec>)>> = vec![];
-    for t in &topo {
+    for t in topo.iter().filter(|t| !t.power) {
         let cc = project.comp(t.comp).ok_or("missing compressor")?;
         let p = P { comp: cc, project, case };
         let ce = ctxe(&cc.name);
@@ -206,6 +210,7 @@ pub(crate) fn build(
             let z = q.num("elevation").map_err(&e)?;
             let mut ihx_eps = 0.5;
             elems.push(match role {
+                Role::Turbine => return Err(e("a turbine belongs in a power cycle (feed pump loop)".into())),
                 Role::Valve => ElemSpec { z, ..ElemSpec::default() },
                 Role::Receiver => {
                     let rp = RefReceiverParams::try_read(&q).map_err(&e)?;
@@ -258,71 +263,7 @@ pub(crate) fn build(
             match role {
                 Role::Hx => {
                     let evap = c.kind == "ref_evaporator";
-                    let sec = if q.choice("secondary") == super::SECONDARY[1] {
-                        Sec::Wall
-                    } else {
-                        let arr = match q.choice("arrangement").as_str() {
-                            "Counter flow" => Arr::Counter,
-                            "Parallel flow" => Arr::Parallel,
-                            _ => Arr::Cross,
-                        };
-                        let flow = q.num("flow").map_err(&e)?;
-                        let cp = q.num("cp").map_err(&e)?;
-                        if flow < 0.0 {
-                            return Err(e("secondary mass flow cannot be negative".into()));
-                        }
-                        if cp <= 0.0 {
-                            return Err(e("secondary specific heat must be positive".into()));
-                        }
-                        Sec::Stream { c: flow * cp, arr }
-                    };
-                    let ext = match thermal.as_mut() {
-                        Some(th) => th.ext_attach(c.id, "heat").map_err(&e)?,
-                        None => None,
-                    };
-                    let t_in_fn = q.func("T_in");
-                    let gp = RefHxGeomParams::try_read(&q).map_err(&e)?;
-                    let geo = if gp.geometry == super::GEOMETRY[1] {
-                        Some(Geom {
-                            circuits: gp.circuits.max(1) as f64,
-                            len: gp.tube_len.max(1e-3),
-                            d: gp.tube_id.max(0.1) * 1e-3,
-                            bend_k: gp.bend_k.max(0.0),
-                            bends: gp.bends.max(0.0),
-                            rough: gp.rough.max(0.0) * 1e-6,
-                            header_vol: gp.header_vol.max(0.0) * 1e-3,
-                        })
-                    } else {
-                        None
-                    };
-                    hxs.push(Hx {
-                        comp: c.name.clone(),
-                        evap,
-                        ua: q.num("ua").map_err(&e)?.max(0.0),
-                        ua1: q.num("ua1").map_err(&e)?.clamp(0.0, 10.0),
-                        nseg: (q.int("nseg").map_err(&e)?.clamp(2, 400)) as usize,
-                        vol: match &geo {
-                            Some(g) => g.volume(),
-                            None => q.num("vol").map_err(&e)?.max(0.0) * 1e-3,
-                        },
-                        sec,
-                        fan: q.func("fan"),
-                        t_sec: t_in_fn.eval(0.0),
-                        t_in_fn,
-                        ext,
-                        fan_now: 1.0,
-                        q: 0.0,
-                        h_in: 0.0,
-                        h_out: 0.0,
-                        out: None,
-                        t_sec_out: 0.0,
-                        mass: 0.0,
-                        g: 0.0,
-                        path: vec![],
-                        moist: None,
-                        q_lat: 0.0,
-                        geo,
-                    });
+                    hxs.push(make_hx(c, &q, evap, thermal)?);
                     let i = hxs.len() - 1;
                     // a Moist-Air Coil on the heat node of this evaporator adds the humidity, frost and defrost
                     if evap && let (Some(nt), Some(net)) = (&nets, nets.as_ref().and_then(|n| n.net(c.id, "heat"))) {
@@ -343,6 +284,7 @@ pub(crate) fn build(
                     }
                     seq.push(Elem::Hx(i));
                 }
+                Role::Turbine => return Err(e("a turbine belongs in a power cycle (feed pump loop)".into())),
                 Role::Valve => {
                     let vp = RefValveParams::try_read(&q).map_err(&e)?;
                     let mode = match vp.mode.as_str() {
@@ -507,6 +449,10 @@ pub(crate) fn build(
             cycle_cache: None,
         });
     }
+    let mut power = vec![];
+    for t in topo.iter().filter(|t| t.power) {
+        power.push(power::build(cx, project, case, t, shaft_interfaces, thermal)?);
+    }
     let pure = project.components.iter().all(|c| {
         super::is_refrig(&c.kind)
             || crate::thermal_net::is_thermal(&c.kind)
@@ -515,6 +461,7 @@ pub(crate) fn build(
     });
     let mut rt = RefRt {
         loops,
+        power,
         out: vec![],
         pure,
         warnings: vec![],
@@ -594,6 +541,174 @@ pub(crate) fn build(
         ));
     }
     Ok(Some(rt))
+}
+
+/// Heat exchanger `c` of a loop (`evap`: an evaporator), with its secondary side, thermal-network coupling and
+/// tube-and-fin geometry read from its attributes `q`.
+fn make_hx(
+    c: &crate::model::Component,
+    q: &P,
+    evap: bool,
+    thermal: &mut Option<crate::thermal_net::Runtime>,
+) -> Result<Hx, String> {
+    let e = ctxe(&c.name);
+    let sec = if q.choice("secondary") == super::SECONDARY[1] {
+        Sec::Wall
+    } else {
+        let arr = match q.choice("arrangement").as_str() {
+            "Counter flow" => Arr::Counter,
+            "Parallel flow" => Arr::Parallel,
+            _ => Arr::Cross,
+        };
+        let flow = q.num("flow").map_err(&e)?;
+        let cp = q.num("cp").map_err(&e)?;
+        if flow < 0.0 {
+            return Err(e("secondary mass flow cannot be negative".into()));
+        }
+        if cp <= 0.0 {
+            return Err(e("secondary specific heat must be positive".into()));
+        }
+        Sec::Stream { c: flow * cp, arr }
+    };
+    let ext = match thermal.as_mut() {
+        Some(th) => th.ext_attach(c.id, "heat").map_err(&e)?,
+        None => None,
+    };
+    let t_in_fn = q.func("T_in");
+    let gp = RefHxGeomParams::try_read(q).map_err(&e)?;
+    let geo = if gp.geometry == super::GEOMETRY[1] {
+        Some(Geom {
+            circuits: gp.circuits.max(1) as f64,
+            len: gp.tube_len.max(1e-3),
+            d: gp.tube_id.max(0.1) * 1e-3,
+            bend_k: gp.bend_k.max(0.0),
+            bends: gp.bends.max(0.0),
+            rough: gp.rough.max(0.0) * 1e-6,
+            header_vol: gp.header_vol.max(0.0) * 1e-3,
+        })
+    } else {
+        None
+    };
+    Ok(Hx {
+        comp: c.name.clone(),
+        evap,
+        ua: q.num("ua").map_err(&e)?.max(0.0),
+        ua1: q.num("ua1").map_err(&e)?.clamp(0.0, 10.0),
+        nseg: (q.int("nseg").map_err(&e)?.clamp(2, 400)) as usize,
+        vol: match &geo {
+            Some(g) => g.volume(),
+            None => q.num("vol").map_err(&e)?.max(0.0) * 1e-3,
+        },
+        sec,
+        fan: q.func("fan"),
+        t_sec: t_in_fn.eval(0.0),
+        t_in_fn,
+        ext,
+        fan_now: 1.0,
+        q: 0.0,
+        h_in: 0.0,
+        h_out: 0.0,
+        out: None,
+        t_sec_out: 0.0,
+        mass: 0.0,
+        g: 0.0,
+        path: vec![],
+        moist: None,
+        q_lat: 0.0,
+        geo,
+    })
+}
+
+/// What the thermal network took from each node since the last settlement, against what the refrigerant
+/// received (see [`Settle`]). Guarded on `dt_th > 0` so intermediate refrigerant substeps never re-settle
+/// against stale thermal heat.
+pub(super) fn settle_debts(
+    thermal: Option<&crate::thermal_net::Runtime>,
+    dt: Option<f64>,
+    hxs: &[Hx],
+    settle: &mut [Settle],
+) {
+    let (Some(th), Some(_)) = (thermal, dt) else { return };
+    for (hx, st) in hxs.iter().zip(settle.iter_mut()) {
+        if let Some(i) = hx.ext {
+            let (e_cum, t_cum, dt_last_macro) = th.ext_energy(i);
+            let dt_th = t_cum - st.th_t_prev;
+            if st.dt > 0.0 && dt_th > 1e-15 {
+                if (dt_th - st.dt).abs() <= 1e-9 * st.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * st.dt {
+                    st.debt += (st.q - th.ext_heat(i)) * st.dt;
+                } else {
+                    st.debt += st.q * st.dt - (e_cum - st.th_e_prev);
+                }
+                st.dt = 0.0;
+                st.th_e_prev = e_cum;
+                st.th_t_prev = t_cum;
+            } else if st.dt == 0.0 {
+                st.th_e_prev = e_cum;
+                st.th_t_prev = t_cum;
+            }
+        }
+    }
+}
+
+/// Heat flows of the heat exchangers to the thermal nodes: heat leaving a node = g·(T − t_f) + q, exact at the
+/// current T. `exchanging`: the loop exchanges heat (it runs, or is dynamic).
+pub(super) fn publish_heat(
+    th: &mut crate::thermal_net::Runtime,
+    hxs: &[Hx],
+    settle: &mut [Settle],
+    exchanging: bool,
+    dt: Option<f64>,
+    publish: bool,
+) {
+    for (hx, st) in hxs.iter().zip(settle.iter_mut()) {
+        if let Some(i) = hx.ext {
+            // the node is the air: it gives up the sensible part, the latent part comes with its moisture
+            let qs = hx.q - hx.q_lat;
+            let qr = if exchanging { qs } else { 0.0 };
+            let g_eff = if exchanging && hx.g > 1e-12 { hx.g } else { 0.0 };
+            if let Some(h) = dt {
+                if publish && st.acc_dt == 0.0 {
+                    // Single-step fast path (Fixed mode): bit-identical to single-rate settlement.
+                    let extra = if h > 0.0 { st.debt / h } else { 0.0 };
+                    if g_eff > 0.0 {
+                        th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, extra);
+                    } else {
+                        th.ext_set(i, 0.0, hx.t_sec, qr + extra);
+                    }
+                    (st.q, st.dt) = (qr, h);
+                } else {
+                    st.acc_e += qr * h;
+                    st.acc_g += g_eff * h;
+                    st.acc_gtsec += g_eff * hx.t_sec * h;
+                    st.acc_dt += h;
+                    if publish && st.acc_dt > 0.0 {
+                        let dt_tot = st.acc_dt;
+                        let g_bar = st.acc_g / dt_tot;
+                        let qr_bar = st.acc_e / dt_tot;
+                        let extra = st.debt / dt_tot;
+                        if g_bar > 1e-12 {
+                            let t_sec_bar = st.acc_gtsec / st.acc_g;
+                            th.ext_set(i, g_bar, t_sec_bar - qr_bar / g_bar, extra);
+                        } else {
+                            th.ext_set(i, 0.0, hx.t_sec, qr_bar + extra);
+                        }
+                        (st.q, st.dt) = (qr_bar, dt_tot);
+                        st.acc_e = 0.0;
+                        st.acc_g = 0.0;
+                        st.acc_gtsec = 0.0;
+                        st.acc_dt = 0.0;
+                    }
+                }
+            } else {
+                if g_eff > 0.0 {
+                    th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, 0.0);
+                } else {
+                    th.ext_set(i, 0.0, hx.t_sec, qr);
+                }
+                (st.q, st.dt) = (qr, 0.0);
+            }
+        }
+    }
 }
 
 fn cx_speed(sim: &mut crate::chrono::Sim, shaft: Option<(i32, i32)>) -> f64 {
@@ -708,6 +823,55 @@ impl LoopRt {
     }
 }
 
+/// p–h and T–s curves of one running cycle `diagram` (p, h) of the fluid `f`, with the saturation dome.
+fn cycle_curves(res: &mut CaseResult, c: String, f: &fluid::Fluid, diagram: &[(f64, f64)]) {
+    let dome = f.dome(60);
+    let mut dh: Vec<f64> = dome.iter().map(|d| d.0 / 1e3).collect();
+    let mut dp: Vec<f64> = dome.iter().map(|d| d.5).collect();
+    dh.extend(dome.iter().rev().skip(1).map(|d| d.1 / 1e3));
+    dp.extend(dome.iter().rev().skip(1).map(|d| d.5));
+    let mut ds: Vec<f64> = dome.iter().map(|d| d.2 / 1e3).collect();
+    // liquid side at the bubble point, vapor side at the dew point (equal for pure fluids)
+    let mut dt: Vec<f64> = dome.iter().map(|d| d.6).collect();
+    ds.extend(dome.iter().rev().skip(1).map(|d| d.3 / 1e3));
+    dt.extend(dome.iter().rev().skip(1).map(|d| d.4));
+    let states: Vec<_> = diagram.iter().map(|(p, h)| f.state(*p, *h)).collect();
+    let mut push = |name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool| {
+        res.curves.push(Curve {
+            comp: c.clone(),
+            name: name.into(),
+            x_name: xn.into(),
+            x_unit: xu.into(),
+            unit: u.into(),
+            x,
+            y,
+            log_x: false,
+            log_y,
+            domain: CurveDomain::Refrig,
+        });
+    };
+    push(
+        "p–h cycle",
+        "specific enthalpy",
+        "kJ/kg",
+        "Pa",
+        diagram.iter().map(|d| d.1 / 1e3).collect(),
+        diagram.iter().map(|d| d.0).collect(),
+        true,
+    );
+    push("p–h saturation dome", "specific enthalpy", "kJ/kg", "Pa", dh, dp, true);
+    push(
+        "T–s cycle",
+        "specific entropy",
+        "kJ/(kg·K)",
+        "K",
+        states.iter().map(|s| s.s / 1e3).collect(),
+        states.iter().map(|s| s.t).collect(),
+        false,
+    );
+    push("T–s saturation dome", "specific entropy", "kJ/(kg·K)", "K", ds, dt, false);
+}
+
 impl RefRt {
     /// Sets the speed command [rpm] of the compressor `comp` (control blocks; 'Speed over time' drive, the
     /// start-up lag 'tau' still applies). False when it is not a compressor of the model or not speed driven.
@@ -719,6 +883,9 @@ impl RefRt {
         for l in self.loops.iter_mut().filter(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed) {
             l.rpm = FnSpec::Const { v: rpm.max(0.0) };
             ok = true;
+        }
+        for p in self.power.iter_mut() {
+            ok |= p.set_speed(comp, rpm);
         }
         ok
     }
@@ -745,7 +912,10 @@ impl RefRt {
     /// Whether a refrigerant component has a live-controllable input `key`.
     pub(crate) fn has_live_input(&self, comp: &str, key: &str) -> bool {
         match key {
-            "rpm" => self.loops.iter().any(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed),
+            "rpm" => {
+                self.loops.iter().any(|l| l.lp.comp.comp == comp && l.drive == Drive::Speed)
+                    || self.power.iter().any(|p| p.has_speed_input(comp))
+            }
             "opening" => self.loops.iter().any(|l| {
                 l.lp.valve.comp == comp && !matches!(l.lp.valve.mode, VMode::Orifice(_)) && l.dynamic.is_some()
             }),
@@ -835,27 +1005,7 @@ impl RefRt {
             // What the thermal network took from each node since the last settlement, against what the
             // refrigerant received. Guarded on `dt_th > 0` so intermediate refrigerant substeps never
             // re-settle against stale thermal heat.
-            if let (Some(th), Some(_)) = (thermal.as_deref(), dt) {
-                for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
-                    if let Some(i) = hx.ext {
-                        let (e_cum, t_cum, dt_last_macro) = th.ext_energy(i);
-                        let dt_th = t_cum - st.th_t_prev;
-                        if st.dt > 0.0 && dt_th > 1e-15 {
-                            if (dt_th - st.dt).abs() <= 1e-9 * st.dt && (dt_th - dt_last_macro).abs() <= 1e-9 * st.dt {
-                                st.debt += (st.q - th.ext_heat(i)) * st.dt;
-                            } else {
-                                st.debt += st.q * st.dt - (e_cum - st.th_e_prev);
-                            }
-                            st.dt = 0.0;
-                            st.th_e_prev = e_cum;
-                            st.th_t_prev = t_cum;
-                        } else if st.dt == 0.0 {
-                            st.th_e_prev = e_cum;
-                            st.th_t_prev = t_cum;
-                        }
-                    }
-                }
-            }
+            settle_debts(thermal.as_deref(), dt, &l.lp.hxs, &mut l.settle);
             l.inputs(thermal.as_deref(), t);
             if let (Some(i), Some(th), Drive::Thermostat, false) = (l.sensor, thermal.as_deref(), l.drive, steady) {
                 let ts = th.ext_temp(i);
@@ -979,56 +1129,7 @@ impl RefRt {
             }
             // heat flows to the thermal nodes: heat leaving a node = g·(T − t_f) + q, exact at the current T
             if let Some(th) = thermal.as_deref_mut() {
-                for (hx, st) in l.lp.hxs.iter().zip(l.settle.iter_mut()) {
-                    if let Some(i) = hx.ext {
-                        let exchanging = run || live;
-                        // the node is the air: it gives up the sensible part, the latent part comes with its moisture
-                        let qs = hx.q - hx.q_lat;
-                        let qr = if exchanging { qs } else { 0.0 };
-                        let g_eff = if exchanging && hx.g > 1e-12 { hx.g } else { 0.0 };
-                        if let Some(h) = dt {
-                            if publish && st.acc_dt == 0.0 {
-                                // Single-step fast path (Fixed mode): bit-identical to single-rate settlement.
-                                let extra = if h > 0.0 { st.debt / h } else { 0.0 };
-                                if g_eff > 0.0 {
-                                    th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, extra);
-                                } else {
-                                    th.ext_set(i, 0.0, hx.t_sec, qr + extra);
-                                }
-                                (st.q, st.dt) = (qr, h);
-                            } else {
-                                st.acc_e += qr * h;
-                                st.acc_g += g_eff * h;
-                                st.acc_gtsec += g_eff * hx.t_sec * h;
-                                st.acc_dt += h;
-                                if publish && st.acc_dt > 0.0 {
-                                    let dt_tot = st.acc_dt;
-                                    let g_bar = st.acc_g / dt_tot;
-                                    let qr_bar = st.acc_e / dt_tot;
-                                    let extra = st.debt / dt_tot;
-                                    if g_bar > 1e-12 {
-                                        let t_sec_bar = st.acc_gtsec / st.acc_g;
-                                        th.ext_set(i, g_bar, t_sec_bar - qr_bar / g_bar, extra);
-                                    } else {
-                                        th.ext_set(i, 0.0, hx.t_sec, qr_bar + extra);
-                                    }
-                                    (st.q, st.dt) = (qr_bar, dt_tot);
-                                    st.acc_e = 0.0;
-                                    st.acc_g = 0.0;
-                                    st.acc_gtsec = 0.0;
-                                    st.acc_dt = 0.0;
-                                }
-                            }
-                        } else {
-                            if g_eff > 0.0 {
-                                th.ext_set(i, g_eff, hx.t_sec - qs / g_eff, 0.0);
-                            } else {
-                                th.ext_set(i, 0.0, hx.t_sec, qr);
-                            }
-                            (st.q, st.dt) = (qr, 0.0);
-                        }
-                    }
-                }
+                publish_heat(th, &l.lp.hxs, &mut l.settle, run || live, dt, publish);
             }
             if let Some((sid, item)) = l.shaft {
                 // load torque against the rotation, whichever way the shaft turns
@@ -1051,6 +1152,19 @@ impl RefRt {
                     l.t_on += h;
                 }
             }
+        }
+        for pr in self.power.iter_mut() {
+            pr.update(
+                sim,
+                thermal.as_deref_mut(),
+                t,
+                dt,
+                steady,
+                publish,
+                &mut self.warnings,
+                &mut self.n_warn,
+                &mut self.solves,
+            )?;
         }
         Ok(())
     }
@@ -1094,8 +1208,13 @@ impl RefRt {
             self.update(sim, thermal.as_deref_mut(), 0.0, None, true, true)?;
             let Some(th) = thermal.as_deref_mut() else { break };
             th.steady()?;
-            let now: Vec<f64> =
-                self.loops.iter().flat_map(|l| l.lp.hxs.iter().filter_map(|h| h.ext.map(|i| th.ext_temp(i)))).collect();
+            let now: Vec<f64> = self
+                .loops
+                .iter()
+                .flat_map(|l| l.lp.hxs.iter())
+                .chain(self.power.iter().flat_map(|p| p.pl.hxs.iter()))
+                .filter_map(|h| h.ext.map(|i| th.ext_temp(i)))
+                .collect();
             if now.is_empty() {
                 converged = true;
                 break;
@@ -1124,6 +1243,16 @@ impl RefRt {
                     l.lp.comp.comp,
                     l.lp.residual,
                     l.lp.hint()
+                ));
+            }
+        }
+        for p in &self.power {
+            if p.pl.running() && p.pl.residual > 1e-3 {
+                return Err(format!(
+                    "{}: the power cycle did not converge (residual {:.2e}{}); check the heat exchanger sizes, the secondary temperatures, the pump speed against the design flow of the turbine, and the closure",
+                    p.pl.pump.comp,
+                    p.pl.residual,
+                    p.pl.hint()
                 ));
             }
         }
@@ -1235,6 +1364,9 @@ impl RefRt {
                     lab(&mut v, &coil.comp, n, u);
                 }
             }
+        }
+        for p in &self.power {
+            p.labels(&mut v);
         }
         v
     }
@@ -1374,6 +1506,9 @@ impl RefRt {
                 o.extend(coil.outputs());
             }
         }
+        for p in &self.power {
+            p.outputs(&mut o);
+        }
         for v in o.iter_mut() {
             if !v.is_finite() {
                 *v = 0.0;
@@ -1415,6 +1550,9 @@ impl RefRt {
                 m("discharge pressure", l.lp.p_high / 1e5, "bar");
             }
         }
+        for p in &self.power {
+            p.metrics(out);
+        }
     }
 
     /// p–h and T–s diagrams of the last running state of every loop, with the saturation dome.
@@ -1423,53 +1561,12 @@ impl RefRt {
             if l.diagram.len() < 2 {
                 continue;
             }
-            let f = &l.lp.fluid;
-            let c = format!("{} ({})", l.lp.comp.comp, f.name);
-            let dome = f.dome(60);
-            let mut dh: Vec<f64> = dome.iter().map(|d| d.0 / 1e3).collect();
-            let mut dp: Vec<f64> = dome.iter().map(|d| d.5).collect();
-            dh.extend(dome.iter().rev().skip(1).map(|d| d.1 / 1e3));
-            dp.extend(dome.iter().rev().skip(1).map(|d| d.5));
-            let mut ds: Vec<f64> = dome.iter().map(|d| d.2 / 1e3).collect();
-            // liquid side at the bubble point, vapor side at the dew point (equal for pure fluids)
-            let mut dt: Vec<f64> = dome.iter().map(|d| d.6).collect();
-            ds.extend(dome.iter().rev().skip(1).map(|d| d.3 / 1e3));
-            dt.extend(dome.iter().rev().skip(1).map(|d| d.4));
-            let states: Vec<_> = l.diagram.iter().map(|(p, h)| f.state(*p, *h)).collect();
-            let mut push = |name: &str, xn: &str, xu: &str, u: &str, x: Vec<f64>, y: Vec<f64>, log_y: bool| {
-                res.curves.push(Curve {
-                    comp: c.clone(),
-                    name: name.into(),
-                    x_name: xn.into(),
-                    x_unit: xu.into(),
-                    unit: u.into(),
-                    x,
-                    y,
-                    log_x: false,
-                    log_y,
-                    domain: CurveDomain::Refrig,
-                });
-            };
-            push(
-                "p–h cycle",
-                "specific enthalpy",
-                "kJ/kg",
-                "Pa",
-                l.diagram.iter().map(|d| d.1 / 1e3).collect(),
-                l.diagram.iter().map(|d| d.0).collect(),
-                true,
-            );
-            push("p–h saturation dome", "specific enthalpy", "kJ/kg", "Pa", dh, dp, true);
-            push(
-                "T–s cycle",
-                "specific entropy",
-                "kJ/(kg·K)",
-                "K",
-                states.iter().map(|s| s.s / 1e3).collect(),
-                states.iter().map(|s| s.t).collect(),
-                false,
-            );
-            push("T–s saturation dome", "specific entropy", "kJ/(kg·K)", "K", ds, dt, false);
+            cycle_curves(res, format!("{} ({})", l.lp.comp.comp, l.lp.fluid.name), &l.lp.fluid, &l.diagram);
+        }
+        for p in &self.power {
+            if p.diagram().len() >= 2 {
+                cycle_curves(res, format!("{} ({})", p.pl.pump.comp, p.pl.fluid.name), &p.pl.fluid, p.diagram());
+            }
         }
     }
 
@@ -1502,6 +1599,9 @@ impl RefRt {
                     String::new()
                 }
             );
+        }
+        for p in &self.power {
+            s += &p.summary();
         }
         for l in &self.loops {
             if l.dynamic.as_ref().is_some_and(|d| d.floored) {

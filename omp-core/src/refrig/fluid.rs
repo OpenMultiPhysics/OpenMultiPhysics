@@ -1058,7 +1058,23 @@ impl Fluid {
     fn h_on_seg(&self, p: f64, liquid: bool, idx: usize, target: f64) -> f64 {
         let (j, w) = self.locate(p);
         let (hmin, hl, hv, hmax) = self.bounds(j, w);
-        let xi = root(&|xi: f64| self.seg_at(j, w, liquid, xi, idx) - target, 0.0, 1.0, 1e-10);
+        // Match the saturation-line continuity adjustment applied in `state()` for temperature (idx == 0).
+        let jump = if idx == 0 && p < self.pc {
+            let sat = self.sat(p);
+            let xi_sat = if liquid { 1.0 } else { 0.0 };
+            (if liquid { sat.tl } else { sat.t }) - self.seg_at(j, w, liquid, xi_sat, 0)
+        } else {
+            0.0
+        };
+        let xi = root(
+            &|xi: f64| {
+                let adj = if liquid { jump * xi.clamp(0.0, 1.0) } else { jump * (1.0 - xi).clamp(0.0, 1.0) };
+                self.seg_at(j, w, liquid, xi, idx) + adj - target
+            },
+            0.0,
+            1.0,
+            1e-10,
+        );
         if liquid { hmin + xi * (hl - hmin) } else { hv + xi * (hmax - hv) }
     }
 

@@ -23,6 +23,9 @@ const VOL: f64 = 1e-3;
 const P0: f64 = 5.0e5;
 const C: f64 = 2.0;
 const HA: f64 = 5.0;
+/// `(kind, key, option)` rows of the reactor; `run_case` passes exactly these to the model.
+const REACTOR_AIR: (&str, &str, &str) = ("chem_reactor", "comp", "Air (oxidizer)");
+const REACTOR_WALL: (&str, &str, &str) = ("chem_reactor", "wall", "Heat transfer (h·A)");
 
 struct Out {
     time: Vec<f64>,
@@ -37,19 +40,19 @@ struct Out {
 fn run_case(tg0: f64, tw0: f64, dt: f64) -> Out {
     let mut b = B::new("reactor heat interface", "");
     let r = b.add(
-        "chem_reactor",
+        REACTOR_AIR.0,
         "Reactor",
         0.0,
         0.0,
         &[
             ("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")),
-            ("comp", ch("Air (oxidizer)")),
+            (REACTOR_AIR.1, ch(REACTOR_AIR.2)),
             ("T0", n(tg0)),
             ("p0", n(P0)),
             ("reactor", ch("Constant volume (adiabatic)")),
             ("species", Value::Text("O2, N2".into())),
             ("v", n(VOL)),
-            ("wall", ch("Heat transfer (h·A)")),
+            (REACTOR_WALL.1, ch(REACTOR_WALL.2)),
             ("h_wall", n(HA / 0.05)),
             ("a_wall", n(0.05)),
         ],

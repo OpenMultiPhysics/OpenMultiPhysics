@@ -86,7 +86,8 @@ pub fn build() -> Project {
         200.0,
         &[
             ("mode", Value::Param("mode".into())),
-            ("p0", n(1.0e6)),
+            // thermal power, heat-sink conductance and sink temperature come from the wired CorePower, DecayHeatHX and
+            // UltimateSink components (they override the attributes p0, hx_ua and t_sink of this component)
             ("rho_step_dollars", n(0.25)),
             ("alpha_fuel", n(-2.5e-5)),
             ("alpha_coolant", n(-1.5e-4)),
@@ -96,8 +97,6 @@ pub fn build() -> Project {
             ("loop_length", n(18.0)),
             ("flow_area", n(0.05)),
             ("k_loss", n(12.0)),
-            ("hx_ua", n(5.0e4)),
-            ("t_sink", n(313.15)),
             ("duration", n(60.0)),
             ("dt", n(0.1)),
         ],

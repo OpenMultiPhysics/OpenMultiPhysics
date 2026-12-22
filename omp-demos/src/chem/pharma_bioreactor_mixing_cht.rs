@@ -30,15 +30,20 @@ pub fn build() -> Project {
          spin a PMSM up to {rpm:.0} rpm driving ImpellerShaft directly into the 3D CFD Rushton \
          turbine impeller (6 blades, D = 0.17 m) inside a 0.50 x 0.50 x 0.50 m baffled vessel \
          (32 x 32 x 32 cells, 4 internal wall baffles preventing solid-body swirl, passive \
-         temperature field at 37 C / 310.15 K, working volume V = {v:.3} m^3, broth mass {mb:.1} kg). \
+         temperature field at 37 C / 310.15 K, working volume V = {v:.3} m^3, broth mass {mb:.1} kg; the CFD tank is the \
+         0.50 m cube with no-slip walls, the glass cylinder drawn around it is a visual shell only and not an immersed wall, \
+         so the cube corners are part of the fluid and the broth mass and the thermal capacity match the cube volume). \
          Middle lane (mixing & probes): 300 passive \
          Lagrangian tracer particles seeded in an upper nutrient bolus disperse through the stirred \
          broth while impeller-zone and upper-tank probes record circulation speeds. Bottom lane \
          (jacket CHT): metabolic heat ({qmet:.0} W) enters BrothVolume (mass {mb:.1} kg matching the \
          0.125 m^3 CFD vessel, coupled to the 3D stirred flow through the internal cooling coil \
          convective boundary) and rejects across the stainless vessel wall into a pumped chilled-water \
-         jacket loop (pump, cold plate, chiller heat exchanger). Bioreactor steady-state reference \
-         (Rushton/Nagata, Grenville–Nienow, van 't Riet 1979 for V = {v:.3} m^3 at 1 vvm aeration): \
+         jacket loop (pump, cold plate, chiller heat exchanger). Build-time correlation estimates, \
+         not results of this run: the values below are evaluated when the example is built, from the lumped bioreactor \
+         specification (Rushton/Nagata, Grenville–Nienow, van 't Riet 1979 for V = {v:.3} m^3 at 1 vvm aeration), and \
+         none of them is a channel of the simulation; the 2.0 s CFD run is also shorter than the blend time \
+         theta_95, so the tracer dispersion shows only the start of the mixing: \
          gassed torque T_g = {tq:.2} N*m \
          (N_p = {np:.2}, P_g/V = {pv:.1} W/m^3), Re = {re:.2e}, Kolmogorov microscale \
          eta_K = {eta:.1} um, impeller-zone max turbulent shear = {tau:.2} Pa, 95% blend time \
@@ -250,6 +255,13 @@ pub fn build() -> Project {
     let head_mount = b.add("fixed_joint", "HeadplateMount", 950.0, 540.0, &[]);
     b.con(head_mount, "A", headplate, "frame");
     b.con(head_mount, "B", vessel_gnd, "frame");
+
+    // The drive shaft stands in the flow: 28 mm diameter = 1.8 lattice cells (dx = 0.50 m / 32 = 15.6 mm), a 2 x 2 voxel column, so it is an
+    // immersed wall that the tank flow goes around (the collar and the ring above z = 0.25 m lie outside the domain).
+    let shaft_flow = b.add("cfd_body", "ShaftFlow", 1180.0, 540.0, &[("source", ch("Wired body")), ("gravity", no())]);
+    b.p.comp_mut(shaft_flow).unwrap().material = Some("steel_aisi304".into());
+    b.con(shaft_flow, "body", headplate, "frame");
+    b.con(shaft_flow, "domain", tank, "objects");
 
     // Four symmetric stainless steel wall baffles inside the 0.50 m vessel to suppress vortexing & promote axial circulation
     let baffles = [

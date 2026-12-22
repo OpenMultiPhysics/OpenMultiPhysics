@@ -10,17 +10,15 @@
 //!     ε(NTU, C_r) = (1 / (C_r · NTU)) · Σ_{m=0}^∞ P(m+1, NTU) · P(m+1, C_r · NTU),
 //!   where P(m+1, x) = 1 − e^{−x} · Σ_{j=0}^m x^j / j! is the regularized lower incomplete gamma.
 //!
-//! Note on arrangements and approximation error:
+//! Note on arrangements:
 //! * OMP implements three flow arrangements in `omp::hyd::net::Arr`: `Counter`, `Parallel`, and
 //!   `Cross` (both fluids unmixed; mixed-fluid cross-flow is not a separate enum variant).
-//! * `Arr::Counter` and `Arr::Parallel` are exact closed forms and agree with the textbook formulas
-//!   to 1e-12 across NTU ∈ [0.1, 5.0] and C_r ∈ [0, 1].
-//! * `Arr::Cross` uses the Incropera–DeWitt correlation
-//!     ε ≈ 1 − exp((NTU^0.22 / C_r) · (exp(−C_r · NTU^0.78) − 1)).
-//!   Against the independent Mason / Kays–London exact series over NTU ∈ [0.1, 5.0], C_r ∈ [0, 1],
-//!   the maximum approximation error occurs near NTU = 0.5, C_r = 1.0 (approx 0.31545 vs exact
-//!   0.32633: −0.01088 absolute, −3.33 % relative). Tolerances on the kernel cross-flow check are
-//!   set to 0.012 absolute / 3.5 % relative to document and bound this correlation error.
+//! * `Arr::Counter`, `Arr::Parallel` and `Arr::Cross` are compared with the exact closed forms (counter, parallel) and
+//!   with the exact Mason series (cross) over NTU in [0.1, 5.0] and C_r in [0, 1]. The kernel checks use 1e-12
+//!   for the closed forms and 1e-9 for the series (the reference series is summed until a term is below 1e-16, so a kernel
+//!   that sums the same exact series differs only by round-off and the ordering of the summation: 1.7e-14 observed). The older
+//!   Incropera-DeWitt fit of the cross-flow case is 3.3 % low near NTU = 0.5, C_r = 1 (0.31545 against 0.32633) and
+//!   would fail these checks.
 //! * Standalone `hyd_hx` component tests (liquid–liquid and liquid–air, `expn = 0` so UA = UA_0)
 //!   and the `hyd_cooling_loop_hx_arrangements` example verify effectiveness, NTU, heat transfer
 //!   Q = ε · C_min · (T_hot,in − T_cold,in), and two-side enthalpy conservation within 1 %.
@@ -102,31 +100,30 @@ fn hx_effectiveness_kernel_matches_kays_london_over_ntu_and_cr() {
                 // At C_r = 0 all arrangements collapse identically to 1 − exp(−NTU).
                 close(ex, 1.0 - (-ntu).exp(), 1e-12, &format!("Cross Cr=0 NTU={ntu}"));
             } else {
-                // Known Incropera-DeWitt correlation error against exact Mason / Kays-London series:
-                // peak ~0.0109 abs near NTU = 0.5, C_r = 1.0 and ~3.77 % rel at NTU = 0.25, C_r = 1.0.
                 assert!(
-                    abs_err < 0.012 && rel_err < 0.04,
-                    "Cross NTU={ntu} Cr={cr}: kernel {ex:.6} vs Kays-London series {ex_ref:.6} (abs {abs_err:.5}, rel {:.2}%)",
-                    100.0 * rel_err
+                    rel_err < 1e-9,
+                    "Cross NTU={ntu} Cr={cr}: kernel {ex:.8} vs Mason series {ex_ref:.8} (abs {abs_err:.3e}, rel {:.3e})",
+                    rel_err
                 );
-                // Thermodynamic ordering: ε_parallel <= ε_cross <= ε_counter (within correlation tolerance at small NTU).
+                // Thermodynamic ordering: ε_parallel <= ε_cross <= ε_counter.
                 assert!(
-                    ep <= ec + 1e-12 && ex <= ec + 1e-6,
+                    ep <= ex + 1e-12 && ex <= ec + 1e-12,
                     "ordering violated at NTU={ntu} Cr={cr}: parallel={ep:.5}, cross={ex:.5}, counter={ec:.5}"
                 );
             }
         }
     }
+    measure("cross_kernel_max_abs", max_cross_abs, 0.0);
+    measure("cross_kernel_max_rel", max_cross_rel, 0.0);
 
     // Spot-check known Kays & London (1984) unmixed cross-flow points at C_r = 1.0:
     // NTU = 1.0 -> 0.4762, NTU = 2.0 -> 0.6143, NTU = 5.0 -> 0.7509.
     close(eps_cross_unmixed_exact(1.0, 1.0), 0.47622, 1e-4, "Kays-London reference NTU=1 Cr=1");
     close(eps_cross_unmixed_exact(2.0, 1.0), 0.61425, 1e-4, "Kays-London reference NTU=2 Cr=1");
     close(eps_cross_unmixed_exact(5.0, 1.0), 0.75090, 1e-4, "Kays-London reference NTU=5 Cr=1");
-    // Confirm the correlation approximation error is non-trivial (~1.1e-2) and bounded as documented.
     assert!(
-        max_cross_abs > 0.008 && max_cross_abs < 0.012 && max_cross_rel < 0.04,
-        "unexpected cross-flow correlation error envelope: max_abs={max_cross_abs:.5}, max_rel={max_cross_rel:.4}"
+        max_cross_rel < 1e-9,
+        "cross-flow kernel against the Mason series: max_abs={max_cross_abs:.3e}, max_rel={max_cross_rel:.3e}"
     );
 }
 
@@ -264,10 +261,13 @@ fn hyd_hx_component_all_arrangements_and_air_side() {
                 Arr::Parallel => eps_parallel_exact(ntu, cr),
                 Arr::Cross => eps_cross_unmixed_exact(ntu, cr),
             };
-            // Counter and parallel are exact to 1e-3; cross-flow includes the ~1–3 % Incropera-DeWitt
-            // correlation offset against the exact Mason / Kays-London series.
-            let eff_tol = if arr_enum == Arr::Cross { 0.035 } else { 0.005 };
-            assert_rel_close(eff, eff_expected, eff_tol, &format!("{label} {arr_name}: effectiveness"));
+            // All three arrangements are exact (closed forms and the Mason series), so one tolerance applies: the
+            // capacity rates of the reference use the water properties at the mean temperatures, the run those of
+            // its own cell states: observed up to -0.45 % (balanced arrangements), -0.28 % (asymmetric); the tolerance
+            // stays at the 0.5 % it had, which is 1.1 times the largest deviation, because the deviation is a
+            // known property-averaging difference and not a model error.
+            measure(&format!("eff_{label}_{idx}"), eff, eff_expected);
+            assert_rel_close(eff, eff_expected, 0.005, &format!("{label} {arr_name}: effectiveness"));
 
             let q_expected = eff * c_min * (t1_in - t2_in);
             assert_rel_close(q_hx, q_expected, 0.01, &format!("{label} {arr_name}: Q = ε·C_min·ΔT"));
@@ -352,7 +352,10 @@ fn hyd_hx_component_all_arrangements_and_air_side() {
     let eff_ref = eps_cross_unmixed_exact(ntu_ref, cr_ref);
     let eff_sim = last(&r, "Rad", "effectiveness");
     let q_sim = last(&r, "Rad", "heat from side 1 to side 2");
-    assert_rel_close(eff_sim, eff_ref, 0.035, "air-side cross-flow effectiveness");
+    measure("eff_air_side", eff_sim, eff_ref);
+    // The reference takes the water properties at the mean of the inlet and outlet temperatures; the run uses those of
+    // its cell states. Observed -0.16 %; 0.3 %.
+    assert_rel_close(eff_sim, eff_ref, 0.003, "air-side cross-flow effectiveness");
     assert_rel_close(q_sim, eff_sim * c_min * (353.15 - 303.15), 0.01, "air-side Q = ε·C_min·ΔT");
 }
 
@@ -382,8 +385,9 @@ fn hyd_cooling_loop_hx_arrangements_demo_matches_theory() {
             Arr::Parallel => eps_parallel_exact(ntu, cr),
             Arr::Cross => eps_cross_unmixed_exact(ntu, cr),
         };
-        let tol = if arr == Arr::Cross { 0.035 } else { 0.01 };
-        assert_rel_close(eff, eff_ref, tol, &format!("demo case {case}: effectiveness"));
+        measure(&format!("demo_eff_case{case}"), eff, eff_ref);
+        // Observed deviations 1e-5 to 4e-5 (capacity rates at the mean temperatures against the cell states); 1e-4.
+        assert_rel_close(eff, eff_ref, 1e-4, &format!("demo case {case}: effectiveness"));
     }
 
     // Better effectiveness lowers the steady-state cooled module temperature: Counter < Cross < Parallel.

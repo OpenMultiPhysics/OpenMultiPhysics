@@ -247,8 +247,8 @@ crate::define_params! {
             .help("Number of evenly spaced current-density evaluation points from j_min to j_max (clamped to 2..500)."),
         bop_parasitic: num("BoP parasitic load fraction", "Operating", "-", 0.08)
             .help("Fraction of gross stack electrical power in [0, 0.95) consumed by balance-of-plant auxiliaries (compressors, pumps, fans) when reporting net BoP efficiency."),
-        run_1d_channel: boolean("Evaluate 1D along-channel profile", "Discretization", false)
-            .help("Also solves a 12-segment equipotential 1D flow channel at mid-sweep current density."),
+        run_1d_channel: boolean("Evaluate 1D along-channel profile", "Discretization", true)
+            .help("Also solves and stores a 12-segment equipotential 1D flow channel spatial profile at mid-sweep current density."),
     }
 }
 
@@ -440,6 +440,45 @@ fn warn_unaccepted_imports(project: &Project, comp_id: u32, iface: &str, accepte
     }
 }
 
+fn warn_component_imports(project: &Project, c: &Component, out: &mut Vec<Issue>) {
+    match c.kind.as_str() {
+        P2D_CELL => {
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "thermal",
+                &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+                out,
+            );
+        }
+        FUEL_CELL => {
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "thermal",
+                &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+                out,
+            );
+            warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_source"], out);
+        }
+        CATALYST_BRICK => {
+            warn_unaccepted_imports(project, c.id, "thermal", &["th_temperature", "temperature_bc"], out);
+            warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume", "gas_combustor"], out);
+        }
+        DAC_SORBENT => {
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "thermal",
+                &["th_temperature", "temperature_bc", "th_convection", "convection_bc"],
+                out,
+            );
+            warn_unaccepted_imports(project, c.id, "gas", &["gas_ambient", "gas_volume"], out);
+        }
+        _ => {}
+    }
+}
+
 pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_echem(&c.kind)).collect();
     if comps.is_empty() {
@@ -451,11 +490,13 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let any_live = has_live_echem(project);
     if !echem_only(project) && !any_live {
         for c in &comps {
-            err(
-                out,
-                c.id,
-                "electrochemistry / aftertreatment / DAC analysis components must either run standalone or have all other model components wired to them on the model map".into(),
-            );
+            out.push(Issue {
+                error: false,
+                comp: Some(c.id),
+                conn: None,
+                msg: "electrochemistry / aftertreatment / DAC analysis component coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into(),
+            });
+            warn_component_imports(project, c, out);
         }
         return;
     }

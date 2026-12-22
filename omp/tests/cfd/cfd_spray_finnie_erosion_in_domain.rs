@@ -50,13 +50,17 @@ fn finnie_erosion_in_domain() {
         ],
     );
     bld.set_geom(dom, box_asset("Chamber", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    let rows = [
+        ("cfd_particles", "mode", "Droplets (one-way parcels: evaporation, erosion)"),
+        ("cfd_particles", "erosion", "Finnie (ductile metal)"),
+    ];
     let ps = bld.add(
-        "cfd_particles",
+        rows[0].0,
         "Shot",
         0.0,
         100.0,
         &[
-            ("mode", ch("Droplets (one-way parcels: evaporation, erosion)")),
+            (rows[0].1, ch(rows[0].2)),
             ("count", i(8)),
             ("rho_p", n(rho_p)),
             ("diameter", n(d)),
@@ -67,7 +71,7 @@ fn finnie_erosion_in_domain() {
             ("center", v3(-0.09, -0.05, 0.0)),
             ("size", v3(0.01, 0.01, 0.01)),
             ("evaporation", ch("Off")),
-            ("erosion", ch("Finnie (ductile metal)")),
+            (rows[1].1, ch(rows[1].2)),
             ("erosion_wall", ch("y− face (lower y)")),
             ("flow_stress", n(p)),
             ("fin_psi", n(psi)),

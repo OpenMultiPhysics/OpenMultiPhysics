@@ -29,15 +29,19 @@ fn sphere_stokes_drag() {
     let k = (1.0 - lam.powi(5)) / (1.0 - 2.25 * lam + 2.5 * lam.powi(3) - 2.25 * lam.powi(5) + lam.powi(6));
     let f_exact = 3.0 * std::f64::consts::PI * rho * nu * d * u * (1.0 + 3.0 * re / 16.0) * k;
 
-    for &(dim, cpd, ul, n_out, tol) in &[("3D (D3Q19)", 12.0, 0.00036, 60.0, 0.03), ("3D (D3Q27)", 8.0, 0.00054, 40.0, 0.05)] {
+    let lattices = [
+        (("cfd_domain", "dim", "3D (D3Q19)"), 12.0, 0.00036, 60.0, 0.03),
+        (("cfd_domain", "dim", "3D (D3Q27)"), 8.0, 0.00054, 40.0, 0.05),
+    ];
+    for ((kind, key, dim), cpd, ul, n_out, tol) in lattices {
         let mut b = B::new(&format!("Stokes sphere {dim}"), "");
         let dom = b.add(
-            "cfd_domain",
+            kind,
             "Air",
             0.0,
             0.0,
             &[
-                ("dim", ch(dim)),
+                (key, ch(dim)),
                 ("cells", i((nl * cpd) as i64)),
                 ("u_inf", f(FnSpec::Const { v: u })),
                 ("u_ref", n(u)),
@@ -64,6 +68,7 @@ fn sphere_stokes_drag() {
         let drag = channel(&r, "Sphere", "drag");
         let n0 = drag.len() / 2;
         let f_mean = drag[n0..].iter().sum::<f64>() / (drag.len() - n0) as f64;
+        measure(&format!("stokes_drag_{dim}"), f_mean, f_exact);
         assert!(
             rel(f_mean, f_exact) < tol,
             "{dim} drag {f_mean} N vs 3πμDU·(1 + 3Re/16)·K = {f_exact} N (K = {k}, tol {tol})"

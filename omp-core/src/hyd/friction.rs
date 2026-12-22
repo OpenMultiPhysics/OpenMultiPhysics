@@ -5,7 +5,9 @@
 //!   1/√f = −2·log₁₀(ε/(3.7·D) + 2.51/(Re·√f)), Haaland's explicit approximation, or Churchill's single formula
 //!   that covers all regimes. Colebrook and Haaland blend linearly in f between f_lam(2300) and f_turb(4000).
 //! * Nusselt number of a pipe with fully developed flow: 3.66 (laminar, constant wall temperature), Gnielinski
-//!   (3000 < Re < 5·10⁶, Petukhov friction factor) or Dittus–Boelter, blended over 2300 < Re < 4000.
+//!   (3000 < Re < 5·10⁶, Petukhov friction factor) or Dittus–Boelter, blended over 2300 < Re < 4000. The laminar value
+//!   can instead be the uniform-heat-flux one (48/11) and the mean over the thermal entry region of a pipe of given
+//!   length ([`nusselt_pipe`]).
 //! * User code: [`UserFriction`] and [`UserHtc`] replace the friction factor and the film coefficient of a pipe by a
 //!   sandboxed module (`omp_friction`, `omp_htc`, see [`crate::usercode`]). The module replaces the whole correlation,
 //!   all regimes included. A module that fails in a solver call (trap, fuel, non-finite or non-positive value) leaves
@@ -171,17 +173,83 @@ pub fn dittus_boelter(re: f64, pr: f64, heating: bool) -> f64 {
     0.023 * re.powf(0.8) * pr.powf(if heating { 0.4 } else { 0.3 })
 }
 
+/// Thermal boundary condition of the pipe wall for the laminar Nusselt number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallBc {
+    /// uniform wall temperature (Nu = 3.66 fully developed)
+    Temperature,
+    /// uniform wall heat flux (Nu = 48/11 = 4.364 fully developed)
+    Flux,
+}
+
+pub const WALL_BCS: &[&str] = &["Uniform temperature", "Uniform heat flux"];
+
+impl WallBc {
+    pub fn from_name(s: &str) -> WallBc {
+        if s.starts_with("Uniform heat flux") { WallBc::Flux } else { WallBc::Temperature }
+    }
+}
+
+/// Fully developed laminar Nusselt number of a circular pipe, uniform wall temperature (3.657, rounded to 3.66).
+const NU_LAM: f64 = 3.66;
+/// Fully developed laminar Nusselt number of a circular pipe, uniform wall heat flux (48/11).
+const NU_LAM_FLUX: f64 = 48.0 / 11.0;
+
+/// Length-mean Nusselt number of laminar flow in a circular pipe of length `l_over_d`·D whose thermal development
+/// starts at the inlet (parabolic velocity profile, constant properties), for the fully developed value `nu_fd` of the
+/// wall condition `bc`.
+///
+/// The mean is the exact Graetz solution's own definition: for a uniform wall temperature the log-mean one,
+/// Nu_m = −ln(θ_b)/(4·x⁺) with the dimensionless bulk temperature θ_b at x⁺ = L/(D·Re·Pr) = 1/Gz (Graetz 1885; Shah &
+/// London, *Laminar Flow Forced Convection in Ducts*, 1978, ch. VII); for a uniform wall heat flux Nu_m = q″·D/(k·ΔT̄)
+/// with the length-averaged wall-to-bulk temperature difference ΔT̄, which is the film coefficient that reproduces the
+/// mean wall temperature of a pipe cut into cells.
+///
+/// Churchill–Usagi blend Nu_m³ = Nu_fd³ + (a·Gz^(1/3) − c)₊³ of the fully developed value and the thermal-entry
+/// asymptote (Lévêque) a·Gz^(1/3) − c, with Gz = Re·Pr·D/L:
+/// * uniform temperature: a = 1.615, c = 0.7 (Lévêque mean of Shah & London: 1.615·Gz^(1/3) − 0.7);
+/// * uniform heat flux: a = 4/3·1.302 = 1.736 (mean of the local Nu_x = 1.302·x⁺^(−1/3), Shah & London), c = 0.6.
+///
+/// The offsets c are fitted to the numerical solution of the Graetz problem (series of Graetz eigenfunctions for the
+/// uniform temperature; finite-difference marching for the uniform flux): the blend lies within 1.1 % (temperature)
+/// and 0.9 % (flux) of that solution for 3·10⁻⁴ ≤ x⁺ ≤ 2. The Hausen formula
+/// 3.66 + 0.0668·Gz/(1 + 0.04·Gz^(2/3)) is 7 % high at x⁺ = 2.4·10⁻³ and 12 % at 3·10⁻⁴. For x⁺ → ∞ (a long pipe,
+/// or no flow) the blend returns Nu_fd; the exact large-x⁺ excess (0.05/x⁺ for a uniform temperature) is below 1.5 %
+/// for x⁺ > 1.
+fn nusselt_laminar_mean(re: f64, pr: f64, l_over_d: f64, bc: WallBc) -> f64 {
+    let (nu_fd, a, c) = match bc {
+        WallBc::Temperature => (NU_LAM, 1.615, 0.7),
+        WallBc::Flux => (NU_LAM_FLUX, 1.736, 0.6),
+    };
+    let gz = re * pr / l_over_d.max(1e-9);
+    let entry = (a * gz.cbrt() - c).max(0.0);
+    (nu_fd.powi(3) + entry.powi(3)).cbrt()
+}
+
 /// Nusselt number of fully developed internal flow: 3.66 below Re = 2300 (laminar, constant wall temperature),
 /// Gnielinski above 4000, linear blend in between.
 pub fn nusselt(re: f64, pr: f64) -> f64 {
-    const NU_LAM: f64 = 3.66;
+    nusselt_pipe(re, pr, WallBc::Temperature, None)
+}
+
+/// Nusselt number of the flow in a circular pipe with the laminar thermal boundary condition `bc`. Laminar flow
+/// (Re ≤ 2300) has the fully developed value of `bc` (3.66 uniform temperature, 48/11 uniform heat flux) or, for
+/// `l_over_d` = Some(L/D), the length-mean value of the thermal entry region ([`nusselt_laminar_mean`]); turbulent
+/// flow (Re ≥ 4000) the Gnielinski value of either condition, not below 3.66; the Nusselt numbers are blended linearly
+/// in Re in between. `nusselt(re, pr)` is the uniform-temperature, fully developed case.
+pub fn nusselt_pipe(re: f64, pr: f64, bc: WallBc, l_over_d: Option<f64>) -> f64 {
+    let lam = || match l_over_d {
+        Some(ld) => nusselt_laminar_mean(re, pr, ld, bc),
+        None if bc == WallBc::Flux => NU_LAM_FLUX,
+        None => NU_LAM,
+    };
     if re <= RE_LAM {
-        NU_LAM
+        lam()
     } else if re >= RE_TURB {
         gnielinski(re, pr).max(NU_LAM)
     } else {
         let w = (re - RE_LAM) / (RE_TURB - RE_LAM);
-        (1.0 - w) * NU_LAM + w * gnielinski(RE_TURB, pr).max(NU_LAM)
+        (1.0 - w) * lam() + w * gnielinski(RE_TURB, pr).max(NU_LAM)
     }
 }
 

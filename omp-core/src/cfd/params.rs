@@ -181,10 +181,10 @@ define_params! {
         vol_cells: int("Volume output (blocks, 0: off)", "Output", 50000)
             .when("dim", &DIMS[1..])
             .help("Number of blocks the whole box is box-filtered to for every result frame: velocity, pressure, temperature and solids of the entire volume. The CFD result view cuts its field plane (orientation and position chosen in the view) from it, and the 3D animation draws slices anywhere, isosurfaces, point clouds, streamlines, arrows and tracer particles. About 0.7 MB per frame in memory at 50 000 blocks (a plane then has about 37 blocks across in a cube); more blocks give sharper planes at a proportional memory cost; 0 stores only the full-resolution output plane."),
-        record_stats: boolean("Record time-averaged flow statistics (u_mean, u_rms, ν_eff)", "Output", false)
-            .help("Opt-in recording of running Welford time-averaged mean speed |<u>|, turbulent velocity fluctuation RMS u_rms, and effective viscosity ν_eff (molecular + Smagorinsky–Lilly SGS / Carreau–Yasuda) on stored field frames and volumes. Off by default so there is zero extra memory or compute overhead unless enabled."),
-        record_vorticity: boolean("Record vorticity magnitude |ω|", "Output", false)
-            .help("Opt-in recording of vorticity magnitude |ω| = |∇ × u| [1/s] on stored 2D field planes and 3D volumes. Off by default so there is zero extra memory or compute overhead unless enabled."),
+        record_stats: boolean("Record time-averaged flow statistics (u_mean, u_rms, ν_eff)", "Output", true)
+            .help("Record running Welford time-averaged mean speed |<u>|, turbulent velocity fluctuation RMS u_rms, and effective viscosity ν_eff (molecular + Smagorinsky–Lilly SGS / Carreau–Yasuda) on stored field frames and volumes. Enabled by default so all flow field variables are available in the CFD and 3D viewers."),
+        record_vorticity: boolean("Record vorticity magnitude |ω|", "Output", true)
+            .help("Record vorticity magnitude |ω| = |∇ × u| [1/s] on stored 2D field planes and 3D volumes. Enabled by default so vorticity fields are available in the CFD and 3D viewers."),
     }
 }
 

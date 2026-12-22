@@ -1,7 +1,6 @@
 //! Endpoint strings of `omp-stream --endpoint`: `ws-listen://0.0.0.0:8765`, `ws://host:8765/path`,
-//! `mqtt://[user:pass@]broker[:1883][?client_id=omp&qos=1]`, `zenoh://[peer|client|router][?connect=tcp/h:7447,...
-//! &listen=tcp/0.0.0.0:7447&multicast=false]` (cargo feature `zenoh`). Other crates add URL schemes with
-//! [`register_scheme`].
+//! `mqtt://[user:pass@]broker[:1883][?client_id=omp&qos=1]`. Other crates add URL schemes (for example a
+//! `zenoh://` transport) with [`register_scheme`].
 
 use super::StreamError;
 use super::runner::Topics;
@@ -10,8 +9,7 @@ use std::sync::Mutex;
 
 /// The endpoint kinds understood by [`open`], for the usage text.
 pub const USAGE: &str = "ws-listen://HOST:PORT (WebSocket server), ws://HOST:PORT/PATH (WebSocket client), \
-mqtt://[USER:PASS@]HOST[:PORT][?client_id=ID&qos=0|1], zenoh://[peer|client|router][?connect=EP,EP&listen=EP&multicast=false] \
-(build with --features zenoh)";
+mqtt://[USER:PASS@]HOST[:PORT][?client_id=ID&qos=0|1]";
 
 /// Constructor of a transport for an endpoint string, see [`register_scheme`].
 pub type ConnectFn = fn(&str) -> Result<Box<dyn Transport>, StreamError>;
@@ -100,37 +98,17 @@ pub fn open(spec: &str, topics: &Topics) -> Result<Box<dyn Transport>, StreamErr
         cfg.subscribe = topics.subscriptions();
         return Ok(Box::new(super::mqtt::MqttTransport::connect(&cfg)?));
     }
-    if let Some(rest) = spec.strip_prefix("zenoh:") {
-        return open_zenoh(rest.trim_start_matches('/'), topics);
-    }
     if let Some(connect) = registered(spec) {
         return connect(spec);
+    }
+    if spec.starts_with("zenoh:") {
+        return Err(StreamError::Unsupported(
+            "the zenoh:// scheme is not built in; a transport for it can be registered with \
+             `omp_core::stream::endpoint::register_scheme`"
+                .into(),
+        ));
     }
     let extra = registered_prefixes();
     let extra = if extra.is_empty() { String::new() } else { format!(", {} (registered backends)", extra.join(", ")) };
     Err(StreamError::Io(format!("unknown endpoint '{spec}'; expected one of: {USAGE}{extra}")))
-}
-
-#[cfg(feature = "zenoh")]
-fn open_zenoh(rest: &str, topics: &Topics) -> Result<Box<dyn Transport>, StreamError> {
-    let (mode, q) = split_query(rest);
-    let mut cfg = super::zenoh_tx::ZenohConfig { subscribe: topics.subscriptions(), ..Default::default() };
-    if !mode.is_empty() {
-        cfg.mode = Some(mode.to_string());
-    }
-    for (k, v) in query(q) {
-        let list = || v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
-        match k {
-            "connect" => cfg.connect = list(),
-            "listen" => cfg.listen = list(),
-            "multicast" => cfg.multicast = Some(v != "false" && v != "0"),
-            other => return Err(StreamError::Io(format!("unknown Zenoh option '{other}'"))),
-        }
-    }
-    Ok(Box::new(super::zenoh_tx::ZenohTransport::connect(&cfg)?))
-}
-
-#[cfg(not(feature = "zenoh"))]
-fn open_zenoh(_rest: &str, _topics: &Topics) -> Result<Box<dyn Transport>, StreamError> {
-    Err(StreamError::Unsupported("this build has no Zenoh support: rebuild with `cargo build --release -p omp --features zenoh` (a second build configuration with its own artifacts)".into()))
 }

@@ -10,8 +10,6 @@
 //! * [`transport`]: the [`Transport`] trait, in-memory loopback, fan-out over several backends.
 //! * [`ws`]: WebSocket server and client (`tungstenite`, synchronous, MIT / Apache-2.0).
 //! * [`mqtt`]: MQTT 3.1.1 client (`rumqttc`, Apache-2.0, no TLS feature).
-//! * [`zenoh_tx`] (cargo feature `zenoh`): Zenoh session (`zenoh`, EPL-2.0 OR Apache-2.0 taken as Apache-2.0); ROS 2
-//!   interop through `zenoh-bridge-ros2dds` topic naming.
 //! * [`endpoint`]: the endpoint strings of `omp-stream --endpoint` and [`endpoint::register_scheme`], the hook with
 //!   which a separate crate adds a transport for another URL scheme.
 //! * [`assim`]: hook for the online data-assimilation filters of `crate::assimilate` (EnKF / UKF).
@@ -37,8 +35,6 @@ pub mod rt_tap;
 pub mod runner;
 pub mod transport;
 pub mod ws;
-#[cfg(feature = "zenoh")]
-pub mod zenoh_tx;
 
 pub use codec::{ChannelInfo, Command, Format, Frame, Hello, Kind, Message};
 pub use runner::{Plant, StreamConfig, StreamStats, Topics, run};

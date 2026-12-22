@@ -27,7 +27,7 @@
 # (chrono/.github/workflows/build-releases.yml).
 #
 # Chrono::Modal needs the Krylov-Schur solver that only exists in the *develop* branch of
-# Spectra (see chrono/contrib/build-scripts/linux/buildSpectra.sh), so it is fetched here.
+# Spectra (see upstream contrib/build-scripts/linux/buildSpectra.sh), so it is fetched here.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"

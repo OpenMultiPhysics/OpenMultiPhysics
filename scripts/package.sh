@@ -385,8 +385,9 @@ done
 
 # ---- non-system dependencies ------------------------------------------------------------------------
 
-# system libraries that are not bundled (the C library, graphics / windowing stack, fontconfig / freetype)
-SKIP_NAMES='ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libutil|libresolv|libnsl|libGL|libGLX|libGLdispatch|libEGL|libOpenGL|libvulkan|libX[^/]*|libxcb[^/]*|libwayland[^/]*|libxkbcommon[^/]*|libdrm|libgbm|libudev|libasound|libdbus-1|libfontconfig|libfreetype'
+# system libraries that are not bundled (the C library, graphics / windowing stack, fontconfig / freetype, OpenSSL / curl)
+# conda-forge's libcurl/libssl/libcrypto conflict with system OpenSSL 3.0 loaded by host processes (matches repair_pyomp_wheel.py)
+SKIP_NAMES='ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libutil|libresolv|libnsl|libssl|libcrypto|libcurl|libGL|libGLX|libGLdispatch|libEGL|libOpenGL|libvulkan|libX[^/]*|libxcb[^/]*|libwayland[^/]*|libxkbcommon[^/]*|libdrm|libgbm|libudev|libasound|libdbus-1|libfontconfig|libfreetype'
 
 # ldd of the executables and libraries with every package folder on the search path
 linux_ldpath() {
@@ -429,17 +430,18 @@ bundle_linux() {
   done
   # oneMKL loads its kernels (libmkl_avx2.so.N, libmkl_def.so.N ...) with dlopen.
   # Skip pieces Chrono/WBM never load (GPU/SYCL, ILP64, cluster scalapack/blacs/cdft, unused TBB/PGI threading layers,
-  # static archives). Use place_lib so each versioned .so.N file is stored once and its unversioned .so alias stays a
-  # symlink instead of duplicating ~258 MB of libraries with cp -L. Keep intel_thread (wbm mkl_rt default), gnu_thread
-  # (Chrono::PardisoMKL under GCC), sequential, and all CPU-architecture kernels.
-  local d n
+  # VML/GFortran/legacy mc/mc3/avx1 kernels, static archives, and unversioned .so dev symlinks).
+  # Keep intel_thread (wbm mkl_rt default), gnu_thread (Chrono::PardisoMKL under GCC), sequential, and def/avx2/avx512 kernels.
+  local d n base
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] || continue
     n=0
     for f in "$d"/libmkl_*.so*; do
       [ -e "$f" ] || continue
-      case "$(basename "$f")" in
-        *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*tbb_thread*|*pgi_thread*|*.a) continue ;;
+      base="$(basename "$f")"
+      case "$base" in
+        *.so) continue ;;
+        *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*tbb_thread*|*pgi_thread*|*mkl_vml_*|*mkl_gf_*|*mkl_mc.*|*mkl_mc3.*|*mkl_avx.*|*.a) continue ;;
       esac
       place_lib "$f" other >/dev/null
       n=$((n+1))
@@ -464,6 +466,13 @@ bundle_linux() {
   rp=""
   for sub in $folders; do rp="$rp:\$ORIGIN/../$sub"; done
   for f in ${HELPER_EXES[@]+"${HELPER_EXES[@]}"}; do patchelf --set-rpath "${rp#:}" "$f"; done
+  # Strip unneeded/local symbols from bundled shared libraries (list_libs skips lib/oidn)
+  if command -v strip >/dev/null 2>&1; then
+    for f in $(list_libs); do
+      is_elf "$f" || continue
+      strip --strip-unneeded "$f" 2>/dev/null || true
+    done
+  fi
 }
 
 # macOS: every file's rpaths are removed and replaced by the relative ones, ids and dependencies become @rpath/<name>
@@ -609,8 +618,15 @@ PLIST
   done
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
-  # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again
-  # (ad-hoc locally, or Developer ID Application + Hardened Runtime when OMP_APPLE_SIGN_IDENTITY is set)
+  # Strip local symbols from bundled dylibs before re-signing (list_libs skips lib/oidn)
+  if command -v strip >/dev/null 2>&1; then
+    for f in $(list_libs); do
+      strip -x "$f" 2>/dev/null || true
+    done
+  fi
+  # install_name_tool and strip invalidated the signatures; Apple Silicon refuses unsigned code, so sign again
+  # (ad-hoc locally, or Developer ID Application + Hardened Runtime when OMP_APPLE_SIGN_IDENTITY is set).
+  # OpenMultiPhysics.app itself is signed once later, after licenses and notices are copied into Contents/Resources/.
   if [ "$MACOS_SIGN_ID" != "-" ]; then
     echo "== signing macOS binaries with: $MACOS_SIGN_ID"
   fi
@@ -618,7 +634,6 @@ PLIST
   for f in ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} "$GUI"; do
     macos_codesign bin "$f"
   done
-  macos_codesign app "$APP"
   echo "== checking that every dependency resolves inside the package"
   local bad=0
   for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do macos_check_deps "$f" || bad=1; done
@@ -656,24 +671,21 @@ dll_imports() {
 
 bundle_windows() {
   command -v dumpbin >/dev/null 2>&1 || die "dumpbin not found (MSVC environment: ilammy/msvc-dev-cmd); it is needed to find and verify the DLL dependencies"
-  # oneMKL / OpenCASCADE / vcpkg DLLs (oneMKL loads its layer DLLs by name at run time, so its runtime DLLs are
-  # copied eagerly; for conda environments like mkl/Library/bin, only MKL/iomp5 DLLs are copied here so unrelated
-  # conda dependencies such as ucrt/hwloc/libxml2/vulkan-1 are skipped and real transitive imports are pulled by dumpbin)
-  local d f dep src low is_conda_bin n=0
+  # oneMKL loads its threading layer and CPU kernels by name at run time, so only mkl_* / libiomp5* DLLs are copied
+  # eagerly from OMP_EXTRA_LIB_DIRS. OCCT and third-party DLLs (avoiding unused OCCT FFmpeg/FreeImage duplicates) are
+  # pulled transitively by the dumpbin -dependents BFS below.
+  local d f dep src low n=0
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] && [ -d "$d" ] || continue
-    is_conda_bin=0
-    [ -d "$d/../../conda-meta" ] && is_conda_bin=1
     for f in "$d"/*.dll; do
       [ -e "$f" ] || continue
       low="$(basename "$f" | tr 'A-Z' 'a-z')"
       is_system_dll "$low" && continue
-      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI / unused TBB/PGI layers,
-      # OpenCASCADE Draw test harness, and the Khronos Vulkan ICD loader (always use the host GPU driver's System32\vulkan-1.dll)
-      case "$low" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*|vulkan-1*) continue ;; esac
-      if [ "$is_conda_bin" = 1 ]; then
-        case "$low" in mkl_*|libiomp5*) ;; *) continue ;; esac
-      fi
+      # skip unused oneMKL layers/kernels (GPU/SYCL, ILP64, cluster/MPI, TBB/PGI, VML, GFortran, legacy mc/mc3/avx1)
+      case "$low" in
+        *sycl*|*ilp64*|mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*mkl_vml_*|*mkl_gf_*|*mkl_mc.*|*mkl_mc3.*|*mkl_avx.*) continue ;;
+      esac
+      case "$low" in mkl_*|libiomp5*) ;; *) continue ;; esac
       have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null
     done
   done
@@ -1043,7 +1055,8 @@ if [ "$OS" = macos ]; then
   if [ -f "$LIBDIR/ffmpeg/ffmpeg" ]; then
     macos_codesign bin "$LIBDIR/ffmpeg/ffmpeg"
   fi
-  # the app bundle carries the notices too (it is signed again because its contents changed)
+  # Copy (not symlink) notices into the .app bundle: codesign --verify --deep --strict and Apple notarization
+  # reject symlinks that escape the .app bundle root, and copying preserves standalone bundle license compliance.
   cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
   macos_codesign app "$APP"
   if [ "$MACOS_SIGN_ID" != "-" ]; then

@@ -17,9 +17,6 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Library groups below `lib/` of a package (keep in sync with `omp/src/platform.rs` and `scripts/package.sh`).
-const LIB_SUBDIRS: [&str; 6] = ["omp", "chrono", "cantera", "mkl", "occt", "runtime"];
-
 fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
 }
@@ -283,18 +280,21 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().to_path_buf();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out = out_dir.join("bridge");
     // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
     // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
     // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out or <target>/<profile>/build/<crate>/<hash>/out.
-    let profile_dir = out_dir
-        .ancestors()
-        .find(|p| p.file_name().is_some_and(|n| n == "build"))
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
+    let profile_root =
+        out_dir.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(|p| p.parent());
+    let profile_dir = profile_root.and_then(|p| p.file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    // Share one CMake bridge build tree across omp, omp-fmu, pyomp, and tests: honor OMP_BRIDGE_DIR, else
+    // <target>/<profile>/bridge (derived from OUT_DIR).
+    println!("cargo:rerun-if-env-changed=OMP_BRIDGE_DIR");
+    let out = env::var("OMP_BRIDGE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(PathBuf::from)
+        .unwrap_or_else(|| profile_root.map(|p| p.join("bridge")).unwrap_or_else(|| out_dir.join("bridge")));
     let package_build = env_flag("OMP_PACKAGE") || profile_dir.as_deref() == Some("dist");
     // Only watch `.git/*` and `../Cargo.lock` when packaging or running in CI so local commits and unrelated lockfile
     // edits do not force bridge CMake + full `omp` rebuilds.
@@ -339,26 +339,23 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
-    for f in [
-        "../omp/bridge/omp_cantera.cpp",
-        "../omp/bridge/omp_chrono.cpp",
-        "../omp/bridge/omp_bodies.cpp",
-        "../omp/bridge/omp_links.cpp",
-        "../omp/bridge/omp_fea.cpp",
-        "../omp/bridge/omp_solvers.cpp",
-        "../omp/bridge/omp_modal_freq.cpp",
-        "../omp/bridge/omp_chrono_c1.cpp",
-        "../omp/bridge/omp_vehicle.cpp",
-        "../omp/bridge/omp_cad.cpp",
-        "../omp/bridge/omp_peri.cpp",
-        "../omp/bridge/omp_accel.cpp",
-        "../omp/bridge/omp_fea_ext.cpp",
-        "../omp/bridge/omp_internal.h",
-        "../omp/bridge/omp_chrono.h",
-        "../omp/bridge/CMakeLists.txt",
-    ] {
-        println!("cargo:rerun-if-changed={f}");
+    let bridge_src = root.join("omp/bridge");
+    if let Ok(rd) = std::fs::read_dir(&bridge_src) {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && (p.file_name().is_some_and(|n| n == "CMakeLists.txt")
+                        || p.extension().is_some_and(|x| x == "cpp" || x == "h"))
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            println!("cargo:rerun-if-changed={}", f.display());
+        }
     }
+    println!("cargo:rerun-if-changed=../omp/bridge");
     for f in ["../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml"] {
         if manifest.join(f).exists() {
             println!("cargo:rerun-if-changed={f}");
@@ -371,6 +368,12 @@ fn main() {
             chrono_dir.display()
         );
     };
+    // Trigger an incremental bridge rebuild whenever Chrono itself is rebuilt (prevents ABI mismatches / segfaults).
+    for marker in [chrono_dir.join("BUILD_NOTE.md"), cfg.join("ChronoConfig.cmake")] {
+        if marker.exists() {
+            println!("cargo:rerun-if-changed={}", marker.display());
+        }
+    }
     // Ensure include directories referenced by exported Chrono targets exist so CMake imported target validation never fails
     for d in [
         "include/chrono",
@@ -479,6 +482,7 @@ fn main() {
     }
     conf.arg(format!("-DCMAKE_PREFIX_PATH={}", prefix_paths.join(";")));
     conf.arg("-DCMAKE_BUILD_TYPE=Release");
+    conf.arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON");
     if let Ok(tc) = env::var("CMAKE_TOOLCHAIN_FILE") {
         conf.arg(format!("-DCMAKE_TOOLCHAIN_FILE={tc}"));
     }
@@ -584,20 +588,13 @@ fn main() {
     }
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
-        // relative rpaths so a portable package (binary + lib/<group>/ next to it) runs from anywhere
-        // (scripts/package.sh rewrites them for the macOS app bundle, whose executable sits three levels deeper)
-        let rel = if target_os == "macos" { "@executable_path" } else { "$ORIGIN" };
-        for sub in LIB_SUBDIRS {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{rel}/lib/{sub}");
-        }
-        if target_os == "macos" {
-            // room in the Mach-O header for scripts/package.sh to rewrite the rpaths with install_name_tool
-        }
+        // Emitted for omp-core's own unit test harnesses; downstream crates (omp, omp-fmu, pyomp) read
+        // DEP_OMP_BRIDGE_* and configure their own binary/cdylib rpaths.
         for dir in [out.clone(), chrono_dir.join("lib")] {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
-        // prebuilt Cantera (conda-forge): omp_cantera needs its newer libstdc++ and shared dependencies when the
-        // executable is linked (their symbols are only resolved at link time through the library search path)
+        // prebuilt Cantera (conda-forge): omp_cantera needs its newer libstdc++ and shared dependencies when a
+        // test executable is linked
         if target_os == "linux"
             && let Some(d) = cantera_dir.as_ref().filter(|d| d.join("conda-meta").is_dir())
         {

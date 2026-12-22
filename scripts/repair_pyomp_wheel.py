@@ -63,6 +63,29 @@ def is_library(p: Path) -> bool:
     return p.is_file() and bool(LIB_RE.search(p.name))
 
 
+_MACOS_LOAD_CMDS = {
+    "LC_LOAD_DYLIB",
+    "LC_LOAD_WEAK_DYLIB",
+    "LC_REEXPORT_DYLIB",
+    "LC_LAZY_LOAD_DYLIB",
+    "LC_LOAD_UPWARD_DYLIB",
+}
+
+
+def macos_load_deps(f: Path) -> list[str]:
+    """Install names loaded by a Mach-O file (strictly LC_LOAD_* / LC_REEXPORT_DYLIB, excluding LC_ID_DYLIB)."""
+    deps = []
+    in_load = False
+    for ln in out("otool", "-l", f).splitlines():
+        s = ln.strip()
+        if s.startswith("cmd "):
+            in_load = s.split(None, 1)[1] in _MACOS_LOAD_CMDS
+        elif in_load and s.startswith("name "):
+            deps.append(s.split(None, 1)[1].split(" (offset ", 1)[0])
+            in_load = False
+    return deps
+
+
 def needed_names(files, system: str):
     """Library names the given files link against (DT_NEEDED / load commands), or None when they cannot be read."""
     names = set()
@@ -74,8 +97,8 @@ def needed_names(files, system: str):
                     if m:
                         names.add(m.group(1))
             elif system == "Darwin":
-                for ln in out("otool", "-L", f).splitlines()[1:]:
-                    names.add(os.path.basename(ln.split()[0]))
+                for dep in macos_load_deps(f):
+                    names.add(os.path.basename(dep))
             else:
                 return None
     except (OSError, subprocess.CalledProcessError):
@@ -200,8 +223,7 @@ def fix_native(native: Path, system: str):
         for rp in macos_rpaths(native):
             run("install_name_tool", "-delete_rpath", rp, native)
         run("install_name_tool", "-add_rpath", "@loader_path/libs", native)
-        for ln in out("otool", "-L", native).splitlines()[1:]:
-            dep = ln.split()[0]
+        for dep in macos_load_deps(native):
             if dep.startswith(("/usr/lib/", "/System/", "@rpath/")):
                 continue
             run("install_name_tool", "-change", dep, "@rpath/" + os.path.basename(dep), native)

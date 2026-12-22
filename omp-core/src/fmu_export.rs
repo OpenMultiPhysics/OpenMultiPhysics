@@ -872,6 +872,19 @@ fn libraries_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Ranks a library file name when multiple symlink aliases point to the same canonical file.
+/// Prefers the shortest versioned SONAME alias (e.g. `libhdf5.so.310` over `libhdf5.so` and
+/// `libhdf5.so.310.5.1`; `libyaml-cpp.0.8.dylib` over `libyaml-cpp.dylib` and `libyaml-cpp.0.8.0.dylib`).
+fn library_alias_rank(name: &str) -> (u8, usize, &str) {
+    let lower = name.to_ascii_lowercase();
+    let is_versioned_so = lower.split(".so.").nth(1).is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let is_versioned_dylib = lower.strip_suffix(".dylib").is_some_and(|stem| {
+        stem.rsplit('.').next().is_some_and(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+    });
+    let tier = if is_versioned_so || is_versioned_dylib { 0 } else { 1 };
+    (tier, name.len(), name)
+}
+
 /// The shared libraries that go next to the FMU library in `binaries/<platform>/`, so that the FMU needs neither the
 /// application nor a build tree: Chrono, the C bridges, Cantera, the math libraries and the C++ runtimes.
 ///
@@ -882,23 +895,40 @@ fn libraries_in(dir: &Path) -> Vec<PathBuf> {
 ///   in a cargo target directory has neither and is packed alone (its rpaths point at the build tree).
 ///
 /// The libraries are searched from their own folder at run time (`$ORIGIN`, `@loader_path`; Windows: the FMU library
-/// puts its own folder on `PATH` before its delay-loaded dependencies are needed, see `omp-fmu`). A library name that
-/// occurs twice is taken once. The FMU library itself is never in the list.
+/// puts its own folder on `PATH` before its delay-loaded dependencies are needed, see `omp-fmu`). Symlink aliases that
+/// canonicalize to the same real file are deduplicated (keeping the shortest versioned SONAME alias so dynamic loaders
+/// find `DT_NEEDED` / `@rpath` names). The FMU library itself is never in the list.
 fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let bin_canon = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
     let mut out: Vec<PathBuf> = vec![];
-    let add = |p: PathBuf, out: &mut Vec<PathBuf>| {
-        let same = |a: &Path, b: &Path| a.file_name() == b.file_name();
-        if !same(&p, binary) && !out.iter().any(|q| same(q, &p)) {
+    let mut by_canon: HashMap<PathBuf, usize> = HashMap::new();
+    let mut add = |p: PathBuf| {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return };
+        if p.file_name() == binary.file_name() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if canon == bin_canon {
+            return;
+        }
+        if let Some(&idx) = by_canon.get(&canon) {
+            let cur_name = out[idx].file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if library_alias_rank(name) < library_alias_rank(cur_name) {
+                out[idx] = p;
+            }
+        } else {
+            let idx = out.len();
+            by_canon.insert(canon, idx);
             out.push(p);
         }
     };
     for e in extra {
         if e.is_dir() {
             for p in libraries_in(e) {
-                add(p, &mut out);
+                add(p);
             }
         } else if e.is_file() {
-            add(e.clone(), &mut out);
+            add(e.clone());
         } else {
             return Err(format!("bundle library {} does not exist", e.display()));
         }
@@ -922,7 +952,7 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
                     continue;
                 }
                 for p in libraries_in(&g) {
-                    add(p, &mut out);
+                    add(p);
                 }
             }
         } else if libraries_in(dir)
@@ -930,11 +960,169 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
             .any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("omp_chrono")))
         {
             for p in libraries_in(dir) {
-                add(p, &mut out);
+                add(p);
             }
         }
     }
     Ok(out)
+}
+
+/// Recursively collects regular files under `dir` (skipping Blender / POV-Ray authoring files) into `z` at `prefix`.
+fn add_dir_to_zip(
+    z: &mut zipio::ZipWriter,
+    dir: &Path,
+    prefix: &str,
+    seen: &mut BTreeSet<String>,
+) -> Result<usize, String> {
+    let mut stack = vec![(dir.to_path_buf(), prefix.to_string())];
+    let mut count = 0usize;
+    while let Some((cur, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let fname = e.file_name();
+            let Some(fname_str) = fname.to_str() else { continue };
+            let path = e.path();
+            let entry_rel = format!("{rel}/{fname_str}");
+            if path.is_dir() {
+                if fname_str == "POV-Ray" {
+                    continue;
+                }
+                stack.push((path, entry_rel));
+            } else if path.is_file() {
+                let low = fname_str.to_ascii_lowercase();
+                if low.ends_with(".inc") || low.ends_with(".blend") || low.ends_with(".blend1") {
+                    continue;
+                }
+                if seen.insert(entry_rel.clone()) {
+                    let data = std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+                    z.add(&entry_rel, &data, 0o644)?;
+                    count += 1;
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Bundles model-referenced runtime assets into `resources/` when available on disk:
+/// - Cantera mechanism YAML files referenced by `gas_setup` -> `resources/cantera/<file>.yaml`
+/// - Chrono::Vehicle data directories referenced by `vehicle_*` components -> `resources/vehicle/<dir>/...`
+/// - `omp-gpu` helper executable when the model uses `cfd_domain`, `mpm_domain`, or `vbd_body` -> `resources/bin/omp-gpu[.exe]`
+fn bundle_model_resources(
+    z: &mut zipio::ZipWriter,
+    project: &Project,
+    case: usize,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Cantera mechanism files referenced by gas_setup
+    let ct_dir = crate::gas::cantera::data_dir();
+    let mut ct_count = 0usize;
+    for c in project.components.iter().filter(|c| c.kind == "gas_setup") {
+        let p = crate::params::P { comp: c, project, case };
+        let mech = p.get_opt("mech").map(|_| p.choice("mech")).unwrap_or_default();
+        let src: Option<PathBuf> = if mech == "Custom mechanism file" {
+            let f = p.get_opt("file").map(|_| p.text("file")).unwrap_or_default();
+            let trimmed = f.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed)).filter(|path| path.is_file())
+        } else {
+            let name = mech.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() && !ct_dir.is_empty() {
+                let cand = Path::new(&ct_dir).join(name);
+                cand.is_file().then_some(cand)
+            } else {
+                None
+            }
+        };
+        if let Some(src_path) = src
+            && let Some(fname) = src_path.file_name().and_then(|n| n.to_str())
+        {
+            let entry = format!("resources/cantera/{fname}");
+            if seen.insert(entry.clone()) {
+                let data = std::fs::read(&src_path).map_err(|e| format!("cannot read {}: {e}", src_path.display()))?;
+                z.add(&entry, &data, 0o644)?;
+                ct_count += 1;
+            }
+        }
+    }
+    if ct_count > 0 {
+        notes.push(format!("{ct_count} referenced Cantera mechanism file(s) packed under resources/cantera/"));
+    }
+
+    // 2. Chrono::Vehicle assets referenced by vehicle_* components
+    let has_vehicle = project.components.iter().any(|c| c.kind.starts_with("vehicle_"));
+    if has_vehicle {
+        let veh_root = PathBuf::from(crate::chrono::data_dir()).join("vehicle");
+        if veh_root.is_dir() {
+            let available: Vec<String> = std::fs::read_dir(&veh_root)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().is_dir())
+                        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut matched: BTreeSet<String> = BTreeSet::new();
+            for c in project.components.iter().filter(|c| c.kind.starts_with("vehicle_")) {
+                let p = crate::params::P { comp: c, project, case };
+                let model = p.get_opt("model").map(|_| p.choice("model")).unwrap_or_default();
+                let hint = model.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if !hint.is_empty() {
+                    for d in &available {
+                        let dl = d.to_ascii_lowercase();
+                        if dl == hint || dl.starts_with(&hint) || hint.starts_with(&dl) {
+                            matched.insert(d.clone());
+                        }
+                    }
+                }
+                if let Some(file_str) = p.get_opt("file").map(|_| p.text("file")) {
+                    let ftrim = file_str.trim().replace('\\', "/");
+                    if let Some(first) = ftrim.split('/').find(|s| !s.is_empty()) {
+                        for d in &available {
+                            if d.eq_ignore_ascii_case(first) {
+                                matched.insert(d.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut veh_files = 0usize;
+            if !matched.is_empty() {
+                for d in &matched {
+                    veh_files += add_dir_to_zip(z, &veh_root.join(d), &format!("resources/vehicle/{d}"), &mut seen)?;
+                }
+            }
+            if veh_files > 0 {
+                notes.push(format!(
+                    "{veh_files} Chrono::Vehicle asset file(s) ({}) packed under resources/vehicle/",
+                    matched.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
+
+    // 3. GPU helper binary for models using cfd_domain, mpm_domain, or vbd_body
+    let needs_gpu =
+        project.components.iter().any(|c| matches!(c.kind.as_str(), "cfd_domain" | "mpm_domain" | "vbd_body"));
+    if needs_gpu && let Some(gpu_bin) = crate::cfd::helper::locate_gpu() {
+        let fname = gpu_bin.file_name().and_then(|n| n.to_str()).unwrap_or(if cfg!(windows) {
+            "omp-gpu.exe"
+        } else {
+            "omp-gpu"
+        });
+        let entry = format!("resources/bin/{fname}");
+        if seen.insert(entry.clone()) {
+            let data = std::fs::read(&gpu_bin).map_err(|e| format!("cannot read {}: {e}", gpu_bin.display()))?;
+            let mb = data.len() as f64 / 1.0e6;
+            z.add(&entry, &data, 0o755)?;
+            notes.push(format!("GPU helper {fname} ({mb:.1} MB) packed under resources/bin/"));
+        }
+    }
+
+    Ok(())
 }
 
 /// Packs a ready [`FmuSpec`] and the model into an FMU archive. `binary` is the shared library to include.
@@ -1000,6 +1188,7 @@ pub fn package_fmu(
     }
     z.add("resources/model.json", &model_json, 0o644)?;
     z.add("resources/omp_fmu.json", &spec_json, 0o644)?;
+    bundle_model_resources(&mut z, p, spec.case, &mut notes)?;
     z.add("documentation/index.html", documentation_html(spec, opts.version, licenses_included).as_bytes(), 0o644)?;
     Ok(FmuExport { bytes: z.finish()?, spec: spec.clone(), version: opts.version, has_binary, platform, guid, notes })
 }

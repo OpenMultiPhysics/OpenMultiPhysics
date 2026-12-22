@@ -2,7 +2,10 @@
 # Provides an LGPL build of the stand-alone `ffmpeg` program for the MP4 export of the animations (the GUI runs it as a
 # separate process; scripts/package.sh bundles it into lib/ffmpeg). Never a GPL or nonfree build.
 #
-#   Windows x86_64                the static LGPL build of BtbN/FFmpeg-Builds (n8.1 release branch, "lgpl" flavour)
+#   Windows x86_64                built from the pinned ffmpeg.org source tarball with a minimal LGPL configuration
+#                                 (PNG, MP4 muxer, h264_mf + mpeg4) when MSYS2/gcc/clang + make are on PATH; otherwise
+#                                 falls back to the pinned static LGPL build of BtbN/FFmpeg-Builds (also selectable via
+#                                 OMP_FFMPEG_BTBN=1)
 #   Linux, macOS                  built from the pinned ffmpeg.org source tarball with a minimal LGPL configuration (no
 #                                 external libraries beyond zlib): PNG decoder/encoder, MP4 muxer, MPEG-4 encoder (plus
 #                                 VideoToolbox H.264 hardware encoder on macOS)
@@ -109,91 +112,123 @@ check() {
 if [ -x "$DEST/ffmpeg$EXE" ] && check "$DEST/ffmpeg$EXE" 2>/dev/null; then
   echo "== ffmpeg already in $DEST"
 else
+  USE_BTBN=0
+  case "${OMP_FFMPEG_BTBN:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) USE_BTBN=1 ;; esac
+  if [ "$OS" = windows ] && [ "$USE_BTBN" = 0 ]; then
+    # Require a MinGW/MSYS gcc/clang toolchain with zlib headers; otherwise fall back to pinned BtbN LGPL.
+    WIN_CC=""
+    if command -v gcc >/dev/null 2>&1; then WIN_CC=gcc
+    elif command -v clang >/dev/null 2>&1; then WIN_CC=clang
+    fi
+    if ! command -v make >/dev/null 2>&1 || [ -z "$WIN_CC" ] || ! printf '#include <zlib.h>\n' | "$WIN_CC" -E - >/dev/null 2>&1; then
+      echo "== Windows ffmpeg source build tools (make + MinGW gcc/clang + zlib) not found; falling back to pinned BtbN LGPL archive"
+      USE_BTBN=1
+    fi
+  fi
+  build_from_source() {
+    local W="$DEPS/ffmpeg-src" B="$DEPS/ffmpeg-build" GOT JOBS PLAT_DESC
+    local -a PLAT_OPTS=()
+    mkdir -p "$W"
+    if [ ! -d "$W/ffmpeg-$FF_VER" ]; then
+      echo "== downloading ffmpeg-$FF_VER source"
+      [ -n "$FF_SHA256" ] || { echo "error: no SHA-256 pinned for ffmpeg-$FF_VER.tar.xz: set OMP_FFMPEG_SRC_SHA256" >&2; exit 1; }
+      curl -fL --retry 3 -o "$W/src.tar.xz" "https://ffmpeg.org/releases/ffmpeg-$FF_VER.tar.xz"
+      GOT="$(openssl dgst -sha256 "$W/src.tar.xz" 2>/dev/null | awk '{print $NF}')"
+      [ -n "$GOT" ] || GOT="$(shasum -a 256 "$W/src.tar.xz" | awk '{print $1}')"
+      [ "$GOT" = "$FF_SHA256" ] || { rm -f "$W/src.tar.xz"; echo "error: SHA-256 of ffmpeg-$FF_VER.tar.xz is $GOT, pinned $FF_SHA256: refusing the download" >&2; exit 1; }
+      ( cd "$W" && tar xf src.tar.xz && rm src.tar.xz )
+    fi
+    rm -rf "$B"; mkdir -p "$B"
+    if [ "$OS" = macos ]; then
+      JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+      PLAT_OPTS=(--enable-videotoolbox --enable-encoder=h264_videotoolbox,mpeg4)
+      PLAT_DESC="LGPL, VideoToolbox, no external libraries"
+    elif [ "$OS" = windows ]; then
+      JOBS="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
+      PLAT_OPTS=(--enable-mediafoundation --enable-encoder=h264_mf,mpeg4 --target-os=mingw32)
+      if ! command -v gcc >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+        PLAT_OPTS+=(--cc=clang)
+      fi
+      if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
+        PLAT_OPTS+=(--disable-x86asm)
+      fi
+      PLAT_DESC="LGPL, Media Foundation H.264 + MPEG-4, minimal PNG/MP4, no external libraries beyond zlib"
+    else
+      JOBS="$(nproc 2>/dev/null || echo 4)"
+      PLAT_OPTS=(--enable-encoder=mpeg4)
+      if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
+        PLAT_OPTS+=(--disable-x86asm)
+      fi
+      PLAT_DESC="LGPL, minimal PNG/MP4/MPEG-4, no external libraries beyond zlib"
+    fi
+    echo "== building ffmpeg-$FF_VER ($PLAT_DESC)"
+    ( cd "$B" && "$W/ffmpeg-$FF_VER/configure" --prefix="$B/inst" \
+        --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-doc --disable-debug --disable-network \
+        --disable-everything --disable-ffplay --disable-ffprobe --enable-ffmpeg \
+        --enable-protocol=file --enable-demuxer=image2,lavfi --enable-muxer=image2 --enable-zlib \
+        --enable-encoder=png --enable-decoder=png --enable-parser=png \
+        --enable-muxer=mp4 \
+        --enable-filter=scale,format,null,fps,color,testsrc --enable-indev=lavfi --enable-decoder=wrapped_avframe \
+        "${PLAT_OPTS[@]}" \
+      && make -j"$JOBS" "ffmpeg$EXE" )
+    cp "$B/ffmpeg$EXE" "$DEST/ffmpeg$EXE"
+    strip "$DEST/ffmpeg$EXE" 2>/dev/null || true
+    if [ "$OS" = macos ]; then
+      codesign --force --sign - "$DEST/ffmpeg" >/dev/null 2>&1 || true   # strip invalidates the linker's ad-hoc signature (arm64 needs one)
+    fi
+    rm -f "$DEST/LICENSE-BtbN.txt"
+    printf 'This ffmpeg is FFmpeg %s built from the unmodified source https://ffmpeg.org/releases/ffmpeg-%s.tar.xz with\n  configure --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-everything (%s)\n  (see scripts/fetch_ffmpeg.sh for the full options). LGPL 2.1 or later; it is run as a separate program and can be replaced\n  by any other ffmpeg.\n' "$FF_VER" "$FF_VER" "$PLAT_DESC" > "$DEST/SOURCE.txt"
+  }
   case "$OS-$ARCH" in
     windows-x64)
-      EXT="zip"; LATEST="ffmpeg-n8.1-latest-win64-lgpl-8.1"; PINNED_ASSET="$PINNED_WIN_ASSET"
-      # the asset: OMP_FFMPEG_ASSET, else the pinned one for the pinned tag, else the `-latest-` name (unpinned runs)
-      if [ -n "${OMP_FFMPEG_ASSET:-}" ]; then ASSET="$OMP_FFMPEG_ASSET"
-      elif [ "$BTBN_TAG" = "$PINNED_TAG" ] && [ -n "$PINNED_TAG" ]; then ASSET="$PINNED_ASSET"
-      else ASSET="$LATEST.$EXT"; fi
-      NAME="${ASSET%.$EXT}"
-      if [ "$UNPINNED" = 1 ]; then
-        [ -z "${GITHUB_ACTIONS:-}" ] || { echo "error: OMP_FFMPEG_UNPINNED is for local experiments and is refused in CI" >&2; exit 1; }
-        [ -n "$BTBN_TAG" ] || BTBN_TAG=latest
-        BTBN="https://github.com/BtbN/FFmpeg-Builds/releases/download/$BTBN_TAG"
-        WANT=""
+      if [ "$USE_BTBN" = 0 ]; then
+        build_from_source
       else
-        case "$BTBN_TAG" in ""|latest) echo "error: no pinned BtbN release. Run '$0 --pin autobuild-YYYY-MM-DD-HH-MM', review the output, put the tag in PINNED_TAG and the lines in pinned_sha (or set OMP_FFMPEG_TAG and OMP_FFMPEG_SHA256 for one run; OMP_FFMPEG_UNPINNED=1 for a local experiment)" >&2; exit 1 ;; esac
-        WANT="${OMP_FFMPEG_SHA256:-$(pinned_sha "$BTBN_TAG" "$ASSET")}"
-        [ -n "$WANT" ] || { echo "error: no SHA-256 pinned for $ASSET of release $BTBN_TAG: run '$0 --pin $BTBN_TAG', review it and add the line to pinned_sha (or set OMP_FFMPEG_SHA256)" >&2; exit 1; }
-      fi
-      W="$DEPS/ffmpeg-dl"; rm -rf "$W"; mkdir -p "$W"
-      echo "== downloading $ASSET ($BTBN_TAG)"
-      curl -fL --retry 3 -o "$W/pkg.$EXT" "$BTBN/$ASSET"
-      SHA="$(openssl dgst -sha256 "$W/pkg.$EXT" 2>/dev/null | awk '{print $NF}')"
-      [ -n "$SHA" ] || SHA="$(shasum -a 256 "$W/pkg.$EXT" | awk '{print $1}')"
-      if [ -n "$WANT" ]; then
-        [ "$(printf '%s' "$SHA" | tr 'A-F' 'a-f')" = "$(printf '%s' "$WANT" | tr 'A-F' 'a-f')" ] || { rm -rf "$W"; echo "error: SHA-256 of $ASSET is $SHA, pinned $WANT: refusing the download" >&2; exit 1; }
-        VERIFIED="matches the pinned SHA-256"
-      else
-        VERIFIED="NOT pinned (OMP_FFMPEG_UNPINNED, local experiment)"
-        if curl -fsL --retry 3 -o "$W/checksums.sha256" "$BTBN/checksums.sha256" && grep -qi "$SHA  *$ASSET" "$W/checksums.sha256"; then
-          VERIFIED="not pinned (OMP_FFMPEG_UNPINNED); matches checksums.sha256 of the release"
+        EXT="zip"; LATEST="ffmpeg-n8.1-latest-win64-lgpl-8.1"; PINNED_ASSET="$PINNED_WIN_ASSET"
+        # the asset: OMP_FFMPEG_ASSET, else the pinned one for the pinned tag, else the `-latest-` name (unpinned runs)
+        if [ -n "${OMP_FFMPEG_ASSET:-}" ]; then ASSET="$OMP_FFMPEG_ASSET"
+        elif [ "$BTBN_TAG" = "$PINNED_TAG" ] && [ -n "$PINNED_TAG" ]; then ASSET="$PINNED_ASSET"
+        else ASSET="$LATEST.$EXT"; fi
+        NAME="${ASSET%.$EXT}"
+        if [ "$UNPINNED" = 1 ]; then
+          [ -z "${GITHUB_ACTIONS:-}" ] || { echo "error: OMP_FFMPEG_UNPINNED is for local experiments and is refused in CI" >&2; exit 1; }
+          [ -n "$BTBN_TAG" ] || BTBN_TAG=latest
+          BTBN="https://github.com/BtbN/FFmpeg-Builds/releases/download/$BTBN_TAG"
+          WANT=""
         else
-          warn "SHA-256 $SHA of $ASSET is not confirmed by checksums.sha256 of release $BTBN_TAG; continuing (OMP_FFMPEG_UNPINNED)"
+          case "$BTBN_TAG" in ""|latest) echo "error: no pinned BtbN release. Run '$0 --pin autobuild-YYYY-MM-DD-HH-MM', review the output, put the tag in PINNED_TAG and the lines in pinned_sha (or set OMP_FFMPEG_TAG and OMP_FFMPEG_SHA256 for one run; OMP_FFMPEG_UNPINNED=1 for a local experiment)" >&2; exit 1 ;; esac
+          WANT="${OMP_FFMPEG_SHA256:-$(pinned_sha "$BTBN_TAG" "$ASSET")}"
+          [ -n "$WANT" ] || { echo "error: no SHA-256 pinned for $ASSET of release $BTBN_TAG: run '$0 --pin $BTBN_TAG', review it and add the line to pinned_sha (or set OMP_FFMPEG_SHA256)" >&2; exit 1; }
         fi
-      fi
-      ( cd "$W" && { unzip -q pkg.zip || 7z x -y pkg.zip >/dev/null; } )
-      SRC="$(find "$W" -type f -name "ffmpeg$EXE" | head -1)"
-      [ -n "$SRC" ] || { echo "error: no ffmpeg in the downloaded archive" >&2; exit 1; }
-      cp "$SRC" "$DEST/ffmpeg$EXE"
-      # BtbN's archive carries its LICENSE.txt (licenses of the build and of the libraries it contains): keep it
-      LIC="$(find "$W" -type f -name 'LICENSE*' | head -1)"
-      [ -n "$LIC" ] || { rm -rf "$W"; echo "error: the BtbN archive has no LICENSE file: the notices of the libraries in the static build cannot be shipped" >&2; exit 1; }
-      cp "$LIC" "$DEST/LICENSE-BtbN.txt"
-      printf 'This ffmpeg is the unmodified LGPL build %s (release %s, SHA-256 of the archive %s, %s) of\nhttps://github.com/BtbN/FFmpeg-Builds, built from FFmpeg release branch n8.1 (https://git.ffmpeg.org/ffmpeg.git).\nIt is a static build: it contains third-party libraries under their own licenses (%s).\nLicense of FFmpeg in this build: LGPL, version as printed by `ffmpeg -version` (2.1 or later, or 3 or later).\nIt is run as a separate program and can be replaced by any other ffmpeg.\n' "$NAME" "$BTBN_TAG" "$SHA" "$VERIFIED" "see LICENSE-BtbN.txt" > "$DEST/SOURCE.txt"
-      rm -rf "$W" ;;
+        W="$DEPS/ffmpeg-dl"; rm -rf "$W"; mkdir -p "$W"
+        echo "== downloading $ASSET ($BTBN_TAG)"
+        curl -fL --retry 3 -o "$W/pkg.$EXT" "$BTBN/$ASSET"
+        SHA="$(openssl dgst -sha256 "$W/pkg.$EXT" 2>/dev/null | awk '{print $NF}')"
+        [ -n "$SHA" ] || SHA="$(shasum -a 256 "$W/pkg.$EXT" | awk '{print $1}')"
+        if [ -n "$WANT" ]; then
+          [ "$(printf '%s' "$SHA" | tr 'A-F' 'a-f')" = "$(printf '%s' "$WANT" | tr 'A-F' 'a-f')" ] || { rm -rf "$W"; echo "error: SHA-256 of $ASSET is $SHA, pinned $WANT: refusing the download" >&2; exit 1; }
+          VERIFIED="matches the pinned SHA-256"
+        else
+          VERIFIED="NOT pinned (OMP_FFMPEG_UNPINNED, local experiment)"
+          if curl -fsL --retry 3 -o "$W/checksums.sha256" "$BTBN/checksums.sha256" && grep -qi "$SHA  *$ASSET" "$W/checksums.sha256"; then
+            VERIFIED="not pinned (OMP_FFMPEG_UNPINNED); matches checksums.sha256 of the release"
+          else
+            warn "SHA-256 $SHA of $ASSET is not confirmed by checksums.sha256 of release $BTBN_TAG; continuing (OMP_FFMPEG_UNPINNED)"
+          fi
+        fi
+        ( cd "$W" && { unzip -q pkg.zip || 7z x -y pkg.zip >/dev/null; } )
+        SRC="$(find "$W" -type f -name "ffmpeg$EXE" | head -1)"
+        [ -n "$SRC" ] || { echo "error: no ffmpeg in the downloaded archive" >&2; exit 1; }
+        cp "$SRC" "$DEST/ffmpeg$EXE"
+        # BtbN's archive carries its LICENSE.txt (licenses of the build and of the libraries it contains): keep it
+        LIC="$(find "$W" -type f -name 'LICENSE*' | head -1)"
+        [ -n "$LIC" ] || { rm -rf "$W"; echo "error: the BtbN archive has no LICENSE file: the notices of the libraries in the static build cannot be shipped" >&2; exit 1; }
+        cp "$LIC" "$DEST/LICENSE-BtbN.txt"
+        printf 'This ffmpeg is the unmodified LGPL build %s (release %s, SHA-256 of the archive %s, %s) of\nhttps://github.com/BtbN/FFmpeg-Builds, built from FFmpeg release branch n8.1 (https://git.ffmpeg.org/ffmpeg.git).\nIt is a static build: it contains third-party libraries under their own licenses (%s).\nLicense of FFmpeg in this build: LGPL, version as printed by `ffmpeg -version` (2.1 or later, or 3 or later).\nIt is run as a separate program and can be replaced by any other ffmpeg.\n' "$NAME" "$BTBN_TAG" "$SHA" "$VERIFIED" "see LICENSE-BtbN.txt" > "$DEST/SOURCE.txt"
+        rm -rf "$W"
+      fi ;;
     linux-*|macos-*)
-      W="$DEPS/ffmpeg-src"; mkdir -p "$W"
-      if [ ! -d "$W/ffmpeg-$FF_VER" ]; then
-        echo "== downloading ffmpeg-$FF_VER source"
-        [ -n "$FF_SHA256" ] || { echo "error: no SHA-256 pinned for ffmpeg-$FF_VER.tar.xz: set OMP_FFMPEG_SRC_SHA256" >&2; exit 1; }
-        curl -fL --retry 3 -o "$W/src.tar.xz" "https://ffmpeg.org/releases/ffmpeg-$FF_VER.tar.xz"
-        GOT="$(openssl dgst -sha256 "$W/src.tar.xz" 2>/dev/null | awk '{print $NF}')"
-        [ -n "$GOT" ] || GOT="$(shasum -a 256 "$W/src.tar.xz" | awk '{print $1}')"
-        [ "$GOT" = "$FF_SHA256" ] || { rm -f "$W/src.tar.xz"; echo "error: SHA-256 of ffmpeg-$FF_VER.tar.xz is $GOT, pinned $FF_SHA256: refusing the download" >&2; exit 1; }
-        ( cd "$W" && tar xf src.tar.xz && rm src.tar.xz )
-      fi
-      B="$DEPS/ffmpeg-build"; rm -rf "$B"; mkdir -p "$B"
-      if [ "$OS" = macos ]; then
-        JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-        PLAT_OPTS=(--enable-videotoolbox --enable-encoder=h264_videotoolbox,mpeg4)
-        PLAT_DESC="LGPL, VideoToolbox, no external libraries"
-      else
-        JOBS="$(nproc 2>/dev/null || echo 4)"
-        PLAT_OPTS=(--enable-encoder=mpeg4)
-        if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
-          PLAT_OPTS+=(--disable-x86asm)
-        fi
-        PLAT_DESC="LGPL, minimal PNG/MP4/MPEG-4, no external libraries beyond zlib"
-      fi
-      echo "== building ffmpeg-$FF_VER ($PLAT_DESC)"
-      ( cd "$B" && "$W/ffmpeg-$FF_VER/configure" --prefix="$B/inst" \
-          --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-doc --disable-debug --disable-network \
-          --disable-everything --disable-ffplay --disable-ffprobe --enable-ffmpeg \
-          --enable-protocol=file --enable-demuxer=image2,lavfi --enable-muxer=image2 --enable-zlib \
-          --enable-encoder=png --enable-decoder=png --enable-parser=png \
-          --enable-muxer=mp4 \
-          --enable-filter=scale,format,null,fps,color,testsrc --enable-indev=lavfi --enable-decoder=wrapped_avframe \
-          "${PLAT_OPTS[@]}" \
-        && make -j"$JOBS" ffmpeg )
-      cp "$B/ffmpeg" "$DEST/ffmpeg"
-      strip "$DEST/ffmpeg" 2>/dev/null || true
-      if [ "$OS" = macos ]; then
-        codesign --force --sign - "$DEST/ffmpeg" >/dev/null 2>&1 || true   # strip invalidates the linker's ad-hoc signature (arm64 needs one)
-      fi
-      rm -f "$DEST/LICENSE-BtbN.txt"
-      printf 'This ffmpeg is FFmpeg %s built from the unmodified source https://ffmpeg.org/releases/ffmpeg-%s.tar.xz with\n  configure --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-everything (%s)\n  (see scripts/fetch_ffmpeg.sh for the full options). LGPL 2.1 or later; it is run as a separate program and can be replaced\n  by any other ffmpeg.\n' "$FF_VER" "$FF_VER" "$PLAT_DESC" > "$DEST/SOURCE.txt" ;;
+      build_from_source ;;
     *) echo "error: no LGPL ffmpeg available for $OS-$ARCH (install ffmpeg on the machine instead)" >&2; exit 1 ;;
   esac
   check "$DEST/ffmpeg$EXE"

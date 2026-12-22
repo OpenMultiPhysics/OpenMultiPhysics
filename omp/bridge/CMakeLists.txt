@@ -55,6 +55,9 @@ if(APPLE)
   # Apple Accelerate sparse solvers (used in place of Intel oneMKL Pardiso on Apple Silicon)
   target_link_libraries(omp_chrono PRIVATE "-framework Accelerate")
 endif()
+# Note: omp_chrono.h and omp_cantera.cpp do not currently annotate exported C API functions with a
+# visibility macro (__attribute__((visibility("default")))), so CXX_VISIBILITY_PRESET must stay
+# `default` on Unix until an OMP_EXPORT macro is added to the bridge headers/sources.
 set_target_properties(omp_chrono PROPERTIES CXX_VISIBILITY_PRESET default)
 if(APPLE)
   # room in the Mach-O headers for scripts/package.sh (install_name_tool: relative rpaths, @rpath ids)
@@ -97,16 +100,22 @@ if(OpenCASCADE_FOUND)
   message(STATUS "omp_chrono: OpenCASCADE ${OpenCASCADE_VERSION} found, CAD import enabled")
   target_compile_definitions(omp_chrono PRIVATE OMP_HAVE_OCC)
   target_include_directories(omp_chrono PRIVATE ${OpenCASCADE_INCLUDE_DIR})
-  set(OMP_OCC_LIBS ${OpenCASCADE_FoundationClasses_LIBRARIES} ${OpenCASCADE_ModelingData_LIBRARIES}
-                   ${OpenCASCADE_ModelingAlgorithms_LIBRARIES} ${OpenCASCADE_DataExchange_LIBRARIES})
-  if(NOT OMP_OCC_LIBS)
-    # OpenCASCADE < 7.8 (e.g. Debian / Ubuntu packages) has no per-module variables
-    set(OMP_OCC_LIBS ${OpenCASCADE_LIBRARIES})
-    if(NOT OMP_OCC_LIBS)
-      set(OMP_OCC_LIBS TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo TKShHealing TKMesh TKXSBase TKSTEP TKIGES TKSTEPBase TKSTEPAttr TKSTEP209 TKXCAF TKLCAF TKCDF TKCAF TKBO TKPrim TKBool TKFillet TKOffset TKFeat TKHLR TKService TKV3d)
-    endif()
+  # Link only the OCCT toolkits actually used by omp_cad.cpp so unneeded toolkits (XCAF, V3d, HLR,
+  # Offset, Feat, OCCT's FFmpeg/FreeImage/OpenVR third-party deps) are dropped from the final link.
+  set(OMP_OCC_LIBS
+    TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo
+    TKShHealing TKPrim TKBO TKBool TKFillet TKMesh TKXSBase)
+  if(OpenCASCADE_VERSION VERSION_GREATER_EQUAL "7.8")
+    list(APPEND OMP_OCC_LIBS TKDESTEP TKDEIGES)
+  else()
+    list(APPEND OMP_OCC_LIBS TKSTEP TKSTEPBase TKSTEPAttr TKSTEP209 TKIGES)
   endif()
   target_link_libraries(omp_chrono PRIVATE ${OMP_OCC_LIBS})
+  if(UNIX AND NOT APPLE)
+    target_link_options(omp_chrono PRIVATE -Wl,--as-needed)
+  elseif(APPLE)
+    target_link_options(omp_chrono PRIVATE -Wl,-dead_strip_dylibs)
+  endif()
 else()
   message(STATUS "omp_chrono: OpenCASCADE not found, CAD (STEP / IGES) import disabled")
 endif()

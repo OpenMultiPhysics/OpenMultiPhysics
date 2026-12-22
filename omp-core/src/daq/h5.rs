@@ -108,6 +108,11 @@ fn walk(rd: &Hdf5Reader, path: &str, depth: usize, file: &mut DaqFile) {
                         .push(format!("dataset '{cp}' has rank {}; only 1-D datasets are channels", dims.len()));
                     continue;
                 }
+                if let Ok(skipped) = rd.skipped_attrs(&cp) {
+                    for s in skipped {
+                        file.warnings.push(format!("dataset '{cp}': {s}; attribute skipped"));
+                    }
+                }
                 loaded.push((child, vals, attrs));
             }
             Err(e) => file.warnings.push(format!("dataset '{cp}' skipped: {e}")),

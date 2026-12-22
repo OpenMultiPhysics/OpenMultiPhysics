@@ -1087,6 +1087,17 @@ fn sc_build_loft(
     )
     .ok()?;
     let solid = solid_from_host(&mut host, id)?;
+    // The smooth loft through widely differing section spacings can swell or pinch between stations: it must keep
+    // the volume of the ruled loft of the stations (frustum rule per interval), as the extrude and revolve builders do.
+    let mut expected_vol = 0.0;
+    for w in stations.windows(2) {
+        let (a0, a1) = (poly_area_2d(&w[0].1).abs(), poly_area_2d(&w[1].1).abs());
+        expected_vol += (w[1].0 - w[0].0).abs() / 3.0 * (a0 + (a0 * a1).sqrt() + a1);
+    }
+    let mp = compute_mass_props(&solid, 1.0);
+    if expected_vol > 1e-12 && (mp.volume - expected_vol).abs() > 0.12 * expected_vol {
+        return None;
+    }
     // Verify the NURBS loft stays strictly inside the part's nominal envelope (+0.5 mm tolerance,
     // well inside GAP = 2 mm) so stepped pedestals/links never bulge into adjacent parts.
     let (lo, hi) = solid.bbox;

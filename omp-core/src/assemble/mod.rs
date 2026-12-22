@@ -324,6 +324,9 @@ pub struct Built {
     pub pressure_links: Vec<bcs::PressureChannelLink>,
     /// live wear/aging clearance deltas [m] pushed atomically into bearing/gear laws
     pub bearing_clearance_handles: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// live wear/aging backlash deltas [m] registered by gear/gearbox/planetary/elastic_gear
+    /// (`(chrono_item_id, delta_m_atomic)`)
+    pub gear_backlash_handles: HashMap<String, (i32, Arc<std::sync::atomic::AtomicU64>)>,
     /// mechanical loss / thermal-fade coupling entries wired to lumped thermal nodes
     pub(crate) mech_heat: Vec<MechHeatEntry>,
     /// live moving Goldak / Gaussian welding heat sources coupled to Chrono multiphysics FE parts
@@ -568,7 +571,7 @@ impl Built {
     }
 
     /// Pushes an accumulated wear clearance delta `delta_m` [m] atomically into a monitored
-    /// bearing/gear component's clearance handle (exact match, then case-insensitive fallback).
+    /// bearing component's clearance handle (exact match, then case-insensitive fallback).
     pub fn set_bearing_clearance_delta(&self, comp: &str, delta_m: f64) -> bool {
         let bits = delta_m.max(0.0).to_bits();
         if let Some(h) = self.bearing_clearance_handles.get(comp) {
@@ -581,6 +584,31 @@ impl Built {
                 h.store(bits, std::sync::atomic::Ordering::Relaxed);
                 return true;
             }
+        }
+        false
+    }
+
+    /// Pushes an accumulated wear backlash delta `delta_m` [m] into a monitored gear component
+    /// (`gear`, `gearbox`, `planetary`, `elastic_gear`), updating its atomic handle and forwarding
+    /// to Chrono's elastic gear mesh deadband when supported (`elastic_gear`).
+    pub fn set_gear_backlash_delta(&mut self, comp: &str, delta_m: f64) -> bool {
+        let d = delta_m.max(0.0);
+        let bits = d.to_bits();
+        if let Some((item_id, h)) = self.gear_backlash_handles.get(comp).cloned() {
+            h.store(bits, std::sync::atomic::Ordering::Relaxed);
+            self.sim.shaft_gear_backlash_set(item_id, d);
+            return true;
+        }
+        let target = comp.trim();
+        let found = self
+            .gear_backlash_handles
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.clone());
+        if let Some((item_id, h)) = found {
+            h.store(bits, std::sync::atomic::Ordering::Relaxed);
+            self.sim.shaft_gear_backlash_set(item_id, d);
+            return true;
         }
         false
     }
@@ -706,8 +734,10 @@ pub struct Ctx {
     pub(crate) thermal_fe_parts: Vec<crate::fe::electro::ThermalFePart>,
     /// channel-driven pressure loads collected during assembly
     pub(crate) pressure_links: Vec<bcs::PressureChannelLink>,
-    /// live wear/aging clearance deltas [m] registered by bearings/gears during assembly
+    /// live wear/aging clearance deltas [m] registered by bearings during assembly
     pub(crate) bearing_clearance_handles: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// live wear/aging backlash deltas [m] registered by gears during assembly
+    pub(crate) gear_backlash_handles: HashMap<String, (i32, Arc<std::sync::atomic::AtomicU64>)>,
     /// mechanical loss / thermal-fade entries collected during connector assembly
     pub(crate) mech_heat: Vec<MechHeatEntry>,
     reaction_shafts: HashMap<(i32, [i64; 3]), i32>,
@@ -1028,7 +1058,13 @@ impl Ctx {
     }
 
     fn set_channels(&mut self, comp: &str, label: &str, s: &NodeSet) {
-        let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+        // the temperature of the whole part is a volume mean (lumped nodal volumes); other sets are node means
+        let weights = if label == "part" && s.node_vol.len() == s.nodes.len() && s.node_vol.iter().sum::<f64>() > 0.0 {
+            s.node_vol.clone()
+        } else {
+            vec![]
+        };
+        let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone(), weights });
         if !s.scalar {
             for (k, ax) in ["x", "y", "z"].iter().enumerate() {
                 self.ch(comp, &format!("{label} mean displacement {ax}"), "m", Probe::SetDisp(sr.clone(), k));

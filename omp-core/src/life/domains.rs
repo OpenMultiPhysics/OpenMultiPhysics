@@ -17,7 +17,9 @@ use crate::gears::iso6336::{
 };
 use crate::life::monitor::{Report, find_channel, series, to_kelvin};
 use crate::life::presets::resolve_creep_preset;
-use crate::life::project::{ProjectionSpec, emit_projection, project_from_life_h, project_life, select_window};
+use crate::life::project::{
+    ProjectionSpec, emit_projection, project_from_life_h, project_startup_steady, project_window, select_window,
+};
 use crate::life::rainflow;
 use crate::life::sn::SnCurve;
 use crate::params::P;
@@ -154,50 +156,64 @@ pub fn evaluate_creep(p: &P, res: &CaseResult) -> Result<Report, String> {
     let (c_lm, a0, a1, a_c, n_c, q_j, c_mg) = creep_alloy_constants(&alloy, p)?;
     let use_norton = model == CREEP_MODELS[1];
 
-    let mut d_creep = 0.0;
-    let mut eps_creep = 0.0;
-    let mut hist = vec![0.0; n];
     // In Norton-Bailey mode, eps_dot comes from Norton's law and t_r = C_MG / eps_dot (Monkman-Grant).
     // In Larson-Miller mode, t_r comes from Larson-Miller (c_lm, a0, a1) and the consistent
     // Monkman-Grant secondary creep rate is eps_dot = C_MG / t_r (so eps_creep = C_MG * D_creep,
     // independent of Norton constants).
-    let rate_and_tr = |k: usize| -> (f64, f64) {
+    let rate_and_tr = |sig: f64, tk: f64| -> (f64, f64) {
         if use_norton {
-            let eps_dot = norton_creep_rate_per_h(sig[k], tk[k], a_c, n_c, q_j);
+            let eps_dot = norton_creep_rate_per_h(sig, tk, a_c, n_c, q_j);
             let tr = monkman_grant_rupture_h(eps_dot, c_mg, 1.0);
             (eps_dot, tr)
         } else {
-            let tr = larson_miller_rupture_h(sig[k], tk[k], c_lm, a0, a1);
+            let tr = larson_miller_rupture_h(sig, tk, c_lm, a0, a1);
             let eps_dot = if tr.is_finite() && tr > 0.0 && c_mg > 0.0 { c_mg / tr } else { 0.0 };
             (eps_dot, tr)
         }
     };
-    let (mut e0, mut tr0) = rate_and_tr(0);
-    for k in 1..n {
-        let (e1, tr1) = rate_and_tr(k);
-        let dt_h = (t[k] - t[k - 1]).max(0.0) / 3600.0;
-        let r0 = if tr0.is_finite() && tr0 > 0.0 { 1.0 / tr0 } else { 0.0 };
-        let r1 = if tr1.is_finite() && tr1 > 0.0 { 1.0 / tr1 } else { 0.0 };
-        d_creep += 0.5 * (r0 + r1) * dt_h;
-        eps_creep += 0.5 * (e0 + e1) * dt_h;
-        hist[k] = d_creep;
-        e0 = e1;
-        tr0 = tr1;
-    }
+    // Robinson creep damage, creep strain and cumulative damage history of a `(t, sigma, T)` record
+    let integrate_creep = |t: &[f64], sig: &[f64], tk: &[f64]| -> (f64, f64, Vec<f64>) {
+        let (mut d_creep, mut eps_creep) = (0.0, 0.0);
+        let mut hist = vec![0.0; t.len()];
+        let (mut e0, mut tr0) = rate_and_tr(sig[0], tk[0]);
+        for k in 1..t.len() {
+            let (e1, tr1) = rate_and_tr(sig[k], tk[k]);
+            let dt_h = (t[k] - t[k - 1]).max(0.0) / 3600.0;
+            let r0 = if tr0.is_finite() && tr0 > 0.0 { 1.0 / tr0 } else { 0.0 };
+            let r1 = if tr1.is_finite() && tr1 > 0.0 { 1.0 / tr1 } else { 0.0 };
+            d_creep += 0.5 * (r0 + r1) * dt_h;
+            eps_creep += 0.5 * (e0 + e1) * dt_h;
+            hist[k] = d_creep;
+            e0 = e1;
+            tr0 = tr1;
+        }
+        (d_creep, eps_creep, hist)
+    };
+    let (d_creep, eps_creep, hist) = integrate_creep(t, sig, tk);
 
     // Optional bilinear creep-fatigue interaction
     let include_fat = p.boolean("include_fatigue");
-    let d_fat = if include_fat {
-        let sf = p.num("sf")?;
-        let b = p.num("b")?;
-        let curve = SnCurve::basquin(sf, b);
-        let cyc = if win.periodic { rainflow::rainflow_periodic(sig, 0.0) } else { rainflow::rainflow(sig, 0.0) };
-        curve.miner(&cyc)
-    } else {
-        0.0
+    let curve_fat = if include_fat { Some(SnCurve::basquin(p.num("sf")?, p.num("b")?)) } else { None };
+    let d_fat = match &curve_fat {
+        Some(curve) => {
+            let cyc = if win.periodic { rainflow::rainflow_periodic(sig, 0.0) } else { rainflow::rainflow(sig, 0.0) };
+            curve.miner(&cyc)
+        }
+        None => 0.0,
     };
     let (df0, dc0) = (p.num("cf_df0")?, p.num("cf_dc0")?);
     let d_eff = if include_fat { bilinear_creep_fatigue_damage(d_fat, d_creep, df0, dc0) } else { d_creep };
+    // One-time startup part [0, t_split] of a "Startup + steady state" window, in the same damage measure
+    let d_eff_startup = win.startup_split.map(|split| {
+        let (dc, _, _) = integrate_creep(&t_all[..=split], &sig_all[..=split], &tk_all[..=split]);
+        match &curve_fat {
+            Some(curve) => {
+                let df = curve.miner(&rainflow::rainflow(&sig_all[..=split], 0.0));
+                bilinear_creep_fatigue_damage(df, dc, df0, dc0)
+            }
+            None => dc,
+        }
+    });
 
     let mut r = Report {
         hist_name: "creep damage".into(),
@@ -206,7 +222,7 @@ pub fn evaluate_creep(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    let proj = project_life(d_eff, span_s, None, &spec);
+    let proj = project_window(d_eff_startup, d_eff, span_s, None, &spec);
     emit_projection(&mut r, &proj, span_s, true);
     r.m("creep damage (Robinson)", d_creep, "-");
     r.m("creep strain", eps_creep * 100.0, "%");
@@ -339,12 +355,12 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
     let cycles = if win.periodic { rainflow::rainflow_periodic(sig, gate) } else { rainflow::rainflow(sig, gate) };
     let total_c = rainflow::total_count(&cycles);
 
-    // Helper: advance crack length over one pass of the rainflow cycles
-    let step_one_block = |a_cur: f64| -> (f64, bool, f64) {
+    // Helper: advance crack length over one pass of the rainflow cycles `cyc`
+    let step_one_block = |cyc: &[rainflow::Cycle], a_cur: f64| -> (f64, bool, f64) {
         let mut a = a_cur;
         let mut fractured = false;
         let mut max_dk = 0.0_f64;
-        for c in &cycles {
+        for c in cyc {
             let (dk_mpa, k_max_mpa, r_ratio) = if direct_dk {
                 let dk = c.range.max(0.0);
                 let kmax = (c.mean + 0.5 * c.range).max(dk);
@@ -381,11 +397,22 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         (a, fractured, max_dk)
     };
 
+    // One-time startup part [0, t_split] of a "Startup + steady state" window: it advances the crack once, the
+    // cycles of the final period then repeat from the crack length it leaves (a fracture in it ends the life)
+    let (a_start, fractured_in_startup) = match win.startup_split {
+        Some(split) => {
+            let cyc0 = rainflow::rainflow(&sig_all[..=split], gate);
+            let (a_s, frac, _) = step_one_block(&cyc0, a0);
+            (a_s, frac)
+        }
+        None => (a0, false),
+    };
+
     // Single-run crack-length history
-    let mut a_run = a0;
-    let mut hist = vec![a0; n];
+    let mut a_run = a_start;
+    let mut hist = vec![a_start; n];
     let mut max_dk_run = 0.0_f64;
-    let mut fractured_in_run = false;
+    let mut fractured_in_run = fractured_in_startup;
     let mut by_end: Vec<(usize, &rainflow::Cycle)> = cycles.iter().map(|c| (c.end.min(n - 1), c)).collect();
     by_end.sort_by_key(|x| x.0);
     let mut cursor = 0usize;
@@ -431,12 +458,15 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
     }
 
     // Adaptive multi-block integration to fracture (a >= a_max or K_max >= K_Ic)
-    let mut a_ext = a0;
+    let mut a_ext = a_start;
     let mut repeats_to_fail = 0.0_f64;
     let mut grew = false;
     let mut a_crit = a_max;
     for _ in 0..20000 {
-        let (a_next, frac, _) = step_one_block(a_ext);
+        if fractured_in_startup {
+            break;
+        }
+        let (a_next, frac, _) = step_one_block(&cycles, a_ext);
         let da = a_next - a_ext;
         if frac {
             a_crit = a_ext;
@@ -458,7 +488,7 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         } else {
             // Midpoint estimate
             let a_mid = (a_ext + 0.5 * mult * da).min(a_max);
-            let (a_mid_next, mid_frac, _) = step_one_block(a_mid);
+            let (a_mid_next, mid_frac, _) = step_one_block(&cycles, a_mid);
             if mid_frac {
                 // Shrink step so we resolve the exact critical crack length a_crit accurately
                 let small_mult = (0.25 * mult).max(1.0);
@@ -475,7 +505,7 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
             break;
         }
     }
-    if !grew {
+    if !grew && !fractured_in_startup {
         repeats_to_fail = f64::INFINITY;
     }
 
@@ -496,17 +526,19 @@ pub fn evaluate_crack(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    let proj = project_from_life_h(
-        dmg,
-        span_s,
-        life_h,
-        repeats_to_fail,
-        if total_c > 0.0 { Some(total_c) } else { None },
-        &spec,
-    );
+    let cycles_span = if total_c > 0.0 { Some(total_c) } else { None };
+    let proj = if fractured_in_startup {
+        // the startup alone reaches fracture: no budget is left for the repeating period
+        project_startup_steady(1.0, dmg, span_s, cycles_span, &spec)
+    } else {
+        project_from_life_h(dmg, span_s, life_h, repeats_to_fail, cycles_span, &spec)
+    };
     emit_projection(&mut r, &proj, span_s, true);
     r.m("final crack length", a_run, "m");
     r.m("crack growth in run", (a_run - a0).max(0.0), "m");
+    if win.startup_split.is_some() {
+        r.m("crack growth in startup", (a_start - a0).max(0.0), "m");
+    }
     r.m("critical crack length", a_crit, "m");
     r.m("max ΔK", max_dk_run, "MPa·√m");
     r.m("cycles counted", total_c, "-");
@@ -590,9 +622,21 @@ pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
     let mean_rpm = rpm.iter().map(|v| v.abs()).sum::<f64>() / n as f64;
     let peak_rating = rate_gear_pair(&pair, peak_t, mean_rpm.max(10.0), opts)?;
 
-    let d_gov = gf.damage_bending.max(gf.damage_contact);
-    let gov_mode = if gf.damage_bending >= gf.damage_contact { "tooth-root bending" } else { "flank pitting" };
-    let repeats = if d_gov > 0.0 { 1.0 / d_gov } else { f64::INFINITY };
+    // One-time startup part [0, t_split] of a "Startup + steady state" window: each failure mode spends its startup
+    // damage once; the mode that runs out of budget first over the repeating final period governs
+    let gf0 = match win.startup_split {
+        Some(split) => {
+            let dt0 = (t_all[split] - t_all[0]) / split as f64;
+            Some(gear_fatigue_life_from_duty(&pair, &torque_all[..=split], &rpm_all[..=split], dt0, opts)?)
+        }
+        None => None,
+    };
+    let (db0, dc0) = gf0.as_ref().map_or((0.0, 0.0), |g| (g.damage_bending, g.damage_contact));
+    let remaining_repeats = |d0: f64, d: f64| if d > 0.0 { (1.0 - d0).max(0.0) / d } else { f64::INFINITY };
+    let bending_governs = remaining_repeats(db0, gf.damage_bending) <= remaining_repeats(dc0, gf.damage_contact);
+    let (d0_gov, d_gov) = if bending_governs { (db0, gf.damage_bending) } else { (dc0, gf.damage_contact) };
+    let gov_mode = if bending_governs { "tooth-root bending" } else { "flank pitting" };
+    let repeats = remaining_repeats(d0_gov, d_gov);
     let hist: Vec<f64> = (0..n).map(|i| d_gov * i as f64 / (n - 1) as f64).collect();
 
     let mut r = Report {
@@ -602,14 +646,12 @@ pub fn evaluate_gear(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    let proj = project_from_life_h(
-        d_gov,
-        span_s,
-        gf.governing_life_hours,
-        repeats,
-        if gf.pinion_cycles > 0.0 { Some(gf.pinion_cycles) } else { None },
-        &spec,
-    );
+    let cycles_span = if gf.pinion_cycles > 0.0 { Some(gf.pinion_cycles) } else { None };
+    let proj = if gf0.is_some() {
+        project_startup_steady(d0_gov, d_gov, span_s, cycles_span, &spec)
+    } else {
+        project_from_life_h(d_gov, span_s, gf.governing_life_hours, repeats, cycles_span, &spec)
+    };
     emit_projection(&mut r, &proj, span_s, true);
     r.m("root bending safety S_F", peak_rating.bending_pinion.safety_factor_sf, "-");
     r.m("contact safety S_H", peak_rating.safety_factor_sh1, "-");
@@ -698,6 +740,17 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
         }
         let depth = vol / area;
         let dmg = depth / h_lim;
+        // one-time startup part [0, t_split] of a "Startup + steady state" window, same damage measure
+        let dmg0 = win.startup_split.map(|split| {
+            let mut v0 = 0.0;
+            for i in 1..=split {
+                let dt = (t_all[i] - t_all[i - 1]).max(0.0);
+                let pv0 = main_all[i - 1].abs() * vel_all[i - 1];
+                let pv1 = main_all[i].abs() * vel_all[i];
+                v0 += (k_arch / hardness) * 0.5 * (pv0 + pv1) * dt;
+            }
+            v0 / area / h_lim
+        });
         let mut r = Report {
             hist_name: "wear depth".into(),
             hist_unit: "m".into(),
@@ -705,7 +758,7 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        let proj = project_life(dmg, span_s, None, &spec);
+        let proj = project_window(dmg0, dmg, span_s, None, &spec);
         emit_projection(&mut r, &proj, span_s, true);
         r.m("wear volume", vol, "m³");
         r.m("wear depth", depth, "m");
@@ -737,10 +790,11 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
     let mut cav_time_s = 0.0;
     let mut peak_under_p = 0.0_f64;
     let mut hist = vec![0.0; n];
-    let rate_at = |i: usize| -> f64 {
+    let rate_of = |pv: &[f64], main_sig: &[f64], vel: &[f64], i: usize| -> f64 {
         let under = (pv[i] - main_sig[i]).max(0.0);
         if under > 0.0 { h_dot_ref * (vel[i] / v_ref).powf(n_cav) * (under / dp_ref) } else { 0.0 }
     };
+    let rate_at = |i: usize| rate_of(pv, main_sig, vel, i);
     let mut r_prev = rate_at(0);
     peak_under_p = peak_under_p.max((pv[0] - main_sig[0]).max(0.0));
     for i in 1..n {
@@ -756,6 +810,15 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
         r_prev = r_cur;
     }
     let dmg = depth / h_lim;
+    // one-time startup part [0, t_split] of a "Startup + steady state" window, same damage measure
+    let dmg0 = win.startup_split.map(|split| {
+        let mut d0 = 0.0;
+        for i in 1..=split {
+            let dt = (t_all[i] - t_all[i - 1]).max(0.0);
+            d0 += 0.5 * (rate_of(&pv_all, &main_all, &vel_all, i - 1) + rate_of(&pv_all, &main_all, &vel_all, i)) * dt;
+        }
+        d0 / h_lim
+    });
     let mut r = Report {
         hist_name: "erosion depth".into(),
         hist_unit: "m".into(),
@@ -763,7 +826,7 @@ pub fn evaluate_wear(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    let proj = project_life(dmg, span_s, None, &spec);
+    let proj = project_window(dmg0, dmg, span_s, None, &spec);
     emit_projection(&mut r, &proj, span_s, true);
     r.m("cavitation exposure fraction", cav_time_s / span_s, "-");
     r.m("cavitation time", cav_time_s, "s");

@@ -463,7 +463,7 @@ fn run_topopt_fluid_cht_3d(
         label: "Inlet Plenum".into(),
     });
 
-    // Mid-Z 2D slice for FieldResult & 2D contour overview.
+    // Mid-Z 2D slice for PdeFieldViz & 2D contour overview.
     let kz_mid = nz / 2;
     let slice_col = |arr: &[f64]| -> Vec<f64> {
         let mut col = vec![0.0; nx * ny];
@@ -508,18 +508,18 @@ fn run_topopt_fluid_cht_3d(
     };
 
     if let Some(f_rho) = snapshot_to_field(comp, "3D mid-Z fluid density", "-", &snap, false) {
-        res.fields.push(f_rho);
+        res.pde_fields.push(f_rho);
     }
     if let Some(f_vel) =
         grid_row_major_to_field(comp, "3D mid-Z velocity magnitude", "m/s", bbox_2d, nx, ny, &vel_mid_rm, vec![])
     {
-        res.fields.push(f_vel);
+        res.pde_fields.push(f_vel);
     }
     if is_cht
         && let Some(f_t) =
             grid_row_major_to_field(comp, "3D mid-Z temperature field", "K", bbox_2d, nx, ny, &temp_mid_rm, vec![])
     {
-        res.fields.push(f_t);
+        res.pde_fields.push(f_t);
     }
 
     let mut c_metrics = BTreeMap::new();
@@ -751,7 +751,7 @@ pub(super) fn run_topopt_fluid_cht(
         if let Some(snap) = best_cand.and_then(|c| c.snapshot.as_ref()) {
             // Snapshots were normalized above to row-major (`iy * nx + ix`) with smooth contours.
             if let Some(f_rho) = snapshot_to_field(comp, "2D fluid density", "-", snap, false) {
-                res.fields.push(f_rho);
+                res.pde_fields.push(f_rho);
             }
             if let Some(t_arr) = snap.overlay_fields.get("temperature_k") {
                 if let Some(f_t) = grid_row_major_to_field(
@@ -764,7 +764,7 @@ pub(super) fn run_topopt_fluid_cht(
                     t_arr,
                     vec![],
                 ) {
-                    res.fields.push(f_t);
+                    res.pde_fields.push(f_t);
                 }
             }
             if let Some(v_arr) = snap.overlay_fields.get("velocity_mag_m_s") {
@@ -778,7 +778,7 @@ pub(super) fn run_topopt_fluid_cht(
                     v_arr,
                     vec![],
                 ) {
-                    res.fields.push(f_v);
+                    res.pde_fields.push(f_v);
                 }
             }
         }
@@ -927,15 +927,15 @@ pub(super) fn run_topopt_fluid_cht(
     let cht_ov = if is_cht { Some(("temperature_k", "K")) } else { Some(("velocity_mag_m_s", "m/s")) };
     attach_extruded_3d_preview(&mut snap, extrude_t, [72, 164, 232, 235], &prob_str, cht_ov, res, p.comp.id);
     if let Some(f_rho) = snapshot_to_field(comp, "2D fluid density", "-", &snap, false) {
-        res.fields.push(f_rho);
+        res.pde_fields.push(f_rho);
     }
     if let Some(f_vel) = grid_row_major_to_field(comp, "2D velocity magnitude", "m/s", bbox, nx, ny, &vel_rm, vec![]) {
-        res.fields.push(f_vel);
+        res.pde_fields.push(f_vel);
     }
     if is_cht
         && let Some(f_t) = grid_row_major_to_field(comp, "2D temperature field", "K", bbox, nx, ny, &temp_rm, vec![])
     {
-        res.fields.push(f_t);
+        res.pde_fields.push(f_t);
     }
 
     let mut c_metrics = BTreeMap::new();

@@ -440,11 +440,12 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     };
     if !soft_only(project) {
         for c in &comps {
-            err(
-                out,
-                c.id,
-                "soft pneumatic / Nitinol stent analysis components must either run standalone or have all other model components wired to them on the model map".into(),
-            );
+            out.push(Issue {
+                error: false,
+                comp: Some(c.id),
+                conn: None,
+                msg: "soft pneumatic / Nitinol stent analysis component coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into(),
+            });
         }
         return;
     }
@@ -717,6 +718,7 @@ fn run_pneumatic_actuator(
         let dt = sp.dt;
         let n_steps = (duration / dt).round().max(1.0) as usize;
 
+        let wall_offset = actuator.wall_offset_m;
         let mut drv = PneumaticCavityDriver::new(actuator);
         let mut times = Vec::with_capacity(n_steps + 1);
         let mut p_g = Vec::with_capacity(n_steps + 1);
@@ -792,6 +794,8 @@ fn run_pneumatic_actuator(
         push_series(res, comp, "gas mass", "kg", &times, &masses);
         push_series(res, comp, "blocked force", "N", &times, &forces);
 
+        populate_pneumatic_finger_3d(p, res, &part_comps, wall_offset, &times, &kappas);
+
         push_curve(res, comp, "gauge pressure", "time", "s", "Pa", times.clone(), p_g);
         push_curve(res, comp, "tip angle", "time", "s", "rad", times.clone(), angles);
         push_curve(res, comp, "cavity volume", "time", "s", "m^3", times, vols);
@@ -831,6 +835,15 @@ fn run_pneumatic_actuator(
             progress((i + 1) as f32 / n_pts as f32);
         }
 
+        // Pseudo-time axis of the sweep: the pressure ramp is spread over the study time, so the
+        // time slider of the 3D view and the channels walk through the sweep points together.
+        let t_end = if p.project.study.t_end > 0.0 { p.project.study.t_end } else { 1.0 };
+        let t_sweep: Vec<f64> = (0..n_pts).map(|i| t_end * i as f64 / (n_pts - 1) as f64).collect();
+        push_series(res, comp, "gauge pressure", "Pa", &t_sweep, &ps);
+        push_series(res, comp, "curvature", "1/m", &t_sweep, &kappas);
+        push_series(res, comp, "tip angle", "rad", &t_sweep, &angles);
+        populate_pneumatic_finger_3d(p, res, &part_comps, actuator.wall_offset_m, &t_sweep, &kappas);
+
         push_curve(res, comp, "curvature", "gauge pressure", "Pa", "1/m", ps.clone(), kappas);
         push_curve(res, comp, "tip angle", "gauge pressure", "Pa", "rad", ps.clone(), angles);
         push_curve(res, comp, "cavity volume", "gauge pressure", "Pa", "m^3", ps.clone(), vols);
@@ -855,6 +868,263 @@ fn run_pneumatic_actuator(
         ));
     }
     Ok(())
+}
+
+/// Constant-curvature bending map of a straight, inextensible-neutral-axis finger in its bending plane.
+///
+/// A material point at arc position `s` [m] from the clamped end along the neutral axis, and at
+/// offset `h` [m] from the neutral axis towards the centre of curvature (the strain-limiting side),
+/// moves on the arc of radius `1/kappa` to
+/// `x = sin(k s)/k - h sin(k s)`, `n = (1 - cos(k s))/k + h cos(k s)`,
+/// where `x` runs along the initial length direction and `n` along the initial offset direction
+/// (positive towards the centre of curvature). The neutral axis keeps its length, the tip tangent
+/// turns by `k s` and the axial strain of a fibre is `-k h` (tension positive; the extensible side,
+/// `h < 0`, is stretched). For `|kappa|` near zero the map is the identity.
+pub fn constant_curvature_map(kappa: f64, s: f64, h: f64) -> (f64, f64) {
+    if kappa.abs() < 1e-12 {
+        return (s, h);
+    }
+    let th = kappa * s;
+    let (sn, cs) = th.sin_cos();
+    let half = (0.5 * th).sin();
+    (sn / kappa - h * sn, 2.0 * half * half / kappa + h * cs)
+}
+
+/// Axes and clamp of a finger-like surface mesh for [`constant_curvature_map`].
+#[derive(Clone, Copy, Debug)]
+struct FingerFrame {
+    /// axis of the length (longest bounding-box span)
+    ax_s: usize,
+    /// axis of the offset from the neutral axis, in the bending plane (shortest span)
+    ax_n: usize,
+    /// clamped-end coordinate along `ax_s` [m]
+    s0: f64,
+    /// +1 when the free end lies towards +`ax_s` of the clamp, -1 otherwise
+    dir_s: f64,
+    /// coordinate of the neutral axis along `ax_n` [m]
+    n0: f64,
+    /// +1 when the centre of curvature lies towards +`ax_n` of the neutral axis, -1 otherwise
+    dir_n: f64,
+}
+
+impl FingerFrame {
+    /// Finds the length axis, the bending plane, the clamped end and the bending side of a finger mesh.
+    ///
+    /// * The longest bounding-box span is the length axis, the shortest the offset axis in the bending plane
+    ///   (the middle one is the width and stays unchanged).
+    /// * The clamped end is the end of the length axis nearest to `clamp_hint` (a point of the mount
+    ///   interface of the part), else the low end.
+    /// * The pressurised, extensible side is the side of the bounding-box mid-plane towards which the
+    ///   surface area is concentrated (ribbed chambers on a flat strain-limiting layer); the finger
+    ///   bends towards the opposite side. The neutral axis lies `wall_offset` [m] below the extensible
+    ///   end (limited to the mid-plane).
+    fn new(verts: &[[f64; 3]], tris: &[[u32; 3]], clamp_hint: Option<[f64; 3]>, wall_offset: f64) -> Option<Self> {
+        if verts.is_empty() {
+            return None;
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for v in verts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        let spans = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|a, b| spans[*b].total_cmp(&spans[*a]));
+        let (ax_s, ax_n) = (order[0], order[2]);
+        if !(spans[ax_s] > 1e-9) || !(spans[ax_n] > 1e-9) {
+            return None;
+        }
+
+        let (s0, dir_s) = match clamp_hint {
+            Some(h) if (h[ax_s] - lo[ax_s]) > (hi[ax_s] - h[ax_s]) => (hi[ax_s], -1.0),
+            _ => (lo[ax_s], 1.0),
+        };
+
+        let mid_n = 0.5 * (lo[ax_n] + hi[ax_n]);
+        let (mut area_sum, mut moment) = (0.0_f64, 0.0_f64);
+        for t in tris {
+            let (Some(a), Some(b), Some(c)) =
+                (verts.get(t[0] as usize), verts.get(t[1] as usize), verts.get(t[2] as usize))
+            else {
+                continue;
+            };
+            let (u, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let cr = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            area_sum += area;
+            moment += area * ((a[ax_n] + b[ax_n] + c[ax_n]) / 3.0 - mid_n);
+        }
+        let offset = if area_sum > 0.0 { moment / area_sum } else { 0.0 };
+        // sign of the extensible side along ax_n (a tie keeps +ax_n extensible)
+        let ext = if offset < -1e-6 * spans[ax_n] { -1.0 } else { 1.0 };
+        let ext_end = if ext > 0.0 { hi[ax_n] } else { lo[ax_n] };
+        let n0 = ext_end - ext * wall_offset.clamp(0.0, 0.5 * spans[ax_n]);
+        Some(FingerFrame { ax_s, ax_n, s0, dir_s, n0, dir_n: -ext })
+    }
+
+    /// Arc position `s` [m] from the clamp and offset `h` [m] towards the centre of curvature of a vertex.
+    fn arc_offset(&self, v: &[f64; 3]) -> (f64, f64) {
+        ((v[self.ax_s] - self.s0) * self.dir_s, (v[self.ax_n] - self.n0) * self.dir_n)
+    }
+
+    /// Bent position of vertex `v` for curvature `kappa` [1/m]; the width coordinate is unchanged.
+    fn bend(&self, v: &[f64; 3], kappa: f64) -> [f64; 3] {
+        let (s, h) = self.arc_offset(v);
+        let (x, n) = constant_curvature_map(kappa, s, h);
+        let mut out = *v;
+        out[self.ax_s] = self.s0 + self.dir_s * x;
+        out[self.ax_n] = self.n0 + self.dir_n * n;
+        out
+    }
+}
+
+/// Point of the interface of `part` that is wired to something other than `act_id` (its mount), taken
+/// from the geometry interface of the same name; the clamped end of the finger is the one nearest to it.
+fn part_mount_point(project: &Project, part: &Component, act_id: u32) -> Option<[f64; 3]> {
+    use crate::geom::GeomSelector;
+    let asset = part.geom.as_ref().and_then(|gr| project.geometry(gr.asset_id))?;
+    project.connections.iter().find_map(|con| {
+        let (mine, other) = if con.a.comp == part.id {
+            (&con.a, &con.b)
+        } else if con.b.comp == part.id {
+            (&con.b, &con.a)
+        } else {
+            return None;
+        };
+        if other.comp == act_id {
+            return None;
+        }
+        let def = asset.interfaces.iter().find(|i| i.name == mine.interface)?;
+        def.selectors.iter().find_map(|s| match s {
+            GeomSelector::Plane { point, .. } | GeomSelector::Nearest { point } => Some(*point),
+            GeomSelector::Box { min, max } => {
+                Some([0.5 * (min[0] + max[0]), 0.5 * (min[1] + max[1]), 0.5 * (min[2] + max[2])])
+            }
+            GeomSelector::Sphere { center, .. } => Some(*center),
+            _ => None,
+        })
+    })
+}
+
+/// Builds the bending frames of the wired FE part of a `soft_pneumatic_actuator`: the surface mesh of
+/// the part is deformed by the constant-curvature map [`constant_curvature_map`] with the curvature
+/// `kappa(t)` [1/m] of the analysis (transient charging: one frame per output time; pressure sweep:
+/// one per sweep point on its pseudo-time axis `t`), coloured per vertex by the bending strain
+/// `-kappa h` [-] (tension positive) and per triangle by the linear-elastic estimate `E |eps|` [Pa] of the
+/// axial bending stress when the part carries a Young's modulus. Only done when the run has no other
+/// 3D visuals and the part has a geometry.
+fn populate_pneumatic_finger_3d(
+    p: &P<'_>,
+    res: &mut CaseResult,
+    parts: &[&Component],
+    wall_offset_m: f64,
+    t: &[f64],
+    kappa: &[f64],
+) {
+    use crate::assemble::{NodeSrc, Visual};
+    use crate::result::Snapshot;
+    use std::sync::Arc;
+
+    if !res.visuals.is_empty() || t.len() < 2 || t.len() != kappa.len() {
+        return;
+    }
+    let Some(part) = parts.first() else { return };
+    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+    let Some(prev) = part
+        .geom
+        .as_ref()
+        .and_then(|gr| p.project.geometry(gr.asset_id))
+        .and_then(|asset| crate::geom::eval::eval_preview(asset, &env, Some(&p.project.geometries)).ok())
+        .filter(|m| !m.verts.is_empty() && !m.tris.is_empty())
+    else {
+        return;
+    };
+    let clamp = part_mount_point(p.project, part, p.comp.id);
+    let Some(fr) = FingerFrame::new(&prev.verts, &prev.tris, clamp, wall_offset_m) else { return };
+    let young = analysis_map::eval_part_material(p.project, p.case, part, "E").filter(|e| *e > 0.0);
+
+    let color = part
+        .material
+        .as_deref()
+        .and_then(|mid| {
+            p.project
+                .materials
+                .iter()
+                .find(|m| m.id == mid)
+                .cloned()
+                .or_else(|| crate::materials::find_builtin_material(mid))
+        })
+        .map_or([232, 176, 120], |m| [m.color[0], m.color[1], m.color[2]]);
+
+    let verts = prev.verts;
+    let tris = Arc::new(prev.tris);
+    let arc: Vec<(f64, f64)> = verts.iter().map(|v| fr.arc_offset(v)).collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    let length = (hi[fr.ax_s] - lo[fr.ax_s]).abs();
+    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+    // the bent finger stays within its own length of the clamp, so the straight bounding box bounds the scene
+    res.size = diag.max(length).max(1e-3);
+
+    let n_nodes = verts.len();
+    let n_tris = tris.len();
+    let tri_elem: Vec<u32> = (0..n_tris as u32).collect();
+    res.visuals.push(Visual::Mesh {
+        comp: part.id,
+        src: NodeSrc::Global,
+        nodes: Arc::new((0..n_nodes as i32).collect()),
+        tris: tris.clone(),
+        tri_elem: Arc::new(tri_elem),
+        lines: Arc::new(Vec::new()),
+        color,
+        name: part.name.clone(),
+        stress: young.map(|_| 0),
+        scalar: true,
+        efield: None,
+        line_radius: 0.0,
+    });
+    res.field_name = "Bending strain ε = −κ·h (-)".into();
+
+    let n = t.len();
+    let stride = ((n - 1) / 100).max(1);
+    for i in (0..n).filter(|i| i % stride == 0 || *i == n - 1) {
+        let k = kappa[i];
+        let nodes: Vec<[f32; 3]> = verts
+            .iter()
+            .map(|v| {
+                let q = fr.bend(v, k);
+                [q[0] as f32, q[1] as f32, q[2] as f32]
+            })
+            .collect();
+        let eps: Vec<f64> = arc.iter().map(|&(_, h)| -k * h).collect();
+        let stress = match young {
+            Some(e) => vec![
+                tris.iter()
+                    .map(|tr| {
+                        let m =
+                            (eps[tr[0] as usize].abs() + eps[tr[1] as usize].abs() + eps[tr[2] as usize].abs()) / 3.0;
+                        (e * m) as f32
+                    })
+                    .collect::<Vec<f32>>(),
+            ],
+            None => Vec::new(),
+        };
+        res.frames.push(Snapshot {
+            t: t[i],
+            nodes,
+            field: eps.iter().map(|&e| e as f32).collect(),
+            stress,
+            ..Default::default()
+        });
+    }
 }
 
 fn run_nitinol_stent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Result<(), String> {
@@ -957,9 +1227,9 @@ fn run_nitinol_stent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String
     let (_, sig_s_ma) = mat.reverse_thresholds(stent.temp_k);
     let (eps_loop, sig_loop, _, w_diss) = simulate_uniaxial_cycle(&mat, peak_strain.max(0.04), stent.temp_k, 40);
 
-    push_curve(res, comp, "RRF radial force (crimp)", "diameter", "m", "N", d_rrf.clone(), f_rrf);
-    push_curve(res, comp, "COF radial force (deploy)", "diameter", "m", "N", d_cof.clone(), f_cof);
-    push_curve(res, comp, "COF radial pressure (deploy)", "diameter", "m", "Pa", d_cof, p_cof);
+    push_curve(res, comp, "RRF radial force (crimp)", "diameter", "m", "N", d_rrf.clone(), f_rrf.clone());
+    push_curve(res, comp, "COF radial force (deploy)", "diameter", "m", "N", d_cof.clone(), f_cof.clone());
+    push_curve(res, comp, "COF radial pressure (deploy)", "diameter", "m", "Pa", d_cof, p_cof.clone());
     push_curve(res, comp, "outer fiber martensite fraction", "diameter", "m", "-", d_rrf, xi_rrf);
     push_curve(res, comp, "uniaxial stress-strain loop", "strain", "-", "Pa", eps_loop, sig_loop);
 
@@ -973,6 +1243,11 @@ fn run_nitinol_stent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String
     push_metric(res, comp, "reverse plateau stress", sig_s_ma, "Pa");
     push_metric(res, comp, "superelastic loop dissipation", w_diss, "J/m^3");
 
+    // Populate 3D crimping (t in [0, 1] s: D_nom -> D_crimp) and arterial self-expansion
+    // deployment (t in (1, 2] s: D_crimp -> D_nom) visual snapshots, von Mises stress, and
+    // martensite volume fraction field so 3D geometry & mechanical deformation are viewable in 3D view.
+    populate_nitinol_stent_3d(p, res, comp, &parts, &stent, &rrf, &cof);
+
     push_scalar_channel(res, comp, "peak RRF", "N", peak_rrf);
     push_scalar_channel(res, comp, "COF mid-diameter", "N", cof_mid);
     push_scalar_channel(res, comp, "peak martensite fraction", "-", peak_xi);
@@ -984,6 +1259,519 @@ fn run_nitinol_stent(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String
         stent.temp_k
     ));
     Ok(())
+}
+
+/// Builds 3D deformed FE mesh visual snapshots (plus any surrounding rigid vessel bodies such as
+/// `ArterialVessel`) across the radial crimping (`t = 0..1 s`) and arterial deployment (`t = 1..2 s`)
+/// cycle of [`run_nitinol_stent`], coloring crown hinges by von Mises stress [Pa] and martensite
+/// volume fraction $\xi \in [0, 1]$.
+fn populate_nitinol_stent_3d(
+    p: &P<'_>,
+    res: &mut CaseResult,
+    comp: &str,
+    parts: &[&Component],
+    stent: &NitinolStent,
+    rrf: &[super::nitinol::StentForceSample],
+    cof: &[super::nitinol::StentForceSample],
+) {
+    use crate::assemble::{NodeSrc, TriSurf, Visual};
+    use crate::result::Snapshot;
+    use std::sync::Arc;
+
+    if !res.visuals.is_empty() || rrf.len() < 2 || cof.len() < 2 {
+        return;
+    }
+    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+
+    let comp_rgb = |c: &Component, fallback: [u8; 3]| -> [u8; 3] {
+        if let Some(mid) = c.material.as_deref() {
+            if let Some(m) = p
+                .project
+                .materials
+                .iter()
+                .find(|m| m.id == mid)
+                .cloned()
+                .or_else(|| crate::materials::find_builtin_material(mid))
+            {
+                return [m.color[0], m.color[1], m.color[2]];
+            }
+        }
+        fallback
+    };
+
+    // 1. Extract 3D surface mesh of the wired stent part (or synthesize a 3D crown-strut lattice fallback).
+    let (stent_comp_id, stent_vis_name, stent_color, base_verts, base_tris) = if let Some(part) = parts.first()
+        && let Some(gr) = &part.geom
+        && let Some(asset) = p.project.geometry(gr.asset_id)
+        && let Ok(prev) = crate::geom::eval::eval_preview(asset, &env, Some(&p.project.geometries))
+        && !prev.verts.is_empty()
+        && !prev.tris.is_empty()
+    {
+        (
+            part.id,
+            part.name.clone(),
+            comp_rgb(part, [195, 206, 218]),
+            prev.verts,
+            prev.tris,
+        )
+    } else {
+        let (v, t) = laser_cut_stent_mesh(
+            stent.nominal_diameter_m,
+            stent.length_m,
+            stent.strut_thickness_m,
+            stent.strut_width_m,
+            stent.num_rings,
+            stent.num_crowns,
+        );
+        (
+            p.comp.id,
+            p.comp.name.clone(),
+            comp_rgb(p.comp, [195, 206, 218]),
+            v,
+            t,
+        )
+    };
+
+    // Determine stent longitudinal axis (longest bbox span, z by default) and center.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &base_verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    let spans = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let ax_z = if spans[2] >= spans[0] && spans[2] >= spans[1] {
+        2
+    } else if spans[0] >= spans[1] {
+        0
+    } else {
+        1
+    };
+    let ax_u = (ax_z + 1) % 3;
+    let ax_v = (ax_z + 2) % 3;
+    let ctr = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+
+    // Precompute per-vertex crown-hinge strain weighting: bending curvature and stress-induced
+    // martensite transformation peak at the rounded U-crown apices of each serpentine ring, while
+    // straight mid-strut inflection zones remain primarily elastic.
+    let n_rings_usize = stent.num_rings.max(1);
+    let ring_pitch = stent.length_m.max(1e-3) / n_rings_usize as f64;
+    let ring_amp = (0.42 * ring_pitch).max(1e-4);
+    let vert_hinge_w: Vec<f64> = base_verts
+        .iter()
+        .map(|v| {
+            let z_rel = v[ax_z] - ctr[ax_z];
+            // Distance to the nearest serpentine ring mid-strut inflection plane z_c(ri).
+            let mut min_dz = f64::INFINITY;
+            for ri in 0..n_rings_usize {
+                let zc = -0.5 * stent.length_m + (ri as f64 + 0.5) * ring_pitch;
+                min_dz = min_dz.min((z_rel - zc).abs());
+            }
+            let apex = (min_dz / ring_amp).clamp(0.0, 1.0);
+            0.18 + 0.82 * apex * apex
+        })
+        .collect();
+    let tri_hinge_w: Vec<f64> = base_tris
+        .iter()
+        .map(|t| {
+            (vert_hinge_w[t[0] as usize] + vert_hinge_w[t[1] as usize] + vert_hinge_w[t[2] as usize]) / 3.0
+        })
+        .collect();
+
+    let n_nodes = base_verts.len();
+    let n_tris = base_tris.len();
+    let nodes_idx: Vec<i32> = (0..n_nodes as i32).collect();
+    let tri_elem: Vec<u32> = (0..n_tris as u32).collect();
+
+    res.visuals.push(Visual::Mesh {
+        comp: stent_comp_id,
+        src: NodeSrc::Global,
+        nodes: Arc::new(nodes_idx),
+        tris: Arc::new(base_tris),
+        tri_elem: Arc::new(tri_elem),
+        lines: Arc::new(Vec::new()),
+        color: stent_color,
+        name: stent_vis_name,
+        stress: Some(0),
+        scalar: true,
+        efield: None,
+        line_radius: 0.0,
+    });
+    res.field_name = "Martensite fraction ξ (-)".into();
+
+    // 2. Include surrounding 3D rigid bodies with GeometryAssets on the map (e.g. ArterialVessel).
+    let mut body_poses: Vec<[f64; 7]> = Vec::new();
+    for c in &p.project.components {
+        if c.id == stent_comp_id || c.kind != "body" {
+            continue;
+        }
+        let Some(gr) = &c.geom else { continue };
+        let Some(asset) = p.project.geometry(gr.asset_id) else { continue };
+        let Ok(prev) = crate::geom::eval::eval_preview(asset, &env, Some(&p.project.geometries)) else {
+            continue;
+        };
+        if prev.verts.is_empty() || prev.tris.is_empty() {
+            continue;
+        }
+        for v in &prev.verts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        let qc = P { comp: c, project: p.project, case: p.case };
+        let pos = qc.vec3("pos").unwrap_or([0.0; 3]);
+        let surf = TriSurf {
+            verts: prev.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect(),
+            tris: prev.tris,
+        };
+        let bid = body_poses.len() as i32;
+        body_poses.push([pos[0], pos[1], pos[2], 1.0, 0.0, 0.0, 0.0]);
+        res.visuals.push(Visual::Body {
+            id: bid,
+            comp: c.id,
+            shape: 4,
+            dims: [0.0; 3],
+            offset: [0.0; 3],
+            color: comp_rgb(c, [214, 92, 98]),
+            name: c.name.clone(),
+            surf: Some(Arc::new(surf)),
+        });
+    }
+
+    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+    res.size = diag.max(stent.length_m).max(1e-3);
+
+    // 3. Subsample crimping (0..=1 s) + self-expansion deployment (1..=2 s) to ~41 smooth frames.
+    let stride = ((rrf.len() - 1) / 20).max(1);
+    let mut cycle: Vec<(f64, super::nitinol::StentForceSample)> = Vec::new();
+    let n_rrf = rrf.len() - 1;
+    for (i, &s) in rrf.iter().enumerate() {
+        if i % stride == 0 || i == n_rrf {
+            cycle.push((i as f64 / n_rrf as f64, s));
+        }
+    }
+    let n_cof = cof.len() - 1;
+    for (i, &s) in cof.iter().enumerate().skip(1) {
+        if i % stride == 0 || i == n_cof {
+            cycle.push((1.0 + i as f64 / n_cof as f64, s));
+        }
+    }
+
+    let mut times = Vec::with_capacity(cycle.len());
+    let mut d_hist = Vec::with_capacity(cycle.len());
+    let mut f_hist = Vec::with_capacity(cycle.len());
+    let mut p_hist = Vec::with_capacity(cycle.len());
+    let mut xi_hist = Vec::with_capacity(cycle.len());
+
+    let d_nom = stent.nominal_diameter_m.max(1e-6);
+    let r_nom = 0.5 * d_nom;
+    let t_wall_max = (2.5 * stent.strut_thickness_m).max(4e-4);
+    // Precompute initial cylindrical radius & radial wall depth δr = R_out,0 - r_0 so struts
+    // preserve their physical radial wall thickness during catheter crimping rather than flattening.
+    let base_cyl: Vec<(f64, f64, f64)> = base_verts
+        .iter()
+        .map(|v0| {
+            let du = v0[ax_u] - ctr[ax_u];
+            let dv = v0[ax_v] - ctr[ax_v];
+            let r0 = du.hypot(dv);
+            let dr = (r_nom - r0).clamp(0.0, t_wall_max);
+            if r0 > 1e-12 {
+                (du / r0, dv / r0, dr)
+            } else {
+                (1.0, 0.0, 0.0)
+            }
+        })
+        .collect();
+
+    for &(t_s, samp) in &cycle {
+        let lam_r = (samp.diameter_m / d_nom).clamp(0.15, 1.25);
+        let r_out_cur = 0.5 * samp.diameter_m;
+        // Serpentine crown struts elongate slightly along the stent axis during radial crimping and foreshorten upon deployment.
+        let lam_z = (1.0 + 0.075 * (1.0 - lam_r)).clamp(0.92, 1.12);
+        let comp_hinge = stent.material.compliance(samp.martensite_fraction);
+        let sig_peak = ((samp.peak_hinge_strain - stent.material.eps_l * samp.martensite_fraction).max(0.0)
+            / comp_hinge.max(1e-18))
+        .max(0.0);
+
+        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut field = Vec::with_capacity(n_nodes);
+        for (vi, v0) in base_verts.iter().enumerate() {
+            let (cu, sv, dr) = base_cyl[vi];
+            let r_cur = (r_out_cur - dr).max(0.25 * r_out_cur);
+            let mut p3 = [0.0f32; 3];
+            p3[ax_u] = (ctr[ax_u] + r_cur * cu) as f32;
+            p3[ax_v] = (ctr[ax_v] + r_cur * sv) as f32;
+            p3[ax_z] = (ctr[ax_z] + (v0[ax_z] - ctr[ax_z]) * lam_z) as f32;
+            nodes.push(p3);
+            field.push((samp.martensite_fraction * vert_hinge_w[vi]).clamp(0.0, 1.0) as f32);
+        }
+        let vm_elem: Vec<f32> = tri_hinge_w.iter().map(|&w| (sig_peak * w) as f32).collect();
+
+        res.frames.push(Snapshot {
+            t: t_s,
+            bodies: body_poses.clone(),
+            nodes,
+            field,
+            stress: vec![vm_elem],
+            ..Default::default()
+        });
+        times.push(t_s);
+        d_hist.push(samp.diameter_m);
+        f_hist.push(samp.total_radial_force_n);
+        p_hist.push(samp.radial_pressure_pa);
+        xi_hist.push(samp.martensite_fraction);
+    }
+
+    push_series(res, comp, "outer diameter", "m", &times, &d_hist);
+    push_series(res, comp, "radial force", "N", &times, &f_hist);
+    push_series(res, comp, "radial contact pressure", "Pa", &times, &p_hist);
+    push_series(res, comp, "outer-fiber martensite fraction", "-", &times, &xi_hist);
+}
+
+/// Generates a watertight, outward-oriented 3D surface mesh `(verts, tris)` of an electropolished
+/// laser-cut self-expanding Nitinol hypotube vascular stent:
+/// - `num_rings` continuous $360^\circ$ serpentine crown rings with `num_crowns` smooth U-bend
+///   keyhole hinges and straight inclined laser-cut struts per ring,
+/// - beveled rectangular hypotube cross-section flush with outer radius $R_{\text{out}} = D_{\text{nom}}/2$
+///   and radial wall thickness `strut_thickness_m`,
+/// - staggered S-curved peak-to-valley longitudinal flex-connector bridges across every inter-ring gap,
+/// - integrated proximal and distal radiopaque marker tabs at 4 symmetric crown tips on each end.
+pub fn laser_cut_stent_mesh(
+    nominal_diameter_m: f64,
+    length_m: f64,
+    strut_thickness_m: f64,
+    strut_width_m: f64,
+    num_rings: usize,
+    num_crowns: usize,
+) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    use std::f64::consts::TAU;
+
+    let r_out = 0.5 * nominal_diameter_m.max(1e-3);
+    let t_rad = strut_thickness_m.clamp(8e-5, 0.25 * r_out);
+    let w_str = strut_width_m.clamp(8e-5, 0.25 * r_out);
+    let r_mid = r_out - 0.5 * t_rad;
+    let hr = 0.5 * t_rad;
+    let hw = 0.5 * w_str;
+
+    let n_rings = num_rings.clamp(1, 24);
+    let n_crowns = num_crowns.clamp(4, 24);
+    let l_m = length_m.max(2e-3);
+    let pitch = l_m / n_rings as f64;
+    let amp = 0.42 * pitch;
+    let shape_k = 2.15_f64;
+    let shape_norm = shape_k.tanh();
+
+    // Counter-clockwise 8-vertex beveled hypotube strut cross-section in (e_r, e_b).
+    let section_profile = |scale_w: f64| -> [[f64; 2]; 8] {
+        let sw = hw * scale_w;
+        let cr = 0.76 * hr;
+        let cw = 0.76 * sw;
+        [
+            [hr, -cw],
+            [hr, cw],
+            [cr, sw],
+            [-cr, sw],
+            [-hr, cw],
+            [-hr, -cw],
+            [-cr, -sw],
+            [cr, -sw],
+        ]
+    };
+
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+
+    // Sweeps a sequence of cylindrical centerline points `(theta, z, width_scale)` at `r = r_mid`.
+    // When `closed` is true, connects the last station seamlessly back to station 0; otherwise caps both ends.
+    let mut sweep_cyl_curve = |pts: &[(f64, f64, f64)], closed: bool| {
+        let n = pts.len();
+        if n < 3 && closed || n < 2 {
+            return;
+        }
+        let pos_of = |(th, z, _): (f64, f64, f64)| -> [f64; 3] { [r_mid * th.cos(), r_mid * th.sin(), z] };
+        let base = verts.len() as u32;
+        for i in 0..n {
+            let (th, z, w_sc) = pts[i];
+            let p_cur = pos_of(pts[i]);
+            let p_prev = if i > 0 {
+                pos_of(pts[i - 1])
+            } else if closed {
+                pos_of(pts[n - 1])
+            } else {
+                p_cur
+            };
+            let p_next = if i + 1 < n {
+                pos_of(pts[i + 1])
+            } else if closed {
+                pos_of(pts[0])
+            } else {
+                p_cur
+            };
+            let mut t = [p_next[0] - p_prev[0], p_next[1] - p_prev[1], p_next[2] - p_prev[2]];
+            let tl = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-15);
+            t = [t[0] / tl, t[1] / tl, t[2] / tl];
+
+            let er = [th.cos(), th.sin(), 0.0];
+            // Right-handed triad (er, eb, t): eb = t × er => eb × t = +er (outward!).
+            let mut eb = [
+                t[1] * er[2] - t[2] * er[1],
+                t[2] * er[0] - t[0] * er[2],
+                t[0] * er[1] - t[1] * er[0],
+            ];
+            let bl = (eb[0] * eb[0] + eb[1] * eb[1] + eb[2] * eb[2]).sqrt().max(1e-15);
+            eb = [eb[0] / bl, eb[1] / bl, eb[2] / bl];
+
+            let prof = section_profile(w_sc);
+            for [ur, vb] in prof {
+                verts.push([
+                    p_cur[0] + ur * er[0] + vb * eb[0],
+                    p_cur[1] + ur * er[1] + vb * eb[1],
+                    z + ur * er[2] + vb * eb[2],
+                ]);
+            }
+        }
+
+        let segs = if closed { n } else { n - 1 };
+        for i in 0..segs {
+            let ni = (i + 1) % n;
+            let b0 = base + (i as u32) * 8;
+            let b1 = base + (ni as u32) * 8;
+            for m in 0..8u32 {
+                let m1 = (m + 1) % 8;
+                let (i0, i1, j0, j1) = (b0 + m, b0 + m1, b1 + m, b1 + m1);
+                tris.push([i0, i1, j1]);
+                tris.push([i0, j1, j0]);
+            }
+        }
+
+        if !closed {
+            // Start cap (outward normal -t) and end cap (outward normal +t).
+            let b_start = base;
+            let b_end = base + ((n - 1) as u32) * 8;
+            for m in 1..7u32 {
+                tris.push([b_start, b_start + m + 1, b_start + m]);
+                tris.push([b_end, b_end + m, b_end + m + 1]);
+            }
+        }
+    };
+
+    // 1. Continuous closed 360° serpentine U-crown rings.
+    // Alternating ring phase shifts by half a crown period (π / n_crowns) so distal peaks of ring
+    // `ri` face proximal valleys of ring `ri + 1` directly across each inter-ring flex gap.
+    let pts_per_crown = 24usize;
+    let ring_samples = n_crowns * pts_per_crown;
+    for ri in 0..n_rings {
+        let zc = -0.5 * l_m + (ri as f64 + 0.5) * pitch;
+        let phase = if ri % 2 == 0 { 0.0 } else { std::f64::consts::PI / (n_crowns as f64) };
+        let mut ring_pts = Vec::with_capacity(ring_samples);
+        for k in 0..ring_samples {
+            let th = TAU * (k as f64) / (ring_samples as f64);
+            let psi = (n_crowns as f64) * (th - phase);
+            let s = (shape_k * psi.sin()).tanh() / shape_norm;
+            // Subtle crown-hinge widening (real laser-cut stents slightly widen U-bend apices to cap peak strain).
+            let w_sc = 1.0 + 0.14 * s * s;
+            ring_pts.push((th, zc + amp * s, w_sc));
+        }
+        sweep_cyl_curve(&ring_pts, true);
+    }
+
+    // 2. Staggered S-curved peak-to-valley longitudinal flex bridges between adjacent rings.
+    let n_bridge_pts = 13usize;
+    let bridge_overlap = 0.35 * w_str;
+    for ri in 0..n_rings.saturating_sub(1) {
+        let z_peak = -0.5 * l_m + (ri as f64 + 0.5) * pitch + amp - bridge_overlap;
+        let z_valley = -0.5 * l_m + (ri as f64 + 1.5) * pitch - amp + bridge_overlap;
+        if z_valley <= z_peak {
+            continue;
+        }
+        // Distal peaks of even `ri` sit at (k + 0.25) * 2π/N_c; odd `ri` sit at (k + 0.75) * 2π/N_c.
+        let apex_off = if ri % 2 == 0 { 0.25 } else { 0.75 };
+        let s_sign = if ri % 2 == 0 { 1.0 } else { -1.0 };
+        let s_jog = 0.15 * (TAU / n_crowns as f64) * s_sign;
+        let parity = (ri / 2) % 2;
+        for ci in 0..n_crowns {
+            // Connect half the crowns per gap (~5 bridges around 360°), clocked across successive gaps.
+            if ci % 2 != parity {
+                continue;
+            }
+            let th0 = TAU * (ci as f64 + apex_off) / (n_crowns as f64);
+            let mut bpts = Vec::with_capacity(n_bridge_pts);
+            for j in 0..n_bridge_pts {
+                let u = j as f64 / (n_bridge_pts - 1) as f64;
+                // Smooth S-flex curve with zero circumferential slope at both crown junctions.
+                let th = th0 + s_jog * (TAU * u).sin() * (std::f64::consts::PI * u).sin();
+                let z = z_peak + (z_valley - z_peak) * u;
+                bpts.push((th, z, 0.86));
+            }
+            sweep_cyl_curve(&bpts, false);
+        }
+    }
+
+    // 3. Integrated proximal & distal radiopaque paddle marker tabs at 4 symmetric crown tips per end.
+    let tab_len = (0.14 * pitch).clamp(0.00035, 0.00070);
+    let marker_count = 4usize.min(n_crowns);
+    for end in 0..2usize {
+        let is_distal = end == 1;
+        let ri = if is_distal { n_rings - 1 } else { 0 };
+        let zc = -0.5 * l_m + (ri as f64 + 0.5) * pitch;
+        // Proximal valleys of ring 0 (`phase = 0`): sin(N_c θ) = -1 at (k + 0.75) * 2π/N_c.
+        // Distal peaks of ring n_rings - 1: (k + 0.25) if even, (k + 0.75) if odd.
+        let tip_off = if !is_distal {
+            0.75
+        } else if ri % 2 == 0 {
+            0.25
+        } else {
+            0.75
+        };
+        let z0 = if is_distal { zc + amp - 0.3 * w_str } else { zc - amp + 0.3 * w_str };
+        let dz = if is_distal { tab_len } else { -tab_len };
+        for mi in 0..marker_count {
+            let ci = (mi * n_crowns) / marker_count;
+            let th = TAU * (ci as f64 + tip_off) / (n_crowns as f64);
+            let mut tpts = Vec::with_capacity(7);
+            for j in 0..7usize {
+                let u = j as f64 / 6.0;
+                // Smooth paddle flare (1.0 -> 1.55 -> 1.15) mimicking laser-cut radiopaque marker eyelets.
+                let flare = 1.0 + 0.55 * (std::f64::consts::PI * u).sin();
+                tpts.push((th, z0 + dz * u, flare));
+            }
+            sweep_cyl_curve(&tpts, false);
+        }
+    }
+
+    (verts, tris)
+}
+
+/// Serializes [`laser_cut_stent_mesh`] as compact Wavefront OBJ bytes for embedding in a 3D [`GeometryAsset`].
+pub fn laser_cut_stent_obj(
+    nominal_diameter_m: f64,
+    length_m: f64,
+    strut_thickness_m: f64,
+    strut_width_m: f64,
+    num_rings: usize,
+    num_crowns: usize,
+) -> Vec<u8> {
+    use std::fmt::Write;
+    let (verts, tris) = laser_cut_stent_mesh(
+        nominal_diameter_m,
+        length_m,
+        strut_thickness_m,
+        strut_width_m,
+        num_rings,
+        num_crowns,
+    );
+    let mut s = String::with_capacity(verts.len() * 34 + tris.len() * 22 + 32);
+    s.push_str("o nitinol_stent_lattice\n");
+    for v in &verts {
+        let _ = writeln!(&mut s, "v {:.6} {:.6} {:.6}", v[0], v[1], v[2]);
+    }
+    for t in &tris {
+        let _ = writeln!(&mut s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
+    }
+    s.into_bytes()
 }
 
 /// Runs every `soft_pneumatic_actuator` and `soft_nitinol_stent` component in `project`.
@@ -1021,4 +1809,83 @@ pub fn run_standalone(project: &Project, case: usize) -> Result<CaseResult, Stri
     run(project, case, &mut res, &cancel, &mut |_| {}, &mut |s| logs.push(s))?;
     res.log = logs;
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Straight finger box `L x b x h` (x length, y width, z height) as a 12-triangle surface mesh.
+    fn box_mesh(l: f64, b: f64, h: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let mut v = Vec::new();
+        for &x in &[0.0, l] {
+            for &y in &[-0.5 * b, 0.5 * b] {
+                for &z in &[0.0, h] {
+                    v.push([x, y, z]);
+                }
+            }
+        }
+        let quads = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+        let tris = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+        (v, tris)
+    }
+
+    #[test]
+    fn constant_curvature_map_tip_and_arc_length() {
+        let (kappa, len) = (18.0_f64, 0.10_f64);
+        // neutral-axis tip: (sin(kL)/k, (1 - cos(kL))/k)
+        let (x, n) = constant_curvature_map(kappa, len, 0.0);
+        assert!((x - (kappa * len).sin() / kappa).abs() < 1e-15);
+        assert!((n - (1.0 - (kappa * len).cos()) / kappa).abs() < 1e-15);
+        // tip angle = kappa L: the offset direction at the tip is rotated by the same angle
+        let (x1, n1) = constant_curvature_map(kappa, len, 1e-3);
+        let theta = (-(x1 - x)).atan2(n1 - n);
+        assert!((theta - kappa * len).abs() < 1e-9, "tip angle {theta} vs {}", kappa * len);
+        // the neutral axis keeps its length (polyline of the mapped points)
+        let m = 4000;
+        let mut arc = 0.0;
+        let mut prev = constant_curvature_map(kappa, 0.0, 0.0);
+        for i in 1..=m {
+            let q = constant_curvature_map(kappa, len * i as f64 / m as f64, 0.0);
+            arc += (q.0 - prev.0).hypot(q.1 - prev.1);
+            prev = q;
+        }
+        assert!((arc - len).abs() < 1e-8, "arc length {arc}");
+        // straight limit
+        assert_eq!(constant_curvature_map(0.0, 0.07, 0.003), (0.07, 0.003));
+        // fibre at offset h towards the centre of curvature has the radius 1/k - h, so strain -k h
+        let (xh, nh) = constant_curvature_map(kappa, 0.05, 0.004);
+        let r = (xh - 0.0).hypot(nh - 1.0 / kappa);
+        assert!((r - (1.0 / kappa - 0.004)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn finger_frame_clamp_side_and_bent_tip() {
+        let (v, t) = box_mesh(0.10, 0.02, 0.016);
+        // mount interface at x = 0: clamp at the low end, neutral axis at the mid-plane (offset 8 mm of 16 mm)
+        let fr = FingerFrame::new(&v, &t, Some([0.0, 0.0, 0.008]), 0.008).expect("frame");
+        assert_eq!((fr.ax_s, fr.ax_n), (0, 2));
+        assert_eq!((fr.s0, fr.dir_s), (0.0, 1.0));
+        assert!((fr.n0 - 0.008).abs() < 1e-15);
+        // free end on the neutral axis: (sin(kL)/k, (1 - cos(kL))/k) towards the bending side
+        let kappa = 12.0;
+        let tip = fr.bend(&[0.10, 0.0, 0.008], kappa);
+        assert!((tip[0] - (kappa * 0.10_f64).sin() / kappa).abs() < 1e-12);
+        let dn = (1.0 - (kappa * 0.10_f64).cos()) / kappa;
+        assert!((tip[2] - (0.008 + fr.dir_n * dn)).abs() < 1e-12);
+        assert_eq!(tip[1], 0.0);
+        // straight at kappa = 0, and the clamped end does not move
+        for q in &v {
+            assert_eq!(fr.bend(q, 0.0), *q);
+            if q[0] == 0.0 {
+                let b = fr.bend(q, kappa);
+                assert!((b[0] - q[0]).abs() < 1e-15 && (b[2] - q[2]).abs() < 1e-15);
+            }
+        }
+        // mount at the far end: the clamp moves to x = L and the finger bends back from there
+        let fr2 = FingerFrame::new(&v, &t, Some([0.10, 0.0, 0.008]), 0.008).expect("frame");
+        assert_eq!((fr2.s0, fr2.dir_s), (0.10, -1.0));
+        let tip2 = fr2.bend(&[0.0, 0.0, 0.008], kappa);
+        assert!((tip2[0] - (0.10 - (kappa * 0.10_f64).sin() / kappa)).abs() < 1e-12);
+    }
 }

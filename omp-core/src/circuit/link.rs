@@ -170,6 +170,16 @@ pub struct PiezoMechLink {
     pub item_b: Option<i32>,
 }
 
+/// Stamped circuit port referencing an electrostatics / conduction FE part.
+pub struct ElectroCircuitPort {
+    pub post: std::sync::Arc<crate::fe::electro::Post>,
+    /// Circuit node index per electrode `0..ne` (`0` = ground).
+    pub nodes: Vec<usize>,
+    /// Stamped conductance resistor branches `(elem_idx, k, j)` (`k == j` => diagonal shunt to ground,
+    /// `j > k` => branch `-G[k][j]` between `nodes[k]` and `nodes[j]`).
+    pub r_branches: Vec<(usize, usize, usize)>,
+}
+
 /// The circuit of a model with its Chrono coupling.
 pub struct Runtime {
     pub circuit: Circuit,
@@ -183,6 +193,8 @@ pub struct Runtime {
     /// electrodes of electrostatics parts wired to the circuit: (Chrono function of the electrode potential,
     /// circuit node), set to the node voltage after every circuit step
     pub electrodes: Vec<(i32, usize)>,
+    /// Stamped electrostatics / conduction FE circuit ports for static Picard voltage and `G(T)` refresh.
+    pub electro_ports: Vec<ElectroCircuitPort>,
     /// open-loop converter leg indices by component name (converters without an attached controller)
     pub(crate) conv_legs: HashMap<String, Vec<usize>>,
     /// Thevenin companion ports for `mag_mmf` / `mag_winding` components wired to `Domain::Electric`
@@ -208,6 +220,49 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Returns the latest circuit node voltages [V] for every electrode of `post` if it is wired
+    /// to this circuit (empty slice semantics when not wired).
+    pub fn electro_wired_voltages(&self, post: &crate::fe::electro::Post) -> Vec<f64> {
+        let Some(port) = self
+            .electro_ports
+            .iter()
+            .find(|p| std::ptr::eq(p.post.as_ref(), post) || p.post.name == post.name)
+        else {
+            return vec![];
+        };
+        port.nodes
+            .iter()
+            .map(|&nd| if nd == 0 { 0.0 } else { self.circuit.x.get(nd - 1).copied().unwrap_or(0.0) })
+            .collect()
+    }
+
+    /// Updates stamped conductance resistor branches `Kind::R` for all temperature-dependent
+    /// electrostatics/conduction FE ports from `Post::current_cond_matrix()`. Returns `true` if
+    /// any resistance changed by more than `1e-10` relative.
+    pub fn refresh_electro_conductances(&mut self) -> bool {
+        let mut changed = false;
+        for port in &self.electro_ports {
+            if !port.post.has_sigma_tc() || port.r_branches.is_empty() {
+                continue;
+            }
+            let Some(g_mat) = port.post.current_cond_matrix() else { continue };
+            for &(elem_idx, k, j) in &port.r_branches {
+                let g = if j == k { g_mat[k].iter().sum::<f64>() } else { -g_mat[k][j] };
+                if g > 0.0 && g.is_finite() {
+                    let r_new = 1.0 / g;
+                    if let Some(Elem { kind: Kind::R { r, r0, .. }, .. }) = self.circuit.elems.get_mut(elem_idx) {
+                        if (*r - r_new).abs() > 1e-10 * r.abs().max(r_new.abs()).max(1e-30) {
+                            changed = true;
+                        }
+                        *r = r_new;
+                        *r0 = r_new;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// Advances the circuit by `dt` [s], optionally deferring output channel collection when
     /// `collect_outputs` is `false` until [`Runtime::flush_outputs`] is called.
     #[inline]
@@ -2091,10 +2146,13 @@ pub(crate) fn build(
                         if preset != "Custom" {
                             let mut base = EkvmosParams::preset(&preset)
                                 .ok_or_else(|| format!("unknown MOSFET preset '{preset}'"))?;
-                            if c.params.contains_key("w") { base.w = p.num("w")?; }
-                            if c.params.contains_key("l") { base.l = p.num("l")?; }
-                            if c.params.contains_key("mult") { base.mult = p.num("mult")?; }
-                            if c.params.contains_key("vth0") {
+                            // the preset defines the device; geometry and threshold override it only when the
+                            // attribute was changed from its default (a component always carries the defaults)
+                            let set = |k: &str| crate::validate::analysis_map::has_non_default_param(c, k);
+                            if set("w") { base.w = p.num("w")?; }
+                            if set("l") { base.l = p.num("l")?; }
+                            if set("mult") { base.mult = p.num("mult")?; }
+                            if set("vth0") {
                                 let v = p.num("vth0")?;
                                 base.vth0 = if is_pmos { -v.abs() } else { v.abs() };
                             }
@@ -2975,12 +3033,14 @@ pub(crate) fn build(
     let mut el_links: Vec<(i32, usize)> = vec![];
     // parts with a port and the circuit node of each of their electrodes, to start them at the circuit's state of t = 0
     let mut el_starts: Vec<(std::sync::Arc<crate::fe::electro::Post>, Vec<usize>)> = vec![];
+    let mut electro_ports: Vec<ElectroCircuitPort> = vec![];
     // nodes of the ports and the largest shunt conductance each port tolerates (the circuit's GMIN is lowered there)
     let mut port_gmin: Vec<(usize, f64)> = vec![];
     for post in &cx.electro_posts {
         let Some(port) = post.port() else { continue };
         let first_extra = nets.n_nodes + extra_nodes;
         let mut node = Vec::with_capacity(port.electrodes.len());
+        let mut r_branches: Vec<(usize, usize, usize)> = vec![];
         for e in &port.electrodes {
             if e.wired {
                 node.push(nets.n(e.comp, "pin"));
@@ -3032,10 +3092,12 @@ pub(crate) fn build(
                 }
                 if g > 1e-12 * gmax && g > 0.0 {
                     let r = 1.0 / g;
+                    let elem_idx = elems.len();
                     elems.push(Elem {
                         emit: false,
                         ..Elem::new(&post.name, "", Kind::R { a, b, r, r0: r, heat: None })
                     });
+                    r_branches.push((elem_idx, k, j));
                 }
             }
         }
@@ -3145,7 +3207,8 @@ pub(crate) fn build(
                 port_gmin.push((k, port.gmin));
             }
         }
-        el_starts.push((post.clone(), node));
+        el_starts.push((post.clone(), node.clone()));
+        electro_ports.push(ElectroCircuitPort { post: post.clone(), nodes: node, r_branches });
         if !port.exact {
             cx.log.push(format!("{}: the elements have several relaxation times ε/σ; the circuit sees the part as C ∥ G without its relaxation modes", post.name));
         }
@@ -3253,6 +3316,7 @@ pub(crate) fn build(
         zprobes,
         pure,
         electrodes: el_links,
+        electro_ports,
         conv_legs,
         mag_ports,
         piezo: piezo_hyst,

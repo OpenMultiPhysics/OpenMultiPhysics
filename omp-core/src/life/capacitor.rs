@@ -26,7 +26,7 @@
 
 use crate::life::monitor::{Report, find_channel, series, to_kelvin};
 use crate::life::presets::resolve_capacitor_preset;
-use crate::life::project::{ProjectionSpec, emit_projection, project_life, select_window};
+use crate::life::project::{ProjectionSpec, emit_projection, project_window, select_window};
 use crate::life::thermal::{arrhenius_life, ten_degree_life};
 use crate::params::P;
 use crate::run::CaseResult;
@@ -235,15 +235,15 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
 
     let mut cum = vec![0.0; n];
     let mut d = 0.0;
-    let rate_at = |k: usize| -> f64 {
+    let rate_of = |tc: &[f64], volt: &[f64], k: usize| -> f64 {
         let lh = capacitor_life_h(
             use_arrhenius,
             l_ref_h,
             t_ref_k,
-            t_core[k],
+            tc[k],
             ea_ev,
             doubling_k,
-            vv[k],
+            volt[k],
             v_rated,
             v_exp,
             rh,
@@ -252,6 +252,7 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
         );
         if lh.is_finite() && lh > 0.0 { 1.0 / (lh * 3600.0) } else { 0.0 }
     };
+    let rate_at = |k: usize| rate_of(&t_core, vv, k);
     let mut r_prev = rate_at(0);
     for k in 1..n {
         let r_cur = rate_at(k);
@@ -260,6 +261,18 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
         cum[k] = d;
         r_prev = r_cur;
     }
+    // One-time startup part [0, t_split] of a "Startup + steady state" window (own hotspot thermal transient)
+    let d0 = win.startup_split.map(|split| {
+        let (ts, is) = (&t_all[..=split], &i_all[..=split]);
+        let (dt_core0, _, _) = ripple_hotspot_rise(ts, is, esr, r_th_ca, tau_th);
+        let t_core0: Vec<f64> = (0..=split).map(|k| ta_all[k] + dt_core0[k]).collect();
+        let mut d_s = 0.0;
+        for k in 1..=split {
+            let dt = (ts[k] - ts[k - 1]).max(0.0);
+            d_s += 0.5 * (rate_of(&t_core0, &v_all, k - 1) + rate_of(&t_core0, &v_all, k)) * dt;
+        }
+        d_s
+    });
 
     let mut r = Report {
         hist_name: "damage".into(),
@@ -269,7 +282,7 @@ pub fn evaluate_capacitor(p: &P, res: &CaseResult) -> Result<Report, String> {
         ..Default::default()
     };
 
-    let proj = project_life(d, span_s, None, &spec);
+    let proj = project_window(d0, d, span_s, None, &spec);
     emit_projection(&mut r, &proj, span_s, true);
 
     let mean_dt_core = dt_core.iter().sum::<f64>() / n.max(1) as f64;

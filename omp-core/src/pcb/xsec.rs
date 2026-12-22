@@ -80,11 +80,25 @@ pub struct XsecGeometry {
     pub conductors: Vec<XsecConductor>,
 }
 
+/// Open-air box `(width, height)` [mm] of a microstrip-like cross-section whose outermost conductor edge is at
+/// `|x| = x_edge_mm` over a substrate of height `h_mm` and a trace of thickness `t_mm`.
+///
+/// The open walls carry a zero normal field, which is exact only at infinity. The far field of a strip over a
+/// ground plane is a dipole (error of the capacitance ~ `1/R^2`), and a box closer than a few `h` raises
+/// `eps_eff` by several percent, so the box reaches `OPEN_BOX_MARGIN_H` substrate heights beyond the outermost
+/// conductor edge sideways and above the trace (a 48h x 32h box is within 0.2 % of the open-space value; the
+/// graded mesh keeps the node count growing only logarithmically with the box size).
+const OPEN_BOX_MARGIN_H: f64 = 32.0;
+
+fn open_box_mm(x_edge_mm: f64, h_mm: f64, t_mm: f64) -> (f64, f64) {
+    let margin = OPEN_BOX_MARGIN_H * h_mm;
+    (2.0 * (x_edge_mm + margin), h_mm + t_mm + margin)
+}
+
 impl XsecGeometry {
     /// Standard single microstrip geometry (width `w_mm`, substrate `h_mm`, thickness `t_mm`).
     pub fn microstrip(w_mm: f64, h_mm: f64, t_mm: f64, eps_r: f64, tan_d: f64) -> Self {
-        let box_w = (12.0 * h_mm).max(8.0 * w_mm);
-        let box_h = 8.0 * h_mm;
+        let (box_w, box_h) = open_box_mm(0.5 * w_mm, h_mm, t_mm);
         Self {
             box_width_mm: box_w,
             box_height_mm: box_h,
@@ -125,8 +139,7 @@ impl XsecGeometry {
     /// Edge-coupled differential microstrip pair (`w_mm`, gap `s_mm`, substrate `h_mm`, `t_mm`).
     pub fn coupled_microstrip(w_mm: f64, s_mm: f64, h_mm: f64, t_mm: f64, eps_r: f64, tan_d: f64) -> Self {
         let pitch = w_mm + s_mm;
-        let box_w = (12.0 * h_mm).max(6.0 * pitch + 4.0 * w_mm);
-        let box_h = 8.0 * h_mm;
+        let (box_w, box_h) = open_box_mm(0.5 * pitch + 0.5 * w_mm, h_mm, t_mm);
         Self {
             box_width_mm: box_w,
             box_height_mm: box_h,

@@ -137,6 +137,15 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         migrate: None,
     },
     DomainDescriptor {
+        id: "rotordyn",
+        kind_prefixes: &["rotor_dynamics"],
+        defs: crate::rotordyn::defs,
+        validate: Some(crate::rotordyn::validate),
+        specific_help: Some(crate::rotordyn::specific_help),
+        channel_notes: Some(crate::rotordyn::channel_notes),
+        migrate: None,
+    },
+    DomainDescriptor {
         id: "vbd",
         kind_prefixes: &["vbd_"],
         defs: crate::vbd::defs,

@@ -2695,6 +2695,17 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                         warn(&mut out, id, "the Marder (about 33 t) hardly moves with the Shafts engine / transmission (the torque converter stalls the engine at about 38 rad/s): use the Simple map engine with the Automatic (simple map) transmission".into());
                     }
                 }
+                // Chrono builds the simple CVT for the HMMWV models only; every other model would silently use
+                // another transmission (the external shaft replaces the transmission, so it is not affected)
+                if k == "vehicle_wheeled"
+                    && choice(c, "transmission") == "Automatic (simple CVT)"
+                    && !choice(c, "model").starts_with("HMMWV")
+                    && !p.connections.iter().any(|cn| {
+                        (cn.a.comp == c.id && cn.a.interface == "shaft") || (cn.b.comp == c.id && cn.b.interface == "shaft")
+                    })
+                {
+                    err(&mut out, id, "the Automatic (simple CVT) transmission exists for the HMMWV models only: choose another transmission or model".into());
+                }
                 let mates: Vec<String> = n
                     .group_of
                     .get(&(c.id, "systems".to_string()))
@@ -2741,6 +2752,13 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
             k if crate::vehicle::is_subsystem(k) => {
+                // a steering mechanism on an axle whose suspension template is not steerable leaves its wheels straight
+                if k == "veh_axle"
+                    && num(c, "steering").is_some_and(|s| s >= 0.0)
+                    && crate::vehicle::suspension_steerable(&choice(c, "suspension")) == Some(false)
+                {
+                    warn(&mut out, id, "the suspension template of this axle is not steerable: its wheels do not turn with the steering mechanism (set the steering index to -1, or choose a steerable suspension such as a double wishbone)".into());
+                }
                 if !n.connected(c.id, "vehicle") {
                     err(&mut out, id, "is not connected to an assembled vehicle".into());
                 } else if let Some(g) = n.group_of.get(&(c.id, "vehicle".to_string())) {
@@ -2833,6 +2851,81 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 if ac_count("ac_plane_wave") > 1 {
                     err(&mut out, id, "more than one Plane Wave is wired to this WBM model: at most one incident plane wave is supported per domain".into());
                 }
+                // Pre-run geometry check for 3D 'Unbounded (radiation / scattering)' WBM domains:
+                // sector_partition requires the domain center to lie strictly inside a single box
+                // obstacle and the truncation radius to exceed obstacle reach.
+                let ac_doms: Vec<&crate::model::Component> = ac_seen
+                    .iter()
+                    .filter_map(|aid| p.comp(*aid).filter(|x| x.kind == "ac_domain"))
+                    .collect();
+                if let [dom] = ac_doms.as_slice() {
+                    let qd = crate::params::P { comp: dom, project: p, case: 0 };
+                    if qd.choice("adim") == "3D"
+                        && qd.choice("region") == crate::wbm_link::REGION_UNBOUNDED
+                        && ac_count("ac_baffle") == 0
+                    {
+                        let env0 = analysis_map::param_env(p, 0);
+                        let dom_center = if dom.params.contains_key("center") {
+                            qd.vec3("center").ok()
+                        } else {
+                            dom.geom
+                                .as_ref()
+                                .and_then(|gr| p.geometry(gr.asset_id))
+                                .and_then(|a| match a.single_primitive(&env0) {
+                                    Ok(Some(
+                                        crate::geom::eval::EvaluatedPrimitive::Sphere { center, .. }
+                                        | crate::geom::eval::EvaluatedPrimitive::Box { center, .. }
+                                        | crate::geom::eval::EvaluatedPrimitive::Ellipsoid { center, .. },
+                                    )) => Some(center),
+                                    _ => None,
+                                })
+                                .or_else(|| qd.vec3("center").ok())
+                        };
+                        let obs_list: Vec<&crate::model::Component> = ac_seen
+                            .iter()
+                            .filter_map(|aid| p.comp(*aid).filter(|x| x.kind == "ac_obstacle"))
+                            .collect();
+                        if let (Some(dc), [obs]) = (dom_center, obs_list.as_slice())
+                            && let Some(gr) = &obs.geom
+                            && let Some(asset) = p.geometry(gr.asset_id)
+                            && let Ok(Some(crate::geom::eval::EvaluatedPrimitive::Box { center: bc, size: bs, rot_deg })) =
+                                asset.single_primitive(&env0)
+                            && rot_deg.iter().all(|a| a.abs() <= 1e-9)
+                        {
+                            let eps = 1e-6;
+                            let inside = (0..3).all(|k| {
+                                dc[k] > bc[k] - 0.5 * bs[k] + eps && dc[k] < bc[k] + 0.5 * bs[k] - eps
+                            });
+                            if !inside {
+                                warn(
+                                    &mut out,
+                                    Some(dom.id),
+                                    format!(
+                                        "its center ({:.3}, {:.3}, {:.3}) lies outside box obstacle '{}' (center ({:.3}, {:.3}, {:.3}), size {:.3}×{:.3}×{:.3} m): 3D 'Unbounded (radiation / scattering)' sector partitioning will fail at runtime unless you move 'center' inside '{}' or switch 'region' to 'Unbounded with FE near field (3D, hybrid FE–WB)'",
+                                        dc[0], dc[1], dc[2], obs.name, bc[0], bc[1], bc[2], bs[0], bs[1], bs[2], obs.name
+                                    ),
+                                );
+                            }
+                            let reach = ((bc[0] - dc[0]).abs() + 0.5 * bs[0]).hypot(
+                                ((bc[1] - dc[1]).abs() + 0.5 * bs[1])
+                                    .hypot((bc[2] - dc[2]).abs() + 0.5 * bs[2]),
+                            );
+                            if let Ok(rad) = qd.num("radius")
+                                && rad > 0.0
+                                && rad <= reach + 1e-6
+                            {
+                                warn(
+                                    &mut out,
+                                    Some(dom.id),
+                                    format!(
+                                        "truncation radius ({rad:.3} m) does not enclose obstacle '{}' (reach {reach:.3} m from domain center): increase 'radius' above {reach:.3} m (or set 0 for automatic)",
+                                        obs.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             "cfd_rotor" if n.connected(c.id, "acoustic") => {
                 let members: Vec<(&crate::model::Component, &str)> = n
@@ -2869,6 +2962,121 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
             _ => {}
+        }
+        // Warn when optional spatial field storage is disabled on components with dedicated field viewers.
+        {
+            let qf = crate::params::P { comp: c, project: p, case: 0 };
+            match c.kind.as_str() {
+                "wbm_acoustics" => {
+                    let legacy_zero = matches!(c.params.get("field_freqs"), Some(Value::Int(0)));
+                    if !qf.boolean("store_fields") || legacy_zero {
+                        warn(
+                            &mut out,
+                            id,
+                            "spatial acoustic pressure fields are not stored ('Store pressure fields' is disabled): the Results → Fields 3D viewer will have no WBM field data".into(),
+                        );
+                    }
+                }
+                "fvm_flow_2d" => {
+                    if !qf.boolean("store_fields") {
+                        warn(
+                            &mut out,
+                            id,
+                            "2D Navier–Stokes spatial field snapshots are not stored ('store_fields' is disabled): the Results → Fields viewer will not display velocity/pressure contours".into(),
+                        );
+                    }
+                }
+                "cfd_domain" => {
+                    let dim_str = qf.choice("dim");
+                    let is_3d = dim_str.starts_with("3D");
+                    let frame_px = qf.int("frame_px").unwrap_or(320);
+                    let vol_cells = qf.int("vol_cells").unwrap_or(50_000);
+                    if frame_px <= 0 {
+                        warn(
+                            &mut out,
+                            id,
+                            "CFD 2D slice field storage is disabled ('frame_px' <= 0): CFD cut-plane field contours will not be available in Results".into(),
+                        );
+                    }
+                    if is_3d && vol_cells <= 0 {
+                        warn(
+                            &mut out,
+                            id,
+                            "3D CFD volume field subsampling is disabled ('vol_cells' <= 0): 3D iso-surfaces, volume slices, streamlines, and velocity vectors will not be available in 3D Results".into(),
+                        );
+                    }
+                    if !qf.boolean("record_stats") || !qf.boolean("record_vorticity") {
+                        warn(
+                            &mut out,
+                            id,
+                            "one or more CFD turbulent/vorticity field variables ('record_stats' or 'record_vorticity') are disabled: mean/RMS velocity, eddy viscosity, or vorticity magnitude fields will not be stored".into(),
+                        );
+                    }
+                }
+                "weld_process" => {
+                    if !qf.boolean("record_frames") {
+                        warn(
+                            &mut out,
+                            id,
+                            "2D weld thermal/HAZ field snapshots are disabled ('record_frames' is off): spatial temperature and phase fields will not be stored".into(),
+                        );
+                    }
+                }
+                "mhd_blanket_duct" => {
+                    if !qf.boolean("solve_2d_profile") {
+                        warn(
+                            &mut out,
+                            id,
+                            "2D cross-section MHD velocity/induced-field solver is disabled ('solve_2d_profile' is off): spatial 2D duct field profiles will not be stored".into(),
+                        );
+                    }
+                }
+                "echem_fuel_cell" => {
+                    if !qf.boolean("run_1d_channel") {
+                        warn(
+                            &mut out,
+                            id,
+                            "along-the-channel 1D spatial fuel-cell profile is disabled ('run_1d_channel' is off): spatial species, current-density, and temperature profiles will not be stored".into(),
+                        );
+                    }
+                }
+                "sens_camera" | "sens_lidar" | "sens_radar" => {
+                    if !qf.boolean("store_raw") {
+                        warn(
+                            &mut out,
+                            id,
+                            "raw sensor frame/point-cloud/range-Doppler field storage is disabled ('store_raw' is off): the Results → Sensors viewer will only show summary channels".into(),
+                        );
+                    }
+                }
+                "ctl_vision_measure" => {
+                    // Warn when wired to a sens_camera with store_raw = false (vision metrology reads raw RGBA8 buffers).
+                    let wired_cam_off = p.connections.iter().find_map(|con| {
+                        let other = if Some(con.a.comp) == id {
+                            Some(con.b.comp)
+                        } else if Some(con.b.comp) == id {
+                            Some(con.a.comp)
+                        } else {
+                            None
+                        };
+                        other
+                            .and_then(|oid| p.comp(oid))
+                            .filter(|oc| oc.kind == "sens_camera")
+                            .filter(|oc| !crate::params::P { comp: oc, project: p, case: 0 }.boolean("store_raw"))
+                    });
+                    if let Some(cam) = wired_cam_off {
+                        warn(
+                            &mut out,
+                            id,
+                            format!(
+                                "wired to camera '{}' with 'store_raw' disabled: vision metrology inspects raw RGBA8 buffers in CaseResult::sensor_raw and will produce no detections; enable 'Store raw frames' on '{}'",
+                                cam.name, cam.name
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         // Generalized non-owner Domain::Mech multi-part wiring warnings:
         // (1) Wiring >1 rigid body directly to any non-owner Domain::Mech interface rigidly welds
@@ -4457,7 +4665,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         // rotation of the tire mesh within a step and dissipates the wheel spin
         if c.kind == "vehicle_wheeled"
             && st.kind == StudyKind::Transient
-            && matches!(choice(c, "tire").as_str(), "ANCF shell" | "Reissner shell" | "FEA (corotational)")
+            && matches!(choice(c, "tire").as_str(), "ANCF shell" | "Reissner shell")
         {
             if st.integrator == crate::model::Integrator::EulerImplicitLinearized
                 || crate::assemble::needs_linearized_euler(p).is_some()
@@ -4876,6 +5084,52 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             ),
         );
     }
+    // Standalone components with one-way parameter-donor wires or coexisting uncoupled same-domain components.
+    for c in &p.components {
+        if !analysis_map::is_any_analysis_comp(&c.kind) {
+            continue;
+        }
+        if crate::am::is_live_weld_fe(p, c) || crate::electrochem::comps::is_live_echem(p, c) {
+            continue;
+        }
+        let mut donors: Vec<String> = Vec::new();
+        for con in &p.connections {
+            let other = if con.a.comp == c.id {
+                Some(con.b.comp)
+            } else if con.b.comp == c.id {
+                Some(con.a.comp)
+            } else {
+                None
+            };
+            if let Some(oc) = other.and_then(|oid| p.comp(oid))
+                && analysis_map::is_map_donor_kind(&oc.kind)
+                && !donors.contains(&oc.name)
+            {
+                donors.push(oc.name.clone());
+            }
+        }
+        if !donors.is_empty() {
+            let has_non_donor_coexisting = p.components.iter().any(|o| {
+                o.id != c.id
+                    && !analysis_map::is_any_analysis_comp(&o.kind)
+                    && !analysis_map::is_passive_map_companion(&o.kind)
+                    && !analysis_map::is_map_donor_kind(&o.kind)
+            });
+            if has_non_donor_coexisting {
+                warn(
+                    &mut out,
+                    Some(c.id),
+                    format!(
+                        "{}: standalone analysis has one-way parameter-donor wire(s) ({}) and coexists with other active components; it runs as a companion standalone solver without two-way coupling",
+                        c.name,
+                        donors.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+        }
+    }
+    // coupling and result-coverage checks (stand-in sources, aliased outputs, inert wiring, ...)
+    out.extend(crate::coupling_lint::check(p));
     out
 }
 
@@ -5916,10 +6170,108 @@ pub mod analysis_map {
         is_dedicated_analysis_comp(kind) || is_any_topopt_comp(kind)
     }
 
-    /// Passive setup/companion components that have no interfaces (cannot be wired directly)
-    /// yet legitimately accompany a dedicated analysis on the model map.
+    /// Passive setup/optimization/data companion components that have no active physics of their
+    /// own and legitimately accompany a dedicated analysis on the model map.
     pub fn is_passive_map_companion(kind: &str) -> bool {
-        matches!(kind, "gas_setup" | "hyd_settings" | "el_setup")
+        matches!(kind, "gas_setup" | "hyd_settings" | "el_setup" | "daq_import" | "design_var" | "objective" | "constraint")
+    }
+
+    /// Passive geometry/part/BC/source donor kinds that may be wired directly to a dedicated
+    /// analysis component (or through a single passive FE/CFD part) as model-map inputs without
+    /// constituting an independent active physics network.
+    pub fn is_map_donor_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "fe_solid"
+                | "fe_shell"
+                | "fe_line"
+                | "fixed_support"
+                | "prescribed_motion"
+                | "force"
+                | "pressure"
+                | "temperature_bc"
+                | "heat_flux_bc"
+                | "convection_bc"
+                | "radiation_bc"
+                | "heat_source"
+                | "heat_source_moving"
+                | "voltage_bc"
+                | "space_charge"
+                | "surface_charge"
+                | "dielectric_region"
+                | "cfd_domain"
+                | "cfd_inlet"
+                | "cfd_outlet"
+                | "cfd_wall"
+                | "cfd_probe"
+                | "th_temperature"
+                | "th_heat_flux"
+                | "th_convection"
+                | "th_heat_source"
+                | "el_vsource"
+                | "el_isource"
+                | "el_ground"
+                | "mag_domain_2d"
+                | "mag_magnet"
+                | "mag_excitation"
+                | "ac_domain"
+                | "ac_source"
+                | "ac_mic"
+        )
+    }
+
+    /// Intermediate passive host part/reference kinds through which a boundary condition or source
+    /// donor may be attached (1-hop indirection) to a dedicated analysis component.
+    fn is_donor_carrier_kind(kind: &str) -> bool {
+        matches!(kind, "fe_solid" | "fe_shell" | "fe_line" | "cfd_domain" | "el_ground" | "mag_domain_2d" | "ac_domain")
+    }
+
+    /// True if `comp_id` is directly wired (hop 1) to a component matching `family_pred`, OR
+    /// directly wired to a passive carrier (`fe_*`, `cfd_domain`, `el_ground`, `mag_domain_2d`,
+    /// `ac_domain`) that is itself directly wired to a component matching `family_pred`.
+    /// Never performs unbounded BFS across active circuit, thermal, hydraulic, gas, rigid-body,
+    /// shaft, magnetic, or WBM subgraphs.
+    fn is_donor_for_family(p: &Project, comp_id: u32, family_pred: fn(&str) -> bool) -> bool {
+        let Some(comp) = p.comp(comp_id) else {
+            return false;
+        };
+        if !is_map_donor_kind(&comp.kind) {
+            return false;
+        }
+        let mut neighbors: Vec<u32> = Vec::new();
+        for con in &p.connections {
+            let next = if con.a.comp == comp_id {
+                Some(con.b.comp)
+            } else if con.b.comp == comp_id {
+                Some(con.a.comp)
+            } else {
+                None
+            };
+            if let Some(nid) = next {
+                if p.comp(nid).is_some_and(|c| family_pred(&c.kind)) {
+                    return true;
+                }
+                neighbors.push(nid);
+            }
+        }
+        for nid in neighbors {
+            if let Some(nc) = p.comp(nid)
+                && is_donor_carrier_kind(&nc.kind)
+                && p.connections.iter().any(|con| {
+                    let other = if con.a.comp == nid {
+                        Some(con.b.comp)
+                    } else if con.b.comp == nid {
+                        Some(con.a.comp)
+                    } else {
+                        None
+                    };
+                    other.is_some_and(|oid| oid != comp_id && p.comp(oid).is_some_and(|c| family_pred(&c.kind)))
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `comp_id` is connected (directly or transitively through parts/BCs/buses) to any
@@ -5988,8 +6340,9 @@ pub mod analysis_map {
 
     /// Returns `true` when `p` contains at least one component matching `family_pred`, contains no
     /// TopOpt analysis component (TopOpt dispatch takes priority), and every other component in `p`
-    /// is either in the same family, a passive setup companion, or wired into the connected
-    /// subgraph of a component matching `family_pred` (and not a different dedicated analysis).
+    /// is either in the same family, a passive setup/optimization companion, or a direct passive
+    /// map-donor wired to a `family_pred` component (without swallowing coexisting active circuits,
+    /// thermal networks, hydraulic/gas loops, rigid bodies, shafts, magnetic solvers, or WBM).
     pub fn is_dedicated_family_only(p: &Project, family_pred: fn(&str) -> bool) -> bool {
         if !p.components.iter().any(|c| family_pred(&c.kind)) {
             return false;
@@ -6000,7 +6353,32 @@ pub mod analysis_map {
         p.components.iter().all(|c| {
             family_pred(&c.kind)
                 || is_passive_map_companion(&c.kind)
-                || (!is_dedicated_analysis_comp(&c.kind) && is_wired_to_analysis_matching(p, c.id, family_pred))
+                || is_donor_for_family(p, c.id, family_pred)
+        })
+    }
+
+    /// Passive geometry/part/BC/source/domain helper kinds that may be wired into a topology
+    /// optimization component (`topopt_*`) on the model map (fluid/CHT cold plates, compliant
+    /// mechanisms with port springs, IPM motor rotor with windings/airgap/shaft).
+    fn is_topopt_map_kind(kind: &str) -> bool {
+        is_map_donor_kind(kind)
+            || matches!(kind, "cfd_body" | "th_mass" | "mag_winding" | "mag_motion_link" | "shaft" | "tsda" | "ground")
+    }
+
+    /// Returns `true` when `p` contains at least one topology optimization component and every
+    /// other component is a TopOpt component, `rf_waveguide_2d` (used by `topopt_wave`), a passive
+    /// setup/optimization companion, or a model-map helper block wired to a TopOpt component.
+    pub fn is_topopt_only(p: &Project) -> bool {
+        if !has_any_topopt_comp(p) {
+            return false;
+        }
+        fn topopt_or_rf(kind: &str) -> bool {
+            is_any_topopt_comp(kind) || kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
+        }
+        p.components.iter().all(|c| {
+            topopt_or_rf(&c.kind)
+                || is_passive_map_companion(&c.kind)
+                || (is_topopt_map_kind(&c.kind) && is_wired_to_analysis_matching(p, c.id, topopt_or_rf))
         })
     }
 

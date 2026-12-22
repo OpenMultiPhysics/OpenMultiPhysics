@@ -1690,7 +1690,7 @@ pub(super) fn run_topopt_solid_adv(
         if let Some(f_sec) =
             grid_row_major_to_field(comp, sec_name, sec_unit, disp_bbox, disp_nx, disp_ny, &sec_rm, vec![])
         {
-            res.fields.push(f_sec);
+            res.pde_fields.push(f_sec);
         }
         overlays.insert(ov_key, sec_rm);
     }
@@ -1723,7 +1723,7 @@ pub(super) fn run_topopt_solid_adv(
     attach_extruded_3d_preview(&mut snap, thickness, extrude_color, &prob_str, extrude_ov, res, p.comp.id);
 
     if let Some(f_rho) = snapshot_to_field(comp, "2D density field", "-", &snap, false) {
-        res.fields.push(f_rho);
+        res.pde_fields.push(f_rho);
     }
 
     if morph_steps.last().is_some_and(|(id, _, _)| *id == final_iter_id) {

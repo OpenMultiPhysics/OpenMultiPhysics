@@ -200,7 +200,6 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let spec = ProjectionSpec::from_p(p, 2.0, 0.50);
     let win = select_window(&t_all, &spec);
     let t = &t_all[win.start..win.end];
-    let y_main = &y_all[win.start..win.end];
     let n = t.len();
     let span_s = (t[n - 1] - t[0]).max(0.0);
     if !(span_s > 0.0) {
@@ -218,99 +217,122 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
 
     // Optional secondary stress channel (voltage / current / mechanical stress)
     let stress_q = p.text("stress_meas");
-    let s_vec: Vec<f64> = if !stress_q.trim().is_empty() {
+    let s_all: Vec<f64> = if !stress_q.trim().is_empty() {
         let (_, _, sv) = find_channel(res, &stress_q)?;
         let (_, _, ys_all) = series(&res.time, sv, t_skip)?;
         if ys_all.len() < win.end {
             return Err(format!("stress channel '{stress_q}' has fewer samples than primary channel"));
         }
         let sc = p.num("stress_scale")?;
-        ys_all[win.start..win.end].iter().map(|v| (v * sc).abs()).collect()
+        ys_all.iter().map(|v| (v * sc).abs()).collect()
     } else if model == ALT_MODELS[3] {
         let sc = p.num("stress_scale")?;
-        y_main.iter().map(|v| (v * sc).abs()).collect()
+        y_all.iter().map(|v| (v * sc).abs()).collect()
     } else {
-        vec![p.num("stress_const")?; n]
+        vec![p.num("stress_const")?; t_all.len()]
     };
 
     // Optional humidity channel
     let rh_q = p.text("rh_meas");
-    let rh_vec: Vec<f64> = if !rh_q.trim().is_empty() {
+    let rh_all: Vec<f64> = if !rh_q.trim().is_empty() {
         let (_, _, rv) = find_channel(res, &rh_q)?;
         let (_, _, yr_all) = series(&res.time, rv, t_skip)?;
         if yr_all.len() < win.end {
             return Err(format!("RH channel '{rh_q}' has fewer samples than primary channel"));
         }
-        yr_all[win.start..win.end].to_vec()
+        yr_all
     } else {
-        vec![p.num("rh_const")?; n]
+        vec![p.num("rh_const")?; t_all.len()]
     };
 
-    let tk: Vec<f64> = if model == ALT_MODELS[3] { vec![t_use_k; n] } else { to_kelvin(y_main, &meta.unit, &t_unit) };
+    let tk_all: Vec<f64> =
+        if model == ALT_MODELS[3] { vec![t_use_k; t_all.len()] } else { to_kelvin(&y_all, &meta.unit, &t_unit) };
 
-    let mut af_series = vec![1.0; n];
-    let mut note_extra = String::new();
+    // Acceleration factor series of the record samples `[a, b)` (`periodic`: periodic rainflow closure) and a note
+    let af_over = |a: usize, b: usize, periodic: bool| -> Result<(Vec<f64>, String), String> {
+        let (tk, rh_vec, s_vec) = (&tk_all[a..b], &rh_all[a..b], &s_all[a..b]);
+        let n = b - a;
+        let span_s = (t_all[b - 1] - t_all[a]).max(0.0);
+        let mut af_series = vec![1.0; n];
+        let mut note_extra = String::new();
 
-    if model == ALT_MODELS[0] {
-        // Arrhenius
-        for i in 0..n {
-            af_series[i] = af_arrhenius(tk[i], t_use_k, ea_ev);
-        }
-    } else if model == ALT_MODELS[1] {
-        // Peck T + RH
-        for i in 0..n {
-            af_series[i] = af_peck(tk[i], t_use_k, rh_vec[i], rh_use, ea_ev, n_rh);
-        }
-    } else if model == ALT_MODELS[2] {
-        // Norris-Landzberg thermal cycling AF from rainflow swings of stress history vs field use cycle
-        let gate = p.num("gate")?.max(0.0);
-        let dt_use = p.num("dt_use")?;
-        let f_use = p.num("f_use_cpd")?;
-        let tmax_use_k = p.num("tmax_use_c")? + 273.15;
-        let nl_n = p.num("nl_n")?;
-        let nl_m = p.num("nl_m")?;
-        let nl_ea_k = p.num("nl_ea_k")?;
-        let cycles = if win.periodic { rainflow::rainflow_periodic(&tk, gate) } else { rainflow::rainflow(&tk, gate) };
-        let c_tot = rainflow::total_count(&cycles);
-        let f_stress = if c_tot > 0.0 {
-            let f_set = p.num("f_stress_cpd")?;
-            if f_set > 0.0 { f_set } else { (c_tot / (span_s / 86400.0)).max(1e-6) }
+        if model == ALT_MODELS[0] {
+            // Arrhenius
+            for i in 0..n {
+                af_series[i] = af_arrhenius(tk[i], t_use_k, ea_ev);
+            }
+        } else if model == ALT_MODELS[1] {
+            // Peck T + RH
+            for i in 0..n {
+                af_series[i] = af_peck(tk[i], t_use_k, rh_vec[i], rh_use, ea_ev, n_rh);
+            }
+        } else if model == ALT_MODELS[2] {
+            // Norris-Landzberg thermal cycling AF from rainflow swings of stress history vs field use cycle
+            let gate = p.num("gate")?.max(0.0);
+            let dt_use = p.num("dt_use")?;
+            let f_use = p.num("f_use_cpd")?;
+            let tmax_use_k = p.num("tmax_use_c")? + 273.15;
+            let nl_n = p.num("nl_n")?;
+            let nl_m = p.num("nl_m")?;
+            let nl_ea_k = p.num("nl_ea_k")?;
+            let cycles = if periodic { rainflow::rainflow_periodic(tk, gate) } else { rainflow::rainflow(tk, gate) };
+            let c_tot = rainflow::total_count(&cycles);
+            let f_stress = if c_tot > 0.0 {
+                let f_set = p.num("f_stress_cpd")?;
+                if f_set > 0.0 { f_set } else { (c_tot / (span_s / 86400.0)).max(1e-6) }
+            } else {
+                f_use
+            };
+            let af_const = if c_tot > 0.0 {
+                // Damage-weighted mean acceleration factor per cycle multiplied by frequency acceleration
+                let weighted: f64 = cycles
+                    .iter()
+                    .map(|c| {
+                        let tmax = c.mean + 0.5 * c.range;
+                        c.count
+                            * af_norris_landzberg(
+                                c.range, dt_use, f_stress, f_use, tmax, tmax_use_k, nl_n, nl_m, nl_ea_k,
+                            )
+                    })
+                    .sum();
+                let af_per_cycle = weighted / c_tot;
+                // Time-based acceleration factor = (cycles/day in test / cycles/day in field) * AF_per_cycle
+                let time_af = af_per_cycle * (f_stress / f_use.max(1e-9));
+                note_extra = format!(
+                    "AF_cycle = {:.3e}, f_test = {:.1}/day vs f_use = {:.1}/day",
+                    af_per_cycle, f_stress, f_use
+                );
+                time_af
+            } else {
+                0.0
+            };
+            af_series.fill(af_const);
+        } else if model == ALT_MODELS[3] {
+            // Inverse Power Law
+            for i in 0..n {
+                af_series[i] = af_inverse_power(s_vec[i], s_use, n_stress);
+            }
         } else {
-            f_use
-        };
-        let af_const = if c_tot > 0.0 {
-            // Damage-weighted mean acceleration factor per cycle multiplied by frequency acceleration
-            let weighted: f64 = cycles
-                .iter()
-                .map(|c| {
-                    let tmax = c.mean + 0.5 * c.range;
-                    c.count
-                        * af_norris_landzberg(c.range, dt_use, f_stress, f_use, tmax, tmax_use_k, nl_n, nl_m, nl_ea_k)
-                })
-                .sum();
-            let af_per_cycle = weighted / c_tot;
-            // Time-based acceleration factor = (cycles/day in test / cycles/day in field) * AF_per_cycle
-            let time_af = af_per_cycle * (f_stress / f_use.max(1e-9));
-            note_extra =
-                format!("AF_cycle = {:.3e}, f_test = {:.1}/day vs f_use = {:.1}/day", af_per_cycle, f_stress, f_use);
-            time_af
-        } else {
-            0.0
-        };
-        af_series.fill(af_const);
-    } else if model == ALT_MODELS[3] {
-        // Inverse Power Law
-        for i in 0..n {
-            af_series[i] = af_inverse_power(s_vec[i], s_use, n_stress);
+            // Combined Arrhenius + Inverse-Power / Eyring-Hallberg-Peck
+            for i in 0..n {
+                let rh_eff = if rh_use > 0.0 && rh_vec[i] > 0.0 { rh_vec[i] } else { 1.0 };
+                let rh_u = if rh_use > 0.0 { rh_use } else { 1.0 };
+                af_series[i] =
+                    af_combined(tk[i], t_use_k, ea_ev, alpha_t, s_vec[i], s_use, n_stress, rh_eff, rh_u, n_rh);
+            }
         }
-    } else {
-        // Combined Arrhenius + Inverse-Power / Eyring-Hallberg-Peck
-        for i in 0..n {
-            let rh_eff = if rh_use > 0.0 && rh_vec[i] > 0.0 { rh_vec[i] } else { 1.0 };
-            let rh_u = if rh_use > 0.0 { rh_use } else { 1.0 };
-            af_series[i] = af_combined(tk[i], t_use_k, ea_ev, alpha_t, s_vec[i], s_use, n_stress, rh_eff, rh_u, n_rh);
+        Ok((af_series, note_extra))
+    };
+    let (af_series, note_extra) = af_over(win.start, win.end, win.periodic)?;
+    // One-time startup part [0, t_split] of a "Startup + steady state" window, spent once at its own acceleration
+    let startup = match win.startup_split {
+        Some(split) => {
+            let (af0, _) = af_over(0, split + 1, false)?;
+            let (eq0_h, _) = integrate_equivalent_field_time(&t_all[..=split], &af0);
+            Some((eq0_h, (t_all[split] - t_all[0]) / 3600.0))
         }
-    }
+        None => None,
+    };
 
     let (eq_field_h, hist) = integrate_equivalent_field_time(t, &af_series);
     let af_mean = if span_h > 0.0 { eq_field_h / span_h } else { 0.0 };
@@ -324,13 +346,23 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     let target_b10_h = p.num("target_b10_h")?.max(0.0);
     let test_time_h_param = p.num("test_duration_h")?.max(0.0);
     let eval_test_h = if test_time_h_param > 0.0 { test_time_h_param } else { span_h };
+    // Equivalent field time of the whole test, its duration and its effective acceleration factor. With a startup
+    // part the test runs the startup once (at its own acceleration) and then the steady-state period.
+    let (eq_test_h, eval_test_h, af_eff) = match startup {
+        Some((eq0_h, span0_h)) => {
+            let total_h = if test_time_h_param > 0.0 { test_time_h_param } else { span0_h + span_h };
+            let eq = eq0_h * (total_h.min(span0_h) / span0_h.max(1e-300)) + af_mean * (total_h - span0_h).max(0.0);
+            (eq, total_h, if total_h > 0.0 { eq / total_h } else { 0.0 })
+        }
+        None => (af_mean * eval_test_h, eval_test_h, af_mean),
+    };
 
     // Projected field operating time from the ALT test duration (either explicit ALT test duration or simulated run).
-    let projected_field_h = (af_mean * eval_test_h) / duty;
+    let projected_field_h = eq_test_h / duty;
     let projected_field_yr = projected_field_h / op_h_yr;
 
     // Demonstrated zero-failure B10 field life (Lipson-Sheth / chi-squared) for `sample_size` units over `eval_test_h`.
-    let demo_b10_h = demonstrated_bq_life_h(eval_test_h, 0.10, confidence, sample_size, beta, af_mean) / duty;
+    let demo_b10_h = demonstrated_bq_life_h(eval_test_h, 0.10, confidence, sample_size, beta, af_eff) / duty;
     let demo_b10_yr = demo_b10_h / op_h_yr;
     let demo_b1_h = demo_b10_h * weibull_quantile_ratio(0.01, 0.10, beta);
 
@@ -345,14 +377,18 @@ pub fn evaluate_alt(p: &P, res: &CaseResult) -> Result<Report, String> {
     r.m("peak acceleration factor", af_peak, "-");
     r.m("simulated duration", span_h, "h");
     r.m("equivalent field time", eq_field_h, "h");
+    if let Some((eq0_h, span0_h)) = startup {
+        r.m("startup duration", span0_h, "h");
+        r.m("startup equivalent field time", eq0_h, "h");
+    }
     r.m("equivalent field years", eq_field_h / op_h_yr, "yr");
     r.m("projected field operating time", projected_field_h, "h");
     r.m("projected field operating life", projected_field_yr, "yr");
     r.m("B10 field life", demo_b10_h, "h");
     r.m("B10 field life (yr)", demo_b10_yr, "yr");
     r.m("B1 life", demo_b1_h, "h");
-    if target_b10_h > 0.0 && af_mean > 0.0 {
-        let req_h = required_test_duration_h(target_b10_h * duty, 0.10, confidence, sample_size, beta, af_mean);
+    if target_b10_h > 0.0 && af_eff > 0.0 {
+        let req_h = required_test_duration_h(target_b10_h * duty, 0.10, confidence, sample_size, beta, af_eff);
         r.m("required ALT test duration", req_h, "h");
         r.m("required ALT test duration (days)", req_h / 24.0, "days");
     }

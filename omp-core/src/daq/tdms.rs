@@ -150,6 +150,8 @@ struct Scaler {
     code: u32,
     size: usize,
     offset: usize,
+    /// index of the raw buffer the value lives in (channels of one buffer share its stride-wide records)
+    buffer: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -158,7 +160,7 @@ struct RawIndex {
     n_values: u64,
     /// total byte size of string data (data type string only)
     str_bytes: u64,
-    /// DAQmx: scaler and raw data width (stride)
+    /// DAQmx: scaler and raw data width (stride) of the raw buffer the scaler refers to
     scaler: Option<Scaler>,
     stride: usize,
 }
@@ -239,23 +241,23 @@ fn read_index(r: &mut Rd, first: u32) -> Result<RawIndex, String> {
         let mut scalers = Vec::new();
         for _ in 0..n_scalers {
             let raw_type = r.u32()?;
-            let _buffer = r.u32()?;
+            let buffer = r.u32()? as usize;
             let byte_off = r.u32()? as usize;
             let _bitmap = r.u32()?;
             let _scale_id = r.u32()?;
             let (size, code) =
                 daqmx_type(raw_type).ok_or_else(|| format!("unsupported DAQmx raw data type {raw_type}"))?;
-            scalers.push(Scaler { code, size, offset: byte_off });
+            scalers.push(Scaler { code, size, offset: byte_off, buffer });
         }
+        // one raw data width (record size in bytes) per raw buffer
         let n_widths = r.u32()? as usize;
-        let mut stride = 0usize;
-        for k in 0..n_widths {
-            let w = r.u32()? as usize;
-            if k == 0 {
-                stride = w;
-            }
+        let mut widths = Vec::new();
+        for _ in 0..n_widths {
+            widths.push(r.u32()? as usize);
         }
-        Ok(RawIndex { dtype: TDS_DAQMX, n_values, str_bytes: 0, scaler: scalers.into_iter().next(), stride })
+        let scaler = scalers.into_iter().next();
+        let stride = scaler.as_ref().and_then(|s| widths.get(s.buffer)).or(widths.first()).copied().unwrap_or(0);
+        Ok(RawIndex { dtype: TDS_DAQMX, n_values, str_bytes: 0, scaler, stride })
     } else {
         // `first` is the length of the index information; data type, dimension (1), number of values
         let dtype = r.u32()?;
@@ -454,7 +456,22 @@ fn read_raw_chunks(
     seg_no: usize,
 ) -> Result<(), String> {
     let sizes: Vec<usize> = active.iter().map(|&i| objs[i].index.as_ref().map(chunk_bytes).unwrap_or(0)).collect();
-    let chunk_total: usize = sizes.iter().sum();
+    // DAQmx channels of one raw buffer share one record of the buffer's width, so a chunk holds
+    // `width x values` bytes per raw buffer, not per channel: buffer index -> (width, values per chunk)
+    let mut buffers: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    if daqmx {
+        for &i in active {
+            if let Some(ix) = objs[i].index.as_ref()
+                && let Some(sc) = ix.scaler.as_ref()
+            {
+                let e = buffers.entry(sc.buffer).or_insert((0, 0));
+                e.0 = e.0.max(ix.stride);
+                e.1 = e.1.max(ix.n_values as usize);
+            }
+        }
+    }
+    let chunk_total: usize =
+        if daqmx { buffers.values().map(|&(width, n)| width * n).sum() } else { sizes.iter().sum() };
     if chunk_total == 0 {
         return Ok(());
     }
@@ -463,26 +480,31 @@ fn read_raw_chunks(
         warnings.push(format!("segment {seg_no}: raw data size {} is not a multiple of the chunk size {chunk_total}; partial chunk ignored", data.len()));
     }
     if daqmx {
-        // DAQmx: every channel carries a scaler and the stride of the interleaved raw buffer; channels of one
-        // buffer read the same stride-wide records at their byte offset
-        let stride = active.iter().filter_map(|&i| objs[i].index.as_ref().map(|x| x.stride)).max().unwrap_or(0);
-        if stride == 0 {
-            warnings.push(format!("segment {seg_no}: DAQmx data without raw data width ignored"));
-            return Ok(());
+        // DAQmx: every channel carries a scaler (raw type, buffer, byte offset inside the record); channels of one
+        // raw buffer read the same width-wide records, each chunk lists its raw buffers one after the other
+        let mut buffer_base: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut acc = 0usize;
+        for (&b, &(width, n)) in &buffers {
+            buffer_base.insert(b, acc);
+            acc += width * n;
         }
-        let n_rec = data.len() / stride;
         for &i in active {
-            let (scaler, nv) = match objs[i].index.as_ref() {
-                Some(ix) => (ix.scaler.clone().unwrap_or_default(), ix.n_values as usize),
+            let (scaler, nv, stride) = match objs[i].index.as_ref() {
+                Some(ix) => match ix.scaler.clone() {
+                    Some(sc) => (sc, ix.n_values as usize, ix.stride),
+                    None => continue,
+                },
                 None => continue,
             };
             let (slope, icpt) = scale_of(&objs[i]);
-            let take = nv.min(n_rec);
-            for k in 0..take {
-                let o = k * stride + scaler.offset;
-                if o + scaler.size <= data.len() {
-                    let raw = decode_value(scaler.code, &data[o..o + scaler.size], be);
-                    objs[i].values.push(raw * slope + icpt);
+            let buf0 = buffer_base.get(&scaler.buffer).copied().unwrap_or(0);
+            for c in 0..n_chunks {
+                for k in 0..nv {
+                    let o = c * chunk_total + buf0 + k * stride + scaler.offset;
+                    if o + scaler.size <= data.len() {
+                        let raw = decode_value(scaler.code, &data[o..o + scaler.size], be);
+                        objs[i].values.push(raw * slope + icpt);
+                    }
                 }
             }
         }

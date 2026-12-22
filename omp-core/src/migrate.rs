@@ -3055,6 +3055,8 @@ pub(crate) fn migrate_subfile(f: &mut crate::subassembly::SubFile) -> Vec<String
 /// * `el_saturable_inductor` / `el_solenoid` `material`: the ferrite preset named after a manufacturer's grade is
 ///   "MnZn power ferrite".
 /// * `ctl_life_bearing` `life_mod`: the life-modification factor is the user's `a_life`, no longer named after a standard.
+/// * `vehicle_wheeled` / `vehicle_tracked` `transmission` and `tire`: options that no predefined Chrono model builds
+///   were removed (see [`removed_vehicle_options`]); the replacement is what the model ran with.
 const RENAMED_CHOICE_LABELS: &[(&str, &str, &str, &str)] = &[
     ("fvm_flow_2d", "hybrid", "SBES (DDES shielding)", "DDES shielding"),
     ("fvm_flow_2d", "hybrid", "SBES (hybrid RANS-LES)", "DDES shielding"),
@@ -3067,7 +3069,34 @@ const RENAMED_CHOICE_LABELS: &[(&str, &str, &str, &str)] = &[
     ("el_solenoid", "material", "Ferrite N87", "MnZn power ferrite"),
     ("ctl_life_bearing", "life_mod", "Basic L10 (a_ISO = 1)", "Basic L10"),
     ("ctl_life_bearing", "life_mod", "Modified L10m (a1 · a_ISO)", "Modified L10m (a1 · a_life)"),
+    ("vehicle_wheeled", "transmission", "Manual (shafts)", "Automatic (simple map)"),
+    ("vehicle_wheeled", "tire", "FEA (corotational)", "TMeasy"),
+    ("vehicle_tracked", "transmission", "Manual (shafts)", "Automatic (simple map)"),
+    ("vehicle_tracked", "transmission", "Automatic (simple CVT)", "Automatic (simple map)"),
 ];
+
+/// Vehicle options that no predefined Chrono model builds (the wheeled "Manual (shafts)" transmission and the
+/// "FEA (corotational)" tire, the tracked "Manual (shafts)" and "Automatic (simple CVT)" transmissions) were offered
+/// and ignored: the model ran with its simple-map transmission (a vehicle without tires). They are replaced through
+/// [`RENAMED_CHOICE_LABELS`]; this logs a warning for the components that carry them.
+fn removed_vehicle_options(p: &Project, log: &mut Vec<String>) {
+    const REMOVED: &[(&str, &str, &str)] = &[
+        ("vehicle_wheeled", "transmission", "Manual (shafts)"),
+        ("vehicle_wheeled", "tire", "FEA (corotational)"),
+        ("vehicle_tracked", "transmission", "Manual (shafts)"),
+        ("vehicle_tracked", "transmission", "Automatic (simple CVT)"),
+    ];
+    for c in &p.components {
+        for (kind, key, value) in REMOVED {
+            if c.kind == *kind && matches!(c.params.get(*key), Some(Value::Choice(v)) if v == value) {
+                log.push(format!(
+                    "warning: '{}': {key} '{value}' is not available for the {kind} models (Chrono builds no such component; the model used its default): replaced by the option it ran with",
+                    c.name
+                ));
+            }
+        }
+    }
+}
 
 /// The (kind, attribute) pairs that attribute `key` of a component of kind `kind` (an instance of subassembly
 /// definition `sub` when that is set) stands for: the attribute itself, or the attributes inside the definition that
@@ -3227,8 +3256,28 @@ fn cfd_domain_lattice(comps: &mut [Component]) -> usize {
     n
 }
 
-/// Upgrades that need no format bump: [`renamed_choice_labels`] and [`cfd_domain_lattice`], for the components and the
-/// subassembly definitions.
+/// Removes the evaluation-window attributes `window_mode` / `cycle_period` of the `ctl_life_mission` components: the
+/// mission combiner reads the damage rates its target monitor already projected from its own window, so it has no
+/// time window of its own. Returns the number of components that stored a non-default value.
+fn drop_mission_window_attrs(comps: &mut [Component]) -> usize {
+    let mut n = 0;
+    for c in comps.iter_mut().filter(|c| c.kind == "ctl_life_mission") {
+        let mode = c.params.remove("window_mode");
+        let period = c.params.remove("cycle_period");
+        c.units.remove("window_mode");
+        c.units.remove("cycle_period");
+        c.fn_exprs.retain(|k, _| !k.starts_with("window_mode.") && !k.starts_with("cycle_period."));
+        let custom_mode = matches!(&mode, Some(Value::Choice(m)) if m != "Full run (after t_skip)");
+        let custom_period = matches!(&period, Some(Value::Num(x)) if *x != 0.0);
+        if custom_mode || custom_period {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Upgrades that need no format bump: [`renamed_choice_labels`], [`cfd_domain_lattice`] and
+/// [`drop_mission_window_attrs`], for the components and the subassembly definitions.
 fn format_independent_upgrades(p: &mut Project, log: &mut Vec<String>) {
     let mut n = cfd_domain_lattice(&mut p.components);
     for d in p.subs.iter_mut() {
@@ -3237,6 +3286,16 @@ fn format_independent_upgrades(p: &mut Project, log: &mut Vec<String>) {
     if n > 0 {
         log.push(format!("{n} CFD domain(s): the 'lattice' attribute was merged into the 'dim' choice"));
     }
+    let mut n = drop_mission_window_attrs(&mut p.components);
+    for d in p.subs.iter_mut() {
+        n += drop_mission_window_attrs(&mut d.components);
+    }
+    if n > 0 {
+        log.push(format!(
+            "{n} mission combiner(s): 'window_mode' and 'cycle_period' were removed (the window of the target monitor applies)"
+        ));
+    }
+    removed_vehicle_options(p, log);
     renamed_choice_labels(p, log);
 }
 

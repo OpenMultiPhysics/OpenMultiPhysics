@@ -107,6 +107,7 @@ pub(super) fn assemble_impl(
         thermal_fe_parts: vec![],
         pressure_links: vec![],
         bearing_clearance_handles: HashMap::new(),
+        gear_backlash_handles: HashMap::new(),
         mech_heat: vec![],
         reaction_shafts: HashMap::new(),
         reaction_shafts_trans: HashMap::new(),
@@ -1531,7 +1532,13 @@ pub(super) fn assemble_impl(
     // wave hydrodynamics (TDPF) of floating bodies, lumped aerodynamic rotors, and body sensors
     let hydro = crate::hydro::link::build(&mut cx, project, case, &mech_interfaces)?;
     let aero = crate::aero::wind_rotor::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces)?;
-    let sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
+    let mut sensors = crate::sensors::link::build(&mut cx, project, case, &mech_interfaces, &targets)?;
+    if let Some(ref mut s_rt) = sensors {
+        let extra = crate::am::thermal_overlay_surfaces(project, case);
+        if !extra.is_empty() {
+            s_rt.set_extra_fe_surfaces(extra);
+        }
+    }
     let mut tendon = crate::tendon::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &targets)?;
     if let Some(td) = tendon.as_mut() {
         td.pre_step(&mut cx.sim, 0.0)?;
@@ -1723,6 +1730,7 @@ pub(super) fn assemble_impl(
         domains,
         pressure_links: cx.pressure_links,
         bearing_clearance_handles: cx.bearing_clearance_handles,
+        gear_backlash_handles: cx.gear_backlash_handles,
         mech_heat: cx.mech_heat,
         weld_fe,
         live_vehicles: cx.live_vehicles,

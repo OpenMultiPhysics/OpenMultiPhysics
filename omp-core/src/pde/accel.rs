@@ -765,6 +765,9 @@ mod tests {
     #[test]
     fn native_sparse_cholesky_ldlt_lu_and_multi_rhs() {
         if compiled_backend() == CpuMatrixBackend::Faer {
+            // no native sparse library in this build: nothing to factor with, say so instead of passing silently
+            let t = std::thread::current();
+            eprintln!("OMP-SKIP {}: no native sparse backend compiled in (faer only)", t.name().unwrap_or("?"));
             return;
         }
         // 1. SPD Cholesky on 2D Poisson (10x10 = 100 unknowns), including multi-RHS
@@ -950,6 +953,9 @@ mod tests {
     #[test]
     fn native_sparse_refactor_updates_solution_accurately() {
         if compiled_backend() == CpuMatrixBackend::Faer {
+            // no native sparse library in this build: nothing to factor with, say so instead of passing silently
+            let t = std::thread::current();
+            eprintln!("OMP-SKIP {}: no native sparse backend compiled in (faer only)", t.name().unwrap_or("?"));
             return;
         }
         // 10x10 2D Poisson base sparsity pattern (100 unknowns >= SPARSE_AUTO_THRESHOLD)

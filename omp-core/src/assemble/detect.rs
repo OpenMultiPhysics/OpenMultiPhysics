@@ -562,6 +562,7 @@ pub fn needs_chrono(project: &Project) -> bool {
             || crate::control_blocks::is_block_kind(k)
             || crate::plc::is_plc(k)
             || crate::life::is_life(k)
+            || crate::rotordyn::is_rotordyn(k)
             || crate::gas::is_gas(k)
             || crate::hyd::is_hyd(k)
             || crate::refrig::is_refrig(k)
@@ -1026,8 +1027,8 @@ mod tests {
         assert_eq!(auto_chrono_threads(&scm_veh, false, budget), expected_heavy);
         assert_eq!(auto_chrono_threads(&scm_veh, false, 3), 3.min(pcores));
 
-        // FE tires (ANCF, Reissner, corotational FEA) scale to FE-class thread budget (B10).
-        for tire in ["ANCF shell", "Reissner shell", "FEA (corotational)"] {
+        // FE tires (ANCF, Reissner) scale to FE-class thread budget (B10).
+        for tire in ["ANCF shell", "Reissner shell"] {
             let mut fe_veh = Project::default();
             fe_veh.study.threads = 0;
             let vid = fe_veh.add("vehicle_wheeled", [0.0, 0.0]);

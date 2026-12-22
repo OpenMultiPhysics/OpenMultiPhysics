@@ -210,7 +210,7 @@ pub fn projection_params(default_ref_quantile: f64) -> Vec<ParamDef> {
             "Optional inline JSON object for a portable custom preset embedded directly in the model file (overrides user library lookup when non-empty).",
         ),
         choice("window_mode", "Evaluation window", "Projection", WINDOW_MODES, WINDOW_MODES[0]).help(
-            "How the simulated time window is projected to operating life: 'Full run (after t_skip)' repeats the whole post-skip history; 'Last steady-state period' isolates one periodic cycle (using cycle_period or study.periodic_period) with periodic rainflow closure; 'Startup + steady state' counts the initial transient once and repeats the steady-state period.",
+            "How the simulated time window is projected to operating life: 'Full run (after t_skip)' repeats the whole post-skip history; 'Last steady-state period' isolates one periodic cycle (using cycle_period or study.periodic_period) with periodic rainflow closure; 'Startup + steady state' counts the initial transient once and repeats the steady-state period: the damage D_s of the startup part spends part of the unit damage budget once, so T = (1 - D_s) T_ss; monitors whose state is not linear in time (crack growth, battery fade, threshold shift) advance the state through the startup once and repeat the steady-state period from there.",
         ),
         num("cycle_period", "Steady-state period (0: auto)", "Projection", "s", 0.0).help(
             "Steady-state cycle period T [s] for periodic window modes (0 automatically uses Run Setup's periodic_period when > 0, or the final half of the run).",
@@ -460,6 +460,23 @@ pub fn project_startup_steady(
         }
     }
     p
+}
+
+/// Project the damage `damage` of the evaluated window over `span_s` [s]. With a one-time startup damage
+/// (`StartupPlusSteady` window, see [`WindowSlice::startup_split`]) the startup consumes part of the unit damage
+/// budget once and the window repeats: $T = (1 - D_s)\,T_{ss}$ ([`project_startup_steady`]); without it the window
+/// simply repeats ([`project_life`]).
+pub fn project_window(
+    d_startup: Option<f64>,
+    damage: f64,
+    span_s: f64,
+    cycles_in_span: Option<f64>,
+    spec: &ProjectionSpec,
+) -> ProjectedLife {
+    match d_startup {
+        Some(d0) => project_startup_steady(d0, damage, span_s, cycles_in_span, spec),
+        None => project_life(damage, span_s, cycles_in_span, spec),
+    }
 }
 
 /// Project directly from an already-computed operating life `life_h` [h] (for example non-linear

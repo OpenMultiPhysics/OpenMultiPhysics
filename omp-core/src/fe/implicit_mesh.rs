@@ -303,31 +303,62 @@ fn classify_sector_point(p: V2, spec: &SectorPinSpec, tol: f64) -> u8 {
 }
 
 /// Builds a polar-structured conforming background triangulation on
-/// `[r_in, r_out] × [theta_start, theta_end]`, returning `(tri_mesh, pin_tags, locked_edges)`.
-fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, HashSet<(u32, u32)>), String> {
+/// `[r_in, r_out] × [theta_start, theta_end]`, optionally inserting conformal interior radial
+/// rings `extra_radii` (e.g., rotor OD, stator bore, slot lip, and air-gap mid-layers), returning
+/// `(tri_mesh, pin_tags, locked_edges)`.
+fn build_polar_background(
+    spec: &SectorPinSpec,
+    extra_radii: &[f64],
+) -> Result<(TriMesh, Vec<u8>, HashSet<(u32, u32)>), String> {
     validate_sector_spec(spec)?;
     let full = is_full_annulus(spec);
     let dtheta = spec.theta_end - spec.theta_start;
     let n_arc = spec.n_arc;
     let n_rad = spec.n_rad;
+    let span = spec.r_out - spec.r_in;
+    let min_sep = 1e-6 * span;
+    let dr_nom = span / n_rad as f64;
+
+    let mut extras: Vec<f64> = extra_radii
+        .iter()
+        .copied()
+        .filter(|&r| r.is_finite() && r > spec.r_in + min_sep && r < spec.r_out - min_sep)
+        .collect();
+    extras.sort_by(f64::total_cmp);
+    extras.dedup_by(|a, b| (*a - *b).abs() <= min_sep);
+
+    // Keep uniform radial stations unless they fall close to an explicit conformal ring so no
+    // thin accidental sliver bands appear next to requested radii.
+    let mut radii: Vec<f64> = Vec::with_capacity(n_rad + 1 + extras.len());
+    radii.push(spec.r_in);
+    for i in 1..n_rad {
+        let r = spec.r_in + span * (i as f64 / n_rad as f64);
+        if extras.iter().all(|&er| (r - er).abs() > 0.25 * dr_nom) {
+            radii.push(r);
+        }
+    }
+    radii.extend_from_slice(&extras);
+    radii.push(spec.r_out);
+    radii.sort_by(f64::total_cmp);
+
+    let nr_eff = radii.len() - 1;
     let n_j = if full { n_arc } else { n_arc + 1 };
-    let est_verts = (n_rad + 1).saturating_mul(n_j);
+    let est_verts = (nr_eff + 1).saturating_mul(n_j);
     if est_verts > 4_000_000 {
         return Err("polar sector grid exceeds 4,000,000 vertices".into());
     }
 
     let mut tm = TriMesh {
         v: Vec::with_capacity(est_verts),
-        t: Vec::with_capacity(2 * n_rad * n_arc),
-        alive: Vec::with_capacity(2 * n_rad * n_arc),
+        t: Vec::with_capacity(2 * nr_eff * n_arc),
+        alive: Vec::with_capacity(2 * nr_eff * n_arc),
         et: HashMap::new(),
     };
     let mut pin_tags = Vec::with_capacity(est_verts);
     let mut locked = HashSet::new();
 
     if spec.r_in > 0.0 {
-        for i in 0..=n_rad {
-            let r = spec.r_in + (spec.r_out - spec.r_in) * (i as f64 / n_rad as f64);
+        for (i, &r) in radii.iter().enumerate() {
             for j in 0..n_j {
                 let th = spec.theta_start + dtheta * (j as f64 / n_arc as f64);
                 tm.v.push([spec.center[0] + r * th.cos(), spec.center[1] + r * th.sin()]);
@@ -335,7 +366,7 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
                 if i == 0 {
                     tag |= PIN_INNER;
                 }
-                if i == n_rad {
+                if i == nr_eff {
                     tag |= PIN_OUTER;
                 }
                 if !full && j == 0 {
@@ -348,7 +379,7 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
             }
         }
         let vid = |i: usize, j: usize| (i * n_j + j) as u32;
-        for i in 0..n_rad {
+        for i in 0..nr_eff {
             for j in 0..n_arc {
                 let j1 = if full { (j + 1) % n_arc } else { j + 1 };
                 let p00 = vid(i, j);
@@ -367,10 +398,10 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
         for j in 0..n_arc {
             let j1 = if full { (j + 1) % n_arc } else { j + 1 };
             locked.insert(ek(vid(0, j), vid(0, j1)));
-            locked.insert(ek(vid(n_rad, j), vid(n_rad, j1)));
+            locked.insert(ek(vid(nr_eff, j), vid(nr_eff, j1)));
         }
         if !full {
-            for i in 0..n_rad {
+            for i in 0..nr_eff {
                 locked.insert(ek(vid(i, 0), vid(i + 1, 0)));
                 locked.insert(ek(vid(i, n_arc), vid(i + 1, n_arc)));
             }
@@ -380,13 +411,12 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
         tm.v.push(spec.center);
         let center_tag = if full { PIN_INNER } else { PIN_INNER | PIN_TH_LO | PIN_TH_HI };
         pin_tags.push(center_tag);
-        for i in 1..=n_rad {
-            let r = spec.r_out * (i as f64 / n_rad as f64);
+        for (i, &r) in radii.iter().enumerate().skip(1) {
             for j in 0..n_j {
                 let th = spec.theta_start + dtheta * (j as f64 / n_arc as f64);
                 tm.v.push([spec.center[0] + r * th.cos(), spec.center[1] + r * th.sin()]);
                 let mut tag = 0u8;
-                if i == n_rad {
+                if i == nr_eff {
                     tag |= PIN_OUTER;
                 }
                 if !full && j == 0 {
@@ -403,7 +433,7 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
             let j1 = if full { (j + 1) % n_arc } else { j + 1 };
             tm.add([0, vid(1, j), vid(1, j1)]);
         }
-        for i in 1..n_rad {
+        for i in 1..nr_eff {
             for j in 0..n_arc {
                 let j1 = if full { (j + 1) % n_arc } else { j + 1 };
                 let p00 = vid(i, j);
@@ -421,12 +451,12 @@ fn build_polar_background(spec: &SectorPinSpec) -> Result<(TriMesh, Vec<u8>, Has
         }
         for j in 0..n_arc {
             let j1 = if full { (j + 1) % n_arc } else { j + 1 };
-            locked.insert(ek(vid(n_rad, j), vid(n_rad, j1)));
+            locked.insert(ek(vid(nr_eff, j), vid(nr_eff, j1)));
         }
         if !full {
             locked.insert(ek(0, vid(1, 0)));
             locked.insert(ek(0, vid(1, n_arc)));
-            for i in 1..n_rad {
+            for i in 1..nr_eff {
                 locked.insert(ek(vid(i, 0), vid(i + 1, 0)));
                 locked.insert(ek(vid(i, n_arc), vid(i + 1, n_arc)));
             }
@@ -659,6 +689,31 @@ fn project_interface_2d<S: SdfEval<V2>>(
 
 // ------------------------------------------------------------------ 2D implicit multi-region mesher
 
+/// Finds the interface root along `[a, b]`, returning endpoint `a` (`t = 0`) or `b` (`t = 1`)
+/// directly when that vertex already lies on `interface_fn == 0`.
+///
+/// This avoids the exact-zero same-sign fallthrough in [`edge_root_fn_2d`] when a conformal
+/// polar background ring coincides with a circular region boundary.
+fn safe_edge_root_2d<S: SdfEval<V2>>(
+    dom: &MultiDomain<'_, S, V2>,
+    lu: usize,
+    lv: usize,
+    a: V2,
+    b: V2,
+) -> (V2, f64) {
+    let l = d2(a, b).max(1e-300);
+    if lu < dom.m && lv < dom.m {
+        let tol = 1e-10 * l;
+        if dom.interface_fn(lu, lv, a).abs() <= tol {
+            return (a, 0.0);
+        }
+        if dom.interface_fn(lu, lv, b).abs() <= tol {
+            return (b, 1.0);
+        }
+    }
+    edge_root_fn_2d(dom, lu, lv, a, b)
+}
+
 /// Meshes arbitrary priority-ordered 2D implicit SDF regions into a conforming multi-region
 /// `Tri3`, `Tri6`, `Quad4`, or `Quad8` finite-element mesh with `Mesh::elem_region` populated
 /// from each region's caller `u32` ID.
@@ -672,6 +727,23 @@ pub fn mesh_implicit_multiregion_2d(
     bbox: ([f64; 2], [f64; 2]),
     params: &MeshParams,
     opts: &ImplicitMesh2dOpts,
+    cancel: Option<&AtomicBool>,
+) -> Result<Mesh, String> {
+    mesh_implicit_multiregion_2d_with_rings(regions, bbox, params, opts, &[], cancel)
+}
+
+/// Variant of [`mesh_implicit_multiregion_2d`] that inserts conformal interior radial rings
+/// `extra_radii` into the polar background grid when `opts.sector_pin` is `Some(_)`.
+///
+/// Useful for thin annular air-gap torque-integration bands, rotor outer rims, stator bores, and
+/// slot-lip transitions where uniform radial rings would otherwise straddle material interfaces
+/// and degrade `Tri3` elements. Any value outside `(r_in, r_out)` is ignored.
+pub fn mesh_implicit_multiregion_2d_with_rings(
+    regions: &[(u32, &(dyn Fn([f64; 2]) -> f64 + Sync))],
+    bbox: ([f64; 2], [f64; 2]),
+    params: &MeshParams,
+    opts: &ImplicitMesh2dOpts,
+    extra_radii: &[f64],
     cancel: Option<&AtomicBool>,
 ) -> Result<Mesh, String> {
     if !(params.size > 0.0) || !params.size.is_finite() {
@@ -696,7 +768,7 @@ pub fn mesh_implicit_multiregion_2d(
 
     // 1. Background triangulation (polar sector or Cartesian criss-cross lattice)
     let (mut tm, mut pin_tags, locked_edges) = if let Some(ref spec) = opts.sector_pin {
-        build_polar_background(spec)?
+        build_polar_background(spec, extra_radii)?
     } else {
         let (lo, hi) = bbox;
         if !(hi[0] > lo[0] && hi[1] > lo[1])
@@ -981,7 +1053,7 @@ pub fn mesh_implicit_multiregion_2d(
             let key = ek(v, w);
             let c = *warp_cuts
                 .entry(key)
-                .or_insert_with(|| edge_root_fn_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
+                .or_insert_with(|| safe_edge_root_2d(&dom, labels[vu], labels[wu], verts[vu], verts[wu]).0);
             let frac = d2(c, x0) / d2(verts[wu], x0).max(1e-300);
             if frac < WARP && best.is_none_or(|bn| frac < bn.0) {
                 best = Some((frac, c));
@@ -1051,9 +1123,18 @@ pub fn mesh_implicit_multiregion_2d(
                 let eps = (1e-6 * d2(pa, pb)).max(1e-12 * spec.r_out.max(1.0));
                 let pa_in = [pa[0] + eps * n[0], pa[1] + eps * n[1]];
                 let pb_in = [pb[0] + eps * n[0], pb[1] + eps * n[1]];
-                let (_, t_raw) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa_in, pb_in);
-                let t = t_raw.clamp(1e-6, 1.0 - 1e-6);
-                let q = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+                let (_, t_raw) = safe_edge_root_2d(&dom, labels[ua], labels[va], pa_in, pb_in);
+                // Snap directly to existing endpoint when it already lies on the interface so
+                // conformal polar rings do not spawn 1e-6 sliver triangles along pinned walls.
+                if t_raw <= 1e-6 {
+                    cache.insert(key, key.0);
+                    return key.0;
+                }
+                if t_raw >= 1.0 - 1e-6 {
+                    cache.insert(key, key.1);
+                    return key.1;
+                }
+                let q = [pa[0] + (pb[0] - pa[0]) * t_raw, pa[1] + (pb[1] - pa[1]) * t_raw];
                 if (shared_pin & (PIN_TH_LO | PIN_TH_HI)) != 0 {
                     q
                 } else if (shared_pin & PIN_OUTER) != 0 {
@@ -1064,11 +1145,14 @@ pub fn mesh_implicit_multiregion_2d(
                     q
                 }
             } else {
-                let (mut pt, t) = edge_root_fn_2d(&dom, labels[ua], labels[va], pa, pb);
-                if t < 1e-6 {
-                    pt = [pa[0] + (pb[0] - pa[0]) * 1e-6, pa[1] + (pb[1] - pa[1]) * 1e-6];
-                } else if t > 1.0 - 1e-6 {
-                    pt = [pa[0] + (pb[0] - pa[0]) * (1.0 - 1e-6), pa[1] + (pb[1] - pa[1]) * (1.0 - 1e-6)];
+                let (pt, t) = safe_edge_root_2d(&dom, labels[ua], labels[va], pa, pb);
+                if t <= 1e-6 {
+                    cache.insert(key, key.0);
+                    return key.0;
+                }
+                if t >= 1.0 - 1e-6 {
+                    cache.insert(key, key.1);
+                    return key.1;
                 }
                 pt
             };
@@ -1084,7 +1168,7 @@ pub fn mesh_implicit_multiregion_2d(
     let mut rejected = 0usize;
     let emit =
         |t: [u32; 3], reg: usize, verts: &[V2], out_t: &mut Vec<[u32; 3]>, out_r: &mut Vec<usize>, rej: &mut usize| {
-            if reg >= dom.m {
+            if reg >= dom.m || t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
                 return;
             }
             if area(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]) <= 0.0 {

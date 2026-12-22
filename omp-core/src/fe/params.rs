@@ -326,6 +326,9 @@ crate::define_params! {
         h_kin: num("Kinematic hardening modulus", "Plasticity", "Pa", 0.0)
             .when("physics", &["Elastoplastic J2 (multiphysics)"])
             .help("Prager linear kinematic hardening (Bauschinger effect); uniaxial plastic modulus = isotropic + kinematic"),
+        strain_measure: choice("Strain measure", "Plasticity", &["Small strain (Green-Lagrange, additive)", "Finite strain (logarithmic, multiplicative)"], "Small strain (Green-Lagrange, additive)")
+            .when("physics", &["Elastoplastic J2 (multiphysics)"])
+            .help("Small strain: additive split of the Green-Lagrange strain with the hardening law applied to the 2nd Piola-Kirchhoff stress; valid for large rotations with small strains (a few %). Finite strain: multiplicative split F = F_e·F_p with logarithmic (Hencky) elastic strain and the exponential return mapping (Simo 1992); the hardening law gives the true (Kirchhoff) flow stress, so a tension bar reaches its load maximum and can neck. Use it above a few % plastic strain. Kinematic hardening must be 0 with the finite strain measure."),
         c10: num("C10", "Material", "Pa", 4e5)
             .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)"])
             .help("First Mooney–Rivlin deviatoric strain-energy coefficient C10 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3); small-strain shear modulus is μ = 2·(C10 + C01) with C10 + C01 > 0."),

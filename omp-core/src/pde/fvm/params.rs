@@ -189,7 +189,7 @@ crate::define_params! {
             .help("Static study: flow iterations per radiation solve. Transient study: time steps per radiation solve (1 unless the temperature changes slowly)."),
         u_in: num("Inlet mean velocity", "Boundary conditions", "m/s", 1.0)
             .when("shape", WITH_INLET)
-            .help("Inlet bulk (or free-stream for power-law) speed normal to the inlet patch [m/s]."),
+            .help("Inlet bulk (or free-stream for power-law) speed normal to the inlet patch [m/s]. A wired CFD Gas Inlet with a mass flow ṁ replaces it by ṁ / (ρ A) (A: inlet area, patch length × depth), unless this attribute is driven by a case parameter."),
         profile: choice("Inlet profile", "Boundary conditions", PROFILES, "Uniform")
             .when("shape", WITH_INLET)
             .help("Profile across the inlet with the given mean (power law: maximum) velocity."),
@@ -211,7 +211,7 @@ crate::define_params! {
             .help("Velocity of the cavity lid / of the 'Moving wall' sides (tangential part used)."),
         t_in: num("Inlet / initial temperature", "Boundary conditions", "K", 293.15)
             .when("energy", TRUE)
-            .help("Temperature of fluid entering inlet patches and initial uniform domain temperature [K]."),
+            .help("Temperature of fluid entering inlet patches and initial uniform domain temperature [K]. A wired CFD Gas Inlet with a temperature, or a wired CFD Fluid Domain with a changed fluid temperature T0, replaces it (the inlet wins), unless this attribute is driven by a case parameter."),
         wall_thermal: choice("Wall thermal condition", "Boundary conditions", WALL_THERMAL, "Adiabatic")
             .when("energy", TRUE)
             .help("Thermal boundary condition applied on solid walls: Adiabatic (zero heat flux), Fixed temperature, or prescribed Heat flux into the fluid."),
@@ -329,7 +329,7 @@ crate::define_params! {
         init_rest: boolean("Start from rest", "Solver", false)
             .help("Initial velocity zero (else the inlet velocity everywhere)."),
         probe: vec3("Probe point", "Output", "m", [1.0, 0.05, 0.0])
-            .help("Point whose velocity, pressure (and temperature) are recorded (x, y)."),
+            .help("Point whose velocity, pressure (and temperature) are recorded (x, y). A wired CFD Flow Probe (point mode; the first one when several are wired) replaces it with its position, unless this attribute is driven by a case parameter."),
         profile_x: num("Profile station x", "Output", "m", 1.0)
             .help("x of the velocity profile curve u(y)."),
         store_fields: boolean("Store fields", "Output", true)
@@ -384,7 +384,7 @@ crate::define_params! {
             .help("Along the column / tube axis (y) for both geometries."),
         j_c: num("Liquid superficial velocity j_c", "Boundary conditions", "m/s", 0.1)
             .when("shape", TF_COLUMN)
-            .help("Inlet volume flow of the liquid per inlet area."),
+            .help("Inlet volume flow of the liquid per inlet area [m/s]. A wired CFD Gas Inlet with a mass flow ṁ of the liquid replaces it by ṁ / (ρ_c A), unless this attribute is driven by a case parameter."),
         j_d: num("Dispersed superficial velocity j_d", "Boundary conditions", "m/s", 0.02)
             .when("shape", TF_COLUMN)
             .help("Inlet volumetric flux of the dispersed phase per unit total inlet area (phase velocity is j_d / α_in) [m/s]."),
@@ -393,7 +393,7 @@ crate::define_params! {
             .help("The inlet phase velocities are j_d/α and j_c/(1 − α)."),
         g_mass: num("Mass flux G", "Boundary conditions", "kg/(m²·s)", 900.0)
             .when("shape", TF_TUBE)
-            .help("Liquid enters at G/ρ_c, without vapour."),
+            .help("Liquid enters at G/ρ_c, without vapour. A wired CFD Gas Inlet with a mass flow ṁ replaces G by ṁ / A (A: inlet area), unless this attribute is driven by a case parameter."),
         side: choice("Side walls", "Boundary conditions", TF_SIDES, "Free slip")
             .when("shape", TF_COLUMN)
             .help("Momentum boundary condition on the vertical column walls: Free slip (symmetry) or No slip for liquid with free slip for bubbles."),
@@ -421,7 +421,7 @@ crate::define_params! {
             .help("Liquid thermal conductivity k_l used in energy diffusion, Dittus-Boelter h_c, RPI quenching, and Ranz-Marshall Nusselt number [W/(m·K)]."),
         t_in: num("Inlet / initial liquid temperature", "Boiling (RPI wall boiling)", "K", 363.15)
             .when("boiling", TRUE)
-            .help("Temperature of subcooled liquid entering at the bottom inlet and initial uniform liquid temperature [K]."),
+            .help("Temperature of subcooled liquid entering at the bottom inlet and initial uniform liquid temperature [K]. A wired CFD Gas Inlet with a temperature replaces it, unless this attribute is driven by a case parameter."),
         q_wall: num("Wall heat flux", "Boiling (RPI wall boiling)", "W/m²", 1.0e5)
             .when("boiling", TRUE)
             .help("Uniform heat flux applied to the heated tube perimeter or selected column side walls, partitioned by the RPI model [W/m²]."),

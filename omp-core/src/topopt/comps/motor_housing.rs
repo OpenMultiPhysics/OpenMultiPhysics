@@ -298,7 +298,7 @@ pub(super) fn run_topopt_ipm_motor(
         if let Some(field) =
             snapshot_to_field(comp, format!("2D rotor field ({})", snap.primary_label), unit, snap, false)
         {
-            res.fields.push(field);
+            res.pde_fields.push(field);
         }
     }
 
@@ -930,7 +930,7 @@ pub(super) fn run_topopt_implicit_housing(
         if let Some(field) =
             snapshot_to_field(comp, format!("2D mid-plane section ({})", snap.primary_label), "-", snap, false)
         {
-            res.fields.push(field);
+            res.pde_fields.push(field);
         }
         if let Some(mesh_3d) = &snap.mesh_3d {
             push_static_3d_visual(res, p.comp.id, mesh_3d);

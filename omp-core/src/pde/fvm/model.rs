@@ -33,7 +33,6 @@ use crate::model::{Component, Project, StudyKind};
 use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
 use crate::validate::analysis_map;
-use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const KIND: &str = "fvm_flow_2d";
@@ -120,7 +119,9 @@ pub fn defs() -> Vec<CompDef> {
                       (Transient study, PISO), laminar or turbulent (k-ω SST, GEKO, SSG/LRR-ω Reynolds stresses; optional γ transition and DDES-shielded hybrid RANS-LES) \
                       with automatic wall treatment, optional energy equation with Boussinesq buoyancy and discrete-ordinates radiation. \
                       Built-in channel, lid-driven cavity, backward-facing step and flat plate, or a bound 2D geometry with a boundary condition per side. \
-                      Wire 'fluid' to a CFD Fluid Domain (`cfd_domain` with inlets/bodies) and 'thermal' to thermal boundary conditions on the model map (also runs standalone).",
+                      Wire 'fluid' to a CFD Fluid Domain (`cfd_domain` with inlets/bodies) and 'thermal' to thermal boundary conditions on the model map (also runs standalone). \
+                      Wired items supply: the domain its size (channel / cavity / plate), ρ, μ, free-stream speed and (with the energy equation) c_p, k and T0; \
+                      a CFD Gas Inlet its mass flow (inlet speed ṁ/(ρA)) and temperature; a CFD Flow Probe the probe point. Other attributes of these items have no effect (the model check lists them).",
         interfaces: vec![
             interface("fluid", Domain::Fluid, false, Side::Left),
             interface("thermal", Domain::Heat, false, Side::Bottom),
@@ -158,6 +159,7 @@ functions. In a laminar Static study the discrete adjoint gives the pressure dro
 derivatives with respect to a, x₀ and w (metrics 'adjoint …' and 'd(adjoint …)/d(bump_…)'); define_optimization uses them as the gradient.\n\
 • Cavitation: Schnerr-Sauer or Zwart-Gerber-Belamri vapour transport on the converged flow (one-way: the vapour does not act on the flow), with \
 the absolute pressure p + p_ref_abs.\n\
+• Wired model-map items: a CFD Fluid Domain supplies the size (channel, cavity, flat plate), the fluid (ρ, μ; c_p and k with the energy equation), the free-stream speed and a changed T0; a CFD Gas Inlet its mass flow ṁ (inlet speed u = ṁ/(ρ A), A = inlet patch length × depth; for the power-law profile u is the free-stream speed) and temperature; a CFD Flow Probe (point mode) the probe point. A wired value replaces the typed attribute unless that attribute is driven by a case parameter; the run log lists the values taken. Gas-jet momentum, species, wave-maker, FW-H and the other attributes of these items have no effect and are reported by the model check.\n\
 • The component runs on its own: it cannot be mixed with other components in one model."
 }
 
@@ -180,6 +182,8 @@ struct Setup {
     inlets: Vec<usize>,
     outlets: Vec<usize>,
     walls: Vec<usize>,
+    /// run-log lines about values taken from wired model-map items
+    notes: Vec<String>,
 }
 
 fn fail(name: &str, msg: impl std::fmt::Display) -> String {
@@ -333,8 +337,6 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
     let energy = cp.energy;
     let connected_cfd =
         analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_domain"]).into_iter().next();
-    let connected_inlet =
-        analysis_map::connected_by_kinds(p.project, p.comp.id, &["fluid"], &["cfd_inlet"]).into_iter().next();
     let (mesh, h_ref) = match shape.as_str() {
         "Channel" | "Lid-driven cavity" => {
             let (mut l, mut h) = (check_pos(&name, "length", cp.length)?, check_pos(&name, "height", cp.height)?);
@@ -455,24 +457,6 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             }
         }
     }
-    if let Some(inl) = connected_inlet
-        && !analysis_map::is_param_driven(p.comp, "u_in")
-        && let Some(spd) = analysis_map::eval_explicit_num(p.project, p.case, inl, "speed")
-        && spd > 0.0
-    {
-        u_in = spd;
-    }
-    let prof = match PROFILES.iter().position(|x| *x == cp.profile).unwrap_or(0) {
-        1 => Profile::Parabolic,
-        2 => Profile::PowerLaw { delta: check_pos(&name, "delta_in", cp.delta_in)? },
-        _ => Profile::Uniform,
-    };
-    let (k_in, w_in) = if turbulent {
-        cases::inlet_k_omega(u_in, cp.tu.max(1e-4), check_pos(&name, "l_turb", cp.l_turb)?)
-    } else {
-        (0.0, 1.0)
-    };
-    let t_in = if energy { cp.t_in } else { 293.15 };
     let patch_kinds: Vec<&str> = mesh
         .patches
         .iter()
@@ -491,6 +475,80 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             _ => "wall",
         })
         .collect();
+    // Inlet speed, temperature and fluid properties from the wired model-map items. A wired value wins
+    // over the typed one unless the typed attribute is driven by a case parameter.
+    let mut notes: Vec<String> = Vec::new();
+    let inlet_area: f64 = patch_kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| matches!(**k, "inlet"))
+        .flat_map(|(pi, _)| mesh.patches[pi].faces())
+        .map(|f| mesh.mag_sf[f])
+        .sum();
+    let wired_inlet = super::wired::inlet_import(p.project, p.case, p.comp);
+    notes.extend(wired_inlet.notes);
+    if let Some(mdot) = wired_inlet.mass_flow {
+        if analysis_map::is_param_driven(p.comp, "u_in") {
+            notes.push(format!("{name}: 'u_in' is driven by a case parameter: the wired cfd_inlet mass flow is not applied"));
+        } else if inlet_area <= 0.0 || !inlet_area.is_finite() {
+            notes.push(format!("warning: {name}: the wired cfd_inlet mass flow has no effect: this geometry has no inlet patch"));
+        } else {
+            u_in = mdot / (rho * inlet_area);
+            notes.push(format!(
+                "{name}: inlet speed u_in = {u_in:.6} m/s = mass flow {mdot:.6e} kg/s / (rho {rho} kg/m3 x inlet area {inlet_area:.6e} m2) from the wired cfd_inlet"
+            ));
+        }
+    }
+    let (mut cp_th, mut k_th, mut t_in) = (cp.cp, cp.k_th, cp.t_in);
+    if energy {
+        if let Some(dom) = connected_cfd {
+            let preset = analysis_map::eval_comp_choice(p.project, p.case, dom, "fluid");
+            let (cp_dom, k_dom) = match crate::cfd::defs::fluid_props(&preset) {
+                Some([_, _, k_p, cp_p, _]) => (Some(cp_p), Some(k_p)),
+                None => (
+                    analysis_map::eval_explicit_num(p.project, p.case, dom, "cp"),
+                    analysis_map::eval_explicit_num(p.project, p.case, dom, "k"),
+                ),
+            };
+            if !analysis_map::is_param_driven(p.comp, "cp")
+                && let Some(v) = cp_dom
+                && v > 0.0
+            {
+                cp_th = v;
+            }
+            if !analysis_map::is_param_driven(p.comp, "k_th")
+                && let Some(v) = k_dom
+                && v > 0.0
+            {
+                k_th = v;
+            }
+            if !analysis_map::is_param_driven(p.comp, "t_in")
+                && analysis_map::has_non_default_param(dom, "T0")
+                && let Some(v) = analysis_map::eval_explicit_num(p.project, p.case, dom, "T0")
+                && v > 0.0
+            {
+                t_in = v;
+            }
+        }
+        if !analysis_map::is_param_driven(p.comp, "t_in")
+            && let Some(v) = wired_inlet.temperature
+        {
+            t_in = v;
+            notes.push(format!("{name}: inlet temperature t_in = {t_in:.4} K from the wired cfd_inlet"));
+        }
+    } else {
+        t_in = 293.15;
+    }
+    let prof = match PROFILES.iter().position(|x| *x == cp.profile).unwrap_or(0) {
+        1 => Profile::Parabolic,
+        2 => Profile::PowerLaw { delta: check_pos(&name, "delta_in", cp.delta_in)? },
+        _ => Profile::Uniform,
+    };
+    let (k_in, w_in) = if turbulent {
+        cases::inlet_k_omega(u_in, cp.tu.max(1e-4), check_pos(&name, "l_turb", cp.l_turb)?)
+    } else {
+        (0.0, 1.0)
+    };
     let wall_area: f64 = patch_kinds
         .iter()
         .enumerate()
@@ -609,8 +667,8 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         ..Settings::default()
     };
     if energy {
-        set.cp = check_pos(&name, "cp", cp.cp)?;
-        set.conductivity = check_pos(&name, "k_th", cp.k_th)?;
+        set.cp = check_pos(&name, "cp", cp_th)?;
+        set.conductivity = check_pos(&name, "k_th", k_th)?;
         if cp.boussinesq {
             let g = cp.gravity;
             set.boussinesq = Some(Boussinesq { beta: cp.beta, t_ref: cp.t_ref, g: [g[0], g[1], 0.0] });
@@ -694,7 +752,16 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             .enable_radiation(Quadrature::LevelSymmetric(n), Spectral::Gray { kappa }, sigma_s, emissivity, interval)
             .map_err(|e| fail(&name, e))?;
     }
-    let probe = sp.probe;
+    let mut probe = sp.probe;
+    let (wired_probe, probe_notes) = super::wired::probe_import(p.project, p.case, p.comp);
+    notes.extend(probe_notes);
+    if let Some(pos) = wired_probe {
+        if analysis_map::is_param_driven(p.comp, "probe") {
+            notes.push(format!("{name}: 'probe' is driven by a case parameter: the wired cfd_probe position is not applied"));
+        } else {
+            probe = pos;
+        }
+    }
     Ok(Setup {
         name,
         shape,
@@ -709,6 +776,7 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
         inlets,
         outlets,
         walls,
+        notes,
     })
 }
 
@@ -783,6 +851,7 @@ fn channel_names(s: &Setup) -> Vec<(&'static str, &'static str)> {
     }
     if !s.inlets.is_empty() && !s.outlets.is_empty() {
         v.push(("pressure drop inlet-outlet", "Pa"));
+        v.push(("total pressure drop inlet-outlet", "Pa"));
     }
     if !s.walls.is_empty() {
         v.push(("wall shear force x", "N"));
@@ -848,7 +917,17 @@ fn channel_values(s: &Setup) -> Vec<f64> {
                 .sum::<f64>()
                 / a.max(1e-300)
         };
+        let ptm = |ps: &[usize]| {
+            let a: f64 = ps.iter().flat_map(|&i| mesh.patches[i].faces()).map(|f| mesh.mag_sf[f]).sum();
+            ps.iter()
+                .map(|&i| {
+                    sv.patch_mean_total_pressure(i) * mesh.patches[i].faces().map(|f| mesh.mag_sf[f]).sum::<f64>()
+                })
+                .sum::<f64>()
+                / a.max(1e-300)
+        };
         v.push(pm(&s.inlets) - pm(&s.outlets));
+        v.push(ptm(&s.inlets) - ptm(&s.outlets));
     }
     if !s.walls.is_empty() {
         let mut fx = 0.0;
@@ -1339,38 +1418,36 @@ fn push_fields(
     let Some(first) = frames.first() else { return };
     let metas: Vec<(&'static str, &'static str)> = first.iter().map(|(n, u, _)| (*n, *u)).collect();
     let n_fields = metas.len();
-    let probe_pt = [probe[0] as f32, probe[1] as f32, 0.0];
-    let n_tris = fm.tris.len();
-    let mut fm_opt = Some(fm);
+    let _ = probe;
+    let axis = if times.len() > 1 { "t" } else { "" };
+    let nodes_2d: Vec<[f32; 2]> = fm.verts.iter().map(|v| [v[0], v[1]]).collect();
+    let outline_2d: Vec<[[f32; 2]; 2]> = fm.lines.iter().map(|l| [[l[0][0], l[0][1]], [l[1][0], l[1][1]]]).collect();
+    let mut tris_opt = Some(fm.tris);
     for (k, (fname, unit)) in metas.into_iter().enumerate() {
-        // Consume each frame's f32 buffer as we go so transient runs do not hold both all raw
-        // f32 frames and all converted FieldResult buffers simultaneously in RAM.
-        let values: Vec<Vec<[f32; 2]>> = frames
+        // Consume each frame's f32 buffer as we go so transient runs do not hold duplicate copies.
+        let pde_frames: Vec<crate::pde::field2d::PdeFrame> = frames
             .iter_mut()
-            .map(|fr| {
-                let raw = std::mem::take(&mut fr[k].2);
-                raw.into_iter().map(|v| [v, 0.0]).collect()
+            .enumerate()
+            .map(|(fi, fr)| {
+                let t = times.get(fi).copied().unwrap_or(fi as f64);
+                let label = if times.len() > 1 { format!("t = {t:.4} s") } else { String::new() };
+                crate::pde::field2d::PdeFrame { t, label, values: std::mem::take(&mut fr[k].2) }
             })
             .collect();
-        let (verts, tris, lines) = if k + 1 == n_fields {
-            let owned = fm_opt.take().unwrap();
-            (owned.verts, owned.tris, owned.lines)
+        let (nodes, tris, outline) = if k + 1 == n_fields {
+            (nodes_2d.clone(), tris_opt.take().unwrap(), outline_2d.clone())
         } else {
-            let r = fm_opt.as_ref().unwrap();
-            (r.verts.clone(), r.tris.clone(), r.lines.clone())
+            (nodes_2d.clone(), tris_opt.as_ref().unwrap().clone(), outline_2d.clone())
         };
-        res.fields.push(FieldResult {
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
             comp: comp.into(),
-            name: fname.into(),
+            field: fname.into(),
             unit: unit.into(),
-            freqs: times.to_vec(),
-            verts,
+            axis: axis.into(),
+            nodes,
             tris,
-            kinds: vec![0; n_tris],
-            lines,
-            points: vec![probe_pt],
-            values,
-            ..Default::default()
+            outline,
+            frames: pde_frames,
         });
     }
 }
@@ -1632,6 +1709,9 @@ fn run_one(
     }
     let p = P { comp, project, case };
     let mut s = setup(&p, study)?;
+    for line in &s.notes {
+        log(line.clone());
+    }
     super::cavitation::flow2d_init(&p, &mut s.solver)?;
     let m = &s.solver.mesh;
     log(format!(
@@ -1758,7 +1838,7 @@ pub fn run(
         }
         res.metrics.extend(local.metrics);
         res.curves.extend(local.curves);
-        res.fields.extend(local.fields);
+        res.pde_fields.extend(local.pde_fields);
     }
     progress(1.0);
     Ok(())
@@ -1780,7 +1860,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     };
     if !fvm_only(project) {
         for &c in &comps {
-            err(out, c, "Flow 2D (finite volume) must either run standalone or have all other model components wired to it on the model map".into());
+            warn(out, c, "Flow 2D (finite volume) coexists with other components: it will run as a companion standalone solver without two-way coupling to uncoupled subgraphs".into());
         }
         return;
     }
@@ -1790,6 +1870,19 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(out, c, "Flow 2D (finite volume) needs a Static (steady) or Transient study".into());
         }
         let p = P { comp: c, project, case: 0 };
+        let energy_on = p.boolean("energy");
+        let shape_now = p.choice("shape");
+        let has_inlet_patch = shape_now != "Lid-driven cavity" && !(shape_now == "Channel" && p.boolean("periodic"));
+        for msg in super::wired::unused_attribute_warnings(
+            project,
+            c,
+            "Flow 2D (finite volume)",
+            has_inlet_patch,
+            energy_on,
+            true,
+        ) {
+            warn(out, c, msg);
+        }
         super::shape_adjoint::validate(&p, c, study == StudyKind::Static, out);
         super::cavitation::flow2d_validate(&p, c, out);
         let shape = p.choice("shape");

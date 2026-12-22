@@ -848,7 +848,9 @@ fn mission_params() -> Vec<ParamDef> {
         num("sn_b", "Basquin exponent b", "LUT Histogram", "-", -0.09).when("lut_law", LUT_SN).help("Fatigue strength exponent b (< 0)."),
         num("sn_su", "Ultimate strength S_u (Goodman)", "LUT Histogram", "Pa", 510e6).when("lut_law", LUT_SN).help("Ultimate tensile strength S_u [Pa] for 2D (σ_a, σ_m) Goodman stress histograms."),
     ];
-    v.extend(projection_params(0.50));
+    // The combiner works on the damage rates its target monitor projected from its own evaluation window and has no
+    // time record of its own, so the window attributes do not apply to it (older files: see `migrate`).
+    v.extend(projection_params(0.50).into_iter().filter(|d| !matches!(d.key, "window_mode" | "cycle_period")));
     v
 }
 /// Component definitions of all life monitors (for `library::build_library`).

@@ -260,7 +260,7 @@ pub(super) fn run_topopt_wave(
             if let Some(f_re) =
                 grid_row_major_to_field(comp, "2D Re(E_z) propagating wave", "V/m", bbox, nx_p, ny_p, &re_ez, vec![])
             {
-                res.fields.push(f_re);
+                res.pde_fields.push(f_re);
             }
             overlays.insert("re_ez".into(), re_ez);
         }
@@ -294,7 +294,7 @@ pub(super) fn run_topopt_wave(
             p.comp.id,
         );
         if let Some(f_eps) = snapshot_to_field(comp, "2D relative permittivity eps_r", "-", &snap, false) {
-            res.fields.push(f_eps);
+            res.pde_fields.push(f_eps);
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -560,7 +560,7 @@ pub(super) fn run_topopt_wave(
             if let Some(f_re) =
                 grid_row_major_to_field(comp, "2D Re(p) acoustic wave", "Pa", bbox, nx, ny, &re_p, vec![])
             {
-                res.fields.push(f_re);
+                res.pde_fields.push(f_re);
             }
             overlays.insert("re_p".into(), re_p);
         }
@@ -588,7 +588,7 @@ pub(super) fn run_topopt_wave(
             p.comp.id,
         );
         if let Some(f_rho) = snapshot_to_field(comp, "2D solid obstacle density", "-", &snap, false) {
-            res.fields.push(f_rho);
+            res.pde_fields.push(f_rho);
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1246,7 +1246,7 @@ pub(super) fn run_topopt_solid_3d(
         extra_fields: extra_vol,
     };
 
-    // XZ mid-Y 2D projection slice for FieldResult & 2D contour view.
+    // XZ mid-Y 2D projection slice for PdeFieldViz & 2D contour view.
     let iy_mid = ny / 2;
     let slice_xz_col = |arr: &[f64]| -> Vec<f64> {
         let mut col = vec![0.0; nx * nz];
@@ -1329,12 +1329,12 @@ pub(super) fn run_topopt_solid_3d(
     };
 
     if let Some(f_rho) = snapshot_to_field(comp, "3D mid-Y solid density (XZ)", "-", &snap, false) {
-        res.fields.push(f_rho);
+        res.pde_fields.push(f_rho);
     }
     if let Some(f_vm) =
         grid_row_major_to_field(comp, "3D mid-Y von Mises stress (XZ)", "MPa", bbox_xz, nx, nz, &vm_xz_rm, vec![])
     {
-        res.fields.push(f_vm);
+        res.pde_fields.push(f_vm);
     }
 
     let mut constraints = vec![ConstraintMargin::le("volume_fraction", sol.volume_fraction, vol_frac + 5e-3, "-")];

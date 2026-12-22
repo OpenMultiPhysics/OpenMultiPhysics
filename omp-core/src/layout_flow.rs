@@ -1396,6 +1396,8 @@ pub fn role_size(c: &Component) -> [f32; 2] {
         | "mag_core"
         | "mag_winding"
         | "ref_compressor"
+        | "ref_pump"
+        | "ref_turbine"
         | "ref_condenser"
         | "ref_evaporator"
         | "gas_combustor"

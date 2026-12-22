@@ -2246,7 +2246,7 @@ impl PeriodicTracker {
 
 /// Runs the post-run physics audit on a non-errored case, populates `res.audit`, and appends a
 /// compact 1-line summary to the run log.
-fn finalize_audit(project: &Project, res: &mut CaseResult, lg: &mut Logger<'_>, compute_cad_kpis: bool) {
+fn finalize_audit(project: &Project, res: &mut CaseResult, lg: &mut Logger<'_>, compute_cad_kpis: bool, kpi_only: bool) {
     if res.error.is_some() {
         return;
     }
@@ -2255,7 +2255,14 @@ fn finalize_audit(project: &Project, res: &mut CaseResult, lg: &mut Logger<'_>, 
     for l in crate::life::finalize(project, case, res) {
         lg.say(l);
     }
+    // rotordynamics analyses (rotor_dynamics): Campbell, stability and unbalance response of the wired rotor
+    for l in crate::rotordyn::finalize(project, case, res) {
+        lg.say(l);
+    }
     // Built-in CAD / workcell / DFM KPI metrics (clearance, interference, mass, wall thickness, joint margins)
+    if !kpi_only {
+        crate::scene::append_static_assembly_visuals(project, res);
+    }
     if compute_cad_kpis {
         let cad_metrics = crate::opt::kpi::compute_project_cad_kpi_metrics(project, case, res);
         for m in cad_metrics {
@@ -2287,6 +2294,11 @@ fn finalize_audit(project: &Project, res: &mut CaseResult, lg: &mut Logger<'_>, 
                 p.campbell_peak_rpm,
             ));
         }
+    }
+    // wired components whose results did not reach a result viewer (not for KPI-only evaluations of Monte Carlo and
+    // optimization samples, which keep no fields or frames for the viewers on purpose)
+    for l in if !kpi_only { crate::coupling_lint::result_coverage(project, res) } else { vec![] } {
+        lg.say(l);
     }
     res.log = std::mem::take(&mut lg.lines);
     let audit = crate::audit::audit_case(project, res);
@@ -2567,22 +2579,9 @@ const STANDALONE_SOLVERS: &[StandaloneSolver] = &[
     // Topology optimization studies (topopt_simp_2d, topopt_solid_adv, topopt_implicit_housing,
     // topopt_fluid_cht, topopt_ipm_motor, topopt_wave) wired to physics parts/domains on the model map.
     StandaloneSolver {
-        matches: crate::topopt::map_extract::has_any_topopt_comp,
+        matches: crate::validate::analysis_map::is_topopt_only,
         banner: "topology optimization studies (from connected model map) …",
-        run: |project, case, res, cancel, progress, _, lg| {
-            let prog_cell = std::cell::RefCell::new(progress);
-            let has_simp = project.components.iter().any(|c| c.kind == crate::pde::rf_topopt_comps::TOPOPT_SIMP_2D);
-            let has_platform = crate::topopt::comps::has_topopt_comp(project);
-            if has_simp {
-                let mut cb = |f: f32| (prog_cell.borrow_mut())(f);
-                crate::pde::rf_topopt_comps::run_topopt_only(project, case, res, cancel, &mut cb, &mut |s| lg.say(s))?;
-            }
-            if has_platform {
-                let prog_fn = |f: f64, _msg: &str| (prog_cell.borrow_mut())(f as f32);
-                crate::topopt::comps::run(project, case, res, cancel, Some(&prog_fn), &mut |s| lg.say(s.to_string()))?;
-            }
-            Ok(())
-        },
+        run: run_topopt_components,
     },
     // 2D RF waveguide standalone study (rf_waveguide_2d without topopt_wave): no Chrono system needed
     StandaloneSolver {
@@ -2610,7 +2609,7 @@ const STANDALONE_SOLVERS: &[StandaloneSolver] = &[
     },
     // chemistry studies (chem_*): Cantera sweeps and reactors, no Chrono system needed
     StandaloneSolver {
-        matches: crate::chem::has_chem,
+        matches: chem_only,
         banner: "chemistry studies (Cantera thermodynamics, equilibrium, transport, kinetics) …",
         run: |project, case, res, cancel, progress, _, lg| {
             if crate::gas::cantera::available() {
@@ -2649,12 +2648,13 @@ fn finish_standalone_case(
     lg: &mut Logger<'_>,
     outcome: Result<(), String>,
     compute_cad_kpis: bool,
+    kpi_only: bool,
 ) {
     if let Err(e) = outcome {
         lg.say(if e == STOPPED { format!("run {STOPPED}") } else { format!("error: {e}") });
         res.error = Some(e);
     }
-    finalize_audit(project, res, lg, compute_cad_kpis);
+    finalize_audit(project, res, lg, compute_cad_kpis, kpi_only);
     let wall = t0.elapsed().as_secs_f64();
     res.wall_time = wall;
     if res.kind == StudyKind::Transient {
@@ -2676,6 +2676,284 @@ fn finish_standalone_case(
     res.log = std::mem::take(&mut lg.lines);
 }
 
+fn chem_only(p: &Project) -> bool {
+    if !p.components.iter().any(|c| crate::chem::is_chem(&c.kind)) {
+        return false;
+    }
+    if crate::topopt::map_extract::has_any_topopt_comp(p) {
+        return false;
+    }
+    let has_chem_reactor_heat = p.components.iter().any(|c| {
+        c.kind == "chem_reactor"
+            && p.connections
+                .iter()
+                .any(|k| (k.a.comp == c.id && k.a.interface == "heat") || (k.b.comp == c.id && k.b.interface == "heat"))
+    });
+    p.components.iter().all(|c| {
+        crate::chem::is_chem(&c.kind)
+            || (has_chem_reactor_heat && crate::thermal_net::is_thermal(&c.kind))
+            || crate::validate::analysis_map::is_passive_map_companion(&c.kind)
+            || (matches!(c.kind.as_str(), "gas_ambient" | "gas_volume" | "gas_combustor" | "gas_source")
+                && p.connections.iter().any(|con| {
+                    let other = if con.a.comp == c.id {
+                        Some(con.b.comp)
+                    } else if con.b.comp == c.id {
+                        Some(con.a.comp)
+                    } else {
+                        None
+                    };
+                    other.is_some_and(|oid| p.comp(oid).is_some_and(|oc| crate::chem::is_chem(&oc.kind)))
+                }))
+            || crate::validate::analysis_map::is_dedicated_family_only(
+                &Project {
+                    components: p
+                        .components
+                        .iter()
+                        .filter(|x| x.id == c.id || crate::chem::is_chem(&x.kind))
+                        .cloned()
+                        .collect(),
+                    connections: p.connections.clone(),
+                    ..Default::default()
+                },
+                crate::chem::is_chem,
+            )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_topopt_components(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    _kpi_only: bool,
+    lg: &mut Logger<'_>,
+) -> Result<(), String> {
+    let prog_cell = std::cell::RefCell::new(progress);
+    let has_simp = project.components.iter().any(|c| c.kind == crate::pde::rf_topopt_comps::TOPOPT_SIMP_2D);
+    let has_platform = crate::topopt::comps::has_topopt_comp(project);
+    if has_simp {
+        let mut cb = |f: f32| (prog_cell.borrow_mut())(f);
+        crate::pde::rf_topopt_comps::run_topopt_only(project, case, res, cancel, &mut cb, &mut |s| lg.say(s))?;
+    }
+    if has_platform {
+        let prog_fn = |f: f64, _msg: &str| (prog_cell.borrow_mut())(f as f32);
+        crate::topopt::comps::run(project, case, res, cancel, Some(&prog_fn), &mut |s| lg.say(s.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Merges a companion standalone solver's `CaseResult` into `dst` without overwriting existing
+/// channels, time grids, curves, spectra, fields, visuals, CFD data, or PDE fields.
+fn merge_case_result(dst: &mut CaseResult, mut src: CaseResult) {
+    if dst.time.is_empty() && !src.time.is_empty() {
+        dst.time = std::mem::take(&mut src.time);
+        dst.channels = std::mem::take(&mut src.channels);
+        dst.data = std::mem::take(&mut src.data);
+    } else if !src.channels.is_empty() {
+        let src_len = src.time.len();
+        let dst_len = dst.time.len();
+        if src_len == dst_len && src_len > 0 {
+            let mut src_data = std::mem::take(&mut src.data);
+            for (k, ch) in std::mem::take(&mut src.channels).into_iter().enumerate() {
+                if !dst.channels.iter().any(|e| e.comp == ch.comp && e.name == ch.name) {
+                    let col = if k < src_data.len() { std::mem::take(&mut src_data[k]) } else { vec![] };
+                    dst.channels.push(ch);
+                    dst.data.push(col);
+                }
+            }
+        } else if src_len >= 2 {
+            // Preserve the companion solver's native x axis as Curves instead of corrupting dst.time.
+            let x_vals = std::mem::take(&mut src.time);
+            let src_data = std::mem::take(&mut src.data);
+            for (k, ch) in std::mem::take(&mut src.channels).into_iter().enumerate() {
+                if let Some(y_vals) = src_data.get(k)
+                    && y_vals.len() == x_vals.len()
+                    && !dst.curves.iter().any(|c| c.comp == ch.comp && c.name == ch.name)
+                {
+                    dst.curves.push(crate::result::Curve {
+                        comp: ch.comp,
+                        name: ch.name,
+                        x_name: "t / step".into(),
+                        x_unit: "s".into(),
+                        unit: ch.unit,
+                        x: x_vals.clone(),
+                        y: y_vals.clone(),
+                        log_x: false,
+                        log_y: false,
+                        domain: crate::result::CurveDomain::Other,
+                    });
+                }
+            }
+        } else if src_len == 1 {
+            let src_data = std::mem::take(&mut src.data);
+            for (k, ch) in std::mem::take(&mut src.channels).into_iter().enumerate() {
+                if let Some(y_vals) = src_data.get(k)
+                    && let Some(&val) = y_vals.first()
+                {
+                    if !dst.metrics.iter().any(|m| m.0 == ch.comp && m.1 == ch.name) {
+                        dst.metrics.push((ch.comp.clone(), ch.name.clone(), val, ch.unit.clone()));
+                    }
+                    if dst_len > 0 && !dst.channels.iter().any(|e| e.comp == ch.comp && e.name == ch.name) {
+                        dst.channels.push(ch);
+                        dst.data.push(vec![val; dst_len]);
+                    }
+                }
+            }
+        }
+    }
+    dst.curves.append(&mut src.curves);
+    dst.spectra.append(&mut src.spectra);
+    dst.fields.append(&mut src.fields);
+    dst.pde_fields.append(&mut src.pde_fields);
+    dst.pathways.append(&mut src.pathways);
+    if dst.frames.is_empty() && !src.frames.is_empty() {
+        dst.frames = src.frames;
+        dst.visuals.append(&mut src.visuals);
+    } else if src.frames.is_empty() {
+        dst.visuals.append(&mut src.visuals);
+    }
+    dst.modes.append(&mut src.modes);
+    dst.harmonics.append(&mut src.harmonics);
+    dst.stress_tensors.append(&mut src.stress_tensors);
+    dst.fe_volumes.append(&mut src.fe_volumes);
+    dst.fatigue_maps.append(&mut src.fatigue_maps);
+    for m in src.metrics {
+        if !dst.metrics.iter().any(|e| e.0 == m.0 && e.1 == m.1) {
+            dst.metrics.push(m);
+        }
+    }
+    match (&mut dst.cfd, src.cfd) {
+        (None, sc @ Some(_)) => dst.cfd = sc,
+        (Some(dc), Some(mut sc)) => dc.domains.append(&mut sc.domains),
+        (_, None) => {}
+    }
+    if dst.topopt.is_none() {
+        dst.topopt = src.topopt;
+    }
+    if dst.error.is_none() {
+        dst.error = src.error;
+    }
+}
+
+/// Runs any coexisting standalone family components that were not executed by the main solver
+/// (because the project also contains active Chrono/circuit/thermal/fluid/magnetic/WBM physics)
+/// and merges their outputs into `res` without overwriting existing data.
+#[allow(clippy::too_many_arguments)]
+fn run_companion_standalones(
+    project: &Project,
+    case: usize,
+    res: &mut CaseResult,
+    cancel: &AtomicBool,
+    ran_am: bool,
+    ran_ducts: bool,
+    lg: &mut Logger<'_>,
+) {
+    if res.error.is_some() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    type CompanionFn =
+        fn(&Project, usize, &mut CaseResult, &AtomicBool, &mut dyn FnMut(f32), &mut Logger<'_>) -> Result<(), String>;
+    let mut jobs: Vec<(&'static str, bool, CompanionFn)> = vec![
+        (
+            "pde_field_2d",
+            crate::pde::field2d::has_pde(project),
+            |p, c, r, cancel, prog, lg| {
+                r.pde_fields = crate::pde::field2d::run(p, c, r, cancel, prog, &mut |s| lg.say(s))?;
+                Ok(())
+            },
+        ),
+        (
+            "fvm_flow_2d",
+            crate::pde::fvm::model::has_fvm(project),
+            |p, c, r, cancel, prog, lg| crate::pde::fvm::model::run(p, c, r, cancel, prog, &mut |s| lg.say(s)),
+        ),
+        (
+            "fvm_twofluid_2d",
+            project.components.iter().any(|c| crate::pde::fvm::twofluid_model::is_twofluid(&c.kind)),
+            |p, c, r, cancel, prog, lg| {
+                crate::pde::fvm::twofluid_model::run(p, c, r, cancel, prog, &mut |s| lg.say(s))
+            },
+        ),
+        (
+            "solid_*",
+            crate::pde::solid::model::has_solid(project),
+            |p, c, r, cancel, prog, lg| crate::pde::solid::model::run(p, c, r, cancel, prog, &mut |s| lg.say(s)),
+        ),
+        (
+            "echem_*",
+            project.components.iter().any(|c| {
+                crate::electrochem::comps::is_echem(&c.kind) && !crate::electrochem::comps::is_live_echem(project, c)
+            }),
+            |p, c, r, cancel, prog, lg| {
+                crate::electrochem::comps::run(p, c, r, cancel, prog, &mut |s| lg.say(s))
+            },
+        ),
+        (
+            "mhd_*",
+            crate::mhd::comps::has_mhd(project),
+            |p, c, r, cancel, prog, lg| crate::mhd::comps::run(p, c, r, cancel, prog, &mut |s| lg.say(s)),
+        ),
+        (
+            "topopt_*",
+            crate::topopt::map_extract::has_any_topopt_comp(project),
+            |p, c, r, cancel, prog, lg| run_topopt_components(p, c, r, cancel, prog, false, lg),
+        ),
+        (
+            "rf_waveguide_2d",
+            project.components.iter().any(|c| c.kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D),
+            |p, c, r, cancel, prog, lg| {
+                crate::pde::rf_topopt_comps::run(p, c, r, cancel, prog, &mut |s| lg.say(s))
+            },
+        ),
+        (
+            "soft_*",
+            project.components.iter().any(|c| crate::soft::cavity_link::is_soft(&c.kind)),
+            |p, c, r, cancel, prog, lg| crate::soft::cavity_link::run(p, c, r, cancel, prog, &mut |s| lg.say(s)),
+        ),
+        (
+            "chem_*",
+            crate::chem::has_chem(project),
+            |p, c, r, cancel, prog, lg| crate::chem::run(p, c, r, cancel, prog, &mut |s| lg.say(s)),
+        ),
+    ];
+    if !ran_am && crate::am::has_standalone_am(project) {
+        jobs.push((
+            "am_* / weld_process",
+            true,
+            |p, c, r, cancel, prog, lg| {
+                crate::am::run_standalone_am_components(p, c, r, cancel, prog, &mut |s| lg.say(s))
+            },
+        ));
+    }
+    if !ran_ducts && project.components.iter().any(|c| crate::acoustics1d::is_duct(&c.kind)) {
+        jobs.push((
+            "duct_*",
+            true,
+            |p, c, r, cancel, _prog, lg| crate::acoustics1d::link::run(p, c, r, cancel, &mut |s| lg.say(s)),
+        ));
+    }
+    for (label, needed, func) in jobs {
+        if !needed || cancel.load(Ordering::Relaxed) {
+            continue;
+        }
+        lg.say(format!("companion standalone pass ({label}) …"));
+        let mut sub = empty_result(project, case);
+        let mut noprog = |_f: f32| {};
+        match func(project, case, &mut sub, cancel, &mut noprog, lg) {
+            Ok(()) => merge_case_result(res, sub),
+            Err(e) if e == STOPPED => {
+                lg.say(format!("companion solver ({label}) {STOPPED}"));
+                return;
+            }
+            Err(e) => {
+                lg.say(format!("warning: companion solver ({label}) failed: {e}"));
+            }
+        }
+    }
+}
+
 /// Dispatches `project` to a matching standalone solver in [`STANDALONE_SOLVERS`], returning `true` if handled.
 #[allow(clippy::too_many_arguments)]
 fn try_run_standalone(
@@ -2695,7 +2973,7 @@ fn try_run_standalone(
                 lg.say(solver.banner.into());
             }
             let outcome = (solver.run)(project, case, res, cancel, progress, kpi_only, lg);
-            finish_standalone_case(project, res, t0, lg, outcome, compute_cad_kpis);
+            finish_standalone_case(project, res, t0, lg, outcome, compute_cad_kpis, kpi_only);
             return true;
         }
     }
@@ -3356,6 +3634,7 @@ fn run_case_impl(
     let chrono_frac = if has_analysis { 0.6 } else { 1.0 };
     // `Sim::energy()` of the frames of a static / modal / frequency study (the schematic views of mechanics)
     let mut base_energy: Vec<[f64; 4]> = vec![];
+    let mut ran_am = false;
     let r: Result<(), String> = (|| {
         if b.sim.is_inert() {
             res.n_coords = (0, 0, 0);
@@ -3370,6 +3649,11 @@ fn run_case_impl(
                 lg.say(format!("Chrono system: {} position coords, {} velocity coords, {} constraints", n.0, n.1, n.2));
             }
         }
+        let has_wbm_or_ac = project
+            .components
+            .iter()
+            .any(|c| crate::wbm_link::is_wbm(&c.kind) || crate::wbm_link::is_acoustic(&c.kind));
+        let mut need_mech_freq = b.circuit().is_none() && b.gas().is_none() && b.mag().is_none();
         // electrical circuits: AC sweep of the Steady State study (pure circuits need no Chrono analysis)
         if st.kind == StudyKind::Frequency && b.circuit().is_some() {
             res.time.push(0.0);
@@ -3392,8 +3676,8 @@ fn run_case_impl(
                     }
                 }
             }
-            if ac_pure && b.mag().is_none() {
-                return Ok(());
+            if !ac_pure {
+                need_mech_freq = true;
             }
             res.time.clear();
             res.frames.clear();
@@ -3412,8 +3696,9 @@ fn run_case_impl(
             if !kpi_only {
                 res.flow_frames = b.gas().into_iter().map(|g| g.net.flow_frame()).collect();
             }
-            if crate::gas::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))? {
-                return Ok(());
+            let pure_gas = crate::gas::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))?;
+            if !pure_gas {
+                need_mech_freq = true;
             }
             res.time.clear();
             res.frames.clear();
@@ -3431,12 +3716,19 @@ fn run_case_impl(
             let prev_mag = res.mag.take();
             let pure_mag = crate::mag::link::run_freq(&mut b, st, &mut res, &mut |s| lg.say(s))?;
             res.mag = crate::mag::viz::merge_mag_viz(res.mag.take(), prev_mag);
-            if pure_mag {
-                return Ok(());
+            if !pure_mag {
+                need_mech_freq = true;
             }
             res.time.clear();
             res.frames.clear();
             res.data.iter_mut().for_each(|d| d.clear());
+        }
+        if st.kind == StudyKind::Frequency
+            && (b.circuit().is_some() || b.gas().is_some() || b.mag().is_some())
+            && !need_mech_freq
+            && !has_wbm_or_ac
+        {
+            return Ok(());
         }
         match st.kind {
             StudyKind::DcSweep => unreachable!("handled above"),
@@ -3922,6 +4214,7 @@ fn run_case_impl(
                     let cm_fin = cmag.and_then(|cm| cm.finish());
                     res.mag = crate::mag::viz::merge_mag_viz(mv, cm_fin);
                     res.mag_3d = mv3;
+                    crate::circuit::viz::augment_fe_motors(project, &mut res);
                     res.mech = crate::mechviz::build(project, &res, &energy);
                     res.therm = crate::thermviz::build(project, &res);
                 } else {
@@ -3934,6 +4227,9 @@ fn run_case_impl(
                     if !kpi_only {
                         res.cfd = c.viz();
                     }
+                    let (mut fwh_tracks, mut fwh_specs) = c.fwh_audio_and_spectra();
+                    res.audio.append(&mut fwh_tracks);
+                    res.spectra.append(&mut fwh_specs);
                 }
                 if let Some(s) = b.sph_mut() {
                     for l in s.take_console().into_iter().take(20) {
@@ -3957,6 +4253,7 @@ fn run_case_impl(
                 }
                 crate::robotics::localize::evaluate_localize_blocks(project, &mut res);
                 if !cancel.load(Ordering::Relaxed) && crate::am::has_standalone_am(project) {
+                    ran_am = true;
                     let mut am_prog = |_f: f32| {};
                     if let Err(e) = crate::am::run_standalone_am_components(
                         project,
@@ -4256,6 +4553,7 @@ fn run_case_impl(
                 }
                 lg.say("static equilibrium reached (frame 0: initial, frame 1: equilibrium)".into());
                 if !cancel.load(Ordering::Relaxed) && crate::am::has_standalone_am(project) {
+                    ran_am = true;
                     let mut am_prog = |_f: f32| {};
                     if let Err(e) = crate::am::run_standalone_am_components(
                         project,
@@ -4581,16 +4879,20 @@ fn run_case_impl(
                 record(&mut b, &mut res.data);
                 if !kpi_only {
                     res.frames.push(snapshot(&mut b, 0.0));
-                    if let Some(rt) = b.circuit() {
+                    if res.circ.is_none()
+                        && let Some(rt) = b.circuit()
+                    {
                         let mut rec = crate::circuit::viz::Recorder::new(project, rt, case);
                         rec.sample_at(rt, Some(0.0));
                         res.circ = Some(rec.finish());
-                        if res.mag.is_none() {
-                            let mut cmag = crate::circuit::link::CircuitMagRecorder::new(project, rt, case);
-                            if cmag.has_devices() {
-                                cmag.sample(rt, 0.0, None);
-                                res.mag = cmag.finish();
-                            }
+                    }
+                    if res.mag.is_none()
+                        && let Some(rt) = b.circuit()
+                    {
+                        let mut cmag = crate::circuit::link::CircuitMagRecorder::new(project, rt, case);
+                        if cmag.has_devices() {
+                            cmag.sample(rt, 0.0, None);
+                            res.mag = cmag.finish();
                         }
                     }
                     if res.mag.is_none()
@@ -6164,11 +6466,16 @@ fn run_case_impl(
                 crate::wbm_link::Radiator::Flexible(&surface)
             } else if let Some((id, shape, dims)) = a.body {
                 let h = hist.get(&id);
+                let body_surf = res.visuals.iter().find_map(|v| match v {
+                    Visual::Body { id: vid, surf: Some(s), .. } if *vid == id => Some(s.as_ref()),
+                    _ => None,
+                });
                 crate::wbm_link::Radiator::Rigid {
                     shape,
                     dims,
                     pos: h.map(|h| h.pos).unwrap_or([0.0; 3]),
                     quat: h.map(|h| h.quat).unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                    surf: body_surf,
                     hist: h.filter(|_| st.kind == StudyKind::Transient),
                     harmonic: harmonic.get(&id),
                 }
@@ -6200,6 +6507,7 @@ fn run_case_impl(
                 t_end: st.t_end,
                 rotors: &rotor_src,
             });
+            let _ = crate::wbm_link::take_notes();
             match crate::wbm_link::run_with_options(
                 project,
                 case,
@@ -6226,7 +6534,10 @@ fn run_case_impl(
                     }
                 }
                 Err(e) if e == STOPPED => lg.say(format!("{name}: WBM analysis {STOPPED}")),
-                Err(e) => lg.say(format!("{name}: WBM analysis failed: {e}")),
+                Err(e) => lg.say(format!("warning: {name}: WBM analysis failed: {e}")),
+            }
+            for note in crate::wbm_link::take_notes() {
+                lg.say(format!("warning: {name}: {note}"));
             }
         }
     }
@@ -6286,7 +6597,8 @@ fn run_case_impl(
         lg.say(format!("error: {msg}"));
         res.error = Some(msg);
     }
-    finalize_audit(project, &mut res, &mut lg, effective_cad_kpis);
+    run_companion_standalones(project, case, &mut res, cancel, ran_am, false, &mut lg);
+    finalize_audit(project, &mut res, &mut lg, effective_cad_kpis, kpi_only);
     if let Err(e) = res.maybe_spill_from_env() {
         lg.say(format!("warning: result spill to HDF5 failed (staying in RAM): {e}"));
     }

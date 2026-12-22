@@ -10,6 +10,8 @@ pub struct SetRef {
     pub nodes: Vec<i32>,
     pub mp: Option<i32>,
     pub reference: Vec<[f64; 3]>,
+    /// nodal weights of volume means (lumped nodal volumes of a linear solid part); empty: plain node mean
+    pub weights: Vec<f64>,
 }
 
 /// A point fixed to a body (body -1 = ground) given in body coordinates.
@@ -216,4 +218,136 @@ impl Default for MultiRateState {
             last_contacts: 0,
         }
     }
+}
+
+/// Identity rigid body pose `[x, y, z, qw, qx, qy, qz]` for static scenery visuals.
+const IDENTITY_BODY_POSE: [f64; 7] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+
+fn role_scenery_color(role: omp_cad::PhysicsRole) -> [u8; 3] {
+    match role {
+        omp_cad::PhysicsRole::RigidBody => [156, 164, 176],
+        omp_cad::PhysicsRole::FeSolid | omp_cad::PhysicsRole::FeShell => [124, 148, 176],
+        omp_cad::PhysicsRole::ThermalSolid => [198, 148, 108],
+        omp_cad::PhysicsRole::CfdSolid => [118, 124, 134],
+        omp_cad::PhysicsRole::CfdFluid => [102, 166, 198],
+        omp_cad::PhysicsRole::Ignore => [140, 140, 140],
+    }
+}
+
+/// Collects transformed triangle surfaces for all static CAD / procedural [`Project::assemblies`]
+/// instances not already represented in `bound_names`.
+pub fn static_assembly_surfs(
+    project: &crate::model::Project,
+    bound_names: &std::collections::HashSet<String>,
+) -> Vec<(String, [f64; 3], [u8; 3], TriSurf)> {
+    let mut out = Vec::new();
+    for asm in &project.assemblies {
+        for inst in &asm.instances {
+            if inst.physics_role == omp_cad::PhysicsRole::Ignore {
+                continue;
+            }
+            if bound_names.contains(&inst.name) || bound_names.contains(&inst.id) {
+                continue;
+            }
+            let Some(part) = asm.part(&inst.part_id) else {
+                continue;
+            };
+            if bound_names.contains(&part.name) || part.mesh_verts.is_empty() || part.mesh_tris.is_empty() {
+                continue;
+            }
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            let mut verts = Vec::with_capacity(part.mesh_verts.len());
+            for &v in &part.mesh_verts {
+                let w = inst.transform.transform_point(v);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(w[k]);
+                    hi[k] = hi[k].max(w[k]);
+                }
+                verts.push([w[0] as f32, w[1] as f32, w[2] as f32]);
+            }
+            let dims = [
+                (hi[0] - lo[0]).max(1e-6),
+                (hi[1] - lo[1]).max(1e-6),
+                (hi[2] - lo[2]).max(1e-6),
+            ];
+            let color = role_scenery_color(inst.physics_role);
+            let label = if inst.name.is_empty() {
+                format!("{}:{}", asm.name, part.name)
+            } else {
+                format!("{}:{}", asm.name, inst.name)
+            };
+            out.push((label, dims, color, TriSurf { verts, tris: part.mesh_tris.clone() }));
+        }
+    }
+    out
+}
+
+/// Tessellates static CAD / procedural [`crate::model::Project::assemblies`] instances that are
+/// not bound to an existing Chrono body visual into static [`crate::assemble::Visual::Body`]
+/// scenery anchored at a shared ground identity pose slot in `res.frames`.
+///
+/// Returns the number of static assembly visuals appended.
+pub fn append_static_assembly_visuals(
+    project: &crate::model::Project,
+    res: &mut crate::run::CaseResult,
+) -> usize {
+    if project.assemblies.is_empty() {
+        return 0;
+    }
+    // Skip mutating frames if snapshots are paged out to an external ResultStore.
+    if res.frames.is_empty() && res.store.is_some() {
+        return 0;
+    }
+    let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for v in &res.visuals {
+        match v {
+            crate::assemble::Visual::Body { name, comp, .. }
+            | crate::assemble::Visual::Mesh { name, comp, .. } => {
+                if !name.is_empty() {
+                    bound.insert(name.clone());
+                }
+                if let Some(c) = project.comp(*comp) {
+                    bound.insert(c.name.clone());
+                    if let Some(link) = &c.cad_link
+                        && let Some(iid) = &link.instance_id
+                    {
+                        bound.insert(iid.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let surfs = static_assembly_surfs(project, &bound);
+    if surfs.is_empty() {
+        return 0;
+    }
+    if res.frames.is_empty() {
+        res.frames.push(crate::result::Snapshot {
+            t: 0.0,
+            bodies: vec![IDENTITY_BODY_POSE],
+            ..Default::default()
+        });
+    }
+    let static_id = res.frames.iter().map(|f| f.bodies.len()).max().unwrap_or(0);
+    for f in &mut res.frames {
+        while f.bodies.len() <= static_id {
+            f.bodies.push(IDENTITY_BODY_POSE);
+        }
+    }
+    let count = surfs.len();
+    for (name, dims, color, surf) in surfs {
+        res.visuals.push(crate::assemble::Visual::Body {
+            id: static_id as i32,
+            comp: 0,
+            shape: 4,
+            dims,
+            offset: [0.0; 3],
+            color,
+            name,
+            surf: Some(std::sync::Arc::new(surf)),
+        });
+    }
+    count
 }

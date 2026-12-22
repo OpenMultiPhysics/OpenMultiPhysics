@@ -609,7 +609,7 @@ impl AgingFeedbackRt {
         }
 
         // Advance wear/clearance models and push clearance_delta into bearing/gear handles
-        let mut wear_pushes: Vec<(String, f64)> = Vec::with_capacity(self.wears.len());
+        let mut wear_pushes: Vec<(String, f64, bool)> = Vec::with_capacity(self.wears.len());
         for (fb, (main_v, aux_v, sp_v)) in self.wears.iter_mut().zip(wear_samples) {
             if let Some(tp) = fb.t_prev {
                 let dt = (t - tp).max(0.0);
@@ -644,7 +644,8 @@ impl AgingFeedbackRt {
             fb.main_prev = main_v;
             fb.aux_prev = aux_v;
             fb.speed_prev = sp_v;
-            wear_pushes.push((fb.target_comp.clone(), fb.clearance_delta));
+            let is_gear = matches!(fb.law, WearLaw::Gear { .. });
+            wear_pushes.push((fb.target_comp.clone(), fb.clearance_delta, is_gear));
             fn_updates.push((fb.fns[0], fb.clearance_delta));
             fn_updates.push((fb.fns[1], fb.damage));
         }
@@ -657,8 +658,14 @@ impl AgingFeedbackRt {
                 circ.set_battery_aging(&comp, cap_scale, r_scale);
             }
         }
-        for (comp, delta_m) in wear_pushes {
-            b.set_bearing_clearance_delta(&comp, delta_m);
+        for (comp, delta_m, is_gear) in wear_pushes {
+            if is_gear {
+                if !b.set_gear_backlash_delta(&comp, delta_m) {
+                    b.set_bearing_clearance_delta(&comp, delta_m);
+                }
+            } else {
+                b.set_bearing_clearance_delta(&comp, delta_m);
+            }
         }
         for (fid, val) in fn_updates {
             b.sim.function_set_const(fid, val);

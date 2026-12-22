@@ -343,8 +343,115 @@ fn main_pins(kind: &str) -> (&'static str, &'static str) {
         "el_pattern" => ("b0", "vss"),
         "el_adc" => ("in", "vref_n"),
         "el_dac" => ("out", "vref_n"),
+        "echem_p2d_cell" | "echem_fuel_cell" => ("elec", "n"),
+        "voltage_bc" => ("pin", ""),
+        "mag_winding" | "mag_mmf" => ("p", "n"),
         _ => ("p", "n"),
     }
+}
+
+/// All components participating in the MNA circuit graph (matching `circuit::link::Nets::new`).
+fn is_mna_comp(project: &Project, c: &crate::model::Component) -> bool {
+    super::is_circuit(&c.kind)
+        || c.kind == "voltage_bc"
+        || matches!(c.kind.as_str(), "mag_mmf" | "mag_winding")
+        || crate::electrochem::comps::is_live_circuit_echem(project, c)
+}
+
+const MAX_PASSIVE_HOPS: usize = 4;
+
+fn is_passive_series(kind: &str) -> bool {
+    matches!(
+        kind,
+        "el_resistor"
+            | "el_inductor"
+            | "el_capacitor"
+            | "el_coupled_inductors"
+            | "el_switch"
+            | "el_transformer"
+            | "el_ideal_transformer"
+            | "el_ammeter"
+            | "el_saturable_inductor"
+            | "el_r"
+            | "el_l"
+            | "el_c"
+            | "el_rlc"
+    )
+}
+
+/// Traverses up to `MAX_PASSIVE_HOPS` passive series components (LC/LCL output filters, switches,
+/// transformers, current sensors) over non-ground electrical nets to locate a driving converter
+/// (`el_inverter3` / `el_hbridge`) and its bound controller index in `circ.ctrls`.
+fn find_ctrl_via_passive_hops(
+    project: &Project,
+    nets: &Nets,
+    circ: &Circuit,
+    machine_id: u32,
+    start_pins: &[&str],
+) -> Option<usize> {
+    use std::collections::{HashSet, VecDeque};
+    let want_conv = match project.comp(machine_id).map(|c| c.kind.as_str()) {
+        Some("el_dc_motor") => "el_hbridge",
+        _ => "el_inverter3",
+    };
+    let mut comps_on_node: HashMap<usize, Vec<(u32, &str)>> = HashMap::new();
+    for c in project.components.iter().filter(|c| is_mna_comp(project, c)) {
+        for pt in library::interfaces_of(c) {
+            if pt.domain != Domain::Electric {
+                continue;
+            }
+            let nd = nets.n(c.id, &pt.name);
+            if nd != 0 {
+                comps_on_node.entry(nd).or_default().push((c.id, c.kind.as_str()));
+            }
+        }
+    }
+    let nodes_of_comp = |cid: u32| -> Vec<usize> {
+        let Some(c) = project.comp(cid) else { return vec![] };
+        library::interfaces_of(c)
+            .into_iter()
+            .filter(|pt| pt.domain == Domain::Electric)
+            .map(|pt| nets.n(c.id, &pt.name))
+            .filter(|&nd| nd != 0)
+            .collect()
+    };
+    let mut visited_nodes: HashSet<usize> = HashSet::new();
+    let mut visited_comps: HashSet<u32> = HashSet::new();
+    visited_comps.insert(machine_id);
+    let mut q: VecDeque<(usize, usize)> = VecDeque::new();
+    for pin in start_pins {
+        let nd = nets.n(machine_id, pin);
+        if nd != 0 && visited_nodes.insert(nd) {
+            q.push_back((nd, 0));
+        }
+    }
+    while let Some((nd, depth)) = q.pop_front() {
+        if let Some(list) = comps_on_node.get(&nd) {
+            for &(cid, kind) in list {
+                if cid == machine_id {
+                    continue;
+                }
+                if kind == want_conv {
+                    for (ctrl_id, pt) in nets.partners(cid, "cmd") {
+                        if pt == "cmd"
+                            && let Some(cc) = project.comp(ctrl_id)
+                            && let Some(ci) = circ.ctrls.iter().position(|k| k.comp == cc.name)
+                        {
+                            return Some(ci);
+                        }
+                    }
+                }
+                if depth < MAX_PASSIVE_HOPS && is_passive_series(kind) && visited_comps.insert(cid) {
+                    for next_nd in nodes_of_comp(cid) {
+                        if visited_nodes.insert(next_nd) {
+                            q.push_back((next_nd, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// (node, current into the element at that node) of every terminal of an element.
@@ -676,7 +783,7 @@ impl Recorder {
         let mut hi = [f32::NEG_INFINITY; 2];
         let mut has_logic = false;
         let mut buses: Vec<LogicBusMeta> = vec![];
-        for c in project.components.iter().filter(|c| super::is_circuit(&c.kind)) {
+        for c in project.components.iter().filter(|c| is_mna_comp(project, c)) {
             if matches!(
                 c.kind.as_str(),
                 "el_gate"
@@ -748,7 +855,10 @@ impl Recorder {
             let mi = if matches!(c.kind.as_str(), "el_pmsm" | "el_induction" | "el_dc_motor") {
                 let elem = elems_of.get(c.name.as_str()).and_then(|v| v.first().copied());
                 elem.map(|e| {
-                    let ctrl = circ.ctrls.iter().position(|k| k.machine == Some(e));
+                    let ctrl = circ.ctrls.iter().position(|k| k.machine == Some(e)).or_else(|| {
+                        let pins: &[&str] = if c.kind == "el_dc_motor" { &["p", "n"] } else { &["a", "b", "c"] };
+                        find_ctrl_via_passive_hops(project, &nets, circ, c.id, pins)
+                    });
                     machines.push(machine_geo(project, rt, c, e, ctrl));
                     motors.push(MotorRec { elem: e, ctrl });
                     machines.len() - 1
@@ -1310,6 +1420,14 @@ fn label_of(c: &crate::model::Component, p: &P) -> String {
         }
         "el_thermostat" => format!("{}–{} K", fmt_num(num("T_lo")), fmt_num(num("T_hi"))),
         "el_voice_coil" => format!("Bl {}, {}", fmt_num(num("bl")), si(num("re"), "Ω")),
+        "mag_winding" => format!(
+            "N={}",
+            fmt_num(p.int("turns").map(|n| n as f64).or_else(|_| p.num("turns")).unwrap_or(0.0))
+        ),
+        "mag_mmf" => format!("N={}", fmt_num(num("turns"))),
+        "echem_p2d_cell" => "P2D Cell".into(),
+        "echem_fuel_cell" => p.choice("tech"),
+        "voltage_bc" => "Electrode".into(),
         _ => String::new(),
     }
 }
@@ -1608,4 +1726,195 @@ pub fn im_characteristic(g: &MotorGeo, ws: f64, v: f64, wm_max: f64) -> Vec<[f32
             [fin(wm), fin(t)]
         })
         .collect()
+}
+
+/// Synthesizes [`MotorGeo`] and [`MotorFrame`] entries from completed 2D/3D FE magnetics results
+/// (`mag_domain_2d` / `mag_domain_3d` wired to `mag_winding` and a rotating `mag_motion_link`),
+/// so FE rotating machine models populate the Motor results tab (`RTab::Motor`) even without a
+/// lumped `el_pmsm` / `el_induction` / `el_dc_motor` circuit element.
+///
+/// Uses amplitude-invariant Clarke (`α, β`) and Park (`d, q`) transforms on up to 3 phase
+/// windings:
+/// $$i_\alpha = \tfrac{1}{3}(2 i_a - i_b - i_c), \quad i_\beta = \tfrac{1}{\sqrt{3}}(i_b - i_c)$$
+/// $$i_d = \cos\theta_e\,i_\alpha + \sin\theta_e\,i_\beta, \quad i_q = -\sin\theta_e\,i_\alpha + \cos\theta_e\,i_\beta$$
+/// Electrical power is $P_{\text{el}} = \sum_k v_k i_k$ [W], mechanical power is
+/// $P_{\text{mech}} = T_e \omega$ [W], and copper loss uses recorded `"copper loss"` channels.
+/// Spill-safe: reads via `res.sample_count()`, `res.time_at()`, and `res.channel_at()`.
+pub fn augment_fe_motors(project: &Project, res: &mut crate::run::CaseResult) {
+    let nt = res.sample_count();
+    if nt == 0 {
+        return;
+    }
+    let find_ch = |comp: &str, name: &str| res.channels.iter().position(|m| m.comp == comp && m.name == name);
+    let val_at = |ci: Option<usize>, k: usize| ci.and_then(|i| res.channel_at(i, k)).unwrap_or(0.0);
+
+    // Collect magnetic domain adjacency via project connections.
+    let mag_children = |dom_id: u32, want_kind: &str| -> Vec<&crate::model::Component> {
+        let mut out = Vec::new();
+        for con in &project.connections {
+            let other = if con.a.comp == dom_id {
+                Some(con.b.comp)
+            } else if con.b.comp == dom_id {
+                Some(con.a.comp)
+            } else {
+                None
+            };
+            if let Some(oid) = other
+                && let Some(c) = project.comp(oid)
+                && c.kind == want_kind
+                && !out.iter().any(|x: &&crate::model::Component| x.id == c.id)
+            {
+                out.push(c);
+            }
+        }
+        out
+    };
+
+    let mut fe_motors: Vec<(MotorGeo, Vec<MState>)> = Vec::new();
+    for dom in project.components.iter().filter(|c| matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_3d")) {
+        if res.circ.as_ref().is_some_and(|cv| cv.machines.iter().any(|m| m.comp == dom.name)) {
+            continue;
+        }
+        let motions = mag_children(dom.id, "mag_motion_link");
+        let Some(mot) = motions.into_iter().find(|m| {
+            find_ch(&m.name, "displacement").is_some_and(|ci| res.channels[ci].unit == "rad")
+                || find_ch(&m.name, "velocity").is_some_and(|ci| res.channels[ci].unit == "rad/s")
+        }) else {
+            continue;
+        };
+        let mut windings = mag_children(dom.id, "mag_winding");
+        if windings.is_empty() {
+            continue;
+        }
+        windings.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mp = P { comp: mot, project, case: res.case };
+        let axis_raw = mp.vec3("axis").unwrap_or([0.0, 0.0, 1.0]);
+        let an = (axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2]).sqrt();
+        let axis = if an > 1e-12 { [axis_raw[0] / an, axis_raw[1] / an, axis_raw[2] / an] } else { [0.0, 0.0, 1.0] };
+
+        let ch_th = find_ch(&mot.name, "displacement");
+        let ch_w = find_ch(&mot.name, "velocity");
+        let ch_tx = find_ch(&mot.name, "torque x");
+        let ch_ty = find_ch(&mot.name, "torque y");
+        let ch_tz = find_ch(&mot.name, "torque z");
+        if ch_tx.is_none() && ch_ty.is_none() && ch_tz.is_none() {
+            continue;
+        }
+
+        let nw = windings.len();
+        let ch_i: Vec<Option<usize>> = windings.iter().map(|w| find_ch(&w.name, "current")).collect();
+        let ch_v: Vec<Option<usize>> = windings.iter().map(|w| find_ch(&w.name, "voltage")).collect();
+        let ch_psi: Vec<Option<usize>> = windings.iter().map(|w| find_ch(&w.name, "flux linkage Ψ")).collect();
+        let ch_pcu: Vec<Option<usize>> = windings.iter().map(|w| find_ch(&w.name, "copper loss")).collect();
+        let rs_avg = windings
+            .iter()
+            .map(|w| {
+                let wp = P { comp: w, project, case: res.case };
+                wp.num("r_dc").unwrap_or(0.0) + wp.num("r_end").unwrap_or(0.0)
+            })
+            .sum::<f64>()
+            / nw as f64;
+        let geo = MotorGeo {
+            comp: dom.name.clone(),
+            kind: "fe_motor".into(),
+            pp: 1.0,
+            rs: rs_avg,
+            coupled: true,
+            ..Default::default()
+        };
+
+        let inv_sqrt3 = 1.0 / 3.0f64.sqrt();
+        let mut states = Vec::with_capacity(nt);
+        for k in 0..nt {
+            let th = val_at(ch_th, k);
+            let w = val_at(ch_w, k);
+            let te = axis[0] * val_at(ch_tx, k) + axis[1] * val_at(ch_ty, k) + axis[2] * val_at(ch_tz, k);
+            let mut iabc = [0.0f64; 3];
+            let mut vabc = [0.0f64; 3];
+            let mut p_el = 0.0f64;
+            let mut p_cu = 0.0f64;
+            for j in 0..nw {
+                let ij = val_at(ch_i[j], k);
+                let vj = val_at(ch_v[j], k);
+                if j < 3 {
+                    iabc[j] = ij;
+                    vabc[j] = vj;
+                }
+                p_el += vj * ij;
+                p_cu += val_at(ch_pcu[j], k);
+            }
+            let (ia, ib) = match nw {
+                1 => (iabc[0], 0.0),
+                2 => (iabc[0], iabc[1]),
+                _ => ((2.0 * iabc[0] - iabc[1] - iabc[2]) / 3.0, (iabc[1] - iabc[2]) * inv_sqrt3),
+            };
+            let (va, vb) = match nw {
+                1 => (vabc[0], 0.0),
+                2 => (vabc[0], vabc[1]),
+                _ => ((2.0 * vabc[0] - vabc[1] - vabc[2]) / 3.0, (vabc[1] - vabc[2]) * inv_sqrt3),
+            };
+            let th_e = geo.pp * th;
+            let (sn, cs) = th_e.sin_cos();
+            let idq = [cs * ia + sn * ib, -sn * ia + cs * ib];
+            let vdq = [cs * va + sn * vb, -sn * va + cs * vb];
+            let psi0 = if nw >= 3 {
+                (2.0 * val_at(ch_psi[0], k) - val_at(ch_psi[1], k) - val_at(ch_psi[2], k)) / 3.0
+            } else {
+                val_at(ch_psi[0], k)
+            };
+            let psi1 = if nw >= 3 {
+                (val_at(ch_psi[1], k) - val_at(ch_psi[2], k)) * inv_sqrt3
+            } else if nw == 2 {
+                val_at(ch_psi[1], k)
+            } else {
+                0.0
+            };
+            states.push(MState {
+                th: fin(th),
+                w: fin(w),
+                th_e: fin(th_e),
+                te: fin(te),
+                iabc: iabc.map(fin),
+                vabc: vabc.map(fin),
+                idq: idq.map(fin),
+                vdq: vdq.map(fin),
+                iab: [fin(ia), fin(ib)],
+                psi: [fin(psi0), fin(psi1)],
+                p_el: fin(p_el),
+                p_mech: fin(te * w),
+                p_cu: fin(p_cu),
+                ..Default::default()
+            });
+        }
+        fe_motors.push((geo, states));
+    }
+
+    if fe_motors.is_empty() {
+        return;
+    }
+    let times: Vec<f64> = (0..nt).map(|k| res.time_at(k).unwrap_or(0.0)).collect();
+    let cv = res.circ.get_or_insert_with(CircuitViz::default);
+    if cv.frames.is_empty() {
+        cv.frames = times
+            .into_iter()
+            .map(|t| CircFrame { t, ..Default::default() })
+            .collect();
+    }
+    let nf = cv.frames.len().min(nt);
+    let existing_m = cv.machines.len();
+    if cv.motor_frames.len() < nf {
+        cv.motor_frames.resize_with(nf, || MotorFrame { m: vec![MState::default(); existing_m] });
+    }
+    for f in cv.motor_frames.iter_mut().take(nf) {
+        if f.m.len() < existing_m {
+            f.m.resize(existing_m, MState::default());
+        }
+    }
+    for (geo, states) in fe_motors {
+        cv.machines.push(geo);
+        for (k, st) in states.into_iter().take(nf).enumerate() {
+            cv.motor_frames[k].m.push(st);
+        }
+    }
 }

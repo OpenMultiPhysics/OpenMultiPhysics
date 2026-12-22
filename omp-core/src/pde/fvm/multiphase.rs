@@ -1139,6 +1139,10 @@ impl TwoFluid {
         let e1 = self.stored_enthalpy();
         if let Some(bo) = self.boiling.as_mut() {
             bo.audit = EnergyAudit { wall: wall_heat, out_liquid: out_l, out_vapour: out_v, storage: (e1 - e0) / dt };
+            // Keep d_bubble consistent with the updated liquid temperature at the end of the step.
+            for c in 0..nc {
+                self.d_bubble[c] = Self::bubble_size(&bo.set, self.set.diameter, self.t_l[c]);
+            }
         }
         Ok(())
     }

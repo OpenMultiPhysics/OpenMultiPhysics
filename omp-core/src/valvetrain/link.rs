@@ -868,6 +868,18 @@ fn build_viz(
     // attribute given in mm, as metres
     let attr =
         |c: &Component, key: &str, def: f64| P { comp: c, project, case }.num(key).map(|v| v * 1e-3).unwrap_or(def);
+    // contact face of a cam on the part after it, when it has one: (face, radius [m])
+    let face_of = |first: Option<&u32>| -> (Face, f64) {
+        let face = first
+            .and_then(|id| project.comp(*id))
+            .filter(|e| crate::library::def(&e.kind).is_some_and(|d| d.param("face").is_some()))
+            .and_then(|e| follower_of(&P { comp: e, project, case }).ok());
+        match face {
+            Some(Follower::Roller { r }) => (Face::Roller, r),
+            Some(Follower::Flat { r_face } | Follower::Mushroom { r_face, .. }) => (Face::Flat, r_face),
+            None => (Face::Flat, 0.016),
+        }
+    };
     let mut visuals = vec![];
     let mut slots: Vec<usize> = vec![];
     let mut y = 0.0;
@@ -888,16 +900,7 @@ fn build_viz(
             idx[1] = chan(&|k| matches!(k, Ch::CamLift(i) if *i == ci));
             if let Some(cc) = project.comp(cam_id).filter(|_| cam_of.contains_key(&cam_id)) {
                 // contact face: the part after the cam, when it has one
-                let face = elems
-                    .first()
-                    .and_then(|id| project.comp(*id))
-                    .filter(|e| crate::library::def(&e.kind).is_some_and(|d| d.param("face").is_some()))
-                    .and_then(|e| follower_of(&P { comp: e, project, case }).ok());
-                let (face, face_r) = match face {
-                    Some(Follower::Roller { r }) => (Face::Roller, r),
-                    Some(Follower::Flat { r_face } | Follower::Mushroom { r_face, .. }) => (Face::Flat, r_face),
-                    None => (Face::Flat, 0.016),
-                };
+                let (face, face_r) = face_of(elems.first());
                 let prof = &rt.cams[ci].profile;
                 cam_peak = prof.h.iter().cloned().fold(0.0, f64::max) * 1e3;
                 stroke[1] = cam_peak;
@@ -946,6 +949,55 @@ fn build_viz(
                 parts.push(part);
             }
         }
+        // closing side of a desmodromic valve: the closing cam (angle, profile) and the closing arms (lifts), drawn
+        // opposite the opening rocker; the values follow those of the opening chain
+        let mut close_cam = None;
+        let mut close_angle = None;
+        let mut close_parts: Vec<Part> = vec![];
+        if cam.is_some() && !valve.chain_close.is_empty() {
+            if let Ok((cc_id, arms)) = trace(project, &wires, c.id, "close") {
+                if let (Some(cc), Some(&cci)) = (project.comp(cc_id), cam_of.get(&cc_id)) {
+                    let (face, face_r) = face_of(arms.first());
+                    let prof = &rt.cams[cci].profile;
+                    let close_peak = prof.h.iter().cloned().fold(0.0, f64::max) * 1e3;
+                    close_cam = Some(CamViz::from_samples(
+                        &cc.name,
+                        attr(cc, "base_r", 0.016),
+                        attr(cc, "width", 0.012),
+                        face,
+                        face_r,
+                        &prof.h,
+                        &prof.v,
+                    ));
+                    close_angle = Some(idx.len());
+                    idx.push(chan(&|k| matches!(k, Ch::CamAngle(i) if *i == cci)));
+                    stroke.push(0.0);
+                    for aid in &arms {
+                        let Some(ec) = project.comp(*aid).filter(|e| e.kind == "vt_desmo") else { continue };
+                        let mut part = Part {
+                            kind: PartKind::Desmo,
+                            lift: None,
+                            dims: [attr(ec, "l_in", 0.02), attr(ec, "l_out", 0.02)],
+                        };
+                        if let Some(ni) = node_of
+                            .get(aid)
+                            .map(|n| chan(&|k| matches!(k, Ch::NodeLift(j) if *j == n.node)))
+                            .filter(|k| *k != usize::MAX)
+                        {
+                            part.lift = Some(idx.len());
+                            idx.push(ni);
+                            // the arm follows the closing cam through the ratios of the chain up to it
+                            let r: f64 = node_of
+                                .get(aid)
+                                .and_then(|n| valve.chain_close.iter().position(|c| c.0 == n.node))
+                                .map_or(1.0, |j| valve.chain_close[..=j].iter().map(|c| c.1).product());
+                            stroke.push(close_peak * r);
+                        }
+                        close_parts.push(part);
+                    }
+                }
+            }
+        }
         let width = cam.as_ref().map_or(0.0, |c| c.width);
         // placement: the given seat position, or (at the origin) the valves side by side along the camshaft axis, clear
         // of the spring coils and of the cam
@@ -968,6 +1020,9 @@ fn build_viz(
             springs: valve.spring_links.len().min(3) as u8,
             cam,
             parts,
+            close_cam,
+            close_angle,
+            close_parts,
             lo: [0.0; 3],
             hi: [0.0; 3],
         }

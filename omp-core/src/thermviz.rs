@@ -14,10 +14,28 @@ use crate::thermal_net::{HeatNets, K0, is_thermal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Serde helper for `Vec<Vec<f32>>` temperature matrices so non-finite values (`f32::NAN`, used
+/// for nodes without a recorded temperature source) round-trip cleanly through JSON `null`.
+mod temp_matrix_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(rows: &[Vec<f32>], s: S) -> Result<S::Ok, S::Error> {
+        let opt_rows: Vec<Vec<Option<f32>>> =
+            rows.iter().map(|r| r.iter().map(|&v| v.is_finite().then_some(v)).collect()).collect();
+        opt_rows.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<f32>>, D::Error> {
+        let opt_rows = Vec::<Vec<Option<f32>>>::deserialize(d)?;
+        Ok(opt_rows.into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or(f32::NAN)).collect()).collect())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ThermViz {
     pub layout: ThermLayout,
-    /// per frame and thermal node: temperature [K]
+    /// per frame and thermal node: temperature [K] (`NaN` when no temperature source is recorded)
+    #[serde(with = "temp_matrix_serde")]
     pub temp: Vec<Vec<f32>>,
 }
 
@@ -72,24 +90,27 @@ pub struct ThermLink {
 
 fn role_of(kind: &str, p_heat: f64) -> &'static str {
     match kind {
-        "th_mass" => "mass",
+        "th_mass" | "th_pcm" | "th_pcm_slab" => "mass",
         "th_flow" if p_heat > 0.0 => "pump",
         "th_flow" => "pipe",
-        "th_pump" => "pump",
+        "th_pump" | "hyd_pump" => "pump",
         "th_heat_pipe" => "heat_pipe",
         "th_conduction" => "conduction",
-        "th_convection" => "convection",
-        "th_radiation" => "radiation",
-        "th_temperature" => "fixed",
-        "th_heat_source" | "th_reaction" => "source",
+        "th_convection" | "th_moist_coil" | "convection_bc" => "convection",
+        "th_radiation" | "th_s2s_enclosure" | "radiation_bc" => "radiation",
+        "th_temperature" | "temperature_bc" => "fixed",
+        "th_heat_source" | "th_reaction" | "heat_flux_bc" | "chem_reactor" => "source",
         "el_peltier" => "peltier",
-        "ref_compressor" => "ref_comp",
+        "ref_compressor" | "ref_pump" | "ref_turbine" => "ref_comp",
         "ref_condenser" => "ref_cond",
         "ref_evaporator" => "ref_evap",
         "ref_valve" => "ref_valve",
         "ref_receiver" | "ref_accumulator" => "ref_vessel",
         "ref_ihx" => "ref_ihx",
-        "fe_solid" => "fe_solid",
+        "hyd_pipe" | "hyd_cold_plate" | "hyd_hx" => "pipe",
+        "fe_solid" | "fe_shell" | "fe_line" => "fe_solid",
+        "th_delphi" | "rom_thermal" | "echem_p2d_cell" | "echem_fuel_cell" | "echem_catalyst_brick"
+        | "echem_dac_sorbent" => "device",
         _ => "device",
     }
 }
@@ -97,7 +118,13 @@ fn role_of(kind: &str, p_heat: f64) -> &'static str {
 /// Temperature channel name [K or °C] corresponding to `(kind, pin)`, if any.
 pub fn pin_temp_channel(kind: &str, pin: &str) -> Option<&'static str> {
     match (kind, pin) {
-        ("th_mass", _) => Some("temperature"),
+        ("th_mass", _) | ("th_pcm", _) => Some("temperature"),
+        ("th_pcm_slab", "a") => Some("temperature a-side"),
+        ("th_pcm_slab", "b") => Some("temperature b-side"),
+        ("th_pcm_slab", _) => Some("temperature (mean)"),
+        ("th_delphi", _) => Some("temperature"),
+        ("th_s2s_enclosure", _) => Some("surface temperature"),
+        ("th_moist_coil", _) => Some("frost surface temperature"),
         ("th_conduction", "a") => Some("temperature a"),
         ("th_conduction", "b") => Some("temperature b"),
         ("th_convection", "surface") | ("th_radiation", "surface") => Some("surface temperature"),
@@ -109,11 +136,48 @@ pub fn pin_temp_channel(kind: &str, pin: &str) -> Option<&'static str> {
         ("th_heat_pipe", "cond") => Some("condenser temperature"),
         ("th_heat_source", _) | ("th_reaction", _) => Some("temperature"),
         ("th_temperature", _) => None,
+        ("temperature_bc", _) => Some("surface temperature (mean)"),
+        ("heat_flux_bc", _) => Some("surface temperature (mean)"),
+        ("convection_bc", _) => Some("surface temperature (mean)"),
+        ("radiation_bc", _) => Some("surface temperature (mean)"),
         ("el_peltier", "hot") => Some("hot node temperature"),
         ("el_peltier", "cold") => Some("cold node temperature"),
+        ("rom_thermal", "heat1") | ("rom_thermal", "heat") => Some("temperature 1"),
+        ("rom_thermal", "heat2") => Some("temperature 2"),
+        ("rom_thermal", "heat3") => Some("temperature 3"),
+        ("rom_thermal", "heat4") => Some("temperature 4"),
+        ("rom_thermal", "heat5") => Some("temperature 5"),
+        ("rom_thermal", "heat6") => Some("temperature 6"),
+        ("rom_thermal", "heat7") => Some("temperature 7"),
+        ("rom_thermal", "heat8") => Some("temperature 8"),
+        ("rom_thermal", _) => Some("temperature 1"),
+        ("hyd_cold_plate", "in") => Some("inlet temperature"),
+        ("hyd_cold_plate", "out") => Some("outlet temperature"),
+        ("hyd_cold_plate", _) => Some("wall temperature"),
+        ("hyd_pipe", "in") => Some("inlet temperature"),
+        ("hyd_pipe", "out") => Some("outlet temperature"),
+        ("hyd_pipe", _) => Some("temperature"),
+        ("hyd_hx", "in") | ("hyd_hx", "in1") => Some("inlet temperature side 1"),
+        ("hyd_hx", "out") | ("hyd_hx", "out1") => Some("outlet temperature side 1"),
+        ("hyd_hx", "in2") => Some("inlet temperature side 2"),
+        ("hyd_hx", "out2") => Some("outlet temperature side 2"),
+        ("hyd_hx", _) => Some("inlet temperature side 1"),
+        ("hyd_pump", "in") | ("hyd_turbine", "in") => Some("inlet temperature"),
+        ("hyd_pump", "out") | ("hyd_turbine", "out") => Some("outlet temperature"),
+        ("hyd_ambient", _) | ("hyd_tank", _) => Some("temperature"),
+        ("echem_p2d_cell", _) => Some("cell temperature"),
+        ("echem_fuel_cell", _) => Some("stack temperature"),
+        ("echem_catalyst_brick", "out") | ("echem_catalyst_brick", "gas_out") => Some("outlet temperature"),
+        ("echem_catalyst_brick", _) => Some("monolith temperature"),
+        ("echem_dac_sorbent", _) => Some("bed temperature"),
+        ("chem_reactor", "heat") => Some("wall temperature"),
+        ("chem_reactor", _) => Some("T"),
         ("ref_compressor", "in") => Some("suction temperature"),
         ("ref_compressor", "out") => Some("discharge temperature"),
         ("ref_compressor", _) => None,
+        ("ref_pump", "in") | ("ref_turbine", "in") => Some("inlet temperature"),
+        ("ref_pump", "out") | ("ref_turbine", "out") => Some("outlet temperature"),
+        ("ref_pump", _) | ("ref_turbine", _) => None,
         // refrigerant heat exchangers see the heat node as their secondary inlet / wall temperature
         ("ref_condenser" | "ref_evaporator", "heat") => Some("secondary inlet temperature"),
         ("ref_condenser" | "ref_evaporator", "out") => Some("refrigerant outlet temperature"),
@@ -122,8 +186,54 @@ pub fn pin_temp_channel(kind: &str, pin: &str) -> Option<&'static str> {
         ("ref_valve", _) => None,
         ("ref_receiver" | "ref_accumulator", "in" | "out") => Some("temperature"),
         ("ref_ihx", _) => None,
-        _ => Some("temperature"),
+        _ => None,
     }
+}
+
+/// Primary heat-flow / thermal-power channel name [W] corresponding to `kind`, if any.
+pub fn comp_power_channel(kind: &str) -> Option<&'static str> {
+    match kind {
+        "th_mass" => Some("net heat input"),
+        "th_pcm" => Some("net heat input"),
+        "th_pcm_slab" => Some("heat flow a"),
+        "th_delphi" => Some("heat flow"),
+        "th_s2s_enclosure" => Some("heat flow"),
+        "th_moist_coil" => Some("sensible heat"),
+        "th_conduction" | "th_convection" | "th_radiation" | "th_heat_pipe" => Some("heat flow"),
+        "th_heat_source" | "th_reaction" => Some("heat flow"),
+        "th_temperature" => Some("heat flow out"),
+        "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" => Some("heat flow into part"),
+        "rom_thermal" => Some("net heat flow"),
+        "hyd_cold_plate" => Some("heat to the liquid"),
+        "hyd_pipe" => Some("heat from wall"),
+        "hyd_hx" => Some("heat from side 1 to side 2"),
+        "echem_p2d_cell" => Some("total heat"),
+        "echem_fuel_cell" => Some("heat generation"),
+        "echem_catalyst_brick" => Some("exotherm power"),
+        "chem_reactor" => Some("wall heat flow"),
+        "ref_condenser" => Some("heat rejected"),
+        "ref_evaporator" => Some("heat absorbed"),
+        "ref_ihx" => Some("heat flow"),
+        "ref_compressor" => Some("shaft power"),
+        "ref_pump" | "ref_turbine" => Some("shaft power"),
+        "el_peltier" => Some("back-conduction heat flow"),
+        _ => None,
+    }
+}
+
+fn is_fe_thermal_part(kind: &str) -> bool {
+    matches!(kind, "fe_solid" | "fe_shell" | "fe_line")
+}
+
+fn is_fe_thermal_bc(kind: &str) -> bool {
+    matches!(kind, "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc")
+}
+
+fn is_echem_or_chem_thermal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "echem_p2d_cell" | "echem_fuel_cell" | "echem_catalyst_brick" | "echem_dac_sorbent" | "chem_reactor"
+    )
 }
 
 /// Where the temperature of a thermal node is read from.
@@ -134,9 +244,11 @@ enum Src {
 }
 
 /// Builds the thermal view of a finished case (every frame; static: initial and steady state; modal /
-/// frequency: the base state). None for models without thermal, refrigeration or wired heat networks.
+/// frequency: the base state). None for models without thermal, refrigeration, hydraulic-thermal,
+/// electrochemistry-thermal or wired heat networks.
 pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
-    if res.time.is_empty() {
+    let nt = res.sample_count();
+    if nt < 1 {
         return None;
     }
     let has_heat_or_ref_conn = project.connections.iter().any(|con| {
@@ -149,7 +261,15 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         };
         touches_domain(con.a.comp, &con.a.interface) || touches_domain(con.b.comp, &con.b.interface)
     });
-    if !(project.components.iter().any(|c| is_thermal(&c.kind) || is_refrig(&c.kind)) || has_heat_or_ref_conn) {
+    let has_any_thermal = project.components.iter().any(|c| {
+        is_thermal(&c.kind)
+            || is_refrig(&c.kind)
+            || crate::hyd::is_hyd(&c.kind)
+            || crate::rom::couple::is_rom_thermal(&c.kind)
+            || is_echem_or_chem_thermal(&c.kind)
+            || is_fe_thermal_bc(&c.kind)
+    }) || has_heat_or_ref_conn;
+    if !has_any_thermal {
         return None;
     }
     let nets = HeatNets::new(project);
@@ -160,33 +280,61 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
     let chan = |comp: &str, name: &str| res.channels.iter().position(|m| m.comp == comp && m.name == name);
+    let chan_prefix = |prefix: &str, name: &str| {
+        res.channels.iter().position(|m| m.comp.starts_with(prefix) && m.name == name)
+    };
     let mut src: Vec<Option<Src>> = (0..nn).map(|_| None).collect();
     for c in &project.components {
         let refrig = is_refrig(&c.kind);
         let thermal = is_thermal(&c.kind);
-        let fe_solid = c.kind == "fe_solid";
+        let hyd = crate::hyd::is_hyd(&c.kind);
+        let rom_th = crate::rom::couple::is_rom_thermal(&c.kind);
+        let echem_chem = is_echem_or_chem_thermal(&c.kind);
+        let fe_part = is_fe_thermal_part(&c.kind);
+        let fe_bc = is_fe_thermal_bc(&c.kind);
         let pts = library::interface_points(c);
-        let selected: Vec<(library::InterfaceDef, [f32; 2], [f32; 2], Option<usize>)> = if fe_solid {
+        let selected: Vec<(library::InterfaceDef, [f32; 2], [f32; 2], Option<usize>)> = if fe_part {
             let has_th_chan = res.channels.iter().any(|m| m.comp == c.name && m.name.contains("temperature"));
-            if !has_th_chan {
+            let has_heat_net = (0..nn).any(|n| nets.fe[n].iter().any(|(id, _)| *id == c.id));
+            if !has_th_chan && !has_heat_net {
                 continue;
             }
             pts.into_iter()
                 .filter_map(|(pd, pos, dir)| {
                     let net = (0..nn).find(|&n| nets.fe[n].iter().any(|(id, area)| *id == c.id && area == &pd.name));
-                    net.map(|n| (pd, pos, dir, Some(n)))
+                    if net.is_some() || pd.domain == Domain::Heat {
+                        Some((pd, pos, dir, net))
+                    } else {
+                        None
+                    }
                 })
                 .collect()
+        } else if fe_bc {
+            let has_bc_ch = res
+                .channels
+                .iter()
+                .any(|m| m.comp == c.name && (m.name.contains("temperature") || m.name.contains("heat")));
+            if !has_bc_ch {
+                continue;
+            }
+            pts.into_iter().map(|(pd, pos, dir)| (pd, pos, dir, None)).collect()
         } else {
             let dom_pts: Vec<_> = pts
                 .into_iter()
-                .filter(|(pd, _, _)| pd.domain == Domain::Heat || (refrig && pd.domain == Domain::Refrigerant))
+                .filter(|(pd, _, _)| {
+                    pd.domain == Domain::Heat
+                        || (refrig && pd.domain == Domain::Refrigerant)
+                        || (hyd && pd.domain == Domain::Liquid)
+                })
                 .collect();
             if dom_pts.is_empty() {
                 continue;
             }
             if !thermal
                 && !refrig
+                && !hyd
+                && !rom_th
+                && !echem_chem
                 && !dom_pts.iter().any(|(pd, _, _)| pd.domain == Domain::Heat && nets.wired(c.id, &pd.name))
             {
                 continue;
@@ -217,9 +365,15 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
                 && src[n].is_none()
             {
                 let offset_of = |i: usize| if res.channels[i].unit.contains('C') { K0 } else { 0.0 };
-                let ch = if fe_solid {
+                let ch = if fe_part {
                     chan(&c.name, &format!("{} temperature mean", pd.name))
                         .or_else(|| chan(&c.name, "part temperature mean"))
+                } else if c.kind == "th_s2s_enclosure" {
+                    let pfx = format!("{} [", c.name);
+                    chan_prefix(&pfx, "temperature").or_else(|| chan_prefix(&pfx, "surface temperature"))
+                } else if c.kind == "th_delphi" {
+                    let pfx = format!("{} [", c.name);
+                    chan(&c.name, "temperature").or_else(|| chan_prefix(&pfx, "temperature a"))
                 } else {
                     pin_temp_channel(&c.kind, &pd.name).and_then(|name| chan(&c.name, name))
                 };
@@ -236,11 +390,13 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         lo[1] = lo[1].min(c.pos[1] - 0.5 * size[1]);
         hi[0] = hi[0].max(c.pos[0] + 0.5 * size[0]);
         hi[1] = hi[1].max(c.pos[1] + 0.5 * size[1]);
+        let sub_prefix = format!("{} [", c.name);
+        let include_sub = matches!(c.kind.as_str(), "th_delphi" | "th_s2s_enclosure");
         let ch = res
             .channels
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.comp == c.name)
+            .filter(|(_, m)| m.comp == c.name || (include_sub && m.comp.starts_with(&sub_prefix)))
             .map(|(i, m)| (m.name.clone(), i))
             .collect();
         index.insert(c.id, ci);
@@ -353,19 +509,19 @@ pub fn build(project: &Project, res: &CaseResult) -> Option<ThermViz> {
         layout.ring = first.clone();
     }
 
-    // node temperatures at every frame
-    let nt = res.time.len();
+    // node temperatures at every frame (spill-safe; NaN when a node has no recorded temperature source)
     let mut temp = Vec::with_capacity(nt);
     for k in 0..nt {
+        let t_k = res.time_at(k).unwrap_or(0.0);
         let row: Vec<f32> = src
             .iter()
             .map(|s| {
                 let v = match s {
-                    Some(Src::Ch(i, off)) => res.data.get(*i).and_then(|d| d.get(k)).map(|v| v + off),
-                    Some(Src::Fun(f)) => Some(f.eval(res.time[k])),
+                    Some(Src::Ch(i, off)) => res.channel_at(*i, k).map(|v| v + off),
+                    Some(Src::Fun(f)) => Some(f.eval(t_k)),
                     None => None,
                 };
-                v.filter(|x| x.is_finite()).unwrap_or(293.15) as f32
+                v.filter(|x| x.is_finite()).map(|x| x as f32).unwrap_or(f32::NAN)
             })
             .collect();
         temp.push(row);

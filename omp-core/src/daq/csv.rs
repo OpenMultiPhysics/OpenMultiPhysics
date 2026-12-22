@@ -17,9 +17,63 @@
 use super::{DaqChannel, DaqFile, DaqFormat, DaqGroup, split_label_unit};
 use std::collections::BTreeMap;
 
+/// Splits a delimited line honouring RFC 4180 quoting: a field that starts with `"` (after optional blanks) runs to
+/// the closing quote, may contain the delimiter, and holds `""` for a literal quote. Fields that do not start with a
+/// quote are split and stripped exactly like in lines without any quote.
+fn split_quoted(line: &str, d: char) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let start = i;
+        // blanks in front of the opening quote (the delimiter itself may be a blank, e.g. tab)
+        while i < chars.len() && chars[i] != d && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            let mut field = String::new();
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        field.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                field.push(chars[i]);
+                i += 1;
+            }
+            // text between the closing quote and the delimiter is kept, blanks around it are not
+            let tail_start = i;
+            while i < chars.len() && chars[i] != d {
+                i += 1;
+            }
+            let tail: String = chars[tail_start..i].iter().collect();
+            out.push(format!("{}{}", field.trim(), tail.trim()));
+        } else {
+            i = start;
+            while i < chars.len() && chars[i] != d {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            out.push(raw.trim().trim_matches('"').trim().to_string());
+        }
+        if i < chars.len() {
+            i += 1; // the delimiter; a trailing one yields a last empty field, as with `split`
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn split_fields(line: &str, delim: Option<char>) -> Vec<String> {
     let strip = |s: &str| s.trim().trim_matches('"').trim().to_string();
     match delim {
+        Some(d) if line.contains('"') => split_quoted(line, d),
         Some(d) => line.split(d).map(strip).collect(),
         None => line.split_whitespace().map(strip).collect(),
     }

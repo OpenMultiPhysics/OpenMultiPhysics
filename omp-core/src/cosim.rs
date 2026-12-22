@@ -3119,6 +3119,51 @@ impl Built {
         if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
             push_electrodes(&mut self.sim, rt);
         }
+        let wired_v_all: Vec<Vec<f64>> = self
+            .electro
+            .iter()
+            .map(|ep| {
+                self.domains
+                    .get_typed::<CircuitRt>()
+                    .map(|rt| rt.electro_wired_voltages(ep))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let has_electro_th = self.electro.iter().any(|e| e.has_thermal_coupling());
+        let need_electro_picard =
+            self.electro.iter().any(|e| e.has_thermal_coupling() && (e.has_sigma_tc() || e.has_wired_electrodes()));
+        for (ep, wv) in self.electro.iter().zip(&wired_v_all) {
+            if ep.has_wired_electrodes() {
+                ep.sync_static_conduction(&mut self.sim, wv)?;
+            }
+        }
+        if need_electro_picard {
+            let mut th = self.domains.take_typed::<ThermalRt>();
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    ep.push_joule_heat(&mut self.sim, th.as_deref_mut());
+                }
+            }
+            if let Some(t) = th {
+                self.domains.put_typed(t);
+            }
+            if self.electro.iter().any(|e| e.has_wired_electrodes()) && self.domains.has(DomainId::Thermal) {
+                self.static_fields()?;
+                if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
+                    push_electrodes(&mut self.sim, rt);
+                }
+                for ep in &self.electro {
+                    if ep.has_wired_electrodes() {
+                        let wv = self
+                            .domains
+                            .get_typed::<CircuitRt>()
+                            .map(|rt| rt.electro_wired_voltages(ep))
+                            .unwrap_or_default();
+                        ep.sync_static_conduction(&mut self.sim, &wv)?;
+                    }
+                }
+            }
+        }
         if let Some(mut mag) = self.domains.take_typed::<MagRuntime>() {
             let r = if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
                 mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
@@ -3160,6 +3205,129 @@ impl Built {
             }
         }
         self.sim.do_static(nonlinear)?;
+        if need_electro_picard {
+            const MAX_ET_IT: usize = 30;
+            const TOL_ET_T: f64 = 1e-6;
+            const TOL_ET_P: f64 = 1e-7;
+            let mut relax = 1.0_f64;
+            let mut prev_dt = f64::INFINITY;
+            let mut prev_p = vec![0.0_f64; self.electro.len()];
+            let mut prev_wv: Vec<Vec<f64>> = self
+                .electro
+                .iter()
+                .map(|ep| {
+                    self.domains
+                        .get_typed::<CircuitRt>()
+                        .map(|rt| rt.electro_wired_voltages(ep))
+                        .unwrap_or_default()
+                })
+                .collect();
+            for _ in 0..MAX_ET_IT {
+                let mut max_dt = 0.0_f64;
+                for ep in &self.electro {
+                    if ep.has_thermal_coupling() {
+                        let th = self.domains.get_typed::<ThermalRt>();
+                        max_dt = max_dt.max(ep.pull_temperature_relaxed(&mut self.sim, th, relax)?);
+                    }
+                }
+                if max_dt > prev_dt * 0.95 && relax > 0.125 {
+                    relax *= 0.5;
+                }
+                prev_dt = max_dt;
+                let g_changed = self
+                    .domains
+                    .get_mut_typed::<CircuitRt>()
+                    .is_some_and(|rt| rt.refresh_electro_conductances());
+                let mut max_rel_dp = 0.0_f64;
+                let mut max_dv = 0.0_f64;
+                for (i, ep) in self.electro.iter().enumerate() {
+                    let wv = self
+                        .domains
+                        .get_typed::<CircuitRt>()
+                        .map(|rt| rt.electro_wired_voltages(ep))
+                        .unwrap_or_default();
+                    if ep.has_thermal_coupling() || ep.has_wired_electrodes() {
+                        ep.sync_static_conduction(&mut self.sim, &wv)?;
+                    }
+                    if ep.has_thermal_coupling() {
+                        let mut th = self.domains.take_typed::<ThermalRt>();
+                        let p_new = ep.push_joule_heat(&mut self.sim, th.as_deref_mut());
+                        if let Some(t) = th {
+                            self.domains.put_typed(t);
+                        }
+                        max_rel_dp = max_rel_dp.max((p_new - prev_p[i]).abs() / p_new.abs().max(1e-12));
+                        prev_p[i] = p_new;
+                    }
+                }
+                if self.domains.has(DomainId::Thermal) || g_changed {
+                    self.static_fields()?;
+                    if let Some(rt) = self.domains.get_typed::<CircuitRt>() {
+                        push_electrodes(&mut self.sim, rt);
+                    }
+                    for (i, ep) in self.electro.iter().enumerate() {
+                        let wv = self
+                            .domains
+                            .get_typed::<CircuitRt>()
+                            .map(|rt| rt.electro_wired_voltages(ep))
+                            .unwrap_or_default();
+                        for (a, b) in wv.iter().zip(&prev_wv[i]) {
+                            max_dv = max_dv.max((a - b).abs());
+                        }
+                        if wv.len() != prev_wv[i].len() {
+                            max_dv = f64::INFINITY;
+                        }
+                        prev_wv[i] = wv.clone();
+                        if ep.has_wired_electrodes() {
+                            ep.sync_static_conduction(&mut self.sim, &wv)?;
+                            if ep.has_thermal_coupling() {
+                                let mut th = self.domains.take_typed::<ThermalRt>();
+                                let p_new = ep.push_joule_heat(&mut self.sim, th.as_deref_mut());
+                                if let Some(t) = th {
+                                    self.domains.put_typed(t);
+                                }
+                                max_rel_dp = max_rel_dp.max((p_new - prev_p[i]).abs() / p_new.abs().max(1e-12));
+                                prev_p[i] = p_new;
+                            }
+                        }
+                    }
+                }
+                self.sim.do_static(nonlinear)?;
+                for ep in &self.electro {
+                    let wv = self
+                        .domains
+                        .get_typed::<CircuitRt>()
+                        .map(|rt| rt.electro_wired_voltages(ep))
+                        .unwrap_or_default();
+                    if ep.has_thermal_coupling() || ep.has_wired_electrodes() {
+                        ep.sync_static_conduction(&mut self.sim, &wv)?;
+                    }
+                }
+                if max_dt <= TOL_ET_T && max_rel_dp <= TOL_ET_P && max_dv <= 1e-8 {
+                    break;
+                }
+            }
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    let th = self.domains.get_typed::<ThermalRt>();
+                    ep.pull_temperature(&mut self.sim, th)?;
+                }
+                let wv = self
+                    .domains
+                    .get_typed::<CircuitRt>()
+                    .map(|rt| rt.electro_wired_voltages(ep))
+                    .unwrap_or_default();
+                if ep.has_thermal_coupling() || ep.has_wired_electrodes() {
+                    ep.sync_static_conduction(&mut self.sim, &wv)?;
+                }
+            }
+        } else if has_electro_th {
+            for ep in &self.electro {
+                if ep.has_thermal_coupling() {
+                    let th = self.domains.get_typed::<ThermalRt>();
+                    ep.pull_temperature(&mut self.sim, th)?;
+                }
+            }
+        }
         if has_mag_fe_deform || has_electro_mech {
             let tol = 1e-10 * self.size.max(1e-6);
             let n_nodes = self.sim.node_count();

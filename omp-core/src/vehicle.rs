@@ -39,21 +39,14 @@ pub const WHEELED_MODELS: &[&str] = &[
     "LMTV truck",
     "M-Role (full)",
 ];
-pub const TIRES: &[&str] = &[
-    "TMeasy",
-    "Pacejka 89",
-    "Pacejka 02",
-    "Fiala",
-    "TMsimple",
-    "Rigid",
-    "Rigid mesh",
-    "ANCF shell",
-    "Reissner shell",
-    "FEA (corotational)",
-];
+pub const TIRES: &[&str] =
+    &["TMeasy", "Pacejka 89", "Pacejka 02", "Fiala", "TMsimple", "Rigid", "Rigid mesh", "ANCF shell", "Reissner shell"];
 pub const ENGINES: &[&str] = &["Shafts", "Simple map", "Simple"];
-pub const TRANSMISSIONS: &[&str] =
-    &["Automatic (shafts)", "Automatic (simple map)", "Automatic (simple CVT)", "Manual (shafts)"];
+/// Transmissions of the wheeled models. The order is the bridge's `kTrans`. The CVT exists for the HMMWV models only
+/// (a model-check error for the others); no listed model builds a manual transmission.
+pub const TRANSMISSIONS: &[&str] = &["Automatic (shafts)", "Automatic (simple map)", "Automatic (simple CVT)"];
+/// Transmissions of the tracked models (M113, Marder): Chrono has shafts and simple-map automatic transmissions for them.
+pub const TRACKED_TRANSMISSIONS: &[&str] = &["Automatic (shafts)", "Automatic (simple map)"];
 pub const DRIVES: &[&str] = &["AWD", "RWD", "FWD", "Simple", "AWD 6x6", "AWD 8x8", "Simple XWD"];
 pub const BRAKES: &[&str] = &["Shafts", "Simple"];
 pub const STEERINGS: &[&str] = &["Pitman arm", "Pitman arm (compliant column)", "Rack-pinion"];
@@ -232,6 +225,58 @@ pub fn group(kind: &str) -> &'static str {
     }
 }
 
+/// First string value of `"key"` in a JSON text.
+fn json_str<'a>(t: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &t[t.find(&format!("\"{key}\""))? + key.len() + 2..];
+    let rest = &rest[rest.find(':')? + 1..];
+    let rest = &rest[rest.find('"')? + 1..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Tire templates that Chrono's `ReadTireJSON` builds (the tire files of other templates, the magic-formula parameter
+/// files and the retired Pacejka tire among them, have no class and are not offered).
+const TIRE_TEMPLATES: &[&str] = &[
+    "RigidTire",
+    "TMeasyTire",
+    "TMsimpleTire",
+    "FialaTire",
+    "Pac89Tire",
+    "Pac02Tire",
+    "ANCFTire",
+    "ReissnerTire",
+    "SolidFEATire",
+];
+
+/// Whether Chrono can build the subsystem file of type `ty` with the JSON text `t`: its tire template must be one
+/// that `ReadTireJSON` knows, and a solid axle needs its "Trackbar" block (the reader throws without it).
+fn buildable(ty: &str, t: &str) -> bool {
+    match ty {
+        "Tire" => json_str(t, "Template").is_some_and(|m| TIRE_TEMPLATES.contains(&m)),
+        "Suspension" => json_str(t, "Template") != Some("SolidAxle") || t.contains("\"Trackbar\""),
+        _ => true,
+    }
+}
+
+/// Whether the suspension template of the specification file `file` (relative to the vehicle data directory) can be
+/// steered; `None` when the file cannot be read. Chrono's `IsSteerable()` of the template classes: a steering
+/// mechanism assigned to an axle with another template has no effect on the wheels.
+pub fn suspension_steerable(file: &str) -> Option<bool> {
+    let t = std::fs::read_to_string(data(file)).ok()?;
+    const FIXED: &[&str] = &[
+        "DeDionAxle",
+        "LeafspringAxle",
+        "SAELeafspringAxle",
+        "RigidSuspension",
+        "RigidPinnedAxle",
+        "PushPipeAxle",
+        "RigidPanhardAxle",
+        "ThreeLinkIRS",
+        "SemiTrailingArm",
+        "SolidThreeLinkAxle",
+    ];
+    Some(!FIXED.contains(&json_str(&t, "Template")?))
+}
+
 /// Chrono::Vehicle JSON specification files by "Type" (relative to the vehicle data directory).
 fn catalog() -> &'static Vec<(String, String)> {
     static C: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
@@ -254,6 +299,9 @@ fn catalog() -> &'static Vec<(String, String)> {
                             let rest = &rest[a + 1..];
                             if let Some(b) = rest.find('"') {
                                 let ty = rest[..b].to_string();
+                                if !buildable(&ty, &t) {
+                                    continue;
+                                }
                                 let rel = p
                                     .strip_prefix(&root)
                                     .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -608,7 +656,7 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
 pub fn channel_notes(kind: &str) -> Option<&'static str> {
     match kind {
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" => Some(
-            "Chrono::Vehicle model (see [[manual:Vehicles]]).\n\n- Wire payloads, trailers and sensors to the chassis interface, which is an ordinary body owner\n- Wire a terrain and a driver to the systems interface\n- Use SparseQR (wheeled) or Barzilai-Borwein (tracked: a direct solver treats the lock clutches of the braked differential as rigid, so the vehicle cannot steer) as the solver; tracked vehicles run with the linearized Euler rule (dt ≤ 0.5 ms with SMC contact) or with HHT-α (about eight times slower; Euler implicit (Newton) and Newmark are switched to the linearized rule); wheeled vehicles also run with HHT-α or Euler implicit (Newton). Deformable (ANCF, Reissner, corotational) tires: use HHT-α with dt ≤ 0.5 ms and the default SparseQR solver (a fast multithreaded LU: Apple Accelerate or Pardiso); they keep their wheel spin at about 1.5 s of solver time per 0.5 ms step for a full HMMWV, while the linearized Euler rule loses the spin of the rotating tire mesh (see the integrator help)\n- A wheeled vehicle starts rolling at its initial speed (the nodes of deformable tires move with their wheel); a tracked vehicle starts with its track moving (shoes on the ground at rest). Bodies that ride on a moving vehicle need the same initial velocity\n- There is no ABS: a high brake pedal level locks the wheels (about 0.5 and above for the 4000 N·m road-vehicle brakes) and the stop becomes much longer",
+            "Chrono::Vehicle model (see [[manual:Vehicles]]).\n\n- Wire payloads, trailers and sensors to the chassis interface, which is an ordinary body owner\n- Wire a terrain and a driver to the systems interface\n- Use SparseQR (wheeled) or Barzilai-Borwein (tracked: a direct solver treats the lock clutches of the braked differential as rigid, so the vehicle cannot steer) as the solver; tracked vehicles run with the linearized Euler rule (dt ≤ 0.5 ms with SMC contact) or with HHT-α (about eight times slower; Euler implicit (Newton) and Newmark are switched to the linearized rule); wheeled vehicles also run with HHT-α or Euler implicit (Newton). Deformable (ANCF, Reissner) tires: use HHT-α with dt ≤ 0.5 ms and the default SparseQR solver (a fast multithreaded LU: Apple Accelerate or Pardiso); they keep their wheel spin at about 1.5 s of solver time per 0.5 ms step for a full HMMWV, while the linearized Euler rule loses the spin of the rotating tire mesh (see the integrator help)\n- A wheeled vehicle starts rolling at its initial speed (the nodes of deformable tires move with their wheel); a tracked vehicle starts with its track moving (shoes on the ground at rest). Bodies that ride on a moving vehicle need the same initial velocity\n- There is no ABS: a high brake pedal level locks the wheels (about 0.5 and above for the 4000 N·m road-vehicle brakes) and the stop becomes much longer",
         ),
         _ => None,
     }
@@ -619,7 +667,8 @@ fn defs_main() -> Vec<CompDef> {
         choice("model", "Vehicle model", "Main", WHEELED_MODELS, "HMMWV (full)"),
         choice("tire", "Tire model", "Subsystems", TIRES, "TMeasy"),
         choice("engine", "Engine", "Subsystems", ENGINES, "Shafts").help("used by models that offer engine options"),
-        choice("transmission", "Transmission", "Subsystems", TRANSMISSIONS, "Automatic (shafts)"),
+        choice("transmission", "Transmission", "Subsystems", TRANSMISSIONS, "Automatic (shafts)")
+            .help("used by models that offer transmission options; the simple CVT exists for the HMMWV models only"),
         choice("drive", "Driveline", "Subsystems", DRIVES, "AWD"),
         choice("brake", "Brakes", "Subsystems", BRAKES, "Simple"),
         choice("steering", "Steering", "Subsystems", STEERINGS, "Pitman arm"),
@@ -642,7 +691,7 @@ fn defs_main() -> Vec<CompDef> {
         choice("model", "Vehicle model", "Main", TRACKED_MODELS, "M113"),
         choice("shoe", "Track shoe", "Subsystems", &["Single pin", "Double pin"], "Single pin"),
         choice("engine", "Engine", "Subsystems", ENGINES, "Shafts"),
-        choice("transmission", "Transmission", "Subsystems", TRANSMISSIONS, "Automatic (shafts)"),
+        choice("transmission", "Transmission", "Subsystems", TRACKED_TRANSMISSIONS, "Automatic (shafts)"),
         choice(
             "driveline",
             "Driveline",
@@ -828,7 +877,7 @@ pub(crate) fn build_vehicle(cx: &mut Ctx, comp: &Component, p: &P) -> Result<Vec
             let (eng_opt, tr_opt) = if shaft_wired {
                 (2.0, 1.0)
             } else {
-                (idx(ENGINES, &p.choice("engine")), idx(TRANSMISSIONS, &p.choice("transmission")))
+                (idx(ENGINES, &p.choice("engine")), idx(TRACKED_TRANSMISSIONS, &p.choice("transmission")))
             };
             let opts = [
                 if p.choice("shoe") == "Double pin" { 1.0 } else { 0.0 },

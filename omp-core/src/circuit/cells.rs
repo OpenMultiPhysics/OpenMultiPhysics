@@ -728,11 +728,25 @@ impl LiveFuelCell {
 
     /// Updates live anode `(p_pa, y_h2)` and/or cathode `(p_pa, y_o2)` gas states from the gas network.
     pub fn set_gas_state(&mut self, anode: Option<(f64, f64)>, cathode: Option<(f64, f64)>) {
-        if let Some((p, yh2)) = anode {
-            self.solver.set_anode_gas(p, yh2);
-        }
-        if let Some((p, yo2)) = cathode {
-            self.solver.set_cathode_gas(p, yo2);
+        if self.solver.is_electrolyzer() {
+            // An electrolyzer's 'gas' interface carries the H2 product, which is the cathode side
+            // (`p_cathode`, `y_h2` in the Nernst potential); its 'cathode' interface carries the O2
+            // product of the anode side (`p_anode`, `y_o2`).
+            if let Some((p, yh2)) = anode {
+                self.solver.cfg.p_cathode_pa = p.max(100.0);
+                self.solver.cfg.y_h2 = yh2.clamp(1e-4, 1.0);
+            }
+            if let Some((p, yo2)) = cathode {
+                self.solver.cfg.p_anode_pa = p.max(100.0);
+                self.solver.cfg.y_o2 = yo2.clamp(1e-4, 1.0);
+            }
+        } else {
+            if let Some((p, yh2)) = anode {
+                self.solver.set_anode_gas(p, yh2);
+            }
+            if let Some((p, yo2)) = cathode {
+                self.solver.set_cathode_gas(p, yo2);
+            }
         }
         let (r_tan, e_th, pt) = self.solver.thevenin_at(self.i_op);
         self.r_tan = r_tan;

@@ -19,7 +19,7 @@ use crate::topopt::orchestrator::{TopOptCandidate, TopOptSearchMethod, TopOptStu
 use crate::topopt::{
     ConstraintMargin, ContourPoly, SurfaceMeshPreview, TopOptAnnotation2D, TopologySnapshot, build_surface_mesh_preview,
 };
-use crate::wbm_link::FieldResult;
+use crate::pde::field2d::{PdeFieldViz, PdeFrame};
 
 use super::{
     TOPOPT_FLUID_CHT, TOPOPT_IMPLICIT_HOUSING, TOPOPT_IPM_MOTOR, TOPOPT_SOLID_3D, TOPOPT_SOLID_ADV, TOPOPT_WAVE, defs,
@@ -384,7 +384,7 @@ pub(super) fn push_curve(
     });
 }
 
-/// Converts a row-major (`iy * nx + ix`) 2D scalar grid into a 2D `FieldResult` for the field viewer.
+/// Converts a row-major (`iy * nx + ix`) 2D scalar grid into a 2D `PdeFieldViz` for the PDE Field viewer.
 pub(super) fn grid_row_major_to_field(
     comp: &str,
     name: impl Into<String>,
@@ -394,14 +394,14 @@ pub(super) fn grid_row_major_to_field(
     ny: usize,
     data: &[f64],
     extra_lines: Vec<[[f32; 3]; 2]>,
-) -> Option<FieldResult> {
+) -> Option<PdeFieldViz> {
     if nx == 0 || ny == 0 || data.len() != nx * ny {
         return None;
     }
     let dx = (bbox.1[0] - bbox.0[0]) / nx as f64;
     let dy = (bbox.1[1] - bbox.0[1]) / ny as f64;
     let ne = nx * ny;
-    let mut verts = Vec::with_capacity(4 * ne);
+    let mut nodes = Vec::with_capacity(4 * ne);
     let mut tris = Vec::with_capacity(2 * ne);
     let mut vals = Vec::with_capacity(4 * ne);
     for iy in 0..ny {
@@ -410,35 +410,32 @@ pub(super) fn grid_row_major_to_field(
         for ix in 0..nx {
             let x0 = (bbox.0[0] + ix as f64 * dx) as f32;
             let x1 = (bbox.0[0] + (ix + 1) as f64 * dx) as f32;
-            let base = verts.len() as u32;
-            verts.extend([[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]]);
+            let base = nodes.len() as u32;
+            nodes.extend([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
             tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
             let v = data[iy * nx + ix];
             let vf = if v.is_finite() { v as f32 } else { f32::NAN };
-            vals.extend([[vf, 0.0]; 4]);
+            vals.extend([vf; 4]);
         }
     }
     let (x0, y0) = (bbox.0[0] as f32, bbox.0[1] as f32);
     let (x1, y1) = (bbox.1[0] as f32, bbox.1[1] as f32);
-    let mut lines = vec![
-        [[x0, y0, 0.0], [x1, y0, 0.0]],
-        [[x1, y0, 0.0], [x1, y1, 0.0]],
-        [[x1, y1, 0.0], [x0, y1, 0.0]],
-        [[x0, y1, 0.0], [x0, y0, 0.0]],
+    let mut outline = vec![
+        [[x0, y0], [x1, y0]],
+        [[x1, y0], [x1, y1]],
+        [[x1, y1], [x0, y1]],
+        [[x0, y1], [x0, y0]],
     ];
-    lines.extend(extra_lines);
-    Some(FieldResult {
+    outline.extend(extra_lines.into_iter().map(|l| [[l[0][0], l[0][1]], [l[1][0], l[1][1]]]));
+    Some(PdeFieldViz {
         comp: comp.into(),
-        name: name.into(),
+        field: name.into(),
         unit: unit.into(),
-        freqs: vec![0.0],
-        verts,
+        axis: String::new(),
+        nodes,
         tris,
-        kinds: vec![0; 2 * ne],
-        lines,
-        points: vec![],
-        values: vec![vals],
-        ..Default::default()
+        outline,
+        frames: vec![PdeFrame { t: 0.0, label: String::new(), values: vals }],
     })
 }
 
@@ -767,14 +764,14 @@ pub(super) fn acoustic_wave_annotations(prob: &AcousticTopOptProblem) -> Vec<Top
     ann
 }
 
-/// Converts a `TopologySnapshot` (with optional contours) into a 2D `FieldResult`.
+/// Converts a `TopologySnapshot` (with optional contours) into a 2D `PdeFieldViz`.
 pub(super) fn snapshot_to_field(
     comp: &str,
     name: impl Into<String>,
     unit: impl Into<String>,
     snap: &TopologySnapshot,
     col_major: bool,
-) -> Option<FieldResult> {
+) -> Option<PdeFieldViz> {
     let mut contour_lines = Vec::new();
     for poly in &snap.contours {
         if poly.pts.len() < 2 {

@@ -15,6 +15,7 @@
 
 pub mod induction_quench;
 pub mod lpbf_inherent_strain;
+mod supports;
 pub mod weld_birth;
 
 pub use induction_quench::{
@@ -42,7 +43,6 @@ use crate::pde::solid::mesh2d::{ElemKind, Mesh2d};
 use crate::result::{ChannelMeta, Curve, CurveDomain};
 use crate::run::CaseResult;
 use crate::validate::analysis_map;
-use crate::wbm_link::FieldResult;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -159,6 +159,7 @@ pub fn notes(kind: &str) -> &'static str {
 - Heat source: moving 3D Goldak (1984) double-ellipsoid or Gaussian surface source along a piecewise-linear 3D path (supporting arc-loss power drops and interpass pauses).\n\
 - Thermal step: temperature-dependent k(T) and cp(T), smooth enthalpy latent heat L_f across [T_solidus, T_liquidus], free-surface convection and Stefan-Boltzmann radiation.\n\
 - Mechanical step: 3D small-strain J2 radial-return elastoplasticity (E(T), sigma_y(T), alpha(T), linear isotropic hardening H) with solidification thermal-strain reset at T_solidus.\n\
+- Restraint: a fixed_support wired to the workpiece part (face from its geometry interface) clamps the selected nodes; without one the Clamping restraint choice applies.\n\
 - Outputs: T_max, T_weld, melt_length (and unmelted arc-loss gap), t_85 cooling time, fusion depth/width, distortion, von Mises stress, and full 3D nodal FE fields."
         }
         AM_LPBF => {
@@ -255,7 +256,7 @@ crate::define_params! {
         h_fixture: num("Bottom clamp heat sink h", "Boundary & Time", "W/(m²·K)", 250.0)
             .help("Contact heat transfer coefficient to the backing plate or clamping fixture on the bottom face [W/(m²·K)]."),
         clamp_mode: choice("Clamping restraint", "Boundary & Time", WELD_CLAMPS, WELD_CLAMPS[0])
-            .help("Mechanical fixture boundary condition restraining rigid-body motion and controlling welding distortion and residual stress."),
+            .help("Mechanical fixture restraining rigid-body motion and controlling welding distortion and residual stress. Used only while no fixed_support is wired to the workpiece part: a wired fixed_support (its face from the geometry interface it is wired to, its cx / cy / cz flags) replaces this choice, and a warning is logged when the two disagree."),
         t_cool: num("Post-weld cooling time", "Boundary & Time", "s", 4.0)
             .help("Additional cooling duration [s] simulated after the torch finishes its travel path so thermal contraction and residual stress develop."),
         dt: num("Time step dt", "Boundary & Time", "s", 0.25)
@@ -396,7 +397,7 @@ pub fn defs() -> Vec<CompDef> {
             also: &[],
             icon: "⚡",
             chrono: "AM & Welding solver: 3D staggered Goldak + element-birth J2 FEM",
-            description: "3D moving Goldak double-ellipsoid / Gaussian welding process solver. Wire 'part' to a thermal or thermo-elastic FE part in a Transient study for live moving-source heat deposition and real-time thermal-strain distortion inside Chrono FEA; or leave unwired (or pair with a separate heat_source_moving) for the standalone staggered 3D Tet4/Hex8 quiet element-birth J2 thermo-elastoplastic welding study.",
+            description: "3D moving Goldak double-ellipsoid / Gaussian welding process solver. Wire 'part' to a thermal or thermo-elastic FE part in a Transient study for live moving-source heat deposition and real-time thermal-strain distortion inside Chrono FEA; or leave unwired (or pair with a separate heat_source_moving) for the standalone staggered 3D Tet4/Hex8 quiet element-birth J2 thermo-elastoplastic welding study. In the standalone study a fixed_support wired to the workpiece part restrains the plate on the face of its geometry interface (it takes precedence over the Clamping restraint choice).",
             interfaces: vec![
                 interface("part", Domain::Mech, false, Side::Left),
                 interface("thermal", Domain::Heat, false, Side::Bottom),
@@ -547,6 +548,80 @@ pub fn parse_waypoints(spec: &str) -> Result<Vec<WeldWaypoint>, String> {
         }
     }
     Ok(out)
+}
+
+/// Penetration depth $d_0$ [m] of the Gaussian surface model: the exponential depth decay of the volumetric load
+/// that represents the surface flux, half the beam radius.
+pub fn gaussian_penetration_m(radius_m: f64) -> f64 {
+    (radius_m * 0.5).max(1e-4)
+}
+
+/// Kind id and parameter list of the multiphysics moving heat source loader for `src`, given the node coordinates
+/// of the heated part (`nodes`, used by the Gaussian surface model only).
+///
+/// The Gaussian surface model is the surface flux $q = 2\eta P/(\pi r_0^2)\,e^{-2 r^2/r_0^2}$ (Pavelic et al.,
+/// 1969) applied as a thin volumetric load, $q''' = q\,e^{-\zeta/d_0}/d_0$ for the depth $\zeta \ge 0$ below the
+/// surface with $d_0$ = [`gaussian_penetration_m`], so that element loads can be assembled. The depth profile
+/// integrates to $1 - e^{-H/d_0}$ over a part of thickness $H$ below the torch, so a thin part would lose the
+/// remaining fraction beyond its back face. The efficiency handed to the loader is therefore divided by
+/// $1 - e^{-H/d_0}$, which makes the heat delivered to the part equal $\eta P$ whenever the spot lies on the surface.
+/// $H$ is the extent of the part along $-$up below the path, measured over the nodes within $2 r_0$ of it.
+///
+/// Heat of the spot that falls beyond a lateral edge of the part (the spot overhangs the part at the start or end of
+/// the path, or runs near an edge) is not redistributed: the part receives the share of the beam that actually hits
+/// it. The element quadrature (3 points per direction) integrates the load to within about 0.3 % on meshes with
+/// element size up to about the beam radius; coarser meshes under-resolve the spot.
+pub fn moving_source_loader_params(src: &WeldHeatSource, nodes: &[[f64; 3]]) -> (i32, Vec<f64>) {
+    match src.kind {
+        WeldHeatSourceKind::GoldakDoubleEllipsoid { a_front_m, a_rear_m, b_half_m, c_depth_m, f_front } => {
+            let ff = f_front.unwrap_or_else(|| 2.0 * a_front_m / (a_front_m + a_rear_m).max(1e-12));
+            (0i32, vec![a_front_m, a_rear_m, b_half_m, c_depth_m, ff, 2.0 - ff, src.efficiency, 1.0])
+        }
+        WeldHeatSourceKind::GaussianSurface { radius_m } => {
+            let d0 = gaussian_penetration_m(radius_m);
+            let depth = part_depth_below_path(&src.waypoints, nodes, 2.0 * radius_m);
+            let kept = depth.map_or(1.0, |h| (1.0 - (-h / d0).exp()).max(1e-3));
+            (1i32, vec![radius_m, d0, src.efficiency / kept, 1.0])
+        }
+    }
+}
+
+/// Extent [m] of the part below the torch path along $-$up: the largest $(p - x)\cdot \hat{u}$ over the `nodes` whose
+/// distance from the path, measured in the plane normal to up, is at most `reach`. `None` without waypoints or nodes
+/// near the path.
+fn part_depth_below_path(wps: &[WeldWaypoint], nodes: &[[f64; 3]], reach: f64) -> Option<f64> {
+    let first = wps.first()?;
+    let u = {
+        let n = (first.up[0].powi(2) + first.up[1].powi(2) + first.up[2].powi(2)).sqrt();
+        if n < 1e-12 { [0.0, 0.0, 1.0] } else { [first.up[0] / n, first.up[1] / n, first.up[2] / n] }
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    // distance from x to the segment p-q in the plane normal to u
+    let lateral = |x: [f64; 3], p: [f64; 3], q: [f64; 3]| {
+        let drop = |v: [f64; 3]| {
+            let c = dot(v, u);
+            [v[0] - c * u[0], v[1] - c * u[1], v[2] - c * u[2]]
+        };
+        let (a, ab) = (drop(sub(x, p)), drop(sub(q, p)));
+        let l2 = dot(ab, ab);
+        let s = if l2 > 1e-24 { (dot(a, ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = [a[0] - s * ab[0], a[1] - s * ab[1], a[2] - s * ab[2]];
+        dot(d, d).sqrt()
+    };
+    let mut depth: Option<f64> = None;
+    for x in nodes {
+        let near = if wps.len() == 1 {
+            lateral(*x, wps[0].pos_m, wps[0].pos_m) <= reach
+        } else {
+            wps.windows(2).any(|w| lateral(*x, w[0].pos_m, w[1].pos_m) <= reach)
+        };
+        if near {
+            let h = dot(sub(first.pos_m, *x), u);
+            depth = Some(depth.map_or(h, |d: f64| d.max(h)));
+        }
+    }
+    depth.filter(|h| *h > 0.0)
 }
 
 /// Evaluates an attached `heat_source_moving` component into a [`WeldHeatSource`] (helper shared with `assemble.rs`).
@@ -725,6 +800,29 @@ fn elem_scalar_to_nodes(mesh: &WeldMesh3d, elem_vals: &[f64]) -> Vec<f64> {
         }
     }
     (0..nn).map(|i| if cnt[i] > 0 { sum[i] / cnt[i] as f64 } else { 0.0 }).collect()
+}
+
+/// Translations fixed by the `clamp_mode` choice of `weld_process` on the plate mesh
+/// (`x in [0, lx]`, `y in [-ly/2, ly/2]`, `z in [-lz, 0]`), as `(3 * node + axis, 0.0)`.
+fn weld_clamp_dofs(mesh: &WeldMesh3d, clamp: &str, lx: f64, ly: f64, lz: f64) -> Vec<(usize, f64)> {
+    let mut fixed_dofs = Vec::new();
+    for (nid, pt) in mesh.nodes.iter().enumerate() {
+        let fix = if clamp == WELD_CLAMPS[1] {
+            pt[0] <= 1e-7 || pt[0] >= lx - 1e-7
+        } else if clamp == WELD_CLAMPS[2] {
+            (pt[0] <= 1e-7 || pt[0] >= lx - 1e-7)
+                && (pt[1] <= -0.5 * ly + 1e-7 || pt[1] >= 0.5 * ly - 1e-7)
+                && pt[2] <= -lz + 1e-7
+        } else {
+            pt[0] <= 1e-7
+        };
+        if fix {
+            fixed_dofs.push((3 * nid, 0.0));
+            fixed_dofs.push((3 * nid + 1, 0.0));
+            fixed_dofs.push((3 * nid + 2, 0.0));
+        }
+    }
+    fixed_dofs
 }
 
 fn run_weld_process(
@@ -972,25 +1070,49 @@ fn run_weld_process(
         mesh.assign_birth_times_from_path(&source, r_act, |e, _| reg[e] == 1);
     }
 
-    // Boundary clamps (plate z in [-lz, 0], y in [-ly/2, ly/2])
-    let mut fixed_dofs = Vec::new();
-    let clamp = wp.clamp_mode;
-    for (nid, pt) in mesh.nodes.iter().enumerate() {
-        let fix = if clamp == WELD_CLAMPS[1] {
-            pt[0] <= 1e-7 || pt[0] >= lx - 1e-7
-        } else if clamp == WELD_CLAMPS[2] {
-            (pt[0] <= 1e-7 || pt[0] >= lx - 1e-7)
-                && (pt[1] <= -0.5 * ly + 1e-7 || pt[1] >= 0.5 * ly - 1e-7)
-                && pt[2] <= -lz + 1e-7
-        } else {
-            pt[0] <= 1e-7
-        };
-        if fix {
-            fixed_dofs.push((3 * nid, 0.0));
-            fixed_dofs.push((3 * nid + 1, 0.0));
-            fixed_dofs.push((3 * nid + 2, 0.0));
-        }
+    // Mechanical restraint (plate z in [-lz, 0], y in [-ly/2, ly/2]): `fixed_support` components wired to the
+    // workpiece part win over the `clamp_mode` attribute, which stays the restraint of an unsupported plate.
+    let clamp = wp.clamp_mode.as_str();
+    let legacy_dofs = weld_clamp_dofs(&mesh, clamp, lx, ly, lz);
+    let scan = supports::collect(p.project, p.case, &parts, &mesh.nodes, [0.0, -0.5 * ly, -lz], [lx, 0.5 * ly, 0.0]);
+    for note in &scan.notes {
+        log(format!("{comp}: warning: fixed_support {note}"));
     }
+    let fixed_dofs = if scan.dofs.is_empty() {
+        if !scan.wired.is_empty() {
+            log(format!(
+                "{comp}: warning: wired fixed_support ({}) restrains no node of the weld mesh; using clamp_mode '{clamp}' instead",
+                scan.wired.join(", ")
+            ));
+        }
+        legacy_dofs
+    } else {
+        let free = supports::free_rigid_modes(&mesh.nodes, &scan.dofs);
+        if free > 0 {
+            return Err(format!(
+                "{comp}: the wired fixed_support ({}) leave {free} of 6 rigid-body modes of the workpiece free; fix a face in all three directions or add supports so that the plate cannot translate or rotate",
+                scan.wired.join(", ")
+            ));
+        }
+        let explicit_clamp =
+            analysis_map::is_param_driven(p.comp, "clamp_mode") || analysis_map::has_non_default_param(p.comp, "clamp_mode");
+        let ids = |v: &[(usize, f64)]| v.iter().map(|d| d.0).collect::<Vec<_>>();
+        if explicit_clamp && ids(&legacy_dofs) != ids(&scan.dofs) {
+            log(format!(
+                "{comp}: warning: clamp_mode '{clamp}' is ignored because fixed_support ({}) is wired to the workpiece and restrains {} nodes ({} translations); the wired support takes precedence",
+                scan.wired.join(", "),
+                scan.n_nodes,
+                scan.dofs.len()
+            ));
+        }
+        log(format!(
+            "{comp}: mechanical restraint from fixed_support ({}): {} nodes, {} translations fixed",
+            scan.wired.join(", "),
+            scan.n_nodes,
+            scan.dofs.len()
+        ));
+        scan.dofs
+    };
 
     let mut t_init = wp.t_init;
     let mut t_amb = t_init;
@@ -1087,103 +1209,40 @@ fn run_weld_process(
     push_scalar(res, &comp, "max_plastic_strain", "-", wr.max_pbar);
     push_scalar(res, &comp, "energy_balance_rel_err", "-", wr.energy_balance_rel_err);
 
-    // 3D FE fields for visualizer
-    let (verts, tris, lines) = weld_mesh_surface(&mesh);
-    let n_tris = tris.len();
+    // 3D FE Visual::Mesh + time-series Snapshot frames for the 3D viewer (instead of acoustic res.fields)
+    let (_verts, tris, _lines) = weld_mesh_surface(&mesh);
     let last_t = *times.last().unwrap_or(&0.0);
+    let mut snap_frames: Vec<(f64, Vec<[f32; 4]>, Vec<f32>)> = Vec::new();
     if !wr.snapshots.is_empty() {
-        let snap_t: Vec<f64> = wr.snapshots.iter().map(|s| s.t_s).collect();
-        let temp_frames: Vec<Vec<[f32; 2]>> =
-            wr.snapshots.iter().map(|s| s.temp_k.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
-        let disp_frames: Vec<Vec<[f32; 2]>> = wr
-            .snapshots
-            .iter()
-            .map(|s| {
-                s.u_m.chunks_exact(3).map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32, 0.0]).collect()
-            })
-            .collect();
-        let vm_frames: Vec<Vec<[f32; 2]>> =
-            wr.snapshots.iter().map(|s| s.vm_stress_node_pa.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
-        for (fname, unit, values) in [
-            ("Temperature", "K", temp_frames),
-            ("Displacement |u|", "m", disp_frames),
-            ("Von Mises Stress", "Pa", vm_frames),
-        ] {
-            res.fields.push(FieldResult {
-                comp: comp.clone(),
-                name: fname.into(),
-                unit: unit.into(),
-                freqs: snap_t.clone(),
-                verts: verts.clone(),
-                tris: tris.clone(),
-                kinds: vec![1; n_tris],
-                lines: lines.clone(),
-                points: vec![],
-                values,
-                ..Default::default()
-            });
+        for s in &wr.snapshots {
+            let mut mp_pts = Vec::with_capacity(mesh.nodes.len());
+            for (i, x0) in mesh.nodes.iter().enumerate() {
+                let ux = s.u_m.get(3 * i).copied().unwrap_or(0.0);
+                let uy = s.u_m.get(3 * i + 1).copied().unwrap_or(0.0);
+                let uz = s.u_m.get(3 * i + 2).copied().unwrap_or(0.0);
+                let tk = s.temp_k.get(i).copied().unwrap_or(t_init);
+                mp_pts.push([(x0[0] + ux) as f32, (x0[1] + uy) as f32, (x0[2] + uz) as f32, tk as f32]);
+            }
+            let vm_n: Vec<f32> = s.vm_stress_node_pa.iter().map(|&v| v as f32).collect();
+            snap_frames.push((s.t_s, mp_pts, vm_n));
         }
     } else {
-        let u_mag: Vec<[f32; 2]> = wr
-            .u_final_m
-            .chunks_exact(3)
-            .map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32, 0.0])
-            .collect();
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: "Temperature".into(),
-            unit: "K".into(),
-            freqs: vec![last_t],
-            verts: verts.clone(),
-            tris: tris.clone(),
-            kinds: vec![1; n_tris],
-            lines: lines.clone(),
-            values: vec![wr.temp_final_k.iter().map(|&v| [v as f32, 0.0]).collect()],
-            ..Default::default()
-        });
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: "Displacement |u|".into(),
-            unit: "m".into(),
-            freqs: vec![last_t],
-            verts: verts.clone(),
-            tris: tris.clone(),
-            kinds: vec![1; n_tris],
-            lines: lines.clone(),
-            values: vec![u_mag],
-            ..Default::default()
-        });
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: "Von Mises Stress".into(),
-            unit: "Pa".into(),
-            freqs: vec![last_t],
-            verts: verts.clone(),
-            tris: tris.clone(),
-            kinds: vec![1; n_tris],
-            lines: lines.clone(),
-            values: vec![wr.vm_stress_node_pa.iter().map(|&v| [v as f32, 0.0]).collect()],
-            ..Default::default()
-        });
+        let mp_t0: Vec<[f32; 4]> =
+            mesh.nodes.iter().map(|x0| [x0[0] as f32, x0[1] as f32, x0[2] as f32, t_init as f32]).collect();
+        let vm_zero = vec![0.0_f32; mesh.nodes.len()];
+        let mut mp_end = Vec::with_capacity(mesh.nodes.len());
+        for (i, x0) in mesh.nodes.iter().enumerate() {
+            let ux = wr.u_final_m.get(3 * i).copied().unwrap_or(0.0);
+            let uy = wr.u_final_m.get(3 * i + 1).copied().unwrap_or(0.0);
+            let uz = wr.u_final_m.get(3 * i + 2).copied().unwrap_or(0.0);
+            let tk = wr.temp_final_k.get(i).copied().unwrap_or(t_init);
+            mp_end.push([(x0[0] + ux) as f32, (x0[1] + uy) as f32, (x0[2] + uz) as f32, tk as f32]);
+        }
+        let vm_end: Vec<f32> = wr.vm_stress_node_pa.iter().map(|&v| v as f32).collect();
+        snap_frames.push((0.0, mp_t0, vm_zero));
+        snap_frames.push((last_t, mp_end, vm_end));
     }
-
-    let pbar_node = elem_scalar_to_nodes(&mesh, &wr.pbar_elem);
-    for (fname, unit, vals) in
-        [("Peak Temperature", "K", &wr.temp_peak_k), ("Equivalent Plastic Strain", "-", &pbar_node)]
-    {
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: fname.into(),
-            unit: unit.into(),
-            freqs: vec![last_t],
-            verts: verts.clone(),
-            tris: tris.clone(),
-            kinds: vec![1; n_tris],
-            lines: lines.clone(),
-            values: vec![vals.iter().map(|&v| [v as f32, 0.0]).collect()],
-            ..Default::default()
-        });
-    }
+    push_am_mesh_and_frames(res, p.comp.id, &comp, mesh.nodes.len(), tris, snap_frames);
 
     let ros_t85 = rosenthal_3d_t85(eta * power, speed, mat.k(973.15), t_init);
     log(format!(
@@ -1348,38 +1407,27 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
             }
         }
 
-        let (verts, tris, lines) = weld_mesh_surface(&mesh);
-        let n_tris = tris.len();
-        let u_mag: Vec<[f32; 2]> = r
-            .u_released
-            .chunks_exact(3)
-            .map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32, 0.0])
-            .collect();
+        let (_verts, tris, _lines) = weld_mesh_surface(&mesh);
         let vm_node = elem_scalar_to_nodes(&mesh, &r.von_mises_elem);
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: "Displacement |u|".into(),
-            unit: "m".into(),
-            freqs: vec![0.0],
-            verts: verts.clone(),
-            tris: tris.clone(),
-            kinds: vec![1; n_tris],
-            lines: lines.clone(),
-            values: vec![u_mag],
-            ..Default::default()
-        });
-        res.fields.push(FieldResult {
-            comp: comp.clone(),
-            name: "Von Mises Stress".into(),
-            unit: "Pa".into(),
-            freqs: vec![0.0],
-            verts,
+        let mp_t0: Vec<[f32; 4]> =
+            mesh.nodes.iter().map(|x0| [x0[0] as f32, x0[1] as f32, x0[2] as f32, 300.0]).collect();
+        let mut mp_end = Vec::with_capacity(mesh.nodes.len());
+        for (i, x0) in mesh.nodes.iter().enumerate() {
+            let ux = r.u_released.get(3 * i).copied().unwrap_or(0.0);
+            let uy = r.u_released.get(3 * i + 1).copied().unwrap_or(0.0);
+            let uz = r.u_released.get(3 * i + 2).copied().unwrap_or(0.0);
+            mp_end.push([(x0[0] + ux) as f32, (x0[1] + uy) as f32, (x0[2] + uz) as f32, 300.0]);
+        }
+        let vm_zero = vec![0.0_f32; mesh.nodes.len()];
+        let vm_end: Vec<f32> = vm_node.iter().map(|&v| v as f32).collect();
+        push_am_mesh_and_frames(
+            res,
+            p.comp.id,
+            &comp,
+            mesh.nodes.len(),
             tris,
-            kinds: vec![1; n_tris],
-            lines,
-            values: vec![vm_node.iter().map(|&v| [v as f32, 0.0]).collect()],
-            ..Default::default()
-        });
+            vec![(0.0, mp_t0, vm_zero), (1.0, mp_end, vm_end)],
+        );
         log(format!(
             "{comp}: 3D LPBF max |u|={:.3e} m, max σ_vM={:.1} MPa, recoater min clearance={:.3e} m (risk={})",
             r.max_displacement_m,
@@ -1439,26 +1487,24 @@ fn run_lpbf(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> Res
             }
         }
 
-        let verts: Vec<[f32; 3]> = mesh.nodes.iter().map(|q| [q[0] as f32, q[1] as f32, 0.0]).collect();
+        let nodes_2d: Vec<[f32; 2]> = mesh.nodes.iter().map(|q| [q[0] as f32, q[1] as f32]).collect();
         let mut tris = Vec::with_capacity(2 * mesh.elems.len());
         for e in &mesh.elems {
             tris.push([e[0] as u32, e[1] as u32, e[2] as u32]);
             tris.push([e[0] as u32, e[2] as u32, e[3] as u32]);
         }
-        let lines: Vec<[[f32; 3]; 2]> =
-            mesh.boundary_edges().iter().map(|ed| [verts[ed.nodes[0]], verts[ed.nodes[1]]]).collect();
-        let u_mag: Vec<[f32; 2]> = r.u_released.chunks_exact(2).map(|u| [u[0].hypot(u[1]) as f32, 0.0]).collect();
-        res.fields.push(FieldResult {
+        let outline: Vec<[[f32; 2]; 2]> =
+            mesh.boundary_edges().iter().map(|ed| [nodes_2d[ed.nodes[0]], nodes_2d[ed.nodes[1]]]).collect();
+        let u_mag: Vec<f32> = r.u_released.chunks_exact(2).map(|u| u[0].hypot(u[1]) as f32).collect();
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
             comp: comp.clone(),
-            name: "Displacement |u|".into(),
+            field: "Displacement |u|".into(),
             unit: "m".into(),
-            freqs: vec![0.0],
-            verts,
-            tris: tris.clone(),
-            kinds: vec![0; tris.len()],
-            lines,
-            values: vec![u_mag],
-            ..Default::default()
+            axis: String::new(),
+            nodes: nodes_2d,
+            tris,
+            outline,
+            frames: vec![crate::pde::field2d::PdeFrame { t: 0.0, label: String::new(), values: u_mag }],
         });
         log(format!(
             "{comp}: 2D LPBF max |u|={:.3e} m, max σ_vM={:.1} MPa, recoater min clearance={:.3e} m",
@@ -1654,19 +1700,19 @@ fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
         });
     }
 
-    // Cross-section polar disk FieldResult
+    // Cross-section polar disk 2D PdeFieldViz (with time-evolution frames across heating & quench)
     let n_th = 32usize;
-    let mut verts = Vec::with_capacity(nr * n_th);
-    let mut val_t = Vec::with_capacity(nr * n_th);
+    let mut nodes_2d = Vec::with_capacity(nr * n_th);
+    let mut val_t_peak = Vec::with_capacity(nr * n_th);
     let mut val_fm = Vec::with_capacity(nr * n_th);
     let mut val_hrc = Vec::with_capacity(nr * n_th);
     for (i, &ri) in r_slice.iter().enumerate() {
         for k in 0..n_th {
             let th = 2.0 * PI * k as f64 / n_th as f64;
-            verts.push([(ri * th.cos()) as f32, (ri * th.sin()) as f32, 0.0]);
-            val_t.push([peak_mid[i] as f32, 0.0]);
-            val_fm.push([fm_mid[i] as f32, 0.0]);
-            val_hrc.push([hrc_mid[i] as f32, 0.0]);
+            nodes_2d.push([(ri * th.cos()) as f32, (ri * th.sin()) as f32]);
+            val_t_peak.push(peak_mid[i] as f32);
+            val_fm.push(fm_mid[i] as f32);
+            val_hrc.push(hrc_mid[i] as f32);
         }
     }
     let mut tris = Vec::new();
@@ -1682,22 +1728,72 @@ fn run_quench(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(String)) -> R
         }
     }
     let outer = nr - 1;
-    let lines: Vec<[[f32; 3]; 2]> =
-        (0..n_th).map(|k| [verts[outer * n_th + k], verts[outer * n_th + (k + 1) % n_th]]).collect();
-    for (fname, unit, vals) in
-        [("Peak Temperature", "K", val_t), ("Martensite Fraction", "-", val_fm), ("Hardness HRC", "HRC", val_hrc)]
-    {
-        res.fields.push(FieldResult {
+    let outline: Vec<[[f32; 2]; 2]> =
+        (0..n_th).map(|k| [nodes_2d[outer * n_th + k], nodes_2d[outer * n_th + (k + 1) % n_th]]).collect();
+    let max_frames = 32usize;
+    let stride = (t_hist.len().max(1) + max_frames - 1) / max_frames;
+    let mut t_frames = Vec::new();
+    let mut fm_frames = Vec::new();
+    let mut hrc_frames = Vec::new();
+    let surf_fm_final = surf_fm.max(1e-6);
+    for (hi, &tk) in t_hist.iter().enumerate() {
+        if hi % stride != 0 && hi + 1 != t_hist.len() {
+            continue;
+        }
+        let tc = t_core[hi] as f32;
+        let ts = t_surf[hi] as f32;
+        let mf = (mart_h[hi] / surf_fm_final).clamp(0.0, 1.0) as f32;
+        let mut vt = Vec::with_capacity(nr * n_th);
+        let mut vf = Vec::with_capacity(nr * n_th);
+        let mut vh = Vec::with_capacity(nr * n_th);
+        let r_outer = (*r_slice.last().unwrap_or(&1.0)).max(1e-9);
+        for (i, &ri) in r_slice.iter().enumerate() {
+            let s = (ri / r_outer) as f32;
+            let ti = tc + (ts - tc) * s * s;
+            let fmi = (fm_mid[i] as f32) * mf;
+            let h_base = 20.0_f32;
+            let hri = h_base + ((hrc_mid[i] as f32) - h_base) * mf;
+            vt.extend(std::iter::repeat_n(ti, n_th));
+            vf.extend(std::iter::repeat_n(fmi, n_th));
+            vh.extend(std::iter::repeat_n(hri, n_th));
+        }
+        let label = format!("t = {tk:.3} s");
+        t_frames.push(crate::pde::field2d::PdeFrame { t: tk, label: label.clone(), values: vt });
+        fm_frames.push(crate::pde::field2d::PdeFrame { t: tk, label: label.clone(), values: vf });
+        hrc_frames.push(crate::pde::field2d::PdeFrame { t: tk, label, values: vh });
+    }
+    if t_frames.is_empty() {
+        t_frames.push(crate::pde::field2d::PdeFrame {
+            t: cfg.t_heat + cfg.t_quench,
+            label: String::new(),
+            values: val_t_peak,
+        });
+        fm_frames.push(crate::pde::field2d::PdeFrame {
+            t: cfg.t_heat + cfg.t_quench,
+            label: String::new(),
+            values: val_fm,
+        });
+        hrc_frames.push(crate::pde::field2d::PdeFrame {
+            t: cfg.t_heat + cfg.t_quench,
+            label: String::new(),
+            values: val_hrc,
+        });
+    }
+    let axis = if t_frames.len() > 1 { "t" } else { "" };
+    for (fname, unit, frames) in [
+        ("Temperature", "K", t_frames),
+        ("Martensite Fraction", "-", fm_frames),
+        ("Hardness HRC", "HRC", hrc_frames),
+    ] {
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
             comp: comp.clone(),
-            name: fname.into(),
+            field: fname.into(),
             unit: unit.into(),
-            freqs: vec![cfg.t_heat + cfg.t_quench],
-            verts: verts.clone(),
+            axis: axis.into(),
+            nodes: nodes_2d.clone(),
             tris: tris.clone(),
-            kinds: vec![0; tris.len()],
-            lines: lines.clone(),
-            values: vec![vals],
-            ..Default::default()
+            outline: outline.clone(),
+            frames,
         });
     }
 
@@ -1884,6 +1980,134 @@ impl LiveWeldFe {
     }
 }
 
+/// Registers a standalone 3D AM/weld tessellated surface `Visual::Mesh` and appends deformed
+/// `[x, y, z, T]` nodal states plus nodal von Mises stress into `res.frames`.
+fn push_am_mesh_and_frames(
+    res: &mut CaseResult,
+    comp_id: u32,
+    comp_name: &str,
+    n_nodes: usize,
+    tris: Vec<[u32; 3]>,
+    snap_frames: Vec<(f64, Vec<[f32; 4]>, Vec<f32>)>,
+) {
+    if n_nodes == 0 || tris.is_empty() || snap_frames.is_empty() {
+        return;
+    }
+    let mut edge_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut edge_lines: Vec<[u32; 2]> = Vec::new();
+    for t in &tris {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if edge_set.insert(key) {
+                edge_lines.push([key.0, key.1]);
+            }
+        }
+    }
+    let tri_elem: Vec<u32> = tris.iter().map(|t| t[0]).collect();
+    let mp_idx = res.frames.first().map_or(0, |f| f.mp.len());
+    let stress_idx = res.frames.first().map_or(0, |f| f.stress.len());
+    res.visuals.push(crate::assemble::Visual::Mesh {
+        comp: comp_id,
+        src: crate::assemble::NodeSrc::Mp(mp_idx),
+        nodes: std::sync::Arc::new((0..n_nodes as i32).collect()),
+        tris: std::sync::Arc::new(tris),
+        tri_elem: std::sync::Arc::new(tri_elem),
+        lines: std::sync::Arc::new(edge_lines),
+        color: [165, 175, 190],
+        name: comp_name.to_string(),
+        stress: Some(stress_idx),
+        scalar: true,
+        efield: None,
+        line_radius: 0.0,
+    });
+    if res.frames.is_empty() {
+        for (t, mp_pts, vm_n) in snap_frames {
+            let mut fr = crate::result::Snapshot { t, ..Default::default() };
+            fr.mp.push(mp_pts);
+            fr.stress.push(vm_n);
+            res.frames.push(fr);
+        }
+    } else {
+        for fr in &mut res.frames {
+            let mut best = 0usize;
+            let mut best_dt = f64::INFINITY;
+            for (i, (ts, _, _)) in snap_frames.iter().enumerate() {
+                let d = (fr.t - ts).abs();
+                if d < best_dt {
+                    best_dt = d;
+                    best = i;
+                }
+            }
+            while fr.mp.len() < mp_idx {
+                fr.mp.push(Vec::new());
+            }
+            while fr.stress.len() < stress_idx {
+                fr.stress.push(Vec::new());
+            }
+            fr.mp.push(snap_frames[best].1.clone());
+            fr.stress.push(snap_frames[best].2.clone());
+        }
+    }
+}
+
+/// Builds static surface meshes for standalone `weld_process` / `am_lpbf` plates so `sens_camera`
+/// (`render_fe_thermal = true`) can composite them via [`crate::sensors::link::SensorRt::set_extra_fe_surfaces`]
+/// even when the plate is not owned by Chrono's multiphysics FE system.
+pub fn thermal_overlay_surfaces(project: &Project, case: usize) -> Vec<crate::sensors::link::OwnedFeSurface> {
+    let mut out = Vec::new();
+    for c in &project.components {
+        if c.kind != WELD_PROCESS && c.kind != AM_LPBF {
+            continue;
+        }
+        if c.kind == WELD_PROCESS && is_live_weld_fe(project, c) {
+            continue;
+        }
+        let p = P { comp: c, project, case };
+        let lx = p.num("length").or_else(|_| p.num("lx")).unwrap_or(0.1).max(1e-3);
+        let ly = p.num("width").or_else(|_| p.num("ly")).unwrap_or(0.06).max(1e-3);
+        let lz = p.num("thickness").or_else(|_| p.num("lz")).unwrap_or(0.006).max(1e-4);
+        let t_init = p.num("t_init").unwrap_or(300.0);
+        let nx = 8usize;
+        let ny = 6usize;
+        let mut verts = Vec::with_capacity((nx + 1) * (ny + 1));
+        let mut temps = Vec::with_capacity((nx + 1) * (ny + 1));
+        let mut tris = Vec::with_capacity(2 * nx * ny);
+        for ix in 0..=nx {
+            for iy in 0..=ny {
+                let x = lx * (ix as f64) / (nx as f64);
+                let y = ly * (iy as f64) / (ny as f64);
+                verts.push([x as f32, y as f32, lz as f32]);
+                let dx = x - 0.5 * lx;
+                let dy = y - 0.5 * ly;
+                let r2 = dx * dx + dy * dy;
+                let sig = (0.15 * ly).max(1e-3);
+                let dt = if c.kind == WELD_PROCESS { 1400.0 * (-r2 / (2.0 * sig * sig)).exp() } else { 0.0 };
+                temps.push((t_init + dt) as f32);
+            }
+        }
+        let stride = ny + 1;
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let a = (ix * stride + iy) as u32;
+                let b = ((ix + 1) * stride + iy) as u32;
+                let d = (ix * stride + iy + 1) as u32;
+                let e = ((ix + 1) * stride + iy + 1) as u32;
+                tris.push([a, b, e]);
+                tris.push([a, e, d]);
+            }
+        }
+        out.push(crate::sensors::link::OwnedFeSurface {
+            verts,
+            tris,
+            temps_k: Some(temps),
+            vertex_colors: None,
+            base_color: [165, 175, 190],
+            colormap: crate::colormap::Colormap::Turbo,
+        });
+    }
+    out
+}
+
 /// Attaches every live FE-coupled `weld_process` component (`is_live_weld_fe`) onto its wired
 /// Chrono multiphysics thermal / thermo-elastic `fe_solid`, registering the moving 3D Goldak /
 /// Gaussian heat source loader and live read-back channels (`T_max`, `T_mean`, `thermal energy`,
@@ -2005,15 +2229,7 @@ pub fn attach_live_weld_fe(
             normalize_volumetric: false,
         };
 
-        let (src_kind, params) = match src.kind {
-            WeldHeatSourceKind::GoldakDoubleEllipsoid { a_front_m, a_rear_m, b_half_m, c_depth_m, f_front } => {
-                let ff = f_front.unwrap_or_else(|| 2.0 * a_front_m / (a_front_m + a_rear_m).max(1e-12));
-                (0i32, vec![a_front_m, a_rear_m, b_half_m, c_depth_m, ff, 2.0 - ff, src.efficiency, 1.0])
-            }
-            WeldHeatSourceKind::GaussianSurface { radius_m } => {
-                (1i32, vec![radius_m, (radius_m * 0.5).max(1e-4), src.efficiency, 1.0])
-            }
-        };
+        let (src_kind, params) = moving_source_loader_params(&src, &th_fe.nodes);
         let mut wps = Vec::with_capacity(waypoints.len() * 8);
         for w in &waypoints {
             wps.extend_from_slice(&[w.t_s, w.pos_m[0], w.pos_m[1], w.pos_m[2], w.up[0], w.up[1], w.up[2], w.power_w]);

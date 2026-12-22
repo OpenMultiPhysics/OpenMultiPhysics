@@ -763,8 +763,21 @@ impl PlcSystemRt {
             // Commit actuator outputs onto target components
             for out_link in &inst.outputs {
                 if let Some(&u) = out_map.get(&out_link.tag) {
-                    if u.is_finite() {
-                        let _ = drive_plc_target(b, out_link.dom, out_link.fid, &out_link.comp, &out_link.key, u);
+                    if u.is_finite() && !drive_plc_target(b, out_link.dom, out_link.fid, &out_link.comp, &out_link.key, u)
+                    {
+                        let hint = match (out_link.dom, out_link.key.as_str()) {
+                            (TargetDomain::Valve, _) => {
+                                " (an expansion valve opening can only be driven on a thermostatic or high-pressure-control valve of a dynamic refrigerant loop: Transient study, compressor model Dynamic)"
+                            }
+                            (TargetDomain::Thermal, "h") => {
+                                " (a convection between two lumped thermal nodes, or one node and a fluid temperature, can be driven; one on a painted FE surface cannot)"
+                            }
+                            _ => "",
+                        };
+                        return Err(format!(
+                            "{}: output '{}' drives '{} | {}', which is not part of the model run{hint}",
+                            inst.comp, out_link.tag, out_link.comp, out_link.key
+                        ));
                     }
                 }
             }

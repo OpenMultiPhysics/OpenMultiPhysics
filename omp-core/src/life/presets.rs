@@ -460,12 +460,53 @@ pub fn delete_user_preset(name: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
+/// Keys that only a [`PowerModulePreset`] object carries.
+const POWER_MODULE_PRESET_KEYS: &[&str] = &[
+    "k_tech",
+    "bayerer_k",
+    "beta1",
+    "beta2",
+    "beta3",
+    "beta4",
+    "beta5",
+    "beta6",
+    "solder_n_ref",
+    "solder_dt_ref",
+    "solder_dnp_mm",
+    "solder_d_cte_ppm",
+    "solder_thick_mm",
+    "solder_crack_mm",
+    "solder_exempt",
+    "dbc_n_ref",
+    "dbc_dt_ref",
+    "dbc_exp",
+    "dbc_peel_factor",
+];
+
+/// Keys that only a [`ProjectionPreset`] object carries.
+const PROJECTION_PRESET_KEYS: &[&str] =
+    &["op_hours_per_year", "duty_factor", "design_life_years", "ref_quantile", "window_mode", "cycle_period_s"];
+
+/// Whether the JSON text `pj` is an object that has at least one of `keys`.
+fn json_has_any_key(pj: &str, keys: &[&str]) -> bool {
+    match serde_json::from_str::<serde_json::Value>(pj) {
+        Ok(serde_json::Value::Object(o)) => keys.iter().any(|k| o.contains_key(*k)),
+        _ => false,
+    }
+}
+
 /// Resolve a projection preset from inline `preset_json` (takes priority for portability) or
 /// named lookup `user_preset` in `~/.openmultiphysics/life_presets.json`.
+///
+/// Every field of a projection preset except `name` has a default, so a bare object of another preset type would
+/// also parse as one; a bare object is read as a projection preset only when it has none of the keys of a
+/// power-module technology preset (`preset_json` is shared by both kinds of preset).
 pub fn resolve_projection_preset(user_preset: &str, preset_json: &str) -> Option<ProjectionPreset> {
     let pj = preset_json.trim();
     if !pj.is_empty() {
-        if let Ok(p) = serde_json::from_str::<ProjectionPreset>(pj) {
+        if !json_has_any_key(pj, POWER_MODULE_PRESET_KEYS)
+            && let Ok(p) = serde_json::from_str::<ProjectionPreset>(pj)
+        {
             return Some(p);
         }
         if let Ok(LifePresetEntry::Projection(p)) = serde_json::from_str::<LifePresetEntry>(pj) {
@@ -492,10 +533,17 @@ pub fn resolve_projection_preset(user_preset: &str, preset_json: &str) -> Option
 }
 
 /// Resolve a custom power-module technology preset from inline `preset_json` or user library.
+///
+/// Every field of a power-module preset except `name` has a default, so an operating-profile object (a
+/// [`ProjectionPreset`] in the same `preset_json`) would also parse as one, with the technology factor 1 that then
+/// replaces the one of the chosen interconnect technology. A bare object is read as a power-module preset only
+/// when it has a key of that preset (`weibull_beta` alone counts when it has no operating-profile key).
 pub fn resolve_power_module_preset(user_preset: &str, preset_json: &str) -> Option<PowerModulePreset> {
     let pj = preset_json.trim();
     if !pj.is_empty() {
-        if let Ok(p) = serde_json::from_str::<PowerModulePreset>(pj) {
+        let is_pm = json_has_any_key(pj, POWER_MODULE_PRESET_KEYS)
+            || (json_has_any_key(pj, &["weibull_beta"]) && !json_has_any_key(pj, PROJECTION_PRESET_KEYS));
+        if is_pm && let Ok(p) = serde_json::from_str::<PowerModulePreset>(pj) {
             return Some(p);
         }
         if let Ok(LifePresetEntry::PowerModule(p)) = serde_json::from_str::<LifePresetEntry>(pj) {

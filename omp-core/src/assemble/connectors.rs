@@ -3,8 +3,8 @@
 
 use super::bcs::boundary_condition;
 use super::{
-    AnalysisReq, Anchor, ArrowMeta, ArrowSrc, Ctx, Extent, LinkStyle, P, Probe, Ref, Target, Visual, dot3,
-    parse_points, qrot,
+    AnalysisReq, Anchor, ArrowMeta, ArrowSrc, Ctx, Extent, LinkStyle, NodeSet, P, Probe, Ref, Target, Visual,
+    dot3, parse_points, qrot,
 };
 use crate::chrono::{FrameRef, Sim};
 use crate::library;
@@ -656,14 +656,36 @@ pub(super) fn connector(
             return Ok(());
         }
         "node_face_tie" => {
-            let nodes = match rf("nodes") {
-                Some(Ref::NodeXyz(n)) | Some(Ref::Frame(FrameRef::Node(n))) => vec![n],
-                Some(Ref::Set(s)) => s.nodes.clone(),
-                _ => return Err("connect 'nodes' to an FE connection area".into()),
-            };
+            let nodes_ref = rf("nodes");
             let faces = match rf("faces") {
                 Some(Ref::Set(s)) if !s.facets.is_empty() => s,
                 _ => return Err("connect 'faces' to a surface connection area of a solid or shell part".into()),
+            };
+            let gap = params::NodeFaceTieParams::try_read(p)?.max_gap;
+            // multiphysics solids (thermo-elastic and the like) keep their nodes in a field of their own: the tie
+            // goes through the field constraint (`mp_tie_node_face`) with the barycentric weights of the projection
+            match (&nodes_ref, faces.mp) {
+                (Some(Ref::Set(ns)), Some(_)) if ns.mp.is_some() => {
+                    let tied = mp_node_face_tie(cx, ns, &faces, gap)?;
+                    cx.log.push(format!("{name}: {tied} multiphysics node(s) tied to faces"));
+                    return Ok(());
+                }
+                (Some(Ref::Set(ns)), None) if ns.mp.is_some() => {
+                    return Err("'nodes' is a multiphysics solid but 'faces' is not: tie a multiphysics part only to \
+                                another multiphysics part"
+                        .into());
+                }
+                (_, Some(_)) => {
+                    return Err("'faces' is a multiphysics solid but 'nodes' is not: tie a multiphysics part only to \
+                                another multiphysics part"
+                        .into());
+                }
+                _ => {}
+            }
+            let nodes = match nodes_ref {
+                Some(Ref::NodeXyz(n)) | Some(Ref::Frame(FrameRef::Node(n))) => vec![n],
+                Some(Ref::Set(s)) => s.nodes.clone(),
+                _ => return Err("connect 'nodes' to an FE connection area".into()),
             };
             let pos = |cx: &mut Ctx, n: i32| {
                 let q = cx.sim.node_get(n);
@@ -684,7 +706,6 @@ pub(super) fn connector(
                 .collect();
             let tri_pos: Vec<[[f64; 3]; 3]> =
                 tris.iter().map(|t| [pos(cx, t[0]), pos(cx, t[1]), pos(cx, t[2])]).collect();
-            let gap = params::NodeFaceTieParams::try_read(p)?.max_gap;
             let mut tied = 0;
             for n in nodes {
                 let x = pos(cx, n);
@@ -1548,6 +1569,8 @@ pub(super) fn connector(
             let ratio = crate::mechviz::teeth::speed_ratio(gp.ratio, gp.teeth_in, gp.teeth_out)
                 .map_err(|e| format!("{name}: {e}"))?;
             let id = cx.sim.shaft_gearbox_add(ty, a, b, h, ratio, d1, d2)?;
+            cx.gear_backlash_handles
+                .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
             let eta = gp.eta.clamp(0.01, 1.0);
             let hw = mech_heat_wired(p.project, comp.id);
             if eta < 1.0 || hw {
@@ -1666,6 +1689,8 @@ pub(super) fn connector(
                         }
                     }
                     let id = cx.sim.shaft_couple_add(9, sh("A"), sh("B"), -1, &pvec, -1, -1)?;
+                    cx.gear_backlash_handles
+                        .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
                     cx.ch(name, "contact force", "N", Probe::Item(id, 0));
                 }
                 "freewheel" => {
@@ -1713,6 +1738,8 @@ pub(super) fn connector(
                         .map_err(|e| format!("{name}: {e}"))?;
                     let s_in = sh("in");
                     let id = cx.sim.shaft_couple_add(1, s_in, sh("out"), -1, &[ratio], -1, -1)?;
+                    cx.gear_backlash_handles
+                        .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
                     let eta = gp.eta.clamp(0.01, 1.0);
                     let hw = mech_heat_wired(p.project, comp.id);
                     if eta < 1.0 || hw {
@@ -1844,6 +1871,8 @@ pub(super) fn connector(
                         .map_err(|e| format!("{name}: {e}"))?;
                     let (s_c, s_r, s_s) = (sh("carrier"), sh("ring"), sh("sun"));
                     let id = cx.sim.shaft_couple_add(7, s_c, s_r, s_s, &[t0], -1, -1)?;
+                    cx.gear_backlash_handles
+                        .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
                     let eta = pp.eta.clamp(0.01, 1.0);
                     let hw = mech_heat_wired(p.project, comp.id);
                     if eta < 1.0 || hw {
@@ -2108,6 +2137,12 @@ fn anchor_local(cx: &mut Ctx, body: i32, world: [f64; 3]) -> [f64; 3] {
 
 /// Distance from point `x` to triangle `t`.
 fn point_tri_dist(x: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
+    point_tri_closest(x, t).0
+}
+
+/// Distance of `x` to the triangle `t` and the barycentric weights (of the vertices `t[0..3]`, summing to 1) of the
+/// closest point on the triangle.
+fn point_tri_closest(x: [f64; 3], t: &[[f64; 3]; 3]) -> (f64, [f64; 3]) {
     let (a, b, c) = (t[0], t[1], t[2]);
     let ab = sub(b, a);
     let ac = sub(c, a);
@@ -2117,7 +2152,7 @@ fn point_tri_dist(x: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
     let (d00, d01, d11) = (dot3(ab, ab), dot3(ab, ac), dot3(ac, ac));
     let den = d00 * d11 - d01 * d01;
     if den.abs() < 1e-30 {
-        return norm(ap);
+        return (norm(ap), [1.0, 0.0, 0.0]);
     }
     // barycentric coordinates of the projection, clamped to the triangle
     let mut v = (d11 * d1 - d01 * d2) / den;
@@ -2125,7 +2160,73 @@ fn point_tri_dist(x: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
     v = v.clamp(0.0, 1.0);
     w = w.clamp(0.0, 1.0 - v);
     let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
-    norm(sub(x, q))
+    (norm(sub(x, q)), [1.0 - v - w, v, w])
+}
+
+/// Ties every node of the multiphysics solid set `ns` (slave) to the nearest triangle of the surface facets of the
+/// multiphysics solid set `faces` (master): the slave displacement equals the barycentric combination of the three
+/// master nodal displacements, `u_s = Σ w_k u_mk` (`w_k` of the closest point of the triangle, clamped to it, `Σ w_k = 1`).
+/// Quadrilateral facets are split into two triangles along the first diagonal. Nodes farther than `gap` [m] from the
+/// master surface stay free. When both sets belong to the same solid, triangles that contain the node are skipped.
+/// Returns the number of tied nodes.
+fn mp_node_face_tie(cx: &mut Ctx, ns: &NodeSet, faces: &NodeSet, gap: f64) -> Result<usize, String> {
+    let (Some(slave), Some(master)) = (ns.mp, faces.mp) else {
+        return Err("node-to-face tie of multiphysics solids needs two multiphysics parts".into());
+    };
+    // positions of the master nodes (reference configuration), looked up by local node id of the master solid
+    let at: std::collections::HashMap<i32, [f64; 3]> =
+        faces.nodes.iter().copied().zip(faces.pos.iter().copied()).collect();
+    let mut tris: Vec<[i32; 3]> = vec![];
+    let mut tri_pos: Vec<[[f64; 3]; 3]> = vec![];
+    for (f, _) in &faces.facets {
+        // linear corners come first: 3 (triangle) or 4 (quadrilateral); mid-edge nodes of higher-order facets follow
+        let corners: &[[usize; 3]] = match f.len() {
+            3 | 6 => &[[0, 1, 2]],
+            4 | 8 => &[[0, 1, 2], [0, 2, 3]],
+            _ => &[],
+        };
+        for c in corners {
+            let t = [f[c[0]], f[c[1]], f[c[2]]];
+            if let (Some(a), Some(b), Some(d)) = (at.get(&t[0]), at.get(&t[1]), at.get(&t[2])) {
+                tris.push(t);
+                tri_pos.push([*a, *b, *d]);
+            }
+        }
+    }
+    if tris.is_empty() {
+        return Err("the 'faces' connection area has no usable surface facets".into());
+    }
+    let same_solid = slave == master;
+    let mut tied = 0;
+    for (&n, &x) in ns.nodes.iter().zip(&ns.pos) {
+        let best = tri_pos
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !same_solid || !tris[*i].contains(&n))
+            .map(|(i, t)| (i, point_tri_closest(x, t)))
+            .min_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        let Some((i, (d, mut w))) = best else { continue };
+        if d > gap {
+            continue;
+        }
+        // snap the weights of coincident nodes (1, 0, 0) and renormalize, so no near-zero terms enter the constraint
+        for wk in w.iter_mut() {
+            if wk.abs() < 1e-9 {
+                *wk = 0.0;
+            }
+        }
+        let sum: f64 = w.iter().sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        w = w.map(|v| v / sum);
+        cx.sim.mp_tie_node_face(slave, n, master, &tris[i], &w)?;
+        tied += 1;
+    }
+    if tied == 0 {
+        return Err(format!("no node is within {gap} m of the other surface"));
+    }
+    Ok(tied)
 }
 
 // ----------------------------------------------------------------- Mechanical friction / loss -> heat coupling

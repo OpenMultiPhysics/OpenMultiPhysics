@@ -527,10 +527,12 @@ pub(super) fn fe_part(
         let solid = cx.sim.mp_part_add(mode, etype, &xyz, &conn, m8)?;
         match physics.as_str() {
             "Elastoplastic J2 (multiphysics)" => {
+                // strain formulation: 0 = Green-Lagrange (additive), 1 = Hencky (logarithmic, multiplicative)
+                let hencky = if sp.strain_measure.starts_with("Finite") { 1.0 } else { 0.0 };
                 cx.sim.mp_material_set(
                     solid,
                     0,
-                    &[sp.rho, sp.e_mod, sp.nu, sp.sy, sp.h_iso, sp.sigma_inf, sp.voce_delta, sp.h_kin],
+                    &[sp.rho, sp.e_mod, sp.nu, sp.sy, sp.h_iso, sp.sigma_inf, sp.voce_delta, sp.h_kin, hencky],
                 )?;
                 cx.ch(name, "equivalent plastic strain max", "-", Probe::MpPlastic(solid, mesh.elems.len(), 0));
                 cx.ch(name, "equivalent plastic strain mean", "-", Probe::MpPlastic(solid, mesh.elems.len(), 1));
@@ -898,7 +900,11 @@ pub(super) fn fe_part(
         line_radius: line_radius as f32,
     });
     // channels
-    let whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
+    let mut whole = node_set(format!("{name}:all"), gid.clone(), mesh.nodes.clone(), mp, rot, scalar, thermal);
+    // linear solid elements: lumped nodal volumes weight the mean temperature of the part
+    if part_dim == PartDim::Solid && mesh.elems.iter().all(|e| e.len() == 4 || e.len() == 8) {
+        whole.node_vol = node_vol.clone();
+    }
     cx.set_channels(name, "part", &whole);
     if thermal
         && let Some(m) = mp

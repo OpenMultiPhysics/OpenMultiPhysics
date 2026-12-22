@@ -15,6 +15,8 @@
 //!    $$r_{\text{ref}} = \frac{|Q_{\text{cond}} - (Q_{\text{evap}} + W_{\text{comp}})|}{\max(|Q_{\text{cond}}|, 1\text{ W})} < 5\%$$
 //!    at the last frame for static / quasi-steady loops (and for the energies integrated over a Transient
 //!    run), for the integrated energies only for dynamic loops, which store refrigerant energy.
+//! 6. **Power-cycle first-law balance** of the Rankine / organic Rankine loops (feed pump and turbine):
+//!    $Q_{\text{boiler}} + P_{\text{pump}} = Q_{\text{cond}} + P_{\text{turbine}}$ within 2 % at the last frame.
 
 use crate::model::{Component, Project, StudyKind, Value};
 use crate::run::CaseResult;
@@ -75,6 +77,9 @@ pub fn audit_case(project: &Project, res: &CaseResult) -> PhysicsAudit {
         checks.push(c);
     }
     if let Some(c) = check_refrigeration_first_law(project, res, &comp_by_name) {
+        checks.push(c);
+    }
+    if let Some(c) = check_power_cycle_first_law(project, res, &comp_by_name) {
         checks.push(c);
     }
 
@@ -899,20 +904,23 @@ fn check_refrigeration_first_law(
     if cond.is_empty() || !has_evap || !has_comp {
         return None;
     }
-    let at = |k: usize| -> Option<(f64, f64)> {
+    let at = |k: usize| -> Option<(f64, f64, f64)> {
         let mut r = 0.0;
         let mut q = 0.0;
+        let mut max_term = 0.0f64;
         for &(i, w) in &terms {
             let v = *res.data.get(i)?.get(k)?;
             if !v.is_finite() {
                 return None;
             }
-            r += w * v;
+            let term = w * v;
+            r += term;
+            max_term = max_term.max(term.abs());
         }
         for &i in &cond {
             q += res.data[i][k];
         }
-        Some((r, q))
+        Some((r, q, max_term))
     };
     let n = res.data.get(terms[0].0).map_or(0, |s| s.len());
     if n == 0 {
@@ -924,7 +932,7 @@ fn check_refrigeration_first_law(
         let (mut e_r, mut e_q) = (0.0f64, 0.0f64);
         let mut prev: Option<(f64, f64, f64)> = None;
         for k in 0..n {
-            let Some((r, q)) = at(k) else {
+            let Some((r, q, _)) = at(k) else {
                 prev = None;
                 continue;
             };
@@ -940,8 +948,16 @@ fn check_refrigeration_first_law(
     } else {
         None
     };
-    // the last frame (no storage: static and quasi-steady loops)
-    let last = if dynamic { None } else { (0..n).rev().find_map(&at).map(|(r, q)| (r, q, r.abs() / q.abs().max(1.0))) };
+    // the last frame (no storage: static and quasi-steady loops); normalize consistently with
+    // `refrig::cycle::Cycle::energy_imbalance` so near-zero Q_cond from cancellation does not explode r / Q_cond
+    let last = if dynamic {
+        None
+    } else {
+        (0..n).rev().find_map(&at).map(|(r, q, max_term)| {
+            let scale = q.abs().max((q - r).abs()).max(max_term).max(1.0);
+            (r, q, r.abs() / scale)
+        })
+    };
     let (rel, detail) = match (last, integrated) {
         (_, Some((e_r, e_q, rel_e))) if dynamic => (
             rel_e,
@@ -986,6 +1002,71 @@ fn check_refrigeration_first_law(
         name: "First-law cycle energy balance".into(),
         status,
         detail,
+        residual: Some(rel),
+    })
+}
+
+/// First law of the Rankine / organic Rankine loops (owned by a feed pump): Q_boiler + P_pump = Q_cond + P_turbine,
+/// from the heat flows of the exchangers and the shaft powers of the pump and the turbine. The loops are quasi-steady
+/// (no stored energy), so the balance holds at every output frame; it is checked at the last one. Only models whose
+/// refrigerant loops are all power loops are checked: the channels do not say which loop an exchanger belongs to.
+fn check_power_cycle_first_law(
+    project: &Project,
+    res: &CaseResult,
+    comp_by_name: &HashMap<&str, &Component>,
+) -> Option<AuditCheck> {
+    let has = |k: &str| project.components.iter().any(|c| c.kind == k);
+    if !has("ref_turbine") || has("ref_compressor") {
+        return None;
+    }
+    let (mut q_in, mut q_out, mut p_pump, mut p_turb) = (0.0, 0.0, 0.0, 0.0);
+    let (mut n_in, mut n_out, mut n_turb) = (0, 0, 0);
+    for (i, ch) in res.channels.iter().enumerate() {
+        if ch.unit != "W" {
+            continue;
+        }
+        let Some(v) = res.data.get(i).and_then(|s| s.last()).copied() else { continue };
+        if !v.is_finite() {
+            return None;
+        }
+        match (comp_by_name.get(ch.comp.as_str()).map(|c| c.kind.as_str()), ch.name.as_str()) {
+            (Some("ref_evaporator"), "heat absorbed") => {
+                q_in += v;
+                n_in += 1;
+            }
+            (Some("ref_condenser"), "heat rejected") => {
+                q_out += v;
+                n_out += 1;
+            }
+            (Some("ref_pump"), "shaft power") => p_pump += v,
+            (Some("ref_turbine"), "shaft power") => {
+                p_turb += v;
+                n_turb += 1;
+            }
+            _ => {}
+        }
+    }
+    if n_in == 0 || n_out == 0 || n_turb == 0 {
+        return None;
+    }
+    let lhs = q_in + p_pump;
+    let rhs = q_out + p_turb;
+    let rel = (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1.0);
+    let status = if rel < 0.02 {
+        AuditStatus::Pass
+    } else if rel < 0.10 {
+        AuditStatus::Warn
+    } else {
+        AuditStatus::Fail
+    };
+    Some(AuditCheck {
+        category: "Refrigeration".into(),
+        name: "First-law power cycle energy balance".into(),
+        status,
+        detail: format!(
+            "Q_boiler + P_pump = {lhs:.1} W vs Q_cond + P_turbine = {rhs:.1} W at the end (rel imbalance {:.2}%)",
+            rel * 100.0
+        ),
         residual: Some(rel),
     })
 }

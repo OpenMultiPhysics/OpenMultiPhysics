@@ -13,7 +13,7 @@
 //!      bridge sampling ([`sample_radial_bridge_2d`]) + magnet containment / non-overlap checks, computes
 //!      exact closed-form magnet mass $m_{\mathrm{PM}}$, and emits 2D contours in [`TopologySnapshot`].
 //!    - **Stage 1 — 10% Overspeed Centrifugal Cyclic Stress (gate):** meshes only the 1-pole rotor
-//!      sector via [`mesh_implicit_multiregion_2d`] with [`SectorPinSpec`], stores the rotor mesh
+//!      sector via [`mesh_implicit_multiregion_2d_with_rings`] with [`SectorPinSpec`], stores the rotor mesh
 //!      and [`SectorBoundarySets`] in the per-candidate `state` slot, and solves static $k=0$ cyclic
 //!      centrifugal stress via [`solve_rotor_centrifugal_stress`] with
 //!      [`MagnetLoadModel::NoTensionRadialTransfer`].
@@ -68,7 +68,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::fe::implicit_mesh::{
-    ImplicitMesh2dOpts, SectorBoundarySets, SectorPinSpec, extract_sector_boundary_sets, mesh_implicit_multiregion_2d,
+    ImplicitMesh2dOpts, SectorBoundarySets, SectorPinSpec, extract_sector_boundary_sets,
+    mesh_implicit_multiregion_2d_with_rings,
 };
 use crate::fe::{ElemShape, Mesh, MeshParams};
 use crate::geom::dfm::{DfmSpec, DfmViolationKind, RadialBridgeSpec, evaluate_dfm_multi_2d, sample_radial_bridge_2d};
@@ -374,11 +375,12 @@ impl MotorTopOptSpec {
             core_kh: 165.0,
             core_ke: 0.45,
             core_alpha: 2.0,
-            // High-coercivity traction-grade Dy-doped NdFeB appropriate for 150+ °C rotor operation.
+            // High-coercivity EH-grade (~30 kOe) Dy-doped NdFeB for 150 °C traction rotor operation
+            // (HcJ(150 °C) = 896 kA/m > M_eq(150 °C) = 811 kA/m => B_knee(150 °C) = -0.113 T < 0).
             pm_spec: PmSpec {
                 br0: 1.24,
                 mu_rec: 1.05,
-                hcj0: 1.85e6,
+                hcj0: 2.39e6,
                 alpha_br: -0.0011,
                 alpha_hcj: -0.0050,
                 t_ref: 25.0,
@@ -425,11 +427,11 @@ impl MotorTopOptSpec {
     /// and mid-size EV powertrain spec for WLTC Class 3b drive-cycle efficiency optimization.
     pub fn ev_150kw_hairpin_ipm() -> Self {
         let baseline_mags = vec![IpmMagnetSpec {
-            center_r: 0.0695,
-            center_theta_rad: 0.218,
-            length: 0.0220,
+            center_r: 0.0705,
+            center_theta_rad: 0.216,
+            length: 0.0255,
             thickness: 0.0065,
-            tilt_rad: 0.980,
+            tilt_rad: 0.970,
             clearance: 0.0,
         }];
         // [in_dr_m, in_dth_rad, in_rad_scale, out_dr_m, out_dth_rad, out_rad_scale]
@@ -465,11 +467,13 @@ impl MotorTopOptSpec {
             core_kh: 160.0,
             core_ke: 0.45,
             core_alpha: 2.0,
-            // High-coercivity UH-grade sintered NdFeB appropriate for 150 °C traction rotor operation.
+            // High-coercivity EH-grade sintered NdFeB (30 kOe class) so the linear coercivity model
+            // retains a negative knee flux density B_knee(150 degC) = -0.079 T (HcJ = 896 kA/m >
+            // M_eq = 837 kA/m) under peak -I_d demagnetization at 150 degC.
             pm_spec: PmSpec {
                 br0: 1.28,
                 mu_rec: 1.05,
-                hcj0: 1.99e6,
+                hcj0: 2.39e6,
                 alpha_br: -0.0011,
                 alpha_hcj: -0.0050,
                 t_ref: 25.0,
@@ -1409,7 +1413,11 @@ impl CachedStatorMotorHarness {
         let x_min = (r_in * sector_span.cos()).min(r_gap_mid * sector_span.cos()).min(0.0);
         let bbox = ([x_min - 0.001, -0.001], [r_gap_mid + 0.001, y_max + 0.001]);
 
-        let mesh = mesh_implicit_multiregion_2d(&regions, bbox, &mesh_params, &opts, Some(cancel))?;
+        // Insert conformal radial rings at the rotor OD and half-gap midpoint so the thin Arkkio
+        // torque band is meshed with two pure air-gap layers and zero straddling cut triangles.
+        let rotor_rings = [r_out, 0.5 * (r_out + r_gap_mid)];
+        let mesh =
+            mesh_implicit_multiregion_2d_with_rings(&regions, bbox, &mesh_params, &opts, &rotor_rings, Some(cancel))?;
         let tol = (0.05 * self.spec.air_gap_m).clamp(1e-6, 1e-4);
         let sets = extract_sector_boundary_sets(&mesh, &pin, tol);
 
@@ -2055,10 +2063,11 @@ impl CachedStatorMotorHarness {
         let base_model = self.build_sliding_model(rotor_em.clone(), rotor_sets);
 
         // Build a compact 4x3 (id, iq) mini-grid plus worst-case (-I_max, 0) demagnetization point.
-        // Using MappedMachine + MotorDrive::torque_envelope resolves narrow high-speed field-weakening
-        // / MTPV voltage ellipses continuously without coarse ray-angle quantization errors.
-        let id_sub = [-imax, -0.70 * imax, -0.35 * imax, 0.0];
-        let iq_pos_sub = [0.15 * imax, 0.55 * imax, imax];
+        // Place (-0.62, 0.76) * I_max (|I| = 0.981 * I_max, gamma = 39.2 deg) near the typical IPM
+        // MTPA peak so bilinear interpolation on MappedMachine does not sag across a wide chord,
+        // while keeping full high-speed field-weakening resolution toward (-I_max, 0.15 * I_max).
+        let id_sub = [-imax, -0.62 * imax, -0.32 * imax, 0.0];
+        let iq_pos_sub = [0.15 * imax, 0.76 * imax, imax];
         let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(13);
         for ii in 0..id_sub.len() {
             for jj in 0..iq_pos_sub.len() {
@@ -2932,7 +2941,9 @@ impl TopOptPhysics for CachedStatorMotorHarness {
             2 => {
                 let t0 = Instant::now();
                 let (mesh, sets, rotor_em) = ensure_rotor_em(cache)?;
-                let stg2_angles = self.opts.n_angles.clamp(1, 2);
+                // Honor caller n_angles up to 5 so 3-angle and 5-angle sweeps cancel the dominant
+                // loaded slot-harmonic torque ripple instead of aliasing with a 2-angle average.
+                let stg2_angles = self.opts.n_angles.clamp(1, 5);
                 let stg2 = self.run_stage2_checks(&rotor_em, &sets, stg2_angles, cancel)?;
 
                 cache.peak_torque_nm = stg2.peak_torque_nm;
@@ -3755,9 +3766,10 @@ fn build_cached_stator_model(
         n_arc: opts.stator_n_arc.max(12),
         n_rad: opts.stator_n_rad.max(4),
     };
+    let half_gap = (r_st_in - r_gap_mid).max(1e-4);
     let mesh_opts = ImplicitMesh2dOpts {
-        refine_passes: 3,
-        thin_feature_size: Some(slot_w.min(0.8 * (r_st_in - r_gap_mid).max(0.0005))),
+        refine_passes: (opts.rotor_refine_passes + 1).clamp(3, 5),
+        thin_feature_size: Some(slot_w.min(0.8 * half_gap)),
         sector_pin: Some(pin),
     };
     let mesh_params = MeshParams {
@@ -3770,7 +3782,12 @@ fn build_cached_stator_model(
     let x_min = (r_gap_mid * sector_span.cos()).min(r_st_out * sector_span.cos()).min(0.0);
     let bbox = ([x_min - 0.001, -0.001], [r_st_out + 0.001, y_max + 0.001]);
 
-    let stator_mesh = mesh_implicit_multiregion_2d(regs, bbox, &mesh_params, &mesh_opts, None)?;
+    // Insert conformal radial rings at the stator half-gap midpoint, stator bore, slot-lip
+    // corner radius, and slot bottom so the Arkkio band and tooth tips are free of coarse
+    // radial straddling cut triangles.
+    let stator_rings = [0.5 * (r_gap_mid + r_st_in), r_st_in, r_slot_in, r_yoke_in];
+    let stator_mesh =
+        mesh_implicit_multiregion_2d_with_rings(regs, bbox, &mesh_params, &mesh_opts, &stator_rings, None)?;
     let tol = (0.05 * spec.air_gap_m).clamp(1e-6, 1e-4);
     let sets = extract_sector_boundary_sets(&stator_mesh, &pin, tol);
     let stator_gap_edges = extract_inner_arc_edges(&stator_mesh, r_gap_mid, [0.0, 0.0], tol);
@@ -4655,8 +4672,8 @@ mod tests {
         // 4. Verify radial_bridge_m is decoupled from min_dfm_wall_m when bridge sits between
         //    min_outer_bridge_m (1.0 mm) and min_web_m (1.2 mm).
         let mut th_mid_bridge = th_base.clone();
-        // Baseline EV outer bridge is ~4.4 mm; push outward by ~3.3 mm -> ~1.1 mm bridge.
-        th_mid_bridge[8] = 0.0043;
+        // Baseline EV outer bridge is ~2.15 mm (cap_out_dr_m_0 = 1.0 mm); push outward by ~1.05 mm -> ~1.1 mm bridge.
+        th_mid_bridge[8] = 0.00205;
         let st0_mid = harness.eval_stage(0, &th_mid_bridge, false, &mut state, &cancel).expect("stage 0 mid bridge");
         let rb_mm = st0_mid.metrics["radial_bridge_mm"];
         assert!(rb_mm < 1.25 && rb_mm > 0.85, "test setup expected ~1.1 mm bridge, got {rb_mm:.3} mm");

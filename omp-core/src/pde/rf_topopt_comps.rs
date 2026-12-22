@@ -50,7 +50,6 @@ use crate::topopt::{
     build_surface_mesh_preview, cad_assembly_to_domain_2d, extract_density_contours_2d,
 };
 use crate::validate::analysis_map;
-use crate::wbm_link::FieldResult;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -288,11 +287,12 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         match c.kind.as_str() {
             RF_WAVEGUIDE_2D => {
                 if !is_wired_to_topopt(project, c.id) && !rf_topopt_only(project) {
-                    err(
-                        out,
-                        c.id,
-                        "RF waveguide must run standalone, have its companion parts/ports wired to it on the model map, or connect 'domain' to a Wave Inverse Design TopOpt ('topopt_wave') study".into(),
-                    );
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(c.id),
+                        conn: None,
+                        msg: "RF waveguide coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into(),
+                    });
                 }
                 for k in ["width_a", "length_l", "slab_eps_r", "slab_mu_r", "f_start", "f_stop"] {
                     check_pos(out, k);
@@ -580,13 +580,19 @@ fn run_rf_waveguide(
 
     let fc = cutoff_frequency(width_a, mode, 1.0, 1.0);
     let mid_idx = n_freq / 2;
+    let max_field_frames = 64usize;
+    let frame_stride = (n_freq + max_field_frames - 1) / max_field_frames;
 
     let mut freqs = Vec::with_capacity(n_freq);
     let mut s11_db = Vec::with_capacity(n_freq);
     let mut s21_db = Vec::with_capacity(n_freq);
+    let mut s11_deg = Vec::with_capacity(n_freq);
     let mut s21_deg = Vec::with_capacity(n_freq);
     let mut passivity = Vec::with_capacity(n_freq);
-    let mut mid_field = None;
+    let mut field_nodes: Option<Vec<[f32; 2]>> = None;
+    let mut field_tris: Option<Vec<[u32; 3]>> = None;
+    let mut mag_frames: Vec<crate::pde::field2d::PdeFrame> = Vec::new();
+    let mut re_frames: Vec<crate::pde::field2d::PdeFrame> = Vec::new();
     let mut mid_s21_mag = 0.0_f64;
 
     for i in 0..n_freq {
@@ -600,11 +606,48 @@ fn run_rf_waveguide(
         freqs.push(f);
         s11_db.push(20.0 * m11.max(1e-12).log10());
         s21_db.push(20.0 * m21.max(1e-12).log10());
+        s11_deg.push(sol.s11.arg().to_degrees());
         s21_deg.push(sol.s21.arg().to_degrees());
         passivity.push(m11 * m11 + m21 * m21);
         if i == mid_idx {
             mid_s21_mag = m21;
-            mid_field = Some(sol);
+        }
+        if i % frame_stride == 0 || i == mid_idx || i + 1 == n_freq {
+            let nnx = sol.nx_total + 1;
+            let nny = sol.ny + 1;
+            if field_nodes.is_none() {
+                let mut nodes = Vec::with_capacity(nnx * nny);
+                for ix in 0..nnx {
+                    for iy in 0..nny {
+                        nodes.push([sol.x_coords[ix] as f32, sol.y_coords[iy] as f32]);
+                    }
+                }
+                let mut tris = Vec::with_capacity(2 * sol.nx_total * sol.ny);
+                for ix in 0..sol.nx_total {
+                    for iy in 0..sol.ny {
+                        let n00 = (ix * nny + iy) as u32;
+                        let n10 = ((ix + 1) * nny + iy) as u32;
+                        let n11 = ((ix + 1) * nny + iy + 1) as u32;
+                        let n01 = (ix * nny + iy + 1) as u32;
+                        tris.push([n00, n10, n11]);
+                        tris.push([n00, n11, n01]);
+                    }
+                }
+                field_nodes = Some(nodes);
+                field_tris = Some(tris);
+            }
+            let mut mag_vals = Vec::with_capacity(nnx * nny);
+            let mut re_vals = Vec::with_capacity(nnx * nny);
+            for ix in 0..nnx {
+                for iy in 0..nny {
+                    let c = sol.field[ix * nny + iy];
+                    mag_vals.push(c.norm() as f32);
+                    re_vals.push(c.re as f32);
+                }
+            }
+            let label = format!("{:.3} GHz", f * 1e-9);
+            mag_frames.push(crate::pde::field2d::PdeFrame { t: f, label: label.clone(), values: mag_vals });
+            re_frames.push(crate::pde::field2d::PdeFrame { t: f, label, values: re_vals });
         }
         progress((i + 1) as f32 / n_freq as f32);
     }
@@ -621,7 +664,44 @@ fn run_rf_waveguide(
     push_curve(res, comp, "|S11| (dB)", "frequency", "Hz", "dB", freqs.clone(), s11_db.clone());
     push_curve(res, comp, "|S21| (dB)", "frequency", "Hz", "dB", freqs.clone(), s21_db.clone());
     push_curve(res, comp, "|S11|^2 + |S21|^2", "frequency", "Hz", "-", freqs.clone(), passivity.clone());
-    push_curve(res, comp, "arg(S21)", "frequency", "Hz", "deg", freqs, s21_deg);
+    push_curve(res, comp, "arg(S11)", "frequency", "Hz", "deg", freqs.clone(), s11_deg.clone());
+    push_curve(res, comp, "arg(S21)", "frequency", "Hz", "deg", freqs.clone(), s21_deg.clone());
+
+    res.spectra.push(crate::wbm_link::Spectrum {
+        comp: comp.into(),
+        name: "|S11|".into(),
+        unit: "dB".into(),
+        freq: freqs.clone(),
+        data: s11_db.clone(),
+    });
+    res.spectra.push(crate::wbm_link::Spectrum {
+        comp: comp.into(),
+        name: "|S21|".into(),
+        unit: "dB".into(),
+        freq: freqs.clone(),
+        data: s21_db.clone(),
+    });
+    res.spectra.push(crate::wbm_link::Spectrum {
+        comp: comp.into(),
+        name: "arg(S11)".into(),
+        unit: "deg".into(),
+        freq: freqs.clone(),
+        data: s11_deg,
+    });
+    res.spectra.push(crate::wbm_link::Spectrum {
+        comp: comp.into(),
+        name: "arg(S21)".into(),
+        unit: "deg".into(),
+        freq: freqs.clone(),
+        data: s21_deg,
+    });
+    res.spectra.push(crate::wbm_link::Spectrum {
+        comp: comp.into(),
+        name: "|S11|^2 + |S21|^2".into(),
+        unit: "-".into(),
+        freq: freqs,
+        data: passivity.clone(),
+    });
 
     push_metric(res, comp, "cutoff frequency", fc, "Hz");
     push_metric(res, comp, "mid-band |S11|", s11_db[mid_idx], "dB");
@@ -630,58 +710,36 @@ fn run_rf_waveguide(
     push_metric(res, comp, "max passivity |S11|^2+|S21|^2", max_pass, "-");
     push_metric(res, comp, "analytic |S21| error (mid-band)", s21_err, "-");
 
-    push_scalar_channel(res, comp, "|S11| mid-band", "dB", s11_db[mid_idx]);
-    push_scalar_channel(res, comp, "|S21| mid-band", "dB", s21_db[mid_idx]);
-    push_scalar_channel(res, comp, "passivity mid-band", "-", passivity[mid_idx]);
-
-    if let Some(mf) = mid_field {
-        let nnx = mf.nx_total + 1;
-        let nny = mf.ny + 1;
-        let mut verts = Vec::with_capacity(nnx * nny);
-        let mut vals = Vec::with_capacity(nnx * nny);
-        for ix in 0..nnx {
-            for iy in 0..nny {
-                verts.push([mf.x_coords[ix] as f32, mf.y_coords[iy] as f32, 0.0]);
-                let c = mf.field[ix * nny + iy];
-                vals.push([c.re as f32, c.im as f32]);
-            }
-        }
-        let mut tris = Vec::with_capacity(2 * mf.nx_total * mf.ny);
-        for ix in 0..mf.nx_total {
-            for iy in 0..mf.ny {
-                let n00 = (ix * nny + iy) as u32;
-                let n10 = ((ix + 1) * nny + iy) as u32;
-                let n11 = ((ix + 1) * nny + iy + 1) as u32;
-                let n01 = (ix * nny + iy + 1) as u32;
-                tris.push([n00, n10, n11]);
-                tris.push([n00, n11, n01]);
-            }
-        }
-        let field_name = match pol {
-            Polarization::TeEz => "electric field E_z",
-            Polarization::TmHz => "magnetic field H_z",
+    if let (Some(nodes), Some(tris)) = (field_nodes, field_tris) {
+        let outline = vec![
+            [[0.0, 0.0], [length_l as f32, 0.0]],
+            [[length_l as f32, 0.0], [length_l as f32, width_a as f32]],
+            [[length_l as f32, width_a as f32], [0.0, width_a as f32]],
+            [[0.0, width_a as f32], [0.0, 0.0]],
+        ];
+        let (mag_name, re_name, unit) = match pol {
+            Polarization::TeEz => ("|E_z|", "Re(E_z)", "V/m"),
+            Polarization::TmHz => ("|H_z|", "Re(H_z)", "A/m"),
         };
-        let unit = match pol {
-            Polarization::TeEz => "V/m",
-            Polarization::TmHz => "A/m",
-        };
-        res.fields.push(FieldResult {
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
             comp: comp.into(),
-            name: field_name.into(),
+            field: mag_name.into(),
             unit: unit.into(),
-            freqs: vec![mf.freq_hz],
-            verts,
+            axis: "f".into(),
+            nodes: nodes.clone(),
+            tris: tris.clone(),
+            outline: outline.clone(),
+            frames: mag_frames,
+        });
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
+            comp: comp.into(),
+            field: re_name.into(),
+            unit: unit.into(),
+            axis: "f".into(),
+            nodes,
             tris,
-            kinds: vec![0; 2 * mf.nx_total * mf.ny],
-            lines: vec![
-                [[0.0, 0.0, 0.0], [length_l as f32, 0.0, 0.0]],
-                [[length_l as f32, 0.0, 0.0], [length_l as f32, width_a as f32, 0.0]],
-                [[length_l as f32, width_a as f32, 0.0], [0.0, width_a as f32, 0.0]],
-                [[0.0, width_a as f32, 0.0], [0.0, 0.0, 0.0]],
-            ],
-            points: vec![],
-            values: vec![vals],
-            ..Default::default()
+            outline,
+            frames: re_frames,
         });
     }
 
@@ -898,7 +956,7 @@ fn push_quad_scalar_field(
     lines: Vec<[[f32; 3]; 2]>,
 ) {
     let ne = nx * ny;
-    let mut verts = Vec::with_capacity(4 * ne);
+    let mut nodes_2d = Vec::with_capacity(4 * ne);
     let mut tris = Vec::with_capacity(2 * ne);
     let mut vals = Vec::with_capacity(4 * ne);
     for ix in 0..nx {
@@ -907,25 +965,23 @@ fn push_quad_scalar_field(
             let x1 = (x_orig + (ix + 1) as f64 * hx) as f32;
             let y0 = (y_orig + iy as f64 * hy) as f32;
             let y1 = (y_orig + (iy + 1) as f64 * hy) as f32;
-            let base = verts.len() as u32;
-            verts.extend([[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]]);
+            let base = nodes_2d.len() as u32;
+            nodes_2d.extend([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
             tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
             let v = col_vals[ix * ny + iy] as f32;
-            vals.extend([[v, 0.0]; 4]);
+            vals.extend([v; 4]);
         }
     }
-    res.fields.push(FieldResult {
+    let outline: Vec<[[f32; 2]; 2]> = lines.iter().map(|l| [[l[0][0], l[0][1]], [l[1][0], l[1][1]]]).collect();
+    res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
         comp: comp.into(),
-        name: name.into(),
+        field: name.into(),
         unit: unit.into(),
-        freqs: vec![0.0],
-        verts,
+        axis: String::new(),
+        nodes: nodes_2d,
         tris,
-        kinds: vec![0; 2 * ne],
-        lines,
-        points: vec![],
-        values: vec![vals],
-        ..Default::default()
+        outline,
+        frames: vec![crate::pde::field2d::PdeFrame { t: 0.0, label: String::new(), values: vals }],
     });
 }
 

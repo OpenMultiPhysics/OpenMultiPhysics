@@ -226,7 +226,7 @@ fn shell_strain_energy_density(r: [f32; 8], e: f64, nu: f64, h: f64) -> f64 {
 /// elemental Cauchy stress tensors (`res.stress_tensors`), 3D volume cells (`res.fe_volumes`),
 /// shell mesh areas (`res.visuals`), and component material parameters (`E`, `nu`, `t`).
 pub fn compute_fe_strain_energy(project: &Project, res: &CaseResult) -> Vec<f64> {
-    let nt = res.time.len();
+    let nt = res.sample_count();
     if nt == 0 || res.stress_tensors.is_empty() || res.frames.is_empty() {
         return vec![0.0; nt];
     }
@@ -351,7 +351,8 @@ pub fn compute_fe_strain_energy(project: &Project, res: &CaseResult) -> Vec<f64>
         part_series.entry(sf.part.as_str()).or_default().push((sf.t, u_part));
     }
 
-    // Interpolate each part's strain energy series onto res.time and sum
+    // Interpolate each part's strain energy series onto res.time (spill-safe) and sum
+    let times = res.time_cow();
     let mut total = vec![0.0; nt];
     for (_, mut pts) in part_series {
         if pts.is_empty() {
@@ -359,7 +360,7 @@ pub fn compute_fe_strain_energy(project: &Project, res: &CaseResult) -> Vec<f64>
         }
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut cursor = 0usize;
-        for (k, &t) in res.time.iter().enumerate() {
+        for (k, &t) in times.iter().enumerate() {
             while cursor + 1 < pts.len() && pts[cursor + 1].0 <= t {
                 cursor += 1;
             }
@@ -386,7 +387,8 @@ fn role_of(kind: &str) -> &'static str {
         "tsda" | "bushing" | "distance" => "spring",
         "rsda" | "torsion_spring" => "rspring",
         "gear" | "gearbox" | "planetary" | "gear_3d" | "pulley" | "screw" | "rack_pinion" | "elastic_gear" => "gear",
-        "clutch" | "brake" | "freewheel" | "torque_converter" => "clutch",
+        "clutch" | "brake" | "freewheel" | "torque_converter" | "bearing_journal" | "bearing_rolling"
+        | "joint_brake" => "clutch",
         "motor_speed"
         | "motor_angle"
         | "torque_source"
@@ -398,8 +400,19 @@ fn role_of(kind: &str) -> &'static str {
         | "motor_driveline_lin"
         | "lin_actuator"
         | "hydraulic_actuator"
-        | "prescribed_motion" => "source",
-        "force" | "pressure" => "load",
+        | "prescribed_motion"
+        | "el_pmsm"
+        | "el_induction"
+        | "el_dc_motor"
+        | "el_voice_coil"
+        | "el_solenoid"
+        | "gas_cylinder"
+        | "gas_turbine"
+        | "hyd_turbine"
+        | "hyd_cylinder"
+        | "ref_turbine"
+        | "mag_motion_link" => "source",
+        "force" | "pressure" | "hyd_pump" | "ref_compressor" | "ref_pump" | "rom_shaft" | "gas_compressor" => "load",
         "revolute" | "spherical" | "prismatic" | "cylindrical" | "universal" | "fixed_joint" | "planar" | "rev_sph"
         | "rev_trans" | "oldham" | "rev_prismatic" => "joint",
         "vt_cam" => "vt_cam",
@@ -413,29 +426,57 @@ fn role_of(kind: &str) -> &'static str {
 
 use crate::circuit::viz::route;
 
+/// Cross-domain mechanical shaft / 3D transducer, bearing, brake, ROM, and rotordynamics kinds
+/// included in the mechanical schematic alongside pure mechanical components.
+const EXTRA_MECH_KINDS: &[&str] = &[
+    "el_pmsm",
+    "el_induction",
+    "el_dc_motor",
+    "el_voice_coil",
+    "el_solenoid",
+    "gas_cylinder",
+    "gas_turbine",
+    "gas_compressor",
+    "hyd_pump",
+    "hyd_turbine",
+    "hyd_cylinder",
+    "ref_compressor",
+    "ref_pump",
+    "ref_turbine",
+    "bearing_journal",
+    "bearing_rolling",
+    "joint_brake",
+    "mag_motion_link",
+    "rom_shaft",
+    "rotor_dynamics",
+];
+
 /// Whether the component is part of the mechanical schematic.
 fn is_mech(c: &crate::model::Component) -> bool {
-    if super::circuit::is_circuit(&c.kind)
-        || c.kind.starts_with("gas_")
-        || c.kind.starts_with("th_")
-        || c.kind.starts_with("chem_")
+    let extra = EXTRA_MECH_KINDS.contains(&c.kind.as_str());
+    if !extra
+        && (super::circuit::is_circuit(&c.kind)
+            || c.kind.starts_with("gas_")
+            || c.kind.starts_with("th_")
+            || c.kind.starts_with("chem_"))
     {
         return false;
     }
-    match library::def(&c.kind) {
-        Some(d) => {
-            d.cat != Cat::Electric
-                && d.interfaces.iter().any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain))
-        }
-        None => false,
+    if !extra && library::def(&c.kind).is_none_or(|d| d.cat == Cat::Electric) {
+        return false;
     }
+    // Use dynamic `interfaces_of` so `fe_line`, `fe_shell`, and `fe_solid` connection areas are seen.
+    library::interfaces_of(c)
+        .into_iter()
+        .any(|p| matches!(p.domain, Domain::Mech | Domain::Shaft | Domain::Valvetrain))
 }
 
 /// Builds the visualization of the mechanical system from a finished case (transient: every frame;
 /// static: initial and equilibrium; modal / frequency: the base state); `energy` is `Sim::energy()` at
 /// every frame. None for models without mechanical components.
 pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option<MechViz> {
-    if res.time.is_empty() {
+    let nt = res.sample_count();
+    if nt == 0 {
         return None;
     }
     let mut layout = MechLayout::default();
@@ -645,8 +686,7 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
 
     let nt = res.time.len();
     let ch = |c: &MechGeo, name: &str| c.ch.iter().find(|x| x.0 == name).map(|x| x.1);
-    let val =
-        |ci: Option<usize>, k: usize| ci.and_then(|i| res.data.get(i)).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
+    let val = |ci: Option<usize>, k: usize| ci.and_then(|i| res.channel_at(i, k)).unwrap_or(0.0);
     let par = |c: &MechGeo, n: &str| c.par.iter().find(|x| x.0 == n).map(|x| x.1).unwrap_or(0.0);
     let bodies: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "body").collect();
     let grounds: Vec<usize> = (0..nc).filter(|c| layout.comps[*c].role == "ground").collect();
@@ -716,12 +756,17 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
         (n > 1e-12 && ch(g, "quaternion w").is_some()).then_some([w / n, x / n, y / n, z / n])
     };
 
+    let times = res.time_cow();
     let fe_strain = compute_fe_strain_energy(project, res);
     let mut bush_d = vec![[0.0f64; 6]; nc];
     let mut viz = MechViz { layout: layout.clone(), ..Default::default() };
     let (mut w_in, mut e_diss) = (0.0f64, 0.0f64);
     for k in 0..nt {
-        let dt = if k == 0 { 0.0 } else { res.time[k] - res.time[k - 1] };
+        let dt = if k == 0 {
+            0.0
+        } else {
+            times.get(k).zip(times.get(k - 1)).map(|(&t1, &t0)| t1 - t0).unwrap_or(0.0)
+        };
         let mut p_abs = vec![0.0f64; nc];
         let (mut e_el, mut p_src, mut p_dis) = (0.0f64, 0.0f64, 0.0f64);
         for (i, c) in layout.comps.iter().enumerate() {
@@ -789,7 +834,24 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                     }
                 }
                 "clutch" => {
-                    let d = val(ch(c, "dissipated power"), k);
+                    let d = match c.kind.as_str() {
+                        "bearing_journal" | "bearing_rolling" => val(ch(c, "power loss"), k).max(0.0),
+                        "joint_brake" => {
+                            if let Some(idx) = ch(c, "dissipated power") {
+                                val(Some(idx), k).max(0.0)
+                            } else {
+                                let t_vec = [
+                                    val(ch(c, "reaction Tx"), k),
+                                    val(ch(c, "reaction Ty"), k),
+                                    val(ch(c, "reaction Tz"), k),
+                                ];
+                                let wa = peer_of(i, "A").map(|(pi, _)| comp_omega(pi, k)).unwrap_or([0.0; 3]);
+                                let wb = peer_of(i, "B").map(|(pi, _)| comp_omega(pi, k)).unwrap_or([0.0; 3]);
+                                dot3(t_vec, sub3(wb, wa)).abs()
+                            }
+                        }
+                        _ => val(ch(c, "dissipated power"), k),
+                    };
                     p_abs[i] = d;
                     p_dis += d;
                 }
@@ -847,13 +909,77 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                             let vb = pb_peer.map(|(pi, iface)| comp_vel(pi, &iface, k, dt)).unwrap_or([0.0; 3]);
                             f_act * dot3(sub3(vb, va), u)
                         }
+                        "el_pmsm" | "el_induction" | "el_dc_motor" => {
+                            ch(c, "mechanical power").map(|x| val(Some(x), k)).unwrap_or_else(|| {
+                                val(ch(c, "electromagnetic torque"), k) * val(ch(c, "speed"), k)
+                            })
+                        }
+                        "el_voice_coil" => {
+                            ch(c, "mechanical power")
+                                .map(|x| val(Some(x), k))
+                                .unwrap_or_else(|| val(ch(c, "force"), k) * val(ch(c, "velocity"), k))
+                        }
+                        "el_solenoid" => val(ch(c, "force"), k) * val(ch(c, "velocity"), k),
+                        "gas_cylinder" => {
+                            let trq = val(ch(c, "indicated torque"), k) - val(ch(c, "friction torque"), k);
+                            let omega = peer_of(i, "crank")
+                                .or_else(|| peer_of(i, "shaft"))
+                                .map(|(pi, _)| val(ch(&layout.comps[pi], "speed"), k))
+                                .unwrap_or(0.0);
+                            trq * omega
+                        }
+                        "gas_turbine" => val(ch(c, "power"), k),
+                        "hyd_turbine" => {
+                            val(ch(c, "torque"), k) * val(ch(c, "speed"), k) * (std::f64::consts::PI / 30.0)
+                        }
+                        "ref_turbine" => ch(c, "shaft power").map(|x| val(Some(x), k)).unwrap_or_else(|| {
+                            val(ch(c, "torque"), k) * val(ch(c, "speed"), k) * (std::f64::consts::PI / 30.0)
+                        }),
+                        "hyd_cylinder" => {
+                            ch(c, "hydraulic power")
+                                .map(|x| val(Some(x), k))
+                                .unwrap_or_else(|| val(ch(c, "hydraulic force"), k) * val(ch(c, "speed"), k))
+                        }
+                        "mag_motion_link" => {
+                            let v = val(ch(c, "velocity"), k);
+                            if ch(c, "torque z").is_some() && meta[i].shaft_wired {
+                                let t_vec = [
+                                    val(ch(c, "torque x"), k),
+                                    val(ch(c, "torque y"), k),
+                                    val(ch(c, "torque z"), k),
+                                ];
+                                dot3(t_vec, meta[i].axis) * v
+                            } else {
+                                val(ch(c, "force |F|"), k) * v
+                            }
+                        }
                         _ => 0.0,
                     });
                     p_abs[i] = -p;
                     p_src += p;
                 }
                 "load" => {
-                    let p = match c.kind.as_str() {
+                    match c.kind.as_str() {
+                        // Shaft-driven loads absorb positive mechanical power from the shaft.
+                        "hyd_pump" => {
+                            p_abs[i] =
+                                val(ch(c, "torque"), k) * val(ch(c, "speed"), k) * (std::f64::consts::PI / 30.0);
+                        }
+                        "ref_compressor" | "ref_pump" => {
+                            p_abs[i] = ch(c, "shaft power").map(|x| val(Some(x), k)).unwrap_or_else(|| {
+                                val(ch(c, "torque"), k) * val(ch(c, "speed"), k) * (std::f64::consts::PI / 30.0)
+                            });
+                        }
+                        "rom_shaft" => {
+                            p_abs[i] = ch(c, "power")
+                                .map(|x| val(Some(x), k))
+                                .unwrap_or_else(|| val(ch(c, "load torque"), k) * val(ch(c, "speed"), k));
+                        }
+                        "gas_compressor" => {
+                            p_abs[i] = val(ch(c, "power"), k);
+                        }
+                        _ => {
+                            let p = match c.kind.as_str() {
                         "force" => {
                             if let Some((pi, iface)) = peer_of(i, "to") {
                                 let is_moment = ch(c, "applied moment").is_some()
@@ -917,10 +1043,17 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
                                 .unwrap_or([0.0; 3]);
                             dot3(f, v)
                         }
-                        _ => 0.0,
-                    };
-                    p_abs[i] = -p;
-                    p_src += p;
+                                _ => 0.0,
+                            };
+                            p_abs[i] = -p;
+                            p_src += p;
+                        }
+                    }
+                    // work taken off the shaft by a driven machine leaves the mechanical system: negative source work
+                    if matches!(c.kind.as_str(), "hyd_pump" | "ref_compressor" | "ref_pump" | "rom_shaft" | "gas_compressor")
+                    {
+                        p_src -= p_abs[i];
+                    }
                 }
                 "vt_cam" => {
                     if !meta[i].shaft_wired {
@@ -995,7 +1128,7 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
 ///    `"max. rotational constraint violation"` [rad] from per-joint diagnostic channels (retaining
 ///    the legacy combined `"max. constraint violation"` channels for backward compatibility).
 pub fn append_energy_balance_channels(project: &Project, res: &mut CaseResult) {
-    let nt = res.time.len();
+    let nt = res.sample_count();
     if nt == 0 {
         return;
     }

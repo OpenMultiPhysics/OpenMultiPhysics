@@ -65,7 +65,9 @@ pub fn defs() -> Vec<CompDef> {
                       equation per phase coupled by Schiller-Naumann drag, shared pressure (partial elimination of the drag, Rhie-Chow phase \
                       fluxes). Bubble column, or an area-averaged heated tube with subcooled flow boiling: liquid energy equation, RPI wall \
                       boiling and Ranz-Marshall condensation with exact mixture energy conservation. Transient study. Wire 'fluid' to a CFD \
-                      Fluid Domain (`cfd_domain`) and 'thermal' to thermal boundary conditions on the model map (also runs standalone).",
+                      Fluid Domain (`cfd_domain`) and 'thermal' to thermal boundary conditions on the model map (also runs standalone). A wired CFD Gas Inlet \
+                      supplies the liquid mass flow (j_c = ṁ/(ρ_c A), tube: G = ṁ/A) and the liquid inlet temperature (boiling); a wired CFD Flow Probe adds the channels \
+                      of the phase fractions, velocities and pressure at its point.",
         interfaces: vec![
             interface("fluid", Domain::Fluid, false, Side::Left),
             interface("thermal", Domain::Heat, false, Side::Bottom),
@@ -103,6 +105,10 @@ struct Setup {
     outlet: usize,
     analytic_holdup: Option<(f64, f64)>,
     boil: Option<(f64, f64, f64, f64)>,
+    /// cell nearest to the wired `cfd_probe`
+    probe_cell: Option<usize>,
+    /// run-log lines about values taken from wired model-map items
+    notes: Vec<String>,
 }
 
 fn fail(name: &str, msg: impl std::fmt::Display) -> String {
@@ -216,15 +222,41 @@ fn setup(p: &P) -> Result<Setup, String> {
         nut_c: None,
     };
     let p_out = tp.p_out;
+    // Wired cfd_inlet: its mass flow is that of the continuous (liquid) phase through the inlet patch,
+    // ṁ = ρ_c j_c A (column) or G A (tube); its temperature is the liquid inlet temperature (boiling).
+    let mut notes: Vec<String> = Vec::new();
+    let wired_inlet = super::wired::inlet_import(p.project, p.case, p.comp);
+    notes.extend(wired_inlet.notes);
+    let inlet_area: f64 = mesh.patch("inlet").map_or(0.0, |pi| mesh.patches[pi].faces().map(|f| mesh.mag_sf[f]).sum());
+    let (mut j_c, mut g_mass) = (tp.j_c, tp.g_mass);
+    if let Some(mdot) = wired_inlet.mass_flow {
+        let key = if tube { "g_mass" } else { "j_c" };
+        if analysis_map::is_param_driven(p.comp, key) {
+            notes.push(format!("{name}: '{key}' is driven by a case parameter: the wired cfd_inlet mass flow is not applied"));
+        } else if inlet_area <= 0.0 || !inlet_area.is_finite() {
+            notes.push(format!("warning: {name}: the wired cfd_inlet mass flow has no effect: no inlet patch area"));
+        } else if tube {
+            g_mass = mdot / inlet_area;
+            notes.push(format!(
+                "{name}: mass flux G = {g_mass:.6} kg/(m2 s) = mass flow {mdot:.6e} kg/s / inlet area {inlet_area:.6e} m2 from the wired cfd_inlet"
+            ));
+        } else {
+            j_c = mdot / (cont.rho * inlet_area);
+            notes.push(format!(
+                "{name}: liquid superficial velocity j_c = {j_c:.6} m/s = mass flow {mdot:.6e} kg/s / (rho_c {} kg/m3 x inlet area {inlet_area:.6e} m2) from the wired cfd_inlet",
+                cont.rho
+            ));
+        }
+    }
     let (a_in, u_c, u_d) = if tube {
-        let u = check_pos(&name, "g_mass", tp.g_mass)? / cont.rho;
+        let u = check_pos(&name, "g_mass", g_mass)? / cont.rho;
         (0.0, u, u)
     } else {
         let a = tp.alpha_in;
         if !(0.0..1.0).contains(&a) {
             return Err(fail(&name, "the inlet volume fraction must lie in [0, 1)"));
         }
-        let (jc, jd) = (tp.j_c, tp.j_d);
+        let (jc, jd) = (j_c, tp.j_d);
         if a == 0.0 && jd != 0.0 {
             return Err(fail(&name, "a dispersed superficial velocity needs an inlet volume fraction above 0"));
         }
@@ -270,12 +302,18 @@ fn setup(p: &P) -> Result<Setup, String> {
     let mut analytic_holdup = None;
     if !tube && !boiling && a_in > 0.0 {
         let ur = tf.set.terminal_slip();
-        analytic_holdup = Some((drift_flux_holdup(tp.j_c, tp.j_d, ur), ur));
+        analytic_holdup = Some((drift_flux_holdup(j_c, tp.j_d, ur), ur));
     }
     let mut boil = None;
     if boiling {
         let (t_sat, mut t_in, mut q_w) =
             (check_pos(&name, "t_sat", tp.t_sat)?, check_pos(&name, "t_in", tp.t_in)?, tp.q_wall);
+        if !analysis_map::is_param_driven(p.comp, "t_in")
+            && let Some(tv) = wired_inlet.temperature
+        {
+            t_in = tv;
+            notes.push(format!("{name}: inlet liquid temperature t_in = {t_in:.4} K from the wired cfd_inlet"));
+        }
         let th_bcs = analysis_map::connected_by_kinds(
             p.project,
             p.comp.id,
@@ -312,7 +350,7 @@ fn setup(p: &P) -> Result<Setup, String> {
             g: (g[0] * g[0] + g[1] * g[1]).sqrt(),
         };
         let mut h_c = tp.h_c;
-        let g_liq = if tube { check_pos(&name, "g_mass", tp.g_mass)? } else { cont.rho * tp.j_c.abs() };
+        let g_liq = if tube { check_pos(&name, "g_mass", g_mass)? } else { cont.rho * j_c.abs() };
         if h_c <= 0.0 {
             let re = g_liq * d_h / cont.mu;
             let pr = cont.mu * fluid.cp_l / fluid.k_l;
@@ -348,7 +386,18 @@ fn setup(p: &P) -> Result<Setup, String> {
         .map_err(|er| fail(&name, er))?;
         boil = Some((t_sat, t_in, g_liq, h_c));
     }
-    Ok(Setup { name, tube, tf, d_h, axial, inlet, outlet, analytic_holdup, boil })
+    let (wired_probe, probe_notes) = super::wired::probe_import(p.project, p.case, p.comp);
+    notes.extend(probe_notes);
+    let probe_cell = wired_probe.map(|pos| {
+        let m = &tf.mesh;
+        (0..m.n_cells())
+            .min_by(|&a, &b| {
+                let d = |c: usize| (m.cell_center[c][0] - pos[0]).powi(2) + (m.cell_center[c][1] - pos[1]).powi(2);
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap_or(0)
+    });
+    Ok(Setup { name, tube, tf, d_h, axial, inlet, outlet, analytic_holdup, boil, probe_cell, notes })
 }
 
 fn channel_names(s: &Setup) -> Vec<(&'static str, &'static str)> {
@@ -371,6 +420,14 @@ fn channel_names(s: &Setup) -> Vec<(&'static str, &'static str)> {
             ("outlet liquid temperature", "K"),
             ("max wall temperature", "K"),
             ("vapour mass outflow", "kg/s"),
+        ]);
+    }
+    if s.probe_cell.is_some() {
+        v.extend([
+            ("dispersed volume fraction at the probe", "-"),
+            ("liquid velocity (axial) at the probe", "m/s"),
+            ("dispersed velocity (axial) at the probe", "m/s"),
+            ("pressure at the probe", "Pa"),
         ]);
     }
     v
@@ -402,6 +459,9 @@ fn channel_values(s: &Setup, sum_err: f64, dt: f64) -> Vec<f64> {
         // before the first step no wall temperature is set: the wall is at the liquid temperature
         let tw = if tw > 0.0 { tw } else { t_out };
         v.extend([au.wall, au.out_liquid, au.out_vapour, au.residual(), t_out, tw, tf.set.disp.rho * qd]);
+    }
+    if let Some(c) = s.probe_cell {
+        v.extend([tf.alpha[1][c], tf.u[0][1][c], tf.u[1][1][c], tf.p[c]]);
     }
     v
 }
@@ -475,9 +535,42 @@ pub fn run(
             nsteps,
             if s.boil.is_some() { ", subcooled boiling (energy equation, RPI, Ranz-Marshall)" } else { "" }
         ));
+        for line in &s.notes {
+            log(line.clone());
+        }
         let names = channel_names(&s);
         let mut times = vec![0.0];
         let mut cols: Vec<Vec<f64>> = channel_values(&s, 0.0, dt).into_iter().map(|v| vec![v]).collect();
+        let max_field_frames = 40usize;
+        let out_est = ((t_end / out_dt).ceil() as usize).max(1) + 1;
+        let field_stride = (out_est + max_field_frames - 1) / max_field_frames;
+        let has_boil = s.boil.is_some();
+        let mut field_times: Vec<f64> = Vec::new();
+        let mut f_alpha: Vec<Vec<f32>> = Vec::new();
+        let mut f_uc: Vec<Vec<f32>> = Vec::new();
+        let mut f_ud: Vec<Vec<f32>> = Vec::new();
+        let mut f_p: Vec<Vec<f32>> = Vec::new();
+        let mut f_tl: Vec<Vec<f32>> = Vec::new();
+        let capture_tf = |tf: &TwoFluid,
+                          t_now: f64,
+                          ft: &mut Vec<f64>,
+                          fa: &mut Vec<Vec<f32>>,
+                          fuc: &mut Vec<Vec<f32>>,
+                          fud: &mut Vec<Vec<f32>>,
+                          fp: &mut Vec<Vec<f32>>,
+                          ftl: &mut Vec<Vec<f32>>| {
+            let nc = tf.mesh.n_cells();
+            ft.push(t_now);
+            fa.push((0..nc).map(|c| tf.alpha[1][c] as f32).collect());
+            fuc.push((0..nc).map(|c| (tf.u[0][0][c].hypot(tf.u[0][1][c])) as f32).collect());
+            fud.push((0..nc).map(|c| (tf.u[1][0][c].hypot(tf.u[1][1][c])) as f32).collect());
+            fp.push((0..nc).map(|c| tf.p[c] as f32).collect());
+            if has_boil {
+                ftl.push((0..nc).map(|c| tf.t_l[c] as f32).collect());
+            }
+        };
+        capture_tf(&s.tf, 0.0, &mut field_times, &mut f_alpha, &mut f_uc, &mut f_ud, &mut f_p, &mut f_tl);
+        let mut out_idx = 0usize;
         let mut next_out = out_dt;
         let mut sum_err = 0.0f64;
         let mut max_res = 0.0f64;
@@ -498,10 +591,83 @@ pub fn run(
             progress((ci as f32 + (k as f32 / nsteps as f32)) / n_comp);
             if s.tf.time >= next_out - 1e-9 * dt || k == nsteps {
                 next_out += out_dt;
+                out_idx += 1;
                 times.push(s.tf.time);
                 for (c, v) in cols.iter_mut().zip(channel_values(&s, e, dt)) {
                     c.push(v);
                 }
+                if out_idx % field_stride == 0 || k == nsteps {
+                    capture_tf(
+                        &s.tf,
+                        s.tf.time,
+                        &mut field_times,
+                        &mut f_alpha,
+                        &mut f_uc,
+                        &mut f_ud,
+                        &mut f_p,
+                        &mut f_tl,
+                    );
+                }
+            }
+        }
+        // Emit multi-frame 2D cell-wise PDE fields for Viewer inspection.
+        {
+            let m = &s.tf.mesh;
+            let nc = m.n_cells();
+            let mut nodes_2d: Vec<[f32; 2]> = Vec::with_capacity(4 * nc);
+            let mut tris: Vec<[u32; 3]> = Vec::with_capacity(2 * nc);
+            let mut cell_vcount: Vec<usize> = Vec::with_capacity(nc);
+            for c in 0..nc {
+                let cns = &m.cell_nodes[c];
+                let base = nodes_2d.len() as u32;
+                let mut cnt = 0usize;
+                for &ni in cns {
+                    let pt = m.points[ni];
+                    nodes_2d.push([pt[0] as f32, pt[1] as f32]);
+                    cnt += 1;
+                }
+                for j in 1..cnt.saturating_sub(1) {
+                    tris.push([base, base + j as u32, base + j as u32 + 1]);
+                }
+                cell_vcount.push(cnt);
+            }
+            let expand = |cell_vals: Vec<f32>| -> Vec<f32> {
+                let mut out = Vec::with_capacity(nodes_2d.len());
+                for (c, &v) in cell_vals.iter().enumerate() {
+                    out.extend(std::iter::repeat_n(v, cell_vcount[c]));
+                }
+                out
+            };
+            let mut push_tf_field = |field: &str, unit: &str, raw_frames: Vec<Vec<f32>>| {
+                let frames = raw_frames
+                    .into_iter()
+                    .enumerate()
+                    .map(|(fi, vals)| {
+                        let t = field_times[fi];
+                        crate::pde::field2d::PdeFrame {
+                            t,
+                            label: format!("t = {t:.4} s"),
+                            values: expand(vals),
+                        }
+                    })
+                    .collect();
+                res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
+                    comp: name.clone(),
+                    field: field.into(),
+                    unit: unit.into(),
+                    axis: "t".into(),
+                    nodes: nodes_2d.clone(),
+                    tris: tris.clone(),
+                    outline: Vec::new(),
+                    frames,
+                });
+            };
+            push_tf_field("void fraction α_g", "-", f_alpha);
+            push_tf_field("continuous velocity |u_c|", "m/s", f_uc);
+            push_tf_field("dispersed velocity |u_d|", "m/s", f_ud);
+            push_tf_field("pressure p", "Pa", f_p);
+            if has_boil {
+                push_tf_field("liquid temperature T_l", "K", f_tl);
             }
         }
         log(format!(
@@ -654,7 +820,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     };
     if !only(project) {
         for &c in &comps {
-            err(out, c, "Two-phase flow 2D must either run standalone or have all other model components wired to it on the model map".into());
+            warn(out, c, "Two-phase flow 2D coexists with other components: it will run as a companion standalone solver without two-way coupling to uncoupled subgraphs".into());
         }
         return;
     }
@@ -670,6 +836,16 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             }
         }
         let tube = p.choice("shape") == SHAPES[1];
+        for msg in super::wired::unused_attribute_warnings(
+            project,
+            c,
+            "Two-phase flow 2D (finite volume)",
+            true,
+            p.boolean("boiling"),
+            true,
+        ) {
+            warn(out, c, msg);
+        }
         let keys: &[&str] = if tube { &["tube_d", "tube_l", "g_mass"] } else { &["width", "height", "depth"] };
         for &k in keys {
             if !positive(k) {

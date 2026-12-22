@@ -1062,6 +1062,24 @@ impl FlowSolver {
         self.set.rho * s / a.max(1e-300)
     }
 
+    /// Area-weighted mean total pressure `p + 0.5 * rho * |u|^2` on a patch [Pa].
+    pub fn patch_mean_total_pressure(&self, patch: usize) -> f64 {
+        let bp = self.boundary_values(3);
+        let bux = self.boundary_values(0);
+        let buy = self.boundary_values(1);
+        let buz = self.boundary_values(2);
+        let ni = self.mesh.n_internal;
+        let (mut s, mut a) = (0.0, 0.0);
+        for f in self.mesh.patches[patch].faces() {
+            let i = f - ni;
+            let u2 = bux[i] * bux[i] + buy[i] * buy[i] + buz[i] * buz[i];
+            let p_tot = self.set.rho * (bp[i] + 0.5 * u2);
+            s += p_tot * self.mesh.mag_sf[f];
+            a += self.mesh.mag_sf[f];
+        }
+        s / a.max(1e-300)
+    }
+
     /// Flux-weighted (bulk) mean temperature through a patch [K].
     pub fn patch_bulk_temperature(&self, patch: usize) -> f64 {
         let bv = self.boundary_values(6);
@@ -1373,8 +1391,12 @@ fn update_bcs(mesh: &Mesh, set: &Settings, bc: &[PatchBc], f: &Fields, aux: &mut
                     }
                 }
                 PatchBc::Wall { u, thermal } => {
+                    // Only the tangential part of the wall velocity is imposed: a wall passes no fluid, so the
+                    // component along the face normal (end faces of a moving plate) would be a mass source.
+                    let n = mesh.normal(fi);
+                    let un = dot(*u, n);
                     for c in 0..3 {
-                        aux.ubc[c][i] = Bc::Value(u[c]);
+                        aux.ubc[c][i] = Bc::Value(u[c] - un * n[c]);
                     }
                     aux.pbc[i] = Bc::Gradient(p_wall_grad(set, f, p, mesh.normal(fi)));
                     aux.kbc[i] = if set.wall == WallTreatment::LowRe { Bc::Value(0.0) } else { Bc::Gradient(0.0) };

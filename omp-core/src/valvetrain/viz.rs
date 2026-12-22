@@ -13,9 +13,11 @@
 //! * followers (tappet, pushrod, hydraulic link) are stacked below the cam and move down by their lift; a rocker arm
 //!   is a finger lever pivoting at x = −l_out whose input end (arm length l_in) carries the column above it and
 //!   whose tip rests on the valve column, turned by asin(lift/l_in);
-//! * a camless valve carries an actuator piston and housing above the stem.
-//!
-//! The closing cam and arm of a desmodromic valve are not drawn (the valve, its spring and the opening chain are).
+//! * a camless valve carries an actuator piston and housing above the stem;
+//! * the closing side of a desmodromic valve is drawn opposite the opening rocker (+x): a collar on the stem above the
+//!   spring retainer, the closing arm as a see-saw lever with its pivot l_out beyond the contact under the collar and
+//!   its input end l_in beyond the pivot (the arm lift raises the input end, the contact under the collar moves down
+//!   by lift·l_out/l_in), and the closing cam below the input end with its own cam angle, contact at the top.
 //!
 //! The drawing is pure geometry (world-space lines, triangles and tubes by [`Tone`]), so it can be tested without a
 //! viewer. Lengths are metres, lifts in the snapshot values are millimetres and the cam angle degrees, as the result
@@ -52,7 +54,9 @@ pub fn placement_quat(axis: [f64; 3], roll_deg: f64) -> [f64; 4] {
 /// Samples of the cam profile kept for drawing (equally spaced over one revolution: 0.5°).
 pub const N_SAMPLES: usize = 720;
 /// Values of a visual in `Snapshot::scalars`: cam angle [deg] (channel `angle`), cam lift [mm] (`lift` of the cam),
-/// valve lift [mm] (`lift` of the valve), then the lift [mm] of every part that has one.
+/// valve lift [mm] (`lift` of the valve), then the lift [mm] of every part that has one; a desmodromic valve appends
+/// the angle of its closing cam and the lifts of its closing arms (positions in [`Viz::close_angle`] and
+/// [`Part::lift`] of [`Viz::close_parts`]).
 pub const V_ANGLE: usize = 0;
 pub const V_CAM_LIFT: usize = 1;
 pub const V_VALVE_LIFT: usize = 2;
@@ -72,9 +76,11 @@ pub enum PartKind {
     Pushrod,
     Rocker,
     Hydraulic,
+    /// closing arm of a desmodromic valve (see [`Viz::close_parts`])
+    Desmo,
 }
 
-/// An element of the opening chain between the cam and the valve.
+/// An element of the chain between a cam and the valve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Part {
     pub kind: PartKind,
@@ -167,6 +173,15 @@ pub struct Viz {
     pub cam: Option<CamViz>,
     /// parts of the opening chain from the cam to the valve
     pub parts: Vec<Part>,
+    /// closing cam of a desmodromic valve (None: no closing chain)
+    #[serde(default)]
+    pub close_cam: Option<CamViz>,
+    /// index of the closing cam angle [deg] in the values of the visual
+    #[serde(default)]
+    pub close_angle: Option<usize>,
+    /// closing arms from the closing cam to the valve ([`PartKind::Desmo`]); the last one bears on the collar
+    #[serde(default)]
+    pub close_parts: Vec<Part>,
     /// bounds of everything drawn over the stroke (see [`Viz::finish`])
     pub lo: [f64; 3],
     pub hi: [f64; 3],
@@ -314,7 +329,7 @@ impl Viz {
             PartKind::Tappet => 1.2 * u,
             PartKind::Pushrod => p.dims[0].clamp(2.0 * u, 6.0 * u),
             PartKind::Hydraulic => u,
-            PartKind::Rocker => 0.5 * u,
+            PartKind::Rocker | PartKind::Desmo => 0.5 * u,
         }
     }
 
@@ -340,6 +355,89 @@ impl Viz {
                 d.tubes.push((Tone::Arm, w(x, z0 + 0.6 * h), w(x, z0 + h), 0.4 * u));
             }
             PartKind::Rocker => d.tubes.push((Tone::Arm, w(x, z0), w(x, z0 + h), 0.6 * u)),
+            // drawn with the closing side of the valve ([`Viz::draw_closing`])
+            PartKind::Desmo => {}
+        }
+    }
+
+    /// A cam of the profile of `cam` on a camshaft along y through (x, z), turned by `angle` [rad]: the extruded
+    /// outline, its edge, the shaft and a marker of the nose on the front face.
+    fn draw_cam(d: &mut Draw, cam: &CamViz, x: f64, z: f64, angle: f64, u: f64) {
+        let o = [0.0; 3];
+        let w = |x: f64, y: f64, z: f64| [o[0] + x, o[1] + y, o[2] + z];
+        let r_b = cam.base_r.max(1e-4);
+        let outline = cam.outline();
+        let (s, c) = angle.sin_cos();
+        let rot = |q: [f64; 2]| [x + c * q[0] - s * q[1], z + s * q[0] + c * q[1]];
+        let step = (outline.len() / 180).max(1);
+        let pts: Vec<[f64; 2]> = outline.iter().step_by(step).map(|q| rot(*q)).collect();
+        if pts.len() >= 3 {
+            let half = 0.5 * cam.width.max(1e-4);
+            d.extrude(Tone::Cam, o, [x, z], &pts, -half, half);
+            let edge: Vec<[f64; 3]> = pts.iter().chain(pts.first()).map(|q| w(q[0], half + 3e-4, q[1])).collect();
+            d.lines.push((Tone::Edge, edge));
+            d.tubes.push((Tone::Shaft, w(x, -half - u, z), w(x, half + u, z), 0.28 * r_b));
+            // marker of the nose on the front face
+            let i_max =
+                cam.lift.iter().enumerate().fold((0, f32::MIN), |b, (i, &h)| if h > b.1 { (i, h) } else { b }).0;
+            if let Some(q) = outline.get(i_max) {
+                let tip = rot(*q);
+                d.lines.push((Tone::Mark, vec![w(x, half + 6e-4, z), w(tip[0], half + 6e-4, tip[1])]));
+            }
+        }
+    }
+
+    /// Closing side of a desmodromic valve: the collar on the stem, the closing arm and the closing cam. The arm is a
+    /// see-saw lever (pivot at x = +l_out from the contact under the collar, input end l_in beyond the pivot) with the
+    /// closing cam below its input end: the cam pushes the end up by the arm lift x, the contact under the collar moves
+    /// down by x·l_out/l_in, which is the upper bound of the valve lift. The cam is turned by 180° with respect to the
+    /// opening cam, so that its contact is at the top. `len` is the stem length, `lift` the valve lift [m].
+    fn draw_closing(&self, d: &mut Draw, vals: &[f64], len: f64, lift: f64) {
+        let (Some(cam), Some(arm)) = (&self.close_cam, self.close_parts.last()) else { return };
+        let val = |k: usize| vals.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let o = [0.0; 3];
+        let w = |x: f64, y: f64, z: f64| [o[0] + x, o[1] + y, o[2] + z];
+        let u = self.unit();
+        let r_s = 0.09 * self.head_d.max(1e-4);
+        let t_a = 0.4 * u;
+        let (l_in, l_out) = (arm.dims[0].max(0.2 * u), arm.dims[1].max(0.2 * u));
+
+        // collar on the stem, above the spring retainer; the lever pivot stays where the collar is at rest
+        let z_cb0 = 0.84 * len + t_a;
+        let (z_cb, z_ct) = (z_cb0 - lift, z_cb0 - lift + 0.04 * len);
+        let r_col = 2.0 * r_s;
+        d.tubes.push((Tone::Valve, w(0.0, 0.0, z_cb), w(0.0, 0.0, z_ct), r_col));
+        for z in [z_cb, z_ct] {
+            let rg = ring(w(0.0, 0.0, z), r_col, 20);
+            d.fan(Tone::Valve, w(0.0, 0.0, z), &rg);
+            d.lines.push((Tone::Edge, closed(rg)));
+        }
+
+        // closing arm
+        let x_c = 1.6 * r_s;
+        let x_p = x_c + l_out;
+        let z_p = z_cb0 - 0.5 * t_a;
+        let x_arm = arm.lift.map_or(0.0, |k| val(k) * 1e-3);
+        let th = (x_arm / l_in).clamp(-0.9, 0.9).asin();
+        let (s, c) = th.sin_cos();
+        let at = |a: f64, b: f64| [x_p + c * a - s * b, z_p + s * a + c * b];
+        let (a0, a1) = (-(l_out + 0.45 * r_s), l_in + 0.4 * u);
+        let pts = [at(a0, -0.5 * t_a), at(a1, -0.5 * t_a), at(a1, 0.5 * t_a), at(a0, 0.5 * t_a)];
+        d.extrude(Tone::Arm, o, at(0.5 * (a0 + a1), 0.0), &pts, -0.3 * u, 0.3 * u);
+        d.tubes.push((Tone::Fixed, w(x_p, -0.6 * u, z_p), w(x_p, 0.6 * u, z_p), 0.22 * u));
+
+        // closing cam below the input end of the arm, contact at the top
+        let roller = cam.face == Face::Roller;
+        let x_in = x_p + l_in;
+        let z_in_bot = z_p - 0.5 * t_a;
+        let r_b = cam.base_r.max(1e-4);
+        let z_cc = z_in_bot - r_b - if roller { 2.0 * cam.face_r } else { 0.0 };
+        let angle = self.close_angle.map_or(0.0, val).to_radians() + PI;
+        Self::draw_cam(d, cam, x_in, z_cc, angle, u);
+        if roller {
+            let half = 0.45 * cam.width.max(1e-4);
+            let zr = z_p + s * l_in - c * 0.5 * t_a - cam.face_r;
+            d.tubes.push((Tone::Follower, w(x_in, -half, zr), w(x_in, half, zr), cam.face_r));
         }
     }
 
@@ -482,31 +580,14 @@ impl Viz {
         // the cam on the camshaft, turned by the cam angle, with the profile as drawn by its follower
         let r_b = cam.base_r.max(1e-4);
         let z_c = z_top + r_b;
-        let outline = cam.outline();
-        let (s, c) = angle.sin_cos();
-        let rot = |q: [f64; 2]| [x_col + c * q[0] - s * q[1], z_c + s * q[0] + c * q[1]];
-        let step = (outline.len() / 180).max(1);
-        let pts: Vec<[f64; 2]> = outline.iter().step_by(step).map(|q| rot(*q)).collect();
-        if pts.len() >= 3 {
-            let half = 0.5 * cam.width.max(1e-4);
-            d.extrude(Tone::Cam, o, [x_col, z_c], &pts, -half, half);
-            let edge: Vec<[f64; 3]> = pts.iter().chain(pts.first()).map(|q| w(q[0], half + 3e-4, q[1])).collect();
-            d.lines.push((Tone::Edge, edge));
-            d.tubes.push((Tone::Shaft, w(x_col, -half - u, z_c), w(x_col, half + u, z_c), 0.28 * r_b));
-            // marker of the nose on the front face
-            let i_max =
-                cam.lift.iter().enumerate().fold((0, f32::MIN), |b, (i, &h)| if h > b.1 { (i, h) } else { b }).0;
-            if let Some(q) = outline.get(i_max) {
-                let tip = rot(*q);
-                d.lines.push((Tone::Mark, vec![w(x_col, half + 6e-4, z_c), w(tip[0], half + 6e-4, tip[1])]));
-            }
-        }
+        Self::draw_cam(&mut d, cam, x_col, z_c, angle, u);
         // roller of the follower on the cam
         if roller {
             let half = 0.45 * cam.width.max(1e-4);
             let zr = z_top - top_lift - cam.face_r;
             d.tubes.push((Tone::Follower, w(x_col, -half, zr), w(x_col, half, zr), cam.face_r));
         }
+        self.draw_closing(&mut d, vals, len, lift);
         d
     }
 
@@ -525,6 +606,9 @@ impl Viz {
                 let a = 15.0 * i as f64;
                 let mut v = vals.clone();
                 v[V_ANGLE] = a;
+                if let Some(k) = self.close_angle.filter(|k| *k < n) {
+                    v[k] = a;
+                }
                 let (l, h) = self.draw(&v).bounds();
                 for k in 0..3 {
                     lo[k] = lo[k].min(l[k]);
@@ -564,6 +648,9 @@ mod tests {
             springs: 1,
             cam,
             parts,
+            close_cam: None,
+            close_angle: None,
+            close_parts: vec![],
             lo: [0.0; 3],
             hi: [0.0; 3],
         }
@@ -830,6 +917,83 @@ mod tests {
         assert!(j.as_object_mut().unwrap().remove("quat").is_some());
         let old: Viz = serde_json::from_value(j).expect("viz without quat");
         assert_eq!(old.quat, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Valve with a desmodromic closing side: values [angle, cam lift, valve lift, tappet lift, closing cam angle,
+    /// closing arm lift].
+    fn desmo_viz(face: Face) -> Viz {
+        let mut v = viz(Some(lobe_cam(Face::Flat, 0.016, 0.006, 180.0)), vec![tappet(3)]);
+        v.close_cam = Some(lobe_cam(face, 0.016, 0.009, 180.0));
+        v.close_angle = Some(4);
+        v.close_parts = vec![Part { kind: PartKind::Desmo, lift: Some(5), dims: [0.020, 0.020] }];
+        v.n_values = N_BASE + 3;
+        v
+    }
+
+    #[test]
+    fn closing_side_draws_a_second_cam_that_turns_with_its_own_angle() {
+        // `desmo_viz` places the closing cam lobe nose at 180 deg.
+        let nose = 180.0;
+        let v = desmo_viz(Face::Flat);
+        let d = v.draw(&[0.0, 0.0, 0.0, 0.0, nose, 0.0]);
+        let marks: Vec<&Vec<[f64; 3]>> = d.lines.iter().filter(|l| l.0 == Tone::Mark).map(|l| &l.1).collect();
+        assert_eq!(marks.len(), 2, "opening and closing cam");
+        // the contact of the closing cam is at the top: the nose points up when the closing cam angle reaches it
+        let (c, tip) = (marks[1][0], marks[1][1]);
+        let ang = (tip[2] - c[2]).atan2(tip[0] - c[0]);
+        assert!((ang - PI / 2.0).abs() < 1e-3, "closing nose at {} deg", ang.to_degrees());
+        // the closing cam is on the +x side of the valve axis, away from the opening chain
+        assert!(c[0] > marks[0][0][0] + 0.02, "closing cam at x = {}, opening cam at x = {}", c[0], marks[0][0][0]);
+        // the opening cam does not follow the closing cam angle
+        let e = v.draw(&[0.0, 0.0, 0.0, 0.0, nose + 90.0, 0.0]);
+        let marks_e: Vec<&Vec<[f64; 3]>> = e.lines.iter().filter(|l| l.0 == Tone::Mark).map(|l| &l.1).collect();
+        assert_eq!(marks_e[0], marks[0]);
+        assert_ne!(marks_e[1], marks[1]);
+    }
+
+    #[test]
+    fn closing_arm_tip_goes_down_with_its_lift_and_the_collar_with_the_valve() {
+        let v = desmo_viz(Face::Roller);
+        let arm_z = |d: &Draw| {
+            d.tris
+                .iter()
+                .filter(|t| t.0 == Tone::Arm)
+                .flat_map(|t| t.1.iter().map(|p| p[2]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let rest = v.draw(&[0.0; 6]);
+        let open = v.draw(&[0.0, 0.0, 4.0, 0.0, 0.0, 4.0]);
+        // x_arm = 4 mm on arms of 20 mm: the tip end sits about 4 mm lower than at rest (the lever is a little thicker
+        // than a line, so only a lower bound)
+        assert!(arm_z(&open) < arm_z(&rest) - 0.0035, "arm lowered: {} -> {}", arm_z(&rest), arm_z(&open));
+        // the collar (the Valve tone tube of the largest radius) goes down with the valve
+        let collar_z = |d: &Draw| {
+            d.tubes.iter().filter(|t| t.0 == Tone::Valve).max_by(|a, b| a.3.total_cmp(&b.3)).map(|t| t.1[2]).unwrap()
+        };
+        assert!((collar_z(&rest) - collar_z(&open) - 0.004).abs() < 1e-12, "collar follows the valve lift");
+    }
+
+    #[test]
+    fn closing_side_is_inside_the_bounds_and_survives_json() {
+        let v = desmo_viz(Face::Roller).finish(&[0.0, 6.0, 9.0, 6.0, 0.0, 9.0]);
+        for angle in [0.0, 70.0, 180.0, 290.0] {
+            for vals in [[angle, 0.0, 0.0, 0.0, angle, 0.0], [angle, 6.0, 9.0, 6.0, angle, 9.0]] {
+                let (lo, hi) = v.draw(&vals).bounds();
+                for k in 0..3 {
+                    assert!(lo[k] >= v.lo[k] - 1e-9 && hi[k] <= v.hi[k] + 1e-9, "angle {angle}: axis {k}");
+                }
+            }
+        }
+        let w: Viz = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!((w.close_angle, w.close_parts.len()), (Some(4), 1));
+        assert_eq!(w.close_cam.as_ref().map(|c| c.lift.len()), Some(N_SAMPLES));
+        // old results without the closing side load as a plain valvetrain
+        let mut j = serde_json::to_value(&v).unwrap();
+        for k in ["close_cam", "close_angle", "close_parts"] {
+            assert!(j.as_object_mut().unwrap().remove(k).is_some());
+        }
+        let old: Viz = serde_json::from_value(j).expect("viz without the closing side");
+        assert!(old.close_cam.is_none() && old.close_parts.is_empty());
     }
 
     #[test]

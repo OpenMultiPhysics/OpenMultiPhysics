@@ -1041,6 +1041,8 @@ struct State {
     /// volume-weighted mean effective conductivity [S/m] and mean temperature [K]
     sigma_mean: f64,
     temp_mean: f64,
+    /// cached conductance matrix G(T) [S] when `sigma_tc != 0`, invalidated when `sigma_cur` changes
+    cond_cur: Option<Vec<Vec<f64>>>,
     /// thermal network `Ext` slot when `fe_solid.heat` is wired to a lumped thermal network
     heat_ext: Option<usize>,
     /// co-located thermal FE parts receiving volumetric Joule heat and returning element temperatures
@@ -1581,6 +1583,7 @@ impl Builder {
             sigma_dirty: false,
             sigma_mean: sigma_mean0,
             temp_mean: self.t_ref,
+            cond_cur: None,
             heat_ext: None,
             fe_links: vec![],
             dyn_geom: None,
@@ -1723,6 +1726,10 @@ impl Builder {
         if transient {
             // wired electrodes start at 0 V here; the circuit sets them to its node voltages at t = 0 (`start_wired`)
             let v0 = post.static_field(0.0, &[])?;
+            sim.nodes_set_field(post.first, &v0)?;
+        } else if stat && mode != Mode::Electrostatic && fixed.iter().any(|&b| b) {
+            // Populate the steady conduction field before assembly-time Joule heat coupling reads E = -grad V.
+            let v0 = post.steady_static_field(0.0, &[], eta)?;
             sim.nodes_set_field(post.first, &v0)?;
         }
 
@@ -2003,6 +2010,120 @@ impl Post {
             self.core.solve(&self.k_eps, &fixed, &f, &mut x)?;
         }
         Ok(x)
+    }
+
+    /// Steady conduction potential field at time t for static coupled studies, matching the
+    /// scalar operator `K_sig(T) + eta * K_eps` (with trapped insulating charge scaled by `eta`
+    /// for multi-material conductive dielectrics).
+    fn steady_static_field(&self, t: f64, wired: &[f64], eta: f64) -> Result<Vec<f64>, String> {
+        if self.mode == Mode::Electrostatic {
+            return self.static_field(t, wired);
+        }
+        let fixed: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
+        let pot = |k: usize| {
+            if self.electrodes[k].wired { wired.get(k).copied().unwrap_or(0.0) } else { self.electrodes[k].v.eval(t) }
+        };
+        let mut x: Vec<f64> = self.owner.iter().map(|o| o.map(pot).unwrap_or(0.0)).collect();
+        let st = self.state.lock().unwrap();
+        let (core, k_eps, k_sig) = if let Some(dg) = &st.dyn_geom {
+            (&dg.core, &dg.k_eps, &st.k_sig_cur)
+        } else {
+            (&self.core, &self.k_eps, &st.k_sig_cur)
+        };
+        let k_solve: Vec<f64> = if eta > 0.0 {
+            k_sig.iter().zip(k_eps).map(|(s, e)| s + eta * e).collect()
+        } else {
+            k_sig.clone()
+        };
+        let f: Vec<f64> = if eta > 0.0 {
+            self.free_charge_core(core, t).into_iter().map(|v| eta * v).collect()
+        } else {
+            vec![0.0; core.n]
+        };
+        core.solve(&k_solve, &fixed, &f, &mut x)?;
+        Ok(x)
+    }
+
+    fn current_static_eta(&self, st: &State) -> f64 {
+        if self.mode != Mode::Conductive && st.sigma_cur.iter().all(|&s| s > 0.0) {
+            return 0.0;
+        }
+        let min_rate = st
+            .sigma_cur
+            .iter()
+            .zip(&self.eps)
+            .filter(|(s, e)| **s > 0.0 && **e > 0.0)
+            .map(|(s, e)| *s / *e)
+            .fold(f64::INFINITY, f64::min);
+        if min_rate.is_finite() { ETA_REL * min_rate } else { 0.0 }
+    }
+
+    /// True when at least one electrode of this part is wired to an electrical circuit node.
+    pub fn has_wired_electrodes(&self) -> bool {
+        self.electrodes.iter().any(|e| e.wired)
+    }
+
+    /// True when this conducting part has temperature-dependent conductivity (`sigma_tc != 0`).
+    pub fn has_sigma_tc(&self) -> bool {
+        self.mode != Mode::Electrostatic && self.sigma_tc != 0.0
+    }
+
+    /// Volume-weighted mean temperature [K] currently applied to this part.
+    pub fn mean_temp(&self) -> f64 {
+        self.state.lock().unwrap().temp_mean
+    }
+
+    /// Re-solves the static potential field with the current electrode potentials (`wired`) and
+    /// current element conductivities `sigma_cur(T)` and writes the result into Chrono nodes.
+    pub fn sync_static_conduction(&self, sim: &mut Sim, wired: &[f64]) -> Result<(), String> {
+        if !self.static_study || !self.owner.iter().any(|o| o.is_some()) {
+            return Ok(());
+        }
+        if self.mode == Mode::Electrostatic {
+            let v = self.static_field(0.0, wired)?;
+            sim.nodes_set_field(self.first, &v)?;
+            self.state.lock().unwrap().frame = None;
+            return Ok(());
+        }
+        let eta = {
+            let st = self.state.lock().unwrap();
+            self.current_static_eta(&st)
+        };
+        let v = self.steady_static_field(0.0, wired, eta)?;
+        sim.nodes_set_field(self.first, &v)?;
+        self.state.lock().unwrap().frame = None;
+        Ok(())
+    }
+
+    /// Current effective electrode conductance matrix `G(T)` [S], recomputing from `K_sig(T)` via
+    /// unit-potential solves when `sigma_tc != 0` and caching on `State` until `sigma_cur` changes.
+    pub fn current_cond_matrix(&self) -> Option<Vec<Vec<f64>>> {
+        if self.mode == Mode::Electrostatic || self.cond.is_empty() {
+            return None;
+        }
+        if self.sigma_tc == 0.0 {
+            return Some(self.cond.clone());
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some(ref g) = st.cond_cur {
+            return Some(g.clone());
+        }
+        let eta = self.current_static_eta(&st);
+        let fixed: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
+        let (core, k_eps) = if let Some(dg) = &st.dyn_geom { (&dg.core, &dg.k_eps) } else { (&self.core, &self.k_eps) };
+        let k_solve: Vec<f64> = if eta > 0.0 {
+            st.k_sig_cur.iter().zip(k_eps).map(|(s, e)| s + eta * e).collect()
+        } else {
+            st.k_sig_cur.clone()
+        };
+        let Ok((mut mats, _, _)) =
+            Self::unit_solves_core(core, &self.owner, self.electrodes.len(), &fixed, &k_solve, &[st.k_sig_cur.as_slice()])
+        else {
+            return Some(self.cond.clone());
+        };
+        let g = mats.remove(0);
+        st.cond_cur = Some(g.clone());
+        Some(g)
     }
 
     /// Evaluates Maxwell electrostatic surface traction on every electrode:
@@ -2427,18 +2548,34 @@ impl Post {
     /// $K_\sigma(T)$, and — if $\sigma(T)$ varies spatially across elements — refreshes the
     /// steady-conduction potential field in Chrono via `Core::solve`.
     pub fn pull_temperature(&self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>) -> Result<(), String> {
+        self.pull_temperature_relaxed(sim, thermal, 1.0).map(|_| ())
+    }
+
+    /// Pulls updated temperatures with optional under-relaxation factor `relax` in `(0, 1]`,
+    /// returning the maximum unrelaxed element temperature change `|T_new - T_old|` [K].
+    pub fn pull_temperature_relaxed(
+        &self,
+        sim: &mut Sim,
+        thermal: Option<&crate::thermal_net::Runtime>,
+        relax: f64,
+    ) -> Result<f64, String> {
         if self.mode == Mode::Electrostatic {
-            return Ok(());
+            return Ok(0.0);
         }
         let ne = self.core.tets.len();
+        let r_fac = relax.clamp(0.01, 1.0);
         let mut st = self.state.lock().unwrap();
         let mut updated = false;
+        let mut max_dt = 0.0_f64;
 
         // 1. Lumped thermal network node temperature (uniform across part unless overridden by FE link)
         if let (Some(ei), Some(th)) = (st.heat_ext, thermal) {
             let t_k = th.ext_temp(ei);
             if t_k.is_finite() && t_k > 0.0 {
-                st.elem_temp.fill(t_k);
+                for t_cur in &mut st.elem_temp {
+                    max_dt = max_dt.max((t_k - *t_cur).abs());
+                    *t_cur = if r_fac < 1.0 { *t_cur + r_fac * (t_k - *t_cur) } else { t_k };
+                }
                 updated = true;
             }
         }
@@ -2468,7 +2605,9 @@ impl Post {
                         }
                         let te = ts / el.len().max(1) as f64;
                         if te.is_finite() && te > 0.0 {
-                            st.elem_temp[e] = te;
+                            let t_cur = st.elem_temp[e];
+                            max_dt = max_dt.max((te - t_cur).abs());
+                            st.elem_temp[e] = if r_fac < 1.0 { t_cur + r_fac * (te - t_cur) } else { te };
                             updated = true;
                         }
                     }
@@ -2476,7 +2615,7 @@ impl Post {
             }
         }
         if !updated {
-            return Ok(());
+            return Ok(0.0);
         }
 
         // Update volume-weighted mean temperature
@@ -2486,7 +2625,7 @@ impl Post {
                 st.elem_temp.iter().zip(&self.core.vol).map(|(t, v)| t * v).sum::<f64>() / vol_tot;
         }
         if self.sigma_tc == 0.0 {
-            return Ok(());
+            return Ok(max_dt);
         }
 
         // Recompute σ_e(T_e) and check whether spatial conductivity ratio changed non-uniformly
@@ -2506,7 +2645,7 @@ impl Post {
             }
         }
         if !changed {
-            return Ok(());
+            return Ok(max_dt);
         }
         if vol_tot > 0.0 {
             st.sigma_mean =
@@ -2514,6 +2653,7 @@ impl Post {
         }
         st.k_sig_cur = self.core.matrix(&st.sigma_cur);
         st.sigma_dirty = true;
+        st.cond_cur = None;
         st.frame = None;
 
         // When temperature varies spatially (non-uniform σ(T)/σ_0), re-solve ∇·(σ(T)∇V) = 0
@@ -2523,12 +2663,7 @@ impl Post {
             let mut v = sim.nodes_field(self.first, self.core.n);
             let fixed: Vec<bool> = self.owner.iter().map(|o| o.is_some()).collect();
             let zero = vec![0.0; self.core.n];
-            // Add tiny permittivity regularization for any insulating sub-regions
-            let eta = if self.mode == Mode::Conductive {
-                ETA_REL * st.sigma_mean / self.eps.first().copied().unwrap_or(EPS0).max(1e-30)
-            } else {
-                0.0
-            };
+            let eta = self.current_static_eta(&st);
             let k_solve: Vec<f64> = if eta > 0.0 {
                 st.k_sig_cur.iter().zip(&self.k_eps).map(|(s, e)| s + eta * e).collect()
             } else {
@@ -2538,7 +2673,7 @@ impl Post {
                 sim.nodes_set_field(self.first, &v)?;
             }
         }
-        Ok(())
+        Ok(max_dt)
     }
 
     /// Value of a quantity on the present Chrono state.
@@ -2566,25 +2701,22 @@ impl Post {
                     .unwrap_or_else(|| -get(&self.cap_dc, 0, 1));
             }
             Quantity::Cond(k, j) => {
-                let st = self.state.lock().unwrap();
-                let base = st.dyn_geom.as_ref().map(|d| get(&d.cond, k, j)).unwrap_or_else(|| get(&self.cond, k, j));
-                if self.sigma_tc != 0.0 && matches!(self.mode, Mode::Uniform { .. }) {
-                    let s0 = self.sigma.first().copied().unwrap_or(0.0);
-                    let scale = if s0 > 0.0 { st.sigma_mean / s0 } else { 1.0 };
-                    return base * scale;
+                if self.sigma_tc != 0.0
+                    && let Some(g) = self.current_cond_matrix()
+                {
+                    return get(&g, k, j);
                 }
-                return base;
+                let st = self.state.lock().unwrap();
+                return st.dyn_geom.as_ref().map(|d| get(&d.cond, k, j)).unwrap_or_else(|| get(&self.cond, k, j));
             }
             Quantity::Cond2 => {
-                let st = self.state.lock().unwrap();
-                let base =
-                    st.dyn_geom.as_ref().map(|d| -get(&d.cond, 0, 1)).unwrap_or_else(|| -get(&self.cond, 0, 1));
-                if self.sigma_tc != 0.0 && matches!(self.mode, Mode::Uniform { .. }) {
-                    let s0 = self.sigma.first().copied().unwrap_or(0.0);
-                    let scale = if s0 > 0.0 { st.sigma_mean / s0 } else { 1.0 };
-                    return base * scale;
+                if self.sigma_tc != 0.0
+                    && let Some(g) = self.current_cond_matrix()
+                {
+                    return -get(&g, 0, 1);
                 }
-                return base;
+                let st = self.state.lock().unwrap();
+                return st.dyn_geom.as_ref().map(|d| -get(&d.cond, 0, 1)).unwrap_or_else(|| -get(&self.cond, 0, 1));
             }
             Quantity::ConductivityMean => return self.state.lock().unwrap().sigma_mean,
             Quantity::CoupledTemp => return self.state.lock().unwrap().temp_mean,
@@ -2956,6 +3088,8 @@ impl Post {
             if self.electro_force {
                 self.init_mech(sim)?;
             }
+        } else if self.static_study && self.owner.iter().any(|o| o.is_some()) {
+            self.sync_static_conduction(sim, v)?;
         }
         Ok(())
     }

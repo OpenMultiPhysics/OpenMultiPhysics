@@ -40,7 +40,6 @@ use crate::model::{Component, Project, StudyKind};
 use crate::params::P;
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
 use crate::validate::analysis_map;
-use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const ELASTIC: &str = "solid_elastic_2d";
@@ -506,7 +505,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     }
     if !solid_only(project) {
         for c in &comps {
-            out.push(Issue { error: true, comp: Some(c.id), conn: None, msg: "solid-toolkit analysis components must either run standalone or have all other model components wired to them on the model map".into() });
+            out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "solid-toolkit analysis component coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into() });
         }
         return;
     }
@@ -636,21 +635,39 @@ impl Out<'_> {
     /// Node fields on a display mesh, one frame per entry of `axis` (Static: [0]; Modal: frequencies).
     pub fn fields(&mut self, fm: &FieldMesh, axis: &[f64], frames: &[Vec<NodeField>], prefix: &str) {
         let Some(first) = frames.first() else { return };
+        let nodes_2d: Vec<[f32; 2]> = fm.verts.iter().map(|v| [v[0], v[1]]).collect();
+        let outline: Vec<[[f32; 2]; 2]> = fm.lines.iter().map(|l| [[l[0][0], l[0][1]], [l[1][0], l[1][1]]]).collect();
+        let is_modal = axis.len() > 1 && axis.iter().any(|&a| a > 0.0);
+        let axis_kind = if axis.len() <= 1 { "" } else if is_modal { "mode" } else { "t" };
         for (k, f) in first.iter().enumerate() {
-            let values: Vec<Vec<[f32; 2]>> =
-                frames.iter().map(|fr| fr[k].values.iter().map(|&v| [v as f32, 0.0]).collect()).collect();
-            self.res.fields.push(FieldResult {
+            let pde_frames: Vec<crate::pde::field2d::PdeFrame> = frames
+                .iter()
+                .enumerate()
+                .map(|(fi, fr)| {
+                    let t = axis.get(fi).copied().unwrap_or(fi as f64);
+                    let label = if axis.len() <= 1 {
+                        String::new()
+                    } else if is_modal {
+                        format!("mode {} ({t:.2} Hz)", fi + 1)
+                    } else {
+                        format!("t = {t:.4}")
+                    };
+                    crate::pde::field2d::PdeFrame {
+                        t,
+                        label,
+                        values: fr[k].values.iter().map(|&v| v as f32).collect(),
+                    }
+                })
+                .collect();
+            self.res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
                 comp: self.comp.clone(),
-                name: format!("{prefix}{}", f.name),
+                field: format!("{prefix}{}", f.name),
                 unit: f.unit.into(),
-                freqs: axis.to_vec(),
-                verts: fm.verts.clone(),
+                axis: axis_kind.into(),
+                nodes: nodes_2d.clone(),
                 tris: fm.tris.clone(),
-                kinds: vec![0; fm.tris.len()],
-                lines: fm.lines.clone(),
-                points: fm.points.clone(),
-                values,
-                ..Default::default()
+                outline: outline.clone(),
+                frames: pde_frames,
             });
         }
     }
@@ -689,6 +706,7 @@ pub(crate) struct FieldMesh {
     pub verts: Vec<[f32; 3]>,
     pub tris: Vec<[u32; 3]>,
     pub lines: Vec<[[f32; 3]; 2]>,
+    #[allow(dead_code)]
     pub points: Vec<[f32; 3]>,
 }
 

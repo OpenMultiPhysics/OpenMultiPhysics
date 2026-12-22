@@ -430,13 +430,13 @@ pub(super) fn register_domain_live_controls(
         for c in &project.components {
             let p = P { comp: c, project, case };
             match c.kind.as_str() {
-                "ref_compressor" if r.has_live_input(&c.name, "rpm") => {
+                "ref_compressor" | "ref_pump" if r.has_live_input(&c.name, "rpm") => {
                     let (init, min, max) = fn_live_bounds(&p.func("rpm"), t_end, 0.0, 6000.0);
                     cx.push_live_control(
                         c.id,
                         &c.name,
                         &c.kind,
-                        "Compressor speed",
+                        if c.kind == "ref_pump" { "Feed pump speed" } else { "Compressor speed" },
                         "rpm",
                         min,
                         max,

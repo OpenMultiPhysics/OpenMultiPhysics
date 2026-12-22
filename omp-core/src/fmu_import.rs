@@ -82,6 +82,25 @@ fn attr_f64(n: roxmltree::Node, name: &str) -> Option<f64> {
     n.attribute(name).and_then(|v| v.trim().parse::<f64>().ok())
 }
 
+/// Units of the named types in `TypeDefinitions`, for variables that give a `declaredType` instead of their own
+/// `unit`. FMI 2.0: `SimpleType name=".."` holding a `Real unit=".."`; FMI 3.0: `Float64Type name=".." unit=".."`
+/// (and the other `*Type` elements). Types without a unit are left out.
+fn declared_type_units(root: roxmltree::Node) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for defs in root.children().filter(|n| n.is_element() && n.tag_name().name() == "TypeDefinitions") {
+        for t in defs.children().filter(|n| n.is_element()) {
+            let Some(name) = t.attribute("name") else { continue };
+            let unit = t
+                .attribute("unit")
+                .or_else(|| t.children().filter(|c| c.is_element()).find_map(|c| c.attribute("unit")));
+            if let Some(u) = unit {
+                out.insert(name.to_string(), u.to_string());
+            }
+        }
+    }
+    out
+}
+
 impl ModelDescription {
     /// Parses the text of a `modelDescription.xml` (FMI 2.0 or 3.0).
     pub fn parse(xml: &str) -> Result<ModelDescription, String> {
@@ -104,6 +123,14 @@ impl ModelDescription {
             .attribute(if version == FmiVersion::V2 { "guid" } else { "instantiationToken" })
             .unwrap_or("")
             .to_string();
+        let type_units = declared_type_units(root);
+        // own `unit` of the variable, else the unit of its `declaredType`
+        let unit_of = |own: Option<&str>, declared: Option<&str>| -> String {
+            match own {
+                Some(u) => u.to_string(),
+                None => declared.and_then(|d| type_units.get(d)).cloned().unwrap_or_default(),
+            }
+        };
         let mut md = ModelDescription {
             version,
             model_name: root.attribute("modelName").unwrap_or("").to_string(),
@@ -149,7 +176,7 @@ impl ModelDescription {
                                     variability: v.attribute("variability").unwrap_or("continuous").to_string(),
                                     ty,
                                     start: t.attribute("start").map(|s| s.to_string()),
-                                    unit: t.attribute("unit").unwrap_or("").to_string(),
+                                    unit: unit_of(t.attribute("unit"), t.attribute("declaredType")),
                                     description: v.attribute("description").unwrap_or("").to_string(),
                                 });
                             }
@@ -181,7 +208,7 @@ impl ModelDescription {
                                     variability: v.attribute("variability").unwrap_or("continuous").to_string(),
                                     ty,
                                     start,
-                                    unit: v.attribute("unit").unwrap_or("").to_string(),
+                                    unit: unit_of(v.attribute("unit"), v.attribute("declaredType")),
                                     description: v.attribute("description").unwrap_or("").to_string(),
                                 });
                             }

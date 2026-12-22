@@ -136,6 +136,45 @@ pub fn repeats_to_eol(q_cyc1: f64, q_cal1: f64, eol: f64, z_cyc: f64, z_cal: f64
     Some(0.5 * (lo + hi))
 }
 
+/// Number of repetitions `r` of the steady-state period that follow a one-time startup until the total loss
+/// reaches `eol` [%]. `(q_cyc0, q_cal0)` is the state after the startup and `(q_cyc1, q_cal1)` the state after the
+/// startup and one steady-state period (the period is stepped from the startup state, so the equivalent-age
+/// inversion of [`FadeState::step`] holds). A loss that grows as $q = k\,x^{z}$ in the equivalent throughput / age
+/// $x$ grows linearly in $u = q^{1/z}$ per repetition, hence
+/// $\left(u_{cyc,0} + r\,\Delta u_{cyc}\right)^{z_{cyc}} + \left(u_{cal,0} + r\,\Delta u_{cal}\right)^{z_{cal}} = eol$.
+/// Without startup (`q_*0 = 0`) this is [`repeats_to_eol`]. `None` when the period causes no loss.
+pub fn repeats_to_eol_after_startup(
+    (q_cyc0, q_cal0): (f64, f64),
+    (q_cyc1, q_cal1): (f64, f64),
+    eol: f64,
+    z_cyc: f64,
+    z_cal: f64,
+) -> Option<f64> {
+    if !(q_cyc1 + q_cal1 - q_cyc0 - q_cal0 > 0.0) || !(eol > 0.0) {
+        return None;
+    }
+    if q_cyc0 + q_cal0 >= eol {
+        return Some(0.0);
+    }
+    let u = |q: f64, z: f64| q.max(0.0).powf(1.0 / z);
+    let (uc0, uk0) = (u(q_cyc0, z_cyc), u(q_cal0, z_cal));
+    let (duc, duk) = ((u(q_cyc1, z_cyc) - uc0).max(0.0), (u(q_cal1, z_cal) - uk0).max(0.0));
+    let f = |r: f64| (uc0 + r * duc).powf(z_cyc) + (uk0 + r * duk).powf(z_cal) - eol;
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    while f(hi) < 0.0 && hi < 1e15 {
+        hi *= 2.0;
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if f(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
 // ------------------------------------------------------------------ NMC / NCA (Schmalstieg 2014), DOD rainflow & Li-plating risk
 
 use crate::life::rainflow;

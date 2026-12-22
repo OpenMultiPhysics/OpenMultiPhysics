@@ -339,7 +339,130 @@ pub fn eccentricity_from_sommerfeld(s: f64, l_over_d: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// Dimensionless stiffness $k = K c / W$ and damping $b = C c \omega / W$ of the Ocvirk short bearing
+/// at the eccentricity ratio `eps`, in the load frame: x' along the static load W on the journal,
+/// y' = z × x' (90° ahead in the direction of rotation). Closed form of e.g. Friswell, Penny, Garvey
+/// & Lees, *Dynamics of Rotating Machines* (2010), eqs. (5.79)–(5.80), rotated to this frame.
+pub fn ocvirk_coefficients(eps: f64) -> ([[f64; 2]; 2], [[f64; 2]; 2]) {
+    let e2 = eps * eps;
+    let s = (1.0 - e2).sqrt();
+    let pi2 = PI * PI;
+    let h0 = 1.0 / (pi2 * (1.0 - e2) + 16.0 * e2).powf(1.5);
+    // Friswell frame: u perpendicular to the load (= y'), v against the load (= -x')
+    let a_uu = 4.0 * (pi2 * (2.0 - e2) + 16.0 * e2) * h0;
+    let a_uv = PI * (pi2 * (1.0 - e2).powi(2) - 16.0 * e2 * e2) / (eps * s) * h0;
+    let a_vu = -PI * (pi2 * (1.0 - e2) * (1.0 + 2.0 * e2) + 32.0 * e2 * (1.0 + e2)) / (eps * s) * h0;
+    let a_vv = 4.0 * (pi2 * (1.0 + 2.0 * e2) + 32.0 * e2 * (1.0 + e2) / (1.0 - e2)) * h0;
+    let b_uu = 2.0 * PI * s * (pi2 * (1.0 + 2.0 * e2) - 16.0 * e2) / eps * h0;
+    let b_uv = -8.0 * (pi2 * (1.0 + 2.0 * e2) - 16.0 * e2) * h0;
+    let b_vv = 2.0 * PI * (pi2 * (1.0 - e2).powi(2) + 48.0 * e2) / (eps * s) * h0;
+    ([[a_vv, -a_vu], [-a_uv, a_uu]], [[b_vv, -b_uv], [-b_uv, b_uu]])
+}
+
+/// Linearized journal bearing at its static equilibrium (see [`JournalBearing::linearize`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JournalLinearization {
+    /// static journal position in the bearing frame [m]
+    pub e: [f64; 2],
+    /// eccentricity ratio |e| / c [-]
+    pub eps: f64,
+    /// attitude angle between the load line and the line of centres [rad]
+    pub attitude: f64,
+    /// Sommerfeld number μ N L D / W (R/c)² [-]
+    pub sommerfeld: f64,
+    /// stiffness K_ij = -∂F_i/∂x_j [N/m]
+    pub k: [[f64; 2]; 2],
+    /// damping C_ij = -∂F_i/∂ẋ_j [N s/m]
+    pub c: [[f64; 2]; 2],
+}
+
 impl JournalBearing {
+    /// Static journal position `e` [m] in the bearing frame where the film force balances the
+    /// external load `load` [N] acting on the journal (F(e) + load = 0), at the spin `omega` [rad/s].
+    /// Newton iteration on the analytic tangent stiffness, started from the closed-form Ocvirk
+    /// eccentricity and attitude angle, with step halving inside the clearance.
+    pub fn static_equilibrium(&self, load: [f64; 2], omega: f64) -> Result<[f64; 2], String> {
+        let w = load[0].hypot(load[1]);
+        if w == 0.0 {
+            return Ok([0.0; 2]);
+        }
+        if omega == 0.0 || !omega.is_finite() {
+            return Err("a journal bearing carries no load at zero speed (no hydrodynamic film)".into());
+        }
+        let c_eff = self.c_eff();
+        let s = self.mu_eff() * (omega.abs() / (2.0 * PI)) * self.l * 2.0 * self.r / w * (self.r / c_eff).powi(2);
+        let eps0 = eccentricity_from_sommerfeld(s, self.l / (2.0 * self.r)).min(0.95);
+        let th = load[1].atan2(load[0]) + omega.signum() * ocvirk_attitude(eps0);
+        let mut e = [eps0 * c_eff * th.cos(), eps0 * c_eff * th.sin()];
+        let resid = |e: [f64; 2]| -> [f64; 2] {
+            let f = self.film_force_ex(e, [0.0; 2], omega, false);
+            [f[0] + load[0], f[1] + load[1]]
+        };
+        let mut r = resid(e);
+        for _ in 0..60 {
+            let rn = r[0].hypot(r[1]);
+            if rn <= 1e-10 * w {
+                return Ok(e);
+            }
+            let (k, _) = self.coefficients(e, omega);
+            let det = k[0][0] * k[1][1] - k[0][1] * k[1][0];
+            if det == 0.0 || !det.is_finite() {
+                break;
+            }
+            // F(e + d) ≈ F(e) - K d = -load  =>  d = K⁻¹ r
+            let d = [(k[1][1] * r[0] - k[0][1] * r[1]) / det, (-k[1][0] * r[0] + k[0][0] * r[1]) / det];
+            let mut step = 1.0;
+            loop {
+                let en = [e[0] + step * d[0], e[1] + step * d[1]];
+                let inside = en[0].hypot(en[1]) < EPS_MAX * c_eff;
+                let rn_new = if inside { resid(en) } else { [f64::INFINITY; 2] };
+                if inside && rn_new[0].hypot(rn_new[1]) < rn {
+                    e = en;
+                    r = rn_new;
+                    break;
+                }
+                step *= 0.5;
+                if step < 1e-6 {
+                    return Err(format!(
+                        "journal equilibrium did not converge (load {w:.3e} N, ε ≈ {:.3})",
+                        e[0].hypot(e[1]) / c_eff
+                    ));
+                }
+            }
+        }
+        let rn = r[0].hypot(r[1]);
+        if rn <= 1e-6 * w {
+            Ok(e)
+        } else {
+            Err(format!("journal equilibrium did not converge (residual {rn:.3e} N of {w:.3e} N)"))
+        }
+    }
+
+    /// Static equilibrium under `load` [N] at `omega` [rad/s] and the eight linearized film
+    /// coefficients there (Lund 1987; the stiffness and damping are the exact tangent of the film
+    /// model, see [`JournalBearing::coefficients`]).
+    pub fn linearize(&self, load: [f64; 2], omega: f64) -> Result<JournalLinearization, String> {
+        let e = self.static_equilibrium(load, omega)?;
+        let (k, c) = self.coefficients(e, omega);
+        let c_eff = self.c_eff();
+        let w = load[0].hypot(load[1]);
+        let f = [-load[0], -load[1]];
+        let en = e[0].hypot(e[1]);
+        let n = omega.abs() / (2.0 * PI);
+        Ok(JournalLinearization {
+            e,
+            eps: en / c_eff,
+            attitude: if en > 0.0 && w > 0.0 { attitude(e, f) } else { 0.0 },
+            sommerfeld: if w > 0.0 {
+                self.mu_eff() * n * self.l * 2.0 * self.r / w * (self.r / c_eff).powi(2)
+            } else {
+                f64::INFINITY
+            },
+            k,
+            c,
+        })
+    }
+
     pub fn new(r: f64, l: f64, c: f64, mu: f64, film: Film) -> JournalBearing {
         JournalBearing {
             r,
@@ -1162,6 +1285,42 @@ mod tests {
         // the short-bearing damping matrix is symmetric and positive definite
         assert!((c[0][1] - c[1][0]).abs() < 1e-5 * c[0][0]);
         assert!(c[0][0] > 0.0 && c[1][1] > 0.0 && c[0][0] * c[1][1] > c[0][1] * c[1][0]);
+    }
+
+    #[test]
+    fn static_equilibrium_and_linearization_match_ocvirk_closed_form() {
+        let b = JournalBearing::new(R, L, C, MU, Film::Short);
+        for w in [50.0f64, 200.0, 1000.0] {
+            // load on the journal straight down (gravity), spin +z
+            let load = [0.0, -w];
+            let lin = b.linearize(load, W).expect("equilibrium");
+            let f = b.film_force(lin.e, [0.0; 2], W);
+            assert!((f[0] + load[0]).hypot(f[1] + load[1]) < 1e-8 * w, "{f:?}");
+            // eccentricity and attitude of Ocvirk's closed form at the same Sommerfeld number
+            let eps = eccentricity_from_sommerfeld(lin.sommerfeld, L / (2.0 * R));
+            assert!((lin.eps - eps).abs() < 1e-7, "{} vs {eps}", lin.eps);
+            assert!((lin.attitude - ocvirk_attitude(eps)).abs() < 1e-6);
+            // coefficients in the load frame (x' along the load, y' = z × x') against the closed form
+            let (xh, yh) = ([0.0, -1.0], [1.0, 0.0]);
+            let rot = |m: [[f64; 2]; 2], a: [f64; 2], c: [f64; 2]| -> f64 {
+                a[0] * (m[0][0] * c[0] + m[0][1] * c[1]) + a[1] * (m[1][0] * c[0] + m[1][1] * c[1])
+            };
+            let (kd, bd) = ocvirk_coefficients(lin.eps);
+            for (i, a) in [xh, yh].iter().enumerate() {
+                for (j, c) in [xh, yh].iter().enumerate() {
+                    let k = rot(lin.k, *a, *c) * C / w;
+                    let d = rot(lin.c, *a, *c) * C * W / w;
+                    assert!((k - kd[i][j]).abs() < 1e-6 * kd[i][j].abs().max(1.0), "K[{i}][{j}] {k} vs {}", kd[i][j]);
+                    assert!((d - bd[i][j]).abs() < 1e-6 * bd[i][j].abs().max(1.0), "C[{i}][{j}] {d} vs {}", bd[i][j]);
+                }
+            }
+        }
+        // prototype reference values at W = 50 N (ε = 0.5257)
+        let (k, c) = ocvirk_coefficients(0.525_7);
+        assert!((k[0][0] - 3.1452).abs() < 2e-3 && (k[0][1] - 3.9976).abs() < 2e-3);
+        assert!((k[1][0] + 0.7052).abs() < 2e-3 && (k[1][1] - 2.1803).abs() < 2e-3);
+        assert!((c[0][0] - 6.5863).abs() < 2e-3 && (c[0][1] - 2.2181).abs() < 2e-3 && (c[1][1] - 2.8193).abs() < 2e-3);
+        assert!(b.static_equilibrium([0.0, -10.0], 0.0).is_err());
     }
 
     #[test]

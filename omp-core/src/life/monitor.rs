@@ -11,7 +11,8 @@ use crate::life::mission;
 use crate::life::power_module::{self, cycle_rms_current};
 use crate::life::presets::{resolve_aging_preset, resolve_sn_preset};
 use crate::life::project::{
-    ProjectionSpec, emit_projection, project_from_life_h, project_life, project_startup_steady, select_window,
+    ProjectionSpec, emit_projection, project_from_life_h, project_life, project_startup_steady, project_window,
+    select_window,
 };
 use crate::life::rainflow::{self, Cycle, TimedCycle};
 use crate::life::semiconductor;
@@ -193,6 +194,20 @@ fn ramp(n: usize, total: f64) -> Vec<f64> {
 
 fn life_metrics(r: &mut Report, damage: f64, span: f64, cycles: Option<f64>, spec: &ProjectionSpec) {
     let proj = project_life(damage, span, cycles, spec);
+    emit_projection(r, &proj, span, true);
+}
+
+/// Like [`life_metrics`] for a window with an optional one-time startup damage `d_startup`
+/// ($T = (1 - D_s)\,T_{ss}$, see [`project_window`]).
+fn life_metrics_split(
+    r: &mut Report,
+    d_startup: Option<f64>,
+    damage: f64,
+    span: f64,
+    cycles: Option<f64>,
+    spec: &ProjectionSpec,
+) {
+    let proj = project_window(d_startup, damage, span, cycles, spec);
     emit_projection(r, &proj, span, true);
 }
 
@@ -783,7 +798,8 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let b_t = p.num("simoni_bt")?;
         let life_s =
             |tt: f64| 3600.0 * thermal::simoni_electro_thermal_life(l_ref_h, t_class_k, tt, ea, e_ratio, n_e0, b_t);
-        let (d, hist) = thermal::aging_damage(t, tk, life_s);
+        let (d, hist) = thermal::aging_damage(t, tk, &life_s);
+        let d0 = win.startup_split.map(|s| thermal::aging_damage(&t_all[..=s], &tk_all[..=s], &life_s).0);
         let mut r = Report {
             hist_name: "damage".into(),
             hist_unit: "-".into(),
@@ -791,7 +807,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        life_metrics(&mut r, d, span, None, &spec);
+        life_metrics_split(&mut r, d0, d, span, None, &spec);
         if span > 0.0 {
             r.m("mean aging acceleration", d * l_ref_h * 3600.0 / span, "-");
         }
@@ -810,6 +826,9 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let dp_eol = p.num("dp_eol")?.max(50.0);
         let a_dp = p.num("dp_a_per_h")?;
         let (d, final_dp, hist) = thermal::cellulose_dp_damage(t, tk, dp0, dp_eol, a_dp, ea);
+        let d0 = win
+            .startup_split
+            .map(|s| thermal::cellulose_dp_damage(&t_all[..=s], &tk_all[..=s], dp0, dp_eol, a_dp, ea).0);
         let mut r = Report {
             hist_name: "damage".into(),
             hist_unit: "-".into(),
@@ -817,7 +836,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        life_metrics(&mut r, d, span, None, &spec);
+        life_metrics_split(&mut r, d0, d, span, None, &spec);
         r.m("final cellulose DP", final_dp, "-");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
         r.note = format!("Emsley-Stevens DP decay: DP0 = {dp0:.0}, DP_eol = {dp_eol:.0}, Ea = {ea:.2} eV");
@@ -828,7 +847,8 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         // Elastomer / O-ring compression-set retention (Gillen et al. 2005)
         let cs_eol = p.num("cs_eol")?.clamp(0.05, 0.99);
         let life_s = |tt: f64| 3600.0 * thermal::arrhenius_life(l_ref_h, t_ref, tt, ea);
-        let (d, hist) = thermal::aging_damage(t, tk, life_s);
+        let (d, hist) = thermal::aging_damage(t, tk, &life_s);
+        let d0 = win.startup_split.map(|s| thermal::aging_damage(&t_all[..=s], &tk_all[..=s], &life_s).0);
         let cs_end = thermal::elastomer_compression_set(d, cs_eol);
         let mut r = Report {
             hist_name: "damage".into(),
@@ -837,7 +857,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        life_metrics(&mut r, d, span, None, &spec);
+        life_metrics_split(&mut r, d0, d, span, None, &spec);
         r.m("compression set", cs_end * 100.0, "%");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
         r.note = format!("Elastomer compression-set (Gillen): CS_eol = {:.0}%, Ea = {ea:.2} eV", 100.0 * cs_eol);
@@ -850,6 +870,9 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         let x_lim = p.num("ox_xlim_m")?;
         let kp_ref = p.num("ox_kp_ref")?;
         let (d, final_x, hist) = thermal::parabolic_oxidation(t, tk, x0, x_lim, kp_ref, t_ref, ea);
+        let d0 = win
+            .startup_split
+            .map(|s| thermal::parabolic_oxidation(&t_all[..=s], &tk_all[..=s], x0, x_lim, kp_ref, t_ref, ea).0);
         let mut r = Report {
             hist_name: "damage".into(),
             hist_unit: "-".into(),
@@ -857,7 +880,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        life_metrics(&mut r, d, span, None, &spec);
+        life_metrics_split(&mut r, d0, d, span, None, &spec);
         r.m("oxide scale thickness", final_x, "m");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
         r.note = format!("Parabolic oxidation (Wagner): x_lim = {x_lim:.2e} m, Ea = {ea:.2} eV");
@@ -868,7 +891,8 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         // LED L70 lumen decay
         let lumen_eol = p.num("lumen_eol")?.clamp(0.1, 0.99);
         let life_s = |tt: f64| 3600.0 * thermal::arrhenius_life(l_ref_h, t_ref, tt, ea);
-        let (d, hist) = thermal::aging_damage(t, tk, life_s);
+        let (d, hist) = thermal::aging_damage(t, tk, &life_s);
+        let d0 = win.startup_split.map(|s| thermal::aging_damage(&t_all[..=s], &tk_all[..=s], &life_s).0);
         let maint = thermal::led_lumen_maintenance(d, lumen_eol);
         let mut r = Report {
             hist_name: "damage".into(),
@@ -877,7 +901,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
             hist,
             ..Default::default()
         };
-        life_metrics(&mut r, d, span, None, &spec);
+        life_metrics_split(&mut r, d0, d, span, None, &spec);
         r.m("lumen maintenance", maint * 100.0, "%");
         r.m("peak temperature", tk.iter().cloned().fold(f64::MIN, f64::max), "K");
         r.note = format!(
@@ -907,7 +931,8 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
                 thermal::ten_degree_life(l_ref_h, t_ref, tt, dbl)
             }
     };
-    let (d, hist) = thermal::aging_damage(t, tk, life_s);
+    let (d, hist) = thermal::aging_damage(t, tk, &life_s);
+    let d0 = win.startup_split.map(|s| thermal::aging_damage(&t_all[..=s], &tk_all[..=s], &life_s).0);
     let mut r = Report {
         hist_name: "damage".into(),
         hist_unit: "-".into(),
@@ -915,7 +940,7 @@ fn aging(p: &P, res: &CaseResult) -> Result<Report, String> {
         hist,
         ..Default::default()
     };
-    life_metrics(&mut r, d, span, None, &spec);
+    life_metrics_split(&mut r, d0, d, span, None, &spec);
     if span > 0.0 {
         r.m("mean aging acceleration", d * l_ref_h * 3600.0 / span, "-");
     }
@@ -997,14 +1022,29 @@ fn bearing_life(p: &P, res: &CaseResult) -> Result<Report, String> {
     let d = revs / (l_mrev * 1.0e6);
     let span = t[n - 1] - t[0];
     let l_h = bearing::mrev_to_hours(l_mrev, nm);
-    r.hist = cum.iter().map(|w| w / (factor * c.powf(kind.p()) * 1.0e6)).collect();
-    r.m("damage", d, "-");
-    r.m("life", l_h, "h");
-    if d > 0.0 && span > 0.0 {
-        r.m("life (repeats of this run)", 1.0 / d, "-");
+    let w_to_damage = 1.0 / (factor * c.powf(kind.p()) * 1.0e6);
+    r.hist = cum.iter().map(|w| w * w_to_damage).collect();
+    if let Some(split) = win.startup_split {
+        // one-time startup part [0, t_split]: its Lundberg-Palmgren damage is spent once, the final period repeats
+        let (_, _, _, cum0) = bearing::varying_load(&t_all[..=split], &load_all[..=split], &rpm_all[..=split], kind);
+        let d0 = cum0.last().copied().unwrap_or(0.0) * w_to_damage;
+        let budget = (1.0 - d0).max(0.0);
+        r.m("damage", d0 + d, "-");
+        r.m("life", budget * l_h, "h");
+        if d > 0.0 && span > 0.0 {
+            r.m("life (repeats of this run)", budget / d, "-");
+        }
+        let proj = project_startup_steady(d0, d, span, Some(revs), &spec);
+        emit_projection(&mut r, &proj, span, false);
+    } else {
+        r.m("damage", d, "-");
+        r.m("life", l_h, "h");
+        if d > 0.0 && span > 0.0 {
+            r.m("life (repeats of this run)", 1.0 / d, "-");
+        }
+        let proj = project_from_life_h(d, span, l_h, if d > 0.0 { 1.0 / d } else { f64::INFINITY }, Some(revs), &spec);
+        emit_projection(&mut r, &proj, span, false);
     }
-    let proj = project_from_life_h(d, span, l_h, if d > 0.0 { 1.0 / d } else { f64::INFINITY }, Some(revs), &spec);
-    emit_projection(&mut r, &proj, span, false);
     r.note = format!("{} bearing, p = {:.3}", if kind == BearingKind::Ball { "ball" } else { "roller" }, kind.p());
     Ok(r)
 }
@@ -1059,6 +1099,15 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
 
     if is_nmc {
         let mut st = NmcFadeState::default();
+        if let Some(split) = win.startup_split {
+            // one-time startup part [0, t_split]: advances the state once, the final period then continues from it
+            let dod0 = battery::rainflow_soc_dod(&t_all[..=split], &i_all[..=split], fp.cap_ah, soc0).0;
+            for k in 1..=split {
+                let mid = |a: &[f64]| 0.5 * (a[k - 1] + a[k]);
+                st.step(&fp, mid(&i_all), mid(&tk_all), mid(&vv_all), dod0, t_all[k] - t_all[k - 1]);
+            }
+        }
+        let st0 = st;
         let mut hist = vec![0.0; n];
         for k in 1..n {
             let mid = |a: &[f64]| 0.5 * (a[k - 1] + a[k]);
@@ -1084,7 +1133,9 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
         r.m("charging time in plating zone", plating_time_s, "s");
         let dmg = st.loss() / eol;
         r.m("damage", dmg, "-");
-        if let Some(rep) = battery::repeats_to_eol(st.q_cyc, st.q_cal, eol, 0.5, 0.75) {
+        if let Some(rep) =
+            battery::repeats_to_eol_after_startup((st0.q_cyc, st0.q_cal), (st.q_cyc, st.q_cal), eol, 0.5, 0.75)
+        {
             let life_h = rep * span / 3600.0;
             r.m("repeats to end of life", rep, "-");
             r.m("life", life_h, "h");
@@ -1109,6 +1160,14 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
 
     // Legacy LiFePO4 (Wang 2011 + Schmalstieg calendar)
     let mut st = FadeState::default();
+    if let Some(split) = win.startup_split {
+        // one-time startup part [0, t_split]: advances the state once, the final period then continues from it
+        for k in 1..=split {
+            let mid = |a: &[f64]| 0.5 * (a[k - 1] + a[k]);
+            st.step(&fp, mid(&i_all), mid(&tk_all), mid(&vv_all), t_all[k] - t_all[k - 1]);
+        }
+    }
+    let st0 = st;
     let mut hist = vec![0.0; n];
     for k in 1..n {
         let mid = |a: &[f64]| 0.5 * (a[k - 1] + a[k]);
@@ -1132,7 +1191,9 @@ fn battery_fade(p: &P, res: &CaseResult) -> Result<Report, String> {
     r.m("charging time in plating zone", plating_time_s, "s");
     let dmg = st.loss() / eol;
     r.m("damage", dmg, "-");
-    if let Some(rep) = battery::repeats_to_eol(st.q_cyc, st.q_cal, eol, fp.z_cyc, fp.z_cal) {
+    if let Some(rep) =
+        battery::repeats_to_eol_after_startup((st0.q_cyc, st0.q_cal), (st.q_cyc, st.q_cal), eol, fp.z_cyc, fp.z_cal)
+    {
         let life_h = rep * span / 3600.0;
         r.m("repeats to end of life", rep, "-");
         r.m("life", life_h, "h");

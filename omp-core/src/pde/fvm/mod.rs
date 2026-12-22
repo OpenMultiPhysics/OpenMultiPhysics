@@ -42,6 +42,7 @@ pub mod sst;
 pub mod turb;
 pub mod twofluid_model;
 pub mod wall_boiling;
+pub mod wired;
 
 pub use mesh::{Mesh, MeshBuilder, V3};
 pub use solver::{

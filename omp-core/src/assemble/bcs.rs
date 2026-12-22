@@ -55,6 +55,7 @@ mod params {
             p: num("Pressure", "Main", "Pa", 1000.0),
             fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
             flip: boolean("Reverse direction", "Main", false),
+            follower: boolean("Follower load (deformed area)", "Main", false),
             source_channel: text("Pressure channel (optional)", "Main", ""),
             p_ref: num("Reference pressure p_ref", "Main", "Pa", 0.0),
         }
@@ -281,13 +282,18 @@ pub(super) fn boundary_condition(
                         return Err("scalar-field parts have no displacements to support".into());
                     }
                     if let Some(m) = s.mp {
-                        if !mask[..3].iter().all(|m| *m > 0.5) {
-                            cx.log.push(format!(
-                                "{name}: multiphysics parts support only fully fixed nodes; all translations fixed"
-                            ));
+                        // solid nodes carry translations only (the rotation flags do not apply): all three fixed is
+                        // the exact fixed-node path, a partial set of axes (symmetry plane, roller) is a per-axis
+                        // constraint u_axis = 0 (bit mask x = 1, y = 2, z = 4)
+                        let axes = (mask[0] > 0.5) as i32 | ((mask[1] > 0.5) as i32) << 1 | ((mask[2] > 0.5) as i32) << 2;
+                        match axes {
+                            0 => cx.log.push(format!("{name}: no translation is fixed; the support does nothing")),
+                            7 => cx.sim.mp_nodes_bc(m, &s.nodes, 0, 0.0, -1)?,
+                            _ => cx.sim.mp_nodes_bc_mask(m, &s.nodes, axes)?,
                         }
-                        cx.sim.mp_nodes_bc(m, &s.nodes, 0, 0.0, -1)?;
-                        cx.support_channels(name, &[], &s.nodes, Some(m), false)?;
+                        if axes != 0 {
+                            cx.support_channels(name, &[], &s.nodes, Some(m), false)?;
+                        }
                     } else {
                         let (mut items, mut fixed) = (vec![], vec![]);
                         // boundary nodes of a modally reduced part keep a constraint link (as in the single-node case above): nodes
@@ -581,12 +587,52 @@ pub(super) fn boundary_condition(
             let pos_map: HashMap<i32, [f64; 3]> = s.nodes.iter().copied().zip(s.pos.iter().copied()).collect();
             let mut total = [0.0; 3];
             let mut acc: HashMap<i32, [f64; 3]> = HashMap::new();
+            let mut follower_tris: Vec<i32> = Vec::new();
             for (nodes, a) in &s.facets {
                 // Consistent nodal loads of a uniform pressure:
                 //   f_a = -\int_{\Gamma_e} p N_a(\xi,\eta) (x_{,\xi} \times x_{,\eta}) d\xi d\eta
                 // Evaluated directly via surface Gauss quadrature on curved quadratic Tri6/Quad8
                 // (and warped Quad4) facets; falls back to linear facet_weights when node coords
                 // are unavailable.
+                if pp.follower {
+                    let tris: Vec<[i32; 3]> = match nodes.as_slice() {
+                        [n0, n1, n2] => vec![[*n0, *n1, *n2]],
+                        [n0, n1, n2, n3] => vec![[*n0, *n1, *n2], [*n0, *n2, *n3]],
+                        [n0, n1, n2, n3, n4, n5] => {
+                            vec![[*n0, *n3, *n5], [*n3, *n1, *n4], [*n5, *n4, *n2], [*n3, *n4, *n5]]
+                        }
+                        [n0, n1, n2, n3, m01, m12, m23, m30] => vec![
+                            [*n0, *m01, *m30],
+                            [*m01, *n1, *m12],
+                            [*m12, *n2, *m23],
+                            [*m23, *n3, *m30],
+                            [*m01, *m12, *m30],
+                            [*m12, *m23, *m30],
+                        ],
+                        _ => vec![],
+                    };
+                    for mut tri in tris {
+                        if let (Some(&p0), Some(&p1), Some(&p2)) =
+                            (pos_map.get(&tri[0]), pos_map.get(&tri[1]), pos_map.get(&tri[2]))
+                        {
+                            let e1 = sub(p1, p0);
+                            let e2 = sub(p2, p0);
+                            let n_tri = [
+                                e1[1] * e2[2] - e1[2] * e2[1],
+                                e1[2] * e2[0] - e1[0] * e2[2],
+                                e1[0] * e2[1] - e1[1] * e2[0],
+                            ];
+                            if dot3(n_tri, *a) < 0.0 {
+                                tri.swap(1, 2);
+                                total = add(total, scale(n_tri, pr / 2.0));
+                            } else {
+                                total = add(total, scale(n_tri, -pr / 2.0));
+                            }
+                            follower_tris.extend_from_slice(&tri);
+                        }
+                    }
+                    continue;
+                }
                 if matches!(nodes.len(), 4 | 6 | 8) && nodes.iter().all(|n| pos_map.contains_key(n)) {
                     let pts: Vec<[f64; 3]> = nodes.iter().map(|n| pos_map[n]).collect();
                     let mut na = crate::fe::curved_facet_nodal_areas(&pts);
@@ -611,11 +657,21 @@ pub(super) fn boundary_condition(
                     total = add(total, scale(*a, -pr));
                 }
             }
-            for (n, f) in acc {
+            if pp.follower {
+                if follower_tris.is_empty() {
+                    return Err(format!("{name}: no triangularizable boundary facets for follower pressure"));
+                }
                 match s.mp {
-                    Some(m) => cx.sim.mp_node_load(m, n, f, fid)?,
-                    None => {
-                        cx.sim.node_load(n, f, fid)?;
+                    Some(m) => cx.sim.mp_pressure_follower_add(m, &follower_tris, -pr, fid)?,
+                    None => cx.sim.fea_pressure_follower_add(&follower_tris, -pr, fid)?,
+                };
+            } else {
+                for (n, f) in acc {
+                    match s.mp {
+                        Some(m) => cx.sim.mp_node_load(m, n, f, fid)?,
+                        None => {
+                            cx.sim.node_load(n, f, fid)?;
+                        }
                     }
                 }
             }
@@ -684,7 +740,7 @@ pub(super) fn boundary_condition(
                     cx.sim.mp_nodes_bc(m, &s.nodes, 1, 1.0, f)?;
                     // imposed temperature, resulting surface temperature and the heat flow the boundary feeds into the part
                     cx.ch(name, "imposed temperature", "K", Probe::Func(f, 1.0));
-                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone(), weights: vec![] });
                     cx.ch(name, "surface temperature (mean)", "K", Probe::SetTemp(sr, 2));
                     let mon = cx.sim.monitor_add(0, m, &s.nodes)?;
                     cx.ch(name, "heat flow into part", "W", Probe::Monitor(mon, 0));
@@ -746,7 +802,7 @@ pub(super) fn boundary_condition(
                     // applied flux / fluid or environment temperature, surface temperature and the heat flow into the part
                     let area: f64 = s.facets.iter().map(|(_, a)| norm(*a)).sum();
                     cx.ch(name, "loaded area", "m²", Probe::Value(area));
-                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone() });
+                    let sr = Arc::new(SetRef { nodes: s.nodes.clone(), mp: s.mp, reference: s.pos.clone(), weights: vec![] });
                     match kind {
                         "heat_flux_bc" => {
                             cx.ch(name, "applied heat flux", "W/m²", Probe::Func(f, 1.0));
@@ -847,21 +903,7 @@ pub(super) fn boundary_condition(
                 }
                 ("heat_source_moving", Some(m), _) => {
                     let src = crate::am::heat_source_from_component(&p, p.project.study.t_end)?;
-                    let (src_kind, params) = match src.kind {
-                        crate::am::WeldHeatSourceKind::GoldakDoubleEllipsoid {
-                            a_front_m,
-                            a_rear_m,
-                            b_half_m,
-                            c_depth_m,
-                            f_front,
-                        } => {
-                            let ff = f_front.unwrap_or_else(|| 2.0 * a_front_m / (a_front_m + a_rear_m).max(1e-12));
-                            (0i32, vec![a_front_m, a_rear_m, b_half_m, c_depth_m, ff, 2.0 - ff, src.efficiency, 1.0])
-                        }
-                        crate::am::WeldHeatSourceKind::GaussianSurface { radius_m } => {
-                            (1i32, vec![radius_m, (radius_m * 0.5).max(1e-4), src.efficiency, 1.0])
-                        }
-                    };
+                    let (src_kind, params) = crate::am::moving_source_loader_params(&src, &s.pos);
                     let mut wps = Vec::with_capacity(src.waypoints.len() * 8);
                     for w in &src.waypoints {
                         wps.extend_from_slice(&[

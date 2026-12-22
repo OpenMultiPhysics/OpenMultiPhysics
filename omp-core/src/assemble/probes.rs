@@ -677,6 +677,17 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache<'_>, p: &Probe) -> f64 {
             match k {
                 0 => it.fold(f64::INFINITY, f64::min),
                 1 => it.fold(f64::NEG_INFINITY, f64::max),
+                _ if s.weights.len() == s.nodes.len() => {
+                    // volume mean of the lumped nodal volumes: sum(w T) rho c_p is the stored thermal energy
+                    let (mut sum, mut wsum) = (0.0, 0.0);
+                    for (n, w) in s.nodes.iter().zip(&s.weights) {
+                        if let Some(x) = v.get(4 * *n as usize + 3) {
+                            sum += w * x;
+                            wsum += w;
+                        }
+                    }
+                    sum / wsum.max(1e-300)
+                }
                 _ => {
                     let mut sum = 0.0;
                     let mut cnt = 0usize;

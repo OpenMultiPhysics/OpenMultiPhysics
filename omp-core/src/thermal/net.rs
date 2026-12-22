@@ -4963,6 +4963,33 @@ mod tests {
     }
 
     #[test]
+    fn heat_source_input_follows_control_each_step() {
+        // A control block (or PLC output) imposes P through `set_input` between steps: the heat of the
+        // next step is the imposed value, and a higher P heats the node more (C dT/dt = P - losses).
+        let mut rt = build_grid_runtime(8, 6);
+        assert!(rt.has_live_input("src_5", "P"));
+        assert!(!rt.has_live_input("no_such_source", "P"));
+        assert!(!rt.set_input("no_such_source", "P", 1.0));
+        rt.solve(2.0, Some(2.0)).unwrap();
+        let p0 = 12.0 + 5.0 * 0.5;
+        assert!((rt.sources[0].q - p0).abs() < 1e-12, "initial source {} W vs {p0} W", rt.sources[0].q);
+
+        let mut hot = rt.clone();
+        assert!(hot.set_input("src_5", "P", 400.0));
+        assert!(rt.set_input("src_5", "P", 0.0));
+        hot.solve(4.0, Some(2.0)).unwrap();
+        rt.solve(4.0, Some(2.0)).unwrap();
+        assert!((hot.sources[0].q - 400.0).abs() < 1e-12, "imposed source {} W vs 400 W", hot.sources[0].q);
+        assert!(rt.sources[0].q.abs() < 1e-12, "switched-off source {} W", rt.sources[0].q);
+        assert!(
+            hot.nodes[5].t > rt.nodes[5].t + 1.0,
+            "node 5: {} K with 400 W vs {} K with 0 W",
+            hot.nodes[5].t,
+            rt.nodes[5].t
+        );
+    }
+
+    #[test]
     fn sparse_thermal_net_matches_dense_reference() {
         // 8x6 = 48-node nonlinear network (>= THERMAL_SPARSE_THRESHOLD = 32) with conduction,
         // T^4 radiation, capillary-limited heat pipe, and fixed-T boundaries.

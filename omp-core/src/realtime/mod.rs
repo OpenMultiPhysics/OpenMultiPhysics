@@ -329,6 +329,7 @@ fn is_controllable_kind(kind: &str) -> bool {
             | "th_convection"
             // Refrigeration
             | "ref_compressor"
+            | "ref_pump"
             | "ref_valve"
             | "ref_evaporator"
             | "ref_condenser"
@@ -2298,6 +2299,7 @@ mod tests {
             "th_temperature",
             "th_convection",
             "ref_compressor",
+            "ref_pump",
             "ref_valve",
             "ref_evaporator",
             "ref_condenser",

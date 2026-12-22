@@ -42,7 +42,6 @@ use crate::params::P;
 use crate::result::{ChannelMeta, Curve, CurveDomain};
 use crate::run::CaseResult;
 use crate::validate::analysis_map;
-use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MHD_BLANKET_DUCT: &str = "mhd_blanket_duct";
@@ -135,8 +134,8 @@ crate::define_params! {
             .help("Uniform internal volumetric heat generation q''' [W/m³] deposited directly in the fluid volume."),
         n_axial: int("Axial discretization cells", "Discretization", 40)
             .help("Number of 1D axial control volumes along the duct length (minimum 4, clamped to 4..400) for integrating pressure drop and temperature profiles."),
-        solve_2d_profile: boolean("Solve 2D (u, b_x) cross-section", "Discretization", false)
-            .help("Solves the coupled 2D quarter-duct FVM momentum-induction equations (16x16) for peak-to-mean jet velocity."),
+        solve_2d_profile: boolean("Solve 2D (u, b_x) cross-section", "Discretization", true)
+            .help("Solves the coupled 2D quarter-duct FVM momentum-induction equations (16x16) for peak-to-mean jet velocity and stores the 2D velocity field."),
     }
 }
 
@@ -262,6 +261,73 @@ fn warn_unaccepted_imports(project: &Project, comp_id: u32, iface: &str, accepte
     }
 }
 
+fn warn_component_imports(project: &Project, c: &Component, out: &mut Vec<Issue>) {
+    match c.kind.as_str() {
+        MHD_BLANKET_DUCT => {
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "thermal",
+                &[
+                    "heat_flux_bc",
+                    "heat_source",
+                    "temperature_bc",
+                    "convection_bc",
+                    "th_temperature",
+                    "th_heat_source",
+                    "th_convection",
+                ],
+                out,
+            );
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "magnetic",
+                &["mag_magnet", "mag_domain_2d", "mag_domain_3d", "mag_domain_axi"],
+                out,
+            );
+            warn_unaccepted_imports(project, c.id, "fluid", &["cfd_domain", "cfd_inlet"], out);
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "duct",
+                &[
+                    "fe_solid",
+                    "fe_shell",
+                    "body",
+                    "heat_flux_bc",
+                    "heat_source",
+                    "temperature_bc",
+                    "convection_bc",
+                    "th_temperature",
+                    "th_heat_source",
+                    "th_convection",
+                ],
+                out,
+            );
+        }
+        TH_POINT_KINETICS => {
+            warn_unaccepted_imports(
+                project,
+                c.id,
+                "thermal",
+                &[
+                    "temperature_bc",
+                    "th_temperature",
+                    "convection_bc",
+                    "th_convection",
+                    "th_conduction",
+                    "th_heat_source",
+                ],
+                out,
+            );
+            warn_unaccepted_imports(project, c.id, "fluid", &["cfd_domain", "cfd_inlet", "fvm_flow_2d"], out);
+            warn_unaccepted_imports(project, c.id, "liquid", &["hyd_pipe", "hyd_ambient", "hyd_tank"], out);
+        }
+        _ => {}
+    }
+}
+
 pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     let comps: Vec<&Component> = project.components.iter().filter(|c| is_mhd(&c.kind)).collect();
     if comps.is_empty() {
@@ -272,11 +338,13 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     };
     if !mhd_only(project) {
         for c in &comps {
-            err(
-                out,
-                c.id,
-                "MHD / point-kinetics analysis components must either run standalone or have all other model components wired to them on the model map".into(),
-            );
+            out.push(Issue {
+                error: false,
+                comp: Some(c.id),
+                conn: None,
+                msg: "MHD / point-kinetics analysis component coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into(),
+            });
+            warn_component_imports(project, c, out);
         }
         return;
     }
@@ -651,10 +719,10 @@ fn run_mhd_blanket_duct(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(Str
         push_metric(res, comp, "2D peak-to-mean velocity", r2d.peak_to_mean_velocity, "-");
         push_metric(res, comp, "2D pressure gradient", r2d.dp_dx_pa_m, "Pa/m");
 
-        // Build structured cell-wise 2D velocity field on quarter-duct [0, a] x [0, b]
+        // Build structured cell-wise 2D velocity field on quarter-duct [0, b] x [0, a]
         let dy = a / ny as f64;
         let dz = b / nz as f64;
-        let mut verts = Vec::with_capacity(4 * ny * nz);
+        let mut nodes_2d = Vec::with_capacity(4 * ny * nz);
         let mut tris = Vec::with_capacity(2 * ny * nz);
         let mut vals = Vec::with_capacity(4 * ny * nz);
         for iy in 0..ny {
@@ -663,30 +731,27 @@ fn run_mhd_blanket_duct(p: &P<'_>, res: &mut CaseResult, log: &mut dyn FnMut(Str
                 let y1 = ((iy + 1) as f64 * dy) as f32;
                 let z0 = (iz as f64 * dz) as f32;
                 let z1 = ((iz + 1) as f64 * dz) as f32;
-                let base = verts.len() as u32;
-                verts.extend([[z0, y0, 0.0], [z1, y0, 0.0], [z1, y1, 0.0], [z0, y1, 0.0]]);
+                let base = nodes_2d.len() as u32;
+                nodes_2d.extend([[z0, y0], [z1, y0], [z1, y1], [z0, y1]]);
                 tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
                 let u = r2d.u_m_s[iy * nz + iz] as f32;
-                vals.extend([[u, 0.0]; 4]);
+                vals.extend([u; 4]);
             }
         }
-        res.fields.push(FieldResult {
+        res.pde_fields.push(crate::pde::field2d::PdeFieldViz {
             comp: comp.into(),
-            name: "axial velocity u(z, y)".into(),
+            field: "axial velocity u(z, y)".into(),
             unit: "m/s".into(),
-            freqs: vec![0.0],
-            verts,
+            axis: String::new(),
+            nodes: nodes_2d,
             tris,
-            kinds: vec![0; 2 * ny * nz],
-            lines: vec![
-                [[0.0, 0.0, 0.0], [b as f32, 0.0, 0.0]],
-                [[b as f32, 0.0, 0.0], [b as f32, a as f32, 0.0]],
-                [[b as f32, a as f32, 0.0], [0.0, a as f32, 0.0]],
-                [[0.0, a as f32, 0.0], [0.0, 0.0, 0.0]],
+            outline: vec![
+                [[0.0, 0.0], [b as f32, 0.0]],
+                [[b as f32, 0.0], [b as f32, a as f32]],
+                [[b as f32, a as f32], [0.0, a as f32]],
+                [[0.0, a as f32], [0.0, 0.0]],
             ],
-            points: vec![],
-            values: vec![vals],
-            ..Default::default()
+            frames: vec![crate::pde::field2d::PdeFrame { t: 0.0, label: String::new(), values: vals }],
         });
     }
 

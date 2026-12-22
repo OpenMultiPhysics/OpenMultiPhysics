@@ -21,8 +21,9 @@
 //!   renderer): summary channels of the last frame (colour: mean RGB and luminance range; depth:
 //!   mean, min, max depth and valid fraction; lidar: returns and range / intensity statistics; radar:
 //!   detections, range statistics, mean relative speed and mean amplitude). When `store_raw` is
-//!   enabled on a camera or lidar (off by default to keep results compact), each captured RGBA8/depth
-//!   frame, XYZI point cloud or radar detection scan is also retained in [`SensorRawCapture`] for
+//!   enabled on a camera, lidar, or radar (on by default; bounded by `OMP_SENSOR_RAW_MAX_MB`), each
+//!   captured RGBA8/depth frame, XYZI point cloud or radar detection scan is also retained in
+//!   [`SensorRawCapture`] for
 //!   `CaseResult::sensor_raw`, `pyomp` and export (enabled by default on camera, lidar and radar;
 //!   bounded by `OMP_SENSOR_RAW_MAX_MB`). By default Chrono::Sensor renders rigid bodies; enabling
 //!   `render_fe_thermal` on `sens_camera` composites active FE/thermal meshes (colored over
@@ -463,7 +464,7 @@ pub fn defs() -> Vec<CompDef> {
             "Camera",
             "◉",
             "Chrono::Sensor ChCameraSensor / ChDepthCamera + pure-Rust FE/thermal software overlay",
-            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. Enable 'Store raw frames' (store_raw) to also retain the full RGBA8 or float depth buffers in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Enable 'Render FE / thermal overlay' (render_fe_thermal) to composite active finite-element meshes and nodal temperatures (mapped over [t_min_k, t_max_k]) onto the camera frames via a pure-Rust depth-buffered software rasterizer, which also acts as a portable software renderer when no Chrono::Sensor ray-tracing backend is available.",
+            "Camera on a rigid body that looks along the sensor x axis. Result channels are summaries of the last image: for colour the mean red, green and blue (0-255) and the darkest and brightest luminance, for depth the mean, nearest and farthest depth and the fraction of pixels with a hit, and the number of frames taken. 'Store raw frames' (store_raw = true by default) retains the full RGBA8 or float depth buffers in CaseResult::sensor_raw for programmatic inspection or export (bounded by OMP_SENSOR_RAW_MAX_MB). Enable 'Render FE / thermal overlay' (render_fe_thermal) to composite active finite-element meshes and nodal temperatures (mapped over [t_min_k, t_max_k]) onto the camera frames via a pure-Rust depth-buffered software rasterizer, which also acts as a portable software renderer when no Chrono::Sensor ray-tracing backend is available.",
             CameraParams::param_defs(),
         ),
         mk(
@@ -471,7 +472,7 @@ pub fn defs() -> Vec<CompDef> {
             "Lidar",
             "☄",
             "Chrono::Sensor ChLidarSensor (ray tracing)",
-            "Spinning lidar on a rigid body (scan axis along the body z axis, zero azimuth along the sensor x axis): a point cloud of h_samples x v_channels range measurements over the horizontal field of view and the vertical angle range up to the maximum distance. Result channels are summaries of the last scan: the number of returns, the mean, nearest and farthest range, the mean intensity and the number of scans. Enable 'Store raw point clouds' (store_raw) to also retain every captured XYZI point cloud in CaseResult::sensor_raw for programmatic inspection or export (off by default to keep results compact). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The lidar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no returns.",
+            "Spinning lidar on a rigid body (scan axis along the body z axis, zero azimuth along the sensor x axis): a point cloud of h_samples x v_channels range measurements over the horizontal field of view and the vertical angle range up to the maximum distance. Result channels are summaries of the last scan: the number of returns, the mean, nearest and farthest range, the mean intensity and the number of scans. 'Store raw point clouds' (store_raw = true by default) retains every captured XYZI point cloud in CaseResult::sensor_raw for programmatic inspection or export (bounded by OMP_SENSOR_RAW_MAX_MB). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The lidar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no returns.",
             LidarParams::param_defs(),
         ),
         mk(
@@ -479,7 +480,7 @@ pub fn defs() -> Vec<CompDef> {
             "Radar",
             "◎",
             "Chrono::Sensor ChRadarSensor (ray tracing)",
-            "Radar on a rigid body (view direction along the sensor x axis): h_samples x v_samples beams over the horizontal and vertical field of view up to the maximum distance, each beam that hits a target gives a detection with its position, the velocity of the target relative to the sensor (Doppler) and an amplitude. Result channels are summaries of the last scan: the number of detections, the mean, nearest and farthest range, the mean relative speed (magnitude of the Doppler velocity vector), the mean amplitude and the number of scans. The detection lists are not stored in the results and there is no viewer for them yet. Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The radar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no detections.",
+            "Radar on a rigid body (view direction along the sensor x axis): h_samples x v_samples beams over the horizontal and vertical field of view up to the maximum distance, each beam that hits a target gives a detection with its position, the velocity of the target relative to the sensor (Doppler) and an amplitude. Result channels are summaries of the last scan: the number of detections, the mean, nearest and farthest range, the mean relative speed (magnitude of the Doppler velocity vector), the mean amplitude and the number of scans. 'Store raw detections' (store_raw = true by default) retains every captured detection scan in CaseResult::sensor_raw for programmatic inspection or export (bounded by OMP_SENSOR_RAW_MAX_MB). Needs Chrono::Sensor with a ray tracing backend (Metal, OptiX or Vulkan) and a Transient study. The radar sees the rigid bodies (their shapes); FE parts, particle clouds and point masses give no detections.",
             RadarParams::param_defs(),
         ),
         contact::def(),
@@ -504,7 +505,7 @@ pub fn channel_notes(kind: &str) -> Option<&'static str> {
         CAMERA | LIDAR => Some(
             "Chrono::Sensor ray-traced camera and lidar on a rigid body (wire 'body'), mounted at 'Mounting position' with yaw and pitch (positive pitch points down). Both need a Transient study and a Chrono built with a ray-tracing backend (Metal on macOS, OptiX or Vulkan); the model check names the missing option. The IMU, GPS and Contact force sensor work without one.\n\n\
 - Scene: the sensors see the rigid bodies only (their box, sphere, cylinder, ellipsoid, hull or mesh shapes). FE parts, particle clouds and point masses are invisible to them; the model check warns when the model has such parts.\n\
-- Results: summaries of the last frame, as channels. Camera, colour: mean red, green and blue, darkest and brightest luminance, frames. Camera, depth: mean, nearest and farthest depth [m], valid pixel fraction, frames. Lidar: returns, mean, nearest and farthest range [m], mean intensity, scans. Set 'Store raw frames' / 'Store raw point clouds' (store_raw = true; default false) to also retain every captured RGBA8/depth image or XYZI point cloud in CaseResult::sensor_raw.\n\
+- Results: summaries of the last frame, as channels. Camera, colour: mean red, green and blue, darkest and brightest luminance, frames. Camera, depth: mean, nearest and farthest depth [m], valid pixel fraction, frames. Lidar: returns, mean, nearest and farthest range [m], mean intensity, scans. 'Store raw frames' / 'Store raw point clouds' (store_raw = true by default) retains every captured RGBA8/depth image or XYZI point cloud in CaseResult::sensor_raw.\n\
 - Camera: looks along the sensor x axis, with the horizontal field of view, image size and frame rate given; a white point light at 'Light position' lights the scene. Lidar: scan axis along the body z axis, zero azimuth along the sensor x axis, h_samples × v_channels range measurements over the horizontal field of view and the vertical angle range, up to the maximum distance.",
         ),
         CONTACT => Some(

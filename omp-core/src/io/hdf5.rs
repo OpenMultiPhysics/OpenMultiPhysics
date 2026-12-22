@@ -1505,6 +1505,9 @@ struct ParsedHeader {
     filters: Vec<FilterSpec>,
     symbol_table: Option<(u64, u64)>,
     attrs: BTreeMap<String, AttrValue>,
+    /// Attribute messages that could not be decoded (unsupported datatype, truncated, bad heap reference).
+    /// They are skipped so that the dataset or group itself stays readable.
+    skipped_attrs: Vec<String>,
 }
 
 /// Zero-copy HDF5 reader over an in-memory buffer.
@@ -1608,6 +1611,7 @@ impl<'a> Hdf5Reader<'a> {
             filters: Vec::new(),
             symbol_table: None,
             attrs: BTreeMap::new(),
+            skipped_attrs: Vec::new(),
         };
 
         let mut blocks: Vec<&'a [u8]> = vec![self.slice(obj_addr + 16, chunk0_size)?];
@@ -1633,10 +1637,12 @@ impl<'a> Hdf5Reader<'a> {
                     MSG_DATATYPE => parsed.datatype = Some(DType::decode(payload)?),
                     MSG_DATA_LAYOUT => parsed.layout = Some(decode_layout(payload)?),
                     MSG_FILTER_PIPELINE => parsed.filters = decode_filter_pipeline(payload)?,
-                    MSG_ATTRIBUTE => {
-                        let (k, v) = decode_attribute(payload)?;
-                        parsed.attrs.insert(k, v);
-                    }
+                    MSG_ATTRIBUTE => match decode_attribute(payload, &|a, n| self.slice(a, n).map(|s| s.to_vec())) {
+                        Ok((k, v)) => {
+                            parsed.attrs.insert(k, v);
+                        }
+                        Err(e) => parsed.skipped_attrs.push(e),
+                    },
                     MSG_SYMBOL_TABLE => {
                         if payload.len() >= 16 {
                             parsed.symbol_table = Some((read_u64(payload, 0)?, read_u64(payload, 8)?));
@@ -1779,6 +1785,13 @@ impl<'a> Hdf5Reader<'a> {
     pub fn read_attrs(&self, path: &str) -> Result<BTreeMap<String, AttrValue>, String> {
         let (addr, _) = self.resolve_path(path)?;
         Ok(self.decode_object_header(addr)?.attrs)
+    }
+
+    /// Attribute messages of `path` that could not be decoded and were left out of [`Self::read_attrs`]
+    /// (unsupported datatype, arrays of variable-length strings, bad global heap reference).
+    pub fn skipped_attrs(&self, path: &str) -> Result<Vec<String>, String> {
+        let (addr, _) = self.resolve_path(path)?;
+        Ok(self.decode_object_header(addr)?.skipped_attrs)
     }
 
     /// Reads a dataset's datatype, dimensions, raw decoded bytes, and attributes.
@@ -2369,6 +2382,7 @@ impl<S: Hdf5Source> Hdf5RandomAccessReader<S> {
             filters: Vec::new(),
             symbol_table: None,
             attrs: BTreeMap::new(),
+            skipped_attrs: Vec::new(),
         };
 
         let mut blocks: Vec<Vec<u8>> = vec![self.read_bytes(obj_addr + 16, chunk0_size)?];
@@ -2394,10 +2408,12 @@ impl<S: Hdf5Source> Hdf5RandomAccessReader<S> {
                     MSG_DATATYPE => parsed.datatype = Some(DType::decode(payload)?),
                     MSG_DATA_LAYOUT => parsed.layout = Some(decode_layout(payload)?),
                     MSG_FILTER_PIPELINE => parsed.filters = decode_filter_pipeline(payload)?,
-                    MSG_ATTRIBUTE => {
-                        let (k, v) = decode_attribute(payload)?;
-                        parsed.attrs.insert(k, v);
-                    }
+                    MSG_ATTRIBUTE => match decode_attribute(payload, &|a, n| self.read_bytes(a, n)) {
+                        Ok((k, v)) => {
+                            parsed.attrs.insert(k, v);
+                        }
+                        Err(e) => parsed.skipped_attrs.push(e),
+                    },
                     MSG_SYMBOL_TABLE => {
                         if payload.len() >= 16 {
                             parsed.symbol_table = Some((read_u64(payload, 0)?, read_u64(payload, 8)?));
@@ -2577,6 +2593,13 @@ impl<S: Hdf5Source> Hdf5RandomAccessReader<S> {
     pub fn read_attrs(&self, path: &str) -> Result<BTreeMap<String, AttrValue>, String> {
         let (addr, _) = self.resolve_path(path)?;
         Ok(self.decode_object_header(addr)?.attrs)
+    }
+
+    /// Attribute messages of `path` that could not be decoded and were left out of [`Self::read_attrs`]
+    /// (unsupported datatype, arrays of variable-length strings, bad global heap reference).
+    pub fn skipped_attrs(&self, path: &str) -> Result<Vec<String>, String> {
+        let (addr, _) = self.resolve_path(path)?;
+        Ok(self.decode_object_header(addr)?.skipped_attrs)
     }
 
     /// Builds a lightweight [`DatasetChunkIndex`] for dataset `path` without reading payload data.
@@ -3139,7 +3162,79 @@ fn decode_filter_pipeline(raw: &[u8]) -> Result<Vec<FilterSpec>, String> {
     Ok(out)
 }
 
-fn decode_attribute(raw: &[u8]) -> Result<(String, AttrValue), String> {
+/// Reads the data of one global heap object (HDF5 file format specification, "Global Heap").
+///
+/// A collection starts with the signature `GCOL`, a version byte (1), three reserved bytes and the collection size
+/// (8 bytes, includes this 16-byte header). It holds objects `index (u16) | reference count (u16) | reserved (u32) |
+/// size (u64) | data padded to a multiple of 8`. Index 0 marks the free space at the end of the collection.
+/// `read(addr, len)` returns file bytes at the (base-relative) address.
+fn global_heap_object(
+    read: &dyn Fn(u64, usize) -> Result<Vec<u8>, String>,
+    addr: u64,
+    index: u32,
+) -> Result<Vec<u8>, String> {
+    let head = read(addr, 16)?;
+    if &head[..4] != b"GCOL" || head[4] != 1 {
+        return Err(format!("bad HDF5 global heap collection at 0x{addr:x}"));
+    }
+    let total = u64::from_le_bytes(head[8..16].try_into().unwrap()) as usize;
+    if total < 16 {
+        return Err(format!("bad HDF5 global heap collection size at 0x{addr:x}"));
+    }
+    let coll = read(addr, total)?;
+    let mut pos = 16usize;
+    while pos + 16 <= coll.len() {
+        let idx = u16::from_le_bytes([coll[pos], coll[pos + 1]]) as u32;
+        if idx == 0 {
+            break;
+        }
+        let size = u64::from_le_bytes(coll[pos + 8..pos + 16].try_into().unwrap()) as usize;
+        let start = pos + 16;
+        let end = start.checked_add(size).filter(|&e| e <= coll.len()).ok_or("truncated HDF5 global heap object")?;
+        if idx == index {
+            return Ok(coll[start..end].to_vec());
+        }
+        pos = start.checked_add(round_up_8(size)).ok_or("HDF5 global heap overflow")?;
+    }
+    Err(format!("HDF5 global heap object {index} not found in collection at 0x{addr:x}"))
+}
+
+/// Value of a scalar variable-length string attribute (datatype class 9, kind 1 in bits 0-3 of the first class bit
+/// field). The element is `sequence length (u32) | global heap collection address (8 bytes) | object index (u32)`.
+/// Arrays of strings and variable-length sequences of other types are not supported.
+fn decode_vlen_string_attr(
+    dt_raw: &[u8],
+    n_elems: usize,
+    val_bytes: &[u8],
+    read: &dyn Fn(u64, usize) -> Result<Vec<u8>, String>,
+) -> Result<AttrValue, String> {
+    if dt_raw[1] & 0x0F != 1 {
+        return Err("unsupported HDF5 variable-length sequence datatype (only strings are supported)".into());
+    }
+    if n_elems != 1 {
+        return Err("arrays of variable-length HDF5 strings are unsupported".into());
+    }
+    if val_bytes.len() < 16 {
+        return Err("truncated HDF5 variable-length string reference".into());
+    }
+    let seq_len = u32::from_le_bytes(val_bytes[0..4].try_into().unwrap()) as usize;
+    let addr = u64::from_le_bytes(val_bytes[4..12].try_into().unwrap());
+    let index = u32::from_le_bytes(val_bytes[12..16].try_into().unwrap());
+    if seq_len == 0 || addr == 0 || addr == u64::MAX {
+        return Ok(AttrValue::Str(String::new()));
+    }
+    let obj = global_heap_object(read, addr, index)?;
+    let take = seq_len.min(obj.len());
+    let end = obj[..take].iter().position(|&b| b == 0).unwrap_or(take);
+    Ok(AttrValue::Str(String::from_utf8_lossy(&obj[..end]).into_owned()))
+}
+
+/// Decodes one attribute message. `read(addr, len)` gives access to file bytes (base-relative addresses) so that
+/// variable-length string values, which are stored as references into a global heap, can be resolved.
+fn decode_attribute(
+    raw: &[u8],
+    read: &dyn Fn(u64, usize) -> Result<Vec<u8>, String>,
+) -> Result<(String, AttrValue), String> {
     if raw.len() < 8 {
         return Err("truncated HDF5 attribute message".into());
     }
@@ -3163,16 +3258,23 @@ fn decode_attribute(raw: &[u8]) -> Result<(String, AttrValue), String> {
     if pos + dtype_size > raw.len() {
         return Err("truncated HDF5 attribute datatype".into());
     }
-    let dtype = DType::decode(&raw[pos..pos + dtype_size])?;
+    let dt_raw = &raw[pos..pos + dtype_size];
     pos += if ver == 1 { round_up_8(dtype_size) } else { dtype_size };
     if pos + dspace_size > raw.len() {
-        return Err("truncated HDF5 attribute dataspace".into());
+        return Err(format!("attribute '{name}': truncated HDF5 attribute dataspace"));
     }
-    let dims = decode_dataspace(&raw[pos..pos + dspace_size])?;
+    let dims = decode_dataspace(&raw[pos..pos + dspace_size]).map_err(|e| format!("attribute '{name}': {e}"))?;
     pos += if ver == 1 { round_up_8(dspace_size) } else { dspace_size };
 
     let n_elems: usize = if dims.is_empty() { 1 } else { dims.iter().map(|&d| d as usize).product() };
     let val_bytes = &raw[pos..];
+    // Datatype class 9: variable-length. Strings (how h5py stores a Python `str`) are heap references.
+    if dt_raw.len() >= 8 && dt_raw[0] & 0x0F == 9 {
+        let val = decode_vlen_string_attr(dt_raw, n_elems, val_bytes, read)
+            .map_err(|e| format!("attribute '{name}': {e}"))?;
+        return Ok((name, val));
+    }
+    let dtype = DType::decode(dt_raw).map_err(|e| format!("attribute '{name}': {e}"))?;
     let val = match dtype {
         DType::FixedStr { len, .. } => {
             let take = len.min(val_bytes.len());

@@ -69,12 +69,14 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("el_dac", "sig_in", "DAC normalized input word [-] (0..1)"),
     ("th_convection", "h", "heat transfer coefficient h [W/(m²·K)] (convection between lumped nodes; e.g. fan speed)"),
     ("ref_compressor", "rpm", "compressor speed [rpm] (drive 'Speed over time')"),
+    ("ref_pump", "rpm", "feed pump speed [rpm] (drive 'Speed over time')"),
     (
         "ref_valve",
         "opening",
         "expansion valve opening [fraction of the design flow area, 0–5] (dynamic loop, thermostatic or high-pressure valve)",
     ),
     ("hyd_pump", "speed", "pump speed [rpm] (drive 'Speed over time')"),
+    ("hyd_turbine", "gate", "turbine gate / needle opening [-] (0 closed, 1 fully open; replaces the 'Gate opening' function)"),
     ("hyd_valve_2way", "position", "valve opening [-] (0 closed, 1 open)"),
     ("hyd_valve_3way", "position", "mixing / diverting valve stem position [-] (0 path common-a, 1 path common-b)"),
     ("hyd_valve_4way", "position", "spool position [-] (-1 to 1)"),
@@ -146,7 +148,7 @@ pub fn notes(kind: &str) -> &'static str {
     if !is_control(kind) {
         return "";
     }
-    "Control blocks have no interfaces: they name the measured channel and the driven input in their attributes. The measured channel is any channel of the Plots tab; the driven input is 'Component | attribute' of one of: Heat Flow Source | P [W], Coolant Flow | speed [fraction], Fixed Temperature | T [K], Convection | h [W/(m²·K)] (between lumped nodes; not on an FE surface), Voltage Source | dc [V], Current Source | dc [A], FOC Controller | ref [rpm or N·m], DC Drive Controller | ref [rpm], V/Hz Controller | f_ref [Hz], Refrigerant Compressor | rpm (drive 'Speed over time'), Expansion Valve | opening [fraction of the design flow area, 0–5; thermostatic or high-pressure valve of a dynamic loop; the valve then follows the command instead of its own controller], Orifice / Throttle | open [0–1], Valve | f [0–1] (Opening from = Time function), Throttle Body | pos [%] (Position over time), Pump | speed [rpm], 2-way / 3-way Valve | position [0–1], 4-way Spool Valve | position [−1…1], Heat Exchanger | air_flow [kg/s], Ambient / Source | p [bar] or T [K], Rotary Motor | fn (Speed control [rad/s] or Torque control [N·m], positive about the motor axis), Linear Actuator | fn (Speed [m/s] or Force [N] control, positive along the axis), Speed Motor | speed [rad/s], Torque Source | torque [N·m], Applied Torque | torque [N·m]. Output limits and anti-windup apply to every target: the output is clamped to [u_min, u_max] and the integral stops while it sits at a limit; with 'Below the output minimum' = Switch off the output drops to the off value (default 0) when the demand falls below u_min − margin and returns when it has recovered to u_min + margin (hysteresis, minimum on / off times). Angle / Position control of a motor cannot be driven (the set-point is a trajectory). The controller and the driven component exchange once per Run Setup step (one step of delay), like the other co-simulated solvers; a motor set-point is held over the step."
+    "Control blocks have no interfaces: they name the measured channel and the driven input in their attributes. The measured channel is any channel of the Plots tab; the driven input is 'Component | attribute' of one of: Heat Flow Source | P [W], Coolant Flow | speed [fraction], Fixed Temperature | T [K], Convection | h [W/(m²·K)] (between lumped nodes; not on an FE surface), Voltage Source | dc [V], Current Source | dc [A], FOC Controller | ref [rpm or N·m], DC Drive Controller | ref [rpm], V/Hz Controller | f_ref [Hz], Refrigerant Compressor | rpm (drive 'Speed over time'), Feed Pump | rpm (drive 'Speed over time'), Expansion Valve | opening [fraction of the design flow area, 0–5; thermostatic or high-pressure valve of a dynamic loop; the valve then follows the command instead of its own controller], Orifice / Throttle | open [0–1], Valve | f [0–1] (Opening from = Time function), Throttle Body | pos [%] (Position over time), Pump | speed [rpm], Turbine | gate [0–1], 2-way / 3-way Valve | position [0–1], 4-way Spool Valve | position [−1…1], Heat Exchanger | air_flow [kg/s], Ambient / Source | p [bar] or T [K], Rotary Motor | fn (Speed control [rad/s] or Torque control [N·m], positive about the motor axis), Linear Actuator | fn (Speed [m/s] or Force [N] control, positive along the axis), Speed Motor | speed [rad/s], Torque Source | torque [N·m], Applied Torque | torque [N·m]. Output limits and anti-windup apply to every target: the output is clamped to [u_min, u_max] and the integral stops while it sits at a limit; with 'Below the output minimum' = Switch off the output drops to the off value (default 0) when the demand falls below u_min − margin and returns when it has recovered to u_min + margin (hysteresis, minimum on / off times). Angle / Position control of a motor cannot be driven (the set-point is a trajectory). The controller and the driven component exchange once per Run Setup step (one step of delay), like the other co-simulated solvers; a motor set-point is held over the step."
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -689,7 +691,7 @@ fn target_of(project: &Project, s: &str) -> Result<Tgt, String> {
     }
     Ok(match comp.kind.as_str() {
         "th_heat_source" | "th_flow" | "th_temperature" | "th_convection" => Tgt::Thermal,
-        "ref_compressor" => Tgt::Compressor,
+        "ref_compressor" | "ref_pump" => Tgt::Compressor,
         "ref_valve" => Tgt::Valve,
         "gas_orifice" | "gas_valve" | "gas_throttle" => Tgt::Gas,
         "el_foc" | "el_dc_ctrl" | "el_vhz" => Tgt::Drive,

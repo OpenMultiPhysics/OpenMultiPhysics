@@ -330,7 +330,7 @@ fn more_chrono() -> Vec<CompDef> {
             also: &[Dim::D2],
             icon: "⧈",
             chrono: "ChLinkNodeFace",
-            description: "Ties every node of one FE connection area to the nearest triangle of another part's connection area. Use it to glue non-matching meshes, such as a shell on a solid or two solids with different mesh sizes.",
+            description: "Ties every node of one FE connection area to the nearest triangle of another part's connection area. Use it to glue non-matching meshes, such as a shell on a solid or two solids with different mesh sizes. It also ties two thermo-elastic (multiphysics) solid parts, for example the layers of a bimetal strip; then both areas must belong to multiphysics parts. Do not also support the tied nodes along the same axes as the face they are tied to (the constraints would be redundant).",
             interfaces: vec![interface("nodes", Mech, false, Left), interface("faces", Mech, false, Right)],
             params: vec![num("max_gap", "Max. gap", "Main", "m", 0.01).help("nodes farther than this from the other surface are not tied")],
         },
@@ -1244,7 +1244,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D1, Dim::D2],
             icon: "⊓",
             chrono: "ChLinkMateGeneric / ChLinkNodeFrameGeneric / fixed nodes",
-            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included. Reaction channels are the force and moment the support exerts on the part (a support holding up a weight reports +weight along the up axis).",
+            description: "Clamps whatever it is connected to (body, beam end, edge, face or connection area). Release individual degrees of freedom to make symmetry, roller and pinned supports. On FE nodes the reaction channels sum the element forces on the supported nodes: loads acting directly on those nodes (their own share of the self weight, forces or pressure on them) go straight into the support and are not included. Reaction channels are the force and moment the support exerts on the part (a support holding up a weight reports +weight along the up axis). On thermo-elastic (multiphysics) solid parts only the translation flags apply: all three fixed clamps the nodes, releasing some makes a roller or symmetry plane (u_axis = 0 on the selected nodes).",
             interfaces: mech1("to"),
             params: vec![
                 boolean("cx", "Fix X", "DOFs", true),
@@ -1321,6 +1321,7 @@ fn build_library() -> Vec<CompDef> {
                 func("fn", "Time history", "Main", fx, fy, FnSpec::Const { v: 1.0 }).when("@study", TIME_STUDIES),
                 phase_param(),
                 boolean("flip", "Reverse direction", "Main", false),
+                boolean("follower", "Follower load (deformed area)", "Main", false).help("Update pressure direction and area with the deformed surface triangles and assemble the exact analytical load-stiffness Jacobian for nonlinear 3D FE solids (not supported on multiphysics parts)."),
                 text("source_channel", "Pressure channel (optional)", "Main", "").help("Optional result channel ('Component | channel', e.g. 'Enclosure | pressure' [Pa]) driving the live pressure load Δp(t) = p_channel(t) − p_ref in Transient studies; leave empty to use 'p · fn(t)'."),
                 num("p_ref", "Reference pressure p_ref", "Main", "Pa", 0.0).help("Reference/ambient pressure p_ref [Pa] subtracted from 'source_channel' to form the net gauge pressure load Δp = p_channel − p_ref."),
             ],
@@ -1955,6 +1956,7 @@ impl CompDef {
             || crate::acoustics1d::is_acoustics1d(k)
             || crate::control::is_control(k)
             || crate::life::is_life(k)
+            || crate::rotordyn::is_rotordyn(k)
             || crate::sensors::is_sensor(k)
             || crate::mpm::is_mpm(k)
             || k == crate::vbd::VBD_BODY

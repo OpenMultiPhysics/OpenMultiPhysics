@@ -1404,7 +1404,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
     };
     if !pde_only(project) {
         for &c in &comps {
-            err(out, c, "PDE Field 2D must either run standalone or have all other model components wired to it on the model map".into());
+            out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "PDE Field 2D coexists with other physics and will run as a companion standalone analysis (outputs merged into the case result)".into() });
         }
         return;
     }

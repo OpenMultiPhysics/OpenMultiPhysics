@@ -954,8 +954,13 @@ impl Default for DcPerforatedTileSpec {
 }
 
 /// Hydraulic loss coefficient $K(\beta)$ for a raised-floor perforated tile of open-area ratio
-/// $\beta \in (0, 1]$ (ASHRAE TC 9.9 / Idelchik perforated-plate correlation):
+/// $\beta \in (0, 1]$, referred to the approach velocity. Idelchik's thick-edged perforated-plate form
+/// $K = \left(0.5\,(1 - \beta)^{0.75} + \tau\,(1 - \beta)^{1.375} + (1 - \beta)^2\right) / \beta^2$
+/// with the edge coefficient fixed at $\tau = 1$ and no friction term in the holes:
 /// $$K(\beta) = \frac{1}{\beta^2}\left(0.5\,(1 - \beta)^{0.75} + (1 - \beta)^{1.375}\right) + \left(\frac{1 - \beta}{\beta}\right)^2.$$
+/// $\tau$ falls from about 1.35 for a thin sharp-edged plate, where the form reduces to
+/// $\left(0.707\,(1 - \beta)^{0.375} + 1 - \beta\right)^2 / \beta^2$, to 0 for long holes, so this value lies about
+/// 14.5 % below the thin-plate one. Use `k_override` for a measured tile.
 pub fn tile_loss_coeff(open_area_ratio: f64) -> f64 {
     let b = open_area_ratio.clamp(1e-3, 1.0);
     let omb = 1.0 - b;

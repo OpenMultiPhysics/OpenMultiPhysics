@@ -172,9 +172,9 @@ fn query_channel_limit_and_truncation_note() {
     // channels that never change are counted, not listed
     assert!(all.contains("constant ones not listed"), "{all}");
 
-    // an unknown case names the cases that have results
+    // a case index beyond the cases of the model is named as out of range, with the valid indices
     let e = call(&l, "get_results", json!({"case": 7})).unwrap_err();
-    assert!(e.contains("no results for case 7") && e.contains("cases with results: 0"), "{e}");
+    assert!(e.contains("case index 7 is out of range") && e.contains("valid indices are 0..0"), "{e}");
 }
 
 #[test]

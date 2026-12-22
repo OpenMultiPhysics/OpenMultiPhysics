@@ -1828,6 +1828,22 @@ fn describe_component(a: &Json) -> Result<String, String> {
             if help.is_empty() { String::new() } else { format!(" — {}", clip(&help, 350)) }
         );
     }
+    // The attribute help names the GUI action "import a CSV file"; say what the same step is over MCP.
+    let csv_funcs: Vec<&str> = d
+        .params
+        .iter()
+        .filter(|p| matches!(p.kind, crate::library::ParamKind::Func(..)))
+        .filter(|p| {
+            d.description.contains("CSV") || crate::docs::param_help(d.kind, p.key).contains("CSV")
+        })
+        .map(|p| p.key)
+        .collect();
+    if !csv_funcs.is_empty() {
+        s += &format!(
+            "CSV import for function attributes ({}): the app's import button is not available here; call manage_tables with action 'import_csv' (name, csv text or path, csv_mode '1d', x_col, y_col), then manage_tables with action 'link_param' (component, param = the attribute key, name = the table), or give the history inline as [[x, y], ...] pairs.\n",
+            csv_funcs.join(", ")
+        );
+    }
     Ok(s)
 }
 
@@ -4033,11 +4049,18 @@ fn save_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
 // ---------------------------------------------------------------------------------------------
 
 fn get_results(c: &Ctx, a: &Json) -> Result<String, String> {
+    let q = s_arg(a, "query").unwrap_or("").to_string();
+    let case = u_arg(a, "case")?;
+    let n_cases = c.project.cases.cases.len();
+    if let Some(i) = case.filter(|i| *i >= n_cases) {
+        return Err(format!(
+            "case index {i} is out of range: the model has {n_cases} case(s), valid indices are 0..{} (list them with model_summary)",
+            n_cases.saturating_sub(1)
+        ));
+    }
     if c.results.is_empty() {
         return Err("no results yet; run_study first".into());
     }
-    let q = s_arg(a, "query").unwrap_or("").to_string();
-    let case = u_arg(a, "case")?;
     let rs: Vec<&CaseResult> = c.results.iter().filter(|r| case.is_none_or(|i| r.case == i)).collect();
     if rs.is_empty() {
         return Err(format!(

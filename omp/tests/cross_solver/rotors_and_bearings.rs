@@ -81,21 +81,13 @@ struct Vm261Ref {
 
 #[derive(Deserialize)]
 struct RotorsDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm199_oil_film_bearing: Vm199Ref,
     comsol_dynamic_coefficients_finite_perturbation: DynCoeffRef,
     vm261_shaft_on_isotropic_bearings: Vm261Ref,
 }
 
 fn load_dataset() -> RotorsDataset {
-    let d: RotorsDataset =
-        serde_json::from_str(include_str!("data/rotors_and_bearings.json"))
-            .expect("parse rotors_and_bearings.json");
-    assert_eq!(d.case, "rotors_and_bearings");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("rotors_and_bearings", include_str!("data/rotors_and_bearings.json"))
 }
 
 /// Solves static equilibrium `film_force(e, 0, omega) = [0, +load_y]` (supporting downward load `-W`

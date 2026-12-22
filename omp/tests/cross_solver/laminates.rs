@@ -99,9 +99,6 @@ struct CylBucklingRef {
 
 #[derive(Deserialize)]
 struct LaminatesDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm82_simply_supported_laminate: Vm82Ref,
     comsol_composite_cylinder_buckling: CylBucklingRef,
     comsol_failure_prediction_layered_shell: FailureCaseRef,
@@ -109,11 +106,7 @@ struct LaminatesDataset {
 }
 
 fn load_dataset() -> LaminatesDataset {
-    let d: LaminatesDataset =
-        serde_json::from_str(include_str!("data/laminates.json")).expect("parse laminates.json");
-    assert_eq!(d.case, "laminates");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("laminates", include_str!("data/laminates.json"))
 }
 
 fn make_ply_mat(e1: f64, e2: f64, g12: f64, nu12: f64, xt: f64, xc: f64, yt: f64, yc: f64, s12: f64) -> PlyMaterial {

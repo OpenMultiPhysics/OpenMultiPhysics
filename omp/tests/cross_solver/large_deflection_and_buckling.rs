@@ -92,9 +92,6 @@ struct Vm309Ref {
 
 #[derive(Deserialize)]
 struct BucklingDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm26_cantilever_moment: Vm26Ref,
     vm17_and_comsol_postbuckling_shell: PostbucklingRef,
     comsol_truss_tower_buckling: TrussTowerRef,
@@ -102,12 +99,10 @@ struct BucklingDataset {
 }
 
 fn load_dataset() -> BucklingDataset {
-    let d: BucklingDataset =
-        serde_json::from_str(include_str!("data/large_deflection_and_buckling.json"))
-            .expect("parse large_deflection_and_buckling.json");
-    assert_eq!(d.case, "large_deflection_and_buckling");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked(
+        "large_deflection_and_buckling",
+        include_str!("data/large_deflection_and_buckling.json"),
+    )
 }
 
 #[test]

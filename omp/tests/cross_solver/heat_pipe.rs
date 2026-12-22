@@ -65,7 +65,7 @@ struct HeatPipeDataset {
 }
 
 fn load_dataset() -> HeatPipeDataset {
-    serde_json::from_str(include_str!("data/heat_pipe.json")).expect("parse data/heat_pipe.json")
+    cross_solver::parse_typed("heat_pipe", include_str!("data/heat_pipe.json"))
 }
 
 #[test]

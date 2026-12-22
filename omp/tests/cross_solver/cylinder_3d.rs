@@ -42,8 +42,7 @@ struct Cyl3dDataset {
 }
 
 fn load_dataset() -> Cyl3dDataset {
-    serde_json::from_str(include_str!("data/cylinder_3d.json"))
-        .expect("parse data/cylinder_3d.json")
+    cross_solver::parse_typed("cylinder_3d", include_str!("data/cylinder_3d.json"))
 }
 
 #[test]

@@ -36,7 +36,7 @@
 //!      compliance (a two-point decrease, not a convergence rate), and checks volume conservation
 //!      `|V - 0.12| < 1e-2`.
 
-use crate::common::measure;
+use crate::common::{cross_solver, measure};
 use omp::pde::topopt::{
     PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, solve_topopt,
 };
@@ -68,19 +68,12 @@ struct Cant3dRef {
 
 #[derive(Deserialize)]
 struct MbbDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     mbb_2d: Mbb2dRef,
     cantilever_3d: Cant3dRef,
 }
 
 fn load_dataset() -> MbbDataset {
-    let d: MbbDataset =
-        serde_json::from_str(include_str!("data/mbb_beam.json")).expect("parse mbb_beam.json");
-    assert_eq!(d.case, "mbb_beam");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("mbb_beam", include_str!("data/mbb_beam.json"))
 }
 
 fn solve_mbb_2d(nx: usize, ny: usize, r_min: f64, heaviside: bool, max_iter: usize) -> (f64, f64, f64) {

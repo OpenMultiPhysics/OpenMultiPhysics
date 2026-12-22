@@ -40,8 +40,7 @@ struct FlameDataset {
 }
 
 fn load_dataset() -> FlameDataset {
-    serde_json::from_str(include_str!("data/flame_speed.json"))
-        .expect("parse data/flame_speed.json")
+    cross_solver::parse_typed("flame_speed", include_str!("data/flame_speed.json"))
 }
 
 #[test]

@@ -43,8 +43,7 @@ struct LatticeRateDataset {
 }
 
 fn load_dataset() -> LatticeRateDataset {
-    serde_json::from_str(include_str!("data/lattice_update_rate.json"))
-        .expect("parse data/lattice_update_rate.json")
+    cross_solver::parse_typed("lattice_update_rate", include_str!("data/lattice_update_rate.json"))
 }
 
 #[test]

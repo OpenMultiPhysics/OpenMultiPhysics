@@ -77,8 +77,7 @@ struct CompSprayDataset {
 }
 
 fn load_dataset() -> CompSprayDataset {
-    serde_json::from_str(include_str!("data/compression_and_spray.json"))
-        .expect("parse data/compression_and_spray.json")
+    cross_solver::parse_typed("compression_and_spray", include_str!("data/compression_and_spray.json"))
 }
 
 #[test]

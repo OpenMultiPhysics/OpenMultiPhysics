@@ -125,8 +125,7 @@ struct MarineDataset {
 }
 
 fn load_dataset() -> MarineDataset {
-    serde_json::from_str(include_str!("data/free_surface_and_marine.json"))
-        .expect("parse data/free_surface_and_marine.json")
+    cross_solver::parse_typed("free_surface_and_marine", include_str!("data/free_surface_and_marine.json"))
 }
 
 #[test]

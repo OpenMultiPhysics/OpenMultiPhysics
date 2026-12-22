@@ -60,8 +60,7 @@ struct FurnaceDataset {
 }
 
 fn load_dataset() -> FurnaceDataset {
-    serde_json::from_str(include_str!("data/participating_radiation.json"))
-        .expect("parse data/participating_radiation.json")
+    cross_solver::parse_typed("participating_radiation", include_str!("data/participating_radiation.json"))
 }
 
 /// Builds a 3D quarter-cylinder mesh (`r in [0, r_cyl]`, `theta in [0, pi/2]`, `z in [0, height]`)

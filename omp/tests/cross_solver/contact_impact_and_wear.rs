@@ -88,9 +88,6 @@ struct Vm286Ref {
 
 #[derive(Deserialize)]
 struct ContactDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm63_hertz_sphere: Vm63Ref,
     vm191_hertz_cylinders: Vm191Ref,
     vm265_rod_rigid_wall: Vm265Ref,
@@ -99,12 +96,7 @@ struct ContactDataset {
 }
 
 fn load_dataset() -> ContactDataset {
-    let d: ContactDataset =
-        serde_json::from_str(include_str!("data/contact_impact_and_wear.json"))
-            .expect("parse contact_impact_and_wear.json");
-    assert_eq!(d.case, "contact_impact_and_wear");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("contact_impact_and_wear", include_str!("data/contact_impact_and_wear.json"))
 }
 
 #[test]

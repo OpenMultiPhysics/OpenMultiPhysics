@@ -72,9 +72,6 @@ struct HelicalRef {
 
 #[derive(Deserialize)]
 struct MechGearDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm195_toggle_mechanism: Vm195Ref,
     vm239_double_ujoint_slider_crank: Vm239Ref,
     comsol_bevel_gear_pair: BevelRef,
@@ -82,12 +79,7 @@ struct MechGearDataset {
 }
 
 fn load_dataset() -> MechGearDataset {
-    let d: MechGearDataset =
-        serde_json::from_str(include_str!("data/mechanisms_and_gears.json"))
-            .expect("parse mechanisms_and_gears.json");
-    assert_eq!(d.case, "mechanisms_and_gears");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("mechanisms_and_gears", include_str!("data/mechanisms_and_gears.json"))
 }
 
 fn add_body_simple(bld: &mut B, name: &str, pos: [f64; 3], mass: f64, inertia: [f64; 3]) -> u32 {

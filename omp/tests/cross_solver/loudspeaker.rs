@@ -97,8 +97,7 @@ struct LoudspeakerDataset {
 }
 
 fn load_dataset() -> LoudspeakerDataset {
-    serde_json::from_str(include_str!("data/loudspeaker.json"))
-        .expect("parse data/loudspeaker.json")
+    cross_solver::parse_typed("loudspeaker", include_str!("data/loudspeaker.json"))
 }
 
 #[test]

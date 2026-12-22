@@ -146,8 +146,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/capacitance_and_circuits.json"))
-        .expect("parse data/capacitance_and_circuits.json")
+    cross_solver::parse_typed("capacitance_and_circuits", include_str!("data/capacitance_and_circuits.json"))
 }
 
 #[test]

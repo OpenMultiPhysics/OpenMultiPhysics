@@ -69,8 +69,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/converter_losses.json"))
-        .expect("parse data/converter_losses.json")
+    cross_solver::parse_typed("converter_losses", include_str!("data/converter_losses.json"))
 }
 
 /// Runs one complete 50 Hz fundamental cycle of a single IGBT switched at 5 kHz, D = 0.5,

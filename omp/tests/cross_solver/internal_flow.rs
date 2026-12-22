@@ -122,8 +122,7 @@ struct InternalDataset {
 }
 
 fn load_dataset() -> InternalDataset {
-    serde_json::from_str(include_str!("data/internal_flow.json"))
-        .expect("parse data/internal_flow.json")
+    cross_solver::parse_typed("internal_flow", include_str!("data/internal_flow.json"))
 }
 
 /// Builds a 3D quarter-pipe mesh along x in `[0, length]`, radius `r_pipe`, `theta in [0, pi/2]`.

@@ -126,8 +126,7 @@ struct FrictionDataset {
 }
 
 fn load_dataset() -> FrictionDataset {
-    serde_json::from_str(include_str!("data/frictional_heating.json"))
-        .expect("parse data/frictional_heating.json")
+    cross_solver::parse_typed("frictional_heating", include_str!("data/frictional_heating.json"))
 }
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {

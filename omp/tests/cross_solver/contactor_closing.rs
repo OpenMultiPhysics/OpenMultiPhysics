@@ -94,8 +94,7 @@ struct ContactorDataset {
 }
 
 fn load_dataset() -> ContactorDataset {
-    serde_json::from_str(include_str!("data/contactor_closing.json"))
-        .expect("parse data/contactor_closing.json")
+    cross_solver::parse_typed("contactor_closing", include_str!("data/contactor_closing.json"))
 }
 
 #[test]

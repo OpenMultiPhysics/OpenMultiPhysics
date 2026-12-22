@@ -155,8 +155,7 @@ struct CableDataset {
 }
 
 fn load_dataset() -> CableDataset {
-    serde_json::from_str(include_str!("data/submarine_cable.json"))
-        .expect("parse data/submarine_cable.json")
+    cross_solver::parse_typed("submarine_cable", include_str!("data/submarine_cable.json"))
 }
 
 #[test]

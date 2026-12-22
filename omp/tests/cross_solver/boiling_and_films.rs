@@ -48,7 +48,7 @@ struct BoilingDataset {
 }
 
 fn load_dataset() -> BoilingDataset {
-    serde_json::from_str(include_str!("data/boiling_and_films.json")).expect("parse data/boiling_and_films.json")
+    cross_solver::parse_typed("boiling_and_films", include_str!("data/boiling_and_films.json"))
 }
 
 #[test]

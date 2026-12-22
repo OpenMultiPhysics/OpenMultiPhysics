@@ -68,20 +68,12 @@ struct PlasticCases {
 
 #[derive(Deserialize)]
 struct PlasticCantileverDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     elastic_case: ElasticRef,
     plastic_cases: PlasticCases,
 }
 
 fn load_dataset() -> PlasticCantileverDataset {
-    let d: PlasticCantileverDataset =
-        serde_json::from_str(include_str!("data/plastic_cantilever.json"))
-            .expect("parse plastic_cantilever.json");
-    assert_eq!(d.case, "plastic_cantilever");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("plastic_cantilever", include_str!("data/plastic_cantilever.json"))
 }
 
 fn write_beam_hex_msh(path: &str, quadratic: bool, nx: usize, ny: usize, nz: usize) {

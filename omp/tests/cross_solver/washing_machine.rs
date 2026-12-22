@@ -33,20 +33,12 @@ use std::f64::consts::FRAC_PI_2;
 
 #[derive(Deserialize)]
 struct WashDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     comsol_unbalanced_slip_onset_s: f64,
     comsol_balanced_stable: bool,
 }
 
 fn load_dataset() -> WashDataset {
-    let d: WashDataset =
-        serde_json::from_str(include_str!("data/washing_machine.json"))
-            .expect("parse washing_machine.json");
-    assert_eq!(d.case, "washing_machine");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("washing_machine", include_str!("data/washing_machine.json"))
 }
 
 /// Builds and runs the washing-machine spin-up model (`balanced = false` puts the 2 kg counterweight

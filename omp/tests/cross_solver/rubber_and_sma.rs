@@ -55,20 +55,12 @@ struct Vm251Ref {
 
 #[derive(Deserialize)]
 struct RubberSmaSoilDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm56_pressurized_rubber_cylinder: Vm56Ref,
     vm251_sma_uniaxial_tension: Vm251Ref,
 }
 
 fn load_dataset() -> RubberSmaSoilDataset {
-    let d: RubberSmaSoilDataset =
-        serde_json::from_str(include_str!("data/rubber_and_sma.json"))
-            .expect("parse rubber_and_sma.json");
-    assert_eq!(d.case, "rubber_and_sma");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("rubber_and_sma", include_str!("data/rubber_and_sma.json"))
 }
 
 /// Exact incompressible plane-strain Mooney-Rivlin pressurized thick cylinder:

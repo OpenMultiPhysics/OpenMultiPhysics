@@ -97,8 +97,7 @@ struct ThermalBridgeDataset {
 }
 
 fn load_dataset() -> ThermalBridgeDataset {
-    serde_json::from_str(include_str!("data/thermal_bridges.json"))
-        .expect("parse data/thermal_bridges.json")
+    cross_solver::parse_typed("thermal_bridges", include_str!("data/thermal_bridges.json"))
 }
 
 /// Builds a 1D coordinate array spanning consecutive intervals `(x_end, n_sub)` starting at `x0`.

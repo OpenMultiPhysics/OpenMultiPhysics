@@ -122,8 +122,7 @@ struct ElectronicsDataset {
 }
 
 fn load_dataset() -> ElectronicsDataset {
-    serde_json::from_str(include_str!("data/electronics_cooling.json"))
-        .expect("parse data/electronics_cooling.json")
+    cross_solver::parse_typed("electronics_cooling", include_str!("data/electronics_cooling.json"))
 }
 
 /// Runs OMP's thermal network for COMSOL `heat.chip_cooling` (chip -> interface -> Al base/fins ->

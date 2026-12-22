@@ -77,9 +77,6 @@ struct AndrewsRef {
 
 #[derive(Deserialize)]
 struct IftommDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     double_four_bar: Dbl4BarRef,
     spatial_slider_crank: SpatialScRef,
     rectangular_bricard: BricardRef,
@@ -88,12 +85,7 @@ struct IftommDataset {
 }
 
 fn load_dataset() -> IftommDataset {
-    let d: IftommDataset =
-        serde_json::from_str(include_str!("data/iftomm_mechanisms.json"))
-            .expect("parse iftomm_mechanisms.json");
-    assert_eq!(d.case, "iftomm_mechanisms");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("iftomm_mechanisms", include_str!("data/iftomm_mechanisms.json"))
 }
 
 fn configure_mbd(p: &mut Project, t_end: f64, dt: f64, out_dt: f64, gravity: [f64; 3]) {

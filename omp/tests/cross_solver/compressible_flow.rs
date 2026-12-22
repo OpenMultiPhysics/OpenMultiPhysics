@@ -80,8 +80,7 @@ struct CompFlowDataset {
 }
 
 fn load_dataset() -> CompFlowDataset {
-    serde_json::from_str(include_str!("data/compressible_flow.json"))
-        .expect("parse data/compressible_flow.json")
+    cross_solver::parse_typed("compressible_flow", include_str!("data/compressible_flow.json"))
 }
 
 /// Independent Prandtl–Meyer function ν(M, γ) [rad].

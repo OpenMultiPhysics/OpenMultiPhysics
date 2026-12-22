@@ -132,8 +132,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/team_curves.json"))
-        .expect("parse data/team_curves.json")
+    cross_solver::parse_typed("team_curves", include_str!("data/team_curves.json"))
 }
 
 /// Builds an annular sector polygon spanning `[r_in, r_out]` and angle `[a0_deg, a1_deg]`.

@@ -36,19 +36,11 @@ struct Table3 {
 
 #[derive(Deserialize)]
 struct BoltSeqDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     comsol_table3_bolt_forces_n: Table3,
 }
 
 fn load_dataset() -> BoltSeqDataset {
-    let d: BoltSeqDataset =
-        serde_json::from_str(include_str!("data/bolt_tightening_sequence.json"))
-            .expect("parse bolt_tightening_sequence.json");
-    assert_eq!(d.case, "bolt_tightening_sequence");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("bolt_tightening_sequence", include_str!("data/bolt_tightening_sequence.json"))
 }
 
 #[test]

@@ -134,8 +134,7 @@ struct FluidStructDataset {
 }
 
 fn load_dataset() -> FluidStructDataset {
-    serde_json::from_str(include_str!("data/structures_in_fluid.json"))
-        .expect("parse data/structures_in_fluid.json")
+    cross_solver::parse_typed("structures_in_fluid", include_str!("data/structures_in_fluid.json"))
 }
 
 /// Solves VM177 added-mass + acoustic compressibility for the n = 2 bending mode of a submerged ring

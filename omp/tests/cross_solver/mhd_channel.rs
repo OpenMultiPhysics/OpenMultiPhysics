@@ -53,7 +53,7 @@ struct MhdDataset {
 }
 
 fn load_dataset() -> MhdDataset {
-    serde_json::from_str(include_str!("data/mhd_channel.json")).expect("parse data/mhd_channel.json")
+    cross_solver::parse_typed("mhd_channel", include_str!("data/mhd_channel.json"))
 }
 
 #[test]

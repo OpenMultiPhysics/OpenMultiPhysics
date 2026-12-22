@@ -88,8 +88,7 @@ struct InductionDataset {
 }
 
 fn load_dataset() -> InductionDataset {
-    serde_json::from_str(include_str!("data/induction_heating.json"))
-        .expect("parse data/induction_heating.json")
+    cross_solver::parse_typed("induction_heating", include_str!("data/induction_heating.json"))
 }
 
 fn copper_sigma(m: &InductionModel, t_k: f64) -> f64 {

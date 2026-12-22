@@ -63,6 +63,22 @@ impl CrossSolverMeta {
     pub fn performance_text(&self) -> &str {
         self.performance.as_ref().and_then(Value::as_str).unwrap_or("none published")
     }
+
+    /// Asserts the provenance every stored dataset records: `case` equals `stem`, and `date_read`
+    /// and `performance` are non-empty strings (`performance` may read "none published").
+    pub fn assert_provenance(&self, stem: &str) {
+        assert_eq!(self.case.as_deref(), Some(stem), "dataset `case` must equal its file stem");
+        assert!(self.date_read.as_deref().is_some_and(|s| !s.is_empty()), "dataset {stem}: `date_read` is empty");
+        let performance = self.performance.as_ref().and_then(Value::as_str);
+        assert!(performance.is_some_and(|s| !s.is_empty()), "dataset {stem}: `performance` is empty");
+    }
+
+    /// Asserts that the single-solver fields `solver`, `version` and `source` are non-empty.
+    pub fn assert_solver_source(&self, stem: &str) {
+        for (name, field) in [("solver", &self.solver), ("version", &self.version), ("source", &self.source)] {
+            assert!(field.as_deref().is_some_and(|s| !s.is_empty()), "dataset {stem}: `{name}` is empty");
+        }
+    }
 }
 
 /// Loaded cross-solver JSON reference dataset combining normalized [`CrossSolverMeta`] with the
@@ -146,6 +162,19 @@ pub fn load_typed<T: DeserializeOwned>(stem: &str) -> T {
         .unwrap_or_else(|e| panic!("failed to read cross-solver dataset {}: {e}", path.display()));
     serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("failed to deserialize cross-solver dataset {}: {e}", path.display()))
+}
+
+/// Deserializes a dataset embedded by the caller, `parse_typed("stem", include_str!("data/stem.json"))`,
+/// so that each test keeps compile-time embedding of its own dataset. `stem` is only used in messages.
+pub fn parse_typed<T: DeserializeOwned>(stem: &str, json: &str) -> T {
+    serde_json::from_str(json).unwrap_or_else(|e| panic!("failed to deserialize cross-solver dataset {stem}: {e}"))
+}
+
+/// Like [`parse_typed`], and also checks [`CrossSolverMeta::assert_provenance`] on the same JSON.
+pub fn parse_typed_checked<T: DeserializeOwned>(stem: &str, json: &str) -> T {
+    let ds = CrossSolverDataset::from_json_str(stem, json);
+    ds.meta.assert_provenance(stem);
+    ds.deserialize()
 }
 
 fn as_f64_vec(v: &Value) -> Option<Vec<f64>> {

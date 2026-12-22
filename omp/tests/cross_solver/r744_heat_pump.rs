@@ -44,8 +44,7 @@ struct R744Dataset {
 }
 
 fn load_dataset() -> R744Dataset {
-    serde_json::from_str(include_str!("data/r744_heat_pump.json"))
-        .expect("parse data/r744_heat_pump.json")
+    cross_solver::parse_typed("r744_heat_pump", include_str!("data/r744_heat_pump.json"))
 }
 
 /// Builds a commercial-scale (~170 kW) transcritical R-744 air-to-water heat pump using OMP's

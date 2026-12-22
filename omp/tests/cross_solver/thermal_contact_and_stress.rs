@@ -129,8 +129,7 @@ struct ThermalContactStressDataset {
 }
 
 fn load_dataset() -> ThermalContactStressDataset {
-    serde_json::from_str(include_str!("data/thermal_contact_and_stress.json"))
-        .expect("parse data/thermal_contact_and_stress.json")
+    cross_solver::parse_typed("thermal_contact_and_stress", include_str!("data/thermal_contact_and_stress.json"))
 }
 
 #[test]

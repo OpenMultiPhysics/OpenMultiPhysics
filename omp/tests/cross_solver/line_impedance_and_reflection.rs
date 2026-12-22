@@ -142,8 +142,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/line_impedance_and_reflection.json"))
-        .expect("parse data/line_impedance_and_reflection.json")
+    cross_solver::parse_typed("line_impedance_and_reflection", include_str!("data/line_impedance_and_reflection.json"))
 }
 
 #[test]

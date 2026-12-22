@@ -100,9 +100,6 @@ struct Vm296Ref {
 
 #[derive(Deserialize)]
 struct PlasticityDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm7_plastic_pipe_compression: Vm7Ref,
     comsol_bar_necking: NeckingRef,
     vm80_plastic_spring_mass: Vm80Ref,
@@ -110,11 +107,7 @@ struct PlasticityDataset {
 }
 
 fn load_dataset() -> PlasticityDataset {
-    let d: PlasticityDataset =
-        serde_json::from_str(include_str!("data/plasticity.json")).expect("parse plasticity.json");
-    assert_eq!(d.case, "plasticity");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("plasticity", include_str!("data/plasticity.json"))
 }
 
 /// Runs a displacement-controlled uniaxial compression bar (`Elastoplastic J2 (multiphysics)`) of

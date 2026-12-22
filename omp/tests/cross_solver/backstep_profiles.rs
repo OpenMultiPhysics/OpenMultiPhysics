@@ -56,8 +56,7 @@ struct BackstepDataset {
 }
 
 fn load_dataset() -> BackstepDataset {
-    serde_json::from_str(include_str!("data/backstep_profiles.json"))
-        .expect("parse data/backstep_profiles.json")
+    cross_solver::parse_typed("backstep_profiles", include_str!("data/backstep_profiles.json"))
 }
 
 struct BackstepRun {

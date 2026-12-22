@@ -175,8 +175,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/ducts_and_silencers.json"))
-        .expect("parse data/ducts_and_silencers.json")
+    cross_solver::parse_typed("ducts_and_silencers", include_str!("data/ducts_and_silencers.json"))
 }
 
 /// Assembles P1 Tri3 Helmholtz stiffness `K = int grad(phi_i).grad(phi_j) dA` and mass

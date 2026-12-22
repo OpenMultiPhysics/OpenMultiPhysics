@@ -23,7 +23,7 @@
 //!   chosen in the test (100 turns per pole, 8 coils in series), band 3 % about 700 V (observed +0.8 %; with 100
 //!   turns in total the EMF would be 88 V).
 
-use crate::common::{assert_rel_close, measure, rel};
+use crate::common::{assert_rel_close, cross_solver, measure, rel};
 use num_complex::Complex64 as C64;
 use omp::circuit::engine::Coef;
 use omp::fe::geom::Region;
@@ -290,8 +290,7 @@ struct Generator2dRef {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/magnetic_force_and_inductance.json"))
-        .expect("parse magnetic_force_and_inductance.json")
+    cross_solver::parse_typed("magnetic_force_and_inductance", include_str!("data/magnetic_force_and_inductance.json"))
 }
 
 fn rect_shape(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {

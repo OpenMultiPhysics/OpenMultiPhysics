@@ -75,8 +75,7 @@ struct Le10Dataset {
 }
 
 fn load_dataset() -> Le10Dataset {
-    serde_json::from_str(include_str!("data/le10_stress_and_cost.json"))
-        .expect("parse le10_stress_and_cost.json")
+    cross_solver::parse_typed("le10_stress_and_cost", include_str!("data/le10_stress_and_cost.json"))
 }
 
 #[derive(Clone, Copy)]

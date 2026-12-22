@@ -85,8 +85,7 @@ struct FireConductionDataset {
 }
 
 fn load_dataset() -> FireConductionDataset {
-    serde_json::from_str(include_str!("data/fire_code_conduction.json"))
-        .expect("parse data/fire_code_conduction.json")
+    cross_solver::parse_typed("fire_code_conduction", include_str!("data/fire_code_conduction.json"))
 }
 
 /// Independent analytic 1D slab series solution at the insulated back face (`y = L`) for

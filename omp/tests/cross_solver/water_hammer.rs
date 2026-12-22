@@ -46,8 +46,7 @@ struct WaterHammerDataset {
 }
 
 fn load_dataset() -> WaterHammerDataset {
-    serde_json::from_str(include_str!("data/water_hammer.json"))
-        .expect("parse data/water_hammer.json")
+    cross_solver::parse_typed("water_hammer", include_str!("data/water_hammer.json"))
 }
 
 #[test]

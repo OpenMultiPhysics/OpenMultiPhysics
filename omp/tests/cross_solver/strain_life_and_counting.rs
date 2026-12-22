@@ -158,8 +158,7 @@ struct FatigueDataset {
 }
 
 fn load_dataset() -> FatigueDataset {
-    serde_json::from_str(include_str!("data/strain_life_and_counting.json"))
-        .expect("parse strain_life_and_counting.json")
+    cross_solver::parse_typed("strain_life_and_counting", include_str!("data/strain_life_and_counting.json"))
 }
 
 fn metric_val(r: &CaseResult, comp: &str, name: &str) -> f64 {

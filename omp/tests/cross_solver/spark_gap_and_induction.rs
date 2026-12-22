@@ -93,8 +93,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/spark_gap_and_induction.json"))
-        .expect("parse data/spark_gap_and_induction.json")
+    cross_solver::parse_typed("spark_gap_and_induction", include_str!("data/spark_gap_and_induction.json"))
 }
 
 /// Solves the 2D axisymmetric electrostatic spark gap in `(r, z)` using P1 triangular FEM and

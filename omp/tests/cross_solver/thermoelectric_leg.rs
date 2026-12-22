@@ -133,8 +133,7 @@ struct ThermoelectricDataset {
 }
 
 fn load_dataset() -> ThermoelectricDataset {
-    serde_json::from_str(include_str!("data/thermoelectric_leg.json"))
-        .expect("parse data/thermoelectric_leg.json")
+    cross_solver::parse_typed("thermoelectric_leg", include_str!("data/thermoelectric_leg.json"))
 }
 
 /// Natural cubic spline interpolation matching COMSOL's piecewise-cubic table interpolation.

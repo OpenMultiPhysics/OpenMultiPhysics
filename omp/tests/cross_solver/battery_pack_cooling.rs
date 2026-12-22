@@ -150,8 +150,7 @@ struct BatteryCoolingDataset {
 }
 
 fn load_dataset() -> BatteryCoolingDataset {
-    serde_json::from_str(include_str!("data/battery_pack_cooling.json"))
-        .expect("parse data/battery_pack_cooling.json")
+    cross_solver::parse_typed("battery_pack_cooling", include_str!("data/battery_pack_cooling.json"))
 }
 
 /// Exact Hottel crossed-strings view factor between two parallel equal cylinders of diameter `d`

@@ -92,9 +92,6 @@ struct TempShiftRef {
 
 #[derive(Deserialize)]
 struct ModesDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     vm68_two_mass_random_vibration: Vm68Ref,
     comsol_random_vibration_deep_beam: DeepBeamRef,
     comsol_rotating_blade: BladeRef,
@@ -102,12 +99,10 @@ struct ModesDataset {
 }
 
 fn load_dataset() -> ModesDataset {
-    let d: ModesDataset =
-        serde_json::from_str(include_str!("data/modes_and_random_vibration.json"))
-            .expect("parse modes_and_random_vibration.json");
-    assert_eq!(d.case, "modes_and_random_vibration");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked(
+        "modes_and_random_vibration",
+        include_str!("data/modes_and_random_vibration.json"),
+    )
 }
 
 #[test]

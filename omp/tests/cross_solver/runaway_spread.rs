@@ -70,7 +70,7 @@ struct RunawayDataset {
 }
 
 fn load_dataset() -> RunawayDataset {
-    serde_json::from_str(include_str!("data/runaway_spread.json")).expect("parse data/runaway_spread.json")
+    cross_solver::parse_typed("runaway_spread", include_str!("data/runaway_spread.json"))
 }
 
 struct RunawayOutcome {

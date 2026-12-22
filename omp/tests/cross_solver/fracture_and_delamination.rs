@@ -21,7 +21,7 @@
 //! `126.604` target) is archived in `data/fracture_and_delamination.json` so a test can be enabled
 //! once thermal J-integral support is added to `omp-core/src/pde/solid/fracture.rs`.
 
-use crate::common::{measure, skip_if_slow};
+use crate::common::{cross_solver, measure, skip_if_slow};
 use omp::pde::solid::czm::{
     BilinearLaw, CohesiveInterface, CzmOptions, run_displacement_control,
 };
@@ -128,8 +128,7 @@ struct FractureDataset {
 }
 
 fn load_dataset() -> FractureDataset {
-    serde_json::from_str(include_str!("data/fracture_and_delamination.json"))
-        .expect("parse fracture_and_delamination.json")
+    cross_solver::parse_typed("fracture_and_delamination", include_str!("data/fracture_and_delamination.json"))
 }
 
 /// Runs VM248 (Alfano & Crisfield 2001 DCB, plane strain, bilinear CZM matching Ansys exponential

@@ -116,8 +116,7 @@ struct LpbfDataset {
 }
 
 fn load_dataset() -> LpbfDataset {
-    serde_json::from_str(include_str!("data/lpbf_distortion.json"))
-        .expect("parse data/lpbf_distortion.json")
+    cross_solver::parse_typed("lpbf_distortion", include_str!("data/lpbf_distortion.json"))
 }
 
 /// Filters a structured `Mesh2d` by keeping only elements matching `keep(cx, cy)`, compacting

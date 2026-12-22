@@ -101,8 +101,7 @@ struct EddyBrakingDataset {
 }
 
 fn load_dataset() -> EddyBrakingDataset {
-    serde_json::from_str(include_str!("data/eddy_braking.json"))
-        .expect("parse data/eddy_braking.json")
+    cross_solver::parse_typed("eddy_braking", include_str!("data/eddy_braking.json"))
 }
 
 fn outer_axi_edges(axi: &AxiModel) -> Vec<[u32; 3]> {

@@ -99,8 +99,7 @@ struct CurrentHeatedDataset {
 }
 
 fn load_dataset() -> CurrentHeatedDataset {
-    serde_json::from_str(include_str!("data/current_heated_bodies.json"))
-        .expect("parse data/current_heated_bodies.json")
+    cross_solver::parse_typed("current_heated_bodies", include_str!("data/current_heated_bodies.json"))
 }
 
 #[test]

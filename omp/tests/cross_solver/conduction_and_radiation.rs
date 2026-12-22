@@ -161,8 +161,7 @@ struct ThermalDataset {
 }
 
 fn load_dataset() -> ThermalDataset {
-    serde_json::from_str(include_str!("data/conduction_and_radiation.json"))
-        .expect("parse conduction_and_radiation.json")
+    cross_solver::parse_typed("conduction_and_radiation", include_str!("data/conduction_and_radiation.json"))
 }
 
 #[test]

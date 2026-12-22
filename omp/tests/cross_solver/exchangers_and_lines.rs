@@ -147,8 +147,7 @@ struct HxDataset {
 }
 
 fn load_dataset() -> HxDataset {
-    serde_json::from_str(include_str!("data/exchangers_and_lines.json"))
-        .expect("parse data/exchangers_and_lines.json")
+    cross_solver::parse_typed("exchangers_and_lines", include_str!("data/exchangers_and_lines.json"))
 }
 
 fn run_liquid_hx(arrangement: &str, q1_lpm: f64, q2_lpm: f64, ua: f64, t1_in: f64, t2_in: f64) -> CaseResult {

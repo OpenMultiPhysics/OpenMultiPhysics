@@ -143,8 +143,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/topology_and_uncertainty.json"))
-        .expect("parse data/topology_and_uncertainty.json")
+    cross_solver::parse_typed("topology_and_uncertainty", include_str!("data/topology_and_uncertainty.json"))
 }
 
 /// Builds the 2D plane-stress cantilever of Ansys `VM-WB-MECH-104` on an `(nx, ny)` Q4 grid.

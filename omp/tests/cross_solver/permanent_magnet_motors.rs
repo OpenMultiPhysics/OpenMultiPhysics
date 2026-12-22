@@ -166,8 +166,7 @@ struct Dataset {
 }
 
 fn load_dataset() -> Dataset {
-    serde_json::from_str(include_str!("data/permanent_magnet_motors.json"))
-        .expect("parse data/permanent_magnet_motors.json")
+    cross_solver::parse_typed("permanent_magnet_motors", include_str!("data/permanent_magnet_motors.json"))
 }
 
 #[test]

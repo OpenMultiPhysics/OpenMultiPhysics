@@ -85,8 +85,7 @@ struct ExtDataset {
 }
 
 fn load_dataset() -> ExtDataset {
-    serde_json::from_str(include_str!("data/external_flow.json"))
-        .expect("parse data/external_flow.json")
+    cross_solver::parse_typed("external_flow", include_str!("data/external_flow.json"))
 }
 
 #[test]

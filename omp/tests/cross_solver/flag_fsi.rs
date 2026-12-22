@@ -84,7 +84,7 @@ struct FlagDataset {
 }
 
 fn load_dataset() -> FlagDataset {
-    serde_json::from_str(include_str!("data/flag_fsi.json")).expect("parse data/flag_fsi.json")
+    cross_solver::parse_typed("flag_fsi", include_str!("data/flag_fsi.json"))
 }
 
 fn build_flag_structural(m: &FlagModel, n_elem: usize, study_kind: StudyKind) -> Project {

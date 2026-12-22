@@ -34,6 +34,7 @@
 //! 3. **Grid/time-step convergence** between coarse (`n = 8/4/8, n_r = 8`) and fine
 //!    (`n = 16/8/16, n_r = 16`) discretizations, plus exact Faraday lithium conservation (`< 1e-8`).
 
+use crate::common::cross_solver;
 use omp::electrochem::{FARADAY, LiIonCellParams, LiIonChemistry, P2dBatterySolver};
 use serde::Deserialize;
 
@@ -61,8 +62,7 @@ struct BatteryDataset {
 }
 
 fn load_dataset() -> BatteryDataset {
-    serde_json::from_str(include_str!("data/battery_discharge.json"))
-        .expect("parse battery_discharge.json")
+    cross_solver::parse_typed("battery_discharge", include_str!("data/battery_discharge.json"))
 }
 
 /// Builds `LiIonCellParams` matching the Marquis (2019) COMSOL benchmark geometry, kinetics,

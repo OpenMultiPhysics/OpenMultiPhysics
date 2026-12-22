@@ -48,12 +48,6 @@ const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 #[derive(Deserialize)]
 struct AdamsDataset {
-    case: String,
-    solver: String,
-    version: String,
-    source: String,
-    date_read: String,
-    performance: String,
     times: Vec<f64>,
     cases: BTreeMap<String, AdamsCaseRef>,
 }
@@ -82,12 +76,11 @@ struct Tols {
 fn dataset() -> &'static AdamsDataset {
     static DATA: OnceLock<AdamsDataset> = OnceLock::new();
     DATA.get_or_init(|| {
-        let d: AdamsDataset =
-            serde_json::from_str(include_str!("data/adams_joints.json")).expect("parse adams_joints.json");
-        assert_eq!(d.case, "adams_joints");
-        assert!(!d.solver.is_empty() && !d.version.is_empty() && !d.source.is_empty());
-        assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-        d
+        let ds =
+            cross_solver::CrossSolverDataset::from_json_str("adams_joints", include_str!("data/adams_joints.json"));
+        ds.meta.assert_provenance("adams_joints");
+        ds.meta.assert_solver_source("adams_joints");
+        ds.deserialize()
     })
 }
 

@@ -71,19 +71,11 @@ struct Benchmarks {
 
 #[derive(Deserialize)]
 struct NafemsErrorDataset {
-    case: String,
-    date_read: String,
-    performance: String,
     benchmarks: Benchmarks,
 }
 
 fn load_dataset() -> NafemsErrorDataset {
-    let d: NafemsErrorDataset =
-        serde_json::from_str(include_str!("data/nafems_element_errors.json"))
-            .expect("parse nafems_element_errors.json");
-    assert_eq!(d.case, "nafems_element_errors");
-    assert!(!d.date_read.is_empty() && !d.performance.is_empty());
-    d
+    cross_solver::parse_typed_checked("nafems_element_errors", include_str!("data/nafems_element_errors.json"))
 }
 
 fn add_roller(bld: &mut B, name: &str, part: u32, area: &str, mask: [bool; 3], y: f32) {

@@ -138,32 +138,94 @@ fn project_needs_full_frames(p: &Project) -> bool {
     has_stop_fe(&p.components) || p.subs.iter().any(|s| has_stop_fe(&s.components))
 }
 
-const USAGE: &str = "\
-usage: omp-cli <command> [arguments]
+/// One entry per command: the single source of the top-level help (one line each) and of `omp-cli help <command>`.
+struct CommandHelp {
+    name: &'static str,
+    /// argument synopsis for the one-line top-level entry
+    synopsis: &'static str,
+    /// one-line purpose for the top-level entry
+    purpose: &'static str,
+    /// the full help text of the command (`%PHYSICS%` is replaced by the physics names)
+    long: &'static str,
+}
 
-  list [physics] [--complexity simple|intermediate|advanced|flagship] [--dim 0D|1D|2D|3D]
+const COMMANDS: &[CommandHelp] = &[
+    CommandHelp {
+        name: "list",
+        synopsis: r#"[physics] [--complexity C] [--dim D] [--ids|--json]"#,
+        purpose: r#"the built-in examples (ids, JSON, or the full table)"#,
+        long: r#"  list [physics] [--complexity simple|intermediate|advanced|flagship] [--dim 0D|1D|2D|3D] [--ids | --json]
                                          the built-in examples (physics: %PHYSICS%)
-  info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd]
-                                         versions, GPU diagnostics, and data folders of the loaded libraries
-  licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
-  oidn-install                           download Intel Open Image Denoise (opt-in, ~50 MB)
-  cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)
-  render-caps                            graphics adapters as the renderer sees them (JSON): geometry path (mesh shaders / compute / CPU),
-                                         tracing tier (ray queries / compute BVH), mesh and storage limits, and the adapter that would be used
-  geom-check [<out_dir>]                 check of the GPU geometry: mesh shaders vs compute vs CPU frame times and images,
-                                         GPU isosurface against the CPU one (JSON; exit 1 unless it passes)
-  export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]
+                                         --ids prints one example id per line and nothing else; --json prints an array of
+                                         {id, dim, topic, title, physics, complexity}; both combine with the filters"#,
+    },
+    CommandHelp {
+        name: "info",
+        synopsis: r#"[--require-cantera|gpu|lbm|mpm|vbd|mkl]"#,
+        purpose: r#"versions, GPU diagnostics, linear-algebra backend, data folders"#,
+        long: r#"  info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd] [--require-mkl]
+                                         versions, GPU diagnostics, the sparse / dense linear-algebra backend (mkl, accelerate or
+                                         faer), and data folders of the loaded libraries; --require-mkl exits 8 unless the build
+                                         has the MKL backend (macOS builds use Accelerate)"#,
+    },
+    CommandHelp {
+        name: "licenses",
+        synopsis: r#""#,
+        purpose: r#"license, third-party notices and acknowledgements"#,
+        long: r#"  licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements"#,
+    },
+    CommandHelp {
+        name: "oidn-install",
+        synopsis: r#""#,
+        purpose: r#"download Intel Open Image Denoise (opt-in, ~50 MB)"#,
+        long: r#"  oidn-install                           download Intel Open Image Denoise (opt-in, ~50 MB)"#,
+    },
+    CommandHelp {
+        name: "cfd-devices",
+        synopsis: r#""#,
+        purpose: r#"compute devices omp-lbm sees (CUDA / wgpu)"#,
+        long: r#"  cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)"#,
+    },
+    CommandHelp {
+        name: "render-caps",
+        synopsis: r#""#,
+        purpose: r#"graphics adapters as the renderer sees them (JSON)"#,
+        long: r#"  render-caps                            graphics adapters as the renderer sees them (JSON): geometry path (mesh shaders / compute / CPU),
+                                         tracing tier (ray queries / compute BVH), mesh and storage limits, and the adapter that would be used"#,
+    },
+    CommandHelp {
+        name: "geom-check",
+        synopsis: r#"[<out_dir>]"#,
+        purpose: r#"GPU geometry check (mesh shaders vs compute vs CPU)"#,
+        long: r#"  geom-check [<out_dir>]                 check of the GPU geometry: mesh shaders vs compute vs CPU frame times and images,
+                                         GPU isosurface against the CPU one (JSON; exit 1 unless it passes)"#,
+    },
+    CommandHelp {
+        name: "export-usd",
+        synopsis: r#"<model> --out <file.usda> [options]"#,
+        purpose: r#"OpenUSD (.usda) export of the 3D scene"#,
+        long: r#"  export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]
                                          OpenUSD (.usda) export of the 3D scene: meshes with time-sampled points and vertex colors, spheres, lines,
-                                         UsdPreviewSurface materials (+ textures copied to textures/), camera and lights; for Omniverse, Blender, Houdini
-  render-check [--out <dir>] [--only furnace|lambert|bvh|crack|determinism|colormap|hdri|g3|volume|denoise|refit|export|materials|usd|all] [--quick]
+                                         UsdPreviewSurface materials (+ textures copied to textures/), camera and lights; for Omniverse, Blender, Houdini"#,
+    },
+    CommandHelp {
+        name: "render-check",
+        synopsis: r#"[--out <dir>] [--only <check>] [--quick]"#,
+        purpose: r#"path tracer self-checks (JSON, exit code 3 on failure)"#,
+        long: r#"  render-check [--out <dir>] [--only furnace|lambert|bvh|crack|determinism|colormap|hdri|g3|volume|denoise|refit|export|materials|usd|all] [--quick]
                                          checks of the path tracer (white furnace, Lambert plane under a sun, BVH traversal against
                                          brute force, watertightness, determinism, colormap fidelity, environment-map sampling) and the
                                          volume checks (Gaussian blob, slab, color ramp, single scattering against analytic values); materials:
                                          glass furnace, an IOR 1 sphere is invisible, texture lookup, emission, the default environment is the
                                          key light bit for bit, an unshadowed shadow catcher equals the background; JSON on stdout, exit
                                          code 3 unless every selected check passes (all: every check except g3 and usd; needs a GPU
-                                         adapter with compute shaders, usd needs none)
-  render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline]
+                                         adapter with compute shaders, usd needs none)"#,
+    },
+    CommandHelp {
+        name: "render",
+        synopsis: r#"<model|results.ompr> --out <png> [options]"#,
+        purpose: r#"headless still, frame sequence or video of the 3D scene"#,
+        long: r#"  render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline]
       [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--baseline-cam 0|1] [--mag3d <layers | json | none>] [--run]
       [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--oidn] [--repeat-frame N]
       [--camera-path orbit[:turns[:elevation]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--video mp4|gif] [--fps N] [--crf N]
@@ -218,77 +280,302 @@ usage: omp-cli <command> [arguments]
                                          mp4 only) writes <out stem>.mp4 / .gif. --oidn denoises pt / offline images with Intel OIDN
                                          (guided by albedo and normal) when it is installed (omp-cli oidn-install), else it warns and does
                                          not denoise. --repeat-frame N repeats the one frame
-                                         of a model without results N times: a turntable of a static model (--camera-path orbit --all-frames).
-  check <example | model.json>           model check: errors and warnings (exit code 2 on errors)
-  run <example | model.json> [--case N] [--save out.ompr] [--export <path>] [--export-format <fmt>]
+                                         of a model without results N times: a turntable of a static model (--camera-path orbit --all-frames)."#,
+    },
+    CommandHelp {
+        name: "check",
+        synopsis: r#"<model>"#,
+        purpose: r#"model check: errors and warnings (exit code 2 on errors)"#,
+        long: r#"  check <example | model.json>           model check: errors and warnings (exit code 2 on errors)"#,
+    },
+    CommandHelp {
+        name: "run",
+        synopsis: r#"<model> [--case N] [--save out.ompr] [options]"#,
+        purpose: r#"run the active cases, print results, optionally save / export"#,
+        long: r#"  run <example | model.json> [--case N] [--save out.ompr] [--export <path>] [--export-format <fmt>]
       [--restart state.omps] [--checkpoint state.omps]
                                          run the active cases, print results, and optionally save / export;
                                          start from / write a state checkpoint (with several cases each
-                                         case writes the same checkpoint: pick one with --case N)
-  doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling
-  opt <model.json|demo_id> [--out <file.ompr>] [--json]     run parametric optimization
-  mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification
-  show <saved.ompr>                      summarize a saved model with results
-  diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [--md] [--json] [--kpi-tol 1e-3] [--fail-on-regression] [--out <path>]
-                                         git-native semantic model and KPI regression diff (exit code 2 on regression)
-  scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]
-                                         public open V&V accuracy scorecard across 19 built-in analytic benchmarks
-  chem-sensitivity <mech.yaml> [--phase <name>] [--fuel <F> --oxidizer <OX> --phi <1.0> | --x <mole> | --y <mass>] [--mode cp|cv] [--T <K>] [--p <Pa>] [--t-end <s> | --t-frac <0..1>] [--t-max <s>] [--species <SP>] [--top <N|all>] [--json]
-                                         per-reaction CVODES normalized kinetic sensitivities S_T and S_Y
-  export <example | model.json> <file.json>                 write a model as JSON (legacy shorthand)
+                                         case writes the same checkpoint: pick one with --case N)"#,
+    },
+    CommandHelp {
+        name: "doe",
+        synopsis: r#"<model> [--out <file.ompr>] [--json]"#,
+        purpose: r#"Design of Experiments sampling"#,
+        long: r#"  doe <model.json|demo_id> [--out <file.ompr>] [--json]     run Design of Experiments sampling"#,
+    },
+    CommandHelp {
+        name: "opt",
+        synopsis: r#"<model> [--out <file.ompr>] [--json]"#,
+        purpose: r#"parametric optimization"#,
+        long: r#"  opt <model.json|demo_id> [--out <file.ompr>] [--json]     run parametric optimization"#,
+    },
+    CommandHelp {
+        name: "mc",
+        synopsis: r#"<model> [--out <file.ompr>] [--json]"#,
+        purpose: r#"Monte Carlo uncertainty quantification"#,
+        long: r#"  mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification"#,
+    },
+    CommandHelp {
+        name: "show",
+        synopsis: r#"<saved.ompr>"#,
+        purpose: r#"summarize a saved model with results"#,
+        long: r#"  show <saved.ompr>                      summarize a saved model with results"#,
+    },
+    CommandHelp {
+        name: "diff",
+        synopsis: r#"<a> <b> [--md] [--json] [options]"#,
+        purpose: r#"semantic model and KPI regression diff (exit code 2 on regression)"#,
+        long: r#"  diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [--md] [--json] [--kpi-tol 1e-3] [--fail-on-regression] [--out <path>]
+                                         git-native semantic model and KPI regression diff (exit code 2 on regression)"#,
+    },
+    CommandHelp {
+        name: "scorecard",
+        synopsis: r#"[--list] [--domain <f>] [--md] [--json]"#,
+        purpose: r#"open V&V accuracy scorecard over the built-in analytic benchmarks"#,
+        long: r#"  scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]
+                                         public open V&V accuracy scorecard across 19 built-in analytic benchmarks"#,
+    },
+    CommandHelp {
+        name: "chem-sensitivity",
+        synopsis: r#"<mech.yaml> [options]"#,
+        purpose: r#"per-reaction CVODES normalized kinetic sensitivities"#,
+        long: r#"  chem-sensitivity <mech.yaml> [--phase <name>] [--fuel <F> --oxidizer <OX> --phi <1.0> | --x <mole> | --y <mass>] [--mode cp|cv] [--T <K>] [--p <Pa>] [--t-end <s> | --t-frac <0..1>] [--t-max <s>] [--species <SP>] [--top <N|all>] [--json]
+                                         per-reaction CVODES normalized kinetic sensitivities S_T and S_Y"#,
+    },
+    CommandHelp {
+        name: "export",
+        synopsis: r#"<model> <file.json> | --input <model> --output <path> [options]"#,
+        purpose: r#"model JSON, or CSV / VTU / VTKHDF / Touchstone / SPICE / glTF / HTML export"#,
+        long: r#"  export <example | model.json> <file.json>                 write a model as JSON (legacy shorthand)
   export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model|results.ompr> --output <path> [--case N] [options]
-                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir, glTF .glb, offline WebGL2 .html)
-  export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs ..] [--outputs ..] [--params ..] [--id <name>] [--binary <lib>] [--require-binary]
-                                         FMI 2.0 / 3.0 Co-Simulation FMU of a transient model (live controls = inputs, result channels = outputs, case parameters = parameters)
-  post [file.ompr] --mode <mac|clt|expr> [options] [--json]
-                                         structural post-processing (MAC modal correlation, CLT laminate ABD/FPF, FE mesh field expressions)
-  psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]
-                                         ISO 532-1 Zwicker loudness, sharpness, roughness, fluctuation, tonality & A/C/Z SPL
-  cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--json]
-                                         CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion
-  daq <file.tdms|mf4|h5|csv>             list the channels of a measurement file (format detected from the content)
-  rom train|info|export|inspect|compile ...  train/show/export .omprom ROMs, or inspect/compile slow FE/CFD/gas models for real-time (omp-cli rom -h)
-  calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--apply <out.ompr>] [--json]
-                                         fit case parameters to measured channels (95 % confidence intervals)
-  efficiency-map <model> [--speed-max-rpm N] [--n-speed N] [--n-torque N] [--out dir] [--json]
-                                         PMSM torque-speed-efficiency map (MTPA / field weakening / MTPV)
-  drive-cycle <model> [--cycle wltp|ftp75|us06|nedc] [--vehicle key=value,...] [--json]
-                                         energy on a drive cycle with the machine efficiency map
-  report <template.md> [--model <model|results>] [--case N] [--cycle wltp|...] [--out dir] [--name base] [--strict]
-                                         render a pointer template into Markdown, HTML and PNG / SVG plots
-  post3d <map|calc|vortex|probe|diff|demo> key=value ...
-                                         3D field post-processing: non-conformal mapping, field calculator, Q / lambda2 vortex cores, probes, case diff
-  pcb [<board.kicad_pcb|board.xml|sample_mixed_signal>] [--fidelity L0|L1|L2|L3] [--board-type <t>] [--intent <file.json>] [--nets a,b] [--rails r1,r2] [--wall-budget <s>] [--review] [--json] [--out <path>]
-                                         PCB layout physics inspection, L0-L3 evaluation, and severity-ranked review
-  topopt <saved.ompr> [--case N] [--list] [--export <file.stl|3mf|obj>] [--candidate N] [--format stl_binary|3mf|obj] [--json] [--out <path>] | --bench [--samples N] [--json] [--out <path>]
-                                         topology optimization archive inspection, 3D mesh export, and rebuild benchmark
-  plc <program.st|ld|sfc|model.json|saved.ompr|demo> [--lang st|ld|sfc] [--component <name>] [--steps <steps.json>] [--faults <faults.json>] [--json] [--out <path>]
-                                         IEC 61131-3 PLC program check, I/O inspection, and interlock verification
-  reliability <saved.ompr|model.json|demo> [--case N] [--channel <comp|name>] [--spec <json|file.json>] [--method <m>] [--part <fe_part>] [--sf <Pa>] [--b <exp>] [--mean-correction <name>] [--json] [--out <path>]
-                                         reliability monitors, fatigue life, and FE stress-tensor damage summary
-  life <saved.ompr> '<json>'             fatigue / damage of a result channel (arguments of the fatigue_analysis tool)
-  visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
-  audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)
-  attest <list|keygen|run|check> ...     hash-signed evidence packs (UL 9540A, IPC-2152, EN 14825, IEEE 1547 check sets); `attest --help`; `certify` is a deprecated alias
-  pkg <init|publish|install|search|info|list|remove|verify|import> ...   package registry (folder, Git, OCI) for subassemblies, materials, models; `pkg --help`
-  cluster <slurm|endpoints> ...  Slurm launcher for a personal omp-worker pool; `cluster --help`
-  worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout s]   run the cases on omp-worker daemons
-  stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr]   stream a real-time run (WebSocket / MQTT / Zenoh)
+                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir, glTF .glb, offline WebGL2 .html)"#,
+    },
+    CommandHelp {
+        name: "export-fmu",
+        synopsis: r#"<model> [<out.fmu>] [options]"#,
+        purpose: r#"FMI 2.0 / 3.0 Co-Simulation FMU of a transient model"#,
+        long: r#"  export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs ..] [--outputs ..] [--params ..] [--id <name>] [--binary <lib>] [--require-binary]
+                                         FMI 2.0 / 3.0 Co-Simulation FMU of a transient model (live controls = inputs, result channels = outputs, case parameters = parameters)"#,
+    },
+    CommandHelp {
+        name: "post",
+        synopsis: r#"[file.ompr] --mode <mac|clt|expr> [options]"#,
+        purpose: r#"structural post-processing (MAC, CLT laminate, FE field expressions)"#,
+        long: r#"  post [file.ompr] --mode <mac|clt|expr> [options] [--json]
+                                         structural post-processing (MAC modal correlation, CLT laminate ABD/FPF, FE mesh field expressions)"#,
+    },
+    CommandHelp {
+        name: "psycho",
+        synopsis: r#"<results|model> [options]"#,
+        purpose: r#"ISO 532-1 loudness, sharpness, roughness, fluctuation, tonality, SPL"#,
+        long: r#"  psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]
+                                         ISO 532-1 Zwicker loudness, sharpness, roughness, fluctuation, tonality & A/C/Z SPL"#,
+    },
+    CommandHelp {
+        name: "cad",
+        synopsis: r#"<file.urdf|3mf|stl|obj> [options]"#,
+        purpose: r#"CAD assembly inspection, migration, interference check, conversion"#,
+        long: r#"  cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--json]
+                                         CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion"#,
+    },
+    CommandHelp {
+        name: "daq",
+        synopsis: r#"<file.tdms|mf4|h5|csv>"#,
+        purpose: r#"list the channels of a measurement file"#,
+        long: r#"  daq <file.tdms|mf4|h5|csv>             list the channels of a measurement file (format detected from the content)"#,
+    },
+    CommandHelp {
+        name: "rom",
+        synopsis: r#"train|info|export|inspect|compile ..."#,
+        purpose: r#"train / show / export ROMs, inspect / compile models for real-time"#,
+        long: r#"  rom train|info|export|inspect|compile ...  train/show/export .omprom ROMs, or inspect/compile slow FE/CFD/gas models for real-time (omp-cli rom -h)"#,
+    },
+    CommandHelp {
+        name: "calibrate",
+        synopsis: r#"<model> [--data <file>] [options]"#,
+        purpose: r#"fit case parameters to measured channels (95 % intervals)"#,
+        long: r#"  calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--apply <out.ompr>] [--json]
+                                         fit case parameters to measured channels (95 % confidence intervals)"#,
+    },
+    CommandHelp {
+        name: "efficiency-map",
+        synopsis: r#"<model> [options]"#,
+        purpose: r#"PMSM torque-speed-efficiency map"#,
+        long: r#"  efficiency-map <model> [--speed-max-rpm N] [--n-speed N] [--n-torque N] [--out dir] [--json]
+                                         PMSM torque-speed-efficiency map (MTPA / field weakening / MTPV)"#,
+    },
+    CommandHelp {
+        name: "drive-cycle",
+        synopsis: r#"<model> [--cycle <name>] [options]"#,
+        purpose: r#"energy on a drive cycle with the machine efficiency map"#,
+        long: r#"  drive-cycle <model> [--cycle wltp|ftp75|us06|nedc] [--vehicle key=value,...] [--json]
+                                         energy on a drive cycle with the machine efficiency map"#,
+    },
+    CommandHelp {
+        name: "report",
+        synopsis: r#"<template.md> [options]"#,
+        purpose: r#"render a pointer template into Markdown, HTML and plots"#,
+        long: r#"  report <template.md> [--model <model|results>] [--case N] [--cycle wltp|...] [--out dir] [--name base] [--strict]
+                                         render a pointer template into Markdown, HTML and PNG / SVG plots"#,
+    },
+    CommandHelp {
+        name: "post3d",
+        synopsis: r#"<map|calc|vortex|probe|diff|demo> key=value ..."#,
+        purpose: r#"3D field post-processing"#,
+        long: r#"  post3d <map|calc|vortex|probe|diff|demo> key=value ...
+                                         3D field post-processing: non-conformal mapping, field calculator, Q / lambda2 vortex cores, probes, case diff"#,
+    },
+    CommandHelp {
+        name: "pcb",
+        synopsis: r#"[<board>] [--fidelity L0..L3] [options]"#,
+        purpose: r#"PCB layout physics inspection, evaluation and review"#,
+        long: r#"  pcb [<board.kicad_pcb|board.xml|sample_mixed_signal>] [--fidelity L0|L1|L2|L3] [--board-type <t>] [--intent <file.json>] [--nets a,b] [--rails r1,r2] [--wall-budget <s>] [--review] [--json] [--out <path>]
+                                         PCB layout physics inspection, L0-L3 evaluation, and severity-ranked review"#,
+    },
+    CommandHelp {
+        name: "topopt",
+        synopsis: r#"<saved.ompr> [options]"#,
+        purpose: r#"topology optimization archive inspection, mesh export, benchmark"#,
+        long: r#"  topopt <saved.ompr> [--case N] [--list] [--export <file.stl|3mf|obj>] [--candidate N] [--format stl_binary|3mf|obj] [--json] [--out <path>] | --bench [--samples N] [--json] [--out <path>]
+                                         topology optimization archive inspection, 3D mesh export, and rebuild benchmark"#,
+    },
+    CommandHelp {
+        name: "plc",
+        synopsis: r#"<program|model|demo> [options]"#,
+        purpose: r#"IEC 61131-3 PLC program check, I/O inspection, interlock verification"#,
+        long: r#"  plc <program.st|ld|sfc|model.json|saved.ompr|demo> [--lang st|ld|sfc] [--component <name>] [--steps <steps.json>] [--faults <faults.json>] [--json] [--out <path>]
+                                         IEC 61131-3 PLC program check, I/O inspection, and interlock verification"#,
+    },
+    CommandHelp {
+        name: "reliability",
+        synopsis: r#"<saved.ompr|model|demo> [options]"#,
+        purpose: r#"reliability monitors, fatigue life, FE stress-tensor damage"#,
+        long: r#"  reliability <saved.ompr|model.json|demo> [--case N] [--channel <comp|name>] [--spec <json|file.json>] [--method <m>] [--part <fe_part>] [--sf <Pa>] [--b <exp>] [--mean-correction <name>] [--json] [--out <path>]
+                                         reliability monitors, fatigue life, and FE stress-tensor damage summary"#,
+    },
+    CommandHelp {
+        name: "life",
+        synopsis: r#"<saved.ompr> '<json>'"#,
+        purpose: r#"fatigue / damage of a result channel"#,
+        long: r#"  life <saved.ompr> '<json>'             fatigue / damage of a result channel (arguments of the fatigue_analysis tool)"#,
+    },
+    CommandHelp {
+        name: "visuals",
+        synopsis: r#"<model>"#,
+        purpose: r#"assembly diagnostics (visual entities, joint locations)"#,
+        long: r#"  visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)"#,
+    },
+    CommandHelp {
+        name: "audio",
+        synopsis: r#"<results|model> [out_dir] [options]"#,
+        purpose: r#"WAV clips of acoustic results"#,
+        long: r#"  audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)"#,
+    },
+    CommandHelp {
+        name: "attest",
+        synopsis: r#"<list|keygen|run|check> ..."#,
+        purpose: r#"hash-signed evidence packs; `certify` is a deprecated alias"#,
+        long: r#"  attest <list|keygen|run|check> ...     hash-signed evidence packs (UL 9540A, IPC-2152, EN 14825, IEEE 1547 check sets); `attest --help`; `certify` is a deprecated alias"#,
+    },
+    CommandHelp {
+        name: "pkg",
+        synopsis: r#"<init|publish|install|search|info|list|remove|verify|import> ..."#,
+        purpose: r#"package registry for subassemblies, materials, models"#,
+        long: r#"  pkg <init|publish|install|search|info|list|remove|verify|import> ...   package registry (folder, Git, OCI) for subassemblies, materials, models; `pkg --help`"#,
+    },
+    CommandHelp {
+        name: "cluster",
+        synopsis: r#"<slurm|endpoints> ..."#,
+        purpose: r#"Slurm launcher for a personal omp-worker pool"#,
+        long: r#"  cluster <slurm|endpoints> ...  Slurm launcher for a personal omp-worker pool; `cluster --help`"#,
+    },
+    CommandHelp {
+        name: "worker-run",
+        synopsis: r#"<model> --workers url[,url] [options]"#,
+        purpose: r#"run the cases on omp-worker daemons"#,
+        long: r#"  worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout s]   run the cases on omp-worker daemons"#,
+    },
+    CommandHelp {
+        name: "stream",
+        synopsis: r#"<model> [--endpoint URI]... [options]"#,
+        purpose: r#"stream a real-time run (WebSocket / MQTT)"#,
+        long: r#"  stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr]   stream a real-time run (WebSocket / MQTT)"#,
+    },
+    CommandHelp {
+        name: "import-usd",
+        synopsis: "<scene.usda> --out <model.json>",
+        purpose: "convert an OpenUSD scene to a model",
+        long: "  import-usd <scene.usda> --out <model.json>\n                                         convert an OpenUSD scene to a model",
+    },
+    CommandHelp {
+        name: "import-robot",
+        synopsis: "<robot.(xml|urdf|usda)> --out <model.json> [options]",
+        purpose: "convert a robot description to a model",
+        long: "  import-robot <robot.(xml|urdf|usda)> --out <model.json> [--controller none|ik|onnx] [--contact-sensors] [--name <name>]\n                                         convert a robot description to a model",
+    },
+];
 
-Global opt-in flags:
-  --allow-cad-scripts                    opt in to running external CAD script generators (disabled by default; also OMP_ALLOW_CAD_SCRIPTS=1)
+/// Global flag shown below the command list.
+const GLOBAL_FLAGS_HELP: &str = "--allow-cad-scripts                    opt in to running external CAD script generators (disabled by default; also OMP_ALLOW_CAD_SCRIPTS=1)";
 
-An example is its number or id from `omp-cli list`. -h / --help prints this text.";
+const USAGE_HEAD: &str = "usage: omp-cli <command> [arguments]";
 
+/// The physics names accepted by `list` (the `%PHYSICS%` of the help texts).
+fn physics_names() -> String {
+    crate::library::Physics::ALL
+        .iter()
+        .map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Top-level help: one line per command (name, argument synopsis, purpose).
 fn usage_text() -> String {
-    USAGE.replace(
-        "%PHYSICS%",
-        &crate::library::Physics::ALL
-            .iter()
-            .map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase())
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    let heads: Vec<String> = COMMANDS
+        .iter()
+        .map(|c| if c.synopsis.is_empty() { c.name.to_string() } else { format!("{} {}", c.name, c.synopsis) })
+        .collect();
+    let w = heads.iter().map(|h| h.chars().count()).max().unwrap_or(0).min(64);
+    let mut out = format!("{USAGE_HEAD}\n\n");
+    for (c, h) in COMMANDS.iter().zip(&heads) {
+        let pad = w.saturating_sub(h.chars().count());
+        out.push_str(&format!("  {h}{}  {}\n", " ".repeat(pad), c.purpose));
+    }
+    out.push_str(&format!(
+        "\nGlobal opt-in flags:\n  {GLOBAL_FLAGS_HELP}\n\nAn example is its number or id from `omp-cli list`. \
+         `omp-cli help <command>` or `omp-cli <command> --help` prints the full help of one command."
+    ));
+    out
+}
+
+/// Full help of one command: its entry of [`COMMANDS`], then the usage text of its own parser when it has one.
+fn command_help(name: &str) -> Option<String> {
+    let c = COMMANDS.iter().find(|c| c.name == name)?;
+    let mut out = c.long.replace("%PHYSICS%", &physics_names());
+    let extra: Option<String> = match name {
+        "export" => Some(export_usage().to_string()),
+        "diff" => Some(diff_usage().to_string()),
+        "scorecard" => Some(scorecard_usage().to_string()),
+        "post" => Some(post_usage().to_string()),
+        "psycho" => Some(psycho_usage().to_string()),
+        "cad" => Some(cad_usage().to_string()),
+        "export-fmu" => Some(export_fmu_usage().to_string()),
+        "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
+        "pcb" => Some(pcb_usage().to_string()),
+        "topopt" => Some(topopt_usage().to_string()),
+        "plc" => Some(plc_usage().to_string()),
+        "reliability" => Some(reliability_usage().to_string()),
+        "attest" => Some(crate::attest::usage().to_string()),
+        "pkg" => Some(crate::pkg::usage().to_string()),
+        "cluster" => Some(crate::cloud::cluster::usage().to_string()),
+        _ => None,
+    };
+    if let Some(x) = extra {
+        out.push_str("\n\n");
+        out.push_str(&x);
+    }
+    Some(out)
 }
 
 /// Loads the example / model named on the command line (preserving any stored results), or says why not and exits.
@@ -1786,14 +2073,44 @@ pub fn main() {
         );
         return;
     }
-    // `help` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
-    if args.get(1).is_some_and(|a| a == "help") || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
-        println!("{}", usage_text());
+    // `help [command]` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
+    if args.get(1).is_some_and(|a| a == "help") {
+        match args.get(2).map(|s| s.as_str()) {
+            None => println!("{}", usage_text()),
+            Some(c) => match command_help(c) {
+                Some(t) => println!("{t}"),
+                None => {
+                    eprintln!("unknown command '{c}'\n{}", usage_text());
+                    std::process::exit(2);
+                }
+            },
+        }
         return;
+    }
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        // `rom inspect -h` / `rom compile -h` have their own one-line usage in the subcommand
+        let rom_sub = args.get(1).is_some_and(|a| a == "rom")
+            && args.get(2).is_some_and(|a| matches!(a.as_str(), "inspect" | "compile"));
+        if !rom_sub {
+            match args.get(1).and_then(|c| command_help(c)) {
+                Some(t) => println!("{t}"),
+                None => println!("{}", usage_text()),
+            }
+            return;
+        }
     }
     match args.get(1).map(|s| s.as_str()) {
         Some("list") | None => {
-            println!("Chrono {}", crate::chrono::chrono_version());
+            // `--ids`: one example id per line; `--json`: array of {id, dim, topic, title, physics, complexity}
+            let ids_only = args.iter().skip(2).any(|a| a == "--ids");
+            let json_out = args.iter().skip(2).any(|a| a == "--json");
+            if ids_only && json_out {
+                eprintln!("error: `list` takes --ids or --json, not both");
+                std::process::exit(2);
+            }
+            if !ids_only && !json_out {
+                println!("Chrono {}", crate::chrono::chrono_version());
+            }
             // `list [physics]`: physics groups (see crate::library::Physics) per example
             let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).map(|s| s.as_str());
             let want_phys = args
@@ -1835,6 +2152,7 @@ pub fn main() {
             let phys = crate::demos::demo_physics();
             let w_topic = all.iter().map(|d| d.topic.chars().count()).max().unwrap_or(0);
             let w_id = all.iter().map(|d| d.id.len()).max().unwrap_or(0);
+            let mut rows: Vec<serde_json::Value> = Vec::new();
             for (i, d) in all.iter().enumerate() {
                 if want.is_some_and(|w| !phys[i].contains(&w)) {
                     continue;
@@ -1843,7 +2161,37 @@ pub fn main() {
                     continue;
                 }
                 let names: Vec<&str> = phys[i].iter().map(|p| p.name()).collect();
-                println!("{i:3}  [{:5}] {:w_topic$} {:w_id$} {}  <{}>", d.dim, d.topic, d.id, d.name, names.join(", "));
+                if ids_only {
+                    println!("{}", d.id);
+                } else if json_out {
+                    rows.push(serde_json::json!({
+                        "id": d.id,
+                        "dim": d.dim,
+                        "topic": d.topic,
+                        "title": d.name,
+                        "physics": phys[i]
+                            .iter()
+                            .map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase())
+                            .collect::<Vec<_>>(),
+                        "complexity": d.complexity.name().to_lowercase(),
+                    }));
+                } else {
+                    println!(
+                        "{i:3}  [{:5}] {:w_topic$} {:w_id$} {}  <{}>",
+                        d.dim,
+                        d.topic,
+                        d.id,
+                        d.name,
+                        names.join(", ")
+                    );
+                }
+            }
+            if ids_only {
+                return;
+            }
+            if json_out {
+                println!("{}", serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string()));
+                return;
             }
             println!();
             for ph in crate::library::Physics::ALL {
@@ -1928,6 +2276,12 @@ pub fn main() {
                 (Some(v), Some(p)) => println!("Open Image Denoise: {v} ({})", p.display()),
                 _ => println!("Open Image Denoise: not installed (omp-cli oidn-install)"),
             }
+            let compiled_la = crate::pde::accel::compiled_backend();
+            println!(
+                "Sparse / dense linear algebra (omp-sparse-accel): compiled {}, active {}",
+                compiled_la.as_str(),
+                crate::pde::accel::backend_name()
+            );
             println!("PDE matrix engine: {}", crate::pde::accel::backend_name());
             match crate::pde::gpu::status() {
                 Ok(info) => println!(
@@ -1979,6 +2333,19 @@ pub fn main() {
             if args.iter().any(|a| a == "--require-vbd") && vbd.is_none() {
                 eprintln!("error: --require-vbd: neither omp-vbd nor omp-gpu helper is installed");
                 std::process::exit(7);
+            }
+            if args.iter().any(|a| a == "--require-mkl") && compiled_la != crate::pde::accel::CpuMatrixBackend::Mkl {
+                if compiled_la == crate::pde::accel::CpuMatrixBackend::Accelerate {
+                    eprintln!(
+                        "error: --require-mkl: this build uses Accelerate (the designed backend on macOS), not MKL"
+                    );
+                } else {
+                    eprintln!(
+                        "error: --require-mkl: this build has no MKL backend (compiled backend: faer); install MKL \
+                         (see MKLROOT in the build instructions) and rebuild"
+                    );
+                }
+                std::process::exit(8);
             }
         }
         // `cfd-devices`: compute devices `omp-lbm` sees (ids for the CFD domain's `device` / `devices` attributes)
@@ -3177,7 +3544,7 @@ pub fn main() {
                 .map(|r| r.join(name))
                 .find(|p| p.exists())
                 .unwrap_or_else(|| name.into());
-            match std::process::Command::new(&exe).args(&args[2..]).status() {
+            match std::process::Command::new(&exe).env_remove("OMP_MULTICALL").args(&args[2..]).status() {
                 Ok(s) => std::process::exit(s.code().unwrap_or(1)),
                 Err(e) => {
                     eprintln!("cannot run {}: {e} (cargo build --release -p omp --bins)", exe.display());

@@ -7,6 +7,7 @@ mod common;
 mod attest_check_and_tamper;
 mod cli_binary;
 mod cli_binary_errors;
+mod cli_binary_help_and_list_flags;
 mod cli_binary_run_show_errors;
 mod cli_run_save_failure;
 mod cli_support;

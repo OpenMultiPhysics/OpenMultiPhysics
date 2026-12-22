@@ -351,6 +351,46 @@ fn impact_audio_synthesizes_valid_wav_from_contact_case() {
 
     let r = run(&p, 0);
 
+    // 1b. Free fall to the floor: the first normal-force sample above the 5 N detection threshold must come at
+    // t_imp = sqrt(2 H / g) with H = 0.15 - 0.05 = 0.10 m (ball centre 0.15 m, radius 0.05 m, floor top at z = 0).
+    // Window: the force cannot appear before touchdown less one integration step (dt = 1 ms), and it appears at the
+    // first output sample after touchdown (out_dt = 2 ms) plus the penalty-contact rise to 5 N and the integration
+    // step. At 1.4 m/s a Hertz contact of the two E = 1e7 Pa bodies reaches 5 N after about 0.2 ms (negligible).
+    let t_imp = (2.0_f64 * 0.10 / 9.81).sqrt();
+    let f_normal = channel(&r, "DropPlate", "fn");
+    let first = f_normal.iter().position(|f| f.abs() >= 5.0).expect("no contact force above 5 N");
+    let t_first = r.time[first];
+    assert!(
+        t_first >= t_imp - p.study.dt && t_first <= t_imp + p.study.out_dt + 3.0 * p.study.dt,
+        "first contact force at t = {t_first} s vs free-fall touchdown t_imp = {t_imp} s"
+    );
+    // The momentum change of the impact needs a peak force far above the weight m g = 9.81 N.
+    let f_peak = f_normal.iter().fold(0.0_f64, |m, f| m.max(f.abs()));
+    assert!(f_peak > 9.81, "peak contact force {f_peak} N must exceed the ball weight 9.81 N");
+    // Impulse of the first impact, trapezoid rule over the contiguous samples with a normal force. The contact of about
+    // 10 ms (Hertz time 2.9 (m^2 / (R* E*^2 v))^(1/5)) is sampled every 2 ms, which loses a little of the peak. The
+    // momentum change of a 1 kg ball arriving at v = sqrt(2 g H) = 1.401 m/s and leaving at e v with the configured
+    // e = 0.6 is J = m v (1 + e) = 2.241 N s (the weight adds m g t_contact, 0.1 N s, which the coarse sampling and
+    // the peak it misses outweigh). Observed 2.160 N s (-3.6 %), so the band is 8 %.
+    let v_imp = (2.0_f64 * 9.81 * 0.10).sqrt();
+    let end = (first..f_normal.len()).find(|&i| f_normal[i].abs() < 1e-9).unwrap_or(f_normal.len());
+    let lo = first.saturating_sub(1);
+    let impulse: f64 =
+        (lo..end.saturating_sub(1)).map(|i| 0.5 * (f_normal[i] + f_normal[i + 1]) * (r.time[i + 1] - r.time[i])).sum();
+    let j_ref = 1.0 * v_imp * (1.0 + 0.6);
+    measure("first_impact_impulse_ns", impulse, j_ref);
+    assert!(
+        (impulse / j_ref - 1.0).abs() < 0.08,
+        "first impact impulse {impulse} N s against m v (1 + e) = {j_ref} N s (band 8 % for the 2 ms sampling)"
+    );
+    // Second touchdown after the flight 2 e v / g: effective restitution from the time between the first samples of
+    // the two contacts (the configured value is 0.6). The first samples are 2 ms apart in output, 1.2 % of the 0.17 s
+    // flight, and the contact time of the two impacts adds a little: observed +1.6 %, so the bound is 3 %.
+    let second = (end..f_normal.len()).find(|&i| f_normal[i].abs() >= 5.0).expect("no second touchdown within 0.4 s");
+    let e_eff = (r.time[second] - t_first) * 9.81 / (2.0 * v_imp);
+    measure("effective_restitution", e_eff, 0.6);
+    assert!((e_eff / 0.6 - 1.0).abs() < 0.03, "effective restitution {e_eff} vs configured 0.6");
+
     // 2. Synthesize 16-bit mono PCM WAV directly from the simulated contact force channel.
     let dir = out_dir("impact_audio_test");
     let _ = std::fs::remove_dir_all(&dir);

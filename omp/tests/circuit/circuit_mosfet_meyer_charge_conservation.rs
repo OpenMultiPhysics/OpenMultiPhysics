@@ -8,7 +8,9 @@
 //!      threshold V_th(V_SB = 1.2 V) = 0.67 V leaves V_hi - V_th = 1.53 V > V_in) run for 1000
 //!      clock cycles at 1 GHz (`dt = 25 ps`, `t_end = 1 µs` — pure-circuit sub-ns stepping!)
 //!      genuinely charges C_hold from 0 V and settles cleanly to V_hold ≈ V_in = 1.2 V without
-//!      charge-pumping drift (|V_hold - V_in| < 0.05 V and |Q_hold - C_hold * V_in| < 1e-14 C).
+//!      charge-pumping drift: |V_hold - V_in| and |Q_hold - C_hold * V_in| are bounded by 1.5 times the closed-form
+//!      injection estimate (gate-source overlap feedthrough plus half the channel charge, about 9 + 6 mV; observed 13.4 mV)
+//!      and negative (charge is removed from the hold node).
 
 use crate::common::*;
 use omp::circuit::semi::EkvmosParams;
@@ -88,11 +90,34 @@ fn mosfet_ward_dutton_charge_conservation() {
     let v_hold = *v_ch.last().unwrap();
     let q_hold = c_hold * v_hold;
     let q_ref = c_hold * v_in;
-    // Overlap feedthrough + half-channel charge injection on 100 fF is ~14 mV (~1.4e-15 C),
-    // and zero cumulative drift across 1000 cycles keeps |V_hold - V_in| < 0.05 V and |Q_hold - Q_ref| < 1e-14 C.
-    assert!((v_hold - v_in).abs() < 0.05, "1000-cycle switched-cap V_hold={v_hold:.4} V vs Vin={v_in:.4} V");
+    // Expected hold-voltage error after the gate falls, from two closed-form contributions (both lower V_hold):
+    //  * gate-source overlap feedthrough: dV_ov = C_ov * (v_hi - v_lo) / (C_ov + C_hold), C_ov = cgso * W
+    //    (the gate-drain overlap sits on the ideal source Vin and does not load the hold node);
+    //  * channel charge: Q_ch = W L C_ox (v_hi - V_in - V_th(V_sb = V_in)) with the body-effect threshold
+    //    V_th = V_th0 + gamma (sqrt(2 phi_F + V_sb) - sqrt(2 phi_F)); about half of it flows to the hold node
+    //    during the 50 ps fall (the channel resistance times C_hold is longer than the fall time).
+    // Observed (-13.4 mV against the estimate -14.7 mV): the bound is 1.5 x the estimate and the sign is negative
+    // (both contributions remove charge from the hold node). Between the clock edges a 1 GOhm leak changes V_hold
+    // by < 10 uV. The estimate uses the parameter set of the `el_nmos` preset (cgso = 2e-10 F/m, tox = 4 nm).
+    let spec = EkvmosParams::nmos_180nm();
+    let (w_sw, l_sw, v_hi, v_lo) = (2.0e-6, 180.0e-9, 2.2, 0.0);
+    let cox = 3.9 * 8.854_187_817e-12 / spec.tox;
+    let c_ov = spec.cgso * w_sw;
+    let dv_ov = c_ov * (v_hi - v_lo) / (c_ov + c_hold);
+    let vth_sb = spec.vth0 + spec.gamma * ((2.0 * spec.phi_f + v_in).sqrt() - (2.0 * spec.phi_f).sqrt());
+    let q_ch = w_sw * l_sw * cox * (v_hi - v_in - vth_sb).max(0.0);
+    let dv_ch = 0.5 * q_ch / c_hold;
+    let dv_est = dv_ov + dv_ch;
+    crate::common::measure("meyer_dv_hold", v_hold - v_in, -dv_est);
+    crate::common::measure("meyer_dq_hold", q_hold - q_ref, -dv_est * c_hold);
     assert!(
-        (q_hold - q_ref).abs() < 1e-14,
-        "1000-cycle switched-cap Q_hold={q_hold:.4e} C vs C*Vin={q_ref:.4e} C (Vhold={v_hold:.4} V)"
+        v_hold < v_in && (v_hold - v_in).abs() < 1.5 * dv_est,
+        "1000-cycle switched-cap V_hold={v_hold:.4} V vs Vin={v_in:.4} V (dV must be in (-{:.4}, 0) V)",
+        1.5 * dv_est
+    );
+    assert!(
+        q_hold < q_ref && (q_hold - q_ref).abs() < 1.5 * dv_est * c_hold,
+        "1000-cycle switched-cap Q_hold={q_hold:.4e} C vs C*Vin={q_ref:.4e} C (Vhold={v_hold:.4} V, bound {:.2e} C)",
+        1.5 * dv_est * c_hold
     );
 }

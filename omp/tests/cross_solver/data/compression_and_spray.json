@@ -1,6 +1,9 @@
 {
   "case": "compression_and_spray",
-  "solvers": ["Ansys Forte 2026 R1", "COMSOL Multiphysics 6.4"],
+  "solvers": [
+    "Ansys Forte 2026 R1",
+    "COMSOL Multiphysics 6.4"
+  ],
   "date_read": "2026-12-17",
   "cases": {
     "forte_vmfrt006_adiabatic_piston_compression": {
@@ -8,8 +11,15 @@
       "version": "2026 R1",
       "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt006.html",
       "description": "Closed-cylinder adiabatic motored compression of ideal/NASA-7 air against analytic isentropic compression",
-      "parameters": { "compression_ratio": 10.0, "p0_pa": 100000.0, "t0_k": 300.0 },
-      "analytic_variable_gamma": { "t_tdc_k": 727.24, "p_ratio_tdc": 24.2413 },
+      "parameters": {
+        "compression_ratio": 10.0,
+        "p0_pa": 100000.0,
+        "t0_k": 300.0
+      },
+      "analytic_variable_gamma": {
+        "t_tdc_k": 727.24,
+        "p_ratio_tdc": 24.2413
+      },
       "performance": "none published"
     },
     "comsol_hcci_compression_ignition_1852": {
@@ -30,26 +40,11 @@
       },
       "comsol_computed": {
         "ignition_delay_at_500k_s": 0.0193,
-        "tdc_time_s": 0.0200,
+        "tdc_time_s": 0.02,
         "ignites_at_500k": true,
         "ignites_at_400k": false
       },
       "performance": "COMSOL 6.4.0.253: 2 x Intel Xeon Gold 6132 (14 cores), 54 DOFs (53 species + T), 19.27 s total (3 s solve), 17.3 GB RAM"
-    },
-    "forte_vmfrt005_diesel_spray": {
-      "solver": "Ansys Forte",
-      "version": "2026 R1",
-      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt005.html",
-      "forte_computed": { "lift_off_mm": 18.0, "ignition_delay_ms": 0.70 },
-      "measured": { "lift_off_mm": 16.7, "ignition_delay_ms": 0.41 },
-      "performance": "none published"
-    },
-    "forte_vmfrt007_diesel_closed_cycle": {
-      "solver": "Ansys Forte",
-      "version": "2026 R1",
-      "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt007.html",
-      "description": "Small direct-injection compression-ignition engine closed-cycle pressure and heat release",
-      "performance": "none published"
     }
   }
 }

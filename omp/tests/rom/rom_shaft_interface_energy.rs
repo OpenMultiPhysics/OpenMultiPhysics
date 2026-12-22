@@ -16,6 +16,7 @@
 //! * Model run (needs the `rom_shaft` component in the library): the Chrono shaft with the embedded ROM reaches ω_∞
 //!   to 1e-4 and follows the monolithic solution to 1e-3, with the coupling residual at round-off.
 
+use crate::common::measure;
 use omp::rom::interface::{InterfaceData, InterfaceRomOptions, admittance, fit_interface_rom, scheme};
 use omp::rom::io::RomFile;
 use omp::rom::linalg::{DMat, Lu};
@@ -174,11 +175,19 @@ fn shaft_rom_is_passive_and_couples_without_energy_error() {
         }
         let (full, e_full) = monolithic(dt, steps);
         let dmax = ws.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        assert!(dmax < 1e-9 * w_inf, "Δt = {dt} s: speed off the monolithic solution by {dmax} rad/s");
-        assert!((e - e_full).abs() < 1e-9 * e_full, "Δt = {dt} s: ROM work {e} J vs full {e_full} J");
-        assert!(resid < 1e-9 * TD, "Δt = {dt} s: applied torque differs from the ROM torque by {resid} N·m");
-        assert!((work - kin - e).abs() < 1e-9 * work, "Δt = {dt} s: work balance off by {} J", work - kin - e);
-        assert!((w - w_inf).abs() < 1e-4 * w_inf, "Δt = {dt} s: final speed {w} rad/s vs T_d/Σc_g = {w_inf}");
+        measure(&format!("shaft_rom_speed_vs_monolithic_dt{dt}"), dmax / w_inf, 0.0);
+        measure(&format!("shaft_rom_work_vs_monolithic_dt{dt}"), e, e_full);
+        measure(&format!("shaft_rom_coupling_residual_dt{dt}"), resid / TD, 0.0);
+        measure(&format!("shaft_rom_work_balance_dt{dt}"), (work - kin - e) / work, 0.0);
+        measure(&format!("shaft_rom_final_speed_dt{dt}"), w, w_inf);
+        // The ROM is the exact discrete image of the full model, so the differences are round-off. Observed: speed
+        // 1.1e-13 and work 9e-14 (relative to the monolithic solution), torque residual 1.2e-15, work balance 9e-15,
+        // final speed 1e-11 (the remainder of the settling at t = 6 s); the bounds are about 10 times these.
+        assert!(dmax < 1e-12 * w_inf, "Δt = {dt} s: speed off the monolithic solution by {dmax} rad/s");
+        assert!((e - e_full).abs() < 1e-12 * e_full, "Δt = {dt} s: ROM work {e} J vs full {e_full} J");
+        assert!(resid < 1e-14 * TD, "Δt = {dt} s: applied torque differs from the ROM torque by {resid} N·m");
+        assert!((work - kin - e).abs() < 1e-13 * work, "Δt = {dt} s: work balance off by {} J", work - kin - e);
+        assert!((w - w_inf).abs() < 1e-10 * w_inf, "Δt = {dt} s: final speed {w} rad/s vs T_d/Σc_g = {w_inf}");
     }
 }
 
@@ -220,14 +229,23 @@ fn shaft_rom_component_drives_a_chrono_shaft() {
     };
     let w = chan("Shaft", "speed");
     let w_inf = TD / (CG1 + CG2);
-    assert!((w.last().unwrap() - w_inf).abs() < 1e-4 * w_inf, "final speed {} vs {w_inf}", w.last().unwrap());
+    measure("chrono_shaft_rom_final_speed", *w.last().unwrap(), w_inf);
+    // observed -8.2e-12 (the remainder of the settling at t = 6 s)
+    assert!((w.last().unwrap() - w_inf).abs() < 1e-10 * w_inf, "final speed {} vs {w_inf}", w.last().unwrap());
     let (full, e_full) = monolithic(1e-3, 6000);
     // output samples every 10 steps
     let dmax =
         w.iter().enumerate().skip(1).map(|(k, v)| (v - full[(10 * k).min(full.len()) - 1]).abs()).fold(0.0, f64::max);
-    assert!(dmax < 1e-3 * w_inf, "Chrono shaft vs monolithic: {dmax} rad/s");
+    measure("chrono_shaft_rom_speed_vs_monolithic", dmax / w_inf, 0.0);
+    // observed 2.3e-5: the shaft is advanced by Chrono's own integrator with the ROM damper and explicit torque,
+    // which differs from the monolithic scheme at the level of the 1 ms step, so 5e-5
+    assert!(dmax < 5e-5 * w_inf, "Chrono shaft vs monolithic: {dmax} rad/s");
     let e = *chan("Load ROM", "energy absorbed").last().unwrap();
-    assert!((e - e_full).abs() < 1e-3 * e_full, "ROM work {e} J vs full {e_full} J");
+    measure("chrono_shaft_rom_work", e, e_full);
+    // observed 7.1e-7, bound 2e-6
+    assert!((e - e_full).abs() < 2e-6 * e_full, "ROM work {e} J vs full {e_full} J");
     let resid = chan("Load ROM", "coupling residual").iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    assert!(resid < 1e-6 * TD, "coupling residual {resid} N·m");
+    measure("chrono_shaft_rom_coupling_residual", resid / TD, 0.0);
+    // observed 5.3e-16 (round-off of the torque balance), bound 1e-14
+    assert!(resid < 1e-14 * TD, "coupling residual {resid} N·m");
 }

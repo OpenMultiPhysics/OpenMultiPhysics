@@ -173,7 +173,7 @@ fn mesh_shader_and_compute_geometry_give_the_same_image() {
         if require_gpu {
             panic!("GPU geometry check skipped on {} with OMP_RENDER_REQUIRE_GPU=1: {reason}", g.adapter);
         }
-        eprintln!("SKIPPED: GPU geometry check on {} ({reason})", g.adapter);
+        crate::common::skip_note(&format!("GPU geometry check on {} ({reason})", g.adapter));
         return;
     }
 

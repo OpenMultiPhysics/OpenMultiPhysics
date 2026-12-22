@@ -9,12 +9,8 @@
 //!      \sigma_\theta(r) = \frac{3+\nu}{8}\rho\omega^2\left(R^2 - \frac{1+3\nu}{3+\nu} r^2\right)$$
 //!    Maximum stress at the centre ($r = 0$):
 //!    $$\sigma_{\max} = \sigma_r(0) = \sigma_\theta(0) = \frac{3+\nu}{8}\rho\omega^2 R^2 = 129.525\,\text{MPa}.$$
-//!    Marked `#[ignore]` because:
-//!    - Chrono `fe_solid` model-map parts currently have no centrifugal body-load component; and
-//!    - the pure-Rust centrifugal solver `solve_rotor_centrifugal_stress` is designed for annular
-//!      rotors ($r_i > 0$): `CyclicStaticReduction` skips self-paired axis nodes at $r = 0$
-//!      instead of enforcing $u_x = u_y = 0$, and `ShaftBoreBc` cannot simultaneously fix a
-//!      centre node and suppress rigid-body rotation $\theta_z$.
+//!    Verified in `rotating_solid_disc_centre_stress_129_525_mpa` with a Tri6 mesh and the
+//!    `ShaftBoreBc::BorelessSolidDisc` bore condition (see that test for the mesh and tolerance).
 //!
 //! 2. **Rotating annular steel disc ($r_i = 0.04\,\text{m}, r_o = 0.20\,\text{m}$, same steel and
 //!    $\omega = 1000\,\text{rad/s}$)**:
@@ -23,7 +19,10 @@
 //!    $$\sigma_\theta(r_i) = \frac{3+\nu}{4}\rho\omega^2\left(r_o^2 + \frac{1-\nu}{3+\nu} r_i^2\right)
 //!      = 261.248\,\text{MPa}, \qquad
 //!      u_r(r_o) = \frac{\rho\omega^2 r_o}{4 E}\left((3+\nu) r_i^2 + (1-\nu) r_o^2\right)
-//!      = 6.1544 \times 10^{-5}\,\text{m}.$$
+//!      = 6.5312 \times 10^{-5}\,\text{m}.$$
+//!    Arithmetic: $\rho\omega^2 r_o/(4E) = 7850 \cdot 10^6 \cdot 0.2 / (8 \cdot 10^{11}) = 1.9625 \times 10^{-3}$,
+//!    and $(3.3)(0.04)^2 + (0.7)(0.2)^2 = 0.00528 + 0.028 = 0.03328$, so $u_r(r_o) = 6.5312 \times 10^{-5}$ m
+//!    (equal to $r_o(\sigma_\theta - \nu\sigma_r)/E$ with $\sigma_r(r_o) = 0$, $\sigma_\theta(r_o) = 65.312$ MPa).
 
 use crate::common::*;
 use omp::fe::{ElemShape, Mesh};

@@ -34,7 +34,7 @@ fn sector(nr: usize, nt: usize) -> fe::Mesh {
 }
 
 #[test]
-fn e7a_periodic_translation_pairs_the_faces_of_a_lattice_box() {
+fn periodic_translation_pairs_the_faces_of_a_lattice_box() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
     let m = fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap();
     let spec = PeriodicSpec {
@@ -81,7 +81,7 @@ fn e7a_periodic_translation_pairs_the_faces_of_a_lattice_box() {
 }
 
 #[test]
-fn e7a_periodic_rotation_pairs_the_edges_of_a_sector() {
+fn periodic_rotation_pairs_the_edges_of_a_sector() {
     let m = sector(4, 6);
     let src = vec![Selector::Plane { point: [0.0; 3], normal: [0.0, 1.0, 0.0], tol: 1e-9 }];
     let dst = vec![Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-9 }];

@@ -5,7 +5,9 @@
 //!
 //! `needs_linearized_euler` is the rule the run and the model check apply: it must name the bond-based implicit
 //! material for the `peri_implicit` example with HHT selected, and stay silent for the explicit bond-based example
-//! (`peri_elastic`), which has no such constraint. The example itself, with its own integrator, runs.
+//! (`peri_elastic`), which has no such constraint. The example itself, with its own integrator, runs: that run is
+//! checked against the free-fall velocity of the sphere before it reaches the slab (2e-3, the tolerance of the example's
+//! own expected-value table) and for zero broken bonds.
 
 use crate::common::*;
 use omp::assemble::needs_linearized_euler;
@@ -33,11 +35,29 @@ fn peri_implicit_bonds_force_linearized_euler() {
             );
         }
     }
-    let mut p = demo_id("peri_implicit");
-    p.study.t_end = p.study.t_end.min(0.02);
-    let r = run(&p, 0);
-    assert!(
-        r.data.iter().flatten().all(|v| v.is_finite()),
-        "the implicit peridynamic example gives non-finite results"
-    );
+    // The run itself: the Newton integrators leave the compliant bonds rigid, which gave a wrong response (HHT: off by
+    // about 7.7e6), so the example must give the free-fall response whatever integrator the study selects. Before the
+    // sphere reaches the slab (t = 0.08 s) no bond is loaded and the sphere falls freely: v_z(t) = v0 - g t exactly
+    // for the linearized Euler step (constant acceleration), with v0 = -8.0 m/s launch speed of the example.
+    for integrator in [Integrator::Hht, Integrator::Newmark] {
+        let mut p = demo_id("peri_implicit");
+        p.study.integrator = integrator;
+        p.study.t_end = p.study.t_end.min(0.02);
+        let r = run(&p, 0);
+        assert!(
+            r.data.iter().flatten().count() > 0 && r.time.len() > 1,
+            "the implicit peridynamic example gave no output with {integrator:?}"
+        );
+        assert!(
+            r.data.iter().flatten().all(|v| v.is_finite()),
+            "the implicit peridynamic example gives non-finite results with {integrator:?}"
+        );
+        let t_end = *r.time.last().unwrap();
+        let vz = last(&r, "Sphere", "velocity z");
+        let vz_exact = -8.0 + p.study.gravity[2] * t_end;
+        measure(&format!("sphere_vz_{integrator:?}"), vz, vz_exact);
+        let broken = last(&r, "Slab", "broken bonds");
+        assert!(broken.abs() < 1e-9, "{integrator:?}: bonds broke before the sphere reached the slab: {broken}");
+        assert!(rel(vz, vz_exact) < 2e-3, "{integrator:?}: sphere v_z({t_end}) = {vz} vs free fall {vz_exact}");
+    }
 }

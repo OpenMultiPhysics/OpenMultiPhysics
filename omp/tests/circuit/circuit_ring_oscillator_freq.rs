@@ -26,13 +26,14 @@ fn ring_osc_project(c_load: f64, tp_pd: f64) -> Project {
 
     let mut gates = Vec::new();
     for k in 0..n_stages {
+        let inv_row = ("el_gate", "func", "NOT"); // the model receives exactly this row
         let gid = b.add(
-            "el_gate",
+            inv_row.0,
             &format!("INV{}", k + 1),
             120.0 + 110.0 * k as f32,
             80.0,
             &[
-                ("func", ch("NOT")),
+                (inv_row.1, ch(inv_row.2)),
                 ("tp_lh", n(tp_pd)),
                 ("tp_hl", n(tp_pd)),
                 ("rout_p", n(100.0)),

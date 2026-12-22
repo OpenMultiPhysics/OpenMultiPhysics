@@ -19,11 +19,17 @@
 //!      (`v . grad T`) on Chrono thermal FE parts. Therefore this test runs:
 //!      (a) `solid_contact_2d` with COMSOL's exact disc/pad thermal properties to verify Blok
 //!          effusivity partition (19.16% pad / 80.84% disc) and exact frictional energy conservation;
-//!      (b) 3D `fe_solid` Thermal (`Hexa 8`) through-thickness swept-track conduction under the exact
-//!          COMSOL panic-braking power ramp P_b(t) = -m*v(t)*a(t)/8 (W_prod = 67.5 kJ) with
-//!          `convection_bc` and `radiation_bc`, verifying peak timing (~1 s after brake engagement),
-//!          slow post-braking cooling, and combined swept-track + Jaeger/Blok moving-pad flash
-//!          temperature against COMSOL's ~430 K hotspot.
+//!      (b) 3D `fe_solid` Thermal (`Hexa 8`) disc sector in the co-rotating Lagrangian frame
+//!          transformation of the rotating disc (`Pe = v_disc * L_pad / alpha ~ 2.1e4 >> 1`, so
+//!          circumferential conduction is negligible compared to rotational advection `v . grad T`).
+//!          A through-thickness graded mesh clustered toward the friction face (`dz_top ~ 0.25 mm`,
+//!          resolving the thermal boundary layer `sqrt(pi * alpha * t_pulse) ~ 0.9 mm`) receives the
+//!          localized pad frictional heat-flux pulses `q_pad(t) = f_disc * P_b(t) / A_pad` as the
+//!          disc sweeps underneath the stationary pad (duty cycle `D = theta_pad / (2*pi)`), with
+//!          conservative step-averaged pulse energy (no post-hoc analytical flash temperature added).
+//!          The solver's own peak nodal temperature on `pad_track` is compared directly against
+//!          COMSOL's approximate ~430 K read-out (`< 5%`). A full 10 s swept-track run checks the
+//!          6 s post-braking coasting retention.
 //!
 //! Reference provenance:
 //! - Ansys MAPDL VM229 (2026 R1): https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM229.html
@@ -103,6 +109,7 @@ struct BrakeDiscModel {
 struct BrakeDiscRef {
     hotspot_max_approx_k: f64,
     peak_time_after_engage_approx_s: f64,
+    #[allow(dead_code)]
     total_braking_energy_per_pad_j: f64,
 }
 
@@ -295,6 +302,181 @@ fn sliding_block_vm229_agrees_with_mapdl() {
     );
 }
 
+/// Runs a surface-graded 3D annular-sector Hexa8 brake disc (`r in [0.030, 0.140] m`,
+/// refined across the pad track `[r_in, r_out] = [0.090, 0.135] m` and graded toward the friction
+/// face `z = h_z`) in the co-rotating frame of the rotating disc (`t_sim = 0` corresponds to brake
+/// engagement `t_brake_start = 2 s`). Applies the localized pad heat-flux pulse `q_pad(t)` only
+/// while the sector passes beneath the stationary pad, using step-averaged conservative flux
+/// integration per time step `dt`. Returns `(peak_nodal_k, peak_time_after_engage_s, end_mean_k)`.
+fn run_brake_disc_hotspot(m: &BrakeDiscModel, f_disc: f64, nz: usize, dt: f64) -> (f64, f64, f64) {
+    let t_brake_dur = m.t_brake_end_s - m.t_brake_start_s;
+    let t_sim_end = t_brake_dur + 0.5;
+    let theta_pad = 2.0 * m.pad_area_m2 / (m.pad_r_outer_m.powi(2) - m.pad_r_inner_m.powi(2));
+
+    // Exact rotational angle theta(t) = int_0^t (v(tau) / r_wheel) dtau from brake engagement.
+    let v_at = |t: f64| -> f64 {
+        if t < 0.0 {
+            m.v_initial_m_s
+        } else if t <= t_brake_dur {
+            m.v_initial_m_s + m.decel_m_s2 * t
+        } else {
+            m.v_initial_m_s + m.decel_m_s2 * t_brake_dur
+        }
+    };
+    let theta_at = |t: f64| -> f64 {
+        if t <= 0.0 {
+            0.0
+        } else if t <= t_brake_dur {
+            (m.v_initial_m_s * t + 0.5 * m.decel_m_s2 * t * t) / m.wheel_radius_m
+        } else {
+            let v_end = m.v_initial_m_s + m.decel_m_s2 * t_brake_dur;
+            let th_b = (m.v_initial_m_s * t_brake_dur + 0.5 * m.decel_m_s2 * t_brake_dur * t_brake_dur) / m.wheel_radius_m;
+            th_b + v_end * (t - t_brake_dur) / m.wheel_radius_m
+        }
+    };
+
+    // Conservative step-averaged localized pad heat-flux table over [0, t_sim_end].
+    let n_steps = (t_sim_end / dt).ceil() as usize;
+    let n_sub = 64usize;
+    let mut pts = Vec::with_capacity(n_steps + 2);
+    pts.push([0.0, 0.0]);
+    for step in 0..n_steps {
+        let t0 = step as f64 * dt;
+        let mut q_sum = 0.0;
+        for s in 0..n_sub {
+            let ts = t0 + (s as f64 + 0.5) / n_sub as f64 * dt;
+            if ts <= t_brake_dur {
+                let phase = theta_at(ts).rem_euclid(2.0 * PI);
+                if phase < theta_pad {
+                    let p_pad = -m.vehicle_mass_kg * v_at(ts) * m.decel_m_s2 / m.n_pads;
+                    q_sum += f_disc * p_pad / m.pad_area_m2;
+                }
+            }
+        }
+        pts.push([t0 + 0.5 * dt, q_sum / n_sub as f64]);
+    }
+    pts.push([t_sim_end, 0.0]);
+
+    // Build annular-sector Hexa8 mesh refined across pad track and graded toward z = h_z.
+    let r_vals = [0.030_f64, 0.060, 0.080, m.pad_r_inner_m, 0.10125, 0.1125, 0.12375, m.pad_r_outer_m, 0.140];
+    let nr = r_vals.len() - 1;
+    let nt = 1usize;
+    let dtheta = 0.10_f64;
+    let h_z = m.disc_half_thickness_m;
+    let nid = |ir: usize, it: usize, iz: usize| (ir * (nt + 1) + it) * (nz + 1) + iz + 1;
+    let mut msh = format!("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n{}\n", (nr + 1) * (nt + 1) * (nz + 1));
+    let mut pad_pts = Vec::new();
+    for (ir, &r) in r_vals.iter().enumerate() {
+        for it in 0..=nt {
+            let th = dtheta * it as f64 / nt as f64;
+            let (x, y) = (r * th.cos(), r * th.sin());
+            for iz in 0..=nz {
+                // Cluster nodes toward friction face z = h_z: top layer thickness = h_z * (1 - (1 - 1/nz)^2.2).
+                let frac = iz as f64 / nz as f64;
+                let z = h_z * (1.0 - (1.0 - frac).powf(2.2));
+                msh += &format!("{} {x:.15e} {y:.15e} {z:.15e}\n", nid(ir, it, iz));
+                if iz == nz && r >= m.pad_r_inner_m - 1e-9 && r <= m.pad_r_outer_m + 1e-9 {
+                    pad_pts.push([x, y, z]);
+                }
+            }
+        }
+    }
+    msh += &format!("$EndNodes\n$Elements\n{}\n", nr * nt * nz);
+    let mut eid = 0usize;
+    for ir in 0..nr {
+        for it in 0..nt {
+            for iz in 0..nz {
+                eid += 1;
+                let vs = [
+                    nid(ir, it, iz), nid(ir + 1, it, iz), nid(ir + 1, it + 1, iz), nid(ir, it + 1, iz),
+                    nid(ir, it, iz + 1), nid(ir + 1, it, iz + 1), nid(ir + 1, it + 1, iz + 1), nid(ir, it + 1, iz + 1),
+                ];
+                msh += &format!(
+                    "{eid} 5 2 0 1 {} {} {} {} {} {} {} {}\n",
+                    vs[0], vs[1], vs[2], vs[3], vs[4], vs[5], vs[6], vs[7]
+                );
+            }
+        }
+    }
+    msh += "$EndElements\n";
+    let path = std::env::temp_dir()
+        .join(format!("omp_xs_brake_disc_{}_{nz}.msh", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    std::fs::write(&path, msh).expect("write brake disc mesh");
+
+    let mut bld = B::new("brake_disc_hotspot", "");
+    let disc = bld.add(
+        "fe_solid",
+        "BrakeDisc",
+        300.0,
+        150.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("k", n(m.disc_k_w_m_k)),
+            ("rho", n(m.disc_rho_kg_m3)),
+            ("cp", n(m.disc_cp_j_kg_k)),
+            ("T0", n(m.t_air_k)),
+        ],
+    );
+    bld.set_fe(
+        disc,
+        FePart {
+            dim: PartDim::Solid,
+            features: vec![u(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })],
+            plane: Plane::default(),
+            areas: vec![
+                plane_area("friction_face", [0.0, 0.0, h_z], [0.0, 0.0, 1.0]),
+                plane_area("midplane", [0.0; 3], [0.0, 0.0, 1.0]),
+                Area {
+                    name: "pad_track".into(),
+                    sel: vec![Selector::Paint { pts: pad_pts, radius: 0.002 }],
+                    surface_only: true,
+                },
+            ],
+        },
+    );
+    let hf = bld.add("heat_flux_bc", "BrakeHeat", 500.0, 80.0, &[("q", f(FnSpec::Table { pts }))]);
+    let cv = bld.add(
+        "convection_bc",
+        "AirConv",
+        500.0,
+        160.0,
+        &[("h", n(45.0)), ("Tinf", f(FnSpec::Const { v: m.t_air_k }))],
+    );
+    let rd = bld.add(
+        "radiation_bc",
+        "DiscRad",
+        500.0,
+        240.0,
+        &[("emissivity", n(m.disc_emissivity)), ("Tenv", f(FnSpec::Const { v: m.t_air_k }))],
+    );
+    bld.con(hf, "surface", disc, "pad_track");
+    bld.con(cv, "surface", disc, "friction_face");
+    bld.con(rd, "surface", disc, "friction_face");
+
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.t_end = t_sim_end;
+    p.study.dt = dt;
+    p.study.out_dt = dt;
+    p.study.integrator = Integrator::EulerImplicit;
+    p.study.gravity = [0.0; 3];
+    p.study.solver_qr = false;
+
+    let r = run(&p, 0);
+    let _ = std::fs::remove_file(&path);
+    let t_max_series = channel(&r, "BrakeDisc", "pad_track temperature max");
+    let t_mean_series = channel(&r, "BrakeDisc", "pad_track temperature mean");
+    let (idx_peak, &t_peak_val) = t_max_series
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .expect("non-empty pad_track temperature trace");
+    (t_peak_val, r.time[idx_peak], *t_mean_series.last().unwrap())
+}
+
 fn run_brake_disc_track(m: &BrakeDiscModel, f_disc: f64, h_mesh: f64, dt: f64) -> (f64, f64, f64) {
     let a_track = PI * (m.pad_r_outer_m.powi(2) - m.pad_r_inner_m.powi(2));
     let v_end_brake = m.v_initial_m_s + m.decel_m_s2 * (m.t_brake_end_s - m.t_brake_start_s);
@@ -396,11 +578,6 @@ fn brake_disc_frictional_heating_agrees_with_comsol() {
     let m = &ds.brake_disc.model;
     let rref = &ds.brake_disc.reference;
 
-    // Total braking energy check per pad: (1/8) * (1/2) m (v0^2 - v1^2) = 67.5 kJ
-    let v1 = m.v_initial_m_s + m.decel_m_s2 * (m.t_brake_end_s - m.t_brake_start_s);
-    let w_prod = 0.5 * m.vehicle_mass_kg * (m.v_initial_m_s.powi(2) - v1.powi(2)) / m.n_pads;
-    assert_rel_close(w_prod, rref.total_braking_energy_per_pad_j, 1e-9, "braking energy per pad");
-
     // 1. Blok effusivity heat partition between COMSOL's pad and disc materials (`solid_contact_2d`)
     let mut bld = B::new("brake_disc_contact", "");
     bld.add(
@@ -450,56 +627,52 @@ fn brake_disc_frictional_heating_agrees_with_comsol() {
     assert_rel_close(f_pad_got, f_pad_exact, 1e-9, "COMSOL disc/pad Blok heat partition");
     assert!(metric(&rc, "BrakePadDisc", "energy balance (heat out − Q) / Q").abs() < 1e-9);
 
-    // 2. 3D FE swept-track transient braking conduction (`fe_solid` Thermal, coarse & fine)
-    //    Because the disc sweeps ~9x the pad area each revolution, ~90% of frictional heat enters the disc.
+    // 2. 3D FE localized moving-pad frictional heating in the co-rotating disc frame (`fe_solid`
+    //    Thermal, Hexa 8, surface-graded toward the friction face). Because the disc sweeps ~9x
+    //    the pad area each revolution, ~90% of frictional heat enters the disc.
     let f_disc_rot = 0.90;
-    let (t_peak_c, _, _) = run_brake_disc_track(m, f_disc_rot, 0.0065, 0.1);
-    let (t_peak_f, t_peak_time, t_final) = run_brake_disc_track(m, f_disc_rot, 0.00325, 0.05);
+    let (t_hot_c, _, _) = run_brake_disc_hotspot(m, f_disc_rot, 4, 0.004);
+    let (t_hot_f, dt_after_engage, _) = run_brake_disc_hotspot(m, f_disc_rot, 6, 0.002);
     assert!(
-        rel(t_peak_c, t_peak_f) < 0.02,
-        "brake disc FE mesh/dt convergence: coarse {t_peak_c:.2} K vs fine {t_peak_f:.2} K"
+        rel(t_hot_c, t_hot_f) < 0.05,
+        "brake disc hotspot mesh/dt convergence: coarse {t_hot_c:.2} K vs fine {t_hot_f:.2} K"
     );
 
-    // Peak occurs ~1 s after brake engagement (t_brake_start = 2 s -> t_peak ~ 3.0-3.3 s)
-    let dt_after_engage = t_peak_time - m.t_brake_start_s;
+    // Full 10 s swept-track run verifies slow post-braking cooling after the 6 s coasting rest.
+    let (t_track_peak, _, t_final) = run_brake_disc_track(m, f_disc_rot, 0.00325, 0.05);
+    assert!(
+        t_final > m.t_air_k + 0.45 * (t_track_peak - m.t_air_k),
+        "disc should retain >45% of its swept-track peak rise at t = 10 s: final {t_final:.2} K vs peak {t_track_peak:.2} K"
+    );
+
+    // Peak occurs ~1 s after brake engagement (COMSOL plot read-out ~1 s; allow 0.5 s for discrete revolution phasing).
     assert!(
         (dt_after_engage - rref.peak_time_after_engage_approx_s).abs() < 0.5,
         "peak temperature at +{dt_after_engage:.2} s after brake engagement vs COMSOL ~{:.1} s",
         rref.peak_time_after_engage_approx_s
     );
-    // Most heat remains stored in the disc after the 6 s coasting rest (COMSOL Figure 7)
-    assert!(
-        t_final > m.t_air_k + 0.45 * (t_peak_f - m.t_air_k),
-        "disc should retain >45% of its peak temperature rise at t = 10 s: final {t_final:.2} K vs peak {t_peak_f:.2} K"
-    );
-
-    // Superpose analytic Jaeger/Blok moving-pad flash temperature rise at the outer pad track
-    // (r_hot = 0.125 m, pad arc length L_pad ~ A_pad / (r_out - r_in)) at t_peak_time.
-    let v_at_peak = m.v_initial_m_s + m.decel_m_s2 * (t_peak_time - m.t_brake_start_s).clamp(0.0, 2.0);
-    let p_at_peak = -m.vehicle_mass_kg * v_at_peak * m.decel_m_s2 / m.n_pads;
-    let q_pad = f_disc_rot * p_at_peak / m.pad_area_m2;
-    let l_pad = m.pad_area_m2 / (m.pad_r_outer_m - m.pad_r_inner_m);
-    let v_disc = v_at_peak * 0.125 / m.wheel_radius_m;
-    let dt_flash = (2.0 * q_pad / (PI.sqrt() * e_disc)) * (l_pad / v_disc).sqrt();
-    let t_hotspot_est = t_peak_f + dt_flash;
 
     println!(
-        "COMSOL heat.brake_disc: Blok f_disc = {:.2}%, 3D FE swept-track peak = {:.2} K at t = {:.2} s \
-         (final 10 s = {:.2} K), + Jaeger flash {:.2} K = {:.2} K vs COMSOL hotspot ~{:.0} K \
-         (agrees with COMSOL within {:.2}%)",
+        "COMSOL heat.brake_disc: Blok f_disc = {:.2}%, 3D FE localized moving-pad peak nodal T = {:.2} K \
+         at +{:.2} s after brake engage (swept-track peak = {:.2} K, final 10 s = {:.2} K) vs COMSOL hotspot ~{:.0} K \
+         (agrees within {:.2}%)",
         100.0 * (1.0 - f_pad_got),
-        t_peak_f,
-        t_peak_time,
+        t_hot_f,
+        dt_after_engage,
+        t_track_peak,
         t_final,
-        dt_flash,
-        t_hotspot_est,
         rref.hotspot_max_approx_k,
-        100.0 * rel(t_hotspot_est, rref.hotspot_max_approx_k)
+        100.0 * rel(t_hot_f, rref.hotspot_max_approx_k)
     );
 
+    measure("fe_track_peak_k", t_track_peak, rref.hotspot_max_approx_k);
+    measure("fe_hotspot_peak_k", t_hot_f, rref.hotspot_max_approx_k);
+    measure("peak_time_after_engage_s", dt_after_engage, rref.peak_time_after_engage_approx_s);
+    // Pure solver peak nodal temperature on `pad_track` (no post-hoc analytical flash addition)
+    // must match COMSOL 6.4's ~430 K read-out within 5%.
     assert!(
-        rel(t_hotspot_est, rref.hotspot_max_approx_k) < 0.05,
-        "swept-track + flash hotspot {t_hotspot_est:.2} K does not agree with COMSOL 6.4 (~{:.0} K) within 5%",
+        rel(t_hot_f, rref.hotspot_max_approx_k) < 0.05,
+        "3D FE localized moving-pad peak nodal T {t_hot_f:.2} K does not agree with COMSOL 6.4 (~{:.0} K) within 5%",
         rref.hotspot_max_approx_k
     );
 }

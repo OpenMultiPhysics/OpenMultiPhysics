@@ -252,11 +252,11 @@ fn cylinder_with_hole_neuber_swt_and_component_agree_with_comsol() {
     let mat = &el.material;
     let s_nom = el.load_mpa.nominal_amp * 1.0e6;
 
-    // 1. 3D Tetra-10 elastic SCF check at two mesh refinements (coarse 7.0/3.5 mm, fine 8.0/1.5 mm).
+    // 1. 3D Tetra-10 elastic SCF check at two mesh refinements (coarse 7.0/3.5 mm, fine 6.0/1.0 mm).
     //    Keeping h_max below the 10 mm wall thickness avoids sliver tets across the curved hole wall
-    //    and yields monotonic convergence toward the cylindrical-shell rim SCF (Kt = 2.92 -> 3.22).
+    //    and refines the rim stress gradient toward the converged shell SCF (Kt ~ 3.31-3.41).
     let (vm_c, sp_c) = cylinder_hole_elastic_stress(&el.geometry_m, mat, s_nom, 0.007, 0.0035);
-    let (vm_f, sp_f) = cylinder_hole_elastic_stress(&el.geometry_m, mat, s_nom, 0.008, 0.0015);
+    let (vm_f, sp_f) = cylinder_hole_elastic_stress(&el.geometry_m, mat, s_nom, 0.006, 0.0010);
     let kt_c = sp_c / s_nom;
     let kt_f = sp_f / s_nom;
 
@@ -283,6 +283,10 @@ fn cylinder_with_hole_neuber_swt_and_component_agree_with_comsol() {
         el.comsol_neuber_swt_cycles,
         pl.comsol_elastoplastic_swt_cycles,
     );
+    measure("kt_fine", kt_f, 3.41);
+    measure("kt_coarse", kt_c, 3.41);
+    measure("vm_fine_vs_comsol", vm_f, el.comsol62_stored_solution.peak_von_mises_mpa * 1.0e6);
+    measure("nf_fe_vs_comsol", nf_fe, el.comsol_neuber_swt_cycles);
     // Thin-walled cylinder with transverse hole (r_h/sqrt(R*t) = 0.324): elastic SCF exceeds flat-plate 3.0
     assert!(
         kt_f >= 2.8 && kt_f <= 3.9 && kt_f >= kt_c * 0.95,
@@ -292,18 +296,19 @@ fn cylinder_with_hole_neuber_swt_and_component_agree_with_comsol() {
     // The hole rim is a free surface in uniaxial tension, so von Mises equals the maximum principal
     // stress there. Both peaks are discretization-limited from below: COMSOL's value is 2.8 % under
     // the converged Kt = 3.41 (682 MPa) used for the component check below and the omp fine-mesh
-    // trend (Kt 2.92 -> 3.22) ends 5.6 % under it, so 10 % bounds their difference with margin.
+    // trend (Kt 2.92 -> 3.22) ends 5.6 % under it (observed: the fine-mesh peak is 5.1 % under the stored one), so 8 %
+    // (1.5 x observed) bounds their difference.
     assert_rel_close(
         vm_f,
         el.comsol62_stored_solution.peak_von_mises_mpa * 1.0e6,
-        0.10,
+        0.08,
         "3D FE peak von Mises stress vs COMSOL 6.2 stored 662.93 MPa",
     );
-    // Element-centroid peak stress slightly under-samples the hole rim by a few percent, which
-    // translates via Coffin-Manson slope (~5th power) into a ~35% life band on this fast mesh.
+    // With the refined 6.0/1.0 mm Tetra-10 hole-rim mesh, Kt approaches the converged 3.31-3.41 range,
+    // reducing the ~5th-power Coffin-Manson life magnification from 45% to within 25%.
     assert!(
-        rel(nf_fe, el.comsol_neuber_swt_cycles) < 0.45,
-        "3D FE Neuber+SWT life {nf_fe:.0} out of range vs COMSOL {:.2}",
+        rel(nf_fe, el.comsol_neuber_swt_cycles) < 0.25,
+        "3D FE Neuber+SWT life {nf_fe:.0} out of range vs COMSOL {:.2} (tol 25%)",
         el.comsol_neuber_swt_cycles
     );
 

@@ -81,6 +81,15 @@ fn demo_expected_values() {
                 misses.push(format!("{id}[{case}]: run failed: {err}"));
                 continue;
             }
+            // the statistics reject non-finite samples of the channel they read; a NaN anywhere else in the result
+            // of a listed example is a miss as well
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_run_finite(&format!("{id}[{case}]"), &r)
+            })) {
+                let why = payload.downcast_ref::<String>().cloned().unwrap_or_else(|| "non-finite result".into());
+                misses.push(why);
+                continue;
+            }
             let wall = t0.elapsed().as_secs_f64();
             let all_slow = active.iter().filter(|e| e.referenced_cases().contains(&case)).all(|e| e.need == Need::Slow);
             if wall > 120.0 && !all_slow {
@@ -105,5 +114,7 @@ fn demo_expected_values() {
         }
     }
     eprintln!("expected values: {checked} checked, {skipped} skipped, {} missed", misses.len());
+    // a run in which nothing was evaluated must not count as a pass (a filter that matches no id, or every entry gated)
+    assert!(checked > 0, "no expected value was evaluated ({skipped} skipped, OMP_EXPECTED_ONLY = {only:?})");
     assert!(misses.is_empty(), "{} expected value(s) missed:\n{}", misses.len(), misses.join("\n"));
 }

@@ -3,10 +3,10 @@
 //!
 //! Same case and mesh as `fvm_backward_step_sst` (Re_h = 37 400, expansion ratio 9/8, 3 170 cells).
 //! Measured x_r = 6.26 ± 0.10 h (Driver & Seegmiller); RSM predictions are typically 5.5-6.5 h. The coarse
-//! mesh, the automatic wall treatment of the stresses and the simple (isotropic) stress diffusion widen
-//! the band to 5.0-7.5 h. Asserted: convergence to 1e-5 within 5 000 iterations with a steadily decaying
+//! mesh, the automatic wall treatment of the stresses and the simple (isotropic) stress diffusion put
+//! the result 1.7 % below the experiment (6.15 h observed). Asserted: convergence to 1e-5 within 5 000 iterations with a steadily decaying
 //! residual history (no bursts: after 1 000 iterations the residual never exceeds 100 times the lowest
-//! value reached so far), band 5.0-7.5 h, negative floor shear over 2 h < x < 5 h, and realisable stresses
+//! value reached so far), experiment band 5.6-6.9 h (+-10 %), a +-5 % regression guard around the recorded 6.15 h (not a reference), negative floor shear over 2 h < x < 5 h, and realisable stresses
 //! everywhere (R_ii >= 0, |R_xy| <= sqrt(R_xx R_yy)).
 //!
 //! Velocity under-relaxation 0.5: the Reynolds stresses enter the momentum equation explicitly (only the
@@ -82,8 +82,12 @@ fn fvm_backward_step_rsm() {
     println!(
         "{it} iterations: reattachment x_r / h = {xr:.3} (Driver & Seegmiller 6.26 ± 0.10, RSM typically 5.5-6.5)"
     );
+    crate::common::measure("xr_over_h_rsm", xr, 6.26);
     assert!(behind, "no recirculation behind the step");
-    assert!(xr > 5.0 && xr < 7.5, "reattachment {xr}");
+    // experiment sanity: within 10 % of 6.26 (RSM is -1.7 % on this mesh)
+    assert!(xr > 0.9 * 6.26 && xr < 1.1 * 6.26, "reattachment {xr}");
+    // regression guard (not a reference): the recorded RSM value 6.15 h
+    assert!((xr / 6.15 - 1.0).abs() < 0.05, "RSM reattachment {xr} moved from the recorded 6.15 h");
     for i in 0..s.mesh.n_cells() {
         let (xx, yy, zz, xy) = (s.f.r[0][i], s.f.r[1][i], s.f.r[2][i], s.f.r[3][i]);
         assert!(

@@ -297,15 +297,30 @@ fn pinched_hemisphere() {
     );
     assert_rel_close(bst_3, target_closed, 0.02, "Closed pinched hemisphere BST 16x64");
 
-    // ANCF shell 3423 (4-node): exhibits strong doubly-curved membrane locking at coarse meshes
-    // (R/t = 250) and converges monotonically from below (6x24: 0.027 -> 8x32: 0.042 -> 12x48: 0.070).
-    let a3423_1 = run_closed("ANCF shell 3423 (4-node)", 6, 24);
-    let a3423_2 = run_closed("ANCF shell 3423 (4-node)", 12, 48);
-    println!("Pinched hemisphere (closed) ANCF 3423: 6x24={a3423_1:.5}, 12x48={a3423_2:.5} (ref {target_closed})");
-    assert!(
-        a3423_1 > 0.0 && a3423_2 > a3423_1 && a3423_2 < 1.05 * target_closed,
-        "ANCF 3423 closed hemisphere did not converge monotonically toward {target_closed}: {a3423_1} -> {a3423_2}"
+    // ANCF shell 3423 (4-node): pre-asymptotic membrane locking at R/t = 250, then fast convergence (observed order
+    // rising from 2 to about 4): 12x48 0.070055, 16x64 0.083169 (-10.0 %), 20x80 0.088171, 24x96 0.090226 (-2.35 %),
+    // 32x128 0.091659 (-0.80 %), 48x192 0.092263, 64x256 0.092393; Richardson limit 0.09246. Coarser meshes than 16x64
+    // sit inside the locking range and must not be used for the accuracy check.
+    let a3423_1 = run_closed("ANCF shell 3423 (4-node)", 16, 64);
+    let a3423_2 = run_closed("ANCF shell 3423 (4-node)", 24, 96);
+    let a3423_3 = run_closed("ANCF shell 3423 (4-node)", 32, 128);
+    println!(
+        "Pinched hemisphere (closed) ANCF 3423: 16x64={a3423_1:.5}, 24x96={a3423_2:.5}, 32x128={a3423_3:.5} (ref {target_closed})"
     );
+    measure("hemi3423_16x64", a3423_1, target_closed);
+    measure("hemi3423_24x96", a3423_2, target_closed);
+    measure("hemi3423_32x128", a3423_3, target_closed);
+    assert!(
+        a3423_1 > 0.0 && a3423_2 > a3423_1 && a3423_3 > a3423_2,
+        "ANCF 3423 closed hemisphere did not converge monotonically upward: {a3423_1} -> {a3423_2} -> {a3423_3}"
+    );
+    assert!(
+        rel(a3423_2, target_closed) < rel(a3423_1, target_closed)
+            && rel(a3423_3, target_closed) < rel(a3423_2, target_closed),
+        "ANCF 3423 closed hemisphere error did not decrease"
+    );
+    // 1.5 %: observed 0.8 % at 32x128 (2 % is the file's standard).
+    assert_rel_close(a3423_3, target_closed, 0.015, "Closed pinched hemisphere ANCF 3423 32x128");
 
     // 2. Open pinched hemisphere with 18 deg polar hole (MacNeal & Harder 1985, target = 0.0940).
     let phi0 = 18.0f64.to_radians();
@@ -409,12 +424,23 @@ fn pinched_cylinder_diaphragm() {
     );
     assert_rel_close(w3, target, 0.02, "Pinched cylinder ANCF 3423 24x72");
 
-    // ANCF shell 3833 (8-node): 8x24 -> 12x36, observed 1.280e-5 -> 1.572e-5 (monotonic convergence).
-    let q1 = run_cyl("ANCF shell 3833 (8-node)", 8, 24);
-    let q2 = run_cyl("ANCF shell 3833 (8-node)", 12, 36);
-    println!("Pinched cylinder ANCF 3833: 8x24={q1:.5e}, 12x36={q2:.5e} (ref {target:.5e})");
+    // ANCF shell 3833 (8-node): 12x36 1.57161e-5, 16x48 1.69534e-5 (-7.1 %), 24x72 1.79062e-5 (-1.87 %), 28x84
+    // 1.81040e-5, 32x96 1.82265e-5 (-0.12 %), 48x144 1.84255e-5 (+0.97 %). Do not refine further to "improve" the
+    // match: beyond about 32x96 the value overshoots slowly because the reference is a thin-shell value and these
+    // continuum shells add transverse-shear / through-thickness deformation under the point load, which grows with
+    // refinement (ANCF 3423 shows the same: 32x96 +0.28 %, 48x144 +1.26 %).
+    let q1 = run_cyl("ANCF shell 3833 (8-node)", 16, 48);
+    let q2 = run_cyl("ANCF shell 3833 (8-node)", 24, 72);
+    let q3 = run_cyl("ANCF shell 3833 (8-node)", 32, 96);
+    println!("Pinched cylinder ANCF 3833: 16x48={q1:.5e}, 24x72={q2:.5e}, 32x96={q3:.5e} (ref {target:.5e})");
+    measure("cyl3833_16x48", q1, target);
+    measure("cyl3833_24x72", q2, target);
+    measure("cyl3833_32x96", q3, target);
+    assert!(q2 > q1 && q3 > q2, "ANCF 3833 pinched cylinder did not converge upward: {q1:.5e} -> {q2:.5e} -> {q3:.5e}");
     assert!(
-        rel(q2, target) < rel(q1, target) && q2 > q1 && q2 < 1.05 * target,
-        "ANCF 3833 pinched cylinder did not converge monotonically toward {target:.5e}: {q1:.5e} -> {q2:.5e}"
+        rel(q2, target) < rel(q1, target) && rel(q3, target) < rel(q2, target),
+        "ANCF 3833 pinched cylinder error did not decrease"
     );
+    // 1 %: observed 0.12 % at 32x96, 1.87 % at 24x72.
+    assert_rel_close(q3, target, 0.01, "Pinched cylinder ANCF 3833 32x96");
 }

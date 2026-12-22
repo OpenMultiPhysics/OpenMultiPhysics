@@ -213,10 +213,14 @@ fn comsol_chip_cooling_base_air_gap_and_radiation() {
     let t_rad = run_chip_cooling_case(m, false, true);
 
     // Base (~85 C), +50 um air gap (+10 to +12 K -> ~95 C), +surface radiation (-10 K -> ~75 C).
-    // Lumped-network approximation against 3D conjugate laminar flow: allow 5 K tolerance.
-    close(t_base, r.t_chip_base_c, 5.0, "chip_cooling base temperature [C]");
-    close(t_gap, r.t_chip_with_50um_air_gap_c, 5.0, "chip_cooling 50 um air-gap temperature [C]");
-    close(t_rad, r.t_chip_with_radiation_c, 5.0, "chip_cooling radiation temperature [C]");
+    // Lumped-network approximation against 3D conjugate laminar flow. Observed -0.3 K (base), +1.6 K (air gap) and
+    // +0.6 K (radiation) against the published values; limits 1 K, 3 K and 1.5 K (about twice the observed).
+    measure("chip_t_base_c", t_base, r.t_chip_base_c);
+    measure("chip_t_gap_c", t_gap, r.t_chip_with_50um_air_gap_c);
+    measure("chip_t_rad_c", t_rad, r.t_chip_with_radiation_c);
+    close(t_base, r.t_chip_base_c, 1.0, "chip_cooling base temperature [C]");
+    close(t_gap, r.t_chip_with_50um_air_gap_c, 3.0, "chip_cooling 50 um air-gap temperature [C]");
+    close(t_rad, r.t_chip_with_radiation_c, 1.5, "chip_cooling radiation temperature [C]");
     assert!(
         t_gap - t_base > 8.0 && t_gap - t_base < 15.0,
         "50 um air gap delta T = {:.2} K (COMSOL +10 K)",
@@ -229,10 +233,10 @@ fn comsol_chip_cooling_base_air_gap_and_radiation() {
     );
 
     // Stored COMSOL 6.2 solutions: maximum solid temperature 86.18665 degC without and 76.61223 degC with
-    // radiation (radiation lowers it by 9.574 K). Same 5 K tolerance on the temperatures as above: the lumped
-    // network uses one effective film coefficient for the 3D conjugate duct flow and the chip node is the
-    // chip mean, whereas COMSOL reports the maximum over the solid. The reduction by radiation is compared
-    // within 3 K, about 30% of 9.6 K, the uncertainty of the effective radiating envelope area chosen above.
+    // radiation (radiation lowers it by 9.574 K). The lumped network uses one effective film coefficient for the 3D
+    // conjugate duct flow and the chip node is the chip mean, whereas COMSOL reports the maximum over the solid: observed
+    // -1.5 K and -1.0 K against it, limits 3 K and 2 K. The reduction by radiation (observed 9.07 K against 9.57 K,
+    // -0.5 K) is compared within 1 K, the uncertainty of the effective radiating envelope area chosen above.
     let st = &ds.chip_cooling.comsol62_stored_solution;
     println!(
         "chip_cooling vs stored COMSOL 6.2: base {t_base:.2} C ({:.2} C), radiation {t_rad:.2} C ({:.2} C), \
@@ -242,12 +246,12 @@ fn comsol_chip_cooling_base_air_gap_and_radiation() {
         t_base - t_rad,
         st.t_max_solid_no_radiation_c - st.t_max_solid_with_radiation_c
     );
-    close(t_base, st.t_max_solid_no_radiation_c, 5.0, "chip_cooling base vs stored COMSOL 6.2 [C]");
-    close(t_rad, st.t_max_solid_with_radiation_c, 5.0, "chip_cooling radiation vs stored COMSOL 6.2 [C]");
+    close(t_base, st.t_max_solid_no_radiation_c, 3.0, "chip_cooling base vs stored COMSOL 6.2 [C]");
+    close(t_rad, st.t_max_solid_with_radiation_c, 2.0, "chip_cooling radiation vs stored COMSOL 6.2 [C]");
     close(
         t_base - t_rad,
         st.t_max_solid_no_radiation_c - st.t_max_solid_with_radiation_c,
-        3.0,
+        1.0,
         "chip_cooling radiation reduction vs stored COMSOL 6.2 [K]",
     );
 }

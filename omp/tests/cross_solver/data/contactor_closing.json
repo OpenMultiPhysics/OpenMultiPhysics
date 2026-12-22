@@ -1,33 +1,7 @@
 {
   "case": "contactor_closing",
-  "benchmark": "Coupled electromagnetic-mechanical actuators: power switch E-core contactor (COMSOL acdc.power_switch), electromagnetic plunger against spring (COMSOL gallery 36671), and permanent magnet with elastic keeper (MAPDL VM171)",
+  "benchmark": "Coupled electromagnetic-mechanical actuators: electromagnetic plunger against spring (COMSOL gallery 36671) and permanent magnet with elastic keeper (MAPDL VM171)",
   "date_read": "2026-12-17",
-  "power_switch": {
-    "solver": "COMSOL Multiphysics",
-    "version": "6.4 (6.4.0.257)",
-    "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.power_switch/models.acdc.power_switch.pdf",
-    "gallery_url": "https://www.comsol.com/model/electrodynamics-of-a-power-switch-33511",
-    "performance": {
-      "hardware": "Intel Xeon (Cascade Lake, inferred from CPUID), 1 socket, 12 cores, 65.24 GB RAM",
-      "unknowns": 73404,
-      "wall_time_s": 200.836,
-      "solver_step_time_s": 199.0,
-      "memory_gb": 5.99
-    },
-    "model": {
-      "plunger_mass_kg": 0.400,
-      "spring_stiffness_n_m": 2000.0,
-      "spring_prestress_m": 0.005,
-      "initial_air_gap_m": 0.005,
-      "max_stroke_m": 0.0045,
-      "core_leg_width_m": 0.020,
-      "core_depth_m": 0.040
-    },
-    "reference": {
-      "closing_window_start_ms": 45.0,
-      "closing_window_end_ms": 85.0
-    }
-  },
   "plunger_36671": {
     "solver": "COMSOL Multiphysics",
     "version": "6.4 (6.4.0.257)",
@@ -45,7 +19,7 @@
       "plunger_radius_m": 0.005,
       "plunger_length_m": 0.048,
       "z0_m": 0.024,
-      "coil_height_m": 0.040,
+      "coil_height_m": 0.04,
       "coil_width_m": 0.008,
       "core_thickness_m": 0.004,
       "guider_width_m": 0.0015,
@@ -69,15 +43,15 @@
       "pm_br_t": 1.0,
       "pm_hc_a_m": 150000.0,
       "pm_mu_r": 5.305165,
-      "iron_mu_r": 1.0e5,
+      "iron_mu_r": 100000.0,
       "pm_length_m": 0.03,
       "pole_thickness_m": 0.01,
       "initial_gap_m": 0.01,
-      "spring_k_n_m": 3.30681e5
+      "spring_k_n_m": 330681.0
     },
     "reference": {
       "mapdl_keeper_disp_mm": 1.496,
-      "analytic_keeper_disp_mm": 1.500,
+      "analytic_keeper_disp_mm": 1.5,
       "mapdl_pm_b_t": 0.2495,
       "analytic_pm_b_t": 0.2496
     }

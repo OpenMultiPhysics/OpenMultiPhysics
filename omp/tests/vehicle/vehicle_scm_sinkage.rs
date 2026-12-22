@@ -42,7 +42,7 @@ fn drive(terrain: &[(&str, Value)]) -> Project {
 
 #[test]
 fn vehicle_scm_sinkage() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     // HMMWV rigid tire geometry (HMMWV_RigidTire.cpp) and Bekker-Wong parameters (n = 1.1, kc = 0)

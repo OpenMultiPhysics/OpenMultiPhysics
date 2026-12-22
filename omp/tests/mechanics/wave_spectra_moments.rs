@@ -117,10 +117,7 @@ fn dft_line_powers(eta: &[f64], k_max: usize) -> Vec<f64> {
 
 #[test]
 fn pierson_moskowitz_and_jonswap_spectral_moments() {
-    if !omp::chrono::tdpf_available() {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_TDPF", omp::chrono::tdpf_available(), "Chrono::FSI-TDPF") {
         return;
     }
 

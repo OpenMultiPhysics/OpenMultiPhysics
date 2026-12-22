@@ -1,4 +1,4 @@
-//! Two-way magneto-mechanical FE deformation feedback (J5 / J28): an elastic cantilevered FE
+//! Two-way magneto-mechanical FE deformation feedback: an elastic cantilevered FE
 //! armature (corotational Tet4 solid fixed at its left end x = -0.030 m) sits across a 4 mm air
 //! gap from a 2D U-core electromagnet (200 turns, linear iron mu_r = 5000, depth 50 mm).
 //! `ForceLink` (`mag_motion_link`) couples the 2D `armature` region directly to the elastic FE part

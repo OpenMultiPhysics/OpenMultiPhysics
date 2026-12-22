@@ -50,15 +50,6 @@ const DISCONNECTED_ALLOWLIST: &[(&str, &str)] = &[
         "mfg_robot_camera_weld_inspect",
         "optical observation: cobot-mounted thermal camera inspects the heated FE weld coupon across an air gap",
     ),
-    (
-        "mfg_virtual_welding_cell_flagship",
-        "optical observation: welding cell AMR/robot thermal camera inspects the heated FE weld plate across an air gap",
-    ),
-    // --- Multi-lane showcases awaiting future cross-domain coupling ---
-    (
-        "cryo_slosh_tvc_nozzle_3d",
-        "multi-lane showcase: two-way 3D VOF cryogenic sloshing + TVC attitude control alongside orbital MLI radiation boil-off (VOF free-surface is mutually exclusive with thermal LBM)",
-    ),
 ];
 
 /// Returns `true` when `demo_id` is explicitly allowlisted to contain disconnected physics groups.

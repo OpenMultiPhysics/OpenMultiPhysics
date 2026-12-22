@@ -32,7 +32,7 @@
 //! * J. Goldak, A. Chakravarti, M. Bibby, "A new finite element model for welding heat sources",
 //!   *Metallurgical Transactions B* 15B:299–305, 1984.
 
-use crate::common::rel;
+use crate::common::{measure, rel};
 use omp::am::weld_birth::{
     WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMesh3d, WeldProcessConfig,
 };
@@ -123,12 +123,17 @@ fn weld_birth_is_stress_free_on_prestrained_substrate_and_at_birth_temperature()
         assert!(res.snapshots[1].active_elems[e], "bead elem {e} should activate at t = 0.50 s");
     }
 
-    // Base plate carries ~E * eps0 ~ 102.5 MPa elastic tensile stress.
+    // Base plate carries E * eps0 ~ 102.5 MPa elastic tensile stress. The end faces prescribe only u_x (lateral
+    // contraction is free, bar a single pinned node), so the state is uniaxial stress, sigma_xx = E eps0 and
+    // vm = sigma_xx, and the later birth of stress-free bead elements adds no load. The state is exact for
+    // the linear elements (observed deviation +8e-11 relative), so 1e-6 leaves round-off and solver-tolerance
+    // margin; it replaces the earlier +-20 % band.
     let base_mean_vm: f64 =
         base_elems.iter().map(|&e| res.vm_stress_elem_pa[e]).sum::<f64>() / base_elems.len() as f64;
     let e_room = mat.young(293.15);
+    measure("base_prestress_vm", base_mean_vm, e_room * eps0);
     assert!(
-        base_mean_vm > 0.80 * e_room * eps0 && base_mean_vm < 1.25 * e_room * eps0,
+        (base_mean_vm / (e_room * eps0) - 1.0).abs() < 1e-6,
         "expected base plate pre-stress near E*eps0 = {:.2} MPa, got {:.2} MPa",
         1e-6 * e_room * eps0,
         1e-6 * base_mean_vm
@@ -239,38 +244,46 @@ fn weld_birth_deposited_energy_per_unit_length_matches_eta_p_over_v() {
     // 2. Full staggered element-birth solve with adiabatic surfaces and volumetric quadrature
     //    normalization: total deposited energy per unit length equals eta * P / v and first-law
     //    enthalpy balance closes cleanly.
-    source.normalize_volumetric = true;
-    let mut mesh = WeldMesh3d::structured_hex8_plate_with_bead(0.06, 0.04, 0.012, 10, 2, 1, 0.008, 0.002);
-    let regions = mesh.elem_region.clone();
-    mesh.assign_birth_times_from_path(&source, 0.008, |e, _| regions[e] == 1);
+    let solve_pass = |source: WeldHeatSource| {
+        let mut mesh = WeldMesh3d::structured_hex8_plate_with_bead(0.06, 0.04, 0.012, 10, 2, 1, 0.008, 0.002);
+        let regions = mesh.elem_region.clone();
+        mesh.assign_birth_times_from_path(&source, 0.008, |e, _| regions[e] == 1);
 
-    let mut fixed_dofs = Vec::new();
-    for (nid, pt) in mesh.nodes.iter().enumerate() {
-        if pt[0] <= 1e-9 && pt[2] <= 1e-6 {
-            fixed_dofs.push((3 * nid, 0.0));
-            fixed_dofs.push((3 * nid + 1, 0.0));
-            fixed_dofs.push((3 * nid + 2, 0.0));
+        let mut fixed_dofs = Vec::new();
+        for (nid, pt) in mesh.nodes.iter().enumerate() {
+            if pt[0] <= 1e-9 && pt[2] <= 1e-6 {
+                fixed_dofs.push((3 * nid, 0.0));
+                fixed_dofs.push((3 * nid + 1, 0.0));
+                fixed_dofs.push((3 * nid + 2, 0.0));
+            }
         }
-    }
 
-    let mut mat = WeldMaterial::structural_steel_s355();
-    mat.emissivity = 0.0; // adiabatic surface
+        let mut mat = WeldMaterial::structural_steel_s355();
+        mat.emissivity = 0.0; // adiabatic surface
 
-    let cfg = WeldProcessConfig {
-        t_init_k: 293.15,
-        t_ambient_k: 293.15,
-        h_conv_w_m2k: 0.0, // adiabatic surface
-        bottom_fixture_conv: None,
-        t_end_s: t_weld,
-        dt_s: 0.20, // 15 steps covering [0, 3.0] s exactly
-        fixed_dofs,
-        fixed_temps: Vec::new(),
-        max_newton_iters: 20,
-        mech_rel_tol: 1.0e-6,
-        store_snapshots: false,
+        let cfg = WeldProcessConfig {
+            t_init_k: 293.15,
+            t_ambient_k: 293.15,
+            h_conv_w_m2k: 0.0, // adiabatic surface
+            bottom_fixture_conv: None,
+            t_end_s: t_weld,
+            dt_s: 0.20, // 15 steps covering [0, 3.0] s exactly
+            fixed_dofs,
+            fixed_temps: Vec::new(),
+            max_newton_iters: 20,
+            mech_rel_tol: 1.0e-6,
+            store_snapshots: false,
+        };
+
+        WeldBirthSolver::new(mesh, mat, source, cfg).solve().expect("weld energy deposition solve")
     };
 
-    let res = WeldBirthSolver::new(mesh, mat, source, cfg).solve().expect("weld energy deposition solve");
+    // The pass is run with the quadrature normalisation on. Without it, the Gauss-point sampling of the density on this
+    // mesh (elements 6 x 20 x 12 mm against Goldak axes of 4 to 8 mm and a standard deviation of about 2 mm in the
+    // transverse directions) deposits 205.4 kJ/m instead of 120 kJ/m (+71 %, measured), which is why the
+    // normalisation exists; the density itself is checked mesh-independently by the half-space quadrature above.
+    source.normalize_volumetric = true;
+    let res = solve_pass(source);
 
     assert!(
         rel(res.path_length_m, path_len) < 1e-12,

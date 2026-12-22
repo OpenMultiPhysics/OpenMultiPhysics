@@ -125,7 +125,7 @@ fn window(t: &[f64], speed: &[f64], centre: f64) -> (f64, f64) {
 
 #[test]
 fn vehicle_aero_drag() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let k = 0.5 * RHO * CD * AREA;

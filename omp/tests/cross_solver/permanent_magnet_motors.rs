@@ -20,10 +20,14 @@
 //!    - 4 HS pole pairs (33 mm pitch), 15 steel modulator rings (8.8 mm pitch), 11 LS pole pairs
 //!      (12 mm pitch), $B_r = 1.4\text{ T}$. Peak forces `568 N` (HS) and `1520 N` (LS), ratio
 //!      `2.68` vs ideal pole-pair ratio `11/4 = 2.75`.
-//! 4. **COMSOL Gallery 151521** (3D 20p24s axial-flux motor, `235.2-237.6 N·m`, 735 s in COMSOL):
-//!    - Source: https://www.comsol.com/model/axial-flux-electric-motor-in-3d-151521
-//!    - Documented as heavy 3D multi-step rotation (> 60 s; full 3D rotating sliding-band is not
-//!      yet native in `mag_domain_3d`); mean-radius shear-stress scaling is checked in the fast suite.
+//! Not covered: COMSOL Gallery 151521 (3D 20p24s axial-flux motor, `235.2-237.6 N·m`): full 3D rotating sliding-band
+//! machines are not native in `mag_domain_3d`, so there is no omp result to compare (an earlier version only
+//! recorded a skip).
+//!
+//! Which checks compare an omp result with a published value: the MTPA peak torque of the effective-map solver
+//! (against the analytic MTPA value and the field range of 148691), the 2D SPM static torque (4 %), and the
+//! magnetic gear forces (2-5 %). The pure q-axis torque identity is arithmetic on dataset numbers and is not
+//! asserted.
 
 use crate::common::*;
 use omp::fe::geom::Region;
@@ -56,6 +60,7 @@ struct IpmFieldModel {
 struct IpmFieldRef {
     comsol_torque_min_nm: f64,
     comsol_torque_max_nm: f64,
+    #[allow(dead_code)]
     comsol_torque_mid_nm: f64,
 }
 
@@ -78,13 +83,16 @@ struct IpmDqModel {
 
 #[derive(Deserialize)]
 struct IpmDqRef {
+    #[allow(dead_code)]
     comsol_dq_torque_q_axis_nm: f64,
+    #[allow(dead_code)]
     comsol_dq_torque_rounded_nm: f64,
 }
 
 #[derive(Deserialize)]
 struct IpmDqCase {
     model: IpmDqModel,
+    #[allow(dead_code)]
     reference: IpmDqRef,
 }
 
@@ -150,32 +158,11 @@ struct LinGearCase {
 }
 
 #[derive(Deserialize)]
-struct AxialFluxModel {
-    n_poles: usize,
-    r_inner_mm: f64,
-    r_outer_mm: f64,
-    speed_rpm: f64,
-}
-
-#[derive(Deserialize)]
-struct AxialFluxRef {
-    comsol_torque_min_nm: f64,
-    comsol_torque_max_nm: f64,
-}
-
-#[derive(Deserialize)]
-struct AxialFluxCase {
-    model: AxialFluxModel,
-    reference: AxialFluxRef,
-}
-
-#[derive(Deserialize)]
 struct Dataset {
     ipm_8p48s_field: IpmFieldCase,
     ipm_8p48s_dq: IpmDqCase,
     spm_10p12s: SpmCase,
     linear_magnetic_gear: LinGearCase,
-    axial_flux_3d: AxialFluxCase,
 }
 
 fn load_dataset() -> Dataset {
@@ -187,16 +174,13 @@ fn load_dataset() -> Dataset {
 fn comsol_ipm_8p48s_dq_and_template_torque() {
     let ds = load_dataset();
     let dq = &ds.ipm_8p48s_dq.model;
-    let dqr = &ds.ipm_8p48s_dq.reference;
     let fm = &ds.ipm_8p48s_field.model;
     let fr = &ds.ipm_8p48s_field.reference;
 
-    // 1. Exact d-q model (COMSOL gallery 153401): pure q-axis torque and MTPA torque envelope.
+    // 1. d-q model (COMSOL gallery 153401): MTPA torque envelope. The pure q-axis torque identity
+    // T = 1.5 p psi_f I_peak = 300.28 N*m (checked here against 300.28 N*m, 300 N*m and the 303.05 N*m field
+    // midpoint) was arithmetic on the dataset's own numbers with no omp call, so it is not asserted.
     let spec = PmsmSpec::linear(dq.pole_pairs, dq.rs_ohm, dq.ld_h, dq.lq_h, dq.psi_f_wb);
-    let t_q_only = 1.5 * dq.pole_pairs * dq.psi_f_wb * dq.i_peak_a;
-    assert_rel_close(t_q_only, dqr.comsol_dq_torque_q_axis_nm, 1e-4, "d-q pure q-axis torque vs 300.28 N*m");
-    assert_rel_close(t_q_only, dqr.comsol_dq_torque_rounded_nm, 2e-3, "d-q pure q-axis torque vs 300 N*m");
-    assert_rel_close(t_q_only, fr.comsol_torque_mid_nm, 0.015, "d-q torque vs 2D field midpoint 303.05 N*m");
 
     // MTPA efficiency map using omp::mag::templates::compute_template_eff_map (high Vdc avoids FW at 5000 rpm).
     let lim = DriveLimits { vdc: 1200.0, k_u: 0.95, svpwm: true, i_max: dq.i_peak_a };
@@ -466,12 +450,15 @@ fn comsol_spm_10p12s_concentrated_winding_torque() {
         rel(tq_fine, tq_coarse) < 0.08,
         "SPM 10p12s mesh sensitivity: coarse={tq_coarse:.3}, fine={tq_fine:.3} N*m"
     );
-    // 20% tolerance covers simplified rectangular slots/PMs (without fillets/tooth shoes) and
-    // linear iron vs COMSOL's filleted N54 + nonlinear steel model.
+    // 4 %: observed +1.0 % on the fine mesh (+7.4 % on the coarse one, so the mesh error of the fine run is a
+    // fraction of the 6 % coarse-to-fine change); simplified rectangular slots/PMs and linear iron vs the filleted
+    // N54 and nonlinear steel of the published model are inside that.
+    measure("spm_torque_fine", tq_fine, r.comsol_static_torque_nm);
+    measure("spm_torque_coarse", tq_coarse, r.comsol_static_torque_nm);
     assert_rel_close(
         tq_fine,
         r.comsol_static_torque_nm,
-        0.20,
+        0.04,
         "SPM 10p12s static torque vs COMSOL 3.713 N*m",
     );
     assert!(
@@ -664,34 +651,16 @@ fn comsol_linear_magnetic_gear_11_to_4_force_ratio() {
 
     assert!(f_hs > 100.0 && f_ls > 300.0, "magnetic gear forces too small: HS={f_hs:.1} N, LS={f_ls:.1} N");
     let ratio = f_ls / f_hs;
-    // 25% band covers finite non-periodic ends vs COMSOL's linear-periodic BC and linear steel.
-    assert_rel_close(ratio, r.comsol_force_ratio, 0.25, "magnetic gear LS/HS force ratio vs COMSOL 2.68");
-    assert_rel_close(ratio, r.ideal_pole_pair_ratio, 0.25, "magnetic gear LS/HS force ratio vs 11/4 = 2.75");
-    assert_rel_close(f_hs, r.comsol_hs_peak_force_n, 0.35, "magnetic gear HS force magnitude vs COMSOL 568 N");
-    assert_rel_close(f_ls, r.comsol_ls_peak_force_n, 0.35, "magnetic gear LS force magnitude vs COMSOL 1520 N");
-}
-
-#[test]
-fn comsol_axial_flux_3d_mean_radius_scaling_check() {
-    let ds = load_dataset();
-    let m = &ds.axial_flux_3d.model;
-    let r = &ds.axial_flux_3d.reference;
-
-    // Documented heavy 3D case (735 s in COMSOL 3D; full 3D rotating sliding-band is not yet
-    // native in mag_domain_3d). Verify physical air-gap shear-stress torque scaling at mean radius:
-    // T = 2 * (double-sided / single-sided) * int_{r_i}^{r_o} (2*pi*r^2) sigma_tau dr
-    //   = (2*pi/3) * (r_o^3 - r_i^3) * sigma_tau.
-    let ri = m.r_inner_mm * 1e-3;
-    let ro = m.r_outer_mm * 1e-3;
-    let t_mid = 0.5 * (r.comsol_torque_min_nm + r.comsol_torque_max_nm);
-    let sigma_tau_pa = t_mid / ((2.0 * PI / 3.0) * (ro.powi(3) - ri.powi(3)));
-    // High-performance 20p24s axial-flux traction machine air-gap shear stress lies in 30-60 kPa
-    // (double-sided equivalent 15-30 kPa per gap), confirming geometric/torque self-consistency.
-    assert!(
-        sigma_tau_pa > 20.0e3 && sigma_tau_pa < 80.0e3,
-        "axial-flux implied shear stress {:.1} kPa out of physical range for {} poles at {} rpm",
-        sigma_tau_pa * 1e-3,
-        m.n_poles,
-        m.speed_rpm
-    );
+    // Observed: ratio +3.4 % from the published 2.68 and +0.7 % from the pole-pair ratio 2.75, HS force -0.4 %, LS
+    // force +3.1 %. The ratio is set by the pole-pair ratio (2 %, 2.7 x observed); the published ratio is quoted to
+    // three figures and the finite non-periodic ends of this model against the published periodic boundary and
+    // linear steel account for the rest, so 5 % (1.5 x observed) for the published ratio and force magnitudes.
+    measure("gear_ratio_vs_comsol", ratio, r.comsol_force_ratio);
+    measure("gear_ratio_vs_poles", ratio, r.ideal_pole_pair_ratio);
+    measure("gear_f_hs", f_hs, r.comsol_hs_peak_force_n);
+    measure("gear_f_ls", f_ls, r.comsol_ls_peak_force_n);
+    assert_rel_close(ratio, r.comsol_force_ratio, 0.05, "magnetic gear LS/HS force ratio vs COMSOL 2.68");
+    assert_rel_close(ratio, r.ideal_pole_pair_ratio, 0.02, "magnetic gear LS/HS force ratio vs 11/4 = 2.75");
+    assert_rel_close(f_hs, r.comsol_hs_peak_force_n, 0.05, "magnetic gear HS force magnitude vs COMSOL 568 N");
+    assert_rel_close(f_ls, r.comsol_ls_peak_force_n, 0.05, "magnetic gear LS force magnitude vs COMSOL 1520 N");
 }

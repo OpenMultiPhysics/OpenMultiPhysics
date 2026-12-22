@@ -4,6 +4,7 @@
 //! stochastic EnKF (2000 members) and the ETKF (400 members) must agree with it within their Monte Carlo
 //! error (prototype: mean error 0.008 / 0.001 at 500 members against posterior std 0.03 / 0.08).
 
+use crate::common::measure;
 use omp::assimilate::{DMat, EnKf, EnKfOptions, EnKfVariant, Filter, Kalman, LinearModel, Ukf, UkfOptions};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -59,9 +60,18 @@ fn ensemble_and_unscented_filters_match_kalman() {
     let du = (0..2).map(|i| (ukf.mean()[i] - mk[i]).abs()).fold(0.0, f64::max);
     let dp = ukf.covariance().sub(&pk).max_abs();
     println!("UKF: mean diff {du:.2e}, covariance diff {dp:.2e}");
-    assert!(du < 1e-7 && dp < 1e-9, "UKF must equal the Kalman filter on a linear model");
+    measure("ukf_vs_kalman_mean_diff", du, 0.0);
+    measure("ukf_vs_kalman_cov_diff", dp, 0.0);
+    // observed 2.4e-10 in the mean (the unscented transform of the 50 cycles accumulates round-off through the
+    // sigma-point square roots) and 6e-16 in the covariance
+    assert!(du < 1e-9 && dp < 1e-14, "UKF must equal the Kalman filter on a linear model");
 
-    for (variant, ne, tol) in [(EnKfVariant::Stochastic, 2000, 0.3), (EnKfVariant::Etkf, 400, 0.2)] {
+    // Monte Carlo error of an ensemble of N members, in units of the posterior std: the sample mean is off by
+    // 1 / sqrt(N) and the sample std by 1 / sqrt(2 N) (relative); the bounds are 3 of these. Observed (fixed seed)
+    // 0.028 / 0.006 and 0.039 / 0.018 in the mean, 1.2e-3 / 5.2e-3 and 4.8e-4 / 0.020 in the std.
+    for (variant, ne) in [(EnKfVariant::Stochastic, 2000), (EnKfVariant::Etkf, 400)] {
+        let tol = 3.0 / (ne as f64).sqrt();
+        let tol_std = 3.0 / (2.0 * ne as f64).sqrt();
         let opts = EnKfOptions { n_ens: ne, variant, inflation: 1.0, seed: 3, localization: None };
         let mut en = EnKf::new(Box::new(m.clone()), &x0, &p0, opts).unwrap();
         run(&mut en, &ys);
@@ -70,8 +80,10 @@ fn ensemble_and_unscented_filters_match_kalman() {
             let err = (en.mean()[i] - mk[i]).abs() / sk[i];
             let sr = (pe.at(i, i).sqrt() / sk[i] - 1.0).abs();
             println!("{variant:?} N = {ne}: component {i}: |mean - KF| / std = {err:.3}, std ratio - 1 = {sr:.3}");
+            measure(&format!("{variant:?}_mean_err_over_std_comp{i}"), err, 0.0);
+            measure(&format!("{variant:?}_std_ratio_minus_1_comp{i}"), sr, 0.0);
             assert!(err < tol, "{variant:?}: mean of component {i} is {err} posterior std from the Kalman mean");
-            assert!(sr < 0.25, "{variant:?}: std of component {i} differs by {sr} from the Kalman std");
+            assert!(sr < tol_std, "{variant:?}: std of component {i} differs by {sr} from the Kalman std");
         }
     }
 }

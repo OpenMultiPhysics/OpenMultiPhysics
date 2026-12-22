@@ -13,7 +13,7 @@ use omp::fe::quality::mesh_report;
 use omp::fe::sizing::SizingSpec;
 
 #[test]
-fn e7a_mesh_spec_ext_is_backward_compatible_and_applies() {
+fn mesh_spec_ext_is_backward_compatible_and_applies() {
     // 1. file format
     let spec = MeshSpec::default();
     assert!(spec.ext.is_default() && !spec.ext.is_active());
@@ -94,7 +94,7 @@ fn e7a_mesh_spec_ext_is_backward_compatible_and_applies() {
 }
 
 #[test]
-fn e7a_inflation_option_on_a_hex_mesh_keeps_the_mesh_valid() {
+fn inflation_option_on_a_hex_mesh_keeps_the_mesh_valid() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
     let base = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 })
         .unwrap())
@@ -115,4 +115,37 @@ fn e7a_inflation_option_on_a_hex_mesh_keeps_the_mesh_valid() {
         rep.stat("aspect_ratio").unwrap().max
     );
     assert!(rep.log_lines().iter().any(|l| l.contains("aspect")));
+}
+
+#[test]
+fn mesh_spec_ext_curvature_sizing_runs_static_solid_solve() {
+    // Build a clamped solid cantilever bar whose GeometryAsset carries MeshExt curvature sizing,
+    // run it through the real solver, and verify finite positive tip deflection and clean mesh stats.
+    let mut bld = B::new("mesh_ext_run", "");
+    let bar = bld.add(
+        "fe_solid",
+        "Bar",
+        200.0,
+        100.0,
+        &[("element", ch("Tetra 4 (corotational)")), ("E", n(200e9)), ("nu", n(0.3)), ("rho", n(7850.0))],
+    );
+    let mut asset = solid_box_asset(
+        [0.0; 3],
+        [0.4, 0.05, 0.05],
+        vec![plane_iface("root", [0.0; 3], [-1.0, 0.0, 0.0]), plane_iface("tip", [0.4, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        0.05,
+    );
+    if let Some(ms) = asset.mesh_spec.as_mut() {
+        ms.ext.sizing = Some(SizingSpec { h_max: 0.05, curvature_angle_deg: 20.0, ..Default::default() });
+    }
+    bld.set_geom(bar, asset);
+    let sup = bld.add("fixed_support", "Clamp", 40.0, 100.0, &[]);
+    let load = bld.add("force", "TipLoad", 360.0, 100.0, &[("dir", v3(0.0, 0.0, -1000.0))]);
+    bld.con(sup, "to", bar, "root");
+    bld.con(load, "to", bar, "tip");
+    bld.p.study.kind = StudyKind::Static;
+    bld.p.study.gravity = [0.0; 3];
+    let r = run(&bld.p, 0);
+    let disp = r.frames.last().expect("static frame").nodes.iter().map(|p| p[2].abs()).fold(0.0_f32, f32::max);
+    assert!(disp.is_finite() && disp > 0.0, "expected finite positive deflection, got {disp}");
 }

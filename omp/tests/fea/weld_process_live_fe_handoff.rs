@@ -1,4 +1,4 @@
-//! J28 live two-way `weld_process` -> Chrono thermo-elastic FE part handoff test.
+//! Live two-way `weld_process` -> Chrono thermo-elastic FE part handoff test.
 //!
 //! Wires a moving Goldak double-ellipsoid `weld_process` directly onto a cantilevered
 //! `Thermo-elastic (multiphysics)` Hex8 steel plate (`fe_solid`, 100 × 50 × 8 mm, fixed at x = 0,

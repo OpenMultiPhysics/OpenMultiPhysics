@@ -10,13 +10,20 @@
 //!        ω_engine / ω_driveshaft = 1 / r_g,
 //!        ω_engine / ω̄_wheel = 5.0 / r_g.
 //! 2. **Coast-down and brake hold on a 5° grade** (`HMMWV (full)`, `Simple` engine with zero
-//!    engine braking at throttle = 0, `Simple` driveline, `Fiala` tires with rolling resistance
-//!    coefficient C_rr = 0.015, zero aerodynamic drag C_d = 0):
-//!    * Downhill grade θ = 5° (OBJ terrain mesh z = −x·tan θ, vehicle rolling along +X):
-//!      with static mass m and rotating wheel mass equivalent m_rot = Σ I_w / R_eff²,
-//!        a_down = (m / (m + m_rot)) · g · (sin θ − C_rr · cos θ).
-//!      Compared against both the flat-ground rolling coast-down a_flat = −(m / (m + m_rot)) · C_rr · g
-//!      (so a_down − a_flat · cos θ = (m / (m + m_rot)) · g · sin θ) and the closed-form value directly.
+//!    engine braking at throttle = 0, `Simple` driveline, `Fiala` tires with rolling-resistance
+//!    parameter c = 0.015 m, zero aerodynamic drag C_d = 0):
+//!    * The Fiala tire follows the ADAMS convention: the rolling-resistance parameter is a moment arm
+//!      with units of length, M_y = −c · F_z · sign(ω) (c in metres, 15 mm for this tire; active once the
+//!      contact speed exceeds 0.5 m/s). The equivalent drag force at the contact is c · F_z / R_eff.
+//!      Energy balance of the rolling vehicle with total vertical load F_z = m g, rotating wheel mass
+//!      m_rot = Σ I_w / R_eff² and the loaded rolling radius R_eff = v / ω of the wheels:
+//!        (m + m_rot) v dv/dt = −c m g v / R_eff, so
+//!        a_flat = −(m / (m + m_rot)) · (c / R_eff) · g                              (about −0.30 m/s²).
+//!    * Downhill grade θ = 5° (OBJ terrain mesh z = −x·tan θ, vehicle rolling along +X): the normal load is
+//!      m g cos θ, so
+//!        a_down = (m / (m + m_rot)) · g · (sin θ − (c / R_eff) · cos θ).
+//!      Asserted against the closed form and against the flat coast-down measured in the same model
+//!      (a_down − a_flat · cos θ = (m / (m + m_rot)) · g · sin θ).
 //!    * Grade hold: parked from rest on the 5° grade with full brakes (`braking = 1.0`), the vehicle
 //!      holds stationary (|v| < 0.05 m/s).
 
@@ -30,7 +37,7 @@ const HMMWV_CONICAL_RATIO: f64 = 0.2;
 
 #[test]
 fn driveline_engine_to_wheel_speed_ratio_matches_every_gear() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
 
@@ -137,7 +144,7 @@ fn slope_in(t: &[f64], v: &[f64], t0: f64, t1: f64) -> f64 {
 
 #[test]
 fn coast_down_on_grade_and_grade_hold() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
 
@@ -214,7 +221,7 @@ fn coast_down_on_grade_and_grade_hold() {
         p
     };
 
-    // 1. Flat-ground coast-down from 8 m/s (isolates Fiala rolling resistance C_rr = 0.015).
+    // 1. Flat-ground coast-down from 8 m/s (isolates the Fiala rolling-resistance moment arm c = 0.015 m).
     let r_flat = run(&build_coast(None, 8.0, 0.0, 4.0), 0);
     let sp_flat = channel(&r_flat, "HMMWV", "speed");
     let fz_flat = channel(&r_flat, "Grade", "vertical load (sum of tire Fz)");
@@ -227,11 +234,19 @@ fn coast_down_on_grade_and_grade_hold() {
     let mass_factor = m_static / (m_static + m_rot);
 
     let a_flat = slope_in(&r_flat.time, &sp_flat, 1.0, 3.8);
-    let c_rr = 0.015_f64; // HMMWV_FialaTire.json Rolling Resistance
-    let a_flat_ref = -mass_factor * c_rr * G;
-    // Fiala applies rolling resistance torque M_y = C_rr · F_z (units of N·m when multiplied by 1 m vs R_eff);
-    // verify decelerating rolling resistance and use the measured flat coast-down in the grade comparison.
-    assert!(a_flat < -0.05 && a_flat > -0.50, "flat coast-down deceleration a_flat = {a_flat:.4} m/s² (ref {a_flat_ref:.4})");
+    // HMMWV_FialaTire.json "Rolling Resistance" = 0.015 m: ADAMS Fiala convention, M_y = -c F_z (moment arm in
+    // metres), i.e. a drag force c F_z / R_eff at the contact with R_eff the loaded rolling radius v / omega.
+    let c_arm = 0.015_f64;
+    let a_flat_ref = -mass_factor * G * c_arm / r_eff;
+    // Tolerance 8 %: R_eff is the kinematic radius v / omega at one sample, the mean load is the average of the
+    // tire-force sum over 1.5-4 s, the slope is a least-squares fit over 2.8 s of a decelerating run, and the
+    // small longitudinal slip force of the decelerating wheels is neglected in the energy balance.
+    crate::common::measure("a_flat", a_flat, a_flat_ref);
+    crate::common::measure("r_eff", r_eff, 0.457);
+    crate::common::measure("mass_factor", mass_factor, f64::NAN);
+    // measured -5.4 %: the drag is larger than the closed form, which neglects the longitudinal slip force of the
+    // decelerating wheels and uses R_eff = v / omega at one sample; 8 % is 1.5 times this deviation
+    assert_rel_close(a_flat, a_flat_ref, 0.08, "flat coast-down a_flat vs -m/(m+m_rot) (c / R_eff) g");
 
     // 2. Downhill 5° grade coast-down from 4 m/s: a_down = mass_factor * g * sin(θ) + a_flat * cos(θ).
     let r_down = run(&build_coast(Some(&obj_str), 4.0, 0.0, 4.5), 0);
@@ -246,6 +261,10 @@ fn coast_down_on_grade_and_grade_hold() {
         G * theta.sin()
     );
     assert_rel_close(a_down, a_down_from_flat, 0.06, "downhill coast a_down vs m/m_eff·g·sin(θ) + a_flat·cos(θ)");
+    let a_down_ref = mass_factor * G * (theta.sin() - c_arm / r_eff * theta.cos());
+    crate::common::measure("a_down", a_down, a_down_ref);
+    // measured -3.7 % (the same drag excess; 6 % is 1.6 times the deviation)
+    assert_rel_close(a_down, a_down_ref, 0.06, "downhill coast a_down vs m/m_eff g (sin(θ) - (c / R_eff) cos(θ))");
 
     // 3. Grade hold: parked from rest on the 5° grade with full brakes (`braking = 1.0`).
     let r_hold = run(&build_coast(Some(&obj_str), 0.0, 1.0, 2.5), 0);

@@ -33,80 +33,107 @@
   },
   "summary": {
     "modules": 36,
-    "tests": 2270,
-    "ignored": 84,
+    "tests": 2572,
+    "ignored": 86,
     "by_tier": {
-      "fast": 1054,
-      "model": 941,
-      "slow": 126,
-      "gpu": 121,
-      "helper": 28
-    },
-    "modules_by_default_tier": {
-      "fast": [
-        "acoustics",
-        "apps",
-        "core",
-        "daq",
-        "demos",
-        "fluids",
-        "fmi",
-        "life",
-        "mesh",
-        "opt",
-        "pcb",
-        "pde",
-        "post3d",
-        "render",
-        "rom",
-        "stream",
-        "topopt"
-      ],
-      "model": [
-        "circuit",
-        "contact",
-        "control",
-        "cross_solver",
-        "electrostatics",
-        "fea",
-        "gas",
-        "hydraulics",
-        "magnetics",
-        "mechanics",
-        "refrig",
-        "solver",
-        "thermal",
-        "valvetrain"
-      ],
-      "slow": [
-        "perturbation",
-        "vehicle"
-      ],
-      "gpu": [
-        "cfd",
-        "continuum"
-      ],
-      "helper": [
-        "platform"
-      ]
+      "fast": 935,
+      "gpu": 118,
+      "helper": 31,
+      "model": 1365,
+      "slow": 123
     }
   },
   "modules": {
     "acoustics": {
-      "default_tier": "fast",
+      "default_tier": "model",
       "tiers_present": [
         "fast",
         "model"
       ],
-      "test_count": 66,
+      "test_count": 85,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 34,
-        "model": 32
+        "model": 51
       },
       "tests": [
         {
           "filter": "acoustics_options_coverage::duct_all_source_types_and_end_terminations",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::arc_microphone_array_samples_a_circle_of_a_free_field_monopole",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::cavity_point_source_response_has_its_peaks_at_the_coupled_modes_on_a_logarithmic_grid",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::chamber_viscothermal_losses_add_the_kirchhoff_attenuation_to_the_transmission_loss",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::panel_on_any_face_of_the_air_box_gives_the_same_coupled_modes",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::plane_wave_amplitude_from_a_time_history_or_a_study_channel_matches_the_cylinder_series",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::point_source_strength_from_a_time_history_matches_the_free_field_monopole",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::sector_partition_of_the_near_field_reproduces_the_rigid_cylinder_series",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_acoustics::stub_viscothermal_losses_bound_the_quarter_wave_resonance",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_example_models_equal_their_component_built_twins",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_example_models_with_exact_solution_match_the_closed_form",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_hann_window_suppresses_the_leakage_of_a_non_periodic_record",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_large_example_models_radiate_finite_levels_at_their_probes",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_logarithmic_spacing_places_the_lines_on_a_geometric_progression",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::merged_options_wbm::wbm_model_file_mode_reproduces_the_example_it_was_saved_from",
+          "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "acoustics_options_coverage::obstacle_time_history_velocity_source_radiates_the_pulsating_sphere_field",
           "file": "omp/tests/acoustics/acoustics_options_coverage.rs",
           "tier": "model"
         },
@@ -159,6 +186,16 @@
           "filter": "aero_bpm_and_cryo_slosh::cryo_tank_ksite_boiloff_conservation_and_abramson_slosh",
           "file": "omp/tests/acoustics/aero_bpm_and_cryo_slosh.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "aero_bpm_and_cryo_slosh::far36_noy_pnl_tone_correction_and_duration_anchors",
+          "file": "omp/tests/acoustics/aero_bpm_and_cryo_slosh.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "aero_bpm_and_cryo_slosh::zwicker_loudness_reproduces_sone_scale_for_1khz_tone",
+          "file": "omp/tests/acoustics/aero_bpm_and_cryo_slosh.rs",
+          "tier": "model"
         },
         {
           "filter": "bpm_nasa_rp1218_points::bpm_matches_nasa_rp1218_naca0012_measured_spectra",
@@ -381,9 +418,19 @@
           "tier": "fast"
         },
         {
+          "filter": "transducer_klippel_directivity::klippel_distortion_matches_leading_order_perturbation_theory",
+          "file": "omp/tests/acoustics/transducer_klippel_directivity.rs",
+          "tier": "model"
+        },
+        {
           "filter": "transducer_klippel_directivity::klippel_small_signal_thd_imd_directivity_and_lra_haptics",
           "file": "omp/tests/acoustics/transducer_klippel_directivity.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "transducer_klippel_directivity::lra_linear_burst_matches_resonant_buildup_and_decay",
+          "file": "omp/tests/acoustics/transducer_klippel_directivity.rs",
+          "tier": "model"
         },
         {
           "filter": "vibroacoustic_plate_cavity_modes_match_dowell::plate_backed_cavity_modes_match_the_closed_forms_and_dowell",
@@ -440,12 +487,14 @@
     "apps": {
       "default_tier": "fast",
       "tiers_present": [
-        "fast"
+        "fast",
+        "model"
       ],
-      "test_count": 15,
+      "test_count": 19,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 15
+        "fast": 15,
+        "model": 4
       },
       "tests": [
         {
@@ -509,6 +558,26 @@
           "tier": "fast"
         },
         {
+          "filter": "refrig_en14825_scop_and_defrost::merged_en14825_bins_and_seasonal_cop::en14825_average_climate_bins_match_the_regulation_table",
+          "file": "omp/tests/apps/refrig_en14825_scop_and_defrost.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "refrig_en14825_scop_and_defrost::merged_en14825_bins_and_seasonal_cop::en14825_climate_totals_design_temperatures_and_bin_structure",
+          "file": "omp/tests/apps/refrig_en14825_scop_and_defrost.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "refrig_en14825_scop_and_defrost::merged_en14825_bins_and_seasonal_cop::en14825_compute_scop_bivalent_temperature_and_hand_calculation",
+          "file": "omp/tests/apps/refrig_en14825_scop_and_defrost.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "refrig_en14825_scop_and_defrost::merged_en14825_bins_and_seasonal_cop::en14825_scop_on_of_constant_cop_units_equals_the_hand_calculation",
+          "file": "omp/tests/apps/refrig_en14825_scop_and_defrost.rs",
+          "tier": "model"
+        },
+        {
           "filter": "refrig_en14825_scop_and_defrost::reversing_valve_defrost_energy_balance_and_scop_penalty",
           "file": "omp/tests/apps/refrig_en14825_scop_and_defrost.rs",
           "tier": "fast"
@@ -529,15 +598,17 @@
       "default_tier": "gpu",
       "tiers_present": [
         "fast",
+        "model",
         "slow",
         "gpu"
       ],
-      "test_count": 109,
+      "test_count": 127,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 35,
-        "slow": 2,
-        "gpu": 72
+        "gpu": 73,
+        "model": 17,
+        "slow": 2
       },
       "tests": [
         {
@@ -726,6 +797,11 @@
           "tier": "fast"
         },
         {
+          "filter": "cfd_model_check_rules::d3q19_warns_at_high_mach_and_recommends_d3q27",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
           "filter": "cfd_model_check_rules::domain_runs_in_transient_studies_only",
           "file": "omp/tests/cfd/cfd_model_check_rules.rs",
           "tier": "fast"
@@ -734,6 +810,21 @@
           "filter": "cfd_model_check_rules::far_field_surface_rotor_and_wave_maker_need_their_lattice",
           "file": "omp/tests/cfd/cfd_model_check_rules.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "cfd_model_check_rules::forced_compressible_excludes_water_vof_rheology_and_bad_gas_params",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cfd_model_check_rules::forced_incompressible_warns_at_compressible_mach",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cfd_model_check_rules::fp16s_warns_at_supersonic_mach",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
         },
         {
           "filter": "cfd_model_check_rules::free_stream_against_no_slip_faces_and_lattice_mach_number",
@@ -746,9 +837,29 @@
           "tier": "fast"
         },
         {
+          "filter": "cfd_model_check_rules::high_speed_water_and_vof_warn_about_cavitation",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cfd_model_check_rules::hypersonic_air_warns_about_real_gas_and_adiabatic_bodies",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cfd_model_check_rules::low_speed_air_automatic_has_no_compressibility_warnings",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
+        },
+        {
           "filter": "cfd_model_check_rules::objects_must_be_wired_to_a_domain",
           "file": "omp/tests/cfd/cfd_model_check_rules.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "cfd_model_check_rules::shock_reflection_and_fwh_mach_warnings",
+          "file": "omp/tests/cfd/cfd_model_check_rules.rs",
+          "tier": "model"
         },
         {
           "filter": "cfd_model_check_rules::strong_coupling_refuses_unsupported_features",
@@ -916,6 +1027,11 @@
           "tier": "gpu"
         },
         {
+          "filter": "cfd_spray_d2_law_lifetime::merged_cfd_spray_d2_law_hot_pressurised_gas::droplet_lifetime_in_hot_pressurised_gas_follows_the_d2_law",
+          "file": "omp/tests/cfd/cfd_spray_d2_law_lifetime.rs",
+          "tier": "model"
+        },
+        {
           "filter": "cfd_spray_d2_law_lifetime::spray_d2_law_lifetime_and_wet_bulb",
           "file": "omp/tests/cfd/cfd_spray_d2_law_lifetime.rs",
           "tier": "fast"
@@ -1011,6 +1127,51 @@
           "tier": "gpu"
         },
         {
+          "filter": "options_cfd::cantera_calibrated_one_step_reaction_conserves_species_mass_and_heat",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::clamped_plate_with_the_detailed_coupling_bends_like_a_cantilever_under_the_lattice_force",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::clockwise_rotor_gives_the_same_loads_and_the_opposite_yaw_reaction",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::domain_coupling_choice_overrides_or_defers_to_the_setting_of_the_object",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "gpu"
+        },
+        {
+          "filter": "options_cfd::every_eroding_wall_face_takes_the_finnie_impact_of_a_parcel_flying_at_it",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::lumped_droplet_heats_up_to_the_wet_bulb_temperature_and_evaporates_faster_than_the_cold_isothermal_one",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::parabolic_inlet_on_every_axis_and_the_lattice_and_storage_options_give_one_duct_profile",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::particles_seeded_in_a_geometry_asset_fill_that_volume_uniformly",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_cfd::resolved_blade_rotor_models_obey_the_rotor_identities_and_differ_from_the_actuator_disk",
+          "file": "omp/tests/cfd/options_cfd.rs",
+          "tier": "model"
+        },
+        {
           "filter": "pd_flutter_indicator_and_damping::flood_fill_pocket_pv_roots_and_polytropic_fieldframe",
           "file": "omp/tests/cfd/pd_flutter_indicator_and_damping.rs",
           "tier": "fast"
@@ -1093,11 +1254,11 @@
         "fast",
         "model"
       ],
-      "test_count": 134,
+      "test_count": 142,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 11,
-        "model": 123
+        "model": 131
       },
       "tests": [
         {
@@ -1711,24 +1872,24 @@
           "tier": "model"
         },
         {
+          "filter": "echem_fuel_cell_component::merged_echem_pemfc_pemwe_nernst::pemfc_pemwe_sofc_nernst_springer_and_faraday",
+          "file": "omp/tests/circuit/echem_fuel_cell_component.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "echem_p2d_cell_component::echem_p2d_cell_nmc_and_spme_lfp",
           "file": "omp/tests/circuit/echem_p2d_cell_component.rs",
           "tier": "model"
         },
         {
-          "filter": "echem_p2d_faraday_conservation::p2d_and_spme_faraday_conservation_and_discharge",
-          "file": "omp/tests/circuit/echem_p2d_faraday_conservation.rs",
+          "filter": "echem_p2d_cell_component::merged_echem_p2d_faraday_conservation::p2d_and_spme_faraday_conservation_and_discharge",
+          "file": "omp/tests/circuit/echem_p2d_cell_component.rs",
           "tier": "fast"
         },
         {
           "filter": "echem_p2d_live_coupling::echem_p2d_live_circuit_thermal_two_way_balance_and_step_halving",
           "file": "omp/tests/circuit/echem_p2d_live_coupling.rs",
           "tier": "model"
-        },
-        {
-          "filter": "echem_pemfc_pemwe_nernst::pemfc_pemwe_sofc_nernst_springer_and_faraday",
-          "file": "omp/tests/circuit/echem_pemfc_pemwe_nernst.rs",
-          "tier": "fast"
         },
         {
           "filter": "electrical_presets_and_carriers::dc_and_induction_motor_presets_match_rated_operating_points",
@@ -1766,6 +1927,46 @@
           "tier": "model"
         },
         {
+          "filter": "options_el::converter_device_presets_set_the_conduction_loss_of_a_resistive_leg",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::cooling_thermostat_closes_when_the_mass_reaches_the_upper_temperature",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::custom_induction_machine_matches_the_inverse_gamma_equivalent_circuit",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::fast_recovery_diode_preset_drops_vf_plus_rd_times_current",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::fast_switch_pnp_preset_follows_gummel_poon_gain_and_vbe",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::hbridge_leading_edge_sawtooth_places_the_pulse_at_the_end_of_the_period",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::logic_mosfet_presets_conduct_the_ekv_saturation_current",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_el::power_mosfet_and_igbt_module_presets_match_on_state_drop_and_switching_energy",
+          "file": "omp/tests/circuit/options_el.rs",
+          "tier": "model"
+        },
+        {
           "filter": "static_motor_holds_load::static_motor_holds_load",
           "file": "omp/tests/circuit/static_motor_holds_load.rs",
           "tier": "model"
@@ -1779,12 +1980,12 @@
         "model",
         "helper"
       ],
-      "test_count": 27,
+      "test_count": 29,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 5,
-        "model": 20,
-        "helper": 2
+        "helper": 2,
+        "model": 22
       },
       "tests": [
         {
@@ -1868,13 +2069,23 @@
           "tier": "model"
         },
         {
-          "filter": "rolling_friction_sphere_decel_nsc::rolling_friction_sphere_decel_nsc",
-          "file": "omp/tests/contact/rolling_friction_sphere_decel_nsc.rs",
+          "filter": "options_terrain::box_on_the_bowl_rests_on_its_corners_above_the_flat_floor_height",
+          "file": "omp/tests/contact/options_terrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_terrain::flat_ramp_bowl_and_ridged_presets_have_the_documented_heights",
+          "file": "omp/tests/contact/options_terrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "rolling_friction_sphere_decel::rolling_friction_sphere_decel_nsc",
+          "file": "omp/tests/contact/rolling_friction_sphere_decel.rs",
           "tier": "fast"
         },
         {
-          "filter": "rolling_friction_sphere_decel_smc::rolling_friction_sphere_decel_smc",
-          "file": "omp/tests/contact/rolling_friction_sphere_decel_smc.rs",
+          "filter": "rolling_friction_sphere_decel::rolling_friction_sphere_decel_smc",
+          "file": "omp/tests/contact/rolling_friction_sphere_decel.rs",
           "tier": "fast"
         },
         {
@@ -1931,12 +2142,12 @@
         "model",
         "gpu"
       ],
-      "test_count": 25,
+      "test_count": 47,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 1,
-        "model": 1,
-        "gpu": 23
+        "gpu": 23,
+        "model": 23
       },
       "tests": [
         {
@@ -1958,6 +2169,106 @@
           "filter": "continuum_options_coverage::hydroelastic_box_on_plane_and_box_on_box_pressure_equals_load_over_area",
           "file": "omp/tests/continuum/continuum_options_coverage.rs",
           "tier": "gpu"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_hydroelastic::every_shape_of_either_side_rests_on_the_plane_with_the_closed_form_pressure_patch",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_hydroelastic::threaded_pair_listed_bolt_first_carries_the_reaction_of_the_nut_on_bolt_example",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_body_detail_presets_keep_buoyancy_and_refine_sampling",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_body_geometry_asset_source_and_cylinder_shape_buoyancy",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_carreau_yasuda_rheology_shear_thins",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_coarse_emitter_spacing_keeps_the_domain_depth_in_the_emitted_mass",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_coarse_liquid_spacing_keeps_the_domain_depth_in_the_liquid_mass",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_custom_spacing_sets_particle_count",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_dim_3d_hydrostatic_cube",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_domain_detail_presets_set_particle_spacing",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_fluid_presets_hydrostatic_density",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_inlet_circle_opening_mass_flow",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_inlet_detail_presets_set_emission_spacing",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_inlet_packing_options_keep_mass_flow_and_change_particles",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_liquid_detail_presets_set_particle_spacing",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_liquid_packing_options_shift_the_lattice",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_liquid_region_shapes_seed_the_geometric_volume",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_plane_options_match_hydrostatics_and_default_plane",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_solver_and_kernel_options_differ_from_default_and_stay_hydrostatic",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "continuum_options_coverage::merged_options_sph::sph_wall_mode_geometry_asset_hydrostatic",
+          "file": "omp/tests/continuum/continuum_options_coverage.rs",
+          "tier": "model"
         },
         {
           "filter": "continuum_options_coverage::mpm_implicit_viscous_snow_and_gpu_vs_cpu",
@@ -2015,6 +2326,16 @@
           "tier": "gpu"
         },
         {
+          "filter": "mpm_sliding_block_coulomb_dissipation::mpm_sliding_block_dissipation_equals_coulomb_work",
+          "file": "omp/tests/continuum/mpm_sliding_block_coulomb_dissipation.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "peri_solid_wave_speed_and_impact_momentum::peri_solid_free_fall_momentum_and_elastic_wave_speed_scaling",
+          "file": "omp/tests/continuum/peri_solid_wave_speed_and_impact_momentum.rs",
+          "tier": "model"
+        },
+        {
           "filter": "sph_archimedes_buoyancy_force::sph_submerged_block_buoyancy_equals_displaced_weight",
           "file": "omp/tests/continuum/sph_archimedes_buoyancy_force.rs",
           "tier": "gpu"
@@ -2070,13 +2391,15 @@
       "default_tier": "model",
       "tiers_present": [
         "fast",
-        "model"
+        "model",
+        "helper"
       ],
-      "test_count": 48,
+      "test_count": 61,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 7,
-        "model": 41
+        "helper": 2,
+        "model": 52
       },
       "tests": [
         {
@@ -2280,6 +2603,26 @@
           "tier": "model"
         },
         {
+          "filter": "ctl_ik_and_diff_ik_end_effector_tracking::ctl_diff_ik_satisfies_xdot_equals_j_qdot",
+          "file": "omp/tests/control/ctl_ik_and_diff_ik_end_effector_tracking.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "ctl_ik_and_diff_ik_end_effector_tracking::ctl_ik_tracks_planar_2r_target_within_1mm",
+          "file": "omp/tests/control/ctl_ik_and_diff_ik_end_effector_tracking.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "ctl_onnx_linear_and_mlp_inference::ctl_onnx_json_linear_and_mlp_match_analytic_output",
+          "file": "omp/tests/control/ctl_onnx_linear_and_mlp_inference.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "ctl_onnx_linear_and_mlp_inference::ctl_onnx_protobuf_linear_gemm_matches_analytic",
+          "file": "omp/tests/control/ctl_onnx_linear_and_mlp_inference.rs",
+          "tier": "helper"
+        },
+        {
           "filter": "ctl_wasm_fuel_exhaustion_is_a_clean_error::runaway_loop_ends_with_a_fuel_error_and_the_block_holds_its_output",
           "file": "omp/tests/control/ctl_wasm_fuel_exhaustion_is_a_clean_error.rs",
           "tier": "fast"
@@ -2310,6 +2653,51 @@
           "tier": "fast"
         },
         {
+          "filter": "options_ctl_plc_rom::embedded_rom_source_runs_the_stored_lag_and_follows_the_first_order_step_response",
+          "file": "omp/tests/control/options_ctl_plc_rom.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_plc_rom::modbus_sil_mode_exchanges_the_tags_with_the_external_server_program_not_the_model_program",
+          "file": "omp/tests/control/options_ctl_plc_rom.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_robotics::differential_ik_chain_presets_give_the_damped_minimum_norm_joint_velocity_of_their_own_jacobian",
+          "file": "omp/tests/control/options_ctl_robotics.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_robotics::ik_chain_presets_reach_the_target_through_their_own_forward_kinematics",
+          "file": "omp/tests/control/options_ctl_robotics.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_robotics::ik_rotation_vector_option_reads_the_orientation_input_as_axis_angle_not_euler_angles",
+          "file": "omp/tests/control/options_ctl_robotics.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_robotics::osc_planar_chain_preset_commands_the_inertia_weighted_joint_acceleration_for_a_tool_offset",
+          "file": "omp/tests/control/options_ctl_robotics.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_robotics::osc_spatial_chain_presets_hold_the_arm_with_the_gravity_torque_of_their_masses",
+          "file": "omp/tests/control/options_ctl_robotics.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_vision::detection_mode_options_segment_by_red_channel_rec709_luma_and_border_colour_delta",
+          "file": "omp/tests/control/options_ctl_vision.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_ctl_vision::vision_measure_runs_end_to_end_when_sensor_module_is_available",
+          "file": "omp/tests/control/options_ctl_vision.rs",
+          "tier": "helper"
+        },
+        {
           "filter": "plc_virtual_commissioning_and_lidar::lidar_localize_post_step_tracks_factory_aisle",
           "file": "omp/tests/control/plc_virtual_commissioning_and_lidar.rs",
           "tier": "model"
@@ -2329,30 +2717,15 @@
         "slow",
         "helper"
       ],
-      "test_count": 293,
+      "test_count": 298,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 240,
-        "model": 48,
-        "slow": 1,
-        "helper": 4
+        "fast": 238,
+        "helper": 3,
+        "model": 56,
+        "slow": 1
       },
       "tests": [
-        {
-          "filter": "a1_post_gltf_recorder_and_psycho::g1_asme_linearization_load_comb_mac_and_mesh_expr",
-          "file": "omp/tests/core/a1_post_gltf_recorder_and_psycho.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "a1_post_gltf_recorder_and_psycho::g7_iso532_1_sound_quality_orders_frf_and_binaural",
-          "file": "omp/tests/core/a1_post_gltf_recorder_and_psycho.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "a1_post_gltf_recorder_and_psycho::m3_glb_html3d_export_and_pyomp_recorder",
-          "file": "omp/tests/core/a1_post_gltf_recorder_and_psycho.rs",
-          "tier": "model"
-        },
         {
           "filter": "agent_trace::end_to_end_engineering_workflow_trace_linking_problems_and_runs",
           "file": "omp/tests/core/agent_trace.rs",
@@ -2379,6 +2752,31 @@
           "tier": "model"
         },
         {
+          "filter": "audit_checkpoint_periodic::merged_soundness_and_perf_regressions::batched_body_getter_and_num_contacts_parity",
+          "file": "omp/tests/core/audit_checkpoint_periodic.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "audit_checkpoint_periodic::merged_soundness_and_perf_regressions::coupled_control_gas_and_switching_circuit_stepping_parity",
+          "file": "omp/tests/core/audit_checkpoint_periodic.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "audit_checkpoint_periodic::merged_soundness_and_perf_regressions::empty_frequency_sweep_and_unknown_param_fail_gracefully",
+          "file": "omp/tests/core/audit_checkpoint_periodic.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "audit_checkpoint_periodic::merged_soundness_and_perf_regressions::ffi_cancel_arc_outlives_caller_and_clears_cleanly",
+          "file": "omp/tests/core/audit_checkpoint_periodic.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "audit_checkpoint_periodic::merged_soundness_and_perf_regressions::per_system_collision_envelope_isolation",
+          "file": "omp/tests/core/audit_checkpoint_periodic.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "audit_checkpoint_periodic::periodic_steady_state_auto_stop",
           "file": "omp/tests/core/audit_checkpoint_periodic.rs",
           "tier": "model"
@@ -2397,16 +2795,6 @@
           "filter": "base64_roundtrip::base64_roundtrip",
           "file": "omp/tests/core/base64_roundtrip.rs",
           "tier": "fast"
-        },
-        {
-          "filter": "c1_sensor_and_fmi_capabilities::fmi_and_tdpf_availability_queries",
-          "file": "omp/tests/core/c1_sensor_and_fmi_capabilities.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "c1_sensor_and_fmi_capabilities::sensor_imu_and_gps_dynamic_tracking",
-          "file": "omp/tests/core/c1_sensor_and_fmi_capabilities.rs",
-          "tier": "helper"
         },
         {
           "filter": "checkpoint_restart_equals_continuous::model_check_warns_that_mechanics_is_not_restored",
@@ -2557,6 +2945,21 @@
           "filter": "every_choice_option_is_exercised_or_listed::every_choice_option_is_exercised_or_listed",
           "file": "omp/tests/core/every_choice_option_is_exercised_or_listed.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "example_parts_have_cad_designs::design_of_an_example_part_has_its_volume",
+          "file": "omp/tests/core/example_parts_have_cad_designs.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "example_parts_have_cad_designs::designs_of_example_parts_are_current",
+          "file": "omp/tests/core/example_parts_have_cad_designs.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "example_parts_have_cad_designs::four_bar_assembly_is_wired_like_its_design",
+          "file": "omp/tests/core/example_parts_have_cad_designs.rs",
+          "tier": "model"
         },
         {
           "filter": "export_csv_columns_equal_channel_data::case_selection_and_file_output_agree_with_the_string",
@@ -2944,6 +3347,11 @@
           "tier": "fast"
         },
         {
+          "filter": "mcp_remaining_tools_coverage::pcb_l1_cross_section_matches_microstrip_closed_form",
+          "file": "omp/tests/core/mcp_remaining_tools_coverage.rs",
+          "tier": "model"
+        },
+        {
           "filter": "mcp_remaining_tools_coverage::render_view_and_render_animation_write_raster_images_and_gif",
           "file": "omp/tests/core/mcp_remaining_tools_coverage.rs",
           "tier": "fast"
@@ -3184,6 +3592,11 @@
           "tier": "fast"
         },
         {
+          "filter": "model_check_rule_matrix::build_dependent_rows_report_their_rule_where_the_build_applies",
+          "file": "omp/tests/core/model_check_rule_matrix.rs",
+          "tier": "model"
+        },
+        {
           "filter": "model_check_rule_matrix::domain_mismatch_uses_correct_indefinite_article",
           "file": "omp/tests/core/model_check_rule_matrix.rs",
           "tier": "fast"
@@ -3192,6 +3605,11 @@
           "filter": "model_check_rule_matrix::euler_beam_explicit_step_limit_is_conservative",
           "file": "omp/tests/core/model_check_rule_matrix.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "model_check_rule_matrix::every_connection_row_refuses_the_connection",
+          "file": "omp/tests/core/model_check_rule_matrix.rs",
+          "tier": "model"
         },
         {
           "filter": "model_check_rule_matrix::every_row_names_a_message_of_validate_rs",
@@ -3217,6 +3635,11 @@
           "filter": "model_check_rule_matrix::preflight_warns_before_a_very_large_lattice_and_a_very_long_run",
           "file": "omp/tests/core/model_check_rule_matrix.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "model_check_rule_matrix::sites_listed_as_covered_elsewhere_are_asserted_elsewhere",
+          "file": "omp/tests/core/model_check_rule_matrix.rs",
+          "tier": "model"
         },
         {
           "filter": "model_check_unknown_attribute_suggestion::model_check_unknown_attribute_suggestion",
@@ -3264,31 +3687,6 @@
           "tier": "fast"
         },
         {
-          "filter": "p0_soundness_and_perf_regressions::batched_body_getter_and_num_contacts_parity",
-          "file": "omp/tests/core/p0_soundness_and_perf_regressions.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "p0_soundness_and_perf_regressions::coupled_control_gas_and_switching_circuit_stepping_parity",
-          "file": "omp/tests/core/p0_soundness_and_perf_regressions.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "p0_soundness_and_perf_regressions::empty_frequency_sweep_and_unknown_param_fail_gracefully",
-          "file": "omp/tests/core/p0_soundness_and_perf_regressions.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "p0_soundness_and_perf_regressions::ffi_cancel_arc_outlives_caller_and_clears_cleanly",
-          "file": "omp/tests/core/p0_soundness_and_perf_regressions.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "p0_soundness_and_perf_regressions::per_system_collision_envelope_isolation",
-          "file": "omp/tests/core/p0_soundness_and_perf_regressions.rs",
-          "tier": "fast"
-        },
-        {
           "filter": "package_materials_in_global_library::package_materials_join_the_global_library",
           "file": "omp/tests/core/package_materials_in_global_library.rs",
           "tier": "fast"
@@ -3312,6 +3710,21 @@
           "filter": "physics_short_labels::short_labels_have_at_most_four_characters_and_are_unique",
           "file": "omp/tests/core/physics_short_labels.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "post_gltf_recorder_and_psycho::asme_linearization_load_comb_mac_and_mesh_expr",
+          "file": "omp/tests/core/post_gltf_recorder_and_psycho.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "post_gltf_recorder_and_psycho::glb_html3d_export_and_pyomp_recorder",
+          "file": "omp/tests/core/post_gltf_recorder_and_psycho.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "post_gltf_recorder_and_psycho::iso532_1_sound_quality_orders_frf_and_binaural",
+          "file": "omp/tests/core/post_gltf_recorder_and_psycho.rs",
+          "tier": "model"
         },
         {
           "filter": "readme_references::documented_cli_subcommands_exist_in_usage_text",
@@ -3813,917 +4226,1080 @@
         "slow",
         "gpu"
       ],
-      "test_count": 177,
+      "test_count": 169,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 91,
-        "model": 77,
-        "slow": 5,
-        "gpu": 4
+        "model": 169
       },
       "tests": [
         {
           "filter": "adams_joints::adams_cylindrical",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_distance",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_lin_actuator",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_prismatic",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_revolute",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_revsph",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_rotspring",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_spherical",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_transpring",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_transpringcb",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "adams_joints::adams_universal",
           "file": "omp/tests/cross_solver/adams_joints.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "backstep_profiles::nasa_backstep_sst_reattachment_cf_cp_and_velocity_profiles",
           "file": "omp/tests/cross_solver/backstep_profiles.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "battery_discharge::p2d_capiglia1999_electrolyte_law_tightens_high_rate_salt_gradient",
+          "file": "omp/tests/cross_solver/battery_discharge.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "battery_discharge::p2d_discharge_polarization_and_electrolyte_agreement_with_comsol",
           "file": "omp/tests/cross_solver/battery_discharge.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "battery_pack_cooling::comsol_battery_pack_6s2p_and_bess_air_cooling",
           "file": "omp/tests/cross_solver/battery_pack_cooling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "battery_pack_cooling::comsol_gallery_115571_pcm_vs_air_battery_cooling",
           "file": "omp/tests/cross_solver/battery_pack_cooling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "battery_pack_cooling::comsol_li_battery_pack_3d_liquid_channel_spread",
           "file": "omp/tests/cross_solver/battery_pack_cooling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "battery_pack_cooling::comsol_prismatic_battery_4c_charge_heating",
           "file": "omp/tests/cross_solver/battery_pack_cooling.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "blood_pump::fda_blood_pump_3d_lbm_simplified_rotor",
-          "file": "omp/tests/cross_solver/blood_pump.rs",
-          "tier": "slow"
-        },
-        {
-          "filter": "blood_pump::fda_blood_pump_head_curve_and_euler_bounds",
-          "file": "omp/tests/cross_solver/blood_pump.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "boiling_and_films::comsol_102951_nickel_rod_rohsenow_boiling_and_fluent_rpi_partition",
-          "file": "omp/tests/cross_solver/boiling_and_films.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "boiling_and_films::fluent_vmfl072_falling_water_film_thickness_and_velocity_profile",
           "file": "omp/tests/cross_solver/boiling_and_films.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "bolt_tightening_sequence::five_m10_bolts_sequential_tightening_to_21kn_matches_comsol",
           "file": "omp/tests/cross_solver/bolt_tightening_sequence.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "capacitance_and_circuits::mapdl_vm120_shielded_microstrip_capacitance",
           "file": "omp/tests/cross_solver/capacitance_and_circuits.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "capacitance_and_circuits::mapdl_vm208_rl_circuit_with_cccs",
           "file": "omp/tests/cross_solver/capacitance_and_circuits.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "capacitance_and_circuits::mapdl_vm238_piezoresistive_wheatstone_bridge",
           "file": "omp/tests/cross_solver/capacitance_and_circuits.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "capacitance_and_circuits::mapdl_vm294_diode_rectifier_fourier_terms",
           "file": "omp/tests/cross_solver/capacitance_and_circuits.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "cells_and_stacks::comsol_li_battery_1d_capacity_at_01c",
           "file": "omp/tests/cross_solver/cells_and_stacks.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "cells_and_stacks::comsol_lib_single_particle_p2d_vs_spme_alignment",
           "file": "omp/tests/cross_solver/cells_and_stacks.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "cells_and_stacks::comsol_sei_formation_2000_cycle_capacity_fade",
           "file": "omp/tests/cross_solver/cells_and_stacks.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "cells_and_stacks::comsol_sofc_unit_cell_and_soec_faraday_conversion",
+          "filter": "cells_and_stacks::comsol_sofc_unit_cell_peak_power_and_electrolyser_faraday_rate",
           "file": "omp/tests/cross_solver/cells_and_stacks.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "compressible_flow::comsol_supersonic_ejector_driving_nozzle_choked_mass_flow",
           "file": "omp/tests/cross_solver/compressible_flow.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "compressible_flow::oblique_shock_and_prandtl_meyer_expansion_agree_with_fluent_cfx_comsol",
           "file": "omp/tests/cross_solver/compressible_flow.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "compression_and_spray::comsol_hcci_methane_compression_ignition_500k_ignites_400k_misfires",
           "file": "omp/tests/cross_solver/compression_and_spray.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "compression_and_spray::forte_vmfrt006_adiabatic_piston_compression_and_vmfrt007_closed_cycle_burn",
+          "filter": "compression_and_spray::forte_vmfrt006_adiabatic_piston_compression",
           "file": "omp/tests/cross_solver/compression_and_spray.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "conduction_and_radiation::cavity_and_cone_surface_to_surface_radiation_and_billet_cooling",
           "file": "omp/tests/cross_solver/conduction_and_radiation.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "conduction_and_radiation::comsol_nafems_radiation_convection_axisymmetric_and_shell",
           "file": "omp/tests/cross_solver/conduction_and_radiation.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "conduction_and_radiation::mapdl_vm104_freezing_slab_and_fluent_vmfl050_vmfl059",
           "file": "omp/tests/cross_solver/conduction_and_radiation.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contact_impact_and_wear::lsdyna_impact_001_rubber_sphere_rebound_matches_cor_band",
           "file": "omp/tests/cross_solver/contact_impact_and_wear.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contact_impact_and_wear::vm191_hertz_two_cylinders_mortar_contact_matches_mapdl",
           "file": "omp/tests/cross_solver/contact_impact_and_wear.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contact_impact_and_wear::vm265_elastic_rod_impact_on_rigid_wall_matches_mapdl",
           "file": "omp/tests/cross_solver/contact_impact_and_wear.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contact_impact_and_wear::vm286_archard_wear_block_matches_mapdl",
           "file": "omp/tests/cross_solver/contact_impact_and_wear.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contact_impact_and_wear::vm63_hertz_sphere_on_rigid_plane_matches_mapdl",
           "file": "omp/tests/cross_solver/contact_impact_and_wear.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contactor_closing::comsol_gallery_36671_plunger_against_spring_axi_fe",
           "file": "omp/tests/cross_solver/contactor_closing.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "contactor_closing::comsol_power_switch_400g_contactor_closing_window",
-          "file": "omp/tests/cross_solver/contactor_closing.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "contactor_closing::mapdl_vm171_permanent_magnet_with_elastic_keeper",
           "file": "omp/tests/cross_solver/contactor_closing.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "converter_losses::psim_frontiers_2025_igbt_conduction_and_switching_losses",
           "file": "omp/tests/cross_solver/converter_losses.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "current_heated_bodies::mapdl_vm119_joule_heated_wire_axisymmetric_fe",
           "file": "omp/tests/cross_solver/current_heated_bodies.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "current_heated_bodies::mapdl_vm215_current_heated_hemispherical_shell_with_hole",
           "file": "omp/tests/cross_solver/current_heated_bodies.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "current_heated_bodies::mapdl_vm223_electro_thermal_microactuator_coupled_pde_and_fe",
-          "file": "omp/tests/cross_solver/current_heated_bodies.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "cylinder_3d::dfg_3d1z_cylinder_in_square_channel_re20_lbm",
           "file": "omp/tests/cross_solver/cylinder_3d.rs",
-          "tier": "slow"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "ducts_and_silencers::comsol_flow_duct_lined_azimuthal_mode_attenuation_bound",
           "file": "omp/tests/cross_solver/ducts_and_silencers.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "ducts_and_silencers::comsol_helmholtz_resonator_and_wu2016_intake_resonator",
           "file": "omp/tests/cross_solver/ducts_and_silencers.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "ducts_and_silencers::comsol_muffler_cross_section_eigenmodes",
           "file": "omp/tests/cross_solver/ducts_and_silencers.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "ducts_and_silencers::mapdl_vm297_expansion_muffler_with_mean_flow",
           "file": "omp/tests/cross_solver/ducts_and_silencers.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "eddy_braking::comsol_falling_magnet_direct_motional_advection_vel_z_axi_fe",
+          "file": "omp/tests/cross_solver/eddy_braking.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "eddy_braking::comsol_falling_magnet_in_copper_tube_low_rm_axi_fe",
           "file": "omp/tests/cross_solver/eddy_braking.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "eddy_braking::lsdyna_emag004_team28_axisymmetric_levitation_force",
           "file": "omp/tests/cross_solver/eddy_braking.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "electronics_cooling::comsol_chip_cooling_base_air_gap_and_radiation",
           "file": "omp/tests/cross_solver/electronics_cooling.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "electronics_cooling::comsol_package_heatsink_cmy_thermal_contact",
           "file": "omp/tests/cross_solver/electronics_cooling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "exchangers_and_lines::comsol_concentric_double_pipe_crossflow_and_shell_tube_exchangers",
           "file": "omp/tests/cross_solver/exchangers_and_lines.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "exchangers_and_lines::mapdl_vm122_pipe_pressure_drop_and_vm126_heated_pipe_flow",
           "file": "omp/tests/cross_solver/exchangers_and_lines.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "external_flow::lsdyna_fluid003_channel_cylinder_and_comsol_flat_plate_110931",
           "file": "omp/tests/cross_solver/external_flow.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "external_flow::vmfl023_cylinder_re100_strouhal_lbm",
           "file": "omp/tests/cross_solver/external_flow.rs",
-          "tier": "gpu"
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "external_flow::vmfl036_sphere_re100_and_comsol_ahmed_body_3d_lbm",
+          "filter": "external_flow::vmfl036_sphere_re100_3d_lbm",
           "file": "omp/tests/cross_solver/external_flow.rs",
-          "tier": "slow"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "fire_code_conduction::fire_cooling_block_agrees_with_comsol_and_series",
           "file": "omp/tests/cross_solver/fire_code_conduction.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "fire_code_conduction::fire_multilayer_radiation_agrees_with_comsol",
           "file": "omp/tests/cross_solver/fire_code_conduction.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "flag_fsi::comsol_oscillating_fsi_turek_hron_fsi3_lbm",
           "file": "omp/tests/cross_solver/flag_fsi.rs",
-          "tier": "slow"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "flag_fsi::fsi3_flag_structural_modes_and_csm3_gravity_convergence",
           "file": "omp/tests/cross_solver/flag_fsi.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "flame_speed::ch4_air_gri30_laminar_flame_speed_agrees_with_chemkin_flamemaster_opensmoke",
           "file": "omp/tests/cross_solver/flame_speed.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "fracture_and_delamination::vm143_center_crack_plate_ki_agrees_with_mapdl",
           "file": "omp/tests/cross_solver/fracture_and_delamination.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "fracture_and_delamination::vm248_dcb_cohesive_zone_agrees_with_mapdl",
           "file": "omp/tests/cross_solver/fracture_and_delamination.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "fracture_and_delamination::vm262_thermal_crack_ki_agrees_with_mapdl",
+          "file": "omp/tests/cross_solver/fracture_and_delamination.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "fracture_and_delamination::vm46_enf_and_vm178_dcb_energy_release_rates_agree_with_mapdl",
           "file": "omp/tests/cross_solver/fracture_and_delamination.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "free_surface_and_marine::aqwa_mech_001_stability_and_aqwa_mech_004_moonpool_barge",
           "file": "omp/tests/cross_solver/free_surface_and_marine.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "free_surface_and_marine::mapdl_vm158_bobbing_buoy_hydrostatics_and_heave_motion",
           "file": "omp/tests/cross_solver/free_surface_and_marine.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "free_surface_and_marine::mapdl_vm304_annular_sloshing_modes_agree_with_mapdl_and_blevins",
           "file": "omp/tests/cross_solver/free_surface_and_marine.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "frictional_heating::brake_disc_frictional_heating_agrees_with_comsol",
           "file": "omp/tests/cross_solver/frictional_heating.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "frictional_heating::sliding_block_vm229_agrees_with_mapdl",
           "file": "omp/tests/cross_solver/frictional_heating.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "heat_pipe::comsol_heat_pipe_dry_conduction_vs_working_fluid",
           "file": "omp/tests/cross_solver/heat_pipe.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "iftomm_mechanisms::iftomm_andrews_squeezer_matches_opensim",
           "file": "omp/tests/cross_solver/iftomm_mechanisms.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "iftomm_mechanisms::iftomm_double_four_bar_matches_opensim_and_solidworks",
           "file": "omp/tests/cross_solver/iftomm_mechanisms.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "iftomm_mechanisms::iftomm_rectangular_bricard_matches_opensim",
           "file": "omp/tests/cross_solver/iftomm_mechanisms.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "iftomm_mechanisms::iftomm_spatial_slider_crank_matches_mbdyn_and_solidworks",
           "file": "omp/tests/cross_solver/iftomm_mechanisms.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "iftomm_mechanisms::iftomm_stiff_flyball_governor_matches_adams",
           "file": "omp/tests/cross_solver/iftomm_mechanisms.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "induction_heating::induction_heating_copper_cylinder_agrees_with_comsol",
           "file": "omp/tests/cross_solver/induction_heating.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "internal_flow::vmfl005_laminar_pipe_and_vmfl003_turbulent_pipe",
           "file": "omp/tests/cross_solver/internal_flow.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "internal_flow::vmfl007_non_newtonian_carreau_yasuda_duct_lbm",
           "file": "omp/tests/cross_solver/internal_flow.rs",
-          "tier": "gpu"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "internal_flow::vmfl010_tee_split_vmfl064_expansion_vmfl063_blunt_plate_and_vmfl021_orifice",
           "file": "omp/tests/cross_solver/internal_flow.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "laminates::comsol62_eight_ply_laminate_full_matrices_agree_with_stored_solution",
+          "file": "omp/tests/cross_solver/laminates.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "laminates::comsol_composite_cylinder_buckling_layup_ranking_and_loads_match",
           "file": "omp/tests/cross_solver/laminates.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "laminates::comsol_eight_ply_laminate_flexibility_matrix_matches",
           "file": "omp/tests/cross_solver/laminates.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "laminates::comsol_layered_shell_ply_stresses_and_failure_indices_match",
           "file": "omp/tests/cross_solver/laminates.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "laminates::vm82_simply_supported_cross_ply_laminate_matches_mapdl",
           "file": "omp/tests/cross_solver/laminates.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "large_deflection_and_buckling::comsol_truss_tower_linear_buckling_matches_euler_and_comsol",
           "file": "omp/tests/cross_solver/large_deflection_and_buckling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "large_deflection_and_buckling::hinged_cylindrical_shell_prebuckling_path_matches_comsol_and_vm17",
           "file": "omp/tests/cross_solver/large_deflection_and_buckling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "large_deflection_and_buckling::hinged_cylindrical_shell_snap_through_path_matches_comsol_and_vm17",
+          "file": "omp/tests/cross_solver/large_deflection_and_buckling.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "large_deflection_and_buckling::vm26_large_deflection_cantilever_matches_mapdl",
           "file": "omp/tests/cross_solver/large_deflection_and_buckling.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "large_deflection_and_buckling::vm309_cruciform_torsional_buckling_matches_mapdl",
+          "file": "omp/tests/cross_solver/large_deflection_and_buckling.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "lattice_update_rate::fluidx3d_reference_metadata_and_omp_lbm_empty_d3q19_box_smoke",
           "file": "omp/tests/cross_solver/lattice_update_rate.rs",
-          "tier": "gpu"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "le10_stress_and_cost::le10_tet10_and_hexa20_stress_agreement",
           "file": "omp/tests/cross_solver/le10_stress_and_cost.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "line_impedance_and_reflection::comsol_coaxial_cable_impedance",
           "file": "omp/tests/cross_solver/line_impedance_and_reflection.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "line_impedance_and_reflection::comsol_microstrip_discontinuity_tdr_delays_and_s11_notch",
           "file": "omp/tests/cross_solver/line_impedance_and_reflection.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "line_impedance_and_reflection::comsol_microstrip_single_ended_and_differential_impedance",
           "file": "omp/tests/cross_solver/line_impedance_and_reflection.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "line_impedance_and_reflection::comsol_parallel_wires_impedance_8mm_spacing",
           "file": "omp/tests/cross_solver/line_impedance_and_reflection.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "loudspeaker::comsol_loudspeaker_driver_axisymmetric_motor_bl",
           "file": "omp/tests/cross_solver/loudspeaker.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "loudspeaker::comsol_lumped_loudspeaker_driver_fs_and_700hz_spl",
           "file": "omp/tests/cross_solver/loudspeaker.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "lpbf_distortion::ansys_am_mech_001_in718_five_post_beam_distortion",
           "file": "omp/tests/cross_solver/lpbf_distortion.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "lpbf_distortion::ansys_am_mech_003_ti64_double_cantilever_springback",
           "file": "omp/tests/cross_solver/lpbf_distortion.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "lpbf_distortion::ansys_am_mech_006_in625_70mm_cantilever_distortion_and_compensation",
           "file": "omp/tests/cross_solver/lpbf_distortion.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "magnetic_force_and_inductance::comsol_400kva_transformer_131001_losses_and_efficiency",
-          "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::comsol_generator_2d_2122_open_circuit_emf",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::comsol_linear_motor_2d_102731_force_and_losses",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::comsol_magnetized_rods_55871_force_and_torque",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::comsol_mutual_inductance_coil_group_12679",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::mapdl_vm121_lsdyna_emag006_voltage_forced_coil_transient",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::mapdl_vm166_eddy_current_hollow_cylinder",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::mapdl_vm169_permanent_magnet_air_gap_circuit",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::mapdl_vm206_stranded_coil_dc_and_ac",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "magnetic_force_and_inductance::mapdl_vm213_nonlinear_transformer_differential_inductance",
           "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "magnetic_force_and_inductance::mapdl_vm233_vm241_team20_plunger_2d_cross_section",
-          "file": "omp/tests/cross_solver/magnetic_force_and_inductance.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mbb_beam::cantilever_3d_matches_top3d125_compliance",
           "file": "omp/tests/cross_solver/mbb_beam.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mbb_beam::mbb_2d_half_beam_matches_top99neo_and_top88",
           "file": "omp/tests/cross_solver/mbb_beam.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "mbb_beam::mbb_2d_published_resolution_300x100_matches_top99neo_t1",
+          "file": "omp/tests/cross_solver/mbb_beam.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mechanisms_and_gears::comsol_bevel_and_helical_gear_pairs_match_forces_and_torques",
           "file": "omp/tests/cross_solver/mechanisms_and_gears.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mechanisms_and_gears::vm195_toggle_mechanism_spring_force_matches_mapdl",
           "file": "omp/tests/cross_solver/mechanisms_and_gears.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mechanisms_and_gears::vm239_slider_crank_kinematics_matches_mapdl",
           "file": "omp/tests/cross_solver/mechanisms_and_gears.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mhd_channel::comsol_hartmann_boundary_layer_coupled_2d_fvm",
           "file": "omp/tests/cross_solver/mhd_channel.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "mhd_channel::comsol_hartmann_boundary_layer_lbm_2d",
           "file": "omp/tests/cross_solver/mhd_channel.rs",
-          "tier": "gpu"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "modes_and_random_vibration::comsol_random_vibration_deep_beam_matches_mode_and_peak_psd",
           "file": "omp/tests/cross_solver/modes_and_random_vibration.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "modes_and_random_vibration::comsol_rotating_blade_at_rest_and_temperature_shifted_clamped_beam_match",
           "file": "omp/tests/cross_solver/modes_and_random_vibration.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "modes_and_random_vibration::vm68_two_mass_modes_and_frequency_response_match_mapdl",
           "file": "omp/tests/cross_solver/modes_and_random_vibration.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "motor_noise::comsol_pmsm_6pole_radial_maxwell_pressure_and_2360hz_radiation",
-          "file": "omp/tests/cross_solver/motor_noise.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "nafems_element_errors::nafems_fv32_and_scordelis_lo_element_errors_match_published_solvers",
           "file": "omp/tests/cross_solver/nafems_element_errors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "nafems_element_errors::nafems_le1_and_le10_element_errors_match_published_solvers",
           "file": "omp/tests/cross_solver/nafems_element_errors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "participating_radiation::cylindrical_furnace_long_and_short_scattering_benchmarks",
           "file": "omp/tests/cross_solver/participating_radiation.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "participating_radiation::fvm_component_rad_sigma_s_attenuates_radiative_flux",
           "file": "omp/tests/cross_solver/participating_radiation.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "permanent_magnet_motors::comsol_axial_flux_3d_mean_radius_scaling_check",
-          "file": "omp/tests/cross_solver/permanent_magnet_motors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "permanent_magnet_motors::comsol_ipm_8p48s_dq_and_template_torque",
           "file": "omp/tests/cross_solver/permanent_magnet_motors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "permanent_magnet_motors::comsol_linear_magnetic_gear_11_to_4_force_ratio",
           "file": "omp/tests/cross_solver/permanent_magnet_motors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "permanent_magnet_motors::comsol_spm_10p12s_concentrated_winding_torque",
           "file": "omp/tests/cross_solver/permanent_magnet_motors.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "plastic_cantilever::elastic_cantilever_matches_abaqus_and_code_aster",
           "file": "omp/tests/cross_solver/plastic_cantilever.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "plastic_cantilever::plastic_cantilever_onset_and_moderate_load_match_code_aster",
           "file": "omp/tests/cross_solver/plastic_cantilever.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "plasticity::comsol_bar_necking_voce_hardening_matches_pre_necking_force_and_radius",
+          "filter": "plasticity::comsol_bar_necking_finite_strain_j2_pre_peak_force_and_radius",
           "file": "omp/tests/cross_solver/plasticity.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "plasticity::comsol_bar_small_strain_j2_option_overshoots_the_published_force_at_2p5_mm",
+          "file": "omp/tests/cross_solver/plasticity.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "plasticity::vm296_adiabatic_taylor_quinney_plastic_heating_matches_mapdl_range",
           "file": "omp/tests/cross_solver/plasticity.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "plasticity::vm7_coaxial_pipe_plastic_compression_matches_mapdl",
           "file": "omp/tests/cross_solver/plasticity.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "plasticity::vm80_elastic_plastic_spring_mass_step_response_matches_mapdl",
           "file": "omp/tests/cross_solver/plasticity.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "pump_and_propellers::comsol_centrifugal_pump_curve_power_efficiency_and_affinity_laws",
-          "file": "omp/tests/cross_solver/pump_and_propellers.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "pump_and_propellers::hover_rotor_3d_lbm_thrust_torque_and_momentum_theory",
-          "file": "omp/tests/cross_solver/pump_and_propellers.rs",
-          "tier": "slow"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "r744_heat_pump::transcritical_r744_heat_pump_agrees_with_amesim_and_measurements",
           "file": "omp/tests/cross_solver/r744_heat_pump.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "rotors_and_bearings::comsol_journal_bearing_analytic_tangent_matches_finite_perturbation",
           "file": "omp/tests/cross_solver/rotors_and_bearings.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "rotors_and_bearings::vm199_oil_film_bearing_all_eight_coefficients_match_mapdl",
           "file": "omp/tests/cross_solver/rotors_and_bearings.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "rotors_and_bearings::vm261_shaft_on_isotropic_bearings_critical_modes_match_mapdl",
           "file": "omp/tests/cross_solver/rotors_and_bearings.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "rubber_sma_and_soil::comsol_geomech_clay_footing_drucker_prager_yield_and_capacity",
-          "file": "omp/tests/cross_solver/rubber_sma_and_soil.rs",
-          "tier": "model"
+          "filter": "rubber_and_sma::vm251_sma_superelastic_plateaus_match_mapdl",
+          "file": "omp/tests/cross_solver/rubber_and_sma.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
-          "filter": "rubber_sma_and_soil::vm251_sma_superelastic_plateaus_match_mapdl",
-          "file": "omp/tests/cross_solver/rubber_sma_and_soil.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "rubber_sma_and_soil::vm56_mooney_rivlin_pressurized_cylinder_matches_mapdl",
-          "file": "omp/tests/cross_solver/rubber_sma_and_soil.rs",
-          "tier": "model"
+          "filter": "rubber_and_sma::vm56_mooney_rivlin_pressurized_cylinder_matches_mapdl",
+          "file": "omp/tests/cross_solver/rubber_and_sma.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "runaway_spread::comsol_thermal_runaway_propagation_22kj_doc_and_32kj_model_file",
           "file": "omp/tests/cross_solver/runaway_spread.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "si_engine_cycle::gt_power_applied_sciences_2021_si_engine_1800_and_3000_rpm",
-          "file": "omp/tests/cross_solver/si_engine_cycle.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "spark_gap_and_induction::multi_solver_axisymmetric_spark_gap_energy",
           "file": "omp/tests/cross_solver/spark_gap_and_induction.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "spark_gap_and_induction::multi_solver_induction_heated_aluminum_rod_loss",
           "file": "omp/tests/cross_solver/spark_gap_and_induction.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "strain_life_and_counting::astm_e1049_cycle_counting_and_damage_agree_with_comsol",
           "file": "omp/tests/cross_solver/strain_life_and_counting.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
+        },
+        {
+          "filter": "strain_life_and_counting::astm_e1049_damage_with_exact_bin_centers_agrees_with_comsol62_stored_solution",
+          "file": "omp/tests/cross_solver/strain_life_and_counting.rs",
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "strain_life_and_counting::cylinder_with_hole_neuber_swt_and_component_agree_with_comsol",
           "file": "omp/tests/cross_solver/strain_life_and_counting.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "structures_in_fluid::comsol_coupled_vibrations_disk_backed_by_air_cylinder",
           "file": "omp/tests/cross_solver/structures_in_fluid.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "structures_in_fluid::mapdl_vm177_submerged_ring_in_fluid",
           "file": "omp/tests/cross_solver/structures_in_fluid.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "structures_in_fluid::mapdl_vm282_piston_fluid_coupled_modes",
           "file": "omp/tests/cross_solver/structures_in_fluid.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "submarine_cable::comsol_submarine_cable_02_capacitance_curved_p2_fe",
           "file": "omp/tests/cross_solver/submarine_cable.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "submarine_cable::comsol_submarine_cable_04_05_06_inductive_bonding_and_coupled_thermal",
           "file": "omp/tests/cross_solver/submarine_cable.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "team_curves::comsol_team30a_single_phase_induction_motor_curves",
           "file": "omp/tests/cross_solver/team_curves.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "team_curves::team28_levitated_aluminum_plate_equilibrium_height",
           "file": "omp/tests/cross_solver/team_curves.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermal_bridges::thermal_bridge_2d_composite_structure_agrees_with_comsol",
           "file": "omp/tests/cross_solver/thermal_bridges.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermal_bridges::thermal_bridge_3d_iron_bar_agrees_with_comsol",
           "file": "omp/tests/cross_solver/thermal_bridges.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermal_bridges::thermal_bridge_3d_two_floors_agrees_with_comsol",
           "file": "omp/tests/cross_solver/thermal_bridges.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermal_contact_and_stress::comsol_fire_effects_beam_eurocode3_thermal_stress",
           "file": "omp/tests/cross_solver/thermal_contact_and_stress.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermal_contact_and_stress::mapdl_vm23_gap_closing_and_thermal_contact",
           "file": "omp/tests/cross_solver/thermal_contact_and_stress.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermoelectric_leg::thermoelectric_cooler_3d_and_lumped_agree_with_comsol",
           "file": "omp/tests/cross_solver/thermoelectric_leg.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "thermoelectric_leg::thermoelectric_leg_agrees_with_comsol",
           "file": "omp/tests/cross_solver/thermoelectric_leg.rs",
-          "tier": "model"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "topology_and_uncertainty::ansys_wb_mech_104_cantilever_half_volume_compliance",
           "file": "omp/tests/cross_solver/topology_and_uncertainty.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "topology_and_uncertainty::comsol_ishigami_sobol_indices_and_moments",
           "file": "omp/tests/cross_solver/topology_and_uncertainty.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "viscous_damper_heating::comsol_fluid_damper_viscous_heating_and_oil_conductivity_sensitivity",
-          "file": "omp/tests/cross_solver/viscous_damper_heating.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "washing_machine::washing_machine_walks_when_unbalanced_and_stays_stable_when_balanced",
           "file": "omp/tests/cross_solver/washing_machine.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         },
         {
           "filter": "water_hammer::comsol_20m_steel_pipe_water_hammer_agrees_with_joukowsky_and_comsol",
           "file": "omp/tests/cross_solver/water_hammer.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "water_hammer::tsnet_hammer_two_pipe_reservoir_valve_closure_agrees_with_moc_theory",
-          "file": "omp/tests/cross_solver/water_hammer.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "wave_devices::floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction",
-          "file": "omp/tests/cross_solver/wave_devices.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "wave_devices::rm3_wec_float_hydrodynamics_and_pto_damped_heave_rao",
-          "file": "omp/tests/cross_solver/wave_devices.rs",
-          "tier": "fast"
+          "tier": "model",
+          "ignored": false
         }
       ]
     },
     "daq": {
-      "default_tier": "fast",
+      "default_tier": "model",
       "tiers_present": [
-        "fast"
+        "fast",
+        "model"
       ],
-      "test_count": 14,
+      "test_count": 36,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 14
+        "fast": 14,
+        "model": 22
       },
       "tests": [
         {
           "filter": "csv_header_variants::csv_header_variants",
           "file": "omp/tests/daq/csv_header_variants.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_quoted_field_may_contain_the_delimiter",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_rfc4180_crlf_bom_quoted_names_with_units",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_semicolon_decimal_comma_quoted_names",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_tab_separated_with_units_row",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_time_column_units_are_converted_to_seconds",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_unreadable_files_are_rejected",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "csv_header_variants::merged_csv_dialect_fixtures::csv_whitespace_separated_numbers_with_comments_and_blank_lines",
+          "file": "omp/tests/daq/csv_header_variants.rs",
+          "tier": "model"
         },
         {
           "filter": "drive_cycle_published_values::published_cycle_durations_and_distances",
@@ -4751,9 +5327,59 @@
           "tier": "fast"
         },
         {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_dataset_attributes_give_units_and_time_base",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_malformed_files_are_rejected",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_sibling_time_dataset_and_chunked_deflate_dataset",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_timing_attributes_of_the_parent_group_and_wide_types",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_unusable_datasets_are_reported_and_skipped",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hdf5_libhdf5_fixtures::hdf5_variable_length_string_attribute_gives_the_unit",
+          "file": "omp/tests/daq/hdf5_libhdf5_fixtures.rs",
+          "tier": "model"
+        },
+        {
           "filter": "mdf4_sorted_conversions::mdf4_sorted_group_with_linear_conversion",
           "file": "omp/tests/daq/mdf4_sorted_conversions.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "mdf4_spec_fixtures::mdf4_header_list_data_list_compressed_transposed_blocks",
+          "file": "omp/tests/daq/mdf4_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mdf4_spec_fixtures::mdf4_malformed_files_are_rejected",
+          "file": "omp/tests/daq/mdf4_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mdf4_spec_fixtures::mdf4_sorted_group_channels_units_and_values",
+          "file": "omp/tests/daq/mdf4_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mdf4_spec_fixtures::mdf4_unsorted_interleaved_groups_with_record_ids",
+          "file": "omp/tests/daq/mdf4_spec_fixtures.rs",
+          "tier": "model"
         },
         {
           "filter": "mdf4_unsorted_compressed::mdf4_sorted_dz_with_transposition",
@@ -4789,6 +5415,31 @@
           "filter": "tdms_interleaved_bigendian::tdms_interleaved_big_endian_with_time_channel",
           "file": "omp/tests/daq/tdms_interleaved_bigendian.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "tdms_spec_fixtures::tdms_daqmx_linear_scales",
+          "file": "omp/tests/daq/tdms_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "tdms_spec_fixtures::tdms_daqmx_valid_file_reports_no_warnings",
+          "file": "omp/tests/daq/tdms_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "tdms_spec_fixtures::tdms_endianness_is_per_segment_and_interleaved_layout_is_decoded",
+          "file": "omp/tests/daq/tdms_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "tdms_spec_fixtures::tdms_three_segments_properties_and_data_types",
+          "file": "omp/tests/daq/tdms_spec_fixtures.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "tdms_spec_fixtures::tdms_truncated_and_malformed_files",
+          "file": "omp/tests/daq/tdms_spec_fixtures.rs",
+          "tier": "model"
         }
       ]
     },
@@ -5014,11 +5665,11 @@
         "model",
         "slow"
       ],
-      "test_count": 159,
+      "test_count": 169,
       "ignored_count": 7,
       "counts_by_tier": {
         "fast": 51,
-        "model": 99,
+        "model": 109,
         "slow": 9
       },
       "tests": [
@@ -5135,6 +5786,16 @@
         {
           "filter": "beam_tension_frequency_shift::beam_tension_frequency_shift",
           "file": "omp/tests/fea/beam_tension_frequency_shift.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "bimetal_strip_model_level_tie::bimetal_strip_model_level_tie",
+          "file": "omp/tests/fea/bimetal_strip_model_level_tie.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "bimetal_strip_model_level_tie::bimetal_strip_model_level_tie_linear_static",
+          "file": "omp/tests/fea/bimetal_strip_model_level_tie.rs",
           "tier": "model"
         },
         {
@@ -5505,6 +6166,21 @@
           "tier": "model"
         },
         {
+          "filter": "options_fe_contact::segment_contact_carries_a_beam_between_the_nodes_and_node_cloud_contact_lets_it_fall",
+          "file": "omp/tests/fea/options_fe_contact.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_fe_contact::shell_surface_mesh_contact_rests_at_the_swept_radius_and_carries_the_weight",
+          "file": "omp/tests/fea/options_fe_contact.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_fe_solid::drucker_prager_match_choice_sets_the_uniaxial_tensile_yield_and_the_final_stretch",
+          "file": "omp/tests/fea/options_fe_solid.rs",
+          "tier": "model"
+        },
+        {
           "filter": "orthotropic_plate_navier::orthotropic_plate_navier_ancf3423",
           "file": "omp/tests/fea/orthotropic_plate_navier.rs",
           "tier": "fast"
@@ -5636,29 +6312,39 @@
           "tier": "model"
         },
         {
+          "filter": "soft_nitinol_stent_component::merged_nitinol_and_womersley::nitinol_superelastic_hysteresis_and_stent_cof_rrf",
+          "file": "omp/tests/fea/soft_nitinol_stent_component.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "soft_nitinol_stent_component::merged_nitinol_and_womersley::womersley_poiseuille_limit_and_pulsatile_fsi_cycle",
+          "file": "omp/tests/fea/soft_nitinol_stent_component.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "soft_nitinol_stent_component::soft_nitinol_stent_crimp_deploy_hysteresis",
           "file": "omp/tests/fea/soft_nitinol_stent_component.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "soft_pneumatic_actuator_component::merged_options_soft::custom_neo_hookean_wall_bends_as_the_independent_moment_balance_of_its_shear_modulus",
+          "file": "omp/tests/fea/soft_pneumatic_actuator_component.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "soft_pneumatic_actuator_component::merged_pneumatic_charging::pneumatic_actuator_monotonic_curvature_and_charging",
+          "file": "omp/tests/fea/soft_pneumatic_actuator_component.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "soft_pneumatic_actuator_component::pneumatic_curvature_matches_independent_moment_balance",
+          "file": "omp/tests/fea/soft_pneumatic_actuator_component.rs",
           "tier": "model"
         },
         {
           "filter": "soft_pneumatic_actuator_component::soft_pneumatic_actuator_and_coupled_cavity_driver",
           "file": "omp/tests/fea/soft_pneumatic_actuator_component.rs",
           "tier": "model"
-        },
-        {
-          "filter": "soft_pneumatic_nitinol_fsi::nitinol_superelastic_hysteresis_and_stent_cof_rrf",
-          "file": "omp/tests/fea/soft_pneumatic_nitinol_fsi.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "soft_pneumatic_nitinol_fsi::pneumatic_actuator_monotonic_curvature_and_charging",
-          "file": "omp/tests/fea/soft_pneumatic_nitinol_fsi.rs",
-          "tier": "fast"
-        },
-        {
-          "filter": "soft_pneumatic_nitinol_fsi::womersley_poiseuille_limit_and_pulsatile_fsi_cycle",
-          "file": "omp/tests/fea/soft_pneumatic_nitinol_fsi.rs",
-          "tier": "fast"
         },
         {
           "filter": "solid_cantilever_tip_load::solid_cantilever_tip_load",
@@ -5687,6 +6373,21 @@
         },
         {
           "filter": "solids_and_manufacturing_options::herting_modal_reduction_matches_full_and_craig_bampton",
+          "file": "omp/tests/fea/solids_and_manufacturing_options.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "solids_and_manufacturing_options::merged_options_weld::gaussian_surface_moving_source_heats_the_wired_plate_by_the_absorbed_energy",
+          "file": "omp/tests/fea/solids_and_manufacturing_options.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "solids_and_manufacturing_options::merged_options_weld::gaussian_surface_weld_process_delivers_the_absorbed_energy_to_the_top_face",
+          "file": "omp/tests/fea/solids_and_manufacturing_options.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "solids_and_manufacturing_options::merged_options_weld::gaussian_surface_weld_process_makes_a_hot_spot_in_the_top_face",
           "file": "omp/tests/fea/solids_and_manufacturing_options.rs",
           "tier": "model"
         },
@@ -5928,24 +6629,14 @@
         "model",
         "helper"
       ],
-      "test_count": 26,
+      "test_count": 33,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 21,
-        "model": 4,
-        "helper": 1
+        "helper": 1,
+        "model": 11
       },
       "tests": [
-        {
-          "filter": "ctl_fmu_actuator_lag_demo_matches_analytic::demo_fmu_output_is_the_first_order_lag_of_the_command",
-          "file": "omp/tests/fmi/ctl_fmu_actuator_lag_demo_matches_analytic.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "ctl_fmu_actuator_lag_demo_matches_analytic::demo_temperature_follows_the_lagged_heater_response",
-          "file": "omp/tests/fmi/ctl_fmu_actuator_lag_demo_matches_analytic.rs",
-          "tier": "model"
-        },
         {
           "filter": "ctl_fmu_builtin_lag_matches_analytic::block_configuration_errors_name_the_problem",
           "file": "omp/tests/fmi/ctl_fmu_builtin_lag_matches_analytic.rs",
@@ -5960,6 +6651,16 @@
           "filter": "ctl_fmu_builtin_lag_matches_analytic::communication_step_holds_the_output_between_points",
           "file": "omp/tests/fmi/ctl_fmu_builtin_lag_matches_analytic.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "ctl_fmu_builtin_lag_matches_analytic::merged_ctl_fmu_actuator_lag_demo_matches_analytic::demo_fmu_output_is_the_first_order_lag_of_the_command",
+          "file": "omp/tests/fmi/ctl_fmu_builtin_lag_matches_analytic.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "ctl_fmu_builtin_lag_matches_analytic::merged_ctl_fmu_actuator_lag_demo_matches_analytic::demo_temperature_follows_the_lagged_heater_response",
+          "file": "omp/tests/fmi/ctl_fmu_builtin_lag_matches_analytic.rs",
+          "tier": "model"
         },
         {
           "filter": "ctl_fmu_builtin_lag_matches_analytic::run_with_a_missing_fmu_file_fails_with_the_file_name",
@@ -5995,6 +6696,11 @@
           "filter": "fmi2_model_description_schema::fmi2_model_structure_lists_the_outputs_by_one_based_index",
           "file": "omp/tests/fmi/fmi2_model_description_schema.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "fmi2_model_description_schema::merged_fmi_and_tdpf_availability::fmi_and_tdpf_availability_queries",
+          "file": "omp/tests/fmi/fmi2_model_description_schema.rs",
+          "tier": "model"
         },
         {
           "filter": "fmi3_model_description_fields::fmi3_description_parses_back_into_the_interface",
@@ -6065,6 +6771,36 @@
           "filter": "fmu_zip_roundtrip_and_layout::zip_writer_and_reader_round_trip_stored_and_compressed_entries",
           "file": "omp/tests/fmi/fmu_zip_roundtrip_and_layout.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "model_description_spec_files::fmi2_hand_written_description_is_read_field_by_field",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "model_description_spec_files::fmi2_unit_declared_in_type_definitions",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "model_description_spec_files::fmi3_hand_written_description_is_read_field_by_field",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "model_description_spec_files::fmi3_unit_declared_in_type_definitions",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "model_description_spec_files::invalid_descriptions_are_rejected",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "model_description_spec_files::model_exchange_only_description_has_no_cosimulation_identifier",
+          "file": "omp/tests/fmi/model_description_spec_files.rs",
+          "tier": "model"
         }
       ]
     },
@@ -6075,28 +6811,28 @@
         "model",
         "slow"
       ],
-      "test_count": 96,
+      "test_count": 132,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 25,
-        "model": 65,
+        "fast": 22,
+        "model": 104,
         "slow": 6
       },
       "tests": [
         {
-          "filter": "a1_g6_cantera_kinetics_and_flames::cantera_g6_rop_and_cvodes_sensitivity",
-          "file": "omp/tests/gas/a1_g6_cantera_kinetics_and_flames.rs",
-          "tier": "fast"
+          "filter": "cantera_kinetics_and_flames::cantera_rop_and_cvodes_sensitivity",
+          "file": "omp/tests/gas/cantera_kinetics_and_flames.rs",
+          "tier": "model"
         },
         {
-          "filter": "a1_g6_cantera_kinetics_and_flames::cantera_g6_shock_tube_and_1d_flames_with_flamelet_lut",
-          "file": "omp/tests/gas/a1_g6_cantera_kinetics_and_flames.rs",
-          "tier": "fast"
+          "filter": "cantera_kinetics_and_flames::cantera_shock_tube_and_1d_flames_with_flamelet_lut",
+          "file": "omp/tests/gas/cantera_kinetics_and_flames.rs",
+          "tier": "model"
         },
         {
-          "filter": "a1_g6_cantera_kinetics_and_flames::cantera_g6_steady_psr_and_tear_stream_network",
-          "file": "omp/tests/gas/a1_g6_cantera_kinetics_and_flames.rs",
-          "tier": "fast"
+          "filter": "cantera_kinetics_and_flames::cantera_steady_psr_and_tear_stream_network",
+          "file": "omp/tests/gas/cantera_kinetics_and_flames.rs",
+          "tier": "model"
         },
         {
           "filter": "chem_burner_flame_adiabatic_temperature::burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature",
@@ -6230,6 +6966,96 @@
         },
         {
           "filter": "gas_chemistry_options_coverage::gas_pipe_dittus_boelter_wall_heat_option",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_equilibrium_composition_modes_reach_the_stoichiometric_flame_temperature",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_equilibrium_mechanisms_air_and_dodecane",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_equilibrium_tp_mode_and_temperature_sweep_dissociate_with_temperature",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_flame_custom_mechanism_file_matches_the_preset_flame_speed",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_flame_dodecane_preset_is_rejected_for_missing_transport_data",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_flame_options",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_flame_pressure_sweep_and_dodecane_flame_speed",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_ignition_dodecane_preset_delay_follows_arrhenius_behaviour",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_ignition_horizontal_axis_option_sets_the_abscissa_of_the_delay_curve",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_ignition_options",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_properties_composition_modes_follow_the_ideal_gas_law",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_properties_mechanisms_give_the_same_air",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_reactor_composition_modes_conserve_enthalpy_to_the_flame_state",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_reactor_dodecane_preset_keeps_inert_air_at_temperature",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_reactor_mechanisms_and_psr",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_transport_composition_modes_match_their_stoichiometric_equivalents",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_transport_dodecane_preset_is_rejected_for_missing_transport_data",
+          "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "gas_chemistry_options_coverage::merged_options_chem::chem_transport_mechanisms_reproduce_the_air_table",
           "file": "omp/tests/gas/gas_chemistry_options_coverage.rs",
           "tier": "model"
         },
@@ -6504,6 +7330,96 @@
           "tier": "fast"
         },
         {
+          "filter": "options_gas::ambient_burned_composition_fills_a_flow_through_volume_with_the_combustion_products",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::ambient_mass_fraction_composition_fills_a_flow_through_volume",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::closed_duct_burned_composition_stays_at_the_initial_state",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::closed_reactor_composition_modes_describe_the_same_or_the_burned_mixture",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::closed_reactor_fuel_air_mixture_composition_burns_to_the_complete_combustion_state",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::closed_reactor_one_step_calibrated_and_detailed_chemistry_ignite",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::cylinder_burned_composition_compresses_with_the_gamma_of_the_products",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::cylinder_initial_composition_sets_the_compression_pressure_ratio",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::duct_constant_darcy_factor_sets_the_flow_for_a_given_pressure_difference",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::duct_dittus_boelter_wall_heat_matches_the_ntu_formula",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::flowing_combustor_burns_the_injected_fuel_with_either_chemistry_model",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::nozzle_3d_model_without_asymmetry_reproduces_the_2d_solution",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::nozzle_double_flux_contacts_keep_the_integral_thrust_of_the_conservative_scheme",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::nozzle_external_region_cross_flow_loads_the_nozzle_sideways",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::nozzle_finite_rate_kinetics_match_the_cantera_constant_volume_reactor",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::rotary_rotor_burned_composition_expands_with_the_gamma_of_the_products",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::rotary_rotor_initial_composition_changes_the_expansion_minimum_through_gamma",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_gas::volume_one_step_and_equilibrium_chemistry_reach_their_constant_volume_states",
+          "file": "omp/tests/gas/options_gas.rs",
+          "tier": "model"
+        },
+        {
           "filter": "rayleigh_heat_choking::rayleigh_heat_choking_m03_and_m05",
           "file": "omp/tests/gas/rayleigh_heat_choking.rs",
           "tier": "fast"
@@ -6571,11 +7487,11 @@
         "fast",
         "model"
       ],
-      "test_count": 40,
+      "test_count": 47,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 6,
-        "model": 34
+        "model": 41
       },
       "tests": [
         {
@@ -6595,6 +7511,21 @@
         },
         {
           "filter": "graetz_entry_length::graetz_laminar_developed_nusselt_and_limits",
+          "file": "omp/tests/hydraulics/graetz_entry_length.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "graetz_entry_length::graetz_series_reference_is_correct",
+          "file": "omp/tests/hydraulics/graetz_entry_length.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "graetz_entry_length::graetz_thermal_entry_enhancement_matches_exact_series",
+          "file": "omp/tests/hydraulics/graetz_entry_length.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "graetz_entry_length::graetz_uniform_wall_flux_nusselt_h",
           "file": "omp/tests/hydraulics/graetz_entry_length.rs",
           "tier": "model"
         },
@@ -6621,6 +7552,11 @@
         {
           "filter": "hyd_pipe_user_htc_dittus_boelter::pipe_user_htc_dittus_boelter",
           "file": "omp/tests/hydraulics/hyd_pipe_user_htc_dittus_boelter.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "hyd_turbine_francis_pelton_kaplan_power::hyd_turbine_runner_types_shaft_housing_and_thermal_heating",
+          "file": "omp/tests/hydraulics/hyd_turbine_francis_pelton_kaplan_power.rs",
           "tier": "model"
         },
         {
@@ -6724,6 +7660,11 @@
           "tier": "model"
         },
         {
+          "filter": "hydraulics_pump_table_curve_operating_point::pump_table_curve_operating_point",
+          "file": "omp/tests/hydraulics/hydraulics_pump_table_curve_operating_point.rs",
+          "tier": "model"
+        },
+        {
           "filter": "hydraulics_rayleigh_collapse_time::rayleigh_collapse_time",
           "file": "omp/tests/hydraulics/hydraulics_rayleigh_collapse_time.rs",
           "tier": "fast"
@@ -6759,6 +7700,16 @@
           "tier": "model"
         },
         {
+          "filter": "hydraulics_water_hammer_two_series_pipes_moc_reference::water_hammer_two_series_pipes_valve_closure_matches_frictionless_moc_reference",
+          "file": "omp/tests/hydraulics/hydraulics_water_hammer_two_series_pipes_moc_reference.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_hyd::tank_liquid_choice_sets_the_laminar_pressure_drop_and_reynolds_number",
+          "file": "omp/tests/hydraulics/options_hyd.rs",
+          "tier": "model"
+        },
+        {
           "filter": "unsteady_friction_vardy_brown_decay::glycol_and_diesel_property_points_and_laminar_pipe_viscosity",
           "file": "omp/tests/hydraulics/unsteady_friction_vardy_brown_decay.rs",
           "tier": "model"
@@ -6786,11 +7737,11 @@
         "fast",
         "model"
       ],
-      "test_count": 59,
+      "test_count": 81,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 50,
-        "model": 9
+        "model": 31
       },
       "tests": [
         {
@@ -6857,6 +7808,16 @@
           "filter": "coffin_manson_norris_landzberg_lesit::lesit_and_bayerer_power_cycling",
           "file": "omp/tests/life/coffin_manson_norris_landzberg_lesit.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "life_aging_feedback_bearing_and_gear_backlash::ctl_life_bearing_and_wear_feedback_modify_bearing_clearance",
+          "file": "omp/tests/life/life_aging_feedback_bearing_and_gear_backlash.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_aging_feedback_bearing_and_gear_backlash::ctl_life_gear_feedback_runs_and_accumulates_wear",
+          "file": "omp/tests/life/life_aging_feedback_bearing_and_gear_backlash.rs",
+          "tier": "model"
         },
         {
           "filter": "life_aging_feedback_coupling::life_battery_aging_feedback_two_way_and_step_halving",
@@ -6929,6 +7890,81 @@
           "tier": "fast"
         },
         {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws::aging_model_and_insulation_class_options_follow_their_closed_forms",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws::alt_model_options_follow_peck_norris_landzberg_and_inverse_power_laws",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws::semiconductor_model_options_follow_black_tddb_bti_hci_and_cosmic_ray_laws",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws::solder_preset_options_follow_engelmaier_and_darveaux_laws",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_mech::crack_geometry_input_and_law_options_follow_lefm_closed_forms",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_mech::creep_alloy_options_follow_larson_miller_rupture_and_monkman_grant_strain",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_mech::gear_preset_options_match_the_iso6336_functions_on_the_same_duty",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_mech::strain_life_without_mean_stress_correction_follows_coffin_manson_basquin",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_power::bondwire_model_options_apply_their_technology_multiplier_to_the_bayerer_life",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_power::capacitor_custom_preset_uses_the_user_thermal_law_and_voltage_exponent",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_power::power_module_bondwire_preset_options_set_the_technology_factor_and_exemptions",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_power::power_module_solder_model_options_follow_engelmaier_norris_landzberg_and_darveaux",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_laws_power::power_module_substrate_options_follow_the_coffin_manson_delamination_law",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_mission::mission_lut_histogram_mode_and_laws_follow_coffin_manson_arrhenius_and_basquin_bins",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_laws_closed_form_table::merged_options_life_mission::mission_macro_law_weight_and_unit_options_follow_miner_and_the_transition_laws",
+          "file": "omp/tests/life/life_laws_closed_form_table.rs",
+          "tier": "model"
+        },
+        {
           "filter": "life_laws_closed_form_table::semiconductor_black_em_nbti_hci_cosmic_and_tddb_closed_forms",
           "file": "omp/tests/life/life_laws_closed_form_table.rs",
           "tier": "fast"
@@ -6957,6 +7993,26 @@
           "filter": "life_monitor_model_checks::valid_monitor_has_no_issue_and_bad_curve_is_an_error",
           "file": "omp/tests/life/life_monitor_model_checks.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "life_monitor_units_and_windows::merged_options_life_projection::last_steady_state_period_window_matches_the_hand_cut_final_period",
+          "file": "omp/tests/life/life_monitor_units_and_windows.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_monitor_units_and_windows::merged_options_life_projection::operating_preset_sets_hours_per_year_and_design_life",
+          "file": "omp/tests/life/life_monitor_units_and_windows.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_monitor_units_and_windows::merged_options_life_projection::startup_plus_steady_state_window_spends_the_startup_damage_once",
+          "file": "omp/tests/life/life_monitor_units_and_windows.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "life_monitor_units_and_windows::merged_options_life_projection::temperature_unit_options_agree_and_differ_from_a_wrong_unit",
+          "file": "omp/tests/life/life_monitor_units_and_windows.rs",
+          "tier": "model"
         },
         {
           "filter": "life_monitor_units_and_windows::operating_preset_and_hours_per_year_scale_life_in_years_on_all_15_monitors",
@@ -7054,6 +8110,11 @@
           "tier": "fast"
         },
         {
+          "filter": "spectral_dirlik_vs_narrow_band::dirlik_damage_ratio_matches_closed_form_evaluation",
+          "file": "omp/tests/life/spectral_dirlik_vs_narrow_band.rs",
+          "tier": "model"
+        },
+        {
           "filter": "spectral_dirlik_vs_narrow_band::dirlik_density_is_normalized_and_moment_matches_quadrature",
           "file": "omp/tests/life/spectral_dirlik_vs_narrow_band.rs",
           "tier": "fast"
@@ -7096,11 +8157,11 @@
         "fast",
         "model"
       ],
-      "test_count": 62,
+      "test_count": 66,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 18,
-        "model": 44
+        "model": 48
       },
       "tests": [
         {
@@ -7254,6 +8315,11 @@
           "tier": "model"
         },
         {
+          "filter": "mag_pm_surface_poles_air_gap_ring_circuit::surface_magnet_rotor_air_gap_flux_density_follows_the_radial_ring_circuit",
+          "file": "omp/tests/magnetics/mag_pm_surface_poles_air_gap_ring_circuit.rs",
+          "tier": "model"
+        },
+        {
           "filter": "mag_pm_temperature_operating_point::magnet_operating_point_follows_temperature_on_heat_interface",
           "file": "omp/tests/magnetics/mag_pm_temperature_operating_point.rs",
           "tier": "model"
@@ -7296,6 +8362,16 @@
         {
           "filter": "mag_solenoid_housing_momentum::solenoid_force_recoils_the_free_housing",
           "file": "omp/tests/magnetics/mag_solenoid_housing_momentum.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mag_solenoid_pull_in_rl_rise_and_closing_time::merged_options_el_solenoid::core_material_options_set_the_flux_linkage_of_the_fixed_plunger_through_their_bh_curve",
+          "file": "omp/tests/magnetics/mag_solenoid_pull_in_rl_rise_and_closing_time.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mag_solenoid_pull_in_rl_rise_and_closing_time::solenoid_pull_in_rl_rise_pickup_and_closing_time",
+          "file": "omp/tests/magnetics/mag_solenoid_pull_in_rl_rise_and_closing_time.rs",
           "tier": "model"
         },
         {
@@ -7344,18 +8420,18 @@
           "tier": "fast"
         },
         {
-          "filter": "mhd_blanket_duct_component::mhd_blanket_duct_hartmann_shercliff_hunt_and_cht",
-          "file": "omp/tests/magnetics/mhd_blanket_duct_component.rs",
-          "tier": "model"
-        },
-        {
           "filter": "mhd_hartmann_shercliff_hunt::hartmann_1d_exact_and_shercliff_hunt_2d_duct",
           "file": "omp/tests/magnetics/mhd_hartmann_shercliff_hunt.rs",
           "tier": "fast"
         },
         {
-          "filter": "rf_waveguide_2d_component::rf_waveguide_2d_empty_and_dielectric_slab",
-          "file": "omp/tests/magnetics/rf_waveguide_2d_component.rs",
+          "filter": "mhd_hartmann_shercliff_hunt::merged_mhd_blanket_duct_component::mhd_blanket_duct_hartmann_shercliff_hunt_and_cht",
+          "file": "omp/tests/magnetics/mhd_hartmann_shercliff_hunt.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_mag_domain::time_harmonic_edge_domain_dissipates_the_low_frequency_eddy_power_of_a_sphere",
+          "file": "omp/tests/magnetics/options_mag_domain.rs",
           "tier": "model"
         },
         {
@@ -7367,6 +8443,11 @@
           "filter": "rf_waveguide_pml_fabry_perot::empty_wr90_upml_matched_reflection_and_transmission",
           "file": "omp/tests/magnetics/rf_waveguide_pml_fabry_perot.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "rf_waveguide_pml_fabry_perot::merged_rf_waveguide_2d_component::rf_waveguide_2d_empty_and_dielectric_slab",
+          "file": "omp/tests/magnetics/rf_waveguide_pml_fabry_perot.rs",
+          "tier": "model"
         },
         {
           "filter": "rf_waveguide_pml_fabry_perot::waveguide_sweep_and_touchstone_s2p_format",
@@ -7419,13 +8500,15 @@
       "default_tier": "model",
       "tiers_present": [
         "fast",
-        "model"
+        "model",
+        "helper"
       ],
-      "test_count": 133,
+      "test_count": 144,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 28,
-        "model": 105
+        "fast": 30,
+        "helper": 2,
+        "model": 112
       },
       "tests": [
         {
@@ -7709,6 +8792,16 @@
           "tier": "fast"
         },
         {
+          "filter": "hydro_cylinder_bem_analytic_and_absorption_bound::floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction",
+          "file": "omp/tests/mechanics/hydro_cylinder_bem_analytic_and_absorption_bound.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "hydro_cylinder_bem_analytic_and_absorption_bound::rm3_wec_float_hydrodynamics_and_pto_damped_heave_rao",
+          "file": "omp/tests/mechanics/hydro_cylinder_bem_analytic_and_absorption_bound.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "hydro_heave_free_decay_and_draft::hemisphere_heave_free_decay_matches_potential_flow_theory",
           "file": "omp/tests/mechanics/hydro_heave_free_decay_and_draft.rs",
           "tier": "model"
@@ -7759,6 +8852,11 @@
           "tier": "model"
         },
         {
+          "filter": "joint_frame_modes_are_equivalent::joint_axis_mode_rows_agree_with_the_absolute_axis",
+          "file": "omp/tests/mechanics/joint_frame_modes_are_equivalent.rs",
+          "tier": "model"
+        },
+        {
           "filter": "joint_frame_modes_are_equivalent::joint_frame_modes_cover_every_library_kind",
           "file": "omp/tests/mechanics/joint_frame_modes_are_equivalent.rs",
           "tier": "fast"
@@ -7775,6 +8873,16 @@
         },
         {
           "filter": "joint_frame_modes_are_equivalent::joint_frame_modes_two_point_are_equivalent",
+          "file": "omp/tests/mechanics/joint_frame_modes_are_equivalent.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "joint_frame_modes_are_equivalent::joint_loc_mode_rows_agree_with_the_default_placement",
+          "file": "omp/tests/mechanics/joint_frame_modes_are_equivalent.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "joint_frame_modes_are_equivalent::two_point_link_pt_mode_rows_agree_with_world_anchors",
           "file": "omp/tests/mechanics/joint_frame_modes_are_equivalent.rs",
           "tier": "model"
         },
@@ -7839,6 +8947,16 @@
           "tier": "model"
         },
         {
+          "filter": "options_body_force::capsule_symmetry_axis_selects_the_axial_or_the_transverse_inertia",
+          "file": "omp/tests/mechanics/options_body_force.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_body_force::force_components_give_the_three_axis_histories_of_a_point_mass",
+          "file": "omp/tests/mechanics/options_body_force.rs",
+          "tier": "model"
+        },
+        {
           "filter": "particle_cloud_free_fall_and_weight::particle_cloud_free_fall_and_weight",
           "file": "omp/tests/mechanics/particle_cloud_free_fall_and_weight.rs",
           "tier": "model"
@@ -7846,11 +8964,6 @@
         {
           "filter": "pendulum_chain::pendulum_chain",
           "file": "omp/tests/mechanics/pendulum_chain.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "planetary_reduction::planetary_reduction",
-          "file": "omp/tests/mechanics/planetary_reduction.rs",
           "tier": "model"
         },
         {
@@ -7909,6 +9022,16 @@
           "tier": "model"
         },
         {
+          "filter": "rotor_dynamics_jeffcott_campbell_and_whirl::jeffcott_rotor_standalone_critical_speed_whirl_and_unbalance",
+          "file": "omp/tests/mechanics/rotor_dynamics_jeffcott_campbell_and_whirl.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "rotor_dynamics_jeffcott_campbell_and_whirl::map_wired_fe_line_rolling_and_journal_bearings_rotordynamics",
+          "file": "omp/tests/mechanics/rotor_dynamics_jeffcott_campbell_and_whirl.rs",
+          "tier": "model"
+        },
+        {
           "filter": "rsda_damped_oscillation::rsda_damped_oscillation",
           "file": "omp/tests/mechanics/rsda_damped_oscillation.rs",
           "tier": "model"
@@ -7924,6 +9047,11 @@
           "tier": "model"
         },
         {
+          "filter": "sensors_imu_gps_spring_mass::merged_sensor_imu_gps_tracking::sensor_imu_and_gps_dynamic_tracking",
+          "file": "omp/tests/mechanics/sensors_imu_gps_spring_mass.rs",
+          "tier": "helper"
+        },
+        {
           "filter": "sensors_loop_contact_force_regulation::contact_force_integral_loop_regulates_the_normal_force",
           "file": "omp/tests/mechanics/sensors_loop_contact_force_regulation.rs",
           "tier": "model"
@@ -7937,6 +9065,11 @@
           "filter": "sensors_loop_imu_gyro_damping::imu_gyroscope_loop_damps_the_spin_exponentially",
           "file": "omp/tests/mechanics/sensors_loop_imu_gyro_damping.rs",
           "tier": "model"
+        },
+        {
+          "filter": "sensors_radar_range_and_doppler::radar_tracks_moving_target_range_and_doppler_velocity",
+          "file": "omp/tests/mechanics/sensors_radar_range_and_doppler.rs",
+          "tier": "helper"
         },
         {
           "filter": "shaft_body_reaction_sign::shaft_body_rotation_reaction_on_shaft_sign",
@@ -7976,6 +9109,11 @@
         {
           "filter": "shaft_motor_driveline_reaction::driveline_motor_rotor_and_stator_react_equally",
           "file": "omp/tests/mechanics/shaft_motor_driveline_reaction.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "shaft_planetary_torque_balance::merged_planetary_reduction::planetary_reduction",
+          "file": "omp/tests/mechanics/shaft_planetary_torque_balance.rs",
           "tier": "model"
         },
         {
@@ -8096,20 +9234,55 @@
       ]
     },
     "mesh": {
-      "default_tier": "fast",
+      "default_tier": "model",
       "tiers_present": [
         "fast",
         "model",
         "helper"
       ],
-      "test_count": 72,
+      "test_count": 89,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 65,
-        "model": 6,
-        "helper": 1
+        "fast": 42,
+        "helper": 1,
+        "model": 46
       },
       "tests": [
+        {
+          "filter": "cad_assembly_joints_become_constraints::a_cad_parameter_moves_the_joint_that_depends_on_it",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::a_motor_turns_the_second_part_whichever_part_is_fixed",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::a_step_assembly_moves_after_its_contents_are_unlocked",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::each_kind_of_cad_joint_becomes_its_constraint_on_the_right_parts",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::each_placement_of_a_sub_assembly_has_its_own_joints",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::gears_racks_and_screws_keep_their_ratio",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "cad_assembly_joints_become_constraints::joint_limits_act_in_the_direction_of_the_design",
+          "file": "omp/tests/mesh/cad_assembly_joints_become_constraints.rs",
+          "tier": "model"
+        },
         {
           "filter": "cad_batch_topology_relations_and_sweeps::assembly_relation_detection_bonded_weld_and_revolute",
           "file": "omp/tests/mesh/cad_batch_topology_relations_and_sweeps.rs",
@@ -8156,23 +9329,23 @@
           "tier": "fast"
         },
         {
-          "filter": "cad_rework_v5_facename_and_params::format4_to_format5_migration_promotes_cad_document_and_is_idempotent",
-          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "filter": "cad_facename_and_sketch_params::format4_to_format5_migration_promotes_cad_document_and_is_idempotent",
+          "file": "omp/tests/mesh/cad_facename_and_sketch_params.rs",
           "tier": "fast"
         },
         {
-          "filter": "cad_rework_v5_facename_and_params::geom_asset_conversion_and_autolinked_cad_document_param_sweep",
-          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "filter": "cad_facename_and_sketch_params::geom_asset_conversion_and_autolinked_cad_document_param_sweep",
+          "file": "omp/tests/mesh/cad_facename_and_sketch_params.rs",
           "tier": "fast"
         },
         {
-          "filter": "cad_rework_v5_facename_and_params::persistent_facename_selector_resolves_and_blocks_on_lost_face",
-          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "filter": "cad_facename_and_sketch_params::persistent_facename_selector_resolves_and_blocks_on_lost_face",
+          "file": "omp/tests/mesh/cad_facename_and_sketch_params.rs",
           "tier": "fast"
         },
         {
-          "filter": "cad_rework_v5_facename_and_params::placed_component_world_transform_and_resolved_joint_frame",
-          "file": "omp/tests/mesh/cad_rework_v5_facename_and_params.rs",
+          "filter": "cad_facename_and_sketch_params::placed_component_world_transform_and_resolved_joint_frame",
+          "file": "omp/tests/mesh/cad_facename_and_sketch_params.rs",
           "tier": "fast"
         },
         {
@@ -8296,29 +9469,29 @@
           "tier": "fast"
         },
         {
-          "filter": "mesh_boundary_layer_inflation::e7a_inflation_from_total_thickness_and_cap",
+          "filter": "mesh_boundary_layer_inflation::inflation_from_total_thickness_and_cap",
           "file": "omp/tests/mesh/mesh_boundary_layer_inflation.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_boundary_layer_inflation::e7a_inflation_heights_on_quads",
+          "filter": "mesh_boundary_layer_inflation::inflation_heights_on_quads",
           "file": "omp/tests/mesh/mesh_boundary_layer_inflation.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_boundary_layer_inflation::e7a_inflation_on_hexahedra",
+          "filter": "mesh_boundary_layer_inflation::inflation_on_hexahedra",
           "file": "omp/tests/mesh/mesh_boundary_layer_inflation.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_boundary_layer_inflation::e7a_inflation_on_triangles_and_collision_stop",
+          "filter": "mesh_boundary_layer_inflation::inflation_on_triangles_and_collision_stop",
           "file": "omp/tests/mesh/mesh_boundary_layer_inflation.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_boundary_layer_inflation::e7a_prism_layers_from_a_surface",
+          "filter": "mesh_boundary_layer_inflation::prism_layers_from_a_surface",
           "file": "omp/tests/mesh/mesh_boundary_layer_inflation.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
           "filter": "mesh_boundary_not_jagged::mesh_boundary_not_jagged",
@@ -8326,24 +9499,24 @@
           "tier": "fast"
         },
         {
-          "filter": "mesh_curvature_proximity_sizing::e7a_curvature_radius_and_size_on_a_circle",
+          "filter": "mesh_curvature_proximity_sizing::curvature_radius_and_size_on_a_circle",
           "file": "omp/tests/mesh/mesh_curvature_proximity_sizing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_curvature_proximity_sizing::e7a_curvature_size_of_a_sphere_mesh",
+          "filter": "mesh_curvature_proximity_sizing::curvature_size_of_a_sphere_mesh",
           "file": "omp/tests/mesh/mesh_curvature_proximity_sizing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_curvature_proximity_sizing::e7a_proximity_size_between_parallel_walls",
+          "filter": "mesh_curvature_proximity_sizing::proximity_size_between_parallel_walls",
           "file": "omp/tests/mesh/mesh_curvature_proximity_sizing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_curvature_proximity_sizing::e7a_singular_corner_of_the_l_shape",
+          "filter": "mesh_curvature_proximity_sizing::singular_corner_of_the_l_shape",
           "file": "omp/tests/mesh/mesh_curvature_proximity_sizing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
           "filter": "mesh_curved_face_load_equilibrium::mesh_curved_face_load_equilibrium",
@@ -8351,14 +9524,19 @@
           "tier": "model"
         },
         {
-          "filter": "mesh_demo_options::e7a_inflated_wall_example_meshes_with_layers",
+          "filter": "mesh_demo_options::extended_mesh_option_examples_run_end_to_end",
           "file": "omp/tests/mesh/mesh_demo_options.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_demo_options::e7a_l_bracket_example_refines_towards_the_corner",
+          "filter": "mesh_demo_options::inflated_wall_example_meshes_with_layers",
           "file": "omp/tests/mesh/mesh_demo_options.rs",
-          "tier": "fast"
+          "tier": "model"
+        },
+        {
+          "filter": "mesh_demo_options::l_bracket_example_refines_towards_the_corner",
+          "file": "omp/tests/mesh/mesh_demo_options.rs",
+          "tier": "model"
         },
         {
           "filter": "mesh_line_on_curve::mesh_line_on_curve",
@@ -8366,104 +9544,109 @@
           "tier": "fast"
         },
         {
-          "filter": "mesh_periodic_pairing::e7a_periodic_rotation_pairs_the_edges_of_a_sector",
+          "filter": "mesh_periodic_pairing::periodic_rotation_pairs_the_edges_of_a_sector",
           "file": "omp/tests/mesh/mesh_periodic_pairing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_periodic_pairing::e7a_periodic_translation_pairs_the_faces_of_a_lattice_box",
+          "filter": "mesh_periodic_pairing::periodic_translation_pairs_the_faces_of_a_lattice_box",
           "file": "omp/tests/mesh/mesh_periodic_pairing.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_histograms_of_a_structured_mesh",
+          "filter": "mesh_quality_metrics::quality_histograms_of_a_structured_mesh",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_of_degenerate_and_inverted_triangles",
+          "filter": "mesh_quality_metrics::quality_of_degenerate_and_inverted_triangles",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_of_quads_hexahedra_and_prisms",
+          "filter": "mesh_quality_metrics::quality_of_quads_hexahedra_and_prisms",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_of_tetrahedra",
+          "filter": "mesh_quality_metrics::quality_of_tetrahedra",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_of_triangles",
+          "filter": "mesh_quality_metrics::quality_of_triangles",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_quality_metrics::e7a_quality_report_of_a_meshed_part",
+          "filter": "mesh_quality_metrics::quality_report_of_a_meshed_part",
           "file": "omp/tests/mesh/mesh_quality_metrics.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_rivara_amr_l_shape::e7a_error_indicators_and_marking",
+          "filter": "mesh_rivara_amr_l_shape::error_indicators_and_marking",
           "file": "omp/tests/mesh/mesh_rivara_amr_l_shape.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_rivara_amr_l_shape::e7a_p1_reference_solver_is_exact_for_linear_solutions",
+          "filter": "mesh_rivara_amr_l_shape::p1_reference_solver_is_exact_for_linear_solutions",
           "file": "omp/tests/mesh/mesh_rivara_amr_l_shape.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_rivara_amr_l_shape::e7a_refine_to_size_and_tetrahedra",
+          "filter": "mesh_rivara_amr_l_shape::refine_to_size_and_tetrahedra",
           "file": "omp/tests/mesh/mesh_rivara_amr_l_shape.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_rivara_amr_l_shape::e7a_rivara_amr_converges_at_the_reentrant_corner",
+          "filter": "mesh_rivara_amr_l_shape::rivara_amr_converges_at_the_reentrant_corner",
           "file": "omp/tests/mesh/mesh_rivara_amr_l_shape.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_spec_options::e7a_inflation_option_on_a_hex_mesh_keeps_the_mesh_valid",
+          "filter": "mesh_spec_options::inflation_option_on_a_hex_mesh_keeps_the_mesh_valid",
           "file": "omp/tests/mesh/mesh_spec_options.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_spec_options::e7a_mesh_spec_ext_is_backward_compatible_and_applies",
+          "filter": "mesh_spec_options::mesh_spec_ext_curvature_sizing_runs_static_solid_solve",
           "file": "omp/tests/mesh/mesh_spec_options.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_swept_hex_mesh::e7a_sweep_along_a_line_has_the_exact_volume",
+          "filter": "mesh_spec_options::mesh_spec_ext_is_backward_compatible_and_applies",
+          "file": "omp/tests/mesh/mesh_spec_options.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mesh_swept_hex_mesh::sweep_along_a_line_has_the_exact_volume",
           "file": "omp/tests/mesh/mesh_swept_hex_mesh.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_swept_hex_mesh::e7a_sweep_between_surfaces_and_along_a_polyline",
+          "filter": "mesh_swept_hex_mesh::sweep_between_surfaces_and_along_a_polyline",
           "file": "omp/tests/mesh/mesh_swept_hex_mesh.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_swept_hex_mesh::e7a_sweep_by_revolution_matches_pappus",
+          "filter": "mesh_swept_hex_mesh::sweep_by_revolution_matches_pappus",
           "file": "omp/tests/mesh/mesh_swept_hex_mesh.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_swept_hex_mesh::e7a_sweep_layer_fractions",
+          "filter": "mesh_swept_hex_mesh::sweep_layer_fractions",
           "file": "omp/tests/mesh/mesh_swept_hex_mesh.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_swept_hex_mesh::e7a_sweep_of_triangles_is_conforming",
+          "filter": "mesh_swept_hex_mesh::sweep_of_triangles_is_conforming",
           "file": "omp/tests/mesh/mesh_swept_hex_mesh.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
-          "filter": "mesh_virtual_topology::e7a_virtual_topology_merges_faces",
+          "filter": "mesh_virtual_topology::virtual_topology_merges_faces",
           "file": "omp/tests/mesh/mesh_virtual_topology.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
           "filter": "quadratic_and_hex_meshes::quadratic_and_hex_meshes",
@@ -8661,7 +9844,7 @@
           "tier": "fast"
         },
         {
-          "filter": "opt_audit_regressions::results_round_trip_with_nan_and_inf",
+          "filter": "opt_audit_regressions::results_round_trip_maps_nonfinite_to_nan",
           "file": "omp/tests/opt/opt_audit_regressions.rs",
           "tier": "fast"
         },
@@ -8786,7 +9969,7 @@
           "tier": "fast"
         },
         {
-          "filter": "rel_cantilever_demo_form_sorm::strength_limit_state_form_is_exact_and_ispud_has_zero_variance",
+          "filter": "rel_cantilever_demo_form_sorm::strength_limit_state_form_design_point_and_ispud_tail_match_the_quadrature",
           "file": "omp/tests/opt/rel_cantilever_demo_form_sorm.rs",
           "tier": "fast"
         },
@@ -8915,12 +10098,14 @@
     "pcb": {
       "default_tier": "fast",
       "tiers_present": [
-        "fast"
+        "fast",
+        "model"
       ],
       "test_count": 14,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 14
+        "fast": 13,
+        "model": 1
       },
       "tests": [
         {
@@ -8979,19 +10164,19 @@
           "tier": "fast"
         },
         {
-          "filter": "l3_chiplet_emi_opt_review::flagship_pcb_demos_build_and_validate_cleanly",
-          "file": "omp/tests/pcb/l3_chiplet_emi_opt_review.rs",
+          "filter": "pcb_chiplet_emi_and_design_review::flagship_pcb_demos_build_and_validate_cleanly",
+          "file": "omp/tests/pcb/pcb_chiplet_emi_and_design_review.rs",
           "tier": "fast"
         },
         {
-          "filter": "l3_chiplet_emi_opt_review::l3_timoshenko_warpage_tsv_homogenization_foster_cauer_and_emi_ranking",
-          "file": "omp/tests/pcb/l3_chiplet_emi_opt_review.rs",
+          "filter": "pcb_chiplet_emi_and_design_review::optimization_uq_review_cache_and_mcp_tools",
+          "file": "omp/tests/pcb/pcb_chiplet_emi_and_design_review.rs",
           "tier": "fast"
         },
         {
-          "filter": "l3_chiplet_emi_opt_review::optimization_uq_review_cache_and_mcp_tools",
-          "file": "omp/tests/pcb/l3_chiplet_emi_opt_review.rs",
-          "tier": "fast"
+          "filter": "pcb_chiplet_emi_and_design_review::timoshenko_warpage_tsv_homogenization_foster_cauer_and_emi_ranking",
+          "file": "omp/tests/pcb/pcb_chiplet_emi_and_design_review.rs",
+          "tier": "model"
         }
       ]
     },
@@ -9002,14 +10187,19 @@
         "model",
         "gpu"
       ],
-      "test_count": 105,
+      "test_count": 117,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 71,
-        "model": 31,
-        "gpu": 3
+        "gpu": 3,
+        "model": 43
       },
       "tests": [
+        {
+          "filter": "electro_thermal_3d_fe_joule_heating::electro_thermal_3d_fe_bar_joule_heating_matches_analytic",
+          "file": "omp/tests/pde/electro_thermal_3d_fe_joule_heating.rs",
+          "tier": "model"
+        },
         {
           "filter": "field_and_electrochem_options::echem_catalyst_brick_all_modes",
           "file": "omp/tests/pde/field_and_electrochem_options.rs",
@@ -9024,6 +10214,11 @@
           "filter": "field_and_electrochem_options::echem_p2d_spme_agreement_and_lfp_preset",
           "file": "omp/tests/pde/field_and_electrochem_options.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "field_and_electrochem_options::merged_options_field2d::other_edges_of_an_annulus_follow_the_dirichlet_neumann_and_robin_radial_solutions",
+          "file": "omp/tests/pde/field_and_electrochem_options.rs",
+          "tier": "model"
         },
         {
           "filter": "field_and_electrochem_options::mhd_blanket_duct_nak78_and_flibe_fluids",
@@ -9081,6 +10276,11 @@
           "tier": "fast"
         },
         {
+          "filter": "fvm_cavity_ghia_re100::merged_fvm_component_cavity_example::fvm_component_cavity_example",
+          "file": "omp/tests/pde/fvm_cavity_ghia_re100.rs",
+          "tier": "model"
+        },
+        {
           "filter": "fvm_choice_label_migration::fvm_choice_label_migration",
           "file": "omp/tests/pde/fvm_choice_label_migration.rs",
           "tier": "fast"
@@ -9089,11 +10289,6 @@
           "filter": "fvm_choice_label_migration::fvm_choice_label_migration_direct_values",
           "file": "omp/tests/pde/fvm_choice_label_migration.rs",
           "tier": "fast"
-        },
-        {
-          "filter": "fvm_component_cavity_example::fvm_component_cavity_example",
-          "file": "omp/tests/pde/fvm_component_cavity_example.rs",
-          "tier": "model"
         },
         {
           "filter": "fvm_ddes_shielding::fvm_ddes_shielding",
@@ -9166,6 +10361,41 @@
           "tier": "fast"
         },
         {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::backward_step_with_power_law_inlet_geko_and_reynolds_stress_models",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::free_slip_side_pairs_keep_a_uniform_plug_flow_through_the_channel",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::moving_wall_faces_of_a_plate_drive_couette_flow_in_both_gaps",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::moving_wall_sides_drive_plane_couette_flow",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::symmetry_faces_of_a_plate_make_the_gaps_half_channels",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::unheated_column_has_no_wall_heat_and_fixed_bubbles_keep_their_diameter",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_options_and_wall_treatments::merged_options_fvm::velocity_inlet_on_the_edges_of_a_hole_injects_the_speed_times_the_perimeter",
+          "file": "omp/tests/pde/fvm_options_and_wall_treatments.rs",
+          "tier": "model"
+        },
+        {
           "filter": "fvm_plates_3d_hex_tet::fvm_plates_3d_hex_tet",
           "file": "omp/tests/pde/fvm_plates_3d_hex_tet.rs",
           "tier": "model"
@@ -9228,6 +10458,16 @@
         {
           "filter": "fvm_twofluid_bubble_column_holdup::fvm_twofluid_bubble_column_holdup",
           "file": "omp/tests/pde/fvm_twofluid_bubble_column_holdup.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_twofluid_wired_inlet_and_probe::fvm_flow_2d_wired_cfd_inlet_and_probe",
+          "file": "omp/tests/pde/fvm_twofluid_wired_inlet_and_probe.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "fvm_twofluid_wired_inlet_and_probe::fvm_twofluid_2d_wired_cfd_inlet_and_probe",
+          "file": "omp/tests/pde/fvm_twofluid_wired_inlet_and_probe.rs",
           "tier": "model"
         },
         {
@@ -9366,6 +10606,11 @@
           "tier": "fast"
         },
         {
+          "filter": "pde_joule_series_bar_piecewise_section::joule_heated_series_bar_matches_piecewise_parabolic_solution",
+          "file": "omp/tests/pde/pde_joule_series_bar_piecewise_section.rs",
+          "tier": "model"
+        },
+        {
           "filter": "pde_krylov_exact_vs_direct::pde_krylov_exact_vs_direct",
           "file": "omp/tests/pde/pde_krylov_exact_vs_direct.rs",
           "tier": "fast"
@@ -9386,6 +10631,11 @@
           "tier": "fast"
         },
         {
+          "filter": "pde_vibroacoustic_cavity_component::merged_pde_vibroacoustic_plate_cavity::pde_vibroacoustic_plate_cavity",
+          "file": "omp/tests/pde/pde_vibroacoustic_cavity_component.rs",
+          "tier": "fast"
+        },
+        {
           "filter": "pde_vibroacoustic_cavity_component::pde_vibroacoustic_cavity_component",
           "file": "omp/tests/pde/pde_vibroacoustic_cavity_component.rs",
           "tier": "fast"
@@ -9396,14 +10646,14 @@
           "tier": "fast"
         },
         {
-          "filter": "pde_vibroacoustic_plate_cavity::pde_vibroacoustic_plate_cavity",
-          "file": "omp/tests/pde/pde_vibroacoustic_plate_cavity.rs",
-          "tier": "fast"
-        },
-        {
           "filter": "pde_weakform_ast_dual64::pde_weakform_ast_dual64",
           "file": "omp/tests/pde/pde_weakform_ast_dual64.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "solid_center_crack_ki_tada::merged_solid_component_centre_crack_tada::solid_component_centre_crack_tada",
+          "file": "omp/tests/pde/solid_center_crack_ki_tada.rs",
+          "tier": "model"
         },
         {
           "filter": "solid_center_crack_ki_tada::solid_center_crack_ki_tada",
@@ -9411,48 +10661,8 @@
           "tier": "fast"
         },
         {
-          "filter": "solid_component_centre_crack_tada::solid_component_centre_crack_tada",
-          "file": "omp/tests/pde/solid_component_centre_crack_tada.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_cure_cycle::solid_component_cure_cycle",
-          "file": "omp/tests/pde/solid_component_cure_cycle.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_drape_hemisphere::solid_component_drape_hemisphere",
-          "file": "omp/tests/pde/solid_component_drape_hemisphere.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_enf_arc_length_snapback::solid_component_enf_arc_length_snapback",
-          "file": "omp/tests/pde/solid_component_enf_arc_length_snapback.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_hertz_contact::solid_component_hertz_contact",
-          "file": "omp/tests/pde/solid_component_hertz_contact.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_plate_hole_submodel::solid_component_plate_hole_submodel",
-          "file": "omp/tests/pde/solid_component_plate_hole_submodel.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_ring_cyclic_modes::solid_component_ring_cyclic_modes",
-          "file": "omp/tests/pde/solid_component_ring_cyclic_modes.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_rve_fibre_composite::solid_component_rve_fibre_composite",
-          "file": "omp/tests/pde/solid_component_rve_fibre_composite.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "solid_component_sliding_frictional_heating::solid_component_sliding_frictional_heating",
-          "file": "omp/tests/pde/solid_component_sliding_frictional_heating.rs",
+          "filter": "solid_contact_frictional_heating::merged_solid_component_sliding_frictional_heating::solid_component_sliding_frictional_heating",
+          "file": "omp/tests/pde/solid_contact_frictional_heating.rs",
           "tier": "model"
         },
         {
@@ -9471,9 +10681,19 @@
           "tier": "fast"
         },
         {
+          "filter": "solid_cure_kamal_sourour::merged_solid_component_cure_cycle::solid_component_cure_cycle",
+          "file": "omp/tests/pde/solid_cure_kamal_sourour.rs",
+          "tier": "model"
+        },
+        {
           "filter": "solid_cure_kamal_sourour::solid_cure_kamal_sourour",
           "file": "omp/tests/pde/solid_cure_kamal_sourour.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "solid_cyclic_ring_sector_modes::merged_solid_component_ring_cyclic_modes::solid_component_ring_cyclic_modes",
+          "file": "omp/tests/pde/solid_cyclic_ring_sector_modes.rs",
+          "tier": "model"
         },
         {
           "filter": "solid_cyclic_ring_sector_modes::solid_cyclic_ring_sector_modes",
@@ -9491,14 +10711,29 @@
           "tier": "fast"
         },
         {
+          "filter": "solid_czm_enf_arc_length_lefm::merged_solid_component_enf_arc_length_snapback::solid_component_enf_arc_length_snapback",
+          "file": "omp/tests/pde/solid_czm_enf_arc_length_lefm.rs",
+          "tier": "model"
+        },
+        {
           "filter": "solid_czm_enf_arc_length_lefm::solid_czm_enf_arc_length_lefm",
           "file": "omp/tests/pde/solid_czm_enf_arc_length_lefm.rs",
           "tier": "fast"
         },
         {
+          "filter": "solid_drape_hemisphere_fishnet::merged_solid_component_drape_hemisphere::solid_component_drape_hemisphere",
+          "file": "omp/tests/pde/solid_drape_hemisphere_fishnet.rs",
+          "tier": "model"
+        },
+        {
           "filter": "solid_drape_hemisphere_fishnet::solid_drape_hemisphere_fishnet",
           "file": "omp/tests/pde/solid_drape_hemisphere_fishnet.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "solid_hertz_cylinder_contact::merged_solid_component_hertz_contact::solid_component_hertz_contact",
+          "file": "omp/tests/pde/solid_hertz_cylinder_contact.rs",
+          "tier": "model"
         },
         {
           "filter": "solid_hertz_cylinder_contact::solid_hertz_cylinder_contact",
@@ -9516,6 +10751,11 @@
           "tier": "fast"
         },
         {
+          "filter": "solid_rve_fibre_composite_bounds::merged_solid_component_rve_fibre_composite::solid_component_rve_fibre_composite",
+          "file": "omp/tests/pde/solid_rve_fibre_composite_bounds.rs",
+          "tier": "model"
+        },
+        {
           "filter": "solid_rve_fibre_composite_bounds::solid_rve_fibre_composite_bounds",
           "file": "omp/tests/pde/solid_rve_fibre_composite_bounds.rs",
           "tier": "fast"
@@ -9524,6 +10764,11 @@
           "filter": "solid_short_fibre_mori_tanaka_orientation::solid_short_fibre_mori_tanaka_orientation",
           "file": "omp/tests/pde/solid_short_fibre_mori_tanaka_orientation.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "solid_submodel_plate_hole::merged_solid_component_plate_hole_submodel::solid_component_plate_hole_submodel",
+          "file": "omp/tests/pde/solid_submodel_plate_hole.rs",
+          "tier": "model"
         },
         {
           "filter": "solid_submodel_plate_hole::solid_submodel_plate_hole",
@@ -9542,10 +10787,10 @@
       "tiers_present": [
         "slow"
       ],
-      "test_count": 77,
-      "ignored_count": 77,
+      "test_count": 79,
+      "ignored_count": 79,
       "counts_by_tier": {
-        "slow": 77
+        "slow": 79
       },
       "tests": [
         {
@@ -9562,6 +10807,12 @@
         },
         {
           "filter": "circuit_nonstandard_regimes::circuit_parameter_scaling_robustness",
+          "file": "omp/tests/perturbation/circuit_nonstandard_regimes.rs",
+          "tier": "slow",
+          "ignored": true
+        },
+        {
+          "filter": "circuit_nonstandard_regimes::el_pv_offgrid_stiff_x0_1_module_stays_below_the_sun_only_temperature_bound",
           "file": "omp/tests/perturbation/circuit_nonstandard_regimes.rs",
           "tier": "slow",
           "ignored": true
@@ -9957,6 +11208,12 @@
           "ignored": true
         },
         {
+          "filter": "time_extend_and_efficiency::time_extend_5x_mag_motor_torque_vib",
+          "file": "omp/tests/perturbation/time_extend_and_efficiency.rs",
+          "tier": "slow",
+          "ignored": true
+        },
+        {
           "filter": "time_extend_and_efficiency::time_extend_5x_mechanics_contact_and_driveline",
           "file": "omp/tests/perturbation/time_extend_and_efficiency.rs",
           "tier": "slow",
@@ -10271,13 +11528,18 @@
         "fast",
         "model"
       ],
-      "test_count": 28,
+      "test_count": 30,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 8,
-        "model": 20
+        "model": 22
       },
       "tests": [
+        {
+          "filter": "ref_pump_and_turbine_rankine_orc::ref_pump_and_turbine_first_law_and_option_coverage",
+          "file": "omp/tests/refrig/ref_pump_and_turbine_rankine_orc.rs",
+          "tier": "model"
+        },
         {
           "filter": "refrig_accumulator_valve_closure::static_loop_with_accumulator_and_orifice_or_txv_fails_cleanly",
           "file": "omp/tests/refrig/refrig_accumulator_valve_closure.rs",
@@ -10340,6 +11602,11 @@
         },
         {
           "filter": "refrig_frost_defrost_mass_balance::frost_grows_defrost_clears_and_the_moisture_balance_closes",
+          "file": "omp/tests/refrig/refrig_frost_defrost_mass_balance.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "refrig_frost_defrost_mass_balance::merged_timed_defrost_option::timed_defrost_starts_on_the_interval_and_melts_the_frost_with_the_heater_energy",
           "file": "omp/tests/refrig/refrig_frost_defrost_mass_balance.rs",
           "tier": "model"
         },
@@ -10432,9 +11699,9 @@
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 33,
-        "model": 2,
         "gpu": 19,
-        "helper": 1
+        "helper": 1,
+        "model": 2
       },
       "tests": [
         {
@@ -10720,11 +11987,11 @@
         "fast",
         "model"
       ],
-      "test_count": 29,
+      "test_count": 34,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 18,
-        "model": 11
+        "model": 16
       },
       "tests": [
         {
@@ -10761,6 +12028,31 @@
           "filter": "assim_ukf_pendulum::ukf_tracks_nonlinear_pendulum",
           "file": "omp/tests/rom/assim_ukf_pendulum.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "ctl_rom_closed_loop_plant_tracking::ctl_rom_embedded_open_loop_and_closed_loop_match_analytic_lti",
+          "file": "omp/tests/rom/ctl_rom_closed_loop_plant_tracking.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_rom::initial_state_of_the_shaft_rom_is_steady_or_the_stored_one",
+          "file": "omp/tests/rom/options_rom.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_rom::passivity_check_of_the_shaft_rom_warns_refuses_or_is_off",
+          "file": "omp/tests/rom/options_rom.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_rom::passivity_check_of_the_thermal_rom_refuses_a_heat_source",
+          "file": "omp/tests/rom/options_rom.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_rom::torque_sense_turns_the_load_into_a_drive",
+          "file": "omp/tests/rom/options_rom.rs",
+          "tier": "model"
         },
         {
           "filter": "rom_dmd_linear_eigenvalues::dmd_recovers_eigenvalues_of_linear_map",
@@ -11110,8 +12402,8 @@
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 6,
-        "model": 4,
-        "helper": 4
+        "helper": 4,
+        "model": 4
       },
       "tests": [
         {
@@ -11192,28 +12484,13 @@
         "fast",
         "model"
       ],
-      "test_count": 86,
+      "test_count": 94,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 19,
-        "model": 67
+        "model": 75
       },
       "tests": [
-        {
-          "filter": "a1_g13a_delphi_and_datacenter::datacenter_rack_crac_and_tile_macros_run_cleanly",
-          "file": "omp/tests/thermal/a1_g13a_delphi_and_datacenter.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "a1_g13a_delphi_and_datacenter::delphi_7port_star_shunt_live_network_energy_balance",
-          "file": "omp/tests/thermal/a1_g13a_delphi_and_datacenter.rs",
-          "tier": "model"
-        },
-        {
-          "filter": "a1_g13a_delphi_and_datacenter::jedec_2r_delphi_live_network_matches_analytic",
-          "file": "omp/tests/thermal/a1_g13a_delphi_and_datacenter.rs",
-          "tier": "model"
-        },
         {
           "filter": "am_induction_curie_km::curie_skin_depth_jump_and_koistinen_marburger",
           "file": "omp/tests/thermal/am_induction_curie_km.rs",
@@ -11250,13 +12527,18 @@
           "tier": "fast"
         },
         {
+          "filter": "echem_aftertreatment_doc_dpf::doc_light_off_matches_isothermal_voltz_pfr",
+          "file": "omp/tests/thermal/echem_aftertreatment_doc_dpf.rs",
+          "tier": "model"
+        },
+        {
           "filter": "echem_aftertreatment_doc_dpf::doc_light_off_scr_reduction_and_dpf_darcy_cake",
           "file": "omp/tests/thermal/echem_aftertreatment_doc_dpf.rs",
           "tier": "fast"
         },
         {
-          "filter": "echem_catalyst_brick_component::echem_catalyst_brick_light_off_and_dpf",
-          "file": "omp/tests/thermal/echem_catalyst_brick_component.rs",
+          "filter": "echem_aftertreatment_doc_dpf::merged_echem_catalyst_brick_component::echem_catalyst_brick_light_off_and_dpf",
+          "file": "omp/tests/thermal/echem_aftertreatment_doc_dpf.rs",
           "tier": "model"
         },
         {
@@ -11265,8 +12547,18 @@
           "tier": "fast"
         },
         {
-          "filter": "echem_dac_sorbent_component::echem_dac_sorbent_toth_and_langmuir_tsa",
-          "file": "omp/tests/thermal/echem_dac_sorbent_component.rs",
+          "filter": "echem_dac_isotherm_conservation::dac_tsa_step_energy_and_inventory_balances",
+          "file": "omp/tests/thermal/echem_dac_isotherm_conservation.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "echem_dac_isotherm_conservation::merged_echem_dac_sorbent_component::echem_dac_sorbent_toth_and_langmuir_tsa",
+          "file": "omp/tests/thermal/echem_dac_isotherm_conservation.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "echem_dac_isotherm_conservation::merged_langmuir_sorbent_option::langmuir_sorbent_isotherm_gives_the_closed_form_loading_above_the_toth_loading",
+          "file": "omp/tests/thermal/echem_dac_isotherm_conservation.rs",
           "tier": "model"
         },
         {
@@ -11280,9 +12572,14 @@
           "tier": "model"
         },
         {
-          "filter": "mhd_point_kinetics_thermosyphon::point_kinetics_prompt_jump_inhour_and_thermosyphon_balance",
-          "file": "omp/tests/thermal/mhd_point_kinetics_thermosyphon.rs",
-          "tier": "fast"
+          "filter": "mech_friction_dissipation_to_thermal_and_fade::clutch_friction_dissipation_heats_thermal_mass_and_triggers_fade",
+          "file": "omp/tests/thermal/mech_friction_dissipation_to_thermal_and_fade.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "mech_friction_dissipation_to_thermal_and_fade::joint_brake_and_bearing_dissipation_couple_to_thermal_mass",
+          "file": "omp/tests/thermal/mech_friction_dissipation_to_thermal_and_fade.rs",
+          "tier": "model"
         },
         {
           "filter": "nafems_t3_t4::nafems_axisymmetric_transient_cylinder",
@@ -11318,6 +12615,16 @@
           "filter": "psychro_reference_points::psychrometric_points_match_ashrae",
           "file": "omp/tests/thermal/psychro_reference_points.rs",
           "tier": "fast"
+        },
+        {
+          "filter": "th_point_kinetics_component::merged_mhd_point_kinetics_thermosyphon::point_kinetics_prompt_jump_inhour_and_thermosyphon_balance",
+          "file": "omp/tests/thermal/th_point_kinetics_component.rs",
+          "tier": "fast"
+        },
+        {
+          "filter": "th_point_kinetics_component::merged_point_kinetics_decay_heat::point_kinetics_decay_heat_mode_follows_the_way_wigner_law",
+          "file": "omp/tests/thermal/th_point_kinetics_component.rs",
+          "tier": "model"
         },
         {
           "filter": "th_point_kinetics_component::th_point_kinetics_fluid_interface_imports_coolant_properties_and_temp",
@@ -11367,6 +12674,31 @@
         {
           "filter": "thermal_coolant_flow_downstream::thermal_coolant_flow_downstream",
           "file": "omp/tests/thermal/thermal_coolant_flow_downstream.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "thermal_delphi_compact_and_datacenter::datacenter_rack_crac_and_tile_macros_run_cleanly",
+          "file": "omp/tests/thermal/thermal_delphi_compact_and_datacenter.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "thermal_delphi_compact_and_datacenter::delphi_7port_star_shunt_live_network_energy_balance",
+          "file": "omp/tests/thermal/thermal_delphi_compact_and_datacenter.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "thermal_delphi_compact_and_datacenter::jedec_2r_delphi_live_network_matches_analytic",
+          "file": "omp/tests/thermal/thermal_delphi_compact_and_datacenter.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "thermal_delphi_compact_and_datacenter::merged_delphi_star_option::delphi_star_network_settles_at_the_parallel_resistance_temperature",
+          "file": "omp/tests/thermal/thermal_delphi_compact_and_datacenter.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "thermal_delphi_compact_and_datacenter::perforated_tile_loss_coefficient_lies_in_idelchik_thick_edge_family",
+          "file": "omp/tests/thermal/thermal_delphi_compact_and_datacenter.rs",
           "tier": "model"
         },
         {
@@ -11632,16 +12964,16 @@
       ]
     },
     "topopt": {
-      "default_tier": "fast",
+      "default_tier": "model",
       "tiers_present": [
         "fast",
         "model"
       ],
-      "test_count": 38,
+      "test_count": 44,
       "ignored_count": 0,
       "counts_by_tier": {
-        "fast": 22,
-        "model": 16
+        "fast": 21,
+        "model": 23
       },
       "tests": [
         {
@@ -11690,9 +13022,14 @@
           "tier": "model"
         },
         {
+          "filter": "ipm_motor_wltc_cascade::ev150kw_baseline_peak_torque_converges_with_the_mesh",
+          "file": "omp/tests/topopt/ipm_motor_wltc_cascade.rs",
+          "tier": "model"
+        },
+        {
           "filter": "ipm_motor_wltc_cascade::ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3",
           "file": "omp/tests/topopt/ipm_motor_wltc_cascade.rs",
-          "tier": "fast"
+          "tier": "model"
         },
         {
           "filter": "ipm_motor_wltc_cascade::nonlinear_mag_adjoint_matches_centered_fd",
@@ -11785,12 +13122,37 @@
           "tier": "fast"
         },
         {
+          "filter": "topopt_options_and_constraints::merged_options_topopt::custom_cad_housing_modes_stay_inside_the_envelope_mass_and_above_the_full_beam_compliance",
+          "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "topopt_options_and_constraints::merged_options_topopt::fluid_cht_in_three_dimensions_splits_the_manifold_flow_with_discrete_mass_conservation",
+          "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "topopt_options_and_constraints::merged_options_topopt::ipm_rotor_level_set_and_search_methods_keep_the_closed_form_magnet_baseline",
+          "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "topopt_options_and_constraints::merged_options_topopt::wave_bend_and_sound_barrier_problems_improve_their_objective_within_the_physical_bounds",
+          "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
+          "tier": "model"
+        },
+        {
           "filter": "topopt_options_and_constraints::topopt_3d_build_direction_rotation_invariance",
           "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
           "tier": "fast"
         },
         {
           "filter": "topopt_options_and_constraints::topopt_simp_2d_presets_filters_optimizers_and_repeatability",
+          "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "topopt_options_and_constraints::topopt_solid_3d_build_direction_options_respect_the_symmetry_of_the_bracket",
           "file": "omp/tests/topopt/topopt_options_and_constraints.rs",
           "tier": "model"
         },
@@ -11842,13 +13204,23 @@
         "fast",
         "model"
       ],
-      "test_count": 26,
+      "test_count": 28,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 9,
-        "model": 17
+        "model": 19
       },
       "tests": [
+        {
+          "filter": "options_valvetrain::cam_lift_laws_cycloidal_and_harmonic_reproduce_the_textbook_peaks",
+          "file": "omp/tests/valvetrain/options_valvetrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_valvetrain::follower_faces_set_the_hertz_stress_and_leave_the_dynamics_alone",
+          "file": "omp/tests/valvetrain/options_valvetrain.rs",
+          "tier": "model"
+        },
         {
           "filter": "valvetrain_cam_energy_dt_convergence::cam_energy_defect_is_half_a_step_of_the_cam_power",
           "file": "omp/tests/valvetrain/valvetrain_cam_energy_dt_convergence.rs",
@@ -11982,15 +13354,17 @@
       ]
     },
     "vehicle": {
-      "default_tier": "slow",
+      "default_tier": "model",
       "tiers_present": [
         "fast",
+        "model",
         "slow"
       ],
-      "test_count": 26,
+      "test_count": 72,
       "ignored_count": 0,
       "counts_by_tier": {
         "fast": 2,
+        "model": 46,
         "slow": 24
       },
       "tests": [
@@ -12033,6 +13407,236 @@
           "filter": "marder_acceleration::marder_acceleration",
           "file": "omp/tests/vehicle/marder_acceleration.rs",
           "tier": "slow"
+        },
+        {
+          "filter": "options_axle_parts::brake_files_set_the_front_brake_torque_and_spin_down_part_1",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::brake_files_set_the_front_brake_torque_and_spin_down_part_2",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::suspension_files_set_the_spindle_position_and_spin_down_inertia_part_1",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::suspension_files_set_the_spindle_position_and_spin_down_inertia_part_2",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::suspension_files_set_the_spindle_position_and_spin_down_inertia_part_3",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::suspension_files_set_the_spindle_position_and_spin_down_inertia_part_4",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_axle_parts::wheel_files_set_the_front_spin_down_inertia_part_1",
+          "file": "omp/tests/vehicle/options_axle_parts.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::chassis_files_set_the_vehicle_weight_part_1",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::chassis_files_set_the_vehicle_weight_part_2",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::chassis_files_set_the_vehicle_weight_part_3",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::steering_file_generic_rack_pinion_on_solid_axles_turns_the_front_wheels",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::steering_file_truck_rotary_arm_turns_the_front_wheels",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::steering_files_set_the_full_lock_angle_part_1",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_chassis_steering::steering_files_set_the_full_lock_angle_part_2",
+          "file": "omp/tests/vehicle/options_chassis_steering.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::data_file_driver_option_replays_the_table",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::height_map_terrain_option_lifts_the_vehicle_by_the_map_height",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::tracked_double_pin_shoe_option_tightens_the_track",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::tracked_shafts_brake_option_decelerates_like_the_simple_brake",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_awd_6x6_drive_option_drives_the_listed_axles",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_awd_8x8_drive_option_drives_the_listed_axles",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_cvt_transmission_option_follows_the_ratio_law",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_drive_options_drive_the_listed_axles",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_reissner_tire_option_starts_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_models::wheeled_steering_options_turn_the_front_wheels_to_full_lock",
+          "file": "omp/tests/vehicle/options_models.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::driveline_files_set_the_driveshaft_speed_and_torque_split_part_1",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::driveline_files_set_the_driveshaft_speed_and_torque_split_part_2",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::engine_files_follow_their_torque_curves_part_1",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::engine_files_follow_their_torque_curves_part_2",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::m113_rs_engine_simple_map_file_follows_its_torque_curve",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::transmission_files_set_the_gear_ratios_part_1",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::transmission_files_set_the_gear_ratios_part_2",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_powertrain::xwd_driveline_on_a_partly_driven_vehicle_reports_the_spindle_torque",
+          "file": "omp/tests/vehicle/options_powertrain.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::deformable_tire_files_start_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::hmmwv_ancf8_lumped_tire_file_starts_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::hmmwv_ancf8_tire_file_starts_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::offered_tire_and_suspension_files_have_a_template_chrono_builds",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::polaris_ancf8_lumped_tire_file_starts_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::solid_fea_tire_file_starts_spinning_at_v_over_r",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::tire_files_set_size_and_spin_down_inertia_part_1",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::tire_files_set_size_and_spin_down_inertia_part_2",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::tire_files_set_size_and_spin_down_inertia_part_3",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tire::tire_files_set_size_and_spin_down_inertia_part_4",
+          "file": "omp/tests/vehicle/options_tire.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tracked::tracked_engine_options_follow_their_torque_laws",
+          "file": "omp/tests/vehicle/options_tracked.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tracked::tracked_simple_driveline_splits_the_torque_by_the_steering_factor",
+          "file": "omp/tests/vehicle/options_tracked.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tracked::tracked_simple_engine_keeps_the_selected_automatic_simple_map_transmission",
+          "file": "omp/tests/vehicle/options_tracked.rs",
+          "tier": "model"
+        },
+        {
+          "filter": "options_tracked::tracked_simple_map_transmission_sets_the_gear_ratios_and_shift_band",
+          "file": "omp/tests/vehicle/options_tracked.rs",
+          "tier": "model"
         },
         {
           "filter": "tire_rig_force_curves::fe_ancf_tire_rolls_and_supports_vertical_load",

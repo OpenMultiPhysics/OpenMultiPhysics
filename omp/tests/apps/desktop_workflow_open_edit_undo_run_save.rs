@@ -167,6 +167,40 @@ struct DomainWorkflowCase {
     pick: MetricPick,
     /// Expected sign of `(edited_observable - baseline_observable)`: `+1` increases, `-1` decreases.
     expected_sign: i8,
+    /// Closed-form ratio `edited / baseline` of the observable and its relative tolerance, where one exists.
+    expected_ratio: Option<(f64, f64)>,
+}
+
+/// Steady heat-sink temperature [K] of `th_resistor_heatsink` for the convection coefficient `h` [W/m^2/K]: bisection
+/// on the energy balance of the self-heating resistor (4.8 Ohm, +0.004 /K from 293.15 K, 24 V, 0.1 K/W to the sink)
+/// against convection and radiation (0.12 m^2, emissivity 0.85) to 293.15 K surroundings.
+fn heatsink_steady_k(h: f64) -> f64 {
+    let (t_a, sigma) = (293.15_f64, 5.670_374_419e-8_f64);
+    let (mut lo, mut hi) = (t_a, 600.0_f64);
+    for _ in 0..200 {
+        let t = 0.5 * (lo + hi);
+        let mut p = 100.0_f64;
+        for _ in 0..100 {
+            p = 24.0_f64.powi(2) / (4.8 * (1.0 + 0.004 * (t + 0.1 * p - t_a)));
+        }
+        let loss = h * 0.12 * (t - t_a) + 0.85 * sigma * 0.12 * (t.powi(4) - t_a.powi(4));
+        if loss < p {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Tank pressure [Pa] of `gas_blowdown` after `t` seconds for an orifice of diameter `d` [m] (isentropic choked
+/// discharge of air from 10 L at 10 bar and 300 K, C_d = 0.8).
+fn blowdown_pressure(d: f64, t: f64) -> f64 {
+    let (gamma, r, t0, p0, vol, cd) = (1.4_f64, 287.05_f64, 300.0_f64, 1.0e6_f64, 0.01_f64, 0.8_f64);
+    let a_eff = cd * std::f64::consts::PI * d * d / 4.0;
+    let a0 = (gamma * r * t0).sqrt();
+    let tau = vol / (a_eff * a0) * ((gamma + 1.0) / 2.0).powf((gamma + 1.0) / (2.0 * (gamma - 1.0)));
+    p0 * (1.0 + 0.5 * (gamma - 1.0) * t / tau).powf(-2.0 * gamma / (gamma - 1.0))
 }
 
 fn extract_observable(res: &CaseResult, comp: &str, chan: &str, pick: &MetricPick) -> f64 {
@@ -189,8 +223,11 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
     let cancel = Arc::new(AtomicBool::new(false));
 
     let cases = [
-        // 1. Mechanics: doubling spring stiffness k (50 -> 100 N/m) halves static sag (-1.196 -> -1.098 m),
-        //    so mean z rises (expected_sign = +1).
+        // 1. Mechanics: doubling spring stiffness k (50 -> 100 N/m) halves the static stretch m g / k of the 1 kg mass
+        //    hanging on a spring of rest length 1 m, z_eq = -(1 + m g / k): -1.1962 -> -1.0981 m, ratio
+        //    1.0981 / 1.1962 = 0.9180, so mean z rises (expected_sign = +1). The observable is the mean over the second
+        //    half of the run, 2.5 .. 5 s, of the damped oscillation (c = 0.5 N s/m decays the amplitude by exp(-0.25 t)):
+        //    the unfinished decay leaves +0.27 % (observed), so 0.5 % is the bound.
         DomainWorkflowCase {
             domain: "mechanics",
             demo_id: "spring",
@@ -201,9 +238,12 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "position z",
             pick: MetricPick::SecondHalfMean,
             expected_sign: 1,
+            expected_ratio: Some(((1.0 + 9.81 / 100.0) / (1.0 + 9.81 / 50.0), 5e-3)),
         },
         // 2. Circuit: tripling R1 (1 kOhm -> 3 kOhm) triples tau = RC (1 ms -> 3 ms), lowering
-        //    capacitor voltage at t = 1 ms (index 1/5 of 5 ms) from ~3.16 V to ~1.42 V (-1).
+        //    capacitor voltage at t = 1 ms (index 1/5 of 5 ms) from ~3.16 V to ~1.42 V (-1). Closed form:
+        //    v_C = 5 V (1 - exp(-t/RC)), so the ratio is (1 - e^(-1/3)) / (1 - e^(-1)) = 0.4485; 0.5 % allows the
+        //    time-step error of the 50 us output interval.
         DomainWorkflowCase {
             domain: "circuit",
             demo_id: "el_rc_step",
@@ -214,8 +254,13 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "voltage",
             pick: MetricPick::AtFrac(1, 5),
             expected_sign: -1,
+            expected_ratio: Some(((1.0 - (-1.0_f64 / 3.0).exp()) / (1.0 - (-1.0_f64).exp()), 5e-3)),
         },
-        // 3. Thermal: doubling air convection h (25 -> 50 W/m^2K) lowers steady heat-sink temperature (-1).
+        // 3. Thermal: doubling air convection h (25 -> 50 W/m^2K) lowers steady heat-sink temperature (-1). The steady
+        //    state solves the energy balance (24 V)^2 / (4.8 Ohm (1 + 0.004 (T_r - 293.15 K))) = h A (T - T_a) +
+        //    eps sigma A (T^4 - T_a^4) with T_r = T + 0.1 K/W P (resistor behind the pad); the ratio of the two
+        //    solutions is 0.9627 (`heatsink_steady_k`). The reference temperature of the resistance coefficient is
+        //    assumed to be 293.15 K; observed -4.5e-4 relative, so 1e-3 is the bound.
         DomainWorkflowCase {
             domain: "thermal",
             demo_id: "th_resistor_heatsink",
@@ -226,6 +271,7 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "temperature",
             pick: MetricPick::Last,
             expected_sign: -1,
+            expected_ratio: Some((heatsink_steady_k(50.0) / heatsink_steady_k(25.0), 1e-3)),
         },
         // 4. Hydraulics: halving valve Kvs (100 -> 50) lowers initial pipe velocity and Joukowsky
         //    water-hammer peak pressure (-1).
@@ -239,9 +285,14 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "maximum pressure",
             pick: MetricPick::Max,
             expected_sign: -1,
+            expected_ratio: None,
         },
         // 5. Gas: enlarging blowdown orifice diameter (5 mm -> 8 mm) empties the tank faster,
-        //    lowering mid-run tank pressure at t ~ 1 s (-1).
+        //    lowering mid-run tank pressure at t ~ 1 s (-1). Isentropic choked discharge of a 10 L tank at 10 bar,
+        //    300 K, C_d = 0.8: p / p0 = (1 + (gamma - 1) / 2 t / tau)^(-2 gamma / (gamma - 1)) with
+        //    tau = V / (C_d A a0) ((gamma + 1) / 2)^((gamma + 1) / (2 (gamma - 1))) (`blowdown_pressure`): the
+        //    pressures are 6.515 bar (5 mm) and 3.504 bar (8 mm), ratio 0.5379. Observed 0.5366 (-0.23 %: the
+        //    first-order time stepping of the 5 ms step and the real-gas heat capacity), so the bound is 0.5 %.
         DomainWorkflowCase {
             domain: "gas",
             demo_id: "gas_blowdown",
@@ -252,9 +303,11 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "pressure",
             pick: MetricPick::AtFrac(1, 10),
             expected_sign: -1,
+            expected_ratio: Some((blowdown_pressure(0.008, 1.0) / blowdown_pressure(0.005, 1.0), 5e-3)),
         },
         // 6. FEA: doubling beam Young's modulus E (210 -> 420 GPa) halves downward tip deflection
-        //    (from ~-3.05 mm to ~-1.53 mm), so signed z displacement increases (+1).
+        //    (from ~-3.05 mm to ~-1.53 mm), so signed z displacement increases (+1). Static deflection is
+        //    proportional to 1/E, so the ratio is 0.5 (the linear solve is exact to round-off, 1e-6).
         DomainWorkflowCase {
             domain: "fea",
             demo_id: "beams_static",
@@ -265,6 +318,7 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "end B displacement z",
             pick: MetricPick::Last,
             expected_sign: 1,
+            expected_ratio: Some((0.5, 1e-6)),
         },
         // 7. Magnetics: doubling winding resistance r (2 -> 4 Ohm) halves steady current and lowers
         //    C-core air-gap flux (-1).
@@ -278,6 +332,7 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             obs_chan: "flux",
             pick: MetricPick::Last,
             expected_sign: -1,
+            expected_ratio: None,
         },
     ];
 
@@ -338,6 +393,20 @@ fn desktop_workflow_open_edit_undo_redo_run_save_across_all_domains() {
             tc.obs_comp,
             tc.obs_chan
         );
+        crate::common::measure(&format!("wf_{}_base", tc.domain), y_base, f64::NAN);
+        crate::common::measure(
+            &format!("wf_{}_ratio", tc.domain),
+            y_edit / y_base,
+            tc.expected_ratio.map_or(f64::NAN, |r| r.0),
+        );
+        if let Some((ratio, tol)) = tc.expected_ratio {
+            assert!(
+                ((y_edit / y_base) - ratio).abs() <= tol * ratio,
+                "[{}] edited / baseline = {:.6e}, closed form {ratio:.6e}",
+                tc.domain,
+                y_edit / y_base
+            );
+        }
         if tc.expected_sign > 0 {
             assert!(
                 delta > 0.0,

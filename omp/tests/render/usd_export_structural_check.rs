@@ -98,7 +98,7 @@ fn usd_export_of_an_animated_scene_is_structurally_valid() {
                 r[tool]["message"]
             );
         } else {
-            eprintln!("note: {tool} is not on the PATH, only the structural check ran");
+            crate::common::skip_note(&format!("{tool} is not on the PATH, only the structural check ran"));
         }
     }
     assert!(

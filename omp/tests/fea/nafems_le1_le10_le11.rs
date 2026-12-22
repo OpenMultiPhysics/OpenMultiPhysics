@@ -19,10 +19,9 @@
 //!   $E = 210\,\text{GPa}$, $\nu = 0.3$, $\alpha = 2.3 \times 10^{-4}\,\text{K}^{-1}$,
 //!   spatial temperature rise $\Delta T = \sqrt{x^2 + y^2} + z$, $u_z = 0$ on $z = 0$ and
 //!   $z = 1.79\,\text{m}$, symmetry rollers on $x = 0, y = 0$. Target:
-//!   $\sigma_{zz}(A) = -105\,\text{MPa}$ at $A = (1.0, 0.0, 0.0)\,\text{m}$. Marked
-//!   `#[ignore]` because multiphysics thermo-elastic solids currently support only all-DOF
-//!   fixed supports (no single-axis roller / symmetry planes) and spatially uniform
-//!   `temperature_bc` (no spatial $T(x, y, z)$ prescription).
+//!   $\sigma_{zz}(A) = -105\,\text{MPa}$ at $A = (1.0, 0.0, 0.0)\,\text{m}$. The test runs
+//!   (it is not ignored) on the multiphysics thermo-elastic solid with per-node DOF masks for the
+//!   symmetry rollers and a per-node spatial temperature field $T(x, y, z)$.
 //!
 //! Because `CaseResult::stress_tensors` records one Cauchy stress tensor per element centroid,
 //! boundary stress at $D$ is recovered from the structured element centroids along $y \to 0$
@@ -298,7 +297,7 @@ fn nafems_le1_elliptic_membrane() {
     let fx_exact = 10.0e6 * 2.75 * 0.1; // 2.75 MN
     let fy_exact = 10.0e6 * 3.25 * 0.1; // 3.25 MN
 
-    // Quadratic Hexa 20: 3 mesh levels, converges within 2 % (observed 0.5 % at 8x16).
+    // Quadratic Hexa 20: 3 mesh levels, converges within 0.8 % (observed 0.52 % at 8x16).
     let mut h20_errs = Vec::new();
     for (nr, nt) in [(4, 8), (6, 12), (8, 16)] {
         let (near_s, ext_s, fx, fy) = run_le1("Hexa 20 (corotational)", SolidKind::Hex20, nr, nt);
@@ -317,7 +316,7 @@ fn nafems_le1_elliptic_membrane() {
         h20_errs[1] < h20_errs[0] && h20_errs[2] < h20_errs[1],
         "LE1 Hexa 20 error not decreasing monotonically: {h20_errs:?}"
     );
-    assert!(h20_errs[2] < 0.02, "LE1 Hexa 20 finest error {:.4} >= 2 %", h20_errs[2]);
+    assert!(h20_errs[2] < 0.008, "LE1 Hexa 20 finest error {:.4} >= 0.8 %", h20_errs[2]);
 
     // Quadratic Tetra 10: 2 mesh levels, converges within 2.5 %.
     let mut t10_errs = Vec::new();
@@ -334,11 +333,13 @@ fn nafems_le1_elliptic_membrane() {
         );
         t10_errs.push(err);
     }
-    assert!(t10_errs[1] < t10_errs[0], "LE1 Tetra 10 error not decreasing: {t10_errs:?}");
+    measure("le1_t10_err_ratio", t10_errs[1], t10_errs[0]);
+    // observed error ratio 0.280
+    assert!(t10_errs[1] < 0.45 * t10_errs[0], "LE1 Tetra 10 error ratio too high: {t10_errs:?}");
     // 2.5 % tolerance: cell-averaged centroidal stress of 6-tet split extrapolated to boundary.
     assert!(t10_errs[1] < 0.025, "LE1 Tetra 10 finest error {:.4} >= 2.5 %", t10_errs[1]);
 
-    // Linear Hexa 8: 2 mesh levels, converges within 5 % (observed < 1 % at 10x20).
+    // Linear Hexa 8: 2 mesh levels, converges within 0.5 % (observed 0.17 % at 10x20).
     let mut h8_errs = Vec::new();
     for (nr, nt) in [(6, 12), (10, 20)] {
         let (near_s, ext_s, fx, fy) = run_le1("Hexa 8 (corotational)", SolidKind::Hex8, nr, nt);
@@ -353,8 +354,10 @@ fn nafems_le1_elliptic_membrane() {
         );
         h8_errs.push(err);
     }
-    assert!(h8_errs[1] < h8_errs[0], "LE1 Hexa 8 error not decreasing: {h8_errs:?}");
-    assert!(h8_errs[1] < 0.05, "LE1 Hexa 8 finest error {:.4} >= 5 %", h8_errs[1]);
+    measure("le1_h8_err_ratio", h8_errs[1], h8_errs[0]);
+    // observed error ratio 0.081
+    assert!(h8_errs[1] < 0.15 * h8_errs[0], "LE1 Hexa 8 error ratio too high: {h8_errs:?}");
+    assert!(h8_errs[1] < 0.005, "LE1 Hexa 8 finest error {:.4} >= 0.5 %", h8_errs[1]);
 }
 
 fn run_le10(element: &str, kind: SolidKind, nr: usize, nt: usize, nz: usize) -> f64 {

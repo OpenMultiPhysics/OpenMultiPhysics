@@ -65,7 +65,7 @@ fn build_venting_model(dt: f64) -> Project {
         650.0,
         100.0,
         &[
-            ("physics", ch("Elastic")),
+            ("physics", ch("Elastic (corotational / ANCF)")),
             ("element", ch("Tetra 4 (corotational)")),
             ("E", n(7.0e10)),
             ("nu", n(0.33)),

@@ -18,8 +18,11 @@
 //!   using `HMMWV_Pac02Tire.tir` coefficients (`FNOMIN = 35 000 N`, `LFZO = 0.580904846`,
 //!   `PKX1 = 14.848`, `PKX2 = −9.8161`, `PKX3 = 0.15818`, `PDX1 = 0.77751`, `PDX2 = −0.24431`,
 //!   `PKY1 = −10.289`, `PKY2 = 3.3343`, `PDY1 = 0.73957`, `PDY2 = −0.075004`, μ_0 = 0.8).
-//! * Rill, G. (2011), *Road Vehicle Dynamics*, CRC Press (`TMeasy` / `TMsimple`): verified for
-//!   monotonic small-slip longitudinal & cornering stiffness and Coulomb friction saturation.
+//! * Rill, G. (2011), *Road Vehicle Dynamics*, CRC Press (`TMeasy` / `TMsimple`): the template curves
+//!   (load-dependent initial slopes, peak and sliding forces of the 37 x 12.5 x 16.5 truck tire, nominal load
+//!   pn = 8562.8 N, friction scale mu / mu_0 = 0.9 / 0.8) are evaluated independently in the test and compared
+//!   with the measured force at every sample of the braking and steering sweeps, which fixes the small-slip
+//!   stiffness, the peak and the Coulomb saturation.
 //!
 //! Tolerances:
 //! * Fiala & Pacejka 89 point-by-point comparisons against closed-form formulas: 3 % of U·F_z
@@ -27,6 +30,9 @@
 //!   at dt = 2 ms).
 //! * Pacejka 02 small-slip stiffness and peak bounds: 15 % (includes combined-slip interaction,
 //!   dynamic camber, and tire relaxation during transient ramps).
+//! * TMeasy / TMsimple pointwise comparison: 0.5 % of the direction-dependent peak force (measured maxima 1.7e-3 to
+//!   2.2e-3: one-step lag of the rolling radius in the slip definition, 2 ms output step), and the tangential force
+//!   never exceeds the template peak by more than 0.5 % (measured ratios 0.81 to 0.98).
 //! * Gated behind `OMP_SKIP_SLOW` like the other full-vehicle dynamics integration tests.
 
 use crate::common::*;
@@ -107,18 +113,106 @@ fn pac89_closed_form(
     (fx, -fy_sae, bcd_x * mu_scale, dx * mu_scale, bcd_y * mu_scale, dy * mu_scale)
 }
 
+/// Nominal vertical load of the HMMWV TMeasy / TMsimple templates: half of the 3850 lb tire load (37 x 12.5 x 16.5
+/// truck tire), `pn = 0.5 * 3850 * 4.4482216153 = 8562.8 N`.
+const TM_PN: f64 = 0.5 * 3850.0 * 4.448_221_615_3;
+
+/// Quadratic and linear load interpolation of the TMeasy parameters between the values at `pn` (`w1`) and `2 pn`
+/// (`w2`): `q (2 w1 - w2/2 - (w1 - w2/2) q)` and `w1 + (w2 - w1)(q - 1)`, `q = Fz / pn`.
+fn tm_interp_q(w1: f64, w2: f64, q: f64) -> f64 {
+    q * (2.0 * w1 - 0.5 * w2 - (w1 - 0.5 * w2) * q)
+}
+
+fn tm_interp_l(w1: f64, w2: f64, q: f64) -> f64 {
+    w1 + (w2 - w1) * (q - 1.0)
+}
+
+/// Independent TMeasy (Rill, *Road Vehicle Dynamics*, 2011, ch. 11) combined-slip force `(Fx, Fy, F_peak)` at slips
+/// `sx`, `sy` and load `fz`, using the normalised truck-tire coefficient set (values at `pn` and `2 pn`, divided by
+/// `pn`) of the 37 x 12.5 x 16.5 template; `F_peak` is the direction-dependent maximum of the curve. Adhesion branch
+/// `f = df0 sm sn / (1 + (sn + p) sn)` with `p = df0 sm / fm - 2` up to the peak, two parabolas (or a cubic) down to
+/// the sliding force.
+fn tmeasy_closed_form(sx: f64, sy: f64, fz: f64, muscale: f64) -> (f64, f64, f64) {
+    let pn = TM_PN;
+    let q = fz.clamp(0.0, 3.5 * pn) / pn;
+    let qi = |a: f64, b: f64| tm_interp_q(a * pn, b * 2.0 * pn, q);
+    let li = |a: f64, b: f64| tm_interp_l(a, b, q);
+    let (dfx0, fxm, fxs) = (qi(17.7764, 14.5301), qi(0.89965, 0.77751), qi(0.46183, 0.42349));
+    let (sxm, sxs) = (li(0.10811, 0.12389), li(0.66667, 0.66667));
+    let (dfy0, fym, fys) = (qi(7.4013, 6.8505), qi(0.75876, 0.72628), qi(0.68276, 0.65319));
+    let (sym, sys) = (li(0.33167, 0.33216), li(1.0296, 1.0296));
+    let s = sx.hypot(sy);
+    let (ca, sa) = if s > 0.0 { (sx / s, sy / s) } else { (0.5 * 2.0_f64.sqrt(), 0.5 * 2.0_f64.sqrt()) };
+    let df0 = (dfx0 * ca).hypot(dfy0 * sa);
+    let fm = muscale * (fxm * ca).hypot(fym * sa);
+    let sm = muscale * (sxm * ca).hypot(sym * sa);
+    let fs = muscale * (fxs * ca).hypot(fys * sa);
+    let ss = muscale * (sxs * ca).hypot(sys * sa);
+    let df0_loc = if sm > 0.0 { (2.0 * fm / sm).max(df0) } else { 0.0 };
+    let f = if s > 0.0 && df0_loc > 0.0 {
+        if s > ss {
+            fs
+        } else if s < sm {
+            let p = df0_loc * sm / fm - 2.0;
+            let sn = s / sm;
+            df0_loc * sm * sn / (1.0 + (sn + p) * sn)
+        } else {
+            let a = (fm / sm).powi(2) / (df0_loc * sm);
+            let sstar = sm + (fm - fs) / (a * (ss - sm));
+            if sstar <= ss {
+                if s <= sstar {
+                    fm - a * (s - sm).powi(2)
+                } else {
+                    let b = a * (sstar - sm) / (ss - sstar);
+                    fs + b * (ss - s).powi(2)
+                }
+            } else {
+                let sn = (s - sm) / (ss - sm);
+                fm - (fm - fs) * sn * sn * (3.0 - 2.0 * sn)
+            }
+        }
+    } else {
+        0.0
+    };
+    if s > 0.0 { (f * ca, f * sa, fm) } else { (0.0, 0.0, fm) }
+}
+
+/// Independent TMsimple combined-slip force `(Fx, Fy, F_peak)`: `F = mu K sin(B (1 - exp(-s / A)))` along the slip
+/// direction with `K = F_max`, `B = pi - asin(F_s / F_max)`, `A = K B / dF0` (Rill, 2011, TMsimple), same template
+/// (37 x 12.5 x 16.5 truck tire) with the TMsimple coefficient set.
+fn tmsimple_closed_form(sx: f64, sy: f64, fz: f64, muscale: f64) -> (f64, f64, f64) {
+    let pn = TM_PN;
+    let q = fz.clamp(0.0, 3.5 * pn) / pn;
+    let qi = |a: f64, b: f64| tm_interp_q(a * pn, b * 2.0 * pn, q);
+    let (dfx0, fxm, fxs) = (qi(19.1677, 15.1285), qi(0.91432, 0.79538), qi(0.52273, 0.48517));
+    let (dfy0, fym, fys) = (qi(6.8392, 6.4235), qi(0.75948, 0.72714), qi(0.68739, 0.65594));
+    let s = sx.hypot(sy);
+    let (cb, sb) = if s > 0.0 { (sx / s, sy / s) } else { (0.5 * 2.0_f64.sqrt(), 0.5 * 2.0_f64.sqrt()) };
+    let f_max = (fxm * cb).hypot(fym * sb);
+    let df0 = (dfx0 * cb).hypot(dfy0 * sb);
+    let fs = (fxs * cb).hypot(fys * sb);
+    let q_crit = (fs / f_max).clamp(-1.0, 1.0);
+    let b = std::f64::consts::PI - q_crit.asin();
+    let a = f_max * b / df0;
+    let fa = muscale * f_max * (b * (1.0 - (-s / a).exp())).sin();
+    (fa * cb, fa * sb, muscale * f_max)
+}
+
 /// Builds an HMMWV (full) run starting at `v0` m/s on flat rigid terrain (μ = 0.9) for either
 /// a straight-line braking ramp (`steer_ramp = false`) or a constant-speed steering ramp (`steer_ramp = true`).
-fn hmmwv_tire_sweep(tire: &str, steer_ramp: bool) -> Project {
+///
+/// `row` is `(kind, key, option)`: the component kind, the choice and the tire template under test, as passed to the model.
+fn hmmwv_tire_sweep(row: (&str, &str, &str), steer_ramp: bool) -> Project {
+    let (kind, key, tire) = row;
     let mut bld = B::new("hmmwv_tire_sweep", "");
     let v = bld.add(
-        "vehicle_wheeled",
+        kind,
         "HMMWV",
         300.0,
         100.0,
         &[
             ("model", ch("HMMWV (full)")),
-            ("tire", ch(tire)),
+            (key, ch(tire)),
             ("engine", ch("Simple")),
             ("transmission", ch("Automatic (simple map)")),
             ("drive", ch("Simple")),
@@ -170,7 +264,7 @@ fn hmmwv_tire_sweep(tire: &str, steer_ramp: bool) -> Project {
 
 #[test]
 fn fiala_tire_longitudinal_and_lateral_curves_match_closed_form() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
 
@@ -179,7 +273,8 @@ fn fiala_tire_longitudinal_and_lateral_curves_match_closed_form() {
     // reports κ_0 = (ω·R_0 − V_x)/|V_x|, while ChFialaTire::Advance() evaluates forces using the loaded
     // radius R_0 − δ: κ_loaded = (1 + κ_0)·(1 − δ/R_0) − 1.
     const FIALA_R0: f64 = 0.47;
-    let rb = run(&hmmwv_tire_sweep("Fiala", false), 0);
+    let row = ("vehicle_wheeled", "tire", "Fiala");
+    let rb = run(&hmmwv_tire_sweep(row, false), 0);
     let speed_b = channel(&rb, "HMMWV", "speed");
     let fx_b = channel(&rb, "HMMWV", "wheel 1L tire force Fx");
     let fz_b = channel(&rb, "HMMWV", "wheel 1L tire force Fz");
@@ -219,7 +314,7 @@ fn fiala_tire_longitudinal_and_lateral_curves_match_closed_form() {
     );
 
     // 2. Lateral steering sweep: cornering stiffness C_α and full Fiala F_y(α, F_z) curve.
-    let rs = run(&hmmwv_tire_sweep("Fiala", true), 0);
+    let rs = run(&hmmwv_tire_sweep(row, true), 0);
     let speed_s = channel(&rs, "HMMWV", "speed");
     let fy_s = channel(&rs, "HMMWV", "wheel 1L tire force Fy");
     let fz_s = channel(&rs, "HMMWV", "wheel 1L tire force Fz");
@@ -260,12 +355,14 @@ fn fiala_tire_longitudinal_and_lateral_curves_match_closed_form() {
 
 #[test]
 fn pacejka89_tire_curves_match_magic_formula_closed_form() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
 
+    let row = ("vehicle_wheeled", "tire", "Pacejka 89");
+
     // 1. Longitudinal braking sweep
-    let rb = run(&hmmwv_tire_sweep("Pacejka 89", false), 0);
+    let rb = run(&hmmwv_tire_sweep(row, false), 0);
     let speed_b = channel(&rb, "HMMWV", "speed");
     let fx_b = channel(&rb, "HMMWV", "wheel 1L tire force Fx");
     let fz_b = channel(&rb, "HMMWV", "wheel 1L tire force Fz");
@@ -298,7 +395,7 @@ fn pacejka89_tire_curves_match_magic_formula_closed_form() {
     );
 
     // 2. Lateral steering sweep
-    let rs = run(&hmmwv_tire_sweep("Pacejka 89", true), 0);
+    let rs = run(&hmmwv_tire_sweep(row, true), 0);
     let speed_s = channel(&rs, "HMMWV", "speed");
     let fy_s = channel(&rs, "HMMWV", "wheel 1L tire force Fy");
     let fz_s = channel(&rs, "HMMWV", "wheel 1L tire force Fz");
@@ -328,14 +425,14 @@ fn pacejka89_tire_curves_match_magic_formula_closed_form() {
 
 #[test]
 fn pacejka02_tmeasy_tmsimple_and_rigid_mesh_tire_stiffness_and_friction_limits() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
 
     // 1. Pacejka 02: verify small-slip longitudinal & cornering stiffness and peak friction against HMMWV_Pac02Tire.tir.
     {
         const FZ0_PRIME: f64 = 35_000.0 * 0.580_904_846; // FNOMIN * LFZO = 20 331.67 N
-        let rb = run(&hmmwv_tire_sweep("Pacejka 02", false), 0);
+        let rb = run(&hmmwv_tire_sweep(("vehicle_wheeled", "tire", "Pacejka 02"), false), 0);
         let fx = channel(&rb, "HMMWV", "wheel 1L tire force Fx");
         let fz = channel(&rb, "HMMWV", "wheel 1L tire force Fz");
         let kap = channel(&rb, "HMMWV", "wheel 1L longitudinal slip");
@@ -362,7 +459,7 @@ fn pacejka02_tmeasy_tmsimple_and_rigid_mesh_tire_stiffness_and_friction_limits()
         }
         assert!(lin_ok >= 2, "Pac02 braking sweep must sample small-slip linear zone (got {lin_ok})");
 
-        let rs = run(&hmmwv_tire_sweep("Pacejka 02", true), 0);
+        let rs = run(&hmmwv_tire_sweep(("vehicle_wheeled", "tire", "Pacejka 02"), true), 0);
         let fy = channel(&rs, "HMMWV", "wheel 1L tire force Fy");
         let fz_s = channel(&rs, "HMMWV", "wheel 1L tire force Fz");
         let alp = channel(&rs, "HMMWV", "wheel 1L slip angle");
@@ -394,54 +491,89 @@ fn pacejka02_tmeasy_tmsimple_and_rigid_mesh_tire_stiffness_and_friction_limits()
         assert!(lat_ok >= 2, "Pac02 steering sweep must sample small slip angles (got {lat_ok})");
     }
 
-    // 2. TMeasy & TMsimple: positive longitudinal stiffness, negative cornering slope, and Coulomb peak bound.
+    // 2. TMeasy & TMsimple: force curves against the closed-form template curves. The slips of the tire models follow
+    // from the reported ones: sx = kappa / (1 + kappa) (the reported kappa uses the effective rolling radius R_eff, so
+    // omega R_eff = vx (1 + kappa)) and sy = -tan(alpha) / (1 + kappa) (vsy = vx tan(alpha), vta = omega R_eff).
+    // The comparison is pointwise over the whole sweep (adhesion branch, peak and the fall-off to sliding), at
+    // 0.5 % of the direction-dependent peak force (measured maximum 2.2e-3, i.e. 2.3 times below the limit): the template evaluates its slips from the previous step's
+    // radius R_eff (one-step lag at dt = 2 ms, below 0.5 % of the slip) and the reported vertical force is read
+    // at the same output step as the tangential force. The longitudinal stiffness, the cornering stiffness and the
+    // Coulomb saturation are therefore all fixed by the template, not only bounded.
     for tire in ["TMeasy", "TMsimple"] {
-        let rb = run(&hmmwv_tire_sweep(tire, false), 0);
+        let closed = |sx: f64, sy: f64, fz: f64| -> (f64, f64, f64) {
+            let muscale = MU_ROAD / MU_0;
+            if tire == "TMeasy" { tmeasy_closed_form(sx, sy, fz, muscale) } else { tmsimple_closed_form(sx, sy, fz, muscale) }
+        };
+        let rb = run(&hmmwv_tire_sweep(("vehicle_wheeled", "tire", tire), false), 0);
         let fx = channel(&rb, "HMMWV", "wheel 1L tire force Fx");
+        let fy_b = channel(&rb, "HMMWV", "wheel 1L tire force Fy");
         let fz = channel(&rb, "HMMWV", "wheel 1L tire force Fz");
         let kap = channel(&rb, "HMMWV", "wheel 1L longitudinal slip");
+        let alp_b = channel(&rb, "HMMWV", "wheel 1L slip angle");
         let speed = channel(&rb, "HMMWV", "speed");
         let mut max_util_x = 0.0_f64;
-        let mut got_lin = false;
+        let (mut n_lin, mut n_all) = (0usize, 0usize);
+        let (mut dev_x, mut dev_peak_x) = (0.0_f64, 0.0_f64);
         for k in 0..rb.time.len() {
-            if rb.time[k] < 0.35 || speed[k] < 3.0 || fz[k] < 1000.0 {
+            // wheel speed above the 3 m/s end of the low-speed friction blend, and a loaded tire
+            if rb.time[k] < 0.35 || speed[k] < 4.0 || fz[k] < 1000.0 {
                 continue;
             }
+            let (sx, sy) = (kap[k] / (1.0 + kap[k]), -alp_b[k].tan() / (1.0 + kap[k]));
+            let (rx, ry, fpeak) = closed(sx, sy, fz[k]);
+            let (ex, ey) = ((fx[k] - rx).abs() / fpeak, (fy_b[k] - ry).abs() / fpeak);
+            dev_x = dev_x.max(ex).max(ey);
             let util = fx[k].abs() / (MU_ROAD * fz[k]);
             max_util_x = max_util_x.max(util);
-            assert!(util < 1.25, "{tire}: longitudinal friction utilization {util:.3} exceeds physical limit");
+            // Coulomb saturation: the tangential force never exceeds the peak of the template curve
+            dev_peak_x = dev_peak_x.max(fx[k].hypot(fy_b[k]) / fpeak);
+            n_all += 1;
             if kap[k].abs() > 0.005 && kap[k].abs() < 0.03 {
-                let cx = fx[k] / kap[k];
-                assert!(cx > 40_000.0 && cx < 450_000.0, "{tire}: longitudinal stiffness {cx:.0} N out of truck-tire range");
-                got_lin = true;
+                n_lin += 1;
             }
         }
-        assert!(got_lin && max_util_x > 0.40, "{tire}: braking sweep insufficient (got_lin={got_lin}, max_util={max_util_x:.2})");
+        crate::common::measure(&format!("{}_brake_dev_max", tire.to_lowercase()), dev_x, 0.0);
+        crate::common::measure(&format!("{}_brake_peak_ratio_max", tire.to_lowercase()), dev_peak_x, 1.0);
+        crate::common::measure(&format!("{}_brake_util_max", tire.to_lowercase()), max_util_x, f64::NAN);
+        assert!(n_lin >= 3 && n_all >= 20, "{tire}: braking sweep must sample the linear range (n_lin = {n_lin}, n_all = {n_all})");
+        assert!(max_util_x > 0.40, "{tire}: braking sweep insufficient (max_util = {max_util_x:.2})");
+        assert!(dev_x <= 0.005, "{tire}: braking force deviates from the template curve by {:.1} % of the peak", 100.0 * dev_x);
+        assert!(dev_peak_x <= 1.005, "{tire}: tangential force exceeds the template peak by {:.1} %", 100.0 * (dev_peak_x - 1.0));
 
-        let rs = run(&hmmwv_tire_sweep(tire, true), 0);
+        let rs = run(&hmmwv_tire_sweep(("vehicle_wheeled", "tire", tire), true), 0);
         let fy = channel(&rs, "HMMWV", "wheel 1L tire force Fy");
+        let fx_s = channel(&rs, "HMMWV", "wheel 1L tire force Fx");
         let fz_s = channel(&rs, "HMMWV", "wheel 1L tire force Fz");
         let alp = channel(&rs, "HMMWV", "wheel 1L slip angle");
+        let kap_s = channel(&rs, "HMMWV", "wheel 1L longitudinal slip");
         let speed_s = channel(&rs, "HMMWV", "speed");
-        let mut got_lat = false;
+        let (mut n_lat_lin, mut n_lat) = (0usize, 0usize);
+        let (mut dev_y, mut dev_peak_y) = (0.0_f64, 0.0_f64);
         for k in 0..rs.time.len() {
-            if rs.time[k] < 0.35 || speed_s[k] < 3.0 || fz_s[k] < 1000.0 {
+            if rs.time[k] < 0.35 || speed_s[k] < 4.0 || fz_s[k] < 1000.0 {
                 continue;
             }
-            let util = fy[k].abs() / (MU_ROAD * fz_s[k]);
-            assert!(util < 1.25, "{tire}: lateral friction utilization {util:.3} exceeds physical limit");
+            let (sx, sy) = (kap_s[k] / (1.0 + kap_s[k]), -alp[k].tan() / (1.0 + kap_s[k]));
+            let (rx, ry, fpeak) = closed(sx, sy, fz_s[k]);
+            let (ex, ey) = ((fx_s[k] - rx).abs() / fpeak, (fy[k] - ry).abs() / fpeak);
+            dev_y = dev_y.max(ex).max(ey);
+            dev_peak_y = dev_peak_y.max(fx_s[k].hypot(fy[k]) / fpeak);
+            n_lat += 1;
             if alp[k].abs() > 0.01 && alp[k].abs() < 0.04 {
-                let cy = -fy[k] / alp[k];
-                assert!(cy > 20_000.0 && cy < 250_000.0, "{tire}: cornering stiffness {cy:.0} N/rad out of range");
-                got_lat = true;
+                n_lat_lin += 1;
             }
         }
-        assert!(got_lat, "{tire}: steering sweep did not sample linear cornering region");
+        crate::common::measure(&format!("{}_steer_dev_max", tire.to_lowercase()), dev_y, 0.0);
+        crate::common::measure(&format!("{}_steer_peak_ratio_max", tire.to_lowercase()), dev_peak_y, 1.0);
+        assert!(n_lat_lin >= 3 && n_lat >= 20, "{tire}: steering sweep must sample the linear range (n_lat_lin = {n_lat_lin}, n_lat = {n_lat})");
+        assert!(dev_y <= 0.005, "{tire}: steering force deviates from the template curve by {:.1} % of the peak", 100.0 * dev_y);
+        assert!(dev_peak_y <= 1.005, "{tire}: tangential force exceeds the template peak by {:.1} %", 100.0 * (dev_peak_y - 1.0));
     }
 
     // 3. Rigid and Rigid mesh tires: carry vehicle weight and brake within Coulomb friction limit.
-    for tire in ["Rigid", "Rigid mesh"] {
-        let mut p = hmmwv_tire_sweep(tire, false);
+    for row in [("vehicle_wheeled", "tire", "Rigid"), ("vehicle_wheeled", "tire", "Rigid mesh")] {
+        let tire = row.2;
+        let mut p = hmmwv_tire_sweep(row, false);
         // Use 8 m/s and 5 ms output sampling so faceted Rigid mesh impacts do not bounce airborne
         // or alias the time-averaged vertical load and instantaneous Coulomb friction check.
         if let Some(veh) = p.components.iter_mut().find(|c| c.name == "HMMWV") {
@@ -477,18 +609,19 @@ fn pacejka02_tmeasy_tmsimple_and_rigid_mesh_tire_stiffness_and_friction_limits()
 fn fe_ancf_tire_rolls_and_supports_vertical_load() {
     // Deformable FE tires take ~1 s per 0.5 ms step for a full HMMWV, so run a brief 0.025 s check
     // (establishing ground contact around t = 0.017 s) and gate with OMP_SKIP_SLOW.
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let mut bld = B::new("hmmwv_ancf_tire", "");
+    let row = ("vehicle_wheeled", "tire", "ANCF shell");
     let v = bld.add(
-        "vehicle_wheeled",
+        row.0,
         "HMMWV",
         300.0,
         100.0,
         &[
             ("model", ch("HMMWV (full)")),
-            ("tire", ch("ANCF shell")),
+            (row.1, ch(row.2)),
             ("engine", ch("Simple")),
             ("transmission", ch("Automatic (simple map)")),
             ("drive", ch("Simple")),

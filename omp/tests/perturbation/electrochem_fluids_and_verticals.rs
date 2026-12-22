@@ -37,6 +37,8 @@ fn p2d_cell_high_crate_convergence_and_li_conservation() {
         ("Graphite / NMC", 10.0_f64, "NMC_10C"),
     ];
 
+    let mut nmc_5c: Option<(f64, f64)> = None;
+    let mut nmc_10c: Option<(f64, f64)> = None;
     for &(chem, c_rate, tag) in &cases {
         let mut bld = B::new("p2d_high_crate", "High C-rate P2D discharge check");
         bld.add(
@@ -68,21 +70,45 @@ fn p2d_cell_high_crate_convergence_and_li_conservation() {
         assert!(li_err < 1.0e-8, "{label}: solid lithium conservation error {li_err:.3e} >= 1e-8");
         let v_init = metric(&r, "Cell", "initial voltage");
         let v_final = metric(&r, "Cell", "final voltage");
+        let i_app = metric(&r, "Cell", "applied current density");
         assert!(
             v_init > 2.5 && v_final >= 1.9 && v_final <= v_init,
             "{label}: unphysical voltage trajectory {v_init:.3} -> {v_final:.3} V"
         );
+        if tag == "NMC_5C" {
+            nmc_5c = Some((i_app, v_final));
+        } else if tag == "NMC_10C" {
+            nmc_10c = Some((i_app, v_final));
+        }
     }
+    let (i5, v5) = nmc_5c.unwrap();
+    let (i10, v10) = nmc_10c.unwrap();
+    assert!(
+        rel(i10, 2.0 * i5) < 1.0e-3,
+        "echem_p2d_cell NMC 10C vs 5C: current density {i10:.4} vs 2*{i5:.4} A/m^2"
+    );
+    assert!(
+        v10 < v5,
+        "echem_p2d_cell NMC 10C vs 5C: higher C-rate must drop end voltage ({v10:.3} vs {v5:.3} V)"
+    );
 }
 
-/// `fvm_backstep_sst` with `10x` viscosity (and `1000x` deep-laminar no-recirculation regime) must
-/// produce finite channels, curves, and metrics with no `NaN` in reattachment length.
+/// `fvm_backstep_sst` with `1x`, `10x`, and `1000x` viscosity (scaling both `Step.mu` and the
+/// coupled `StepDomain.nu` so the domain link does not overwrite `mu`): finite outputs (no `NaN`
+/// in reattachment length) and monotonic viscous loss scaling on both total pressure drop
+/// (`dp0(1000x) > 3*dp0(1x)` and `dp0(1000x) > dp0(10x) > dp0(1x) > 0`, since Poiseuille laminar
+/// friction at `Re_h = 37.4` is ~295 Pa vs 46 Pa turbulent baseline) and static pressure drop
+/// (`dp(1000x) > dp(10x) > dp(1x)` with `dp(1000x) > 0`, overcoming Borda–Carnot expansion recovery).
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn fvm_backstep_high_viscosity_no_nan() {
-    for &visc_scale in &[10.0_f64, 1000.0] {
+    let mut dps = Vec::new();
+    let mut dp0s = Vec::new();
+    for &visc_scale in &[1.0_f64, 10.0, 1000.0] {
         let mut p = demo_id("fvm_backstep_sst");
-        scale_param_keys(&mut p, &["mu"], visc_scale);
+        // Scale both `mu` (on fvm_flow_2d) and `nu` (on the coupled Custom cfd_domain) so
+        // fvm/model.rs reads the perturbed kinematic viscosity instead of resetting mu.
+        scale_param_keys(&mut p, &["mu", "nu"], visc_scale);
         let r = run(&p, 0);
         let label = format!("fvm_backstep_sst/mu_x{visc_scale:.0}");
         assert_all_finite(&label, &r);
@@ -90,6 +116,8 @@ fn fvm_backstep_high_viscosity_no_nan() {
 
         let mass_imb = metric(&r, "Step", "mass imbalance (max cell, relative)");
         assert!(mass_imb < 1.0e-4, "{label}: relative cell mass imbalance {mass_imb:.3e} >= 1e-4");
+        dps.push(metric(&r, "Step", "pressure drop inlet-outlet"));
+        dp0s.push(metric(&r, "Step", "total pressure drop inlet-outlet"));
 
         // Explicitly confirm any reattachment metric, if emitted, is finite and non-negative.
         for (comp, name, val, _) in &r.metrics {
@@ -101,14 +129,58 @@ fn fvm_backstep_high_viscosity_no_nan() {
             }
         }
     }
+    assert!(
+        dp0s[0] > 0.0 && dp0s[1] > dp0s[0] && dp0s[2] > dp0s[1] && dp0s[2] > 3.0 * dp0s[0],
+        "fvm_backstep_sst: total pressure drop scaling violated (1x/10x/1000x = {dp0s:?} Pa)"
+    );
+    assert!(
+        dps[1] > dps[0] && dps[2] > dps[1] && dps[2] > 0.0,
+        "fvm_backstep_sst: static pressure drop scaling violated (1x/10x/1000x = {dps:?} Pa)"
+    );
 }
 
-/// `hyd_column_separation` time-step refinement (`dt` vs `dt/2`) and `vt_hydraulic_vva` high-load
-/// physical absolute pressure floor (`p >= 0`).
+/// Physical-first ordering: `vt_hydraulic_vva` high cam speed (`3000 rpm`) & `2x` spring preload
+/// FIRST at nominal `dt`, then `hyd_column_separation` numerical `dt / 2 / 4` refinement SECOND.
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
-    // 1. hyd_column_separation: dt = 1e-3 s vs dt/2 = 5e-4 s.
+    // 1. Physical perturbation FIRST: vt_hydraulic_vva under 2x spring preload and 3000 rpm cam speed.
+    {
+        let p_base = demo_id("vt_hydraulic_vva");
+        let r_base = run(&p_base, 0);
+        let p_peak_base = channel(&r_base, "Oil chamber A", "pressure").iter().copied().fold(0.0_f64, f64::max);
+
+        let mut p = demo_id("vt_hydraulic_vva");
+        for c in &mut p.components {
+            if c.kind == "vt_cam" {
+                c.params.insert("rpm".into(), f(FnSpec::Const { v: 3000.0 }));
+            } else if c.kind == "vt_spring" {
+                if let Some(Value::Num(pre)) = c.params.get_mut("preload") {
+                    *pre *= 2.0;
+                }
+            }
+        }
+        p.study.t_end = 0.12; // 3 full cam revolutions at 3000 rpm (0.02 s/rev)
+        let r = run(&p, 0);
+        assert_all_finite("vt_hydraulic_vva/high_load", &r);
+        assert_audit_pass("vt_hydraulic_vva/high_load", &p, &r);
+
+        let p_peak_hi = channel(&r, "Oil chamber A", "pressure").iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            p_peak_hi > 1.25 * p_peak_base,
+            "vt_hydraulic_vva/high_load: peak pressure {p_peak_hi:.2} bar not > 1.25 * base {p_peak_base:.2} bar"
+        );
+        for chamber in ["Oil chamber A", "Oil chamber B"] {
+            let press = channel(&r, chamber, "pressure");
+            let p_min = press.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(
+                p_min >= 0.0,
+                "vt_hydraulic_vva/high_load: {chamber} dropped below 0 bar absolute (min {p_min:.4} bar)"
+            );
+        }
+    }
+
+    // 2. Numerical refinement SECOND: hyd_column_separation dt, dt/2, dt/4.
     {
         let p_coarse = demo_id("hyd_column_separation");
         let r_coarse = run(&p_coarse, 0);
@@ -126,16 +198,10 @@ fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
         let p_max_coarse = metric(&r_coarse, "Pipe", "peak pressure");
         let p_max_fine = metric(&r_fine, "Pipe", "peak pressure");
 
-        // Water vapour pressure at 20 C is ~0.0233 bar; must never drop below zero tension.
         assert!(
             p_min_coarse >= 0.020 && p_min_fine >= 0.020,
             "hyd_column_separation: lowest pressure below vapour floor (coarse {p_min_coarse:.4}, fine {p_min_fine:.4} bar)"
         );
-        // Discrete vapour cavity model (DVCM, Simpson & Bergant 1994):
-        // (a) the primary Joukowsky / first-collapse peak (t <= 1.2 s) converges tightly across dt, dt/2, dt/4;
-        // (b) late-cycle distributed interior-cavity collapse spikes (t > 1.2 s) vary non-monotonically with
-        //     reach count N = L/(a*dt) while staying inside the double-wave superposition bound [10, 40] bar
-        //     (p0 + 2*rho*a*v0 ≈ 32 bar), and the vapour-pressure floor holds strictly at all refinements.
         let peak_until = |r: &CaseResult, t_lim: f64| -> f64 {
             let p = channel(r, "Pipe", "maximum pressure");
             r.time
@@ -172,34 +238,6 @@ fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
             "hyd_column_separation: peak pressure dt/4 {p_max_finer:.2} bar outside physical DVCM bound [10, 40] bar"
         );
     }
-
-    // 2. vt_hydraulic_vva under high cam speed (3000 rpm, 4x inertia) and 2x spring preload:
-    // oil chamber pressures must obey the physical absolute pressure floor p >= 0.
-    {
-        let mut p = demo_id("vt_hydraulic_vva");
-        for c in &mut p.components {
-            if c.kind == "vt_cam" {
-                c.params.insert("rpm".into(), f(FnSpec::Const { v: 3000.0 }));
-            } else if c.kind == "vt_spring" {
-                if let Some(Value::Num(pre)) = c.params.get_mut("preload") {
-                    *pre *= 2.0;
-                }
-            }
-        }
-        p.study.t_end = 0.12; // 3 full cam revolutions at 3000 rpm (0.02 s/rev)
-        let r = run(&p, 0);
-        assert_all_finite("vt_hydraulic_vva/high_load", &r);
-        assert_audit_pass("vt_hydraulic_vva/high_load", &p, &r);
-
-        for chamber in ["Oil chamber A", "Oil chamber B"] {
-            let press = channel(&r, chamber, "pressure");
-            let p_min = press.iter().copied().fold(f64::INFINITY, f64::min);
-            assert!(
-                p_min >= 0.0,
-                "vt_hydraulic_vva/high_load: {chamber} dropped below 0 bar absolute (min {p_min:.4} bar)"
-            );
-        }
-    }
 }
 
 /// Vertical-domain regime sweeps:
@@ -211,8 +249,10 @@ fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
 fn verticals_nitinol_mhd_point_kinetics_regimes() {
     // 1. soft_nitinol_stent across T_K = 250, 280, 310.15, 350 K.
     {
-        let mut prev_sigma_am: Option<f64> = None;
-        for &temp_k in &[250.0_f64, 280.0, 310.15, 350.0] {
+        let mut sigma_am_vals = Vec::new();
+        let mut rrf_vals = Vec::new();
+        let temps = [250.0_f64, 280.0, 310.15, 350.0];
+        for &temp_k in &temps {
             let mut bld = B::new("nitinol_temp_sweep", "NiTi stent temperature sweep");
             bld.add("soft_nitinol_stent", "Stent", 200.0, 160.0, &[("temp", n(temp_k)), ("n_steps", i(24))]);
             let mut p = bld.p;
@@ -227,20 +267,24 @@ fn verticals_nitinol_mhd_point_kinetics_regimes() {
             let peak_rrf = metric(&r, "Stent", "peak RRF (crimped)");
             let sigma_am = metric(&r, "Stent", "forward plateau stress");
             assert!(peak_rrf > 0.0, "{label}: peak RRF must be positive (got {peak_rrf})");
-            if let Some(prev) = prev_sigma_am {
-                // Clausius-Clapeyron: forward transformation threshold rises with temperature.
-                assert!(
-                    sigma_am >= prev - 1.0,
-                    "{label}: forward plateau stress {sigma_am:.2e} Pa dropped below previous {prev:.2e} Pa"
-                );
-            }
-            prev_sigma_am = Some(sigma_am);
+            sigma_am_vals.push(sigma_am);
+            rrf_vals.push(peak_rrf);
         }
+        let cc_slope = (sigma_am_vals[3] - sigma_am_vals[0]) / (temps[3] - temps[0]);
+        assert!(
+            cc_slope > 5.0e6,
+            "soft_nitinol_stent: Clausius-Clapeyron slope d(sigma_am)/dT = {cc_slope:.3e} Pa/K <= 5e6 Pa/K"
+        );
+        assert!(
+            rrf_vals[3] > rrf_vals[2] && rrf_vals[2] > rrf_vals[1],
+            "soft_nitinol_stent: expected strict peak_rrf(350) > (310.15) > (280), got {rrf_vals:?}"
+        );
     }
 
     // 2. mhd_blanket_duct across B = 0, 1e-4, 12 T.
     {
-        let mut prev_dp = -1.0_f64;
+        let mut dps = Vec::new();
+        let mut dts = Vec::new();
         for &b_field in &[0.0_f64, 1.0e-4, 12.0] {
             let mut bld = B::new("mhd_b_sweep", "MHD duct magnetic field sweep");
             bld.add(
@@ -267,13 +311,19 @@ fn verticals_nitinol_mhd_point_kinetics_regimes() {
 
             let dp = metric(&r, "Duct", "pressure drop");
             let t_out = metric(&r, "Duct", "outlet bulk temperature");
-            assert!(
-                dp > 0.0 && dp >= prev_dp * (1.0 - 1.0e-9),
-                "{label}: MHD pressure drop {dp:.3e} Pa did not increase monotonically (prev {prev_dp:.3e} Pa)"
-            );
+            assert!(dp > 0.0, "{label}: MHD pressure drop must be positive (got {dp:.3e} Pa)");
             assert!(t_out > 600.0, "{label}: heated duct outlet bulk temperature {t_out:.2} K must exceed inlet 600 K");
-            prev_dp = dp;
+            dps.push(dp);
+            dts.push(t_out - 600.0);
         }
+        assert!(
+            dps[2] > 10.0 * dps[0] && dps[1] >= dps[0] * (1.0 - 1.0e-9),
+            "mhd_blanket_duct: MHD pressure drop scaling violated (B=0/1e-4/12 T -> {dps:?} Pa)"
+        );
+        assert!(
+            rel(dts[2], dts[0]) < 1.0e-3 && rel(dts[1], dts[0]) < 1.0e-3,
+            "mhd_blanket_duct: bulk fluid enthalpy rise dT must be B-invariant (got {dts:?} K)"
+        );
     }
 
     // 3. th_point_kinetics near prompt critical (0.95 $).

@@ -80,12 +80,87 @@ fn extreme_t4_radiation_convergence() {
     }
 }
 
-/// Arrhenius fold continuation on `el_battery_runaway_propagation` at `dt = 0.0095 s` and
-/// `thermal_dt = 0.01 s`, plus battery SOC physical bounds `[0, 1]` under 10x capacity/load scaling.
+/// Physical capacity/load scaling FIRST (at nominal `dt`), checking `|dSOC| ~ I / C_Ah`, Joule heating,
+/// and `[0, 100]%` SOC clamping, followed by Arrhenius fold continuation under non-commensurate
+/// `CustomMultiRate` (`dt = 0.0095 s`, `thermal_dt = 0.01 s`) SECOND.
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn battery_runaway_arrhenius_fold_and_soc_bounds() {
-    // 1. Non-commensurate multi-rate thermal step (dt = 0.0095 s, thermal_dt = 0.01 s) across runaway fold.
+    // 1. Physical perturbations FIRST at nominal dt (baseline -> cap_x0.1, load_x10, cap_x10_load_x10).
+    let sample_early_rate = |r: &CaseResult| -> (f64, f64, f64) {
+        let soc = channel(r, "Cell1", "state of charge");
+        let cur = channel(r, "Cell1", "current (discharge +)");
+        let p_heat = channel(r, "Cell1", "heat generation");
+        let idx = r.time.iter().position(|&t| t >= 5.0).unwrap_or(1).min(soc.len() - 1);
+        let dsoc = (soc[0] - soc[idx]).abs();
+        let i_mean = cur[..=idx].iter().sum::<f64>() / (idx + 1) as f64;
+        let q_peak = p_heat.iter().copied().fold(0.0_f64, f64::max);
+        (dsoc, i_mean, q_peak)
+    };
+    {
+        let mut p_base = demo_id("el_battery_runaway_propagation");
+        p_base.study.t_end = 400.0;
+        let r_base = run(&p_base, 0);
+        assert_all_finite("el_battery_runaway_propagation/base", &r_base);
+        let (dsoc_base, i_base, q_base) = sample_early_rate(&r_base);
+
+        for &(cap_scale, short_r_scale, tag) in
+            &[(0.1_f64, 1.0_f64, "cap_x0.1"), (1.0, 0.1, "load_x10"), (10.0, 0.1, "cap_x10_load_x10")]
+        {
+            let mut p = demo_id("el_battery_runaway_propagation");
+            p.study.t_end = 400.0;
+            scale_param_keys(&mut p, &["capacity"], cap_scale);
+            if let Some(c) = p.components.iter_mut().find(|c| c.name == "InternalShort") {
+                if let Some(Value::Num(r_val)) = c.params.get_mut("r") {
+                    *r_val *= short_r_scale;
+                }
+            }
+            let r = run(&p, 0);
+            let label = format!("el_battery_runaway_propagation/{tag}");
+            assert_all_finite(&label, &r);
+            assert_audit_not_fail(&label, &p, &r);
+
+            for k in 1..=4 {
+                let soc = channel(&r, &format!("Cell{k}"), "state of charge");
+                let s_min = soc.iter().copied().fold(f64::INFINITY, f64::min);
+                let s_max = soc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    s_min >= -1e-6 && s_max <= 100.0 + 1e-6,
+                    "{label}: Cell{k} SOC [{s_min:.4}, {s_max:.4}] % outside physical [0, 100] %"
+                );
+            }
+
+            let (dsoc, i_mean, q_peak) = sample_early_rate(&r);
+            if tag == "cap_x0.1" {
+                // Same R_short + R0 -> same I, 0.1x capacity -> ~10x faster |dSOC| before 0% clamp.
+                let ratio = dsoc / dsoc_base.max(1e-9);
+                assert!(
+                    ratio > 5.0 && ratio < 12.0,
+                    "{label}: expected ~10x faster |dSOC|, got {ratio:.2}x (dsoc={dsoc:.3} vs base={dsoc_base:.3}%)"
+                );
+            } else if tag == "load_x10" {
+                // InternalShort drops 0.05 -> 0.005 Ohm in series with r0 = 0.02 Ohm (~2.8x higher I and >1.5x Joule heat).
+                assert!(
+                    q_peak > 1.5 * q_base,
+                    "{label}: peak Joule heating {q_peak:.2} W must exceed 1.5 * base {q_base:.2} W"
+                );
+                assert!(
+                    dsoc > 2.0 * dsoc_base,
+                    "{label}: |dSOC| {dsoc:.3}% must exceed 2.0 * base {dsoc_base:.3}%"
+                );
+            } else if tag == "cap_x10_load_x10" {
+                // Normalized Coulomb counting |dSOC| * C_Ah / I_mean must match baseline within 5%.
+                let c_norm = (dsoc * cap_scale) / i_mean.max(1e-9);
+                let c_norm_base = dsoc_base / i_base.max(1e-9);
+                assert!(
+                    rel(c_norm, c_norm_base) < 0.05,
+                    "{label}: Coulomb scaling |dSOC|*C/I = {c_norm:.5} vs base {c_norm_base:.5} (>5% mismatch)"
+                );
+            }
+        }
+    }
+
+    // 2. Numerical multi-rate step perturbation SECOND (dt = 0.0095 s, thermal_dt = 0.01 s).
     {
         let mut p = demo_id("el_battery_runaway_propagation");
         p.study.dt = 0.0095;
@@ -97,7 +172,6 @@ fn battery_runaway_arrhenius_fold_and_soc_bounds() {
         assert_all_finite(label, &r);
         assert_audit_not_fail(label, &p, &r);
 
-        // Cell 1 must still ignite and complete exothermic decomposition (conversion -> 1.0).
         let x1_end = last(&r, "Cell1Decomposition", "conversion");
         assert!(x1_end > 0.95, "{label}: Cell1 decomposition conversion {x1_end:.4} did not complete runaway");
         for k in 1..=4 {
@@ -107,35 +181,6 @@ fn battery_runaway_arrhenius_fold_and_soc_bounds() {
             assert!(
                 s_min >= -1e-6 && s_max <= 100.0 + 1e-6,
                 "{label}: Cell{k} SOC [{s_min:.4}, {s_max:.4}] % violated physical [0, 100] %"
-            );
-        }
-    }
-
-    // 2. 10x load stress (InternalShort resistance x0.1 -> 10x discharge current) & 0.1x capacity:
-    // battery SOC must stay physically clamped in [0, 100] % (i.e. [0, 1]).
-    for &(cap_scale, short_r_scale, tag) in
-        &[(0.1, 1.0, "cap_x0.1"), (1.0, 0.1, "load_x10"), (10.0, 0.1, "cap_x10_load_x10")]
-    {
-        let mut p = demo_id("el_battery_runaway_propagation");
-        p.study.t_end = 400.0;
-        scale_param_keys(&mut p, &["capacity"], cap_scale);
-        if let Some(c) = p.components.iter_mut().find(|c| c.name == "InternalShort") {
-            if let Some(Value::Num(r_val)) = c.params.get_mut("r") {
-                *r_val *= short_r_scale;
-            }
-        }
-        let r = run(&p, 0);
-        let label = format!("el_battery_runaway_propagation/{tag}");
-        assert_all_finite(&label, &r);
-        assert_audit_not_fail(&label, &p, &r);
-
-        for k in 1..=4 {
-            let soc = channel(&r, &format!("Cell{k}"), "state of charge");
-            let s_min = soc.iter().copied().fold(f64::INFINITY, f64::min);
-            let s_max = soc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            assert!(
-                s_min >= -1e-6 && s_max <= 100.0 + 1e-6,
-                "{label}: Cell{k} SOC [{s_min:.4}, {s_max:.4}] % outside physical [0, 100] %"
             );
         }
     }
@@ -155,8 +200,10 @@ fn multifluid_oversized_crossflow_condenser_first_law() {
     ];
 
     for &(tag, fluid_choice) in &fluids {
-        for &ua_cond in &[4_000.0_f64, 10_000.0] {
-            for &subcool in &[0.2_f64, 2.0] {
+        for &subcool in &[0.2_f64, 2.0] {
+            let mut at_4000: Option<(f64, f64, f64, f64)> = None;
+            let mut at_10000: Option<(f64, f64, f64, f64)> = None;
+            for &ua_cond in &[4_000.0_f64, 10_000.0] {
                 let mut bld = B::new("oversized_crossflow_cond", "High-NTU cross-flow condenser");
                 let comp = bld.add(
                     "ref_compressor",
@@ -225,6 +272,8 @@ fn multifluid_oversized_crossflow_condenser_first_law() {
                 let q_cond = last(&r, "Cond", "heat rejected");
                 let q_evap = last(&r, "Evap", "heat absorbed");
                 let w_shaft = last(&r, "Comp", "shaft power");
+                let p_cond = last(&r, "Comp", "discharge pressure");
+                let t_sat_cond = last(&r, "Cond", "saturation temperature");
                 assert!(
                     q_cond > 100.0 && q_evap > 50.0 && w_shaft > 10.0,
                     "{label}: unphysical powers Q_cond={q_cond:.1} W, Q_evap={q_evap:.1} W, W={w_shaft:.1} W"
@@ -234,7 +283,19 @@ fn multifluid_oversized_crossflow_condenser_first_law() {
                     first_law_err < 1.0e-3,
                     "{label}: first-law imbalance {first_law_err:.3e} >= 1e-3 (Q_cond={q_cond:.2}, Q_evap={q_evap:.2}, W={w_shaft:.2})"
                 );
+                let cop_heat = q_cond / w_shaft;
+                if ua_cond == 4_000.0 {
+                    at_4000 = Some((p_cond, t_sat_cond, w_shaft, cop_heat));
+                } else {
+                    at_10000 = Some((p_cond, t_sat_cond, w_shaft, cop_heat));
+                }
             }
+            let (p4, ts4, w4, cop4) = at_4000.unwrap();
+            let (p10, ts10, w10, cop10) = at_10000.unwrap();
+            assert!(
+                p10 < p4 && ts10 < ts4 && w10 < w4 && cop10 > cop4,
+                "refrig_{tag}_SC{subcool}: larger UA (10000 vs 4000) must reduce P_cond ({p10:.0} vs {p4:.0} Pa), T_sat ({ts10:.2} vs {ts4:.2} K) & W_comp ({w10:.1} vs {w4:.1} W) and raise COP ({cop10:.3} vs {cop4:.3})"
+            );
         }
     }
 }

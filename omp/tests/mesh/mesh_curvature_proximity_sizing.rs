@@ -22,7 +22,7 @@ fn polygon(m: usize, r: f64) -> Vec<[f64; 3]> {
 }
 
 #[test]
-fn e7a_curvature_radius_and_size_on_a_circle() {
+fn curvature_radius_and_size_on_a_circle() {
     let (m, r) = (48usize, 0.5);
     let pts = polygon(m, r);
     let bg = BoundaryGeom::from_polyline(&pts, true);
@@ -51,7 +51,7 @@ fn e7a_curvature_radius_and_size_on_a_circle() {
 }
 
 #[test]
-fn e7a_curvature_size_of_a_sphere_mesh() {
+fn curvature_size_of_a_sphere_mesh() {
     let p = part(PartDim::Solid, vec![u(Shape::Sphere { center: [0.0; 3], r: 0.05 })]);
     let m = fe::mesh(&p, &MeshParams { shape: ElemShape::Tet4, size: 0.012, min_size: 0.012, growth: 1.3 }).unwrap();
     let bg = BoundaryGeom::from_mesh(&m).unwrap();
@@ -63,7 +63,7 @@ fn e7a_curvature_size_of_a_sphere_mesh() {
 }
 
 #[test]
-fn e7a_proximity_size_between_parallel_walls() {
+fn proximity_size_between_parallel_walls() {
     // channel [0,1] x [0,0.1], vertices every 0.25 on the long sides (counter-clockwise)
     let mut pts = vec![];
     for i in 0..4 {
@@ -91,7 +91,7 @@ fn e7a_proximity_size_between_parallel_walls() {
 }
 
 #[test]
-fn e7a_singular_corner_of_the_l_shape() {
+fn singular_corner_of_the_l_shape() {
     let l =
         vec![[-1.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
     let bg = BoundaryGeom::from_polyline(&l, true);

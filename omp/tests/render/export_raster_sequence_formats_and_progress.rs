@@ -159,7 +159,10 @@ fn raster_sequences_are_named_numbered_and_encoded_as_documented() {
         let worst = (0..96 * 64)
             .map(|i| (data[i] as f64 - srgb_to_linear(rgba[4 * i + c] as f64 / 255.0)).abs())
             .fold(0.0, f64::max);
-        assert!(worst < 1e-5, "{name}: largest difference from the sRGB-decoded 8-bit image {worst:e}");
+        crate::common::measure(&format!("raster_exr_{name}_worst_vs_srgb_decode"), worst, 0.0);
+        // the EXR holds single-precision values: half an ulp near 1 is 6e-8 and the decode is evaluated in double
+        // precision, so the observed 1.6e-7 is the storage rounding (twice that is the bound)
+        assert!(worst < 3.2e-7, "{name}: largest difference from the sRGB-decoded 8-bit image {worst:e}");
     }
 }
 

@@ -15,8 +15,9 @@ fn fea_contact_settles() {
     for (k, x) in [-0.2f64, 0.2].iter().enumerate() {
         let lo = [x - 0.05, -0.05, h0];
         let hi = [x + 0.05, 0.05, h0 + 0.1];
+        let (kind, key, option) = ("fe_solid", "contact", "Surface mesh (faces)");
         let blk = bld.add(
-            "fe_solid",
+            kind,
             &format!("Block{k}"),
             200.0 + 200.0 * k as f32,
             100.0,
@@ -28,7 +29,7 @@ fn fea_contact_settles() {
                 ("nu", n(0.3)),
                 ("rho", n(1000.0)),
                 ("beta", n(2e-3)),
-                ("contact", ch("Surface mesh (faces)")),
+                (key, ch(option)),
                 ("contact_young", n(6e4)),
                 ("contact_friction", n(0.3)),
             ],
@@ -45,6 +46,7 @@ fn fea_contact_settles() {
         let comp = format!("Block{k}");
         let dz = channel(&r, &comp, "bottom mean displacement z");
         let z_end = h0 + dz.last().unwrap();
+        measure(&format!("contact_settle_bottom_z_block{k}"), z_end, 0.0);
         assert!(z_end.abs() < 5e-3, "{comp}: bottom at {z_end} m, floor at 0");
         // at rest: the last 0.2 s move less than 0.5 mm
         let i0 = dz.len() - 21;

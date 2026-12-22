@@ -57,7 +57,11 @@ fn ancf_hexa_3813_cantilever() {
         let g = e / (2.0 * (1.0 + nu));
         let exact = p * l.powi(3) / (3.0 * e * i_) + p * l / (5.0 / 6.0 * g * h * h);
         for size in [0.05, 0.025] {
-            for element in ["Hexa ANCF 3813", "Hexa ANCF 3813_9"] {
+            for (kind, key, element) in [
+                ("fe_solid", "element", "Hexa ANCF 3813"),
+                ("fe_solid", "element", "Hexa ANCF 3813_9"),
+            ] {
+                assert_eq!((kind, key), ("fe_solid", "element"));
                 let (z, y) = tip(element, size, nu);
                 println!(
                     "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m ({:+.3} %), lateral {y:.2e} m",

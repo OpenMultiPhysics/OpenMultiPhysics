@@ -58,10 +58,7 @@ fn phase_deg(c: f64, s: f64) -> f64 {
 
 #[test]
 fn hydro_wave_velocity_airy() {
-    if !omp::chrono::tdpf_available() {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_TDPF", omp::chrono::tdpf_available(), "Chrono::FSI-TDPF") {
         return;
     }
     let (a, period, depth) = (2.5, 5.0, 100.0);

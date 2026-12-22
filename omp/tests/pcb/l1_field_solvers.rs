@@ -1,12 +1,14 @@
 //! L1 2D field solver validation tests against exact analytical solutions:
 //! 1. Coaxial cable 2D Tri3 FEM vs exact `C = 2π ε_0 ε_r / ln(b/a)`, `L = (μ_0 / 2π) ln(b/a)`.
-//! 2. Microstrip & stripline 2D quasi-TEM FEM vs Hammerstad–Jensen / Wheeler closed forms (< 2%).
+//! 2. Microstrip 2D quasi-TEM FEM vs a converged field solution and Hammerstad–Jensen (thickness correction: 3.5 % in Z0),
+//!    stripline vs Wheeler closed form.
 //! 3. Uniform rectangular copper plane DC IR drop vs exact `ΔV = I * ρ * L / (W * t)` and power balance `P_J = I * ΔV`.
 //! 4. Rectangular plane-pair cavity resonance `f_{10} = c / (2 a √ε_r)` (modal & 2D FEM Helmholtz).
 //! 5. Lee–Song–Au–Moran / Yovanovich (1995) analytical spreading resistance (< 1e-6) and 2.5D layered
 //!    thermal FEM vs exact 2D Fourier double-cosine series (< 2%).
 //! 6. Electro-thermal fixed-point coupling (`ρ_Cu(T)` increases IR drop and Joule heating self-consistently).
 
+use crate::common::measure;
 use omp::pcb::board::BBox2;
 use omp::pcb::cavity::{CavityPort, CavitySpec, cavity_z_fem, cavity_z_rectangular_modal, rectangular_cavity_mode_hz};
 use omp::pcb::l0::{EPS0, MU0, microstrip_hammerstad_jansen, stripline_wheeler};
@@ -39,18 +41,55 @@ fn l1_coax_exact_c_l_and_microstrip_xsec_vs_closed_form() {
         100.0 * rel_l
     );
 
-    // 2. Microstrip 2D cross-section FEM vs Hammerstad-Jensen (w=0.35 mm, h=0.20 mm, t=0.035 mm, er=4.2).
+    // 2. Microstrip 2D cross-section FEM (w=0.35 mm, h=0.20 mm, t=0.035 mm, er=4.2; t / h = 0.175) against a converged
+    // field solution and the Hammerstad-Jensen closed form.
+    // Converged reference (independent Galerkin solve with bilinear rectangles, graded mesh with 4.5 um elements at the
+    // strip, open box with a 32 h margin and with twice that margin, agreeing to 0.1 %): eps_eff = 3.0614, Z0 = 51.206 Ohm.
+    // Hammerstad-Jensen with its thickness correction gives Z0 = 52.39 Ohm (+2.3 % from the field: the correction is for
+    // t / h of a few percent) and eps_eff = 3.0533 (-0.26 %). At negligible thickness (t = 2 um) the same independent solve
+    // agrees with the zero-thickness closed form (Z0 = 53.83 Ohm) to 0.65 % in Z0 and 0.3 % in eps_eff.
     let geom = XsecGeometry::microstrip(0.35, 0.20, 0.035, 4.2, 0.018);
     let qtem = solve_xsec_quasi_tem(&geom, 6).expect("microstrip xsec FEM");
     let hj = microstrip_hammerstad_jansen(0.35, 0.20, 0.035, 4.2, 0.0);
-    // Tolerance 2 %: finite open-air computational box truncation + corner field singularity.
+    let (z_field, ee_field) = (51.206, 3.0614);
+    measure("xsec_b_z0", qtem.z0_ohm, z_field);
+    measure("xsec_b_eps_eff", qtem.eps_eff, ee_field);
+    assert!(
+        (hj.z0_ohm - z_field).abs() / z_field < 0.03,
+        "Hammerstad-Jensen Z0 {:.2} Ohm vs converged field {z_field} Ohm",
+        hj.z0_ohm
+    );
+    // Tool against the converged field: mesh error of the 6-refinement linear-triangle grid. Observed Z0 -0.68 %; the
+    // same mesh with bilinear rectangles gives -0.2 % in Z0 and +0.2 % in eps_eff, so 1.2 % and 1 %.
+    let rel_z_field = (qtem.z0_ohm - z_field).abs() / z_field;
+    assert!(
+        rel_z_field < 0.012,
+        "microstrip xsec FEM Z0 = {:.2} Ohm vs converged field {z_field} Ohm ({:.2}%)",
+        qtem.z0_ohm,
+        100.0 * rel_z_field
+    );
+    let rel_e_field = (qtem.eps_eff - ee_field).abs() / ee_field;
+    assert!(
+        rel_e_field < 0.01,
+        "microstrip xsec FEM eps_eff = {:.4} vs converged field {ee_field} ({:.2}%)",
+        qtem.eps_eff,
+        100.0 * rel_e_field
+    );
+    // Tool against the closed form: observed Z0 -2.93 % = the closed form's +2.3 % (thickness correction) plus the
+    // mesh error of -0.7 %, so 3.5 %; eps_eff within 1.5 % (the same mesh type gives +0.2..0.7 % from the field).
     let rel_ms = (qtem.z0_ohm - hj.z0_ohm).abs() / hj.z0_ohm;
     assert!(
-        rel_ms < 0.02,
+        rel_ms < 0.035,
         "microstrip xsec FEM Z0 = {:.2} Ω vs Hammerstad-Jensen {:.2} Ω ({:.2}%)",
         qtem.z0_ohm,
         hj.z0_ohm,
         100.0 * rel_ms
+    );
+    assert!(
+        (qtem.eps_eff - hj.eps_eff).abs() / hj.eps_eff < 0.015,
+        "microstrip xsec FEM eps_eff = {:.4} vs Hammerstad-Jensen {:.4}",
+        qtem.eps_eff,
+        hj.eps_eff
     );
 
     // 3. Stripline 2D cross-section FEM vs Wheeler (w=0.24 mm, b=0.60 mm, t=0.035 mm, er=4.2).

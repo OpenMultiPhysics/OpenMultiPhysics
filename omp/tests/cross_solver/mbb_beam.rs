@@ -12,12 +12,17 @@
 //!
 //! Discretization and tolerances:
 //! 1. **2D half-MBB beam** (`V_f = 0.5`, `p = 3`, `E0 = 1`, `E_min = 1e-9`, `nu = 0.3`):
-//!    - Density-filtered OC at two mesh levels (`60x20` with `r_min = 2.4` and `120x40` with
-//!      `r_min = 4.8`, holding physical filter ratio `r_min / ny = 0.12` fixed, plus `90x30`
-//!      with `r_min = 2.625` matching Ferrari & Sigmund's `r_min / ny = 8.75 / 100` for Table 2):
-//!      checks mesh-independent compliance convergence (`< 5%` between coarse and fine meshes),
-//!      exact volume fraction (`|V - 0.5| < 5e-3`), and agreement with `top99neo` Table 2
-//!      (`T1 = 252.7` density-filtered, `T3/T4 = 199.6/191.8` Heaviside-projected).
+//!    - Density-filtered OC (70 iterations) at two mesh levels (`60x20` with `r_min = 1.75` and `120x40` with
+//!      `r_min = 3.5`, holding the physical filter ratio `r_min / ny = 0.0875` of Ferrari & Sigmund's Table 2
+//!      (`300x100`, `r_min = 8.75`) fixed), plus a Heaviside-projected `90x30` run with `r_min = 2.625` (80
+//!      iterations): checks mesh-independent compliance convergence (`< 3%` between the coarse and fine
+//!      meshes, observed 1.4 %), volume fraction (`|V - 0.5| < 5e-3`, `1e-2` for the projected run), agreement of
+//!      the `120x40` result with the `top99neo` Table 2 density-filtered value (`T1 = 252.7`, within 12 %: the
+//!      70-iteration designs sit 10-11 % below the fully discrete 2500-iteration published design because grey
+//!      elements lower the compliance, so this is an iteration-budget band), and of the projected result with the
+//!      Heaviside value (`T4 = 191.8`, within 5 %, observed 2.6 %; the projected design is nearly discrete after 80
+//!      iterations, so this bounds the FE and filter chain). The `T3` value and the `top88` results are not
+//!      compared. A third test runs the published `300x100`, `r_min = 8.75` resolution for 120 iterations (-9.2 %).
 //! 2. **3D cantilever beam** (domain `48 x 24 x 24`, `V_f = 0.12`, `p = 3`, `E0 = 1`, `nu = 0.3`,
 //!    clamped `x = 0`, sinusoidal downward tip edge load `F_z(y) = -sin(pi * y / 24)` integrated
 //!    along `x = 48, z = 0`):
@@ -26,10 +31,12 @@
 //!      to full `24x12x12` (`h = 2.0`, `r_phys = 2.24`) and `28x14x14` (`h = 48/28`, `r_phys = 1.92`,
 //!      close to `top3D125`'s `r_phys = sqrt(3) = 1.732`) using cached-symbolic `SparseCholesky` and
 //!      pure cone density filtering (`heaviside_beta_max = None`, matching `top3D125`'s `ft = 1`).
-//!    - Compares physical compliance against `top3D125` (`c = 3993.7` Neumann / `4074.3` Dirichlet
-//!      at `48x24x24`), verifies monotone convergence toward `3993.7` under refinement, and checks
-//!      volume conservation `|V - 0.12| < 1e-2`.
+//!    - Compares physical compliance against `top3D125` (`c = 3993.7` Neumann at `48x24x24`; the Dirichlet
+//!      value `4074.3` is not compared) within 6 % (coarse +10.2 %, fine -2.2 %), checks that the finer of the two grids has the lower
+//!      compliance (a two-point decrease, not a convergence rate), and checks volume conservation
+//!      `|V - 0.12| < 1e-2`.
 
+use crate::common::measure;
 use omp::pde::topopt::{
     PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, solve_topopt,
 };
@@ -174,25 +181,31 @@ fn mbb_2d_half_beam_matches_top99neo_and_top88() {
     assert!((vf_120 - vf).abs() < 5e-3, "120x40 vol_frac={vf_120} vs {vf}");
     assert!(c_60 < 0.25 * c0_60 && c_120 < 0.25 * c0_120, "insufficient compliance drop: {c_60}, {c_120}");
 
-    // Mesh-independent convergence between 60x20 and 120x40 (< 8% difference with constant r_min/ny).
+    // Mesh-independent convergence between 60x20 and 120x40 (constant r_min/ny): 3 % is 2 x the observed 1.4 %.
     let mesh_diff = (c_120 - c_60).abs() / c_120;
-    assert!(mesh_diff < 0.08, "MBB 2D mesh convergence drift: 60x20={c_60:.2}, 120x40={c_120:.2}");
+    assert!(mesh_diff < 0.03, "MBB 2D mesh convergence drift: 60x20={c_60:.2}, 120x40={c_120:.2}");
 
-    // Agreement with top99neo Table 2 T1 density-filtered compliance (252.7 on 300x100; 12% covers
-    // 120x40 vs 300x100 discretization and 70-iter vs 2500-iter OC convergence).
+    // Agreement with top99neo Table 2 T1 density-filtered compliance (252.7 on 300x100, 2500 iterations). Observed:
+    // the 70-iteration runs sit 10-11 % below it at both resolutions (their designs still carry grey elements,
+    // which lower the compliance; the published run is fully discrete after 2500 iterations), so 12 % is the
+    // iteration-budget band, not an FE tolerance; the Heaviside comparison below, whose design is nearly discrete
+    // after 80 iterations, bounds the FE and filter chain at 5 %.
     let t1_ref = ds.mbb_2d.top99neo_300x100_rmin_8_75.t1_density_filter_c;
     let err_t1 = (c_120 - t1_ref).abs() / t1_ref;
+    measure("c_120x40_vs_t1", c_120, t1_ref);
+    measure("c_60x20_vs_t1", c_60, t1_ref);
     assert!(
         err_t1 < 0.12,
         "MBB 2D density-filtered 120x40 c={c_120:.2} vs top99neo T1={t1_ref:.2} (rel_err={err_t1:.3})"
     );
 
-    // Heaviside projection lowers compliance toward top99neo Table 2 T4 (191.8).
+    // Heaviside projection lowers compliance toward top99neo Table 2 T4 (191.8); observed +2.6 %, band 5 %.
     let (_, c_proj, vf_proj) = solve_mbb_2d(90, 30, 2.625, true, 80);
     assert!((vf_proj - vf).abs() < 1e-2, "90x30 projected vol_frac={vf_proj} vs {vf}");
     let t4_ref = ds.mbb_2d.top99neo_300x100_rmin_8_75.t4_heaviside_c;
+    measure("c_proj_90x30_vs_t4", c_proj, t4_ref);
     assert!(
-        c_proj < c_120 && (c_proj - t4_ref).abs() / t4_ref < 0.15,
+        c_proj < c_120 && (c_proj - t4_ref).abs() / t4_ref < 0.05,
         "MBB 2D Heaviside 90x30 c={c_proj:.2} vs top99neo T4={t4_ref:.2}"
     );
 }
@@ -227,10 +240,35 @@ fn cantilever_3d_matches_top3d125_compliance() {
         "3D cantilever compliance did not decrease toward top3D125 on refinement: 24x12x12={c_coarse:.1}, 28x14x14={c_fine:.1}"
     );
 
-    // 18% tolerance covers 28x14x14 vs 48x24x24 voxelization and r_phys = 1.92 vs sqrt(3) = 1.732.
+    // 6 %: the coarse grid is +10.2 % and the fine grid -2.2 % from the published value, so the sign changes with the
+    // 28x14x14 vs 48x24x24 voxelization and r_phys = 1.92 vs sqrt(3) = 1.732 and the grid error of the fine run is
+    // not resolved below a few percent; 6 % is 2.7 x the observed deviation.
     let rel_err = (c_fine - ref_c).abs() / ref_c;
+    measure("c3d_fine_vs_top3d125", c_fine, ref_c);
+    measure("c3d_coarse_vs_top3d125", c_coarse, ref_c);
     assert!(
-        rel_err < 0.18,
+        rel_err < 0.06,
         "3D cantilever 28x14x14 (half-sym) c={c_fine:.1} (24x12x12 c={c_coarse:.1}) vs top3D125 48x24x24 c={ref_c:.1} (rel_err={rel_err:.3})"
+    );
+}
+
+/// The mesh and filter radius of the published density-filtered run (`300x100`, `r_min = 8.75`, `V_f = 0.5`), with the
+/// iteration count capped at 120 to keep the run short (the 2500 iterations of the reference table are far beyond the
+/// point where the compliance has settled to a few percent). Observed: -9.2 % (the 120x40 run is -10.2 %), so the
+/// resolution does not close the gap; it is the capped iteration budget, since the grey elements of an unconverged
+/// density-filtered design lower the compliance, while the fully discrete published design (2500 iterations) sits
+/// higher. The band is therefore the 12 % iteration-budget band of the coarse run (1.3 x observed), and the published
+/// resolution confirms that the deviation does not come from the 120x40 discretization.
+#[test]
+fn mbb_2d_published_resolution_300x100_matches_top99neo_t1() {
+    let ds = load_dataset();
+    let t1_ref = ds.mbb_2d.top99neo_300x100_rmin_8_75.t1_density_filter_c;
+    let (c0, c, vf) = solve_mbb_2d(300, 100, 8.75, false, 120);
+    measure("c_300x100_vs_t1", c, t1_ref);
+    assert!((vf - ds.mbb_2d.vol_frac).abs() < 5e-3, "300x100 vol_frac={vf} vs {}", ds.mbb_2d.vol_frac);
+    assert!(c < 0.25 * c0, "insufficient compliance drop: {c} vs initial {c0}");
+    assert!(
+        (c - t1_ref).abs() / t1_ref < 0.12,
+        "MBB 2D density-filtered 300x100 c={c:.2} vs top99neo T1={t1_ref:.2}"
     );
 }

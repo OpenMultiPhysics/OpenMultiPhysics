@@ -1,4 +1,4 @@
-//! Two-way electrostatic–structural coupling and MEMS pull-in instability (J6 / J28):
+//! Two-way electrostatic–structural coupling and MEMS pull-in instability:
 //! a parallel-plate electrostatic gap (3D scalar `Tetra 4_P` dielectric of area $A$, initial gap
 //! $g_0 = 3\text{ mm}$, permittivity $\varepsilon_0$, `electro_force = true`) couples to a
 //! spring-mounted rigid plate ($m$, $k$, $c$) and to an elastic cantilevered FE plate via

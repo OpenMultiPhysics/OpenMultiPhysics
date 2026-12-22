@@ -20,10 +20,7 @@ fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
 
 #[test]
 fn imu_gyroscope_loop_damps_the_spin_exponentially() {
-    if omp::chrono::sensor_available() == 0 {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_SENSOR", omp::chrono::sensor_available() != 0, "Chrono::Sensor") {
         return;
     }
     let p = demo_id("sens_imu_gyro_damping_loop");

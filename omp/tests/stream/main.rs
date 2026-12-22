@@ -1,6 +1,9 @@
 //! `omp-stream`: message codecs, transports (WebSocket loopback, MQTT packet format), real-time pacing, input routing and the
 //! data-assimilation hook, all on a synthetic first-order-lag plant (no Chrono model needed).
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod assimilation_hook;
 mod binary_frame_roundtrip;
 mod cdr_multiarray_layout;

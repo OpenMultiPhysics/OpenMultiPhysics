@@ -56,13 +56,13 @@ fn tendon_capstan_friction_and_stiffness_sensitivity() {
         );
     }
 
-    // 2. Integrator (EulerImplicitLinearized vs HHT), dt/2, and stiffness (0.5x, 2x) invariance.
+    // 2. Physical stiffness perturbations FIRST (nominal Hht, nominal dt), then integrator & dt/2 SECOND.
     let expected_nom = (0.25_f64 * PI).exp();
     for (tag, integ, dt_scale, k_scale) in [
-        ("euler_lin", Integrator::EulerImplicitLinearized, 1.0_f64, 1.0_f64),
-        ("dt_half", Integrator::Hht, 0.5, 1.0),
-        ("stiff_x0.5", Integrator::Hht, 1.0, 0.5),
+        ("stiff_x0.5", Integrator::Hht, 1.0_f64, 0.5_f64),
         ("stiff_x2.0", Integrator::Hht, 1.0, 2.0),
+        ("euler_lin", Integrator::EulerImplicitLinearized, 1.0, 1.0),
+        ("dt_half", Integrator::Hht, 0.5, 1.0),
     ] {
         let mut p = demo_id("tendon_capstan_benchmark");
         p.study.integrator = integ;
@@ -139,8 +139,8 @@ fn mimic_joint_stiffness_and_damping_sensitivity() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
-    // 1. ctl_ik: dt/2 and posture_weight = 0.02.
-    for (tag, dt_scale, pw) in [("dt_half", 0.5_f64, 0.0_f64), ("posture_0.02", 1.0, 0.02)] {
+    // 1. ctl_ik: physical posture_weight FIRST at nominal dt, numerical dt/2 SECOND.
+    for (tag, dt_scale, pw) in [("posture_0.02", 1.0_f64, 0.02_f64), ("dt_half", 0.5, 0.0)] {
         let mut p = demo_id("robot_ik_pose_tracking");
         p.study.dt *= dt_scale;
         set_attr(&mut p, "ctl_ik", "posture_weight", n(pw));
@@ -152,8 +152,8 @@ fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
         assert!(pos_err < 1.0e-5, "{label}: IK pos_err = {pos_err:.3e} m >= 1e-5 m");
     }
 
-    // 2. ctl_diff_ik: dt/2 and damping sensitivity.
-    for (tag, dt_scale, damp) in [("dt_half", 0.5_f64, 1e-4_f64), ("damp_1e-2", 1.0, 1e-2)] {
+    // 2. ctl_diff_ik: physical damping FIRST at nominal dt, numerical dt/2 SECOND.
+    for (tag, dt_scale, damp) in [("damp_1e-2", 1.0_f64, 1e-2_f64), ("dt_half", 0.5, 1e-4)] {
         let mut p = demo_id("robot_diff_ik_circle");
         p.study.dt *= dt_scale;
         set_attr(&mut p, "ctl_diff_ik", "damping", n(damp));
@@ -299,7 +299,15 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
                 {
                     continue;
                 }
-                let d = (a - b).abs();
+                // a NaN or Inf in only one of the episodes is an infinite drift (a plain `(a - b).abs()` would be NaN,
+                // which never beats `max_diff`); identical non-finite values in both episodes are no drift
+                let d = if a == b || (a.is_nan() && b.is_nan()) {
+                    0.0
+                } else if a.is_finite() && b.is_finite() {
+                    (a - b).abs()
+                } else {
+                    f64::INFINITY
+                };
                 if d > max_diff {
                     max_diff = d;
                     if let Some((comp, ch)) = outs.get(idx) {

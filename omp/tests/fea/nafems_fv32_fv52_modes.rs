@@ -18,9 +18,19 @@
 //!      verified here with 3D quadratic `Hexa 20 (corotational)` elements on a quarter-plate
 //!      symmetry model ($[0, 5] \times [0, 5] \times [-0.5, 0.5]\,\text{m}$, symmetry rollers on
 //!      $x = 5$ and $y = 5$ removing all three in-plane rigid-body modes cleanly):
-//!      - **Soft simple support (NAFEMS TNSB Rev. 3 original 3D solid target)**: $u_z = 0$ on
-//!        the four outer perimeter side faces with in-plane $u_x, u_y$ free. First bending mode
-//!        target = **44.092 Hz** (observed 44.313 -> 44.144 Hz, +0.12 % at fine mesh).
+//!      - **Soft simple support (NAFEMS TNSB Rev. 3 original 3D solid case)**: first elastic
+//!        frequency target = **44.092 Hz** (tabulated first elastic frequency of FV52, TNSB Rev. 3,
+//!        October 1990, with further values 106.66, 106.66, 156.23, 193.58, 200.13 Hz, in the
+//!        publicly readable verification-manual page
+//!        <https://docs.software.vt.edu/abaqusv2025/English/SIMACAEBMKRefMap/simabmk-c-fv52.htm>).
+//!        That page words the support as $u_z = 0$ along the four bottom edges of the plate
+//!        ($z = -0.5\,\text{m}$), in-plane $u_x, u_y$ free. Two realisations are run, with in-plane
+//!        free in both: $u_z = 0$ on the whole side faces (mesh-convergent, 44.313 -> 44.144 Hz,
+//!        asserted against 44.092 Hz within 0.25 %), and the bottom edges only (a line constraint has
+//!        no mesh-converged limit in a 3D continuum, observed 43.825 / 43.263 Hz at 1.25 / 0.625 m,
+//!        asserted within 2.5 % of 44.092 Hz and below the side-face value). The 44.092 Hz literal is
+//!        a published value, not derived here (no closed form for the soft-supported thick plate is
+//!        used); the hard-support target below comes from the Rayleigh-Lamb A0 root instead.
 //!      - **Hard 3D / Mindlin simple support (analytical thick-plate target)**: $u_z = 0$ and
 //!        zero tangential in-plane displacement on the four outer side faces ($u_y = 0$ on $x = 0$,
 //!        $u_x = 0$ on $y = 0$). Matches the exact closed-form Mindlin plate dispersion relation
@@ -76,7 +86,18 @@ fn run_fv32_shell(elem_size: f64) -> Vec<f64> {
     r.modes.iter().map(|m| m.freq).collect()
 }
 
-fn run_fv52_quarter_hex20(elem_size: f64, hard_ss: bool) -> Vec<f64> {
+#[derive(Clone, Copy, PartialEq)]
+enum Support {
+    /// $u_z = 0$ along the bottom edges ($z = -0.5$) of the outer perimeter only (the public description of FV52).
+    BottomEdges,
+    /// $u_z = 0$ on the whole outer side faces, in-plane displacement free.
+    SideFaces,
+    /// $u_z = 0$ and the tangential in-plane displacement zero on the whole outer side faces (hard 3D simple support).
+    Hard,
+}
+
+/// Quarter-plate FV52 model with symmetry rollers on $x = 5$ and $y = 5$.
+fn run_fv52_quarter_hex20(elem_size: f64, support: Support) -> Vec<f64> {
     let mut bld = B::new("NAFEMS FV52 quarter", "");
     let pl = bld.add(
         "fe_solid",
@@ -93,6 +114,16 @@ fn run_fv52_quarter_hex20(elem_size: f64, hard_ss: bool) -> Vec<f64> {
             ("gravity", b(false)),
         ],
     );
+    // Node-position lines (no face expansion): the bottom edges x = 0 and y = 0 at z = -0.5.
+    let eps = 1e-6;
+    let edge = |name: &str, lo: [f64; 3], hi: [f64; 3]| Area {
+        name: name.into(),
+        sel: vec![Selector::Box {
+            min: [lo[0] - eps, lo[1] - eps, lo[2] - eps],
+            max: [hi[0] + eps, hi[1] + eps, hi[2] + eps],
+        }],
+        surface_only: false,
+    };
     bld.set_fe(
         pl,
         solid_box(
@@ -103,13 +134,27 @@ fn run_fv52_quarter_hex20(elem_size: f64, hard_ss: bool) -> Vec<f64> {
                 plane_area("sym_y", [2.5, 5.0, 0.0], [0.0, 1.0, 0.0]),
                 plane_area("x0", [0.0, 2.5, 0.0], [1.0, 0.0, 0.0]),
                 plane_area("y0", [2.5, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                edge("edge_x0", [0.0, 0.0, -0.5], [0.0, 5.0, -0.5]),
+                edge("edge_y0", [0.0, 0.0, -0.5], [5.0, 0.0, -0.5]),
             ],
         ),
     );
     add_sup(&mut bld, "SymX", pl, "sym_x", [true, false, false, false, false, false], 40.0);
     add_sup(&mut bld, "SymY", pl, "sym_y", [false, true, false, false, false, false], 100.0);
-    add_sup(&mut bld, "EdgeX0", pl, "x0", [false, hard_ss, true, false, false, false], 160.0);
-    add_sup(&mut bld, "EdgeY0", pl, "y0", [hard_ss, false, true, false, false, false], 220.0);
+    match support {
+        Support::Hard => {
+            add_sup(&mut bld, "EdgeX0", pl, "x0", [false, true, true, false, false, false], 160.0);
+            add_sup(&mut bld, "EdgeY0", pl, "y0", [true, false, true, false, false, false], 220.0);
+        }
+        Support::SideFaces => {
+            add_sup(&mut bld, "EdgeX0", pl, "x0", [false, false, true, false, false, false], 160.0);
+            add_sup(&mut bld, "EdgeY0", pl, "y0", [false, false, true, false, false, false], 220.0);
+        }
+        Support::BottomEdges => {
+            add_sup(&mut bld, "EdgeX0", pl, "edge_x0", [false, false, true, false, false, false], 160.0);
+            add_sup(&mut bld, "EdgeY0", pl, "edge_y0", [false, false, true, false, false, false], 220.0);
+        }
+    }
 
     let mut prj = bld.p;
     prj.study.kind = StudyKind::Modal;
@@ -193,19 +238,40 @@ fn nafems_fv32_tapered_cantilever_membrane() {
 
 #[test]
 fn nafems_fv52_thick_square_plate() {
-    // 1. Original NAFEMS TNSB Rev. 3 soft simple support (u_z = 0 on outer side faces, u_x/u_y free).
+    // 1. Simple support with u_z = 0 on the whole outer side faces, in-plane displacement free. This realisation is
+    // mesh-convergent and reproduces the first elastic frequency 44.092 Hz tabulated for FV52 (TNSB Rev. 3, see the
+    // header): observed 44.313 -> 44.144 Hz (+0.12 % at the fine mesh).
     let target_soft = 44.092_f64;
-    let soft_c = run_fv52_quarter_hex20(1.25, false)[0];
-    let soft_f = run_fv52_quarter_hex20(0.625, false)[0];
+    let soft_c = run_fv52_quarter_hex20(1.25, Support::SideFaces)[0];
+    let soft_f = run_fv52_quarter_hex20(0.625, Support::SideFaces)[0];
     let e_soft_c = rel(soft_c, target_soft);
     let e_soft_f = rel(soft_f, target_soft);
     println!(
-        "FV52 soft-SS Hexa 20: coarse = {soft_c:.3} Hz ({:.2}%), fine = {soft_f:.3} Hz ({:.2}%) vs {target_soft:.3} Hz",
+        "FV52 side-face supported Hexa 20: coarse = {soft_c:.3} Hz ({:.2}%), fine = {soft_f:.3} Hz ({:.2}%) vs {target_soft:.3} Hz",
         e_soft_c * 100.0,
         e_soft_f * 100.0
     );
-    assert!(e_soft_f < e_soft_c, "FV52 soft-SS did not converge: {e_soft_c:.4} -> {e_soft_f:.4}");
-    assert!(e_soft_f < 2.5e-3, "FV52 soft-SS: got {soft_f:.3} Hz vs {target_soft:.3} Hz");
+    assert!(e_soft_f < e_soft_c, "FV52 side-face SS did not converge: {e_soft_c:.4} -> {e_soft_f:.4}");
+    assert!(e_soft_f < 2.5e-3, "FV52 side-face SS: got {soft_f:.3} Hz vs {target_soft:.3} Hz");
+
+    // 1b. The support as the public description of FV52 words it: u_z = 0 along the bottom edges of the perimeter
+    // only. A constraint on a line has zero H1 capacity in a 3D continuum, so this problem has no mesh-converged
+    // limit: the constraint weakens as the mesh is refined and the frequency keeps falling (observed 43.825 Hz at
+    // 1.25 m, 43.263 Hz at 0.625 m, i.e. -0.60 % and -1.88 % from 44.092 Hz). The published value is therefore a
+    // value for the mesh it was computed on, and it is asserted as agreement within 2.5 % at the two usual
+    // resolutions, not as a converged limit. Two facts that hold on every mesh are asserted as well: removing the
+    // side-face constraints below the bottom edge can only lower the frequency (edge-only < side-face support), and
+    // the edge-supported plate stays below the hard 3D support target.
+    let edge_c = run_fv52_quarter_hex20(1.25, Support::BottomEdges)[0];
+    let edge_f = run_fv52_quarter_hex20(0.625, Support::BottomEdges)[0];
+    let edge_ff = run_fv52_quarter_hex20(0.3125, Support::BottomEdges)[0];
+    measure("fv52_edge_ss_coarse", edge_c, target_soft);
+    measure("fv52_edge_ss_fine", edge_f, target_soft);
+    measure("fv52_edge_ss_finest", edge_ff, target_soft);
+    println!("FV52 bottom-edge supported Hexa 20: {edge_c:.3} / {edge_f:.3} / {edge_ff:.3} Hz at 1.25 / 0.625 / 0.3125 m");
+    assert!(rel(edge_c, target_soft) < 0.025, "FV52 edge SS coarse: {edge_c:.3} Hz vs {target_soft:.3} Hz");
+    assert!(rel(edge_f, target_soft) < 0.025, "FV52 edge SS fine: {edge_f:.3} Hz vs {target_soft:.3} Hz");
+    assert!(edge_c < soft_c && edge_f < soft_f, "edge-only support must not be stiffer than side-face support");
 
     // 2. Hard 3D simple support (u_z = 0 and tangential in-plane displacement = 0 on side faces).
     // Hexa 20 solves exact 3D linear elasticity (Srinivas–Rao 1970, 45.971 Hz), slightly above the
@@ -214,8 +280,8 @@ fn nafems_fv52_thick_square_plate() {
     let mindlin_exact = mindlin_square_f11(10.0, 1.0, E_MOD, NU, RHO, std::f64::consts::PI.powi(2) / 12.0);
     assert!(rel(mindlin_exact, target_hard_mindlin) < 1e-4, "Mindlin formula sanity: {mindlin_exact:.4} vs {target_hard_mindlin}");
     let target_hard_3d = srinivas_3d_square_f11(10.0, 1.0, E_MOD, NU, RHO);
-    let hard_c = run_fv52_quarter_hex20(1.25, true)[0];
-    let hard_f = run_fv52_quarter_hex20(0.625, true)[0];
+    let hard_c = run_fv52_quarter_hex20(1.25, Support::Hard)[0];
+    let hard_f = run_fv52_quarter_hex20(0.625, Support::Hard)[0];
     let e_hard_c = rel(hard_c, target_hard_3d);
     let e_hard_f = rel(hard_f, target_hard_3d);
     println!(
@@ -223,6 +289,8 @@ fn nafems_fv52_thick_square_plate() {
         e_hard_c * 100.0,
         e_hard_f * 100.0
     );
+    measure("fv52_hard_ss_fine", hard_f, target_hard_3d);
     assert!(e_hard_f < e_hard_c, "FV52 hard-SS did not converge: {e_hard_c:.4} -> {e_hard_f:.4}");
+    assert!(edge_f < hard_f, "bottom-edge support must stay below the hard support: {edge_f:.3} vs {hard_f:.3} Hz");
     assert!(e_hard_f < 2.5e-3, "FV52 hard-SS: got {hard_f:.3} Hz vs {target_hard_3d:.3} Hz");
 }

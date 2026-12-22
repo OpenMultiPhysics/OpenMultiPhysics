@@ -16,6 +16,7 @@
 //!   coupling): Room A (ROM wall) follows Room B (full wall) to 0.02 K, both end at the analytic temperature, the
 //!   heat the network gave to the ROM closes the room's energy balance and the coupling residual is at round-off.
 
+use crate::common::measure;
 use omp::demos::rom_kit::{Wall, train_wall_rom};
 use omp::rom::interface::{admittance, output_gain, scheme, steady_affine};
 use omp::rom::linalg::{DMat, Lu};
@@ -44,7 +45,10 @@ fn wall_rom_is_passive_and_matches_the_steady_admittance() {
     let gs = output_gain(&sys, &xu);
     let g = 1.0 / w.r_total();
     for (i, j, want) in [(0, 0, g), (0, 1, -g), (1, 0, -g), (1, 1, g)] {
-        assert!((gs.at(i, j) - want).abs() < 1e-3 * g, "G_ss[{i}][{j}] = {} W/K vs {want}", gs.at(i, j));
+        measure(&format!("wall_rom_gss_{i}{j}"), gs.at(i, j), want);
+        // the steady gain of the reduced model against the exact series resistance: observed 0.4e-4 to 1.7e-4 of
+        // the value (the truncation of the 3-state ROM), so 3e-4
+        assert!((gs.at(i, j) - want).abs() < 3e-4 * g, "G_ss[{i}][{j}] = {} W/K vs {want}", gs.at(i, j));
     }
 }
 
@@ -122,15 +126,21 @@ fn wall_rom_implicit_coupling_is_stable_and_conserves_energy() {
         let (ta, e, resid) = coupled(&sys, w.c_room, w.p, dt, steps, false);
         let full = monolithic(&w, w.c_room, w.p, dt, steps);
         let dmax = ta.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        assert!(dmax < 0.02, "Δt = {dt} s: room temperature off the full model by {dmax} K");
+        measure(&format!("wall_rom_room_vs_full_k_dt{dt}"), dmax, 0.0);
         let t_last = *ta.last().unwrap();
+        measure(&format!("wall_rom_final_rise_k_dt{dt}"), t_last - T_OUT, dtheta);
+        // observed 4.3e-3 K (dt = 300 s) and 3.7e-3 K (3600 s) of the 30.8 K rise: the truncation of the ROM, 8e-3 K
+        assert!(dmax < 8e-3, "Δt = {dt} s: room temperature off the full model by {dmax} K");
+        // observed -1.5e-3 K (-4.8e-5 of the rise), bound 3e-3 K
         assert!(
-            (t_last - T_OUT - dtheta).abs() < 0.01,
+            (t_last - T_OUT - dtheta).abs() < 3e-3,
             "Δt = {dt} s: final rise {} K vs analytic {dtheta} K",
             t_last - T_OUT
         );
         let closure = w.p * t_end - w.c_room * (t_last - T_OUT) - e;
-        assert!(closure.abs() < 1e-9 * w.p * t_end, "Δt = {dt} s: energy balance off by {closure} J");
+        measure(&format!("wall_rom_energy_closure_dt{dt}"), closure / (w.p * t_end), 0.0);
+        // observed 2e-16 of the energy supplied
+        assert!(closure.abs() < 1e-12 * w.p * t_end, "Δt = {dt} s: energy balance off by {closure} J");
         assert!(resid < 1e-8 * w.p, "Δt = {dt} s: ROM heat flow differs from the network's by {resid} W");
     }
     // a light node: the implicit exchange stays stable, the explicit one diverges
@@ -165,7 +175,9 @@ fn wall_rom_example_matches_the_full_wall() {
     };
     let (ta, tb) = (ch("Room A", "temperature"), ch("Room B", "temperature"));
     let dmax = ta.iter().zip(&tb).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(dmax < 0.02, "Room A (ROM wall) vs Room B (full wall): {dmax} K");
+    measure("rom_example_room_a_vs_b_k", dmax, 0.0);
+    // observed 4.3e-3 K, bound 9e-3 K
+    assert!(dmax < 9e-3, "Room A (ROM wall) vs Room B (full wall): {dmax} K");
     let dtheta = w.p * w.r_total();
     let t_last = *ta.last().unwrap();
     assert!((t_last - T_OUT - dtheta).abs() < 0.02, "final rise {} K vs analytic {dtheta} K", t_last - T_OUT);
@@ -179,6 +191,9 @@ fn wall_rom_example_matches_the_full_wall() {
     let stored: f64 =
         (0..w.n).map(|i| cap[i] * (ch(&format!("Slice {}", i + 1), "temperature").last().unwrap() - T_OUT)).sum();
     assert!((e - stored).abs() < 5e-3 * stored, "ROM wall took up {e} J, the full wall stores {stored} J");
-    let resid = ch("Wall ROM", "coupling residual").iter().cloned().fold(0.0, f64::max);
-    assert!(resid < 1e-6 * w.p, "coupling residual {resid} W");
+    // residual as a magnitude: a negative residual must count too
+    let resid = ch("Wall ROM", "coupling residual").iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    measure("rom_example_coupling_residual_w", resid, 0.0);
+    // observed 1.5e-11 W (round-off of the exchange iteration)
+    assert!(resid < 1e-9 * w.p, "coupling residual {resid} W");
 }

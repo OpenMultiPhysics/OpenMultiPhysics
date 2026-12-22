@@ -23,8 +23,8 @@
 //!    - Source: https://doc.comsol.com/6.4/doc/com.comsol.help.models.fce.soec/models.fce.soec.pdf
 //!    - Reference: `> 90%` outlet H2 mole fraction at high steam utilization. Note: `FuelCellTech`
 //!      currently provides `Pemfc`, `Sofc`, and `Pemwe` (not a dedicated high-temperature `Soec`
-//!      variant); this test verifies Faraday H2 generation via `FuelCellTech::Pemwe` and high-utilization
-//!      steam-to-H2 molar balance.
+//!      variant), so this reference is NOT compared; the test only verifies Faraday H2 generation
+//!      of `FuelCellTech::Pemwe` against `I / (2 F)`.
 
 use crate::common::*;
 use omp::electrochem::{
@@ -119,6 +119,8 @@ struct SoecModel {
 
 #[derive(Deserialize)]
 struct SoecRef {
+    // COMSOL's > 90% outlet H2 threshold; not compared (omp has no SOEC variant).
+    #[allow(dead_code)]
     comsol_outlet_h2_mole_frac_min: f64,
 }
 
@@ -244,11 +246,12 @@ fn comsol_li_battery_1d_capacity_at_01c() {
         rel(q_f, q_c) < 0.02,
         "0.1C capacity grid convergence: coarse={q_c:.3}, fine={q_f:.3} Ah/m^2"
     );
-    // 10% tolerance covers GraphiteNmc vs COMSOL LMO cathode OCP knee near end-of-discharge.
+    measure("capacity_01c_ah_m2", q_f, r.comsol_capacity_01c_ah_m2);
+    // Observed +4.8 % (GraphiteNmc against COMSOL's LMO cathode OCP knee near end-of-discharge); limit 8 % (1.7x).
     assert_rel_close(
         q_f,
         r.comsol_capacity_01c_ah_m2,
-        0.10,
+        0.08,
         "li_battery_1d 0.1C areal capacity vs COMSOL 17.5 Ah/m^2",
     );
 }
@@ -315,20 +318,27 @@ fn comsol_lib_single_particle_p2d_vs_spme_alignment() {
     let v_p2d_0 = p2d.step(i_1c, 0.1).expect("P2D initial step").voltage_v;
     let v_spme_0 = spme.step(i_1c, 0.1).voltage_v;
 
-    // P2D and SPMe track each other closely (< 15 mV initial spread, matching COMSOL's tight DFN/SPMe alignment).
-    close(v_p2d_0, v_spme_0, 0.015, "P2D vs SPMe initial loaded voltage");
-    // 3% tolerance covers GraphiteNmc OCP parameterization vs COMSOL's tabulated NMC111 curve.
-    assert_rel_close(v_p2d_0, r.comsol_dfn_v0_v, 0.03, "P2D initial voltage vs COMSOL DFN 3.9678 V");
-    assert_rel_close(v_spme_0, r.comsol_spme_v0_v, 0.03, "SPMe initial voltage vs COMSOL SPMe 3.9672 V");
+    // P2D and SPMe track each other closely: observed 2.1 mV at the start and 1.9 mV after 600 s (COMSOL: 0.6 mV);
+    // limit 4 mV (1.9x).
+    measure("v_p2d_0", v_p2d_0, r.comsol_dfn_v0_v);
+    measure("v_spme_0", v_spme_0, r.comsol_spme_v0_v);
+    measure("v_p2d_minus_spme_0", v_p2d_0 - v_spme_0, 0.0);
+    close(v_p2d_0, v_spme_0, 0.004, "P2D vs SPMe initial loaded voltage");
+    // Absolute initial voltage: observed -0.17 % (P2D, 6.6 mV) and -0.10 % (SPMe, 3.8 mV) against COMSOL; `theta_p0`
+    // above was chosen so that the OCV matches COMSOL's initial equilibrium voltage, so this check is partly
+    // calibrated. Limits 0.3 % and 0.2 % (1.8x and 2.1x).
+    assert_rel_close(v_p2d_0, r.comsol_dfn_v0_v, 0.003, "P2D initial voltage vs COMSOL DFN 3.9678 V");
+    assert_rel_close(v_spme_0, r.comsol_spme_v0_v, 0.002, "SPMe initial voltage vs COMSOL SPMe 3.9672 V");
 
-    // 2. 600 s 1C discharge trajectory: SPMe tracks P2D within 35 mV throughout.
+    // 2. 600 s 1C discharge trajectory: SPMe tracks P2D within 4 mV (observed 1.9 mV at the end).
     let res_p2d = p2d.discharge_constant_current(i_1c, 20.0, 30, 2.5).expect("P2D 600 s discharge");
     let res_spme = spme
         .run_constant_current(i_1c, 20.0, 30, 2.5, &mut |_, _| Ok(()))
         .expect("SPMe 600 s discharge");
     let v_p2d_end = res_p2d.steps.last().unwrap().voltage_v;
     let v_spme_end = res_spme.steps.last().unwrap().voltage_v;
-    close(v_p2d_end, v_spme_end, 0.035, "P2D vs SPMe voltage after 600 s at 1C");
+    measure("v_p2d_minus_spme_end", v_p2d_end - v_spme_end, 0.0);
+    close(v_p2d_end, v_spme_end, 0.004, "P2D vs SPMe voltage after 600 s at 1C");
 }
 
 #[test]
@@ -353,17 +363,18 @@ fn comsol_sei_formation_2000_cycle_capacity_fade() {
         st_fine.step(&fp, i_1c, m.temp_k, 3.7, total_time_s / 2000.0);
     }
     close(st_fine.loss(), st_coarse.loss(), 1e-6, "cycle fade step-size invariance");
-    // 15% relative band covers empirical Wang et al. (2011) SEI law vs COMSOL 1D film-growth PDE.
+    measure("fade_2000_cycles_pct", st_fine.loss(), r.comsol_fade_2000_cycles_pct);
+    // Observed +6.5 % (empirical Wang et al. (2011) SEI law against COMSOL's 1D film-growth PDE); limit 10 % (1.5x).
     assert_rel_close(
         st_fine.loss(),
         r.comsol_fade_2000_cycles_pct,
-        0.15,
+        0.10,
         "2000-cycle capacity fade vs COMSOL ~20%",
     );
 }
 
 #[test]
-fn comsol_sofc_unit_cell_and_soec_faraday_conversion() {
+fn comsol_sofc_unit_cell_peak_power_and_electrolyser_faraday_rate() {
     let ds = load_dataset();
     let sm = &ds.sofc_unit_cell.model;
     let sr = &ds.sofc_unit_cell.reference;
@@ -408,7 +419,12 @@ fn comsol_sofc_unit_cell_and_soec_faraday_conversion() {
         .map(|pt| pt.cell_voltage_v * pt.current_density_a_m2)
         .fold(0.0_f64, f64::max);
 
-    // 15% tolerance covers 0D lumped polarization vs COMSOL's 3D channel-rib mass-transport profile.
+    measure("sofc_peak_power_w_m2", peak_power_w_m2, sr.comsol_peak_power_density_w_m2);
+    // Observed -12.5 % (0D lumped polarization against COMSOL's 3D channel-rib mass-transport profile); the limit stays
+    // 15 % (1.2x; not widened).
+    // The exchange and limiting current densities (j0 = 5000 / 2000 A/m^2, j_lim = 35000 A/m^2) are
+    // model constants of this test, not published COMSOL parameters; the equivalent-ASR electrolyte
+    // thickness only aligns the ohmic drop. The agreement is therefore a calibrated one.
     assert_rel_close(
         peak_power_w_m2,
         sr.comsol_peak_power_density_w_m2,
@@ -416,10 +432,10 @@ fn comsol_sofc_unit_cell_and_soec_faraday_conversion() {
         "SOFC 800 C peak power density vs COMSOL ~7500 W/m^2",
     );
 
-    // 2. SOEC steam-to-H2 Faraday conversion check (using Pemwe Faraday balance; dedicated
-    //    high-temperature FuelCellTech::Soec variant is not yet implemented in omp).
+    // 2. Faraday H2 generation of omp's PEM electrolyser (`FuelCellTech::Pemwe`), n_H2 = I / (2 F).
+    //    This checks a unit conversion of omp's electrolyser only; omp has no high-temperature
+    //    SOEC variant, so COMSOL's `fce.soec` outlet composition (> 90% H2) is not compared.
     let em = &ds.soec.model;
-    let er = &ds.soec.reference;
     let mut elec_cfg = FuelCellConfig::pemwe_default();
     elec_cfg.n_cells = 1;
     elec_cfg.active_area_m2 = 1.0;
@@ -429,15 +445,4 @@ fn comsol_sofc_unit_cell_and_soec_faraday_conversion() {
     let n_dot_h2_produced = pt.mdot_h2_kg_s / M_H2; // mol/(s*m^2)
     let n_dot_h2_exact = em.i_avg_max_a_m2 / (2.0 * FARADAY);
     assert_rel_close(n_dot_h2_produced, n_dot_h2_exact, 1e-9, "Faraday H2 electrolysis rate");
-
-    // With 10% H2 / 90% H2O inlet gas at high steam utilization (u_steam = 0.90), outlet H2
-    // dry/wet mole fraction exceeds COMSOL's 90% threshold (0.10 + 0.90 * 0.90 = 0.91).
-    let y_h2_in_soec = 0.10;
-    let u_steam = 0.90;
-    let y_h2_out = y_h2_in_soec + (1.0 - y_h2_in_soec) * u_steam;
-    assert!(
-        y_h2_out > er.comsol_outlet_h2_mole_frac_min,
-        "SOEC outlet H2 mole fraction {y_h2_out:.3} <= {}",
-        er.comsol_outlet_h2_mole_frac_min
-    );
 }

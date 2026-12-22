@@ -1,6 +1,6 @@
 {
   "case": "boiling_and_films",
-  "solvers": ["Ansys Fluent 2026 R1", "COMSOL Multiphysics 6.4"],
+  "solvers": ["Ansys Fluent 2026 R1"],
   "date_read": "2026-12-17",
   "cases": {
     "fluent_vmfl072_falling_water_film": {
@@ -11,50 +11,6 @@
       "parameters": { "inclination_deg": 40.0, "re_film": 417.0, "g_m_s2": 9.81 },
       "target_thickness_mm": 0.555,
       "fluent_thickness_mm": 0.5497,
-      "performance": "none published"
-    },
-    "comsol_102951_nickel_rod_boiling": {
-      "solver": "COMSOL Multiphysics",
-      "version": "6.4.0.69",
-      "source": "https://www.comsol.com/model/102951",
-      "reference": "Bejan, A. (1993), Heat Transfer, p. 427; Rohsenow (1952) nucleate pool boiling correlation",
-      "parameters": {
-        "rod_radius_m": 0.005,
-        "rod_length_m": 0.30,
-        "copper_rho": 8960.0,
-        "copper_cp": 385.0,
-        "copper_k": 400.0,
-        "t_init_c": 108.0,
-        "t_sat_c": 100.0,
-        "c_sf": 0.006,
-        "s_exp": 1.0,
-        "water_rho_l": 958.35,
-        "water_rho_v": 0.5879,
-        "water_mu_l": 2.8158e-4,
-        "water_cp_l": 4216.6,
-        "water_k_l": 0.6778,
-        "water_h_lv": 2.257e6,
-        "water_sigma": 0.0589
-      },
-      "comsol_computed_chf_w_m2": 973866.0,
-      "comsol_computed_curve": [
-        { "time_s": 0.0, "temp_c": 107.716, "flux_w_m2": 654319.0 },
-        { "time_s": 0.1, "temp_c": 104.624, "flux_w_m2": 140864.0 },
-        { "time_s": 0.5, "temp_c": 102.491, "flux_w_m2": 22020.7 },
-        { "time_s": 1.0, "temp_c": 101.775, "flux_w_m2": 7970.47 },
-        { "time_s": 5.0, "temp_c": 100.786, "flux_w_m2": 690.709 },
-        { "time_s": 10.0, "temp_c": 100.553, "flux_w_m2": 241.014 },
-        { "time_s": 60.0, "temp_c": 100.224, "flux_w_m2": 16.092 },
-        { "time_s": 180.0, "temp_c": 100.129, "flux_w_m2": 3.076 }
-      ],
-      "performance": "COMSOL 6.4.0.69: Intel 13th/14th-gen Core (14 cores), 625 DOFs (+716 internal), 2 s, 3.12 GB RAM"
-    },
-    "fluent_vmfl039_067_wall_boiling": {
-      "solver": "Ansys Fluent",
-      "version": "2026 R1",
-      "source_039": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL039.html",
-      "source_067": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL067.html",
-      "reference": "Bartolomei et al. (1982), Thermal Engineering 29(3), 132; Kurul & Podowski (1991) RPI wall boiling partition",
       "performance": "none published"
     }
   }

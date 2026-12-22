@@ -702,3 +702,580 @@ fn periodic_last_steady_state_period_matches_hand_cut_window_on_all_time_series_
         assert_rel_close(v_last, v_cut, 1e-9, &format!("Alt Last steady-state period vs hand-cut ({key})"));
     }
 }
+
+
+// Merged from control/options_life_common.rs
+mod life_common {
+    // Helpers shared by the `options_life_*` tests (one table row per dropdown option of the `ctl_life_*` monitors).
+    #[allow(dead_code)]
+
+    use crate::common::*;
+    use omp::model::SteppingMode;
+
+    /// Boltzmann constant [eV/K] (CODATA 2018).
+    pub(crate) const KB_EV: f64 = 8.617333262e-5;
+
+    /// Text attribute value.
+    pub(crate) fn txt(s: &str) -> Value {
+        Value::Text(s.into())
+    }
+
+    /// Fixed-step transient of `t_end` seconds with output at every step.
+    pub(crate) fn fixed_transient(p: &mut Project, t_end: f64, dt: f64) {
+        p.study.kind = StudyKind::Transient;
+        p.study.gravity = [0.0; 3];
+        p.study.t_end = t_end;
+        p.study.dt = dt;
+        p.study.out_dt = dt;
+        p.study.substeps.mode = SteppingMode::Fixed;
+    }
+
+    /// Runs case 0 and evaluates the life monitors unless the run already did.
+    pub(crate) fn run_life(p: &Project) -> CaseResult {
+        let mut r = run(p, 0);
+        let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
+        if !has {
+            omp::life::finalize(p, 0, &mut r);
+        }
+        r
+    }
+
+    /// Value of the monitor metric `comp`:`name`, `None` when the monitor did not emit it.
+    pub(crate) fn opt_metric(r: &CaseResult, comp: &str, name: &str) -> Option<f64> {
+        r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2)
+    }
+
+    /// Flat-plateau single cycle over `[0, 60]` s: `lo` on `[0, 20)` and `[40, 60]`, `hi` on `[20, 40)`. Fixed-step sampling
+    /// hits the plateaus exactly, so rainflow counts exactly one closed cycle of range `hi - lo`.
+    pub(crate) fn single_cycle_expr(lo: f64, hi: f64) -> String {
+        format!("if(lt(t, 20), {lo:.12e}, if(lt(t, 40), {hi:.12e}, {lo:.12e}))")
+    }
+
+    /// Periodic 16 s flat-plateau pulse (`lo` on `[0, 4)` and `[12, 16)`, `hi` on `[4, 12)`) with an optional additive
+    /// startup transient `startup_add` on `[0, 16)` s.
+    pub(crate) fn periodic_pulse(lo: f64, hi: f64, startup_add: f64) -> String {
+        let cyc = format!("if(lt(t - 16*floor(t/16), 4), {lo:.12e}, if(lt(t - 16*floor(t/16), 12), {hi:.12e}, {lo:.12e}))");
+        if startup_add != 0.0 { format!("({cyc}) + if(lt(t, 16), {startup_add:.12e}, 0.0)") } else { cyc }
+    }
+
+    /// Adds a `ctl_math` custom-expression signal block named `name` (channel `out`).
+    pub(crate) fn add_signal(bld: &mut B, name: &str, y: f32, expr: &str) {
+        bld.add("ctl_math", name, 0.0, y, &[("op", ch("CustomExpr")), ("expr", txt(expr))]);
+    }
+
+    /// Adds the monitor `kind` named `name` with the dropdown `key` set to `option` plus the other attributes `rest`.
+    pub(crate) fn add_row(bld: &mut B, kind: &str, name: &str, y: f32, key: &str, option: &str, rest: &[(&str, Value)]) {
+        let mut v: Vec<(&str, Value)> = vec![(key, ch(option))];
+        v.extend(rest.iter().cloned());
+        bld.add(kind, name, 240.0, y, &v);
+    }
+
+    /// Adds a constant `ctl_math` signal block named `name` with the value `v` (channel `out`).
+    pub(crate) fn add_const(bld: &mut B, name: &str, y: f32, v: f64) {
+        add_signal(bld, name, y, &format!("{v:.12e}"));
+    }
+}
+
+
+// Merged from control/options_life_projection.rs
+mod merged_options_life_projection {
+    // Shared projection options of the `ctl_life_*` monitors, one table row per option: `operating_preset`, `window_mode`
+    // (`"Last steady-state period"`, `"Startup + steady state"`) and `t_unit` (`"K"`, `"°C"`).
+    //
+    // * **`operating_preset`** sets the operating hours per year H and the design life D of the life projection. With the
+    //   operating time of a run T_h [h] fixed by the load history, the projected life in years is L_yr = T_h / H, the
+    //   `life margin` is L_yr / D (for the accelerated-life monitor the B10 field life in years over D), and the
+    //   annual damage scales with H. The presets are 24/7 8760 h/yr (D = 10 yr), Industrial 1-Shift 2000 h/yr (15 yr),
+    //   Automotive EV 800 h/yr (15 yr), Aerospace / Mission 1500 h/yr (20 yr); the user preset reads an inline JSON
+    //   object (here H = 3200 h/yr, D = 9 yr). Every row is checked against the same monitor with the default preset:
+    //   T_h unchanged, L_yr x H = L_yr,default x 8760, margin = L_yr / D. The mission combiner is fed by an aging monitor
+    //   that carries the same preset (its annual damage is damage rate x H).
+    // * **`window_mode = "Last steady-state period"`**: with a 16 s period, a run of 48 s (dyadic step 0.125 s) and an
+    //   elevated first period, the monitor must evaluate exactly the final period, i.e. match the same monitor on the
+    //   hand-cut window `t_skip = 32 s` (damage, damage rate, operating time to 1e-9, which is roundoff of the
+    //   periodic against the plain rainflow closure; 1e-5 for the crack monitor whose growth is block-integrated).
+    // * **`window_mode = "Startup + steady state"`**: the one-time startup damage D_s consumes part of the unit damage
+    //   budget, so the operating time is T = (1 - D_s) T_ss, with T_ss the operating time of the final period
+    //   (the hand-cut window). It is therefore never longer than T_ss and differs from the full-run time. For monitors
+    //   whose damage is a time integral (aging, creep rupture, Archard wear, equivalent-load bearing life) D_s = D(full run) -
+    //   D(hand-cut final period) is known independently and T = (1 - D_s) T_ss is asserted to 1e-9.
+    // * **`t_unit`**: `"K"` takes the channel as kelvin, `"°C"` adds 273.15 K. The same temperature history given in
+    //   K with `"K"` and in °C with `"°C"` must give identical life metrics (roundoff), and the °C history read as kelvin
+    //   must not (the life laws depend on the absolute temperature). The arithmetic is exact, hence 1e-11.
+    //
+    // Temperature arithmetic uses T[K] = T[°C] + 273.15; the life laws are those of the monitors (Arrhenius, Bayerer,
+    // Norris-Landzberg, Larson-Miller, Buck vapour pressure ...) and are verified separately in the law tests.
+
+    use crate::common::*;
+    use super::life_common::*;
+
+    type Params = Vec<(&'static str, Value)>;
+
+    /// `(kind, key, option, operating hours per year, design life in years)`.
+    const PRESET_ROWS: &[(&str, &str, &str, f64, f64)] = &[
+        ("ctl_life_aging", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_aging", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_aging", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_aging", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_aging", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_alt", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_alt", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_alt", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_alt", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_battery", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_battery", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_battery", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_battery", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_battery", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_bearing", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_bearing", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_bearing", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_bearing", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_bearing", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_bondwire", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_bondwire", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_bondwire", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_bondwire", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_bondwire", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_capacitor", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_capacitor", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_capacitor", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_capacitor", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_crack", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_crack", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_crack", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_crack", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_crack", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_creep", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_creep", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_creep", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_creep", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_creep", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_fatigue", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_fatigue", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_fatigue", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_fatigue", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_fatigue", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_gear", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_gear", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_gear", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_gear", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_gear", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_mission", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_mission", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_mission", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_mission", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_power_module", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_power_module", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_power_module", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_power_module", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_semiconductor", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_semiconductor", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_semiconductor", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_semiconductor", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_solder", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_solder", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_solder", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_solder", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_solder", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+        ("ctl_life_wear", "operating_preset", "24/7 Continuous (8760 h/yr)", 8760.0, 10.0),
+        ("ctl_life_wear", "operating_preset", "Aerospace / Mission (1500 h/yr)", 1500.0, 20.0),
+        ("ctl_life_wear", "operating_preset", "Automotive EV (800 h/yr)", 800.0, 15.0),
+        ("ctl_life_wear", "operating_preset", "Industrial 1-Shift (2000 h/yr)", 2000.0, 15.0),
+        ("ctl_life_wear", "operating_preset", "User preset (from library / JSON)", 3200.0, 9.0),
+    ];
+
+    /// Inline projection preset used by the `"User preset (from library / JSON)"` rows.
+    const USER_PRESET_JSON: &str = "{\"name\":\"user\",\"op_hours_per_year\":3200.0,\"design_life_years\":9.0}";
+
+    /// `(kind, key, option)` rows of the final-period window.
+    const LAST_ROWS: &[(&str, &str, &str)] = &[
+        ("ctl_life_aging", "window_mode", "Last steady-state period"),
+        ("ctl_life_alt", "window_mode", "Last steady-state period"),
+        ("ctl_life_battery", "window_mode", "Last steady-state period"),
+        ("ctl_life_bearing", "window_mode", "Last steady-state period"),
+        ("ctl_life_bondwire", "window_mode", "Last steady-state period"),
+        ("ctl_life_creep", "window_mode", "Last steady-state period"),
+        ("ctl_life_fatigue", "window_mode", "Last steady-state period"),
+        ("ctl_life_gear", "window_mode", "Last steady-state period"),
+        ("ctl_life_solder", "window_mode", "Last steady-state period"),
+        ("ctl_life_wear", "window_mode", "Last steady-state period"),
+    ];
+
+    /// `(kind, key, option)` rows of the startup + steady-state window.
+    const START_ROWS: &[(&str, &str, &str)] = &[
+        ("ctl_life_aging", "window_mode", "Startup + steady state"),
+        ("ctl_life_alt", "window_mode", "Startup + steady state"),
+        ("ctl_life_battery", "window_mode", "Startup + steady state"),
+        ("ctl_life_bearing", "window_mode", "Startup + steady state"),
+        ("ctl_life_bondwire", "window_mode", "Startup + steady state"),
+        ("ctl_life_capacitor", "window_mode", "Startup + steady state"),
+        ("ctl_life_crack", "window_mode", "Startup + steady state"),
+        ("ctl_life_creep", "window_mode", "Startup + steady state"),
+        ("ctl_life_fatigue", "window_mode", "Startup + steady state"),
+        ("ctl_life_gear", "window_mode", "Startup + steady state"),
+        ("ctl_life_power_module", "window_mode", "Startup + steady state"),
+        ("ctl_life_semiconductor", "window_mode", "Startup + steady state"),
+        ("ctl_life_solder", "window_mode", "Startup + steady state"),
+        ("ctl_life_wear", "window_mode", "Startup + steady state"),
+    ];
+
+    /// `(kind, key, option)` rows of the temperature unit.
+    const UNIT_ROWS: &[(&str, &str, &str)] = &[
+        ("ctl_life_aging", "t_unit", "K"),
+        ("ctl_life_alt", "t_unit", "K"),
+        ("ctl_life_alt", "t_unit", "°C"),
+        ("ctl_life_battery", "t_unit", "K"),
+        ("ctl_life_battery", "t_unit", "°C"),
+        ("ctl_life_bondwire", "t_unit", "K"),
+        ("ctl_life_capacitor", "t_unit", "K"),
+        ("ctl_life_capacitor", "t_unit", "°C"),
+        ("ctl_life_creep", "t_unit", "K"),
+        ("ctl_life_creep", "t_unit", "°C"),
+        ("ctl_life_power_module", "t_unit", "K"),
+        ("ctl_life_power_module", "t_unit", "°C"),
+        ("ctl_life_semiconductor", "t_unit", "K"),
+        ("ctl_life_semiconductor", "t_unit", "°C"),
+        ("ctl_life_solder", "t_unit", "K"),
+        ("ctl_life_solder", "t_unit", "°C"),
+        ("ctl_life_wear", "t_unit", "K"),
+        ("ctl_life_wear", "t_unit", "°C"),
+    ];
+
+    /// Signals of the projection runs: `window` adds an elevated startup transient in the first 16 s period.
+    fn add_signals(bld: &mut B, window: bool) {
+        let (s, tc, tcr, ld, cur, tq, fw) = if window {
+            (
+                periodic_pulse(50e6, 250e6, 100e6),
+                periodic_pulse(50.0, 110.0, 30.0),
+                periodic_pulse(630.0, 670.0, 30.0),
+                periodic_pulse(6000.0, 10000.0, 3000.0),
+                periodic_pulse(0.5, 3.5, 4.0),
+                periodic_pulse(100.0, 200.0, 100.0),
+                periodic_pulse(300.0, 700.0, 400.0),
+            )
+        } else {
+            (
+                periodic_pulse(50e6, 250e6, 0.0),
+                periodic_pulse(50.0, 110.0, 0.0),
+                "650.0".to_string(),
+                "8000.0".to_string(),
+                "2.0".to_string(),
+                "150.0".to_string(),
+                "500.0".to_string(),
+            )
+        };
+        add_signal(bld, "Stress", 0.0, &s);
+        add_signal(bld, "TempC", 40.0, &tc);
+        add_signal(bld, "TempCr", 80.0, &tcr);
+        add_signal(bld, "LoadN", 120.0, &ld);
+        add_signal(bld, "CurrA", 160.0, &cur);
+        add_signal(bld, "Torque", 200.0, &tq);
+        add_signal(bld, "ForceW", 240.0, &fw);
+    }
+
+    /// Attributes that make `kind` evaluate on the signals of [`add_signals`].
+    fn baseline(kind: &str, window: bool) -> Params {
+        match kind {
+            "ctl_life_fatigue" => vec![("meas", txt("Stress | out"))],
+            "ctl_life_solder" => {
+                vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("mission_cycles_per_day", n(24.0))]
+            }
+            "ctl_life_bondwire" => {
+                vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("model", ch("Bayerer (CIPS 2008)"))]
+            }
+            "ctl_life_aging" => vec![("meas", txt("TempC | out")), ("t_unit", ch("°C"))],
+            "ctl_life_bearing" => vec![("meas", txt("LoadN | out")), ("c_dyn", n(50000.0)), ("rpm", n(1500.0))],
+            "ctl_life_battery" => {
+                vec![("meas", txt("CurrA | out")), ("t_meas", txt("TempC | out")), ("t_unit", ch("°C"))]
+            }
+            "ctl_life_alt" => {
+                vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("t_use_c", n(40.0)), ("ea_ev", n(0.70))]
+            }
+            "ctl_life_power_module" => {
+                let mut v: Params = vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("cycles_per_day", n(24.0))];
+                if window {
+                    // fixed t_on: the periodic closure of the final period and the plain closure of the hand-cut window
+                    // split the half cycles differently, which would change an automatically extracted pulse width
+                    v.extend([("auto_ton", b(false)), ("t_on", n(8.0))]);
+                }
+                v
+            }
+            "ctl_life_semiconductor" => vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("v_const", n(15.0))],
+            "ctl_life_capacitor" => vec![("meas", txt("TempC | out")), ("t_unit", ch("°C")), ("tau_th", n(0.0))],
+            "ctl_life_creep" => {
+                vec![("meas", txt("Stress | out")), ("t_meas", txt("TempCr | out")), ("t_unit", ch("°C"))]
+            }
+            "ctl_life_crack" => {
+                vec![("meas", txt("Stress | out")), ("geometry", ch("Infinite plate (Y = 1.0)")), ("dk_th", n(0.0))]
+            }
+            "ctl_life_gear" => vec![("meas", txt("Torque | out")), ("rpm", n(1500.0))],
+            "ctl_life_wear" => vec![("meas", txt("ForceW | out")), ("v_const", n(2.0))],
+            other => panic!("no baseline for {other}"),
+        }
+    }
+
+    /// Adds monitor `name` of `kind` with its baseline attributes and `extra`; the mission combiner gets an aging
+    /// monitor `<name>_tgt` carrying the same `extra` as its target.
+    fn add_monitor(bld: &mut B, kind: &str, name: &str, y: f32, extra: &[(&'static str, Value)], window: bool) {
+        if kind == "ctl_life_mission" {
+            let tgt = format!("{name}_tgt");
+            let mut tp = baseline("ctl_life_aging", window);
+            tp.extend(extra.iter().cloned());
+            bld.add("ctl_life_aging", &tgt, 240.0, y, &tp);
+            let mut mp: Params = vec![("target_monitor", txt(&tgt)), ("case_weights", txt("1.0"))];
+            mp.extend(extra.iter().cloned());
+            bld.add(kind, name, 480.0, y, &mp);
+        } else {
+            let mut prm = baseline(kind, window);
+            prm.extend(extra.iter().cloned());
+            bld.add(kind, name, 240.0, y, &prm);
+        }
+    }
+
+    fn sorted_kinds(rows: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
+        let mut kinds: Vec<&'static str> = rows.collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
+    }
+
+    #[test]
+    fn operating_preset_sets_hours_per_year_and_design_life() {
+        let mut bld = B::new("life_operating_preset_options", "");
+        add_signals(&mut bld, false);
+        let mut y = 0.0_f32;
+        for kind in sorted_kinds(PRESET_ROWS.iter().map(|r| r.0)) {
+            add_monitor(&mut bld, kind, &format!("Ref_{kind}"), y, &[], false);
+            y += 40.0;
+        }
+        for (i, &(kind, key, option, _, _)) in PRESET_ROWS.iter().enumerate() {
+            let mut extra: Params = vec![(key, ch(option))];
+            if option.starts_with("User preset") {
+                extra.push(("preset_json", txt(USER_PRESET_JSON)));
+            }
+            add_monitor(&mut bld, kind, &format!("Row{i}"), y, &extra, false);
+            y += 40.0;
+        }
+        let mut p = bld.p;
+        fixed_transient(&mut p, 16.0, 0.25);
+        let res = run_life(&p);
+
+        for (i, &(kind, _key, option, hours, design)) in PRESET_ROWS.iter().enumerate() {
+            let row = format!("Row{i}");
+            let reference = format!("Ref_{kind}");
+            let (t_key, life_key, margin_basis) = if kind == "ctl_life_alt" {
+                ("projected field operating time", "projected field operating life", "B10 field life (yr)")
+            } else {
+                ("estimated operating time", "estimated operating life", "estimated operating life")
+            };
+            let label = format!("{kind} / {option}");
+            // the operating time is a property of the load history, not of the duty preset
+            assert_rel_close(metric(&res, &row, t_key), metric(&res, &reference, t_key), 1e-11, &format!("{label}: T_h"));
+            // projected life in years scales with 1 / H: L_yr(H) = L_yr(8760) x 8760 / H
+            let ratio = metric(&res, &row, life_key) / metric(&res, &reference, life_key);
+            assert_rel_close(ratio, 8760.0 / hours, 1e-11, &format!("{label}: L_yr ratio to 24/7 default"));
+            // design life margin = life in years / design life
+            assert_rel_close(
+                metric(&res, &row, "life margin"),
+                metric(&res, &row, margin_basis) / design,
+                1e-11,
+                &format!("{label}: life margin"),
+            );
+        }
+    }
+
+    /// Keys compared between a final-period window and the hand-cut window.
+    fn window_keys(kind: &str) -> &'static [&'static str] {
+        if kind == "ctl_life_alt" {
+            &["mean acceleration factor", "simulated duration", "equivalent field time"]
+        } else {
+            &["damage rate", "estimated operating time", "damage"]
+        }
+    }
+
+    /// Model with the 48 s three-period signals and, per kind, the hand-cut `Cut_<kind>` (`t_skip = 32 s`) and the
+    /// full-run `Full_<kind>` monitors.
+    fn window_model(rows: &[(&'static str, &'static str, &'static str)]) -> B {
+        let mut bld = B::new("life_window_options", "");
+        add_signals(&mut bld, true);
+        let mut y = 0.0_f32;
+        for kind in sorted_kinds(rows.iter().map(|r| r.0)) {
+            add_monitor(&mut bld, kind, &format!("Cut_{kind}"), y, &[("t_skip", n(32.0))], true);
+            y += 40.0;
+            add_monitor(&mut bld, kind, &format!("Full_{kind}"), y, &[("t_skip", n(0.0))], true);
+            y += 40.0;
+        }
+        bld
+    }
+
+    #[test]
+    fn last_steady_state_period_window_matches_the_hand_cut_final_period() {
+        let mut bld = window_model(LAST_ROWS);
+        let mut y = 1000.0_f32;
+        for (i, &(kind, key, option)) in LAST_ROWS.iter().enumerate() {
+            let extra: Params = vec![(key, ch(option)), ("t_skip", n(0.0)), ("cycle_period", n(16.0))];
+            add_monitor(&mut bld, kind, &format!("Last{i}"), y, &extra, true);
+            y += 40.0;
+        }
+        let mut p = bld.p;
+        // dyadic step: t = 32 s and 48 s are exact binary grid points
+        fixed_transient(&mut p, 48.0, 0.125);
+        let res = run_life(&p);
+        for (i, &(kind, _key, option)) in LAST_ROWS.iter().enumerate() {
+            let tol = if kind == "ctl_life_crack" { 1e-5 } else { 1e-9 };
+            for &k in window_keys(kind) {
+                let last = metric(&res, &format!("Last{i}"), k);
+                let cut = metric(&res, &format!("Cut_{kind}"), k);
+                assert!(last > 0.0 && cut > 0.0, "{kind} / {option}: {k} must be positive (last {last}, cut {cut})");
+                assert_rel_close(last, cut, tol, &format!("{kind} / {option}: {k} vs hand-cut final period"));
+                // and the final period is not the full run (which contains the elevated startup transient)
+                let full = metric(&res, &format!("Full_{kind}"), k);
+                assert!(
+                    (last - full).abs() > 1e-6 * full.abs(),
+                    "{kind} / {option}: {k} of the final period must differ from the full run ({last} vs {full})"
+                );
+            }
+        }
+    }
+
+    /// Monitors whose damage is a time integral of the window, so that the startup damage is the difference of the
+    /// full-run and final-period damage.
+    const ADDITIVE_KINDS: &[&str] = &["ctl_life_aging", "ctl_life_creep", "ctl_life_wear", "ctl_life_bearing"];
+
+    #[test]
+    fn startup_plus_steady_state_window_spends_the_startup_damage_once() {
+        let mut bld = window_model(START_ROWS);
+        let mut y = 1000.0_f32;
+        for (i, &(kind, key, option)) in START_ROWS.iter().enumerate() {
+            let extra: Params = vec![(key, ch(option)), ("t_skip", n(0.0)), ("cycle_period", n(16.0))];
+            add_monitor(&mut bld, kind, &format!("Start{i}"), y, &extra, true);
+            y += 40.0;
+        }
+        let mut p = bld.p;
+        fixed_transient(&mut p, 48.0, 0.125);
+        let res = run_life(&p);
+        for (i, &(kind, _key, option)) in START_ROWS.iter().enumerate() {
+            let (start, cut, full) = (format!("Start{i}"), format!("Cut_{kind}"), format!("Full_{kind}"));
+            let label = format!("{kind} / {option}");
+            if kind == "ctl_life_alt" {
+                // no damage: the window holds the final period only, so the acceleration factor is that of the hand cut
+                let (a_start, a_cut, a_full) = (
+                    metric(&res, &start, "mean acceleration factor"),
+                    metric(&res, &cut, "mean acceleration factor"),
+                    metric(&res, &full, "mean acceleration factor"),
+                );
+                assert_rel_close(a_start, a_cut, 1e-9, &format!("{label}: acceleration factor of the final period"));
+                assert!((a_start - a_full).abs() > 1e-6 * a_full, "{label}: must differ from the full run");
+                continue;
+            }
+            let (t_start, t_cut, t_full) = (
+                metric(&res, &start, "estimated operating time"),
+                metric(&res, &cut, "estimated operating time"),
+                metric(&res, &full, "estimated operating time"),
+            );
+            // the startup damage D_s leaves a budget 1 - D_s for the repeating period: T = (1 - D_s) T_ss <= T_ss
+            crate::common::measure(&format!("startup_budget_{kind}"), 1.0 - t_start / t_cut, f64::NAN);
+            // the elevated startup transient spends a positive part of the budget (observed 2e-9 for fatigue up to 2.5e-2 for creep)
+            assert!(t_start < t_cut * (1.0 - 1e-12), "{label}: T {t_start} must be below T_ss {t_cut}");
+            assert!((t_start - t_full).abs() > 1e-6 * t_full, "{label}: must differ from the full run ({t_full})");
+            if ADDITIVE_KINDS.contains(&kind) {
+                let d_s = metric(&res, &full, "damage") - metric(&res, &cut, "damage");
+                assert!(d_s > 0.0, "{label}: the startup period must carry damage ({d_s})");
+                assert_rel_close(t_start, (1.0 - d_s) * t_cut, 1e-9, &format!("{label}: T = (1 - D_s) T_ss"));
+            }
+        }
+    }
+
+    /// Signals of the unit runs: the same histories in °C and in K.
+    fn add_unit_signals(bld: &mut B) {
+        add_signal(bld, "TempC", 0.0, &periodic_pulse(50.0, 110.0, 0.0));
+        add_signal(bld, "TempK", 40.0, &periodic_pulse(50.0 + 273.15, 110.0 + 273.15, 0.0));
+        add_signal(bld, "TcC", 80.0, &periodic_pulse(40.0, 70.0, 0.0));
+        add_signal(bld, "TcK", 120.0, &periodic_pulse(40.0 + 273.15, 70.0 + 273.15, 0.0));
+        add_signal(bld, "TempCrC", 160.0, "650.0");
+        add_signal(bld, "TempCrK", 200.0, "923.15");
+        add_signal(bld, "TempWC", 240.0, "60.0");
+        add_signal(bld, "TempWK", 280.0, "333.15");
+        add_signal(bld, "Stress", 320.0, "100e6");
+        add_signal(bld, "CurrA", 360.0, "2.0");
+        add_signal(bld, "Press", 400.0, "5000.0");
+    }
+
+    /// Attributes of `kind` fed with the temperature history in `celsius` or kelvin and declared in `unit`.
+    fn unit_params(kind: &str, celsius: bool, unit: &'static str) -> Params {
+        let s = |c: &str| txt(&format!("{c}{} | out", if celsius { "C" } else { "K" }));
+        match kind {
+            "ctl_life_solder" => vec![("meas", s("Temp")), ("t_unit", ch(unit)), ("mission_cycles_per_day", n(24.0))],
+            "ctl_life_bondwire" => vec![("meas", s("Temp")), ("t_unit", ch(unit)), ("model", ch("Bayerer (CIPS 2008)"))],
+            "ctl_life_aging" => vec![("meas", s("Temp")), ("t_unit", ch(unit))],
+            "ctl_life_battery" => vec![("meas", txt("CurrA | out")), ("t_meas", s("Temp")), ("t_unit", ch(unit))],
+            "ctl_life_alt" => vec![("meas", s("Temp")), ("t_unit", ch(unit)), ("t_use_c", n(40.0)), ("ea_ev", n(0.70))],
+            "ctl_life_power_module" => {
+                vec![("meas", s("Temp")), ("t_c_meas", s("Tc")), ("t_unit", ch(unit)), ("cycles_per_day", n(24.0))]
+            }
+            "ctl_life_semiconductor" => vec![("meas", s("Temp")), ("t_unit", ch(unit)), ("v_const", n(15.0))],
+            "ctl_life_capacitor" => {
+                vec![("meas", s("Temp")), ("t_unit", ch(unit)), ("preset", ch("MKP Film")), ("tau_th", n(0.0))]
+            }
+            "ctl_life_creep" => vec![("meas", txt("Stress | out")), ("t_meas", s("TempCr")), ("t_unit", ch(unit))],
+            "ctl_life_wear" => vec![
+                ("meas", txt("Press | out")),
+                ("model", ch("Cavitation erosion (Knapp / Franc-Michel)")),
+                ("t_meas", s("TempW")),
+                ("t_unit", ch(unit)),
+                ("v_const", n(25.0)),
+            ],
+            other => panic!("no unit baseline for {other}"),
+        }
+    }
+
+    /// Metric compared between unit variants, and whether it depends on the absolute temperature.
+    fn unit_metric(kind: &str) -> (&'static str, bool) {
+        match kind {
+            "ctl_life_alt" => ("mean acceleration factor", true),
+            "ctl_life_power_module" => ("estimated operating life", true),
+            "ctl_life_wear" => ("erosion depth", true),
+            "ctl_life_battery" => ("life", false),
+            _ => ("life", true),
+        }
+    }
+
+    #[test]
+    fn temperature_unit_options_agree_and_differ_from_a_wrong_unit() {
+        let mut bld = B::new("life_t_unit_options", "");
+        add_unit_signals(&mut bld);
+        let mut y = 0.0_f32;
+        for (i, &(kind, key, option)) in UNIT_ROWS.iter().enumerate() {
+            // the row: the history in the unit of the option; `other`: the same history in the opposite unit
+            let celsius = option == "°C";
+            let (other_unit, wrong_unit): (&'static str, &'static str) = if celsius { ("K", "K") } else { ("°C", "°C") };
+            let mut row = unit_params(kind, celsius, if celsius { "°C" } else { "K" });
+            // the row's option is set from the table, so that the literals of the row are the ones exercised
+            row.retain(|(k, _)| *k != key);
+            row.push((key, ch(option)));
+            bld.add(kind, &format!("Row{i}"), 240.0, y, &row);
+            bld.add(kind, &format!("Other{i}"), 440.0, y, &unit_params(kind, !celsius, other_unit));
+            // the Celsius history declared as kelvin (or the kelvin history declared as Celsius)
+            bld.add(kind, &format!("Wrong{i}"), 640.0, y, &unit_params(kind, celsius, wrong_unit));
+            y += 40.0;
+        }
+        let mut p = bld.p;
+        fixed_transient(&mut p, 16.0, 0.25);
+        let res = run_life(&p);
+        for (i, &(kind, _key, option)) in UNIT_ROWS.iter().enumerate() {
+            let (k, depends) = unit_metric(kind);
+            let label = format!("{kind} / {option}");
+            let row = metric(&res, &format!("Row{i}"), k);
+            let other = metric(&res, &format!("Other{i}"), k);
+            assert!(row.is_finite() && row > 0.0, "{label}: {k} must be positive, got {row}");
+            assert_rel_close(row, other, 1e-11, &format!("{label}: {k}, same history in the opposite unit"));
+            if depends {
+                // a wrongly declared unit shifts the temperature by 273.15 K and must change the result (or make it unlimited)
+                let wrong = opt_metric(&res, &format!("Wrong{i}"), k);
+                let differs = wrong.map_or(true, |w| (w - row).abs() > 1e-3 * row.abs());
+                assert!(differs, "{label}: a wrong unit must change {k} ({wrong:?} vs {row})");
+            }
+        }
+    }
+}

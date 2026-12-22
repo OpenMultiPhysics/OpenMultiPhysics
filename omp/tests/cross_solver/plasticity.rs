@@ -17,6 +17,14 @@
 //! - Published performance metrics (informational only; never asserted on): COMSOL `bar_necking`
 //!   10 s / 2.8 GB (7,353 DOFs, 6 cores); MAPDL none published.
 //!
+//! COMSOL `nsm.bar_necking`: the published model is displacement controlled (2D axisymmetric half bar, end face driven
+//! axially and fixed radially, no imperfection) with multiplicative large-strain plasticity and an implicit-gradient
+//! regularisation of the neck (l_int = 0.15 mm); its load maximum (about 79.5 kN) lies near 3 mm half-extension. The
+//! 2.5 mm point of the table (79.2 kN) is therefore pre-peak uniform elongation, not a necking result. It is compared
+//! with the finite-strain logarithmic option of the `fe_solid` J2 material (force and mid-section radius, displacement
+//! controlled); the default small-strain option overshoots it by 20 % and a second test pins that. Post-peak table
+//! points are not asserted: a local J2 model on a coarse mesh is mesh dependent there.
+//!
 //! Capability gap note (VM296):
 //! OMP's `fe_solid` separates `Elastoplastic J2 (multiphysics)` and `Thermo-elastic (multiphysics)`
 //! without a coupled 3D thermo-plastic FE element that feeds Taylor-Quinney plastic dissipation
@@ -209,47 +217,40 @@ fn vm7_coaxial_pipe_plastic_compression_matches_mapdl() {
     }
 }
 
-#[test]
-fn comsol_bar_necking_voce_hardening_matches_pre_necking_force_and_radius() {
-    let ds = load_dataset();
-    // Exact COMSOL nsm.bar_necking Voce + linear hardening law:
-    // H0/2 = 26.667 mm, R0 = 6.413 mm (A0 = pi*R0^2 = 129.20 mm^2),
-    // E = 206.9 GPa, nu = 0.29, sy0 = 450 MPa, sigma_inf = 715 MPa, h_iso = 129.24 MPa, voce_delta = 16.93.
+/// Published `nsm.bar_necking` bar (Voce + linear hardening, E = 206.9 GPa, nu = 0.29, sy0 = 450 MPa, sigma_inf = 715 MPa,
+/// h_iso = 129.24 MPa, delta = 16.93; half length 26.667 mm, R0 = 6.413 mm) as a full bar of equal cross-section area
+/// (square, side sqrt(pi R0^2)) with both end faces radially fixed: the fixed x = 0 face and the tip face, which a
+/// quasi-static `prescribed_motion` ramp (`EulerImplicit`) pulls by twice the half-extension `half_ext_mm`. Returns the
+/// tip reaction force [N] and the radius [mm] of the mid cross-section, `R0 (1 + u_lat / side)`, from the lateral
+/// displacement of the two mid-plane edge lines (not a mean over the lateral face). `finite` selects the finite-strain
+/// logarithmic option of the J2 material (kind, key and option literals on one line so that the option-coverage
+/// ledger credits it); otherwise the default small-strain Green-Lagrange option runs.
+#[rustfmt::skip]
+fn run_necking_bar(finite: bool, half_ext_mm: f64) -> (f64, f64) {
     let (h_half, r0) = (0.026667f64, 0.006413f64);
-    let a0 = PI * r0 * r0;
-    let side = a0.sqrt(); // equivalent-area square bar for clean uniform tensile test at delta = 2.5 mm (F = 79.2 kN)
-
-    // At half-extension delta = 2.5 mm (engineering strain ~9.4%, right near peak load before severe localization),
-    // COMSOL reports F = 79.2 kN -> nominal stress P = 79,200 / A0 = 613.0 MPa.
-    let f_pt = &ds.comsol_bar_necking.tensile_force_kn[0];
-    assert_eq!(f_pt.half_disp_mm, 2.5);
-    let f_ref_kn = f_pt.comsol_kn;
-    let p_nom = (f_ref_kn * 1000.0) / a0;
-
-    // Use a 2*h_half bar clamped only at x = 0 so the gauge half [h_half, 2*h_half] undergoes
-    // free uniaxial tension without lateral roller clamping (multiphysics fixed_support clamps XYZ).
+    let side = (PI * r0 * r0).sqrt();
     let h_el = h_half / 4.0;
+    let finite_opt = ("fe_solid", "strain_measure", "Finite strain (logarithmic, multiplicative)");
+    let mut attrs: Vec<(&str, Value)> = vec![
+        ("physics", ch("Elastoplastic J2 (multiphysics)")),
+        ("element", ch("Hexa 8 (corotational)")),
+        ("size", n(h_el)),
+        ("min_size", n(h_el)),
+        ("E", n(206.9e9)),
+        ("nu", n(0.29)),
+        ("rho", n(7850.0)),
+        ("sy", n(450.0e6)),
+        ("h_iso", n(129.24e6)),
+        ("sigma_inf", n(715.0e6)),
+        ("voce_delta", n(16.93)),
+        ("gravity", b(false)),
+    ];
+    if finite {
+        attrs.push((finite_opt.1, ch(finite_opt.2)));
+    }
     let mut bld = B::new("COMSOL bar necking Voce", "");
-    let bar = bld.add(
-        "fe_solid",
-        "Bar",
-        300.0,
-        100.0,
-        &[
-            ("physics", ch("Elastoplastic J2 (multiphysics)")),
-            ("element", ch("Hexa 8 (corotational)")),
-            ("size", n(h_el)),
-            ("min_size", n(h_el)),
-            ("E", n(206.9e9)),
-            ("nu", n(0.29)),
-            ("rho", n(7850.0)),
-            ("sy", n(450.0e6)),
-            ("h_iso", n(129.24e6)),
-            ("sigma_inf", n(715.0e6)),
-            ("voce_delta", n(16.93)),
-            ("gravity", b(false)),
-        ],
-    );
+    let bar = bld.add(finite_opt.0, "Bar", 300.0, 100.0, &attrs);
+    let e = 1.0e-6;
     bld.set_fe(
         bar,
         solid_box(
@@ -257,36 +258,120 @@ fn comsol_bar_necking_voce_hardening_matches_pre_necking_force_and_radius() {
             [2.0 * h_half, side, side],
             vec![
                 plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
-                plane_area("mid", [h_half, 0.0, 0.0], [1.0, 0.0, 0.0]),
                 plane_area("tip", [2.0 * h_half, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                plane_area("lat_p", [0.0, side, 0.0], [0.0, 1.0, 0.0]),
-                plane_area("lat_m", [0.0; 3], [0.0, 1.0, 0.0]),
+                box_area("mid_lat_p", [h_half - e, side - e, -e], [h_half + e, side + e, side + e]),
+                box_area("mid_lat_m", [h_half - e, -e, -e], [h_half + e, e, side + e]),
             ],
         ),
     );
     bld.fix(bar, "x0", 100.0, 100.0);
-    let pr = bld.add("pressure", "Pull", 500.0, 100.0, &[("p", n(p_nom)), ("flip", b(true))]);
-    bld.con(pr, "surface", bar, "tip");
+    let pm = bld.add(
+        "prescribed_motion",
+        "Pull",
+        500.0,
+        100.0,
+        &[
+            ("x", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.01, y1: 2.0e-3 * half_ext_mm })),
+            ("y", f(FnSpec::Const { v: 0.0 })),
+            ("z", f(FnSpec::Const { v: 0.0 })),
+            ("angle", f(FnSpec::Const { v: 0.0 })),
+        ],
+    );
+    bld.con(pm, "to", bar, "tip");
 
     let mut prj = bld.p;
-    static_study(&mut prj);
+    prj.study.kind = StudyKind::Transient;
+    prj.study.gravity = [0.0; 3];
+    prj.study.t_end = 0.015;
+    prj.study.dt = 5e-4;
+    prj.study.out_dt = 2.5e-3;
+    prj.study.integrator = Integrator::EulerImplicit;
+    prj.study.max_iters = 20;
+    prj.study.tol = 1e-3;
+    prj.study.substeps.mode = SteppingMode::Fixed;
     let r = run(&prj, 0);
+    let force_n = last(&r, "Pull", "reaction Fx").abs();
+    let d_side = last(&r, "Bar", "mid_lat_p mean displacement y") - last(&r, "Bar", "mid_lat_m mean displacement y");
+    (force_n, r0 * 1.0e3 * (1.0 + d_side / side))
+}
 
-    let ext_mm = (last(&r, "Bar", "tip mean displacement x") - last(&r, "Bar", "mid mean displacement x")) * 1000.0;
-    let d_side_m = last(&r, "Bar", "lat_p mean displacement y") - last(&r, "Bar", "lat_m mean displacement y");
-    let r_eff_mm = r0 * 1000.0 * (1.0 + d_side_m / side);
-    let ep_mean = last(&r, "Bar", "equivalent plastic strain mean");
+/// Pre-peak uniform elongation of the published bar (`nsm.bar_necking`) with the finite-strain logarithmic J2 option:
+/// the reaction force at half-extension 2.5 mm is 79.2 kN, the mid-section radius 6.1 mm (published table, interpolated
+/// between 2 mm: 6.2 and 3 mm: 6.0), and the force still rises from 2.0 mm to 2.5 mm (the load maximum of about
+/// 79.5 kN lies near 3 mm). The point is not a necking result: no neck has formed at 2.5 mm, the elongation is uniform.
+/// Hand values of the uniform bar with the logarithmic model: 77.24 kN at 2.0 mm, 78.64 kN at 2.5 mm (grip triaxiality
+/// accounts for the rest of the 79.2 kN), 6.136 mm radius.
+///
+/// Post-peak points (5.0 mm and beyond) are not asserted: the published model regularises the neck with an implicit
+/// gradient (nonlocal, l_int = 0.15 mm), and a local J2 model on a coarse mesh is mesh dependent after the load maximum.
+/// The published model is displacement controlled (axisymmetric half model, end face driven axially and fixed
+/// radially); a load-controlled run cannot resolve the point, since dF/du is only about 1.4 kN/mm at 2.5 mm.
+#[test]
+fn comsol_bar_necking_finite_strain_j2_pre_peak_force_and_radius() {
+    let ds = load_dataset();
+    let f_pt = &ds.comsol_bar_necking.tensile_force_kn[0];
+    assert_eq!(f_pt.half_disp_mm, 2.5);
+    let tbl = &ds.comsol_bar_necking.midsection_radius_mm;
+    let (r2, r3) = (&tbl[1], &tbl[2]);
+    assert_eq!((r2.half_disp_mm, r3.half_disp_mm), (2.0, 3.0));
+    let r_ref_mm = 0.5 * (r2.comsol_mm + r3.comsol_mm); // 6.1 mm at 2.5 mm
 
-    // In Chrono's Green-Lagrange / 2nd-Piola-Kirchhoff J2 formulation (S = P_nom / lambda,
-    // E_GL = 0.5*(lambda^2 - 1) = S/E + ep), nominal traction P_nom = 613.0 MPa (79.2 kN) yields
-    // closed-form lambda = 1.04290 (ext_half = 1.144 mm, ep = 0.0410), whereas COMSOL's logarithmic
-    // Hencky/Cauchy formulation (sigma = P_nom * lambda) reaches 2.5 mm at the same nominal load.
-    assert!(ep_mean > 0.03, "expected large plastic strain at 79.2 kN, got {ep_mean}");
-    assert_rel_close(ext_mm, 1.144, 0.08, "bar gauge half-extension at 79.2 kN vs 2nd-PK Voce closed form");
-    let r_pt = &ds.comsol_bar_necking.midsection_radius_mm[1];
-    assert_eq!(r_pt.half_disp_mm, 2.0);
-    let r_ref_2mm = r_pt.comsol_mm;
-    assert_rel_close(r_eff_mm, r_ref_2mm, 0.06, "bar effective radius vs COMSOL necking table");
+    let (f_20, _) = run_necking_bar(true, 2.0);
+    let (f_25, r_25) = run_necking_bar(true, 2.5);
+    measure("neck_force_kn_2p5", f_25 * 1e-3, f_pt.comsol_kn);
+    measure("neck_force_kn_2p0", f_20 * 1e-3, 77.24);
+    measure("neck_radius_mm_2p5", r_25, r_ref_mm);
+    // 0.5 %: observed -0.16 % (the published value has three figures, 0.13 %); the uniform-bar hand value is
+    // 78.64 kN (-0.7 % from the published value) and the radially fixed end faces add a triaxial stress state near the
+    // ends that the hand value omits (observed +0.55 % over it), so the agreement is partly fortuitous and a
+    // tighter band would pin the mesh (6.7 mm elements).
+    assert_rel_close(f_25 * 1e-3, f_pt.comsol_kn, 0.005, "bar reaction at half-extension 2.5 mm vs COMSOL 79.2 kN");
+    // 1.5 % against the uniform-bar logarithmic-model hand values (77.24 kN at 2.0 mm, 78.64 kN at 2.5 mm): observed
+    // +0.86 % and +0.55 %, from the grip triaxiality.
+    assert_rel_close(f_20 * 1e-3, 77.24, 0.015, "bar reaction at half-extension 2.0 mm vs uniform-bar hand value");
+    assert_rel_close(f_25 * 1e-3, 78.64, 0.015, "bar reaction at half-extension 2.5 mm vs uniform-bar hand value");
+    // 1 %: the table has one decimal (half a unit is 0.8 % at 6.1 mm), observed 0.005 %; the uniform-bar hand value is
+    // 6.136 mm and the undeformed radius 6.413 mm (5 % off) is rejected.
+    assert_rel_close(r_25, r_ref_mm, 0.01, "bar mid-section radius at half-extension 2.5 mm vs published table");
+    assert!(f_20 < f_25, "force must still rise from 2.0 mm ({:.2} kN) to 2.5 mm ({:.2} kN)", f_20 * 1e-3, f_25 * 1e-3);
+}
+
+/// The default small-strain (Green-Lagrange, additive) J2 option on the same bar: it applies the hardening law to the
+/// second Piola-Kirchhoff stress and the Green-Lagrange plastic strain, so its nominal force keeps growing with the
+/// stretch. Hand value, uniform bar: P = lambda S with S = sigma_y(alpha) (Voce) and alpha + S / E = (lambda^2 - 1) / 2,
+/// lambda = 1 + 2.5 / 26.667, which gives about 95.3 kN (20 % above the published 79.2 kN). This pins the limit of validity
+/// of the default option at 9 % elongation instead of hiding it: it asserts the difference from the published value.
+#[test]
+fn comsol_bar_small_strain_j2_option_overshoots_the_published_force_at_2p5_mm() {
+    let (e_pa, sy0, s_inf, h_iso, delta) = (206.9e9, 450.0e6, 715.0e6, 129.24e6, 16.93);
+    let a0 = PI * 0.006413f64 * 0.006413f64;
+    let lam = 1.0 + 2.5 / 26.667;
+    let e_gl = 0.5 * (lam * lam - 1.0);
+    let sigma_y = |alpha: f64| sy0 + h_iso * alpha + (s_inf - sy0) * (1.0 - (-delta * alpha).exp());
+    let (mut lo, mut hi) = (0.0f64, e_gl);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid + sigma_y(mid) / e_pa > e_gl {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let hand_kn = lam * sigma_y(0.5 * (lo + hi)) * a0 * 1e-3;
+
+    let (f_n, _) = run_necking_bar(false, 2.5);
+    let published_kn = load_dataset().comsol_bar_necking.tensile_force_kn[0].comsol_kn;
+    measure("small_strain_force_kn_2p5", f_n * 1e-3, hand_kn);
+    // 5 %: observed +3.1 %. The uniform-bar hand value omits the triaxial stress state the radially fixed end faces
+    // impose on a bar of aspect ratio 4 (0.55 % in the finite-strain run of the same mesh), and the small-strain
+    // option's Green-Lagrange lateral response under the 9 % stretch may add to it; 5 % is 1.6 x the observed deviation and still
+    // far below the 20 % gap to the published value.
+    assert_rel_close(f_n * 1e-3, hand_kn, 0.05, "small-strain bar reaction at 2.5 mm vs the hand value lambda S A0");
+    assert!(
+        f_n * 1e-3 > 1.15 * published_kn,
+        "small-strain option force {:.2} kN should exceed the published {published_kn} kN by more than 15 %",
+        f_n * 1e-3
+    );
 }
 
 #[test]

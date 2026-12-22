@@ -1,9 +1,21 @@
 //! Civilian automotive / EV crashworthiness verification: Johnson-Cook adiabatic stress-strain
 //! with Taylor-Quinney heating, Taylor anvil calibration, and Abramowicz-Jones crash tube energy balance.
+//!
+//! References:
+//! - W. Abramowicz and N. Jones, "Dynamic axial crushing of square tubes", Int. J. Impact Eng. 2(2),
+//!   179-208 (1984): mean crush force of a square box of mean side `c` and wall `t`,
+//!   `P_m = 52.22 * M_0 * (c / t)^(1/3)` with `M_0 = sigma_0 * t^2 / 4`, i.e. `13.055 * sigma_0 * t^2 * (c / t)^(1/3)`.
+//!   Flow stress `sigma_0 = (A + sigma_JC(eps = 0.25)) / 2` of Al 6061-T6 with the Johnson-Cook set
+//!   A = 324 MPa, B = 114 MPa, n = 0.42 (reference rate and temperature, so rate and thermal factors are 1):
+//!   `sigma_JC(0.25) = 324 + 114 * 0.25^0.42 = 387.685 MPa`, `sigma_0 = 355.843 MPa`;
+//!   for `c = 80 mm`, `t = 2.5 mm`: `P_m = 13.055 * 355.843e6 * (2.5e-3)^2 * 32^(1/3) = 92.179 kN`.
+//!   The test writes this formula out itself and does not call the library function.
+//! - Taylor anvil: the `Lf/L0`, `Df/D0` values are regression pins of the 1D Taylor ODE of this solver (no closed form
+//!   with these inputs); the comparison against the published Taylor-bar experiments is in
+//!   `taylor_bar_published_data.rs`.
 
 use omp::impact::crush::{
-    CrashSledConfig, TaylorImpactConfig, abramowicz_jones_square_mean_force, simulate_crash_tube_impact,
-    simulate_taylor_anvil_impact,
+    CrashSledConfig, TaylorImpactConfig, simulate_crash_tube_impact, simulate_taylor_anvil_impact,
 };
 use omp::impact::johnson_cook::{JohnsonCookParams, simulate_adiabatic_uniaxial_jc};
 
@@ -41,8 +53,9 @@ fn johnson_cook_adiabatic_heating_and_rate_hardening() {
 fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
     let cfg_150 = TaylorImpactConfig::default();
     let t_res = simulate_taylor_anvil_impact(&cfg_150, 1000);
-    // Strain-history-averaged adiabatic Johnson-Cook 1D Taylor (1948) ODE prediction for Cu at V0 = 150 m/s:
-    // Lf/L0 ~ 0.7335, Df/D0 ~ 1.5318.
+    // Regression pins of this solver's strain-history-averaged adiabatic Johnson-Cook 1D Taylor (1948) ODE for Cu at
+    // V0 = 150 m/s: Lf/L0 ~ 0.7335, Df/D0 ~ 1.5318. They are not published data; the experiments are compared in
+    // `taylor_bar_published_data.rs`.
     assert!(
         (t_res.length_ratio_lf_l0 - 0.7335).abs() < 0.005,
         "unexpected Cu 150 m/s Taylor ratio {}",
@@ -76,11 +89,34 @@ fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
     let cfg = CrashSledConfig::default();
     let res = simulate_crash_tube_impact(&cfg, 2.0e-5).expect("crush simulation");
 
-    // Analytical formula verification
-    let sigma_0 =
-        0.5 * (cfg.material.a_pa + cfg.material.flow_stress(0.25, cfg.material.eps_dot_0, cfg.material.t_ref_k));
-    let expected_pm = abramowicz_jones_square_mean_force(sigma_0, 0.080, 0.0025);
-    assert!((res.static_mean_force_n - expected_pm).abs() / expected_pm < 1e-12);
+    // Abramowicz-Jones mean force written out from the paper (see the header): Al 6061-T6 A = 324 MPa, B = 114 MPa,
+    // n = 0.42; square box c = 80 mm, t = 2.5 mm (the default `CrashSledConfig`). At the reference rate and
+    // temperature the Johnson-Cook rate and thermal factors are 1.
+    let (a_jc, b_jc, n_jc) = (324.0e6_f64, 114.0e6_f64, 0.42_f64);
+    let (c_side, t_wall) = (0.080_f64, 0.0025_f64);
+    let sigma_0 = 0.5 * (a_jc + (a_jc + b_jc * 0.25_f64.powf(n_jc)));
+    assert!((sigma_0 - 355.843e6).abs() < 2.0e3, "sigma_0 = {sigma_0} vs 355.843e6 Pa");
+    let expected_pm = 13.055 * sigma_0 * t_wall * t_wall * (c_side / t_wall).cbrt();
+    assert!((expected_pm - 92_178.9).abs() < 1.0, "hand value {expected_pm} vs 92 178.9 N");
+    assert!(
+        (res.static_mean_force_n - expected_pm).abs() / expected_pm < 1e-6,
+        "A-J mean force {} vs closed form {expected_pm}",
+        res.static_mean_force_n
+    );
+
+    // Sled kinetic energy 0.5 * 350 kg * (15.5 m/s)^2 and specific energy absorption E_abs / (rho * A * stroke) with
+    // A = 4 c t = 8e-4 m^2, rho = 2700 kg/m^3, written out independently.
+    let ke0 = 0.5 * 350.0 * 15.5 * 15.5;
+    assert!((res.initial_ke_j - ke0).abs() / ke0 < 1e-12, "KE0 {} vs {ke0}", res.initial_ke_j);
+    let m_crushed = 2700.0 * (4.0 * c_side * t_wall) * res.max_crush_stroke_m;
+    assert!(
+        (res.sea_j_per_kg - res.absorbed_energy_j / m_crushed).abs() / res.sea_j_per_kg < 1e-9,
+        "SEA {} vs E_abs / m_crushed {}",
+        res.sea_j_per_kg,
+        res.absorbed_energy_j / m_crushed
+    );
+    // The absorbed energy cannot exceed the initial kinetic energy; the rest is the residual kinetic energy.
+    assert!(res.absorbed_energy_j <= ke0 * (1.0 + 1e-9), "E_abs {} > KE0 {ke0}", res.absorbed_energy_j);
 
     assert!(res.peak_to_mean_ratio > 1.1);
     assert!(res.sea_j_per_kg > 10_000.0);

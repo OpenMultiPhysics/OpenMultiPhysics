@@ -12,7 +12,8 @@
 //!    - **Thermostat switching event localization (`th_room_thermostat`, 3 h window):** verifies
 //!      `AutoAdaptive` with coarse `dt = 15 s` localizes thermostat switching events (`events localized > 0`),
 //!      shrinks the minimum thermal step size (`multi-rate summary`) below macro `dt`, and agrees with fine fixed-step
-//!      (`dt = 0.25 s`) mean and peak room temperatures within `AccuracyPreset` tolerances.
+//!      (`dt = 0.25 s`) mean room temperature within 0.25 K and peak room temperature within 0.05 K for every preset
+//!      (both far below the 1 K thermostat band; the bounds follow from the latency of the thermostat, see the test).
 //!    - **Sharp contact impact refinement:** free-falling rigid sphere ($r = 0.05\text{ m}, z_0 = 0.25\text{ m}$,
 //!      impact speed $v_{\text{imp}} = \sqrt{2 g (z_0 - r)} = 1.981\text{ m/s}$ at $t = 0.202\text{ s}$)
 //!      rebounding off a fixed floor. Verifies `AutoAdaptive` dynamically drops its mechanical substep
@@ -203,21 +204,41 @@ fn adaptive_stepping_accuracy_presets_and_event_refinement() {
     let mean_t_ref = metric_of(&r_ts_fixed, "Room", "mean temperature");
     let peak_t_ref = metric_of(&r_ts_fixed, "Room", "peak temperature");
 
-    for (preset, dt_tol) in [
-        (AccuracyPreset::Tight, 0.5),
-        (AccuracyPreset::Standard, 2.0),
-        (AccuracyPreset::Draft, 5.0),
-    ] {
+    // The thermostat (opens at 21 C, closes at 20 C) reads the room temperature once per macro step, so a switching
+    // operation of the adaptive run (macro dt = 15 s) is late by at most three macro steps (sensing, exchange and
+    // localisation granularity) = 45 s, against 0.25 s for the fixed run. The room (C = 0.5 MJ/K, UA = 80 W/K, 2 kW
+    // heater, outdoor between -5 and -2 C in this window) warms at most (2000 - 80 * 21) / 5e5 = 6.4e-4 K/s near the
+    // opening temperature and cools at most 80 * (21 + 5) / 5e5 = 4.2e-3 K/s with the heater off (about 260 s per
+    // cooling leg).
+    //  - peak: the maximum is reached at the opening and a late opening overshoots by at most 6.4e-4 * 45 = 0.03 K,
+    //    so the peaks agree within 0.05 K;
+    //  - mean: at most three operations fall in the window (opening, re-closing, opening), so the sawtooth is shifted
+    //    by at most 3 * 45 = 135 s. The trajectories then differ by at most 6.4e-4 * 135 = 0.09 K on the heating legs
+    //    and 4.2e-3 * 135 = 0.57 K on the two short cooling legs (about 520 s of 10800 s), so the means differ by at
+    //    most (10280 * 0.09 + 520 * 0.57) / 10800 = 0.11 K; the tolerance is 0.25 K;
+    //  - switching operations: the counts differ by at most one (an operation within 45 s of the end of the window).
+    // The tolerances do not depend on the preset: its dT tolerance limits the temperature change of one thermal substep
+    // (up to 5 K), which this room (0.06 K per macro step) never reaches, so the macro step sets the accuracy.
+    let (mean_tol, peak_tol) = (0.25, 0.05);
+    let n_ops_ref = last(&r_ts_fixed, "Thermostat", "switching operations");
+    assert!(n_ops_ref >= 2.0, "fixed thermostat run must open and re-close in the window, got {n_ops_ref} operations");
+
+    for preset in [AccuracyPreset::Tight, AccuracyPreset::Standard, AccuracyPreset::Draft] {
         let r_ts_ad = run(&make_thermostat(SteppingMode::AutoAdaptive, preset, 15.0), 0);
         let mean_t = metric_of(&r_ts_ad, "Room", "mean temperature");
         let peak_t = metric_of(&r_ts_ad, "Room", "peak temperature");
         assert!(
-            (mean_t - mean_t_ref).abs() < dt_tol,
-            "thermostat AutoAdaptive/{preset:?} mean T = {mean_t:.3} K vs fixed {mean_t_ref:.3} K (tol {dt_tol} K)"
+            (mean_t - mean_t_ref).abs() < mean_tol,
+            "thermostat AutoAdaptive/{preset:?} mean T = {mean_t:.3} K vs fixed {mean_t_ref:.3} K (tol {mean_tol} K)"
         );
         assert!(
-            (peak_t - peak_t_ref).abs() < dt_tol,
-            "thermostat AutoAdaptive/{preset:?} peak T = {peak_t:.3} K vs fixed {peak_t_ref:.3} K (tol {dt_tol} K)"
+            (peak_t - peak_t_ref).abs() < peak_tol,
+            "thermostat AutoAdaptive/{preset:?} peak T = {peak_t:.3} K vs fixed {peak_t_ref:.3} K (tol {peak_tol} K)"
+        );
+        let n_ops = last(&r_ts_ad, "Thermostat", "switching operations");
+        assert!(
+            (n_ops - n_ops_ref).abs() <= 1.0,
+            "thermostat AutoAdaptive/{preset:?} switching operations {n_ops} vs fixed {n_ops_ref}"
         );
         // Verify event localization and true minimum thermal step reduction below macro dt = 15 s
         // (via multi-rate summary, avoiding out_dt = 30 s decimation missing brief guard steps).

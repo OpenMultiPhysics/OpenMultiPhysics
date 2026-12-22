@@ -22,14 +22,17 @@
 //!      ($S_D = 452.39\text{ cm}^2$, air mass $11.06\text{ g} \implies M_\text{MS} = 44.46\text{ g}$),
 //!      $C_\text{MS} = 1.18\text{ mm/N}$ ($K_\text{MS} = 847.46\text{ N/m}$), $R_\text{MS} = 1.85\text{ N}\cdot\text{s/m}$,
 //!      $Bl = 11.4\text{ T}\cdot\text{m}$, $R_E = 7\,\Omega$, $V_0 = \sqrt{2}\text{ V}$ peak ($1\text{ V}_\text{rms}$).
-//!    - Verifies fundamental resonance $f_s = 22.0\text{ Hz}$ (`21.97 Hz`) and on-axis 1 m SPL at
+//!    - Checks the on-axis 1 m SPL at
 //!      $700\text{ Hz}$ via OMP's full transient `el_voice_coil` + Chrono `shaft` + `wbm_acoustics`
 //!      chain against COMSOL's `85.01 dB` (FEM) and `83.27 dB` (flat-piston analytical approximation).
 //! 2. **Full Driver Magnetic Force Factor (`aco.loudspeaker_driver`)**:
 //!    - Axisymmetric ferrite magnetic motor ($B_r = 0.4\text{ T}$, soft-iron pole piece + top plate,
 //!      $N_0 = 100$ turns in radial air gap) solved in OMP via `AxiModel::solve_static` verifying
 //!      radial air-gap flux integration $Bl = -\int B_r N_0 2\pi r \,dA / A_\text{coil}$ on the
-//!      order of COMSOL's `10.487 N/A`, plus checks the published broadband sensitivity (~88 dB at 250–1000 Hz).
+//!      order of COMSOL's `10.487 N/A` (25 % band; the geometry and the linear iron are a reconstruction).
+//!
+//! Not checked: the resonance frequency `f_s = 21.97 Hz` and `Q_TS` of the driver (the simulated transient is a 700 Hz
+//! drive, so a resonance would need a frequency sweep or a step-response run), and the published broadband sensitivity.
 
 use crate::common::*;
 use omp::fe::geom::Region;
@@ -72,8 +75,11 @@ struct LumpedModel {
 }
 #[derive(Deserialize)]
 struct LumpedRef {
+    #[allow(dead_code)]
     f_s_hz: f64,
+    #[allow(dead_code)]
     m_ms_kg: f64,
+    #[allow(dead_code)]
     q_ts: f64,
     spl_700hz_comsol_db: f64,
     spl_700hz_piston_approx_db: f64,
@@ -101,19 +107,13 @@ fn comsol_lumped_loudspeaker_driver_fs_and_700hz_spl() {
     let m = &ds.lumped_driver.model;
     let r = &ds.lumped_driver.reference;
 
-    // Exact Thiele-Small moving mass including two-sided baffled air load:
+    // Thiele-Small inputs of the simulated chain from the dataset: moving mass including the two-sided baffled air load
+    // and the suspension stiffness (the dataset's own M_MS, f_s and Q_TS are arithmetic on these inputs and are not
+    // asserted: they cannot expose an omp defect).
     let s_d = PI * m.piston_radius_m * m.piston_radius_m;
     let m_air = 2.0 * s_d * s_d * 8.0 * m.rho0_kg_m3 / (3.0 * PI * PI * m.piston_radius_m);
     let m_ms = m.m_md_kg + m_air;
     let k_ms = 1.0 / m.c_ms_m_n;
-    let f_s = (k_ms / m_ms).sqrt() / (2.0 * PI);
-    let q_es = 2.0 * PI * f_s * m_ms * m.r_e_ohm / (m.bl_t_m * m.bl_t_m);
-    let q_ms = 2.0 * PI * f_s * m_ms / m.r_ms_n_s_m;
-    let q_ts = q_ms * q_es / (q_ms + q_es);
-
-    assert_rel_close(m_ms, r.m_ms_kg, 0.002, "lumped loudspeaker M_MS");
-    assert_rel_close(f_s, r.f_s_hz, 0.003, "lumped loudspeaker resonance f_s = 22.0 Hz");
-    assert_rel_close(q_ts, r.q_ts, 0.005, "lumped loudspeaker Q_TS");
 
     // At f = 700 Hz, COMSOL's lossy voice-coil impedance Z_e = R_E + (j*w)^n_e * L_e evaluates to
     // R_eff = R_E + L_e * w^n_e * cos(n_e*pi/2) and L_eff = L_e * w^(n_e - 1) * sin(n_e*pi/2).
@@ -225,9 +225,11 @@ fn comsol_lumped_loudspeaker_driver_fs_and_700hz_spl() {
     let k = spl.freq.iter().position(|&f| (f - 700.0).abs() < 1e-3).expect("700 Hz bin");
     let spl_got = spl.data[k];
 
-    // Monopole/piston radiation at 700 Hz agrees within 1.5 dB of COMSOL's flat-piston approximation
-    // (83.27 dB) and within 3.0 dB of COMSOL's full baffled-cone acoustic FEM (85.01 dB, where
-    // finite cone directivity at ka = 1.54 adds ~1.7 dB on-axis gain).
+    // Monopole/piston radiation at 700 Hz: observed 82.49 dB, -0.78 dB from COMSOL's flat-piston approximation (83.27 dB;
+    // limit 1.5 dB, 1.9x) and -2.52 dB from COMSOL's full baffled-cone acoustic FEM (85.01 dB, where finite cone
+    // directivity at ka = 1.54 adds ~1.7 dB on-axis gain that a lumped piston does not have; limit 3.0 dB, not widened).
+    measure("spl_700hz_vs_piston_db", spl_got, r.spl_700hz_piston_approx_db);
+    measure("spl_700hz_vs_comsol_fem_db", spl_got, r.spl_700hz_comsol_db);
     assert!(
         (spl_got - r.spl_700hz_piston_approx_db).abs() < 1.5,
         "lumped loudspeaker SPL at 700 Hz: got {spl_got:.2} dB vs piston {:.2} dB (COMSOL FEM {:.2} dB)",
@@ -349,5 +351,10 @@ fn comsol_loudspeaker_driver_axisymmetric_motor_bl() {
     let bl_got = bl_num / a_sum;
     // Ferrite voice-coil gap flux concentrates from 0.4 T in the 24 mm ring into the 2 mm radial gap,
     // giving B_r ~ 1.0-1.2 T and Bl ~ 9-12 N/A (COMSOL 10.487 N/A).
+    // Observed 8.32 N/A, -20.6 % against 10.487 N/A: the geometry and the linear iron are a reconstruction of the
+    // published motor (the magnet is a ferrite ring, the pole pieces and the saturation are not reproduced). The limit
+    // is the 25 % of the earlier audit (1.2x the observed, not widened); a tighter value would need the published
+    // dimensions of the pole pieces.
+    measure("bl_n_per_a", bl_got, r.bl_n_per_a);
     assert_rel_close(bl_got, r.bl_n_per_a, 0.25, "loudspeaker motor Bl [N/A] vs COMSOL 10.487 N/A");
 }

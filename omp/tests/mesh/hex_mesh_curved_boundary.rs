@@ -3,9 +3,10 @@
 //! matches the analytic one, and the elements are valid (det J > 0 at every Gauss point) or the
 //! mesher reports where they are not. Quarter ring (bore 0.05, outer 0.1, length 0.03, h 7.5 and
 //! 5 mm) and sphere (r 0.1, h 0.02): all valid, no face across an edge. Plate with a through hole
-//! (h 5 mm) and block with a rounded edge and a spherical pocket (h 10 mm): where the grid core
-//! steps along a curved edge a few elements stay flat or invalid, and the mesh carries a warning
-//! proposing tetrahedra.
+//! (h 5 mm) and block with a rounded edge and a spherical pocket (h 10 mm): no invalid element
+//! is accepted; where the grid core steps along a curved edge a few boundary faces may still span a
+//! sharp edge (below 2 % of the boundary faces), and then the mesh carries a warning proposing
+//! tetrahedra.
 
 use crate::common::*;
 use std::f64::consts::PI;
@@ -155,18 +156,21 @@ fn hex_mesh_curved_boundary() {
         let q = check(name, p, h, surf, exact);
         assert!(q.off < 1e-9, "{name}: node {:.2e} off the surface", q.off);
         assert!(q.vol.abs() < 3e-3, "{name}: volume {:+.4}", q.vol);
-        // the remaining defects are few (a small fraction of cells/faces) and reported
-        assert!(q.invalid + q.span < 25, "{name}: {} invalid, {} across an edge", q.invalid, q.span);
+        // A hexahedron with det J <= 0 at a Gauss point is not usable in a finite element solve, so no invalid element
+        // is accepted. Faces that span a sharp edge only lose fidelity of the surface, so a few are accepted when the
+        // mesher reports them (the cases step along a curved edge of the grid core; the fraction bound is the
+        // documented quality limit of the grid-core mesher).
+        measure(&format!("{}_invalid_hexes", name.replace(' ', "_")), q.invalid as f64, 0.0);
+        measure(&format!("{}_spanning_faces", name.replace(' ', "_")), q.span as f64, 0.0);
+        assert_eq!(q.invalid, 0, "{name}: {} invalid hexahedra (det J <= 0) of {}", q.invalid, q.elems);
         assert!(
-            (q.invalid as f64) < 0.01 * q.elems as f64 && (q.span as f64) < 0.02 * q.bfaces as f64,
-            "{name}: defect fraction too high ({} invalid of {} hexes, {} spanning of {} bfaces)",
-            q.invalid,
-            q.elems,
+            (q.span as f64) < 0.02 * q.bfaces as f64 && q.span < 25,
+            "{name}: {} faces across an edge of {} boundary faces",
             q.span,
             q.bfaces
         );
-        if q.invalid + q.span > 0 {
-            assert!(q.warned, "{name}: defects not reported");
+        if q.span > 0 {
+            assert!(q.warned, "{name}: faces across an edge not reported");
         }
     }
 }

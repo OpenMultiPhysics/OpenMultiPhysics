@@ -31,10 +31,11 @@ fn build_plugin() -> Option<PathBuf> {
 
 #[test]
 fn native_pi_plugin_gives_the_wasm_result() {
-    let Some(lib) = build_plugin() else {
-        eprintln!("skipped: no C compiler available");
+    let lib = build_plugin();
+    if !crate::common::require_or_skip("OMP_REQUIRE_CC", lib.is_some(), "a C compiler (`cc`) that builds the SDK example") {
         return;
-    };
+    }
+    let lib = lib.unwrap();
     let limits = Limits { allow_native: true, ..Limits::default() };
     let native = UserModule::from_native("example_pi", &lib, &limits).unwrap();
     assert!(!native.is_sandboxed());

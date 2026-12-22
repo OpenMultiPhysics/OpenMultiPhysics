@@ -74,6 +74,84 @@ fn ai_pod_steady_hydraulic_energy_balance_and_kpis() {
     let hp_err = (sol.kpis.heat_reuse_delivered_w - (sol.kpis.heat_reuse_evap_w + sol.kpis.heat_reuse_hp_elec_w)).abs();
     assert!(hp_err < 1e-6, "heat-reuse HP energy closure error {hp_err:.3e} W");
 
+    // Loop first law recomputed from the solution: rho * cp * Q * (T_return - T_supply) = heat taken from the racks
+    // plus the pump heat released into the coolant.
+    let q_m3s = sol.total_flow_lpm / 60_000.0;
+    let q_loop = spec.rho_coolant * spec.cp_coolant * q_m3s * (sol.t_return_k - sol.t_supply_k);
+    let q_in = sol.kpis.total_liq_heat_w + sol.kpis.pump_heat_to_fluid_w;
+    assert!((q_loop - q_in).abs() / q_in < 1e-9, "loop first law: rho cp Q dT = {q_loop:.3} W vs heat in {q_in:.3} W");
+
+    // Definitions from the KPI fields: PUE = total facility power / IT power (cooling electrical power = pumps + dry
+    // cooler fans + air cooling), heat-pump COP = delivered heat / electrical input, exergy rate of the district heat
+    // = Q (1 - T0 / T_dh) (Carnot factor, dead state = ambient).
+    let k = &sol.kpis;
+    let p_cool = k.pump_elec_power_w + k.dry_cooler_fan_power_w + k.air_cooling_elec_power_w;
+    let pue_def = (k.total_it_power_w + p_cool) / k.total_it_power_w;
+    assert!((k.pue - pue_def).abs() < 1e-12, "PUE {:.9} vs (P_IT + P_cooling) / P_IT = {pue_def:.9}", k.pue);
+    let cop_def = k.heat_reuse_delivered_w / k.heat_reuse_hp_elec_w;
+    assert!(
+        (k.heat_reuse_cop - cop_def).abs() / cop_def < 1e-9,
+        "COP {:.6} vs Q_dh / P_hp = {cop_def:.6}",
+        k.heat_reuse_cop
+    );
+    let t_dh = spec.plant.t_district_heat_k;
+    let ex_def = k.heat_reuse_delivered_w * (1.0 - spec.plant.t_ambient_k / t_dh);
+    assert!(
+        (k.heat_reuse_exergy_w - ex_def).abs() / ex_def < 1e-9,
+        "exergy rate of the district heat {:.3} W vs Q (1 - T0/T_dh) = {ex_def:.3} W",
+        k.heat_reuse_exergy_w
+    );
+    // Second law: a heat pump that lifts the loop return heat (T_return) to T_dh cannot exceed the Carnot COP.
+    assert!(sol.t_return_k < t_dh, "loop return {:.2} K must be below the district heat {t_dh:.2} K", sol.t_return_k);
+    let cop_carnot = t_dh / (t_dh - sol.t_return_k);
+    assert!(k.heat_reuse_cop <= cop_carnot, "COP {:.3} exceeds the Carnot limit {cop_carnot:.3}", k.heat_reuse_cop);
+    // The pumps cannot deliver less hydraulic power than flow x head (all efficiencies are at most 1).
+    let p_hyd = q_m3s * sol.pump_dp_pa;
+    assert!(
+        k.pump_elec_power_w >= p_hyd,
+        "pump electrical power {:.1} W below the hydraulic power {p_hyd:.1} W",
+        k.pump_elec_power_w
+    );
+
+    // PUE rebuilt from the specification alone (arithmetic, so round-off level): the pumps deliver the same flow at the
+    // same speed, each at hydraulic efficiency max(eta_peak (2 x - x^2), 0.15) with x = q / q_bep (the pump curve of
+    // the module documentation) and motor efficiency eta_motor; the dry cooler fans use fan_frac per watt of the loop
+    // heat that is not reused; the residual air load (1 - alpha_liq) P_IT is removed at the air-cooling COP.
+    let n_pumps = spec.n_active_pumps as f64;
+    let q_pump = q_m3s / n_pumps;
+    let x = (q_pump / (spec.pump.q_bep_lpm / 60_000.0)).clamp(0.0, 2.0);
+    let eta_hyd = (spec.pump.eta_peak * (2.0 * x - x * x)).max(0.15);
+    let p_pump_ref = n_pumps * q_pump * sol.pump_dp_pa / (eta_hyd * spec.pump.eta_motor);
+    let p_it_ref: f64 = spec.racks.iter().map(|r| r.p_it_w).sum();
+    let q_air_ref: f64 = spec.racks.iter().map(|r| (1.0 - r.alpha_liq) * r.p_it_w).sum();
+    let p_fan_ref = spec.plant.dry_cooler_fan_frac * (1.0 - spec.plant.heat_reuse_frac) * q_loop;
+    let p_air_ref = q_air_ref / spec.plant.air_cooling_cop;
+    let pue_ref = 1.0 + (p_pump_ref + p_fan_ref + p_air_ref) / p_it_ref;
+    crate::common::measure("pod_pue", k.pue, pue_ref);
+    assert!(
+        (k.pue - pue_ref).abs() / (pue_ref - 1.0) < 1e-10,
+        "PUE {:.9} vs PUE rebuilt from the specification {pue_ref:.9} (pumps {p_pump_ref:.1} W, fans {p_fan_ref:.1} W, air {p_air_ref:.1} W)",
+        k.pue
+    );
+    // ERE = (P_IT + P_cooling + P_hp - Q_dh) / P_IT (module documentation)
+    let ere_def =
+        (k.total_it_power_w + p_cool + k.heat_reuse_hp_elec_w - k.heat_reuse_delivered_w) / k.total_it_power_w;
+    assert!((k.ere - ere_def).abs() < 1e-12, "ERE {:.9} vs its definition {ere_def:.9}", k.ere);
+    crate::common::measure("pod_ere", k.ere, ere_def);
+    crate::common::measure("pod_heat_reuse_cop", k.heat_reuse_cop, cop_carnot);
+    // Second-law efficiency of the heat reuse: exergy of the district heat over the exergy put in (electrical input of
+    // the heat pump plus the exergy of the loop heat at the return temperature, dead state = ambient).
+    let ex_in = k.heat_reuse_hp_elec_w
+        + k.heat_reuse_evap_w * (1.0 - spec.plant.t_ambient_k / sol.t_return_k.max(spec.plant.t_ambient_k));
+    let ex_eff_def = k.heat_reuse_exergy_w / ex_in;
+    crate::common::measure("pod_exergy_eff", k.heat_reuse_exergy_eff, ex_eff_def);
+    assert!(
+        (k.heat_reuse_exergy_eff - ex_eff_def).abs() < 1e-9,
+        "exergy efficiency {:.9} vs exergy out / exergy in = {ex_eff_def:.9}",
+        k.heat_reuse_exergy_eff
+    );
+    crate::common::measure("pod_junction_margin_k", k.min_junction_margin_k, 0.0);
+
     // Physical KPI sanity: PUE ~ 1.05-1.15 for warm-water W4 pod, ERE < PUE with 50% heat reuse, positive junction margin
     assert!(sol.kpis.pue > 1.0 && sol.kpis.pue < 1.25, "W4 pod PUE = {:.4}", sol.kpis.pue);
     assert!(

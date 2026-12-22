@@ -5,11 +5,7 @@
 
 #[test]
 fn cad_step_import() {
-    if !omp::chrono::cad_available() {
-        if matches!(std::env::var("OMP_REQUIRE_OCCT").as_deref(), Ok("1") | Ok("true") | Ok("TRUE")) {
-            panic!("OMP_REQUIRE_OCCT is set, but OpenMultiPhysics was built without OpenCASCADE");
-        }
-        eprintln!("skipped: built without OpenCASCADE");
+    if !crate::common::require_or_skip("OMP_REQUIRE_OCCT", omp::chrono::cad_available(), "OpenCASCADE") {
         return;
     }
     let path = format!("{}/cascade/assembly.stp", omp::chrono::data_dir().trim_end_matches('/'));

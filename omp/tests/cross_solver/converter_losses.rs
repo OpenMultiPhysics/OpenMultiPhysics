@@ -26,8 +26,15 @@
 //! - Switching loss with reference switching energies calibrated to the analytical overlap model
 //!   ($E_{\text{on}} + E_{\text{off}} = 4 P_{\text{sw,th}} / f_{\text{sw}} = 0.1704\text{ mJ}$ at
 //!   $33.2\text{ A}, 269\text{ V}$, split 1:2 by $t_r : t_f = 20 : 40\text{ ns}$) agrees within 5%
-//!   of the analytical `0.213 W` and sits within 25% of PSIM's `0.268 W` (matching the paper's
+//!   of the analytical `0.213 W` and sits within 26% of PSIM's `0.268 W` (matching the paper's
 //!   own 25.8% PSIM-vs-theory switching-loss spread while total loss agrees within 2%).
+//!
+//! Scope: the switching energy fed to `el_igbt` is derived from the analytical switching loss
+//! itself, so the 5% check on `P_sw` only verifies the model's current/voltage scaling and its
+//! cycle averaging against that analytical model; it is not an independent comparison with PSIM.
+//! The independent comparisons are the conduction loss (PWL fitted to the 1.66 V peak
+//! saturation voltage) and the loss totals, which are dominated by conduction (8.6 of 8.9 W),
+//! so a switching-loss error of a few tenths of a watt is not resolved by the total-loss bands.
 
 use crate::common::*;
 use omp::model::SteppingMode;
@@ -193,12 +200,22 @@ fn psim_frontiers_2025_igbt_conduction_and_switching_losses() {
         "step-size sensitivity too large: P_cond {p_cond_c:.3}->{p_cond_f:.3} W, P_sw {p_sw_c:.4}->{p_sw_f:.4} W"
     );
 
-    assert_rel_close(p_cond_f, r.psim_p_cond_w, 0.025, "IGBT P_cond (PWL) vs PSIM");
+    measure("p_cond_vs_psim", p_cond_f, r.psim_p_cond_w);
+    measure("p_cond_vs_theory", p_cond_f, r.theory_p_cond_w);
+    measure("p_sw_vs_theory", p_sw_f, r.theory_p_sw_continuous_w);
+    measure("p_sw_vs_psim", p_sw_f, r.psim_p_sw_w);
+    measure("p_total_vs_psim", p_cond_f + p_sw_f, r.psim_p_total_w);
+    // Observed: conduction -0.70 % against PSIM (limit 1.2 %) and -2.4 % against the analytical value (limit 3.5 %, the
+    // piecewise-linear V_ce(I) of the device against the closed-form constant-drop integral); switching -0.20 %
+    // against the analytical model (bookkeeping of the same energy table, limit 0.5 %); total -1.3 % against PSIM
+    // (limit 2 %) and -2.3 % against the analytical total (limit 3.5 %).
+    assert_rel_close(p_cond_f, r.psim_p_cond_w, 0.012, "IGBT P_cond (PWL) vs PSIM");
     assert_rel_close(p_cond_f, r.theory_p_cond_w, 0.035, "IGBT P_cond (PWL) vs theory");
-    assert_rel_close(p_sw_f, r.theory_p_sw_continuous_w, 0.05, "IGBT P_sw vs analytical model");
-    // PSIM reports 0.268 W vs analytical 0.213 W (25.8% spread in Table 3 of the paper).
+    assert_rel_close(p_sw_f, r.theory_p_sw_continuous_w, 0.005, "IGBT P_sw vs analytical model");
+    // PSIM reports 0.268 W vs analytical 0.213 W (25.8% spread in Table 3 of the paper); observed -20.7 % against PSIM,
+    // so the limit is the published spread of the two reference values (26 %), not a property of this model.
     assert_rel_close(p_sw_f, r.psim_p_sw_w, 0.26, "IGBT P_sw vs PSIM Thermal Module");
-    assert_rel_close(p_cond_f + p_sw_f, r.psim_p_total_w, 0.025, "IGBT total loss vs PSIM");
+    assert_rel_close(p_cond_f + p_sw_f, r.psim_p_total_w, 0.02, "IGBT total loss vs PSIM");
     assert_rel_close(p_cond_f + p_sw_f, r.theory_p_total_w, 0.035, "IGBT total loss vs theory");
 
     // 2. Constant-V_ce_sat analytical limit (V_ce0 = 1.66 V, r_ce = 1e-4 Ohm) matches 8.77 W directly.

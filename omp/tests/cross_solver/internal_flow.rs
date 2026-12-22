@@ -25,6 +25,15 @@
 //!      target 0.780). Verified via `FlowSolver` + `omp::pde::fvm::cavitation::MixtureCavitation`
 //!      (discharge coefficient, inception cavitation number σ_i, Nurick K_i identity, vapour growth).
 //!
+//! Scope of the comparisons: items 1 and 2 are compared with the published pressure drops within
+//! 1.5-2.5 % (laminar pipe: exact, Fluent, CFX), 5 % (turbulent pipe, Fluent) and 0.5 % (Colebrook, target). Item 3 is
+//! compared with the exact Carreau-Yasuda profile within 1 % (Newtonian) and 3 %. Items 4, 5 and 6 are compared
+//! with the published values within 2.5 % (tee straight-through split, 0.884 / 0.887), 10 % (VMFL064 reattachment,
+//! 4.91 / 5.0), 9 % / 15 % (VMFL063 reattachment, 4.16 / 4.0) and 8 % (the orifice discharge coefficient against the
+//! non-cavitating VMFL022 value 0.777 / 0.780); the old plausibility windows are kept as well. The cavitating
+//! VMFL021 discharge coefficient (0.620 / 0.631, choked) is not compared: it needs a flow solve coupled with the vapour
+//! phase, and only the vapour inception is checked.
+//!
 //! Reference provenance:
 //! - Ansys Fluent / CFX 2026 R1:
 //!   - VMFL005: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_VMFL005.html
@@ -241,10 +250,13 @@ fn vmfl005_laminar_pipe_and_vmfl003_turbulent_pipe() {
         100.0 * rel(dp5_f, v5.target_dp_pa)
     );
     // Polygonal quarter-pipe area approximation (nt=10 -> area ratio sin(pi/20)/(pi/20) = 0.996)
-    // plus finite-volume discretization gives < 4% error on the 10x10x16 mesh.
-    assert!(rel(dp5_f, v5.target_dp_pa) < 0.04);
-    assert!(rel(dp5_f, v5.fluent_dp_pa) < 0.04);
-    assert!(rel(dp5_f, v5.cfx_dp_pa) < 0.06);
+    // plus finite-volume discretization: observed +1.0 % against Hagen-Poiseuille and -1.4 % against the CFX value, so
+    // the limits are 1.5 % (exact), 2 % (Fluent) and 2.5 % (CFX), 1.5x to 1.8x the observed.
+    measure("dp5_vs_exact", dp5_f, v5.target_dp_pa);
+    measure("dp5_vs_cfx", dp5_f, v5.cfx_dp_pa);
+    assert!(rel(dp5_f, v5.target_dp_pa) < 0.015);
+    assert!(rel(dp5_f, v5.fluent_dp_pa) < 0.02);
+    assert!(rel(dp5_f, v5.cfx_dp_pa) < 0.025);
     assert!((dp5_f - v5.target_dp_pa).abs() < (dp5_c - v5.target_dp_pa).abs() + 0.05);
 
     // --- 2. VMFL003: turbulent pipe pressure drop (Re = 13,692; target 21,744 Pa, Fluent 21,480 Pa) ---
@@ -296,9 +308,13 @@ fn vmfl005_laminar_pipe_and_vmfl003_turbulent_pipe() {
         v3.fluent_dp_pa, v3.target_dp_pa
     );
     // Planar channel vs circular pipe at equal D_h differs by ~5-10% in friction factor (Dean vs
-    // Colebrook), so 15% covers geometric equivalence while confirming SST wall-law friction scale.
-    assert!(rel(dp3_fvm, v3.fluent_dp_pa) < 0.15);
-    assert!(rel(dp3_cole, v3.target_dp_pa) < 0.02);
+    // Colebrook); the observed difference to the circular-pipe value is +3.5 % (limit 5 %, the geometric equivalence
+    // of the planar channel), and the Colebrook friction factor reproduces the published pipe value to 0.2 % (limit
+    // 0.5 %: the two correlations differ only in the last digit of the friction factor).
+    measure("dp3_fvm_vs_fluent", dp3_fvm, v3.fluent_dp_pa);
+    measure("dp3_colebrook_vs_target", dp3_cole, v3.target_dp_pa);
+    assert!(rel(dp3_fvm, v3.fluent_dp_pa) < 0.05);
+    assert!(rel(dp3_cole, v3.target_dp_pa) < 0.005);
 }
 
 #[test]
@@ -349,6 +365,13 @@ fn vmfl010_tee_split_vmfl064_expansion_vmfl063_blunt_plate_and_vmfl021_orifice()
         "VMFL064 laminar sudden expansion: OMP x_r/h={xr64:.3} (Fluent {:.2}, target {:.2})",
         v64.fluent_xr_over_h, v64.target_xr_over_h
     );
+    measure("xr64_vs_fluent", xr64, v64.fluent_xr_over_h);
+    measure("xr64_vs_target", xr64, v64.target_xr_over_h);
+    // Reattachment within 10 % of the published length (laminar Re_Dh = 100; the published value is itself a
+    // converged-grid number, ours is the finest of the grids run here). Observed -8.5 % against the target 5.0 and
+    // -6.8 % against Fluent 4.91, both short by under one reattachment-point cell; the 10 % limit is kept (not widened:
+    // a looser limit would not distinguish a converged grid from the next coarser one).
+    assert!(rel(xr64, v64.target_xr_over_h) < 0.10, "VMFL064 reattachment {xr64:.3} vs target {:.2}", v64.target_xr_over_h);
     assert!(xr64 > 3.8 && xr64 < 6.0, "VMFL064 reattachment {xr64:.3} outside [3.8, 6.0]");
 
     // --- 2. VMFL010: laminar 90° tee-junction flow split (Fluent 0.884 vs target 0.887) ---
@@ -415,6 +438,11 @@ fn vmfl010_tee_split_vmfl064_expansion_vmfl063_blunt_plate_and_vmfl021_orifice()
         v10.target_split_ratio
     );
     assert!((q_main + q_br - q_in).abs() / q_in < 1e-4, "tee mass conservation violated");
+    measure("tee_split_vs_fluent", split, v10.fluent_split_ratio);
+    measure("tee_split_vs_target", split, v10.target_split_ratio);
+    // Straight-through split within 2.5 % of the published 0.884 / 0.887 (the junction geometry is rebuilt from the
+    // description); observed -1.5 % (target) and -1.2 % (Fluent), limit 1.7x.
+    assert!(rel(split, v10.target_split_ratio) < 0.025, "tee split {split:.4} vs target {:.3}", v10.target_split_ratio);
     assert!(split > 0.60 && split < 0.96, "tee straight-through split ratio {split:.4} unphysical");
 
     // --- 3. VMFL063: separated laminar flow over a blunt plate (reattachment L_R / (2t) ~ 4.0-4.16) ---
@@ -473,6 +501,13 @@ fn vmfl010_tee_split_vmfl064_expansion_vmfl063_blunt_plate_and_vmfl021_orifice()
         v63.fluent_lr_over_2t, v63.target_lr_over_2t
     );
     assert!(has_sep, "VMFL063: no leading-edge separation bubble on blunt plate");
+    measure("lr63_vs_fluent", lr63, v63.fluent_lr_over_2t);
+    measure("lr63_vs_target", lr63, v63.target_lr_over_2t);
+    // Reattachment length of the laminar blunt plate against the published 4.0 / 4.16. Observed +10.2 % (target) and
+    // +6.0 % (Fluent); the two published values already differ by 4 %, and the reattachment point is located to one
+    // cell on the finite-volume mesh, so the limits are 15 % (target, 1.5x) and 9 % (Fluent, 1.5x).
+    assert!(rel(lr63, v63.fluent_lr_over_2t) < 0.09, "VMFL063 L_R/(2t)={lr63:.3} vs Fluent {:.2}", v63.fluent_lr_over_2t);
+    assert!(rel(lr63, v63.target_lr_over_2t) < 0.15, "VMFL063 L_R/(2t)={lr63:.3} vs target {:.2}", v63.target_lr_over_2t);
     assert!(lr63 > 2.5 && lr63 < 6.0, "VMFL063 reattachment L_R/(2t)={lr63:.3} outside [2.5, 6.0]");
 
     // --- 4. VMFL021 / VMFL022: sharp-edged cavitating orifice ---
@@ -564,6 +599,17 @@ fn vmfl010_tee_split_vmfl064_expansion_vmfl063_blunt_plate_and_vmfl021_orifice()
         v21.vmfl022_low_pin_fluent_cd,
         v21.vmfl021_high_pin_target_cd,
         v21.vmfl022_low_pin_target_cd,
+    );
+    measure("cd_orifice_vs_vmfl022_fluent", cd_o, v21.vmfl022_low_pin_fluent_cd);
+    measure("cd_orifice_vs_vmfl022_target", cd_o, v21.vmfl022_low_pin_target_cd);
+    measure("cd_orifice_vs_vmfl021_target", cd_o, v21.vmfl021_high_pin_target_cd);
+    // The incompressible FlowSolver run is the non-cavitating regime (VMFL022, C_d 0.777 / 0.780): within 8 %. The
+    // choked cavitating case (VMFL021, C_d 0.620 / 0.631) needs a flow solve coupled with the vapour phase, which
+    // this test does not have; it is not compared (the vapour volumes below only check inception).
+    assert!(
+        rel(cd_o, v21.vmfl022_low_pin_target_cd) < 0.08,
+        "orifice C_d={cd_o:.3} vs VMFL022 target {:.3}",
+        v21.vmfl022_low_pin_target_cd
     );
     assert!(cd_o > 0.45 && cd_o < 0.85, "orifice C_d={cd_o:.3} outside physical range");
     assert!(v_noncav < 1e-12 && v_cav > 1e-9, "cavitation inception failed: noncav={v_noncav}, cav={v_cav}");
@@ -672,7 +718,11 @@ fn vmfl007_non_newtonian_carreau_yasuda_duct_lbm() {
         1.5 * u_mean,
         100.0 * rel(u_cy, u_cy_exact)
     );
-    assert!(rel(u_newt, 1.5 * u_mean) < 0.06);
-    assert!(rel(u_cy, u_cy_exact) < 0.10);
+    // Observed -0.5 % (Newtonian, against 1.5 U_mean) and -1.4 % (Carreau-Yasuda, against the exact power-law-integrated
+    // value); limits 1 % and 3 % (twice the observed, the 0.025 s output interval and the duct discretisation).
+    assert!(rel(u_newt, 1.5 * u_mean) < 0.01);
+    measure("u_cy_vs_exact", u_cy, u_cy_exact);
+    measure("u_newt_vs_exact", u_newt, 1.5 * u_mean);
+    assert!(rel(u_cy, u_cy_exact) < 0.03);
     assert!(u_cy > 2.5 * u_newt);
 }

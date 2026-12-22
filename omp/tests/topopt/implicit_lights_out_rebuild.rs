@@ -28,6 +28,7 @@
 
 use std::f64::consts::PI;
 
+use crate::common::measure;
 use omp::geom::dfm::{DfmSpec, evaluate_dfm_2d};
 use omp::geom::export_implicit::{
     ThreeMfUnit, export_3mf_model_xml, export_dxf_2d, export_stl_3d, extract_contours_2d, extract_surface_3d,
@@ -319,6 +320,25 @@ fn lights_out_rebuild_24_gearbox_and_24_ipm_rotors() {
         let iron_area = areas.get(&1).copied().unwrap_or(0.0);
         let mag_area = areas.get(&3).copied().unwrap_or(0.0);
         let contours = extract_contours_2d(&eff, bbox, 40, 40, 0.0, 1);
+        // Closed-form areas. The magnet region is the union of the rectangle length x thickness and its mirror image
+        // about the d-axis (the fold keeps two magnets per pole), so it covers 2 x length x thickness when the pair does
+        // not overlap; the rectangular grid window also catches part of the neighbouring poles' magnets near the outer
+        // corners, so the ratio can exceed 2 (measured 1.73 .. 3.37 on the 48 x 48 grid, cell about 1.2 mm; the grid
+        // error of a 15-23 mm x 4.5-7.5 mm rectangle is about 13 %). The iron region lies inside the pole sector of the
+        // annulus r_inner..r_outer, area pi (r_o^2 - r_i^2) / n_poles, minus the barriers, pockets and magnets
+        // (measured 0.77 .. 0.88 of the sector).
+        let sector_area = std::f64::consts::PI * (0.080_f64.powi(2) - 0.026_f64.powi(2)) / 8.0;
+        measure(&format!("rotor_mag_area_ratio_{valid_rotors}"), mag_area / (length * thickness), 2.0);
+        measure(&format!("rotor_iron_area_over_sector_{valid_rotors}"), iron_area / sector_area, f64::NAN);
+        assert!(
+            mag_area > 1.5 * length * thickness,
+            "rotor {valid_rotors}: magnet area {mag_area:.3e} m^2 below 1.5 x (length x thickness) {:.3e} m^2",
+            length * thickness
+        );
+        assert!(
+            (0.6 * sector_area..1.05 * sector_area).contains(&iron_area),
+            "rotor {valid_rotors}: iron area {iron_area:.3e} m^2 outside [0.6, 1.05] x the pole sector {sector_area:.3e} m^2"
+        );
 
         if multi.regions.len() == 3
             && iron_area > 1e-4

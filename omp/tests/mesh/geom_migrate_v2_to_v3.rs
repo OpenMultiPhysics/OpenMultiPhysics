@@ -208,10 +208,16 @@ fn geom_migrate_v0_structural_and_thermal() {
     {
         let aid = p.comp(cid).unwrap().geom.as_ref().unwrap().asset_id;
         let prev = eval_preview(p.geometry(aid).unwrap(), &env, None).unwrap();
-        assert!(rel(prev.props.volume, exp_vol) < 0.05, "comp {cid} vol {} vs {exp_vol}", prev.props.volume);
+        measure(&format!("migrated_solid_volume_comp{cid}_m3"), prev.props.volume, exp_vol);
+        measure(
+            &format!("migrated_solid_centroid_error_comp{cid}_m"),
+            (0..3).map(|k| (prev.props.centroid[k] - exp_ctr[k]).abs()).fold(0.0, f64::max),
+            0.0,
+        );
+        assert!(rel(prev.props.volume, exp_vol) < 1e-9, "comp {cid} vol {} vs {exp_vol}", prev.props.volume);
         for k in 0..3 {
             assert!(
-                (prev.props.centroid[k] - exp_ctr[k]).abs() < 0.01,
+                (prev.props.centroid[k] - exp_ctr[k]).abs() < 1e-9,
                 "comp {cid} ctr[{k}] {} vs {}",
                 prev.props.centroid[k],
                 exp_ctr[k]
@@ -220,7 +226,8 @@ fn geom_migrate_v0_structural_and_thermal() {
     }
     let plate_aid = p.comp(7).unwrap().geom.as_ref().unwrap().asset_id;
     let plate_prev = eval_preview(p.geometry(plate_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(plate_prev.props.area, 0.5) < 1e-6, "Plate1 area {} vs 0.5", plate_prev.props.area);
+    measure("migrated_plate_area_m2", plate_prev.props.area, 0.5);
+    assert!(rel(plate_prev.props.area, 0.5) < 1e-9, "Plate1 area {} vs 0.5", plate_prev.props.area);
     let (plo, phi) = preview_bounds(&plate_prev.verts);
     assert!((plo[0] - 0.0).abs() < 1e-6 && (phi[0] - 1.0).abs() < 1e-6);
     assert!((plo[1] - 4.0).abs() < 1e-6 && (phi[1] - 4.5).abs() < 1e-6);
@@ -409,16 +416,24 @@ fn geom_migrate_v2_fe_body_peri_nozzle() {
     let env = empty_env();
     let fe_aid = p.comp(1).unwrap().geom.as_ref().unwrap().asset_id;
     let fe_prev = eval_preview(p.geometry(fe_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(fe_prev.props.volume, 0.008) < 0.05, "FeBox vol {}", fe_prev.props.volume);
+    measure("migrated_fe_box_volume_m3", fe_prev.props.volume, 0.008);
+    assert!(rel(fe_prev.props.volume, 0.008) < 1e-9, "FeBox vol {}", fe_prev.props.volume);
+    measure(
+        "migrated_fe_box_centroid_error_m",
+        (0..3).map(|k| (fe_prev.props.centroid[k] - 0.1).abs()).fold(0.0, f64::max),
+        0.0,
+    );
     for k in 0..3 {
-        assert!((fe_prev.props.centroid[k] - 0.1).abs() < 0.01);
+        assert!((fe_prev.props.centroid[k] - 0.1).abs() < 1e-6);
     }
     let body_aid = p.comp(3).unwrap().geom.as_ref().unwrap().asset_id;
     let body_prev = eval_preview(p.geometry(body_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(body_prev.props.volume, 0.008) < 0.05, "RigidBox vol {}", body_prev.props.volume);
+    measure("migrated_rigid_box_volume_m3", body_prev.props.volume, 0.008);
+    assert!(rel(body_prev.props.volume, 0.008) < 1e-9, "RigidBox vol {}", body_prev.props.volume);
     let peri_aid = p.comp(4).unwrap().geom.as_ref().unwrap().asset_id;
     let peri_prev = eval_preview(p.geometry(peri_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(peri_prev.props.volume, 0.6 * 0.3 * 0.3) < 0.05, "PeriBar vol {}", peri_prev.props.volume);
+    measure("migrated_peri_bar_volume_m3", peri_prev.props.volume, 0.6 * 0.3 * 0.3);
+    assert!(rel(peri_prev.props.volume, 0.6 * 0.3 * 0.3) < 1e-9, "PeriBar vol {}", peri_prev.props.volume);
 
     assert_no_validation_errors("Format 2 parts/nozzle migration", &p);
 }
@@ -789,7 +804,8 @@ fn geom_migrate_v2_missing_kinds_and_param_exprs() {
     }
     let body_prev = eval_preview(body_asset, &env, None).unwrap();
     let exp_body_v = 4.5 * 0.5 * 0.2;
-    assert!(rel(body_prev.props.volume, exp_body_v) < 0.05, "ParamBody vol {} vs {exp_body_v}", body_prev.props.volume);
+    measure("migrated_param_body_volume_m3", body_prev.props.volume, exp_body_v);
+    assert!(rel(body_prev.props.volume, exp_body_v) < 1e-9, "ParamBody vol {} vs {exp_body_v}", body_prev.props.volume);
 
     let floor_aid = p.comp(1).unwrap().geom.as_ref().unwrap().asset_id;
     let floor_prev = eval_preview(p.geometry(floor_aid).unwrap(), &env, None).unwrap();
@@ -808,23 +824,28 @@ fn geom_migrate_v2_missing_kinds_and_param_exprs() {
         other => panic!("expected Box, got {other:?}"),
     }
     let conv_prev = eval_preview(conv_asset, &env, None).unwrap();
-    assert!(rel(conv_prev.props.volume, 4.0 * 0.1 * 0.6) < 0.06, "Belt1 vol {}", conv_prev.props.volume);
+    measure("migrated_conveyor_volume_m3", conv_prev.props.volume, 4.0 * 0.1 * 0.6);
+    assert!(rel(conv_prev.props.volume, 4.0 * 0.1 * 0.6) < 1e-9, "Belt1 vol {}", conv_prev.props.volume);
 
     let cloud_aid = p.comp(3).unwrap().geom.as_ref().unwrap().asset_id;
     let cloud_prev = eval_preview(p.geometry(cloud_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(cloud_prev.props.volume, 0.6 * 0.4 * 0.4) < 0.05, "Cloud1 vol {}", cloud_prev.props.volume);
+    measure("migrated_particle_cloud_volume_m3", cloud_prev.props.volume, 0.6 * 0.4 * 0.4);
+    assert!(rel(cloud_prev.props.volume, 0.6 * 0.4 * 0.4) < 1e-9, "Cloud1 vol {}", cloud_prev.props.volume);
 
     let gran_aid = p.comp(4).unwrap().geom.as_ref().unwrap().asset_id;
     let gran_prev = eval_preview(p.geometry(gran_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(gran_prev.props.volume, 0.8 * 0.8 * 0.5) < 0.05, "Gran1 vol {}", gran_prev.props.volume);
+    measure("migrated_granular_volume_m3", gran_prev.props.volume, 0.8 * 0.8 * 0.5);
+    assert!(rel(gran_prev.props.volume, 0.8 * 0.8 * 0.5) < 1e-9, "Gran1 vol {}", gran_prev.props.volume);
 
     let dom_aid = p.comp(6).unwrap().geom.as_ref().unwrap().asset_id;
     let dom_prev = eval_preview(p.geometry(dom_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(dom_prev.props.volume, 3.0 * 1.0 * 1.0) < 0.06, "CfdDom vol {}", dom_prev.props.volume);
+    measure("migrated_cfd_domain_volume_m3", dom_prev.props.volume, 3.0 * 1.0 * 1.0);
+    assert!(rel(dom_prev.props.volume, 3.0 * 1.0 * 1.0) < 1e-9, "CfdDom vol {}", dom_prev.props.volume);
 
     let cfd_body_aid = p.comp(7).unwrap().geom.as_ref().unwrap().asset_id;
     let cfd_body_prev = eval_preview(p.geometry(cfd_body_aid).unwrap(), &env, None).unwrap();
-    assert!(rel(cfd_body_prev.props.volume, 0.2 * 0.1 * 0.1) < 0.05, "CfdBox vol {}", cfd_body_prev.props.volume);
+    measure("migrated_cfd_body_volume_m3", cfd_body_prev.props.volume, 0.2 * 0.1 * 0.1);
+    assert!(rel(cfd_body_prev.props.volume, 0.2 * 0.1 * 0.1) < 1e-9, "CfdBox vol {}", cfd_body_prev.props.volume);
 
     let inlet_aid = p.comp(8).unwrap().geom.as_ref().unwrap().asset_id;
     let inlet_asset = p.geometry(inlet_aid).unwrap();
@@ -836,7 +857,12 @@ fn geom_migrate_v2_missing_kinds_and_param_exprs() {
         other => panic!("expected Circle, got {other:?}"),
     }
     let inlet_prev = eval_preview(inlet_asset, &env, None).unwrap();
-    assert!(rel(inlet_prev.props.area, PI * 0.2 * 0.2) < 0.03, "CfdIn area {}", inlet_prev.props.area);
+    measure("migrated_cfd_inlet_area_m2", inlet_prev.props.area, PI * 0.2 * 0.2);
+    // Without the exact kernel the circle is a polygon: the observed deficit of 1.138 % is that of 24 sides,
+    // 1 - sin(2 pi / 24) / (2 pi / 24) = 1.1383 %, so the area is (24 / 2) r^2 sin(2 pi / 24) to rounding.
+    let inlet_tol = if inlet_prev.used_occt { 1e-4 } else { 1e-6 };
+    let inlet_ref = if inlet_prev.used_occt { PI * 0.2 * 0.2 } else { 12.0 * 0.2 * 0.2 * (2.0 * PI / 24.0).sin() };
+    assert!(rel(inlet_prev.props.area, inlet_ref) < inlet_tol, "CfdIn area {}", inlet_prev.props.area);
 
     let road_aid = p.comp(11).unwrap().geom.as_ref().unwrap().asset_id;
     let road_prev = eval_preview(p.geometry(road_aid).unwrap(), &env, None).unwrap();

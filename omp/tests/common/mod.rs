@@ -863,6 +863,25 @@ pub fn skip_note(reason: &str) {
     }
 }
 
+/// Records a measured value next to its reference: prints one line
+/// `OMP-MEASURE <test> <name> value=<v> ref=<r> dev=<signed relative deviation>` to stderr, and appends the same line to
+/// the file named by `OMP_MEASURE_LOG` when that is set. The line documents the margin that an assertion's tolerance
+/// leaves; it asserts nothing itself. `dev` is `(value - reference) / |reference|`, or the absolute difference when the
+/// reference is zero.
+pub fn measure(name: &str, value: f64, reference: f64) {
+    let t = std::thread::current();
+    let dev = if reference != 0.0 { (value - reference) / reference.abs() } else { value - reference };
+    let line =
+        format!("OMP-MEASURE {} {name} value={value:.9e} ref={reference:.9e} dev={dev:+.4e}", t.name().unwrap_or("?"));
+    eprintln!("{line}");
+    if let Ok(path) = std::env::var("OMP_MEASURE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
+
 /// Gate for a test that needs an optional piece. Returns `true` when `available`. Otherwise it fails the test when the
 /// environment variable `require_var` is set (see [`env_flag`]), and else records a visible skip ([`skip_note`]) and
 /// returns `false`, so the caller returns early.
@@ -882,10 +901,11 @@ pub fn require_cantera() -> bool {
     require_or_skip("OMP_REQUIRE_CANTERA", omp::gas::cantera::available(), "Cantera")
 }
 
-/// Returns `true` (and records a visible [`skip_note`]) when `OMP_SKIP_SLOW` is set, so long-running tests can skip
-/// early without hiding the skip from `OMP_SKIP_LOG`.
+/// Returns `true` (and records a visible [`skip_note`]) when `OMP_SKIP_SLOW` is truthy (`1`, `true`, `yes`, `on`;
+/// values such as `0`, `false`, or `""` do not skip), so long-running tests can skip early without hiding the skip
+/// from `OMP_SKIP_LOG`.
 pub fn skip_if_slow(what: &str) -> bool {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if env_flag("OMP_SKIP_SLOW") {
         skip_note(&format!("{what} skipped (OMP_SKIP_SLOW is set)"));
         return true;
     }

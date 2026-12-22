@@ -30,6 +30,7 @@
 
 use std::f64::consts::PI;
 
+use crate::common::measure;
 use omp::pde::rf::C0;
 use omp::topopt::{
     AcousticTopOptProblem, RfTopOptProblem, SparseComplexCache, WaveFilterKind, eval_acoustic_objective,
@@ -230,9 +231,30 @@ fn acoustic_muffler_10_iter_increases_transmission_loss() {
     assert!(!res.objective_history.is_empty(), "expected non-empty optimization history");
     let t2_init = res.objective_history[0];
     let t2_final = res.objective;
-    let tl_init_db = -10.0 * t2_init.max(1e-30).log10();
-    let tl_final_db = res.samples[0].tl_db.unwrap_or_else(|| -10.0 * t2_final.max(1e-30).log10());
+    // Both TL values come from the same result field (initial and final frequency sample), so the gain compares
+    // like with like; a missing `tl_db` is a failure, not a reason to fall back to the objective.
+    let tl_init_db = res.initial_samples[0].tl_db.expect("duct muffler initial sample must carry tl_db");
+    let tl_final_db = res.samples[0].tl_db.expect("duct muffler final sample must carry tl_db");
 
+    // The reported TL is -10 log10 |T|^2 of the complex transmission of the same sample (rounding-level identity), and for the
+    // final design, at the single frequency (600 Hz, unit weight), it equals the optimised objective. `objective_history[0]`
+    // is the objective after the first MMA step (post-step evaluation), not at the initial design, so it is not a reference
+    // for the initial sample.
+    let tl_from_t = |s: &omp::topopt::AcousticFreqSample| -10.0 * s.transmission.expect("transmission").norm_sqr().log10();
+    let tl_init_t = tl_from_t(&res.initial_samples[0]);
+    let tl_final_t = tl_from_t(&res.samples[0]);
+    let tl_from_obj_final = -10.0 * t2_final.log10();
+    measure("tl_field_vs_transmission_init_db", tl_init_db, tl_init_t);
+    measure("tl_field_vs_transmission_final_db", tl_final_db, tl_final_t);
+    measure("tl_field_vs_objective_final_db", tl_final_db, tl_from_obj_final);
+    assert!(
+        (tl_init_db - tl_init_t).abs() < 1e-9 && (tl_final_db - tl_final_t).abs() < 1e-9,
+        "TL field vs -10 log10 |T|^2: initial {tl_init_db} vs {tl_init_t} dB, final {tl_final_db} vs {tl_final_t} dB"
+    );
+    assert!(
+        (tl_final_db - tl_from_obj_final).abs() < 1e-6,
+        "final TL {tl_final_db} dB vs -10 log10(objective) {tl_from_obj_final} dB"
+    );
     assert!(t2_final < t2_init, "10-iter acoustic muffler did not reduce |T|^2: {t2_init:.5} -> {t2_final:.5}");
     assert!(
         tl_final_db > tl_init_db + 1.0,

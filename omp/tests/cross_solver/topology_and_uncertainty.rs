@@ -37,8 +37,8 @@
 //!   cone density filter, and smoothed Heaviside projection ($\beta_{\max} = 8$), whereas Ansys
 //!   `VM-WB-MECH-104` uses quadratic `PLANE183` elements with a different filtering/projection
 //!   regularization. Mesh refinement from `40x20` ($h = 0.05\text{ m}$) to `80x40` ($h = 0.025\text{ m}$)
-//!   verifies mesh stability within 5%, and fine-mesh strain energy $\frac{1}{2}\mathbf{F}^T\mathbf{u}$
-//!   is checked against Ansys's 114.7 J within 12% (covering Q4 vs Q8 element stiffness and filter
+//!   verifies mesh stability within 2%, and fine-mesh strain energy $\frac{1}{2}\mathbf{F}^T\mathbf{u}$
+//!   is checked against Ansys's 114.7 J within 7% (covering Q4 vs Q8 element stiffness and filter
 //!   width differences) alongside volume constraint within 1%.
 //! - `ishigami_uq`: Legendre PCE (`N = 1024`, degree 9-11) agrees with exact analytic Sobol indices
 //!   within 0.002 and with COMSOL's surrogate estimates within 0.015 (COMSOL's own surrogate error
@@ -77,6 +77,7 @@ struct WbMech104Model {
 #[derive(Deserialize)]
 struct WbMech104Ref {
     ansys_strain_energy_j: f64,
+    #[allow(dead_code)]
     target_strain_energy_j: f64,
 }
 
@@ -241,28 +242,27 @@ fn ansys_wb_mech_104_cantilever_half_volume_compliance() {
         m.vol_frac
     );
 
-    // Coarse-to-fine mesh sensitivity stays bounded (< 8%) across 2x refinement.
+    measure("u_fine_vs_ansys", u_fine, r.ansys_strain_energy_j);
+    measure("u_coarse_vs_ansys", u_coarse, r.ansys_strain_energy_j);
+    // Coarse-to-fine mesh sensitivity stays bounded across 2x refinement: observed 1.0 %, band 2 %.
     let mesh_diff = rel(u_fine, u_coarse);
     assert!(
-        mesh_diff < 0.08,
+        mesh_diff < 0.02,
         "WB-MECH-104 strain energy mesh sensitivity too large: coarse={u_coarse:.2} J, fine={u_fine:.2} J (diff={:.1}%)",
         100.0 * mesh_diff
     );
 
     // Compare against Ansys Mechanical (114.7 J) and Ochoa et al. target (114.7 J).
-    // 12% tolerance covers Q4 vs Q8 (PLANE183) discretization and cone/Heaviside vs Ansys regularization.
+    // 7 %: observed -4.5 % (fine) and -3.5 % (coarse), the Q4 vs Q8 (PLANE183) discretization and the cone/Heaviside
+    // vs Ansys regularization of the optimized layout; 1.5 x the fine-mesh deviation.
     assert_rel_close(
         u_fine,
         r.ansys_strain_energy_j,
-        0.12,
+        0.07,
         "WB-MECH-104 80x40 strain energy vs Ansys Mechanical 2026 R1",
     );
-    assert_rel_close(
-        u_fine,
-        r.target_strain_energy_j,
-        0.12,
-        "WB-MECH-104 80x40 strain energy vs Ochoa 2016 benchmark target",
-    );
+    // The Ochoa 2016 target (114.7 J) is the same number as the Ansys value in the dataset, so a second assertion
+    // against it was identical to the one above and is not repeated.
 }
 
 #[test]

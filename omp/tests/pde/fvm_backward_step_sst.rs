@@ -6,7 +6,7 @@
 //! the step: 3 170 cells). Measured reattachment x_r = 6.26 ± 0.10 h; SST results in the literature lie
 //! at 6.2–6.6 h (NASA Turbulence Modeling Resource, 2DBFS verification case). Prototype on this mesh:
 //! 6.51 h after 372 iterations to residuals 1e-5 (12 680 cells: 6.73 h, 1 062 iterations). Asserted:
-//! convergence within 3 000 iterations, band 5.6–7.2 h, and the primary recirculation: negative floor shear
+//! convergence within 3 000 iterations, band 5.6–6.9 h (experiment ±10 %) and ±5 % around the recorded 6.51 h (regression guard), and the primary recirculation: negative floor shear
 //! over 2 h < x < 5 h. The first ~1.2 h behind the step carry positive shear from the counter-rotating
 //! secondary corner eddy (prototype: τ_x > 0 up to x = 1.16 h, sign change at 1.2 h); a corner eddy of order
 //! one step height is a normal feature of the step flow and of its RANS solutions, so that region is not probed.
@@ -57,6 +57,10 @@ fn fvm_backward_step_sst() {
     let xr = cases::reattachment(&samples, hs);
     let behind = samples.iter().filter(|p| p.0 > 2.0 && p.0 < 5.0).all(|p| p.1 < 0.0);
     println!("{it} iterations: reattachment x_r / h = {xr:.3} (Driver & Seegmiller 6.26 ± 0.10)");
+    crate::common::measure("xr_over_h_sst", xr, 6.26);
     assert!(behind, "no recirculation behind the step");
-    assert!(xr > 5.6 && xr < 7.2, "reattachment {xr}");
+    // experiment sanity: within 10 % of 6.26 (the SST value is +4.0 % on this 3 170-cell mesh, a model-form offset)
+    assert!(xr > 0.9 * 6.26 && xr < 1.1 * 6.26, "reattachment {xr}");
+    // regression guard (not a reference): the SST result on this mesh, 6.510 h
+    assert!((xr / 6.51 - 1.0).abs() < 0.05, "SST reattachment {xr} moved from the recorded 6.51 h");
 }

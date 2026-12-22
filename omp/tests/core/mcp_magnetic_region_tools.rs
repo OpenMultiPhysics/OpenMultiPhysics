@@ -147,6 +147,35 @@ fn field_summary_of_the_saturable_c_core_closes_amperes_law() {
     assert!(close(f(gap, "force_n").abs(), w_gap / g, 1e-3), "gap force {} vs {}", f(gap, "force_n"), w_gap / g);
     // the core is saturated: flux density above 1.5 T (M19 steel), and below the unsaturated linear estimate
     assert!(f(core, "b_t") > 1.5 && f(core, "b_t") < 2.1, "{}", f(core, "b_t"));
+    // The magnetic circuit solved here independently: M19 class curve B(H) = mu0 H + J(H), J = J1 x / (1 + x^q)^(1/q) +
+    // J2 H / (H + a2), x = H / a1, (J1, a1, q, J2, a2) = (1.40 T, 180 A/m, 3.2, 0.70 T, 5000 A/m), the stacking factor
+    // 0.95 between the core and the gap flux density (B_g = 0.95 B_c, equal areas), and H_c l_c + B_g g / mu0 = N I.
+    // The preset stores the curve as a table, so the interpolation of the table is the difference: observed -3.4e-5
+    // relative in B and +4.1e-5 in H, so 1e-4 is about twice that.
+    let b_of_h = |h: f64| {
+        let x = h / 180.0;
+        MU0 * h + 1.40 * x / (1.0 + x.powf(3.2)).powf(1.0 / 3.2) + 0.70 * h / (h + 5000.0)
+    };
+    let mmf_of_h = |h: f64| h * 0.24 + 0.95 * b_of_h(h) / MU0 * 1e-3;
+    let (mut lo, mut hi) = (1.0_f64, 1.0e6_f64);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mmf_of_h(mid) < 2400.0 { lo = mid } else { hi = mid }
+    }
+    let b_core_ref = b_of_h(0.5 * (lo + hi));
+    crate::common::measure("c_core_b_core", f(core, "b_t"), b_core_ref);
+    crate::common::measure("c_core_h_core", f(core, "h_am"), 0.5 * (lo + hi));
+    assert!(
+        close(f(core, "h_am"), 0.5 * (lo + hi), 1e-4),
+        "core field strength {} A/m vs the solution of the magnetic circuit {} A/m",
+        f(core, "h_am"),
+        0.5 * (lo + hi)
+    );
+    assert!(
+        close(f(core, "b_t"), b_core_ref, 1e-4),
+        "core flux density {} T vs the solution of the magnetic circuit {b_core_ref} T",
+        f(core, "b_t")
+    );
     // the copper loss is I^2 R = 12^2 x 2 Ohm = 288 W; energies add up to the totals of the summary
     assert!(close(s["total_copper_loss_w"].as_f64().unwrap(), 288.0, 1e-4), "{}", s["total_copper_loss_w"]);
     assert!(s["peak_b_t"].as_f64().unwrap() >= f(core, "b_t") - 1e-9);

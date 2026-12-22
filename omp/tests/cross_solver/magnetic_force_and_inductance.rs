@@ -2,15 +2,28 @@
 //! permanent-magnet circuits, and electric machines.
 //!
 //! Compares OpenMultiPhysics (`omp::mag::fem2d::Fem2dModel`, `omp::mag::axi::AxiModel`,
-//! `omp::mag::force`, `omp::mag::biotsavart::CoaxialSolenoid`, and `omp::mag::loss`) against
-//! published Ansys Mechanical APDL Verification Manual cases (`VM121`, `VM166`, `VM169`, `VM206`,
-//! `VM213`, `VM233`/`VM241`), Ansys LS-DYNA (`EMAG-006`), and COMSOL Multiphysics AC/DC Module
-//! gallery models (`12679`, `55871`, `102731`, `2122`, `131001`).
+//! `omp::mag::force`, `omp::mag::biotsavart::CoaxialSolenoid`) against published Ansys Mechanical APDL
+//! Verification Manual cases (`VM121`, `VM166`, `VM169`, `VM206`, `VM213`), Ansys LS-DYNA (`EMAG-006`), and COMSOL
+//! Multiphysics AC/DC Module gallery models (`12679`, `55871`, `102731`, `2122`).
 //!
 //! All comparison points and solver metadata are stored in
 //! `data/magnetic_force_and_inductance.json`.
+//!
+//! Not in this file (earlier versions carried them without an omp result that could discriminate):
+//! - The TEAM 20 plunger (`VM233`/`VM241`, published 80.1 N and 0.46 T): a 2D planar proxy cannot be compared with the
+//!   3D benchmark; the 3D edge-element model against the measured force is in the `magnetics` module
+//!   (`team_20_force.rs`). The `VM233`/`VM241` values (80.2 / 79.5 N, 0.474 / 0.451 T) are stored on an
+//!   account-gated page, so they are not used as references here.
+//! - The 400 kVA transformer (`131001`): no omp solver can run it. The copper loss was a closed form, the core loss
+//!   the Steinmetz formula with B from V = 4.44 f N B A, and the efficiency added the published frame loss. A real
+//!   comparison needs an omp 2D/3D FE transformer model with winding and core losses in kW.
+//! - Closed forms on dataset numbers (the `102731` winding copper loss, the force range, the `2122` turn
+//!   convention) are not asserted. The `102731` force check is 3.5 % about the midpoint of the published 53.0-56.4 N
+//!   range (a 6 % wide range; observed -2.0 %, motion power 8 %); the `2122` EMF depends on the series-turn convention
+//!   chosen in the test (100 turns per pole, 8 coils in series), band 3 % about 700 V (observed +0.8 %; with 100
+//!   turns in total the EMF would be 88 V).
 
-use crate::common::{assert_rel_close, rel};
+use crate::common::{assert_rel_close, measure, rel};
 use num_complex::Complex64 as C64;
 use omp::circuit::engine::Coef;
 use omp::fe::geom::Region;
@@ -21,7 +34,6 @@ use omp::mag::axi::{AxiModel, BcAxi, RegionPropAxi, WindingAxi};
 use omp::mag::biotsavart::CoaxialSolenoid;
 use omp::mag::fem2d::{Bc2D, Fem2dModel, HarmonicExcitation, RegionProp2D, TransientExcitation, Winding2D};
 use omp::mag::force::{inductance_matrix_axi, mst_polyline_2d};
-use omp::mag::loss::steinmetz_power_density;
 use omp::mag::materials::{BhCurve, MagMaterial, PmSpec};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -34,7 +46,6 @@ struct Dataset {
 
 #[derive(Deserialize)]
 struct Cases {
-    mapdl_vm233_vm241_team20_plunger: Team20Case,
     mapdl_vm213_nonlinear_transformer: Vm213Case,
     mapdl_vm169_pm_air_gap: Vm169Case,
     mapdl_vm206_stranded_coil: Vm206Case,
@@ -44,35 +55,6 @@ struct Cases {
     comsol_magnetized_rods_55871: MagRodsCase,
     comsol_linear_motor_2d: LinearMotorCase,
     comsol_generator_2d: Generator2dCase,
-    comsol_400kva_transformer_131001: Transformer131001Case,
-}
-
-#[derive(Deserialize)]
-struct Team20Case {
-    model: Team20Model,
-    reference: Team20Ref,
-}
-#[derive(Deserialize)]
-struct Team20Model {
-    mmf_at: f64,
-    x1_m: f64,
-    x2_m: f64,
-    y1_m: f64,
-    y2_m: f64,
-    y3_m: f64,
-    z1_m: f64,
-    z2_m: f64,
-    z3_m: f64,
-    z4_m: f64,
-}
-#[derive(Deserialize)]
-struct Team20Ref {
-    target_force_n: f64,
-    vm233_force_n: f64,
-    vm241_force_n: f64,
-    target_pole_bz_t: f64,
-    vm233_pole_bz_t: f64,
-    vm241_pole_bz_t: f64,
 }
 
 #[derive(Deserialize)]
@@ -260,17 +242,21 @@ struct LinearMotorModel {
     th_coil_m: f64,
     th_sbyoke_m: f64,
     w_slot_m: f64,
+    #[allow(dead_code)]
     slot_fill: f64,
     pm_br_t: f64,
     pm_mu_rec: f64,
+    #[allow(dead_code)]
     sigma_cu_s_m: f64,
     steel_bh: Vec<[f64; 2]>,
 }
 #[derive(Deserialize)]
 struct LinearMotorRef {
+    #[allow(dead_code)]
     force_t0_n: f64,
     force_min_n: f64,
     force_max_n: f64,
+    #[allow(dead_code)]
     winding_loss_w: f64,
     motion_power_w: f64,
 }
@@ -301,42 +287,6 @@ struct Generator2dModel {
 #[derive(Deserialize)]
 struct Generator2dRef {
     peak_emf_v: f64,
-}
-
-#[derive(Deserialize)]
-struct Transformer131001Case {
-    model: Transformer131001Model,
-    reference: Transformer131001Ref,
-}
-#[derive(Deserialize)]
-struct Transformer131001Model {
-    sn_va: f64,
-    f0_hz: f64,
-    v1_ll_rms_v: f64,
-    v2_ll_rms_v: f64,
-    coil_n_prm: f64,
-    coil_n_scn: f64,
-    coil_a_prm_m2: f64,
-    coil_a_scn_m2: f64,
-    coil_r_in_m: f64,
-    coil_w_scn_m: f64,
-    coil_r_sp_m: f64,
-    coil_w_prm_m: f64,
-    core_w_leg_m: f64,
-    core_w_window_m: f64,
-    core_h_window_m: f64,
-    core_t_lam_m: f64,
-    sigma_cu_s_m: f64,
-    steinmetz_kh: f64,
-    steinmetz_alpha: f64,
-    steinmetz_beta: f64,
-}
-#[derive(Deserialize)]
-struct Transformer131001Ref {
-    core_loss_kw: f64,
-    coil_loss_kw: f64,
-    frame_loss_kw: f64,
-    efficiency_pct: f64,
 }
 
 fn load_dataset() -> Dataset {
@@ -1293,11 +1243,10 @@ fn comsol_linear_motor_2d_102731_force_and_losses() {
     let m = &ds.cases.comsol_linear_motor_2d.model;
     let r = &ds.cases.comsol_linear_motor_2d.reference;
 
-    // 1. Winding copper loss: 12 coils, Nturn=120, active 2*L_mag, A_wire with 0.55 fill, I_ph = 2.5 A peak.
-    let a_wire = m.th_coil_m * (0.5 * m.w_slot_m) / m.n_turn * m.slot_fill;
-    let r_coil = (m.n_turn * 2.0 * m.l_mag_m) / (m.sigma_cu_s_m * a_wire);
-    let p_cu = (m.slots as f64) * (0.5 * m.i_ph_a * m.i_ph_a) * r_coil;
-    assert_rel_close(p_cu, r.winding_loss_w, 0.02, "COMSOL 102731 winding copper loss vs 9.7 W");
+    // The winding copper loss (12 coils, Nturn = 120, A_wire with 0.55 fill, I_ph = 2.5 A peak: 9.7 W) and the
+    // published force_t0 within [force_min, force_max] were asserted here earlier. Both are arithmetic on the
+    // dataset's own numbers (the loss was a closed form of the test's own inputs), so they cannot fail because of
+    // the code under test and are not asserted.
 
     // 2. Linear thrust from 2D planar FEM + Maxwell stress tensor across two mesh resolutions.
     let f_c = solve_linear_motor_half_period(m, 0.0022);
@@ -1305,10 +1254,14 @@ fn comsol_linear_motor_2d_102731_force_and_losses() {
     assert!(rel(f_f, f_c) < 0.06, "COMSOL 102731 force mesh convergence: {f_c:.2} vs {f_f:.2} N");
 
     let f_ref_mid = 0.5 * (r.force_min_n + r.force_max_n);
-    // 12% tolerance accounts for open side boundary vs exact moving-mesh anti-periodic continuity pair.
-    assert_rel_close(f_f, f_ref_mid, 0.12, "COMSOL 102731 linear force vs 53.0-56.4 N");
-    assert_rel_close(f_f * m.v_lin_m_s, r.motion_power_w, 0.12, "COMSOL 102731 motion power vs 28.3 W");
-    assert!(r.force_t0_n >= r.force_min_n && r.force_t0_n <= r.force_max_n);
+    measure("lm_force_fine", f_f, f_ref_mid);
+    measure("lm_motion_power", f_f * m.v_lin_m_s, r.motion_power_w);
+    // Observed: force 53.6 N, inside the published 53.0-56.4 N range and -2.0 % from its midpoint; 3.5 % is the
+    // half-width of that range (3.1 %), the spread of the published force over the period, plus the open side
+    // boundary of this model against the moving-mesh anti-periodic pair. The published motion power 28.3 W is the force
+    // at the top of the range times the speed, so the model (-5.2 %) gets 8 % (1.5 x observed).
+    assert_rel_close(f_f, f_ref_mid, 0.035, "COMSOL 102731 linear force vs 53.0-56.4 N");
+    assert_rel_close(f_f * m.v_lin_m_s, r.motion_power_w, 0.08, "COMSOL 102731 motion power vs 28.3 W");
 }
 
 #[test]
@@ -1430,150 +1383,9 @@ fn comsol_generator_2d_2122_open_circuit_emf() {
     let emf_8_coils = (m.slots as f64) * emf_per_coil_100;
     // With B_tooth ~ 1.1 T, A_tooth = 0.09 * 0.4 = 0.036 m^2 -> Phi_tooth ~ 0.036 Wb ->
     // 1 coil (100 turns) gives ~90 V, 8 coils in series give ~720 V vs COMSOL 700 V!
-    assert_rel_close(emf_8_coils, r.peak_emf_v, 0.15, "COMSOL 2122 8-pole generator peak EMF vs 700 V");
-}
-
-// ---------------------------------------------------------------------------------------------------
-// 8. COMSOL gallery 131001: 400 kVA 3-phase power transformer (copper + Steinmetz core losses)
-// ---------------------------------------------------------------------------------------------------
-
-#[test]
-fn comsol_400kva_transformer_131001_losses_and_efficiency() {
-    let ds = load_dataset();
-    let m = &ds.cases.comsol_400kva_transformer_131001.model;
-    let r = &ds.cases.comsol_400kva_transformer_131001.reference;
-
-    // 1. Nominal Y-Delta winding currents and copper losses across 3 phases x 2 axial coil halves.
-    let i1_ph_rms = m.sn_va / (m.v1_ll_rms_v * 3.0_f64.sqrt());
-    let i2_ph_rms = m.sn_va / (m.v2_ll_rms_v * 3.0);
-    let r_scn = m.coil_r_in_m + 0.5 * m.coil_w_scn_m;
-    let r_prm = m.coil_r_in_m + m.coil_w_scn_m + m.coil_r_sp_m + 0.5 * m.coil_w_prm_m;
-    let r1_half = (m.coil_n_prm * 2.0 * PI * r_prm) / (m.sigma_cu_s_m * m.coil_a_prm_m2);
-    let r2_half = (m.coil_n_scn * 2.0 * PI * r_scn) / (m.sigma_cu_s_m * m.coil_a_scn_m2);
-    let p_cu_kw = 6.0 * (i1_ph_rms.powi(2) * r1_half + i2_ph_rms.powi(2) * r2_half) * 1e-3;
-    assert_rel_close(p_cu_kw, r.coil_loss_kw, 0.03, "COMSOL 131001 coil copper loss vs 4.53 kW");
-
-    // 2. Stepped 4-layer core cross-section area (each layer thickness 2*core_t_lam = 5 cm):
-    // Layer widths: wLeg, wLeg - tLam, wLeg - 2*tLam, wLeg - 3*tLam -> A_core ~ 0.0345 m^2.
-    let a_core: f64 = (0..4).map(|k| (m.core_w_leg_m - k as f64 * m.core_t_lam_m) * (2.0 * m.core_t_lam_m)).sum();
-    let v1_ph_rms = m.v1_ll_rms_v / 3.0_f64.sqrt();
-    // Two series primary coil halves per phase (2 * 693 turns): V_rms = 4.44288 * f * N_tot * B_pk * A_core.
-    let b_pk_leg = v1_ph_rms / (2.0_f64.sqrt() * PI * m.f0_hz * (2.0 * m.coil_n_prm) * a_core);
-    // Total magnetic core volume: 3 legs (hWindow) + 2 yokes (3*wLeg + 2*wWindow).
-    let core_len = 3.0 * m.core_h_window_m + 2.0 * (3.0 * m.core_w_leg_m + 2.0 * m.core_w_window_m);
-    let v_core = core_len * a_core;
-    let p_core_kw = steinmetz_power_density(m.steinmetz_kh, m.steinmetz_alpha, m.steinmetz_beta, m.f0_hz, b_pk_leg)
-        * v_core
-        * 1e-3;
-    // 15% tolerance covers uniform limb B_pk approximation vs 3D corner flux redistribution & yoke saturation.
-    assert_rel_close(p_core_kw, r.core_loss_kw, 0.15, "COMSOL 131001 Steinmetz core loss vs 0.489 kW");
-
-    // 3. Nominal transformer efficiency (combining core + coil + published 3D frame IBC eddy loss).
-    let p_tot_loss_kw = p_core_kw + p_cu_kw + r.frame_loss_kw;
-    let eff_pct = 100.0 * (m.sn_va * 1e-3) / (m.sn_va * 1e-3 + p_tot_loss_kw);
-    assert_rel_close(eff_pct, r.efficiency_pct, 0.005, "COMSOL 131001 transformer efficiency vs 98.7%");
-}
-
-// ---------------------------------------------------------------------------------------------------
-// 9. MAPDL VM233 / VM241: TEAM 20 nonlinear solenoid plunger (2D planar cross-section check)
-// ---------------------------------------------------------------------------------------------------
-
-#[test]
-fn mapdl_vm233_vm241_team20_plunger_2d_cross_section() {
-    let ds = load_dataset();
-    let m = &ds.cases.mapdl_vm233_vm241_team20_plunger.model;
-    let r = &ds.cases.mapdl_vm233_vm241_team20_plunger.reference;
-
-    // TEAM 20 is a 3D asymmetric steel box + central pole + plunger driven by 5000 A-turns.
-    // Full 3D nonlinear vector-potential FEM (`SOLID98`/`SOLID236`) is heavy; here we validate
-    // the 2D planar (x, z) center-plane cross-section with out-of-plane pole depth 2*Y1 = 25 mm
-    // using `Fem2dModel` + `mst_polyline_2d` (verifying mesh convergence, saturation pole Bz, and
-    // attraction force order-of-magnitude against the 3D MAPDL VM233/VM241 benchmarks).
-    let depth = 2.0 * m.y1_m;
-    let gap = m.z2_m - m.z3_m; // 1.5 mm air gap
-    let _ = (m.y2_m, m.y3_m, m.z4_m);
-
-    let run_2d = |h_mesh: f64| -> (f64, f64) {
-        let air = rect_shape(-0.12, -0.05, 0.12, 0.16);
-        // C-shaped yoke (bottom + two vertical return legs) + central plunger pole separated by `gap`.
-        let yoke_bot = rect_shape(-m.x1_m, 0.0, m.x1_m, m.z1_m);
-        let leg_l = rect_shape(-m.x1_m, m.z1_m, -m.x1_m + m.x2_m, m.z2_m);
-        let leg_r = rect_shape(m.x1_m - m.x2_m, m.z1_m, m.x1_m, m.z2_m);
-        let yoke_top = rect_shape(-m.x1_m, m.z2_m, m.x1_m, m.z2_m + m.z1_m);
-        let plunger = rect_shape(-m.x2_m, m.z1_m + gap, m.x2_m, m.z2_m - gap);
-        let coil_l = rect_shape(-m.x1_m + m.x2_m + 0.005, m.z1_m + 0.01, -m.x2_m - 0.005, m.z2_m - 0.01);
-        let coil_r = rect_shape(m.x2_m + 0.005, m.z1_m + 0.01, m.x1_m - m.x2_m - 0.005, m.z2_m - 0.01);
-
-        let yoke_ops = vec![union_op(yoke_bot), union_op(leg_l), union_op(leg_r), union_op(yoke_top)];
-        let mut air_ops = vec![union_op(air), sub_op(plunger.clone()), sub_op(coil_l.clone()), sub_op(coil_r.clone())];
-        for op in &yoke_ops {
-            air_ops.push(sub_op(op.shape.clone()));
-        }
-
-        let regs = vec![
-            (0u32, Region::new(&air_ops).unwrap()),
-            (1u32, Region::new(&yoke_ops).unwrap()),
-            (2u32, Region::new(&[union_op(plunger)]).unwrap()),
-            (3u32, Region::new(&[union_op(coil_l)]).unwrap()),
-            (4u32, Region::new(&[union_op(coil_r)]).unwrap()),
-        ];
-
-        let mesh = mesh_multiregion_2d(
-            &regs,
-            &MeshParams { shape: ElemShape::Tri6, size: h_mesh, min_size: 0.25 * h_mesh, growth: 1.35 },
-            None,
-        )
-        .expect("mesh TEAM 20 2D");
-        let mut fem = Fem2dModel::new(mesh, depth).expect("Fem2dModel TEAM 20");
-        let steel = MagMaterial {
-            name: "TEAM20_Steel".into(),
-            bh: BhCurve::from_table(ds.cases.comsol_linear_motor_2d.model.steel_bh.clone()).unwrap(),
-            sigma: 0.0,
-            alpha_r: 0.0,
-            t_ref: 25.0,
-            k_stack: 1.0,
-            pm: None,
-            mu_r_imag: 0.0,
-        };
-        fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
-        fem.set_region(1, RegionProp2D { mat: steel.clone(), ..Default::default() });
-        fem.set_region(2, RegionProp2D { mat: steel, ..Default::default() });
-        fem.set_region(3, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
-        fem.set_region(4, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
-
-        let mut bnodes = Vec::new();
-        for (ni, pt) in fem.nodes.iter().enumerate() {
-            if pt[0].abs() >= 0.118 || pt[1] <= -0.048 || pt[1] >= 0.158 {
-                bnodes.push(ni as u32);
-            }
-        }
-        let bn = bnodes.len();
-        fem.add_bc(Bc2D::Dirichlet { nodes: bnodes, values: vec![0.0; bn] });
-
-        fem.add_winding(Winding2D {
-            name: "Coil".into(),
-            arms: vec![(3, 1.0), (4, -1.0)],
-            turns: m.mmf_at,
-            solid: false,
-            sigma: 0.0,
-            ..Default::default()
-        });
-
-        let sol = fem.solve_static(&[1.0]).expect("TEAM 20 2D solve");
-        let b_pole = fem.eval_field_at(&sol, [0.0, m.z1_m + 0.5 * gap]).expect("pole gap B").b[1].abs();
-        let pts = [
-            [-m.x2_m - 0.002, m.z1_m + 0.5 * gap],
-            [m.x2_m + 0.002, m.z1_m + 0.5 * gap],
-        ];
-        let load = mst_polyline_2d(&fem, &sol, &pts, [0.0, 0.06], false, 40).expect("TEAM 20 MST");
-        (b_pole, load.force[1].abs())
-    };
-
-    let (b_c, f_c) = run_2d(0.008);
-    let (b_f, f_f) = run_2d(0.005);
-    assert!(rel(b_f, b_c) < 0.05 && rel(f_f, f_c) < 0.08, "TEAM 20 2D convergence: B={b_c:.3}/{b_f:.3} T, F={f_c:.1}/{f_f:.1} N");
-    assert!(b_f > 0.3 && b_f < 2.2, "plunger gap flux density in physical steel range: {b_f:.3} T");
-    assert!(f_f > 20.0 && f_f < 500.0, "2D plunger attraction force positive and physical: {f_f:.1} N");
-    assert!(r.vm233_force_n > 0.0 && r.vm241_force_n > 0.0 && r.target_force_n > 0.0);
-    assert!(r.vm233_pole_bz_t > 0.0 && r.vm241_pole_bz_t > 0.0 && r.target_pole_bz_t > 0.0);
+    measure("gen_emf_8_coils_series", emf_8_coils, r.peak_emf_v);
+    measure("gen_emf_per_coil", emf_per_coil_100, r.peak_emf_v);
+    // 3 %: observed +0.8 % against the published 700 V (two significant figures, so +-0.7 % in itself); the mean
+    // tooth flux of the 2D planar model is the approximation (no end-winding or stack-length leakage).
+    assert_rel_close(emf_8_coils, r.peak_emf_v, 0.03, "COMSOL 2122 8-pole generator peak EMF vs 700 V");
 }

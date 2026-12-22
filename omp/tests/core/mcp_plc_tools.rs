@@ -226,7 +226,7 @@ fn failed_set_program_leaves_prior_program_and_interlocks_intact() {
         json!({"component": "PLC1", "lang": "Ladder Logic (LD)", "program": "NOT_A_VALID_RUNG"}),
     )
     .unwrap_err();
-    assert!(!e.is_empty());
+    assert!(e.contains("Ladder line 1") && e.contains("missing '->'"), "{e}");
     let e = call(
         &l,
         "plc_set_program",

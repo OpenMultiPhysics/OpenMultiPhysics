@@ -33,7 +33,7 @@
 //!    travel limits, and zero volumetric interference. Exact SE(3) port mating satisfies
 //!    `||p_B' - p_A|| < 1e-9 m`, `n_A . n_B' <= -1 + 1e-9`, `u_A . u_B' >= 1 - 1e-9`.
 
-use crate::common::{assert_rel_close, last, validation_errors};
+use crate::common::{assert_rel_close, last, measure, validation_errors};
 use omp::geom::asset_kit::{KIT_CATALOG, build_kit_asset, connect_assembly_ports};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
 use omp::geom::eval::{empty_env, eval_asset, resolve_external_script_source};
@@ -192,8 +192,9 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     assert_eq!(report.steps_executed, 3, "expected 2 cut steps + 1 boss step");
     assert_eq!(report.assertions_passed, 3, "expected all 3 SI assertions to pass");
     assert_eq!(report.measure.body_count, 2);
-    // Relative tolerance 2e-3 accounts for circular bore/cylinder tessellation chordal error.
-    assert_rel_close(report.measure.total_volume_m3, v_total_exact, 2e-3, "batch total volume");
+    // The volumes come from the exact kernel, not from a tessellation: observed 1e-16 relative, bound 1e-9.
+    measure("batch_total_volume_m3", report.measure.total_volume_m3, v_total_exact);
+    assert_rel_close(report.measure.total_volume_m3, v_total_exact, 1e-9, "batch total volume");
 
     // Verify non-destructive merge preserved custom instance settings, custom joint, and native part.
     let plate_inst = asm.instances.iter().find(|i| i.id == plate_inst_id).expect("Plate instance preserved");
@@ -217,7 +218,8 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     let meas = measure_solidcraft_assembly(&asm).expect("measure_solidcraft_assembly");
     assert_eq!(meas.body_count, 2);
     assert_eq!(meas.closed_count, 2);
-    assert_rel_close(meas.total_volume_m3, v_total_exact, 2e-3, "measure_si total volume");
+    measure("measure_si_total_volume_m3", meas.total_volume_m3, v_total_exact);
+    assert_rel_close(meas.total_volume_m3, v_total_exact, 1e-9, "measure_si total volume");
 
     let topo = topology_solidcraft_assembly(&asm).expect("topology_solidcraft_assembly");
     assert_eq!(topo.len(), 2, "expected topology summary for Plate and Boss");
@@ -236,8 +238,9 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     let q_boss_top =
         query_solidcraft_topology(&asm, &json!({ "kind": "top_face", "body": "Boss" })).expect("query Boss top_face");
     let boss_top_z = q_boss_top["centroid_m"][2].as_f64().expect("Boss top centroid z");
+    measure("boss_top_face_z_m", boss_top_z, 0.025);
     assert!(
-        (boss_top_z - 0.025).abs() < 1e-4,
+        (boss_top_z - 0.025).abs() < 1e-9,
         "Boss top face z = {boss_top_z:.6} m, expected 0.025 m (plate top 0.010 + boss height 0.015)"
     );
 
@@ -374,7 +377,8 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
     // Bonded planar contact between plate_a and plate_b at z = 0.02 m, area = 0.01 m^2.
     let bonded = find_rel("plate_a", "plate_b", RelationKind::BondedContact)
         .unwrap_or_else(|| panic!("expected BondedContact between plate_a and plate_b; got {rels:?}"));
-    assert_rel_close(bonded.contact_area_m2, 0.01, 1e-3, "bonded contact area");
+    measure("bonded_contact_area_m2", bonded.contact_area_m2, 0.01);
+    assert_rel_close(bonded.contact_area_m2, 0.01, 1e-9, "bonded contact area");
     assert!(
         (bonded.origin_m[2] - 0.02).abs() < 1e-4,
         "bonded contact origin z = {:.6}, expected 0.02",
@@ -386,7 +390,8 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
     // Narrow web-to-plate contact classified as WeldSeam at z = 0.06 m, seam length = 0.08 m.
     let weld = find_rel("plate_b", "gusset", RelationKind::WeldSeam)
         .unwrap_or_else(|| panic!("expected WeldSeam between plate_b and gusset; got {rels:?}"));
-    assert_rel_close(weld.seam_length_m, 0.08, 1e-3, "weld seam length");
+    measure("weld_seam_length_m", weld.seam_length_m, 0.08);
+    assert_rel_close(weld.seam_length_m, 0.08, 1e-9, "weld seam length");
     assert!((weld.origin_m[2] - 0.06).abs() < 1e-4, "weld seam origin z = {:.6}, expected 0.06", weld.origin_m[2]);
     assert!(weld.gap_m < 1e-4, "weld seam gap = {:.2e} m", weld.gap_m);
 
@@ -399,8 +404,9 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         rev.origin_m
     );
     assert!(rev.axis[2].abs() > 0.99, "revolute axis should align with Z, got {:?}", rev.axis);
-    // Polygonal tessellation of bore/pin gives radial gap close to 1e-4 m (within 3e-4 m).
-    assert!((rev.gap_m - 1e-4).abs() < 3e-4, "revolute radial gap = {:.6} m, expected ~1e-4 m", rev.gap_m);
+    // The radial gap is the difference of the bore and pin radii of the exact kernel: observed 1e-4 m to 3e-17 m.
+    measure("revolute_radial_gap_m", rev.gap_m, 1e-4);
+    assert!((rev.gap_m - 1e-4).abs() < 1e-9, "revolute radial gap = {:.6} m, expected ~1e-4 m", rev.gap_m);
 
     // Lengthen pin to 0.09 m (no axial thrust shoulder, unmatched length) -> CylindricalJoint.
     host.set_parameter("pin_h", "90 mm").expect("lengthen pin_h to 90 mm");
@@ -537,13 +543,17 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
     let ixx0_exact = m0_exact * (w * w + h * h) / 12.0;
     let ixx1_exact = m1_exact * (w * w + h * h) / 12.0;
 
-    assert_rel_close(m0, m0_exact, 1e-3, "Case 0 synced mass");
-    assert_rel_close(m1, m1_exact, 1e-3, "Case 1 synced mass");
-    assert_rel_close(m1 / m0, 2.0, 1e-3, "doubling length must double mass");
-    assert_rel_close(i0[0], ixx0_exact, 1e-3, "Case 0 synced Ixx");
-    assert_rel_close(i1[0], ixx1_exact, 1e-3, "Case 1 synced Ixx");
-    assert_rel_close(i0[2], izz0_exact, 1e-3, "Case 0 synced Izz");
-    assert_rel_close(i1[2], izz1_exact, 1e-3, "Case 1 synced Izz");
+    measure("sweep_case0_mass_kg", m0, m0_exact);
+    measure("sweep_case1_mass_kg", m1, m1_exact);
+    measure("sweep_case0_ixx", i0[0], ixx0_exact);
+    measure("sweep_case1_izz", i1[2], izz1_exact);
+    assert_rel_close(m0, m0_exact, 1e-9, "Case 0 synced mass");
+    assert_rel_close(m1, m1_exact, 1e-9, "Case 1 synced mass");
+    assert_rel_close(m1 / m0, 2.0, 1e-9, "doubling length must double mass");
+    assert_rel_close(i0[0], ixx0_exact, 1e-9, "Case 0 synced Ixx");
+    assert_rel_close(i1[0], ixx1_exact, 1e-9, "Case 1 synced Ixx");
+    assert_rel_close(i0[2], izz0_exact, 1e-9, "Case 0 synced Izz");
+    assert_rel_close(i1[2], izz1_exact, 1e-9, "Case 1 synced Izz");
 
     // 4. End-to-end Chrono `run_case` verification: Anchor reaction |F| = m_k * g + F_ext.
     let cancel = AtomicBool::new(false);
@@ -556,9 +566,11 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
     let f1 = last(&r1, "Anchor", "reaction |F|");
     let f0_exact = m0_exact * g + f_ext;
     let f1_exact = m1_exact * g + f_ext;
-    assert_rel_close(f0, f0_exact, 5e-3, "Case 0 Anchor static reaction |F|");
-    assert_rel_close(f1, f1_exact, 5e-3, "Case 1 Anchor static reaction |F|");
-    assert_rel_close(f1 - f0, (m1_exact - m0_exact) * g, 5e-3, "Anchor reaction delta across doubled length");
+    measure("sweep_case0_anchor_reaction_n", f0, f0_exact);
+    measure("sweep_case1_anchor_reaction_n", f1, f1_exact);
+    assert_rel_close(f0, f0_exact, 1e-9, "Case 0 Anchor static reaction |F|");
+    assert_rel_close(f1, f1_exact, 1e-9, "Case 1 Anchor static reaction |F|");
+    assert_rel_close(f1 - f0, (m1_exact - m0_exact) * g, 1e-9, "Anchor reaction delta across doubled length");
 }
 
 #[test]
@@ -619,7 +631,8 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
     let outcome = eval_asset(&asset, &empty_env(), None).expect("eval_asset with cached STEP");
     assert!(!outcome.preview.verts.is_empty() && !outcome.preview.tris.is_empty());
     let v_exact = 0.06 * 0.04 * 0.02;
-    assert_rel_close(outcome.preview.props.volume, v_exact, 2e-3, "cached STEP volume");
+    measure("cached_step_volume_m3", outcome.preview.props.volume, v_exact);
+    assert_rel_close(outcome.preview.props.volume, v_exact, 1e-9, "cached STEP volume");
     assert!(!marker_path.exists(), "eval_asset must NOT execute external script when opt-in is disabled");
 
     // 3. Without cached_bytes_b64 and without opt-in, resolution must refuse with a clear error.
@@ -638,6 +651,10 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
     assert_eq!(KIT_CATALOG.len(), 27, "expected 27 parametric industrial kit assets in KIT_CATALOG");
 
     let empty_ov = BTreeMap::new();
+    // The built mass is checked against the design mass of the catalogue entry (sum of the part estimates). The
+    // criterion of the physics report allows 35 %; the entries observed are within 6.4 % (0.986 to 1.063 of the
+    // target), so the band here is 10 % and the entries outside it are collected and named at the end.
+    let mut mass_outliers: Vec<String> = Vec::new();
     for entry in KIT_CATALOG {
         let (asm, meta) = build_kit_asset(entry.id, SizePreset::Default, &empty_ov, Transform3D::identity())
             .unwrap_or_else(|e| panic!("build_kit_asset('{}') failed: {e}", entry.id));
@@ -654,6 +671,13 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
             report.joint_count,
             report.notes
         );
+        if report.target_mass_kg > 0.0 {
+            let ratio = report.total_mass_kg / report.target_mass_kg;
+            measure(&format!("kit_{}_mass_over_target", entry.id), ratio, 1.0);
+            if (ratio - 1.0).abs() > 0.10 {
+                mass_outliers.push(format!("{} ({ratio:.3})", entry.id));
+            }
+        }
         assert!(
             report.total_mass_kg.is_finite() && report.total_mass_kg > 0.0,
             "kit asset '{}' must have positive finite mass, got {}",
@@ -699,6 +723,11 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
             );
         }
     }
+
+    assert!(
+        mass_outliers.is_empty(),
+        "kit assets with a built mass more than 10 % away from the design mass of the catalogue: {mass_outliers:?}"
+    );
 
     // Spot-check Small and Large presets on 3 representative assets across categories.
     for id in ["cobot_6axis", "mdr_accumulation_conveyor", "cnc_vmc_3axis"] {

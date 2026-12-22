@@ -33,14 +33,15 @@ fn neo_hookean_uniaxial_closed_form() {
     let (l, mu, nu) = (0.1f64, 0.5e6f64, 0.499f64);
     let e = 2.0 * mu * (1.0 + nu);
     for p in [0.15e6, 0.5e6, 1.0e6] {
+        let (kind, key, option) = ("fe_solid", "physics", "Hyperelastic Neo-Hookean (multiphysics)");
         let mut bld = B::new("strip", "");
         let bar = bld.add(
-            "fe_solid",
+            kind,
             "Strip",
             300.0,
             100.0,
             &[
-                ("physics", ch("Hyperelastic Neo-Hookean (multiphysics)")),
+                (key, ch(option)),
                 ("element", ch("Hexa 8 (corotational)")),
                 ("size", n(0.0025)),
                 ("min_size", n(0.0025)),

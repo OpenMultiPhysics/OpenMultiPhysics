@@ -117,14 +117,17 @@ pub fn gpu() -> Option<Gpu> {
     match omp::render::pt::shared() {
         Ok(pt) => Some(Gpu { adapter: pt.adapter(), _lock: lock }),
         Err(e) => {
+            // no adapter, an adapter without the capabilities the renderer needs (or only a software one), or the
+            // OpenGL renderer selected. A device request that fails on a suitable adapter ("cannot create the
+            // graphics device") is a defect and fails the test.
             let no_device =
-                ["no graphics adapter", "adapter cannot run", "cannot create the graphics device", "OMP_RENDERER=glow"]
-                    .iter()
-                    .any(|k| e.contains(k));
+                ["no graphics adapter", "adapter cannot run", "OMP_RENDERER=glow"].iter().any(|k| e.contains(k));
             if !no_device || std::env::var("OMP_RENDER_REQUIRE_GPU").is_ok_and(|v| v != "0" && !v.is_empty()) {
                 panic!("the path tracer is not available: {e}");
             }
-            eprintln!("SKIPPED: no usable graphics adapter ({e}); set OMP_RENDER_REQUIRE_GPU=1 to fail instead");
+            crate::common::skip_note(&format!(
+                "no usable graphics adapter ({e}); set OMP_RENDER_REQUIRE_GPU=1 to fail instead of skip"
+            ));
             None
         }
     }

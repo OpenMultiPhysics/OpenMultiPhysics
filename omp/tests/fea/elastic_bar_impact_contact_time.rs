@@ -49,8 +49,9 @@ fn run_bar_impact(ndiv: usize, dt: f64, contact_young: f64) -> (f64, f64, f64, f
         200.0,
         &[("young", n(contact_young)), ("restitution", n(1.0)), ("friction", n(0.0))],
     );
+    let (kind, key, option) = ("fe_line", "contact", "Node cloud");
     let bar = bld.add(
-        "fe_line",
+        kind,
         "Bar",
         300.0,
         100.0,
@@ -64,7 +65,7 @@ fn run_bar_impact(ndiv: usize, dt: f64, contact_young: f64) -> (f64, f64, f64, f
             ("beta", n(0.0)),
             ("gravity", b(false)),
             ("vel", v3(0.0, 0.0, -V0)),
-            ("contact", ch("Node cloud")),
+            (key, ch(option)),
             ("contact_radius", n(r_c)),
             ("contact_young", n(contact_young)),
             ("contact_restitution", n(1.0)),
@@ -142,6 +143,10 @@ fn elastic_bar_impact_contact_time_and_wave_stress() {
         (j_f / j_exact - 1.0) * 100.0
     );
 
+    measure("bar_impact_tc_coarse", tc_c, tc_exact);
+    measure("bar_impact_tc_fine", tc_f, tc_exact);
+    measure("bar_impact_sigma_fine", sig_f, sigma_exact);
+    measure("bar_impact_impulse_fine", j_f, j_exact);
     // Contact duration converges under mesh/step/stiffness refinement within 3 %.
     assert!(rel(tc_f, tc_exact) < rel(tc_c, tc_exact), "contact time error did not decrease on refinement");
     assert!(rel(tc_c, tc_exact) < 0.03, "coarse tc = {:.4} ms vs {:.4} ms", tc_c * 1e3, tc_exact * 1e3);

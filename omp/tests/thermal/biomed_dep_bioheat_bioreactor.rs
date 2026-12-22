@@ -11,6 +11,7 @@
 //! - J. H. Rushton, E. W. Costich & H. J. Everett, *Chem. Eng. Prog.* 46, 467–476, 1950;
 //!   A. W. Nienow, *Chem. Eng. Sci.* 52(15), 2557–2565, 1997 (Rushton N_p and blend time N*theta_95).
 
+use crate::common::measure;
 use omp::biomed::bioheat::{
     BioheatBc, BioheatMaterial, BioheatProblem, TissueGeometry, compute_cem43_minutes, solve_bioheat_transient,
     steady_cylindrical_analytical,
@@ -191,6 +192,26 @@ fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
         ..BioreactorSpec::default()
     };
     let h_water = evaluate_bioreactor_steady(&spec_water);
+    // Closed-form evaluation of the same benchmark (python3): N = 4.5 rev/s, D = 1/3 m, V = pi/4 m^3, turbulent
+    // Rushton N_p = 5.0 -> ungassed P0 = N_p rho N^3 D^5 = 1871.25 W; Michel & Miller (1962) gassed power
+    // P_g = 0.72 (P0^2 N D^3 / Q^0.56)^0.45 = 960.55 W -> P_g/V = 1223.0 W/m^3; u_s = Q / A = 0.0100000 m/s;
+    // van 't Riet (1979) coalescing k_L a = 0.026 (P_g/V)^0.4 u_s^0.5 = 0.044663 1/s. The 0.5 % tolerance covers the
+    // model's finite-Re power number (4.998 instead of 5.0 at Re = 5e5, a 0.04 % change of P0).
+    assert!(
+        (h_water.ungassed_power_w - 1871.25).abs() / 1871.25 < 5e-3,
+        "ungassed power {} W vs hand value 1871.25 W",
+        h_water.ungassed_power_w
+    );
+    assert!(
+        (h_water.gassed_power_w - 960.55).abs() / 960.55 < 5e-3,
+        "gassed power {} W vs hand value 960.55 W",
+        h_water.gassed_power_w
+    );
+    assert!(
+        (h_water.k_l_a_1_s - 0.044_663).abs() / 0.044_663 < 5e-3,
+        "van 't Riet k_L a {} 1/s vs hand value 0.044663 1/s",
+        h_water.k_l_a_1_s
+    );
     // Check P_g/V is near 1 kW/m^3 and k_L a matches van 't Riet (1979) air-water value (~0.041 s^-1, ±35% scatter)
     assert!(
         (h_water.power_per_volume_w_m3 - 1000.0).abs() / 1000.0 < 0.35,
@@ -235,5 +256,44 @@ fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
         "Kolmogorov microscale {:.1} um out of typical 15-120 um stirred-tank range",
         hydro.kolmogorov_eta_m * 1e6
     );
-    assert!(hydro.mixing_time_95_s > 0.5 && hydro.max_shear_stress_pa > 0.0);
+
+    // Closed-form chain for the default tank (python3 / hand): N = 3 rev/s, D = 0.333 m, T = 1 m, Q = 0.013 m^3/s,
+    // turbulent Rushton N_p = 5.0 -> P0 = N_p rho N^3 D^5 = 558.31 W, Michel & Miller (1962)
+    // P_g = 0.72 (P0^2 N D^3 / Q^0.56)^0.45 = 237.03 W, eps = P_g/(rho V) = 0.2988 W/kg,
+    // eta_K = (nu^3/eps)^(1/4) = 57.54 um, blend time theta_95 = 5.2 (T/D)^2 / (N N_p^(1/3)) = 9.141 s and, with the
+    // Rushton impeller-zone peak dissipation 15 eps (model's documented factor), tau_max = mu sqrt(15 eps / nu)
+    // = 2.606 Pa. The 0.5 % tolerance covers the model's finite-Re N_p = 4.9954 instead of 5.0 (0.09 % in N_p,
+    // 0.08 % in P_g, 0.02 % in eta_K).
+    let (rho, mu) = (spec_def.density_kg_m3, spec_def.viscosity_pa_s);
+    let nu = mu / rho;
+    let n_rps = spec_def.speed_rpm / 60.0;
+    let d_i = spec_def.impeller_diameter_m;
+    let vol = std::f64::consts::FRAC_PI_4 * spec_def.tank_diameter_m.powi(2) * spec_def.liquid_height_m;
+    let p0 = 5.0 * rho * n_rps.powi(3) * d_i.powi(5);
+    let pg = 0.72 * (p0 * p0 * n_rps * d_i.powi(3) / spec_def.gas_flow_m3_s.powf(0.56)).powf(0.45);
+    let eps = pg / (rho * vol);
+    let eta_ref = (nu.powi(3) / eps).powf(0.25);
+    let th_ref = 5.2 * (spec_def.tank_diameter_m / d_i).powi(2) / (n_rps * 5.0_f64.cbrt());
+    let tau_ref = mu * (15.0 * eps / nu).sqrt();
+    measure("bioreactor_default_kolmogorov_um", hydro.kolmogorov_eta_m * 1e6, eta_ref * 1e6);
+    measure("bioreactor_default_blend_time_s", hydro.mixing_time_95_s, th_ref);
+    measure("bioreactor_default_max_shear_pa", hydro.max_shear_stress_pa, tau_ref);
+    // observed +0.02 %, +0.03 % and -0.04 % (the reference here is evaluated from the same correlations with the
+    // component's own inputs, so the difference is rounding of constants and tabulated properties): bound 0.1 %
+    assert!(
+        (hydro.kolmogorov_eta_m - eta_ref).abs() / eta_ref < 1e-3,
+        "Kolmogorov eta {:.2} um vs closed form {:.2} um",
+        hydro.kolmogorov_eta_m * 1e6,
+        eta_ref * 1e6
+    );
+    assert!(
+        (hydro.mixing_time_95_s - th_ref).abs() / th_ref < 1e-3,
+        "blend time {:.3} s vs closed form {th_ref:.3} s",
+        hydro.mixing_time_95_s
+    );
+    assert!(
+        (hydro.max_shear_stress_pa - tau_ref).abs() / tau_ref < 1e-3,
+        "max shear {:.3} Pa vs closed form {tau_ref:.3} Pa",
+        hydro.max_shear_stress_pa
+    );
 }

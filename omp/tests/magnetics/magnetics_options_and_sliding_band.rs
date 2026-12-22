@@ -80,7 +80,8 @@ fn torus_free_bz(r_maj: f64, a_min: f64, ni: f64, z: f64) -> f64 {
         .sum()
 }
 
-fn ring_3d_model(box_l: f64, elem_size: f64, gauge: &str, air_bc: &str) -> Project {
+/// The gauge and air-boundary rows are `(kind, key, option)`; the model receives exactly these.
+fn ring_3d_model(box_l: f64, elem_size: f64, gauge: (&str, &str, &str), air_bc: (&str, &str, &str)) -> Project {
     let torus = Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 };
     let region = |id: u32, name: &str, material: &str, features: Vec<Feature>, sigma: Option<f64>| MagInlineRegion {
         id: Some(id),
@@ -105,17 +106,17 @@ fn ring_3d_model(box_l: f64, elem_size: f64, gauge: &str, air_bc: &str) -> Proje
     ];
     let mut bld = B::new("ring_3d", "");
     let dom = bld.add(
-        "mag_domain_3d",
+        gauge.0,
         "Dom",
         200.0,
         100.0,
         &[
             ("solver", ch("Edge elements (H(curl) A-V)")),
             ("formulation", ch("Magnetostatic")),
-            ("gauge", ch(gauge)),
+            (gauge.1, ch(gauge.2)),
             ("elem", ch("Tet4")),
             ("size", n(elem_size)),
-            ("air_bc", ch(air_bc)),
+            (air_bc.1, ch(air_bc.2)),
             ("regions", Value::Text(serde_json::to_string(&regions).unwrap())),
         ],
     );
@@ -147,9 +148,9 @@ fn ring_3d_model(box_l: f64, elem_size: f64, gauge: &str, air_bc: &str) -> Proje
 
 #[test]
 fn mag_3d_tree_cotree_vs_regularized_gauge() {
-    let r_tc = run(&ring_3d_model(0.24, 0.024, "Tree-cotree", "Dirichlet (grounded)"), 0);
-    let r_reg = run(&ring_3d_model(0.24, 0.024, "Regularized", "Dirichlet (grounded)"), 0);
-    let r_both = run(&ring_3d_model(0.24, 0.024, "Tree-cotree + reg", "Dirichlet (grounded)"), 0);
+    let r_tc = run(&ring_3d_model(0.24, 0.024, ("mag_domain_3d", "gauge", "Tree-cotree"), ("mag_domain_3d", "air_bc", "Dirichlet (grounded)")), 0);
+    let r_reg = run(&ring_3d_model(0.24, 0.024, ("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "air_bc", "Dirichlet (grounded)")), 0);
+    let r_both = run(&ring_3d_model(0.24, 0.024, ("mag_domain_3d", "gauge", "Tree-cotree + reg"), ("mag_domain_3d", "air_bc", "Dirichlet (grounded)")), 0);
 
     let bz0_tc = last(&r_tc, "Centre", "Bz");
     let bza_tc = last(&r_tc, "Axial", "Bz");
@@ -174,10 +175,10 @@ fn mag_natural_air_boundary_vs_large_domain() {
     // 1. 3D Edge elements: Natural (Neumann, H x n = 0) vs Dirichlet (B . n = 0) on compact (0.24 m)
     //    and larger (0.40 m) boxes against exact free-space Biot–Savart.
     let bz_free = torus_free_bz(0.06, 0.02, 200.0, 0.0);
-    let r_dir_small = run(&ring_3d_model(0.24, 0.024, "Regularized", "Dirichlet (grounded)"), 0);
-    let r_nat_small = run(&ring_3d_model(0.24, 0.024, "Regularized", "Natural (Neumann)"), 0);
-    let r_dir_large = run(&ring_3d_model(0.40, 0.032, "Regularized", "Dirichlet (grounded)"), 0);
-    let r_nat_large = run(&ring_3d_model(0.40, 0.032, "Regularized", "Natural (Neumann)"), 0);
+    let r_dir_small = run(&ring_3d_model(0.24, 0.024, ("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "air_bc", "Dirichlet (grounded)")), 0);
+    let r_nat_small = run(&ring_3d_model(0.24, 0.024, ("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "air_bc", "Natural (Neumann)")), 0);
+    let r_dir_large = run(&ring_3d_model(0.40, 0.032, ("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "air_bc", "Dirichlet (grounded)")), 0);
+    let r_nat_large = run(&ring_3d_model(0.40, 0.032, ("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "air_bc", "Natural (Neumann)")), 0);
 
     let bz_ds = last(&r_dir_small, "Centre", "Bz");
     let bz_ns = last(&r_nat_small, "Centre", "Bz");
@@ -290,21 +291,27 @@ fn mag_pm_grades_smco_ferrite_alnico_and_all_core_presets() {
     // 1. Permanent magnet grades (SmCo, Ferrite Y30, Alnico 5, plus N42 NdFeB) in a 0D reluctance loop:
     //    B_g = B_r / (1 + mu_rec * g / l_m),  H_m = (B_g - B_r) / (mu_0 * mu_rec).
     let (l_m, a_m, g) = (0.010, 4.0e-4, 0.002);
-    for &grade in &["SmCo", "Ferrite Y30", "Alnico 5", "N42 NdFeB"] {
+    //    Each row also bounds the remanence and the recoil permeability of the grade by the usual data-sheet ranges
+    //    (Br in T, mu_rec relative): sintered Sm2Co17 Br 1.0 - 1.12 and mu_rec 1.0 - 1.15; Y30 ferrite Br 0.37 - 0.41 and
+    //    mu_rec 1.0 - 1.3; Alnico 5 Br 1.2 - 1.31 and mu_rec 2 - 6; N42 NdFeB Br 1.28 - 1.36 and mu_rec 1.0 - 1.15
+    //    (Cullity & Graham, *Introduction to Magnetic Materials*, ch. 14; Fitzgerald, Kingsley & Umans, ch. 1).
+    for &(kind, key, grade, br_lo, br_hi, mu_lo, mu_hi) in &[
+        ("mag_pm", "grade", "SmCo", 1.0, 1.12, 1.0, 1.15),
+        ("mag_pm", "grade", "Ferrite Y30", 0.37, 0.41, 1.0, 1.3),
+        ("mag_pm", "grade", "Alnico 5", 1.2, 1.31, 2.0, 6.0),
+        ("mag_pm", "grade", "N42 NdFeB", 1.25, 1.36, 1.0, 1.15),
+    ] {
         assert!(PM_GRADES.contains(&grade));
         let spec = PmSpec::try_preset(grade).expect("preset exists");
+        measure(&format!("pm_br_{grade}"), spec.br0, 0.5 * (br_lo + br_hi));
+        assert!(spec.br0 >= br_lo && spec.br0 <= br_hi, "{grade}: Br = {} T outside [{br_lo}, {br_hi}] T", spec.br0);
+        assert!(spec.mu_rec >= mu_lo && spec.mu_rec <= mu_hi, "{grade}: mu_rec = {} outside [{mu_lo}, {mu_hi}]", spec.mu_rec);
         let b_exact = spec.br0 / (1.0 + spec.mu_rec * g / l_m);
         let h_exact = (b_exact - spec.br0) / (MU0 * spec.mu_rec);
 
         let mut bld = B::new(&format!("pm_{grade}"), "");
         let gnd = bld.add("mag_ground", "G", 0.0, 0.0, &[]);
-        let pm = bld.add(
-            "mag_pm",
-            "PM",
-            120.0,
-            0.0,
-            &[("grade", ch(grade)), ("length", n(l_m)), ("area", n(a_m))],
-        );
+        let pm = bld.add(kind, "PM", 120.0, 0.0, &[(key, ch(grade)), ("length", n(l_m)), ("area", n(a_m))]);
         let gap = bld.add("mag_reluctance", "Gap", 260.0, 0.0, &[("model", ch("Geometry")), ("gap", n(g)), ("area", n(a_m))]);
         let pr = bld.add("mag_flux_probe", "Probe", 400.0, 0.0, &[("area", n(a_m))]);
         bld.con(gnd, "m", pm, "a");
@@ -323,22 +330,40 @@ fn mag_pm_grades_smco_ferrite_alnico_and_all_core_presets() {
 
     // 2. All 6 soft-magnetic core material presets: closed 0D core driven by H = MMF / l_c = 10 kA/m
     //    (well into technical saturation knee so every preset has a distinct, characteristic B(H)).
+    //    Each row also bounds B(10 kA/m) by the usual data of the class, in T: non-oriented steel 1.8 - 2.0 (including
+    //    mu0 H = 0.013 T), 1018 low-carbon steel 1.7 - 1.9, Fe-49Co-2V 2.15 - 2.40, grey cast iron 0.9 - 1.5, MnZn power
+    //    ferrite 0.42 - 0.56 (Cullity & Graham, *Introduction to Magnetic Materials*, ch. 13 - 14; Bozorth, *Ferromagnetism*).
     let (l_c, a_c, k_stack, h_test) = (0.20, 4.0e-4, 1.0, 10_000.0);
     let mmf = h_test * l_c;
     let mut b_by_preset = Vec::new();
-    for &mat in CORE_PRESETS.iter().filter(|&&m| m != "Custom") {
+    let core_rows: [(&str, &str, &str, f64, f64); 6] = [
+        ("mag_core", "material", "Non-oriented electrical steel (M19-class)", 1.8, 2.0),
+        ("mag_core", "material", "Non-oriented electrical steel (0.35 mm)", 1.8, 2.0),
+        ("mag_core", "material", "MnZn power ferrite", 0.42, 0.56),
+        ("mag_core", "material", "1018 Steel", 1.7, 1.9),
+        ("mag_core", "material", "Fe-49Co-2V alloy", 2.15, 2.40),
+        ("mag_core", "material", "Cast iron", 0.9, 1.5),
+    ];
+    assert_eq!(
+        core_rows.len(),
+        CORE_PRESETS.iter().filter(|&&m| m != "Custom").count(),
+        "every core preset needs a row"
+    );
+    for &(kind, key, mat, b_lo, b_hi) in &core_rows {
+        assert!(CORE_PRESETS.contains(&mat), "unknown core preset {mat}");
         let curve = BhCurve::try_preset(mat).expect("core preset exists");
         let b_exact = curve.b_of_h(h_test);
+        assert!(b_exact >= b_lo && b_exact <= b_hi, "{mat}: B(10 kA/m) = {b_exact} T outside [{b_lo}, {b_hi}] T");
 
         let mut bld = B::new(&format!("core_{mat}"), "");
         let gnd = bld.add("mag_ground", "G", 0.0, 0.0, &[]);
         let src = bld.add("mag_mmf", "MMF", 100.0, 0.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: mmf }))]);
         let core = bld.add(
-            "mag_core",
+            kind,
             "Core",
             260.0,
             0.0,
-            &[("length", n(l_c)), ("area", n(a_c)), ("k_stack", n(k_stack)), ("material", ch(mat))],
+            &[("length", n(l_c)), ("area", n(a_c)), ("k_stack", n(k_stack)), (key, ch(mat))],
         );
         bld.con(gnd, "m", src, "a");
         bld.con(src, "b", core, "a");

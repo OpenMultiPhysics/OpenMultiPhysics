@@ -172,13 +172,14 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
         },
     ];
     let mut b = B::new("axi_eddy", "");
+    let formulation = ("mag_domain_axi", "formulation", "Time-harmonic (MQS)"); // the model receives exactly this row
     let dom = b.add(
-        "mag_domain_axi",
+        formulation.0,
         "DomAxi",
         200.0,
         100.0,
         &[
-            ("formulation", ch("Time-harmonic (MQS)")),
+            (formulation.1, ch(formulation.2)),
             ("elem", ch("Tri6")),
             ("size", n(0.0012)),
             ("air_bc", ch("Kelvin far-field")),

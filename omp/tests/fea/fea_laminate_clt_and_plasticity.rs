@@ -13,9 +13,12 @@
 //!    tip load $P = 0.2\text{ N}$:
 //!    $$w_{\text{CLT}} = \frac{P L^3}{3 b D_{11}} = 1.8028169 \times 10^{-3}\text{ m}$$
 //!    - On a $4\times 1$ mesh, constant-curvature elements stiffen a linear-moment cantilever by
-//!      $1/(4 n_x^2) = 1.56\%$ (exact for Reissner4; $\sim 4$–$6\%$ for rotation-free BST);
-//!      tolerances $4\%$ (Reissner4) and $10\%$ (BST).
-//!    - On a $12\times 2$ mesh ($1/(4 n_x^2) = 0.17\%$), tolerances $1.5\%$ (Reissner4) and $3.5\%$ (BST).
+//!      $1/(4 n_x^2) = 1.56\%$, which Reissner4 reproduces (observed $-1.56\%$ tip deflection). The rotation-free BST
+//!      triangle is more flexible than CLT here (observed $+14.7\%$ at $4\times 1$, $+4.8\%$ at $12\times 2$: first-order
+//!      convergence of the constant-curvature triangle, ratio 3.1 for a threefold refinement).
+//!      Tolerances asserted: $2.5\%$ (Reissner4) and $16\%$ (BST).
+//!    - On a $12\times 2$ mesh ($1/(4 n_x^2) = 0.17\%$, observed $-0.17\%$ for Reissner4), tolerances asserted:
+//!      $0.3\%$ (Reissner4) and $6\%$ (BST), and the error must fall by more than a factor of two from the coarse mesh.
 //! 2. **Plane-stress J2 shell plasticity (de Souza Neto et al., Section 9.4.2)**:
 //!    $E = 200\text{ GPa}$, $\nu = 0.3$, $\sigma_y = 250\text{ MPa}$, linear isotropic hardening
 //!    $H = 10\text{ GPa}$, thickness $t = 10\text{ mm}$, yield strain $\varepsilon_y = \sigma_y / E = 1.25\times 10^{-3}$.
@@ -202,21 +205,23 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
 
     for (code, label) in [(20, "Reissner4"), (24, "BST")] {
         // 1. Coarse 4x1 mesh: verify 4 layers stacked and coarse-mesh deflection bound
-        // (1/(4*nx^2) = 1.56% constant-curvature stiffening for Reissner4; ~4-6% for BST).
+        // (1/(4*nx^2) = 1.56% constant-curvature stiffening for Reissner4, observed -1.56 %; BST observed +14.7 %).
         let (n_layers_4x1, w_4x1) = run_laminate_cantilever(code, 4, 1, l, b, p_tip, &plies_flat);
         assert_eq!(n_layers_4x1, 4, "{label} (4x1): fe_shell_num_layers = {n_layers_4x1}, expected 4");
-        let tol_4x1 = if code == 20 { 0.04 } else { 0.16 };
+        measure(&format!("tip_4x1_{label}"), w_4x1, w_clt);
+        let tol_4x1 = if code == 20 { 0.025 } else { 0.16 };
         assert!(
             rel(w_4x1, w_clt) < tol_4x1,
             "{label} (4x1): tip deflection {w_4x1:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
             100.0 * rel(w_4x1, w_clt)
         );
 
-        // 2. Converged 12x2 mesh (39 nodes): verify tight agreement with CLT D11 and monotonic
-        // refinement (< 1.5% for 4-node Reissner, < 3.5% for rotation-free BST triangle patch).
+        // 2. Refined 12x2 mesh: tight agreement with CLT D11 and mesh convergence (observed -0.17 % for 4-node
+        // Reissner, +4.8 % for the rotation-free BST triangle).
         let (n_layers_12x2, w_12x2) = run_laminate_cantilever(code, 12, 2, l, b, p_tip, &plies_flat);
         assert_eq!(n_layers_12x2, 4, "{label} (12x2): fe_shell_num_layers = {n_layers_12x2}, expected 4");
-        let tol_12x2 = if code == 20 { 0.015 } else { 0.06 };
+        measure(&format!("tip_12x2_{label}"), w_12x2, w_clt);
+        let tol_12x2 = if code == 20 { 0.003 } else { 0.06 };
         assert!(
             rel(w_12x2, w_clt) < tol_12x2,
             "{label} (12x2): tip deflection {w_12x2:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",

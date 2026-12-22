@@ -23,6 +23,7 @@
 //! active and verified against the Johnson & Cook (1983) / Johnson & Holmquist (1988) OFHC copper
 //! measurements alongside the Wilkins & Guinan (1973) dimensionless scaling law and energy balance.
 
+use crate::common::measure;
 use omp::impact::crush::{TaylorImpactConfig, simulate_taylor_anvil_impact};
 use omp::impact::johnson_cook::JohnsonCookParams;
 
@@ -47,9 +48,12 @@ fn cu_config(v0: f64) -> TaylorImpactConfig {
 
 #[test]
 fn taylor_bar_wilkins_guinan_scaling_and_energy_balance() {
-    // Verifies that the 1D Taylor / Wilkins-Guinan solver preserves exact kinetic-to-plastic-work
-    // energy conservation, strict monotonicity across the three published OFHC copper velocities,
-    // and the Wilkins & Guinan (1973) exponential scaling formula Lf/L0 = h/L0 + (1-h/L0)*exp(-rho*V0^2/(2*Yd)).
+    // Consistency checks of the 1D Taylor / Wilkins-Guinan solver (not comparisons with experiment; those are in
+    // `taylor_bar_ofhc_copper_johnson_cook_1983_1d` and the 3D test): kinetic-to-plastic-work energy balance of the
+    // ODE integration, strict monotonicity across the three published OFHC copper velocities, the solver's stored
+    // Wilkins-Guinan length ratio equal to the Wilkins & Guinan (1973) formula
+    // Lf/L0 = h/L0 + (1-h/L0)*exp(-rho*V0^2/(2*Yd)) evaluated with the solver's own Y_d (an implementation
+    // consistency check only), and the 1D ODE within 5 % of that closed form (a model-versus-model check).
     let mut prev_lf = 1.0_f64;
     let mut prev_rf = 1.0_f64;
     for &(v0, _, _) in &OFHC_COPPER_EXP {
@@ -59,7 +63,8 @@ fn taylor_bar_wilkins_guinan_scaling_and_energy_balance() {
         assert!(res.length_ratio_lf_l0 < prev_lf, "Lf/L0 must decrease with velocity");
         assert!(res.mushroom_diameter_ratio > prev_rf, "Rf/R0 must increase with velocity");
 
-        // Independent Wilkins & Guinan (1973) closed form using the solver's evaluated Y_d.
+        // Wilkins & Guinan (1973) closed form using the solver's evaluated Y_d (same formula as the solver: this
+        // only guards against an edit of the stored ratio, it is not an independent check).
         let u_star = cfg.material.rho_kg_m3 * v0 * v0 / (2.0 * res.dynamic_flow_stress_pa);
         let wg_exact = cfg.wilkins_h_frac + (1.0 - cfg.wilkins_h_frac) * (-u_star).exp();
         assert!(
@@ -79,8 +84,9 @@ fn taylor_bar_wilkins_guinan_scaling_and_energy_balance() {
 #[test]
 fn taylor_bar_ofhc_copper_johnson_cook_1983_1d() {
     // Strain-history-averaged adiabatic Johnson-Cook 1D Taylor (1948) ODE matches Johnson & Cook
-    // (1983) OFHC copper Lf/L0 within 5 % across 130..190 m/s (+0.38..+1.35 %).
-    // Localized 3D mushroom radius Rf/R0 is verified by the companion 3D FE test below.
+    // (1983) OFHC copper Lf/L0 within 2.5 % across 130..190 m/s (observed +1.35, +0.94, +0.38 %). The 1D model has
+    // no localised mushroom, only a volume-conserving radius estimate: Rf/R0 is observed +12.5, +8.4, -6.0 % from
+    // the experiment, asserted within 15 %; the localised 3D radius is verified by the companion 3D FE test below.
     let mut prev_rf = 1.0_f64;
     for &(v0, lf_exp, rf_exp) in &OFHC_COPPER_EXP {
         let res = simulate_taylor_anvil_impact(&cu_config(v0), 2000);
@@ -91,7 +97,11 @@ fn taylor_bar_ofhc_copper_johnson_cook_1983_1d() {
             (res.length_ratio_lf_l0 / lf_exp - 1.0) * 100.0,
             res.mushroom_diameter_ratio,
         );
-        assert!(lf_err < 0.05, "V0={v0} m/s: Lf/L0 = {:.4} vs exp {lf_exp:.3} (rel_err = {lf_err:.4})", res.length_ratio_lf_l0);
+        measure(&format!("taylor1d_lf_{v0:.0}"), res.length_ratio_lf_l0, lf_exp);
+        measure(&format!("taylor1d_rf_{v0:.0}"), res.mushroom_diameter_ratio, rf_exp);
+        assert!(lf_err < 0.025, "V0={v0} m/s: Lf/L0 = {:.4} vs exp {lf_exp:.3} (rel_err = {lf_err:.4})", res.length_ratio_lf_l0);
+        let rf_err = (res.mushroom_diameter_ratio - rf_exp).abs() / rf_exp;
+        assert!(rf_err < 0.15, "V0={v0} m/s: Rf/R0 = {:.4} vs exp {rf_exp:.2} (rel_err = {rf_err:.4})", res.mushroom_diameter_ratio);
         assert!(res.mushroom_diameter_ratio > prev_rf, "Rf/R0 must increase with velocity");
         prev_rf = res.mushroom_diameter_ratio;
     }

@@ -3,17 +3,20 @@
 //! Turbulence Modeling Resource (`2DBFS`) and the Driver & Seegmiller (1985) experiment.
 //!
 //! Solved in OMP with `omp::pde::fvm::FlowSolver` (`Turbulence::KOmegaSst`, automatic wall
-//! treatment) on two grid levels (`n_step = 15` and `n_step = 24` cells across the step) to
-//! confirm grid convergence of:
-//! - Primary reattachment length `x_r / H` (CFL3D / FUN3D SST: `6.50 h`; Driver & Seegmiller
-//!   measured `6.26 ± 0.10 h`);
-//! - Bottom-wall skin-friction coefficient `C_f(x/H)` sign reversal across separation, negative
-//!   recirculation minimum (`2 < x/H < 5`), and positive downstream boundary-layer recovery
-//!   (`x/H = 10, 16`);
-//! - Bottom-wall pressure recovery coefficient `C_p(x/H)` rising monotonically across reattachment
-//!   toward the Borda–Carnot / SST pressure recovery (~0.23);
-//! - Streamwise velocity profiles `u(y)/U_ref` at `x/H = 1, 4, 6, 10` (reversed flow near the
-//!   floor at `x/H = 1, 4`, shear-layer inflection, and recovered forward profile at `x/H = 10`).
+//! treatment) on two grid levels (`n_step = 15` and `n_step = 22` cells across the step).
+//! Asserted:
+//! - Primary reattachment length `x_r / H` against CFL3D / FUN3D SST (`6.50 h`, 4 % band) and
+//!   grid convergence between the two levels; Driver & Seegmiller measured `6.26 ± 0.10 h`
+//!   (printed only);
+//! - Bottom-wall skin-friction coefficient `C_f(x/H)`: negative at `x/H = 2, 4`, positive at `x/H = 10, 16` with the level
+//!   within 20 % of the approximate NASA SST values stored in the dataset (0.0013 at 10 h, 0.0021 at 16 h; -0.0005 and
+//!   -0.0010 at 2 h and 4 h are recorded with `measure`, only their sign is asserted) and `0.0010 < C_f(16h) < 0.0035`;
+//! - Bottom-wall pressure recovery rise `C_p(peak, 8..22h) - C_p(3h)` within 0.03 of the SST value ~0.23 (and inside
+//!   `(0.15, 0.40)`);
+//! - Reversed flow at `(x/H, y/H) = (4, 0.15)` and forward flow at `(10, 0.15)`.
+//!
+//! Not compared: the full `C_f` and `C_p` profiles, and the velocity profiles `u(y)/U_ref` at
+//! `x/H = 1, 6` (no profile data stored).
 //!
 //! Reference provenance:
 //! - Solvers: NASA CFL3D, NASA FUN3D (SST).
@@ -157,16 +160,17 @@ fn nasa_backstep_sst_reattachment_cf_cp_and_velocity_profiles() {
         100.0 * rel(fine.xr, xr_ref)
     );
 
-    // 10% tolerance on reattachment covers inlet boundary-layer development differences (1/7 law
-    // vs NASA TMR long flat-plate precursor) and finite-volume grid resolution.
+    // Reattachment: observed +2.3 % (fine, 6.65 against 6.50) and 2.1 % between the two grids, so both limits are 4 %
+    // (1.7x to 1.9x): what remains is the inlet boundary layer (1/7 law against the NASA long flat-plate precursor)
+    // and the finite-volume resolution.
     assert!(
-        rel(fine.xr, xr_ref) < 0.10,
+        rel(fine.xr, xr_ref) < 0.04,
         "reattachment x_r/H = {:.3} vs CFL3D/FUN3D {:.2}",
         fine.xr,
         xr_ref
     );
     assert!(
-        rel(fine.xr, coarse.xr) < 0.08,
+        rel(fine.xr, coarse.xr) < 0.04,
         "grid convergence x_r/H: coarse={:.3}, fine={:.3}",
         coarse.xr,
         fine.xr
@@ -179,13 +183,18 @@ fn nasa_backstep_sst_reattachment_cf_cp_and_velocity_profiles() {
             "  floor Cf(x/H={:.1}): OMP={cf:.5} vs NASA SST approx={:.5}",
             st.x_over_h, st.cf_sst_approx
         );
+        measure(&format!("cf_x{:02}", st.x_over_h as i32), cf, st.cf_sst_approx);
         if st.cf_sign < 0 {
             assert!(cf < 0.0, "expected negative Cf in recirculation at x/H={}, got {cf:.5}", st.x_over_h);
         } else {
             assert!(cf > 0.0, "expected positive Cf after reattachment at x/H={}, got {cf:.5}", st.x_over_h);
+            // Level of the recovered skin friction against the TMR SST values read off the published curve (the stored
+            // values are approximate): observed -11.7 % at 10 h and -13.6 % at 16 h, limit 20 %.
+            assert!(rel(cf, st.cf_sst_approx) < 0.20, "Cf(x/H={}) = {cf:.5} vs SST {:.5}", st.x_over_h, st.cf_sst_approx);
         }
     }
     let cf_rec = interp_at(&fine.floor_cf, 16.0);
+    measure("cf_rec_16", cf_rec, 0.0021);
     assert!(cf_rec > 0.0010 && cf_rec < 0.0035, "recovered Cf(16h) = {cf_rec:.5} outside [0.0010, 0.0035]");
 
     // Pressure recovery Cp rises from negative/low trough inside bubble to positive downstream plateau
@@ -200,6 +209,14 @@ fn nasa_backstep_sst_reattachment_cf_cp_and_velocity_profiles() {
     println!(
         "  floor Cp: trough(3h)={cp_trough:.4}, peak(8..22h)={cp_peak:.4}, rise={cp_rise:.4} \
          (NASA SST peak ~{:.2})",
+        data.floor_cp_recovery.cp_peak_recovery_sst_approx
+    );
+    measure("cp_rise", cp_rise, data.floor_cp_recovery.cp_peak_recovery_sst_approx);
+    measure("xr_fine", fine.xr, xr_ref);
+    // Rise within 0.03 of the SST recovery (13 % of 0.23): observed 0.214, 0.016 (6.9 %) below the read-off value.
+    assert!(
+        (cp_rise - data.floor_cp_recovery.cp_peak_recovery_sst_approx).abs() < 0.03,
+        "Cp rise {cp_rise:.4} vs SST {:.2}",
         data.floor_cp_recovery.cp_peak_recovery_sst_approx
     );
     assert!(cp_rise > 0.15 && cp_rise < 0.40, "pressure recovery rise {cp_rise:.4} outside physical range");

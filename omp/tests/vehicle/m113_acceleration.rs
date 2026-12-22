@@ -16,14 +16,18 @@
 //! * Kinematic consistency: displacement equals `∫ v dt` (3 %), monotone speed increase, and straight-line tracking.
 //! * Regression guard (origin: Chrono::Vehicle `demo_VEH_M113` / `btest_VEH_m113Acc` template baseline trajectory on
 //!   rigid ground after upstream restitution 0.75 → 0.10, brake-type, and shaft-driveline updates: OMP gives 1.53 m/s
-//!   at 2 s, 3.26 m/s at 4 s, 6.17 m at 4 s; 10–12 % tolerances cover single-pin track-shoe contact chatter and
+//!   at 2 s, 3.26 m/s at 4 s, 6.17 m at 4 s; 3 % tolerances (measured −0.5 %, −0.9 % and −0.3 % against the baselines) cover single-pin track-shoe contact chatter and
 //!   iterative solver variance).
+//!
+//! Only the energy and tractive-force bounds and the kinematic consistency are physics-based (the bounds are upper
+//! bounds, so a model with too little traction still passes them); the pinned speeds and distance are regression
+//! guards of this model, not a validation against measured acceleration.
 
 use crate::common::*;
 
 #[test]
 fn m113_acceleration() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let mut bld = B::new("M113 acceleration", "");
@@ -101,9 +105,12 @@ fn m113_acceleration() {
     );
 
     // Regression guard (origin: Chrono::Vehicle M113 template baseline run on rigid ground with SMC contact,
-    // e = 0.10, linearized implicit Euler dt = 0.5 ms, Barzilai-Borwein; tolerances 10–12 % cover track-shoe contact chatter)
-    assert!(rel(v2, 1.53) < 0.10, "speed at 2 s {v2} m/s vs regression-guard baseline 1.53 m/s");
-    assert!(rel(v4, 3.26) < 0.10, "speed at 4 s {v4} m/s vs regression-guard baseline 3.26 m/s");
+    // e = 0.10, linearized implicit Euler dt = 0.5 ms, Barzilai-Borwein; tolerances 3 % cover track-shoe contact chatter)
+    crate::common::measure("v2", v2, 1.53);
+    crate::common::measure("v4", v4, 3.26);
+    crate::common::measure("dx", dx, 6.17);
+    assert!(rel(v2, 1.53) < 0.03, "speed at 2 s {v2} m/s vs regression-guard baseline 1.53 m/s");
+    assert!(rel(v4, 3.26) < 0.03, "speed at 4 s {v4} m/s vs regression-guard baseline 3.26 m/s");
     // monotone after the start-up (sampled every 0.5 s: the track makes the speed ripple by a few cm/s in between)
     for k in 2..8 {
         let (a, b) = (0.5 * k as f64, 0.5 * (k + 1) as f64);
@@ -114,7 +121,7 @@ fn m113_acceleration() {
             speed[at(b)]
         );
     }
-    assert!(rel(dx, 6.17) < 0.12, "distance {dx} m vs regression-guard baseline 6.17 m");
+    assert!(rel(dx, 6.17) < 0.03, "distance {dx} m vs regression-guard baseline 6.17 m");
     // kinematic consistency: displacement equals integral of forward speed
     let dx_int: f64 =
         r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();

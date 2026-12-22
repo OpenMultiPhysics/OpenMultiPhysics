@@ -427,8 +427,12 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
     // Verify embedded SimReady assembly CAD KPI metrics are recorded and finite.
     let asm_mass = cad_total_mass(&r0, None).expect("workcell CAD total_mass metric");
     let asm_ivol = cad_interference_volume(&r0, None).expect("workcell CAD interference_volume metric");
+    // The assembly comes from an external kit asset, so its mass has no hand value: record it for the run.
+    measure("workcell_asm_mass_kg", asm_mass, f64::NAN);
+    measure("workcell_asm_interference_volume_m3", asm_ivol, 0.0);
     assert!(asm_mass.is_finite() && asm_mass > 0.0, "workcell CAD mass = {asm_mass}");
-    assert!(asm_ivol.is_finite() && asm_ivol >= 0.0, "workcell CAD interference_volume = {asm_ivol}");
+    // The welded part must not interpenetrate itself; the measured interference volume is exactly 0 (bound 1 mm^3).
+    assert!(asm_ivol.is_finite() && (0.0..1e-9).contains(&asm_ivol), "workcell CAD interference_volume = {asm_ivol}");
 
     // 3. Fast constrained Bayesian optimization run verifying feasibility and convergence.
     let opt = p.opt.as_mut().expect("demo must have OptSetup");
@@ -454,10 +458,21 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
         "overturning moment constraint margin must be <= 0, got {}",
         best.constraints[0]
     );
-    // Analytic optimum is J* = 0.40 - 0.8*sin(1.185) = -0.3414 s (nominal initial = +0.087 s).
+    // sin(asin(550 / 593.505)) = 550 / 593.505, so J* = 0.40 - 0.8 * 550 / 593.505 = -0.3414 s exactly.
+    let j_star = 0.40 - 0.8 * 550.0 / m_tip_0_exact;
+    measure("workcell_best_J", best.objectives[0], j_star);
+    measure("workcell_best_constraint", best.constraints[0], 0.0);
+    for (k, v) in best.params.iter().enumerate() {
+        measure(&format!("workcell_best_param{k}"), *v, f64::NAN);
+    }
+    // A feasible design cannot beat the constrained optimum J* = -0.3414 s (nominal start +0.087 s), so J - J* >= 0 up to
+    // rounding. After 14 evaluations the search stopped 0.0119 s (3.5 %) above J*, with t_move on its 0.40 s bound and
+    // q_reach = 1.148 rad against the 1.185 rad limit (overturning margin -8.8 N*m); the bound is 2x that gap.
+    let gap = best.objectives[0] - j_star;
     assert!(
-        best.objectives[0] < 0.0 && best.objectives[0] >= -0.45,
-        "optimized workcell objective J = {:.4} s, expected in [-0.45, 0.0) (analytic optimum -0.3414 s)",
+        (-1e-6..0.025).contains(&gap),
+        "optimized workcell objective J = {:.4} s, expected within 0.025 s above the analytic optimum {j_star:.4} s",
         best.objectives[0]
     );
+    assert!((best.params[1] - 0.40).abs() < 1e-3, "t_move = {} s, expected on its 0.40 s lower bound", best.params[1]);
 }

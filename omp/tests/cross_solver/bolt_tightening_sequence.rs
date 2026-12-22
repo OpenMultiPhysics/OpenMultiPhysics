@@ -17,8 +17,13 @@
 //! shank halves coupled via an OMP `bolt_pretension` section whose preload ramps sequentially to
 //! `21 kN` and locks (`t_lock` staggered across bolts 1..5). After all five bolts are tightened
 //! and locked, every bolt force is compared against COMSOL Table 3 step 5
-//! (`21,220, 21,170, 21,135, 21,115, 21,000 N`) within 2.5% (accounting for the reduced-plate
-//! compliant-gasket discretization vs COMSOL's full 3D contact flange mesh).
+//! (`21,220, 21,170, 21,135, 21,115, 21,000 N`) within 0.5% (accounting for the reduced-plate
+//! compliant-gasket discretization vs COMSOL's full 3D contact flange mesh), and bolts 1 to 4 must carry more than the
+//! commanded preload (the elastic follow-up of the sequence).
+//!
+//! Resolution: the elastic follow-up between bolts that this sequence is about is only +0.0..1.05% of the 21 kN preload
+//! (published excess over the preload: 220, 170, 135, 115 and 0 N); the 0.5% band (105 N) is below the largest of
+//! them and the follow-up above the preload is asserted separately, so a model without bolt interaction fails.
 
 use crate::common::*;
 use omp::model::SteppingMode;
@@ -240,10 +245,18 @@ fn five_m10_bolts_sequential_tightening_to_21kn_matches_comsol() {
     let ref_step5 = ds.comsol_table3_bolt_forces_n.step_5;
     for (k, bname) in bolt_names.iter().enumerate() {
         let fb = last(&r, bname, "bolt force");
-        // 1.5% tolerance covers 1D flexible-flange Winkler model vs COMSOL's full 3D contact flange
-        // (OMP achieves 21,158 / 21,083 / 21,080 / 21,184 / 21,000 N, within 0.41% across all 5 bolts).
-        assert_rel_close(fb, ref_step5[k], 0.015, &format!("Step 5 {bname} force vs COMSOL {} N", ref_step5[k]));
+        measure(&format!("bolt{}_force_n", k + 1), fb, ref_step5[k]);
+        // 0.5% tolerance (105 N): the published step-5 forces are 0.0..1.05% above the 21 kN preload, so a tolerance below
+        // the follow-up itself is needed to see the sequence effect; the model (1D flexible-flange Winkler base vs the
+        // 3D contact flange) reached 21,158 / 21,083 / 21,080 / 21,184 / 21,000 N, within 0.41% of every bolt; the limit
+        // stays 0.5% (1.2x) because it has to be below the published follow-up (105 N) to see the sequence at all.
+        assert_rel_close(fb, ref_step5[k], 0.005, &format!("Step 5 {bname} force vs COMSOL {} N", ref_step5[k]));
+        // Elastic follow-up: every bolt tightened before the last one carries more than the commanded preload at the
+        // end of the sequence (a model without bolt interaction would stay at exactly the preload).
+        if k < 4 {
+            assert!(fb > f_pass1 + 10.0, "{bname}: force {fb:.1} N shows no follow-up above the {f_pass1} N preload");
+        }
     }
-    // Last-tightened bolt (Bolt 5) stays right at target 21 kN (within 1.5%).
-    assert_rel_close(last(&r, &bolt_names[4], "bolt force"), f_pass1, 0.015, "Bolt 5 locked preload 21 kN");
+    // Last-tightened bolt (Bolt 5) stays right at target 21 kN: it is the commanded preload, held to 3e-10 (limit 1e-4).
+    assert_rel_close(last(&r, &bolt_names[4], "bolt force"), f_pass1, 1e-4, "Bolt 5 locked preload 21 kN");
 }

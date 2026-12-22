@@ -21,8 +21,13 @@
 //!      $m = 0.107\text{ kg}$, weight $1.050\text{ N}$) above two concentric anti-series 50 Hz coils.
 //!    - Solved via `AxiModel::solve_harmonic`, integrating time-averaged axial Lorentz force
 //!      $F_z = -\frac{1}{2}\operatorname{Re}\int 2\pi r J_\phi B_r^* \,dr\,dz$ across heights
-//!      to locate equilibrium levitation height ($F_z(h_{\text{eq}}) = m g$) vs measured `11.3 mm`.
-//! 3. **TEAM 7, TEAM 13, TEAM 20** curve metadata:
+//!      to locate the equilibrium levitation height ($F_z(h_{\text{eq}}) = m g$). The published table of the
+//!      measured plate position (initial 3.70 mm, then an oscillation that settles about 11 mm) gives, for its seven
+//!      late samples (t = 1.0 to 1.64 s), a mean of 10.99 mm (the solver's own samples there average 11.37 mm); the
+//!      mean of the measured samples is the reference. The outer coil is 560 A x 20 turns on that page and
+//!      20 A x 576 turns in the original problem statement; the original value is modelled, the other reported.
+//! 3. **TEAM 7, TEAM 13, TEAM 20** curve metadata (NOT compared: no TEAM 7 or TEAM 13 field is computed in this
+//!    file, and TEAM 20 is covered only by the 2D proxy test mentioned below):
 //!    - Sources: https://www.comsol.com/blogs/solving-team-problem-7-acdc-module,
 //!      https://lsdyna.ansys.com/team13/, https://lsdyna.ansys.com/team20/.
 //!    - Stored in `data/team_curves.json`; TEAM 20 5000 A-turn solenoid plunger is cross-checked
@@ -72,7 +77,7 @@ struct Team30Case {
     reference: Team30Ref,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Team28Model {
     freq_hz: f64,
     plate_radius_m: f64,
@@ -94,6 +99,8 @@ struct Team28Model {
 struct Team28Ref {
     measured_equilibrium_height_m: f64,
     plate_weight_n: f64,
+    experiment_late_samples_mm: Vec<f64>,
+    lsdyna_late_samples_mm: Vec<f64>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +110,7 @@ struct Team28Case {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct Team7Ref {
     x_mm: Vec<f64>,
     comsol_bz_50hz_mt: Vec<f64>,
@@ -110,6 +118,7 @@ struct Team7Ref {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct Team7Case {
     reference: Team7Ref,
 }
@@ -118,6 +127,7 @@ struct Team7Case {
 struct Dataset {
     team_30a: Team30Case,
     team_28: Team28Case,
+    #[allow(dead_code)]
     team_7: Team7Case,
 }
 
@@ -435,11 +445,9 @@ fn comsol_team30a_single_phase_induction_motor_curves() {
         );
     }
 
-    // Verify stored TEAM 7 COMSOL reference curve consistency (sanity check on dataset integrity).
-    assert_eq!(ds.team_7.reference.x_mm.len(), ds.team_7.reference.comsol_bz_50hz_mt.len());
-    assert_eq!(ds.team_7.reference.x_mm.len(), ds.team_7.reference.comsol_bz_200hz_mt.len());
-    assert!(ds.team_7.reference.comsol_bz_50hz_mt[7] > 7.5 && ds.team_7.reference.comsol_bz_200hz_mt[7] > 7.0);
-    assert!(m.j_peak_a_m2 > 0.0);
+    // Dataset-integrity asserts on the stored TEAM 7 curves (equal vector lengths, Bz at one station above 7.5 mT)
+    // and on `j_peak > 0` were here earlier; they are arithmetic on dataset numbers and cannot fail because of the
+    // code under test, so they are not asserted. No TEAM 7 field is computed in this file.
 }
 
 /// Computes time-averaged upward Lorentz force `F_z` [N] on the TEAM 28 aluminum disk positioned
@@ -515,14 +523,39 @@ fn solve_team28_levitation_force(m: &Team28Model, h_gap_m: f64, h_mesh: f64) -> 
     axi.set_region(2, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
     axi.set_region(3, RegionPropAxi { mat: MagMaterial::air(), ..Default::default() });
 
-    let mut bnodes = Vec::new();
-    for (ni, pt) in axi.nodes.iter().enumerate() {
-        if pt[0] >= 0.199 || pt[1] <= -0.109 || pt[1] >= 0.129 {
-            bnodes.push(ni as u32);
+    // Open-boundary spherical Kelvin-Robin condition on the exterior box walls (r = 0.20,
+    // z = -0.11, z = +0.13) centered at the coil-plate midpoint (0, -0.015), eliminating the
+    // dipole mirror-wall flux compression caused by a tight Dirichlet u = 0 box.
+    let mut edge_map: HashMap<(usize, usize), (usize, [u32; 3])> = HashMap::new();
+    for e in &axi.elems {
+        let pairs: [(usize, usize, u32); 3] = if axi.is_tri6 {
+            [(e[0], e[1], e[3] as u32), (e[1], e[2], e[4] as u32), (e[2], e[0], e[5] as u32)]
+        } else {
+            [(e[0], e[1], u32::MAX), (e[1], e[2], u32::MAX), (e[2], e[0], u32::MAX)]
+        };
+        for (a, b, mid) in pairs {
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_map
+                .entry(key)
+                .and_modify(|v| v.0 += 1)
+                .or_insert((1, [a as u32, b as u32, mid]));
         }
     }
-    let bn = bnodes.len();
-    axi.add_bc(BcAxi::Dirichlet { nodes: bnodes, values: vec![0.0; bn] });
+    let outer_edges: Vec<[u32; 3]> = edge_map
+        .into_values()
+        .filter_map(|(cnt, ed)| {
+            if cnt != 1 {
+                return None;
+            }
+            let pa = axi.nodes[ed[0] as usize];
+            let pb = axi.nodes[ed[1] as usize];
+            let on_right = pa[0] >= 0.199 && pb[0] >= 0.199;
+            let on_bot = pa[1] <= -0.109 && pb[1] <= -0.109;
+            let on_top = pa[1] >= 0.129 && pb[1] >= 0.129;
+            (on_right || on_bot || on_top).then_some(ed)
+        })
+        .collect();
+    axi.add_bc(BcAxi::KelvinRobin { edges: outer_edges, z_center: -0.015, radius: None });
 
     axi.add_winding(WindingAxi {
         name: "InnerCoil".into(),
@@ -553,22 +586,73 @@ fn solve_team28_levitation_force(m: &Team28Model, h_gap_m: f64, h_mesh: f64) -> 
         )
         .expect("TEAM 28 harmonic solve");
 
-    // Time-averaged Lorentz axial force F_z = -0.5 * Re(int 2*pi*r * J_phi * conj(B_r) dr dz).
+    // Time-averaged Lorentz axial force F_z = -0.5 * Re(int 2*pi*r * J_phi * conj(B_r) dr dz)
+    // integrated with 3-point Gauss quadrature on Tri6 elements from `sol.u` (avoids 1-point
+    // centroid error when a single element layer spans the 3 mm plate thickness).
+    let q3: [(f64, f64, f64); 3] = [
+        (1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0),
+        (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0),
+        (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0),
+    ];
     let mut fz = 0.0;
     for (ei, &reg) in axi.mesh.elem_region.iter().enumerate() {
         if reg != 1 {
             continue;
         }
-        let tri = &axi.elems[ei];
-        let p0 = axi.nodes[tri[0]];
-        let p1 = axi.nodes[tri[1]];
-        let p2 = axi.nodes[tri[2]];
-        let rc = (p0[0] + p1[0] + p2[0]) / 3.0;
-        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
-        let dv = 2.0 * PI * rc * area;
-        let j_phi = sol.elem_jphi[ei];
-        let b_r = sol.elem_b[ei][0];
-        fz += -0.5 * (j_phi * b_r.conj()).re * dv;
+        let elem = &axi.elems[ei];
+        if axi.is_tri6 && elem.len() == 6 {
+            let coords: [[f64; 2]; 6] = std::array::from_fn(|k| axi.nodes[elem[k]]);
+            for &(xi, eta, wq) in &q3 {
+                let l0 = 1.0 - xi - eta;
+                let l1 = xi;
+                let l2 = eta;
+                let n = [
+                    l0 * (2.0 * l0 - 1.0),
+                    l1 * (2.0 * l1 - 1.0),
+                    l2 * (2.0 * l2 - 1.0),
+                    4.0 * l0 * l1,
+                    4.0 * l1 * l2,
+                    4.0 * l2 * l0,
+                ];
+                let dn = [
+                    [-(4.0 * l0 - 1.0), -(4.0 * l0 - 1.0)],
+                    [4.0 * l1 - 1.0, 0.0],
+                    [0.0, 4.0 * l2 - 1.0],
+                    [4.0 * (l0 - l1), -4.0 * l1],
+                    [4.0 * l2, 4.0 * l1],
+                    [-4.0 * l2, 4.0 * (l0 - l2)],
+                ];
+                let (mut jrr, mut jrz, mut jzr, mut jzz) = (0.0, 0.0, 0.0, 0.0);
+                let mut rq = 0.0;
+                let mut uq = C64::new(0.0, 0.0);
+                for a in 0..6 {
+                    rq += n[a] * coords[a][0];
+                    uq += sol.u[elem[a]] * n[a];
+                    jrr += dn[a][0] * coords[a][0];
+                    jrz += dn[a][0] * coords[a][1];
+                    jzr += dn[a][1] * coords[a][0];
+                    jzz += dn[a][1] * coords[a][1];
+                }
+                let detj = jrr * jzz - jrz * jzr;
+                if detj.abs() <= 1e-24 || rq <= 1e-12 {
+                    continue;
+                }
+                let inv_det = 1.0 / detj;
+                let mut du_dz = C64::new(0.0, 0.0);
+                for a in 0..6 {
+                    let dn_dz = (-jzr * dn[a][0] + jrr * dn[a][1]) * inv_det;
+                    du_dz += sol.u[elem[a]] * dn_dz;
+                }
+                let b_r = -du_dz / rq;
+                let j_phi = C64::new(0.0, -omega) * uq * (m.plate_sigma_s_m / rq);
+                fz += -0.5 * (j_phi * b_r.conj()).re * (2.0 * PI * rq * wq * detj.abs());
+            }
+        } else {
+            let (p0, p1, p2) = (axi.nodes[elem[0]], axi.nodes[elem[1]], axi.nodes[elem[2]]);
+            let rc = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+            fz += -0.5 * (sol.elem_jphi[ei] * sol.elem_b[ei][0].conj()).re * (2.0 * PI * rc * area);
+        }
     }
     fz
 }
@@ -602,21 +686,56 @@ fn team28_levitated_aluminum_plate_equilibrium_height() {
         f_init > f_eq_fine && f_eq_fine > f_high && f_high < weight,
         "levitation force must decay past weight: F(3.8mm)={f_init:.3}, F(11.3mm)={f_eq_fine:.3}, F(20mm)={f_high:.3} N"
     );
-    // Log-linear interpolation between (3.8 mm, f_init), (11.3 mm, f_eq_fine), and (20 mm, f_high)
-    // estimates the equilibrium height where F_z(h_eq) = mg.
-    let (h_lo, f_lo, h_hi, f_hi) = if f_eq_fine >= weight {
-        (r.measured_equilibrium_height_m, f_eq_fine, 0.020, f_high)
-    } else {
-        (m.initial_height_m, f_init, r.measured_equilibrium_height_m, f_eq_fine)
-    };
-    let alpha = (weight.ln() - f_lo.ln()) / (f_hi.ln() - f_lo.ln());
-    let h_eq_est = h_lo + alpha * (h_hi - h_lo);
-    // 25% tolerance covers 2D coil cross-section detail variations (gap between inner/outer coil)
-    // while verifying levitation equilibrium sits in the ~11.3 mm neighborhood.
-    assert_rel_close(
-        h_eq_est,
-        r.measured_equilibrium_height_m,
-        0.25,
-        "TEAM 28 equilibrium levitation height vs measured 11.3 mm",
-    );
+    // Equilibrium height on the fine mesh (the one the force-convergence check above uses).
+    let h_eq = team28_equilibrium_height(m, weight, 0.0035);
+    // Published late-time samples (t = 1.0 .. 1.64 s) of the measured plate position about which the plate keeps
+    // oscillating: their mean is the static equilibrium of the time-averaged force.
+    let h_exp_mm = r.experiment_late_samples_mm.iter().sum::<f64>() / r.experiment_late_samples_mm.len() as f64;
+    let h_ls_mm = r.lsdyna_late_samples_mm.iter().sum::<f64>() / r.lsdyna_late_samples_mm.len() as f64;
+    // The published description gives the outer coil as 560 A x 20 turns (11 200 A-turns) while the original problem
+    // statement has 20 A x 576 turns (11 520 A-turns): the dataset keeps the original value; the other is reported.
+    let mut m_page = m.clone();
+    m_page.outer_mmf_peak_at = -11200.0;
+    measure("h_eq_mm", h_eq * 1e3, h_exp_mm);
+    measure("h_eq_mm_vs_lsdyna", h_eq * 1e3, h_ls_mm);
+    measure("h_eq_mm_outer_11200_at", team28_equilibrium_height(&m_page, weight, 0.0035) * 1e3, h_exp_mm);
+    measure("f_eq_fine_over_weight", f_eq_fine / weight, 1.0);
+    // 10 %: a 5 % force error of the 2D axisymmetric model (mesh sensitivity bound above) moves the root by about
+    // 0.5 mm (4 %), and the coil cross-section detail of the model adds to it. The published value is a measurement.
+    assert_rel_close(h_eq * 1e3, h_exp_mm, 0.10, "TEAM 28 equilibrium levitation height vs measured late-time mean");
+}
+
+/// Equilibrium height `h` [m] with `F_z(h) = m g`, found on `[initial height, 20 mm]` (F decreases with h and
+/// brackets the weight there). Regula falsi with the Illinois modification on `g(h) = ln F_z(h) - ln(m g)`, which is
+/// nearly linear in h because the force falls roughly exponentially; the loop stops when F_z is within 0.5 % of the
+/// weight (at most 10 solves after the two bracket solves).
+fn team28_equilibrium_height(m: &Team28Model, weight: f64, h_mesh: f64) -> f64 {
+    let (mut ha, mut ga) = (m.initial_height_m, solve_team28_levitation_force(m, m.initial_height_m, h_mesh).ln() - weight.ln());
+    let (mut hb, mut gb) = (0.020, solve_team28_levitation_force(m, 0.020, h_mesh).ln() - weight.ln());
+    assert!(ga > 0.0 && gb < 0.0, "TEAM 28 bracket [3.8, 20] mm does not enclose the weight: g = {ga}, {gb}");
+    let mut side = 0i32;
+    let mut h_eq = 0.5 * (ha + hb);
+    for _ in 0..10 {
+        h_eq = hb - gb * (hb - ha) / (gb - ga);
+        let gh = solve_team28_levitation_force(m, h_eq, h_mesh).ln() - weight.ln();
+        if gh.abs() < 0.005 {
+            break;
+        }
+        if gh * gb > 0.0 {
+            hb = h_eq;
+            gb = gh;
+            if side == -1 {
+                ga *= 0.5;
+            }
+            side = -1;
+        } else {
+            ha = h_eq;
+            ga = gh;
+            if side == 1 {
+                gb *= 0.5;
+            }
+            side = 1;
+        }
+    }
+    h_eq
 }

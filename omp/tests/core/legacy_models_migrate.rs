@@ -24,4 +24,9 @@ fn legacy_models_migrate() {
     assert_eq!(ball.params.get("fixed"), Some(&omp::model::Value::Bool(true)));
     let r = run(&p, 0);
     assert!(!r.modes.is_empty());
+    // the migrated plate is clamped on one edge and the sphere is immovable: no rigid-body mode, so every natural
+    // frequency is finite and positive, and the modes come out in ascending order
+    let f: Vec<f64> = r.modes.iter().map(|m| m.freq).collect();
+    assert!(f.iter().all(|x| x.is_finite() && *x > 0.0), "natural frequencies {f:?}");
+    assert!(f.windows(2).all(|w| w[0] <= w[1]), "natural frequencies not ascending: {f:?}");
 }

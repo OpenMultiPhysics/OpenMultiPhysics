@@ -103,7 +103,10 @@ fn subassembly_layout_device_json_and_min_circuit_step() {
     // Expected saturation I_D = 0.5 * 0.06 * (3.9*8.854e-12/4e-9) * 10 * (1.4 - 0.4)^2 = 2.5898 mA
     let cox = 3.9 * 8.854_187_817e-12 / 4.0e-9;
     let id_expected = 0.5 * 0.06 * cox * 10.0 * (1.4 - 0.4_f64).powi(2);
-    assert!(rel(last(&rd, "M1", "Ids"), id_expected) < 0.01);
+    measure("mos_sat_ids", last(&rd, "M1", "Ids"), id_expected);
+    // square law without channel-length modulation is exact in the model: observed 6e-10 relative (the vacuum
+    // permittivity constant above is rounded); 1e-8 allows for the Newton tolerance of the static solve
+    assert!(rel(last(&rd, "M1", "Ids"), id_expected) < 1e-8);
 
     // 3. MIN_CIRCUIT_STEP (1e-15 s) validation decoupling
     assert_eq!(MIN_CIRCUIT_STEP, 1e-15);

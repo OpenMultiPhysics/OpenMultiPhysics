@@ -45,14 +45,15 @@ fn roundtrip(version: FmiVersion, lib: &std::path::Path) {
 
 #[test]
 fn fmu_with_the_real_library_loads_and_follows_the_analytic_response() {
-    let Some(lib) = locate_fmu_library() else {
-        eprintln!("skipped: omp-fmu cdylib not found");
-        assert!(
-            std::env::var("OMP_REQUIRE_FMU_LIB").as_deref() != Ok("1"),
-            "OMP_REQUIRE_FMU_LIB=1 is set, but omp-fmu cdylib was not found (build with `cargo build --release -p omp-fmu` or set OMP_FMU_LIB)"
-        );
+    let lib = locate_fmu_library();
+    if !crate::common::require_or_skip(
+        "OMP_REQUIRE_FMU_LIB",
+        lib.is_some(),
+        "the omp-fmu cdylib (build with `cargo build --release -p omp-fmu` or set OMP_FMU_LIB)",
+    ) {
         return;
-    };
+    }
+    let lib = lib.unwrap();
     roundtrip(FmiVersion::V2, &lib);
     roundtrip(FmiVersion::V3, &lib);
 }

@@ -1,6 +1,11 @@
 {
   "case": "external_flow",
-  "solvers": ["Ansys Fluent 2026 R1", "Ansys CFX 2026 R1", "Ansys LS-DYNA 2026 R1", "COMSOL Multiphysics 6.4"],
+  "solvers": [
+    "Ansys Fluent 2026 R1",
+    "Ansys CFX 2026 R1",
+    "Ansys LS-DYNA 2026 R1",
+    "COMSOL Multiphysics 6.4"
+  ],
   "date_read": "2026-12-17",
   "cases": {
     "vmfl023_cylinder_re100": {
@@ -28,8 +33,8 @@
       "version": "2026 R1",
       "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/lsdyna_vm/vm-lsdyna-fluid-003.html",
       "reference": "Schaefer & Turek (1996) DFG 2D-1 Re = 20 benchmark",
-      "target_cd": 5.580,
-      "lsdyna_cd": 5.570,
+      "target_cd": 5.58,
+      "lsdyna_cd": 5.57,
       "target_cl": 0.0107,
       "lsdyna_cl": 0.0108,
       "performance": "none published"
@@ -38,22 +43,18 @@
       "solver": "COMSOL Multiphysics",
       "version": "6.4.0.229",
       "source": "https://www.comsol.com/model/110931",
-      "parameters": { "length_m": 2.0, "u_inf_m_s": 68.0, "t_inf_k": 300.0, "re_l": 8.6e6 },
+      "parameters": {
+        "length_m": 2.0,
+        "u_inf_m_s": 68.0,
+        "t_inf_k": 300.0,
+        "re_l": 8600000.0
+      },
       "comsol_mean_cf": 0.0031572,
-      "textbook_mean_cf_range": [0.0030, 0.0031],
+      "textbook_mean_cf_range": [
+        0.003,
+        0.0031
+      ],
       "performance": "COMSOL 6.4.0.229: Intel 13th/14th-gen Core (12 cores), 71,610 DOFs (+1,104 internal), 5 s, 3.85 GB RAM"
-    },
-    "comsol_ahmed_body_8565": {
-      "solver": "COMSOL Multiphysics",
-      "version": "6.4.0.257",
-      "source": "https://doc.comsol.com/6.4/doc/com.comsol.help.models.cfd.ahmed_body/models.cfd.ahmed_body.pdf",
-      "gallery_url": "https://www.comsol.com/model/8565",
-      "geometry_m": { "length": 1.044, "width": 0.389, "height": 0.288, "slant_deg": 25.0, "u_inf_m_s": 40.0 },
-      "comsol_doc_cd": 0.324,
-      "comsol_model_file_cd": 0.307,
-      "comsol_parts": { "front": 0.065, "slant": 0.125, "base": 0.087, "friction": 0.047 },
-      "measured_cd": 0.285,
-      "performance": "COMSOL 6.4.0.257: 2 x Intel Xeon Gold 6128 (12 cores), 1,308.6 s, 18.61 GB RAM"
     }
   }
 }

@@ -47,6 +47,7 @@ fn thermal_expansion_magnitude() {
     let r = run(&p, 0);
     let ux = last(&r, "Bar", "x1 mean displacement x");
     let exact = alpha * dt * l;
+    measure("bar_free_end_growth_m", ux, exact);
     assert!(rel(ux, exact) < 0.02, "{ux} vs α·ΔT·L = {exact}");
 
     // the heated example bar grows (by about α·(T_mean − T0)·L)
@@ -54,5 +55,6 @@ fn thermal_expansion_magnitude() {
     let tmean = last(&r, "Bar", "part temperature mean");
     let ux = last(&r, "Bar", "face x1 mean displacement x");
     let est = 1.2e-5 * (tmean - 293.0) * 0.2;
+    measure("example_bar_growth_m", ux, est);
     assert!(ux > 0.0 && rel(ux, est) < 0.08, "{ux} vs {est}");
 }

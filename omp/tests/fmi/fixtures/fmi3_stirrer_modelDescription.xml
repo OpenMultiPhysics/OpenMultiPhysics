@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hand-written FMI 3.0 Co-Simulation model description (element and attribute names of the public FMI 3.0 schema). -->
+<fmiModelDescription fmiVersion="3.0" modelName="Stirrer" instantiationToken="{1AE5E10D-9521-4DE3-80B9-D0EAAA7D5AF1}"
+    description="stirrer shaft with a brake" generationTool="written by hand" generationDateAndTime="2024-01-01T00:00:00Z"
+    variableNamingConvention="flat">
+  <CoSimulation modelIdentifier="stirrer" canHandleVariableCommunicationStepSize="true" hasEventMode="false"
+      fixedInternalStepSize="0.001"/>
+  <UnitDefinitions>
+    <Unit name="s"><BaseUnit s="1"/></Unit>
+    <Unit name="N.m"><BaseUnit kg="1" m="2" s="-2"/></Unit>
+    <Unit name="rad/s"><BaseUnit rad="1" s="-1"/></Unit>
+    <Unit name="kg.m2"><BaseUnit kg="1" m="2"/></Unit>
+  </UnitDefinitions>
+  <TypeDefinitions>
+    <Float64Type name="Torque" quantity="Torque" unit="N.m"/>
+  </TypeDefinitions>
+  <DefaultExperiment startTime="0" stopTime="5" tolerance="1e-5" stepSize="0.002"/>
+  <ModelVariables>
+    <Float64 name="time" valueReference="0" description="simulation time" causality="independent" variability="continuous" unit="s"/>
+    <Float64 name="tau" valueReference="1" description="drive torque" causality="input" start="0.0" unit="N.m"/>
+    <Float64 name="omega" valueReference="2" description="shaft speed" causality="output" initial="calculated" unit="rad/s"/>
+    <Float64 name="J" valueReference="3" description="inertia" causality="parameter" variability="fixed" start="0.05" unit="kg.m2"/>
+    <Int32 name="blades" valueReference="4" causality="parameter" variability="fixed" start="4"/>
+    <Boolean name="brake" valueReference="5" causality="input" variability="discrete" start="false"/>
+    <String name="mode" valueReference="6" causality="parameter" variability="fixed"><Start value="auto"/></String>
+    <Float32 name="temp" valueReference="7" causality="output" initial="calculated"/>
+    <Float64 name="theta" valueReference="8" initial="approx" start="0.5"/>
+    <Float64 name="tau_decl" valueReference="9" declaredType="Torque" causality="output" initial="calculated"/>
+  </ModelVariables>
+  <ModelStructure>
+    <Output valueReference="2"/>
+    <Output valueReference="7"/>
+    <Output valueReference="9"/>
+  </ModelStructure>
+</fmiModelDescription>

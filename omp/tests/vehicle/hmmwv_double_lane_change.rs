@@ -6,7 +6,7 @@ use crate::common::*;
 
 #[test]
 fn hmmwv_double_lane_change() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let offset = 3.6;
@@ -31,14 +31,15 @@ fn hmmwv_double_lane_change() {
         250.0,
         &[("type", ch("Rigid box patch")), ("length", n(400.0)), ("width", n(40.0))],
     );
+    let row = ("vehicle_driver", "path", "Double lane change");
     let d = bld.add(
-        "vehicle_driver",
+        row.0,
         "Driver",
         500.0,
         250.0,
         &[
             ("type", ch("Path follower")),
-            ("path", ch("Double lane change")),
+            (row.1, ch(row.2)),
             ("path_length", n(25.0)),
             ("offset", n(offset)),
             ("speed", f(FnSpec::Const { v: 12.0 })),

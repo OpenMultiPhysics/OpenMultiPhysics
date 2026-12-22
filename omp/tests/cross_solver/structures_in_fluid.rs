@@ -437,26 +437,58 @@ fn comsol_coupled_vibrations_disk_backed_by_air_cylinder() {
     // Note: the non-axisymmetric (1,1) plate mode at ~1396 Hz is doubly degenerate (cos/sin); we
     // match each reference frequency to its nearest distinct coupled eigenfrequency.
     let target_five = &r.comsol_modes_hz[..5];
+    for (k, f) in f_fine.iter().take(10).enumerate() {
+        measure(&format!("f_omp_{}", k + 1), *f, f64::NAN);
+    }
+    for (k, f) in f_coarse.iter().take(6).enumerate() {
+        measure(&format!("f_omp_coarse_{}", k + 1), *f, f64::NAN);
+    }
+    let mut prev_idx: Option<usize> = None;
     for (k, &f_comsol) in target_five.iter().enumerate() {
+        let (idx, nearest) = f_fine
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by(|a, b| (a.1 - f_comsol).abs().partial_cmp(&(b.1 - f_comsol).abs()).unwrap())
+            .unwrap();
+        // The reference modes are in ascending order, so each must map to a different, later eigenfrequency of the
+        // sorted list: the same mode answering for two reference modes means a mode is missing in OMP's spectrum.
+        assert!(
+            prev_idx.is_none_or(|p| idx > p),
+            "COMSOL coupled_vibrations mode {} ({f_comsol} Hz) maps to eigenfrequency #{idx} again (previous #{:?}); \
+             a mode is missing. OMP frequencies: {:?}",
+            k + 1,
+            prev_idx,
+            &f_fine[..f_fine.len().min(8)]
+        );
+        prev_idx = Some(idx);
+        let f_sa = r.semi_analytic_modes_hz[k];
+        measure(&format!("mode{}_nearest", k + 1), nearest, f_comsol);
+        // Observed deviations from the published modes: -0.03, +0.03, +0.03, -0.17 and +0.05 % (the straight-sided
+        // 24-sector polygon approximates the cylinder area to ~1.1 %, but the coupled frequencies move by less than
+        // 0.02 % between the coarse and the fine mesh); 0.4 % is 2.3 x the largest observed deviation.
+        assert_rel_close(
+            nearest,
+            f_comsol,
+            0.004,
+            &format!("COMSOL coupled_vibrations mode {} ({f_comsol} Hz, semi-analytic {f_sa} Hz)", k + 1),
+        );
+    }
+    // Higher published modes (2623, 2697, 2730, 2968 Hz): nearest eigenfrequency, reported only (the spectrum also
+    // holds the (2,1) disk modes near 2289 Hz and the (3,1) family, which the published list does not contain).
+    for (k, &f_comsol) in r.comsol_modes_hz.iter().enumerate().skip(5) {
         let nearest = f_fine
             .iter()
             .copied()
             .min_by(|a, b| (a - f_comsol).abs().partial_cmp(&(b - f_comsol).abs()).unwrap())
             .unwrap();
-        let f_sa = r.semi_analytic_modes_hz[k];
-        // Straight-sided 24-sector polygon approximates cylinder area to ~1.1%; allow 2.0% tolerance.
-        assert_rel_close(
-            nearest,
-            f_comsol,
-            0.02,
-            &format!("COMSOL coupled_vibrations mode {} ({f_comsol} Hz, semi-analytic {f_sa} Hz)", k + 1),
-        );
+        measure(&format!("mode{}_nearest", k + 1), nearest, f_comsol);
     }
     // Verify the classic veering split of the 672 Hz (0,1) disk / (0,0,1) air degeneracy into
     // ~637 Hz and ~708 Hz (splitting >= 60 Hz) and refinement stability between coarse and fine meshes.
     let split = f_fine[1] - f_fine[0];
     assert!(
-        (split - (r.comsol_modes_hz[1] - r.comsol_modes_hz[0])).abs() < 6.0,
+        (split - (r.comsol_modes_hz[1] - r.comsol_modes_hz[0])).abs() < 1.0,
         "expected ~70.5 Hz veering split, got {split:.2} Hz (f1={:.2}, f2={:.2}, coarse f1={:.2})",
         f_fine[0],
         f_fine[1],

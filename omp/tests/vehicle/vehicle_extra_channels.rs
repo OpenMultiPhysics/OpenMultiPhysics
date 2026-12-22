@@ -7,7 +7,7 @@ use crate::common::*;
 
 #[test]
 fn vehicle_extra_channels() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let mut bld = B::new("HMMWV channels", "");
@@ -62,11 +62,14 @@ fn vehicle_extra_channels() {
             fz_sum[i] += fz[i];
         }
         assert!(defl[k] > 0.0 && defl[k] < 0.1, "{w} deflection {} m", defl[k]);
-        // HMMWV TMeasy vertical stiffness ≈ 0.4 MN/m
+        // HMMWV TMeasy template (37 x 12.5 x 16.5 tire, load 3850 lbf = 17 126 N at 16 % section-height deflection):
+        // linear vertical stiffness C_z = 17 126 N / (0.16 * 0.2604 m) = 411.1 kN/m (no quadratic term). At t = 1.5 s the
+        // wheel is settled (the damping force c_z * v is below 0.1 % of Fz), so Fz / deflection equals C_z; 5 % covers the
+        // one-step lag between the reported load and deflection and the residual suspension motion.
         let stiff = fz[k] / defl[k];
         assert!(
-            (0.25e6..=0.65e6).contains(&stiff),
-            "{w}: stiffness {stiff} N/m (Fz {} N over deflection {} m)",
+            rel(stiff, 411.1e3) < 0.05,
+            "{w}: stiffness {stiff} N/m vs template 411.1 kN/m (Fz {} N over deflection {} m)",
             fz[k],
             defl[k]
         );
@@ -83,8 +86,10 @@ fn vehicle_extra_channels() {
     let w_eng = channel(&r, "HMMWV", "engine speed");
     let t_in = channel(&r, "HMMWV", "torque converter input torque");
     assert!(t_in.iter().cloned().fold(0.0, |a: f64, v| a.max(v.abs())) > 1.0, "converter input torque");
+    let mut n_slip = 0;
     for i in (30..slip.len()).step_by(10) {
         if w_eng[i] > 100.0 {
+            n_slip += 1;
             let expected = 1.0 - (w_out[i] - roll[i]) / (w_eng[i] - roll[i]);
             assert!(
                 (slip[i] - expected).abs() < 5e-3,
@@ -96,4 +101,7 @@ fn vehicle_extra_channels() {
             );
         }
     }
+    // the loop must actually have checked samples (17 candidates from t = 0.6 s; the engine is above 100 rad/s once the
+    // vehicle accelerates at 70 % throttle)
+    assert!(n_slip >= 5, "only {n_slip} converter samples with engine speed above 100 rad/s were checked");
 }

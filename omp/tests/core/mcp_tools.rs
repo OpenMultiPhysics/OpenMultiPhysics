@@ -46,7 +46,7 @@ fn describe_component_shows_the_full_help_and_description() {
     assert!(d.contains("Rayleigh"), "{d}");
     // a long description is not cut at 500 characters
     let d = ok(&l, "describe_component", json!({"kind": "ref_compressor"}));
-    assert!(!d.contains("more characters]\nports:"), "{d}");
+    assert!(!d.contains("more characters]\ninterfaces:"), "{d}");
 }
 
 #[test]
@@ -420,6 +420,12 @@ fn agentic_doe_surrogate_screen_verify_and_apply_pipeline() {
     let app_j: Value = serde_json::from_str(&app_raw).expect("valid JSON");
     assert_eq!(app_j["verified"], json!(true));
     assert_eq!(app_j["applied_params"][0]["unit"], json!("kN/m"));
+    // the verified design lies inside the bounds and constraint (500 to 2000 N/m, stiffness >= 600 N/m), and the case
+    // parameter holds the same stiffness in kN/m: the value is the N/m value divided by 1000
+    let k_nm = ver_cand["params"][0].as_f64().expect("verified stiffness [N/m]");
+    assert!((600.0..=2000.0).contains(&k_nm), "verified stiffness {k_nm} N/m outside 600 .. 2000 N/m");
+    let k_applied = app_j["applied_params"][0]["value"].as_f64().expect("applied value");
+    assert!((k_applied - k_nm / 1000.0).abs() <= 1e-12 * k_nm, "applied {k_applied} kN/m vs {k_nm} N/m / 1000");
 
     // Summary & .ompr persistence check
     let sum_raw = ok(&l, "get_design_space_summary", json!({"limit": 10, "include_log": true}));

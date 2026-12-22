@@ -109,7 +109,7 @@ fn solve(m: &fe::Mesh) -> Vec<f64> {
 }
 
 #[test]
-fn e7a_rivara_amr_converges_at_the_reentrant_corner() {
+fn rivara_amr_converges_at_the_reentrant_corner() {
     let m0 = l_mesh(4);
     close(area(&m0), 3.0, 1e-12, "L area");
     assert_eq!(m0.elems.len(), 3 * 16 * 2);
@@ -176,7 +176,7 @@ fn e7a_rivara_amr_converges_at_the_reentrant_corner() {
 }
 
 #[test]
-fn e7a_error_indicators_and_marking() {
+fn error_indicators_and_marking() {
     // linear field u = x + 2 y: zero indicators on a uniform mesh (gradient recovery is exact)
     let m = l_mesh(2);
     let u: Vec<f64> = m.nodes.iter().map(|p| p[0] + 2.0 * p[1]).collect();
@@ -200,7 +200,7 @@ fn e7a_error_indicators_and_marking() {
 }
 
 #[test]
-fn e7a_p1_reference_solver_is_exact_for_linear_solutions() {
+fn p1_reference_solver_is_exact_for_linear_solutions() {
     let m = l_mesh(3);
     let ex = |p: [f64; 3]| 1.0 + 2.0 * p[0] - p[1];
     let u = p1_poisson(&m, &|_| 0.0, &|x| Some(ex(x))).unwrap();
@@ -210,7 +210,7 @@ fn e7a_p1_reference_solver_is_exact_for_linear_solutions() {
 }
 
 #[test]
-fn e7a_refine_to_size_and_tetrahedra() {
+fn refine_to_size_and_tetrahedra() {
     // refinement towards a radial size field: the bound holds on every element afterwards
     let mut m = l_mesh(3);
     let h = |x: [f64; 3]| 0.04 + 0.3 * x[0].hypot(x[1]);

@@ -22,13 +22,14 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     let mut b = B::new("nmos_iv", "");
     let vds = b.add("el_vsource", "Vds", 200.0, 0.0, &[("dc", n(1.8))]);
     let vgs = b.add("el_vsource", "Vgs", 0.0, 100.0, &[("dc", n(1.5))]);
+    let custom_nmos = ("el_nmos", "preset", "Custom"); // the model receives exactly this row
     let m1 = b.add(
-        "el_nmos",
+        custom_nmos.0,
         "M1",
         100.0,
         50.0,
         &[
-            ("preset", ch("Custom")),
+            (custom_nmos.1, ch(custom_nmos.2)),
             ("w", n(w)),
             ("l", n(l)),
             ("vth0", n(vth0)),
@@ -113,13 +114,14 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     let mut bi = B::new("cmos_inv_vtc", "");
     let vdd = bi.add("el_vsource", "Vdd", 0.0, 0.0, &[("dc", n(1.8))]);
     let vin = bi.add("el_vsource", "Vin", 0.0, 100.0, &[("dc", n(0.9))]);
+    let custom_pmos = ("el_pmos", "preset", "Custom"); // the model receives exactly this row
     let mp = bi.add(
-        "el_pmos",
+        custom_pmos.0,
         "MP",
         150.0,
         40.0,
         &[
-            ("preset", ch("Custom")),
+            (custom_pmos.1, ch(custom_pmos.2)),
             ("w", n(3e-6)),
             ("l", n(1e-6)),
             ("vth0", n(-0.45)),

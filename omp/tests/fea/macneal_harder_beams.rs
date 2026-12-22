@@ -17,6 +17,16 @@
 //!   $90^\circ$ twist from root ($x = 0$, width along $y$) to tip ($x = 12$, width along $z$),
 //!   $E = 2.9 \times 10^7$, $\nu = 0.22$, unit tip loads: in-plane at tip ($F_z = 1.0$)
 //!   $u_z = 0.005424$, out-of-plane at tip ($F_y = 1.0$) $u_y = 0.001754$.
+//!
+//! Known limitations (observed errors at the finest mesh; the bounds sit 1.1x to 2x above them):
+//! - Curved beam, 3D solids (`Hexa 20`, `Tet 10`): in-plane error below 0.3 % (observed 0.007 % and 0.12 %);
+//!   out-of-plane tip deflection is 3.3 % (Hexa 20) and 4.6 % (Tet 10) low, accepted up to 5 %. The error halves
+//!   from the 6x1x1 to the 12x2x1 mesh (7.0 -> 3.3 %, 10.3 -> 4.6 %), so it is discretisation, which the ratio check
+//!   below enforces, and not the warping restraint of the clamped root.
+//! - Twisted beam shells: `Reissner shell (4-node)` is 7.2 % / 6.9 % low (in-plane / out-of-plane) and
+//!   `BST thin shell` 7.5 % low out-of-plane at 24x4, from 19 / 20 % and 16 % at 12x2 (`tri_to_quad` kite elements and
+//!   constant-strain membrane stiffening on the pre-twisted surface). The bound is 9 %, and the error must fall to
+//!   below 0.6 of the coarse-mesh error. The ANCF elements are within 1 % (observed 0.4 to 1.0 %).
 
 use crate::common::*;
 use std::f64::consts::FRAC_PI_2;
@@ -241,6 +251,8 @@ fn macneal_harder_straight_beam() {
                 (uz / ref_out - 1.0) * 100.0,
             );
             assert_rel_close(ux, ref_ext, 0.01, &format!("{element} {nx} extension"));
+            measure(&format!("straight_in_{tag}_{nx}"), uy, ref_in);
+            measure(&format!("straight_out_{tag}_{nx}"), uz, ref_out);
             errs_in.push(rel(uy, ref_in));
             errs_out.push(rel(uz, ref_out));
 
@@ -368,13 +380,16 @@ fn macneal_harder_curved_beam() {
                 (uy / ref_in - 1.0) * 100.0,
                 (uz / ref_out - 1.0) * 100.0,
             );
+            measure(&format!("curved_in_{tag}_{nu_g}"), uy, ref_in);
+            measure(&format!("curved_out_{tag}_{nu_g}"), uz, ref_out);
             errs_in.push(rel(uy, ref_in));
             errs_out.push(rel(uz, ref_out));
         }
         assert!(errs_in[1] < errs_in[0] && errs_out[1] < errs_out[0], "{element}: curved beam error not decreasing");
-        assert!(errs_in[1] < 0.01, "{element}: curved in-plane err {:.4} >= 1 %", errs_in[1]);
-        // 5 % tolerance on 3D solid out-of-plane bending: clamped root restrains cross-section warping
-        // under combined bending-torsion, reducing tip deflection ~3–4 % below free-warping beam theory.
+        // observed 0.007 % (Hexa 20) and 0.12 % (Tet 10) at the finest mesh
+        assert!(errs_in[1] < 0.003, "{element}: curved in-plane err {:.4} >= 0.3 %", errs_in[1]);
+        // out-of-plane: observed 3.3 % (Hexa 20) / 4.6 % (Tet 10), halving with refinement (ratio 0.47 / 0.45)
+        assert!(errs_out[1] < 0.6 * errs_out[0], "{element}: curved out-of-plane error ratio {:.3}", errs_out[1] / errs_out[0]);
         assert!(errs_out[1] < 0.05, "{element}: curved out-of-plane err {:.4} >= 5 %", errs_out[1]);
     }
 
@@ -509,12 +524,12 @@ fn macneal_harder_twisted_beam() {
     // 2. Shells: ANCF 3423 and ANCF 3833 hit < 2 % on both load cases; Reissner and BST
     //    demonstrate monotonic convergence under mesh refinement.
     for (element, meshes, tol_z, tol_y) in [
-        ("ANCF shell 3423 (4-node)", vec![(12, 2), (24, 4)], 0.02, 0.02),
-        ("ANCF shell 3833 (8-node)", vec![(12, 2)], 0.02, 0.02),
+        ("ANCF shell 3423 (4-node)", vec![(12, 2), (24, 4)], 0.015, 0.015),
+        ("ANCF shell 3833 (8-node)", vec![(12, 2)], 0.015, 0.015),
         // Reissner 4-node and BST triangle converge monotonically toward reference on the
         // pre-twisted surface (tri_to_quad kite quads / CST membrane stiffening -> ~7 % at 24x4).
         ("Reissner shell (4-node)", vec![(12, 2), (24, 4)], 0.09, 0.09),
-        ("BST thin shell (triangle)", vec![(12, 2), (24, 4)], 0.02, 0.09),
+        ("BST thin shell (triangle)", vec![(12, 2), (24, 4)], 0.01, 0.09),
     ] {
         let mut ez = Vec::new();
         let mut ey = Vec::new();
@@ -532,11 +547,18 @@ fn macneal_harder_twisted_beam() {
                 (uz / ref_in_tip - 1.0) * 100.0,
                 (uy / ref_out_tip - 1.0) * 100.0,
             );
+            let tok: String = element.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            measure(&format!("twist_shell_in_{tok}_{nu_g}x{nv_g}"), uz, ref_in_tip);
+            measure(&format!("twist_shell_out_{tok}_{nu_g}x{nv_g}"), uy, ref_out_tip);
             ez.push(rel(uz, ref_in_tip));
             ey.push(rel(uy, ref_out_tip));
         }
         if ez.len() >= 2 && element != "ANCF shell 3423 (4-node)" {
-            assert!(ey[1] < ey[0], "{element}: twisted out-of-plane error did not decrease ({ey:?})");
+            let factor = if element.starts_with("Reissner") || element.starts_with("BST") { 0.6 } else { 1.0 };
+            assert!(
+                ey[1] < factor * ey[0],
+                "{element}: twisted out-of-plane error did not decrease by the factor {factor} ({ey:?})"
+            );
         }
         let last_z = *ez.last().unwrap();
         let last_y = *ey.last().unwrap();

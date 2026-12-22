@@ -87,7 +87,9 @@ fn no_advice_for_explicitly_chosen_other_solvers() {
 #[test]
 fn no_advice_with_clutch_brake_or_freewheel() {
     if !available() {
-        return; // covered by the first test: always None
+        // the exclusion rules are only observable when advice can be given at all
+        skip_note("no_advice_with_clutch_brake_or_freewheel: PARDISO is not available in this build");
+        return;
     }
     assert!(LinearSolver::pardiso_advice(&fe_model()).is_some(), "reference: the FE model alone gets advice");
     for kind in ["clutch", "brake", "freewheel"] {
@@ -100,6 +102,7 @@ fn no_advice_with_clutch_brake_or_freewheel() {
 #[test]
 fn no_advice_with_nsc_contact() {
     if !available() {
+        skip_note("no_advice_with_nsc_contact: PARDISO is not available in this build");
         return;
     }
     let mut p = fe_model();

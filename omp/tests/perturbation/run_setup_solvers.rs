@@ -77,7 +77,7 @@ fn direct_solver_parity_spring_chain() {
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn direct_solver_zero_dof_pardiso_no_crash() {
     if !LinearSolver::PardisoMkl.available() {
-        eprintln!("skipping PardisoMkl 0-DOF check: PardisoMkl solver not compiled in");
+        crate::common::skip_note("PardisoMkl 0-DOF check: PardisoMkl solver not compiled in");
         return;
     }
 
@@ -89,7 +89,7 @@ fn direct_solver_zero_dof_pardiso_no_crash() {
         p.study.t_end = 0.2;
         let errs = validation_error_texts(&p);
         if errs.iter().any(|e| e.contains("NO_RENDER")) {
-            eprintln!("skipping sens_depth_camera_lidar_ranges: no ray-tracing backend (NO_RENDER)");
+            crate::common::skip_note("sens_depth_camera_lidar_ranges: no ray-tracing backend (NO_RENDER)");
         } else {
             let r = run(&p, 0);
             assert_all_finite("sens_depth_camera_lidar_ranges/PardisoMkl", &r);

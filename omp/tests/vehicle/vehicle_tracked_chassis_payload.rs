@@ -12,7 +12,7 @@ use crate::common::*;
 
 #[test]
 fn tracked_chassis_payload_reaction_is_weight_and_inertia() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let (m, g) = (1000.0, 9.81);

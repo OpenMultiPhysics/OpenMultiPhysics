@@ -20,7 +20,7 @@ use omp::run::{RunMsg, run_cases};
 fn threads_match_serial(id: &str) {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(64);
     if cores < 2 {
-        println!("skipped: one core, no thread counts to compare");
+        skip_note("one core, no thread counts to compare");
         return;
     }
     let mut p = demo_id(id);

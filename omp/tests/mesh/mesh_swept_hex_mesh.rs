@@ -51,7 +51,7 @@ fn volume(m: &fe::Mesh) -> f64 {
 }
 
 #[test]
-fn e7a_sweep_layer_fractions() {
+fn sweep_layer_fractions() {
     let s = layer_fractions(4, 1.0);
     for (k, v) in s.iter().enumerate() {
         close(*v, k as f64 / 4.0, 1e-15, "uniform");
@@ -66,7 +66,7 @@ fn e7a_sweep_layer_fractions() {
 }
 
 #[test]
-fn e7a_sweep_along_a_line_has_the_exact_volume() {
+fn sweep_along_a_line_has_the_exact_volume() {
     let prof = quad_grid(3, 2, 0.0, 0.3, 0.0, 0.2);
     let m = sweep(&prof, &SweepPath::Line { dir: [0.0, 0.0, 0.1] }, 4, 1.0).unwrap();
     assert_eq!(m.shape, ElemShape::Hex8);
@@ -86,7 +86,7 @@ fn e7a_sweep_along_a_line_has_the_exact_volume() {
 }
 
 #[test]
-fn e7a_sweep_by_revolution_matches_pappus() {
+fn sweep_by_revolution_matches_pappus() {
     // section [1,2] x [0,0.5] revolved by 90 degrees about the y axis
     let prof = quad_grid(3, 2, 1.0, 2.0, 0.0, 0.5);
     let n = 8usize;
@@ -111,7 +111,7 @@ fn e7a_sweep_by_revolution_matches_pappus() {
 }
 
 #[test]
-fn e7a_sweep_of_triangles_is_conforming() {
+fn sweep_of_triangles_is_conforming() {
     let prof = tri_grid(2);
     let layers = 3usize;
     let m = sweep(&prof, &SweepPath::Line { dir: [0.0, 0.0, 0.3] }, layers, 1.0).unwrap();
@@ -124,7 +124,7 @@ fn e7a_sweep_of_triangles_is_conforming() {
 }
 
 #[test]
-fn e7a_sweep_between_surfaces_and_along_a_polyline() {
+fn sweep_between_surfaces_and_along_a_polyline() {
     let prof = quad_grid(3, 2, 0.0, 0.3, 0.0, 0.2);
     // target: the tilted plane z = 0.1 + 0.1 x: the height is linear, trilinear cells are exact
     let target: Vec<[f64; 3]> = prof.nodes.iter().map(|p| [p[0], p[1], 0.1 + 0.1 * p[0]]).collect();

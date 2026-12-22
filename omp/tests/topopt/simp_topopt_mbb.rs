@@ -1,6 +1,7 @@
 //! SIMP 2D/3D continuum topology optimization: adjoint sensitivity vs centered finite differences,
 //! MBB compliance reduction, and volume fraction conservation.
 
+use crate::common::measure;
 use omp::pde::topopt::{
     TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, eval_compliance_and_sensitivity, solve_topopt,
 };
@@ -51,9 +52,31 @@ fn simp_mbb_compliance_reduction_and_volume_constraint() {
     let res = solve_topopt(&prob).expect("solve MBB OC");
 
     let reduction = 1.0 - res.compliance / res.initial_compliance;
+    // Independent consistency checks of the final design (no stored reference value is used):
+    //  - work identity: compliance = F . U for the stored load vector and displacement field (linear elasticity with
+    //    K symmetric, so c = F^T K^-1 F = F . U); both come from one solve, so they agree to the linear-solver
+    //    tolerance (1e-6 relative is far above Cholesky rounding),
+    //  - stiffness bound: removing material cannot make the structure stiffer than the fully solid design, so
+    //    c_final > c(x = 1) (monotonic SIMP stiffness, E_min > 0).
+    let work: f64 = prob.loads.iter().zip(&res.displacements).map(|(f, u)| f * u).sum();
+    measure("mbb_work_identity_rel", (work - res.compliance).abs() / res.compliance, 0.0);
     assert!(
-        reduction > 0.40,
-        "expected >40% compliance reduction on MBB beam, got {:.1}% ({} -> {})",
+        (work - res.compliance).abs() <= 1e-9 * res.compliance,
+        "MBB compliance {} differs from F.U = {work}",
+        res.compliance
+    );
+    let (c_solid, _) = eval_compliance_and_sensitivity(&prob, &vec![1.0; prob.n_elems()]).expect("solid compliance");
+    measure("mbb_final_over_solid_compliance", res.compliance / c_solid, f64::NAN);
+    measure("mbb_reduction", reduction, 0.65);
+    assert!(
+        res.compliance > c_solid,
+        "optimised compliance {} must exceed the fully solid design's {c_solid}",
+        res.compliance
+    );
+    // Observed reduction 76.9 % (final / solid compliance 1.85); the bound 65 % keeps the check at the converged design.
+    assert!(
+        reduction > 0.65,
+        "expected >65% compliance reduction on MBB beam, got {:.1}% ({} -> {})",
         reduction * 100.0,
         res.initial_compliance,
         res.compliance

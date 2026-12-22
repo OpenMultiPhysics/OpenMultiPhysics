@@ -5,18 +5,14 @@ mod common;
 #[path = "../common/component_support.rs"]
 mod support;
 
-mod a1_g13a_delphi_and_datacenter;
 mod am_induction_curie_km;
 mod battery_runaway_propagation;
 mod biomed_dep_bioheat_bioreactor;
 mod conduction_1d_exact;
 mod echem_aftertreatment_doc_dpf;
-mod echem_catalyst_brick_component;
 mod echem_dac_isotherm_conservation;
-mod echem_dac_sorbent_component;
 mod fe_radiation_exact;
 mod heisler_slab_cylinder_sphere;
-mod mhd_point_kinetics_thermosyphon;
 mod nafems_t3_t4;
 mod pcm_stefan_neumann_slab;
 mod pcm_thermal_battery_latent_energy;
@@ -71,3 +67,5 @@ mod thermal_two_fe_parts_via_conduction;
 mod thermal_two_identical_units_one_node;
 mod thermal_two_node_eigenmodes;
 mod welding_element_birth_contact3d_and_am_components;
+mod mech_friction_dissipation_to_thermal_and_fade;
+mod thermal_delphi_compact_and_datacenter;

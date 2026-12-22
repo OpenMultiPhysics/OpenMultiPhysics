@@ -70,7 +70,7 @@ fn bobyqa_3d_rosenbrock_no_nan() {
 }
 
 #[test]
-fn results_round_trip_with_nan_and_inf() {
+fn results_round_trip_maps_nonfinite_to_nan() {
     struct TempCleanup(std::path::PathBuf);
     impl Drop for TempCleanup {
         fn drop(&mut self) {
@@ -147,7 +147,12 @@ fn results_round_trip_with_nan_and_inf() {
     assert_eq!(loaded_opt.candidates[1].status, EvalStatus::Failed("solver diverged".into()));
     assert!(loaded_opt.candidates[1].objectives[0].is_nan());
     assert!(loaded_opt.candidates[1].constraints[0].is_nan());
-    assert!(loaded_opt.candidates[1].max_violation.is_nan());
+    // JSON has no Infinity: the writer emits `null` for a non-finite number and the `nan_f64` reader maps `null` to
+    // NaN, so +Inf does not survive the round trip (documented, lossy). What must survive is that the candidate is
+    // still not feasible: `feasible` is stored, not recomputed from `max_violation > 0` (false for NaN).
+    assert!(loaded_opt.candidates[1].max_violation.is_nan(), "Inf max_violation reads back as NaN (JSON null)");
+    assert!(!loaded_opt.candidates[1].feasible, "the failed candidate must stay infeasible after the round trip");
+    assert!(loaded_opt.candidates[0].feasible && loaded_opt.candidates[0].max_violation == 0.0);
     assert!(loaded_opt.candidates[1].wall_time.is_nan());
     assert!(loaded_opt.candidates[1].pred_std[0].is_nan());
     assert!(loaded_opt.convergence[1].1.is_nan());
@@ -156,7 +161,7 @@ fn results_round_trip_with_nan_and_inf() {
     assert_eq!(loaded_mc.samples_y.len(), 2);
     assert!((loaded_mc.samples_y[0][0] - 3.5).abs() < 1e-12);
     assert!(loaded_mc.samples_y[1][0].is_nan());
-    assert!(loaded_mc.reliability_beta.is_nan());
+    assert!(loaded_mc.reliability_beta.is_nan(), "Inf reliability_beta reads back as NaN (JSON null, documented)");
     assert_eq!(loaded_mc.pf_pessimistic, Some(0.5));
 }
 

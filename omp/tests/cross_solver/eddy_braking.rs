@@ -22,8 +22,10 @@
 //!      weight $1.055\text{ N}$) levitating above two concentric 50 Hz opposite-current coils
 //!      ($960$ and $576$ turns at $20\text{ A}$ rms; measured equilibrium height $11.4\text{ mm}$).
 //!    - Solved directly with `AxiModel::solve_harmonic` (full skin-effect eddy currents in the plate)
-//!      at two heights bracketing $11.4\text{ mm}$, verifying upward Lorentz levitation force crosses
-//!      the plate weight $1.055\text{ N}$ near the measured $11.4\text{ mm}$ equilibrium!
+//!      at $6$, $11.4$ and $20\text{ mm}$. Asserted: the upward Lorentz force exceeds the plate
+//!      weight $1.055\text{ N}$ at $6\text{ mm}$, is below it at $20\text{ mm}$, decreases
+//!      monotonically with height, and equals the weight at the measured $11.4\text{ mm}$ equilibrium
+//!      within 15 %.
 //!
 //! Reference provenance:
 //! - COMSOL 6.4 `acdc.falling_magnet` (6.4.0.257): https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.falling_magnet/models.acdc.falling_magnet.pdf
@@ -199,9 +201,10 @@ fn comsol_falling_magnet_in_copper_tube_low_rm_axi_fe() {
     let vt_coarse = solve_vt_cm_s(0.0020);
     let vt_fine = solve_vt_cm_s(0.0010);
 
-    // Low-Rm axisymmetric FE braking integral agrees with COMSOL 6.4's transient 2.6 cm/s within 8%
-    // (small self-inductance / finite-fillet difference) and converges smoothly with mesh refinement.
-    assert_rel_close(vt_fine, r.comsol_terminal_velocity_cm_s, 0.08, "falling_magnet terminal speed [cm/s] vs COMSOL 2.6 cm/s");
+    // Low-Rm axisymmetric FE braking integral against COMSOL 6.4's transient 2.6 cm/s: observed +3.1 % (the motional
+    // model in the next test gives the same 2.680 cm/s), which is the self-inductance / finite-fillet difference;
+    // limit 5 % (1.6x). It converges smoothly with mesh refinement.
+    assert_rel_close(vt_fine, r.comsol_terminal_velocity_cm_s, 0.05, "falling_magnet terminal speed [cm/s] vs COMSOL 2.6 cm/s");
     assert!(
         (vt_fine - vt_coarse).abs() / r.comsol_terminal_velocity_cm_s < 0.05,
         "falling_magnet mesh shift: coarse={vt_coarse:.3}, fine={vt_fine:.3} cm/s"
@@ -307,6 +310,18 @@ fn lsdyna_emag004_team28_axisymmetric_levitation_force() {
     let f_eq = solve_levitation_fz(r.measured_levitation_height_mm);
     let f_high = solve_levitation_fz(20.0);
 
+    measure("f_6mm_n", f_low, r.plate_weight_n);
+    measure("f_eq_11p4mm_n", f_eq, r.plate_weight_n);
+    measure("f_20mm_n", f_high, r.plate_weight_n);
+    // At the measured equilibrium height the Lorentz force equals the plate weight: observed -2.1 % (1.033 N against
+    // 1.055 N). The force falls by about a factor 2 over 6 to 20 mm, so 0.5 mm in the measured height alone is about
+    // 3 % in force; limit 4 % (1.9x).
+    assert!(
+        rel(f_eq, r.plate_weight_n) < 0.04,
+        "TEAM 28 force at the measured equilibrium height {:.1} mm: {f_eq:.3} N vs plate weight {:.3} N",
+        r.measured_levitation_height_mm,
+        r.plate_weight_n
+    );
     assert!(
         f_low > r.plate_weight_n && f_high < r.plate_weight_n,
         "TEAM 28 levitation force must bracket weight {:.3} N: F(6mm)={f_low:.3} N, F(11.4mm)={f_eq:.3} N, F(20mm)={f_high:.3} N",
@@ -420,7 +435,11 @@ fn comsol_falling_magnet_direct_motional_advection_vel_z_axi_fe() {
          vt_mov(Fz)={vt_mov_cm_s:.4} cm/s, vt_mov(P)={vt_pow_cm_s:.4} cm/s vs COMSOL {:.2} cm/s",
         r.comsol_terminal_velocity_cm_s
     );
-    assert_rel_close(vt_mov_cm_s, r.comsol_terminal_velocity_cm_s, 0.08, "motional AxiModel terminal speed [cm/s]");
-    assert_rel_close(vt_mov_cm_s, vt_low_rm_cm_s, 0.02, "motional vs low-Rm terminal speed agreement");
+    measure("vt_motional_cm_s", vt_mov_cm_s, r.comsol_terminal_velocity_cm_s);
+    measure("vt_low_rm_cm_s", vt_low_rm_cm_s, r.comsol_terminal_velocity_cm_s);
+    // Observed +3.1 % against COMSOL (limit 5 %) and 1.6e-6 against the low-Rm integral (limit 1e-5: at this speed the
+    // motional term is only a small perturbation of the braking force).
+    assert_rel_close(vt_mov_cm_s, r.comsol_terminal_velocity_cm_s, 0.05, "motional AxiModel terminal speed [cm/s]");
+    assert_rel_close(vt_mov_cm_s, vt_low_rm_cm_s, 1e-5, "motional vs low-Rm terminal speed agreement");
     assert_rel_close(vt_mov_cm_s, vt_pow_cm_s, 1e-6, "motional Lorentz force vs Joule power identity");
 }

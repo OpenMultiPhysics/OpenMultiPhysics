@@ -307,6 +307,9 @@ fn solid_adv_component_compliance_and_ks_stress_adjoint_matches_central_fd() {
     );
 }
 
+/// Heat load set on the `heat_source` component and expected back from the extraction.
+const HEAT_LOAD: f64 = 50.0;
+
 #[test]
 fn solid_adv_thermal_component_adjoint_matches_central_fd() {
     let (nx, ny) = (8usize, 6usize);
@@ -332,7 +335,7 @@ fn solid_adv_thermal_component_adjoint_matches_central_fd() {
         ),
     );
     let sink = bld.add("temperature_bc", "ColdSink", 40.0, 140.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let heat = bld.add("heat_source", "HeatInput", 180.0, 40.0, &[("P", f(FnSpec::Const { v: 50.0 }))]);
+    let heat = bld.add("heat_source", "HeatInput", 180.0, 40.0, &[("q", f(FnSpec::Const { v: HEAT_LOAD }))]);
     let comp = bld.add(
         TOPOPT_SOLID_ADV,
         "ThermOpt",
@@ -367,12 +370,26 @@ fn solid_adv_thermal_component_adjoint_matches_central_fd() {
             }
         }
     }
-    // Fallback heat load on right edge if component extraction maps heat_source as volumetric.
-    if nodal_heat.iter().all(|&q| q == 0.0) {
-        for iy in 0..=ny {
-            nodal_heat[nx * (ny + 1) + iy] = 50.0 / ((ny + 1) as f64);
-        }
-    }
+    // The heat load must come from the map extraction (no hand-made substitute). The library attribute of the
+    // `heat_source` kind is `q` (its library unit is W/m^3); the extractor passes the value through unchanged and this
+    // test spreads it over the nodes of the hot side as a lumped nodal load, so the sum over the nodes must equal the
+    // value set on the component exactly, and every loaded node must lie on the hot side (ix = nx).
+    let hot_bc = ext
+        .thermal_bcs
+        .iter()
+        .find(|bc| bc.kind == "heat_source")
+        .expect("extraction must return the heat_source component as a thermal boundary condition");
+    assert!(!hot_bc.nodes.is_empty(), "heat_source extracted with no nodes");
+    assert!(
+        hot_bc.nodes.iter().all(|&(ix, _)| ix == nx),
+        "heat_source nodes must lie on the hot side (ix = {nx}): {:?}",
+        hot_bc.nodes
+    );
+    let total_heat: f64 = nodal_heat.iter().sum();
+    assert!(
+        (total_heat - HEAT_LOAD).abs() <= 1e-12 * HEAT_LOAD,
+        "extracted nodal heat sum {total_heat} differs from the applied {HEAT_LOAD}"
+    );
     assert!(!fixed_temps.is_empty(), "expected extracted Dirichlet temperature nodes");
 
     let interp = ConductivityInterpolation::Simp { p: 3.0, k0: ext.k_solid, k_min: 1.0e-4 * ext.k_solid };

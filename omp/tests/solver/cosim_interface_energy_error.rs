@@ -1,4 +1,4 @@
-//! J22 / J28: End-of-run interface energy-error summary across non-iterated co-simulation couplings.
+//! End-of-run interface energy-error summary across non-iterated co-simulation couplings.
 //!
 //! Verifies:
 //! 1. A coupled DC motor driving a Chrono flywheel shaft and heating a lumped thermal mass reports

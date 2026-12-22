@@ -1,6 +1,6 @@
 {
   "case": "current_heated_bodies",
-  "benchmark": "Coupled electrical-thermal and electro-thermo-elastic benchmarks: Joule-heated wire (MAPDL VM119), current-heated hemispherical shell with hole (MAPDL VM215), and silicon electro-thermal micro-actuator (MAPDL VM223)",
+  "benchmark": "Coupled electrical-thermal benchmarks: Joule-heated wire (MAPDL VM119), current-heated hemispherical shell with hole (MAPDL VM215)",
   "solver": "Ansys Mechanical APDL",
   "version": "2026 R1",
   "date_read": "2026-12-17",
@@ -11,7 +11,7 @@
       "radius_ft": 0.03125,
       "length_ft": 1.0,
       "current_a": 1000.0,
-      "resistance_per_ft_ohm": 1.0e-4,
+      "resistance_per_ft_ohm": 0.0001,
       "k_btu_hr_ft_f": 13.0,
       "h_btu_hr_ft2_f": 5.0,
       "t_ambient_f": 70.0,
@@ -40,32 +40,8 @@
     "reference": {
       "mapdl_current_a": 0.06143,
       "mapdl_power_w": 6.143,
-      "analytic_current_a": 0.06140,
+      "analytic_current_a": 0.0614,
       "analytic_power_w": 6.141
-    }
-  },
-  "vm223": {
-    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM223.html",
-    "model": {
-      "applied_voltage_v": 15.0,
-      "thickness_um": 20.0,
-      "hot_arm_width_um": 40.0,
-      "hot_arm_length_um": 255.0,
-      "cold_arm_width_um": 330.0,
-      "cold_arm_length_um": 1900.0,
-      "flexure_width_um": 75.0,
-      "flexure_length_um": 90.0,
-      "resistivity_300k_ohm_m": 4.2e-4,
-      "silicon_e_pa": 169.0e9,
-      "silicon_nu": 0.22,
-      "silicon_alpha_1_k": 2.9e-6,
-      "silicon_k_w_m_k": 148.0,
-      "t_anchor_k": 300.0
-    },
-    "reference": {
-      "mapdl_tip_deflection_min_um": 27.1,
-      "mapdl_tip_deflection_max_um": 27.9,
-      "literature_target_tip_um": 27.0
     }
   }
 }

@@ -13,7 +13,7 @@
 //!   decreasing subcooling (0.012 at 46.7 K subcooling, 0.70 at saturation) and a convective fraction
 //!   decreasing monotonically (the trend of the Bartolomei void profiles: net vapour generation
 //!   starts downstream of boiling onset);
-//! * the saturated-boiling wall superheat of the RPI closures (7.84 K) within 35 % of the
+//! * the saturated-boiling wall superheat of the RPI closures (7.84 K) within 30 % of the
 //!   correlations of Thom et al. 1965 (10.19 K) and Jens & Lottes 1951 (10.51 K), whose scatter
 //!   against data is of the same order.
 
@@ -85,5 +85,11 @@ fn fvm_rpi_wall_boiling_partition() {
     );
     // Empirical nucleate-boiling correlations (Thom 1965, Jens–Lottes 1951) agree with the
     // mechanistic RPI closures within their ~30–35 % experimental correlation scatter.
-    assert!((dt_sat / thom - 1.0).abs() < 0.35 && (dt_sat / jl - 1.0).abs() < 0.35);
+    crate::common::measure("dt_sat_vs_thom", dt_sat, thom);
+    crate::common::measure("dt_sat_vs_jens_lottes", dt_sat, jl);
+    // Observed -23.0 % (Thom) and -25.4 % (Jens-Lottes); the band is the correlation scatter, not a fit.
+    assert!((dt_sat / thom - 1.0).abs() < 0.30 && (dt_sat / jl - 1.0).abs() < 0.30);
+    // Regression guard (not a reference): the closures are algebraic, the root is deterministic to the
+    // bisection tolerance, so a 1 % pin on the recorded 7.84 K catches a changed closure constant.
+    assert!((dt_sat / 7.84 - 1.0).abs() < 0.01, "saturated superheat {dt_sat} moved from the recorded 7.84 K");
 }

@@ -8,9 +8,12 @@
 //!    Dynamics*, 1967, §4.2):
 //!    $$\Delta P_{\text{exact}} = \frac{8 \mu u_{\max} L}{H^2} = 0.20\text{ Pa}, \qquad
 //!      \Phi_{\text{exact}} = Q\,\Delta P_{\text{exact}} = \frac{16 \mu u_{\max}^2 L d}{3 H} = 1.3333\times 10^{-4}\text{ W}.$$
-//!    Verifies machine-precision discrete continuity (`mass_imbalance_rel < 1e-12`), analytical
-//!    pressure drop and dissipation within `1%` (midpoint inlet quadrature discretization error
-//!    $1/(2 n_y^2) \approx 0.2\%$ at $n_y = 16$), and centerline velocity within `1%`.
+//!    Verifies machine-precision discrete continuity (`mass_imbalance_rel < 1e-12`), the analytical pressure drop
+//!    (rounding level, `1e-9`), the centerline velocity $u_{\max}(1 - 1/n_y^2)$ at the two centre cells (`1e-9`), and the
+//!    dissipation. The solver sums $\mu g^2$ over the shear vertices with end vertices at half weight, with exact
+//!    gradients for this profile, i.e. the trapezoid rule for $\int_0^1 (1-2s)^2 ds = 1/3$, whose error is
+//!    $2/(3 n_y^2)$: $\Phi_h = \Phi_{\text{exact}}(1 + 2/n_y^2)$ (bound `1e-6` at $n_y = 8, 16, 32$). The run uses
+//!    `solver_opts.use_quadratic_wall = true`.
 //! 2. **Coupled Navier–Stokes + CHT discrete adjoint vs centered FD ($< 10^{-5}$):**
 //!    Evaluates `FluidChtProblem::cold_plate_cht_2d` with nonlinear convection (`include_convection = true`)
 //!    via `eval_fluid_cht_all_sensitivities`, verifying exact coupled discrete adjoint sensitivities
@@ -28,20 +31,20 @@
 //! * F. H. Harlow, J. E. Welch, "Numerical calculation of time-dependent viscous incompressible
 //!   flow of fluid with free surface", *Phys. Fluids* 8(12):2182–2189, 1965.
 
+use crate::common::measure;
 use omp::topopt::{
     FlowBoundaryBc, FluidChtObjective, FluidChtProblem, FluidChtSolverCache, eval_fluid_cht,
     eval_fluid_cht_all_sensitivities, solve_fluid_cht_topopt,
 };
 
-#[test]
-fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
-    let nx = 20usize;
-    let ny = 16usize;
-    let lx = 0.20_f64;
-    let ly = 0.02_f64;
-    let mu = 1.0e-3_f64;
-    let u_max = 0.05_f64;
+const POISEUILLE_LX: f64 = 0.20;
+const POISEUILLE_LY: f64 = 0.02;
+const POISEUILLE_MU: f64 = 1.0e-3;
+const POISEUILLE_UMAX: f64 = 0.05;
 
+/// Stokes channel of the module doc with `nx x ny` cells, parabolic inlet sampled at the cell midpoints.
+fn solve_poiseuille(nx: usize, ny: usize) -> (FluidChtProblem, omp::topopt::FluidChtEval) {
+    let (lx, ly, mu, u_max) = (POISEUILLE_LX, POISEUILLE_LY, POISEUILLE_MU, POISEUILLE_UMAX);
     let mut prob = FluidChtProblem::new(nx, ny, lx, ly);
     prob.depth_m = 1.0;
     prob.rho_fluid_kg_m3 = 0.0;
@@ -62,6 +65,15 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
     let open_fluid = vec![1.0_f64; prob.n_cells()];
     let mut cache = FluidChtSolverCache::default();
     let ev = eval_fluid_cht(&prob, &open_fluid, false, &mut cache).expect("Poiseuille solve");
+    (prob, ev)
+}
+
+#[test]
+fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
+    let nx = 20usize;
+    let ny = 16usize;
+    let (lx, ly, mu, u_max) = (POISEUILLE_LX, POISEUILLE_LY, POISEUILLE_MU, POISEUILLE_UMAX);
+    let (prob, ev) = solve_poiseuille(nx, ny);
 
     // 1. Machine-precision discrete continuity.
     assert!(ev.mass_imbalance_rel < 1e-12, "Stokes Poiseuille mass imbalance {:.3e} >= 1e-12", ev.mass_imbalance_rel);
@@ -71,24 +83,53 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
     let q_exact = (2.0 / 3.0) * u_max * ly * prob.depth_m;
     let phi_exact = dp_exact * q_exact;
 
-    // 1% tolerance accounts for cell-midpoint discretization of the parabolic inlet profile
-    // (1 / (2 * ny^2) ~ 0.20% at ny = 16).
+    // The channel solution is the exact parabola at the cell centres, so the pressure drop reproduces the closed form to
+    // rounding (observed 2.8e-15; bound 1e-9).
     let dp_rel = (ev.pressure_drop_pa - dp_exact).abs() / dp_exact;
+    measure("poiseuille_dp_rel", dp_rel, 0.0);
     assert!(
-        dp_rel < 0.01,
+        dp_rel < 1e-9,
         "Poiseuille dP={:.6} Pa vs exact={:.6} Pa (rel={:.3e})",
         ev.pressure_drop_pa,
         dp_exact,
         dp_rel
     );
+    // The solver evaluates the dissipation as mu * sum over the (ny + 1) shear vertices of (dx dy / weight) g_j^2, with
+    // g_j the wall-normal velocity gradient at vertex j (end vertices carry half weight). For the cell-centred parabola
+    // g_j equals the exact gradient 4 u_max (1 - 2 s_j) / H at s_j = j / ny (checked by hand for the interior difference
+    // quotient and for the quadratic wall stencil (3 u_0 - u_1 / 3) / dy, both exact), so the sum is the trapezoid rule
+    // for f(s) = (1 - 2 s)^2 whose exact integral is 1/3. The trapezoid error is h^2 / 12 (f'(1) - f'(0)) = 2 / (3 ny^2),
+    // so Phi_h = Phi (1 + 2 / ny^2) (= 1 + 1/128 for ny = 16, the observed deviation). This is not dp * Q_h (the
+    // midpoint-sum flow rate factor 1 + 1/(2 ny^2) is a different quantity). The factor scales with ny, checked at
+    // ny = 8 and 32 below.
+    let phi_trap = phi_exact * (1.0 + 2.0 / (ny * ny) as f64);
     let phi_rel = (ev.power_dissipation_w - phi_exact).abs() / phi_exact;
+    measure("poiseuille_phi_rel", phi_rel, 2.0 / (ny * ny) as f64);
+    let phi_rel_h = (ev.power_dissipation_w - phi_trap).abs() / phi_trap;
     assert!(
-        phi_rel < 0.01,
-        "Poiseuille dissipation={:.6e} W vs exact={:.6e} W (rel={:.3e})",
+        phi_rel_h < 1e-6,
+        "Poiseuille dissipation={:.6e} W vs trapezoid-sampled closed form={:.6e} W (rel={:.3e})",
         ev.power_dissipation_w,
-        phi_exact,
-        phi_rel
+        phi_trap,
+        phi_rel_h
     );
+    for ny2 in [8usize, 32] {
+        let (p2, ev2) = solve_poiseuille(nx, ny2);
+        let q2 = (2.0 / 3.0) * u_max * ly * p2.depth_m;
+        let phi2 = dp_exact * q2 * (1.0 + 2.0 / (ny2 * ny2) as f64);
+        let rel2 = (ev2.power_dissipation_w - phi2).abs() / phi2;
+        measure(&format!("poiseuille_phi_trapezoid_rel_ny{ny2}"), rel2, 0.0);
+        assert!(
+            rel2 < 1e-6,
+            "ny = {ny2}: dissipation {:.6e} W vs trapezoid closed form {phi2:.6e} W (rel={rel2:.3e})",
+            ev2.power_dissipation_w
+        );
+        assert!(
+            (ev2.pressure_drop_pa - dp_exact).abs() < 1e-9 * dp_exact,
+            "ny = {ny2}: dP {} vs {dp_exact}",
+            ev2.pressure_drop_pa
+        );
+    }
 
     // 3. Centerline velocity at mid-channel matches parabolic peak u_max.
     let mid_i = nx / 2;
@@ -96,8 +137,9 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
     // At y = H/2 +/- dy/2, exact parabola value is u_max * (1 - 1/ny^2).
     let u_mid_exact = u_max * (1.0 - 1.0 / ((ny * ny) as f64));
     let u_rel = (u_center_avg - u_mid_exact).abs() / u_mid_exact;
+    measure("poiseuille_u_center_rel", u_rel, 0.0);
     assert!(
-        u_rel < 0.01,
+        u_rel < 1e-9,
         "Poiseuille centerline u={:.6} vs exact={:.6} (rel={:.3e})",
         u_center_avg,
         u_mid_exact,

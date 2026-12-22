@@ -6,23 +6,19 @@
 //! Skips when there is no adapter or the adapter has no `SHADER_F64` (Metal and DirectX 12: the f32 refinement path is
 //! covered by gpu_cg_bicgstab_vs_cpu).
 
-use omp::pde::gpu::{self, GpuCsr, Precision};
+use omp::pde::gpu::{GpuCsr, Precision};
 use omp::pde::sparse::{gallery, norm2};
 use omp::pde::{IdentityPrecond, Jacobi, SolverOptions, cg};
 
 #[test]
 fn gpu_f64_native() {
-    match gpu::status() {
-        Ok(info) if info.has_f64 => println!("adapter {} ({}) supports SHADER_F64", info.name, info.backend),
-        Ok(info) => {
-            eprintln!("skipping gpu_f64_native: adapter {} ({}) has no SHADER_F64", info.name, info.backend);
-            return;
-        }
-        Err(e) => {
-            eprintln!("skipping gpu_f64_native: {e}");
-            return;
-        }
+    let Some(info) = crate::require_pde_gpu() else { return };
+    if !info.has_f64 {
+        // a capability of the adapter, not a defect: Metal, for one, has no 64-bit floats in shaders
+        crate::common::skip_note(&format!("adapter {} ({}) has no SHADER_F64", info.name, info.backend));
+        return;
     }
+    println!("adapter {} ({}) supports SHADER_F64", info.name, info.backend);
     let a = gallery::poisson_3d::<f64>(24, 24, 24);
     let n = a.nrows();
     let b: Vec<f64> = (0..n).map(|i| 1.0 + ((i % 17) as f64) / 17.0).collect();

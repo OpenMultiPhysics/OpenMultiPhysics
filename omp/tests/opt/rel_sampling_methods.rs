@@ -9,6 +9,7 @@
 //! `3 - u_1` in three dimensions has 7.5 % at 2000 directions; subset simulation of `P_f = 1e-3` (N = 1000, p0 = 0.1)
 //! scatters by about 37 % (99.5 % band 0.48 - 2.36 times `P_f`).
 
+use crate::common::measure;
 use omp::opt::copula::{erfc, norm_cdf};
 use omp::opt::reliability::{
     FormSettings, LimitState, SamplingSettings, StdNormalMap, crude_mc, directional_sampling, form, gamma_q,
@@ -57,7 +58,9 @@ fn ispud_variance_reduction_against_crude_monte_carlo() {
     let set = SamplingSettings { n_samples: n, seed: 7, ..Default::default() };
     let r = ispud(&ls, &map, &f, &set).unwrap();
     let rel = (r.pf - PF_PARABOLA).abs() / PF_PARABOLA;
-    assert!(rel < 0.10, "ISPUD Pf = {} vs {PF_PARABOLA} (rel. error {rel:.3}, cov {:.3})", r.pf, r.cov);
+    // 400 lines at a per-line CoV of 0.478 give a 2.4 % estimator CoV: 3 sd = 7.2 %.
+    measure("ispud_pf_rel", rel, 0.0);
+    assert!(rel < 0.075, "ISPUD Pf = {} vs {PF_PARABOLA} (rel. error {rel:.3}, cov {:.3})", r.pf, r.cov);
     assert!(r.cov < 0.04, "ISPUD cov {}", r.cov);
     // variance of the crude estimator at the same number of samples
     let var_crude = PF_PARABOLA * (1.0 - PF_PARABOLA) / n as f64;
@@ -92,6 +95,7 @@ fn importance_sampling_at_the_design_point_beats_crude_monte_carlo() {
         importance_sampling(&ls, &map, &f.u_star, &SamplingSettings { n_samples: n, seed: 5, ..Default::default() })
             .unwrap();
     let rel = (r.pf - PF_PARABOLA).abs() / PF_PARABOLA;
+    measure("is_pf_rel", rel, 0.0);
     assert!(rel < 0.12, "IS Pf = {} vs {PF_PARABOLA} (rel. error {rel:.3})", r.pf);
     assert!(r.cov < 0.06, "IS cov {}", r.cov);
     let var_crude = PF_PARABOLA * (1.0 - PF_PARABOLA) / n as f64;
@@ -110,6 +114,7 @@ fn directional_simulation_linear_limit_state_in_three_dimensions() {
         directional_sampling(&ls, &map, &SamplingSettings { n_samples: 2000, seed: 3, ..Default::default() }).unwrap();
     let exact = norm_cdf(-3.0);
     let rel = (r.pf - exact).abs() / exact;
+    measure("ds_pf_rel", rel, 0.0);
     assert!(rel < 0.18, "DS Pf = {} vs {exact} (rel. error {rel:.3}, cov {:.3})", r.pf, r.cov);
     assert!(r.cov < 0.10, "DS cov {}", r.cov);
     // only directions with a_1 > 3 / r_max = 0.3 cross the limit state within r_max = 10: a fraction (1 - 0.3) / 2 = 0.35
@@ -124,6 +129,7 @@ fn subset_simulation_small_probability() {
     let ls = LimitState::from_fn(move |x| beta - x[0]);
     let r =
         subset_simulation(&ls, &map, &SamplingSettings { n_samples: 1000, seed: 21, ..Default::default() }).unwrap();
+    measure("subset_pf_rel", r.pf / 1.0e-3 - 1.0, 0.0);
     assert!(
         (0.48e-3..=2.4e-3).contains(&r.pf),
         "subset simulation Pf = {} outside 99.5% band [0.48e-3, 2.4e-3] (exact 1e-3)",

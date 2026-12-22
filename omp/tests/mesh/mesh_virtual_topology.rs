@@ -17,7 +17,7 @@ fn n_patches(m: &fe::Mesh) -> usize {
 }
 
 #[test]
-fn e7a_virtual_topology_merges_faces() {
+fn virtual_topology_merges_faces() {
     let m0 = boxed();
     assert_eq!(n_patches(&m0), 6, "a box has six faces");
     let g = patch_graph(&m0).unwrap();

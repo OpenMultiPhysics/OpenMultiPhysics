@@ -111,9 +111,14 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     let fat =
         gear_fatigue_life_from_duty(&ev_gear, &torque_hist, &speed_hist, dt, fat_opts).expect("gear fatigue life");
     assert!((fat.pinion_cycles - ((n - 1) as f64) * (4500.0 / 60.0) * dt).abs() < 1e-9);
-
-    // Closed-form Basquin + Haibach Miner sum check: sum_i (dn_i / N_i)
     let r_ref = rate_gear_pair(&ev_gear, 240.0, 4500.0, fat_opts).expect("ref EV gear rating");
+
+    // Closed-form Basquin + Haibach Miner sum check: sum_i (dn_i / N_i). The S-N curve is a finite-life Basquin line
+    // through (N = 1e3, 2 sigma_FP) and the endurance knee (N = 3e6, sigma_FP) for bending, and through (1e5, 1.6 sigma_HP)
+    // and (5e7, sigma_HP) for contact, continued past the knee by a Haibach branch of exponent 2k - 1 with k = -1 / b
+    // (b: log-log slope of the finite-life line). The strengths sigma_FP and sigma_HP are read from the gear material.
+    // The knee positions and the 2x / 1.6x static factors are the model's S-N definition, repeated here: the check
+    // protects the damage summation (weights, cycle counts, branches), it does not validate those constants.
     let basquin_haibach_n = |s: f64, s1: f64, n1: f64, s2: f64, n2: f64| -> f64 {
         let b_exp = (s2 / s1).ln() / (n2 / n1).ln();
         let k_exp = -1.0 / b_exp;
@@ -160,7 +165,51 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     )
     .expect("Campbell NVH");
     assert_eq!(camp.rpm_axis.len(), 21);
+    // the run-up covers the requested speed range and tracks the gear mesh orders z1, 2 z1 and the 2p EM order 8
+    assert!(
+        (camp.rpm_axis[0] - 1000.0).abs() < 1e-9 && (camp.rpm_axis[20] - 6000.0).abs() < 1e-9,
+        "{:?}",
+        camp.rpm_axis
+    );
+    for want in [ev_gear.z1 as f64, 2.0 * ev_gear.z1 as f64, 8.0] {
+        assert!(camp.orders.iter().any(|o| (o - want).abs() < 1e-9), "order {want} not tracked: {:?}", camp.orders);
+    }
+    assert!(
+        camp.peak_spl_rpm >= 1000.0 && camp.peak_spl_rpm <= 6000.0,
+        "peak SPL at {} rpm is outside the swept range",
+        camp.peak_spl_rpm
+    );
     assert!(camp.peak_spl_dba.is_finite() && camp.peak_spl_dba > 20.0);
+    // Order tracking: an order o excites a housing mode of frequency f_m when o rpm / 60 = f_m, i.e. at
+    // rpm = 60 f_m / o. The radiated level of that order has a local maximum there (a single-degree-of-freedom
+    // resonance with damping ratio 0.02-0.025 is 20 dB or more above its flanks; the radiation efficiency is flat
+    // above the coincidence of the 0.28 m equivalent radius). The 21-point run-up has a 250 rpm step, so the grid
+    // point nearest to the resonance is at most 125 rpm away (at most 8 dB below the peak for z1 = 19 and 2 z1 = 38 against 20 dB or more at the flanks): the
+    // largest of the three nearest levels exceeds the levels 750 rpm to either side by at least 6 dB.
+    let housing = EdriveHousingAcousticModel::default();
+    let step_rpm = (camp.rpm_axis[1] - camp.rpm_axis[0]).abs();
+    let mut n_res = 0usize;
+    for (io, &o) in camp.orders.iter().enumerate() {
+        for m in &housing.modes {
+            let rpm_res = 60.0 * m.freq_hz / o;
+            let idx = ((rpm_res - camp.rpm_axis[0]) / step_rpm).round();
+            if idx < 3.0 || idx > (camp.rpm_axis.len() - 4) as f64 {
+                continue;
+            }
+            let i = idx as usize;
+            let local = (i - 1..=i + 1).map(|k| camp.order_spl_dba[k][io]).fold(f64::NEG_INFINITY, f64::max);
+            let flank = camp.order_spl_dba[i - 3][io].max(camp.order_spl_dba[i + 3][io]);
+            crate::common::measure(&format!("nvh_order{o}_mode{:.0}", m.freq_hz), local - flank, 10.0);
+            assert!(
+                // measured peak-to-flank margins 16.1 to 23.0 dB; 10 dB is 1.6 times below the smallest
+                local > flank + 10.0,
+                "order {o}: no resonance peak near {rpm_res:.0} rpm (mode {:.0} Hz): local {local:.1} dB(A) vs flanks {flank:.1} dB(A)",
+                m.freq_hz
+            );
+            n_res += 1;
+        }
+    }
+    assert!(n_res >= 2, "the run-up must cross at least two housing resonances, crossed {n_res}");
     assert!(camp.loudness.loudness_sone >= 0.0 && camp.loudness.loudness_sone.is_finite());
     assert!(camp.sharpness_acum.is_finite() && camp.roughness_asper.is_finite());
     assert!(!camp.order_tracking.rpm_axis.is_empty());

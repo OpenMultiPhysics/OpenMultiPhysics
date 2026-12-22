@@ -33,11 +33,8 @@ fn bed(mode: MulticoreMode) -> Project {
 
 #[test]
 fn multicore_settling() {
-    if !omp::chrono::multicore_available() {
-        if matches!(std::env::var("OMP_REQUIRE_MULTICORE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE")) {
-            panic!("OMP_REQUIRE_MULTICORE is set, but OpenMultiPhysics was built without Chrono::Multicore");
-        }
-        eprintln!("skipped: Chrono::Multicore unavailable");
+    if !crate::common::require_or_skip("OMP_REQUIRE_MULTICORE", omp::chrono::multicore_available(), "Chrono::Multicore")
+    {
         return;
     }
     let p = bed(MulticoreMode::On);

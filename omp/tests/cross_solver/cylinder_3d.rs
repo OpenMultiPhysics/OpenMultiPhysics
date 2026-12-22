@@ -11,8 +11,10 @@
 //!   - Pulsed 3D-3Z (peak Re = 100, 8 s): `C_D,max = 3.2978` (FeatFlow) / `3.3084` (CFX),
 //!     `C_L,min = -0.0110` (FeatFlow) / `-0.0113` (CFX).
 //!
-//! Solved in OMP with `cfd_domain` (`3D (D3Q19)`, `omp-lbm`) in a no-slip square duct with an
-//! upstream entry length so the 3D square-duct Poiseuille profile develops before the cylinder.
+//! Solved in OMP with `cfd_domain` (`3D (D3Q19)`, `omp-lbm`) in a no-slip square duct with the published inlet
+//! profile (`Parabolic inlet / pressure outlet`: the product of the two parabolas across the walled axes, unit mean,
+//! peak 2.25 U_mean = 0.45 m/s) and a pressure outlet, run for 25 s (2 flow-through times of the mean velocity) so
+//! that the last quarter is steady.
 //! Gated on `require_lbm()` and `skip_if_slow`.
 //!
 //! Reference provenance:
@@ -31,6 +33,7 @@ struct Steady3dRef {
     u_mean_m_s: f64,
     ref_cd: f64,
     ref_cl: f64,
+    ref_dp_pa: f64,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +75,7 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
             ("u_ref", n(u_mean)),
             ("dir", v3(1.0, 0.0, 0.0)),
             ("u_lat", n(0.04)),
-            ("bc_x", ch("Far field (free stream)")),
+            ("bc_x", ch("Parabolic inlet / pressure outlet")),
             ("bc_y", ch("No-slip walls")),
             ("bc_z", ch("No-slip walls")),
             ("frame_px", i(32)),
@@ -86,11 +89,18 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
         cyl_asset("Cylinder", [-0.5 * l + 0.50, -0.005, -0.5 * h], [-0.5 * l + 0.50, -0.005, 0.5 * h], 0.5 * d),
     );
     bld.con(cyl, "domain", dom, "objects");
+    // Pressure drop probes on the centre line z = 0 (mid height) and y = -0.005 (cylinder axis), at the front and rear
+    // stagnation points of the benchmark (x = 0.45 and 0.55 m from the inlet, domain centre at x = 1.25 m). The probes sit
+    // 0.005 m outside the cylinder surface (0.4 cell) so that they are in fluid cells of the staircase voxelisation.
+    let p_front = bld.add("cfd_probe", "FrontProbe", 100.0, 60.0, &[("pos", v3(-0.5 * l + 0.45 - 0.005, -0.005, 0.0))]);
+    let p_back = bld.add("cfd_probe", "BackProbe", 100.0, 120.0, &[("pos", v3(-0.5 * l + 0.55 + 0.005, -0.005, 0.0))]);
+    bld.con(p_front, "domain", dom, "objects");
+    bld.con(p_back, "domain", dom, "objects");
 
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
     p.study.gravity = [0.0; 3];
-    p.study.t_end = 8.0;
+    p.study.t_end = 25.0;
     p.study.dt = 0.05;
     p.study.out_dt = 0.05;
 
@@ -114,13 +124,30 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
         s3d.ref_cl,
     );
 
-    // 25% tolerance on C_D covers 8 cells/D staircase voxelization, uniform inlet entry-length
-    // development vs exact prescribed 3D square-duct Poiseuille profile, and finite lattice Mach.
+    // Pressure drop between the stagnation probes (time average of the last quarter, like the forces).
+    let pf = channel(&r, "FrontProbe", "gauge pressure");
+    let pb = channel(&r, "BackProbe", "gauge pressure");
+    let m0 = pf.len() * 3 / 4;
+    let dp = (pf[m0..].iter().sum::<f64>() - pb[m0..].iter().sum::<f64>()) / (pf.len() - m0) as f64;
+    measure("cd", cd, s3d.ref_cd);
+    measure("cl", cl, s3d.ref_cl);
+    measure("dp_pa", dp, s3d.ref_dp_pa);
+
+    // Observed with the published inlet profile: C_D +9.7 % (6.786 vs 6.185), C_L 0.0222 (0.0128 above the published
+    // 0.0094), dp +6.7 % (0.182 vs 0.171 Pa). The uniform inlet of the earlier run gave -13.6 %, +0.034 and -33 %; the
+    // entry-length mismatch is gone. Limits are about 1.5x the observed deviation.
+    // C_D: 15 %. The remainder is the 8 cells per diameter staircase voxelisation and the finite lattice Mach number.
     assert!(
-        rel(cd, s3d.ref_cd) < 0.25,
+        rel(cd, s3d.ref_cd) < 0.15,
         "DFG 3D-1Z C_D = {cd:.4} vs FeatFlow/CFX/OpenFOAM {:.4}",
         s3d.ref_cd
     );
-    // Asymmetric placement closer to bottom wall produces a small positive lift (|C_L| << C_D).
-    assert!(cl.abs() < 0.25, "DFG 3D-1Z C_L = {cl:.5} unexpectedly large vs ref {:.6}", s3d.ref_cl);
+    // C_L is the small asymmetry of the off-centre cylinder (published 0.009401, 0.15 % of C_D). Its sensitivity to the
+    // offset is about 0.0094 / 0.005 m = 1.9 per metre; the 8-cell staircase puts the axis within half a cell (6 mm)
+    // of the intended position, which is up to 0.012, and the bounce-back wall position adds a similar amount.
+    // The band is absolute, 0.02 (1.6x the 0.0128 observed, 0.3 % of C_D).
+    assert!((cl - s3d.ref_cl).abs() < 0.02, "DFG 3D-1Z C_L = {cl:.5} vs published {:.6}", s3d.ref_cl);
+    // Pressure drop between the stagnation points: 10 % (probe offset 0.4 cell from the surface, staircase body, lattice
+    // pressure noise).
+    assert!(rel(dp, s3d.ref_dp_pa) < 0.10, "DFG 3D-1Z dp = {dp:.4} Pa vs published {:.4} Pa", s3d.ref_dp_pa);
 }

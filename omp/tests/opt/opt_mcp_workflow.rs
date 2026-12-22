@@ -22,12 +22,18 @@
 //!    Analytic first-order reference:
 //!    - `mu_Vout ≈ 5.000 V`
 //!    - `sigma_Vout ≈ sqrt((0.5 * 0.5)^2 + (2.5e-3 * 50)^2 * (2 - 2 * 0.7)) ≈ 0.2681 V`
-//!      (500 LHS samples + truncation: `|mu - 5.0| < 0.08 V`, `|sigma - 0.2681| < 0.05 V`)
-//!    - `C_pk ≈ (5.6 - 5.0) / (3 * 0.2681) ≈ 0.746` (`in [0.55, 1.05]`)
-//!    - `P_f = P(V_out > 5.4) ≈ Phi(-0.4 / 0.2681) = Phi(-1.492) ≈ 0.0678` (`in [0.025, 0.13]`),
-//!      `beta = -Phi^{-1}(P_f) ≈ 1.492` (`in [1.1, 2.0]`)
-//!    - `Vs` variance share `≈ 0.0625 / 0.071875 ≈ 0.87` (`sobol_first(Vs) > 0.70`).
+//!    - `C_pk ≈ (5.6 - 5.0) / (3 * 0.2681) ≈ 0.746`
+//!    - `P_f = P(V_out > 5.4) ≈ Phi(-0.4 / 0.2681) = Phi(-1.492) ≈ 0.0678`, `beta ≈ 1.492`
+//!    - `Vs` variance share `≈ 0.0625 / 0.071875 ≈ 0.87` (`|sobol_first(Vs) - 0.869| < 0.02`).
+//!
+//!    The first-order values are approximate (V is nonlinear in R1, R2). Exact values by 2D Gauss-Hermite style
+//!    quadrature over the correlated resistor pair and the closed-form normal tail in `Vs` (the 6-sigma truncation
+//!    is negligible): `mu = 5.0000 V`, `sigma = 0.26825 V`, `Cpk = 0.7456`, `P_f = 0.0689`, `beta = 1.484`.
+//!    With 500 samples the sampling standard deviations are about 0.0113 (`P_f`), 0.0085 V (`sigma`) and 0.012 V
+//!    (`mu`). The asserted bands are the exact values +- 3 sampling sd: `P_f in [0.035, 0.103]`, `beta in [1.26, 1.82]`,
+//!    `|mu - 5| < 0.036 V`, `|sigma - 0.26825| < 0.026 V`, `Cpk in [0.64, 0.88]`.
 
+use crate::common::measure;
 use omp::mcp::tools::{Access, Local, MAX_OUT, call_tool};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -281,14 +287,19 @@ fn mcp_end_to_end_monte_carlo_uq() {
 
     // Reliability checks vs analytic first-order Gaussian divider reference (pf ≈ 0.0678, beta ≈ 1.492)
     let pf = mc_j["pf"].as_f64().expect("finite pf");
-    assert!((0.025..0.13).contains(&pf), "pf = {pf} outside expected [0.025, 0.13] (analytic ~0.0678)");
+    // Exact P_f = 0.0689 (quadrature, see header). The estimator is a binomial fraction of 500 samples (sd 0.0113 at
+    // most; LHS only reduces it) of a PCE surrogate that is exact to its q2_loo, so the band is exact +- 3 sd.
+    measure("mc_pf", pf, 0.0689);
+    assert!((0.035..0.103).contains(&pf), "pf = {pf} outside expected [0.035, 0.103] (exact 0.0689)");
     let ci = mc_j["pf_ci95"].as_array().expect("pf_ci95 array");
     assert_eq!(ci.len(), 2);
     let ci_lo = ci[0].as_f64().unwrap();
     let ci_hi = ci[1].as_f64().unwrap();
     assert!(0.0 <= ci_lo && ci_lo <= pf && pf <= ci_hi && ci_hi <= 1.0 && ci_hi > ci_lo, "invalid pf_ci95: {ci:?}");
     let beta = mc_j["reliability_beta"].as_f64().expect("finite reliability_beta");
-    assert!((1.1..2.0).contains(&beta), "reliability_beta = {beta} outside expected [1.1, 2.0] (analytic ~1.492)");
+    // beta = -Phi^-1(pf): the pf band [0.035, 0.103] maps to [1.264, 1.812] around the exact 1.484.
+    measure("mc_beta", beta, 1.484);
+    assert!((1.26..1.82).contains(&beta), "reliability_beta = {beta} outside expected [1.26, 1.82] (exact 1.484)");
 
     // PCE surrogate quality check
     let sdiag = mc_j["surrogate_diag"].as_array().expect("surrogate_diag");
@@ -302,9 +313,14 @@ fn mcp_end_to_end_monte_carlo_uq() {
     let mean = st["mean"].as_f64().unwrap();
     let std = st["std"].as_f64().unwrap();
     let cpk = st["cpk"].as_f64().expect("finite cpk");
-    assert!((mean - 5.0).abs() < 0.08, "mean Vout = {mean} V vs analytic 5.0 V");
-    assert!((std - 0.2681).abs() < 0.05, "std Vout = {std} V vs analytic ~0.2681 V");
-    assert!((0.55..1.05).contains(&cpk), "Cpk = {cpk} outside expected [0.55, 1.05] (analytic ~0.746)");
+    // Sampling sd of 500 samples: mean 0.012 V, std 0.0085 V (sigma / sqrt(2 (n - 1))); bands are exact +- 3 sd.
+    // Cpk = (USL - mean) / (3 std) over mean in 5 +- 0.036, std in 0.26825 +- 0.026 spans [0.64, 0.88] around 0.7456.
+    measure("mc_mean_v", mean, 5.0);
+    measure("mc_std_v", std, 0.26825);
+    measure("mc_cpk", cpk, 0.7456);
+    assert!((mean - 5.0).abs() < 0.036, "mean Vout = {mean} V vs exact 5.0 V");
+    assert!((std - 0.26825).abs() < 0.026, "std Vout = {std} V vs exact 0.26825 V");
+    assert!((0.64..0.88).contains(&cpk), "Cpk = {cpk} outside expected [0.64, 0.88] (exact 0.7456)");
 
     let sens = st["top_sensitivities"].as_array().expect("top_sensitivities");
     assert_eq!(sens.len(), 3);
@@ -321,7 +337,10 @@ fn mcp_end_to_end_monte_carlo_uq() {
         }
     }
     let vs_s1 = vs_s1.expect("Vs present in sensitivities");
-    assert!(vs_s1 > 0.70, "expected Vs S_1 > 0.70 (analytic ~0.87), got {vs_s1}");
+    // Exact first-order index of Vs: 0.25 E[g]^2 / Var(V) = 0.869 (g = R2 / (R1 + R2)).
+    measure("mc_sobol_vs", vs_s1, 0.869);
+    // Observed 0.8686 (deviation 4.5e-4: the 32-point PCE surrogate is near exact for this smooth ratio); bound 0.02.
+    assert!((vs_s1 - 0.869).abs() < 0.02, "expected Vs S_1 = 0.869 (analytic), got {vs_s1}");
 
     // Verify get_design_space_summary exposes MC summary cleanly under MAX_OUT
     let sum_j = ok_json(&l, "get_design_space_summary", json!({"include_mc": true, "include_log": true}));

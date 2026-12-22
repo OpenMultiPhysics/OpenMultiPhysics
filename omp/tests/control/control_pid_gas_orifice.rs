@@ -8,7 +8,7 @@ use crate::common::*;
 
 #[test]
 fn pid_orifice_opening_holds_the_tank_pressure_with_the_choked_flow_opening() {
-    if !omp::gas::cantera::available() {
+    if !require_cantera() {
         return;
     }
     let (mdot, p_sp, cd, d) = (4e-3, 3e5, 0.8, 0.005);

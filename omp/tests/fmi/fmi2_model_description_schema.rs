@@ -123,3 +123,40 @@ fn fmi2_description_parses_back_into_the_interface() {
         assert_eq!(md.variable(&i.name).unwrap().vr, i.vr);
     }
 }
+
+
+// FMI and TDPF availability queries
+mod merged_fmi_and_tdpf_availability {
+    use omp::chrono::{FmiInstance, Sim, fmi_available, sensor_available, tdpf_available};
+
+    #[test]
+    fn fmi_and_tdpf_availability_queries() {
+        let s_avail = sensor_available();
+        let f_avail = fmi_available();
+        let t_avail = tdpf_available();
+
+        assert!(
+            (0..=2).contains(&s_avail),
+            "sensor_available() returned out-of-range status code {s_avail} (expected 0..=2)"
+        );
+
+        // When TDPF is unavailable (or given a nonexistent H5 path), tdpf_create must return Err cleanly.
+        let mut sim = Sim::new(false).expect("create Sim");
+        let tdpf_res = sim.tdpf_create("nonexistent_hydro_data_file.h5", 0.01);
+        assert!(
+            tdpf_res.is_err(),
+            "tdpf_create should return Err for unavailable module or nonexistent H5 (tdpf_available={t_avail})"
+        );
+        let tdpf_err = tdpf_res.unwrap_err();
+        assert!(!tdpf_err.is_empty(), "tdpf_create returned empty error string");
+
+        // Similarly, FmiInstance::load on a nonexistent FMU must return Err cleanly without crashing.
+        let fmi_res = FmiInstance::load(None, "probe_fmu", "nonexistent_model.fmu", "");
+        assert!(
+            fmi_res.is_err(),
+            "FmiInstance::load should return Err for unavailable module or nonexistent FMU (fmi_available={f_avail})"
+        );
+        let fmi_err = fmi_res.err().unwrap();
+        assert!(!fmi_err.is_empty(), "FmiInstance::load returned empty error string");
+    }
+}

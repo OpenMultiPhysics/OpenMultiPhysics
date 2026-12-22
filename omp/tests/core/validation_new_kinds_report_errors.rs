@@ -77,8 +77,8 @@ fn solid_toolkit_misuse() {
     expect(
         "solid_elastic_2d next to a body",
         &b.p,
-        true,
-        "must either run standalone or have all other model components wired",
+        false,
+        "coexists with other physics and will run as a companion standalone analysis",
     );
 }
 
@@ -103,8 +103,8 @@ fn twofluid_flow_misuse() {
     expect(
         "two-phase flow next to a body",
         &b.p,
-        true,
-        "must either run standalone or have all other model components wired",
+        false,
+        "coexists with other components: it will run as a companion standalone solver",
     );
 }
 

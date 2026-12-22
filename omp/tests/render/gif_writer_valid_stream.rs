@@ -278,6 +278,19 @@ fn gif_is_a_valid_looping_stream_of_the_frames() {
     assert_eq!(g.palette.len(), 256);
     let idx = lzw_decode(&g.frames[0].data, 8).unwrap();
     assert_eq!(idx.len(), 64 * 64);
+    // colour error of the 256-entry palette on the 4096-colour ramp (a surface in RGB space): measured here, the bound
+    // is set from the run (the quantizer is not specified by the format)
+    let ramp_img = image::open(&ramp[0]).unwrap().to_rgb8();
+    let worst_ramp = ramp_img
+        .pixels()
+        .enumerate()
+        .map(|(i, p)| (0..3).map(|c| (p[c] as i32 - g.palette[idx[i] as usize][c] as i32).abs()).max().unwrap())
+        .max()
+        .unwrap();
+    crate::common::measure("gif_ramp_worst_level_error", worst_ramp as f64, f64::NAN);
+    // Regression guard, 24 levels against the 15 observed: the quantizer is not specified by the format, so no
+    // closed form bounds the error of 16 colours sharing an entry
+    assert!(worst_ramp <= 24, "worst colour error of the 256-entry palette {worst_ramp} levels");
 
     // ---- a frame wider than 960 pixels is scaled down to 960 (height 20 -> round(20 * 960 / 1000) = 19)
     let wide = vec![{

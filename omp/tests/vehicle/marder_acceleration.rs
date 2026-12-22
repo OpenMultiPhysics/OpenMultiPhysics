@@ -15,23 +15,28 @@
 //! * Kinematic consistency: displacement equals `∫ v dt` (3 %) and straight-line stability.
 //! * Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground with SMC contact,
 //!   e = 0.10, `BrakeType::SHAFTS`, dt = 0.5 ms, `init_pos z = 0.79 m`, default tracked-vehicle VI cap = 150:
-//!   2.16 m and 1.40 m/s at 3 s; 10–12 % tolerances cover track-shoe contact and rolling losses).
+//!   2.16 m and 1.40 m/s at 3 s; 3 % tolerances (measured −0.1 % and +0.04 %) cover track-shoe contact and rolling losses).
+//!
+//! Only the energy and tractive-force bounds and the kinematic consistency are physics-based (the bounds are upper
+//! bounds, so a model with too little traction still passes them); the pinned speed and distance are regression
+//! guards of this model, not a validation against measured acceleration.
 
 use crate::common::*;
 
 #[test]
 fn marder_acceleration() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let mut bld = B::new("Marder acceleration", "");
+    let row = ("vehicle_tracked", "model", "Marder");
     let v = bld.add(
-        "vehicle_tracked",
+        row.0,
         "Marder",
         300.0,
         100.0,
         &[
-            ("model", ch("Marder")),
+            (row.1, ch(row.2)),
             ("engine", ch("Simple map")),
             ("transmission", ch("Automatic (simple map)")),
             ("brake", ch("Shafts")),
@@ -92,8 +97,10 @@ fn marder_acceleration() {
 
     // Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground after upstream
     // e = 0.10, `SHAFTS` brake, and released-clutch fixes; gentle contact z = 0.79 m, dt = 5e-4, BB cap = 150)
-    assert!(rel(dx, 2.16) < 0.10, "distance {dx} m vs regression-guard baseline 2.16 m");
-    assert!(rel(v3s, 1.40) < 0.12, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.40 m/s");
+    crate::common::measure("dx", dx, 2.16);
+    crate::common::measure("v3", v3s, 1.40);
+    assert!(rel(dx, 2.16) < 0.03, "distance {dx} m vs regression-guard baseline 2.16 m");
+    assert!(rel(v3s, 1.40) < 0.03, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.40 m/s");
     assert!(speed[at(3.0)] > speed[at(1.0)], "speed {} -> {}", speed[at(1.0)], speed[at(3.0)]);
     // kinematic consistency: displacement equals integral of forward speed
     let dx_int: f64 =

@@ -31,14 +31,14 @@
 //!   ($\Delta T = 53\text{ K}$).
 //! - `mag_domain_axi` (`Solid conductor`) solves the 2D axisymmetric harmonic MQS problem including
 //!   skin and proximity redistribution, yielding $P_\text{billet} \approx 22.4\text{ W}$ at 293 K
-//!   increasing to $\approx 24.3\text{ W}$ near 346 K and $P_\text{coil} \approx 71.5\text{ W}$
+//!   increasing to $\approx 23.8\text{ W}$ near 340 K and $P_\text{coil} \approx 71.5\text{ W}$
 //!   (total eddy loss converges within 0.2% between $h = 4\text{ mm}$ and $h = 2.5\text{ mm}$).
 //! - In the axisymmetric `pde_field_2d` thermal solve (`x = r`, `y = z + 0.25`), material jumps
 //!   across the 10 mm FR4 gap ($k$ ratio 1333:1) are represented with smooth log-space transitions
 //!   of width $w$; refining $(h, w)$ from $(5\text{ mm}, 1\text{ mm})$ to $(2.5\text{ mm}, 0.25\text{ mm})$
-//!   moves the 10 h billet temperature monotonically from ~334.7 K to ~341.6 K toward COMSOL's 346 K.
-//! - Asserted agreement on the fine mesh: within 2.5% of COMSOL 6.4 on absolute 10 h billet
-//!   temperature (346 K) and monotonic coarse-to-fine convergence toward 346 K.
+//!   moves the 10 h billet temperature monotonically from ~333.1 K to ~339.8 K toward COMSOL's 346 K.
+//! - Asserted agreement on the fine mesh: the 10 h billet temperature rise (T - 293 K) within 15%
+//!   of COMSOL 6.4's 53 K (measured 46.8 K, -11.6 %), and coarse-to-fine movement toward 346 K.
 
 use crate::common::*;
 use omp::mag::link::MagInlineRegion;
@@ -387,10 +387,20 @@ fn induction_heating_copper_cylinder_agrees_with_comsol() {
         "mesh/interface refinement must move T_billet closer to COMSOL {:.1} K: coarse {t_10h_coarse:.2} K (err {err_coarse:.2} K) vs fine {t_10h_fine:.2} K (err {err_fine:.2} K)",
         rref.t_billet_10h_k
     );
+    // The temperature rise (53 K) is the predicted quantity, so the band is applied to it and not to the absolute
+    // temperature: the 2.5 % of 346 K used before the audit (8.7 K) would accept a rise that is 16 % off. Observed
+    // 46.84 K (T = 339.84 K), 11.6 % below COMSOL, after the coarse mesh gave 40.1 K (-24 %): the last refinement step
+    // (h 5 -> 2.5 mm, w 1 -> 0.25 mm) moved the result by 6.7 K, so the remaining 6.2 K is of the size of one more step
+    // of the interface smoothing, and the limit is 15 % (1.3x observed, below the 16 % the old band allowed). The header
+    // of the earlier run gave 341.6 K (8.3 %, billet power 24.3 W at the end).
+    let rise_ref = rref.t_billet_10h_k - rref.t_billet_initial_k;
+    let rise_fine = t_10h_fine - rref.t_billet_initial_k;
+    measure("billet_rise_fine_k", rise_fine, rise_ref);
+    measure("billet_rise_coarse_k", t_10h_coarse - rref.t_billet_initial_k, rise_ref);
     assert!(
-        rel(t_10h_fine, rref.t_billet_10h_k) < 0.025,
-        "10 h billet temperature {t_10h_fine:.2} K does not agree with COMSOL 6.4 ({:.1} K) within 2.5% (rel = {rel_fine_pct:.2}%)",
-        rref.t_billet_10h_k
+        rel(rise_fine, rise_ref) < 0.15,
+        "10 h billet temperature rise {rise_fine:.2} K vs COMSOL 6.4 {rise_ref:.1} K (T = {t_10h_fine:.2} K, rise error {:.2}%)",
+        100.0 * rel(rise_fine, rise_ref)
     );
     assert!(
         t_water_fine > m.t_water_inlet_k && t_water_fine < m.t_water_inlet_k + 3.0,

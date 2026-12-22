@@ -475,11 +475,17 @@ fn oblique_shock_and_prandtl_meyer_expansion_agree_with_fluent_cfx_comsol() {
         ob.target_m2,
         100.0 * rel(m2_ob_f, ob.target_m2)
     );
-    // Tolerance 5%: covers HLLC shock smearing over 2-3 cells on the 80x40 grid.
-    assert!(rel(m2_ob_f, ob.target_m2) < 0.05);
-    assert!(rel(m2_ob_f, ob.cfx_m2) < 0.05);
-    assert!(rel(m2_ob_f, ob.fluent_m2) < 0.06);
-    assert!(rel(m2_ob_f, m2_ob_c) < 0.04);
+    measure("m2_oblique_vs_exact", m2_ob_f, ob.target_m2);
+    measure("m2_oblique_vs_fluent", m2_ob_f, ob.fluent_m2);
+    measure("m2_oblique_vs_cfx", m2_ob_f, ob.cfx_m2);
+    measure("m2_oblique_coarse_vs_fine", m2_ob_c, m2_ob_f);
+    // Observed on the 80x40 grid: +0.08 % against the exact value (the HLLC shock smearing over 2-3 cells leaves the
+    // downstream Mach number almost unchanged), +0.24 % against CFX and -1.39 % against Fluent (which itself sits 1.5 %
+    // off the exact value), and 0.02 % between the 48x24 and 80x40 grids. Limits 0.15 %, 0.4 %, 2.1 % and 0.05 %.
+    assert!(rel(m2_ob_f, ob.target_m2) < 0.0015);
+    assert!(rel(m2_ob_f, ob.cfx_m2) < 0.004);
+    assert!(rel(m2_ob_f, ob.fluent_m2) < 0.021);
+    assert!(rel(m2_ob_f, m2_ob_c) < 0.0005);
 
     // --- 2. VMFL051 / COMSOL cfd.expansion_fan (M1 = 2.5, 15 deg expansion) ---
     let m2_ex_c = run_supersonic_corner(1.0, 48, 24);
@@ -492,10 +498,16 @@ fn oblique_shock_and_prandtl_meyer_expansion_agree_with_fluent_cfx_comsol() {
         ex.target_m2,
         100.0 * rel(m2_ex_f, ex.target_m2)
     );
-    assert!(rel(m2_ex_f, ex.target_m2) < 0.05);
-    assert!(rel(m2_ex_f, ex.comsol_m2) < 0.05);
-    assert!(rel(m2_ex_f, ex.fluent_m2) < 0.05);
-    assert!(rel(m2_ex_f, m2_ex_c) < 0.04);
+    measure("m2_expansion_vs_exact", m2_ex_f, ex.target_m2);
+    measure("m2_expansion_vs_comsol", m2_ex_f, ex.comsol_m2);
+    measure("m2_expansion_vs_fluent", m2_ex_f, ex.fluent_m2);
+    measure("m2_expansion_coarse_vs_fine", m2_ex_c, m2_ex_f);
+    // Expansion fan on the 80x40 grid: observed -0.67 % against the exact Prandtl-Meyer value, -0.60 % (COMSOL), -0.52 %
+    // (Fluent) and 1.39 % between the grids (the fan is smeared over a few cells). Limits 1.2 %, 1.1 %, 1.0 % and 2.5 %.
+    assert!(rel(m2_ex_f, ex.target_m2) < 0.012);
+    assert!(rel(m2_ex_f, ex.comsol_m2) < 0.011);
+    assert!(rel(m2_ex_f, ex.fluent_m2) < 0.010);
+    assert!(rel(m2_ex_f, m2_ex_c) < 0.025);
 }
 
 #[test]
@@ -556,10 +568,32 @@ fn comsol_supersonic_ejector_driving_nozzle_choked_mass_flow() {
         ej.comsol_primary_mdot_kg_s,
         100.0 * rel(mdot, ej.comsol_primary_mdot_kg_s),
     );
-    // Ideal choked mass flow within 1.5%; COMSOL viscous nozzle is ~4% lower due to boundary-layer
-    // displacement thickness in the 8 mm throat (within 6%).
-    assert!(rel(mdot, ej.ideal_choked_mdot_kg_s) < 0.015);
+    // Exit Mach of the isentropic area ratio A_e/A_t = 2.25 at gamma = 1.4 (bisection on the area-Mach relation).
+    let m_exit_exact = {
+        let ar = |m: f64| (1.0 / m) * ((2.0 / 2.4) * (1.0 + 0.2 * m * m)).powf(3.0);
+        let (mut lo, mut hi) = (1.0_f64, 5.0_f64);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if ar(mid) < (a_e / a_t) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    measure("ejector_mdot_vs_ideal", mdot, ej.ideal_choked_mdot_kg_s);
+    measure("ejector_mdot_vs_comsol", mdot, ej.comsol_primary_mdot_kg_s);
+    measure("ejector_exit_mach", m_exit, m_exit_exact);
+    // Ideal choked mass flow: observed -0.18 %, limit 0.4 %. COMSOL's viscous nozzle passes ~4 % less (boundary-layer
+    // displacement thickness in the 8 mm throat); observed +4.0 % above it, limit 6 % (1.5x).
+    assert!(rel(mdot, ej.ideal_choked_mdot_kg_s) < 0.004);
     assert!(rel(mdot, ej.comsol_primary_mdot_kg_s) < 0.06);
-    // Area ratio (12/8)^2 = 2.25 -> supersonic exit Mach ≈ 2.33
+    // Area ratio (12/8)^2 = 2.25 -> supersonic exit Mach 2.328 (gamma = 1.4). Observed -0.03 %; limit 0.1 % (the
+    // isentropic expansion cools the gas from 300 K to about 144 K, so a temperature-dependent gamma would show here).
+    assert!(
+        rel(m_exit, m_exit_exact) < 0.001,
+        "supersonic exit Mach {m_exit:.3} vs isentropic area-ratio value {m_exit_exact:.3}"
+    );
     assert!(m_exit > 2.2 && m_exit < 2.45, "expected supersonic exit Mach ~2.33, got {m_exit:.3}");
 }

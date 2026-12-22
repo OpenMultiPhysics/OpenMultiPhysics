@@ -166,8 +166,8 @@ fn mhd_duct_rules() {
     expect(
         "duct next to an unwired body",
         &with_unwired_body("mhd_blanket_duct"),
-        true,
-        "must either run standalone or have all other model components wired to them on the model map",
+        false,
+        "coexists with other physics and will run as a companion standalone analysis",
     );
 }
 
@@ -227,8 +227,8 @@ fn electrochemistry_rules() {
     expect(
         "fuel cell next to an unwired body",
         &with_unwired_body("echem_fuel_cell"),
-        true,
-        "must either run standalone or have all other model components wired to them on the model map",
+        false,
+        "coexists with other physics and will run as a companion standalone analysis",
     );
 }
 

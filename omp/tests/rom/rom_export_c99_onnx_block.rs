@@ -43,6 +43,21 @@ fn c99_header_has_operators_and_functions() {
     ] {
         assert!(c.contains(needle), "C99 export lacks `{needle}`:\n{c}");
     }
+    // every operator entry survives the export bit for bit (shortest round-trip exponent notation, row-major)
+    let array_values = |name: &str| -> Vec<f64> {
+        let start = c.find(&format!("static const double {name}[")).expect(name);
+        let body = &c[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find("};").unwrap()];
+        body.split(|ch: char| ch == ',' || ch.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse::<f64>().unwrap_or_else(|_| panic!("{name}: `{t}` is not a C double literal")))
+            .collect()
+    };
+    assert_eq!(array_values("HEAT_SINK_ROM_A"), sys.a.data);
+    assert_eq!(array_values("HEAT_SINK_ROM_H"), sys.h.data);
+    assert_eq!(array_values("HEAT_SINK_ROM_B"), sys.b.data);
+    assert_eq!(array_values("HEAT_SINK_ROM_C"), sys.c);
+    assert_eq!(array_values("HEAT_SINK_ROM_X0"), sys.x0);
     // operator values survive in a C-parsable form (exponent notation)
     assert!(c.contains("-2e0"), "A[1][0] = -2 should appear as -2e0");
     assert!(!c.contains("NaN") && !c.contains("inf"));

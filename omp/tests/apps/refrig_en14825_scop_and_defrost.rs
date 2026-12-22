@@ -135,3 +135,176 @@ fn reversing_valve_defrost_energy_balance_and_scop_penalty() {
         r_dry.scop_on
     );
 }
+
+
+// Merged from platform/en14825_bins_and_seasonal_cop.rs
+mod merged_en14825_bins_and_seasonal_cop {
+    // EN 14825 seasonal bins and SCOP_on: the heating-season bin table of the average climate and the bin method, against
+    // the public regulation text and hand arithmetic.
+    //
+    // Source: Commission Regulation (EU) No 813/2013 (ecodesign requirements for space heaters and combination heaters,
+    // EU legislation, free to reuse), Annex III, the bin tables of the reference heating season and the calculation of
+    // SCOP_on = Q_H / Q_HE:
+    //
+    // * Average climate, outdoor temperature bins Tj = -10 ... +15 degC in steps of 1 K (bins j = 21 ... 46), hours per bin
+    //   1, 25, 23, 24, 27, 68, 91, 89, 165, 173, 240, 280, 320, 357, 356, 303, 330, 326, 348, 335, 315, 215, 169, 151, 105,
+    //   74, total 4910 h. The table is typed out below independently of the code. Its sum equals the published total of
+    //   4910 h, which would expose a single mistyped bin.
+    // * Reference heating season totals: 4910 h (average), 3590 h (warmer), 6446 h (colder). Design outdoor temperatures
+    //   Tdesignh = -10, +2 and -22 degC.
+    // * Part load: Ph(Tj) = Pdesignh (Tj - 16) / (Tdesignh - 16), zero at 16 degC and Pdesignh at Tdesignh.
+    // * Part-load COP with degradation coefficient Cd: COPpl = COP (1 - Cd (1 - CR)), CR = delivered heat pump power /
+    //   capacity; load above the capacity is covered by an electric backup heater with COP 1.
+    //
+    // Hand calculation for Pdesignh = 10 kW, Tdesignh = -10 degC (load = 10 (16 - Tj) / 26 kW):
+    //
+    // * Q_H = 10/26 sum_j h_j (16 - Tj) = 10/26 * 53706 K h = 20656.1538 kWh (the sum of the 26 products 53706 was added up
+    //   by hand and with exact rational arithmetic outside the repository).
+    // * Constant COP 3, unlimited capacity, Cd = 0: Q_E = Q_H / 3 = 6885.3846 kWh, SCOP_on = 3.
+    // * Constant COP 3, capacity 6 kW, Cd = 0: the load exceeds 6 kW when 16 - Tj > 15.6, i.e. in the bins Tj <= 0 degC (the
+    //   bin at 0 degC has 6.1538 kW). There the heat pump delivers 6 kW and the backup heater the rest, 997.4615 kWh over
+    //   the season. Q_E = 7550.3590 kWh, SCOP_on = 20656.1538 / 7550.3590 = 2.735784. The bivalent temperature, where the
+    //   capacity meets the load, is 16 - 6 * 26 / 10 = 0.4 degC.
+    // * Same with Cd = 0.25: CR = delivered / 6 in the bins above 0 degC, Q_E = 7965.0154 kWh, SCOP_on = 2.593360.
+    //
+    // The bins above carry integer hours, so every sum is exact; the SCOP values are ratios of sums of 26 terms, compared
+    // to 1e-10 relative (accumulated rounding is below 1e-13).
+    //
+    // Warmer and colder climates: the code builds their bins from a smooth parametric distribution scaled to the published
+    // totals, not from the regulation's tables. Only the structure (contiguous 1 K bins ending at +15 degC, positive
+    // hours), the totals and the design temperatures are asserted for them.
+
+    use omp::attest::checks::{BINS_AVERAGE, scop_on};
+    use omp::refrig::scop::{ClimateZone, HeatPumpRatingPoint, ScopSpec, compute_scop};
+
+    /// Regulation (EU) No 813/2013 Annex III, average climate: (Tj in degC, hours), bins j = 21 ... 46.
+    const TABLE_AVERAGE: [(f64, f64); 26] = [
+        (-10.0, 1.0),
+        (-9.0, 25.0),
+        (-8.0, 23.0),
+        (-7.0, 24.0),
+        (-6.0, 27.0),
+        (-5.0, 68.0),
+        (-4.0, 91.0),
+        (-3.0, 89.0),
+        (-2.0, 165.0),
+        (-1.0, 173.0),
+        (0.0, 240.0),
+        (1.0, 280.0),
+        (2.0, 320.0),
+        (3.0, 357.0),
+        (4.0, 356.0),
+        (5.0, 303.0),
+        (6.0, 330.0),
+        (7.0, 326.0),
+        (8.0, 348.0),
+        (9.0, 335.0),
+        (10.0, 315.0),
+        (11.0, 215.0),
+        (12.0, 169.0),
+        (13.0, 151.0),
+        (14.0, 105.0),
+        (15.0, 74.0),
+    ];
+
+    fn rel_close(got: f64, want: f64, tol: f64, what: &str) {
+        assert!((got - want).abs() <= tol * want.abs(), "{what}: got {got}, expected {want}");
+    }
+
+    #[test]
+    fn en14825_average_climate_bins_match_the_regulation_table() {
+        assert_eq!(BINS_AVERAGE.len(), 26);
+        for (k, (got, want)) in BINS_AVERAGE.iter().zip(TABLE_AVERAGE).enumerate() {
+            assert_eq!(*got, want, "bin j = {} (Tj = {} degC)", 21 + k, want.0);
+        }
+        assert_eq!(TABLE_AVERAGE.iter().map(|b| b.1).sum::<f64>(), 4910.0, "published total of the average climate");
+        assert_eq!(BINS_AVERAGE.iter().map(|b| b.1).sum::<f64>(), 4910.0);
+        // Tj is contiguous in 1 K steps over -10 ... +15 degC
+        assert_eq!((BINS_AVERAGE[0].0, BINS_AVERAGE[25].0), (-10.0, 15.0));
+        for w in BINS_AVERAGE.windows(2) {
+            assert_eq!(w[1].0 - w[0].0, 1.0, "step between {} and {} degC", w[0].0, w[1].0);
+        }
+        // the climate zone of the SCOP calculator serves the same table
+        assert_eq!(ClimateZone::Average.bins(), BINS_AVERAGE.to_vec());
+    }
+
+    #[test]
+    fn en14825_climate_totals_design_temperatures_and_bin_structure() {
+        // (zone, published reference heating season hours, Tdesignh in degC)
+        let zones = [(ClimateZone::Average, 4910.0, -10.0), (ClimateZone::Warmer, 3590.0, 2.0), (ClimateZone::Colder, 6446.0, -22.0)];
+        for (zone, hours, t_design) in zones {
+            let bins = zone.bins();
+            assert_eq!(zone.t_design_h_c(), t_design, "Tdesignh of {zone:?}");
+            let total: f64 = bins.iter().map(|b| b.1).sum();
+            rel_close(total, hours, 1e-12, &format!("season hours of {zone:?}"));
+            assert!(bins.iter().all(|b| b.1.is_finite() && b.1 > 0.0), "{zone:?}: every bin of the season has hours");
+            for w in bins.windows(2) {
+                assert_eq!(w[1].0 - w[0].0, 1.0, "{zone:?}: bins are contiguous in 1 K steps");
+            }
+            assert_eq!(bins.last().map(|b| b.0), Some(15.0), "{zone:?}: the heating season ends at +15 degC");
+            assert!(bins[0].0 <= t_design, "{zone:?}: the bins reach down to Tdesignh");
+        }
+    }
+
+    #[test]
+    fn en14825_scop_on_of_constant_cop_units_equals_the_hand_calculation() {
+        let bins = BINS_AVERAGE.to_vec();
+        // (a) unlimited capacity (not given), COP 3, Cd = 0
+        let free = [(-10.0, f64::NAN, 3.0), (15.0, f64::NAN, 3.0)];
+        let a = scop_on(&bins, 10.0, -10.0, &free, 0.0);
+        rel_close(a.q_h_kwh, 10.0 * 53706.0 / 26.0, 1e-12, "Q_H");
+        rel_close(a.q_e_kwh, 10.0 * 53706.0 / 26.0 / 3.0, 1e-12, "Q_E, COP 3");
+        rel_close(a.scop_on, 3.0, 1e-12, "SCOP_on of a constant COP unit");
+
+        // (b), (c) capacity 6 kW, COP 3: backup heater in the bins Tj <= 0 degC
+        let capped = [(-10.0, 6.0, 3.0), (15.0, 6.0, 3.0)];
+        let b = scop_on(&bins, 10.0, -10.0, &capped, 0.0);
+        rel_close(b.q_h_kwh, 20656.153846153848, 1e-12, "Q_H, capacity 6 kW");
+        rel_close(b.q_e_kwh, 7550.358974358975, 1e-10, "Q_E, capacity 6 kW, Cd = 0");
+        rel_close(b.scop_on, 2.7357843403607913, 1e-10, "SCOP_on, capacity 6 kW, Cd = 0");
+        let backup: f64 = b.bins.iter().map(|r| r.1 * r.5).sum();
+        rel_close(backup, 997.4615384615385, 1e-10, "backup heat");
+        assert!(b.bins.iter().all(|r| (r.5 > 0.0) == (r.0 <= 0.0)), "backup heat exactly in the bins Tj <= 0 degC");
+
+        let c = scop_on(&bins, 10.0, -10.0, &capped, 0.25);
+        rel_close(c.q_e_kwh, 7965.015359457972, 1e-10, "Q_E, capacity 6 kW, Cd = 0.25");
+        rel_close(c.scop_on, 2.5933602025796367, 1e-10, "SCOP_on, capacity 6 kW, Cd = 0.25");
+    }
+
+    #[test]
+    fn en14825_compute_scop_bivalent_temperature_and_hand_calculation() {
+        let pts = |cap: f64| {
+            vec![
+                HeatPumpRatingPoint { t_out_c: -10.0, capacity_kw: cap, cop: 3.0 },
+                HeatPumpRatingPoint { t_out_c: 15.0, capacity_kw: cap, cop: 3.0 },
+            ]
+        };
+        let spec = |cd: f64| ScopSpec {
+            climate: ClimateZone::Average,
+            p_design_h_kw: 10.0,
+            t_balance_c: 16.0,
+            t_ol_c: -20.0,
+            c_d: cd,
+            backup_cop: 1.0,
+            defrost: None,
+            standby: Default::default(),
+        };
+        // unlimited capacity: SCOP_on = COP; the bivalent temperature is Tdesignh (the capacity covers the whole load)
+        let a = compute_scop(&spec(0.0), &pts(1000.0)).unwrap();
+        rel_close(a.scop_on, 3.0, 1e-12, "SCOP_on of a constant COP unit");
+        rel_close(a.q_heat_kwh, 10.0 * 53706.0 / 26.0, 1e-12, "Q_H");
+        assert_eq!(a.total_hours, 4910.0);
+        assert_eq!(a.t_bivalent_c, -10.0);
+        assert_eq!(a.backup_heat_kwh, 0.0);
+
+        // capacity 6 kW: bivalent temperature 16 - 6 * 26 / 10 = 0.4 degC (60 bisection steps: 1e-12 is generous)
+        let b = compute_scop(&spec(0.0), &pts(6.0)).unwrap();
+        assert!((b.t_bivalent_c - 0.4).abs() < 1e-12, "T_biv {} vs 0.4 degC", b.t_bivalent_c);
+        rel_close(b.q_elec_on_kwh, 7550.358974358975, 1e-10, "Q_E, Cd = 0");
+        rel_close(b.scop_on, 2.7357843403607913, 1e-10, "SCOP_on, Cd = 0");
+        rel_close(b.backup_heat_kwh, 997.4615384615385, 1e-10, "backup heat");
+        let c = compute_scop(&spec(0.25), &pts(6.0)).unwrap();
+        rel_close(c.q_elec_on_kwh, 7965.015359457972, 1e-10, "Q_E, Cd = 0.25");
+        rel_close(c.scop_on, 2.5933602025796367, 1e-10, "SCOP_on, Cd = 0.25");
+    }
+}

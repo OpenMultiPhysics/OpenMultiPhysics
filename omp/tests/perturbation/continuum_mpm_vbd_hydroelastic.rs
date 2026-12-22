@@ -54,7 +54,47 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
         "mpm_sand: higher friction angle must yield a taller pile (com_z at 20/32/42 deg = {com_z_by_phi:?})"
     );
 
-    // 2. CPU vs Auto (GPU) parity and dt/2 + Implicit solver-mode stability on sand slump.
+    // 2. Physical snow compaction impact FIRST (nominal backend/dt): young & hardening sensitivity + exact t = 0 KE = 40.0 J.
+    let mut peak_fx_by_e = Vec::new();
+    let mut peak_fx_xi10 = 0.0_f64;
+    let mut peak_fx_xi0 = 0.0_f64;
+    let mut disp_xi10 = 0.0_f64;
+    let mut disp_xi0 = 0.0_f64;
+    for (e_val, xi_val) in [(3.0e4_f64, 10.0_f64), (6.0e4, 10.0), (1.2e5, 10.0), (6.0e4, 0.0)] {
+        let mut p = demo_id("mpm_snowball_impact");
+        set_attr(&mut p, "mpm_domain", "young", n(e_val));
+        set_attr(&mut p, "mpm_domain", "hardening", n(xi_val));
+        let r = run(&p, 0);
+        let label = format!("mpm_snow/E_{e_val:.0e}_xi_{xi_val:.1}");
+        assert_all_finite(&label, &r);
+        assert_audit_not_fail(&label, &p, &r);
+
+        let ke = channel(&r, "Snowball", "kinetic_energy");
+        assert!(rel(ke[0], 40.0) < 1.0e-3, "{label}: initial KE[0] = {:.4} J vs exact 40.0 J", ke[0]);
+        let m_end = last(&r, "Snowball", "total_mass");
+        assert!(rel(m_end, 3.2) < 1.0e-5, "{label}: total_mass = {m_end:.6} vs 3.2000 kg");
+        let fx_peak = max_abs(&channel(&r, "Snowball", "rigid_fx"));
+        if (xi_val - 10.0).abs() < 1e-9 {
+            peak_fx_by_e.push(fx_peak);
+            if (e_val - 6.0e4).abs() < 1.0 {
+                peak_fx_xi10 = fx_peak;
+                disp_xi10 = last(&r, "Snowball", "com_z");
+            }
+        } else if (e_val - 6.0e4).abs() < 1.0 {
+            peak_fx_xi0 = fx_peak;
+            disp_xi0 = last(&r, "Snowball", "com_z");
+        }
+    }
+    assert!(
+        peak_fx_by_e[2] > peak_fx_by_e[0],
+        "mpm_snow: stiffer snow must produce higher peak wall impact force ({peak_fx_by_e:?})"
+    );
+    assert!(
+        peak_fx_xi10 > peak_fx_xi0 || disp_xi10 > disp_xi0,
+        "mpm_snow: hardening xi=10 (fx={peak_fx_xi10:.2} N, com_z={disp_xi10:.4} m) vs xi=0 (fx={peak_fx_xi0:.2} N, com_z={disp_xi0:.4} m)"
+    );
+
+    // 3. Numerical / backend checks SECOND: CPU vs Auto (GPU) parity, dt/2, and Implicit mode on sand slump.
     let p_gpu = demo_id("mpm_granular_sand_slump");
     let r_gpu = run(&p_gpu, 0);
     assert_all_finite("mpm_sand/gpu", &r_gpu);
@@ -84,30 +124,6 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
         let m_end = last(&r, "Sand", "total_mass");
         assert!(rel(m_end, 33.8688) < 1.0e-4, "{label}: total_mass = {m_end:.6} vs 33.8688 kg");
     }
-
-    // 3. Snow compaction impact: young & hardening sensitivity + exact t = 0 KE = 40.0 J.
-    let mut peak_fx_by_e = Vec::new();
-    for (e_val, xi_val) in [(3.0e4_f64, 10.0_f64), (6.0e4, 10.0), (1.2e5, 10.0), (6.0e4, 0.0)] {
-        let mut p = demo_id("mpm_snowball_impact");
-        set_attr(&mut p, "mpm_domain", "young", n(e_val));
-        set_attr(&mut p, "mpm_domain", "hardening", n(xi_val));
-        let r = run(&p, 0);
-        let label = format!("mpm_snow/E_{e_val:.0e}_xi_{xi_val:.1}");
-        assert_all_finite(&label, &r);
-        assert_audit_not_fail(&label, &p, &r);
-
-        let ke = channel(&r, "Snowball", "kinetic_energy");
-        assert!(rel(ke[0], 40.0) < 1.0e-3, "{label}: initial KE[0] = {:.4} J vs exact 40.0 J", ke[0]);
-        let m_end = last(&r, "Snowball", "total_mass");
-        assert!(rel(m_end, 3.2) < 1.0e-5, "{label}: total_mass = {m_end:.6} vs 3.2000 kg");
-        if (xi_val - 10.0).abs() < 1e-9 {
-            peak_fx_by_e.push(max_abs(&channel(&r, "Snowball", "rigid_fx")));
-        }
-    }
-    assert!(
-        peak_fx_by_e[2] > peak_fx_by_e[0],
-        "mpm_snow: stiffer snow must produce higher peak wall impact force ({peak_fx_by_e:?})"
-    );
 }
 
 /// Two-way MPM mesh-SDF excavation sensitivity (`mpm_bucket_mesh_excavation`):
@@ -277,43 +293,40 @@ fn mpm_curved_bucket_2s_no_tunneling_and_gpu_cpu_parity() {
         summary.push((com_x, com_z, sand_fx));
     }
 
-    // GPU vs CPU parity at t = 2.0 s
+    // GPU (f32) vs CPU (f64) parity at t = 2.0 s (after blade passes sand bed, residual fx is ~4% of peak digging force).
     let (gpu, cpu) = (summary[0], summary[1]);
     assert!(
-        rel(gpu.0, cpu.0) < 0.02 && rel(gpu.1, cpu.1) < 0.03 && rel(gpu.2, cpu.2) < 0.05,
+        rel(gpu.0, cpu.0) < 0.02
+            && rel(gpu.1, cpu.1) < 0.03
+            && (rel(gpu.2, cpu.2) < 0.05 || (gpu.2 - cpu.2).abs() < 1.0),
         "mpm_bucket_2s GPU vs CPU mismatch: gpu={gpu:?}, cpu={cpu:?}"
     );
 }
 
-/// VBD cloth drape, volumetric soft-block pinch-carry, and self-colliding cable piling
-/// parameter sensitivity and CPU/GPU parity checks.
+/// VBD cloth drape, volumetric soft-block pinch-carry, and self-colliding cable piling:
+/// physical perturbations (young, damping, friction) FIRST on the nominal backend,
+/// followed by CPU vs GPU backend parity SECOND.
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn vbd_cloth_soft_tet_and_cable_perturbations() {
-    // 1. Cloth drape: CPU vs GPU parity, zero damping, dt/2, and Young's modulus sensitivity.
-    let p_cloth_gpu = demo_id("vbd_cloth_drape_contact");
-    let r_cloth_gpu = run(&p_cloth_gpu, 0);
-    assert_all_finite("vbd_cloth/gpu", &r_cloth_gpu);
+    let mean_ke_after = |r: &CaseResult, comp: &str, t_start: f64| -> f64 {
+        let ke = channel(r, comp, "kinetic_energy");
+        let idx = r.time.iter().position(|&t| t >= t_start).unwrap_or(0);
+        let s = &ke[idx..];
+        s.iter().sum::<f64>() / s.len().max(1) as f64
+    };
 
-    let mut p_cloth_cpu = demo_id("vbd_cloth_drape_contact");
-    set_attr(&mut p_cloth_cpu, "vbd_body", "backend", ch("CPU"));
-    let r_cloth_cpu = run(&p_cloth_cpu, 0);
-    assert_all_finite("vbd_cloth/cpu", &r_cloth_cpu);
+    // --- 1. Physical perturbations FIRST on nominal backend ---
 
-    let cz_gpu = last(&r_cloth_gpu, "Cloth", "com_z");
-    let cz_cpu = last(&r_cloth_cpu, "Cloth", "com_z");
-    let fz_gpu = last(&r_cloth_gpu, "Cloth", "rigid_fz");
-    let fz_cpu = last(&r_cloth_cpu, "Cloth", "rigid_fz");
+    // 1a. Cloth drape: symmetry, young scaling (0.25x vs 4x), and damping = 0 vs damped baseline.
+    let p_cloth_base = demo_id("vbd_cloth_drape_contact");
+    let r_cloth_base = run(&p_cloth_base, 0);
+    assert_all_finite("vbd_cloth/base", &r_cloth_base);
     assert!(
-        rel(cz_gpu, cz_cpu) < 0.01 && rel(fz_gpu, fz_cpu) < 0.02,
-        "vbd_cloth CPU vs GPU mismatch: com_z gpu={cz_gpu:.5} cpu={cz_cpu:.5}, fz gpu={fz_gpu:.4} cpu={fz_cpu:.4}"
-    );
-    assert!(
-        last(&r_cloth_gpu, "Cloth", "com_x").abs() < 5.0e-3 && last(&r_cloth_gpu, "Cloth", "com_y").abs() < 5.0e-3,
-        "vbd_cloth/gpu: asymmetric drape"
+        last(&r_cloth_base, "Cloth", "com_x").abs() < 5.0e-3 && last(&r_cloth_base, "Cloth", "com_y").abs() < 5.0e-3,
+        "vbd_cloth/base: asymmetric drape"
     );
 
-    // Stiffness sensitivity (0.25x vs 4x young) and zero-damping stability.
     let mut disp_by_e = Vec::new();
     for factor in [0.25_f64, 4.0] {
         let mut p = demo_id("vbd_cloth_drape_contact");
@@ -332,13 +345,27 @@ fn vbd_cloth_soft_tet_and_cable_perturbations() {
         disp_by_e[1]
     );
 
+    // Cloth zero damping at t_end = 0.5 s vs damped baseline at same horizon: higher retained KE, bounded by PE_0.
+    let pe0_cloth = 0.512 * 9.81 * 0.72; // 3.616 J
+    let mut p_cloth_d_base = demo_id("vbd_cloth_drape_contact");
+    p_cloth_d_base.study.t_end = 0.5;
+    let r_cloth_d_base = run(&p_cloth_d_base, 0);
+    let ke_tail_cloth_base = mean_ke_after(&r_cloth_d_base, "Cloth", 0.2);
+
     let mut p_cloth_d0 = demo_id("vbd_cloth_drape_contact");
     set_attr(&mut p_cloth_d0, "vbd_body", "damping", n(0.0));
     p_cloth_d0.study.t_end = 0.5;
     let r_cloth_d0 = run(&p_cloth_d0, 0);
     assert_all_finite("vbd_cloth/damp_zero", &r_cloth_d0);
+    let ke_cloth_d0 = channel(&r_cloth_d0, "Cloth", "kinetic_energy");
+    let ke_peak_cloth_d0 = max_abs(&ke_cloth_d0);
+    let ke_tail_cloth_d0 = mean_ke_after(&r_cloth_d0, "Cloth", 0.2);
+    assert!(
+        ke_tail_cloth_d0 > ke_tail_cloth_base && ke_peak_cloth_d0 <= pe0_cloth + 1.0e-2,
+        "vbd_cloth/damp_zero: retained KE={ke_tail_cloth_d0:.4} vs damped {ke_tail_cloth_base:.4} J, peak={ke_peak_cloth_d0:.4} vs PE0={pe0_cloth:.4} J"
+    );
 
-    // 2. Volumetric soft-block pinch-carry: young scaling, weight invariance, and low-friction slip.
+    // 1b. Volumetric soft-block pinch-carry: young scaling, weight invariance, and low-friction slip.
     let analytic_weight = 1.728 * 9.81; // 16.95168 N
     let mut clamp_by_e = Vec::new();
     for e_val in [2.0e4_f64, 4.0e4, 8.0e4] {
@@ -360,26 +387,13 @@ fn vbd_cloth_soft_tet_and_cable_perturbations() {
         clamp_by_e[0] < clamp_by_e[1] && clamp_by_e[1] < clamp_by_e[2],
         "vbd_pinch: clamping force must grow monotonically with young ({clamp_by_e:?})"
     );
-    // Clamping force ratio should track Neo-Hookean modulus scaling closely (~2x per 2x E).
     assert!(
         (clamp_by_e[2] / clamp_by_e[1] - 2.0).abs() < 0.15,
         "vbd_pinch: expected ~2x clamp force for 2x E, got {:.3}x",
         clamp_by_e[2] / clamp_by_e[1]
     );
 
-    // CPU vs GPU parity on nominal pinch-carry.
-    let mut p_pinch_cpu = demo_id("vbd_soft_block_pinch_carry");
-    set_attr(&mut p_pinch_cpu, "vbd_body", "backend", ch("CPU"));
-    let r_pinch_cpu = run(&p_pinch_cpu, 0);
-    assert_all_finite("vbd_pinch/cpu", &r_pinch_cpu);
-    assert!(
-        rel(last(&r_pinch_cpu, "RightDrive", "force"), clamp_by_e[1]) < 0.02,
-        "vbd_pinch CPU vs GPU clamp mismatch: cpu={:.4} vs gpu={:.4}",
-        last(&r_pinch_cpu, "RightDrive", "force"),
-        clamp_by_e[1]
-    );
-
-    // Low-friction slip regime: mu = 0.05 gives max friction 2 * 0.05 * 62 N = 6.2 N < 16.95 N -> block drops!
+    // Low-friction slip regime: mu = 0.05 gives max friction 2 * 0.05 * 62 N = 6.2 N < 16.95 N -> block drops.
     let mut p_slip = demo_id("vbd_soft_block_pinch_carry");
     set_attr(&mut p_slip, "vbd_body", "friction", n(0.05));
     set_comp_attr(&mut p_slip, "LeftPad", "friction", n(0.05));
@@ -392,19 +406,58 @@ fn vbd_cloth_soft_tet_and_cable_perturbations() {
         "vbd_pinch/low_friction_slip: block must slip/drop when 2*mu*Fn < mg (got com_z = {cz_slip:.4} m)"
     );
 
-    // 3. Self-colliding cable piling: CPU vs GPU parity and zero-damping stability.
-    let mut p_cable_cpu = demo_id("vbd_cable_piling_self_contact");
-    set_attr(&mut p_cable_cpu, "vbd_body", "backend", ch("CPU"));
-    p_cable_cpu.study.t_end = 0.8;
-    let r_cable_cpu = run(&p_cable_cpu, 0);
-    assert_all_finite("vbd_cable/cpu", &r_cable_cpu);
-    assert!(last(&r_cable_cpu, "Cable", "com_z") >= 0.004, "vbd_cable/cpu: cable tunneled below floor");
+    // 1c. Self-colliding cable piling: damping = 0 vs damped baseline at t_end = 0.6 s.
+    let pe0_cable = 0.3860 * 9.81 * 0.812; // 3.075 J
+    let mut p_cable_d_base = demo_id("vbd_cable_piling_self_contact");
+    p_cable_d_base.study.t_end = 0.6;
+    let r_cable_d_base = run(&p_cable_d_base, 0);
+    let ke_tail_cable_base = mean_ke_after(&r_cable_d_base, "Cable", 0.2);
 
     let mut p_cable_d0 = demo_id("vbd_cable_piling_self_contact");
     set_attr(&mut p_cable_d0, "vbd_body", "damping", n(0.0));
     p_cable_d0.study.t_end = 0.6;
     let r_cable_d0 = run(&p_cable_d0, 0);
     assert_all_finite("vbd_cable/damp_zero", &r_cable_d0);
+    let ke_cable_d0 = channel(&r_cable_d0, "Cable", "kinetic_energy");
+    let ke_peak_cable_d0 = max_abs(&ke_cable_d0);
+    let ke_tail_cable_d0 = mean_ke_after(&r_cable_d0, "Cable", 0.2);
+    assert!(
+        ke_tail_cable_d0 > ke_tail_cable_base && ke_peak_cable_d0 <= pe0_cable + 1.0e-2,
+        "vbd_cable/damp_zero: retained KE={ke_tail_cable_d0:.4} vs damped {ke_tail_cable_base:.4} J, peak={ke_peak_cable_d0:.4} vs PE0={pe0_cable:.4} J"
+    );
+
+    // --- 2. CPU vs GPU backend parity SECOND ---
+
+    let mut p_cloth_cpu = demo_id("vbd_cloth_drape_contact");
+    set_attr(&mut p_cloth_cpu, "vbd_body", "backend", ch("CPU"));
+    let r_cloth_cpu = run(&p_cloth_cpu, 0);
+    assert_all_finite("vbd_cloth/cpu", &r_cloth_cpu);
+    let cz_gpu = last(&r_cloth_base, "Cloth", "com_z");
+    let cz_cpu = last(&r_cloth_cpu, "Cloth", "com_z");
+    let fz_gpu = last(&r_cloth_base, "Cloth", "rigid_fz");
+    let fz_cpu = last(&r_cloth_cpu, "Cloth", "rigid_fz");
+    assert!(
+        rel(cz_gpu, cz_cpu) < 0.01 && rel(fz_gpu, fz_cpu) < 0.02,
+        "vbd_cloth CPU vs GPU mismatch: com_z gpu={cz_gpu:.5} cpu={cz_cpu:.5}, fz gpu={fz_gpu:.4} cpu={fz_cpu:.4}"
+    );
+
+    let mut p_pinch_cpu = demo_id("vbd_soft_block_pinch_carry");
+    set_attr(&mut p_pinch_cpu, "vbd_body", "backend", ch("CPU"));
+    let r_pinch_cpu = run(&p_pinch_cpu, 0);
+    assert_all_finite("vbd_pinch/cpu", &r_pinch_cpu);
+    assert!(
+        rel(last(&r_pinch_cpu, "RightDrive", "force"), clamp_by_e[1]) < 0.02,
+        "vbd_pinch CPU vs GPU clamp mismatch: cpu={:.4} vs gpu={:.4}",
+        last(&r_pinch_cpu, "RightDrive", "force"),
+        clamp_by_e[1]
+    );
+
+    let mut p_cable_cpu = demo_id("vbd_cable_piling_self_contact");
+    set_attr(&mut p_cable_cpu, "vbd_body", "backend", ch("CPU"));
+    p_cable_cpu.study.t_end = 0.8;
+    let r_cable_cpu = run(&p_cable_cpu, 0);
+    assert_all_finite("vbd_cable/cpu", &r_cable_cpu);
+    assert!(last(&r_cable_cpu, "Cable", "com_z") >= 0.004, "vbd_cable/cpu: cable tunneled below floor");
 }
 
 /// Hydroelastic threaded nut-on-bolt contact parameter sensitivity:

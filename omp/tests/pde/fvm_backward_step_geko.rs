@@ -5,7 +5,7 @@
 //! inlet, 3 170 cells). Measured reattachment x_r = 6.26 ± 0.10 h; SST on this mesh: 6.51 h. GEKO with
 //! its default C_SEP = 1.75, C_NW = 0.5, C_MIX = 0.3, C_JET = 0.9, C_CORNER = 1.0, C_CURV = 1.0 is
 //! calibrated close to SST in separated flows while offering monotonic separation sensitivity via C_SEP.
-//! Asserted: convergence within 3 000 iterations, band 5.4–7.4 h, negative floor shear over 2 h < x < 5 h,
+//! Asserted: convergence within 3 000 iterations, band 5.5–7.0 h (experiment ±12 %) and ±5 % around the recorded 5.77 h (regression guard), negative floor shear over 2 h < x < 5 h,
 //! monotonic increase of x_r with C_SEP (1.0 < 1.75 < 2.5), and validation warnings when any of the 6 GEKO
 //! coefficients lies outside its recommended range.
 
@@ -62,7 +62,11 @@ fn fvm_backward_step_geko() {
     let (xr, conv, it) = solve_step(GekoCoeffs::default());
     assert!(conv, "default GEKO not converged after {it} iterations");
     println!("{it} iterations: reattachment x_r / h = {xr:.3} (Driver & Seegmiller 6.26 ± 0.10)");
-    assert!(xr > 5.4 && xr < 7.4, "reattachment {xr}");
+    crate::common::measure("xr_over_h_geko", xr, 6.26);
+    // experiment sanity: within 12 % of 6.26 (default GEKO is -7.8 % on this mesh; SST is +4.0 %)
+    assert!(xr > 0.88 * 6.26 && xr < 1.12 * 6.26, "reattachment {xr}");
+    // regression guard (not a reference): the recorded default-GEKO value 5.77 h
+    assert!((xr / 5.77 - 1.0).abs() < 0.05, "GEKO reattachment {xr} moved from the recorded 5.77 h");
 
     // Monotonic C_SEP separation sensitivity: larger C_SEP separates earlier and reattaches further downstream.
     let (xr_lo, conv_lo, it_lo) =
@@ -71,6 +75,8 @@ fn fvm_backward_step_geko() {
         solve_step(GekoCoeffs { c_sep: 2.5, c_mix: geko_cmix_cor(2.5), ..GekoCoeffs::default() });
     assert!(conv_lo && conv_hi, "C_SEP sweep not converged (lo: {it_lo}, hi: {it_hi})");
     println!("C_SEP sweep: x_r(1.0) = {xr_lo:.3}, x_r(1.75) = {xr:.3}, x_r(2.5) = {xr_hi:.3}");
+    crate::common::measure("xr_over_h_geko_csep1p0", xr_lo, 6.26);
+    crate::common::measure("xr_over_h_geko_csep2p5", xr_hi, 6.26);
     assert!(
         xr_lo < xr && xr < xr_hi,
         "expected monotonic increase x_r(1.0)={xr_lo:.3} < x_r(1.75)={xr:.3} < x_r(2.5)={xr_hi:.3}"

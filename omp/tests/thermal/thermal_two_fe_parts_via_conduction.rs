@@ -44,6 +44,8 @@ fn thermal_two_fe_parts_via_conduction() {
                 "{label}: settled at {ea} K and {eb} K vs energy-weighted mean {t_f} K (tolerance {tol} K)"
             );
             let energy = (C_A * (ea - ta0) + C_B * (eb - tb0)) / (C_A + C_B);
+            measure(&format!("pair_settled_error_k_case{case}_dt{dt}"), (ea - t_f).abs().max((eb - t_f).abs()), 0.0);
+            measure(&format!("pair_energy_change_k_case{case}_dt{dt}"), energy, 0.0);
             assert!(energy.abs() < tol, "{label}: energy of the pair changed by {energy} K (weighted mean)");
             // heat lost by one part = heat gained by the other, to the same tolerance
             let (lost, gained) =

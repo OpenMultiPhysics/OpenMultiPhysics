@@ -13,7 +13,7 @@
 //!    table when this test was written, set by what each benchmark resolves: closed forms at round-off level,
 //!    one-step linearization or mesh error at 0.1 to 2.5 %). Loosening a tolerance to make a benchmark pass has to
 //!    change this test as well;
-//! 4. the reference value of nine benchmarks equals an independent closed form written out below, so a wrong
+//! 4. the reference value of twelve benchmarks equals an independent closed form written out below, so a wrong
 //!    reference in the table is caught as well:
 //!    * RC step at t = tau: V (1 - e^-1) = 5 (1 - e^-1) = 3.1606028 V;
 //!    * series RLC at resonance: |Z(f0)| = R = 10 ohm;
@@ -26,6 +26,13 @@
 //!    * 1 kHz, 60 dB tone: 4 sone (the definition of the sone scale: 40 phon is 1 sone, doubling per 10 phon);
 //!    * stress linearization of sigma(xi) = 100 + 200 xi + 50 (xi^2 - 1/3) MPa through the thickness (xi in [-1, 1]):
 //!      the bending part is the coefficient of the linear term, 200 MPa;
+//!    * Helmholtz pair of radius R = 0.08 m (coil separation R), N = 100 turns, I = 2 A: on-axis midpoint field
+//!      B_z = (4/5)^(3/2) mu0 N I / R = 0.715542 * 4 pi e-7 * 200 / 0.08 = 2.24794e-3 T (Biot-Savart on the axis);
+//!    * Euler-Bernoulli cantilever, L = 6 m, 0.05 x 0.3 m section bending about the weak axis (I = 0.3 * 0.05^3 / 12),
+//!      E = 100 MPa, rho = 1000 kg/m^3: f1 = (beta1 L)^2 / (2 pi L^2) sqrt(E I / (rho A)) with beta1 L = 1.875104
+//!      (root of 1 + cos x cosh x = 0, Blevins 1979), giving f1 = 0.070949 Hz;
+//!    * Timoshenko cantilever tip deflection F L^3 / (3 E I) + F L / (kappa G A), F = 1 kN, L = 1 m, 0.05 m square
+//!      section, E = 210 GPa, nu = 0.3, Cowper (1966) shear coefficient kappa = 10 (1 + nu) / (12 + 11 nu);
 //! 5. each benchmark finishes inside its 5-minute bound (the wall time of every benchmark is printed with the
 //!    outcome: the whole table takes a few seconds in release mode).
 
@@ -34,24 +41,25 @@ use omp::scorecard::{BenchStatus, ScorecardOptions, benchmarks, run_scorecard};
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
-/// Ceiling of `tol_pct` per benchmark id [%]: round-off level for closed forms, 0.1-2.5 % where the benchmark
-/// resolves a discretization (time step, mesh, chart / table accuracy of a material model or a loudness table).
+/// Ceiling of `tol_pct` per benchmark id [%], equal to the value in the table: round-off level for closed forms, up
+/// to 0.15 % where the benchmark resolves a discretization (time step, mesh), 2.5 % for the Zwicker loudness method
+/// against the definition of the sone scale. Raising a tolerance in the table fails this test.
 const TOL_CEILING_PCT: &[(&str, f64)] = &[
     ("fea_csg_bracket_eq", 1e-4),
-    ("fea_timoshenko_tip", 1.0),
-    ("modal_cantilever_f1", 1.0),
-    ("mbs_spring_mass_period", 0.5),
-    ("circuit_rc_step_tau", 0.5),
-    ("circuit_rlc_ac_zmin", 0.1),
-    ("mag_ccore_saturation", 0.5),
-    ("mag_helmholtz_3d_bz", 1.0),
+    ("fea_timoshenko_tip", 0.02),
+    ("modal_cantilever_f1", 0.02),
+    ("mbs_spring_mass_period", 0.15),
+    ("circuit_rc_step_tau", 0.01),
+    ("circuit_rlc_ac_zmin", 0.01),
+    ("mag_ccore_saturation", 0.01),
+    ("mag_helmholtz_3d_bz", 0.05),
     ("thermal_1d_conduction", 1e-4),
-    ("gas_muffler_peak_tl", 0.1),
+    ("gas_muffler_peak_tl", 0.01),
     ("wbm_pulsating_sphere", 1e-4),
-    ("refrig_co2_first_law", 0.5),
+    ("refrig_co2_first_law", 0.01),
     ("post_asme_sec_viii", 1e-6),
     ("psycho_iso532_1_loudness", 2.5),
-    ("chem_cantera_g6_kinetics", 0.2),
+    ("chem_cantera_g6_kinetics", 0.01),
     ("thermal_jedec_2r_delphi", 0.01),
     ("comp_nafems_r0031_clt", 1e-6),
     ("mbs_leapfrog_explicit", 0.01),
@@ -69,7 +77,21 @@ fn closed_form_references() -> Vec<(&'static str, f64, &'static str)> {
     let zeta = c / (2.0 * (k * mass).sqrt());
     let td = 2.0 * PI / ((k / mass).sqrt() * (1.0 - zeta * zeta).sqrt());
     let bracket = (500.0f64.powi(2) + 2000.0f64.powi(2)).sqrt();
+    // Helmholtz pair on the axis midpoint
+    let helmholtz = 0.8f64.powf(1.5) * 4.0e-7 * PI * 100.0 * 2.0 / 0.08;
+    // Euler-Bernoulli first bending frequency of the weak-axis cantilever
+    let (l, w, h, e, rho) = (6.0f64, 0.05f64, 0.3f64, 100e6f64, 1000.0f64);
+    let beta1_l = 1.875_104_068_711_961f64;
+    let f1 = beta1_l * beta1_l / (2.0 * PI * l * l) * (e * (h * w.powi(3) / 12.0) / (rho * w * h)).sqrt();
+    // Timoshenko tip deflection: bending plus shear
+    let (lt, ws, et, nu, ft) = (1.0f64, 0.05f64, 2.1e11f64, 0.3f64, 1000.0f64);
+    let (at, it) = (ws * ws, ws.powi(4) / 12.0);
+    let kappa = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
+    let tip = ft * lt.powi(3) / (3.0 * et * it) + ft * lt / (kappa * et / (2.0 * (1.0 + nu)) * at);
     vec![
+        ("mag_helmholtz_3d_bz", helmholtz, "T"),
+        ("modal_cantilever_f1", f1, "Hz"),
+        ("fea_timoshenko_tip", tip, "m"),
         ("circuit_rc_step_tau", rc_tau, "V"),
         ("circuit_rlc_ac_zmin", 10.0, "Ohm"),
         ("gas_muffler_peak_tl", tl, "dB"),

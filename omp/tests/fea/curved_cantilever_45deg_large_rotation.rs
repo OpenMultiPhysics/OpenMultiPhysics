@@ -132,8 +132,10 @@ fn curved_cantilever_45deg_polar_j_matches_simo_vu_quoc() {
 #[test]
 fn curved_cantilever_45deg_square_section_all_beams() {
     let arc_len = R * ANG_DEG.to_radians();
-    // Converged Saint-Venant square-section (J = 0.1408) reference coordinates (all four
-    // rotational beam elements agree to < 0.25 % here; within 1.3 % of Simo & Vu-Quoc's J=1/6).
+    // `ref_sv` are REGRESSION PINS: the converged tip coordinates of this solver for the Saint-Venant square-section
+    // torsion constant (J = 0.1408; all four rotational beam elements agree to < 0.25 % here; within 1.3 % of
+    // Simo & Vu-Quoc's J = 1/6). They are not published values. The independent reference is `ref_svq` (Simo &
+    // Vu-Quoc 1986, Table 8), checked to 1.5 % below; the matched-J circular-section test checks it to 1 %.
     let ref_sv = [(300.0, [22.13, 58.55, 40.47]), (600.0, [15.58, 46.90, 53.61])];
     let ref_svq = [(300.0, [22.33, 58.84, 40.08]), (600.0, [15.79, 47.23, 53.37])];
 
@@ -163,7 +165,9 @@ fn curved_cantilever_45deg_square_section_all_beams() {
         }
     }
 
-    // 2. ANCF continuum beams (3243 and 3333) on the 1 x 1 square section (N = 8 -> N = 16).
+    // 2. ANCF continuum beams (3243 and 3333) on the 1 x 1 square section (N = 8 -> N = 16), compared with the
+    // regression pins `ref_sv` (the 2.5 % per-coordinate band is wider than the 1 % arc-length criterion because the
+    // ANCF beams carry cross-section shear/warping modes).
     for element in ["ANCF beam 3243", "ANCF beam 3333"] {
         for &(load_z, sv_xyz) in &ref_sv {
             let g8 = solve_tip_coords(element, false, 1.0, 1.0, 8, load_z);

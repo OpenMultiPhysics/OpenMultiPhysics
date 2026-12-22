@@ -48,16 +48,28 @@ fn logic_gates_schmitt_and_dff() {
     b.con(vdd, "n", gnd, "p");
     b.con(pat, "vss", gnd, "p");
 
-    let ops = ["NOT", "BUF", "AND", "NAND", "OR", "NOR", "XOR", "XNOR", "MUX2", "TRI"];
+    // `(kind, key, option)` rows of the gate function; the model receives exactly these.
+    let ops = [
+        ("el_gate", "func", "NOT"),
+        ("el_gate", "func", "BUF"),
+        ("el_gate", "func", "AND"),
+        ("el_gate", "func", "NAND"),
+        ("el_gate", "func", "OR"),
+        ("el_gate", "func", "NOR"),
+        ("el_gate", "func", "XOR"),
+        ("el_gate", "func", "XNOR"),
+        ("el_gate", "func", "MUX2"),
+        ("el_gate", "func", "TRI"),
+    ];
     let mut gate_ids = Vec::new();
-    for (idx, &op) in ops.iter().enumerate() {
+    for (idx, &(kind, key, op)) in ops.iter().enumerate() {
         let gid = b.add(
-            "el_gate",
+            kind,
             op,
             250.0,
             40.0 * idx as f32,
             &[
-                ("func", ch(op)),
+                (key, ch(op)),
                 ("n_in", i(2)),
                 ("tp_lh", n(150.0e-12)),
                 ("tp_hl", n(300.0e-12)),

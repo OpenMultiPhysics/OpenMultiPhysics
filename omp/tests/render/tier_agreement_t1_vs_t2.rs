@@ -27,10 +27,10 @@ fn tiers_t1_and_t2_converge_to_the_same_image() {
         if require_gpu {
             panic!("T1 vs T2 agreement skipped on {} with OMP_RENDER_REQUIRE_GPU=1: {reason}", g.adapter);
         }
-        eprintln!(
-            "SKIPPED: T2 hardware ray queries unavailable on {} ({reason}); set OMP_RENDER_REQUIRE_GPU=1 to fail instead",
+        crate::common::skip_note(&format!(
+            "T2 hardware ray queries unavailable on {} ({reason}); set OMP_RENDER_REQUIRE_GPU=1 to fail instead of skip",
             g.adapter
-        );
+        ));
         return;
     }
 

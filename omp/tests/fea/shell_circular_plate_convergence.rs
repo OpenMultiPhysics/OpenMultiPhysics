@@ -89,6 +89,15 @@ fn shell_circular_plate_convergence() {
         assert!(err[2].abs() < tol, "{element} clamped {clamped}: error {:+.4} at R/40", err[2]);
         if clamped && err[0].abs() > 0.003 {
             assert!(err[2].abs() < err[0].abs() / 6.0, "{element}: not second order ({:+.5} → {:+.5})", err[0], err[2]);
+        } else if clamped {
+            // Coarse error already below 0.3 %: a second-order ratio cannot be demanded (error floor), but the fine
+            // mesh must not be worse than the 0.3 % threshold that selected this branch.
+            assert!(
+                err[2].abs() < 0.003,
+                "{element}: fine-mesh error {:+.5} above 0.3 % (coarse {:+.5})",
+                err[2],
+                err[0]
+            );
         }
     }
 }

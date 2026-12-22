@@ -7,7 +7,6 @@
 mod common;
 mod support;
 
-mod ctl_fmu_actuator_lag_demo_matches_analytic;
 mod ctl_fmu_builtin_lag_matches_analytic;
 mod ctl_fmu_string_parameter_switches_variant;
 mod fmi2_api_mock_marshalling;
@@ -17,3 +16,4 @@ mod fmu_cdylib_roundtrip;
 mod fmu_export_runtime_matches_analytic;
 mod fmu_export_selects_interface;
 mod fmu_zip_roundtrip_and_layout;
+mod model_description_spec_files;

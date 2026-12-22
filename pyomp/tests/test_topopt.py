@@ -339,6 +339,12 @@ def test_dfm_thresholds_and_mock_session_dispatch():
 # ----------------------------------------------------------------------
 
 
+def _measure(name, value, reference):
+    """Prints one `OMP-MEASURE` line (value, reference, signed deviation) for the run log; asserts nothing."""
+    dev = (value - reference) / abs(reference) if reference else value - reference
+    print(f"OMP-MEASURE {name} value={value:.9e} ref={reference:.9e} dev={dev:+.4e}", flush=True)
+
+
 def test_define_implicit_analytic_2d_annulus_and_3d_sphere(po):
     to = po.topopt
     m = po.Model("topopt_define")
@@ -349,8 +355,11 @@ def test_define_implicit_analytic_2d_annulus_and_3d_sphere(po):
     exact_area = math.pi * (r_out**2 - r_in**2)
     info2 = to.define_implicit(m, geometry=ann, resolution=64)
     assert info2["dim"] == "2d"
-    # Midpoint 64x64 grid integration of a curved circular boundary: tolerance 5%.
-    assert info2["solid_area_m2"] == pytest.approx(exact_area, rel=0.05)
+    # Midpoint 64x64 cell-count integration of a curved circular boundary: for a grid box that is the annulus bounding
+    # box padded by 0 to 25 % the error is -0.8 % .. +0.7 % (computed by direct cell counting), so 2 % is above the
+    # midpoint-rule error for any such box and still below an off-by-half-cell integration error (~1.5 %/cell edge).
+    _measure("annulus_area_rel", info2["solid_area_m2"] / exact_area - 1.0, 0.0)
+    assert info2["solid_area_m2"] == pytest.approx(exact_area, rel=0.02)
 
     # 2. Standalone dispatch (`session=None`) produces the exact same area.
     info2_standalone = to.define_implicit(None, geometry=ann, resolution=64, include_geometry=False)
@@ -366,7 +375,8 @@ def test_define_implicit_analytic_2d_annulus_and_3d_sphere(po):
     )
     info_multi = to.define_implicit(m, geometry=multi, resolution=64)
     assert info_multi["representation"] == "multi_region_2d"
-    assert info_multi["solid_area_m2"] == pytest.approx(exact_area, rel=0.05)
+    _measure("multi_region_area_rel", info_multi["solid_area_m2"] / exact_area - 1.0, 0.0)
+    assert info_multi["solid_area_m2"] == pytest.approx(exact_area, rel=0.02)
 
     # 4. 3D sphere: exact volume = (4 / 3) * pi * R^3 = 3.351032e-5 m^3.
     r_sph = 0.020
@@ -374,8 +384,10 @@ def test_define_implicit_analytic_2d_annulus_and_3d_sphere(po):
     exact_vol = (4.0 / 3.0) * math.pi * (r_sph**3)
     info3 = to.define_implicit(m, geometry=sph, resolution=24)
     assert info3["dim"] == "3d"
-    # Midpoint 24^3 voxel integration of a spherical surface: tolerance 8%.
-    assert info3["solid_volume_m3"] == pytest.approx(exact_vol, rel=0.08)
+    # Midpoint 24^3 voxel counting of a sphere: -1.6 % .. +1.5 % over grid boxes padded by 0 to 25 % (direct cell
+    # counting), so 3 % covers the midpoint-rule error for any such box.
+    _measure("sphere_volume_rel", info3["solid_volume_m3"] / exact_vol - 1.0, 0.0)
+    assert info3["solid_volume_m3"] == pytest.approx(exact_vol, rel=0.03)
 
     # 5. 3D CSG smooth-subtract (rounded plate minus central bore).
     plate = to.sdf.rounded_box([0.0, 0.0, 0.0], [0.04, 0.02, 0.01], radius=0.002)

@@ -13,30 +13,18 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("shells_ancf_3833", "ANCF shells assume rectangular elements"),
     ("hexa_ancf", "ANCF hexahedra assume brick-shaped elements"),
     ("hexa_ancf_plastic", "ANCF hexahedra assume brick-shaped elements"),
-    // the JSON vehicle runs with its default direct solver; its brakes are not the point (the tracked M113 runs with the
-    // Barzilai-Borwein solver at dt = 0.5 ms, so it validates without warnings)
-    ("json_vehicle", "direct solvers treat clutch / brake friction limits as rigid"),
-    // bearings of the scooter act on FE nodes through a rigid connector frame
-    ("nami_scooter", "acts on FEA nodes through an automatic rigid connector frame"),
     // compliant honeycomb landing-gear bushings intentionally decelerate the lander from initial touchdown velocity against stationary terrain
     ("pbr_lunar_south_pole_lander", "connects a part at rest to one that starts at"),
     // periodic closed-loop duct holds the air at T0 = 298.15 K (passive_t would trap 20 W indefinitely and prevent steady state)
     ("cfd_fan_heatsink_3d", "its fluid has no temperature field"),
-    // Semenov thermal explosion benchmark isolates the hydrodynamic wake at fixed gas temperature T0 = 500 K
-    ("cfd_reactive_particles_2d", "its fluid has no temperature field"),
     // the cow's hooves are placed 1 cm into the ground plane (z = 0) on purpose so there is no gap under them
     ("cfd_cow", "the shape reaches"),
-    // the quadcopter air lattice has no temperature field (cooling uses the local propeller-wash convection correlation at T0)
-    ("cfd_drone", "its fluid has no temperature field"),
     // demos intentionally run with linearized Euler for fast cable / spring / explicit-SMC-contact / co-simulated motor execution
     ("ancf_slope_clamp", "Euler implicit, linearized"),
     ("cable_mass", "Euler implicit, linearized"),
-    ("cable_y_junction_ancf", "Euler implicit, linearized"),
     ("cables_sparse_direct", "Euler implicit, linearized"),
-    ("fowt_15mw_bem_tdpf_moorings", "Euler implicit, linearized"),
     ("spring_chain", "Euler implicit, linearized"),
     ("fea_contacts", "Euler implicit, linearized"),
-    ("mag_motor_torque_vib", "Euler implicit, linearized"),
     // ball launched horizontally into a brick wall (not sliding along a surface)
     ("bricks", "Anitescu–Tasora"),
     // coarse linear solid meshes kept fast for demo runtime (fea_basic explicitly documents Tet4 shear locking; thermo_bar is uniaxial thermal expansion)
@@ -52,10 +40,6 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("fea_explicit_bar_lumping", "shear (parasitic bending) locking"),
     // bolt pretension: the head and nut halves are compressed axially by the clamp load (no bending), and the clamped-member spring and the guide act on the FE nodes through a rigid connector frame, as in the other FE-coupled examples
     ("fea_bolt_pretension", "shear (parasitic bending) locking"),
-    ("fea_bolt_pretension", "acts on FEA nodes through an automatic rigid connector frame"),
-    // axial bolt-pretension shanks under pure tension with prismatic flange/frame guide (no bending, same as fea_bolt_pretension)
-    ("mfg_bolted_flange_step_assembly", "shear (parasitic bending) locking"),
-    ("mfg_battery_module_assembly_station", "shear (parasitic bending) locking"),
     // AMR LiDAR intentionally scans rigid aisle walls and obstacles while the FE weld plate is observed by WeldCamera with render_fe_thermal = true
     ("mfg_virtual_welding_cell_flagship", "FE parts and particle clouds are not visible to cameras, lidars and radars"),
     // RBE2 / RBE3 comparison of a thin plate: the RBE2 plate is in uniaxial strain (no bending), its tip deflection equals P t / (M A) to 4 digits;
@@ -89,12 +73,8 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("fe_contact_shell_beam_surface_node_cases", "Euler implicit, linearized"),
     // sedan coastdown brake-template case study compares Shafts brakes against Simple brakes on purpose
     ("sedan_coastdown_brake_templates_cases", "Shafts brakes: with the direct solvers and ADMM"),
-    // axisymmetric solenoid far-field case study compares linear Tri3 against quadratic Tri6 with on-axis probes
-    ("mag_axi_solenoid_far_field_cases", "cannot evaluate L'Hôpital's rule"),
     // 3D edge-element ring-coil case study compares pure Regularized gauge against Tree-cotree gauge
     ("mag_ring_coil_edge_3d_cases", "pure 'Regularized' edge gauge without tree-cotree elimination"),
-    // 3D eddy-loss aluminium sphere demo uses a 45 mm coarse Tet4 mesh at 8 Hz (δ ≈ 30 mm) to keep demo runtime short
-    ("mag_sphere_eddy_loss_edge_harmonic_3d", "under-resolved eddy-current skin layers"),
     // closed-reactor composition/motoring/chemistry demos intentionally run closed cylinders (zero valve lift) and isolated vessels (including a frozen-chemistry reference case)
     ("gas_composition_forms_closed_elements", "an unconnected valve interface opens to the ambient"),
     (
@@ -102,22 +82,25 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
         "an unconnected valve interface opens to the ambient",
     ),
     ("gas_chemistry_models_closed_reactors", "no gas interface is connected and the chemistry is frozen"),
+    // chiplet Si-on-ABF bilayer: coarse Hexa 8 layers on purpose, locking deficit (-7 %) quantified by a mesh study
+    ("pcb_chiplet_2p5d_tsv_thermal_warpage", "parasitic bending"),
     ("gas_chemistry_models_closed_reactors", "both ends are closed and nothing is connected"),
     // two-fluid heated-wall case study includes an unheated reference case (Heated side walls = None) in case 0
     ("twofluid_heated_wall_side_fixed_bubble_cases", "boiling without heated walls"),
     // switching-converter demos whose output interval intentionally tracks mechanical / grid-frequency / NVH envelope timescales
     // while the circuit solver substeps internally at >= 30 steps per PWM period (efficiency/losses use micro-step integrated energy channels)
-    ("el_pmsm_switching", "exceeds the Nyquist limit"),
-    ("grid_sic_sst_bess_hum_fault", "exceeds the Nyquist limit"),
-    ("sic_edrive_800v_nvh_life", "exceeds the Nyquist limit"),
-    ("opt_sic_edrive_inverter_motor_pareto", "exceeds the Nyquist limit"),
-    // JSON vehicle payload demo runs with SparseQR (same direct-solver brake note as json_vehicle)
-    ("veh_chassis_payload", "direct solvers treat clutch / brake friction limits as rigid"),
-    // gas-machine housing reaction demo intentionally runs a closed motored cylinder (zero valve lift) and a Wankel rotor with ports open to ambient
-    ("housing_gas_machines", "an unconnected valve interface opens to the ambient"),
-    ("housing_gas_machines", "an unconnected port interface opens to the ambient"),
-    // FVM 2D channel wall-flux import demo wires a Heat Flow Source directly to fvm_flow_2d.thermal to supply the wall heat flux (no lumped thermal network)
-    ("th_fvm_channel_wall_thermal_import_cases", "a heated node has no thermal mass and no heat path"),
+    ("grid_sic_sst_bess_hum_fault", "is sampled only"),
+    ("sic_edrive_800v_nvh_life", "is sampled only"),
+    ("opt_sic_edrive_inverter_motor_pareto", "is sampled only"),
+    // floating wind turbine: the platform and mooring response is recorded at 25 Hz; of the 50 Hz grid sources only the exported power matters
+    ("fowt_15mw_bem_tdpf_moorings", "is sampled only"),
+    // Modal demos keep the excitation of the Frequency / Transient variant on the map; their descriptions say it is inactive in Modal
+    ("torsional_modal", "is ignored by the Modal study"),
+    ("tie_rbe2_tip_mass_modal", "is ignored by the Modal study"),
+    // the one-way reference lane is meant to stay at rest (no drag reaction on the fluid)
+    ("cfd_particles_two_way", "nothing drives the flow"),
+    // the transient run carries the rotor on its journal bearings, which act on beam nodes through rigid connector frames
+    ("turbine_rotor_rotordynamics", "acts on FEA nodes through an automatic rigid connector frame"),
     // uniaxial thermo-elastic bars (nu = 0, pure axial expansion / compression, zero bending): 2 x 2 Hexa 8 cross-section has no bending to lock
     ("th_fe_thermoelastic_bars_network_heated", "shear (parasitic bending) locking"),
     // laminated composite shell strip reports section-equivalent stress in 3D view; ply-by-ply failure is evaluated via post_structural clt_laminate
@@ -125,6 +108,24 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // hypersonic Mach 5.5 cylinder intentionally demonstrates calorically perfect ideal-gas comp=1 with an adiabatic rigid cylinder
     ("cfd_hypersonic_cylinder_2d", "calorically perfect ideal gas"),
     ("cfd_hypersonic_cylinder_2d", "adiabatic immersed bodies"),
+    // companion standalone analyses coexisting with other active physics (merged into the case result)
+    ("dac_thermal_swing_sorbent_bed", "will run as a companion standalone analysis"),
+    ("dac_thermal_swing_sorbent_bed", "one-way parameter-donor wire(s)"),
+    ("mfg_butt_weld_goldak_thermal", "one-way parameter-donor wire(s)"),
+    ("mfg_fibre_laser_cutting_distortion", "one-way parameter-donor wire(s)"),
+    ("mfg_tjoint_weld_distortion", "one-way parameter-donor wire(s)"),
+    ("mfg_waam_robot_cell_deposition", "one-way parameter-donor wire(s)"),
+    ("moving_coil_induction_hardening", "one-way parameter-donor wire(s)"),
+    ("pde_coax_electrostatics", "will run as a companion standalone analysis"),
+    ("pneumatic_soft_gripper_bending", "will run as a companion standalone analysis"),
+    ("pneumatic_soft_gripper_bending", "one-way parameter-donor wire(s)"),
+    ("rf_wr90_waveguide_pml_sparams", "will run as a companion standalone analysis"),
+    ("smr_passive_decay_heat_loop", "will run as a companion standalone analysis"),
+    ("smr_passive_decay_heat_loop", "one-way parameter-donor wire(s)"),
+    ("topopt_coldplate_cht", "one-way parameter-donor wire(s)"),
+    ("topopt_coldplate_cht_3d", "one-way parameter-donor wire(s)"),
+    ("topopt_compliant_gripper", "one-way parameter-donor wire(s)"),
+    ("topopt_ipm_motor_wltc", "one-way parameter-donor wire(s)"),
 ];
 
 /// Thermal-management flagship examples with fixed case-table counts (`cases.len().max(1)`).
@@ -142,6 +143,7 @@ fn all_demos_are_valid() {
     let all = demos();
     let skip_sensor_err = omp::chrono::sensor_available() == 0;
     let mut problems: Vec<String> = vec![];
+    let mut fired_expected = vec![false; EXPECTED_WARNINGS.len()];
     for d in &all {
         let p = (d.build)();
         if p.name.is_empty() || p.name.ends_with('.') {
@@ -173,10 +175,14 @@ fn all_demos_are_valid() {
         if !errs.is_empty() {
             problems.push(format!("{}: errors {:?}", d.id, errs));
         }
-        let unexpected: Vec<String> = issues
-            .iter()
-            .filter(|i| !i.error)
-            .map(|i| i.text(&p))
+        let warnings: Vec<String> = issues.iter().filter(|i| !i.error).map(|i| i.text(&p)).collect();
+        for (idx, &(exp_id, exp_part)) in EXPECTED_WARNINGS.iter().enumerate() {
+            if exp_id == d.id && warnings.iter().any(|t| t.contains(exp_part)) {
+                fired_expected[idx] = true;
+            }
+        }
+        let unexpected: Vec<String> = warnings
+            .into_iter()
             .filter(|t| {
                 !t.contains("no compute device found")
                     && !t.contains("omp-lbm CFD helper")
@@ -187,6 +193,11 @@ fn all_demos_are_valid() {
             .collect();
         if !unexpected.is_empty() {
             problems.push(format!("{}: unexpected model-check warnings {:?}", d.id, unexpected));
+        }
+    }
+    for (idx, &(exp_id, exp_part)) in EXPECTED_WARNINGS.iter().enumerate() {
+        if !fired_expected[idx] {
+            problems.push(format!("{exp_id}: stale EXPECTED_WARNINGS entry (no longer fires): '{exp_part}'"));
         }
     }
     for &(id, _) in FLAGSHIP_CASE_COUNTS {

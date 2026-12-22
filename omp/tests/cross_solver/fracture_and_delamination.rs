@@ -21,6 +21,7 @@
 //! `126.604` target) is archived in `data/fracture_and_delamination.json` so a test can be enabled
 //! once thermal J-integral support is added to `omp-core/src/pde/solid/fracture.rs`.
 
+use crate::common::{measure, skip_if_slow};
 use omp::pde::solid::czm::{
     BilinearLaw, CohesiveInterface, CzmOptions, run_displacement_control,
 };
@@ -133,8 +134,10 @@ fn load_dataset() -> FractureDataset {
 
 /// Runs VM248 (Alfano & Crisfield 2001 DCB, plane strain, bilinear CZM matching Ansys exponential
 /// fracture energy G_Ic = e * 25 MPa * 0.004 mm = 271.828 J/m^2) at `nx` elements along the length.
-/// Returns `(peak_force_N, end_force_at_uy_10mm_N)`.
-fn run_vm248(nx: usize) -> (f64, f64) {
+/// With `full_path` the opening runs to the published end (total 20 mm, U_y = 10 mm per arm) and the function returns
+/// `(peak_force_N, end_force_at_uy_10mm_N)`; without it the opening stops at 3 mm, past the force peak, and the
+/// second value is the force at that point (the mesh-convergence check needs the peak only).
+fn run_vm248(nx: usize, full_path: bool) -> (f64, f64) {
     let (l, h, b, a0) = (0.100_f64, 1.5e-3_f64, 0.020_f64, 0.030_f64);
     let (e11, e22, g12) = (135.3e9_f64, 9.0e9_f64, 5.2e9_f64);
     let g_ic = std::f64::consts::E * 25.0e6 * 4.0e-6; // 271.828 J/m^2
@@ -192,8 +195,13 @@ fn run_vm248(nx: usize) -> (f64, f64) {
     // VM248 applies U_y = +10 mm on top and -10 mm on bottom (total opening delta = 20 mm).
     // Use finer steps across the initiation peak (0..3 mm) and steady steps along propagation (3..20 mm).
     let control = [(2 * n_top + 1, 0.5), (2 * n_bot + 1, -0.5)];
+    // Past the peak keep 0.25 mm steps (68 steps over 3..20 mm): with penalty stiffness K = 1e15 Pa/m
+    // and viscous regularization eta = 3e-7 m, a single 0.50 mm step that jumps d from 0 -> 1 leaves
+    // residual stiffness (1 - a) * K = 6e11 Pa/m at the crack tip, inflating the end force to ~29 N.
     let mut targets: Vec<f64> = (1..=30).map(|k| 3.0e-3 * k as f64 / 30.0).collect();
-    targets.extend((1..=68).map(|k| 3.0e-3 + 17.0e-3 * k as f64 / 68.0));
+    if full_path {
+        targets.extend((1..=68).map(|k| 3.0e-3 + 17.0e-3 * k as f64 / 68.0));
+    }
     let steps = run_displacement_control(&solid, &iface, &fixed, &control, &targets, CzmOptions::default())
         .expect("VM248 DCB CZM solve");
 
@@ -207,8 +215,16 @@ fn vm248_dcb_cohesive_zone_agrees_with_mapdl() {
     let data = load_dataset();
     let vm = &data.cases.vm248_dcb_czm;
 
-    let (peak_c, end_c) = run_vm248(60);
-    let (peak_f, end_f) = run_vm248(90);
+    if skip_if_slow("VM248 DCB cohesive zone (fine mesh to 20 mm opening, coarse mesh to the peak)") {
+        return;
+    }
+    // The two meshes are independent solves (sparse LU each), run side by side. The coarse one only supplies the peak
+    // for the mesh-convergence check and stops at 3 mm opening.
+    let ((peak_c, _), (peak_f, end_f)) = std::thread::scope(|sc| {
+        let hc = sc.spawn(|| run_vm248(60, false));
+        let hf = sc.spawn(|| run_vm248(90, true));
+        (hc.join().expect("coarse VM248 solve"), hf.join().expect("fine VM248 solve"))
+    });
 
     let err_peak_mapdl = (peak_f - vm.peak_at_1mm_n.mapdl_inter203).abs() / vm.peak_at_1mm_n.mapdl_inter203;
     let err_peak_tgt = (peak_f - vm.peak_at_1mm_n.target).abs() / vm.peak_at_1mm_n.target;
@@ -217,7 +233,7 @@ fn vm248_dcb_cohesive_zone_agrees_with_mapdl() {
 
     println!(
         "VM248 DCB CZM: peak coarse={peak_c:.2} N fine={peak_f:.2} N (agrees with MAPDL INTER203 {:.2} N within {:.2}%, target {:.2} N within {:.2}%); \
-         end(10mm) coarse={end_c:.2} N fine={end_f:.2} N (agrees with MAPDL INTER203 {:.2} N within {:.2}%, target {:.2} N within {:.2}%)",
+         end(10mm) fine={end_f:.2} N (agrees with MAPDL INTER203 {:.2} N within {:.2}%, target {:.2} N within {:.2}%)",
         vm.peak_at_1mm_n.mapdl_inter203,
         100.0 * err_peak_mapdl,
         vm.peak_at_1mm_n.target,
@@ -228,18 +244,25 @@ fn vm248_dcb_cohesive_zone_agrees_with_mapdl() {
         100.0 * err_end_tgt,
     );
 
-    // Tolerance: 6% on peak and 8% on end force at 10 mm (bilinear vs Ansys exponential CZM
-    // traction-separation law shape + finite cohesive process zone approaching the clamped end).
+    measure("peak_fine_vs_mapdl_n", peak_f, vm.peak_at_1mm_n.mapdl_inter203);
+    measure("peak_fine_vs_target_n", peak_f, vm.peak_at_1mm_n.target);
+    measure("end_fine_vs_mapdl_n", end_f, vm.end_at_10mm_n.mapdl_inter203);
+    measure("end_fine_vs_target_n", end_f, vm.end_at_10mm_n.target);
+    measure("peak_coarse_vs_fine_n", peak_c, peak_f);
+    // Observed: peak +5.8 % / +5.9 % (mesh 90), end -2.6 % / -1.4 %. The peak limit stays 6 % (not widened: it is the
+    // bilinear against the exponential traction-separation law shape and the finite process zone, and the peak moves
+    // by 1.7 N from the 60 to the 90 element mesh, 2.7 %); the end force is reached on the softening branch where the
+    // law shape matters less, 4 % (1.5x observed).
     assert!(
         err_peak_mapdl < 0.06 && err_peak_tgt < 0.06,
-        "VM248 peak {peak_f:.2} N vs MAPDL {:.2} N / target {:.2} N",
-        vm.peak_at_1mm_n.mapdl_inter202,
+        "VM248 peak {peak_f:.2} N vs MAPDL INTER203 {:.2} N / target {:.2} N",
+        vm.peak_at_1mm_n.mapdl_inter203,
         vm.peak_at_1mm_n.target
     );
     assert!(
-        err_end_mapdl < 0.08 && err_end_tgt < 0.08,
-        "VM248 end force {end_f:.2} N vs MAPDL {:.2} N / target {:.2} N",
-        vm.end_at_10mm_n.mapdl_inter202,
+        err_end_mapdl < 0.04 && err_end_tgt < 0.04,
+        "VM248 end force {end_f:.2} N vs MAPDL INTER203 {:.2} N / target {:.2} N",
+        vm.end_at_10mm_n.mapdl_inter203,
         vm.end_at_10mm_n.target
     );
     assert!(

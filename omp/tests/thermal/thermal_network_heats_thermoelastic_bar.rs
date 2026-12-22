@@ -16,9 +16,9 @@
 //! * energy across the heat interface: C_node (T_node - T_node,0) + C_bar (T_mean - 300 K) = 0 once the open energy debt of
 //!   the last staggered step is repaid (the FE load uses the node temperature of the start of the step, so a coarse step
 //!   leaves G dT dt / C of it open mid-transient; at t = 8 tau it is below 0.02 K).
-//! Tolerances: 1 % of the full-scale value at every sample for the displacement and the reaction (the node mean of the
-//! temperature differs from the volume mean by a few tenths of a kelvin while the through-thickness gradient is
-//! still there), 0.5 % at the end, 0.1 K for the energy balance, 0.2 % between the two step sizes (40 s, 10 s).
+//! Tolerances: 1 % of the full-scale value at every sample for the displacement and the reaction (the part temperature
+//! mean is volume weighted, the mean the axial strain follows; the through-thickness gradient is still there at early
+//! times), 0.5 % at the end, 0.1 K for the energy balance, 0.2 % between the two step sizes (40 s, 10 s).
 //! Without the thermal expansion chain the displacement or force would stay zero; a wrong sign of the debt term or of
 //! the thermal strain shows as the wrong sign in the mirrored case.
 
@@ -66,6 +66,7 @@ fn thermal_network_heats_thermoelastic_bar() {
                 );
             }
             // every sample: displacement and reaction follow the mean temperature rise of the part
+            let (mut worst_u, mut worst_f) = (0.0_f64, 0.0_f64);
             for i in 0..n {
                 let d = tm[i] - T0;
                 let u_exact = ALPHA * L * d;
@@ -76,6 +77,8 @@ fn thermal_network_heats_thermoelastic_bar() {
                     ux[i]
                 );
                 let f_exact = E * AREA * ALPHA * d; // compression when heated: the support at x = 0 pushes the bar in +x
+                worst_u = worst_u.max((ux[i] - u_exact).abs() / u_full);
+                worst_f = worst_f.max((fa[i] - f_exact).abs() / f_full);
                 assert!(
                     (fa[i] - f_exact).abs() < 0.01 * f_full,
                     "{label}, t = {} s: support at x = 0 {} N vs E A alpha dT = {f_exact} N",
@@ -90,6 +93,8 @@ fn thermal_network_heats_thermoelastic_bar() {
                     fb[i]
                 );
             }
+            measure(&format!("bar_worst_displacement_error_over_full_case{case}_dt{dt}"), worst_u, 0.0);
+            measure(&format!("bar_worst_reaction_error_over_full_case{case}_dt{dt}"), worst_f, 0.0);
             // end state: settled temperature, expansion, thermal stress, sign
             let (tn, tb) = (last(&r, "FreeNode", "temperature"), *tm.last().unwrap());
             assert!((tb - (T0 + d_exact)).abs() < 0.1, "{label}: part settles at {tb} K vs {} K", T0 + d_exact);
@@ -109,6 +114,9 @@ fn thermal_network_heats_thermoelastic_bar() {
                 "{label}: FreeLink heat transferred {e_link} J vs bar energy change {e_bar} J"
             );
             let u_end = *ux.last().unwrap();
+            measure(&format!("bar_end_displacement_case{case}_dt{dt}"), u_end, ALPHA * L * d_exact);
+            measure(&format!("bar_end_reaction_case{case}_dt{dt}"), *fa.last().unwrap(), E * AREA * ALPHA * d_exact);
+            measure(&format!("bar_settled_temperature_case{case}_dt{dt}"), tb, T0 + d_exact);
             assert!(
                 u_end * s > 0.0,
                 "{label}: the bar must {} (free end {u_end} m)",

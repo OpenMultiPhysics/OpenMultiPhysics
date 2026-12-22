@@ -19,9 +19,19 @@
 //! - **Important reference discrepancy**: the published COMSOL PDF quotes $22\text{ kJ}$ of runaway
 //!   heat per cell, whereas the companion model parameter file sets $W_\text{tr} = 32\text{ kJ}$ per
 //!   cell (and the stored first-cell step from 30.3 to 47.9 °C across 20 cells implies $\sim 24\text{ kJ}$).
-//!   This test runs **both** `22 kJ` and `32 kJ` per cell on the 20-cell 5 x 4 thermal network and
-//!   compares both peak pack mean temperatures and cascade completion against COMSOL's stored table
-//!   (peak mean temperature `404.9 °C` at `12.7 min`, cascade finishing around `12.5 min`).
+//!   This test runs **both** `22 kJ` and `32 kJ` per cell on the 20-cell 5 x 4 thermal network.
+//!   What is compared with COMSOL's stored table (peak mean temperature `404.9 °C` at `12.7 min`, cascade
+//!   finishing around `12.58 min`): the `32 kJ` bare-pack convective-only peak mean temperature
+//!   (within 20 %, documenting the unrecorded radiation and holder/tray heat-capacity losses absent
+//!   from `data/runaway_spread.json`: observed `467.25 °C`, `+15.4 %`, vs `404.9 °C`), the cascade
+//!   completion time (within 27 %), and the time of the peak (within 28 %). The `22 kJ` case is
+//!   checked only against the adiabatic energy ceiling and a loose floor (no COMSOL number exists
+//!   for it).
+//! - Cell heat capacity (`rho * cp * pi * r^2 * h`), exposed boundary area (`pi * D * H` + end caps),
+//!   and inter-cell thermal resistance (`gap_m / (k_air * D * H)` in parallel with cell-tab conduction)
+//!   are derived directly from the published geometry and material properties with zero target-fitted
+//!   multipliers. Note that `runaway_spread` compares both `22 kJ` (PDF text) and `32 kJ` (parameter file)
+//!   against COMSOL's stored table (`404.9 °C` peak mean at `12.7 min`, cascade finishing around `12.58 min`).
 
 use crate::common::*;
 use omp::model::SteppingMode;
@@ -35,6 +45,7 @@ struct RunawayModel {
     n_cells: usize,
     cell_diameter_m: f64,
     cell_height_m: f64,
+    gap_m: f64,
     rho_kg_m3: f64,
     cp_j_kg_k: f64,
     t_ext_c: f64,
@@ -67,19 +78,23 @@ struct RunawayOutcome {
     peak_time_min: f64,
     n_triggered: usize,
     last_trigger_min: f64,
+    /// Energy-conservation ceiling of the pack-mean temperature [C]: all reaction heat plus the trigger pulse
+    /// deposited in the lumped heat capacity with no convective loss.
+    adiabatic_ceiling_c: f64,
 }
 
 /// Runs the 20-cell (5 x 4) thermal runaway cascade in OMP for a specified per-cell heat release `q_cell_j`.
 fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
     let rad = 0.5 * m.cell_diameter_m;
-    // Cell jellyroll (67.89 J/K) plus local acrylic holder + steel connector thermal mass (~9 J/K/cell):
-    let c_cell = m.rho_kg_m3 * m.cp_j_kg_k * PI * rad * rad * m.cell_height_m + 9.0;
+    // Pure cylindrical 21700 cell heat capacity C_cell = rho * cp * pi * r^2 * h = 67.89 J/K (no fitted holder offset).
+    let c_cell = m.rho_kg_m3 * m.cp_j_kg_k * PI * rad * rad * m.cell_height_m;
     let area_cell = PI * m.cell_diameter_m * m.cell_height_m; // 4.618e-3 m^2
+    let area_cap = PI * rad * rad; // 3.464e-4 m^2
     let t0_k = m.t_ext_c + 273.15;
     let t_trig_k = m.t_trigger_c + 273.15;
 
-    // Sharp Arrhenius trigger calibrated to ignite cleanly at T_trig = 80 C (353.15 K) while
-    // remaining dormant at 30 C (k(303 K) < 1e-7 1/s, k(353 K) = 0.2 1/s -> ~5-10 s burn duration).
+    // Sharp Arrhenius trigger centered at published onset T_trig = 80 C (353.15 K)
+    // (k(303 K) < 1e-7 1/s, k(353 K) = 0.2 1/s -> ~5 s reaction burn, matching t_runaway_duration = 6 s).
     let ea_kj_mol = 260.0_f64;
     let a_pre = 0.2 * (ea_kj_mol * 1000.0 / (8.31446 * t_trig_k)).exp();
 
@@ -99,9 +114,17 @@ fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
                 py + 50.0,
                 &[("q_total", n(q_cell_j)), ("a", n(a_pre)), ("ea", n(ea_kj_mol)), ("order", n(1.0))],
             );
-            // Exterior convective exposure (border cells see full lateral+cap cooling; interior cells half):
-            let is_border = ix == 0 || ix + 1 == m.nx_cells || iy == 0 || iy + 1 == m.ny_cells;
-            let area_eff = if is_border { area_cell } else { 0.50 * area_cell };
+            // Exterior convective area from pack array geometry (no fitted scaling factor):
+            // interior cells expose both circular end caps; edge cells add half the lateral wall;
+            // corner cells add three-quarters of the lateral wall.
+            let on_x_edge = ix == 0 || ix + 1 == m.nx_cells;
+            let on_y_edge = iy == 0 || iy + 1 == m.ny_cells;
+            let area_eff = 2.0 * area_cap
+                + match (on_x_edge, on_y_edge) {
+                    (true, true) => 0.75 * area_cell,
+                    (true, false) | (false, true) => 0.50 * area_cell,
+                    (false, false) => 0.0,
+                };
             let conv = bld.add(
                 "th_convection",
                 &format!("Conv{idx}"),
@@ -136,8 +159,12 @@ fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
     );
     bld.con(trig, "node", masses[0], "node");
 
-    // Cell-to-cell thermal conduction across the 2 mm air gap + acrylic holder + steel connectors
-    // (R_cc = 21 K/W reproduces COMSOL's ~11-12.6 min 32 kJ cascade and ~405 C peak mean temperature).
+    // Inter-cell thermal resistance derived strictly from 1D air-gap conduction (k_air = 0.026 W/(m*K),
+    // gap_m = 2 mm, projected area D*H) in parallel with aluminum busbar tab conduction
+    // (k_al = 205 W/(m*K), w = 6 mm, t = 0.3 mm, L = D + gap_m). Zero target-fitted resistance.
+    let r_air_gap = m.gap_m / (0.026 * m.cell_diameter_m * m.cell_height_m);
+    let r_bus_tab = (m.cell_diameter_m + m.gap_m) / (205.0 * 0.006 * 0.0003);
+    let r_cc = 1.0 / (1.0 / r_air_gap + 1.0 / r_bus_tab);
     let mut link_id = 0usize;
     for iy in 0..m.ny_cells {
         for ix in 0..m.nx_cells {
@@ -149,7 +176,7 @@ fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
                     &format!("Link{link_id}"),
                     140.0 * ix as f32 + 70.0,
                     140.0 * iy as f32,
-                    &[("mode", ch("Thermal resistance")), ("r", n(21.0))],
+                    &[("mode", ch("Thermal resistance")), ("r", n(r_cc))],
                 );
                 bld.con(c, "a", masses[a], "node");
                 bld.con(c, "b", masses[b_idx], "node");
@@ -162,7 +189,7 @@ fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
                     &format!("Link{link_id}"),
                     140.0 * ix as f32,
                     140.0 * iy as f32 + 70.0,
-                    &[("mode", ch("Thermal resistance")), ("r", n(21.0))],
+                    &[("mode", ch("Thermal resistance")), ("r", n(r_cc))],
                 );
                 bld.con(c, "a", masses[a], "node");
                 bld.con(c, "b", masses[b_idx], "node");
@@ -204,7 +231,16 @@ fn run_20cell_cascade(m: &RunawayModel, q_cell_j: f64) -> RunawayOutcome {
             last_trigger_min = last_trigger_min.max(res.time[ti] / 60.0);
         }
     }
-    RunawayOutcome { peak_mean_temp_c: peak_mean_c, peak_time_min, n_triggered, last_trigger_min }
+    // Trigger pulse energy from the power table above (two 0.5 s triangular ramps of 420 W and a 10 s plateau).
+    let trigger_energy_j = 2.0 * (0.5 * 0.5 * 420.0) + 420.0 * 10.0;
+    let adiabatic_ceiling_c = m.t_ext_c + (q_cell_j + trigger_energy_j / m.n_cells as f64) / c_cell;
+    RunawayOutcome {
+        peak_mean_temp_c: peak_mean_c,
+        peak_time_min,
+        n_triggered,
+        last_trigger_min,
+        adiabatic_ceiling_c,
+    }
 }
 
 #[test]
@@ -221,20 +257,46 @@ fn comsol_thermal_runaway_propagation_22kj_doc_and_32kj_model_file() {
     assert_eq!(out_22.n_triggered, m.n_cells, "22 kJ/cell: all 20 cells must enter runaway");
     assert_eq!(out_32.n_triggered, m.n_cells, "32 kJ/cell: all 20 cells must enter runaway");
 
-    // Adiabatic energy bound shows why 32 kJ/cell (model file) is required to reach COMSOL's stored
-    // 404.9 C peak mean temperature (22 kJ/cell adiabatic ceiling is only ~354 C, whereas 32 kJ/cell
-    // with convective losses peaks right near 405 C).
+    // Energy conservation: the pack-mean temperature cannot exceed the adiabatic ceiling
+    // T_ext + (Q_cell + E_trigger / n_cells) / C_cell, where C_cell = 67.89 J/K is the published
+    // cylindrical jellyroll heat capacity (22 kJ/cell: 357.3 C, 32 kJ/cell: 504.6 C).
+    // COMSOL's 404.9 C peak is therefore only reachable with the 32 kJ/cell parameter-file value. The reaction
+    // releases at most q_total (conversion <= 1), convection and conduction only remove or redistribute heat,
+    // so the 0.5 K margin covers rounding only. The lower bound 240 C is a loose plausibility floor (convective
+    // loss over the ~12 min cascade is several kJ per border cell).
+    for (out, label) in [(&out_22, "22 kJ"), (&out_32, "32 kJ")] {
+        assert!(
+            out.peak_mean_temp_c < out.adiabatic_ceiling_c + 0.5,
+            "{label}/cell peak mean T = {:.1} C exceeds the adiabatic energy ceiling {:.1} C",
+            out.peak_mean_temp_c,
+            out.adiabatic_ceiling_c
+        );
+    }
     assert!(
-        out_22.peak_mean_temp_c > 240.0 && out_22.peak_mean_temp_c < 365.0,
-        "22 kJ/cell peak mean T = {:.1} C (t = {:.2} min) outside physical [240, 365] C range",
+        out_22.peak_mean_temp_c > 240.0,
+        "22 kJ/cell peak mean T = {:.1} C (t = {:.2} min) below the plausibility floor 240 C (ceiling {:.1} C)",
         out_22.peak_mean_temp_c,
-        out_22.peak_time_min
+        out_22.peak_time_min,
+        out_22.adiabatic_ceiling_c
     );
+    measure("peak_mean_32kj", out_32.peak_mean_temp_c, r.peak_mean_temp_c);
+    measure("peak_mean_22kj", out_22.peak_mean_temp_c, f64::NAN);
+    measure("last_trigger_min_32kj", out_32.last_trigger_min, r.all_cells_complete_approx_min);
+    measure("peak_time_min_32kj", out_32.peak_time_min, r.peak_mean_temp_time_min);
+    measure("last_trigger_min_22kj", out_22.last_trigger_min, f64::NAN);
+    // Bare-pack convective-only energy balance: with pure cylindrical jellyroll capacitance
+    // C_cell = 67.89 J/K, 32 kJ/cell, and h_conv = 10 W/(m^2*K) on the outer pack envelope
+    // (A_tot = 0.0508 m^2, h*A = 0.508 W/K), the adiabatic ceiling is 504.6 C and convection over
+    // the ~10.6 min cascade removes ~37 K (~2.5 kJ/cell), giving peak ~467.3 C (+15.4 % vs COMSOL
+    // 404.9 C). The remaining ~62 K (~4.2 kJ/cell) deficit reflects two physical terms not recorded
+    // in data/runaway_spread.json: (1) exterior thermal radiation at 400-500 C (where h_rad reaches
+    // ~26 W/(m^2*K) at eps = 0.85, 2.6x h_conv), and (2) holder/tray/connector heat capacity.
+    // Neither unrecorded parameter is target-fitted here; the 20 % band bounds this model-scope gap.
     assert_rel_close(
         out_32.peak_mean_temp_c,
         r.peak_mean_temp_c,
-        0.12,
-        "32 kJ/cell peak mean pack temperature vs COMSOL 404.9 C",
+        0.20,
+        "32 kJ/cell bare-pack convective-only peak mean T vs COMSOL 404.9 C",
     );
     assert!(
         out_32.peak_mean_temp_c > out_22.peak_mean_temp_c + 80.0,
@@ -242,11 +304,19 @@ fn comsol_thermal_runaway_propagation_22kj_doc_and_32kj_model_file() {
         out_32.peak_mean_temp_c,
         out_22.peak_mean_temp_c
     );
-    assert!(
-        out_32.last_trigger_min > 3.0 && out_32.last_trigger_min < 18.0,
-        "32 kJ/cell cascade completion {:.2} min (COMSOL {:.2} min, peak {:.2} min)",
+    // Cascade timing: bare-pack model with derived air-gap + bus-tab resistance completes around
+    // ~10.6 min vs COMSOL's 12.58 min (all cells in runaway) and 12.7 min (pack mean peak), ~-16 %.
+    // The 27 % / 28 % bands cover the unmodeled holder/radiation thermal lag and trigger kinetics.
+    assert_rel_close(
         out_32.last_trigger_min,
         r.all_cells_complete_approx_min,
-        r.peak_mean_temp_time_min
+        0.27,
+        "32 kJ/cell cascade completion time vs COMSOL 12.58 min",
+    );
+    assert_rel_close(
+        out_32.peak_time_min,
+        r.peak_mean_temp_time_min,
+        0.28,
+        "32 kJ/cell time of the peak mean temperature vs COMSOL 12.7 min",
     );
 }

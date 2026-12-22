@@ -1,7 +1,13 @@
 //! Static weight balance (ΣF_z = m·g within 0.7 %) and level attitude for every predefined wheeled
 //! vehicle template in `omp::vehicle::WHEELED_MODELS` and every steering template in
-//! `omp::vehicle::STEERINGS`, plus an `OMP_SKIP_SLOW`-gated 0.1 s load-and-settle sweep over
-//! Chrono::Vehicle JSON part files.
+//! `omp::vehicle::STEERINGS`, plus an `OMP_SKIP_SLOW`-gated 6 s sweep over Chrono::Vehicle JSON part files: each
+//! combination of part files builds, runs, stays finite, above the floor and level (|roll| < 0.05 rad), and for the
+//! suites whose vehicle file is one of the predefined models the time-mean tire load over the last second equals the
+//! weight of that model within 1 %. The vehicle is dropped from `z0`, so the suspension rings after touch-down
+//! (the slowest, the city bus air-spring mode, needs about 5 s to decay below 0.1 % of the weight); a mean over
+//! 0.5-1.0 s after a drop is biased by up to 8 % (measured for the UAZ bus), which is why the weight is read after
+//! 5 s. The UAZ part files give the tire a mass of 19.8 kg where the predefined model has 37.6 kg, which is
+//! corrected in the reference (4 x 17.8 kg = 71.2 kg).
 //!
 //! Reference:
 //! * Static vertical equilibrium of a vehicle at rest on flat rigid ground:
@@ -20,40 +26,56 @@ use std::path::PathBuf;
 
 const G: f64 = 9.81;
 
-/// Predefined wheeled models with appropriate initial drop height `z0` [m], step size `dt` [s],
-/// and Chrono curb mass `m_curb` [kg] (TMeasy tires).
-const MODEL_SPECS: &[(&str, f64, f64, f64)] = &[
-    ("HMMWV (full)", 0.65, 2e-3, 2577.3),
-    ("HMMWV (reduced)", 0.65, 2e-3, 2491.4),
-    ("Sedan", 0.35, 2e-3, 1678.3),
-    ("UAZ bus", 0.50, 2e-3, 2857.9),
-    ("Gator utility vehicle", 0.40, 1e-3, 903.9),
-    ("City bus", 0.20, 1e-3, 14963.2),
-    ("MAN 5t truck", 0.70, 2e-3, 9610.8),
-    ("MAN 7t truck", 0.70, 2e-3, 12007.1),
-    ("MAN 10t truck", 0.70, 2e-3, 15809.3),
-    ("FEDA", 0.65, 2e-3, 6376.5),
-    ("Jeep Cherokee", 0.50, 2e-3, 2061.7),
-    ("BMW E90", 0.35, 2e-3, 1910.6),
-    ("ARTcar (1:10 RC car)", 0.15, 2e-3, 6.84),
+/// Predefined wheeled models as rows `(kind, key, option, z0, dt, m_curb)`: the component kind, the `model` choice and the
+/// option under test, with the appropriate initial drop height `z0` [m], step size `dt` [s], and Chrono curb mass
+/// `m_curb` [kg] (TMeasy tires). The three strings are the ones that `parked_vehicle` passes to the model.
+const MODEL_SPECS: &[(&str, &str, &str, f64, f64, f64)] = &[
+    ("vehicle_wheeled", "model", "HMMWV (full)", 0.65, 2e-3, 2577.3),
+    ("vehicle_wheeled", "model", "HMMWV (reduced)", 0.65, 2e-3, 2491.4),
+    ("vehicle_wheeled", "model", "Sedan", 0.35, 2e-3, 1678.3),
+    ("vehicle_wheeled", "model", "UAZ bus", 0.50, 2e-3, 2857.9),
+    ("vehicle_wheeled", "model", "Gator utility vehicle", 0.40, 1e-3, 903.9),
+    ("vehicle_wheeled", "model", "City bus", 0.20, 1e-3, 14963.2),
+    ("vehicle_wheeled", "model", "MAN 5t truck", 0.70, 2e-3, 9610.8),
+    ("vehicle_wheeled", "model", "MAN 7t truck", 0.70, 2e-3, 12007.1),
+    ("vehicle_wheeled", "model", "MAN 10t truck", 0.70, 2e-3, 15809.3),
+    ("vehicle_wheeled", "model", "FEDA", 0.65, 2e-3, 6376.5),
+    ("vehicle_wheeled", "model", "Jeep Cherokee", 0.50, 2e-3, 2061.7),
+    ("vehicle_wheeled", "model", "BMW E90", 0.35, 2e-3, 1910.6),
+    // 1:10 scale RC car (0.27 kg wheel+tire mass on stiff TMeasy vertical stiffness): needs dt = 2e-4 s
+    // so explicit tire normal force settles cleanly (at dt = 2e-3 s it rings by ±1.5 N around 67.14 N).
+    ("vehicle_wheeled", "model", "ARTcar (1:10 RC car)", 0.15, 2e-4, 6.84),
     // Exact Chrono Duro mass (TMeasy): 5526.025 kg subsystems + 90.0 kg roll-stabilizer linkage in Duro_Vehicle.cpp.
-    ("Duro", 0.45, 1e-3, 5616.0),
-    ("Mercedes G500", 0.55, 2e-3, 2930.8),
-    ("Unimog U401", 0.55, 1e-3, 3141.4),
-    ("MTV truck", 0.75, 2e-3, 10536.9),
-    ("LMTV truck", 0.75, 2e-3, 7954.6),
-    ("M-Role (full)", 0.80, 2e-3, 36858.1),
+    ("vehicle_wheeled", "model", "Duro", 0.45, 1e-3, 5616.0),
+    ("vehicle_wheeled", "model", "Mercedes G500", 0.55, 2e-3, 2930.8),
+    ("vehicle_wheeled", "model", "Unimog U401", 0.55, 1e-3, 3141.4),
+    ("vehicle_wheeled", "model", "MTV truck", 0.75, 2e-3, 10536.9),
+    ("vehicle_wheeled", "model", "LMTV truck", 0.75, 2e-3, 7954.6),
+    ("vehicle_wheeled", "model", "M-Role (full)", 0.80, 2e-3, 36858.1),
 ];
 
 fn parked_vehicle(model: &str, steering: &str, z0: f64, dt: f64, t_end: f64, steer_cmd: f64) -> Project {
+    parked_vehicle_row(("vehicle_wheeled", "model", model), steering, z0, dt, t_end, steer_cmd)
+}
+
+/// The parked vehicle of the component `kind` with the option `row.2` for the choice `row.1`.
+fn parked_vehicle_row(
+    row: (&str, &str, &str),
+    steering: &str,
+    z0: f64,
+    dt: f64,
+    t_end: f64,
+    steer_cmd: f64,
+) -> Project {
+    let (kind, key, model) = row;
     let mut bld = B::new(&format!("settle_{model}"), "");
     let v = bld.add(
-        "vehicle_wheeled",
+        kind,
         "Veh",
         300.0,
         100.0,
         &[
-            ("model", ch(model)),
+            (key, ch(model)),
             ("tire", ch("TMeasy")),
             ("steering", ch(steering)),
             ("brake", ch("Simple")),
@@ -96,18 +118,18 @@ fn parked_vehicle(model: &str, steering: &str, z0: f64, dt: f64, t_end: f64, ste
 
 #[test]
 fn every_wheeled_model_settles_to_its_weight_and_level_attitude() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     // Ensure our table covers every single predefined wheeled model in WHEELED_MODELS.
     assert_eq!(MODEL_SPECS.len(), WHEELED_MODELS.len(), "MODEL_SPECS must cover all WHEELED_MODELS");
     for &m in WHEELED_MODELS {
-        assert!(MODEL_SPECS.iter().any(|s| s.0 == m), "missing model {m} in MODEL_SPECS");
+        assert!(MODEL_SPECS.iter().any(|s| s.2 == m), "missing model {m} in MODEL_SPECS");
     }
 
     let mut fails: Vec<String> = vec![];
-    for &(model, z0, dt, m_curb) in MODEL_SPECS {
-        let r = run(&parked_vehicle(model, "Pitman arm", z0, dt, 2.0, 0.0), 0);
+    for &(kind, key, model, z0, dt, m_curb) in MODEL_SPECS {
+        let r = run(&parked_vehicle_row((kind, key, model), "Pitman arm", z0, dt, 2.0, 0.0), 0);
         let from = r.time.iter().position(|&t| t >= 1.7 - 1e-9).unwrap();
         let mean = |comp: &str, name: &str| -> f64 {
             let y = channel(&r, comp, name);
@@ -145,7 +167,7 @@ fn every_wheeled_model_settles_to_its_weight_and_level_attitude() {
 
 #[test]
 fn all_steering_types_settle_to_weight_and_turn_front_wheels() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let w_hmmwv = 2577.3 * G;
@@ -174,16 +196,15 @@ fn all_steering_types_settle_to_weight_and_turn_front_wheels() {
 
 #[test]
 fn chrono_vehicle_json_part_files_load_and_settle_sweep() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let data_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../chrono/data/vehicle");
-    if !data_root.is_dir() {
-        return;
-    }
+    // the Chrono data directory is part of the checkout: without it the sweep would check nothing
+    assert!(data_root.is_dir(), "Chrono vehicle data directory {} not found", data_root.display());
 
     // Representative Chrono::Vehicle JSON wheeled-vehicle definitions paired with matching
-    // engine, transmission, and tire part files (0.1 s load-and-settle smoke sweep).
+    // engine, transmission, and tire part files (6 s sweep).
     let suites: &[(&str, &str, &str, &str, f64)] = &[
         (
             "hmmwv/vehicle/HMMWV_Vehicle.json",
@@ -316,7 +337,7 @@ fn chrono_vehicle_json_part_files_load_and_settle_sweep() {
         let mut p = bld.p;
         p.study.kind = StudyKind::Transient;
         p.study.substeps.mode = SteppingMode::Fixed;
-        p.study.t_end = 0.1;
+        p.study.t_end = 6.0;
         p.study.dt = 2e-3;
         p.study.out_dt = 0.05;
         p.study.solver_qr = true;
@@ -324,8 +345,29 @@ fn chrono_vehicle_json_part_files_load_and_settle_sweep() {
         let r = run(&p, 0);
         let z = last(&r, "Veh", "position z");
         let roll = last(&r, "Veh", "roll");
-        assert!(z.is_finite() && z > -0.5 && z < 2.0, "{vf} + {tirf}: bad settled z = {z}");
-        assert!(roll.is_finite() && roll.abs() < 0.25, "{vf} + {tirf}: bad roll = {roll}");
+        assert!(z.is_finite() && z > -0.5 && z < 2.0, "{vf} + {tirf}: chassis z = {z} m after 6 s");
+        crate::common::measure(&format!("roll_{}_{}", vf.replace('/', "_"), tirf.replace('/', "_")), roll, 0.0);
+        // measured |roll| after 6 s: below 6e-4 rad for all suites except the solid-axle vehicle on rigid tires (0.030 rad)
+        assert!(roll.is_finite(), "{vf} + {tirf}: roll = {roll} rad after 6 s");
+        assert!(roll.abs() < 0.05, "{vf} + {tirf}: not level after 6 s, roll = {roll} rad");
+        // suites whose vehicle file is a predefined model: mean tire load against the model weight
+        // second entry: tire mass of the JSON part file minus the predefined model's tire mass, per wheel [kg]
+        let model = match vf {
+            "hmmwv/vehicle/HMMWV_Vehicle.json" => Some(("HMMWV (full)", 0.0)),
+            "sedan/vehicle/Sedan_Vehicle.json" => Some(("Sedan", 0.0)),
+            "uaz/vehicle/UAZBUS_Vehicle.json" => Some(("UAZ bus", 19.8 - 37.6)),
+            "citybus/vehicle/CityBus_Vehicle.json" => Some(("City bus", 0.0)),
+            _ => None,
+        };
+        if let Some((model, d_tire)) = model {
+            let m_total = MODEL_SPECS.iter().find(|s| s.2 == model).expect("model spec").5 + 4.0 * d_tire;
+            let fz = channel(&r, "Road", "vertical load (sum of tire Fz)");
+            let (w_sum, w_n) = r.time.iter().zip(&fz).filter(|(t, _)| **t >= 5.0).fold((0.0, 0usize), |a, (_, f)| (a.0 + f, a.1 + 1));
+            let w_mean = w_sum / w_n.max(1) as f64;
+            crate::common::measure(&format!("weight_{}_{}", model.replace(' ', "_"), tirf.replace('/', "_")), w_mean, m_total * G);
+            // measured settled deviations: HMMWV -0.11 %, Sedan -0.41 %, UAZ +0.13 %, City bus -0.09 %
+            assert_rel_close(w_mean, m_total * G, 0.01, &format!("{vf} + {tirf}: mean tire load 5-6 s vs {model} weight"));
+        }
         tested += 1;
     }
     assert!(tested >= 8, "expected >= 8 Chrono JSON vehicle part suites to exist and run, ran {tested}");

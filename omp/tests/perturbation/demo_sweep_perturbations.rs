@@ -1,7 +1,8 @@
 //! Reusable registry-wide perturbation sweep across `omp::demos::demos()`.
 //!
-//! Each sweep applies one systematic numerical or physical perturbation (`dt/2`, `AutoAdaptive`,
-//! `SparseLU`, `stiff x10`, `inertia x0.1`, `damp_zero`, `time x5`) to every eligible example in
+//! Each sweep applies one systematic physical or numerical perturbation (physical perturbations
+//! `stiff x10`, `inertia x0.1`, `damp_zero`, `time x5` first; numerical/discretization perturbations
+//! `dt/2`, `AutoAdaptive`, `SparseLU` second) to every eligible example in
 //! the registry, bounding per-demo work for parameter/solver sweeps while running `time x5` for
 //! the full 5x extended transient duration.
 //!
@@ -15,11 +16,15 @@
 //! - `OMP_SKIP_SLOW=1`: skip Vehicle and Acoustics demos, matching `all_demos_run`.
 //!
 //! Acceptance criterion per perturbed demo:
-//! 1. Either `omp::validate::validate` cleanly rejects the perturbed model with an explicit error
-//!    (e.g., an explicit CFL or parameter-domain guard), OR
+//! 0. The unperturbed demo validates without errors (otherwise it is reported as a failure), and at least one demo per
+//!    sweep runs to completion.
+//! 1. Either `omp::validate::validate` rejects the perturbed model with an explicit error
+//!    (e.g., an explicit CFL or parameter-domain guard; the first error of every rejected demo is printed, but any
+//!    validation error is accepted as a rejection, there is no allow-list of guard messages), OR
 //! 2. `run_case` finishes with `error.is_none()`, all channels/metrics/curves/spectra/modes are finite,
 //!    all energy-efficiency channels/metrics stay within `[-0.1%, 100.1%]`, and `audit_case` does
-//!    not return `AuditStatus::Fail`.
+//!    not return `AuditStatus::Fail` (`Warn` is accepted). Only the first active case of a demo is run, and transient
+//!    runs of the non-`time x5` sweeps are cut to 400 steps.
 
 use crate::common::*;
 use crate::{
@@ -49,25 +54,27 @@ fn scale_explicit_cfl_dt(p: &mut Project, wave_speed_sq_factor: f64) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Perturbation {
-    DtHalf,
-    AutoAdaptive,
-    SparseLu,
+    // Physical perturbations first (at nominal dt, integrator, and solver)
     StiffX10,
     InertiaX01,
     DampZero,
     TimeExtend5x,
+    // Numerical / discretization / solver perturbations second
+    DtHalf,
+    AutoAdaptive,
+    SparseLu,
 }
 
 impl Perturbation {
     fn label(self) -> &'static str {
         match self {
-            Perturbation::DtHalf => "dt/2",
-            Perturbation::AutoAdaptive => "AutoAdaptive",
-            Perturbation::SparseLu => "SparseLU",
             Perturbation::StiffX10 => "stiff x10",
             Perturbation::InertiaX01 => "inertia x0.1",
             Perturbation::DampZero => "damp_zero",
             Perturbation::TimeExtend5x => "time x5",
+            Perturbation::DtHalf => "dt/2",
+            Perturbation::AutoAdaptive => "AutoAdaptive",
+            Perturbation::SparseLu => "SparseLU",
         }
     }
 }
@@ -75,34 +82,6 @@ impl Perturbation {
 /// Applies `pert` to `p` and returns `false` if the perturbation does not apply to this study/model.
 fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
     match pert {
-        Perturbation::DtHalf => {
-            if p.study.kind != StudyKind::Transient || !(p.study.dt > 0.0) {
-                return false;
-            }
-            p.study.dt *= 0.5;
-            true
-        }
-        Perturbation::AutoAdaptive => {
-            if p.study.kind != StudyKind::Transient {
-                return false;
-            }
-            p.study.substeps.mode = SteppingMode::AutoAdaptive;
-            true
-        }
-        Perturbation::SparseLu => {
-            // Skip models that explicitly require a VI solver (NSC contact or clutch/brake/clearance).
-            let needs_vi = p.study.contact_method == ContactMethod::Nsc
-                || p.study.solver.is_some_and(|s| !s.is_direct())
-                || p.components
-                    .iter()
-                    .any(|c| matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel" | "clearance_joint"));
-            if needs_vi {
-                return false;
-            }
-            p.study.solver = Some(LinearSolver::SparseLU);
-            p.study.solver_qr = false;
-            true
-        }
         Perturbation::StiffX10 => {
             const KEYS: &[&str] = &[
                 "E",
@@ -132,11 +111,33 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
         }
         Perturbation::InertiaX01 => {
             const KEYS: &[&str] = &["mass", "m", "rho", "density", "inertia"];
-            let has_any = p.components.iter().any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
+            let has_any = p
+                .components
+                .iter()
+                .any(|c| c.kind != "th_mass" && KEYS.iter().any(|k| c.params.contains_key(*k)));
             if !has_any {
                 return false;
             }
-            scale_param_keys(p, KEYS, 0.1);
+            for c in &mut p.components {
+                if c.kind == "th_mass" {
+                    continue;
+                }
+                for &k in KEYS {
+                    if let Some(v) = c.params.get_mut(k) {
+                        match v {
+                            Value::Num(x) if x.is_finite() && *x > 0.0 => *x *= 0.1,
+                            Value::Vec3(a) => {
+                                for x in a.iter_mut() {
+                                    if x.is_finite() && *x > 0.0 {
+                                        *x *= 0.1;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             scale_explicit_cfl_dt(p, 10.0);
             true
         }
@@ -155,6 +156,34 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
                 return false;
             }
             extend_transient_5x(p);
+            true
+        }
+        Perturbation::DtHalf => {
+            if p.study.kind != StudyKind::Transient || !(p.study.dt > 0.0) {
+                return false;
+            }
+            p.study.dt *= 0.5;
+            true
+        }
+        Perturbation::AutoAdaptive => {
+            if p.study.kind != StudyKind::Transient {
+                return false;
+            }
+            p.study.substeps.mode = SteppingMode::AutoAdaptive;
+            true
+        }
+        Perturbation::SparseLu => {
+            // Skip models that explicitly require a VI solver (NSC contact or clutch/brake/clearance).
+            let needs_vi = p.study.contact_method == ContactMethod::Nsc
+                || p.study.solver.is_some_and(|s| !s.is_direct())
+                || p.components
+                    .iter()
+                    .any(|c| matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel" | "clearance_joint"));
+            if needs_vi {
+                return false;
+            }
+            p.study.solver = Some(LinearSolver::SparseLU);
+            p.study.solver_qr = false;
             true
         }
     }
@@ -225,6 +254,7 @@ fn run_registry_sweep(pert: Perturbation) {
     let mut rejected = 0usize;
     let mut skipped = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let mut rejections: Vec<String> = Vec::new();
 
     for d in demos() {
         if let Some(ref fsub) = filter {
@@ -244,6 +274,18 @@ fn run_registry_sweep(pert: Perturbation) {
             continue;
         }
 
+        // a perturbed model may only be called "cleanly rejected" when the unperturbed demo itself is valid
+        let base_errs = validation_error_texts(&p);
+        if !base_errs.is_empty() {
+            failures.push(format!(
+                "{} [{}]: the unperturbed demo does not validate: {}",
+                d.id,
+                pert.label(),
+                base_errs.join("; ")
+            ));
+            continue;
+        }
+
         if !apply_perturbation(&mut p, pert) {
             skipped += 1;
             continue;
@@ -255,6 +297,7 @@ fn run_registry_sweep(pert: Perturbation) {
         let errs = validation_error_texts(&p);
         if !errs.is_empty() {
             rejected += 1;
+            rejections.push(format!("{}: {}", d.id, errs[0]));
             continue;
         }
 
@@ -285,6 +328,17 @@ fn run_registry_sweep(pert: Perturbation) {
         pert.label(),
         failures.len()
     );
+    let attempted = passed + rejected;
+    measure(
+        &format!("sweep_{}_rejected_fraction", pert.label().replace(' ', "_")),
+        if attempted > 0 { rejected as f64 / attempted as f64 } else { f64::NAN },
+        0.0,
+    );
+    measure(&format!("sweep_{}_passed", pert.label().replace(' ', "_")), passed as f64, f64::NAN);
+    // first validation error of every rejected demo, so a rejection that is not an intended guard is visible
+    for r in &rejections {
+        eprintln!("perturbation sweep [{}]: rejected {r}", pert.label());
+    }
     assert!(
         failures.is_empty(),
         "perturbation sweep [{}] had {} failure(s):\n{}",
@@ -292,25 +346,15 @@ fn run_registry_sweep(pert: Perturbation) {
         failures.len(),
         failures.join("\n")
     );
+    // a sweep in which no demo was actually run proves nothing (everything rejected, skipped or filtered out)
+    assert!(
+        passed >= 1,
+        "perturbation sweep [{}] ran no demo to completion (passed=0, cleanly_rejected={rejected}, skipped={skipped})",
+        pert.label()
+    );
 }
 
-#[test]
-#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
-fn sweep_dt_half() {
-    run_registry_sweep(Perturbation::DtHalf);
-}
-
-#[test]
-#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
-fn sweep_auto_adaptive() {
-    run_registry_sweep(Perturbation::AutoAdaptive);
-}
-
-#[test]
-#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
-fn sweep_sparse_lu() {
-    run_registry_sweep(Perturbation::SparseLu);
-}
+// --- Physical perturbations first ---
 
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
@@ -334,4 +378,24 @@ fn sweep_damp_zero() {
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn sweep_time_extend_5x() {
     run_registry_sweep(Perturbation::TimeExtend5x);
+}
+
+// --- Numerical / discretization / solver perturbations second ---
+
+#[test]
+#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
+fn sweep_dt_half() {
+    run_registry_sweep(Perturbation::DtHalf);
+}
+
+#[test]
+#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
+fn sweep_auto_adaptive() {
+    run_registry_sweep(Perturbation::AutoAdaptive);
+}
+
+#[test]
+#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
+fn sweep_sparse_lu() {
+    run_registry_sweep(Perturbation::SparseLu);
 }

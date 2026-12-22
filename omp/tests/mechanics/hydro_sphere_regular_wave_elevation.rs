@@ -7,10 +7,7 @@ use crate::common::*;
 
 #[test]
 fn sphere_in_regular_waves_follows_the_wave_period() {
-    if !omp::chrono::tdpf_available() {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_TDPF", omp::chrono::tdpf_available(), "Chrono::FSI-TDPF") {
         return;
     }
     let p = demo_id("hydro_sphere_regular_waves");

@@ -3,6 +3,29 @@
 //! the unstructured finite-volume flow solver (omp::pde::fvm), and the small-strain solid toolkit
 //! (omp::pde::solid: contact, fracture, RVE, draping, cure, cyclic symmetry, submodeling).
 
+#[path = "../common/mod.rs"]
+mod common;
+
+/// Gate for the GPU solver tests: the adapter information, or `None` after a recorded skip when the machine has no
+/// usable adapter (or the GPU path is switched off). `OMP_REQUIRE_DEVICE` (`1` or `gpu`) turns that skip into a
+/// failure. Any other error (device creation, shader compilation, limits) on an adapter that exists fails the test.
+pub(crate) fn require_pde_gpu() -> Option<omp::pde::gpu::GpuInfo> {
+    use omp::pde::gpu::GpuError;
+    match omp::pde::gpu::status() {
+        Ok(info) => Some(info),
+        Err(e @ (GpuError::NoAdapter(_) | GpuError::Disabled)) => {
+            let required = common::env_flag("OMP_REQUIRE_DEVICE")
+                || std::env::var("OMP_REQUIRE_DEVICE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("gpu"));
+            assert!(!required, "no GPU adapter for the PDE solvers ({e}), but OMP_REQUIRE_DEVICE is set");
+            common::skip_note(&format!(
+                "no GPU adapter for the PDE solvers ({e}); set OMP_REQUIRE_DEVICE=1 to fail instead of skip"
+            ));
+            None
+        }
+        Err(e) => panic!("the PDE GPU backend failed on an existing adapter: {e}"),
+    }
+}
+
 mod field_and_electrochem_options;
 mod fvm_adjoint_fd_check;
 mod fvm_backward_step_geko;
@@ -13,7 +36,6 @@ mod fvm_cavitation_orifice_trend;
 mod fvm_cavitation_rayleigh_growth;
 mod fvm_cavity_ghia_re100;
 mod fvm_choice_label_migration;
-mod fvm_component_cavity_example;
 mod fvm_ddes_shielding;
 mod fvm_de_vahl_davis_cavity;
 mod fvm_do_gray_slab;
@@ -63,24 +85,15 @@ mod pde_field2d_sipg_and_weak_form;
 mod pde_field2d_user_source_matches_expression;
 mod pde_helmholtz_complex_shifted;
 mod pde_iluk_fill_and_residual;
+mod pde_joule_series_bar_piecewise_section;
 mod pde_krylov_exact_vs_direct;
 mod pde_poisson2d_amg_h_independent;
 mod pde_poisson3d_amg_million;
 mod pde_rsamg_poisson_h_independent;
 mod pde_vibroacoustic_cavity_component;
 mod pde_vibroacoustic_piston_tube;
-mod pde_vibroacoustic_plate_cavity;
 mod pde_weakform_ast_dual64;
 mod solid_center_crack_ki_tada;
-mod solid_component_centre_crack_tada;
-mod solid_component_cure_cycle;
-mod solid_component_drape_hemisphere;
-mod solid_component_enf_arc_length_snapback;
-mod solid_component_hertz_contact;
-mod solid_component_plate_hole_submodel;
-mod solid_component_ring_cyclic_modes;
-mod solid_component_rve_fibre_composite;
-mod solid_component_sliding_frictional_heating;
 mod solid_contact_frictional_heating;
 mod solid_contact_tcc_ecc_series_resistance;
 mod solid_crack_interaction_integral_williams;
@@ -97,3 +110,5 @@ mod solid_rve_fibre_composite_bounds;
 mod solid_short_fibre_mori_tanaka_orientation;
 mod solid_submodel_plate_hole;
 mod solid_thermal_interface_wiring;
+mod electro_thermal_3d_fe_joule_heating;
+mod fvm_twofluid_wired_inlet_and_probe;

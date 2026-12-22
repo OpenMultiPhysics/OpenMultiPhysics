@@ -168,7 +168,6 @@ fn time_extend_5x_gas_refrig_valvetrain_and_verticals() {
         ("ref_heat_pump_pid", true),
         ("vt_cam_profile_laws_flat_follower_cases", true),
         ("ctl_cruise_control", true),
-        ("mag_motor_torque_vib", true),
         ("electrostatics", true),
         ("wbm_pulsating_sphere_transient_sources_cases", true),
         ("vehicle_launch", true),
@@ -178,6 +177,16 @@ fn time_extend_5x_gas_refrig_valvetrain_and_verticals() {
         let base = demo_id(id);
         run_demo_5x(id, first_active_case(&base), false, check_t_end);
     }
+}
+
+/// `5x` duration of the motor torque / vibration example on its own: a plain run takes about 47 s, so the 5x run needs
+/// about 4 minutes (one 300 s bound), which is why it is not part of the multi-example test above.
+#[test]
+#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
+fn time_extend_5x_mag_motor_torque_vib() {
+    let id = "mag_motor_torque_vib";
+    let base = demo_id(id);
+    run_demo_5x(id, first_active_case(&base), false, true);
 }
 
 /// Runs full parametric Bayesian optimization on `opt_sic_edrive_inverter_motor_pareto`,

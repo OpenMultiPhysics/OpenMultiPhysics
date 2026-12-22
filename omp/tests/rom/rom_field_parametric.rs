@@ -6,6 +6,7 @@
 //! deviation is returned and small at a training point; a vector ROM with PCE coefficients reproduces polynomial outputs; a 10⁵-node,
 //! 20-mode ROM predicts in a few milliseconds (design budget 2 ms on an idle machine).
 
+use crate::common::measure;
 use omp::opt::schema::SurrogateKind;
 use omp::rom::{FieldLocation, FieldMesh, FieldMeta, FieldRom, FieldRomOptions, train_vector_rom};
 use std::f64::consts::PI;
@@ -63,13 +64,18 @@ fn gp_field_rom_predicts_unseen_parameters() {
         let s = s.expect("GP coefficients give a standard deviation");
         assert_eq!(s.len(), n);
         println!("mu = {mu:?}: relative L2 error {e:.2e}, max std {:.2e}", s.iter().cloned().fold(0.0, f64::max));
+        measure(&format!("gp_field_rel_l2_mu_{:.2}_{:.2}", mu[0], mu[1]), e, 0.0);
+        // observed 2.7e-4 to 1.6e-2 (largest at mu = (1.3, 0.62), where the neighbouring training points are
+        // farthest apart relative to the length scale of the fit), so 3e-2
         assert!(e < 3e-2, "relative L2 error {e} at mu = {mu:?}");
     }
     // at a training point the predictive std is a small fraction of the field
     let (f, s) = rom.predict(&params[7]);
     let fmax = f.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     let smax = s.unwrap().iter().cloned().fold(0.0, f64::max);
-    assert!(smax < 0.05 * fmax, "std {smax} at a training point vs field {fmax}");
+    measure("gp_field_std_over_field_at_training_point", smax / fmax, 0.0);
+    // observed 8.9e-6 (the noise level of the fit): 2e-5
+    assert!(smax < 2e-5 * fmax, "std {smax} at a training point vs field {fmax}");
     // file round trip (regressors refitted deterministically)
     let back = FieldRom::from_file(rom.to_file()).unwrap();
     let (f2, _) = back.predict(&[2.0, 1.0]);
@@ -105,7 +111,9 @@ fn pce_field_rom_reproduces_quadratic_coefficient_laws() {
         let (f, _) = rom.predict(&mu);
         let e = rel(&f, &field(&x, &mu));
         println!("PCE field ROM, mu = {mu:?}: relative L2 error {e:.2e}");
-        assert!(e < 1e-3, "relative L2 error {e} at mu = {mu:?}");
+        measure(&format!("pce_field_rel_l2_mu_{:.2}_{:.2}", mu[0], mu[1]), e, 0.0);
+        // the coefficients are inside the polynomial space, so only round-off remains: observed 2.5e-16 to 1.5e-15
+        assert!(e < 1e-12, "relative L2 error {e} at mu = {mu:?}");
     }
 }
 
@@ -133,7 +141,10 @@ fn pce_vector_rom_reproduces_polynomial_outputs() {
     let (a, b) = (0.3, 2.7);
     let want = [1.0 + 2.0 * a - b + 0.5 * a * b, a * a - 0.1 * b * b];
     println!("PCE vector ROM: {y:?} vs {want:?}");
-    assert!((y[0] - want[0]).abs() < 1e-4 && (y[1] - want[1]).abs() < 1e-4);
+    measure("pce_vector_y1_error", (y[0] - want[0]).abs(), 0.0);
+    measure("pce_vector_y2_error", (y[1] - want[1]).abs(), 0.0);
+    // the outputs are inside the polynomial space: round-off only, observed 1.1e-16
+    assert!((y[0] - want[0]).abs() < 1e-12 && (y[1] - want[1]).abs() < 1e-12);
 }
 
 #[test]
@@ -172,6 +183,17 @@ fn large_field_prediction_is_fast() {
     )
     .unwrap();
     assert_eq!(rom.rank(), 20);
+    // The 20 sine modes span the whole snapshot family, so the rank-20 basis loses nothing and the only error left at
+    // a training parameter is the regression of the modal coefficients. The coefficient of mode k oscillates k / 2
+    // periods over the mu_1 range (10 periods for k = 20) and is sampled at 40 scattered points in two parameters, so the
+    // high modes are under-resolved and the Gaussian process fits a noise level above its floor instead of
+    // interpolating: observed 2.06 %. The bound is twice that. It still separates a working reconstruction from a
+    // wrong basis or a mis-mapped prediction (errors of order 1 of the norm); the physics of the surrogate is checked
+    // by the other tests of this file, this test only guards the speed of a 100 000-node prediction.
+    let (f_train, _) = rom.predict(&params[7]);
+    let e_train = rel(&f_train, &fields[7]);
+    measure("large_field_rel_l2_at_training_point", e_train, 0.0);
+    assert!(e_train < 4e-2, "relative L2 error {e_train} at a training parameter {:?}", params[7]);
     let mut field = vec![0.0; n];
     let mut std = vec![0.0; n];
     rom.predict_into(&[1.0, 0.5], &mut field, Some(std.as_mut_slice())); // warm-up
@@ -182,6 +204,8 @@ fn large_field_prediction_is_fast() {
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
     println!("prediction of a {n}-node, 20-mode field with std: {ms:.3} ms");
-    // generous bound: the test machine may be loaded; the design target is 2 ms
+    // Timing is not a physics criterion: the enforced budget is 20 ms per prediction (10x the 2 ms design target,
+    // for a loaded machine); the accuracy of the prediction is checked above.
+    measure("large_field_predict_ms", ms, 2.0);
     assert!(ms < 20.0);
 }

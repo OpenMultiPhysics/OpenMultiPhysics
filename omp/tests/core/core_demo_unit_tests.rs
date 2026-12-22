@@ -358,6 +358,15 @@ fn pure_gas_and_magnetics_realtime_step_cleanly() {
         bm.step(minit.dt).unwrap();
     }
     assert!(bm.sim.time() > 0.0);
+    // the recorded sample is finite and the winding has begun to drive flux through the core (L/R rise from rest)
+    let flux_idx = minit
+        .channels
+        .iter()
+        .position(|(comp, name, _)| comp == "FluxProbe" && name == "flux")
+        .expect("FluxProbe flux channel missing");
+    let sample = record_sample(&mut bm);
+    assert!(sample.iter().all(|v| v.is_finite()), "non-finite live sample {sample:?}");
+    assert!(sample[flux_idx].abs() > 0.0, "air-gap flux after 20 steps: {}", sample[flux_idx]);
 }
 
 #[test]

@@ -56,6 +56,9 @@ fn make_io(
     }
 }
 
+const PLC_LD: (&str, &str, &str) = ("ctl_plc", "lang", "Ladder Logic (LD)");
+const PLC_SFC: (&str, &str, &str) = ("ctl_plc", "lang", "Sequential Function Chart (SFC)");
+
 #[test]
 fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
     // ------------------------------------------------------------------
@@ -185,10 +188,12 @@ fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
         cmd_ch[i_post_1scan]
     );
 
-    // Viscous spin-down after E-stop: tau_off = J / c = 0.125 s.
+    // Viscous spin-down after E-stop: tau_off = J / c = 0.125 s. One time constant after the trip the speed is
+    // e^-1 = 0.368 of the speed before it; the torque may stay on for up to one scan (10 ms) after the trip, which
+    // raises the ratio to at most e^-(0.115 / 0.125) = 0.399. Band 0.35 .. 0.42.
     let i_mid_decay = index_at_time(&r_st.time, t_estop + j_rot / c_drag);
     assert!(
-        w_ch[i_mid_decay] < 0.55 * w_ch[i_pre] && w_ch[i_mid_decay] > 0.25 * w_ch[i_pre],
+        w_ch[i_mid_decay] < 0.42 * w_ch[i_pre] && w_ch[i_mid_decay] > 0.35 * w_ch[i_pre],
         "speed 1*tau after E-stop ({:.3} rad/s) should decay near e^-1 * {:.3} rad/s",
         w_ch[i_mid_decay],
         w_ch[i_pre]
@@ -217,12 +222,12 @@ fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
         delay_scans: 0,
     }];
     b_ld.add(
-        "ctl_plc",
+        PLC_LD.0,
         "LadderPLC",
         280.0,
         80.0,
         &[
-            ("lang", ch("Ladder Logic (LD)")),
+            (PLC_LD.1, ch(PLC_LD.2)),
             ("program", Value::Text(ld_prog.into())),
             ("io_map", Value::Text(serde_json::to_string(&ld_io).unwrap())),
             ("faults", Value::Text(serde_json::to_string(&ld_faults).unwrap())),
@@ -284,12 +289,12 @@ TRANS 1 -> 2 WHEN step_time >= 0.20
 "#;
     let sfc_io = vec![make_io("cmd_out", IoDir::Ao, PlcType::Real, "-", 0.0, "", "")];
     b_sfc.add(
-        "ctl_plc",
+        PLC_SFC.0,
         "SfcPLC",
         280.0,
         80.0,
         &[
-            ("lang", ch("Sequential Function Chart (SFC)")),
+            (PLC_SFC.1, ch(PLC_SFC.2)),
             ("program", Value::Text(sfc_prog.into())),
             ("io_map", Value::Text(serde_json::to_string(&sfc_io).unwrap())),
             ("scan_ms", n(10.0)),
@@ -371,6 +376,10 @@ fn lidar_localize_post_step_tracks_factory_aisle() {
 
     // Attach sens_lidar when a Chrono::Sensor ray-tracing backend is available in this build.
     let has_rt_lidar = omp::chrono::sensor_available() >= 2;
+    if !has_rt_lidar {
+        // the localisation checks below still run; only the ray-traced sensor and its raw point cloud are left out
+        crate::common::require_or_skip("OMP_REQUIRE_SENSOR", false, "a Chrono::Sensor ray-tracing backend (sens_lidar)");
+    }
     let lidar_comp_name = if has_rt_lidar {
         let lidar = bld.add(
             "sens_lidar",

@@ -11,8 +11,10 @@ fn battery_constant_current_discharge() {
     let tau = r1 * c1;
     let cm = 50.0;
     let mut b = B::new("Battery discharge", "");
+    // `(kind, key, option)` of the equivalent-circuit order; the model receives exactly this row.
+    let rc_row = ("el_battery", "n_rc", "1 RC pair");
     let bat = b.add(
-        "el_battery",
+        rc_row.0,
         "Cell",
         0.0,
         0.0,
@@ -20,7 +22,7 @@ fn battery_constant_current_discharge() {
             ("capacity", n(cap)),
             ("soc0", n(100.0 * soc0)),
             ("r0", n(r0)),
-            ("n_rc", ch("1 RC pair")),
+            (rc_row.1, ch(rc_row.2)),
             ("r1", n(r1)),
             ("c1", n(c1)),
         ],

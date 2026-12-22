@@ -3,7 +3,7 @@
 //!
 //! Reference: K. Fujiwara & T. Nakata, "Results for benchmark problem 7 (asymmetrical conductor
 //! with a hole)," *COMPEL* 9(3), 137–154 (1990); International COMPUMAG Society TEAM Workshop
-//! Problem 7 specification (`https://www.compumag.org/wp/wp-content/uploads/2018/06/problem07.pdf`).
+//! Problem 7 specification (`https://www.compumag.org/wp/wp-content/uploads/2018/06/problem7.pdf`).
 //!
 //! Geometry (all dimensions in mm):
 //! * Aluminum plate: `x in [0, 294]`, `y in [0, 294]`, `z in [0, 19]`, `sigma = 3.526e7 S/m`,
@@ -26,10 +26,16 @@
 //! coil faces, and measurement planes (6 layers through the 19 mm plate thickness with a 1.2 mm
 //! top skin layer), solved by `omp::mag::fem3d_edge::solve_edge_harmonic` (complex 3D `A-V` edge elements).
 //!
-//! Tolerance: 10 % of peak on `B_z` along line A1–B1 (sampled in air `z >= 19 mm` above the plate
-//! and hole) and 15 % of peak on peak eddy current density `|J_y|` (sampled in the top skin layer
-//! `z >= 17.8 mm` within `r = 8 mm` of `(x, 72, 19) mm` to limit Tet4 centroid averaging across the
-//! 6 mm skin depth at 200 Hz).
+//! Tolerance: `B_z` along line A1-B1 (sampled in air `z >= 19 mm` above the plate and hole) within an absolute
+//! 0.65 mT at every tabulated point and 50 / 200 Hz (observed errors up to 0.44 mT as field offsets of both signs;
+//! the previous bound was 10 % of the peak, 0.78 mT), with the sign of the return field checked for
+//! `|B_z| >= 1.5 mT`; peak eddy current density `|J_y|` within 15 % of each point's own value (observed -10 % to
+//! +6 %; sampled in the top skin layer `z >= 17.8 mm` within `r = 8 mm` of `(x, 72, 19) mm` to limit Tet4 centroid
+//! averaging across the 6 mm skin depth at 200 Hz), compared as `|J_y|` plus a separate sign test on `Re(J_y)`.
+//! The tabulated `B_z` points are a subset of the 17-point line `x = 0..288 mm` (step 18 mm): `x = 0, 90, 198, 234,
+//! 288 mm` are missing because the specification prints only empty result tables (the measured values are in the
+//! cited 1990 results paper, which is not openly readable), so they cannot be added from an open source. Every
+//! compared value is recorded with `OMP-MEASURE` (`t7_bz_*`, `t7_jy_*`) before its assertion.
 
 use num_complex::Complex64;
 use omp::fe::{ElemShape, Mesh};
@@ -289,7 +295,7 @@ fn team_7_asymmetric_conductor_with_hole_50hz_and_200hz() {
         EdgeRegionSpec { material_idx: 1, temp_c: 25.0, pm_dir: [0.0, 0.0, 1.0] },
     ];
 
-    let freqs: &[(f64, usize)] = if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    let freqs: &[(f64, usize)] = if crate::common::skip_if_slow("200 Hz column") {
         &[(50.0, 0)]
     } else {
         &[(50.0, 0), (200.0, 1)]
@@ -305,24 +311,32 @@ fn team_7_asymmetric_conductor_with_hole_50hz_and_200hz() {
         let res = solve_edge_harmonic(&mesh, &edge_mesh, &materials, &cfg).expect("TEAM 7 harmonic solve");
         assert!(res.total_eddy_loss > 0.0 && res.total_eddy_loss.is_finite(), "TEAM 7 {freq_hz} Hz eddy loss");
 
-        // 1. Line A1-B1: Re(B_z(x, 72 mm, 34 mm)) [mT] within 10% of measured peak (7.827 / 7.554 mT).
-        let bz_peak_ref = if col == 0 { 7.827 } else { 7.554 };
-        let bz_tol = 0.10 * bz_peak_ref;
+        // 1. Line A1-B1: Re(B_z(x, 72 mm, 34 mm)) [mT] against the measured line. Observed errors are field offsets of
+        // up to 0.44 mT (-0.30 .. -0.44 mT on the far side x >= 144 mm, +0.3 .. +0.4 mT at x = 108 mm, -0.2 .. -0.4 mT
+        // over the hole), so the tolerance is absolute: 0.65 mT (1.5x the largest observed, below the previous
+        // 10 % of peak = 0.78 / 0.76 mT), and the sign of the return field (|ref| >= 1.5 mT) must agree.
+        let bz_tol = 0.65;
         for &(x_mm, b50, b200) in TEAM7_BZ_LINE {
             let b_ref = if col == 0 { b50 } else { b200 };
             // Restrict B_z sampling to air above the plate (z >= 19 mm) so elements inside the hole do not bias x = 108..126 mm.
             let bz =
                 sample_complex_field(&mesh, &centroids, &res.elem_b, REG_AIR, [x_mm * 1e-3, 0.072, 0.034], 2, 0.020, 0.019);
             let bz_mt = bz.re * 1e3;
+            crate::common::measure(&format!("t7_bz_{freq_hz:.0}hz_x{x_mm:.0}"), bz_mt, b_ref);
             assert!(
                 (bz_mt - b_ref).abs() <= bz_tol,
-                "TEAM 7 {freq_hz} Hz B_z({x_mm:.0},72,34 mm) = {bz_mt:.3} mT vs measured {b_ref:.3} mT (|err| = {:.3} > 10% peak = {bz_tol:.3} mT)",
+                "TEAM 7 {freq_hz} Hz B_z({x_mm:.0},72,34 mm) = {bz_mt:.3} mT vs measured {b_ref:.3} mT (|err| = {:.3} > {bz_tol} mT)",
                 (bz_mt - b_ref).abs()
             );
+            if b_ref.abs() >= 1.5 {
+                assert!(
+                    bz_mt.signum() == b_ref.signum(),
+                    "TEAM 7 {freq_hz} Hz B_z({x_mm:.0} mm) sign: {bz_mt:.3} vs {b_ref:.3} mT"
+                );
+            }
         }
 
         // 2. Top plate surface: Re(J_y) sign and peak |J_y| [MA/m^2] at (x, 72 mm, 19 mm) vs Table 3.
-        let jy_peak_ref = if col == 0 { 1.879 } else { 4.770 };
         for &(x_mm, j50, j200) in TEAM7_JY_KEY {
             let j_ref = if col == 0 { j50 } else { j200 };
             let jy = sample_complex_field(
@@ -337,15 +351,18 @@ fn team_7_asymmetric_conductor_with_hole_50hz_and_200hz() {
             );
             let jy_re_ma = jy.re * 1e-6;
             let jy_mag_ma = jy.norm() * 1e-6;
+            crate::common::measure(&format!("t7_jy_{freq_hz:.0}hz_x{x_mm:.0}"), jy_mag_ma * j_ref.signum(), j_ref);
             assert!(
                 jy_re_ma.signum() == j_ref.signum(),
                 "TEAM 7 {freq_hz} Hz J_y({x_mm:.0} mm) wrong sign: {jy_re_ma:.3} vs {j_ref:.3} MA/m^2"
             );
-            // Allow 15% of peak for top-layer centroid averaging at 200 Hz skin depth (~6 mm).
-            let jy_tol = 0.15 * jy_peak_ref;
+            // Per-point relative tolerance 15 % of |J_y| (observed -10.1 .. +6.2 %, largest at the 200 Hz edge value,
+            // where the 6 mm skin depth is resolved by a 1.2 mm top layer of Tet4 centroids); 15 % of the peak is the
+            // previous bound, so no point is looser than before.
+            let jy_tol = 0.15 * j_ref.abs();
             assert!(
                 (jy_mag_ma - j_ref.abs()).abs() <= jy_tol,
-                "TEAM 7 {freq_hz} Hz |J_y|({x_mm:.0},72,19 mm) = {jy_mag_ma:.3} MA/m^2 vs measured {:.3} MA/m^2",
+                "TEAM 7 {freq_hz} Hz |J_y|({x_mm:.0},72,19 mm) = {jy_mag_ma:.3} MA/m^2 vs measured {:.3} MA/m^2 (> 15 %)",
                 j_ref.abs()
             );
         }

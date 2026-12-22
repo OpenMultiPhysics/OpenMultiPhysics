@@ -43,9 +43,9 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
             std::env::var("OMP_RENDER_REQUIRE_OIDN").map_or(true, |v| v == "0" || v.is_empty()),
             "OIDN is required but not available: {why}"
         );
-        eprintln!(
-            "SKIPPED: Open Image Denoise is not available ({why}); run `omp-cli oidn-install` or set OMP_OIDN_LIB"
-        );
+        crate::common::skip_note(&format!(
+            "Open Image Denoise is not available ({why}); run `omp-cli oidn-install` or set OMP_OIDN_LIB"
+        ));
         return;
     }
 
@@ -79,6 +79,7 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
     denoise(&mut guided, Some(&albedo), Some(&normal), N as u32, N as u32).expect("denoise with guides");
     assert!(guided.iter().all(|v| v.is_finite() && *v >= 0.0), "the output has negative or non-finite values");
     let after = mse(&guided, &clean);
+    crate::common::measure("oidn_mse_reduction_guided", before / after, 10.0);
     assert!(
         after * 4.0 <= before,
         "with albedo and normal: mean squared error {after:e} after, {before:e} before (a factor {:.1}, at least 4 needed)",
@@ -89,6 +90,7 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
     denoise(&mut plain, None, None, N as u32, N as u32).expect("denoise without guides");
     assert!(plain.iter().all(|v| v.is_finite()), "non-finite output without guides");
     let after_plain = mse(&plain, &clean);
+    crate::common::measure("oidn_mse_reduction_unguided", before / after_plain, 1.0);
     assert!(after_plain < before, "without guides the error grew: {after_plain:e} vs {before:e}");
     eprintln!(
         "OIDN: mean squared error {before:.2e} -> {after:.2e} with guides ({:.1}x), {after_plain:.2e} without",

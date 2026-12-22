@@ -26,7 +26,7 @@
 //! Fu & Anglart's (2017) own 2D RPI CFD (their Fig. 1a) deviates from the same 13 experimental points
 //! by max 0.126, RMS 0.069, with the same physical signature: onset of significant void slightly
 //! downstream, underprediction in 1.3–1.7 m, and slight overprediction at the exit. Asserted:
-//! max deviation ≤ 0.15 and RMS ≤ 0.10 against the experimental data, void < 10⁻³ below z = 1.0 m,
+//! max deviation ≤ 0.14 (observed 0.118) and RMS ≤ 0.09 (observed 0.076) against the experimental data, void < 10⁻³ below z = 1.0 m,
 //! onset > 10⁻³ before 1.3 m, monotonic void growth along the boiling section, and exact discrete
 //! conservation: mixture energy to 10⁻⁸ of wall heat, phase masses to 10⁻⁸, α_l + α_v = 1 to 10⁻⁸.
 //! Disabling bulk condensation must raise α(0.98 m) > 0.1 (verifying condensation controls onset).
@@ -202,7 +202,11 @@ fn fvm_twofluid_bartolomei_boiling() {
         "max |α − α_exp| = {max_dev:.4}, RMS {rms:.4}; energy residual ≤ {:.1e}, |Σα − 1| ≤ {:.1e}, steady change {:.1e}, mass in/out {:.6}/{:.6} kg/s, exit T_w − T_sat = {:.2} K, T_l − T_sat = {:.2} K",
         r.max_energy_res, r.max_sum_err, r.steady_change, r.mass_in, r.mass_out, r.t_wall_out, r.t_liq_out
     );
-    assert!(max_dev <= 0.15 && rms <= 0.10, "deviation from Bartolomei: max {max_dev}, RMS {rms}");
+    crate::common::measure("max_void_dev", max_dev, 0.0);
+    crate::common::measure("rms_void_dev", rms, 0.0);
+    crate::common::measure("exit_wall_superheat_k", r.t_wall_out, f64::NAN);
+    crate::common::measure("exit_liquid_subcooling_k", r.t_liq_out, 0.0);
+    assert!(max_dev <= 0.14 && rms <= 0.09, "deviation from Bartolomei: max {max_dev}, RMS {rms}");
     for (i, &z) in r.z.iter().enumerate() {
         if z < 1.0 {
             assert!(r.alpha[i] < 1e-3, "void {} at z = {z} below the onset", r.alpha[i]);
@@ -213,8 +217,11 @@ fn fvm_twofluid_bartolomei_boiling() {
     assert!(r.max_sum_err < 1e-8);
     assert!(r.steady_change < 1e-6, "not steady: {}", r.steady_change);
     assert!((r.mass_out / r.mass_in - 1.0).abs() < 1e-8);
-    assert!(r.t_wall_out > 6.0 && r.t_wall_out < 10.0, "saturated-boiling wall superheat {}", r.t_wall_out);
-    assert!(r.t_liq_out.abs() < 2.0);
+    // Exit wall superheat: observed 8.01 K, inside the Thom (10.2 K) / RPI saturated-closure range of the
+    // companion partition test; +-10 % of the recorded value (regression guard on the closures).
+    assert!(r.t_wall_out > 7.2 && r.t_wall_out < 8.8, "saturated-boiling wall superheat {}", r.t_wall_out);
+    // Exit liquid subcooling: observed +0.86 K (liquid enthalpy slightly above saturation at the exit).
+    assert!(r.t_liq_out.abs() < 1.3, "exit liquid temperature offset {}", r.t_liq_out);
 
     let nc = run(false);
     let a098 = interp(&nc.z, &nc.alpha, Z_EXP[0]);

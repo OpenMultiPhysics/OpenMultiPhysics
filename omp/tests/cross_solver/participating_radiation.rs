@@ -164,9 +164,9 @@ fn solve_furnace_mw(
         .faces()
         .map(|f| res.wall_flux[f - mesh.n_internal] * mesh.mag_sf[f])
         .sum();
-    // Area correction from inscribed n_theta-polygon to exact circular perimeter:
-    let area_quarter: f64 = mesh.patches[pi].faces().map(|f| mesh.mag_sf[f]).sum();
-    let _ = area_quarter;
+    // No correction from the inscribed n_theta-polygon wall to the circular wall is applied. For n_theta = 8
+    // sectors per quarter (fine meshes) the polygon perimeter is 0.16 % short (sin(d/2)/(d/2), d = pi/16), much
+    // less than the comparison bands below.
     let bal = (res.power_medium - res.power_boundary).abs() / res.power_boundary.abs().max(1.0);
     (4.0 * q_quarter * 1e-6, bal)
 }
@@ -220,17 +220,20 @@ fn cylindrical_furnace_long_and_short_scattering_benchmarks() {
                 row.albedo,
                 100.0 * err,
             );
+            measure(&format!("long_b{beta:.2}_w{:.1}", row.albedo), q_mw, mc_mw);
+            measure(&format!("long_step_b{beta:.2}_w{:.1}", row.albedo), q_mw - prev_q, 0.0);
             assert!(bal < 1e-6, "balance failed at beta={beta}, omega={}", row.albedo);
             // First-order step scheme + S6 angular quadrature on a polygonal 3D quarter-cylinder
-            // agrees with Monte Carlo within 10% (note exact ray integration at omega=0 is ~2-3%
-            // below MC, and high-albedo multiple scattering adds ~4-6% angular/spatial discretization).
+            // agrees with Monte Carlo within 8 %: observed worst case 5.0 % (beta = 0.25, thin gas, where the
+            // ray effects of the S6 set are largest), 1.6 x that.
             assert!(
-                err < 0.12,
+                err < 0.08,
                 "Long furnace beta={beta}, omega={}: got {q_mw:.3} MW vs MC {mc_mw:.3} MW ({:.2}%)",
                 row.albedo,
                 100.0 * err
             );
-            // Physically, side-wall heat transfer increases monotonically with extinction beta.
+            // Physically, side-wall heat transfer increases monotonically with extinction beta (the reference
+            // is monotone, with increments as small as 0.3 MW at saturation); the 0.1 MW slack allows ray effects.
             assert!(
                 q_mw >= prev_q - 0.1,
                 "Long furnace non-monotone in beta at omega={}: {q_mw:.3} < {prev_q:.3}",
@@ -278,11 +281,13 @@ fn cylindrical_furnace_long_and_short_scattering_benchmarks() {
                 row.albedo,
                 100.0 * err,
             );
+            measure(&format!("short_b{beta:.2}_w{:.1}", row.albedo), q_mw, mc_mw);
             assert!(bal < 1e-6, "short furnace balance failed at beta={beta}, omega={}", row.albedo);
             // Short cylinder has strong end-wall view factors; S8 quadrature + polygonal wall
-            // agrees with Gupta et al. Monte Carlo within 10% across all albedos up to 0.9.
+            // agrees with Gupta et al. Monte Carlo within 11 %: observed worst case 7.2 % (beta = 0.1,
+            // albedo 0.9, thin and strongly scattering, where angular discretization is least accurate), 1.5 x that.
             assert!(
-                err < 0.12,
+                err < 0.11,
                 "Short furnace beta={beta}, omega={}: got {q_mw:.3} MW vs MC {mc_mw:.3} MW ({:.2}%)",
                 row.albedo,
                 100.0 * err

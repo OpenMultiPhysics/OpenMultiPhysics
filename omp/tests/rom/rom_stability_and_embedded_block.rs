@@ -10,6 +10,7 @@
 //!    T_out + P (1/(h_out A) + L/(2 k A)) = 284.29 K (out3), room T_out + P R_total = 303.94 K (Incropera et al. 2007,
 //!    §3.1: series thermal resistances of a plane wall).
 
+use crate::common::measure;
 use omp::demos::rom_kit::Wall;
 use omp::demos::{B, ch, fc, txt};
 use omp::model::{Project, StudyKind};
@@ -34,19 +35,23 @@ fn one_state_rom(lambda: f64) -> String {
     serde_json::to_string(&RomFile::System(sys)).unwrap()
 }
 
-fn model(lambda: f64, passivity: &str) -> Project {
+const PASSIVITY_WARN: (&str, &str, &str) = ("rom_thermal", "passivity", "Warn");
+const PASSIVITY_OFF: (&str, &str, &str) = ("rom_thermal", "passivity", "Off");
+const INIT_STORED: (&str, &str, &str) = ("rom_thermal", "init", "Initial state stored in the ROM");
+
+fn model(lambda: f64, passivity: (&str, &str, &str)) -> Project {
     let mut b = B::new("ROM stability gate", "");
     let amb = b.add("th_temperature", "Ambient", 0.0, 0.0, &[("T", fc(300.0))]);
     let rom = b.add(
-        "rom_thermal",
+        passivity.0,
         "ROM",
         200.0,
         0.0,
         &[
             ("source", ch("Embedded in the model")),
             ("rom_data", txt(&one_state_rom(lambda))),
-            ("passivity", ch(passivity)),
-            ("init", ch("Initial state stored in the ROM")),
+            (passivity.1, ch(passivity.2)),
+            (INIT_STORED.1, ch(INIT_STORED.2)),
         ],
     );
     b.con(rom, "heat1", amb, "node");
@@ -65,18 +70,18 @@ fn rom_issues(p: &Project) -> Vec<(bool, String)> {
 
 #[test]
 fn unstable_rom_step_map_is_an_error_unless_the_check_is_off() {
-    let bad = model(0.01, "Warn");
+    let bad = model(0.01, PASSIVITY_WARN);
     let issues = rom_issues(&bad);
     assert!(issues.iter().any(|(e, m)| *e && m.contains("unstable")), "{issues:?}");
     let r = run_case(&bad, 0, &AtomicBool::new(false), &mut |_| {});
     let err = r.error.expect("the run must be refused");
     assert!(err.contains("unstable"), "{err}");
 
-    let off = model(0.01, "Off");
+    let off = model(0.01, PASSIVITY_OFF);
     let issues = rom_issues(&off);
     assert!(!issues.iter().any(|(_, m)| m.contains("unstable") || m.contains("passive")), "{issues:?}");
 
-    let good = model(-1.0, "Warn");
+    let good = model(-1.0, PASSIVITY_WARN);
     let issues = rom_issues(&good);
     assert!(issues.iter().all(|(e, _)| !e), "{issues:?}");
     assert!(!issues.iter().any(|(_, m)| m.contains("passive")), "{issues:?}");
@@ -103,14 +108,20 @@ fn embedded_ctl_rom_virtual_sensor_reaches_the_wall_steady_state() {
         *r.data[k].last().unwrap()
     };
     let room = last("Room", "temperature");
-    assert!((room - T_OUT - w.p * w.r_total()).abs() < 0.02, "room {room} K");
+    measure("ctl_rom_room_temperature_k", room, T_OUT + w.p * w.r_total());
+    // observed 4.8e-6 K (the remainder of the slowest mode after 72 h), 2e-5 K
+    assert!((room - T_OUT - w.p * w.r_total()).abs() < 2e-5, "room {room} K");
     // 72 h ≫ the room–wall time constants (about 2 h and 8 h): steady to well below 1 W
     let (q_in, q_out, mid) = (last("Wall ROM", "out1"), last("Wall ROM", "out2"), last("Wall ROM", "out3"));
-    assert!((q_in - w.p).abs() < 2e-3 * w.p, "out1 {q_in} W vs {} W", w.p);
-    assert!((q_out + w.p).abs() < 2e-3 * w.p, "out2 {q_out} W vs {} W", -w.p);
+    // observed out1 = 1000.048 W for 1000 W (+4.8e-5): the remainder of the slowest mode after 72 h, bound 1e-4
+    assert!((q_in - w.p).abs() < 1e-4 * w.p, "out1 {q_in} W vs {} W", w.p);
+    assert!((q_out + w.p).abs() < 1e-4 * w.p, "out2 {q_out} W vs {} W", -w.p);
     let mid_exact = T_OUT + w.p * (1.0 / (w.h_out * w.area) + w.l / (2.0 * w.k * w.area));
-    assert!((mid - mid_exact).abs() < 0.05, "out3 {mid} K vs {mid_exact} K");
+    measure("ctl_rom_mid_plane_k", mid, mid_exact);
+    measure("ctl_rom_q_in_w", q_in, w.p);
+    // observed 2.4e-3 K (-8.3e-6 relative), bound 5e-3 K
+    assert!((mid - mid_exact).abs() < 5e-3, "out3 {mid} K vs {mid_exact} K");
     // the full wall it stands for
     let q_full = last("Conduction 1", "heat flow");
-    assert!((q_in - q_full).abs() < 2e-3 * w.p, "ROM {q_in} W vs full wall {q_full} W");
+    assert!((q_in - q_full).abs() < 1e-4 * w.p, "ROM {q_in} W vs full wall {q_full} W");
 }

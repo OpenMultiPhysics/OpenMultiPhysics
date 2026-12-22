@@ -28,6 +28,7 @@
 //!   (`n = [-1, 0, 0]`) translates the second conveyor by `+2.4 m` along `+x`, making the two ports
 //!   coincident with anti-parallel normals (`dot = -1`).
 
+use crate::common::{measure, rel};
 use omp::mcp::tools::{Local, call_tool};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -243,6 +244,71 @@ const MINIMAL_KICAD8_PCB: &str = r#"(kicad_pcb (version 20240108) (generator "pc
   )
 )"#;
 
+/// Static Hammerstad-Jensen microstrip impedance with the finite strip thickness correction (E. Hammerstad and
+/// O. Jensen, "Accurate models for microstrip computer-aided design", IEEE MTT-S Digest, 1980, pp. 407-409).
+/// `w`, `h`, `t` in the same unit. Returns the characteristic impedance [Ohm] and the effective permittivity.
+fn hammerstad_jensen(w: f64, h: f64, t: f64, er: f64) -> (f64, f64) {
+    use std::f64::consts::{E, PI};
+    const ETA0: f64 = 376.730_313_668; // impedance of free space [Ohm]
+    let z01 = |u: f64| {
+        let fu = 6.0 + (2.0 * PI - 6.0) * (-(30.666 / u).powf(0.7528)).exp();
+        ETA0 / (2.0 * PI) * (fu / u + (1.0 + (2.0 / u).powi(2)).sqrt()).ln()
+    };
+    let (u, th) = (w / h, t / h);
+    // width correction for the strip thickness (eqs. 6 and 7), for the vacuum and the dielectric line
+    let coth = (6.517 * u).sqrt().cosh() / (6.517 * u).sqrt().sinh();
+    let du1 = th / PI * (1.0 + 4.0 * E / (th * coth * coth)).ln();
+    let dur = 0.5 * (1.0 + 1.0 / (er - 1.0).sqrt().cosh()) * du1;
+    let (u1, ur) = (u + du1, u + dur);
+    // effective permittivity of the line of width ur (eqs. 3 to 5), thickness correction (eq. 9)
+    let a = 1.0
+        + ((ur.powi(4) + (ur / 52.0).powi(2)) / (ur.powi(4) + 0.432)).ln() / 49.0
+        + (1.0 + (ur / 18.1).powi(3)).ln() / 18.7;
+    let b = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
+    let ee0 = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 10.0 / ur).powf(-a * b);
+    let ee = ee0 * (z01(u1) / z01(ur)).powi(2);
+    (z01(ur) / ee.sqrt(), ee)
+}
+
+/// The L1 cross-section of `pcb_kpis` against the Hammerstad-Jensen microstrip formulas and a converged field solution.
+///
+/// The tool solves the 2-D quasi-TEM field problem (Galerkin linear triangles on a graded mesh, 4 refinements, open
+/// box 32 substrate heights beyond the strip) for the stack-up of the board: w = 0.28 mm over h = 0.2 mm,
+/// t = 35 um, eps_r = 4.2 (t / h = 0.175).
+/// - Converged reference: an independent Galerkin solve with bilinear rectangles (graded mesh, element 4.5 um at the
+///   strip, open box with a margin of 32 h at each side and above the trace, then twice that margin) gives eps_eff = 2.9919 and Z0 = 57.594 Ohm,
+///   the same to 0.1 % as in the box with the 32 h margin. Stored here as numbers.
+/// - Hammerstad-Jensen with the thickness correction gives eps_eff = 2.9837 (-0.27 % from the field) but Z0 = 59.143 Ohm
+///   (+2.7 % from the field): its thickness correction is for t / h of a few percent. Without the correction
+///   (zero thickness) the same independent solve at t = 2 um agrees with Hammerstad-Jensen within 0.3 % in eps_eff and
+///   0.75 % in Z0, which is the accuracy of the closed form.
+/// - The tool on its 4-refinement mesh: eps_eff = 3.0105 (+0.64 % from the field, +0.90 % from the closed form) and
+///   Z0 = 56.889 Ohm (-1.22 % from the field, -3.81 % from the closed form: the sum of the closed form's +2.7 % and the
+///   tool's mesh error).
+#[test]
+fn pcb_l1_cross_section_matches_microstrip_closed_form() {
+    let l = Local::new();
+    json_of(&l, "import_pcb", json!({"kicad_text": MINIMAL_KICAD8_PCB}));
+    let kpis = json_of(&l, "pcb_kpis", json!({"fidelity": "L1"}));
+    let z0 = kpis["l1_xsec"]["z0_ohm"].as_f64().unwrap();
+    let eps_eff = kpis["l1_xsec"]["eps_eff"].as_f64().unwrap();
+    let (z_hj, ee_hj) = hammerstad_jensen(0.28, 0.2, 0.035, 4.2);
+    let (z_field, ee_field) = (57.594, 2.9919);
+    measure("xsec_z0", z0, z_field);
+    measure("xsec_eps_eff", eps_eff, ee_hj);
+    // the closed form itself is 2.7 % above the field in Z0 and 0.3 % below it in eps_eff (thickness correction)
+    assert!(rel(z_hj, z_field) < 0.035, "Hammerstad-Jensen Z0 {z_hj:.3} vs converged field {z_field} Ohm");
+    assert!(rel(ee_hj, ee_field) < 0.005, "Hammerstad-Jensen eps_eff {ee_hj:.4} vs converged field {ee_field}");
+    // the tool against the converged field: mesh error of the 4-refinement grid (observed -1.22 % in Z0, +0.64 % in
+    // eps_eff), so 1.8 % and 1.0 %
+    assert!(rel(z0, z_field) < 1.8e-2, "quasi-TEM solve z0_ohm={z0} vs converged field {z_field} Ohm");
+    assert!(rel(eps_eff, ee_field) < 1.0e-2, "quasi-TEM solve eps_eff={eps_eff} vs converged field {ee_field}");
+    // the tool against the closed form: eps_eff +0.90 % observed (1.5 % bound); Z0 -3.81 % observed = closed form
+    // +2.7 % (thickness correction) and mesh -1.2 %, bound 4.2 %
+    assert!(rel(eps_eff, ee_hj) < 1.5e-2, "quasi-TEM solve eps_eff={eps_eff} vs Hammerstad-Jensen {ee_hj:.4}");
+    assert!(rel(z0, z_hj) < 4.2e-2, "quasi-TEM solve z0_ohm={z0} vs Hammerstad-Jensen {z_hj:.3} Ohm");
+}
+
 #[test]
 fn pcb_kpis_optimize_pcb_and_export_pcb_changes_workflow() {
     let dir = temp_dir("pcb");
@@ -261,6 +327,7 @@ fn pcb_kpis_optimize_pcb_and_export_pcb_changes_workflow() {
     let eps_eff = kpis["l1_xsec"]["eps_eff"].as_f64().unwrap();
     assert!(eps_eff > 1.0 && eps_eff < 4.2, "microstrip eps_eff={eps_eff} outside (1, 4.2)");
     assert!(z0 > 45.0 && z0 < 75.0, "microstrip z0_ohm={z0} outside physical range");
+    // The comparison of this cross-section with the closed form is in `pcb_l1_cross_section_matches_microstrip_closed_form`.
     assert!(kpis["l1_pdn_dc"]["worst_ir_drop_mv"].as_f64().is_some_and(f64::is_finite), "{kpis}");
 
     // 2. optimize_pcb in decap mode and trace_yield mode (plus bad-mode rejection).
@@ -276,7 +343,14 @@ fn pcb_kpis_optimize_pcb_and_export_pcb_changes_workflow() {
     );
     assert_eq!(ty["n_samples"].as_u64(), Some(200), "{ty}");
     let nom_z = ty["nominal_z_ohm"].as_f64().unwrap();
-    assert!((nom_z - 59.0).abs() < 4.0, "nominal_z_ohm={nom_z} vs Hammerstad-Jensen ~59 Ohm");
+    // Reference: Hammerstad-Jensen microstrip written out below for w = 0.28 mm, h = 0.2 mm (prepreg between F.Cu and
+    // In1.Cu), t = 35 um, eps_r = 4.2: Z0 = 59.14 Ohm (without the thickness correction 61.03 Ohm; the closed forms
+    // of Schneider / Wheeler give 61.1 Ohm and eps_eff = 3.117 for the thin strip). The tool evaluates the line at
+    // 1 GHz, where the Kirschning-Jansen dispersion of this 0.2 mm line changes Z0 by less than 0.01 %; 0.5 % also
+    // covers the rounding of the stack-up lookup.
+    let (z_ref, _) = hammerstad_jensen(0.28, 0.2, 0.035, 4.2);
+    assert!((z_ref - 59.14).abs() < 0.01, "reference implementation drifted: {z_ref}");
+    assert!((nom_z - z_ref).abs() / z_ref < 5e-3, "nominal_z_ohm={nom_z} vs Hammerstad-Jensen {z_ref:.3} Ohm");
     assert!(ty["yield_pct"].as_f64().unwrap() > 80.0, "expected high yield centered on 59 Ohm: {ty}");
 
     let err = call(&l, "optimize_pcb", json!({"mode": "invalid_mode"})).unwrap_err();

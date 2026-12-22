@@ -15,12 +15,16 @@ fn fe_tip_deflection_matches_closed_form_per_sample() {
     assert_eq!(res.n_failed, 0);
     let (fe, cf) = (&res.samples_y[0], &res.samples_y[1]);
     assert_eq!(fe.len(), 64);
+    let max_dev = fe.iter().zip(cf.iter()).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0_f64, f64::max);
+    measure("fe_vs_closed_form_max_rel", max_dev, 0.0);
     for (a, b) in fe.iter().zip(cf.iter()) {
         assert!((a / b - 1.0).abs() < 1e-3, "FE {a} mm vs closed form {b} mm");
     }
     // sample statistics: mean near delta_0 (1 + v^2) ~ 3.06 mm with ~12 % scatter (64 Sobol points, loose band)
     let mean = fe.iter().sum::<f64>() / fe.len() as f64;
     let std = (fe.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (fe.len() as f64 - 1.0)).sqrt();
+    measure("sample_mean_mm", mean, 3.06);
+    measure("sample_std_mm", std, 0.37);
     assert!((mean - 3.06).abs() < 0.12, "mean {mean} mm");
     assert!((std - 0.37).abs() < 0.08, "std {std} mm");
 }

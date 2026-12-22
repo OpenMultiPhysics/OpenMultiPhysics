@@ -20,6 +20,11 @@
 //!   `postbuckling_shell` 10 s / 2.07 GB (2,647 DOFs, 6 cores); `truss_tower_buckling` 24.2 s;
 //!   MAPDL none published.
 //!
+//! Scope note (VM17 / `sme.postbuckling_shell`): two tests. A load-controlled prebuckling checkpoint (155.1 N -> 1.871 mm,
+//! 1.846 mm Sze et al.), and an arc-length continuation of the hinged shell through the first limit point, the snap-back
+//! to negative loads and the stiffening branch, compared with all eight stored COMSOL / literature path points as a
+//! normalised distance from each point to the computed path.
+//!
 //! Capability gap note (VM309):
 //! MAPDL VM309 tests purely torsional buckling of an open cruciform column (`P_cr = 261.798 kN`
 //! vs `261.792 kN` analytical) governed by Vlasov warping stiffness `E*I_w` and Wagner torsional
@@ -29,7 +34,6 @@
 
 use crate::common::*;
 use serde::Deserialize;
-use std::f64::consts::PI;
 
 #[derive(Deserialize)]
 struct Vm26Disp {
@@ -264,105 +268,182 @@ fn comsol_truss_tower_linear_buckling_matches_euler_and_comsol() {
     assert_rel_close(p_cr_kn, ds.comsol_truss_tower_buckling.euler_estimate_weak_kn, 0.04, "truss tower P_cr vs Euler 85.9 kN");
 }
 
+/// Hinged cylindrical roof panel: R = 2.54 m, length 2L = 0.508 m (along x), angular span 0.2 rad (half-angle 0.1 rad),
+/// thickness h = 6.35 mm, E = 3.10275 GPa, nu = 0.3. Hinged along the straight longitudinal edges (u_x = u_y = u_z = 0),
+/// free along the curved edges, point load `load_n` [N] (downward) at the centre. The unstructured quad mesh is written
+/// to `obj`, the caller removes it. `arc` follows the path of the unit load with arc-length continuation (the load
+/// factor is then the load in N), otherwise one load-controlled solve at `load_n`.
+fn hinged_shell_project(n_div: usize, load_n: f64, arc: bool, obj: &str) -> Project {
+    let (r_cyl, l_full, h_th, e_mod, nu) = (2.54f64, 0.508f64, 0.00635f64, 3.10275e9f64, 0.3f64);
+    let th_half = 0.1f64;
+    let mut verts = Vec::new();
+    let mut quads = Vec::new();
+    for i in 0..=n_div {
+        let x = (i as f64 / n_div as f64 - 0.5) * l_full;
+        for j in 0..=n_div {
+            let th = (2.0 * j as f64 / n_div as f64 - 1.0) * th_half;
+            verts.push([x, r_cyl * th.sin(), r_cyl * th.cos()]);
+        }
+    }
+    let vid = |i: usize, j: usize| i * (n_div + 1) + j + 1;
+    for i in 0..n_div {
+        for j in 0..n_div {
+            let (a, b, c, d) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+            quads.push([a, b, c, d]);
+        }
+    }
+    let mut s = String::new();
+    for p in &verts {
+        s += &format!("v {:.15e} {:.15e} {:.15e}\n", p[0], p[1], p[2]);
+    }
+    for q in &quads {
+        s += &format!("f {} {} {} {}\n", q[0], q[1], q[2], q[3]);
+    }
+    std::fs::write(obj, s).expect("write hinged shell obj");
+
+    let y_edge = r_cyl * th_half.sin();
+    let mut bld = B::new("Hinged cylindrical shell", "");
+    let sh = bld.add(
+        "fe_shell",
+        "Panel",
+        300.0,
+        100.0,
+        &[
+            // ANCF 3423 4-node shear-deformable quad shell avoids the concentrated-point-load
+            // overshoot of rotation-free BST triangles (~1.838 mm at 12x12 vs 1.846 / 1.871 mm).
+            ("element", ch("ANCF shell 3423 (4-node)")),
+            ("size", n(1e6)),
+            ("min_size", n(1e6)),
+            ("t", n(h_th)),
+            ("E", n(e_mod)),
+            ("nu", n(nu)),
+            ("rho", n(2000.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        sh,
+        FePart {
+            dim: PartDim::Shell,
+            features: vec![u(Shape::ShellMesh { path: obj.to_string(), scale: 1.0, offset: [0.0; 3] })],
+            plane: Plane::default(),
+            areas: vec![
+                plane_area("edge_neg", [0.0, -y_edge, 0.0], [0.0, 1.0, 0.0]),
+                plane_area("edge_pos", [0.0, y_edge, 0.0], [0.0, 1.0, 0.0]),
+                near_area("center", [0.0, 0.0, r_cyl]),
+            ],
+        },
+    );
+    let pin_prm: Vec<(&str, Value)> =
+        [("cx", b(true)), ("cy", b(true)), ("cz", b(true)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]
+            .into();
+    let s1 = bld.add("fixed_support", "HingeNeg", 100.0, 60.0, &pin_prm);
+    bld.con(s1, "to", sh, "edge_neg");
+    let s2 = bld.add("fixed_support", "HingePos", 100.0, 140.0, &pin_prm);
+    bld.con(s2, "to", sh, "edge_pos");
+    let ld = bld.add("force", "CenterLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -load_n)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    bld.con(ld, "to", sh, "center");
+
+    let mut prj = bld.p;
+    static_study(&mut prj);
+    prj.study.static_nonlinear = true;
+    if arc {
+        prj.study.static_continuation = omp::model::StaticContinuation::ArcLength;
+        prj.study.arc_lambda_end = 1500.0;
+        prj.study.arc_dlambda = 30.0;
+        prj.study.arc_steps = 600;
+        prj.study.tol = 1e-8;
+    }
+    prj
+}
+
+fn temp_obj(tag: &str) -> String {
+    std::env::temp_dir().join(format!("omp_xs_hinged_cyl_{tag}_{}.obj", std::process::id())).to_string_lossy().to_string()
+}
+
 #[test]
 fn hinged_cylindrical_shell_prebuckling_path_matches_comsol_and_vm17() {
     let ds = load_dataset();
-    // Hinged cylindrical roof panel: R = 2.54 m, length 2L = 0.508 m (along x), angular span 0.2 rad
-    // (half-angle 0.1 rad), thickness h = 6.35 mm, E = 3.10275 GPa, nu = 0.3.
-    // Hinged along straight longitudinal edges (u_x = u_y = u_z = 0), free along curved edges.
-    let (r_cyl, l_full, h_th, e_mod, nu) = (2.54f64, 0.508f64, 0.00635f64, 3.10275e9f64, 0.3f64);
-    let th_half = 0.1f64;
-
     let run_panel = |n_div: usize, load_n: f64| -> f64 {
-        let obj = std::env::temp_dir()
-            .join(format!("omp_xs_hinged_cyl_{}_{n_div}_{}.obj", std::process::id(), load_n as i32))
-            .to_string_lossy()
-            .to_string();
-        let mut verts = Vec::new();
-        let mut quads = Vec::new();
-        for i in 0..=n_div {
-            let x = (i as f64 / n_div as f64 - 0.5) * l_full;
-            for j in 0..=n_div {
-                let th = (2.0 * j as f64 / n_div as f64 - 1.0) * th_half;
-                verts.push([x, r_cyl * th.sin(), r_cyl * th.cos()]);
-            }
-        }
-        let vid = |i: usize, j: usize| i * (n_div + 1) + j + 1;
-        for i in 0..n_div {
-            for j in 0..n_div {
-                let (a, b, c, d) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
-                quads.push([a, b, c, d]);
-            }
-        }
-        let mut s = String::new();
-        for p in &verts {
-            s += &format!("v {:.15e} {:.15e} {:.15e}\n", p[0], p[1], p[2]);
-        }
-        for q in &quads {
-            s += &format!("f {} {} {} {}\n", q[0], q[1], q[2], q[3]);
-        }
-        std::fs::write(&obj, s).expect("write hinged shell obj");
-
-        let y_edge = r_cyl * th_half.sin();
-        let mut bld = B::new("Hinged cylindrical shell", "");
-        let sh = bld.add(
-            "fe_shell",
-            "Panel",
-            300.0,
-            100.0,
-            &[
-                // ANCF 3423 4-node shear-deformable quad shell avoids the concentrated-point-load
-                // overshoot of rotation-free BST triangles (~1.838 mm at 12x12 vs 1.846 / 1.871 mm).
-                ("element", ch("ANCF shell 3423 (4-node)")),
-                ("size", n(1e6)),
-                ("min_size", n(1e6)),
-                ("t", n(h_th)),
-                ("E", n(e_mod)),
-                ("nu", n(nu)),
-                ("rho", n(2000.0)),
-                ("gravity", b(false)),
-            ],
-        );
-        bld.set_fe(
-            sh,
-            FePart {
-                dim: PartDim::Shell,
-                features: vec![u(Shape::ShellMesh { path: obj.clone(), scale: 1.0, offset: [0.0; 3] })],
-                plane: Plane::default(),
-                areas: vec![
-                    plane_area("edge_neg", [0.0, -y_edge, 0.0], [0.0, 1.0, 0.0]),
-                    plane_area("edge_pos", [0.0, y_edge, 0.0], [0.0, 1.0, 0.0]),
-                    near_area("center", [0.0, 0.0, r_cyl]),
-                ],
-            },
-        );
-        let pin_prm: Vec<(&str, Value)> =
-            [("cx", b(true)), ("cy", b(true)), ("cz", b(true)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]
-                .into();
-        let s1 = bld.add("fixed_support", "HingeNeg", 100.0, 60.0, &pin_prm);
-        bld.con(s1, "to", sh, "edge_neg");
-        let s2 = bld.add("fixed_support", "HingePos", 100.0, 140.0, &pin_prm);
-        bld.con(s2, "to", sh, "edge_pos");
-        let ld = bld.add("force", "CenterLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -load_n)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
-        bld.con(ld, "to", sh, "center");
-
-        let mut prj = bld.p;
-        static_study(&mut prj);
-        prj.study.static_nonlinear = true;
-        let r = run(&prj, 0);
+        let obj = temp_obj(&format!("{n_div}_{}", load_n as i32));
+        let r = run(&hinged_shell_project(n_div, load_n, false, &obj), 0);
         let _ = std::fs::remove_file(&obj);
         -last(&r, "Panel", "center displacement z") * 1000.0 // mm downward
     };
 
-    // First prebuckling checkpoint from COMSOL Table 1 (155.1 N -> 1.871 mm COMSOL / 1.846 mm Sze et al.).
+    // Prebuckling checkpoint (155.1 N -> 1.871 mm COMSOL / 1.846 mm Sze et al.) at fixed load.
     let pt0 = &ds.vm17_and_comsol_postbuckling_shell.comsol_path_points[0];
     let w_coarse = run_panel(8, pt0.load_n);
     let w_fine = run_panel(12, pt0.load_n);
-    // 3% tolerance: 12x12 ANCF 3423 converges to 1.838 mm (0.44% from Sze et al., 1.77% from COMSOL).
-    assert_rel_close(w_fine, pt0.comsol_mm, 0.03, "hinged shell 155.1 N vs COMSOL 1.871 mm");
-    assert_rel_close(w_fine, pt0.target_mm, 0.03, "hinged shell 155.1 N vs Sze et al. 1.846 mm");
+    measure("w155_fine_vs_comsol", w_fine, pt0.comsol_mm);
+    measure("w155_fine_vs_sze", w_fine, pt0.target_mm);
+    // 12x12 ANCF 3423 gives 1.838 mm: -0.44 % from Sze et al. and -1.77 % from COMSOL; limits 0.7 % and 2.7 % (1.5x).
+    assert_rel_close(w_fine, pt0.comsol_mm, 0.027, "hinged shell 155.1 N vs COMSOL 1.871 mm");
+    assert_rel_close(w_fine, pt0.target_mm, 0.007, "hinged shell 155.1 N vs Sze et al. 1.846 mm");
     assert!(w_coarse > 0.0 && w_fine > 0.0, "expected positive downward shell deflection");
-    let _ = PI;
+}
+
+/// Snap-through of the hinged cylindrical shell followed with arc-length continuation: the computed equilibrium path
+/// (load factor against centre deflection) must pass the published path points of the 8-point table, including the
+/// first limit load (574.2 N at 11.9-12.1 mm), the snap-back branch to negative loads (-300.3 N and -381.3 N) and the
+/// stiffening branch (1469.4 N at 33.3-33.4 mm). Two references per point: the COMSOL path values and the literature
+/// targets (Sze et al.); the path is compared with each as a closeness in the normalised (w, load) plane,
+/// d = sqrt((dw / 33.4 mm)^2 + (dP / 1851 N)^2) to the nearest segment of the computed polyline, because the path is
+/// not a function of w or of the load (limit points and snap-back).
+#[test]
+fn hinged_cylindrical_shell_snap_through_path_matches_comsol_and_vm17() {
+    let ds = load_dataset();
+    let obj = temp_obj("arc");
+    let r = run(&hinged_shell_project(12, 1.0, true, &obj), 0);
+    let _ = std::fs::remove_file(&obj);
+    let lam = channel(&r, "study", "load factor");
+    let w: Vec<f64> = channel(&r, "Panel", "center displacement z").iter().map(|uz| -uz * 1000.0).collect();
+    assert_eq!(lam.len(), w.len());
+    assert!(lam.len() >= 20, "too few arc-length points: {}", lam.len());
+    let lam_max = lam.iter().cloned().fold(f64::MIN, f64::max);
+    let lam_min = lam.iter().cloned().fold(f64::MAX, f64::min);
+    measure("lambda_max_path_n", lam_max, 1469.4);
+    measure("lambda_min_path_n", lam_min, -381.3);
+
+    // distance (normalised plane) from a point to the polyline
+    let (w_scale, p_scale) = (33.4_f64, 1851.0_f64);
+    let dist = |wr: f64, pr: f64| -> f64 {
+        let mut best = f64::MAX;
+        for k in 0..lam.len() - 1 {
+            let (x0, y0) = (w[k] / w_scale, lam[k] / p_scale);
+            let (x1, y1) = (w[k + 1] / w_scale, lam[k + 1] / p_scale);
+            let (px, py) = (wr / w_scale, pr / p_scale);
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 0.0 { (((px - x0) * dx + (py - y0) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            best = best.min((px - x0 - t * dx).hypot(py - y0 - t * dy));
+        }
+        best
+    };
+    // The distances of the eight published path points to the computed path are 0.0001 to 0.0148 of the normalised plane
+    // (largest at the two points of the steepest branch, 1.4 % of the plane, about 0.5 mm or 27 N); limit 0.03 (2x).
+    for (k, pt) in ds.vm17_and_comsol_postbuckling_shell.comsol_path_points.iter().enumerate() {
+        let d_comsol = dist(pt.comsol_mm, pt.load_n);
+        let d_target = dist(pt.target_mm, pt.load_n);
+        measure(&format!("dist_comsol_pt{k}"), d_comsol, 0.0);
+        measure(&format!("dist_target_pt{k}"), d_target, 0.0);
+        assert!(
+            d_comsol < 0.03,
+            "path point {k} ({} N, COMSOL {} mm): nearest computed path point is {d_comsol:.4} (normalised) away",
+            pt.load_n,
+            pt.comsol_mm
+        );
+        assert!(
+            d_target < 0.03,
+            "path point {k} ({} N, literature {} mm): nearest computed path point is {d_target:.4} (normalised) away",
+            pt.load_n,
+            pt.target_mm
+        );
+    }
+    // The path must contain the snap-back to negative loads and the final stiffening branch.
+    // Observed minimum -358.7 N (+22.6 N above the published -381.3 N); limit 40 N (1.8x).
+    assert!((lam_min + 381.3).abs() < 40.0, "snap-back minimum load {lam_min} N vs published -381.3 N");
+    assert!(lam_max > 1400.0, "path does not reach the stiffening branch: maximum load {lam_max} N (published 1469.4 N)");
 }
 
 #[test]

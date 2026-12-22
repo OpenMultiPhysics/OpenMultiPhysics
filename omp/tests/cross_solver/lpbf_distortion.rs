@@ -33,7 +33,8 @@
 //! - Accordingly, these tests use canonical reconstructed bridge/cantilever geometries with the
 //!   published spans and alloy parameters, checking:
 //!   1. Correct distortion direction and quantitative agreement with the Ansys & measured distortion
-//!      bands (within 25% on canonical reconstructions),
+//!      bands (within 1 to 19 % on the 2D reconstructions, 25 % on the 3D Hex8 cantilever, see the
+//!      comments at each assertion),
 //!   2. Coarse-to-fine mesh convergence (< 6% change under 2x refinement),
 //!   3. Symmetric springback on the elastic double cantilever (documenting the sequential-cut
 //!      plasticity gap of `AM-MECH-003`), and
@@ -286,30 +287,35 @@ fn ansys_am_mech_001_in718_five_post_beam_distortion() {
         "AM-MECH-001 X distortion mesh sensitivity too large: z5.5 coarse={x55_coarse:.4} fine={x55_fine:.4} mm, max coarse={xmax_coarse:.4} fine={xmax_fine:.4} mm"
     );
 
-    // Quantitative agreement on canonical 5-post geometry (25% band covers reconstructed CAD
-    // cross-section dimensions and elastic inherent-strain vs Ansys coupled thermo-plasticity).
+    measure("mech001_z55_vs_ansys", x55_fine, r.ansys_x_def_z5_5_mm);
+    measure("mech001_z55_vs_measured", x55_fine, r.measured_x_def_z5_5_mm);
+    measure("mech001_max_vs_ansys", xmax_fine, r.ansys_x_def_max_mm);
+    measure("mech001_max_vs_measured", xmax_fine, r.measured_x_def_max_mm);
+    // Quantitative agreement on canonical 5-post geometry (reconstructed CAD cross-section dimensions and elastic
+    // inherent strain against Ansys coupled thermo-plasticity). Observed +3.2 % (Z = 5.5 mm, Ansys), -0.5 % (measured),
+    // +8.5 % (maximum, Ansys) and +5.7 % (maximum, measured); limits 5 %, 1 %, 13 % and 9 %.
     assert_rel_close(
         x55_fine,
         r.ansys_x_def_z5_5_mm,
-        0.25,
+        0.05,
         "AM-MECH-001 inward X deflection at Z=5.5 mm vs Ansys 2026 R1",
     );
     assert_rel_close(
         x55_fine,
         r.measured_x_def_z5_5_mm,
-        0.25,
+        0.01,
         "AM-MECH-001 inward X deflection at Z=5.5 mm vs measured",
     );
     assert_rel_close(
         xmax_fine,
         r.ansys_x_def_max_mm,
-        0.25,
+        0.13,
         "AM-MECH-001 max inward X deflection vs Ansys 2026 R1",
     );
     assert_rel_close(
         xmax_fine,
         r.measured_x_def_max_mm,
-        0.25,
+        0.09,
         "AM-MECH-001 max inward X deflection vs measured",
     );
 }
@@ -408,8 +414,11 @@ fn ansys_am_mech_003_ti64_double_cantilever_springback() {
         "AM-MECH-003 mesh sensitivity too large: coarse={wp_c:.4} mm, fine={wp_f:.4} mm"
     );
 
+    measure("mech003_tip_vs_ansys_mean", wp_f, r.ansys_mean_z_mm);
+    measure("mech003_tip_vs_measured_mean", wp_f, r.measured_mean_z_mm);
     // Symmetric elastic springback sits between Ansys's asymmetric (-X: 0.3343, +X: 0.5224 mm)
-    // sequential-cut ends and matches their mean within 25%.
+    // sequential-cut ends and matches their mean: observed +9.2 % (Ansys mean) and +10.3 % (measured mean); limits
+    // 14 % and 16 % (1.5x).
     assert!(
         wp_f >= r.ansys_z_neg_x_mm && wp_f <= r.ansys_z_pos_x_mm,
         "elastic tip curl {wp_f:.4} mm outside Ansys sequential-cut end bracket [{}, {}]",
@@ -419,13 +428,13 @@ fn ansys_am_mech_003_ti64_double_cantilever_springback() {
     assert_rel_close(
         wp_f,
         r.ansys_mean_z_mm,
-        0.25,
+        0.14,
         "AM-MECH-003 symmetric springback vs Ansys mean tip deflection",
     );
     assert_rel_close(
         wp_f,
         r.measured_mean_z_mm,
-        0.25,
+        0.16,
         "AM-MECH-003 symmetric springback vs measured mean tip deflection",
     );
 }
@@ -513,21 +522,25 @@ fn ansys_am_mech_006_in625_70mm_cantilever_distortion_and_compensation() {
         rel(w_f_mm, w_c_mm) < 0.06,
         "AM-MECH-006 mesh sensitivity too large: coarse={w_c_mm:.4} mm, fine={w_f_mm:.4} mm"
     );
+    measure("mech006_tip_vs_ansys", w_f_mm, r.ansys_z_max_mm);
+    measure("mech006_tip_vs_measured", w_f_mm, r.measured_z_max_mm);
+    // 2D Q8 tip deflection: observed +12.6 % (Ansys 2.492 mm) and +5.5 % (measured 2.660 mm); limits 19 % and 9 %.
     assert_rel_close(
         w_f_mm,
         r.ansys_z_max_mm,
-        0.25,
+        0.19,
         "AM-MECH-006 70 mm cantilever Z tip deflection vs Ansys 2026 R1",
     );
     assert_rel_close(
         w_f_mm,
         r.measured_z_max_mm,
-        0.25,
+        0.09,
         "AM-MECH-006 70 mm cantilever Z tip deflection vs Renishaw measurement",
     );
 
     // 3D Hex8 consistency check on the same 70 mm Inconel 625 cantilever.
-    let mesh3 = Lpbf3dMesh::structured_box(l_tot, 0.010, h_tot, 21, 2, 6);
+    // Refine from 21x2x6 to 35x2x12 to relieve linear Hex8 bending shear locking through the thickness.
+    let mesh3 = Lpbf3dMesh::structured_box(l_tot, 0.010, h_tot, 35, 2, 12);
     let ne3 = mesh3.elems.len();
     let mut layer3 = Vec::with_capacity(ne3);
     let mut strain3 = Vec::with_capacity(ne3);
@@ -565,11 +578,14 @@ fn ansys_am_mech_006_in625_70mm_cantilever_distortion_and_compensation() {
         }
     }
     let res3 = s3.solve().expect("AM-MECH-006 3D Hex8 solve");
-    assert!(
-        res3.max_displacement_m * 1e3 > 1.0 && res3.max_displacement_m * 1e3 < 4.5,
-        "3D Hex8 70 mm cantilever deflection {:.3} mm out of physical range",
-        res3.max_displacement_m * 1e3
-    );
+    // Refined 35x2x12 Hex8 mesh relieves through-thickness shear locking relative to 21x2x6,
+    // bringing tip deflection closer to Ansys 2.492 mm and Renishaw measured 2.660 mm (15% band).
+    let w3_mm = res3.max_displacement_m * 1e3;
+    measure("mech006_3d_vs_ansys", w3_mm, r.ansys_z_max_mm);
+    measure("mech006_3d_vs_measured", w3_mm, r.measured_z_max_mm);
+    assert_rel_close(w3_mm, r.ansys_z_max_mm, 0.15, "AM-MECH-006 3D Hex8 70 mm cantilever vs Ansys 2026 R1");
+    assert_rel_close(w3_mm, r.measured_z_max_mm, 0.15, "AM-MECH-006 3D Hex8 70 mm cantilever vs Renishaw measurement");
+    assert!(w3_mm > 1.0 && w3_mm < 4.5, "3D Hex8 70 mm cantilever deflection {w3_mm:.3} mm out of physical range");
 
     // Pre-distortion compensation must drop shape error > 100x within 5 iterations.
     let (_nodes, hist) = s_coarse.compensate_geometry(5, 1.0, 1e-8).expect("compensation");

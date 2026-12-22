@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod options_valvetrain;
 mod valvetrain_cam_energy_dt_convergence;
 mod valvetrain_cam_power_balance;
 mod valvetrain_cam_profile_families;

@@ -3,6 +3,7 @@
 //! energy Σ_{k≥r} σ_k² (Eckart–Young–Mirsky), the data has rank 7, the energy criterion picks the
 //! smallest sufficient rank and a weighted POD basis is W-orthonormal.
 
+use crate::common::measure;
 use omp::rom::{Pod, PodOptions};
 use std::f64::consts::PI;
 
@@ -36,6 +37,20 @@ fn pod_projection_error_equals_discarded_energy() {
     let (_, snaps) = snapshots();
     let full = Pod::fit(&snaps, &PodOptions { energy: 1.0, max_rank: 0, center: false, weights: None }).unwrap();
     assert_eq!(full.rank, 7, "the snapshot set has exactly seven independent sine modes");
+    // The sine modes sin(k pi x_i / L) are discretely orthogonal on the 201 grid points (sum over i of
+    // sin^2 = (n - 1) / 2 = 100 for k < 200), so the total energy of the uncentered snapshot matrix follows from the
+    // modal amplitudes a_k(t_j) = e^{-alpha (k pi / L)^2 t_j} / k alone: sum sigma^2 = ||X||_F^2 = 100 sum a_k^2.
+    let mut total = 0.0;
+    for j in 0..=100 {
+        let t = 0.1 * j as f64;
+        for k in 1..=7 {
+            let a = (-ALPHA * (k as f64 * PI / L).powi(2) * t).exp() / k as f64;
+            total += 100.0 * a * a;
+        }
+    }
+    let sigma_sq: f64 = full.sigma.iter().map(|s| s * s).sum();
+    measure("pod_heat_total_energy", sigma_sq, total);
+    assert!((sigma_sq - total).abs() < 1e-9 * total, "sum sigma^2 = {sigma_sq} vs modal energy {total}");
     for r in [1usize, 2, 3, 5] {
         let pod = Pod::fit(&snaps, &PodOptions { energy: 1.0, max_rank: r, center: false, weights: None }).unwrap();
         assert_eq!(pod.rank, r);

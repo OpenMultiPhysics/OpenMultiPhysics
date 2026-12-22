@@ -7,13 +7,13 @@
 //! * E1 within 1 % of the rule of mixtures (Hill 1964: the exact value exceeds it by O(Δν²)),
 //! * E2 between the Reuss and Voigt bounds, above Mori–Tanaka (for aligned cylinders in a softer
 //!   matrix MT coincides with the Hashin–Shtrikman lower bound of the transverse bulk modulus and is a
-//!   lower estimate of E2) and within 10 % of Halpin–Tsai (ξ = 2, calibrated on square/hexagonal
+//!   lower estimate of E2) and within 6.5 % of Halpin–Tsai (ξ = 2, calibrated on square/hexagonal
 //!   array elasticity solutions),
 //! * axial conductivity equal to the rule of mixtures (exact for composite voxels) and transverse
 //!   conductivity within 3 % of Rayleigh's square-array formula.
 //! Laminate RVE (8³ voxels, layers normal to z): effective stiffness equal to the exact layered
 //! (Backus) average and conductivities equal to the parallel / series rules of mixtures to 1e-8.
-//! (Prototype: v_f = 0.493, E1 +0.07 %, E2 = 11.83 GPa: +4.3 % vs Halpin–Tsai, +32 % vs MT; k_T +1.8 %
+//! (Observed in the test run: v_f = 0.493, E1 +0.067 %, E2 = 11.83 GPa: +4.3 % vs Halpin–Tsai, +32 % vs MT; k_T +1.8 %
 //! vs Rayleigh; mesh study E2 = 12.66 / 11.62 / 11.83 / 12.23 GPa at 8³ / 16³ / 24³ / 32³ follows the
 //! voxel volume fraction 0.500 / 0.484 / 0.493 / 0.512.)
 
@@ -65,10 +65,14 @@ fn solid_rve_fibre_composite_bounds() {
         res.k[1][1],
         100.0 * (res.k[1][1] / kt_ray - 1.0)
     );
+    crate::common::measure("e2_vs_halpin_tsai", eng.e[1], e2_ht);
+    crate::common::measure("e2_vs_mori_tanaka", eng.e[1], mt.e[1]);
+    crate::common::measure("e1_vs_rule_of_mixtures", eng.e[0], e1_rom);
+    crate::common::measure("kt_vs_rayleigh", res.k[1][1], kt_ray);
     assert!((vf - 0.5).abs() < 0.01);
-    assert!((eng.e[0] / e1_rom - 1.0).abs() < 0.01, "E1 vs rule of mixtures");
+    assert!((eng.e[0] / e1_rom - 1.0).abs() < 2e-3, "E1 vs rule of mixtures");
     assert!(eng.e[1] > e2_reuss && eng.e[1] < e2_voigt, "E2 bounds");
-    assert!(eng.e[1] > mt.e[1] && (eng.e[1] / e2_ht - 1.0).abs() < 0.10, "E2 vs MT / HT");
+    assert!(eng.e[1] > mt.e[1] && (eng.e[1] / e2_ht - 1.0).abs() < 0.065, "E2 vs MT / HT");
     assert!((eng.e[1] - eng.e[2]).abs() < 1e-6 * eng.e[1], "square-array symmetry E2 = E3");
     assert!((res.k[0][0] / rule_of_mixtures(kf, km, vf) - 1.0).abs() < 1e-8, "axial conductivity");
     assert!((res.k[1][1] / kt_ray - 1.0).abs() < 0.03, "transverse conductivity");
@@ -87,4 +91,47 @@ fn solid_rve_fibre_composite_bounds() {
     assert!(err < 1e-8, "laminate stiffness");
     assert!((rl.k[0][0] / rule_of_mixtures(kf, km, 0.5) - 1.0).abs() < 1e-8);
     assert!((rl.k[2][2] / inverse_rule_of_mixtures(kf, km, 0.5) - 1.0).abs() < 1e-8);
+}
+
+
+// Merged from pde/solid_component_rve_fibre_composite.rs
+mod merged_solid_component_rve_fibre_composite {
+    // End-to-end run of the `solid_rve_fibre_composite` example (component `solid_rve`, Static): a
+    // glass/epoxy square fibre array (v_f = 0.5) on a 20³ voxel cell, periodic voxel finite-element
+    // homogenization of the stiffness (six load cases) and the conductivity (three), one material per
+    // voxel.
+    //
+    // Expected (observed in the test run; voxel v_f = 0.520): E1 within 0.06 % of the rule of
+    // mixtures (exact for aligned fibres up to the Poisson mismatch), k11 equal to the rule of mixtures
+    // (parallel conduction, exact), E2 +4.8 % over Halpin-Tsai (ξ = 2, an estimate) and k22 +1.2 % over
+    // Rayleigh's square-array formula; transverse isotropy C22 = C33, C55 = C66. Asserted: E1 0.2 %,
+    // k11 1e-9, E2 7.5 % (observed +4.85 %), k22 2 % (observed +1.17 %), symmetry 1e-9.
+
+    use omp::run::run_case;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn solid_component_rve_fibre_composite() {
+        let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_rve_fibre_composite").expect("example");
+        let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
+        assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
+        let m = |name: &str| -> f64 {
+            r.metrics.iter().find(|x| x.0 == "Glass-epoxy RVE" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+        };
+        let (d1, d2, dk) = (
+            m("E1 deviation from the rule of mixtures"),
+            m("E2 deviation from Halpin-Tsai"),
+            m("k22 deviation from Rayleigh"),
+        );
+        println!("v_f {:.3}: E1 {d1:+.2e}, E2 {d2:+.3}, k22 {dk:+.3}", m("volume fraction (voxels)"));
+        crate::common::measure("e1_dev_rule_of_mixtures", d1, 0.0);
+        crate::common::measure("e2_dev_halpin_tsai", d2, 0.0);
+        crate::common::measure("k22_dev_rayleigh", dk, 0.0);
+        assert!(d1.abs() < 2e-3 && d2.abs() < 0.075 && dk.abs() < 0.02);
+        assert!((m("k11") / m("k11 rule of mixtures") - 1.0).abs() < 1e-9);
+        assert!((m("C22") / m("C33") - 1.0).abs() < 1e-9 && (m("C55") / m("C66") - 1.0).abs() < 1e-9);
+        assert!(
+            r.pde_fields.iter().any(|x| x.comp == "Glass-epoxy RVE" && x.field == "inclusion phase (mid section)")
+        );
+    }
 }

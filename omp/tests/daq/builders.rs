@@ -222,8 +222,8 @@ impl Mf4 {
         d[0..8].copy_from_slice(&record_id.to_le_bytes());
         d[8..16].copy_from_slice(&cycles.to_le_bytes());
         d[24..28].copy_from_slice(&data_bytes.to_le_bytes());
-        // links: next cg, first cn, name, source, comment
-        self.block(b"##CG", &[0, first_cn, name_tx, 0, 0], &d)
+        // links: next cg, first cn, acquisition name, acquisition source, sample reduction, comment
+        self.block(b"##CG", &[0, first_cn, name_tx, 0, 0, 0], &d)
     }
 
     /// Data group block over channel groups (`cg_first` chain built by the caller through `next` patching: pass the first).

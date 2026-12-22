@@ -4,18 +4,54 @@
 //!
 //! * `CaseResult::topopt` (`TopOptStudyResult`) with non-empty `TopologySnapshot` history,
 //!   valid row-major `primary_field` matching `grid_nx * grid_ny`, and smooth extracted 2D `contours`.
-//! * `CaseResult::fields` populated for the 2D `Fields` viewer.
+//! * `CaseResult::pde_fields` populated for the 2D `PDE Field` viewer.
 //! * For 3D studies (`topopt_implicit_housing`: both the cast ribbed gearbox housing and the graded
-//!   Gyroid TPMS sandwich panel), non-empty watertight 3D `SurfaceMeshPreview` (`snapshot.mesh_3d`)
-//!   with valid outward triangle indices **and** 3D `CaseResult::visuals` + `CaseResult::frames`
+//!   Gyroid TPMS sandwich panel), a 3D `SurfaceMeshPreview` (`snapshot.mesh_3d`) with more than 50
+//!   vertices and 100 triangles, finite vertex coordinates and in-range triangle indices (closedness of the surface
+//!   is recorded, not asserted; the signed volume must be positive, i.e. outward orientation) **and** 3D `CaseResult::visuals` + `CaseResult::frames`
 //!   so the optimized 3D part renders directly in both the Topology Morph 3D orbit viewport and the
 //!   main 3D scene viewer.
 
-use crate::common::{demo_id, run};
+use crate::common::{demo_id, measure, run};
 use omp::run::CaseResult;
+use std::collections::HashMap;
+
+/// Signed enclosed volume (divergence theorem, `sum a . (b x c) / 6` per triangle, positive for outward-oriented
+/// triangles of a closed surface) and the number of boundary (used once) and non-manifold (used more than twice)
+/// undirected edges after welding vertices that coincide within 1 micrometre.
+fn mesh_closure_stats(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> (f64, usize, usize) {
+    let mut ids: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let weld: Vec<u32> = verts
+        .iter()
+        .map(|v| {
+            let key = ((v[0] as f64 * 1e6).round() as i64, (v[1] as f64 * 1e6).round() as i64, (v[2] as f64 * 1e6).round() as i64);
+            let next = ids.len() as u32;
+            *ids.entry(key).or_insert(next)
+        })
+        .collect();
+    let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut vol6 = 0.0_f64;
+    for t in tris {
+        let p = |k: usize| [verts[t[k] as usize][0] as f64, verts[t[k] as usize][1] as f64, verts[t[k] as usize][2] as f64];
+        let (a, b, c) = (p(0), p(1), p(2));
+        vol6 += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        for k in 0..3 {
+            let (u, v) = (weld[t[k] as usize], weld[t[(k + 1) % 3] as usize]);
+            if u != v {
+                *edge_use.entry((u.min(v), u.max(v))).or_insert(0) += 1;
+            }
+        }
+    }
+    let open = edge_use.values().filter(|&&n| n == 1).count();
+    let non_manifold = edge_use.values().filter(|&&n| n > 2).count();
+    (vol6 / 6.0, open, non_manifold)
+}
 
 fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: bool) {
-    assert!(!r.fields.is_empty(), "{label}: expected at least one 2D field in CaseResult::fields for the Fields tab");
+    assert!(
+        !r.pde_fields.is_empty(),
+        "{label}: expected at least one 2D field in CaseResult::pde_fields for the PDE Field tab"
+    );
 
     let study = r.topopt.as_ref().unwrap_or_else(|| panic!("{label}: CaseResult::topopt must be populated"));
     assert!(!study.candidates.is_empty(), "{label}: TopOptStudyResult must contain evaluated candidates");
@@ -72,6 +108,17 @@ fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: b
             mesh.tris.iter().all(|t| t[0] < n_verts && t[1] < n_verts && t[2] < n_verts),
             "{label}: mesh_3d has out-of-range triangle indices"
         );
+        // Orientation and closure of the surface, recorded for the run: the signed volume of an outward-oriented
+        // surface is positive (and equals the enclosed volume when the surface is closed).
+        let (signed_vol, open_edges, non_manifold) = mesh_closure_stats(&mesh.verts, &mesh.tris);
+        measure(&format!("mesh3d_signed_volume_m3_{label}"), signed_vol, f64::NAN);
+        measure(&format!("mesh3d_open_edges_{label}"), open_edges as f64, 0.0);
+        measure(&format!("mesh3d_non_manifold_edges_{label}"), non_manifold as f64, 0.0);
+        assert!(signed_vol > 0.0, "{label}: mesh_3d signed volume {signed_vol:.4e} m^3 is not positive (inward orientation)");
+        // An isosurface of a level set inside a finite domain is closed: no edge may belong to a single triangle. (Both
+        // gearbox meshes have 0 open edges; they do have a few edges shared by four triangles, 42 and 4, where the
+        // marching cells meet at saddle points; that is recorded above, not asserted.)
+        assert_eq!(open_edges, 0, "{label}: mesh_3d surface has {open_edges} open (boundary) edges");
         assert!(
             !r.visuals.is_empty() && !r.frames.is_empty(),
             "{label}: 3D study must populate CaseResult::visuals ({}) and frames ({}) for the 3D viewer",

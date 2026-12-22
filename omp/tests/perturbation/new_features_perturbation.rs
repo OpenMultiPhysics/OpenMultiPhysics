@@ -136,8 +136,7 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
         );
     }
 
-    // 2. Time-step scaling (0.5x, 1.0x, 2.0x baseline): finite, exact discrete energy balance,
-    //    and peak temperature consistent within 15% of baseline.
+    // --- Physical perturbations FIRST at nominal dt (zero_power, baseline, 2x power, h=5000 chill) ---
     let run_heated = |dt_s: f64, power_w: f64, h_conv: f64, bottom_fix: Option<(f64, f64)>| {
         let (mut mesh, fixed_dofs) = make_cantilever_weld_plate();
         let source = WeldHeatSource::straight_goldak(
@@ -169,16 +168,59 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
 
     let base_power = 1800.0;
     let base_dt = 0.20;
+    let t_amb = 293.15;
     let res_base = run_heated(base_dt, base_power, 20.0, None).expect("weld baseline solve failed");
-    assert_weld_result_finite("weld/dt_1.0x", &res_base);
+    assert_weld_result_finite("weld/base_1.0x", &res_base);
     assert!(
         res_base.energy_balance_rel_err < 1.0e-10,
-        "weld/dt_1.0x: energy_balance_rel_err = {:.3e} >= 1e-10",
+        "weld/base_1.0x: energy_balance_rel_err = {:.3e} >= 1e-10",
         res_base.energy_balance_rel_err
     );
     let t_peak_base = res_base.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    assert!(t_peak_base > 400.0, "weld/dt_1.0x: expected substantial heating (> 400 K), got {t_peak_base:.2} K");
+    let t_final_mean_base = res_base.temp_final_k.iter().sum::<f64>() / res_base.temp_final_k.len() as f64;
+    assert!(t_peak_base > 400.0, "weld/base_1.0x: expected substantial heating (> 400 K), got {t_peak_base:.2} K");
 
+    // 2. 2x power at nominal h = 20 and nominal dt: (T_max - T_amb) > 1.5x baseline.
+    let res_2p = run_heated(base_dt, 2.0 * base_power, 20.0, None).expect("weld/power_2x failed");
+    assert_weld_result_finite("weld/power_2x", &res_2p);
+    assert!(
+        res_2p.energy_balance_rel_err < 1.0e-10,
+        "weld/power_2x: energy_balance_rel_err = {:.3e} >= 1e-10",
+        res_2p.energy_balance_rel_err
+    );
+    let t_peak_2p = res_2p.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (t_peak_2p - t_amb) > 1.5 * (t_peak_base - t_amb),
+        "weld/power_2x: peak rise {:.2} K not > 1.5 * base rise {:.2} K",
+        t_peak_2p - t_amb,
+        t_peak_base - t_amb
+    );
+
+    // 3. Extreme high convective chill (h = 5000 W/(m^2*K)) at nominal power and dt:
+    //    must yield strictly lower final mean temperature than h = 20 and post-arc cooling.
+    let res_chill = run_heated(base_dt, base_power, 5000.0, Some((5000.0, t_amb)))
+        .expect("weld/high_chill: solver failed");
+    assert_weld_result_finite("weld/high_chill", &res_chill);
+    assert!(
+        res_chill.energy_balance_rel_err < 1.0e-10,
+        "weld/high_chill: energy_balance_rel_err = {:.3e} >= 1e-10",
+        res_chill.energy_balance_rel_err
+    );
+    let min_t_chill = res_chill.temp_final_k.iter().copied().fold(f64::INFINITY, f64::min);
+    let peak_t_chill = res_chill.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let final_max_chill = res_chill.temp_final_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let t_final_mean_chill = res_chill.temp_final_k.iter().sum::<f64>() / res_chill.temp_final_k.len() as f64;
+    assert!(min_t_chill >= 250.0, "weld/high_chill: unphysical undercooling {min_t_chill:.2} K");
+    assert!(
+        t_final_mean_chill < t_final_mean_base,
+        "weld/high_chill: mean final T {t_final_mean_chill:.2} K must be < h=20 base {t_final_mean_base:.2} K"
+    );
+    assert!(
+        final_max_chill < peak_t_chill,
+        "weld/high_chill: expected post-arc cooling ({final_max_chill:.2} K vs peak {peak_t_chill:.2} K)"
+    );
+
+    // --- Numerical time-step scaling (0.5x, 2.0x dt) SECOND ---
     for (tag, dt_scale) in [("dt_0.5x", 0.5_f64), ("dt_2.0x", 2.0_f64)] {
         let res = run_heated(base_dt * dt_scale, base_power, 20.0, None)
             .unwrap_or_else(|e| panic!("weld/{tag}: solve failed: {e}"));
@@ -196,25 +238,6 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
             100.0 * rel(t_peak, t_peak_base)
         );
     }
-
-    // 3. Extreme high power (2.0x) + high convective chill (h = 5000 W/(m^2*K)):
-    //    must converge cleanly in both thermal Newton and J2 elastoplasticity without NaN/blowup.
-    let res_extreme = run_heated(base_dt, 2.0 * base_power, 5000.0, Some((5000.0, 293.15)))
-        .expect("weld/high_power_high_chill: solver failed");
-    assert_weld_result_finite("weld/high_power_high_chill", &res_extreme);
-    assert!(
-        res_extreme.energy_balance_rel_err < 1.0e-10,
-        "weld/high_power_high_chill: energy_balance_rel_err = {:.3e} >= 1e-10",
-        res_extreme.energy_balance_rel_err
-    );
-    let min_t_ext = res_extreme.temp_final_k.iter().copied().fold(f64::INFINITY, f64::min);
-    let peak_t_ext = res_extreme.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let final_max_ext = res_extreme.temp_final_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    assert!(min_t_ext >= 250.0, "weld/high_power_high_chill: unphysical undercooling {min_t_ext:.2} K");
-    assert!(
-        final_max_ext < peak_t_ext,
-        "weld/high_power_high_chill: expected post-arc cooling ({final_max_ext:.2} K vs peak {peak_t_ext:.2} K)"
-    );
 }
 
 // =========================================================================
@@ -1243,81 +1266,157 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn perturb_mfg_demos_dt_and_param_scaling() {
-    // 1. Flagship virtual robotic welding cell (PLC + VBD tarp + Goldak FEA + vision + LiDAR):
-    //    scale dt by 1.5x and mid-seam Goldak power case param by +25%.
+    // Each demo decouples physical parameter perturbation (FIRST, at nominal dt, with quantitative
+    // scaling assertion vs baseline) from numerical dt scaling (SECOND, at nominal parameters).
+
+    // 1. Flagship virtual robotic welding cell: p_mid +25% FIRST, then dt * 1.5 SECOND.
     {
-        let mut p = demo_id("mfg_virtual_welding_cell_flagship");
-        p.study.dt *= 1.5;
-        p.study.out_dt = p.study.out_dt.max(p.study.dt);
-        if let Some(cp) = p.cases.params.iter_mut().find(|cp| cp.name == "p_mid")
+        let p_base = demo_id("mfg_virtual_welding_cell_flagship");
+        let r_base = run(&p_base, 0);
+        let t_base_max = channel(&r_base, "WeldPlate", "part temperature max").iter().copied().fold(0.0_f64, f64::max);
+
+        let mut p_phys = demo_id("mfg_virtual_welding_cell_flagship");
+        if let Some(cp) = p_phys.cases.params.iter_mut().find(|cp| cp.name == "p_mid")
             && let Some(v0) = cp.values.first_mut()
         {
             *v0 *= 1.25;
         }
-        let r = run(&p, 0);
-        let label = "mfg_virtual_welding_cell_flagship/dt1.5x_p+25%";
-        assert!(r.time.len() >= 2, "{label}: too few samples");
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
+        let r_phys = run(&p_phys, 0);
+        assert!(r_phys.time.len() >= 2);
+        assert_all_finite("mfg_virtual_welding_cell_flagship/p+25%", &r_phys);
+        assert_audit_not_fail("mfg_virtual_welding_cell_flagship/p+25%", &p_phys, &r_phys);
+        let t_hi_max = channel(&r_phys, "WeldPlate", "part temperature max").iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            t_hi_max > t_base_max,
+            "mfg_virtual_welding_cell_flagship/p+25%: peak WeldPlate T {t_hi_max:.2} K must exceed base {t_base_max:.2} K"
+        );
+
+        let mut p_dt = demo_id("mfg_virtual_welding_cell_flagship");
+        p_dt.study.dt *= 1.5;
+        p_dt.study.out_dt = p_dt.study.out_dt.max(p_dt.study.dt);
+        let r_dt = run(&p_dt, 0);
+        assert!(r_dt.time.len() >= 2);
+        assert_all_finite("mfg_virtual_welding_cell_flagship/dt1.5x", &r_dt);
+        assert_audit_not_fail("mfg_virtual_welding_cell_flagship/dt1.5x", &p_dt, &r_dt);
     }
 
-    // 2. PLC SFC cobot CNC tending cell:
-    //    scale dt by 1.5x and CobotArm mass by +25% (12 kg -> 15 kg).
+    // 2. PLC SFC cobot CNC tending cell: CobotArm mass +25% FIRST, then dt * 1.5 SECOND.
     {
-        let mut p = demo_id("mfg_plc_cobot_cnc_tending_cell");
-        p.study.dt *= 1.5;
-        p.study.out_dt = p.study.out_dt.max(p.study.dt);
-        set_comp_attr(&mut p, "CobotArm", "mass", n(15.0));
-        let r = run(&p, 0);
-        let label = "mfg_plc_cobot_cnc_tending_cell/dt1.5x_mass+25%";
-        assert!(r.time.len() >= 2, "{label}: too few samples");
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
+        let p_base = demo_id("mfg_plc_cobot_cnc_tending_cell");
+        let r_base = run(&p_base, 0);
+        let tq_base = channel(&r_base, "ArmSwing", "torque").iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+
+        let mut p_phys = demo_id("mfg_plc_cobot_cnc_tending_cell");
+        set_comp_attr(&mut p_phys, "CobotArm", "mass", n(15.0));
+        let r_phys = run(&p_phys, 0);
+        assert!(r_phys.time.len() >= 2);
+        assert_all_finite("mfg_plc_cobot_cnc_tending_cell/mass+25%", &r_phys);
+        assert_audit_not_fail("mfg_plc_cobot_cnc_tending_cell/mass+25%", &p_phys, &r_phys);
+        let tq_heavy = channel(&r_phys, "ArmSwing", "torque").iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        assert!(
+            tq_heavy >= 0.99 * tq_base,
+            "mfg_plc_cobot_cnc_tending_cell/mass+25%: heavier arm torque {tq_heavy:.4} N*m dropped below base {tq_base:.4} N*m"
+        );
+
+        let mut p_dt = demo_id("mfg_plc_cobot_cnc_tending_cell");
+        p_dt.study.dt *= 1.5;
+        p_dt.study.out_dt = p_dt.study.out_dt.max(p_dt.study.dt);
+        let r_dt = run(&p_dt, 0);
+        assert!(r_dt.time.len() >= 2);
+        assert_all_finite("mfg_plc_cobot_cnc_tending_cell/dt1.5x", &r_dt);
+        assert_audit_not_fail("mfg_plc_cobot_cnc_tending_cell/dt1.5x", &p_dt, &r_dt);
     }
 
-    // 3. CNC VMC spindle regenerative chatter, ballscrew servo & thermal growth:
-    //    refine dt by 0.5x and scale BearingLoss power +25% (180 W -> 225 W) & SpindleTip mass -25% (2.0 -> 1.5 kg).
+    // 3. CNC VMC spindle chatter & thermal growth: SpindleTip mass -25% & BearingHeatAct scale +25% FIRST, dt * 0.5 SECOND.
+    //    (BearingHeatAct overrides BearingLoss | P every step, so scaling BearingHeatAct | scale
+    //    actually increases bearing dissipation by +25% and raises housing dT by ~1.25x.)
     {
-        let mut p = demo_id("mfg_cnc_vmc_spindle_chatter_thermal");
-        p.study.dt *= 0.5;
-        set_comp_attr(&mut p, "SpindleTip", "mass", n(1.5));
-        set_comp_attr(&mut p, "BearingLoss", "P", f(FnSpec::Const { v: 225.0 }));
-        let r = run(&p, 0);
-        let label = "mfg_cnc_vmc_spindle_chatter_thermal/dt0.5x_m-25%_P+25%";
-        assert!(r.time.len() >= 2, "{label}: too few samples");
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
+        let t0 = 293.15_f64;
+        let p_base = demo_id("mfg_cnc_vmc_spindle_chatter_thermal");
+        let r_base = run(&p_base, 0);
+        let x_base = channel(&r_base, "SpindleTip", "position x").iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        let t_hsg_base = last(&r_base, "SpindleHousing", "temperature");
+        let dt_hsg_base = t_hsg_base - t0;
+
+        let mut p_phys = demo_id("mfg_cnc_vmc_spindle_chatter_thermal");
+        set_comp_attr(&mut p_phys, "SpindleTip", "mass", n(1.5));
+        set_comp_attr(&mut p_phys, "BearingHeatAct", "scale", n(1.25));
+        let r_phys = run(&p_phys, 0);
+        assert!(r_phys.time.len() >= 2);
+        assert_all_finite("mfg_cnc_vmc_spindle_chatter_thermal/m-25%_P+25%", &r_phys);
+        assert_audit_not_fail("mfg_cnc_vmc_spindle_chatter_thermal/m-25%_P+25%", &p_phys, &r_phys);
+        let x_pert = channel(&r_phys, "SpindleTip", "position x").iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        let t_hsg_pert = last(&r_phys, "SpindleHousing", "temperature");
+        let dt_hsg_pert = t_hsg_pert - t0;
+        let dt_ratio = dt_hsg_pert / dt_hsg_base.max(1e-9);
+        assert!(
+            (1.15..=1.35).contains(&dt_ratio) && x_pert > 0.0,
+            "mfg_cnc_vmc_spindle_chatter_thermal: housing dT ratio {dt_ratio:.3} ({dt_hsg_pert:.3} vs base {dt_hsg_base:.3} K) outside [1.15, 1.35] (x_max={x_pert:.3e} vs {x_base:.3e} m)"
+        );
+
+        let mut p_dt = demo_id("mfg_cnc_vmc_spindle_chatter_thermal");
+        p_dt.study.dt *= 0.5;
+        let r_dt = run(&p_dt, 0);
+        assert!(r_dt.time.len() >= 2);
+        assert_all_finite("mfg_cnc_vmc_spindle_chatter_thermal/dt0.5x", &r_dt);
+        assert_audit_not_fail("mfg_cnc_vmc_spindle_chatter_thermal/dt0.5x", &p_dt, &r_dt);
     }
 
-    // 4. WAAM robotic multi-pass deposition (3D element-birth J2 welding):
-    //    scale dt by 1.5x (0.50 -> 0.75 s) and convective film h_conv by +25% (25 -> 31.25 W/(m^2*K)).
+    // 4. WAAM robotic multi-pass deposition: h_conv +25% FIRST at nominal dt, then dt * 1.5 SECOND.
     {
-        let mut p = demo_id("mfg_waam_robot_cell_deposition");
-        p.study.dt *= 1.5;
-        p.study.out_dt = p.study.out_dt.max(p.study.dt);
-        set_comp_attr(&mut p, "WaamDeposition", "dt", n(0.75));
-        set_comp_attr(&mut p, "WaamDeposition", "h_conv", n(31.25));
-        let r = run(&p, 0);
-        let label = "mfg_waam_robot_cell_deposition/dt1.5x_h+25%";
-        assert!(r.time.len() >= 2, "{label}: too few samples");
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
+        let p_base = demo_id("mfg_waam_robot_cell_deposition");
+        let r_base = run(&p_base, 0);
+        let t_max_base = metric(&r_base, "WaamDeposition", "T_max");
+
+        let mut p_phys = demo_id("mfg_waam_robot_cell_deposition");
+        set_comp_attr(&mut p_phys, "WaamDeposition", "h_conv", n(31.25));
+        let r_phys = run(&p_phys, 0);
+        assert!(r_phys.time.len() >= 2);
+        assert_all_finite("mfg_waam_robot_cell_deposition/h+25%", &r_phys);
+        assert_audit_not_fail("mfg_waam_robot_cell_deposition/h+25%", &p_phys, &r_phys);
+        let t_max_hi_h = metric(&r_phys, "WaamDeposition", "T_max");
+        assert!(
+            t_max_hi_h <= t_max_base + 1e-6,
+            "mfg_waam_robot_cell_deposition/h+25%: higher convection must not raise T_max ({t_max_hi_h:.2} vs {t_max_base:.2} K)"
+        );
+
+        let mut p_dt = demo_id("mfg_waam_robot_cell_deposition");
+        p_dt.study.dt *= 1.5;
+        p_dt.study.out_dt = p_dt.study.out_dt.max(p_dt.study.dt);
+        set_comp_attr(&mut p_dt, "WaamDeposition", "dt", n(0.75));
+        let r_dt = run(&p_dt, 0);
+        assert!(r_dt.time.len() >= 2);
+        assert_all_finite("mfg_waam_robot_cell_deposition/dt1.5x", &r_dt);
+        assert_audit_not_fail("mfg_waam_robot_cell_deposition/dt1.5x", &p_dt, &r_dt);
     }
 
-    // 5. Robotic welding workcell reach, tipping margin & cycle-time optimization:
-    //    refine dt by 0.5x and scale WeldPayload case param m_pay by +25% (18 -> 22.5 kg).
+    // 5. Robotic welding workcell reach & tipping: m_pay +25% FIRST at nominal dt, then dt * 0.5 SECOND.
     {
-        let mut p = demo_id("mfg_workcell_reach_tipping_opt");
-        p.study.dt *= 0.5;
-        if let Some(cp) = p.cases.params.iter_mut().find(|cp| cp.name == "m_pay")
+        let p_base = demo_id("mfg_workcell_reach_tipping_opt");
+        let r_base = run(&p_base, 0);
+        let mt_base = last(&r_base, "PedestalAnchor", "reaction |T|");
+
+        let mut p_phys = demo_id("mfg_workcell_reach_tipping_opt");
+        if let Some(cp) = p_phys.cases.params.iter_mut().find(|cp| cp.name == "m_pay")
             && let Some(v0) = cp.values.first_mut()
         {
             *v0 *= 1.25;
         }
-        let r = run(&p, 0);
-        let label = "mfg_workcell_reach_tipping_opt/dt0.5x_mpay+25%";
-        assert!(r.time.len() >= 2, "{label}: too few samples");
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
+        let r_phys = run(&p_phys, 0);
+        assert!(r_phys.time.len() >= 2);
+        assert_all_finite("mfg_workcell_reach_tipping_opt/mpay+25%", &r_phys);
+        assert_audit_not_fail("mfg_workcell_reach_tipping_opt/mpay+25%", &p_phys, &r_phys);
+        let mt_heavy = last(&r_phys, "PedestalAnchor", "reaction |T|");
+        assert!(
+            mt_heavy > 1.05 * mt_base,
+            "mfg_workcell_reach_tipping_opt/mpay+25%: overturning moment {mt_heavy:.2} N*m not > 1.05 * base {mt_base:.2} N*m"
+        );
+
+        let mut p_dt = demo_id("mfg_workcell_reach_tipping_opt");
+        p_dt.study.dt *= 0.5;
+        let r_dt = run(&p_dt, 0);
+        assert!(r_dt.time.len() >= 2);
+        assert_all_finite("mfg_workcell_reach_tipping_opt/dt0.5x", &r_dt);
+        assert_audit_not_fail("mfg_workcell_reach_tipping_opt/dt0.5x", &p_dt, &r_dt);
     }
 }

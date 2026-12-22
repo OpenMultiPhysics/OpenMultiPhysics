@@ -25,13 +25,16 @@ fn spill_valve_cuts_the_lift_short() {
     let sa = channel(&r, "Oil chamber A", "spill valve open");
     let sb = channel(&r, "Oil chamber B", "spill valve open");
     let sel = |lo: f64, hi: f64| (0..ang.len()).filter(|&i| ang[i] > lo && ang[i] < hi).collect::<Vec<_>>();
+    assert!(!sel(120.0, 160.0).is_empty(), "no samples with the cam angle between 120° and 160°");
     for i in sel(120.0, 160.0) {
         assert!(sa[i] == 0.0 && sb[i] == 0.0, "both spill valves closed at {}°", ang[i]);
     }
+    assert!(!sel(170.0, 250.0).is_empty(), "no samples with the cam angle between 170° and 250°");
     for i in sel(170.0, 250.0) {
         assert!(sa[i] == 0.0 && sb[i] == 1.0, "spill valve B open and A closed at {}°", ang[i]);
     }
     // outside the window of A (base circle) the spill valve is open
+    assert!(!sel(300.0, 350.0).is_empty(), "no samples with the cam angle between 300° and 350°");
     for i in sel(300.0, 350.0) {
         assert!(sa[i] == 1.0 && sb[i] == 1.0, "both open on the base circle at {}°", ang[i]);
     }

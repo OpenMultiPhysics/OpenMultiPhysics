@@ -233,11 +233,7 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
 
 #[test]
 fn exported_hemisphere_bemio_h5_simulates_end_to_end_in_hydro_body_tdpf() {
-    if !omp::chrono::tdpf_available() {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::FSI-TDPF \
-             (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_TDPF", omp::chrono::tdpf_available(), "Chrono::FSI-TDPF") {
         return;
     }
 
@@ -337,6 +333,33 @@ fn exported_hemisphere_bemio_h5_simulates_end_to_end_in_hydro_body_tdpf() {
     assert!((p_heave - 5.0).abs() < 0.2, "heave period {p_heave} s vs 5.0 s on BEM-exported BEMIO h5");
     let late_heave_amp =
         t.iter().zip(&heave).filter(|(ti, _)| **ti > 20.0).map(|(_, v)| v.abs()).fold(0.0_f64, f64::max);
+    // Closed-form heave response of the body to the regular wave: single-degree-of-freedom frequency-domain balance
+    //   xi = A F3(w) / (C33 + k_pto - w^2 (m + A33(w)) + i w (B33(w) + c_pto)),
+    // with the BEM coefficients solved at the wave frequency itself (no interpolation), the body mass equal to the
+    // displaced mass, hydrostatic stiffness C33 = rho g A_wp, the vertical power-take-off damper c_pto = 1e5 N s/m
+    // and the wave amplitude 2.5 m. Measured +0.67 %, so 1.5 % (2.2 times) covers the remainder of the start-up
+    // transient (ramp 10 s, decay rate (B33 + c_pto) / (2 (m + A33)) = 0.1-0.15 1/s) and the 0.05 s output sampling.
+    let w_wave = 2.0 * PI / 5.0;
+    let bem_w = solve_bem(
+        &hemi,
+        &BemConfig {
+            rho,
+            g,
+            free_surface: true,
+            ref_point: cg,
+            wave_heading_rad: 0.0,
+            omegas: vec![w_wave],
+            ..Default::default()
+        },
+    );
+    let pt = &bem_w.points[0];
+    let (a33, b33, f3) = (pt.added_mass[2][2], pt.damping[2][2], pt.excitation_haskind[2]);
+    let den = Complex64::new(hydro.c33 - w_wave * w_wave * (hydro.displaced_mass + a33), w_wave * (b33 + 1.0e5));
+    let rao_amp = 2.5 * f3.norm() / den.norm();
+    crate::common::measure("heave_amp", late_heave_amp, rao_amp);
+    crate::common::measure("a33_over_m", a33 / hydro.displaced_mass, f64::NAN);
+    crate::common::measure("b33", b33, f64::NAN);
+    assert_rel_close(late_heave_amp, rao_amp, 0.015, "steady heave amplitude vs closed-form RAO from the BEM coefficients");
     assert!(late_heave_amp > 0.5 && late_heave_amp < 5.0, "unphysical steady heave amplitude {late_heave_amp} m");
     assert!(fz.iter().any(|&f| f.abs() > 1e5), "hydrodynamic heave force must be active");
 }

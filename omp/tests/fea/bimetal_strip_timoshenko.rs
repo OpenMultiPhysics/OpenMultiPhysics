@@ -22,10 +22,13 @@
 //! Verified with `omp::pde::solid::Solid2d` quadratic `Q8` plane-stress elements across two mesh
 //! levels (20×2 and 40×4 elements, with conforming shared nodes along the interface and per-layer
 //! consistent thermal load vectors from `Solid2d::thermal_load`), checking both tip deflection
-//! and mid-span curvature within 2 % (expected < 0.3 % on Q8).
+//! (asserted within $10^{-4}$, observed $0.001\%$) and mid-span curvature (within $10^{-6}$, observed $2\times 10^{-8}$).
+//! The Timoshenko solution is a quadratic displacement field in $x$ and linear in $z$, which the quadratic
+//! elements represent exactly, so the error is rounding plus the (here negligible) end effects of the roller root.
 //!
 //! A companion test verifies two Chrono multiphysics thermo-elastic `Hex8` layers tied across the
-//! interface via `mp_tie_node_face` under nonlinear static equilibrium.
+//! interface via `mp_tie_node_face` under nonlinear static equilibrium; its tip deflection is asserted within 5 %
+//! (observed $-3.8\%$: trilinear `Hex8` bends a little flexibly with two elements through the thickness).
 
 use crate::common::*;
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
@@ -142,11 +145,15 @@ fn bimetal_strip_timoshenko_q8() {
         kappa_exact
     );
 
-    // 2 % tolerance: accounts for small end-effect Saint-Venant boundary layers at x = 0 and x = L
-    // (length ~ h = 2 mm, 2 % of span) where plane-section beam theory differs slightly from 2D elasticity.
-    assert!(ew_c < 0.02, "coarse Q8 tip deflection {w_c:.6e} vs {delta_exact:.6e}");
-    assert!(ew_f < 0.02, "fine Q8 tip deflection {w_f:.6e} vs {delta_exact:.6e}");
-    assert!(ek_f < 0.02, "fine Q8 curvature {k_f:.4} vs {kappa_exact:.4} (coarse {k_c:.4})");
+    measure("q8_tip_coarse", w_c, delta_exact);
+    measure("q8_tip_fine", w_f, delta_exact);
+    measure("q8_kappa_fine", k_f, kappa_exact);
+
+    // 1e-4 / 1e-6: observed 1e-5 (tip) and 2e-8 (curvature); the quadratic field is represented exactly by Q8, so
+    // only the roller-root end effect and rounding remain.
+    assert!(ew_c < 1e-4, "coarse Q8 tip deflection {w_c:.6e} vs {delta_exact:.6e}");
+    assert!(ew_f < 1e-4, "fine Q8 tip deflection {w_f:.6e} vs {delta_exact:.6e}");
+    assert!(ek_f < 1e-6, "fine Q8 curvature {k_f:.4} vs {kappa_exact:.4} (coarse {k_c:.4})");
 }
 
 fn build_hex8_layer(nx: usize, ny: usize, nz: usize, z0: f64, z1: f64, width: f64) -> (Vec<f64>, Vec<i32>, Vec<[f64; 3]>) {
@@ -256,5 +263,6 @@ fn bimetal_strip_timoshenko_chrono_thermo_elastic_solid() {
         delta_exact * 1e3,
         err * 100.0
     );
+    measure("hex8_tip", w_tip, delta_exact);
     assert!(err < 0.05, "Chrono bimetal tip deflection {w_tip:.6e} m vs {delta_exact:.6e} m ({:.2}%)", err * 100.0);
 }

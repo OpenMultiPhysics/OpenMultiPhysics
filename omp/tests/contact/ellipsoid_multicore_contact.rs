@@ -19,6 +19,9 @@
 //! narrowphase); force 0.5 % (SMC) and 5 % (NSC, the multiplier of the iterative APGD solver); energy
 //! gain 1 % of m·g·(smallest semi-axis).
 //!
+//! Runs 16 simulations of 15 000 to 25 000 steps each (about 4 minutes in a release build), so it is skipped under
+//! `OMP_SKIP_SLOW`.
+//!
 //! Skipped when the build has no Chrono::Multicore (`OMP_HAVE_MULTICORE`), unless
 //! `OMP_REQUIRE_MULTICORE=1` is set (which fails fast), like `multicore_settling`.
 
@@ -102,11 +105,11 @@ fn model(semi: [f64; 3], rot: [f64; 3], scale: f64, nsc: bool, tilted: bool, t_e
 
 #[test]
 fn ellipsoid_multicore_contact() {
-    if !omp::chrono::multicore_available() {
-        if matches!(std::env::var("OMP_REQUIRE_MULTICORE").as_deref(), Ok("1") | Ok("true") | Ok("TRUE")) {
-            panic!("OMP_REQUIRE_MULTICORE is set, but OpenMultiPhysics was built without Chrono::Multicore");
-        }
-        eprintln!("skipped: Chrono::Multicore unavailable");
+    if crate::common::skip_if_slow("16 multicore runs of 15 000 to 25 000 steps") {
+        return;
+    }
+    if !crate::common::require_or_skip("OMP_REQUIRE_MULTICORE", omp::chrono::multicore_available(), "Chrono::Multicore")
+    {
         return;
     }
     let pi = std::f64::consts::PI;

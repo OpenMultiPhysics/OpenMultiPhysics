@@ -14,10 +14,10 @@
 //!    - Checked via `cfd_cylinder_2d` (D2Q9 LBM).
 //! 4. **Fluent `VMFL036` (sphere drag at Re = 100; gated on `require_lbm()` + `skip_if_slow`)**:
 //!    - Fluent C_D = 1.0875 (target 1.0895). Checked via 3D D3Q19 LBM (`cfd_domain`).
-//! 5. **COMSOL `cfd.ahmed_body` (25° slant Ahmed body; gated on `require_lbm()` + `skip_if_slow`)**:
-//!    - COMSOL doc C_D = 0.324 (model-file C_D = 0.307, parts sum to 0.325), measured 0.285.
-//!    - Checked via a coarse 3D D3Q19 LBM box + bluff body proxy at Re ~ 10⁵ (verifying physical
-//!      bluff-body drag coefficient order of magnitude and finite LES stability).
+//!
+//! Removed from this file: the COMSOL `cfd.ahmed_body` (25 degree slant, C_D = 0.324) comparison. The omp run was a
+//! square-back box (the test geometry helpers build boxes, cylinders and spheres only; the slant needs a CAD or mesh asset) and was only held to a plausibility window
+//! (0.20 < C_D < 1.25), not compared with the COMSOL value; the dataset entry is dropped with it.
 //!
 //! Reference provenance:
 //! - Ansys Fluent / CFX / LS-DYNA 2026 R1:
@@ -26,7 +26,6 @@
 //!   - LS-DYNA fluid-003: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/lsdyna_vm/vm-lsdyna-fluid-003.html
 //! - COMSOL Multiphysics 6.4:
 //!   - Flat plate (gallery 110931): https://www.comsol.com/model/110931
-//!   - Ahmed body (gallery 8565): https://doc.comsol.com/6.4/doc/com.comsol.help.models.cfd.ahmed_body/models.cfd.ahmed_body.pdf
 //! - Date read: 2026-12-17.
 //! - Published performance metrics: recorded in `data/external_flow.json` (informational only;
 //!   never asserted on).
@@ -73,27 +72,11 @@ struct FlatPlateRef {
 }
 
 #[derive(Deserialize)]
-struct AhmedGeom {
-    length: f64,
-    width: f64,
-    height: f64,
-    u_inf_m_s: f64,
-}
-
-#[derive(Deserialize)]
-struct AhmedRef {
-    geometry_m: AhmedGeom,
-    comsol_doc_cd: f64,
-    measured_cd: f64,
-}
-
-#[derive(Deserialize)]
 struct ExtCases {
     vmfl023_cylinder_re100: Vmfl023Ref,
     vmfl036_sphere_drag_re100: Vmfl036Ref,
     lsdyna_fluid003_channel_cylinder_re20: Fluid003Ref,
     comsol_flat_plate_110931: FlatPlateRef,
-    comsol_ahmed_body_8565: AhmedRef,
 }
 
 #[derive(Deserialize)]
@@ -199,8 +182,14 @@ fn lsdyna_fluid003_channel_cylinder_and_comsol_flat_plate_110931() {
          C_L coarse={cl_c:.5} fine={cl_f:.5} (LS-DYNA {:.4}, target {:.4})",
         f03.lsdyna_cd, f03.target_cd, f03.lsdyna_cl, f03.target_cl
     );
-    assert!(rel(cd_f, f03.lsdyna_cd) < 0.04, "C_D={cd_f:.4} vs LS-DYNA {:.3}", f03.lsdyna_cd);
-    assert!(rel(cd_f, f03.target_cd) < 0.04, "C_D={cd_f:.4} vs target {:.3}", f03.target_cd);
+    measure("cyl2d_cd_vs_lsdyna", cd_f, f03.lsdyna_cd);
+    measure("cyl2d_cd_vs_target", cd_f, f03.target_cd);
+    measure("cyl2d_cl_vs_lsdyna", cl_f, f03.lsdyna_cl);
+    // Observed C_D -0.71 % (LS-DYNA) and -0.89 % (target), C_L -9.5 % of the published 0.0108 (the small asymmetry of the
+    // 5 mm off-centre cylinder, 0.19 % of C_D). Limits 1.5 % on C_D (1.7x) and 15 % on C_L (1.6x).
+    assert!(rel(cd_f, f03.lsdyna_cd) < 0.015, "C_D={cd_f:.4} vs LS-DYNA {:.3}", f03.lsdyna_cd);
+    assert!(rel(cd_f, f03.target_cd) < 0.015, "C_D={cd_f:.4} vs target {:.3}", f03.target_cd);
+    assert!(rel(cl_f, f03.lsdyna_cl) < 0.15, "C_L={cl_f:.5} vs LS-DYNA {:.4}", f03.lsdyna_cl);
     assert!(cl_f > 0.006 && cl_f < 0.016, "C_L={cl_f:.5} vs LS-DYNA {:.4}", f03.lsdyna_cl);
 
     // --- 2. COMSOL gallery 110931: 2D turbulent flat plate (L = 2 m, U = 68 m/s, air 300 K) ---
@@ -249,7 +238,9 @@ fn lsdyna_fluid003_channel_cylinder_and_comsol_flat_plate_110931() {
         fp.comsol_mean_cf,
         100.0 * rel(cf_mean, fp.comsol_mean_cf)
     );
-    // 10% tolerance covers k-omega SST vs COMSOL Algebraic y+ leading-edge development differences.
+    measure("flat_plate_cf", cf_mean, fp.comsol_mean_cf);
+    // Observed -8.8 % (k-omega SST against COMSOL's algebraic y+ model, leading-edge development); the 10 % limit stays
+    // (1.1x, not widened).
     assert!(
         rel(cf_mean, fp.comsol_mean_cf) < 0.10,
         "flat-plate mean Cf={cf_mean:.5} vs COMSOL {:.5}",
@@ -279,19 +270,25 @@ fn vmfl023_cylinder_re100_strouhal_lbm() {
         "VMFL023 cylinder Re=100: OMP D2Q9 St={st:.4} (CFX {:.3}, Fluent {:.3}, target {:.3})",
         v23.cfx_strouhal, v23.fluent_strouhal, v23.target_strouhal
     );
-    // Tolerance 10% covers D/H = 1/16 tunnel blockage + 16-cell staircase bounce-back.
-    assert!(rel(st, v23.cfx_strouhal) < 0.10, "St={st:.4} vs CFX {:.3}", v23.cfx_strouhal);
-    assert!(rel(st, v23.target_strouhal) < 0.12, "St={st:.4} vs target {:.3}", v23.target_strouhal);
+    measure("strouhal_vs_cfx", st, v23.cfx_strouhal);
+    measure("strouhal_vs_fluent", st, v23.fluent_strouhal);
+    measure("strouhal_vs_target", st, v23.target_strouhal);
+    // Observed +0.1 % against CFX (0.167), +1.3 % against the target (0.165) and -6.1 % against Fluent (0.178, not
+    // asserted: the published values themselves spread by 8 %). The shedding period is read from the lift signal after
+    // 4 s, which moves by a fraction of a percent with the lattice noise; limits 1 % (CFX) and 2.5 % (target, 1.9x)
+    // instead of the 10 % and 12 % that covered D/H = 1/16 blockage and the 16-cell staircase.
+    assert!(rel(st, v23.cfx_strouhal) < 0.01, "St={st:.4} vs CFX {:.3}", v23.cfx_strouhal);
+    assert!(rel(st, v23.target_strouhal) < 0.025, "St={st:.4} vs target {:.3}", v23.target_strouhal);
 }
 
 #[test]
-fn vmfl036_sphere_re100_and_comsol_ahmed_body_3d_lbm() {
-    if skip_if_slow("external_flow 3D LBM (VMFL036 sphere Re=100 + Ahmed body)") || !require_lbm() {
+fn vmfl036_sphere_re100_3d_lbm() {
+    if skip_if_slow("external_flow 3D LBM (VMFL036 sphere Re=100)") || !require_lbm() {
         return;
     }
     let data = load_dataset();
 
-    // --- 1. VMFL036: 3D sphere drag at Re = 100 (Fluent 1.0875 vs target 1.0895) ---
+    // VMFL036: 3D sphere drag at Re = 100 (Fluent 1.0875 vs target 1.0895)
     let v36 = &data.cases.vmfl036_sphere_drag_re100;
     let (d, nu) = (0.02, 1.516e-5);
     let u_inf = v36.reynolds * nu / d;
@@ -334,53 +331,10 @@ fn vmfl036_sphere_re100_and_comsol_ahmed_body_3d_lbm() {
         v36.target_cd,
         100.0 * rel(cd_mean, v36.fluent_cd)
     );
-    // 18% covers 12 cells/D staircase voxelization + finite 6D cross-section blockage.
+    measure("sphere_cd_vs_fluent", cd_mean, v36.fluent_cd);
+    measure("sphere_cd_vs_target", cd_mean, v36.target_cd);
+    // Observed +16.8 % (Fluent) and +16.6 % (target). The 18 % limit (not widened) is the allowance for the 12 cells/D
+    // staircase voxelisation and the 6D cross-section with a prescribed-velocity far field, which confines the flow like a
+    // slip tunnel (area ratio 2.2 %, a few percent of drag); the two do not explain all of the 17 %.
     assert!(rel(cd_mean, v36.fluent_cd) < 0.18, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
-
-    // --- 2. COMSOL cfd.ahmed_body: bluff automotive body at U = 40 m/s ---
-    let ah = &data.cases.comsol_ahmed_body_8565;
-    let ag = &ah.geometry_m;
-    let mut bah = B::new("COMSOL Ahmed body 3D LBM", "");
-    let dom_a = bah.add(
-        "cfd_domain",
-        "WindTunnel",
-        0.0,
-        0.0,
-        &[
-            ("dim", ch("3D (D3Q19)")),
-            ("cells", i(128)),
-            ("u_inf", f(FnSpec::Const { v: ag.u_inf_m_s })),
-            ("dir", v3(1.0, 0.0, 0.0)),
-            ("u_lat", n(0.08)),
-            ("bc_x", ch("Far field (free stream)")),
-            ("bc_y", ch("Far field (free stream)")),
-            ("bc_z", ch("No-slip walls")),
-            ("frame_px", i(32)),
-            ("vol_cells", i(0)),
-        ],
-    );
-    bah.set_geom(dom_a, box_asset("WindTunnel", [0.0, 0.0, 0.0], [5.0 * ag.length, 3.0 * ag.length, 2.0 * ag.length], [0.0; 3]));
-    let body = bah.add("cfd_body", "AhmedBody", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
-    bah.set_geom(
-        body,
-        box_asset("AhmedBody", [-0.5 * ag.length, 0.0, -ag.length + 0.05 + 0.5 * ag.height], [ag.length, ag.width, ag.height], [0.0; 3]),
-    );
-    bah.con(body, "domain", dom_a, "objects");
-    let mut p_a = bah.p;
-    p_a.study.kind = StudyKind::Transient;
-    p_a.study.gravity = [0.0; 3];
-    p_a.study.t_end = 0.25;
-    p_a.study.dt = 0.005;
-    p_a.study.out_dt = 0.005;
-    let r_a = run(&p_a, 0);
-    assert_run_finite("ahmed_body", &r_a);
-    let cd_a = channel(&r_a, "AhmedBody", "drag coefficient C_d");
-    let m0 = cd_a.len() / 2;
-    let cd_a_mean = cd_a[m0..].iter().sum::<f64>() / (cd_a.len() - m0) as f64;
-    println!(
-        "COMSOL Ahmed body coarse proxy: OMP LES C_D={cd_a_mean:.3} \
-         (COMSOL 25 deg slant {:.3}, measured {:.3}; square-back proxy sits higher)",
-        ah.comsol_doc_cd, ah.measured_cd
-    );
-    assert!(cd_a_mean > 0.20 && cd_a_mean < 1.25, "Ahmed proxy C_D={cd_a_mean:.3} out of physical bluff-body range");
 }

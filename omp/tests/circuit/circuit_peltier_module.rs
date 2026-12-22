@@ -13,12 +13,13 @@ const TH: f64 = 300.0;
 fn cooler(i: f64, q_load: f64) -> Project {
     let mut b = B::new("Peltier cooler", "");
     let src = b.add("el_isource", "Drive", 0.0, 0.0, &[("dc", n(i))]);
+    let spec_row = ("el_peltier", "spec", "Module parameters (α, R, K)"); // the model receives exactly this row
     let tec = b.add(
-        "el_peltier",
+        spec_row.0,
         "TEC",
         150.0,
         0.0,
-        &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
+        &[(spec_row.1, ch(spec_row.2)), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
     );
     let gnd = b.add("el_ground", "GND", 75.0, 120.0, &[]);
     let hot = b.add("th_temperature", "Sink", 300.0, 120.0, &[("T", f(FnSpec::Const { v: TH }))]);
@@ -66,12 +67,13 @@ fn peltier_cooler_and_generator() {
 
     // generator on a matched load between 400 K and 300 K
     let mut b = B::new("TEG", "");
+    let spec_row = ("el_peltier", "spec", "Module parameters (α, R, K)"); // the model receives exactly this row
     let tec = b.add(
-        "el_peltier",
+        spec_row.0,
         "TEG",
         150.0,
         0.0,
-        &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
+        &[(spec_row.1, ch(spec_row.2)), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
     );
     let rl = b.add("el_resistor", "Load", 300.0, 0.0, &[("r", n(R))]);
     let gnd = b.add("el_ground", "GND", 150.0, 120.0, &[]);

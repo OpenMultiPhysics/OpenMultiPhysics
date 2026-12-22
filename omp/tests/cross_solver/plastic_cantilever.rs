@@ -23,12 +23,15 @@
 //! 2. **Elastoplastic onset and moderate load (`P = 0.2 MPa` yield onset, `P = 0.6 MPa` plastic)**:
 //!    `Elastoplastic J2 (multiphysics)` with Voce+linear hardening fitted to `200 + 600 eps_p^0.19 MPa`
 //!    verifies elastic linearity at `P = 0.2 MPa` (`w = 0.228 mm`) and plastic softening/yield
-//!    deflection growth at `P = 0.6 MPa` against Code_Aster's `1.66 mm`.
+//!    deflection growth at `P = 0.6 MPa` against Code_Aster's `1.66 mm` within 21 % (the elastic value at that
+//!    load is 0.685 mm, so the band tests the order of the plastic hinge deflection, not the hardening law:
+//!    the reference uses the exact power law and small-strain kinematics, this model a Voce + linear fit of it (re-fitted
+//!    over the plastic strains of the hinge, within 5.3 % of the power law) and the default small-strain option of the
+//!    J2 material).
 //! 3. **Archived gap (`P = 1.0 MPa`, small-strain `65.88 mm`, `sigma_vM = 747.9 MPa`)**: Abaqus
 //!    and Code_Aster solved `P = 1.0 MPa` with linearized small-strain kinematics (`nlgeom = NO` /
 //!    `DEFORMATION = 'PETIT'`), producing `w = 65.88 mm > 3 L` on a `20 mm` beam, with exact
-//!    power-law hardening. OMP's `Elastoplastic J2 (multiphysics)` uses finite-strain kinematics
-//!    with linear/Voce hardening, so the `P = 1.0 MPa` small-strain benchmark is archived in
+//!    power-law hardening. OMP's `Elastoplastic J2 (multiphysics)` uses linear/Voce hardening, so the `P = 1.0 MPa` small-strain benchmark is archived in
 //!    `data/plastic_cantilever.json`.
 
 use crate::common::*;
@@ -261,9 +264,11 @@ fn elastic_cantilever_matches_abaqus_and_code_aster() {
     let w_coarse = run_elastic_cantilever(10, 1, 1, p_mpa);
     let w_fine = run_elastic_cantilever(20, 2, 2, p_mpa);
 
-    // 2% tolerance: Hexa 20 quadratic mesh agrees closely with Abaqus C3D20 / Code_Aster 17.12 mm.
-    assert_rel_close(w_fine, ref_mm, 0.02, "elastic cantilever Hexa20 20x2x2 vs Abaqus/Code_Aster 17.12 mm");
-    assert_rel_close(w_fine, eb_mm, 0.02, "elastic cantilever Hexa20 20x2x2 vs beam theory 17.143 mm");
+    // 1.5 %: observed -0.58 % from 17.12 mm and -0.72 % from beam theory (shear deformation of the 20:1 beam and
+    // the finite mesh); the published 17.12 mm has four figures.
+    measure("w_elastic_fine_mm", w_fine, ref_mm);
+    assert_rel_close(w_fine, ref_mm, 0.015, "elastic cantilever Hexa20 20x2x2 vs Abaqus/Code_Aster 17.12 mm");
+    assert_rel_close(w_fine, eb_mm, 0.015, "elastic cantilever Hexa20 20x2x2 vs beam theory 17.143 mm");
     assert!(
         rel(w_fine, ref_mm) <= rel(w_coarse, ref_mm) + 0.005,
         "coarse={w_coarse:.4} mm, fine={w_fine:.4} mm vs {ref_mm} mm"
@@ -279,19 +284,29 @@ fn plastic_cantilever_onset_and_moderate_load_match_code_aster() {
     let (w_onset, ep_onset) = run_plastic_cantilever(ds.plastic_cases.yield_onset_pressure_mpa, vf);
     let w_onset_el = ds.elastic_case.abaqus_code_aster_tip_disp_mm
         * (ds.plastic_cases.yield_onset_pressure_mpa / ds.elastic_case.pressure_mpa);
-    assert_rel_close(w_onset, w_onset_el, 0.08, "P=0.2 MPa onset tip deflection");
-    assert!(ep_onset < 5e-3, "unexpectedly large plastic strain at P=0.2 MPa: {ep_onset}");
+    measure("w_onset_mm", w_onset, w_onset_el);
+    measure("ep_onset", ep_onset, f64::NAN);
+    // 2.5 %: observed -1.3 % (Hexa 8 bending stiffness of the 60x2x3 mesh, stiffer than the beam solution).
+    assert_rel_close(w_onset, w_onset_el, 0.025, "P=0.2 MPa onset tip deflection");
+    // No plastic strain at the onset load: observed exactly 0.
+    assert!(ep_onset < 1e-9, "plastic strain at the yield-onset load P=0.2 MPa: {ep_onset}");
 
     // P = 0.6 MPa: significant plastic hinge development at clamped root; Code_Aster reports 1.66 mm
-    // (2.42x the linear elastic value 0.685 mm). 25% tolerance covers Voce-fit vs Ludwik-Hollomon
-    // power-law exponent (n=0.19), Hexa8 locking in bending, and finite-strain vs small-strain kinematics.
+    // (2.42x the linear elastic value 0.685 mm). The Voce + linear fit of the power law (re-fitted over the plastic
+    // strains of the hinge, 5e-4 to 3e-2, within 5.3 % of the power-law stress there; the earlier fit over 5e-4 to
+    // 5e-2 sat 35 % below it at 5e-4 and the run was 19 % too flexible). With the re-fitted law the run is 14.1 % too
+    // stiff (1.426 mm): the hinge deflection is dominated by the hardening law at plastic strains of a few percent, where
+    // the power law has a tangent modulus of about 2.7 GPa at 2 %, so a 5 % stress difference of the fit moves the
+    // strain by tens of percent. The band is 1.5 x the observed deviation; it measures the fit, not the J2 solution.
     let p_mod = ds.plastic_cases.moderate_load_0_6_mpa.pressure_mpa;
     let ref_mod = ds.plastic_cases.moderate_load_0_6_mpa.code_aster_tip_disp_mm;
     let (w_mod, ep_mod) = run_plastic_cantilever(p_mod, vf);
+    measure("w_mod_mm", w_mod, ref_mod);
+    measure("ep_mod", ep_mod, f64::NAN);
     assert!(ep_mod > 5e-3, "expected clear plastic yielding at P=0.6 MPa, got ep_max={ep_mod}");
     assert!(
         w_mod > 1.2 * (ds.elastic_case.abaqus_code_aster_tip_disp_mm * (p_mod / ds.elastic_case.pressure_mpa)),
         "expected nonlinear plastic deflection growth above elastic 0.685 mm, got {w_mod:.3} mm"
     );
-    assert_rel_close(w_mod, ref_mod, 0.25, "P=0.6 MPa plastic cantilever tip vs Code_Aster 1.66 mm");
+    assert_rel_close(w_mod, ref_mod, 0.21, "P=0.6 MPa plastic cantilever tip vs Code_Aster 1.66 mm");
 }

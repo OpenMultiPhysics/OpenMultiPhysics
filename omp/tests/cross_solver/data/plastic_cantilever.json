@@ -34,14 +34,14 @@
       "pressure_mpa": 0.6,
       "code_aster_tip_disp_mm": 1.66,
       "voce_fit_for_omp": {
-        "sy_mpa": 200.0,
-        "sigma_inf_mpa": 525.0,
-        "voce_delta": 140.0,
-        "h_iso_mpa": 2500.0,
-        "note": "Least-squares Voce + linear fit to sigma = 200 + 600*eps_p^0.19 over eps_p in [0.0005, 0.05]"
-      }
-    },
-    "full_load_1_0_mpa": {
+      "sy_mpa": 200.0,
+      "sigma_inf_mpa": 387.81,
+      "voce_delta": 2074.95,
+      "h_iso_mpa": 4897.13,
+      "note": "Least-squares Voce + linear fit sigma = sy + h_iso*eps_p + (sigma_inf - sy)*(1 - exp(-delta*eps_p)) to sigma = 200 + 600*eps_p^0.19 over eps_p in [0.0005, 0.03] (log-spaced); stress within 5.3 % of the power law over that range"
+    }
+  },
+  "full_load_1_0_mpa": {
       "pressure_mpa": 1.0,
       "kinematics": "small strain (nlgeom=NO / DEFORMATION='PETIT')",
       "abaqus_code_aster_tip_disp_mm": 65.88,

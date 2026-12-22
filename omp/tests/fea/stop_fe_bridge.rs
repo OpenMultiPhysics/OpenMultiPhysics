@@ -8,7 +8,7 @@ use crate::common::*;
 use omp::assemble::{NodeSrc, Visual};
 use omp::optics::fe_bridge::{
     FeSurfaceFrame, StopFeOptions, evaluate_stop_from_fe_result, evaluate_stop_from_fe_result_with_options,
-    extract_surface_sag_grid_from_fe,
+    extract_part_nodes_and_displacements, extract_surface_sag_grid_from_fe,
 };
 use omp::optics::raytrace::{OpticalMaterial, OpticalSurface, OpticalSystem, SurfaceInteraction, SurfaceShape};
 use omp::optics::zernike::ZernikeConvention;
@@ -301,6 +301,10 @@ fn lidar_telescope_stop_athermalization_live_fe_to_stop_pipeline() {
         .expect("live OpticalBarrel FE->STOP evaluation");
 
     let dt_fe = report.fe_surface_temp_delta_k.expect("OpticalBarrel must report thermo-elastic nodal temperatures");
+    measure("dt_fe_k", dt_fe, f64::NAN);
+    measure("axial_despace_m", report.axial_despace_m, f64::NAN);
+    // Smoke bound (observed 22.7 K): the quantitative thermal check is the despace against alpha * int(dT_mean) dx below,
+    // which uses the same nodal temperatures.
     assert!(dt_fe > 2.0, "expected OpticalBarrel front cell warming > 2 K, got {dt_fe} K");
     assert!(
         report.axial_despace_m > 2.0e-6,
@@ -311,6 +315,80 @@ fn lidar_telescope_stop_athermalization_live_fe_to_stop_pipeline() {
         report.fe_surface_pv_sag_m > 1.0e-8,
         "expected non-zero asymmetric thermo-elastic bending sag from top bezel heat flux"
     );
+
+    // Closed form for the coupling itself. The barrel is clamped at x = 0 and free at the front cell, so the axial
+    // displacement of the front-face centre (a point on the section centroid) is the integral of the free thermal
+    // strain along the axis, u_x(L) = alpha * int_0^L dT_mean(x) dx, where dT_mean(x) is the cross-section mean
+    // temperature rise (Euler-Bernoulli thermo-elasticity: a transverse gradient bends the bar but leaves the
+    // centroid axial displacement unchanged). dT_mean is built from the FE nodal temperatures with trapezoid weights
+    // on the structured node lattice; alpha = 23.1 ppm/K is the Al 6061-T6 value of case 0. A 10x error in the
+    // expansion, or a wrong sign, fails; the 0.7 % tolerance (observed +0.37 %) covers the clamp-end constraint, the
+    // fit of the sag surface over the 12 mm aperture and the lattice quadrature.
+    let (fe_nodes, _fe_disp, t_ref, t_cur) = extract_part_nodes_and_displacements(&res, "OpticalBarrel", None)
+        .expect("OpticalBarrel nodal reference and final state");
+    let (t_ref, t_cur) = (t_ref.expect("reference temperatures"), t_cur.expect("final temperatures"));
+    let uniq = |axis: usize| -> Vec<f64> {
+        let mut v: Vec<f64> = fe_nodes.iter().map(|p| p[axis]).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.dedup_by(|a, b| (*a - *b).abs() < 1e-6); // snapshot nodes are f32
+        v
+    };
+    let (xs, ys, zs) = (uniq(0), uniq(1), uniq(2));
+    let trap = |c: &[f64], i: usize| -> f64 {
+        let lo = if i == 0 { c[0] } else { 0.5 * (c[i - 1] + c[i]) };
+        let hi = if i + 1 == c.len() { c[i] } else { 0.5 * (c[i] + c[i + 1]) };
+        hi - lo
+    };
+    let idx = |c: &[f64], v: f64| c.iter().position(|&q| (q - v).abs() < 1e-6).expect("coordinate on lattice");
+    let mut layer_sum = vec![0.0_f64; xs.len()];
+    let mut layer_w = vec![0.0_f64; xs.len()];
+    let mut layer_cnt = vec![0usize; xs.len()];
+    for (k, p) in fe_nodes.iter().enumerate() {
+        let (ix, iy, iz) = (idx(&xs, p[0]), idx(&ys, p[1]), idx(&zs, p[2]));
+        let w = trap(&ys, iy) * trap(&zs, iz);
+        layer_sum[ix] += w * (t_cur[k] - t_ref[k]);
+        layer_w[ix] += w;
+        layer_cnt[ix] += 1;
+    }
+    assert!(
+        layer_cnt.iter().all(|&c| c == ys.len() * zs.len()),
+        "OpticalBarrel nodes do not form a structured lattice ({} x {} x {}), the section mean is not defined",
+        xs.len(),
+        ys.len(),
+        zs.len()
+    );
+    let dt_mean: Vec<f64> = layer_sum.iter().zip(&layer_w).map(|(s, w)| s / w).collect();
+    let alpha_al = 23.1e-6_f64;
+    let u_closed: f64 =
+        (1..xs.len()).map(|i| 0.5 * (dt_mean[i] + dt_mean[i - 1]) * (xs[i] - xs[i - 1])).sum::<f64>() * alpha_al;
+    measure("despace_vs_alpha_int_dT", report.axial_despace_m, u_closed);
+    assert_rel_close(report.axial_despace_m, u_closed, 0.007, "FE axial despace vs alpha * int(dT_mean) dx");
+
+    // The refocus search must undo the despace: the shift that restores focus has the size of the focal shift, and a
+    // rigid lens translation d moves the focus by d (thin-lens, no power change), so |focal_shift| ~ |despace|
+    // within the dn/dT and glass-expansion contribution of the lens temperature rise (observed -8.9 %: the index rise
+    // of about 22 K shortens the focal length by f dT (dn/dT) / (n - 1) of the order of 3 um against a 35 um despace).
+    // Asserted within 15 %, and with the sign of the despace.
+    let focal_ratio = report.focal_shift_m / report.axial_despace_m;
+    measure("focal_shift_over_despace", focal_ratio, 1.0);
+    assert!(
+        (focal_ratio - 1.0).abs() < 0.15,
+        "focal shift {:.4e} m vs axial despace {:.4e} m (ratio {focal_ratio:.3})",
+        report.focal_shift_m,
+        report.axial_despace_m
+    );
+    // The deformed system is evaluated with the image plane left at its nominal place, so its dominant aberration is
+    // the defocus equal to the focal shift f_s. Wavefront error of a defocus f_s at working F-number N:
+    // W020 = f_s / (8 N^2) at the pupil edge, rms = W020 / (2 sqrt 3) (variance of rho^2 over the unit disc is 1/12),
+    // in waves of 632.8 nm. The sag-surface asymmetry adds a small residual on top, which the measured deviation shows.
+    let n_work = report.nominal.trace.f_number.expect("working F-number of the nominal trace");
+    let wfe_closed = report.focal_shift_m.abs() / (8.0 * n_work * n_work)
+        / (2.0 * 3.0_f64.sqrt())
+        / 632.8e-9;
+    measure("wfe_def_vs_defocus_closed", report.deformed.rms_wfe_waves, wfe_closed);
+    // Observed -7.9 % (the ray-traced rms is evaluated at the best Zernike fit of the whole pupil, the closed form
+    // is the pure paraxial defocus); asserted within 15 %.
+    assert_rel_close(report.deformed.rms_wfe_waves, wfe_closed, 0.15, "deformed rms WFE vs defocus closed form");
 
     assert!(
         report.nominal.rms_wfe_waves < 1e-3 && report.nominal.strehl_psf > 0.99,

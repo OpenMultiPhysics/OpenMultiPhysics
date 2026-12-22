@@ -6,7 +6,7 @@
 //!      stack length $L_{\text{stk}} = 50.8\text{ mm}$, $\rho_{\text{PM}} = 7500\text{ kg/m}^3$:
 //!      $$m_{\text{PM}} = 16 \times 0.0508 \times 7500 \times 0.01788 \times 0.00716 = 0.7805651\text{ kg}.$$
 //!    - 150 kW 8-pole/48-slot Hairpin EV IPM baseline:
-//!      $m_{\text{PM}} = 16 \times 0.140 \times 7500 \times 0.0220 \times 0.0065 = 2.4024\text{ kg}$.
+//!      $m_{\text{PM}} = 16 \times 0.140 \times 7500 \times 0.0255 \times 0.0065 = 2.7846\text{ kg}$.
 //!    - Verifies baseline Stage 0 stamping DFM feasibility and continuous positive signed violation
 //!      when the outer flux-barrier capsule breaches `min_outer_bridge_m`.
 //! 2. **WLTC Class 3b ROP clustering vs full 1800-s `simulate_drive_cycle`:**
@@ -19,7 +19,15 @@
 //!    `FluxLinkage`, `MagneticCoEnergy`, and `MaxwellStressForce`.
 //! 4. **Bounded cascaded `run_topopt_study` (`max_evals = 6`):**
 //!    Executes Stage 0 → 1 → 2 → 3 on `CachedStatorMotorHarness` and validates `TopOptStudyResult`
-//!    archive integrity, stage progression, baseline anchor, and physical WLTC efficiency bounds.
+//!    archive integrity, stage progression and baseline anchor under the unmodified `ev_150kw_hairpin_ipm` spec gates
+//!    (stress 280 MPa, peak torque 220 Nm, torque at maximum speed 42 Nm, demagnetisation margin +2 %). Before the
+//!    study, the baseline is evaluated stage by stage with the cascade gates bypassed and its stress, peak torque,
+//!    torque at maximum speed and demagnetisation margin are recorded against those gates, so a baseline that does not
+//!    meet its own spec shows up as numbers and not only as a stage count. The baseline WLTC efficiency is checked
+//!    against a sanity band for a traction motor.
+//! 5. **Mesh convergence of the EV 150 kW baseline peak torque:** Stage-2 peak torque of the preset baseline at four
+//!    resolutions (stator 4.5, 2.8, 2.0, 1.4 mm). The first run measured 165.7 and 202.7 N*m on the first two against
+//!    the 220 N*m preset gate; the last two must agree within 3 % and the converged value must meet the gate.
 //!
 //! # References
 //! * T. A. Burress et al., *Evaluation of the 2010 Toyota Prius Hybrid Synergy Drive System*,
@@ -42,6 +50,8 @@ use omp::topopt::{
     run_topopt_study,
 };
 
+use crate::common::measure;
+
 #[test]
 fn prius_and_ev150kw_magnet_mass_and_stage0_dfm() {
     // 1. ORNL 2010 Prius 8p/48s IPM exact closed-form magnet mass.
@@ -50,12 +60,21 @@ fn prius_and_ev150kw_magnet_mass_and_stage0_dfm() {
     let m_prius = prius.magnet_mass_kg_for_theta(&th_prius).expect("Prius magnet mass");
     let exact_prius = 16.0 * 0.0508 * 7500.0 * 0.01788 * 0.00716;
     assert!((m_prius - exact_prius).abs() < 1e-9, "Prius PM mass={m_prius:.9} kg vs exact={exact_prius:.9} kg");
+    // EH-grade Dy-doped NdFeB keeps linear second-quadrant knee negative at rated 150 °C.
+    let hcj_150 = prius.pm_spec.hcj(prius.pm_temp_c);
+    let m_eq_150 = prius.pm_spec.magnetization(prius.pm_temp_c);
+    let b_knee_150 = prius.pm_spec.br(prius.pm_temp_c) - omp::mag::MU0 * prius.pm_spec.mu_rec * hcj_150;
+    assert!(
+        hcj_150 > m_eq_150 && b_knee_150 < 0.0,
+        "Prius PM at {} °C lacks coercivity margin: HcJ={hcj_150:.1} A/m, M_eq={m_eq_150:.1} A/m, B_knee={b_knee_150:.4} T",
+        prius.pm_temp_c
+    );
 
     // 2. EV 150 kW hairpin IPM exact closed-form magnet mass + Stage 0 stamping DFM.
     let ev = MotorTopOptSpec::ev_150kw_hairpin_ipm();
     let th_ev = ev.baseline_theta();
     let m_ev = ev.magnet_mass_kg_for_theta(&th_ev).expect("EV 150kW magnet mass");
-    let exact_ev = 16.0 * 0.1400 * 7500.0 * 0.0220 * 0.0065;
+    let exact_ev = 16.0 * 0.1400 * 7500.0 * 0.0255 * 0.0065;
     assert!((m_ev - exact_ev).abs() < 1e-9, "EV 150kW PM mass={m_ev:.9} kg vs exact={exact_ev:.9} kg");
 
     let fast_opts = MotorHarnessOptions {
@@ -267,20 +286,29 @@ fn nonlinear_mag_adjoint_matches_centered_fd() {
     }
 }
 
-#[test]
-fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
-    // Configure a coarse-mesh EV 150 kW harness so a 6-evaluation cascaded study completes
-    // all 4 stages (0 -> 1 -> 2 -> 3) well within 1 minute in release mode.
-    let mut spec = MotorTopOptSpec::ev_150kw_hairpin_ipm();
-    // Relax Stage 1/2 coarse-grid gate margins slightly so baseline cleanly completes Stage 3
-    // even on the coarse 24x6 integration-test mesh while keeping physical sanity bounds.
-    spec.sigma_allow_mpa = 500.0;
-    spec.target_peak_torque_nm = 100.0;
-    spec.target_max_speed_torque_nm = 20.0;
-    spec.min_demag_margin_pct = -20.0;
-    spec.wltc_rop_k = 16;
+/// Resolution at which the EV 150 kW baseline peak torque is mesh-converged (stator 2.0 mm, rotor 1.6 mm).
+fn fine_motor_options() -> MotorHarnessOptions {
+    MotorHarnessOptions {
+        stator_mesh_size_m: 0.0020,
+        rotor_mesh_size_m: 0.0016,
+        stator_n_arc: 48,
+        stator_n_rad: 12,
+        rotor_n_arc: 48,
+        rotor_n_rad: 12,
+        rotor_refine_passes: 4,
+        n_angles: 3,
+        id_grid_n: 4,
+        iq_grid_n: 4,
+        effmap_n_speed: 15,
+        effmap_n_torque: 13,
+        snapshot_nx: 32,
+        snapshot_ny: 32,
+    }
+}
 
-    let opts = MotorHarnessOptions {
+/// Coarse harness used by the first cascade version (stator 4.5 mm, rotor 3.8 mm).
+fn coarse_motor_options() -> MotorHarnessOptions {
+    MotorHarnessOptions {
         stator_mesh_size_m: 0.0045,
         rotor_mesh_size_m: 0.0038,
         stator_n_arc: 24,
@@ -295,9 +323,92 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
         effmap_n_torque: 13,
         snapshot_nx: 32,
         snapshot_ny: 32,
-    };
+    }
+}
+
+#[test]
+fn ev150kw_baseline_peak_torque_converges_with_the_mesh() {
+    // Stage-2 baseline torque and stress of the EV 150 kW preset at four mesh levels. The first run recorded 165.7 N*m
+    // (4.5 mm / 3.8 mm) and 202.7 N*m (default 2.8 mm / 2.2 mm) against the 220 N*m preset gate, i.e. a 22 % change per
+    // refinement, so the gate cannot be judged on a coarse mesh. A mesh-converged value is the physical statement:
+    // the last two levels must agree within 3 %, and the converged peak torque must meet the preset gate.
+    let cancel = AtomicBool::new(false);
+    let levels = [
+        ("coarse", coarse_motor_options()),
+        ("default", MotorHarnessOptions::default()),
+        ("fine", fine_motor_options()),
+        (
+            "finer",
+            MotorHarnessOptions {
+                stator_mesh_size_m: 0.0014,
+                rotor_mesh_size_m: 0.0011,
+                stator_n_arc: 72,
+                stator_n_rad: 16,
+                rotor_n_arc: 72,
+                rotor_n_rad: 16,
+                ..fine_motor_options()
+            },
+        ),
+    ];
+    let gate = MotorTopOptSpec::ev_150kw_hairpin_ipm().target_peak_torque_nm;
+    let mut peak = Vec::new();
+    for (label, opts) in levels {
+        let harness = CachedStatorMotorHarness::new(MotorTopOptSpec::ev_150kw_hairpin_ipm(), opts).expect("harness");
+        let theta = harness.baseline().expect("baseline theta");
+        let mut state: Box<dyn Any + Send> = Box::new(());
+        harness.eval_stage(0, &theta, false, &mut state, &cancel).expect("stage 0");
+        harness.eval_stage(1, &theta, false, &mut state, &cancel).expect("stage 1");
+        let s2 = harness.eval_stage(2, &theta, false, &mut state, &cancel).expect("stage 2");
+        let t = s2.metrics.get("peak_torque_nm").copied().unwrap_or(f64::NAN);
+        measure(&format!("ev150_peak_torque_nm_{label}"), t, gate);
+        peak.push(t);
+    }
+    assert!(peak.iter().all(|t| t.is_finite() && *t > 0.0), "peak torques {peak:?}");
+    let (t_fine, t_finer) = (peak[2], peak[3]);
+    assert!(
+        (t_finer / t_fine - 1.0).abs() < 0.03,
+        "peak torque not mesh-converged: fine {t_fine:.1} N*m vs finer {t_finer:.1} N*m (all levels {peak:?})"
+    );
+    assert!(
+        t_finer >= gate,
+        "converged peak torque {t_finer:.1} N*m is below the preset gate {gate} N*m (levels coarse/default/fine/finer: {peak:?})"
+    );
+}
+
+#[test]
+fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
+    // EV 150 kW harness at the resolution of `fine_motor_options()` (stator 2.0 mm, rotor 1.6 mm), where the baseline
+    // peak torque is mesh-converged (see `ev150kw_baseline_peak_torque_converges_with_the_mesh`), so a 6-evaluation
+    // cascaded study completes all 4 stages (0 -> 1 -> 2 -> 3) in about a minute in release mode.
+    // The preset spec gates are kept as they are: stress 280 MPa, peak torque 220 Nm, torque at maximum speed 42 Nm,
+    // demagnetisation margin +2 %. The stage-progression assertions below therefore state that the preset EV 150 kW
+    // baseline meets its own requirements. The measure lines of the direct stage evaluation that precedes the study
+    // record by how much.
+    let mut spec = MotorTopOptSpec::ev_150kw_hairpin_ipm();
+    spec.wltc_rop_k = 16;
+
+    let opts = fine_motor_options();
+    let (sigma_gate, torque_gate, torque_hi_gate, demag_gate) =
+        (spec.sigma_allow_mpa, spec.target_peak_torque_nm, spec.target_max_speed_torque_nm, spec.min_demag_margin_pct);
     let harness = CachedStatorMotorHarness::new(spec, opts).expect("motor harness init");
     assert_eq!(harness.stages().len(), 4);
+    let cancel = AtomicBool::new(false);
+
+    // Direct evaluation of the baseline through Stages 0..2 (the cascade gates are bypassed), so that the stress,
+    // peak torque, torque at maximum speed and demagnetisation margin are recorded against the preset gates even when
+    // a gate would stop the cascade.
+    let theta_base = harness.baseline().expect("baseline theta");
+    let mut state: Box<dyn Any + Send> = Box::new(());
+    let _s0 = harness.eval_stage(0, &theta_base, false, &mut state, &cancel).expect("baseline stage 0");
+    let s1 = harness.eval_stage(1, &theta_base, false, &mut state, &cancel).expect("baseline stage 1");
+    let s2 = harness.eval_stage(2, &theta_base, false, &mut state, &cancel).expect("baseline stage 2");
+    let metric = |o: &omp::topopt::StageOutcome, k: &str| o.metrics.get(k).copied().unwrap_or(f64::NAN);
+    measure("base_p99_von_mises_mpa", metric(&s1, "p99_von_mises_mpa"), sigma_gate);
+    measure("base_max_von_mises_mpa", metric(&s1, "max_von_mises_mpa"), sigma_gate);
+    measure("base_peak_torque_nm", metric(&s2, "peak_torque_nm"), torque_gate);
+    measure("base_max_speed_torque_nm", metric(&s2, "max_speed_torque_nm"), torque_hi_gate);
+    measure("base_min_demag_margin_pct", metric(&s2, "min_demag_margin_pct"), demag_gate);
+    drop(state);
 
     let study_cfg = TopOptStudyConfig {
         mode: TopOptMode::ImplicitMmv,
@@ -315,9 +426,17 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
         store_snapshots: true,
     };
 
-    let cancel = AtomicBool::new(false);
     let result = run_topopt_study(&harness, &study_cfg, &cancel, None).expect("cascaded IPM motor topopt study");
 
+    for k in ["peak_torque_nm", "max_speed_torque_nm", "min_demag_margin_pct", "p99_von_mises_mpa"] {
+        if let Some(b) = result.baseline_candidate.as_ref() {
+            measure(&format!("cascade_base_{k}"), b.metrics.get(k).copied().unwrap_or(f64::NAN), f64::NAN);
+        }
+    }
+    if let Some(b) = result.baseline_candidate.as_ref() {
+        measure("cascade_base_highest_stage", b.highest_stage_reached as f64, 3.0);
+    }
+    eprintln!("stage_eval_counts={:?} stage_pass_counts={:?}", result.stage_eval_counts, result.stage_pass_counts);
     assert_eq!(result.stage_eval_counts.len(), 4);
     assert_eq!(result.stage_pass_counts.len(), 4);
     assert!(
@@ -342,6 +461,7 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
         base.highest_stage_reached, base.constraints
     );
     let base_wltc_eff = base.metrics.get("wltc_eff_pct").copied().expect("Stage 3 must emit wltc_eff_pct");
+    measure("base_wltc_eff_pct", base_wltc_eff, f64::NAN);
     assert!(
         (60.0..=99.5).contains(&base_wltc_eff),
         "baseline WLTC efficiency {base_wltc_eff:.2}% outside physical range [60, 99.5]%"

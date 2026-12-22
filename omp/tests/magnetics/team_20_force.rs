@@ -27,8 +27,13 @@
 //! * 5000 AT: `80.1 N` (heavy steel saturation rolls off force from quadratic `~I^2` scaling)
 //!
 //! Computed via `omp::mag::fem3d_edge::solve_edge_static` + `force_virtual_work_edge` (Coulomb–Eggs
-//! virtual work over air shell adjacent to the plunger) with `force_mst_edge` cross-check.
-//! Tolerance: 8 % on measured axial force across 1000, 3000, and 5000 AT (reflecting coarse 3D
+//! virtual work over air shell adjacent to the plunger). The Maxwell-stress force from `force_mst_edge` is
+//! cross-checked against the virtual-work force on the same field: both must agree within 2 % (observed -0.3 / -0.6 / -1.1 % at 1000 / 3000 / 5000 AT; they are two
+//! evaluations of the same discrete field, so the difference measures the discretization of the force
+//! extraction, not the physics; the deviation is recorded with `OMP-MEASURE`). The measured forces above
+//! are those of the cited summary paper; the problem specification itself prints only an empty results table, so
+//! they are not re-derivable from the specification.
+//! Tolerance: 8 % on measured axial force across 1000, 3000, and 5000 AT (observed +3.3 / +6.0 / +4.3 %, reflecting coarse 3D
 //! Tet4 mesh resolution in the 1.5 mm bottom gap and 1.0 mm side gap plus experimental force
 //! measurement scatter reported across COMPUMAG submissions).
 
@@ -300,6 +305,12 @@ fn team_20_plunger_static_magnetic_force_vs_ampere_turns() {
             "TEAM 20 {ni_at:.0} AT: plunger must be attracted toward -z (VW={fz_full:.2} N, MST={fz_mst_full:.2} N)"
         );
         let rel_err = (fz_full - f_ref_n).abs() / f_ref_n;
+        crate::common::measure(&format!("t20_fz_vw_{ni_at:.0}at"), fz_full, f_ref_n);
+        crate::common::measure(&format!("t20_fz_mst_vs_vw_{ni_at:.0}at"), fz_mst_full, fz_full);
+        assert!(
+            (fz_mst_full - fz_full).abs() <= 0.02 * fz_full,
+            "TEAM 20 {ni_at:.0} AT: MST force {fz_mst_full:.2} N vs virtual work {fz_full:.2} N (> 2 %)"
+        );
         assert!(
             rel_err <= 0.08,
             "TEAM 20 {ni_at:.0} AT: virtual-work |F_z| = {fz_full:.2} N (MST = {fz_mst_full:.2} N) vs measured {f_ref_n:.1} N (rel = {:.2}% > 8%)",

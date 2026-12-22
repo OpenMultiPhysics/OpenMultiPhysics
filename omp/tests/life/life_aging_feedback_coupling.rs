@@ -21,6 +21,9 @@
 
 use crate::common::*;
 
+const BAT_CHEM: (&str, &str, &str) =
+    ("ctl_life_battery", "chemistry", "NMC / NCA (Schmalstieg 2014 + resistance rise)");
+
 fn build_battery_aging_model(aging_feedback: bool, time_accel: f64, dt: f64) -> Project {
     let mut bld = B::new("battery_aging_feedback", "");
     let bat = bld.add(
@@ -48,7 +51,7 @@ fn build_battery_aging_model(aging_feedback: bool, time_accel: f64, dt: f64) -> 
     bld.con(bat, "heat", th, "node");
 
     let _mon = bld.add(
-        "ctl_life_battery",
+        BAT_CHEM.0,
         "BatLife",
         450.0,
         260.0,
@@ -56,7 +59,7 @@ fn build_battery_aging_model(aging_feedback: bool, time_accel: f64, dt: f64) -> 
             ("meas", Value::Text("Bat | current (discharge +)".into())),
             ("t_meas", Value::Text("CellMass | temperature".into())),
             ("v_meas", Value::Text("Bat | terminal voltage".into())),
-            ("chemistry", ch("NMC / NCA (Schmalstieg 2014 + resistance rise)")),
+            (BAT_CHEM.1, ch(BAT_CHEM.2)),
             ("cap_ah", n(3.0)),
             ("soc0", n(0.90)),
             ("aging_feedback", b(aging_feedback)),

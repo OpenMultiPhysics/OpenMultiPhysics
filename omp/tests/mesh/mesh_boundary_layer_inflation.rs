@@ -54,7 +54,7 @@ fn bottom_wall(tol: f64) -> Vec<Selector> {
 }
 
 #[test]
-fn e7a_inflation_heights_on_quads() {
+fn inflation_heights_on_quads() {
     let mut m = quad_grid(6, 8, 1.0, 0.5);
     let area0 = total_measure(&m);
     let n0 = m.elems.len();
@@ -96,7 +96,7 @@ fn e7a_inflation_heights_on_quads() {
 }
 
 #[test]
-fn e7a_inflation_from_total_thickness_and_cap() {
+fn inflation_from_total_thickness_and_cap() {
     // total thickness only: h1 follows from the geometric sum
     let s = InflationSpec { total_thickness: 0.05, growth: 1.3, layers: 6, ..Default::default() };
     let h = s.layer_heights().unwrap();
@@ -120,7 +120,7 @@ fn e7a_inflation_from_total_thickness_and_cap() {
 }
 
 #[test]
-fn e7a_inflation_on_triangles_and_collision_stop() {
+fn inflation_on_triangles_and_collision_stop() {
     let mut m = tri_grid(4);
     let area0 = total_measure(&m);
     let n0 = m.elems.len();
@@ -157,7 +157,7 @@ fn e7a_inflation_on_triangles_and_collision_stop() {
 }
 
 #[test]
-fn e7a_inflation_on_hexahedra() {
+fn inflation_on_hexahedra() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
     let mut m = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 })
         .unwrap())
@@ -189,7 +189,7 @@ fn e7a_inflation_on_hexahedra() {
 }
 
 #[test]
-fn e7a_prism_layers_from_a_surface() {
+fn prism_layers_from_a_surface() {
     // flat triangulated square, layers growing along the +z normals: right prisms of exact volume
     let n = 2usize;
     let mut pts = vec![];

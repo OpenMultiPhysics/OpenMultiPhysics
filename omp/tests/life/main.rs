@@ -34,6 +34,7 @@ mod spectral_dirlik_monte_carlo_rainflow;
 mod spectral_dirlik_vs_narrow_band;
 mod steinberg_three_band;
 mod welch_psd_parseval;
+mod life_aging_feedback_bearing_and_gear_backlash;
 
 /// Runs case 0 and evaluates the life monitors unless the run already did (the hook in `run::run_case_with_mode`).
 pub(crate) fn run_life(p: &common::Project) -> common::CaseResult {

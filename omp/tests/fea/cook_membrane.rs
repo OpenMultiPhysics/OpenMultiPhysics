@@ -12,10 +12,11 @@
 //!   $(48, 52)$: $u_y = 23.9642$.
 //!
 //! Each element family is verified at two or more mesh levels, checking monotonic convergence
-//! toward $23.9642$ and agreement within 2 % at the finest mesh (bilinear Q4 and trilinear Hexa 8
-//! exhibit classical membrane shear stiffening on coarse meshes and converge smoothly under
-//! refinement; quadratic Q8, Hexa 20, and Reissner 4-node shells achieve < 1 % error on coarse to
-//! moderate grids).
+//! toward $23.9642$ and agreement at the finest mesh (Q4 1 %, Hexa 8 2 %, Q8 and Hexa 20 0.6 %,
+//! Reissner shell 0.2 %). Bilinear Q4 and trilinear Hexa 8 exhibit classical membrane shear stiffening
+//! on coarse meshes and converge smoothly under refinement (observed 0.61 % and 1.22 % at the finest
+//! mesh); quadratic Q8 and Hexa 20 reach 0.34 % and 0.35 % at 8x8, the Reissner shell 0.05 % at h = 4.
+//! The error ratio between the two meshes of Q8 and Hexa 20 must fall below one half (observed 0.31, 0.32).
 
 use crate::common::*;
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
@@ -165,7 +166,7 @@ fn run_cook_hex(element: &str, quadratic: bool, n_div: usize) -> f64 {
         "Shear",
         500.0,
         100.0,
-        &[("dir", v3(0.0, 1.0, 0.0)), ("distribute", ch("Split equally (total load)"))],
+        &[("dir", v3(0.0, 1.0, 0.0)), ("distribute", ch("Total (split equally)"))],
     );
     bld.con(ld, "to", panel, "tip");
 
@@ -214,7 +215,7 @@ fn run_cook_shell(size: f64) -> f64 {
         "Shear",
         500.0,
         100.0,
-        &[("dir", v3(0.0, 1.0, 0.0)), ("distribute", ch("Split equally (total load)"))],
+        &[("dir", v3(0.0, 1.0, 0.0)), ("distribute", ch("Total (split equally)"))],
     );
     bld.con(ld, "to", panel, "tip");
 
@@ -239,16 +240,18 @@ fn cook_membrane_2d_q4_and_q8() {
         e4[2] * 100.0
     );
     assert!(e4[1] < e4[0] && e4[2] < e4[1], "Q4 error must decrease monotonically: {e4:?}");
-    // 2 % tolerance at 32x32: remaining O(h^2) shear-locking error of bilinear Q4 is ~0.6 %.
-    assert!(e4[2] < 0.02, "Cook 2D Q4 32x32: got {q4_32:.4} vs {COOK_REF_UY} (rel_err = {:.4})", e4[2]);
+    // 1 % tolerance at 32x32: remaining O(h^2) shear-locking error of bilinear Q4 (observed 0.61 %).
+    assert!(e4[2] < 0.01, "Cook 2D Q4 32x32: got {q4_32:.4} vs {COOK_REF_UY} (rel_err = {:.4})", e4[2]);
 
     // Serendipity Q8: nearly locking-free, reaches < 0.5 % by 8x8.
     let q8_4 = run_cook_2d(ElemKind::Q8, 4);
     let q8_8 = run_cook_2d(ElemKind::Q8, 8);
     let e8 = [rel(q8_4, COOK_REF_UY), rel(q8_8, COOK_REF_UY)];
     println!("Cook 2D Q8: 4x4 = {q8_4:.4} ({:.2}%), 8x8 = {q8_8:.4} ({:.2}%)", e8[0] * 100.0, e8[1] * 100.0);
-    assert!(e8[1] < e8[0], "Q8 error must decrease on refinement: {e8:?}");
-    assert!(e8[1] < 0.01, "Cook 2D Q8 8x8: got {q8_8:.4} vs {COOK_REF_UY} (rel_err = {:.4})", e8[1]);
+    measure("cook_q8_err_ratio", e8[1], e8[0]);
+    // observed error ratio 0.314 on halving h (second-order-or-better convergence)
+    assert!(e8[1] < 0.5 * e8[0], "Q8 error must fall below half on refinement: {e8:?}");
+    assert!(e8[1] < 0.006, "Cook 2D Q8 8x8: got {q8_8:.4} vs {COOK_REF_UY} (rel_err = {:.4})", e8[1]);
 }
 
 #[test]
@@ -265,7 +268,7 @@ fn cook_membrane_3d_hexa_and_shell() {
         eh8[2] * 100.0
     );
     assert!(eh8[1] < eh8[0] && eh8[2] < eh8[1], "Hexa 8 error must decrease monotonically: {eh8:?}");
-    // 2 % tolerance at 24x24: trilinear Hexa 8 shear stiffening + equal-nodal load distribution.
+    // 2 % tolerance at 24x24 (observed 1.22 %): trilinear Hexa 8 shear stiffening + equal-nodal load distribution.
     assert!(eh8[2] < 0.02, "Cook Hexa 8 24x24: got {h8_24:.4} vs {COOK_REF_UY} (rel_err = {:.4})", eh8[2]);
 
     // 3D quadratic Hexa 20: converges rapidly (observed 23.70 at 4x4, 23.88 at 8x8).
@@ -277,8 +280,10 @@ fn cook_membrane_3d_hexa_and_shell() {
         eh20[0] * 100.0,
         eh20[1] * 100.0
     );
-    assert!(eh20[1] < eh20[0], "Hexa 20 error must decrease on refinement: {eh20:?}");
-    assert!(eh20[1] < 0.02, "Cook Hexa 20 8x8: got {h20_8:.4} vs {COOK_REF_UY} (rel_err = {:.4})", eh20[1]);
+    measure("cook_hex20_err_ratio", eh20[1], eh20[0]);
+    // observed error ratio 0.318
+    assert!(eh20[1] < 0.5 * eh20[0], "Hexa 20 error must fall below half on refinement: {eh20:?}");
+    assert!(eh20[1] < 0.006, "Cook Hexa 20 8x8: got {h20_8:.4} vs {COOK_REF_UY} (rel_err = {:.4})", eh20[1]);
 
     // Reissner 4-node shell: unstructured quad-dominant panel mesh (size 8 -> 4 -> 2).
     let sh_8 = run_cook_shell(8.0);
@@ -291,7 +296,8 @@ fn cook_membrane_3d_hexa_and_shell() {
         esh[1] * 100.0,
         esh[2] * 100.0
     );
-    // 2 % tolerance: unstructured quad mesh + equal-nodal load distribution on right edge.
-    assert!(esh[1] < 0.02, "Cook Reissner h=4: got {sh_4:.4} vs {COOK_REF_UY} (rel_err = {:.4})", esh[1]);
-    assert!(esh[2] < 0.02, "Cook Reissner h=2: got {sh_2:.4} vs {COOK_REF_UY} (rel_err = {:.4})", esh[2]);
+    // 0.2 % tolerance (observed 0.05 % and 0.09 %): unstructured quad mesh + equal-nodal load distribution on
+    // the right edge; the h = 8 mesh (1.78 %) is not asserted.
+    assert!(esh[1] < 0.002, "Cook Reissner h=4: got {sh_4:.4} vs {COOK_REF_UY} (rel_err = {:.4})", esh[1]);
+    assert!(esh[2] < 0.002, "Cook Reissner h=2: got {sh_2:.4} vs {COOK_REF_UY} (rel_err = {:.4})", esh[2]);
 }

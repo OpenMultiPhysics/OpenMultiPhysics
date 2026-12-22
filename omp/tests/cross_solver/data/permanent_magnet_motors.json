@@ -125,30 +125,5 @@
       "comsol_force_ratio": 2.68,
       "ideal_pole_pair_ratio": 2.75
     }
-  },
-  "axial_flux_3d": {
-    "benchmark": "3D 20-pole, 24-slot axial-flux permanent magnet motor at 5000 rpm",
-    "solver": "COMSOL Multiphysics",
-    "version": "2027 (2027.0.0.278)",
-    "source": "https://www.comsol.com/model/axial-flux-electric-motor-in-3d-151521",
-    "date_read": "2026-12-17",
-    "performance": {
-      "hardware": "AMD Ryzen 9000 (inferred), 16 cores",
-      "unknowns": 205064,
-      "wall_time_s": 735.0,
-      "memory_gb": 8.0
-    },
-    "model": {
-      "n_poles": 20,
-      "n_slots": 24,
-      "r_inner_mm": 60.0,
-      "r_outer_mm": 145.1,
-      "speed_rpm": 5000.0,
-      "notes": "Full 3D rotating axial-flux sliding-band transient takes 735 s in COMSOL 3D and is not yet natively supported in mag_domain_3d; documented here with mean-radius electromagnetic torque scaling."
-    },
-    "reference": {
-      "comsol_torque_min_nm": 235.2,
-      "comsol_torque_max_nm": 237.6
-    }
   }
 }

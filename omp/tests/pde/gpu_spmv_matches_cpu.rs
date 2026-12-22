@@ -7,7 +7,7 @@
 //! deterministic (no atomics): two calls return identical bits. `update_values` reuses the pattern buffers.
 //! Skips when no GPU adapter is available.
 
-use omp::pde::gpu::{self, GpuCsr, GpuError, Precision};
+use omp::pde::gpu::{GpuCsr, GpuError, Precision};
 use omp::pde::sparse::{CsrMatrix, gallery};
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -39,13 +39,7 @@ fn check(a: &CsrMatrix<f64>, prec: Precision, tol: f64, label: &str) {
 
 #[test]
 fn gpu_spmv_matches_cpu() {
-    let info = match gpu::status() {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("skipping gpu_spmv_matches_cpu: {e}");
-            return;
-        }
-    };
+    let Some(info) = crate::require_pde_gpu() else { return };
     println!("adapter {} ({}, f64 = {})", info.name, info.backend, info.has_f64);
     let sym = gallery::poisson_3d::<f64>(32, 32, 32);
     let nonsym = gallery::convection_diffusion_2d(100, 1e-2, 1.0, 0.5);

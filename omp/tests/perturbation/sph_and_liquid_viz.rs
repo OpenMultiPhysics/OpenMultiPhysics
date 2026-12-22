@@ -108,64 +108,7 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
     let pe0_water = m0_water * 9.81 * 0.050; // 0.146885 J (~0.147 J)
     let pe0_bound = 0.147_f64;
 
-    // 1a. Solver / kernel / stepping sweep at t_end = 0.14 s (Martin & Moyce surge crosses x = 0.15 m near t ~ 0.115 s).
-    let solver_cases: [(&str, &str, &str, f64, bool); 5] = [
-        ("dfsph_wendland", SOLVERS[0], KERNELS[0], 1.0, false),
-        ("dfsph_cubic", SOLVERS[0], KERNELS[1], 1.0, false),
-        ("wcsph_wendland", SOLVERS[1], KERNELS[0], 1.0, false),
-        ("dfsph_dt_half", SOLVERS[0], KERNELS[0], 0.5, false),
-        ("dfsph_adaptive", SOLVERS[0], KERNELS[0], 1.0, true),
-    ];
-    let mut ke_peak_dfsph_ref = 0.0_f64;
-    for &(tag, solver, kernel, dt_scale, adaptive) in &solver_cases {
-        let mut p = demo_id("sph_dam_break_2d");
-        p.study.t_end = 0.14;
-        p.study.dt *= dt_scale;
-        if adaptive {
-            p.study.substeps.mode = SteppingMode::AutoAdaptive;
-        }
-        set_comp_attr(&mut p, "Dam tank", "solver", ch(solver));
-        set_comp_attr(&mut p, "Dam tank", "kernel", ch(kernel));
-
-        let r = run(&p, 0);
-        let label = format!("sph_dam_break_2d/{tag}");
-        assert_all_finite(&label, &r);
-        assert_audit_pass(&label, &p, &r);
-
-        let (m0, _) = assert_mass_conserved(&label, &r, "Dam tank", 1.0e-10);
-        assert!(rel(m0, m0_water) < 1.0e-5, "{label}: initial liquid mass {m0:.6} kg vs exact {m0_water:.6} kg");
-        let n_part = channel(&r, "Dam tank", "active particles");
-        assert!(
-            n_part.iter().all(|&np| (np - 800.0).abs() < 1e-6),
-            "{label}: active particles drifted from 800 (min={}, max={})",
-            n_part.iter().copied().fold(f64::INFINITY, f64::min),
-            n_part.iter().copied().fold(0.0_f64, f64::max)
-        );
-        let ke_peak = max_abs(&channel(&r, "Dam tank", "kinetic energy"));
-        assert!(
-            ke_peak > 0.04 && ke_peak <= pe0_bound,
-            "{label}: peak KE = {ke_peak:.5} J outside physical (0.04, {pe0_bound:.3}] J (PE0 = {pe0_water:.5} J)"
-        );
-        if tag == "dfsph_wendland" {
-            ke_peak_dfsph_ref = ke_peak;
-        } else {
-            // All solvers, kernels, and time-stepping modes should track the same surge energetics within 10%.
-            assert!(
-                rel(ke_peak, ke_peak_dfsph_ref) < 0.10,
-                "{label}: peak KE = {ke_peak:.5} J deviates >10% from DFSPH/Wendland ref {ke_peak_dfsph_ref:.5} J"
-            );
-        }
-
-        // Martin & Moyce (1952) surge arrival at Floor probe (x = 0.15 m, X/a = 3.0) by t = 0.14 s.
-        let p_spd = max_abs(&channel(&r, "Floor probe", "speed"));
-        let p_phi = max_abs(&channel(&r, "Floor probe", "fill fraction φ"));
-        assert!(
-            p_spd > 0.5 && p_phi > 0.2,
-            "{label}: expected surge arrival at Floor probe (x=0.15 m) by t=0.14 s, got speed={p_spd:.3} m/s, phi={p_phi:.3}"
-        );
-    }
-
-    // 1b. Viscosity / fluid preset sensitivity + Carreau-Yasuda shear-thinning rheology.
+    // 1a. Physical viscosity / fluid preset sensitivity + Carreau-Yasuda rheology FIRST (at nominal DFSPH/Wendland/dt).
     // FLUIDS[0] = Water (20 °C, nu = 1.004e-6 m^2/s), FLUIDS[1] = SAE 5W-30 Oil (80 °C, nu = 1.60e-5 m^2/s),
     // FLUIDS[4] = Honey / Viscous (nu = 5.60e-3 m^2/s).
     let mut ke_by_fluid = Vec::new();
@@ -215,6 +158,62 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
             "{label}: shear-thinning KE_peak={ke_cy:.5} J should lie between Honey ({:.5} J) and Water ({:.5} J), M0={m0:.5} kg",
             ke_by_fluid[2],
             ke_by_fluid[0]
+        );
+    }
+
+    // 1b. Numerical solver / kernel / stepping sweep SECOND at t_end = 0.14 s.
+    let solver_cases: [(&str, &str, &str, f64, bool); 5] = [
+        ("dfsph_wendland", SOLVERS[0], KERNELS[0], 1.0, false),
+        ("dfsph_cubic", SOLVERS[0], KERNELS[1], 1.0, false),
+        ("wcsph_wendland", SOLVERS[1], KERNELS[0], 1.0, false),
+        ("dfsph_dt_half", SOLVERS[0], KERNELS[0], 0.5, false),
+        ("dfsph_adaptive", SOLVERS[0], KERNELS[0], 1.0, true),
+    ];
+    let mut ke_peak_dfsph_ref = 0.0_f64;
+    for &(tag, solver, kernel, dt_scale, adaptive) in &solver_cases {
+        let mut p = demo_id("sph_dam_break_2d");
+        p.study.t_end = 0.14;
+        p.study.dt *= dt_scale;
+        if adaptive {
+            p.study.substeps.mode = SteppingMode::AutoAdaptive;
+        }
+        set_comp_attr(&mut p, "Dam tank", "solver", ch(solver));
+        set_comp_attr(&mut p, "Dam tank", "kernel", ch(kernel));
+
+        let r = run(&p, 0);
+        let label = format!("sph_dam_break_2d/{tag}");
+        assert_all_finite(&label, &r);
+        assert_audit_pass(&label, &p, &r);
+
+        let (m0, _) = assert_mass_conserved(&label, &r, "Dam tank", 1.0e-10);
+        assert!(rel(m0, m0_water) < 1.0e-5, "{label}: initial liquid mass {m0:.6} kg vs exact {m0_water:.6} kg");
+        let n_part = channel(&r, "Dam tank", "active particles");
+        assert!(
+            n_part.iter().all(|&np| (np - 800.0).abs() < 1e-6),
+            "{label}: active particles drifted from 800 (min={}, max={})",
+            n_part.iter().copied().fold(f64::INFINITY, f64::min),
+            n_part.iter().copied().fold(0.0_f64, f64::max)
+        );
+        let ke_peak = max_abs(&channel(&r, "Dam tank", "kinetic energy"));
+        assert!(
+            ke_peak > 0.04 && ke_peak <= pe0_bound,
+            "{label}: peak KE = {ke_peak:.5} J outside physical (0.04, {pe0_bound:.3}] J (PE0 = {pe0_water:.5} J)"
+        );
+        if tag == "dfsph_wendland" {
+            ke_peak_dfsph_ref = ke_peak;
+        } else {
+            assert!(
+                rel(ke_peak, ke_peak_dfsph_ref) < 0.10,
+                "{label}: peak KE = {ke_peak:.5} J deviates >10% from DFSPH/Wendland ref {ke_peak_dfsph_ref:.5} J"
+            );
+        }
+
+        // Martin & Moyce (1952) surge arrival at Floor probe (x = 0.15 m, X/a = 3.0) by t = 0.14 s.
+        let p_spd = max_abs(&channel(&r, "Floor probe", "speed"));
+        let p_phi = max_abs(&channel(&r, "Floor probe", "fill fraction φ"));
+        assert!(
+            p_spd > 0.5 && p_phi > 0.2,
+            "{label}: expected surge arrival at Floor probe (x=0.15 m) by t=0.14 s, got speed={p_spd:.3} m/s, phi={p_phi:.3}"
         );
     }
 
@@ -282,94 +281,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
     let m0_exact = 998.2 * 0.25 * 0.30 * 0.30; // 22.4595 kg
     let pe0_bound = 33.1_f64;
 
-    // 2a. Per-component LOD sweep on 'Water column': Standard, Fine, Ultra.
-    let mut n_by_lod = Vec::new();
-    for &(tag, lod, t_end, exact_div) in &[
-        ("lod_standard", REGION_DETAIL_LEVELS[2], 0.12_f64, false),
-        ("lod_fine", REGION_DETAIL_LEVELS[3], 0.10, true),
-        ("lod_ultra", REGION_DETAIL_LEVELS[4], 0.04, true),
-    ] {
-        let mut p = demo_id("sph_dam_break_3d");
-        p.study.t_end = t_end;
-        set_comp_attr(&mut p, "Water column", "detail", ch(lod));
-        let r = run(&p, 0);
-        let label = format!("sph_dam_break_3d/{tag}");
-        assert_all_finite(&label, &r);
-        assert_audit_not_fail(&label, &p, &r);
-
-        let (m0, _) = assert_mass_conserved(&label, &r, "3D tank", 1.0e-10);
-        // Standard dx = 0.30 / 16 = 0.01875 m rounds x-count 0.25 / 0.01875 = 13.33 -> 13 (2.5% lattice rounding);
-        // Fine (dx = 0.0125 m) and Ultra (dx = 0.008333 m) divide all three sides cleanly.
-        let m_tol = if exact_div { 1.0e-4 } else { 0.03 };
-        assert!(
-            rel(m0, m0_exact) < m_tol,
-            "{label}: initial mass {m0:.4} kg vs continuum {m0_exact:.4} kg (tol {m_tol:.3})"
-        );
-        let n_part = channel(&r, "3D tank", "active particles");
-        let n0 = n_part[0];
-        assert!(
-            n_part.iter().all(|&np| (np - n0).abs() < 1e-6),
-            "{label}: lost particles during early collapse (n0={n0}, min={})",
-            n_part.iter().copied().fold(f64::INFINITY, f64::min)
-        );
-        let ke_peak = max_abs(&channel(&r, "3D tank", "kinetic energy"));
-        assert!(
-            ke_peak > 0.2 && ke_peak <= pe0_bound,
-            "{label}: peak KE = {ke_peak:.4} J outside (0.2, {pe0_bound:.1}] J (init explosion check)"
-        );
-        n_by_lod.push(n0);
-    }
-    assert!(
-        n_by_lod[0] < n_by_lod[1] && n_by_lod[1] < n_by_lod[2],
-        "sph_dam_break_3d: LOD particle counts must grow Standard < Fine < Ultra ({n_by_lod:?})"
-    );
-
-    // 2b. Mixed-resolution 3D variant: lower Fine (dx = 0.0125 m) + upper Standard (dx = 0.025 m).
-    {
-        let mut p = demo_id("sph_dam_break_3d");
-        p.study.t_end = 0.16;
-        let dom_id = p.components.iter().find(|c| c.kind == "sph_domain").unwrap().id;
-        let lower_id = p.components.iter().find(|c| c.name == "Water column").unwrap().id;
-        {
-            let lower = p.comp_mut(lower_id).unwrap();
-            lower.params.insert("center".into(), v3(0.125, 0.15, 0.075));
-            lower.params.insert("size".into(), v3(0.25, 0.30, 0.15));
-            lower.params.insert("detail".into(), ch(REGION_DETAIL_LEVELS[6]));
-            lower.params.insert("dx".into(), n(0.0125));
-        }
-        let upper_id = p.add("sph_liquid", [140.0, 60.0]);
-        {
-            let upper = p.comp_mut(upper_id).unwrap();
-            upper.name = "Water upper".into();
-            upper.params.insert("source".into(), ch(LIQUID_SOURCES[0]));
-            upper.params.insert("center".into(), v3(0.125, 0.15, 0.225));
-            upper.params.insert("size".into(), v3(0.25, 0.30, 0.15));
-            upper.params.insert("detail".into(), ch(REGION_DETAIL_LEVELS[6]));
-            upper.params.insert("dx".into(), n(0.025));
-        }
-        p.connect((upper_id, "domain"), (dom_id, "objects"));
-
-        let r = run(&p, 0);
-        let label = "sph_dam_break_3d/mixed_resolution";
-        assert_all_finite(label, &r);
-        assert_audit_not_fail(label, &p, &r);
-        let (m0, _) = assert_mass_conserved(label, &r, "3D tank", 1.0e-10);
-        assert!(rel(m0, m0_exact) < 1.0e-4, "{label}: mixed-resolution mass {m0:.5} kg vs exact {m0_exact:.5} kg");
-        // 20*24*12 = 5760 fine + 10*12*6 = 720 standard = 6480 particles, zero loss during collapse.
-        let n_part = channel(&r, "3D tank", "active particles");
-        assert!(
-            n_part.iter().all(|&np| (np - 6480.0).abs() < 1e-6),
-            "{label}: expected constant 6480 mixed-resolution particles, final={}",
-            *n_part.last().unwrap()
-        );
-        let ke_peak = max_abs(&channel(&r, "3D tank", "kinetic energy"));
-        assert!(
-            ke_peak > 2.0 && ke_peak <= pe0_bound,
-            "{label}: peak KE = {ke_peak:.4} J outside (2.0, {pe0_bound:.1}] J"
-        );
-    }
-
-    // 2c. Gravity scaling sweep (g = 4.905, 9.81, 19.62 m/s^2, t_end = 0.35 s).
+    // 2a. Physical gravity scaling sweep (g = 4.905, 9.81, 19.62 m/s^2, t_end = 0.35 s) FIRST.
     let mut ke_by_g = Vec::new();
     let mut fx_by_g = Vec::new();
     for g_mag in [4.905_f64, 9.81, 19.62] {
@@ -388,14 +300,19 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         ke_by_g[0] < ke_by_g[1] && ke_by_g[1] < ke_by_g[2],
         "sph_dam_break_3d: peak KE must grow strictly with gravity ({ke_by_g:?} J)"
     );
+    // Froude kinetic-energy scaling: KE ~ PE_0 = M * g * H/2 => doubling g doubles peak KE (ratio in [1.7, 2.3]).
+    let ke_ratio_lo = ke_by_g[1] / ke_by_g[0];
+    let ke_ratio_hi = ke_by_g[2] / ke_by_g[1];
+    assert!(
+        (1.7..=2.3).contains(&ke_ratio_lo) && (1.7..=2.3).contains(&ke_ratio_hi),
+        "sph_dam_break_3d: Froude KE scaling ratios ({ke_ratio_lo:.3}, {ke_ratio_hi:.3}) outside [1.7, 2.3]"
+    );
     assert!(
         fx_by_g[0] < fx_by_g[1] && fx_by_g[1] < fx_by_g[2],
         "sph_dam_break_3d: peak obstacle fluid force x must grow strictly with gravity ({fx_by_g:?} N)"
     );
 
-    // 2d. Static unwired sph_body vs. wired fixed Chrono obstacle (loads = true) vs. one-way
-    // (loads = false) at t_end = 0.35 s.
-    // First confirm default Wired body two-way (loads = true) vs one-way (loads = false) exact match.
+    // 2b. Physical 2-way vs 1-way FSI obstacle coupling FIRST.
     let fx_wired_loads_on = fx_by_g[1];
     let fx_wired_loads_off = {
         let mut p = demo_id("sph_dam_break_3d");
@@ -415,9 +332,6 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         "sph_dam_break_3d: fixed obstacle loads=true ({fx_wired_loads_on:.3} N) vs loads=false ({fx_wired_loads_off:.3} N) mismatch"
     );
 
-    // Now compare unwired static sph_body (fallback Box) against wired fixed Chrono obstacle
-    // using the exact same f64 box geometry asset (`source = Geometry asset`, loads = true & false)
-    // to verify exact static-grid vs. moving-grid hydrodynamic force equivalence (< 5%).
     let fx_unwired_static = {
         let mut p = demo_id("sph_dam_break_3d");
         p.study.t_end = 0.35;
@@ -462,6 +376,90 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         fx_asset_wired[0],
         fx_asset_wired[1]
     );
+
+    // 2c. Discretization / LOD sweep SECOND: Standard, Fine, Ultra.
+    let mut n_by_lod = Vec::new();
+    for &(tag, lod, t_end, exact_div) in &[
+        ("lod_standard", REGION_DETAIL_LEVELS[2], 0.12_f64, false),
+        ("lod_fine", REGION_DETAIL_LEVELS[3], 0.10, true),
+        ("lod_ultra", REGION_DETAIL_LEVELS[4], 0.04, true),
+    ] {
+        let mut p = demo_id("sph_dam_break_3d");
+        p.study.t_end = t_end;
+        set_comp_attr(&mut p, "Water column", "detail", ch(lod));
+        let r = run(&p, 0);
+        let label = format!("sph_dam_break_3d/{tag}");
+        assert_all_finite(&label, &r);
+        assert_audit_not_fail(&label, &p, &r);
+
+        let (m0, _) = assert_mass_conserved(&label, &r, "3D tank", 1.0e-10);
+        let m_tol = if exact_div { 1.0e-4 } else { 0.03 };
+        assert!(
+            rel(m0, m0_exact) < m_tol,
+            "{label}: initial mass {m0:.4} kg vs continuum {m0_exact:.4} kg (tol {m_tol:.3})"
+        );
+        let n_part = channel(&r, "3D tank", "active particles");
+        let n0 = n_part[0];
+        assert!(
+            n_part.iter().all(|&np| (np - n0).abs() < 1e-6),
+            "{label}: lost particles during early collapse (n0={n0}, min={})",
+            n_part.iter().copied().fold(f64::INFINITY, f64::min)
+        );
+        let ke_peak = max_abs(&channel(&r, "3D tank", "kinetic energy"));
+        assert!(
+            ke_peak > 0.2 && ke_peak <= pe0_bound,
+            "{label}: peak KE = {ke_peak:.4} J outside (0.2, {pe0_bound:.1}] J (init explosion check)"
+        );
+        n_by_lod.push(n0);
+    }
+    assert!(
+        n_by_lod[0] < n_by_lod[1] && n_by_lod[1] < n_by_lod[2],
+        "sph_dam_break_3d: LOD particle counts must grow Standard < Fine < Ultra ({n_by_lod:?})"
+    );
+
+    // 2d. Mixed-resolution 3D discretization SECOND: lower Fine (dx = 0.0125 m) + upper Standard (dx = 0.025 m).
+    {
+        let mut p = demo_id("sph_dam_break_3d");
+        p.study.t_end = 0.16;
+        let dom_id = p.components.iter().find(|c| c.kind == "sph_domain").unwrap().id;
+        let lower_id = p.components.iter().find(|c| c.name == "Water column").unwrap().id;
+        {
+            let lower = p.comp_mut(lower_id).unwrap();
+            lower.params.insert("center".into(), v3(0.125, 0.15, 0.075));
+            lower.params.insert("size".into(), v3(0.25, 0.30, 0.15));
+            lower.params.insert("detail".into(), ch(REGION_DETAIL_LEVELS[6]));
+            lower.params.insert("dx".into(), n(0.0125));
+        }
+        let upper_id = p.add("sph_liquid", [140.0, 60.0]);
+        {
+            let upper = p.comp_mut(upper_id).unwrap();
+            upper.name = "Water upper".into();
+            upper.params.insert("source".into(), ch(LIQUID_SOURCES[0]));
+            upper.params.insert("center".into(), v3(0.125, 0.15, 0.225));
+            upper.params.insert("size".into(), v3(0.25, 0.30, 0.15));
+            upper.params.insert("detail".into(), ch(REGION_DETAIL_LEVELS[6]));
+            upper.params.insert("dx".into(), n(0.025));
+        }
+        p.connect((upper_id, "domain"), (dom_id, "objects"));
+
+        let r = run(&p, 0);
+        let label = "sph_dam_break_3d/mixed_resolution";
+        assert_all_finite(label, &r);
+        assert_audit_not_fail(label, &p, &r);
+        let (m0, _) = assert_mass_conserved(label, &r, "3D tank", 1.0e-10);
+        assert!(rel(m0, m0_exact) < 1.0e-4, "{label}: mixed-resolution mass {m0:.5} kg vs exact {m0_exact:.5} kg");
+        let n_part = channel(&r, "3D tank", "active particles");
+        assert!(
+            n_part.iter().all(|&np| (np - 6480.0).abs() < 1e-6),
+            "{label}: expected constant 6480 mixed-resolution particles, final={}",
+            *n_part.last().unwrap()
+        );
+        let ke_peak = max_abs(&channel(&r, "3D tank", "kinetic energy"));
+        assert!(
+            ke_peak > 2.0 && ke_peak <= pe0_bound,
+            "{label}: peak KE = {ke_peak:.4} J outside (2.0, {pe0_bound:.1}] J"
+        );
+    }
 }
 
 /// 3. 3D gearbox oil-bath splash churning and cooling (`sph_gearbox_splash_3d`):
@@ -851,12 +849,16 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
         let center_probe = bld.add("sph_probe", "Center probe", 580.0, 200.0, &[("pos", v3(0.08, 0.08, 0.0))]);
         bld.con(patch, "domain", dom, "objects");
         bld.con(center_probe, "domain", dom, "objects");
+        // Sample at equal dimensionless capillary time t* = t * sqrt(sigma / (rho * R^3)) so the
+        // inviscid oscillating square patch (2D Lamb n=4 mode period T_4 ~ 1/sqrt(sigma)) is
+        // compared at the exact same oscillation phase across sigma = 0.0728 and 0.30 N/m.
+        let t_scale = if sigma > 0.0 { (0.30_f64 / sigma).sqrt() } else { 1.0 };
         let mut p = bld.p;
         p.study.kind = StudyKind::Transient;
         p.study.gravity = [0.0, 0.0, 0.0];
-        p.study.t_end = 0.08;
-        p.study.dt = 0.004;
-        p.study.out_dt = 0.004;
+        p.study.t_end = 0.08 * t_scale;
+        p.study.dt = 0.004 * t_scale;
+        p.study.out_dt = 0.004 * t_scale;
 
         let r = run(&p, 0);
         let label = format!("sph_css/sigma_{sigma:.4}");
@@ -880,9 +882,18 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
         ke_by_sigma.push(ke_peak);
         p_by_sigma.push(p_final);
     }
+    let dp_007 = p_by_sigma[1] - p_by_sigma[0];
+    let dp_030 = p_by_sigma[2] - p_by_sigma[0];
     assert!(
-        ke_by_sigma[2] > ke_by_sigma[1] && p_by_sigma[2] > p_by_sigma[1],
+        ke_by_sigma[2] > ke_by_sigma[1] && dp_030 > dp_007,
         "sph_css: sigma=0.30 N/m must produce higher capillary KE & interior pressure than 0.0728 N/m (KE={ke_by_sigma:?}, P={p_by_sigma:?})"
+    );
+    // Young-Laplace self-similar scaling at equal t*: dp(0.30) / dp(0.0728) = 4.12 within 25%.
+    let dp_ratio = dp_030 / dp_007;
+    let dp_ratio_exact = 0.30 / 0.0728;
+    assert!(
+        rel(dp_ratio, dp_ratio_exact) < 0.25,
+        "sph_css: Young-Laplace pressure ratio {dp_ratio:.3} vs exact {dp_ratio_exact:.3} (>25%)"
     );
 }
 
@@ -1078,11 +1089,30 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
             assert_closed_2_manifold(&mlabel, &mesh);
             let vol = mesh_signed_volume(&mesh);
             assert!(vol > 0.0, "{mlabel}: expected strictly positive signed volume, got {vol:.6}");
+            // Midpoint-rule volume of the region {phi >= 0.5} of the very field that was meshed: the independent
+            // reference for the surface reconstruction (the iso-surface mesh must enclose this volume up to the
+            // interpolation error of the marching tetrahedra and the volume-preserving smoothing), as opposed to
+            // the continuum column volume, which also contains the kernel smoothing bias of the color field.
+            let v_quad = phi.values.iter().filter(|v| v.is_finite() && **v >= 0.5).count() as f64
+                * phi.h[0]
+                * phi.h[1]
+                * phi.h[2];
+            measure(&format!("liquid_mesh_vs_quadrature_{mlabel}"), vol, v_quad);
+            measure(&format!("liquid_mesh_vs_true_column_{mlabel}"), vol, 0.0225);
+            // The mesh is the marching-tetrahedra surface of the same field that the voxel count integrates; observed
+            // -1.4 % to -2.7 % (stride 1, 2, 4), so the bound is 5 %.
+            assert!(
+                rel(vol, v_quad) < 0.05,
+                "{mlabel}: mesh volume {vol:.5} m^3 vs voxel quadrature {v_quad:.5} m^3 of the same field"
+            );
+            if vol_stride1_ref > 0.0 {
+                measure(&format!("liquid_mesh_vs_stride1_cap72_{mlabel}"), vol, vol_stride1_ref);
+            }
             if stride == 1 && max_cells == 72 {
                 vol_stride1_ref = vol;
-                // True column volume is 0.0225 m^3; discrete kernel color field lies within 35%.
+                // True column volume is 0.0225 m^3; observed -2.2 % (kernel smoothing bias of the color field), bound 4.5 %.
                 assert!(
-                    rel(vol, 0.0225) < 0.35,
+                    rel(vol, 0.0225) < 0.045,
                     "{mlabel}: reconstructed volume {vol:.5} m^3 far from true liquid volume 0.0225 m^3"
                 );
             } else if vol_stride1_ref > 0.0 {
@@ -1176,14 +1206,16 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
             v_raw > 0.0 && v_fair > 0.0,
             "liquid_viz/droplet: expected positive signed volumes (raw={v_raw:.3e}, fair={v_fair:.3e})"
         );
-        // Raw marching-tetrahedra volume of r = 3h sphere matches analytic (4/3)*pi*r^3 within 10%.
+        measure("liquid_droplet_raw_vs_analytic", v_raw, v_exact);
+        measure("liquid_droplet_taubin_vs_raw", v_fair, v_raw);
+        // Raw marching-tetrahedra volume of r = 3h sphere matches analytic (4/3)*pi*r^3 within 8 % (observed -4.1 %).
         assert!(
-            rel(v_raw, v_exact) < 0.10,
+            rel(v_raw, v_exact) < 0.08,
             "liquid_viz/droplet: raw volume {v_raw:.3e} m^3 vs analytic {v_exact:.3e} m^3"
         );
-        // 5-pass Taubin fairing (lambda=0.33, mu=-0.34, symmetric pair cap) preserves droplet volume < 8%.
+        // 5-pass Taubin fairing (lambda=0.33, mu=-0.34, symmetric pair cap) preserves droplet volume < 1 % (observed 0.37 %).
         assert!(
-            rel(v_fair, v_raw) < 0.08,
+            rel(v_fair, v_raw) < 0.01,
             "liquid_viz/droplet: 5-pass Taubin fairing drifted volume by {:.2}% (raw={v_raw:.3e}, fair={v_fair:.3e})",
             100.0 * rel(v_fair, v_raw)
         );
@@ -1208,12 +1240,23 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
             assert_closed_2_manifold(&label, &mesh);
             let vol = mesh_signed_volume(&mesh);
             assert!(vol > 0.0, "{label}: expected strictly positive slab signed volume, got {vol:.6}");
+            let v_quad = phi.values.iter().filter(|v| v.is_finite() && **v >= 0.5).count() as f64
+                * phi.h[0]
+                * phi.h[1]
+                * phi.h[2];
+            measure(&format!("liquid_slab_mesh_vs_quadrature_res_{res}"), vol, v_quad);
+            // Observed -3.8 % (res 0), -9.0 % (res 48), -3.7 % (res 96): the particle-splatted 2D grids are coarse; bound 15 %.
+            assert!(
+                rel(vol, v_quad) < 0.15,
+                "{label}: slab mesh volume {vol:.6e} m^3 vs voxel quadrature {v_quad:.6e} m^3 of the same field"
+            );
             vols.push(vol);
         }
         // Particle-splatted 2D slabs (48, 96) should stay consistent with the field-plane slab (0).
         for (idx, res) in [(1, 48_u32), (2, 96_u32)] {
+            measure(&format!("liquid_slab_res_{res}_vs_res0"), vols[idx], vols[0]);
             assert!(
-                vols[idx] > 0.55 * vols[0] && vols[idx] < 1.55 * vols[0],
+                vols[idx] > 0.85 * vols[0] && vols[idx] < 1.15 * vols[0],
                 "liquid_viz_2d/res_{res}: slab volume {:.6} m^3 diverged from res=0 ref {:.6} m^3",
                 vols[idx],
                 vols[0]

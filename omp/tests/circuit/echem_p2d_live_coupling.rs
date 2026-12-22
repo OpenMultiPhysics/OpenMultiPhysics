@@ -1,4 +1,4 @@
-//! J28 live two-way electrochemistry ↔ circuit ↔ thermal coupling test for `echem_p2d_cell`.
+//! Live two-way electrochemistry ↔ circuit ↔ thermal coupling test for `echem_p2d_cell`.
 //!
 //! Wires a Doyle–Fuller–Newman P2D Graphite/NMC Li-ion cell (`echem_p2d_cell`) as a live
 //! two-terminal circuit element (`elec` + `n`) discharging into a load resistor `el_resistor`,

@@ -159,12 +159,20 @@ fn vm199_oil_film_bearing_all_eight_coefficients_match_mapdl() {
     let (kf, cf) = jb_fin.coefficients(e_f, omega);
     let mp = &ds.vm199_oil_film_bearing.mapdl_2d;
 
-    // 10% tolerance covers Reynolds/Swift-Stieber cavitation boundary vs MAPDL COMBI214 / FLUID218 short/finite film assumptions.
-    assert_rel_close(eps_f, mp.eccentricity.unwrap(), 0.12, "VM199 finite bearing eccentricity vs MAPDL 0.275");
-    assert_rel_close(kf[0][0] / 1e6, mp.k_xx_mn_m, 0.12, "VM199 finite K_xx vs MAPDL 12.567 MN/m");
-    assert_rel_close(kf[1][1] / 1e6, mp.k_yy_mn_m, 0.12, "VM199 finite K_yy vs MAPDL 8.712 MN/m");
-    assert_rel_close(cf[0][0] / 1e3, mp.c_xx_kns_m, 0.12, "VM199 finite C_xx vs MAPDL 225.4 kNs/m");
-    assert_rel_close(cf[1][1] / 1e3, mp.c_yy_kns_m, 0.12, "VM199 finite C_yy vs MAPDL 287.1 kNs/m");
+    // Observed against the MAPDL 2D values: eccentricity +0.31 %, K_xx -1.4 %, K_yy +1.4 %, C_xx -2.9 %, C_yy
+    // -0.56 %, from the Reynolds/Swift-Stieber cavitation boundary vs the MAPDL film elements and the 72 x 16
+    // grid. Bands: eccentricity 1 % (the published value has three figures), K 2.5 %, C_xx 4.5 % (1.5 x observed),
+    // C_yy 1.5 %.
+    measure("fin_eps", eps_f, mp.eccentricity.unwrap());
+    measure("fin_kxx", kf[0][0] / 1e6, mp.k_xx_mn_m);
+    measure("fin_kyy", kf[1][1] / 1e6, mp.k_yy_mn_m);
+    measure("fin_cxx", cf[0][0] / 1e3, mp.c_xx_kns_m);
+    measure("fin_cyy", cf[1][1] / 1e3, mp.c_yy_kns_m);
+    assert_rel_close(eps_f, mp.eccentricity.unwrap(), 0.01, "VM199 finite bearing eccentricity vs MAPDL 0.275");
+    assert_rel_close(kf[0][0] / 1e6, mp.k_xx_mn_m, 0.025, "VM199 finite K_xx vs MAPDL 12.567 MN/m");
+    assert_rel_close(kf[1][1] / 1e6, mp.k_yy_mn_m, 0.025, "VM199 finite K_yy vs MAPDL 8.712 MN/m");
+    assert_rel_close(cf[0][0] / 1e3, mp.c_xx_kns_m, 0.045, "VM199 finite C_xx vs MAPDL 225.4 kNs/m");
+    assert_rel_close(cf[1][1] / 1e3, mp.c_yy_kns_m, 0.015, "VM199 finite C_yy vs MAPDL 287.1 kNs/m");
 }
 
 #[test]
@@ -293,9 +301,14 @@ fn vm261_shaft_on_isotropic_bearings_critical_modes_match_mapdl() {
     }
     assert!(distinct_rpm.len() >= 2, "VM261 expected >= 2 distinct bending modes, got {distinct_rpm:?}");
 
-    // 4% tolerance covers stationary 0 rpm Euler-beam bending frequency vs forward synchronous whirl
-    // (rotary/gyroscopic stiffening shifts forward critical speed slightly upward in MAPDL).
-    assert_rel_close(distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[0], 0.04, "VM261 1st critical speed vs 4950 rpm");
-    assert_rel_close(distinct_rpm[1], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[1], 0.05, "VM261 2nd critical speed vs 10500 rpm");
-    assert_rel_close(distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.mapdl_critical_rpm[0], 0.05, "VM261 1st critical speed vs MAPDL 5107 rpm");
+    // Observed: 1st critical +1.0 % from the 4950 rpm target and -2.1 % from MAPDL 5107 rpm, 2nd critical +0.01 % from
+    // 10500 rpm (target quoted to three figures, so 1 %). The 0 rpm Euler-beam bending frequency vs the forward
+    // synchronous whirl (rotary/gyroscopic stiffening shifts the MAPDL forward critical speed upward) explains
+    // the MAPDL gap: 3.5 % is 1.6 x observed; 1.5 % on the 1st target.
+    measure("vm261_crit1_vs_target", distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[0]);
+    measure("vm261_crit2_vs_target", distinct_rpm[1], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[1]);
+    measure("vm261_crit1_vs_mapdl", distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.mapdl_critical_rpm[0]);
+    assert_rel_close(distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[0], 0.015, "VM261 1st critical speed vs 4950 rpm");
+    assert_rel_close(distinct_rpm[1], ds.vm261_shaft_on_isotropic_bearings.target_critical_rpm[1], 0.01, "VM261 2nd critical speed vs 10500 rpm");
+    assert_rel_close(distinct_rpm[0], ds.vm261_shaft_on_isotropic_bearings.mapdl_critical_rpm[0], 0.035, "VM261 1st critical speed vs MAPDL 5107 rpm");
 }

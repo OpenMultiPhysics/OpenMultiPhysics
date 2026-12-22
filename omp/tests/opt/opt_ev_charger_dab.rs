@@ -119,6 +119,29 @@ fn opt_ev_charger_dab_check_layout_nominal_and_pareto() {
     let opt = p.opt.as_ref().expect("opt setup");
     let eff = eval_measurement(&opt.objectives[0].expr, &res, &[], "").unwrap();
     let thd = eval_measurement(&opt.objectives[1].expr, &res, &[], "").unwrap();
+    measure("dab_nominal_eff_pct", eff, 98.3);
+    measure("dab_nominal_thd_pct", thd, 0.71);
+
+    // Phasor energy balance (independent of the efficiency expression): the 3-phase grid power at (almost) unity power
+    // factor is P = sqrt(3) V_LL I_rms, with V_LL = 480 V (the demo drives each phase with V_LL sqrt(2/3) peak). The
+    // reactive current of the 15 uF filter capacitors (omega C V_ph = 1.6 A of 91.5 A) lowers cos(phi) to 0.9998, and
+    // 0.7 % THD adds 0.003 % to the rms, so the neglected terms move the ratio P_current / P_meter by at most 2.5e-4
+    // (1 / cos(phi) = 1.0002 plus the rms increase). Observed 5.6e-5; the bound is 2.5e-4, still far below a real power error.
+    let p_grid_w = eval_measurement(
+        "((at_time(\"GridA.energy delivered\", 0.08) - at_time(\"GridA.energy delivered\", 0.03)) + (at_time(\"GridB.energy delivered\", 0.08) - at_time(\"GridB.energy delivered\", 0.03)) + (at_time(\"GridC.energy delivered\", 0.08) - at_time(\"GridC.energy delivered\", 0.03))) / 0.05",
+        &res,
+        &[],
+        "",
+    )
+    .unwrap();
+    let i_rms = eval_measurement("rms(\"LgridA.current\", 0.03, 0.08)", &res, &[], "").unwrap();
+    let p_from_current = 3.0_f64.sqrt() * 480.0 * i_rms;
+    measure("dab_grid_power_from_current_w", p_from_current, p_grid_w);
+    assert!(
+        (p_from_current / p_grid_w - 1.0).abs() < 2.5e-4,
+        "grid power from phase current {p_from_current:.0} W vs energy-meter power {p_grid_w:.0} W"
+    );
+
     assert!(eff > 97.5 && eff < 99.8, "nominal efficiency = {eff:.2} % out of physical range");
     assert!(thd > 0.2 && thd < 5.0, "nominal AC current THD = {thd:.2} % out of expected range");
 
@@ -129,6 +152,7 @@ fn opt_ev_charger_dab_check_layout_nominal_and_pareto() {
     }
     let opt_res = run_optimization(&p_opt, &AtomicBool::new(false), None).expect("opt_ev_charger_dab optimization");
     let feasible: Vec<_> = opt_res.candidates.iter().filter(|c| c.status == EvalStatus::Ok && c.feasible).collect();
+    measure("dab_feasible_count", feasible.len() as f64, 8.0);
     assert!(feasible.len() >= 3, "expected >= 3 feasible candidates, got {}", feasible.len());
     for c in &feasible {
         assert!(c.objectives[0] > 97.0, "feasible efficiency too low: {}", c.objectives[0]);

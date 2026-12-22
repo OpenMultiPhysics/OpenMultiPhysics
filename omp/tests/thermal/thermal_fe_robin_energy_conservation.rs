@@ -54,6 +54,7 @@ fn lumped_fe_pair_conserves_energy() {
     let tf = (486.0 * 400.0 + 486.0 * 293.15) / 972.0;
     for (dt, tol) in [(100.0, 0.01), (600.0, 0.15)] {
         let (th, tb) = final_temperatures(dt);
+        measure(&format!("lumped_settled_error_k_dt{dt}"), (th - tf).abs().max((tb - tf).abs()), 0.0);
         assert!(
             (th - tf).abs() < tol && (tb - tf).abs() < tol,
             "dt = {dt} s: lumped {th} K, FE mean {tb} K vs energy balance {tf} K (tolerance {tol} K)"

@@ -10,8 +10,14 @@
 //!   - Compressor electrical power: 45.8 kW (Amesim) / 49.4 kW (measured)
 //!   - Heating COP: 3.7 (Amesim) / 3.3 (measured)
 //!   - Receiver / low-side pressure: 34.4 bar (Amesim) / 34.5 bar (measured)
-//! - Also sweeps gas cooler pressure (85, 92, 105 bar) to verify the characteristic transcritical
-//!   CO2 heating-COP optimum and exact first-law closure across all components.
+//! - Only the 92 bar operating point is run (at two gas-cooler segment counts). There is no gas-cooler pressure
+//!   sweep and no check of the heating-COP optimum. The first-law closure check reuses the model's own
+//!   `f_loss` setting, so it tests the energy bookkeeping of the cycle, not an independent value.
+//! - The unit parameters (displacement, `eta_is`, heat-exchanger UA values) are set for a ~170 kW class unit and
+//!   are not published by the reference, so the comparison is an agreement check, not a validation. The model
+//!   lies within 4 % of the measured unit (heat rejection, compressor power, COP, low-side pressure; bands 3-6 %)
+//!   and 12 % from the Amesim result in compressor power and COP (band 18 %), where Amesim itself is 7 % and 12 %
+//!   from the measurement.
 //!
 //! Reference provenance:
 //! - Solver: Simcenter Amesim 17.
@@ -165,18 +171,39 @@ fn transcritical_r744_heat_pump_agrees_with_amesim_and_measurements() {
         q_ev + (1.0 - f_loss) * p_shaft
     );
 
-    // Cross-solver & experimental agreement envelope: 15% covers differences between the 1D
-    // lumped-parameter cycle and the multi-compressor/ejector/fin-coil Amesim 17 dynamic plant
-    // model (note Amesim itself differs from the measured COP by 12% and compressor power by 7%).
+    measure("q_gc_kw", q_gc, am.gas_cooler_duty_kw);
+    measure("q_gc_vs_measured_kw", q_gc, ms.gas_cooler_duty_kw);
+    measure("p_elec_kw", p_elec, am.compressor_power_kw);
+    measure("p_elec_vs_measured_kw", p_elec, ms.compressor_power_kw);
+    measure("cop_heating", cop, am.cop_heating);
+    measure("cop_vs_measured", cop, ms.cop_heating);
+    measure("p_low_bar", p_low_bar, am.receiver_pressure_bar);
+    measure("firstlaw_q_gc_vs_sum", q_gc, q_ev + (1.0 - f_loss) * p_shaft);
+    // Observed against Amesim 17: Q_gc -1.5 %, P_el +12.0 %, COP -12.2 %, p_low -2.4 %; against the measured unit:
+    // Q_gc -1.5 %, P_el +3.8 %, COP -1.5 %, p_low -2.7 %. Amesim itself differs from the measurement by 7 % in
+    // compressor power and 12 % in COP (and none in Q_gc), so the model tracks the measurement and the Amesim
+    // bands carry that gap: 18 % is 1.5 x the observed P_el and COP deviations, Q_gc and p_low sit within 2 x of
+    // their observed values. The unit parameters (displacement, isentropic efficiency, UA values) are not
+    // published; they were set for the class of the unit, so these are agreement bands, not a validation.
     assert!(
-        rel(q_gc, am.gas_cooler_duty_kw) < 0.15,
+        rel(q_gc, am.gas_cooler_duty_kw) < 0.03,
         "Q_gc {q_gc:.1} kW vs Amesim {:.1} kW",
         am.gas_cooler_duty_kw
+    );
+    assert!(
+        rel(q_gc, ms.gas_cooler_duty_kw) < 0.03,
+        "Q_gc {q_gc:.1} kW vs measured {:.1} kW",
+        ms.gas_cooler_duty_kw
     );
     assert!(
         rel(p_elec, am.compressor_power_kw) < 0.18,
         "P_elec {p_elec:.1} kW vs Amesim {:.1} kW (measured {:.1} kW)",
         am.compressor_power_kw,
+        ms.compressor_power_kw
+    );
+    assert!(
+        rel(p_elec, ms.compressor_power_kw) < 0.06,
+        "P_elec {p_elec:.1} kW vs measured {:.1} kW",
         ms.compressor_power_kw
     );
     assert!(
@@ -186,9 +213,19 @@ fn transcritical_r744_heat_pump_agrees_with_amesim_and_measurements() {
         ms.cop_heating
     );
     assert!(
-        rel(p_low_bar, am.receiver_pressure_bar) < 0.12,
+        rel(cop, ms.cop_heating) < 0.03,
+        "COP {cop:.2} vs measured {:.2}",
+        ms.cop_heating
+    );
+    assert!(
+        rel(p_low_bar, am.receiver_pressure_bar) < 0.05,
         "p_low {p_low_bar:.2} bar vs Amesim {:.1} bar (measured {:.1} bar)",
         am.receiver_pressure_bar,
+        ms.receiver_pressure_bar
+    );
+    assert!(
+        rel(p_low_bar, ms.receiver_pressure_bar) < 0.05,
+        "p_low {p_low_bar:.2} bar vs measured {:.1} bar",
         ms.receiver_pressure_bar
     );
 }

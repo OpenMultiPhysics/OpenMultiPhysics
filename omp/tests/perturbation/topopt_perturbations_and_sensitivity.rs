@@ -101,7 +101,24 @@ fn assert_viewable_topopt_2d(label: &str, r: &CaseResult) {
         "{label}: non-finite entry in TopologySnapshot primary_field"
     );
     assert!(!snap.contours.is_empty(), "{label}: expected non-empty 2D iso-contours in TopologySnapshot");
-    assert!(!r.fields.is_empty(), "{label}: expected at least one 2D FieldResult");
+    assert!(
+        !r.fields.is_empty() || !r.pde_fields.is_empty(),
+        "{label}: expected at least one 2D FieldResult or PdeFieldViz"
+    );
+    if !r.pde_fields.is_empty() {
+        let pf = &r.pde_fields[0];
+        assert!(
+            !pf.nodes.is_empty() && !pf.tris.is_empty() && !pf.frames.is_empty(),
+            "{label}: empty mesh or frames in PdeFieldViz '{}'",
+            pf.field
+        );
+        let vals = &pf.frames.last().unwrap().values;
+        assert!(
+            !vals.is_empty() && vals.iter().all(|v| v.is_finite()),
+            "{label}: non-finite or empty values in PdeFieldViz '{}'",
+            pf.field
+        );
+    }
 }
 
 /// Builds a small structured 2D `Tri3` mesh on `[0, lx] x [0, ly]` (2 triangles per cell).
@@ -165,6 +182,33 @@ fn simp_mbb_bracket_scaling_and_parameter_sensitivity() {
         let c_base = metric(&base_r, comp, "final compliance");
         let c_init = metric(&base_r, comp, "initial compliance");
         let vf_base = metric(&base_r, comp, "volume fraction");
+        // Verify the emitted 2D density PdeFieldViz matches the reported final volume fraction.
+        let rho_viz = base_r
+            .pde_fields
+            .iter()
+            .find(|f| f.comp == comp && f.field == "2D density field")
+            .unwrap_or_else(|| panic!("{base_label}: missing '2D density field' in r.pde_fields"));
+        let rho_vals = &rho_viz.frames.last().unwrap().values;
+        let rho_sum: f64 = rho_vals.iter().map(|&v| f64::from(v)).sum();
+        // `TopOptProblem::volume_fraction` divides by non-void domain elements (`!is_void[i]`),
+        // whereas case 1 (Pin-Loaded Clevis Bracket) pads passive void cutouts with 0.0 in the grid.
+        let n_domain = if case_idx == 1 {
+            let pr = omp::pde::topopt::TopOptProblem::clevis_bracket_2d(72, 24, 0.45, 2.0);
+            let n_elem_dom = pr.passive.as_deref().map_or(72 * 24, |ps| ps.iter().filter(|p| **p != Some(false)).count());
+            // `push_quad_scalar_field` emits 4 corner vertices per Q4 element (4 * 72 * 24 values).
+            n_elem_dom * (rho_vals.len() / (72 * 24))
+        } else {
+            rho_vals.len()
+        };
+        let rho_mean = rho_sum / n_domain as f64;
+        assert!(
+            rho_vals.iter().all(|&v| (-1e-5..=1.0 + 1e-5).contains(&f64::from(v))),
+            "{base_label}: density field out of [0, 1]"
+        );
+        assert!(
+            (rho_mean - vf_base).abs() < 1.0e-2,
+            "{base_label}: active-domain density mean {rho_mean:.4} != volume fraction {vf_base:.4}"
+        );
         assert!(
             c_base > 0.0 && c_base < c_init,
             "{base_label}: expected strict compliance reduction ({c_base:.4e} vs init {c_init:.4e})"
@@ -286,7 +330,9 @@ fn simp_mbb_bracket_scaling_and_parameter_sensitivity() {
 fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
     let comp = "Solid_Adv_Bracket";
 
-    // Case 0: Langelaar 45-deg AM overhang bracket — vol_frac & r_min sensitivity.
+    // --- 1. Physical perturbations FIRST (nominal r_min and nominal mesh nx x ny) ---
+
+    // Case 0: Langelaar 45-deg AM overhang bracket — vol_frac sensitivity.
     let mut am_c = Vec::new();
     for &vf in &[0.35_f64, 0.55] {
         let mut p = demo_id("topopt_bracket_stress_am");
@@ -311,22 +357,7 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
         am_c[0]
     );
 
-    for &rmin in &[1.2_f64, 2.2] {
-        let mut p = demo_id("topopt_bracket_stress_am");
-        set_comp_attr(&mut p, comp, "r_min", Value::Num(rmin));
-        let r = run(&p, 0);
-        let label = format!("bracket_am/rmin_{rmin:.1}");
-        assert_all_finite(&label, &r);
-        assert_audit_pass(&label, &p, &r);
-        let c_init = metric(&r, comp, "initial_objective");
-        let c_fin = metric(&r, comp, "final_objective");
-        assert!(
-            c_fin > 0.0 && c_fin < c_init,
-            "{label}: AM compliance did not improve ({c_fin:.4e} vs init {c_init:.4e})"
-        );
-    }
-
-    // Case 1: Stress-constrained qp-KS bracket — sigma_allow_mpa & mesh resolution sensitivity.
+    // Case 1: Stress-constrained qp-KS bracket — sigma_allow_mpa sensitivity.
     let mut peak_stresses = Vec::new();
     for &sigma_allow in &[180.0_f64, 220.0, 300.0] {
         let mut p = demo_id("topopt_bracket_stress_am");
@@ -343,7 +374,6 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
             max_vm > 0.0 && max_vm <= sigma_allow + 1e-3,
             "{label}: peak von Mises {max_vm:.2} MPa exceeded allowable {sigma_allow:.1} MPa"
         );
-        // KS aggregation overestimates max stress smoothly and is directly constrained <= sigma_allow.
         assert!(
             ks_vm <= sigma_allow + 2.0,
             "{label}: KS von Mises {ks_vm:.2} MPa exceeded allowable {sigma_allow:.1} MPa + 2 MPa tol"
@@ -357,28 +387,12 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
         peak_stresses[2]
     );
 
-    for &(nx, ny) in &[(16_i64, 8_i64), (28, 14)] {
+    // Case 2: Modal eigenfrequency maximization — vol_frac sensitivity.
+    for &vf in &[0.35_f64, 0.55] {
         let mut p = demo_id("topopt_bracket_stress_am");
-        set_comp_attr(&mut p, comp, "nx", Value::Int(nx));
-        set_comp_attr(&mut p, comp, "ny", Value::Int(ny));
-        let r = run(&p, 1);
-        let label = format!("bracket_stress/mesh_{nx}x{ny}");
-        assert_all_finite(&label, &r);
-        assert_audit_pass(&label, &p, &r);
-        let c_init = metric(&r, comp, "initial_objective");
-        let c_fin = metric(&r, comp, "final_objective");
-        assert!(
-            c_fin > 0.0 && c_fin < c_init,
-            "{label}: stress-constrained compliance did not decrease ({c_fin:.4e} vs init {c_init:.4e})"
-        );
-    }
-
-    // Case 2: Modal eigenfrequency maximization — vol_frac & r_min sensitivity.
-    for &(key, val) in &[("vol_frac", 0.35_f64), ("vol_frac", 0.55), ("r_min", 1.2), ("r_min", 2.2)] {
-        let mut p = demo_id("topopt_bracket_stress_am");
-        set_comp_attr(&mut p, comp, key, Value::Num(val));
+        set_comp_attr(&mut p, comp, "vol_frac", Value::Num(vf));
         let r = run(&p, 2);
-        let label = format!("bracket_modal/{key}_{val:.2}");
+        let label = format!("bracket_modal/vol_frac_{vf:.2}");
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         let f1_init = metric(&r, comp, "initial_objective");
@@ -418,6 +432,54 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
         th_tmax[0] > th_tmax[1] && th_tmax[1] > th_tmax[2],
         "bracket_thermal: expected strictly decreasing max_temp_k across vol_frac [0.30, 0.45, 0.60], got {th_tmax:?}"
     );
+
+    // --- 2. Numerical / discretization perturbations SECOND (filter radius r_min & mesh nx x ny) ---
+
+    for &rmin in &[1.2_f64, 2.2] {
+        let mut p = demo_id("topopt_bracket_stress_am");
+        set_comp_attr(&mut p, comp, "r_min", Value::Num(rmin));
+        let r = run(&p, 0);
+        let label = format!("bracket_am/rmin_{rmin:.1}");
+        assert_all_finite(&label, &r);
+        assert_audit_pass(&label, &p, &r);
+        let c_init = metric(&r, comp, "initial_objective");
+        let c_fin = metric(&r, comp, "final_objective");
+        assert!(
+            c_fin > 0.0 && c_fin < c_init,
+            "{label}: AM compliance did not improve ({c_fin:.4e} vs init {c_init:.4e})"
+        );
+    }
+
+    for &(nx, ny) in &[(16_i64, 8_i64), (28, 14)] {
+        let mut p = demo_id("topopt_bracket_stress_am");
+        set_comp_attr(&mut p, comp, "nx", Value::Int(nx));
+        set_comp_attr(&mut p, comp, "ny", Value::Int(ny));
+        let r = run(&p, 1);
+        let label = format!("bracket_stress/mesh_{nx}x{ny}");
+        assert_all_finite(&label, &r);
+        assert_audit_pass(&label, &p, &r);
+        let c_init = metric(&r, comp, "initial_objective");
+        let c_fin = metric(&r, comp, "final_objective");
+        assert!(
+            c_fin > 0.0 && c_fin < c_init,
+            "{label}: stress-constrained compliance did not decrease ({c_fin:.4e} vs init {c_init:.4e})"
+        );
+    }
+
+    for &rmin in &[1.2_f64, 2.2] {
+        let mut p = demo_id("topopt_bracket_stress_am");
+        set_comp_attr(&mut p, comp, "r_min", Value::Num(rmin));
+        let r = run(&p, 2);
+        let label = format!("bracket_modal/r_min_{rmin:.2}");
+        assert_all_finite(&label, &r);
+        assert_audit_pass(&label, &p, &r);
+        let f1_init = metric(&r, comp, "initial_objective");
+        let f1_fin = metric(&r, comp, "f1_hz");
+        assert!(
+            f1_init > 0.0 && f1_fin > f1_init,
+            "{label}: fundamental frequency f1 did not increase ({f1_fin:.2} Hz vs init {f1_init:.2} Hz)"
+        );
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -583,7 +645,8 @@ fn coldplate_cht_reynolds_weight_volfrac_and_implicit_sensitivity() {
 fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
     let comp = "Wave_Inverse_Design";
 
-    // Case 0: RF WR-90 Bandpass — vol_frac sweep + coarser resolution perturbation.
+    // Case 0: RF WR-90 Bandpass — vol_frac sweep (strictly monotonic, <= vf + 0.03) + coarser resolution perturbation.
+    let mut vf_got_bp = Vec::new();
     for &vf in &[0.35_f64, 0.50, 0.65] {
         let mut p = demo_id("topopt_wave_inverse_design");
         set_comp_attr(&mut p, comp, "vol_frac", Value::Num(vf));
@@ -592,6 +655,10 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         assert_viewable_topopt_2d(&label, &r);
+
+        let vf_f = metric(&r, comp, "volume_fraction");
+        assert!(vf_f <= vf + 0.03, "{label}: volume_fraction {vf_f:.4} exceeded target {vf:.2} + 0.03");
+        vf_got_bp.push(vf_f);
 
         let s11 = metric(&r, comp, "final_s11_sq");
         let s21 = metric(&r, comp, "final_s21_sq");
@@ -603,6 +670,10 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
         );
         assert!(s21 > s21_init, "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})");
     }
+    assert!(
+        vf_got_bp[0] < vf_got_bp[1] && vf_got_bp[1] < vf_got_bp[2],
+        "wave_wr90_bp: volume_fraction must grow strictly with target vol_frac ({vf_got_bp:?})"
+    );
 
     {
         let mut p = demo_id("topopt_wave_inverse_design");
@@ -624,7 +695,9 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
         assert!(s21 > s21_init, "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})");
     }
 
-    // Case 2: Acoustic Reactive Muffler — vol_frac sweep must maintain positive TL gain > 2.0 dB.
+    // Case 2: Acoustic Reactive Muffler — vol_frac sweep must maintain positive TL gain > 2.0 dB
+    // and satisfy vol_f <= vf + 0.03 monotonically.
+    let mut vf_got_muf = Vec::new();
     for &vf in &[0.35_f64, 0.50, 0.65] {
         let mut p = demo_id("topopt_wave_inverse_design");
         set_comp_attr(&mut p, comp, "vol_frac", Value::Num(vf));
@@ -632,9 +705,16 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
         let label = format!("wave_muffler/vf_{vf:.2}");
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
+        let vf_f = metric(&r, comp, "volume_fraction");
+        assert!(vf_f <= vf + 0.03, "{label}: volume_fraction {vf_f:.4} exceeded target {vf:.2} + 0.03");
+        vf_got_muf.push(vf_f);
         let tl_gain = metric(&r, comp, "tl_gain_db");
         assert!(tl_gain > 2.0, "{label}: expected acoustic muffler tl_gain_db > 2.0 dB, got {tl_gain:.3} dB");
     }
+    assert!(
+        vf_got_muf[0] < vf_got_muf[1] && vf_got_muf[1] < vf_got_muf[2],
+        "wave_muffler: volume_fraction must grow strictly with target vol_frac ({vf_got_muf:?})"
+    );
 
     // Non-default problem variants: RF 90-deg Dielectric Bend and Acoustic Sound Barrier 2D.
     for variant in ["RF 90-deg Dielectric Bend", "Acoustic Sound Barrier 2D"] {
@@ -869,12 +949,28 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
     let rebuild_pct = metric(&r, comp, "rebuild_success_pct");
     assert!((rebuild_pct - 100.0).abs() < 1e-9, "{label}: expected rebuild_success_pct == 100.0, got {rebuild_pct:.3}");
     let study = r.topopt.as_ref().expect("r.topopt study");
-    let any_stage1 = study.candidates.iter().any(|c| c.highest_stage_reached >= 1);
-    if any_stage1 {
-        let p99 = opt_metric(&r, comp, "p99_von_mises_mpa")
-            .unwrap_or_else(|| panic!("{label}: Stage 1 reached but p99_von_mises_mpa metric missing"));
-        assert!(p99.is_finite() && p99 > 0.0, "{label}: invalid p99_von_mises_mpa = {p99}");
-    }
+    let n_stage1 = study.candidates.iter().filter(|c| c.highest_stage_reached >= 1).count();
+    measure("ipm_perturbed_candidates", study.candidates.len() as f64, f64::NAN);
+    measure("ipm_perturbed_stage1_reached", n_stage1 as f64, f64::NAN);
+    let stage0_rejections: Vec<Vec<&str>> = study
+        .candidates
+        .iter()
+        .filter(|c| c.highest_stage_reached == 0)
+        .map(|c| c.constraints.iter().filter(|k| k.violation > 0.0).map(|k| k.name.as_str()).collect())
+        .collect();
+    // The perturbed spec (overspeed 1.15, 120 C magnets) must still let at least one candidate pass the Stage 0 DFM
+    // gate, otherwise the stress check below would never run and the case would exercise nothing past Stage 0.
+    assert!(
+        n_stage1 > 0,
+        "{label}: no candidate reached Stage 1 ({} candidates; Stage 0 violations: {stage0_rejections:?})",
+        study.candidates.len()
+    );
+    let p99 = opt_metric(&r, comp, "p99_von_mises_mpa")
+        .unwrap_or_else(|| panic!("{label}: Stage 1 reached but p99_von_mises_mpa metric missing"));
+    measure("ipm_perturbed_p99_mpa", p99, f64::NAN);
+    // Observed 81.1 MPa (4 of 6 candidates reached Stage 1). A Stage-1 survivor must stay below the lamination yield
+    // stress of 420 MPa (preset `rotor_yield_pa`), the physical ceiling of the allowable stress gate.
+    assert!(p99.is_finite() && p99 > 0.0 && p99 < 420.0, "{label}: invalid p99_von_mises_mpa = {p99}");
     assert!(
         study.uq_report.is_some()
             && opt_metric(&r, comp, "uq_feasible_rate_pct").is_some()

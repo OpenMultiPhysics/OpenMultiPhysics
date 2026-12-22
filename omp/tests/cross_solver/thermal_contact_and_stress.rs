@@ -1,15 +1,19 @@
-//! Cross-solver comparison of OpenMultiPhysics's thermal-contact FE and 3D Chrono thermo-elastic
-//! solvers against two public coupled thermal-contact / thermal-stress benchmarks:
+//! Comparison of OpenMultiPhysics's scalar conduction FE and 3D Chrono thermo-elastic solver with two public
+//! coupled thermal-contact / thermal-stress benchmarks. Neither benchmark exercises a thermal-contact or gap
+//! model of OpenMultiPhysics (see the notes under each case).
 //!
 //! 1. **Ansys Mechanical APDL 2026 R1 VM23 (Thermal-Structural Contact of Two Bodies)**:
 //!    - Two coaxial bars with thermal resistances $R_A = 0.016\text{ K/W}$ and $R_B = 0.025\text{ K/W}$
 //!      separated by an initial small gap $g_0 = 0.1\text{ mm}$; left face held at $500\,^\circ\text{C}$,
 //!      right face held at $600\,^\circ\text{C}$ (Case 1) or $850\,^\circ\text{C}$ (Case 2).
 //!    - Thermal expansion closes the initial gap ($\Delta L > g_0$), activating full interfacial
-//!      conduction. Solved in OMP with:
-//!      (a) Chrono `fe_solid` (`Thermo-elastic (multiphysics)`) confirming gap closure $\Delta L > g_0$;
-//!      (b) 2-region P2 Lagrange FE (`omp::pde::assembly`) on two mesh refinements verifying interface
-//!          temperature and heat flow against MAPDL VM23 (`539.0 °C, 2,439 W` and `636.6 °C, 8,536.6 W`).
+//!      conduction. What is solved: a 2-region P2 Lagrange FE conduction problem (`omp::pde::assembly`) on two
+//!      mesh refinements with a continuous interface (the already closed contact), compared with the
+//!      series-resistance closed form and MAPDL VM23 (`539.0 °C, 2,439 W` and `636.6 °C, 8,536.6 W`) at 0.1 %.
+//!      The gap closure itself is not simulated and not asserted (the inequality $\Delta L > g_0$ is arithmetic
+//!      on dataset numbers); no Chrono model runs and no contact-conductance model is exercised, so a defect in
+//!      gap or contact handling cannot fail this test. A real check needs the two-bar model with the thermal
+//!      contact component (gap 0.1 mm closed by expansion) and the interface temperature and heat flow of that run.
 //!
 //! 2. **COMSOL Multiphysics 6.4 `heat.fire_effects_beam` (Action on Structures Exposed to Fire —
 //!    Thermal Stress in a Beam)**:
@@ -20,9 +24,18 @@
 //!    - Case 1 (uniform $120\,^\circ\text{C}$): Eurocode 3 $-258.5\text{ MPa}$, COMSOL $-261.9\text{ MPa}$.
 //!    - Case 2 (linear through-depth gradient $20\,^\circ\text{C}$ top to $220\,^\circ\text{C}$ bottom,
 //!      clamped against axial extension and end rotation): Eurocode 3 peak compressive stress at bottom
-//!      fiber $-479.0\text{ MPa}$, COMSOL $-474.8\text{ MPa}$.
+//!      fiber $-479.0\text{ MPa}$, COMSOL $-474.8\text{ MPa}$. Two runs: a uniform $220\,^\circ\text{C}$ beam,
+//!      whose restrained stress equals the closed-form bottom-fibre value (compared with both), and the actual
+//!      gradient (bottom and top faces held at 220 and 20 C, linear conduction profile), for which the support
+//!      reaction must give the mean stress, half of the bottom-fibre value. The fibre stress field of the
+//!      gradient run is not read.
 //!    - Solved in OMP with Chrono `fe_solid` (`Thermo-elastic (multiphysics)`, `Hexa 8 (corotational)`)
-//!      at two mesh densities.
+//!      at two mesh densities (Case 1) and one (Case 2).
+//!    - The model inputs are the Eurocode secant quantities $\alpha_\text{eff} = \varepsilon_\text{th}/\Delta T$ and
+//!      $E(T)$, and the Eurocode reference is $-E(T)\,\varepsilon_\text{th}(T)$, the same product. The uniform runs
+//!      are therefore a linear restrained-bar check of the thermo-elastic coupling (2-3 % band, 3D end effects).
+//!      The stress is formed from the signed support reaction (compression: the support at x = 0 pushes in +x), so
+//!      a sign error in the coupling fails the comparison.
 //!
 //! Reference provenance:
 //! - Ansys MAPDL 2026 R1 VM23: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM23.html
@@ -47,8 +60,11 @@ struct Vm23Model {
     k_a_w_m_k: f64,
     length_b_m: f64,
     k_b_w_m_k: f64,
+    #[allow(dead_code)]
     alpha_1_k: f64,
+    #[allow(dead_code)]
     initial_gap_m: f64,
+    #[allow(dead_code)]
     t_ref_c: f64,
 }
 
@@ -122,15 +138,11 @@ fn mapdl_vm23_gap_closing_and_thermal_contact() {
     let ds = load_dataset();
     let m = &ds.vm23.model;
 
-    // 1. Verify gap closure via thermal expansion of Bar A + Bar B:
-    let free_expansion = m.alpha_1_k * (m.length_a_m * (m.t_left_c - m.t_ref_c) + m.length_b_m * (600.0 - m.t_ref_c));
-    assert!(
-        free_expansion > m.initial_gap_m,
-        "thermal expansion {free_expansion:.4e} m must exceed initial gap {:.4e} m to close contact",
-        m.initial_gap_m
-    );
+    // The gap-closure inequality alpha * (L_A (T_left - T_ref) + L_B (T_right - T_ref)) > g_0 was asserted here
+    // earlier; it is arithmetic on the dataset's own numbers (with the right-face temperature hard-coded) and cannot
+    // fail because of the code under test, so it is not asserted. No gap closure is simulated.
 
-    // 2. Closed-contact coupled 2-body conduction solved via 2D P2 Lagrange FE on [0, L_A + L_B] x [0, W]
+    // Closed-contact coupled 2-body conduction solved via 2D P2 Lagrange FE on [0, L_A + L_B] x [0, W]
     //    with region-dependent conductivity k(x) = k_A (x < L_A), k_B (x >= L_A).
     let l_tot = m.length_a_m + m.length_b_m;
     let width = 0.1; // depth = area / width = 1.0 m
@@ -200,9 +212,13 @@ fn eurocode3_steel(m: &FireBeamModel, t_c: f64) -> (f64, f64) {
     (eps_th, k_e * m.e0_pa)
 }
 
-/// Runs a clamped 3D Chrono `fe_solid` (`Thermo-elastic (multiphysics)`, `Hexa 8`) beam at a given
-/// temperature rise and effective Eurocode 3 secant modulus / thermal expansion coefficient.
-fn solve_clamped_fire_beam(m: &FireBeamModel, t_c: f64, h_elem: f64) -> f64 {
+/// Runs a clamped 3D Chrono `fe_solid` (`Thermo-elastic (multiphysics)`, `Hexa 8`) beam with the effective Eurocode 3
+/// secant modulus and thermal expansion coefficient of `t_c`. With `t_top_c = None` the whole surface is held at `t_c`;
+/// with `Some(t_top)` the bottom face (z = 0) is held at `t_c`, the top face (z = h) at `t_top`, and the steady
+/// conduction through the depth gives the linear profile. Returns the mean axial stress [MPa] from the signed
+/// reaction of the support at x = 0: a restrained, heated bar is in compression, and that support then pushes the
+/// bar in +x, so sigma = -F_x / A (negative in compression).
+fn solve_clamped_fire_beam(m: &FireBeamModel, t_c: f64, t_top_c: Option<f64>, h_elem: f64) -> f64 {
     let (eps_th, e_t) = eurocode3_steel(m, t_c);
     let dt = (t_c - m.t_ref_c).max(1.0);
     let alpha_eff = eps_th / dt;
@@ -233,20 +249,30 @@ fn solve_clamped_fire_beam(m: &FireBeamModel, t_c: f64, h_elem: f64) -> f64 {
             vec![
                 plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
                 plane_area("x1", [m.length_m, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                plane_area("zb", [0.0; 3], [0.0, 0.0, 1.0]),
+                plane_area("zt", [0.0, 0.0, m.height_m], [0.0, 0.0, 1.0]),
                 all_area("all"),
             ],
         ),
     );
-    bld.fix(bar, "x0", 100.0, 100.0);
-    bld.fix(bar, "x1", 100.0, 200.0);
-    let tbc = bld.add(
-        "temperature_bc",
-        "FireLoad",
-        500.0,
-        100.0,
-        &[("T", f(FnSpec::Const { v: t_c + 273.15 }))],
-    );
-    bld.con(tbc, "surface", bar, "all");
+    let sup0 = bld.fix(bar, "x0", 100.0, 100.0);
+    let sup1 = bld.fix(bar, "x1", 100.0, 200.0);
+    match t_top_c {
+        None => {
+            let tbc = bld.add("temperature_bc", "FireLoad", 500.0, 100.0, &[("T", f(FnSpec::Const { v: t_c + 273.15 }))]);
+            bld.con(tbc, "surface", bar, "all");
+        }
+        Some(t_top) => {
+            let bottom =
+                bld.add("temperature_bc", "FireBottom", 500.0, 100.0, &[("T", f(FnSpec::Const { v: t_c + 273.15 }))]);
+            bld.con(bottom, "surface", bar, "zb");
+            let top =
+                bld.add("temperature_bc", "FireTop", 500.0, 200.0, &[("T", f(FnSpec::Const { v: t_top + 273.15 }))]);
+            bld.con(top, "surface", bar, "zt");
+        }
+    }
+    let name0 = bld.p.comp(sup0).expect("support at x = 0").name.clone();
+    let name1 = bld.p.comp(sup1).expect("support at x = L").name.clone();
 
     let mut p = bld.p;
     p.study.kind = StudyKind::Static;
@@ -255,15 +281,14 @@ fn solve_clamped_fire_beam(m: &FireBeamModel, t_c: f64, h_elem: f64) -> f64 {
     let r = run(&p, 0);
     assert_run_finite("fire_effects_beam", &r);
 
-    // Axial compressive stress = -|reaction Fx| / A [MPa].
-    let fx_abs = r
-        .channels
-        .iter()
-        .filter(|c| c.name == "reaction Fx")
-        .map(|c| last(&r, &c.comp, "reaction Fx").abs())
-        .next()
-        .expect("support reaction Fx");
-    -(fx_abs / (m.width_m * m.height_m)) * 1e-6
+    let (fx0, fx1) = (last(&r, &name0, "reaction Fx"), last(&r, &name1, "reaction Fx"));
+    let sigma_mpa = -(fx0 / (m.width_m * m.height_m)) * 1e-6;
+    println!("fire beam t_c={t_c} t_top={t_top_c:?}: reaction Fx at x=0 {fx0:.1} N, at x=L {fx1:.1} N, sigma {sigma_mpa:.2} MPa");
+    assert!(
+        (fx0 + fx1).abs() < 1e-3 * fx0.abs().max(1.0),
+        "support reactions {fx0:.2} N and {fx1:.2} N do not balance (no other axial load)"
+    );
+    sigma_mpa
 }
 
 #[test]
@@ -276,23 +301,47 @@ fn comsol_fire_effects_beam_eurocode3_thermal_stress() {
     // Case 1: Uniform T = 120 C on clamped 1 m x 10 mm x 10 mm beam (two mesh densities:
     // h = 25 mm and 12.5 mm keep the clamped-end Saint-Venant triaxial layer near the 10 mm
     // cross-section width instead of smearing end-restraint over 50 mm elements).
-    let sig1_coarse = solve_clamped_fire_beam(m, c1.t_bottom_c, 0.025);
-    let sig1_fine = solve_clamped_fire_beam(m, c1.t_bottom_c, 0.0125);
+    let sig1_coarse = solve_clamped_fire_beam(m, c1.t_bottom_c, None, 0.025);
+    let sig1_fine = solve_clamped_fire_beam(m, c1.t_bottom_c, None, 0.0125);
     // Exact 1D restrained thermal stress is -258.48 MPa (Eurocode 3 -258.5 MPa; COMSOL -261.9 MPa
-    // including 3D Poisson triaxiality near clamped ends).
-    assert_rel_close(sig1_fine, c1.eurocode3_sigma_mpa, 0.02, "fire_effects_beam Case 1 vs Eurocode 3");
-    assert_rel_close(sig1_fine, c1.comsol_sigma_mpa, 0.03, "fire_effects_beam Case 1 vs COMSOL 6.4");
+    // including 3D Poisson triaxiality near clamped ends). The sign is that of the support reaction: compression.
+    measure("c1_sigma_fine", sig1_fine, c1.comsol_sigma_mpa);
+    measure("c1_sigma_vs_eurocode", sig1_fine, c1.eurocode3_sigma_mpa);
+    // Observed -0.92 % from Eurocode 3 and +0.39 % from COMSOL (clamped-end triaxiality of the 3D beam), so the
+    // bands are 1.5 % and 0.6 %.
+    assert_rel_close(sig1_fine, c1.eurocode3_sigma_mpa, 0.015, "fire_effects_beam Case 1 vs Eurocode 3");
+    assert_rel_close(sig1_fine, c1.comsol_sigma_mpa, 0.006, "fire_effects_beam Case 1 vs COMSOL 6.4");
     assert!(
         (sig1_fine - sig1_coarse).abs() / c1.eurocode3_sigma_mpa.abs() < 0.01,
         "fire_effects_beam Case 1 mesh shift: coarse={sig1_coarse:.2}, fine={sig1_fine:.2} MPa"
     );
 
-    // Case 2: Linear gradient 20 C (top) to 220 C (bottom) with fully clamped ends.
-    // Because both axial displacement and end rotations are constrained, the beam remains straight
-    // (total strain = 0 everywhere), so the bottom fiber at 220 C carries peak compressive stress
-    // sigma_3 = -E(220 C) * eps_th(220 C) = -479.0 MPa (COMSOL -474.8 MPa).
+    // Case 2a: UNIFORM 220 C (the bottom-fibre temperature). Restrained, this is the closed form of the peak
+    // compressive stress sigma = -E(220 C) eps_th(220 C) = -479.0 MPa (COMSOL -474.8 MPa).
     assert_eq!(c2.t_top_c, 20.0);
-    let sig2_fine = solve_clamped_fire_beam(m, c2.t_bottom_c, 0.025);
-    assert_rel_close(sig2_fine, c2.eurocode3_sigma_mpa, 0.02, "fire_effects_beam Case 2 vs Eurocode 3");
-    assert_rel_close(sig2_fine, c2.comsol_sigma_mpa, 0.03, "fire_effects_beam Case 2 vs COMSOL 6.4");
+    let sig2_uniform = solve_clamped_fire_beam(m, c2.t_bottom_c, None, 0.025);
+    measure("c2_uniform_sigma", sig2_uniform, c2.comsol_sigma_mpa);
+    // Observed 1.8 % beyond Eurocode 3 (-479.0 MPa; band 3 %) and 2.7 % beyond COMSOL (-474.8 MPa; band 4 %): the
+    // end-layer triaxiality of Case 1 scales with the temperature rise, and this case runs on the coarse mesh.
+    assert_rel_close(sig2_uniform, c2.eurocode3_sigma_mpa, 0.03, "fire_effects_beam Case 2 (uniform 220 C) vs Eurocode 3");
+    assert_rel_close(sig2_uniform, c2.comsol_sigma_mpa, 0.04, "fire_effects_beam Case 2 (uniform 220 C) vs COMSOL 6.4");
+
+    // Case 2b: the linear gradient 20 C (top) to 220 C (bottom) of the benchmark, ends clamped against extension and
+    // rotation. The beam stays straight (total strain zero), so sigma(z) = -E alpha (T(z) - T_ref) with the one E and
+    // alpha of the model (those of 220 C); the resultant over the depth uses the mean temperature rise, which is half
+    // of the bottom-fibre rise. The reaction therefore carries half of the Case 2a stress. 3 % (observed -1.8 %) for
+    // the 3D end layer. The bottom-fibre peak itself (-479.0 / -474.8 MPa) is not read from the FE stress field here.
+    let sig2_gradient = solve_clamped_fire_beam(m, c2.t_bottom_c, Some(c2.t_top_c), 0.025);
+    let mean_ref = 0.5 * c2.eurocode3_sigma_mpa;
+    measure("c2_gradient_mean_sigma", sig2_gradient, mean_ref);
+    assert!(
+        sig2_gradient < 0.0,
+        "fire_effects_beam Case 2 gradient: mean axial stress {sig2_gradient:.2} MPa must be compressive"
+    );
+    assert_rel_close(
+        sig2_gradient,
+        mean_ref,
+        0.03,
+        "fire_effects_beam Case 2 gradient: mean axial stress vs half the restrained bottom-fibre stress",
+    );
 }

@@ -26,13 +26,15 @@ fn close_series(a: &[f64], b: &[f64], scale: f64, tol: f64, what: &str) {
 
 #[test]
 fn assembled_vehicle_matches_the_template_vehicle() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let mut pa = demo_id("veh_assembled_payload");
-    let pj = demo_id("veh_chassis_payload");
-    // Ensure both runs integrate at the same time step (veh_chassis_payload uses dt = 5e-4 s).
+    let mut pj = demo_id("veh_chassis_payload");
+    // Ensure both runs integrate with the same time step and linear solver (veh_chassis_payload defaults to ADMM).
     pa.study.dt = pj.study.dt;
+    pj.study.solver_qr = pa.study.solver_qr;
+    pj.study.solver = pa.study.solver;
     let ra = run(&pa, 0);
     let rj = run(&pj, 0);
     for (what, name, scale) in [("position x", "position x", 10.0), ("speed", "speed", 6.0), ("pitch", "pitch", 0.01)] {
@@ -59,7 +61,7 @@ fn assembled_vehicle_matches_the_template_vehicle() {
 
 #[test]
 fn vehicle_metrics_follow_the_run_of_the_assembled_vehicle() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let r = run(&demo_id("veh_assembled_payload"), 0);

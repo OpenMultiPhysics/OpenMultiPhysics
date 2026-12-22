@@ -35,7 +35,8 @@ fn pointers_are_filled_from_the_stored_run() {
     let t = ok(&l, "render_report", json!({"template": tpl}));
     assert!(t.starts_with("# RC\n"), "{t}");
     let final_v: f64 = t.split("Final: ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
-    assert!((final_v - 4.96631).abs() < 2e-3, "{final_v}");
+    // the same RC step example is held to 1e-3 V of the closed form elsewhere (implicit integration at the output step)
+    assert!((final_v - 4.96631).abs() < 1e-3, "{final_v}");
     assert!(t.contains("Max: 4.966 V"), "{t}");
     assert!(t.contains(DISCLAIMER), "{t}");
     assert!(!t.contains("unresolved"), "{t}");
@@ -98,7 +99,18 @@ fn drive_cycle_scalars_are_available_as_values() {
     ok(&l, "load_example", json!({"name": "eff_pmsm_wltp"}));
     let t = ok(&l, "render_report", json!({"template": "{{value: battery_wh}}", "cycle": "wltp"}));
     let wh: f64 = t.trim_start().split_whitespace().next().unwrap().parse().unwrap_or_else(|_| panic!("{t}"));
-    // battery energy of the WLTP class 3 cycle is a few kWh for a passenger car
-    assert!(wh > 1500.0 && wh < 6000.0, "{wh}");
+    // The report and the `drive_cycle` tool simulate the same cycle with the same default map and vehicle, so the
+    // battery energy of the report equals the one printed by the tool (both are printed to whole Wh: 1 Wh).
+    let summary = ok(&l, "drive_cycle", json!({"cycle": "wltp"}));
+    let tool_wh: f64 = summary
+        .split_once("battery ")
+        .and_then(|(_, rest)| rest.trim_start().split(|c: char| c.is_whitespace() || c == ',').next())
+        .and_then(|x| x.parse().ok())
+        .unwrap_or_else(|| panic!("battery energy in:\n{summary}"));
+    crate::common::measure("report_battery_wh", wh, tool_wh);
+    assert!((wh - tool_wh).abs() <= 1.0, "report {wh} Wh vs drive_cycle tool {tool_wh} Wh");
+    // plausibility of the value itself: a passenger car needs 100 to 200 Wh/km on the 23.27 km WLTP class 3 cycle
+    // (observed 3138 Wh = 135 Wh/km)
+    assert!(wh > 100.0 * 23.27 && wh < 200.0 * 23.27, "{wh} Wh for 23.27 km");
     assert!(t.contains(DISCLAIMER), "{t}");
 }

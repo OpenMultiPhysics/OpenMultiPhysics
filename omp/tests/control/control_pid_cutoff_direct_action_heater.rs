@@ -17,6 +17,8 @@
 use crate::common::pid_cutoff::*;
 use crate::common::*;
 
+const PID_CUTOFF: (&str, &str, &str) = ("ctl_pid", "below_min", "Switch off");
+
 /// Plant B: heated thermal mass with a loss, heater power driven by the PID (direct action).
 fn plant_b(t_end: f64) -> Project {
     let mut b = B::new("PID cut-off: heater", "");
@@ -30,7 +32,7 @@ fn plant_b(t_end: f64) -> Project {
     );
     let src = b.add("th_heat_source", "Heater", -150.0, 0.0, &[("P", f(FnSpec::Const { v: 0.0 }))]);
     b.add(
-        "ctl_pid",
+        PID_CUTOFF.0,
         "HeaterPID",
         -150.0,
         -120.0,
@@ -41,7 +43,7 @@ fn plant_b(t_end: f64) -> Project {
             ("kp", n(20.0)),
             ("u_min", n(50.0)),
             ("u_max", n(500.0)),
-            ("below_min", ch("Switch off")),
+            (PID_CUTOFF.1, ch(PID_CUTOFF.2)),
             ("off_margin", n(40.0)),
             ("min_off", n(0.0)),
             ("min_on", n(0.0)),

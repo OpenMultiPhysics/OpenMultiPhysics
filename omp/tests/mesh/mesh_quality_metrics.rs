@@ -19,7 +19,7 @@ fn close(a: f64, b: f64, tol: f64, what: &str) {
 }
 
 #[test]
-fn e7a_quality_of_triangles() {
+fn quality_of_triangles() {
     let eq = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, S3 / 2.0, 0.0]];
     let q = elem_quality(CellKind::Tri, &eq, None);
     close(q.skew_equiangle, 0.0, 1e-12, "equilateral skew");
@@ -45,7 +45,7 @@ fn e7a_quality_of_triangles() {
 }
 
 #[test]
-fn e7a_quality_of_degenerate_and_inverted_triangles() {
+fn quality_of_degenerate_and_inverted_triangles() {
     // three collinear points: zero area, a 180 degree angle
     let flat = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
     let q = elem_quality(CellKind::Tri, &flat, Some([0.0, 0.0, 1.0]));
@@ -80,7 +80,7 @@ fn mesh_of(nodes: Vec<[f64; 3]>, elems: Vec<Vec<u32>>, shape: ElemShape) -> fe::
 }
 
 #[test]
-fn e7a_quality_of_tetrahedra() {
+fn quality_of_tetrahedra() {
     // regular tetrahedron inscribed in a cube
     // counter-clockwise seen from the first vertex: positive volume 8/3
     let reg = [[1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, -1.0, 1.0]];
@@ -118,7 +118,7 @@ fn e7a_quality_of_tetrahedra() {
 }
 
 #[test]
-fn e7a_quality_of_quads_hexahedra_and_prisms() {
+fn quality_of_quads_hexahedra_and_prisms() {
     // unit square: everything ideal
     let sq = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
     let q = elem_quality(CellKind::Quad, &sq, None);
@@ -212,7 +212,7 @@ fn tri_grid(n: usize) -> fe::Mesh {
 }
 
 #[test]
-fn e7a_quality_histograms_of_a_structured_mesh() {
+fn quality_histograms_of_a_structured_mesh() {
     let m = tri_grid(4);
     let rep = mesh_report(&m);
     assert_eq!(rep.n_elems, 32);
@@ -250,7 +250,7 @@ fn e7a_quality_histograms_of_a_structured_mesh() {
 }
 
 #[test]
-fn e7a_quality_report_of_a_meshed_part() {
+fn quality_report_of_a_meshed_part() {
     // a box and a ball meshed with tetrahedra and hexahedra: valid, with the plausible ranges
     let box_part = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
     let m =

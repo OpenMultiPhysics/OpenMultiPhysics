@@ -181,10 +181,12 @@ fn maxwell_stress_and_virtual_work_airgap_force() {
     let bl = last(&res, "GapLeft", "By");
     let br = last(&res, "GapRight", "By");
     let f_analytic = -(bl * bl + br * br) * a_g / (2.0 * MU0);
-    // Fringing increases effective gap area slightly (~5-12% at g/w = 0.1), so check sign & 15% analytic bound
+    // Fringing increases effective gap area slightly (~5-12% at g/w = 0.1) and the two point probes sample the
+    // gap field only at x = +-20 mm, so the zero-fringing estimate is checked to 10% (observed -6.1 %).
+    crate::common::measure("vw_vs_probe_b2a", fy_vw, f_analytic);
     assert!(fy_vw < 0.0, "Armature must be attracted downward toward core: Fy = {fy_vw}");
     assert!(
-        rel(fy_vw, f_analytic) < 0.18,
+        rel(fy_vw, f_analytic) < 0.10,
         "Virtual-work Fy={fy_vw:.3} N vs zero-fringing B^2 A / mu0 = {f_analytic:.3} N (Bl={bl:.3}, Br={br:.3})"
     );
 

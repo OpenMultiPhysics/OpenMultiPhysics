@@ -19,6 +19,67 @@ use omp::opt::pinn::{Activation, ConservationSpec, MlpPinn, PdeResidual, PinnCon
 use omp::opt::schema::{EvalStatus, SurrogateKind};
 use omp::opt::{run_monte_carlo, run_optimization};
 
+/// Closed-form `pinn_rlc_filter_opt` objective at filter values `(r, l, c)` with the fixed 1 kOhm load:
+/// `H = 1 / ((1 + R G - w^2 L C) + j w (R C + L G))` with `G = 1/1000 S` (series R, L feeding the parallel C and load),
+/// `J = (|H(1 kHz)| + 3.01 dB)^2 + 0.25 |H(100 Hz)|^2` with `|H|` in dB. Both frequencies are nodes of the 161-point
+/// log grid 10 Hz .. 100 kHz, so the demo's `spectrum_at` reads them without interpolation. The nominal design
+/// (100 Ohm, 0.1125 H, 225 nF) gives `J = 19.325 dB^2` (and 1.78 dB passband peaking, so it violates the 0.5 dB
+/// constraint); a grid search over the design box under both constraints gives a minimum of about 0.005 dB^2.
+fn rlc_response_error(r: f64, l: f64, c: f64) -> f64 {
+    let g = 1.0e-3;
+    let mag_db = |f: f64| {
+        let w = 2.0 * std::f64::consts::PI * f;
+        let re = 1.0 + r * g - w * w * l * c;
+        let im = w * (r * c + l * g);
+        -10.0 * (re * re + im * im).log10()
+    };
+    (mag_db(1000.0) + 3.01).powi(2) + 0.25 * mag_db(100.0).powi(2)
+}
+
+/// Nominal `pinn_rlc_filter_opt` design (R = 100 Ohm, L = 0.1125 H, C = 225 nF): `J = 19.325 dB^2`.
+const RLC_NOMINAL: (f64, f64, f64) = (100.0, 0.1125, 2.25e-7);
+
+/// Ideal plane-wave expansion-chamber maximum of `TL(300 Hz) = 10 log10(1 + (m - 1/m)^2 sin^2(k L) / 4)`,
+/// `m = (d / 0.04)^2`, `c = sqrt(1.4 * 287.05 * 298.15) = 346.15 m/s` (Munjal, *Acoustics of Ducts and Mufflers*,
+/// 2nd ed., Sec. 2.3), over `L in [0.12, 0.50] m`, `d in [0.08, 0.16] m` with `pi d^2 L / 4 <= 4.5 L`: the maximum lies
+/// on the diameter cap `d = 0.16 m` (m = 16) at `L = 0.2238 m` with `TL = 17.55 dB` (the quarter-wave length
+/// `L = 0.2885 m` with `d = 0.141 m` gives 15.91 dB, below the true optimum).
+const MUFFLER_TL_OPT_DB: f64 = 17.55;
+
+/// Steady resistor temperature [deg C] of `pinn_heatsink_thermal_opt` at sink area `a`, convection coefficient `h`
+/// and pad resistance `r_tim`: 24 V across `R = 4.8 Ohm (1 + 0.004 (T_r - 25 C))`, heat through the pad into the sink,
+/// leaving by convection `h a (T - T_a)` and radiation `eps sigma a (T^4 - T_a^4)` (eps 0.85, T_a = 298.15 K).
+/// Solved by nested bisection (sink temperature from the heat flow, then the self-consistent heat flow).
+fn heatsink_steady_resistor_c(a: f64, h: f64, r_tim: f64) -> f64 {
+    let (ta, eps, sigma) = (298.15_f64, 0.85, 5.670374419e-8);
+    let q_out = |t: f64| a * (h * (t - ta) + eps * sigma * (t.powi(4) - ta.powi(4)));
+    let sink_temp = |q: f64| {
+        let (mut lo, mut hi) = (ta, 1500.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if q_out(mid) < q {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let (mut lo, mut hi) = (0.0_f64, 500.0);
+    for _ in 0..200 {
+        let q = 0.5 * (lo + hi);
+        let t_r_c = sink_temp(q) + q * r_tim - 273.15;
+        let q_elec = 24.0 * 24.0 / (4.8 * (1.0 + 0.004 * (t_r_c - 25.0)));
+        if q < q_elec {
+            lo = q;
+        } else {
+            hi = q;
+        }
+    }
+    let q = 0.5 * (lo + hi);
+    sink_temp(q) + q * r_tim - 273.15
+}
+
 #[test]
 fn mlp_pinn_solves_damped_harmonic_oscillator_ode() {
     let omega_n = 2.0_f64;
@@ -132,6 +193,9 @@ fn pinn_demo_models_validate_and_run_cleanly() {
     }
 
     let cancel = AtomicBool::new(false);
+    // Surrogate-quality failures are collected and asserted at the end, so that one weak output does not hide the
+    // checks of the remaining outputs, demos and the Monte Carlo part.
+    let mut surrogate_failures: Vec<String> = Vec::new();
 
     for id in opt_ids {
         let proj = demo_id(id);
@@ -148,16 +212,46 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             assert!(!res.pareto_indices.is_empty(), "{id}: expected non-empty Pareto front");
             let mut min_area = f64::INFINITY;
             let mut min_temp = f64::INFINITY;
+            let mut n_verified = 0usize;
+            // No Pareto point may dominate another (minimise area and temperature).
+            for &i in &res.pareto_indices {
+                for &j in &res.pareto_indices {
+                    let (a, b) = (&res.candidates[i].objectives, &res.candidates[j].objectives);
+                    assert!(
+                        i == j || !(a[0] <= b[0] && a[1] <= b[1] && (a[0] < b[0] || a[1] < b[1])),
+                        "{id}: Pareto point {i} {a:?} dominates point {j} {b:?}"
+                    );
+                }
+            }
             for &pi in &res.pareto_indices {
                 let c = &res.candidates[pi];
                 assert!(c.status == EvalStatus::Ok && c.feasible, "{id}: Pareto candidate {pi} must be feasible");
                 let area = c.objectives[0];
                 let temp = c.objectives[1];
+                // Steady-state temperature at the candidate's own (area, h_conv, r_tim); the 500 s run leaves a residual
+                // of at most exp(-500 s / tau) of the sink rise, tau = 270 J/K / G <= 135 s for feasible points
+                // (G >= 100 W / 60 K). Measured residual up to 0.40 K (at 74.9 C, the least cooled point), so the
+                // bound is 0.8 K; only verified (simulated, not surrogate) points are compared.
+                if c.verified && c.params.len() == 3 {
+                    assert!(
+                        (area - c.params[0]).abs() < 1e-12,
+                        "{id}: objective 'Heat sink area' {area} differs from a_hs {}",
+                        c.params[0]
+                    );
+                    let t_ss = heatsink_steady_resistor_c(c.params[0], c.params[1], c.params[2]);
+                    measure("heatsink_pareto_temp_vs_steady", temp, t_ss);
+                    n_verified += 1;
+                    assert!(
+                        (temp - t_ss).abs() < 0.8,
+                        "{id}: Pareto point {pi} temperature {temp:.2} C vs closed-form steady state {t_ss:.2} C"
+                    );
+                }
                 assert!((0.04..=0.24).contains(&area), "{id}: Pareto area {area} m² out of [0.04, 0.24]");
                 assert!((30.0..=85.0).contains(&temp), "{id}: Pareto temp {temp} °C out of [30, 85]");
                 min_area = min_area.min(area);
                 min_temp = min_temp.min(temp);
             }
+            assert!(n_verified > 0, "{id}: no verified Pareto candidate to compare with the steady-state solution");
             assert!(min_area < 0.20, "{id}: minimum feasible Pareto area {min_area} m² >= 0.20");
             assert!(min_temp < 70.0, "{id}: minimum feasible Pareto temp {min_temp} °C >= 70.0");
         } else {
@@ -165,16 +259,53 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             let best = &res.candidates[bi];
             assert!(best.status == EvalStatus::Ok && best.feasible, "{id}: best candidate must be feasible");
             if id == "pinn_muffler_acoustic_opt" {
-                // Analytic quarter-wave optimum at 300 Hz under 4.5 L cap is ~16 dB
+                // Ideal plane-wave optimum under the 4.5 L cap is 17.55 dB (see MUFFLER_TL_OPT_DB)
                 let tl = best.objectives[0];
-                assert!((10.0..=20.0).contains(&tl), "{id}: best 300 Hz TL = {tl:.2} dB outside [10, 20] dB");
-            } else if id == "pinn_rlc_filter_opt" {
-                // Nominal Butterworth error is 19.3 dB^2; optimized feasible design improves toward 0 dB^2
-                let err = best.objectives[0];
+                measure("muffler_best_tl_db", tl, MUFFLER_TL_OPT_DB);
+                for (k, v) in best.params.iter().enumerate() {
+                    measure(&format!("muffler_best_param{k}"), *v, f64::NAN);
+                }
+                // Measured +0.23 dB (1.3 %) above the ideal plane-wave value: the demo's duct model adds end corrections
+                // the ideal formula omits. Band 0.5 dB (about 2x the deviation).
                 assert!(
-                    err.is_finite() && (0.0..25.0).contains(&err),
-                    "{id}: best Butterworth error = {err:.3} dB² outside [0, 25)"
+                    (tl - MUFFLER_TL_OPT_DB).abs() < 0.5,
+                    "{id}: best 300 Hz TL = {tl:.2} dB vs ideal plane-wave optimum {MUFFLER_TL_OPT_DB} dB"
                 );
+                // The optimum sits on the diameter cap at the half-wave-type length L = 0.2238 m (measured 0.2230 m);
+                // TL is flat near the maximum, so the length is only located within 3 mm.
+                assert!((best.params[1] - 0.16).abs() < 2e-3, "{id}: optimum diameter {} m, expected the 0.16 m cap", best.params[1]);
+                assert!((best.params[0] - 0.2238).abs() < 3e-3, "{id}: optimum length {} m vs 0.2238 m", best.params[0]);
+            } else if id == "pinn_rlc_filter_opt" {
+                // Nominal design error is 19.325 dB^2 (closed form, rlc_response_error); the analytic minimum under both
+                // constraints is about 0.005 dB^2. The 28-evaluation search (before the demo's DOE was raised to 40 points) reached 0.371 dB^2 (1.9 % of the nominal
+                // error); the bound is 1.0 dB^2, 2.7x that.
+                let err = best.objectives[0];
+                let nominal = rlc_response_error(RLC_NOMINAL.0, RLC_NOMINAL.1, RLC_NOMINAL.2);
+                measure("rlc_best_err_db2", err, 0.0);
+                measure("rlc_nominal_err_db2", nominal, 19.325);
+                assert!((nominal - 19.325).abs() < 1e-3, "closed-form nominal error {nominal} dB^2 vs 19.325");
+                assert!(
+                    err.is_finite() && (0.0..1.0).contains(&err),
+                    "{id}: best Butterworth error = {err:.3} dB² not below 1.0 dB² (nominal {nominal:.3} dB²)"
+                );
+                // Every simulated candidate reports the closed-form objective at its own design values.
+                let mut n_cmp = 0usize;
+                for c in res.candidates.iter().filter(|c| c.status == EvalStatus::Ok && c.verified) {
+                    if c.params.len() != 3 || !c.objectives[0].is_finite() {
+                        continue;
+                    }
+                    let exact = rlc_response_error(c.params[0], c.params[1], c.params[2]);
+                    measure("rlc_cand_obj_vs_closed_form", c.objectives[0], exact);
+                    assert!(
+                        (c.objectives[0] - exact).abs() <= 1e-8 + 2e-8 * exact.abs(),
+                        "{id}: candidate {} objective {} vs closed form {exact} at {:?}",
+                        c.id,
+                        c.objectives[0],
+                        c.params
+                    );
+                    n_cmp += 1;
+                }
+                assert!(n_cmp > 0, "{id}: no simulated candidate to compare with the closed-form response");
             }
         }
 
@@ -185,33 +316,26 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             res.surrogate_diag
         );
         for d in pinn_diags {
-            // In `pinn_rlc_filter_opt`, the demo runs only 14 DOE points in 3D (11 training
-            // points per 5-fold CV split) on a heavily skewed squared-dB objective (0.03..1018 dB²,
-            // skew ratio ~18) and a sharp resonant peaking corner; smooth outputs (all heatsink,
-            // muffler, suspension UQ, and RLC stopband surrogates) must exceed Q² > 0.7.
-            let (q2_min, nrmse_max) = if id == "pinn_rlc_filter_opt" {
-                if d.output_name.contains("Butterworth") {
-                    (0.15, 0.35)
-                } else if d.output_name.contains("peaking") {
-                    (-1.0, 0.45)
-                } else {
-                    (0.7, 0.35)
-                }
-            } else {
-                (0.7, 0.35)
-            };
-            assert!(
-                d.q2_loo.is_finite() && d.q2_loo > q2_min,
-                "{id}: MlpPinn surrogate '{}' q2_loo = {:.4}, expected > {q2_min}",
-                d.output_name,
-                d.q2_loo
-            );
-            assert!(
-                d.nrmse.is_finite() && d.nrmse >= 0.0 && d.nrmse < nrmse_max,
-                "{id}: MlpPinn surrogate '{}' nrmse = {:.4}, expected in [0, {nrmse_max})",
-                d.output_name,
-                d.nrmse
-            );
+            // Every surrogate output of every demo must reach leave-one-out Q^2 > 0.7 and NRMSE < 0.35; there is no
+            // per-output relaxation. An output that cannot be surrogate-fitted with the demo's DOE budget (the
+            // squared-dB RLC objective needed more than its original 14 DOE points in 3D; the demo now uses 40) is a
+            // defect of the demo setup (more DOE points or no surrogate for that output), not a reason to accept Q^2
+            // near or below 0.
+            let (q2_min, nrmse_max) = (0.7, 0.35);
+            measure(&format!("pinn_q2_loo_{}", d.output_name.replace(' ', "_")), d.q2_loo, 1.0);
+            measure(&format!("pinn_nrmse_{}", d.output_name.replace(' ', "_")), d.nrmse, 0.0);
+            if !(d.q2_loo.is_finite() && d.q2_loo > q2_min) {
+                surrogate_failures.push(format!(
+                    "{id}: MlpPinn surrogate '{}' q2_loo = {:.4}, expected > {q2_min}",
+                    d.output_name, d.q2_loo
+                ));
+            }
+            if !(d.nrmse.is_finite() && d.nrmse >= 0.0 && d.nrmse < nrmse_max) {
+                surrogate_failures.push(format!(
+                    "{id}: MlpPinn surrogate '{}' nrmse = {:.4}, expected in [0, {nrmse_max})",
+                    d.output_name, d.nrmse
+                ));
+            }
         }
     }
 
@@ -298,4 +422,6 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             st.name
         );
     }
+
+    assert!(surrogate_failures.is_empty(), "weak surrogates: {surrogate_failures:#?}");
 }

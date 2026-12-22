@@ -3,12 +3,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod a1_post_gltf_recorder_and_psycho;
 mod agent_trace;
 mod audit_checkpoint_periodic;
 mod audit_param_vector_direction;
 mod base64_roundtrip;
-mod c1_sensor_and_fmi_capabilities;
 mod checkpoint_restart_equals_continuous;
 mod component_material_and_table_links;
 mod connection_interface_choice;
@@ -54,7 +52,6 @@ mod model_check_hints_say_how_to_fix;
 mod model_check_rule_matrix;
 mod model_check_unknown_attribute_suggestion;
 mod numerical_artifact_warnings;
-mod p0_soundness_and_perf_regressions;
 mod package_materials_in_global_library;
 mod physics_short_labels;
 mod readme_references;
@@ -85,3 +82,4 @@ mod validation_signal_graph_rules;
 mod validation_small_domain_rules;
 mod validation_study_kind_rules_fluid_thermal;
 mod validation_valvetrain_rules;
+mod post_gltf_recorder_and_psycho;

@@ -1,6 +1,8 @@
 {
   "case": "water_hammer",
-  "solvers": ["COMSOL Multiphysics 6.4", "Bentley HAMMER", "TSNet"],
+  "solvers": [
+    "COMSOL Multiphysics 6.4"
+  ],
   "date_read": "2026-12-17",
   "cases": {
     "comsol_steel_pipe_instant_closure": {
@@ -12,7 +14,7 @@
         "inner_radius_m": 0.3985,
         "inner_diameter_m": 0.797,
         "wall_thickness_m": 0.008,
-        "youngs_modulus_pa": 2.1e11,
+        "youngs_modulus_pa": 210000000000.0,
         "sensor_z0_m": 11.15
       },
       "operating_point": {
@@ -27,26 +29,6 @@
         "wave_period_4l_over_a_s": 0.077146
       },
       "performance": "none published"
-    },
-    "tsnet_hammer_two_pipe_valve_closure": {
-      "solver": "Bentley HAMMER / TSNet",
-      "version": "TSNet (Xing & Sela 2020) / Bentley HAMMER",
-      "source": "https://tsnet.readthedocs.io/en/latest/validation.html",
-      "network_source": "https://github.com/glorialulu/TSNet/tree/master/examples/networks",
-      "timing_source": "https://par.nsf.gov/servlets/purl/10231587",
-      "parameters": {
-        "pipe1_length_m": 600.0,
-        "pipe1_diameter_m": 0.5,
-        "pipe2_length_m": 600.0,
-        "pipe2_diameter_m": 0.4,
-        "wave_speed_m_s": 1200.0,
-        "valve_closure_time_s": 2.0,
-        "critical_round_trip_2l_over_a_s": 2.0
-      },
-      "performance": {
-        "hammer": "none published",
-        "tsnet_126_node_network": "Xing & Sela (2020) Table 1: Intel Core i7-7700, 126 nodes, 168 pipes, 20 s simulated, dt = 0.0115 / 0.0055 s: 84 / 238 s (steady friction), 206 / 679 s (unsteady friction)"
-      }
     }
   }
 }

@@ -24,13 +24,14 @@ fn bjt_ebers_moll_and_diff_pair() {
     let mut b1 = B::new("npn_iv", "");
     let vcc1 = b1.add("el_vsource", "Vcc", 200.0, 0.0, &[("dc", n(vce))]);
     let vbb1 = b1.add("el_vsource", "Vbe", 0.0, 100.0, &[("dc", n(vbe))]);
+    let custom_npn = ("el_npn", "preset", "Custom"); // the model receives exactly this row
     let q1 = b1.add(
-        "el_npn",
+        custom_npn.0,
         "Q1",
         100.0,
         50.0,
         &[
-            ("preset", ch("Custom")),
+            (custom_npn.1, ch(custom_npn.2)),
             ("is", n(is0)),
             ("bf", n(bf)),
             ("vaf", n(vaf)),

@@ -11,8 +11,8 @@
 //!      −mean(sum F_x) / m within 5 % and stays strictly below the tire-road friction limit μ g.
 //!    * Braking kinematics: stopping distance over the braking interval matches (v_a² − v_b²) / (2 a)
 //!      within 3 %, total stopping distance exceeds the friction minimum v0² / (2 μ g), wheels stay
-//!      in the linear non-lockup regime (slip > -0.3), and the vehicle stops straight (|y| < 0.1 m,
-//!      |yaw| < 0.02 rad).
+//!      in the linear non-lockup regime (longitudinal slip > -0.3 above 2 m/s, below the peak-force slip of the TMeasy tire of about 0.1 to 0.2; lockup is -1), and the vehicle stops
+//!      straight (|y| < 0.1 m, |yaw| < 0.02 rad).
 
 use crate::common::*;
 
@@ -20,7 +20,7 @@ const WHEELS: [&str; 4] = ["wheel 1L", "wheel 1R", "wheel 2L", "wheel 2R"];
 
 #[test]
 fn sedan_steady_state_cornering_lateral_acceleration() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let (radius, target_v) = (30.0f64, 13.0f64);
@@ -104,7 +104,7 @@ fn sedan_steady_state_cornering_lateral_acceleration() {
 
 #[test]
 fn sedan_straight_line_braking_deceleration_and_stopping_distance() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let (v_init, mu, g) = (13.0f64, 0.9f64, 9.81f64);
@@ -147,7 +147,9 @@ fn sedan_straight_line_braking_deceleration_and_stopping_distance() {
     bld.con(d, "vehicle", v, "systems");
     let s = &mut bld.p.study;
     s.t_end = 5.5;
-    s.dt = 2e-3;
+    // Explicit ChTMeasyTire wheel-slip coupling needs dt = 5e-4 s during low-speed braking
+    // (at dt = 2e-3 s the eigenvalue R_eff^2 * dFx0 / (I_y * v) * dt causes slip oscillation below ~9 m/s).
+    s.dt = 5e-4;
     s.out_dt = 0.02;
     s.solver_qr = true;
 
@@ -224,10 +226,13 @@ fn sedan_straight_line_braking_deceleration_and_stopping_distance() {
         "pitch equilibrium weight transfer: ΔFz_front {dfz_front:.1} N vs m·a·h/L = {dfz_pitch:.1} N"
     );
 
-    // wheels remain well clear of full lockup (-1.0) during moderate braking above 2 m/s
+    // wheels stay in the linear slip regime (far from lockup, -1.0) during moderate braking above 2 m/s
     for w in WHEELS {
         let slip = channel(&r, "Sedan", &format!("{w} longitudinal slip"));
         let min_slip = (ia..=ib).filter(|&i| speed[i] > 2.0).map(|i| slip[i]).fold(0.0f64, f64::min);
-        assert!(min_slip > -0.7, "{w} locked up during moderate braking: min slip {min_slip}");
+        crate::common::measure(&format!("min_slip_{}", w.replace(' ', "_")), min_slip, f64::NAN);
+        // 0.22 pedal braking needs F_x / dFx0 = (0.6 m a / 2) / (about 40 kN) = 0.04 to 0.1 of slip: well below the
+        // peak-force slip, so the wheels stay in the linear (non-lockup) regime.
+        assert!(min_slip > -0.3, "{w} left the linear slip regime during moderate braking: min slip {min_slip}");
     }
 }

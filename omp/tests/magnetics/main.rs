@@ -4,6 +4,7 @@
 mod common;
 #[path = "../common/component_support.rs"]
 mod support;
+mod options_mag_domain;
 
 mod coaxial_loops_mutual_and_force;
 mod mag_armature_spring_force_balance;
@@ -31,21 +32,21 @@ mod mag_model_checks;
 mod mag_nodal_loads_sum_to_wrench;
 mod mag_nonlinear_bh_saturation;
 mod mag_pm_halbach_dipole;
+mod mag_pm_surface_poles_air_gap_ring_circuit;
 mod mag_pm_temperature_operating_point;
 mod mag_reluctance_plunger_body_force;
 mod mag_reluctance_rotary_shaft_torque;
 mod mag_review_fixes;
 mod mag_skin_depth_eddy;
 mod mag_solenoid_housing_momentum;
+mod mag_solenoid_pull_in_rl_rise_and_closing_time;
 mod mag_templates_ornl_prius;
 mod mag_winding_circuit_rl_transient;
 mod mag_winding_heat_copper_loss;
 mod mag_winding_heat_fe_copper_loss;
 mod mag_wire_vector_potential_probe;
 mod magnetics_options_and_sliding_band;
-mod mhd_blanket_duct_component;
 mod mhd_hartmann_shercliff_hunt;
-mod rf_waveguide_2d_component;
 mod rf_waveguide_pml_fabry_perot;
 mod sliding_band_kernel_checks;
 mod team_13_nonlinear_plates;

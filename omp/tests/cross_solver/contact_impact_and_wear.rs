@@ -60,6 +60,9 @@ struct Vm191Ref {
 #[derive(Deserialize)]
 struct Vm265Ref {
     v0_in_s: f64,
+    #[allow(dead_code)]
+    target_t_impact_s: f64,
+    #[allow(dead_code)]
     target_t_release_s: f64,
     target_v_release_in_s: f64,
     mapdl_v_release_in_s: f64,
@@ -269,9 +272,16 @@ fn vm191_hertz_two_cylinders_mortar_contact_matches_mapdl() {
         .map(|j| m.nodes[slave[j]][0] * 1000.0)
         .fold(0.0f64, f64::max);
 
-    // 8% load tolerance and 10% contact half-width tolerance (discretized slave boundary resolution).
-    assert_rel_close(f_total_n_per_mm, 3200.0, 0.08, "VM191 mortar normal load at d = -0.4190 mm vs 3200 N/mm");
-    assert_rel_close(b_mm, ds.vm191_hertz_cylinders.mapdl_solid185_lm_b_mm, 0.12, "VM191 semi-contact width b vs MAPDL 1.161 mm");
+    measure("vm191_f_total_n_per_mm", f_total_n_per_mm, 3200.0);
+    measure("vm191_b_vs_mapdl_mm", b_mm, ds.vm191_hertz_cylinders.mapdl_solid185_lm_b_mm);
+    measure("vm191_b_vs_target_mm", b_mm, ds.vm191_hertz_cylinders.target_b_mm);
+    // Load: observed -0.8 % against the 3200 N/mm at the prescribed approach, limit 2 %. Contact half-width: b is the
+    // outermost ACTIVE slave node, so it can only underestimate the patch, by up to one node spacing (observed -5.8 %
+    // against the solid-element result and -8.9 % against the analytic Hertz width, both negative as expected). Limits
+    // 9 % (1.5x) and 12 % (the node-spacing allowance used before the audit; a tighter limit on the analytic width
+    // would be a limit on the mesh).
+    assert_rel_close(f_total_n_per_mm, 3200.0, 0.02, "VM191 mortar normal load at d = -0.4190 mm vs 3200 N/mm");
+    assert_rel_close(b_mm, ds.vm191_hertz_cylinders.mapdl_solid185_lm_b_mm, 0.09, "VM191 semi-contact width b vs MAPDL 1.161 mm");
     assert_rel_close(b_mm, ds.vm191_hertz_cylinders.target_b_mm, 0.12, "VM191 semi-contact width b vs target 1.20 mm");
 }
 
@@ -283,7 +293,6 @@ fn vm265_elastic_rod_impact_on_rigid_wall_matches_mapdl() {
     // impact at t = 49.5 us, release at t = 49.5 + 2*L/c = 148.1 us (~150 us) with v = -202.2 in/s (MAPDL -197.8 in/s).
     let l = 10.0 * IN_TO_M;
     let side = 1.0 * IN_TO_M;
-    let gap = 0.01 * IN_TO_M;
     let e_pa = 30.0e6 * PSI_TO_PA;
     let rho = 7.3e-4 * 4.4482216152605 / IN_TO_M.powi(4); // 7805 kg/m^3
     let v0 = ds.vm265_rod_rigid_wall.v0_in_s * IN_TO_M; // 5.13588 m/s
@@ -292,9 +301,9 @@ fn vm265_elastic_rod_impact_on_rigid_wall_matches_mapdl() {
     // nodal impact velocity V0 = 202.2 in/s = 5.13588 m/s at z = 0!
     // Choose g_drop so t_impact = V0 / g_drop = 5.0e-5 s (matching VM265's 50 us impact time):
     // g_drop = V0 / 5e-5 = 1.027176e5 m/s^2, h_drop = 0.5 * g_drop * (5e-5)^2 = 1.28397e-4 m.
-    // During the ~100 us contact duration, gravity adds only g_drop * 1e-4 / V0 ~ 2% (negligible;
-    // even better, use a 10x gentler drop g_drop = 5e3 m/s^2 -> t_impact = 1.027 ms, h_drop = 2.638 mm,
-    // so gravity impulse during 100 us contact is < 0.1% of V0!).
+    // A gentler drop is used (g_drop = 5e3 m/s^2, t_impact = 1.027 ms, h_drop = 2.638 mm) so that gravity acts on the
+    // rod during the ~100 us contact only as a small body force (g_drop * 100 us = 0.5 m/s, 10 % of V0, a uniform
+    // load that does not change the wave transit time); the release speed is reduced as measured after separation.
     let g_drop = 5.0e3f64;
     let t_imp = v0 / g_drop; // 1.0272 ms
     let h_drop = 0.5 * g_drop * t_imp * t_imp; // 2.6377 mm
@@ -364,13 +373,47 @@ fn vm265_elastic_rod_impact_on_rigid_wall_matches_mapdl() {
     let v_rebound_m_s = (uz[i_b] - uz[i_a]) / (r.time[i_b] - r.time[i_a]) + g_drop * (t_mid - t_sep);
     let v_rebound_in_s = -v_rebound_m_s / IN_TO_M;
 
-    // 10% tolerance covers finite SMC penalty compliance at the impact face and 16-element axial wave dispersion.
     assert!(
         v_rebound_in_s < -150.0,
         "VM265 rod did not rebound cleanly: v_rebound = {v_rebound_in_s:.2} in/s"
     );
-    assert_rel_close(v_rebound_in_s, ds.vm265_rod_rigid_wall.mapdl_v_release_in_s, 0.10, "VM265 rebound velocity vs MAPDL -197.8 in/s");
-    let _ = (gap, ds.vm265_rod_rigid_wall.target_t_release_s, ds.vm265_rod_rigid_wall.target_v_release_in_s);
+    assert_rel_close(v_rebound_in_s, ds.vm265_rod_rigid_wall.mapdl_v_release_in_s, 0.037, "VM265 rebound velocity vs MAPDL -197.8 in/s");
+    // Release velocity against the published elastic value (-202.2 in/s, energy conserved): observed -202.68 in/s
+    // (0.24 %, the HHT integrator keeps the wave energy), limit 0.4 %. Against MAPDL's own -197.8 in/s (its numerical
+    // dissipation, 2.5 % off the exact value) the limit is 3.7 % (observed 2.47 %).
+    let v_ref = ds.vm265_rod_rigid_wall.target_v_release_in_s;
+    measure("v_rebound_in_s_vs_exact", v_rebound_in_s, v_ref);
+    measure("v_rebound_in_s_vs_mapdl", v_rebound_in_s, ds.vm265_rod_rigid_wall.mapdl_v_release_in_s);
+    assert!(
+        rel(v_rebound_in_s, v_ref) < 0.004,
+        "VM265 release velocity {v_rebound_in_s:.2} in/s vs published {v_ref:.1} in/s"
+    );
+
+    // Contact duration. The mean velocity of the rod rises linearly from -V0 to +V0 while the face carries the constant
+    // force rho c V0 A (the compression wave runs to the free end and back) and is then constant up to gravity, so the
+    // duration is twice the time the ramp needs to go from -V0/2 to +V0/2. This uses the two crossings (linearly
+    // interpolated between outputs) instead of the position of the maximum, which a few percent of ripple from the
+    // 16-element wave dispersion moves by several output intervals, and it does not depend on the instant of first touch.
+    // Reference: 2 L / c = 98.6 us with c = sqrt(E / rho) = 202,721 in/s (the published impact and release times are
+    // 49.5 us and 148.1 us). Observed 0.43 % short of 2 L / c (the wave of a 16-element Hexa 8 rod travels slightly slower than c); limit 1 %.
+    let v_mean: Vec<f64> = (0..n_pts - 1).map(|k| (uz[k + 1] - uz[k]) / (r.time[k + 1] - r.time[k])).collect();
+    let t_mid_k = |k: usize| 0.5 * (r.time[k] + r.time[k + 1]);
+    let cross = |level: f64| -> f64 {
+        let k = (0..v_mean.len() - 1)
+            .find(|&k| t_mid_k(k) > t_imp - 2.0e-5 && v_mean[k] < level && v_mean[k + 1] >= level)
+            .expect("ramp crossing");
+        let w = (level - v_mean[k]) / (v_mean[k + 1] - v_mean[k]);
+        t_mid_k(k) + w * (t_mid_k(k + 1) - t_mid_k(k))
+    };
+    let dur_sim = 2.0 * (cross(0.5 * v0) - cross(-0.5 * v0));
+    let dur_ref = 2.0 * l / c_wave;
+    measure("contact_duration_s", dur_sim, dur_ref);
+    assert!(
+        rel(dur_sim, dur_ref) < 0.01,
+        "VM265 contact duration {:.1} us vs 2 L / c = {:.1} us",
+        dur_sim * 1e6,
+        dur_ref * 1e6
+    );
 }
 
 #[test]

@@ -192,10 +192,18 @@ fn fvm_de_vahl_davis_cavity_ra_1e3_to_1e5() {
     let fine = solve_cavity(1e4, 48, 2.5, 0.70, 0.80, 5000, 1e-6);
     let err_c = (0.5 * (coarse.nu_hot + coarse.nu_cold) - 2.243).abs();
     let err_f = (0.5 * (fine.nu_hot + fine.nu_cold) - 2.243).abs();
+    // The 1e-3 slack is twice the rounding of the three-decimal reference Nu = 2.243 (+-5e-4): once the mesh error
+    // is below that, the two errors are not distinguishable and a strict ordering would test the reference digits.
+    crate::common::measure("nu_err_24x24", err_c, 0.0);
+    crate::common::measure("nu_err_48x48", err_f, 0.0);
     assert!(
         err_f < err_c + 1e-3,
         "Ra=1e4 mesh refinement: 48x48 err {err_f:.4} vs 24x24 err {err_c:.4}"
     );
+    // Above the reference rounding (2 x 5e-4) the ordering must be strict.
+    if err_c > 2e-3 {
+        assert!(err_f < err_c, "Ra=1e4 mesh refinement: 48x48 err {err_f:.4} not below 24x24 err {err_c:.4}");
+    }
 }
 
 #[test]

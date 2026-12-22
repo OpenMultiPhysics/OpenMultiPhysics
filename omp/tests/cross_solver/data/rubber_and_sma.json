@@ -1,0 +1,33 @@
+{
+  "case": "rubber_and_sma",
+  "solvers": ["Ansys Mechanical APDL 2026 R1"],
+  "date_read": "2026-12-17",
+  "performance": "Ansys MAPDL VM56/VM251: none published. COMSOL geomech.slope_stability (6.4): 70 s, 2.9 GB (30,042 DOFs, 2x Haswell Xeon, 12 cores); geomech.flexible_footing (6.4): 6.9 s (informational only; never asserted on).",
+  "vm56_pressurized_rubber_cylinder": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM56.html",
+    "geometry_in": { "r_i": 7.0, "r_o": 18.625 },
+    "material_psi": { "c10": 80.0, "c01": 20.0, "nu_approx": 0.49 },
+    "internal_pressure_psi": 150.0,
+    "target_incompressible": { "u_r_inner_in": 7.180, "sigma_r_elem1_psi": -122.0 },
+    "mapdl_plane183": { "u_r_inner_in": 7.491, "sigma_r_elem1_psi": -122.772 },
+    "mapdl_solid185": { "u_r_inner_in": 7.491, "sigma_r_elem1_psi": -126.471 },
+    "mapdl_solid186": { "u_r_inner_in": 7.433 }
+  },
+  "vm251_sma_uniaxial_tension": {
+    "source": "https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM251.html",
+    "reference": "Auricchio & Taylor (1997), Comput. Methods Appl. Mech. Eng. 146, 281-312",
+    "material": { "E_mpa": 60000.0, "nu": 0.3, "eps_L": 0.07, "alpha": 0.0 },
+    "target": {
+      "sig_sas_mpa": 520.0, "epto_sas": 0.010,
+      "sig_fas_mpa": 600.0, "epto_fas": 0.080,
+      "sig_ssa_mpa": 300.0, "epto_ssa": 0.074,
+      "sig_fsa_mpa": 200.0, "epto_fsa": 0.003
+    },
+    "mapdl_solid185": {
+      "sig_sas_mpa": 522.007, "epto_sas": 0.010,
+      "sig_fas_mpa": 599.99,  "epto_fas": 0.080,
+      "sig_ssa_mpa": 300.016, "epto_ssa": 0.075,
+      "sig_fsa_mpa": 198.001, "epto_fsa": 0.003
+    }
+  }
+}

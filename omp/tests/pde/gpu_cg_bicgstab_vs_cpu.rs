@@ -11,7 +11,7 @@
 //!
 //! Skips when no GPU adapter is available.
 
-use omp::pde::gpu::{self, GpuCsr, Precision};
+use omp::pde::gpu::{GpuCsr, Precision};
 use omp::pde::sparse::{gallery, norm2};
 use omp::pde::{Jacobi, SolverOptions, bicgstab, cg};
 
@@ -22,8 +22,7 @@ fn rel_err(x: &[f64], xd: &[f64]) -> f64 {
 
 #[test]
 fn gpu_cg_bicgstab_vs_cpu() {
-    if let Err(e) = gpu::status() {
-        eprintln!("skipping gpu_cg_bicgstab_vs_cpu: {e}");
+    if crate::require_pde_gpu().is_none() {
         return;
     }
     let n = 128usize;

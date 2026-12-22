@@ -54,7 +54,7 @@ fn tire_load(r: &CaseResult) -> f64 {
 
 #[test]
 fn chassis_payload_mount_force_is_the_weight_at_rest_and_the_tires_carry_it() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let (heavy, light) = (1000.0, 200.0);
@@ -87,7 +87,7 @@ fn chassis_payload_mount_force_is_the_weight_at_rest_and_the_tires_carry_it() {
 
 #[test]
 fn chassis_payload_mount_force_is_mass_times_acceleration_under_braking() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let m = 1000.0;

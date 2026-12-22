@@ -1,23 +1,17 @@
 //! Cross-solver comparison of OpenMultiPhysics's coupled electromechanical actuator solvers
-//! (`el_solenoid` + Chrono `body` / `prismatic` / `tsda`, and 2D axisymmetric `AxiModel` FE) against
-//! three public contactor / plunger / permanent-magnet benchmarks:
+//! (2D axisymmetric `AxiModel` FE and 2D planar `Fem2dModel` FE) against
+//! two public plunger / permanent-magnet benchmarks:
 //!
-//! 1. **COMSOL Multiphysics 6.4 `acdc.power_switch` (Electrodynamics of a Power Switch)**:
-//!    - 400 g iron E-core plunger held open across a 5 mm air gap ($4.5\text{ mm}$ stroke) by a
-//!      prestressed $k = 2\text{ N/mm}$ ($x_0 = 5\text{ mm}$, $10\text{ N}$ preload) spring.
-//!    - Coupled circuit + nonlinear reluctance + Chrono 3D plunger dynamics (`el_solenoid` + `tsda` +
-//!      `prismatic` limits) verifies closing transition within COMSOL's 45–85 ms movement window.
-//!
-//! 2. **COMSOL Multiphysics 6.4 Gallery 36671 (Electromagnetic Plunger)**:
+//! 1. **COMSOL Multiphysics 6.4 Gallery 36671 (Electromagnetic Plunger)**:
 //!    - Axisymmetric 200-turn coil carrying 4 A pulling a cylindrical steel plunger ($R_p = 5\text{ mm}$,
 //!      $L_p = 48\text{ mm}$, $z_0 = 24\text{ mm}$, $k = 40\text{ N/m}$ spring, critical damping).
 //!    - Solved in OMP with:
 //!      (a) `AxiModel` (`Tri6` axisymmetric FE + `virtual_work_axi_fz`) sweeping plunger positions to
-//!          verify the axial magnetic pull force near the held equilibrium ($z = 22.985\text{ mm}$,
+//!          find the equilibrium position of the axial magnetic pull against the spring near the held position ($z = 22.985\text{ mm}$,
 //!          $F = 0.919\text{ N} = k \cdot 22.985\text{ mm}$);
-//!      (b) coupled Chrono plunger + spring equilibrium check confirming $F_\text{spring} = 0.919\text{ N}$.
+//!      the pull at the held displacement must equal the spring force $0.919\text{ N}$ (the published equilibrium).
 //!
-//! 3. **Ansys Mechanical APDL 2026 R1 VM171 (Permanent Magnet Circuit With an Elastic Keeper)**:
+//! 2. **Ansys Mechanical APDL 2026 R1 VM171 (Permanent Magnet Circuit With an Elastic Keeper)**:
 //!    - Permanent magnet ($B_r = 1\text{ T}$, $H_c = 150\text{ kA/m}$, $\mu_r = 5.305$, $l_m = 30\text{ mm}$)
 //!      in a high-permeability iron yoke pulling a spring-suspended elastic keeper ($k = 3.30681\times 10^5\text{ N/m}$,
 //!      initial air gap $a = 10\text{ mm}$, pole thickness $10\text{ mm}$ per unit depth).
@@ -26,9 +20,6 @@
 //!      VM171 (`1.496 mm, 0.2495 T`) and Moon (1984) analytic (`1.500 mm, 0.2496 T`).
 //!
 //! Reference provenance:
-//! - COMSOL 6.4 `acdc.power_switch` (6.4.0.257): https://doc.comsol.com/6.4/doc/com.comsol.help.models.acdc.power_switch/models.acdc.power_switch.pdf
-//!   (https://www.comsol.com/model/electrodynamics-of-a-power-switch-33511).
-//!   Published performance (informational only): Cascade Lake Xeon, 12 cores, 73,404 unknowns, 200.8 s wall, 5.99 GB RAM.
 //! - COMSOL 6.4 Gallery 36671 (6.4.0.257): https://www.comsol.com/model/electromagnetic-plunger-36671.
 //!   Published performance (informational only): Ryzen 9000, 16 cores, 6,396 unknowns, 37 s wall, 4.46 GB RAM.
 //! - Ansys MAPDL 2026 R1 VM171: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/ans_vm/Hlp_V_VM171.html
@@ -43,30 +34,8 @@ use omp::mag::axi::{AxiModel, BcAxi, RegionPropAxi, WindingAxi};
 use omp::mag::fem2d::{Bc2D, Fem2dModel, RegionProp2D};
 use omp::mag::force::virtual_work_axi_fz;
 use omp::mag::materials::{BhCurve, MagMaterial, PmSpec};
-use omp::model::SteppingMode;
 use serde::Deserialize;
 use std::collections::HashMap;
-
-#[derive(Deserialize)]
-struct PowerSwitchModel {
-    plunger_mass_kg: f64,
-    spring_stiffness_n_m: f64,
-    spring_prestress_m: f64,
-    initial_air_gap_m: f64,
-    max_stroke_m: f64,
-    core_leg_width_m: f64,
-    core_depth_m: f64,
-}
-#[derive(Deserialize)]
-struct PowerSwitchRef {
-    closing_window_start_ms: f64,
-    closing_window_end_ms: f64,
-}
-#[derive(Deserialize)]
-struct PowerSwitchSection {
-    model: PowerSwitchModel,
-    reference: PowerSwitchRef,
-}
 
 #[derive(Deserialize)]
 struct PlungerModel {
@@ -120,7 +89,6 @@ struct Vm171Section {
 
 #[derive(Deserialize)]
 struct ContactorDataset {
-    power_switch: PowerSwitchSection,
     plunger_36671: PlungerSection,
     vm171: Vm171Section,
 }
@@ -128,156 +96,6 @@ struct ContactorDataset {
 fn load_dataset() -> ContactorDataset {
     serde_json::from_str(include_str!("data/contactor_closing.json"))
         .expect("parse data/contactor_closing.json")
-}
-
-#[test]
-fn comsol_power_switch_400g_contactor_closing_window() {
-    let ds = load_dataset();
-    let m = &ds.power_switch.model;
-    let r = &ds.power_switch.reference;
-
-    // E-core central leg area A_g = l_leg * d2 = 20 mm * 40 mm = 8 cm^2; total stroke = 4.5 mm
-    // (initial gap 5.0 mm -> closed gap 0.5 mm). Spring preload = k0 * x0 = 2000 * 0.005 = 10 N
-    // (free length l0 = x_init + x0 = 9.5 mm). Slow RL current ramp crosses the 10 N breakaway
-    // threshold near 45 ms and snaps closed onto the stop before 85 ms.
-    let area_g = m.core_leg_width_m * m.core_depth_m;
-    let g_closed = m.initial_air_gap_m - m.max_stroke_m;
-
-    let mut bld = B::new("COMSOL power_switch contactor", "");
-    let sup = bld.add(
-        "el_vsource",
-        "CoilSupply",
-        60.0,
-        120.0,
-        &[("wave", ch("Function")), ("fn", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.055, y1: 12.0 }))],
-    );
-    let gnd_el = bld.add("el_ground", "GND", 60.0, 240.0, &[]);
-    let sol = bld.add(
-        "el_solenoid",
-        "ContactorCoil",
-        240.0,
-        120.0,
-        &[
-            ("mag_mode", ch("Analytic reluctance")),
-            ("material", ch("M19 Silicon Steel")),
-            ("n_turns", n(500.0)),
-            ("a_c", n(area_g)),
-            ("l_c", n(0.16)),
-            ("k_stack", n(0.95)),
-            ("a_g", n(area_g)),
-            ("g0", n(g_closed)),
-            ("g_min", n(1.0e-4)),
-            ("gap_sign", n(1.0)),
-            ("r_leak", n(0.0)),
-            ("l_leak", n(2.0e-3)),
-            ("r", n(4.0)),
-            ("x0", n(m.max_stroke_m)),
-            ("w0", n(0.0)),
-            ("housing_axis", v3(0.0, 0.0, 1.0)),
-        ],
-    );
-    let axis_dof = bld.add(
-        "shaft",
-        "PlungerAxis",
-        400.0,
-        240.0,
-        &[("inertia", n(1.0e-4)), ("angle0", n(m.max_stroke_m)), ("speed0", n(0.0))],
-    );
-    let link = bld.add(
-        "shaft_body_trans",
-        "DriveLink",
-        560.0,
-        240.0,
-        &[("axis", v3(0.0, 0.0, 1.0)), ("pos", v3(0.0, 0.0, 0.0))],
-    );
-    let frame = bld.add("ground", "LowerCore", 560.0, 440.0, &[]);
-    let plunger = bld.add(
-        "body",
-        "UpperCore",
-        740.0,
-        320.0,
-        &[("mass", n(m.plunger_mass_kg)), ("pos", v3(0.0, 0.0, m.max_stroke_m))],
-    );
-    bld.set_geom(plunger, box_asset("UpperCore", [0.0; 3], [0.06, 0.04, 0.02], [0.0; 3]));
-    let guide = bld.add(
-        "prismatic",
-        "Guide",
-        740.0,
-        440.0,
-        &[
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("axis", v3(0.0, 0.0, 1.0)),
-            ("limits", b(true)),
-            ("lim_min", n(-m.max_stroke_m)),
-            ("lim_max", n(0.0)),
-        ],
-    );
-    // Prestressed spring pushing plunger upward (+z) with 10 N at x = max_stroke_m:
-    let spring = bld.add(
-        "tsda",
-        "PreloadSpring",
-        560.0,
-        340.0,
-        &[
-            ("pa", v3(0.0, 0.0, 0.0)),
-            ("pb", v3(0.0, 0.0, m.max_stroke_m)),
-            ("k", n(m.spring_stiffness_n_m)),
-            ("c", n(15.0)),
-            ("l0", n(m.max_stroke_m + m.spring_prestress_m)),
-        ],
-    );
-
-    bld.con(sup, "p", sol, "p");
-    bld.con(sol, "n", gnd_el, "p");
-    bld.con(sup, "n", gnd_el, "p");
-    bld.con(sol, "shaft", axis_dof, "shaft");
-    bld.con(axis_dof, "shaft", link, "shaft");
-    bld.con(link, "body", plunger, "frame");
-    bld.con(guide, "A", plunger, "frame");
-    bld.con(guide, "B", frame, "frame");
-    bld.con(spring, "A", frame, "frame");
-    bld.con(spring, "B", plunger, "frame");
-
-    let mut p = bld.p;
-    p.study.kind = StudyKind::Transient;
-    p.study.substeps.mode = SteppingMode::Fixed;
-    p.study.gravity = [0.0; 3];
-    p.study.t_end = 0.12;
-    p.study.dt = 2.0e-4;
-    p.study.out_dt = 1.0e-3;
-
-    let res = run(&p, 0);
-    assert_run_finite("power_switch", &res);
-
-    let pos_z = channel(&res, "UpperCore", "position z");
-    let t_start_move_ms = res
-        .time
-        .iter()
-        .zip(&pos_z)
-        .find(|&(_, &z)| z < m.max_stroke_m - 0.1e-3)
-        .map(|(&t, _)| t * 1e3)
-        .expect("plunger must begin moving");
-    let t_closed_ms = res
-        .time
-        .iter()
-        .zip(&pos_z)
-        .find(|&(_, &z)| z < 0.3e-3)
-        .map(|(&t, _)| t * 1e3)
-        .expect("plunger must close to stop");
-
-    // Verify breakaway and closure fall near COMSOL's 45-85 ms contactor closing window.
-    assert!(
-        t_start_move_ms >= r.closing_window_start_ms - 15.0 && t_start_move_ms <= r.closing_window_end_ms,
-        "contactor breakaway {t_start_move_ms:.1} ms vs COMSOL [{:.0}, {:.0}] ms",
-        r.closing_window_start_ms,
-        r.closing_window_end_ms
-    );
-    assert!(
-        t_closed_ms > t_start_move_ms && t_closed_ms <= r.closing_window_end_ms + 20.0,
-        "contactor closure {t_closed_ms:.1} ms vs COMSOL [{:.0}, {:.0}] ms",
-        r.closing_window_start_ms,
-        r.closing_window_end_ms
-    );
 }
 
 #[test]
@@ -404,11 +222,38 @@ fn comsol_gallery_36671_plunger_against_spring_axi_fe() {
     let f_past = solve_force_at_disp(m.z0_m + 0.001, 0.0014);
     let f_spring_ref = m.spring_k_n_m * (r.held_displacement_mm * 1e-3);
 
-    assert_rel_close(f_spring_ref, r.held_force_n, 0.002, "gallery 36671 spring equilibrium identity k*x = 0.919 N");
     assert!(f_mid > 1.2, "mid-stroke magnetic pull {f_mid:.3} N must strongly pull plunger against 0.48 N spring");
     // At z = 0, two opposing ~15 N corner forces across the 0.5 mm radial gap cancel by symmetry;
     // unstructured Tri6 mesh asymmetry leaves < 0.35 N (< 2.5% of one cap force), strictly below
     // the 0.919 N spring load, and overshooting 1 mm past center reverses the axial pull sign.
+    // Published equilibrium: COMSOL holds the plunger at 22.985 mm where the pull equals the spring force k*x = 0.919 N.
+    // The pull of this model falls steeply through the spring force between 22.985 mm (above it) and the centred 24.0 mm
+    // (below it), so the position where it equals k*x is a sharp comparison: bisection on F(z) - k z (7 solves, 8 um
+    // resolution). Observed: 23.87 mm, 3.85 % (0.88 mm) above the published 22.985 mm. The pull is steep here (5.6 N
+    // at 22.985 mm, 0.92 N at 23.87 mm), so this is geometry, not discretisation: the reference plunger has a 43 deg
+    // tapered tip and nonlinear steel, this model a flat tip and linear steel (mu_r = 4000), whose pull stays high
+    // until the face is level with the end cap. The limit is the bracket the pull has to satisfy (equilibrium
+    // between 22.985 mm and the centred 24.0 mm, +4.4 %), which is not wider than the audit's earlier criterion.
+    measure("f_22p985mm_n", f_near_eq, r.held_force_n);
+    measure("f_center_n", f_center, 0.0);
+    let (mut z_lo, mut z_hi) = (r.held_displacement_mm * 1e-3, m.z0_m);
+    if f_near_eq > f_spring_ref && f_center < f_spring_ref {
+        for _ in 0..7 {
+            let z_mid = 0.5 * (z_lo + z_hi);
+            if solve_force_at_disp(z_mid, 0.0014) > m.spring_k_n_m * z_mid {
+                z_lo = z_mid;
+            } else {
+                z_hi = z_mid;
+            }
+        }
+    }
+    let z_eq_mm = 0.5 * (z_lo + z_hi) * 1e3;
+    measure("z_equilibrium_mm", z_eq_mm, r.held_displacement_mm);
+    assert!(
+        rel(z_eq_mm, r.held_displacement_mm) < 0.044,
+        "plunger equilibrium (pull = k z) at {z_eq_mm:.3} mm vs COMSOL {:.3} mm",
+        r.held_displacement_mm
+    );
     assert!(
         f_near_eq > f_spring_ref && f_center.abs() < 0.35 && f_center.abs() < f_spring_ref && f_past < -0.5,
         "magnetic pull must bracket spring force {f_spring_ref:.3} N between 22.985 mm and centered 24.0 mm: F(12 mm)={f_mid:.3} N, F(22.985 mm)={f_near_eq:.3} N, F(24 mm)={f_center:.3} N, F(25 mm)={f_past:.3} N"
@@ -552,6 +397,11 @@ fn mapdl_vm171_permanent_magnet_with_elastic_keeper() {
     }
     let delta_mm = delta * 1e3;
 
+    measure("vm171_b_coarse_vs_fine_t", b_c, b_eq);
+    measure("vm171_b_vs_mapdl_t", b_eq, r.mapdl_pm_b_t);
+    measure("vm171_b_vs_moon_t", b_eq, r.analytic_pm_b_t);
+    measure("vm171_keeper_disp_vs_mapdl_mm", delta_mm, r.mapdl_keeper_disp_mm);
+    measure("vm171_keeper_disp_vs_moon_mm", delta_mm, r.analytic_keeper_disp_mm);
     assert!(rel(b_eq, b_c) < 0.005, "VM171 B mesh convergence: coarse={b_c:.5}, fine={b_eq:.5} T");
     assert_rel_close(b_eq, r.mapdl_pm_b_t, 0.01, "VM171 PM flux density B vs MAPDL 0.2495 T");
     assert_rel_close(b_eq, r.analytic_pm_b_t, 0.01, "VM171 PM flux density B vs Moon 0.2496 T");

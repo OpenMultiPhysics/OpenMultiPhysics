@@ -64,7 +64,9 @@
     },
     "reference": {
       "measured_equilibrium_height_m": 0.0113,
-      "plate_weight_n": 1.04967
+      "plate_weight_n": 1.04967,
+      "experiment_late_samples_mm": [11.40, 11.11, 10.84, 10.80, 10.97, 10.82, 11.00],
+      "lsdyna_late_samples_mm": [11.72, 11.18, 11.40, 11.20, 11.40, 11.38, 11.30]
     }
   },
   "team_7": {

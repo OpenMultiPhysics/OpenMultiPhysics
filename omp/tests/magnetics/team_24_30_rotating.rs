@@ -31,12 +31,19 @@
 //!     - `omega_r = 358.1416 rad/s`: `T = -0.0707`, `P_rot = 256.64 W/m`
 //!
 //! Tolerances:
-//! * TEAM 24: 5 % on transient coil current at `0.14 s` and steady state (`7.36 A` / `7.41 A`),
-//!   and monotonic aligning torque within 20 % of 3D measured `3.22 N·m` (2D planar short-stack
-//!   approximation).
-//! * TEAM 30a: 5 % on single-phase torque and rotor Joule loss across rest, motoring, peak-torque,
-//!   and braking speeds on `SlidingModel2D` (`Tri3` polar mesh, `n_theta = 96`, 32 time steps per
-//!   60 Hz cycle).
+//! * TEAM 24: the published sampled current and torque curves (specification Tables III and IV) are compared
+//!   at every sample time that is a multiple of the 4 ms step (0.02 .. 0.24 s, ten points). The 2D slice runs ahead
+//!   of the measured 3D rig (no end windings or end-flux paths, so too little inductance): current deviations
+//!   observed +24 % at 0.02 s decaying to +0.6 % at 0.24 s, torque -8 % to +3 %; tolerances are about 1.5x the
+//!   observed values (current 35 / 15 / 8 / 4 % up to 0.08 s, 2 % later; torque 12 % up to 0.12 s, 5 % later; steady
+//!   `7.36 A` / `7.41 A` within 1.5 %, steady torque `3.22 N m` within 5 %). The early points (4.49 A at 0.02 s against
+//!   the DC limit `V/R = 23.1/3.09 = 7.476 A`) still test the inductive rise. The current rise is monotonic at
+//!   every step.
+//! * TEAM 30a: rotor Joule loss within 4 % of each Table III value (observed +0.9 .. +2.9 %); torque within 5 % of
+//!   each non-zero Table III value (observed +0.16 / -0.08 / -3.2 %), the floor of `0.05 * 0.4421 = 0.0221 N m/m`
+//!   applying only at `omega_r = 0`, where the reference torque is zero (observed 3e-16).
+//!   Model: `SlidingModel2D` (`Tri3` polar mesh, `n_theta = 96`, 48 BDF2 steps per 60 Hz cycle,
+//!   6 cycles, mean over the last cycle). The deviations are recorded with `OMP-MEASURE` (`t30a_*`, `t24_*`).
 
 use omp::circuit::engine::Coef;
 use omp::fe::geom::Region;
@@ -206,6 +213,21 @@ fn team_24_locked_rotor_transient_current_and_torque() {
     let exc = [TransientExcitation::Voltage(23.1)];
     let (mut i_at_014, mut i_end, mut tq_end) = (0.0, 0.0, 0.0);
     let mut prev_i = 0.0;
+    // Published sampled curves (specification Tables III and IV): (t [s], measured current [A], measured torque [N m]).
+    // Only the sample times that are multiples of dt = 4 ms are used.
+    let table: &[(f64, f64, f64)] = &[
+        (0.02, 4.49, 0.96),
+        (0.04, 6.05, 1.90),
+        (0.06, 6.71, 2.48),
+        (0.08, 7.04, 2.82),
+        (0.10, 7.22, 3.02),
+        (0.12, 7.31, 3.11),
+        (0.14, 7.36, 3.17),
+        (0.16, 7.38, 3.19),
+        (0.20, 7.40, 3.22),
+        (0.24, 7.41, 3.22),
+    ];
+    let mut samples: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // t, current, current ref, |torque|, torque ref
 
     for step in 1..=60 {
         let t = step as f64 * dt;
@@ -217,6 +239,11 @@ fn team_24_locked_rotor_transient_current_and_torque() {
         if (t - 0.14).abs() < 0.5 * dt + 1e-9 {
             i_at_014 = cur;
         }
+        if let Some(&(_, i_ref, tq_ref)) = table.iter().find(|r| (r.0 - t).abs() < 0.5 * dt) {
+            let tq = arkkio_torque_2d(&model, &sol, [0.0, 0.0], r_rot_out + 2e-4, r_st_bore - 2e-4, Some(&[0]), 1.0)
+                .expect("TEAM 24 Arkkio torque");
+            samples.push((t, cur, i_ref, tq.abs(), tq_ref));
+        }
         if step == 60 {
             i_end = cur;
             tq_end = arkkio_torque_2d(&model, &sol, [0.0, 0.0], r_rot_out + 2e-4, r_st_bore - 2e-4, Some(&[0]), 1.0)
@@ -224,20 +251,68 @@ fn team_24_locked_rotor_transient_current_and_torque() {
         }
     }
 
-    // Measured TEAM 24 current: 7.36 A at 0.14 s, 7.41 A steady (23.1 / 3.09 = 7.476 A ideal DC).
+    // Rising part of the measured curves (the DC limit V/R = 7.476 A is far above the early values, so these points
+    // test the inductive rise of the nonlinear magnetics, which the steady-state values do not: a solver without
+    // inductance would give 7.48 A at 0.02 s, +66 % off). The 2D slice runs ahead of the measured 3D rig because it
+    // omits the end windings and end-flux paths of the 25.4 mm stack, which add inductance: observed current
+    // deviations +24.2 / +9.8 / +4.9 / +2.5 / +1.3 / +0.7 / +0.5 / +0.5 / +0.6 / +0.6 % at 20 .. 240 ms, decaying as
+    // the current approaches V/R; observed torque deviations -4.2 / -7.0 / -7.8 / -7.3 / -6.4 / -4.5 / -3.0 / -1.3 /
+    // +0.9 / +2.8 %. The time step (4 ms backward Euler, tau about 20 ms) makes the computed rise lag, not lead, so
+    // it does not explain the lead. Tolerances are 1.5x to 1.6x those observed values (current 35 / 15 / 8 / 4 %
+    // up to 80 ms and 2 % later; torque 12 % up to 0.12 s and 5 % later).
+    let mut rise_failures = Vec::new();
+    for &(t, cur, i_ref, tq_mag, tq_ref) in &samples {
+        crate::common::measure(&format!("t24_i_{:.0}ms", t * 1e3), cur, i_ref);
+        crate::common::measure(&format!("t24_tq_{:.0}ms", t * 1e3), tq_mag, tq_ref);
+        let cur_tol = if t <= 0.02 + 1e-9 {
+            0.35
+        } else if t <= 0.04 + 1e-9 {
+            0.15
+        } else if t <= 0.06 + 1e-9 {
+            0.08
+        } else if t <= 0.08 + 1e-9 {
+            0.04
+        } else {
+            0.02
+        };
+        let tq_tol = if t <= 0.12 + 1e-9 { 0.12 } else { 0.05 };
+        if (cur - i_ref).abs() > cur_tol * i_ref {
+            rise_failures.push(format!(
+                "t = {t:.3} s: I = {cur:.3} A vs measured {i_ref:.2} A (> {:.0} %)",
+                100.0 * cur_tol
+            ));
+        }
+        if (tq_mag - tq_ref).abs() > tq_tol * tq_ref {
+            rise_failures.push(format!(
+                "t = {t:.3} s: |T| = {tq_mag:.3} N m vs measured {tq_ref:.2} N m (> {:.0} %)",
+                100.0 * tq_tol
+            ));
+        }
+    }
+    assert_eq!(samples.len(), table.len(), "all published sample times must be reached");
     assert!(
-        (i_at_014 - 7.36).abs() / 7.36 <= 0.05,
-        "TEAM 24 I(0.14 s) = {i_at_014:.3} A vs measured 7.36 A (> 5%)"
+        rise_failures.is_empty(),
+        "TEAM 24 transient deviates from the measured curves:\n{}",
+        rise_failures.join("\n")
+    );
+
+    // Measured TEAM 24 current: 7.36 A at 0.14 s, 7.41 A steady (23.1 / 3.09 = 7.476 A ideal DC).
+    crate::common::measure("t24_i_014", i_at_014, 7.36);
+    crate::common::measure("t24_i_steady", i_end, 7.41);
+    crate::common::measure("t24_tq_steady", tq_end.abs(), 3.22);
+    assert!(
+        (i_at_014 - 7.36).abs() / 7.36 <= 0.015,
+        "TEAM 24 I(0.14 s) = {i_at_014:.3} A vs measured 7.36 A (> 1.5%, observed +0.5%)"
     );
     assert!(
-        (i_end - 7.41).abs() / 7.41 <= 0.05,
-        "TEAM 24 I_steady = {i_end:.3} A vs measured 7.41 A (> 5%)"
+        (i_end - 7.41).abs() / 7.41 <= 0.015,
+        "TEAM 24 I_steady = {i_end:.3} A vs measured 7.41 A (> 1.5%, observed +0.6%)"
     );
     // Aligning torque tends to rotate the +22 deg rotor back toward 0 deg (negative z torque, magnitude ~3.22 N·m;
-    // 2D planar slice neglects 3D end fringing of the 25.4 mm stack, so allow 20% bracket around 3.22 N·m).
+    // observed +2.8 % in the 2D slice; 5 % bracket around 3.22 N·m).
     let tq_mag = tq_end.abs();
     assert!(
-        tq_end < 0.0 && (tq_mag - 3.22).abs() / 3.22 <= 0.20,
+        tq_end < 0.0 && (tq_mag - 3.22).abs() / 3.22 <= 0.05,
         "TEAM 24 steady torque = {tq_end:.3} N·m (|T| = {tq_mag:.3} vs 3D measured 3.22 N·m)"
     );
 }
@@ -460,16 +535,19 @@ fn team_30a_single_phase_induction_motor_sliding_band() {
         let tq_mean = tq_acc / avg_n as f64;
         let loss_mean = loss_acc / avg_n as f64;
 
-        // Torque check: 5% of value (or 5% of peak torque 0.4421 N·m/m near zero crossings).
-        let tq_tol = (0.05 * tq_ref.abs()).max(0.05 * 0.4421);
+        // Torque check: 5 % of the Table III value; the absolute floor (5 % of the peak torque 0.4421 N m/m) only
+        // applies at omega_r = 0, where the reference torque is exactly zero.
+        crate::common::measure(&format!("t30a_tq_w{omega_r:.0}"), tq_mean, tq_ref);
+        crate::common::measure(&format!("t30a_loss_w{omega_r:.0}"), loss_mean, loss_ref);
+        let tq_tol = if tq_ref == 0.0 { 0.05 * 0.4421 } else { 0.05 * tq_ref.abs() };
         assert!(
             (tq_mean - tq_ref).abs() <= tq_tol,
             "TEAM 30a omega_r = {omega_r:.2} rad/s: mean torque = {tq_mean:.4} N·m/m vs analytic {tq_ref:.4} (tol = {tq_tol:.4})"
         );
-        // Rotor loss check: 5% tolerance against Davey Table III.
+        // Rotor loss check against Davey Table III: observed +0.9 / +1.2 / +1.8 / +2.9 % at the four speeds, tolerance 4 %.
         assert!(
-            (loss_mean - loss_ref).abs() / loss_ref <= 0.05,
-            "TEAM 30a omega_r = {omega_r:.2} rad/s: rotor loss = {loss_mean:.2} W/m vs analytic {loss_ref:.2} W/m (> 5%)"
+            (loss_mean - loss_ref).abs() / loss_ref <= 0.04,
+            "TEAM 30a omega_r = {omega_r:.2} rad/s: rotor loss = {loss_mean:.2} W/m vs analytic {loss_ref:.2} W/m (> 4%)"
         );
     }
 }

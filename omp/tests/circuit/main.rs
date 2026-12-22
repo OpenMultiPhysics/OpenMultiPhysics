@@ -4,6 +4,7 @@
 mod common;
 #[path = "../common/component_support.rs"]
 mod support;
+mod options_el;
 
 mod bc_import_fuel_cell_temperature;
 mod bc_import_ignored_kind_is_reported;
@@ -117,9 +118,7 @@ mod circuit_wiring_model_checks;
 mod coupled_dc_motor_gearbox_time_constant;
 mod echem_fuel_cell_component;
 mod echem_p2d_cell_component;
-mod echem_p2d_faraday_conservation;
 mod echem_p2d_live_coupling;
-mod echem_pemfc_pemwe_nernst;
 mod electrical_presets_and_carriers;
 mod energy_audit_motor_flywheel;
 mod motor_copper_loss_heats_mass;

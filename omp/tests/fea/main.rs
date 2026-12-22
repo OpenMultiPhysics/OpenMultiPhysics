@@ -8,6 +8,8 @@ mod cms_stress_recovery_cantilever;
 mod common;
 #[path = "../common/component_support.rs"]
 mod support;
+mod options_fe_contact;
+mod options_fe_solid;
 
 mod am_lpbf_cantilever_compensation;
 mod ancf_hexa_3813_cantilever;
@@ -27,6 +29,7 @@ mod beam_sleeve_support_and_slide;
 mod beam_static_tip_load;
 mod beam_stress_monitor_section_stress;
 mod beam_tension_frequency_shift;
+mod bimetal_strip_model_level_tie;
 mod bimetal_strip_timoshenko;
 mod block_drop_corotational;
 mod block_drop_neo_hookean_multiphysics;
@@ -97,7 +100,6 @@ mod shell_rolled_cantilever;
 mod slope_clamp_ancf_cantilever;
 mod soft_nitinol_stent_component;
 mod soft_pneumatic_actuator_component;
-mod soft_pneumatic_nitinol_fsi;
 mod solid_cantilever_tip_load;
 mod solid_element_convergence_lame;
 mod solid_patch_test;

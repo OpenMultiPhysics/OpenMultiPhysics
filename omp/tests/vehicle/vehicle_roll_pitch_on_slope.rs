@@ -57,7 +57,7 @@ fn parked(obj: &str, yaw: f64) -> (f64, f64) {
 
 #[test]
 fn vehicle_roll_pitch_on_slope() {
-    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+    if crate::common::skip_if_slow("long run") {
         return;
     }
     let theta = 10f64.to_radians();

@@ -1,5 +1,5 @@
-//! Cross-solver engine compression, HCCI auto-ignition, spray evaporation, and direct-injection
-//! closed-cycle comparisons against Ansys Forte 2026 R1 and COMSOL Multiphysics 6.4:
+//! Cross-solver engine compression and HCCI auto-ignition
+//! comparisons against Ansys Forte 2026 R1 and COMSOL Multiphysics 6.4:
 //!
 //! 1. **Ansys Forte `vmfrt006` (adiabatic piston compression)**:
 //!    - Closed motored cylinder with adiabatic walls (`gas_cylinder`), checked against exact
@@ -11,16 +11,16 @@
 //!    - Gated on `require_cantera()`: at `T_init = 500 K` the charge auto-ignites just before TDC
 //!      (COMSOL reports 0.0193 s); at `T_init = 400 K` the charge does not ignite (pure motored
 //!      compression, peak T < 1200 K).
-//! 3. **Ansys Forte `vmfrt005` / `vmfrt007` (evaporating spray + closed-cycle direct injection)**:
-//!    - Verifies high-temperature diesel-like droplet vaporization lifetime via `omp::cfd::spray`
-//!      (Spalding d²-law at 900 K ambient gas) and closed-cycle direct-injection heat-release /
-//!      energy conservation via `gas_direct_injector_one_step_burn_cases`.
+//!
+//! Removed from this file: the Forte `vmfrt005` droplet and `vmfrt007` closed-cycle analogues. Neither compared omp with
+//! a published number (the dataset holds the Forte lift-off length and ignition delay of `vmfrt005`, which need a spray
+//! flame model, and no `vmfrt007` result): the droplet lifetime against the textbook d²-law now lives in the `cfd` module
+//! (`cfd_spray_d2_law_hot_pressurised_gas`), and the plausibility windows of the direct-injection demo cycle are
+//! dropped (the example has its own expected-value checks).
 //!
 //! Reference provenance:
 //! - Ansys Forte 2026 R1:
 //!   - vmfrt006: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt006.html
-//!   - vmfrt005: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt005.html
-//!   - vmfrt007: https://ansyshelp.ansys.com/public/views/secured/corp/v261/en/fbu_vm/Hlp_vmfrt007.html
 //! - COMSOL Multiphysics 6.4 (`chem.compression_ignition`, gallery 1852):
 //!   https://doc.comsol.com/6.4/doc/com.comsol.help.models.chem.compression_ignition/models.chem.compression_ignition.pdf
 //! - Date read: 2026-12-17.
@@ -82,7 +82,7 @@ fn load_dataset() -> CompSprayDataset {
 }
 
 #[test]
-fn forte_vmfrt006_adiabatic_piston_compression_and_vmfrt007_closed_cycle_burn() {
+fn forte_vmfrt006_adiabatic_piston_compression() {
     let data = load_dataset();
     let v6 = &data.cases.forte_vmfrt006_adiabatic_piston_compression.analytic_variable_gamma;
 
@@ -133,57 +133,16 @@ fn forte_vmfrt006_adiabatic_piston_compression_and_vmfrt007_closed_cycle_burn() 
          T_tdc coarse={t_c:.2} fine={t_f:.2} K (exact {:.2} K), p_end/p0={pend_f:.4}",
         v6.p_ratio_tdc, v6.t_tdc_k
     );
-    assert!(rel(pr_f, v6.p_ratio_tdc) < 0.01);
-    assert!(rel(t_f, v6.t_tdc_k) < 0.01);
-    assert!(rel(pend_f, 1.0) < 0.01, "reversible cycle did not return to p0: {pend_f}");
-    assert!(rel(pr_f, pr_c) < 0.005);
-
-    // --- 2. Forte vmfrt007 analogue: direct-injection compression-ignition closed cycle ---
-    // Uses `gas_direct_injector_one_step_burn_cases` (EOI = 0 deg case 4, mixing-controlled diesel-like burn).
-    let p_di = demo_id("gas_direct_injector_one_step_burn_cases");
-    let r_di = run(&p_di, 4);
-    assert_run_finite("vmfrt007_closed_cycle", &r_di);
-    let pmax_bar = metric(&r_di, "Cylinder", "peak pressure");
-    let imep_bar = metric(&r_di, "Cylinder", "IMEP (net, last cycle)");
-    let q_hr = channel(&r_di, "Cylinder", "heat release rate");
-    let q_peak_kw = q_hr.iter().cloned().fold(0.0_f64, f64::max) * 1e-3;
-    println!("Direct-injection closed cycle (EOI 0 deg): p_max={pmax_bar:.1} bar, IMEP={imep_bar:.2} bar, Q_peak={q_peak_kw:.1} kW");
-    assert!(pmax_bar > 120.0 && pmax_bar < 165.0, "unexpected DI peak pressure {pmax_bar} bar");
-    assert!(imep_bar > 4.0 && imep_bar < 10.0, "unexpected DI IMEP {imep_bar} bar");
-    assert!(q_peak_kw > 800.0 && q_peak_kw < 1050.0, "mixing-controlled peak HRR {q_peak_kw} kW vs 927 kW");
-
-    // --- 3. Forte vmfrt005 analogue: high-temperature diesel-like droplet vaporization ---
-    // Check Spalding d²-law vaporization lifetime in hot 900 K ambient gas via `omp::cfd::spray`.
-    let hot_gas = omp::cfd::spray::Gas {
-        rho: 14.8,
-        mu: 3.9e-5,
-        k: 0.062,
-        cp: 1120.0,
-        t: 900.0,
-        y_inf: 0.0,
-        m_g: 0.029,
-        p: 4.0e6,
-    };
-    let liq = omp::cfd::spray::Liquid::water();
-    let d0 = 20.0e-6;
-    let k_evap = omp::cfd::spray::d2_law_constant(&liq, &hot_gas, 360.0);
-    let t_life_exact = d0 * d0 / k_evap;
-    let field = omp::cfd::spray::FrozenField::uniform([-0.2; 3], [0.4; 3], [0.0; 3]);
-    let cfg = omp::cfd::spray::SprayConfig {
-        liquid: liq,
-        gas: hot_gas,
-        evaporation: omp::cfd::spray::Evaporation::Isothermal(360.0),
-        drag: true,
-        gravity: [0.0; 3],
-        dt_max: 1e-4,
-        cfl: 0.5,
-        t_end: 2.0 * t_life_exact,
-        d_min: 0.0,
-    };
-    let drop = omp::cfd::spray::Droplet::new([0.0; 3], [0.0; 3], d0, 360.0, 1.0);
-    let sres = omp::cfd::spray::simulate(&field, &cfg, vec![drop], vec![]);
-    assert_eq!(sres.droplets[0].fate, omp::cfd::spray::Fate::Evaporated);
-    assert!(rel(sres.droplets[0].age, t_life_exact) < 1e-3);
+    measure("p_ratio_fine", pr_f, v6.p_ratio_tdc);
+    measure("t_tdc_fine_k", t_f, v6.t_tdc_k);
+    measure("p_end_ratio", pend_f, 1.0);
+    // Closed-form isentropic compression: observed 2.7e-6 (pressure ratio) and 4.0e-6 (temperature) at dt = 20 us, 8.5e-9
+    // for the return to p0 and 5.7e-6 between dt = 40 us and 20 us (second-order time stepping). Limits 6e-6, 8e-6, 2e-8
+    // and 1.2e-5 (about twice the observed).
+    assert!(rel(pr_f, v6.p_ratio_tdc) < 6e-6);
+    assert!(rel(t_f, v6.t_tdc_k) < 8e-6);
+    assert!(rel(pend_f, 1.0) < 2e-8, "reversible cycle did not return to p0: {pend_f}");
+    assert!(rel(pr_f, pr_c) < 1.2e-5);
 }
 
 #[test]
@@ -265,12 +224,16 @@ fn comsol_hcci_methane_compression_ignition_500k_ignites_400k_misfires() {
         hcci.comsol_computed.tdc_time_s,
     );
 
+    measure("tmax_500_k", tmax_500, f64::NAN);
+    measure("tmax_400_k", tmax_400, f64::NAN);
     assert!(tmax_500 > 2000.0, "expected auto-ignition at T_init=500 K, got T_max={tmax_500:.1} K");
     let t_ign = t_ign_500.expect("expected ignition time at T_init=500 K");
-    // 5% tolerance (1 ms) on ignition timing covers operator-splitting constant-volume step size
-    // vs COMSOL's coupled DAE kinetics solver on GRI-Mech 3.0.
+    measure("t_ign_500_s", t_ign, hcci.comsol_computed.ignition_delay_at_500k_s);
+    // Ignition instant (first output time above 1600 K) equals COMSOL's 19.3 ms to the 0.1 ms output interval. The
+    // limit is 0.25 ms (1.3 % of 19.3 ms, 2.5 output intervals), which is what the crossing of the threshold can move
+    // by with the operator-splitting step against COMSOL's coupled DAE kinetics solver on GRI-Mech 3.0.
     assert!(
-        (t_ign - hcci.comsol_computed.ignition_delay_at_500k_s).abs() < 0.0015,
+        (t_ign - hcci.comsol_computed.ignition_delay_at_500k_s).abs() < 0.00025,
         "HCCI ignition time {t_ign:.5} s vs COMSOL {:.4} s",
         hcci.comsol_computed.ignition_delay_at_500k_s
     );

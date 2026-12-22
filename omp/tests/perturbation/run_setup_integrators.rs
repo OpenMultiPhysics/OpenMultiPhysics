@@ -21,7 +21,7 @@ use crate::{assert_all_finite, assert_audit_pass, max_abs, validation_warning_te
 
 /// Speed-motor startup smoothness on `bearing_ball_rotor` and `bearing_journal_rotor`:
 /// neither `Hht` nor `EulerImplicitLinearized` should inject an `O(1/dt)` step-1 angular acceleration
-/// spike exceeding `1e3 rad/s²` when the rotor initial angular velocity already matches the drive speed.
+/// spike exceeding `1e-5 rad/s²` (the physical value is 0; observed at most 1.8e-6) when the rotor initial angular velocity already matches the drive speed.
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn speed_motor_startup_smoothness_bearings() {
@@ -38,9 +38,13 @@ fn speed_motor_startup_smoothness_bearings() {
 
             let alpha_x = channel(&r, "Rotor", "angular acceleration x");
             let peak_alpha = max_abs(&alpha_x);
+            // The rotor starts at the prescribed speed, so the physical acceleration is 0 (header estimate of any residual
+            // torque: < 4 rad/s^2). Observed 3.0e-8 .. 1.8e-6 rad/s^2 (round-off of the constraint solve); the bound 1e-5
+            // is 5x the largest, and about 1e8 below an O(1/dt) step-1 spike.
+            measure(&format!("startup_peak_alpha_{id}_{integrator:?}"), peak_alpha, 0.0);
             assert!(
-                peak_alpha < 1.0e3,
-                "{label}: startup angular acceleration spike |alpha_x|_max = {peak_alpha:.3e} rad/s² exceeds 1e3 rad/s²"
+                peak_alpha < 1.0e-5,
+                "{label}: startup angular acceleration |alpha_x|_max = {peak_alpha:.3e} rad/s² exceeds 1e-5 rad/s²"
             );
 
             let omega_end = last(&r, "Rotor", "angular velocity x");
@@ -60,7 +64,10 @@ fn dae_safe_newmark_and_hht_mechanisms() {
     let ids = ["double_pendulum", "rev_sph", "ujoint", "robot_scara", "lock_links", "joints_pendulum_screw_spline"];
 
     for id in ids {
-        for integrator in [Integrator::Newmark, Integrator::Hht] {
+        // Peak of every acceleration channel for Newmark (first) and Hht (second); the two integrate the same
+        // dynamics, so the peaks agree up to the high-frequency damping of Hht.
+        let mut peaks: std::collections::BTreeMap<String, [f64; 2]> = std::collections::BTreeMap::new();
+        for (k, integrator) in [Integrator::Newmark, Integrator::Hht].into_iter().enumerate() {
             let mut p = demo_id(id);
             p.study.integrator = integrator;
             // Bound run duration to <= 1.0 s so all 12 mechanism solves stay well within 1 minute.
@@ -79,14 +86,27 @@ fn dae_safe_newmark_and_hht_mechanisms() {
             for (ch, series) in r.channels.iter().zip(&r.data) {
                 if ch.unit == "m/s²" || ch.unit == "rad/s²" {
                     let peak = max_abs(series);
+                    measure(&format!("dae_peak_{id}_{integrator:?}_{}_{}", ch.comp, ch.name.replace(' ', "_")), peak, f64::NAN);
+                    // Observed peaks over all 12 solves: 80 (double_pendulum) .. 2131 (joints_pendulum_screw_spline) m/s^2 or
+                    // rad/s^2; an index-3 blow-up grows as 1/dt^2 and exceeds the previous bound of 1e6, so 1e4 (5x the largest peak) still
+                    // separates the two.
                     assert!(
-                        peak < 1.0e6,
+                        peak < 1.0e4,
                         "{label}: unbounded acceleration in '{} | {}': peak {peak:.3e} {}",
                         ch.comp,
                         ch.name,
                         ch.unit
                     );
+                    peaks.entry(format!("{} | {}", ch.comp, ch.name)).or_insert([0.0; 2])[k] = peak;
                 }
+            }
+        }
+        // Observed worst Newmark / Hht disagreement of a peak above 1e-3: 29 % (robot_scara, bead of the screw/spline
+        // joint); the bound 40 % is 1.4x that.
+        for (name, [pn, ph]) in &peaks {
+            if pn.max(*ph) > 1.0e-3 {
+                let d = (pn - ph).abs() / pn.max(*ph);
+                assert!(d < 0.40, "{id}: Newmark peak {pn:.4e} vs Hht peak {ph:.4e} in '{name}' differ by {:.0} %", 100.0 * d);
             }
         }
     }

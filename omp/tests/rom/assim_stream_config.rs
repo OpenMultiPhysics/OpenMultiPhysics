@@ -8,6 +8,7 @@
 //! ROM model: dx/dt = −x + u, y = x (τ = 1 s), driven through the input channel by u = 2: the UKF mean follows the
 //! measured x = 2 (1 − e^{−t}) to the measurement noise.
 
+use crate::common::measure;
 use omp::assimilate::config::AssimConfig;
 use omp::rom::io::RomFile;
 use omp::rom::linalg::DMat;
@@ -168,11 +169,30 @@ fn ukf_on_a_rom_with_noisy_measurements_verifies_nis_and_variance_reduction() {
     let raw_rmse = (raw_sq / n_eval as f64).sqrt();
     let final_var = a.estimate()[1].powi(2);
 
-    // Chi-squared innovation consistency: E[nu^2 / S] = 1 for a calibrated scalar filter.
-    assert!((0.6..=1.5).contains(&mean_nis), "UKF mean NIS = {mean_nis:.4} outside consistent range [0.6, 1.5]");
-    // Posterior estimate must substantially reduce noise relative to raw measurements.
+    // The scalar Kalman covariance recursion (the UKF is exact for this linear model) does not depend on the data:
+    // P⁻ = e^{-2 dt} P + q dt, P = P⁻ r / (P⁻ + r), started from p0 (the first update is the 1st of the 200 steps).
+    let mut p_exact = p0;
+    for _ in 0..200 {
+        let p_pred = decay * decay * p_exact + q_dens * dt;
+        p_exact = p_pred * r_var / (p_pred + r_var);
+    }
+    measure("ukf_rom_final_variance", final_var, p_exact);
     assert!(
-        post_rmse < 0.01 && post_rmse < 0.25 * raw_rmse,
+        (final_var - p_exact).abs() < 1e-9 * p_exact, // observed 1.4e-10
+        "UKF posterior variance {final_var:.6e} vs Kalman recursion {p_exact:.6e}"
+    );
+    measure("ukf_rom_mean_nis", mean_nis, 1.0);
+    measure("ukf_rom_post_rmse", post_rmse, 0.0);
+    // Chi-squared innovation consistency: E[nu^2 / S] = 1 for a calibrated scalar filter, and the mean of n_eval = 180
+    // independent chi-squared samples of one degree of freedom has the std sqrt(2 / n_eval) = 0.105; the bound is
+    // 3 of them (observed 1.055).
+    let nis_tol = 3.0 * (2.0 / n_eval as f64).sqrt();
+    assert!((mean_nis - 1.0).abs() < nis_tol, "UKF mean NIS = {mean_nis:.4} outside 1 +- {nis_tol:.3}");
+    // Posterior estimate must substantially reduce noise relative to raw measurements.
+    // A calibrated filter errs by its posterior std sqrt(P) = 7.2e-4 in the mean square: the bound is 3 of them
+    // (observed 1.06e-3), and the ratio to the raw error is sqrt(P / r) = 0.0145 (observed 0.021), bound 0.05.
+    assert!(
+        post_rmse < 3.0 * p_exact.sqrt() && post_rmse < 0.05 * raw_rmse,
         "UKF posterior RMSE {post_rmse:.5} did not sufficiently beat raw RMSE {raw_rmse:.5}"
     );
     // Posterior variance must drop far below both prior p0 and single-measurement variance r.

@@ -8,17 +8,21 @@ use crate::common::*;
 fn shell_cantilever_tip_load() {
     let (l, bw, t, e, p) = (1.0f64, 0.1f64, 0.01f64, 2e9f64, 0.5f64);
     let exact = p * l.powi(3) / (3.0 * e * bw * t.powi(3) / 12.0);
-    for el in
-        ["ANCF shell 3423 (4-node)", "ANCF shell 3443 (4-node)", "ANCF shell 3833 (8-node)", "Reissner shell (4-node)"]
-    {
+    let rows = [
+        ("fe_shell", "element", "ANCF shell 3423 (4-node)"),
+        ("fe_shell", "element", "ANCF shell 3443 (4-node)"),
+        ("fe_shell", "element", "ANCF shell 3833 (8-node)"),
+        ("fe_shell", "element", "Reissner shell (4-node)"),
+    ];
+    for (kind, key, el) in rows {
         let mut bld = B::new("plate", "");
         let sh = bld.add(
-            "fe_shell",
+            kind,
             "Plate",
             300.0,
             100.0,
             &[
-                ("element", ch(el)),
+                (key, ch(el)),
                 ("size", n(0.05)),
                 ("min_size", n(0.05)),
                 ("t", n(t)),
@@ -42,6 +46,7 @@ fn shell_cantilever_tip_load() {
         static_study(&mut pr);
         let r = run(&pr, 0);
         let z = last(&r, "Plate", "tip mean displacement z");
+        measure(&format!("shell_tip_{}", el.replace([' ', '(', ')'], "_")), -z, exact);
         assert!(rel(-z, exact) < 0.03, "{el}: {} vs {exact}", -z);
     }
 }

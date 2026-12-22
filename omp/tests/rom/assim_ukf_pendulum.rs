@@ -5,6 +5,7 @@
 //! 0.007–0.012 rad), and an ETKF of 50 members does too (0.010–0.015 rad). With sin θ alone the measurement
 //! does not distinguish θ from π − θ and ensemble filters can lock onto the wrong branch at this amplitude.
 
+use crate::common::measure;
 use omp::assimilate::{DMat, EnKf, EnKfOptions, EnKfVariant, Filter, FnModel, Ukf, UkfOptions};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -78,8 +79,12 @@ fn ukf_tracks_nonlinear_pendulum() {
     println!(
         "UKF pendulum: RMS theta error over the second half {e:.4} rad (initial error 0.3 rad, measurement noise 0.05)"
     );
-    assert!(e < 0.03);
-    assert!(ukf.std()[0] < 0.05, "posterior std of theta {}", ukf.std()[0]);
+    measure("ukf_pendulum_rms_theta_rad", e, 0.012);
+    measure("ukf_pendulum_std_theta_rad", ukf.std()[0], 0.0);
+    // Observed 0.0112 rad against a posterior std of 0.0097 rad: a calibrated filter errs by about its posterior std,
+    // so the error is bounded by 2 posterior stds and by 0.02 rad, and the std by 0.02 rad.
+    assert!(e < 0.02 && e < 2.0 * ukf.std()[0], "RMS theta error {e} rad, posterior std {}", ukf.std()[0]);
+    assert!(ukf.std()[0] < 0.02, "posterior std of theta {}", ukf.std()[0]);
 }
 
 #[test]
@@ -89,5 +94,7 @@ fn etkf_tracks_nonlinear_pendulum() {
     let mut en = EnKf::new(Box::new(pendulum()), &[1.2, 0.5], &DMat::diag(&[0.2, 0.5]), opts).unwrap();
     let e = rms_theta(&mut en, &xs, &ys);
     println!("ETKF (50 members) pendulum: RMS theta error over the second half {e:.4} rad");
-    assert!(e < 0.04);
+    measure("etkf_pendulum_rms_theta_rad", e, 0.015);
+    // observed 0.0147 rad (50 members, sampling noise of the ensemble): the bound is 1.7 times that
+    assert!(e < 0.025, "ETKF RMS theta error {e} rad");
 }

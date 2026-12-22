@@ -9,6 +9,7 @@
 //! F = 750 N, L = 1 m, b = 40 mm, h = 50 mm, E0 = 200 GPa, v = 0.15, l = 0.4 m, 40 cells:
 //! `delta_0 = 3.0000 mm`, mean 3.0675 mm, std 0.3658 mm (python, same discretization).
 
+use crate::common::measure;
 use omp::opt::random_field::{
     CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, lognormal_from_mean_cov,
     response_sensitivity,
@@ -70,8 +71,13 @@ fn tip_deflection_mean_std_and_sensitivity() {
             var_exact += c[i] * c[j] * m_inv * m_inv * ((s2 * rho).exp() - 1.0);
         }
     }
-    assert!((mean / mean_exact - 1.0).abs() < 0.01, "mean {mean} vs {mean_exact}");
-    assert!((var.sqrt() / var_exact.sqrt() - 1.0).abs() < 0.06, "std {} vs {}", var.sqrt(), var_exact.sqrt());
+    // Sampling error of 8000 samples (the KL basis keeps all 40 modes, so there is no truncation bias): relative sd of
+    // the mean = (std / mean) / sqrt(n) = 0.0013 -> 3 sd = 0.4 %; relative sd of the sample std ~ sqrt((kurtosis - 1) / (4 n))
+    // = 0.008 for the mildly skewed response -> 3 sd = 2.5 %.
+    measure("beam_mean_rel", mean / mean_exact - 1.0, 0.0);
+    measure("beam_std_rel", var.sqrt() / var_exact.sqrt() - 1.0, 0.0);
+    assert!((mean / mean_exact - 1.0).abs() < 0.005, "mean {mean} vs {mean_exact}");
+    assert!((var.sqrt() / var_exact.sqrt() - 1.0).abs() < 0.03, "std {} vs {}", var.sqrt(), var_exact.sqrt());
 
     // the response is nearly linear in the amplitudes and dominated by the first, smooth mode (python: 0.75 of the variance)
     let sens = response_sensitivity(&xi, &fields, &y).unwrap();

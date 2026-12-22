@@ -99,7 +99,8 @@ fn torus_pec_box_bz(r_maj: f64, a_min: f64, ni: f64, box_l: f64, z: f64) -> (f64
     (bz_free, bz_box)
 }
 
-fn ring_model(linear_solver: &str) -> Project {
+/// The gauge and linear-solver rows are `(kind, key, option)`; the model receives exactly these.
+fn ring_model(gauge: (&str, &str, &str), linear_solver: (&str, &str, &str)) -> Project {
     let torus = Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 };
     let region = |id: u32, name: &str, material: &str, features: Vec<Feature>, sigma: Option<f64>| MagInlineRegion {
         id: Some(id),
@@ -124,15 +125,15 @@ fn ring_model(linear_solver: &str) -> Project {
     ];
     let mut b = B::new("ring coil", "");
     let dom = b.add(
-        "mag_domain_3d",
+        gauge.0,
         "Dom",
         200.0,
         100.0,
         &[
             ("solver", ch("Edge elements (H(curl) A-V)")),
             ("formulation", ch("Magnetostatic")),
-            ("gauge", ch("Regularized")),
-            ("edge_linear", ch(linear_solver)),
+            (gauge.1, ch(gauge.2)),
+            (linear_solver.1, ch(linear_solver.2)),
             ("elem", ch("Tet4")),
             ("size", n(0.020)),
             ("air_bc", ch("Dirichlet (grounded)")),
@@ -173,8 +174,8 @@ fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
 
 #[test]
 fn mag_edge_cg_ams_matches_direct() {
-    let direct = run(&ring_model("Direct (Cholesky / LU)"), 0);
-    let ams = run(&ring_model("CG + AMS"), 0);
+    let direct = run(&ring_model(("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "edge_linear", "Direct (Cholesky / LU)")), 0);
+    let ams = run(&ring_model(("mag_domain_3d", "gauge", "Regularized"), ("mag_domain_3d", "edge_linear", "CG + AMS")), 0);
     assert!(
         !ams.log.iter().any(|l| l.contains("CG + AMS failed")),
         "the CG + AMS run fell back to the direct solver: {:?}",

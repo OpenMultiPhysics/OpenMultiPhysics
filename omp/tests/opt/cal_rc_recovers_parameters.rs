@@ -2,6 +2,7 @@
 //! T(t) = T_amb + P·R·(1 − exp(−t/(R·C))). Hidden truth R = 0.8 K/W, C = 45 J/K (τ = 36 s); every optimizer recovers it,
 //! the 95 % confidence intervals are consistent with the residual noise and a time offset of the record is found.
 
+use crate::common::measure;
 use omp::daq::{DaqChannel, DaqFile, DaqFormat, DaqGroup};
 use omp::opt::calibrate::*;
 
@@ -87,7 +88,16 @@ fn time_aligned_objective_finds_the_record_offset() {
     s.max_time_shift = Some(8.0);
     let res = calibrate(&s, &data, &mut |p| model(p), None).unwrap();
     let off = res.time_offset.as_ref().expect("time offset fitted");
-    assert!((off.value.abs() - 3.0).abs() < 0.5, "time offset {}", off.value);
-    assert!((res.params[0].value - R_TRUE).abs() < 0.05 * R_TRUE, "R = {}", res.params[0].value);
-    assert!((res.params[1].value - C_TRUE).abs() < 0.05 * C_TRUE, "C = {}", res.params[1].value);
+    // sign convention (calibrate.rs residuals): the measurement at t is compared with the model at t - offset, and the
+    // record is the model delayed by 3 s, so the fitted offset is +3 s (a wrong-way shift would give -3 s)
+    measure("time_offset_s", off.value, 3.0);
+    measure("time_offset_std_err_s", off.std_err, f64::NAN);
+    measure("time_shift_R", res.params[0].value, R_TRUE);
+    measure("time_shift_C", res.params[1].value, C_TRUE);
+    // Observed: offset 2.9897 s (error 0.010 s, standard error 0.0147 s), R and C within 2.6e-4 and 2.0e-4 of the truth.
+    // The offset bound is 3.4 standard errors; R and C are bounded at 1e-3 (the record carries measurement noise).
+    assert!((off.value - 3.0).abs() < 0.05, "time offset {} s, expected +3 s", off.value);
+    assert!(off.std_err > 0.0 && off.std_err < 0.03, "time offset standard error {} s", off.std_err);
+    assert!((res.params[0].value - R_TRUE).abs() < 1e-3 * R_TRUE, "R = {}", res.params[0].value);
+    assert!((res.params[1].value - C_TRUE).abs() < 1e-3 * C_TRUE, "C = {}", res.params[1].value);
 }

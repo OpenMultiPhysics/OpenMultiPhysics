@@ -39,7 +39,7 @@ use crate::common::*;
 use num_complex::Complex64;
 use omp::circuit::control::Modulation;
 use omp::circuit::devices;
-use omp::circuit::semi::{BhCurve, SolenoidMag, SolenoidParams, thermal_voltage};
+use omp::circuit::semi::{BhCurve, EkvmosParams, SolenoidMag, SolenoidParams, thermal_voltage};
 use omp::model::SteppingMode;
 use std::f64::consts::PI;
 
@@ -76,12 +76,13 @@ fn dpwm_and_sawtooth_carriers_fundamental_and_commutation_count() {
     let z_mag = r_load.hypot(w * l_load);
     let i_fund_ref = (m_idx * vdc / 2.0) / z_mag;
 
-    let run_inv = |modulation: &str, carrier: &str| -> (f64, f64) {
+    // Each call names the inverter kind and the `(key, option)` of modulation and carrier that the model receives.
+    let run_inv = |kind: &str, (mod_key, modulation): (&str, &str), (car_key, carrier): (&str, &str)| -> (f64, f64) {
         let mut p = demo_id("el_inverter_rl");
-        let inv = p.components.iter().find(|c| c.name == "Inverter").unwrap().id;
+        let inv = p.components.iter().find(|c| c.kind == kind && c.name == "Inverter").unwrap().id;
         p.set(inv, "dead", n(0.0));
-        p.set(inv, "modulation", ch(modulation));
-        p.set(inv, "carrier", ch(carrier));
+        p.set(inv, mod_key, ch(modulation));
+        p.set(inv, car_key, ch(carrier));
         p.set(inv, "thermal", b(false));
         p.study.substeps.mode = SteppingMode::Fixed;
         let r = run(&p, 0);
@@ -100,11 +101,22 @@ fn dpwm_and_sawtooth_carriers_fundamental_and_commutation_count() {
         (amp, p_sw)
     };
 
-    let (amp_spwm, psw_spwm) = run_inv("SPWM (sinusoidal)", "Triangle (centre aligned)");
-    let (amp_svpwm, psw_svpwm) = run_inv("SVPWM (min-max injection)", "Triangle (centre aligned)");
-    let (amp_dpwm, psw_dpwm) = run_inv("DPWM (clamped, fewer switchings)", "Triangle (centre aligned)");
-    let (amp_saw_up, _) = run_inv("SVPWM (min-max injection)", "Sawtooth (trailing edge)");
-    let (amp_saw_dn, _) = run_inv("DPWM (clamped, fewer switchings)", "Sawtooth (leading edge)");
+    let (amp_spwm, psw_spwm) =
+        run_inv("el_inverter3", ("modulation", "SPWM (sinusoidal)"), ("carrier", "Triangle (centre aligned)"));
+    let (amp_svpwm, psw_svpwm) =
+        run_inv("el_inverter3", ("modulation", "SVPWM (min-max injection)"), ("carrier", "Triangle (centre aligned)"));
+    let (amp_dpwm, psw_dpwm) = run_inv(
+        "el_inverter3",
+        ("modulation", "DPWM (clamped, fewer switchings)"),
+        ("carrier", "Triangle (centre aligned)"),
+    );
+    let (amp_saw_up, _) =
+        run_inv("el_inverter3", ("modulation", "SVPWM (min-max injection)"), ("carrier", "Sawtooth (trailing edge)"));
+    let (amp_saw_dn, _) = run_inv(
+        "el_inverter3",
+        ("modulation", "DPWM (clamped, fewer switchings)"),
+        ("carrier", "Sawtooth (leading edge)"),
+    );
 
     for (label, amp) in [
         ("SPWM triangle", amp_spwm),
@@ -166,8 +178,9 @@ fn dpwm_and_sawtooth_carriers_fundamental_and_commutation_count() {
 fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy() {
     // 1. Power MOSFET preset: "Generic 650 V / 30 A Si MOSFET"
     //    Parameters: R_ds,on = 0.09 Ω, E_on = 120 µJ, E_off = 40 µJ at I_ref = 15 A, V_ref = 400 V.
-    let mos_name = "Generic 650 V / 30 A Si MOSFET";
-    let mos_spec = devices::preset(mos_name).expect("MOSFET preset");
+    // `(kind, key, option)` rows of the two power-device presets; the models below receive exactly these.
+    let mos_row = ("el_mosfet", "preset", "Generic 650 V / 30 A Si MOSFET");
+    let mos_spec = devices::preset(mos_row.2).expect("MOSFET preset");
     {
         let (v_bus, i_op) = (mos_spec.loss.v_ref, mos_spec.loss.i_ref); // (400 V, 15 A)
         let v_on_exact = i_op * mos_spec.r_on; // 1.35 V
@@ -177,7 +190,7 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
         let mut bld = B::new("mos_preset_sw", "");
         let vdc = bld.add("el_vsource", "Vdc", 0.0, 0.0, &[("dc", n(v_bus))]);
         let rl = bld.add("el_resistor", "RL", 120.0, 0.0, &[("r", n(r_load))]);
-        let q = bld.add("el_mosfet", "Q1", 240.0, 0.0, &[("preset", ch(mos_name)), ("thermal", b(false))]);
+        let q = bld.add(mos_row.0, "Q1", 240.0, 0.0, &[(mos_row.1, ch(mos_row.2)), ("thermal", b(false))]);
         let vg = bld.add(
             "el_vsource",
             "Vg",
@@ -227,8 +240,8 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
 
     // 2. Power IGBT preset: "Generic 600 V / 50 A IGBT"
     //    Parameters: V_ce0 = 0.9 V, r_ce = 0.018 Ω, E_on = 1.2 mJ, E_off = 1.5 mJ at I_ref = 50 A, V_ref = 300 V.
-    let igbt_name = "Generic 600 V / 50 A IGBT";
-    let igbt_spec = devices::preset(igbt_name).expect("IGBT preset");
+    let igbt_row = ("el_igbt", "preset", "Generic 600 V / 50 A IGBT");
+    let igbt_spec = devices::preset(igbt_row.2).expect("IGBT preset");
     {
         let (v_bus, i_op) = (igbt_spec.loss.v_ref, igbt_spec.loss.i_ref); // (300 V, 50 A)
         let v_on_exact = igbt_spec.v_ce0 + igbt_spec.r_ce * i_op; // 0.9 + 0.9 = 1.8 V
@@ -237,7 +250,7 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
         let mut bld = B::new("igbt_preset_sw", "");
         let vdc = bld.add("el_vsource", "Vdc", 0.0, 0.0, &[("dc", n(v_bus))]);
         let rl = bld.add("el_resistor", "RL", 120.0, 0.0, &[("r", n(r_load))]);
-        let q = bld.add("el_igbt", "Q1", 240.0, 0.0, &[("preset", ch(igbt_name)), ("thermal", b(false))]);
+        let q = bld.add(igbt_row.0, "Q1", 240.0, 0.0, &[(igbt_row.1, ch(igbt_row.2)), ("thermal", b(false))]);
         let vg = bld.add(
             "el_vsource",
             "Vg",
@@ -286,16 +299,16 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
     // 3. BJT presets (`el_npn`: "Generic Small-Signal NPN" vs "Generic Fast-Switch NPN") and
     //    logic MOSFET preset (`el_nmos`: "Generic 180 nm NMOS").
     let vt = thermal_voltage(25.0);
-    for &(preset_name, ib_drive) in &[
-        ("Generic Small-Signal NPN", 10.0e-6_f64),
-        ("Generic Fast-Switch NPN", 20.0e-6_f64),
+    for &(kind, key, preset_name, ib_drive) in &[
+        ("el_npn", "preset", "Generic Small-Signal NPN", 10.0e-6_f64),
+        ("el_npn", "preset", "Generic Fast-Switch NPN", 20.0e-6_f64),
     ] {
         let spec = devices::bjt_preset(preset_name, false).expect(preset_name);
         let v_cc = 5.0;
         let mut bld = B::new("bjt_preset_op", "");
         let vcc = bld.add("el_vsource", "Vcc", 200.0, 0.0, &[("dc", n(v_cc))]);
         let ibs = bld.add("el_isource", "Ib", 0.0, 100.0, &[("dc", n(ib_drive))]);
-        let q = bld.add("el_npn", "Q1", 100.0, 50.0, &[("preset", ch(preset_name)), ("thermal", b(false))]);
+        let q = bld.add(kind, "Q1", 100.0, 50.0, &[(key, ch(preset_name)), ("thermal", b(false))]);
         let g = bld.add("el_ground", "GND", 100.0, 200.0, &[]);
         bld.con(vcc, "p", q, "c");
         bld.con(ibs, "p", q, "b");
@@ -341,15 +354,45 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
 
         let ids = last(&r, "M1", "Ids");
         let gm = last(&r, "M1", "gm");
-        let spec = devices::logic_mos_preset("Generic 180 nm NMOS", false).unwrap();
+        // Parameters of the `el_nmos` preset "Generic 180 nm NMOS" (the component takes them from the EKV parameter
+        // set, not from the JSON-import preset table of `devices`, which holds different values).
+        let spec = EkvmosParams::nmos_180nm();
         let cox = 3.9 * 8.854_187_817e-12 / spec.tox;
-        // Order-of-magnitude upper bound from long-channel quadratic model (short-channel velocity saturation reduces Ids).
+        // Long-channel quadratic value, for context only (velocity saturation and mobility degradation lower Ids).
         let id_long_ch = 0.5 * spec.mu0 * cox * (spec.w / spec.l) * (1.2 - spec.vth0).powi(2);
-        assert!(
-            ids > 0.15 * id_long_ch && ids < id_long_ch,
-            "180 nm NMOS Ids = {ids:.3e} A outside expected velocity-saturated band (0.15..1.0) * {id_long_ch:.3e} A"
-        );
-        assert!(gm > 1e-4, "180 nm NMOS gm = {gm:.3e} S should be strongly positive in saturation");
+
+        // Closed-form EKV saturation current at (V_gs, V_ds), source and bulk grounded, T = 25 C, evaluated from the
+        // published EKV equations (Enz, Krummenacher, Vittoz 1995) with the preset parameters. Strong inversion:
+        //   V_G' = V_gb - (V_T0 - eta |V_ds|) + phi_F + gamma sqrt(phi_F),  r = sqrt(V_G' + gamma^2/4) - gamma/2,
+        //   V_P = r^2 - phi_F,  n = 1 + gamma / (2 sqrt(r^2 + 4 phi_t^2)),  mu_eff = mu_0 / (1 + theta V_P),
+        //   V_ds,sat = 2 V_P / (1 + sqrt(1 + 2 V_P mu_eff / (2 v_sat L))),
+        //   I = n mu_eff C_ox (W/L) [V_P^2 - (V_P - V_ds,sat)^2] / 2 (1 + lambda V_ds) / (1 + mu_eff V_ds,sat / (2 v_sat L)).
+        // Terms neglected: weak-inversion rounding (ln(1+e^x) -> x, below 0.1 % at V_P / (2 phi_t) = 6) and the C-infinity
+        // smoothing of |V_ds| and of the V_ds,sat clamp (below 0.1 % at V_ds - V_ds,sat = 0.7 V).
+        let phi_t = 8.617_333_262e-5_f64 * 298.15;
+        let ids_closed = |vgs: f64, vds: f64| -> f64 {
+            let vt0 = spec.vth0 - spec.dibl * vds.abs();
+            let vg_p = vgs - vt0 + spec.phi_f + spec.gamma * spec.phi_f.sqrt();
+            let r = (vg_p + 0.25 * spec.gamma * spec.gamma).sqrt() - 0.5 * spec.gamma;
+            let vp = r * r - spec.phi_f;
+            let n_slope = 1.0 + spec.gamma / (2.0 * (r * r + 4.0 * phi_t * phi_t).sqrt());
+            let mu_eff = spec.mu0 / (1.0 + spec.theta * vp);
+            let inv_2vl = 1.0 / (2.0 * spec.vsat * spec.l);
+            let vdsat = 2.0 * vp / (1.0 + (1.0 + 2.0 * vp * mu_eff * inv_2vl).sqrt());
+            let vde = vds.min(vdsat);
+            n_slope * mu_eff * cox * (spec.w / spec.l) * 0.5 * (vp * vp - (vp - vde).powi(2)) * (1.0 + spec.lambda * vds)
+                / (1.0 + mu_eff * vde * inv_2vl)
+        };
+        let ids_ref = ids_closed(1.2, 1.2);
+        let h = 1e-3;
+        let gm_ref = (ids_closed(1.2 + h, 1.2) - ids_closed(1.2 - h, 1.2)) / (2.0 * h);
+        crate::common::measure("nmos180_ids", ids, ids_ref);
+        crate::common::measure("nmos180_gm", gm, gm_ref);
+        crate::common::measure("nmos180_ids_over_longchannel", ids / id_long_ch, ids_ref / id_long_ch);
+        // Observed: Ids -0.18 %, gm +0.42 % against the closed form (neglected smoothing terms, each < 0.1 %;
+        // gm also carries the 1 mV central-difference step).
+        assert_rel_close(ids, ids_ref, 0.005, "180 nm NMOS saturation Ids vs closed-form EKV");
+        assert_rel_close(gm, gm_ref, 0.01, "180 nm NMOS gm vs closed-form EKV");
     }
 }
 
@@ -357,20 +400,20 @@ fn mosfet_igbt_and_transistor_presets_match_operating_point_and_switching_energy
 fn dc_and_induction_motor_presets_match_rated_operating_points() {
     // 1. Both permanent-magnet DC motor presets at rated voltage and rated torque load (b = 0).
     let dc_cases = [
-        // (preset, V_rated, R_a, k, T_load, J)
-        ("24 V / 100 W permanent magnet (generic)", 24.0_f64, 0.5_f64, 0.06_f64, 0.25_f64, 2e-4_f64),
-        ("12 V / 20 W permanent magnet (generic)", 12.0_f64, 1.2_f64, 0.03_f64, 0.06_f64, 5e-5_f64),
+        // (kind, key, preset, V_rated, R_a, k, T_load, J)
+        ("el_dc_motor", "preset", "24 V / 100 W permanent magnet (generic)", 24.0_f64, 0.5_f64, 0.06_f64, 0.25_f64, 2e-4_f64),
+        ("el_dc_motor", "preset", "12 V / 20 W permanent magnet (generic)", 12.0_f64, 1.2_f64, 0.03_f64, 0.06_f64, 5e-5_f64),
     ];
-    for &(preset, v_dc, ra, k, t_load, j_rot) in &dc_cases {
+    for &(kind, key, preset, v_dc, ra, k, t_load, j_rot) in &dc_cases {
         let mut bld = B::new("dcm_preset", "");
         let v = bld.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(v_dc))]);
         let m = bld.add(
-            "el_dc_motor",
+            kind,
             "M1",
             200.0,
             0.0,
             &[
-                ("preset", ch(preset)),
+                (key, ch(preset)),
                 ("j", n(j_rot)),
                 ("b", n(0.0)),
                 ("load", f(FnSpec::Const { v: t_load })),
@@ -398,22 +441,22 @@ fn dc_and_induction_motor_presets_match_rated_operating_points() {
 
     // 2. Both induction motor presets at rated line-to-line voltage, 50 Hz, and rated slip.
     let im_cases = [
-        // (preset, V_ll_rms, pp, Rs, RR, Lsigma, LM, slip)
-        ("2.2 kW / 400 V / 50 Hz (generic)", 400.0_f64, 2.0_f64, 3.7_f64, 2.1_f64, 0.021_f64, 0.224_f64, 0.035_f64),
-        ("0.37 kW / 230 V / 50 Hz (generic)", 230.0_f64, 2.0_f64, 17.0_f64, 10.0_f64, 0.09_f64, 0.70_f64, 0.06_f64),
+        // (kind, key, preset, V_ll_rms, pp, Rs, RR, Lsigma, LM, slip)
+        ("el_induction", "preset", "2.2 kW / 400 V / 50 Hz (generic)", 400.0_f64, 2.0_f64, 3.7_f64, 2.1_f64, 0.021_f64, 0.224_f64, 0.035_f64),
+        ("el_induction", "preset", "0.37 kW / 230 V / 50 Hz (generic)", 230.0_f64, 2.0_f64, 17.0_f64, 10.0_f64, 0.09_f64, 0.70_f64, 0.06_f64),
     ];
     let ws = 2.0 * PI * 50.0;
-    for &(preset, v_ll, pp, rs, rr, ls, lm, slip) in &im_cases {
+    for &(kind, key, preset, v_ll, pp, rs, rr, ls, lm, slip) in &im_cases {
         let vm = v_ll * (2.0_f64 / 3.0).sqrt(); // peak phase voltage for star-connected windings
         let w_mech = (1.0 - slip) * ws / pp;
         let mut bld = B::new("im_preset", "");
         let g = bld.add("el_ground", "GND", 0.0, 200.0, &[]);
         let m = bld.add(
-            "el_induction",
+            kind,
             "Motor",
             200.0,
             0.0,
-            &[("preset", ch(preset)), ("j", n(1e6)), ("b", n(0.0)), ("w0", n(w_mech)), ("thermal", b(false))],
+            &[(key, ch(preset)), ("j", n(1e6)), ("b", n(0.0)), ("w0", n(w_mech)), ("thermal", b(false))],
         );
         for (ph, deg) in [("a", 0.0), ("b", -120.0), ("c", 120.0)] {
             let v = bld.add(
@@ -502,7 +545,9 @@ fn solenoid_2d_lut_mode_matches_analytic_reluctance_mode() {
         "{{\"i_grid\":{i_grid:?},\"x_grid\":{x_grid:?},\"vals\":{vals:?}}}"
     );
 
-    let run_solenoid = |lut_mode: bool| -> CaseResult {
+    // The magnetic-mode row is `(kind, key, option)`; the closure passes exactly this row to the model.
+    let run_solenoid = |row: (&str, &str, &str)| -> CaseResult {
+        let lut_mode = row.2 == "2D LUT";
         let mut bld = B::new("solenoid_cmp", "");
         let v = bld.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(12.0))]);
         let g = bld.add("el_ground", "GND", 100.0, 120.0, &[]);
@@ -519,11 +564,11 @@ fn solenoid_2d_lut_mode_matches_analytic_reluctance_mode() {
             ("w0", n(0.0)),
         ];
         if lut_mode {
-            params.push(("mag_mode", ch("2D LUT")));
+            params.push((row.1, ch(row.2)));
             params.push(("psi_lut", Value::Text(psi_json.clone())));
             params.push(("force_lut", Value::Text(String::new())));
         } else {
-            params.push(("mag_mode", ch("Analytic reluctance")));
+            params.push((row.1, ch(row.2)));
             params.push(("material", ch("M19 Silicon Steel")));
             params.push(("n_turns", n(300.0)));
             params.push(("a_c", n(2.0e-4)));
@@ -535,7 +580,7 @@ fn solenoid_2d_lut_mode_matches_analytic_reluctance_mode() {
             params.push(("gap_sign", n(1.0)));
             params.push(("l_leak", n(1.0e-3)));
         }
-        let sol = bld.add("el_solenoid", "Sol", 200.0, 0.0, &params);
+        let sol = bld.add(row.0, "Sol", 200.0, 0.0, &params);
         bld.con(v, "p", sol, "p");
         bld.con(sol, "n", g, "p");
         bld.con(v, "n", g, "p");
@@ -548,8 +593,8 @@ fn solenoid_2d_lut_mode_matches_analytic_reluctance_mode() {
         run(&p, 0)
     };
 
-    let ra = run_solenoid(false);
-    let rl = run_solenoid(true);
+    let ra = run_solenoid(("el_solenoid", "mag_mode", "Analytic reluctance"));
+    let rl = run_solenoid(("el_solenoid", "mag_mode", "2D LUT"));
 
     // Confirm substantial plunger stroke occurred (not stuck at initial position).
     let x_a_end = last(&ra, "Sol", "position");
@@ -597,13 +642,14 @@ fn saturable_inductor_ferrite_preset_and_custom_bh_obey_faraday_and_knee() {
         [50000.0, 0.95],
     ];
 
-    let run_core = |material: &str, bh_pts: Option<Vec<[f64; 2]>>| -> CaseResult {
+    // The material row is `(kind, key, option)`; the closure passes exactly this row to the model.
+    let run_core = |row: (&str, &str, &str), bh_pts: Option<Vec<[f64; 2]>>| -> CaseResult {
         let mut bld = B::new("sat_ind_core", "");
         let v = bld.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(v_step))]);
         let g = bld.add("el_ground", "GND", 100.0, 120.0, &[]);
         let mut params: Vec<(&str, Value)> = vec![
             ("model", ch("Core B-H")),
-            ("material", ch(material)),
+            (row.1, ch(row.2)),
             ("n_turns", n(n_turns)),
             ("a_c", n(a_c)),
             ("l_c", n(l_c)),
@@ -616,7 +662,7 @@ fn saturable_inductor_ferrite_preset_and_custom_bh_obey_faraday_and_knee() {
         if let Some(pts) = bh_pts {
             params.push(("bh_table", f(FnSpec::Table { pts })));
         }
-        let ind = bld.add("el_saturable_inductor", "Choke", 200.0, 0.0, &params);
+        let ind = bld.add(row.0, "Choke", 200.0, 0.0, &params);
         bld.con(v, "p", ind, "p");
         bld.con(ind, "n", g, "p");
         bld.con(v, "n", g, "p");
@@ -644,7 +690,7 @@ fn saturable_inductor_ferrite_preset_and_custom_bh_obey_faraday_and_knee() {
     };
 
     // 1. MnZn power ferrite preset (B_sat ≈ 0.49 T -> ψ_sat ≈ N·A_c·B_sat ≈ 0.0098 Wb).
-    let r_fer = run_core("MnZn power ferrite", None);
+    let r_fer = run_core(("el_saturable_inductor", "material", "MnZn power ferrite"), None);
     check_faraday(&r_fer, "MnZn ferrite");
     let psi_fer = channel(&r_fer, "Choke", "flux linkage");
     let ldiff_fer = channel(&r_fer, "Choke", "inductance L_diff");
@@ -665,7 +711,7 @@ fn saturable_inductor_ferrite_preset_and_custom_bh_obey_faraday_and_knee() {
     );
 
     // 2. Custom B-H table (B_sat ≈ 0.85–0.95 T -> ψ_knee ≈ 0.017 Wb).
-    let r_cus = run_core("Custom B-H", Some(custom_bh.clone()));
+    let r_cus = run_core(("el_saturable_inductor", "material", "Custom B-H"), Some(custom_bh.clone()));
     check_faraday(&r_cus, "Custom B-H");
     let psi_cus = channel(&r_cus, "Choke", "flux linkage");
     let i_cus = channel(&r_cus, "Choke", "current");

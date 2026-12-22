@@ -6,12 +6,13 @@
 //! - Case A: `"Connected Part (from map)"` on a wired 30x10 half-MBB `fe_solid` (`0.30 x 0.10 x 0.01 m`,
 //!   `E = 200 GPa`, `nu = 0.30`) with `Symmetry_X` (`cx=true, cy=false, cz=true`), `Roller_Y`
 //!   (`cx=false, cy=true, cz=true`), and `Tip_Load` (`[0, -1000, 0]` N): 0 validation issues,
-//!   `cf < 0.55 * c0`, `|vf - 0.50| < 1e-2`, and valid 2D physical density field in `[0, 1]`.
+//!   `cf < 0.35 * c0` (measured 0.194), `|vf - 0.50| < 1e-2`, and valid 2D physical density field in `[0, 1]`.
 //! - Case B: `"Connected Part (from map)"` on a wired 24x12 cantilever `fe_solid` (`0.24 x 0.12 x 0.01 m`)
 //!   with clamped left face and mid-height tip load (`Vf = 0.40`, MMA + Helmholtz PDE density filter):
 //!   0 validation issues, `cf < 0.55 * c0`, and `|vf - 0.40| < 2e-2`.
 //! - Case C: Unwired `topopt_simp_2d` (no connected `fe_solid`/`fe_shell`) produces a validation error.
 
+use crate::common::measure;
 use crate::support::{curve, metric, single_comp_project};
 use omp::demos::{B, all_iface, b, ch, i, n, near_iface, plane_iface, solid_box_asset, v3};
 use omp::model::{StudyKind, Value};
@@ -82,18 +83,30 @@ fn topopt_simp_2d_mbb_and_cantilever() {
     let c0 = metric(&r_mbb, "MbbBeam", "initial compliance");
     let cf = metric(&r_mbb, "MbbBeam", "final compliance");
     let vf = metric(&r_mbb, "MbbBeam", "volume fraction");
-    assert!(cf < 0.55 * c0, "MBB compliance did not drop sufficiently: {c0:.4e} -> {cf:.4e}");
+    // Independent reference for the map-to-solver unit mapping: for square plane-stress Q4 elements the stiffness is
+    // K = E t K_unit (independent of the element size), so the compliance scales as c = F^2 / (E t) * c_unit with the
+    // dimensionless compliance c_unit of the unit problem (E = 1, t = 1, F = 1). The initial design is the uniform
+    // density 0.50 (a Heaviside projection at eta = 0.5 and the normalised cone filter both leave it unchanged).
+    let unit = omp::pde::topopt::TopOptProblem::mbb_beam_2d(30, 10, 0.50, 1.5);
+    let (c0_unit, _) = omp::pde::topopt::eval_compliance_and_sensitivity(&unit, &vec![0.50; unit.n_elems()])
+        .expect("unit MBB compliance");
+    let c0_scaled = 1000.0_f64.powi(2) / (200.0e9 * 0.01) * c0_unit;
+    measure("mbb_c0_vs_unit_scaling", c0, c0_scaled);
+    assert!((c0 / c0_scaled - 1.0).abs() < 1e-9, "initial compliance {c0:.6e} vs F^2/(E t) c_unit = {c0_scaled:.6e}");
+    measure("mbb_cf_over_c0", cf / c0, 0.35);
+    // Observed final / initial compliance 0.194 (bound 0.35).
+    assert!(cf < 0.35 * c0, "MBB compliance did not drop sufficiently: {c0:.4e} -> {cf:.4e}");
     assert!((vf - 0.50).abs() < 1e-2, "MBB volume fraction {vf:.5} != 0.50");
 
     // 2D density field checks
     let fld = r_mbb
-        .fields
+        .pde_fields
         .iter()
-        .find(|f| f.comp == "MbbBeam" && f.name == "2D density field")
+        .find(|f| f.comp == "MbbBeam" && f.field == "2D density field")
         .expect("2D density field missing");
     assert_eq!(fld.tris.len(), 2 * 30 * 10);
     assert!(
-        fld.values[0].iter().all(|v| v[0].is_finite() && v[0] >= -1e-6 && v[0] <= 1.0 + 1e-6),
+        fld.frames[0].values.iter().all(|&v| v.is_finite() && (v as f64) >= -1e-6 && (v as f64) <= 1.0 + 1e-6),
         "density field values must lie in [0, 1]"
     );
 

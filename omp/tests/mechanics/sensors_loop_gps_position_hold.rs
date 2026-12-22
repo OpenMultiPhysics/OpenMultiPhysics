@@ -21,10 +21,7 @@ fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
 
 #[test]
 fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
-    if omp::chrono::sensor_available() == 0 {
-        eprintln!(
-            "skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)"
-        );
+    if !crate::common::require_or_skip("OMP_REQUIRE_SENSOR", omp::chrono::sensor_available() != 0, "Chrono::Sensor") {
         return;
     }
     let p = demo_id("sens_gps_position_hold_loop");

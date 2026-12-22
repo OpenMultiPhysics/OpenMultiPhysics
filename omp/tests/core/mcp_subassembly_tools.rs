@@ -97,7 +97,9 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     assert_eq!(ok(&l, "set_params", json!({"component": "RCStage", "params": {"R": 2000}})), "RCStage.R = 2000");
     let slow = run_column(&l, &dir, "slow", "RCStage/C1: voltage [V]");
     let exact = 5.0 * (1.0 - (-5e-3f64 / (2000.0 * 1e-6)).exp());
-    assert!((slow.last().unwrap() - exact).abs() < 0.01, "v_C(5 ms) = {} vs {exact}", slow.last().unwrap());
+    crate::common::measure("slow_vc_5ms", *slow.last().unwrap(), exact);
+    // observed 1.0e-6 V (time-stepping error of the stored step); 2e-6 V is about twice that
+    assert!((slow.last().unwrap() - exact).abs() < 2e-6, "v_C(5 ms) = {} vs {exact}", slow.last().unwrap());
     assert!(*slow.last().unwrap() < end_flat - 0.1, "the larger resistance charges slower");
 
     // a second instance with its own value, then the file round trip

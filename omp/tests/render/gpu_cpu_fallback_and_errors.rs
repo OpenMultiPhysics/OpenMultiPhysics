@@ -207,10 +207,11 @@ fn locate_omp_gpu_binary() -> Option<PathBuf> {
 
 #[test]
 fn omp_gpu_cli_dispatch_and_error_paths() {
-    let Some(bin) = locate_omp_gpu_binary() else {
-        eprintln!("skipped: omp-gpu binary not built in target directory");
+    let bin = locate_omp_gpu_binary();
+    if !crate::common::require_or_skip("OMP_REQUIRE_GPU_HELPER", bin.is_some(), "the omp-gpu binary in the target directory") {
         return;
-    };
+    }
+    let bin = bin.unwrap();
 
     // --version and --help succeed cleanly without touching GPU compute kernels.
     for flag in ["--version", "--help"] {

@@ -49,8 +49,7 @@ fn interp(x: &[f64], y: &[f64], at: f64) -> f64 {
 
 #[test]
 fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
-    if !omp::chrono::tdpf_available() {
-        skip_note("Chrono was built without Chrono::FSI-TDPF");
+    if !crate::common::require_or_skip("OMP_REQUIRE_TDPF", omp::chrono::tdpf_available(), "Chrono::FSI-TDPF") {
         return;
     }
     let cg = [0.0, 0.0, Z_EQ];

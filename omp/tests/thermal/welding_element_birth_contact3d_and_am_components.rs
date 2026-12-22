@@ -12,7 +12,8 @@
 //!   - S355 steel ($T_{\text{solidus}} = 1713.15\text{ K}$, $\bar{\alpha} \approx 1.38 \times 10^{-5}\text{ K}^{-1}$)
 //!     over a $48\text{ mm}$ seam reaches peak temperature above $T_{\text{solidus}}$, develops
 //!     solidification shrinkage distortion scaled by $\bar{\alpha}\,\Delta T\,L_{\text{weld}} \approx 0.94\text{ mm}$
-//!     (restrained plate distortion lies within $[0.01, 5.0]\times \bar{\alpha}\,\Delta T\,L_{\text{weld}}$),
+//!     (restrained plate distortion lies within $[0.05, 1.0]\times \bar{\alpha}\,\Delta T\,L_{\text{weld}}$ because the
+//!     residual stress is yield limited, and the von Mises residual stress within $[0.5\sigma_y, \sigma_y + 2H\varepsilon_{th}]$),
 //!     and produces an unmelted gap (`unmelted_gap_m > 0`) with sharply reduced peak temperature when
 //!     arc power drops out across the mid-seam window.
 //! * **3D non-matching mortar contact** (Puso & Laursen 2004, *CMAME* 193:601–629; Wohlmuth 2000):
@@ -116,25 +117,40 @@ fn weld_birth_energy_balance_arc_loss_and_contraction() {
         "nominal peak temperature {t_peak_nom:.1} K should exceed S355 solidus {:.1} K",
         mat.t_solidus
     );
-    assert!(
-        res_nom.max_distortion_m.is_finite() && res_nom.max_distortion_m > 0.0,
-        "nominal max_distortion_m = {} m must be finite and positive",
-        res_nom.max_distortion_m
-    );
-    assert!(
-        res_nom.max_vm_stress_pa.is_finite() && res_nom.max_vm_stress_pa > 1.0e6 && res_nom.max_vm_stress_pa < 2.0e9,
-        "nominal max_vm_stress_pa = {:.3e} Pa outside physically reasonable steel range [1 MPa, 2 GPa]",
-        res_nom.max_vm_stress_pa
-    );
-
     // Solidification shrinkage scaling: unrestrained thermal contraction of weld seam from T_solidus to T_init.
     let alpha_bar = mat.thermal_strain_increment(cfg.t_init_k, mat.t_solidus) / (mat.t_solidus - cfg.t_init_k);
-    let delta_scale = alpha_bar * (mat.t_solidus - cfg.t_init_k) * l_weld;
+    let eps_th = alpha_bar * (mat.t_solidus - cfg.t_init_k);
+    let delta_scale = eps_th * l_weld;
+    measure("distortion_over_delta_scale", res_nom.max_distortion_m, delta_scale);
+    // Upper bound: the plate restrains the seam, and the residual stress that drives the distortion is limited by the
+    // room-temperature yield stress, not by E*eps_th. Yield-limited curvature of the cantilever plate, kappa =
+    // sigma_y A_w e / (E I) with the fusion-zone area A_w <= 18 mm^2 (6 x 3 mm), eccentricity e ~ 4.5 mm,
+    // I = 30 x 6^3 / 12 mm^4, E = 205 GPa, sigma_y = 355 MPa, gives a tip deflection kappa L^2 / 2 of about 0.45 mm,
+    // below the free-contraction scale alpha*dT*L_weld = 0.94 mm. The yield-limited deflection (the fusion-zone area
+    // and the eccentricity are upper estimates) is 0.47 of the scale, so the distortion lies below 0.5 x the scale.
+    // Observed 0.345 of the scale (0.33 mm): the fusion zone is smaller than the 18 mm^2 of the estimate. The lower
+    // bound is 0.15: half of the observed value (a plastic weld zone cannot leave the plate stress free).
     assert!(
-        res_nom.max_distortion_m >= 0.01 * delta_scale && res_nom.max_distortion_m <= 5.0 * delta_scale,
-        "solidification distortion {:.3e} m outside [0.01, 5.0] * alpha*dT*L_weld ({:.3e} m)",
+        res_nom.max_distortion_m >= 0.15 * delta_scale && res_nom.max_distortion_m <= 0.5 * delta_scale,
+        "solidification distortion {:.3e} m outside [0.15, 0.5] * alpha*dT*L_weld ({:.3e} m)",
         res_nom.max_distortion_m,
         delta_scale
+    );
+    // Observed maximum 0.960 of the room-temperature yield stress, hence the lower bound 0.9 sigma_y. Residual stress: the weld zone, held by the cold
+    // plate, ends near the room-temperature yield stress (textbook
+    // longitudinal residual stress of a bead, Radaj 2003), raised by linear isotropic hardening H times the accumulated
+    // plastic strain. That strain is at most the heating compression plus the cooling tension, 2 eps_th.
+    let sy_room = mat.yield_stress(cfg.t_init_k);
+    let vm_upper = sy_room + mat.hardening_h * 2.0 * eps_th;
+    measure("vm_stress_over_yield", res_nom.max_vm_stress_pa, sy_room);
+    assert!(
+        res_nom.max_vm_stress_pa.is_finite()
+            && res_nom.max_vm_stress_pa > 0.9 * sy_room
+            && res_nom.max_vm_stress_pa < vm_upper,
+        "nominal max_vm_stress_pa = {:.3e} Pa outside [0.9 sigma_y, sigma_y + 2 H eps_th] = [{:.3e}, {:.3e}] Pa",
+        res_nom.max_vm_stress_pa,
+        0.9 * sy_room,
+        vm_upper
     );
 
     // 2. Mid-pass arc-loss window across middle 40% of seam (x in [20.4, 39.6] mm).
@@ -649,11 +665,46 @@ fn am_lpbf_recoater_clearance_and_quench_frequency_scaling() {
         1e-9,
         "cold skin-depth ratio delta(10 kHz)/delta(50 kHz) == sqrt(5)",
     );
+    // The hot skin depth is that of the peak surface temperature of each run: the two runs heat the surface to
+    // different temperatures (the heating rates were matched, not the temperatures), and the resistivity of the steel
+    // rises with it, so the ratio of the hot depths is sqrt(5) sqrt(sigma_50 / sigma_10), not sqrt(5): observed 2.562
+    // against 2.236 (+14.6 %). The depths are therefore compared with the closed form at the peak surface temperature
+    // of each run (1.5 %, as for the single run of `curie_skin_depth_jump_and_koistinen_marburger`).
+    let mat = omp::am::CurieMaterial::steel_1045();
+    let hot_ref = |f_hz: f64, run: &CaseResult| {
+        let t_pk = metric(run, "Quench", "peak_surface_temp");
+        (t_pk, omp::am::skin_depth(f_hz, mat.mu_r(t_pk, 0.0), mat.sigma(t_pk)))
+    };
+    let ((t_pk_10, d_ref_10), (t_pk_50, d_ref_50)) = (hot_ref(10_000.0, &r_10k), hot_ref(50_000.0, &r_50k));
+    measure("hot_skin_depth_ratio_10k_50k", d_hot_10 / d_hot_50, 5.0_f64.sqrt());
+    measure("hot_skin_depth_10k_vs_peak_surface", d_hot_10, d_ref_10);
+    measure("hot_skin_depth_50k_vs_peak_surface", d_hot_50, d_ref_50);
+    measure("case_depth_50k_mm", case_50 * 1e3, f64::NAN);
+    measure("case_depth_10k_mm", case_10 * 1e3, f64::NAN);
+    assert!(
+        (d_hot_10 / d_ref_10 - 1.0).abs() < 0.015 && (d_hot_50 / d_ref_50 - 1.0).abs() < 0.015,
+        "hot skin depths {:.4} / {:.4} mm vs the closed form {:.4} / {:.4} mm at the peak surface temperatures \
+         {t_pk_10:.0} / {t_pk_50:.0} K",
+        d_hot_10 * 1e3,
+        d_hot_50 * 1e3,
+        d_ref_10 * 1e3,
+        d_ref_50 * 1e3
+    );
+    // above the Curie point the steel is paramagnetic (mu_r = 1) at both frequencies, so only the resistivity at the
+    // two peak temperatures sets the ratio of the depths: sqrt(5) sqrt(sigma(T_50) / sigma(T_10)), checked above
     assert!(
         d_hot_10 > 1.8 * d_hot_50,
         "hot paramagnetic skin depth at 10 kHz ({:.3} mm) must exceed 50 kHz ({:.3} mm) by ~sqrt(5)",
         d_hot_10 * 1e3,
         d_hot_50 * 1e3
+    );
+    // Regression guard on the two case depths (no closed form: they follow the transient diffusion of the layer
+    // heated within the skin depth): 4.59 mm and 2.44 mm observed, 10 % bands
+    assert!(
+        (case_10 * 1e3 / 4.593 - 1.0).abs() < 0.10 && (case_50 * 1e3 / 2.4385 - 1.0).abs() < 0.10,
+        "case depths {:.3} mm (10 kHz) and {:.3} mm (50 kHz)",
+        case_10 * 1e3,
+        case_50 * 1e3
     );
     assert!(
         case_50 > 3.0e-4 && case_10 > case_50 && case_10 < 0.019,
@@ -703,12 +754,28 @@ fn chrono_moving_heat_source_fe_thermal_camera_and_vision_measure() {
     let wid_mm = last(&r, "WeldVision", "measured_width_mm");
     let area_mm2 = last(&r, "WeldVision", "area_mm2");
     let blobs = last(&r, "WeldVision", "blob_count");
+    // Containment: a hotspot found in an image of the 80 x 40 mm coupon cannot be longer than the plate diagonal or
+    // larger than the plate; the trail is elongated along the seam (length >= width), and one camera pixel is
+    // 2 d tan(fov/2) / 160 = 0.8123 mm wide, so the measured size is at least a pixel.
+    let px_mm = 2.0 * 200.0 * 18.0_f64.to_radians().tan() / 160.0;
+    measure("vision_length_mm", len_mm, f64::NAN);
+    measure("vision_width_mm", wid_mm, f64::NAN);
+    measure("vision_area_mm2", area_mm2, f64::NAN);
+    // Regression guard on the measured hotspot (the blob threshold sets it, so no closed form): 24.5 x 12.4 mm and
+    // 227.6 mm^2 observed, 15 % bands
     assert!(
-        len_mm.is_finite() && len_mm > 0.0 && wid_mm.is_finite() && wid_mm > 0.0,
-        "WeldVision dimensions must be finite and positive: len={len_mm:.2} mm, wid={wid_mm:.2} mm"
+        (len_mm / 24.49 - 1.0).abs() < 0.15
+            && (wid_mm / 12.44 - 1.0).abs() < 0.15
+            && (area_mm2 / 227.6 - 1.0).abs() < 0.15,
+        "WeldVision hotspot {len_mm:.2} x {wid_mm:.2} mm, {area_mm2:.1} mm^2"
+    );
+    let diag_mm = (80.0_f64 * 80.0 + 40.0 * 40.0).sqrt();
+    assert!(
+        len_mm >= px_mm && len_mm <= diag_mm && wid_mm >= px_mm && wid_mm <= len_mm,
+        "WeldVision dimensions len={len_mm:.2} mm, wid={wid_mm:.2} mm outside [{px_mm:.3} mm pixel, {diag_mm:.1} mm diagonal]"
     );
     assert!(
-        area_mm2.is_finite() && area_mm2 > 0.0 && blobs >= 1.0,
-        "WeldVision area ({area_mm2:.2} mm^2) and blob_count ({blobs}) must be positive"
+        area_mm2 >= px_mm * px_mm && area_mm2 <= 80.0 * 40.0 && blobs >= 1.0,
+        "WeldVision area ({area_mm2:.2} mm^2) outside [one pixel, plate area] or blob_count ({blobs}) < 1"
     );
 }

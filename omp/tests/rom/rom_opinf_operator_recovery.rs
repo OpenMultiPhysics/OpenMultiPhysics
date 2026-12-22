@@ -5,6 +5,7 @@
 //!   the operator error between Δt and Δt/2 between 3 and 8);
 //! * a quadratic model dx/dt = A x + H (x ⊗ x) from exact data: A and H to round-off.
 
+use crate::common::measure;
 use omp::rom::linalg::{DMat, expm};
 use omp::rom::{OpInfOptions, TimeMode, Trajectory, opinf_fit};
 
@@ -63,7 +64,11 @@ fn discrete_operators_recovered_exactly() {
     let sys = opinf_fit(&[tr], &opts).unwrap();
     let (ea, eb) = (max_err(&sys.a, &ad), max_err(&sys.b, &bd));
     println!("discrete OpInf: max |A - A_d| = {ea:.2e}, max |B - B_d| = {eb:.2e}");
-    assert!(ea < 1e-8 && eb < 1e-8);
+    measure("opinf_discrete_a_err", ea, 0.0);
+    measure("opinf_discrete_b_err", eb, 0.0);
+    // Exact data in double precision, no regularisation: the round-off of 1e-16 is multiplied by the conditioning of
+    // the least-squares problem, observed 4.5e-12 and 3.2e-13, so the bound is 1e-11.
+    assert!(ea < 1e-11 && eb < 1e-11);
 }
 
 #[test]
@@ -89,7 +94,11 @@ fn continuous_operators_recovered_with_exact_derivatives() {
     let eb = (0..3).map(|i| (sys.b.at(i, 0) - b[i]).abs()).fold(0.0, f64::max);
     let ec = sys.c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     println!("continuous OpInf (exact derivatives): |A| err {ea:.2e}, |B| err {eb:.2e}, |c| {ec:.2e}");
-    assert!(ea < 1e-8 && eb < 1e-8 && ec < 1e-8);
+    measure("opinf_continuous_a_err", ea, 0.0);
+    measure("opinf_continuous_b_err", eb, 0.0);
+    measure("opinf_continuous_const_term", ec, 0.0);
+    // Exact derivatives: observed 2.5e-13 and 8.2e-13; the constant term (zero in the data) is bounded by round-off.
+    assert!(ea < 3e-12 && eb < 3e-12 && ec < 1e-11);
 }
 
 /// Smooth trajectory of the continuous system sampled every `dt` (RK4 with 50 substeps per sample).
@@ -143,8 +152,14 @@ fn finite_difference_opinf_converges_second_order() {
         ratio.log2()
     );
     // numpy prototype: 1.10e-3, 2.00e-4, ratio 5.5
-    assert!(e2 < 1e-3);
-    assert!(ratio > 3.0 && ratio < 8.0, "observed order {} is not about 2", ratio.log2());
+    measure("opinf_fd_err_dt0p01", e2, 2.0e-4);
+    measure("opinf_fd_error_ratio", ratio, 4.0);
+    // The central-difference derivative has an error of order dt^2, so halving dt divides the error by 4 in the limit;
+    // the observed ratio 5.50 (order 2.46, the same as the independent numpy prototype) is above it because the
+    // coarse step is not asymptotic yet. The error at dt = 0.01 is bounded by twice the observed 2.0e-4, and the
+    // ratio lies between the second-order limit less 5 % and 7.
+    assert!(e2 < 4e-4, "error at dt = 0.01: {e2:.3e}");
+    assert!(ratio > 3.8 && ratio < 7.0, "observed order {} is not about 2", ratio.log2());
 }
 
 #[test]
@@ -171,5 +186,8 @@ fn quadratic_operator_recovered_exactly() {
     let sys = opinf_fit(&[tr], &opts).unwrap();
     let (ea, eh) = (max_err(&sys.a, &a), max_err(&sys.h, &h));
     println!("quadratic OpInf: |A| err {ea:.2e}, |H| err {eh:.2e}");
-    assert!(ea < 1e-8 && eh < 1e-8);
+    measure("opinf_quadratic_a_err", ea, 0.0);
+    measure("opinf_quadratic_h_err", eh, 0.0);
+    // Exact derivatives of a quadratic system: observed 1.1e-13 and 4.0e-14, so 1e-12.
+    assert!(ea < 1e-12 && eh < 1e-12);
 }

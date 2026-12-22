@@ -18,7 +18,7 @@ fn asset_of(p: &Project, name: &str) -> GeometryAsset {
 }
 
 #[test]
-fn e7a_inflated_wall_example_meshes_with_layers() {
+fn inflated_wall_example_meshes_with_layers() {
     let p = demo_id("th_fe_inflated_wall");
     let asset = asset_of(&p, "Water slab");
     let env = empty_env();
@@ -42,7 +42,7 @@ fn e7a_inflated_wall_example_meshes_with_layers() {
 }
 
 #[test]
-fn e7a_l_bracket_example_refines_towards_the_corner() {
+fn l_bracket_example_refines_towards_the_corner() {
     let p = demo_id("fe_l_bracket_electrostatics_amr");
     let asset = asset_of(&p, "L dielectric");
     let env = empty_env();
@@ -95,4 +95,22 @@ fn e7a_l_bracket_example_refines_towards_the_corner() {
     assert!(near < 0.006, "longest edge near the corner {near}");
     assert!(far > 0.01, "elements far from the corner stay coarse: {far}");
     assert!(omp::fe::quality::mesh_report(&fine).n_inverted == 0);
+}
+
+#[test]
+fn extended_mesh_option_examples_run_end_to_end() {
+    for id in ["th_fe_inflated_wall", "fe_l_bracket_electrostatics_amr"] {
+        let p = demo_id(id);
+        let errs = validation_errors(&p);
+        assert!(errs.is_empty(), "{id}: validation errors {errs:?}");
+        let r = run(&p, 0);
+        assert!(r.error.is_none(), "{id}: solver error {:?}", r.error);
+        assert!(
+            !r.metrics.is_empty() || !r.channels.is_empty() || !r.frames.is_empty(),
+            "{id}: empty simulation result"
+        );
+        for (c, k, v, _) in &r.metrics {
+            assert!(v.is_finite(), "{id}: non-finite metric {c}:{k}");
+        }
+    }
 }

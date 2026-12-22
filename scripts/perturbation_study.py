@@ -29,7 +29,8 @@ import tempfile
 import time
 
 DEFAULT_CLI = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "release", "omp-cli"))
-DEMOS_MOD_RS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "omp", "src", "demos", "mod.rs"))
+DEMOS_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "omp-demos", "src"))
+DEMOS_LIB_RS = os.path.join(DEMOS_SRC_DIR, "lib.rs")
 
 OUT_LINE_RE = re.compile(
     r"^\s*log: \[.*?\]\s{2}(.+?)\s*/\s*(.+?):\s*([-+0-9.eEnaNiIfF]+)\s*(.*?)\s*\[([-+0-9.eEnaNiIfF]+)\s*…\s*([-+0-9.eEnaNiIfF]+)\]\s*$"
@@ -164,18 +165,44 @@ def run_cli(cli, model_path, case_idx=0, timeout=20, check_first=True, threads_e
 
 def load_demo_registry():
     entries = []
-    if os.path.isfile(DEMOS_MOD_RS):
-        with open(DEMOS_MOD_RS) as f:
+    if not os.path.isdir(DEMOS_SRC_DIR):
+        return entries
+    domains = []
+    if os.path.isfile(DEMOS_LIB_RS):
+        with open(DEMOS_LIB_RS, encoding="utf-8", errors="replace") as f:
+            lib_text = f.read()
+        mg = re.search(r"const\s+GROUPS\s*:[^=]+=\s*&\[(.*?)\];", lib_text, re.S)
+        if mg:
+            domains = re.findall(r"\b([A-Za-z0-9_]+)::ENTRIES\b", mg.group(1))
+    if not domains:
+        domains = sorted(
+            d for d in os.listdir(DEMOS_SRC_DIR)
+            if d != "expected" and os.path.isfile(os.path.join(DEMOS_SRC_DIR, d, "mod.rs"))
+        )
+    entry_re = re.compile(r"^\s*(?:@\s*\w+\s*::\s*)?(\w+)\s*:\s*\"([^\"]+)\",\s*\"([^\"]+)\",\s*\"([^\"]+)\"")
+    for dom in domains:
+        mod_rs = os.path.join(DEMOS_SRC_DIR, dom, "mod.rs")
+        if not os.path.isfile(mod_rs):
+            continue
+        with open(mod_rs, encoding="utf-8", errors="replace") as f:
             text = f.read()
-        m = re.search(r"demos!\s*\{(.+)\}", text, re.S)
-        if m:
-            for line in m.group(1).splitlines():
-                s = line.strip()
-                if not s or s.startswith("//"):
-                    continue
-                m2 = re.match(r"(?:@\s*\w+\s*::\s*)?(\w+)\s*:\s*\"([^\"]+)\",\s*\"([^\"]+)\",\s*\"([^\"]+)\"", s)
-                if m2:
-                    entries.append({"idx": len(entries), "id": m2.group(1), "dim": m2.group(2), "topic": m2.group(3), "name": m2.group(4)})
+        m = re.search(r"crate::demo_group!\s*\{(.*?)\n\}", text, re.S)
+        if not m:
+            continue
+        for line in m.group(1).splitlines():
+            s = line.strip()
+            if not s or s.startswith("//"):
+                continue
+            m2 = entry_re.match(s)
+            if m2:
+                entries.append({
+                    "idx": len(entries),
+                    "id": m2.group(1),
+                    "domain": dom,
+                    "dim": m2.group(2),
+                    "topic": m2.group(3),
+                    "name": m2.group(4),
+                })
     return entries
 
 

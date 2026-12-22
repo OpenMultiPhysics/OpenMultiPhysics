@@ -18,7 +18,7 @@ python3 scripts/dev.py setup
 # 3. Incremental build (rebuilds bridge automatically if stale, plus omp binaries)
 python3 scripts/dev.py build --omp          # or --all to include GPU helpers
 
-# 4. After editing code, see which of the 35 test modules & scorecard domains are impacted
+# 4. After editing code, see which of the 36 test modules & scorecard domains are impacted
 python3 scripts/dev.py impact
 
 # 5. Run static checks + affected integration tests + affected V&V scorecard domains
@@ -46,7 +46,7 @@ OpenMultiPhysics is a Cargo workspace with 13 Rust crates plus 3 Git submodules:
 | Path | Kind | Responsibility |
 |---|---|---|
 | `omp-core/` | Core solver crate | Headless 0D/1D/2D/3D multiphysics orchestration, model graph, pure-Rust solvers, CAD integration, FMI/WASM/streaming/pkg/attest runtime, and Chrono/Cantera C++ bridge bindings (`omp/bridge/`). |
-| `omp-demos/` | Example library crate | Built-in multiphysics example registry (693 demos, one file per demo in `omp-demos/src/`). |
+| `omp-demos/` | Example library crate | Built-in multiphysics example registry (745 demos, organized by domain in `omp-demos/src/<domain>/<id>.rs` with `crate::demo_group!`). |
 | `omp-render/` | GPU rendering crate | `wgpu` 3D path tracer, BVH traversal, denoiser/OIDN, HUD compositor, and native GPU sparse CSR/Krylov (`pde_gpu/`) and DFSPH (`sph_gpu.rs`) backends. |
 | `omp/` | Facade crate & binaries | Desktop GUI (`omp`), headless CLI (`omp-cli`), MCP server (`omp-mcp`), streaming (`omp-stream`), remote worker (`omp-worker`), single-user server (`omp-server`), V&V scorecard, and C++ bridge sources (`omp/bridge/`). |
 | `omp-shim/` | Launcher crate | Tiny zero-dependency multi-call launcher shim for Windows console tools. |
@@ -96,7 +96,7 @@ Model JSON / Demo Builder (omp-core/src/model.rs, omp-demos/src/)
 
 ## 4. Physics Domain & Test Module Map
 
-Integration tests live under `omp/tests/<module>/` (35 domain binaries) so you never need to compile the whole test suite to verify a focused change. Always run only the affected module(s):
+Integration tests live under `omp/tests/<module>/` (36 domain binaries) so you never need to compile the whole test suite to verify a focused change. Always run only the affected module(s):
 
 ```bash
 cargo test --release -p omp --test <module>
@@ -146,10 +146,10 @@ This creates `omp/tests/thermal/my_analytic_check.rs` using `crate::common::*` h
 
 ### B. Adding an Example Demo
 
-One file per demo under `omp-demos/src/<demo_id>.rs`, registered inside `demos! { ... }` in `omp-demos/src/lib.rs`:
+One file per demo under `omp-demos/src/<domain>/<id>.rs`, registered inside `crate::demo_group! { ... }` in `omp-demos/src/<domain>/mod.rs` (with `<domain>::ENTRIES` listed in `GROUPS` in `omp-demos/src/lib.rs`):
 
 ```bash
-python3 scripts/dev.py new demo my_demo_id --dim 0D --topic "Heat transfer" --complexity Simple --register
+python3 scripts/dev.py new demo my_demo_id --domain thermal --dim 0D --topic "Heat transfer" --complexity Simple --register
 ```
 
 Keep the model-map layout clean (left-to-right flow, minimal crossing lines), include the analytic check in the model description, and verify with:

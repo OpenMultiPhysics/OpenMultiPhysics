@@ -12,11 +12,13 @@ environment, enable commit hooks, build incrementally, and verify only the physi
 
 ```bash
 python3 scripts/dev.py doctor            # check toolchains, Chrono/Cantera, and build staleness
-python3 scripts/dev.py setup             # fetch prebuilt Chrono/Cantera and enable .githooks/
-python3 scripts/dev.py build --omp       # smart incremental build (rebuilds C++ bridge if stale)
+python3 scripts/dev.py setup             # shallow solidcraft init, prebuilt Chrono/Cantera, .githooks/
+python3 scripts/dev.py build --omp       # smart incremental build of omp-cli (--gui / --bins for app)
 python3 scripts/dev.py impact            # map git diff -> affected test modules & scorecard domains
 python3 scripts/dev.py check             # run audit + affected tests + affected scorecard cases
 python3 scripts/dev.py audit             # fast zero-compile checks (test/demo registration, DCO, hygiene)
+python3 scripts/dev.py index --domain tendon --json   # compact domain/touchpoint/FFI/MCP map
+python3 scripts/dev.py telemetry --scorecard-only --out TEST_OUTPUT/telemetry.json  # aggregate V&V JSON
 ```
 
 To check whether a solver edit changes simulation results, save and diff a local baseline:

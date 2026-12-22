@@ -1,0 +1,361 @@
+"""Zero-compile compact context maps for coding agents (`python3 scripts/dev.py index`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .audit import parse_c_header_prototypes, parse_cpp_extern_c_defs, parse_rust_extern_c_fns
+from .common import DEMOS_DIR, REPO_ROOT, TESTS_DIR, _available_demo_domains, available_test_modules, fail
+from .impact import load_area_test_map
+
+_DEF_PARAMS_RE = re.compile(r"define_params!\s*\{(.*?)\n\}", re.DOTALL)
+_PARAM_STRUCT_RE = re.compile(r"\bpub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.DOTALL)
+_KIND_CONST_RE = re.compile(r'\bpub\s+const\s+[A-Z0-9_]*KIND[A-Z0-9_]*\s*:\s*&str\s*=\s*"([^"]+)"')
+_COMPDEF_KIND_RE = re.compile(r'\bkind\s*:\s*"([^"]+)"')
+_CHANNELS_RE = re.compile(r"\bpub\s+const\s+([A-Z0-9_]*CHANNELS[A-Z0-9_]*)\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\];", re.DOTALL)
+_CHAN_PAIR_RE = re.compile(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)')
+_TOOL_ENTRY_RE = re.compile(r'ToolEntry::([a-z_]+)\(\s*"([a-z0-9_]+)"\s*,\s*([A-Za-z0-9_:]+)')
+_DESCRIPTOR_RE = re.compile(
+    r'DomainDescriptor\s*\{\s*id:\s*"([^"]+)"\s*,\s*kind_prefixes:\s*&\[([^\]]*)\]',
+    re.DOTALL,
+)
+
+
+def _line_count(path: Path) -> int:
+    try:
+        with path.open("rb") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
+def _parse_domain_descriptors(root: Path) -> dict[str, list[str]]:
+    reg_path = root / "omp-core" / "src" / "domain_registry.rs"
+    if not reg_path.is_file():
+        return {}
+    raw = reg_path.read_text(encoding="utf-8", errors="replace")
+    # Slice to the BUILTIN_DOMAINS block so unit-test fixtures are excluded.
+    m_blk = re.search(r"static\s+BUILTIN_DOMAINS\s*:[^=]+=\s*&\[(.*?)\];", raw, re.DOTALL)
+    src = m_blk.group(1) if m_blk else raw
+    out: dict[str, list[str]] = {}
+    for m in _DESCRIPTOR_RE.finditer(src):
+        dom_id = m.group(1)
+        prefixes = re.findall(r'"([^"]+)"', m.group(2))
+        out[dom_id] = prefixes
+    return out
+
+
+def build_domain_index(domain: str, root: Path | None = None, max_items: int = 24) -> dict[str, Any]:
+    r = root or REPO_ROOT
+    core_src = r / "omp-core" / "src"
+    dom_dir = core_src / domain
+    single_rs = core_src / f"{domain}.rs"
+
+    files: list[dict[str, Any]] = []
+    rs_paths: list[Path] = []
+    if dom_dir.is_dir():
+        for p in sorted(dom_dir.rglob("*.rs")):
+            rs_paths.append(p)
+            files.append({"path": p.relative_to(r).as_posix(), "loc": _line_count(p)})
+    elif single_rs.is_file():
+        rs_paths.append(single_rs)
+        files.append({"path": single_rs.relative_to(r).as_posix(), "loc": _line_count(single_rs)})
+
+    descriptors = _parse_domain_descriptors(r)
+    prefixes = descriptors.get(domain, [])
+
+    kinds: set[str] = set()
+    param_structs: list[dict[str, Any]] = []
+    channels: dict[str, list[str]] = {}
+
+    for p in rs_paths:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        for m in _KIND_CONST_RE.finditer(text):
+            kinds.add(m.group(1))
+        for m in _COMPDEF_KIND_RE.finditer(text):
+            kinds.add(m.group(1))
+        for m in re.finditer(r'pub\s+const\s+[A-Z0-9_]+\s*:\s*&str\s*=\s*"([a-z][a-z0-9_]+)"\s*;', text):
+            val = m.group(1)
+            if any(val.startswith(px) for px in prefixes) or domain in val:
+                kinds.add(val)
+        for dm in _DEF_PARAMS_RE.finditer(text):
+            for sm in _PARAM_STRUCT_RE.finditer(dm.group(1)):
+                keys = re.findall(r"^\s*([a-z_][a-z0-9_]*)(?:\(\"([^\"]+)\"\))?\s*:", sm.group(2), re.MULTILINE)
+                param_structs.append({
+                    "struct": sm.group(1),
+                    "file": p.relative_to(r).as_posix(),
+                    "keys": [k[1] or k[0] for k in keys][:max_items],
+                })
+        for cm in _CHANNELS_RE.finditer(text):
+            pairs = [f"{n}[{u}]" if u else n for n, u in _CHAN_PAIR_RE.findall(cm.group(2))]
+            channels[cm.group(1)] = pairs[:max_items]
+
+    # Assembly & cosim references
+    asm_refs: list[str] = []
+    needles = [f"crate::{domain}", f"self.{domain}", f"{domain}::"]
+    for cand in [
+        *(sorted((core_src / "assemble").glob("*.rs")) if (core_src / "assemble").is_dir() else []),
+        core_src / "cosim.rs",
+    ]:
+        if not cand.is_file():
+            continue
+        lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+        hits = [i for i, ln in enumerate(lines, 1) if any(nd in ln for nd in needles)]
+        if hits:
+            rel = cand.relative_to(r).as_posix()
+            asm_refs.append(f"{rel}:{','.join(str(h) for h in hits[:6])}")
+
+    # Demos
+    demos: list[str] = []
+    demo_dir = r / "omp-demos" / "src" / domain
+    if demo_dir.is_dir():
+        mod_rs = demo_dir / "mod.rs"
+        if mod_rs.is_file():
+            mtxt = mod_rs.read_text(encoding="utf-8", errors="replace")
+            demos = re.findall(r"^\s*(?:@\s*\w+\s*::\s*)?([a-z0-9_]+)\s*:\s*\"", mtxt, re.MULTILINE)
+    if not demos and prefixes:
+        for sub in sorted((r / "omp-demos" / "src").iterdir()) if (r / "omp-demos" / "src").is_dir() else []:
+            mod_rs = sub / "mod.rs"
+            if sub.is_dir() and sub.name != "expected" and mod_rs.is_file():
+                for ln in mod_rs.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m = re.match(r"^\s*(?:@\s*\w+\s*::\s*)?([a-z0-9_]+)\s*:\s*\"", ln)
+                    if m and (domain in m.group(1) or any(px in m.group(1) for px in prefixes)):
+                        demos.append(f"{sub.name}/{m.group(1)}")
+
+    # Test modules via area_test_map + matching filenames
+    area_map = load_area_test_map(r / "scripts" / "area_test_map.json")
+    test_mods: set[str] = set()
+    for rule in area_map.get("rules", []):
+        px = rule.get("prefix", "")
+        if px.startswith(f"omp-core/src/{domain}"):
+            test_mods.update(rule.get("tests", []))
+    if (r / "omp" / "tests" / domain / "main.rs").is_file():
+        test_mods.add(domain)
+
+    test_files: list[str] = []
+    for mod in sorted(test_mods):
+        mdir = r / "omp" / "tests" / mod
+        if not mdir.is_dir():
+            continue
+        for f in sorted(mdir.glob("*.rs")):
+            if f.name == "main.rs":
+                continue
+            if mod == domain or domain in f.stem or any(px.rstrip("_") in f.stem for px in prefixes if len(px.rstrip("_")) >= 3):
+                test_files.append(f"omp/tests/{mod}/{f.name}")
+
+    return {
+        "domain": domain,
+        "descriptor_prefixes": prefixes,
+        "files": files[:max_items],
+        "kinds": sorted(kinds)[:max_items],
+        "param_structs": param_structs[:8],
+        "channels": channels,
+        "assembly_cosim_refs": asm_refs[:12],
+        "demos": demos[:max_items],
+        "test_modules": sorted(test_mods),
+        "test_files": test_files[:max_items],
+    }
+
+
+def build_touchpoints_index(kind: str, root: Path | None = None, max_items: int = 40) -> dict[str, Any]:
+    r = root or REPO_ROOT
+    needle = f'"{kind}"'
+    roots = [
+        r / "omp-core" / "src",
+        r / "omp" / "src" / "mcp" / "channels.rs",
+        r / "omp" / "src" / "app" / "icons",
+        r / "omp-demos" / "src",
+        r / "omp" / "tests",
+    ]
+    hits: dict[str, list[str]] = {}
+    total = 0
+    for base in roots:
+        if not base.exists():
+            continue
+        paths = [base] if base.is_file() else sorted(base.rglob("*.rs"))
+        group = base.relative_to(r).as_posix()
+        for p in paths:
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if needle not in text and kind not in text:
+                continue
+            lines = [
+                str(i) for i, ln in enumerate(text.splitlines(), 1)
+                if needle in ln
+            ]
+            if lines:
+                rel = p.relative_to(r).as_posix()
+                hits.setdefault(group, []).append(f"{rel}:{','.join(lines[:4])}")
+                total += 1
+                if total >= max_items:
+                    return {"kind": kind, "truncated": True, "hits": hits}
+    return {"kind": kind, "truncated": False, "hits": hits}
+
+
+def build_ffi_index(root: Path | None = None, prefix: str = "", max_items: int = 40) -> dict[str, Any]:
+    r = root or REPO_ROOT
+    bridge_dir = r / "omp" / "bridge"
+    header_fns: dict[str, tuple[int, str]] = {}
+    if bridge_dir.is_dir():
+        for h in sorted(bridge_dir.glob("*.h")):
+            for name, nargs in parse_c_header_prototypes(h.read_text(encoding="utf-8", errors="replace")).items():
+                header_fns[name] = (nargs, h.name)
+
+    rs_chrono: dict[str, tuple[int, str]] = {}
+    for rs in (r / "omp-core" / "src" / "chrono.rs", r / "omp-core" / "src" / "pde" / "accel.rs"):
+        if rs.is_file():
+            rel = rs.relative_to(r).as_posix()
+            for name, nargs in parse_rust_extern_c_fns(rs.read_text(encoding="utf-8", errors="replace")).items():
+                rs_chrono[name] = (nargs, rel)
+
+    pairs: list[dict[str, Any]] = []
+    for name in sorted(rs_chrono):
+        if prefix and not name.startswith(prefix):
+            continue
+        rn, rfile = rs_chrono[name]
+        hn, hfile = header_fns.get(name, (-1, ""))
+        pairs.append({"fn": name, "args": rn, "rust": rfile, "header": hfile, "match": rn == hn})
+
+    cantera_cpp = bridge_dir / "omp_cantera.cpp"
+    ct_by_name: dict[str, dict[str, Any]] = {}
+    if cantera_cpp.is_file():
+        c_ct, _ = parse_cpp_extern_c_defs(cantera_cpp.read_text(encoding="utf-8", errors="replace"), prefix="omp_ct_")
+        for rs in (r / "omp-core" / "src" / "gas" / "cantera.rs", r / "omp-core" / "src" / "chem" / "mod.rs"):
+            if rs.is_file():
+                rel = rs.relative_to(r).as_posix()
+                for name, nargs in parse_rust_extern_c_fns(rs.read_text(encoding="utf-8", errors="replace")).items():
+                    if prefix and not name.startswith(prefix):
+                        continue
+                    prev = ct_by_name.get(name)
+                    if prev is None:
+                        ct_by_name[name] = {
+                            "fn": name,
+                            "args": nargs,
+                            "rust": rel,
+                            "cpp": "omp_cantera.cpp",
+                            "match": c_ct.get(name) == nargs,
+                        }
+                    else:
+                        prev["rust"] = f"{prev['rust']},{rel}"
+                        prev["match"] = prev["match"] and (c_ct.get(name) == nargs)
+    ct_pairs = [ct_by_name[k] for k in sorted(ct_by_name)]
+
+    return {
+        "summary": {
+            "chrono_pde_rust_fns": len(rs_chrono),
+            "header_fns": len(header_fns),
+            "cantera_fns": len(ct_pairs),
+            "mismatched": sum(1 for p in pairs if not p["match"]) + sum(1 for p in ct_pairs if not p["match"]),
+        },
+        "chrono_pde": pairs[:max_items],
+        "cantera": ct_pairs[:max_items],
+    }
+
+
+def build_mcp_index(root: Path | None = None) -> dict[str, Any]:
+    r = root or REPO_ROOT
+    mcp_dir = r / "omp" / "src" / "mcp"
+    modules: dict[str, list[dict[str, str]]] = {}
+    total = 0
+    if mcp_dir.is_dir():
+        for rs in sorted(mcp_dir.glob("*.rs")):
+            text = rs.read_text(encoding="utf-8", errors="replace")
+            found = [
+                {"name": m.group(2), "ctor": m.group(1), "effect": m.group(3)}
+                for m in _TOOL_ENTRY_RE.finditer(text)
+            ]
+            if found:
+                modules[rs.name] = found
+                total += len(found)
+    return {"total_tools": total, "module_count": len(modules), "modules": modules}
+
+
+def build_overview_index(root: Path | None = None) -> dict[str, Any]:
+    r = root or REPO_ROOT
+    descriptors = _parse_domain_descriptors(r)
+    mcp = build_mcp_index(r)
+    ffi = build_ffi_index(r, max_items=0)
+    mods = available_test_modules(r / "omp" / "tests")
+    demo_domains = _available_demo_domains(r / "omp-demos" / "src")
+    return {
+        "domain_descriptors": sorted(descriptors.keys()),
+        "test_modules_count": len(mods),
+        "test_modules": mods,
+        "demo_domains_count": len(demo_domains),
+        "demo_domains": demo_domains,
+        "mcp_tools_count": mcp["total_tools"],
+        "ffi": ffi["summary"],
+    }
+
+
+def _print_tsv(data: dict[str, Any]) -> None:
+    if "domain" in data:
+        print(f"domain\t{data['domain']}")
+        print(f"prefixes\t{','.join(data['descriptor_prefixes'])}")
+        for f in data["files"]:
+            print(f"file\t{f['path']}\t{f['loc']}")
+        for k in data["kinds"]:
+            print(f"kind\t{k}")
+        for ps in data["param_structs"]:
+            print(f"params\t{ps['struct']}\t{','.join(ps['keys'])}")
+        for cname, chs in data["channels"].items():
+            print(f"channels\t{cname}\t{','.join(chs)}")
+        for ref in data["assembly_cosim_refs"]:
+            print(f"ref\t{ref}")
+        for d in data["demos"]:
+            print(f"demo\t{d}")
+        print(f"test_modules\t{','.join(data['test_modules'])}")
+        for tf in data["test_files"]:
+            print(f"test_file\t{tf}")
+        return
+    if "hits" in data:
+        print(f"kind\t{data['kind']}")
+        for grp, entries in data["hits"].items():
+            for e in entries:
+                print(f"{grp}\t{e}")
+        return
+    if "total_tools" in data:
+        print(f"total_tools\t{data['total_tools']}")
+        for mod, tools in data["modules"].items():
+            for t in tools:
+                print(f"{mod}\t{t['name']}\t{t['effect']}")
+        return
+    if "summary" in data and "chrono_pde" in data:
+        s = data["summary"]
+        print(f"summary\tchrono_pde={s['chrono_pde_rust_fns']}\theader={s['header_fns']}\tcantera={s['cantera_fns']}\tmismatched={s['mismatched']}")
+        for p in data["chrono_pde"]:
+            print(f"ffi\t{p['fn']}\t{p['args']}\t{p['header']}\t{p['rust']}\t{'ok' if p['match'] else 'MISMATCH'}")
+        for p in data["cantera"]:
+            print(f"cantera\t{p['fn']}\t{p['args']}\t{p['cpp']}\t{p['rust']}\t{'ok' if p['match'] else 'MISMATCH'}")
+        return
+    for k, v in data.items():
+        print(f"{k}\t{v}")
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    max_items = int(getattr(args, "max_items", 24))
+    if args.domain:
+        data = build_domain_index(args.domain, max_items=max_items)
+        if not data["files"] and not data["descriptor_prefixes"]:
+            fail(f"domain {args.domain!r} not found under omp-core/src/ or domain_registry.rs")
+            return 1
+    elif args.touchpoints:
+        data = build_touchpoints_index(args.touchpoints, max_items=max_items)
+    elif args.ffi:
+        data = build_ffi_index(max_items=max_items)
+    elif args.mcp:
+        data = build_mcp_index()
+    else:
+        data = build_overview_index()
+
+    if args.json:
+        print(json.dumps(data, separators=(",", ":")))
+    else:
+        _print_tsv(data)
+    return 0

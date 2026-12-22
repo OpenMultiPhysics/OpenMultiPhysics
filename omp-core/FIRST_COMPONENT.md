@@ -296,7 +296,7 @@ Then wire the runtime struct into two places in `omp-core/src/`:
 
 ### Option A — Built-in domain (in-tree contribution)
 
-1. Expose your module in `omp-core/src/lib.rs` (`pub mod cubic_damper;`).
+1. Expose your module in `omp-core/src/lib.rs` (`pub mod cubic_damper;`) and assign it to the `domains` layer in `scripts/layer_baseline.json` before running `python3 scripts/dev.py audit`.
 2. Add one `DomainDescriptor` entry to `BUILTIN_DOMAINS` in `omp-core/src/domain_registry.rs`:
 
 ```rust
@@ -361,7 +361,7 @@ Every component kind falls back to its category icon if omitted, or you can bind
 
 ```rust
 "cubic_damper" => Some(collapse(
-    crate::cubic_damper::CHANNELS
+    omp_core::cubic_damper::CHANNELS
         .iter()
         .map(|(n, u)| (n.to_string(), u.to_string()))
         .collect(),
@@ -547,7 +547,7 @@ python3 scripts/dev.py impact
 python3 scripts/dev.py check
 ```
 
-Keep cargo flags identical (`--release -p omp --test <module>`) so Cargo reuses build artifacts and never compiles all 42 integration test binaries during iteration.
+Keep cargo flags identical (`--release -p omp --test <module>`) so Cargo reuses build artifacts and never compiles all 36 integration test binaries during iteration.
 
 ---
 

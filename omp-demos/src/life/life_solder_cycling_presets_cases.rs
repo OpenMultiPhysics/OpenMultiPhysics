@@ -69,10 +69,7 @@ pub fn build() -> Project {
     b.con(path, "b", joint, "node");
     b.p.cases.cases = ["Coffin-Manson", "SnPb", "SAC305", "Custom"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     b.p.cases.params = vec![CaseParam {
         name: "nexp".into(),

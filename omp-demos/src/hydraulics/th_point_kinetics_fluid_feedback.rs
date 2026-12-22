@@ -82,8 +82,8 @@ pub fn build() -> Project {
     b.con(pk, "fluid", coolant, "objects");
 
     b.p.cases.cases = vec![
-        Case { name: "Water (20 °C)".into(), active: true },
-        Case { name: "Pressurized hot water (550 K)".into(), active: true },
+        Case::new("Water (20 °C)"),
+        Case::new("Pressurized hot water (550 K)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "coolant".into(),

@@ -68,7 +68,7 @@ pub fn build() -> Project {
         330.0,
         "Nozzle result tab: cell fields of the meridional plane per frame. With Contacts between gases = Double flux the log and the metric 'double-flux energy re-synchronization' report the energy that the frozen-equation-of-state step does not conserve; the thrust, specific impulse and c* of both cases agree.",
     );
-    b.p.cases.cases = ["Conservative", "Double flux"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Conservative", "Double flux"].iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "pb".into(), unit: "Pa".into(), description: "back pressure (ambient, 30 km altitude)".into(), values: vec![1197.0, 1197.0] }];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "contact".into(),

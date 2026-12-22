@@ -79,7 +79,7 @@ rank 1.",
     let mut cases = vec![];
     for &k in &ks {
         for &q in &qs {
-            cases.push(Case { name: format!("k {k:.0}, q {:.0} MW/m3", q / 1e6), active: true });
+            cases.push(Case::new(format!("k {k:.0}, q {:.0} MW/m3", q / 1e6)));
             kv.push(k);
             qv.push(q);
         }

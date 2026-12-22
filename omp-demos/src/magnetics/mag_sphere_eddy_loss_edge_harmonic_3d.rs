@@ -1,24 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: f64, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(sigma),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn ring(op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } }
-}
 
 /// Eddy loss of an aluminium sphere (radius a = 30 mm, sigma = 3.5e7 S/m) in the field of a ring coil (100 turns, 100 A peak, torus R = 60 mm, r = 20 mm),
 /// 3D edge elements, time-harmonic MQS (Frequency study 1 to 3.5 Hz, Tet4, Tree-cotree gauge).
@@ -41,9 +22,9 @@ Computed 0.058, 0.294 and 0.708 W (the ratios to the reference are 0.77, 0.77 an
 and P scales with the square of the field: 0.81 x the reference gives 0.061, 0.308 and 0.742 W, within 5 % of the computed values. The loss is the same (0.233 W at 2 Hz in the earlier 2 / 5 / 8 Hz sweep) with the Tree-cotree, Regularized and Tree-cotree + reg gauges and for meshes from 45 mm to 28 mm (0.233 to 0.238 W). The frequencies are limited to 3.5 Hz so that the skin depth (45.5 mm at 3.5 Hz, 30 mm at 8 Hz) is never smaller than the 45 mm target element size (the model check then has nothing to flag): the 2 / 5 / 8 Hz sweep needs a mesh of 30 mm or finer (0.238, 1.472 and 3.693 W with a 30 mm mesh, about 165 s per run instead of 30 s). One run takes about 30 s.",
     );
     let regions = vec![
-        reg("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, ring(BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
-        reg("coil", "Copper", 0.0, vec![ring(BoolOp::Union)]),
-        reg("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, fe_torus_z(0.06, 0.02, BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("coil", "Copper", 0.0, vec![fe_torus_z(0.06, 0.02, BoolOp::Union)]),
+        mag_region_sigma("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
     ];
     let dom = b.add(
         "mag_domain_3d",

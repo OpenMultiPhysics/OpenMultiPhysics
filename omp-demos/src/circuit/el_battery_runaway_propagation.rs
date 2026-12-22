@@ -46,8 +46,8 @@ pub fn build() -> Project {
         b.con(c, "b", masses[k], "node");
     }
     b.p.cases.cases = vec![
-        omp_core::model::Case { name: "touching cells (propagation)".into(), active: true },
-        omp_core::model::Case { name: "insulating spacer (no propagation)".into(), active: true },
+        omp_core::model::Case::new("touching cells (propagation)"),
+        omp_core::model::Case::new("insulating spacer (no propagation)"),
     ];
     b.p.cases.params = vec![omp_core::model::CaseParam { name: "r_cc".into(), unit: "K/W".into(), description: "cell-to-cell thermal resistance".into(), values: vec![1.0, 40.0] }];
     let s = &mut b.p.study;

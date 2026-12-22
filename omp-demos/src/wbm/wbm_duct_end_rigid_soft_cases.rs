@@ -34,7 +34,7 @@ Compare the Plots 'SPL at (0.1, 0.15, 0)' and 'SPL at (1.9, 0.15, 0)' of the two
     super::acoustic_sweep(&mut b.p, 20.0, 300.0, 58);
     b.note(380.0, 20.0, "Plane-wave solution below 567 Hz: rigid end |p| = rho c v |cos k(L-x) / sin kL|, soft end |p| = rho c v |sin k(L-x) / cos kL|.");
     let vals = ["Rigid", "Sound-soft (p = 0)"];
-    b.p.cases.cases = vec![Case { name: "Rigid end".into(), active: true }, Case { name: "Sound-soft end".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Rigid end"), Case::new("Sound-soft end")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "end".into(),
         description: "boundary condition of the end wall at x = L".into(),

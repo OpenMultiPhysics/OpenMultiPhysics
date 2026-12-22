@@ -624,9 +624,9 @@ END_PROGRAM
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Normal good-part ZPA flow through vision tunnel".into(), active: true },
-        Case { name: "Vision defect reject at pusher station (X = 3.22 m)".into(), active: true },
-        Case { name: "Timed PE2 stuck-high & E-stop fault (t=1.5 s)".into(), active: true },
+        Case::new("Normal good-part ZPA flow through vision tunnel"),
+        Case::new("Vision defect reject at pusher station (X = 3.22 m)"),
+        Case::new("Timed PE2 stuck-high & E-stop fault (t=1.5 s)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

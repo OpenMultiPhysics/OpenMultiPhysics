@@ -107,7 +107,7 @@ pub fn build() -> Project {
     s.dt = 1e-4;
     s.out_dt = 2e-3;
     // case 1: a dome of 0.45 m radius; case 2: 0.03 m, which leaves the floor alone (the free-field check of the chain)
-    b.p.cases.cases = vec![Case { name: "Dome R 0.45 m".into(), active: true }, Case { name: "Floor only (dome 0.03 m)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Dome R 0.45 m"), Case::new("Floor only (dome 0.03 m)")];
     b.p.cases.params = vec![CaseParam { name: "a_dome".into(), unit: "m".into(), description: "radius of the rigid dome on the floor".into(), values: vec![0.45, 0.03] }];
     b.p
 }

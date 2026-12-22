@@ -1,28 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn circle(r: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
-
-fn sub_circle(r: f64) -> Feature {
-    Feature { op: BoolOp::Subtract, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
 
 /// 4-pole / 6-slot surface-PM motor with sliding-band rotation coupled to a Chrono shaft, 3D FE stator housing, and WBM acoustics.
 /// Note: the magnetic force -> stator housing -> WBM acoustic radiation chain is intentionally one-way
@@ -41,7 +18,7 @@ pub fn build() -> Project {
         "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.04 s, dt = 0.1 ms, HHT): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 2.4 N·m load brake, equal to the mean air-gap torque (the phase currents are prescribed, open loop: a lighter 1.0 N·m brake lets the rotor accelerate out of synchronism). The stator link wires to a 3D Tetra-4 elastic stator housing (HHT-alpha time integration, which keeps the housing vibration undamped) coupled to WBM acoustics at 100–600 Hz on the 50 Hz harmonics (30 ms Hann window from t = 10 ms). Coupling note: the magnetic force → stator housing → WBM acoustic radiation chain is intentionally one-way (electromagnetic tooth forces excite housing vibration and WBM radiates its sound field, without structural deflection feeding back into the 2D magnetic mesh or acoustic pressure loading the housing). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and a mean Arkkio air-gap torque T_z ≈ 2.4 N·m (range 1.9–3.0 N·m) balance the 2.4 N·m brake on the 0.002 kg·m² rotor, which holds 1500 rpm within ±0.4 rad/s, while 6th-order slot ripple (300 Hz, ≈ 0.36 N·m) and the 100 Hz line (≈ 0.18 N·m) excite the housing.",
     );
 
-    let mut stator_feats = vec![circle(0.062), sub_circle(0.048)];
+    let mut stator_feats = vec![fe_circle(0.062), fe_circle_sub(0.048)];
     for k in 0..6 {
         let ang_deg = k as f64 * 60.0;
         let rad = ang_deg.to_radians();
@@ -71,20 +48,20 @@ pub fn build() -> Project {
 
     // Painter's order: stator background -> stator iron -> slots -> rotor air -> rotor PM -> rotor iron
     let regions = vec![
-        reg("stator_air", "Air", vec![circle(0.072)]),
-        reg("stator_core", "Non-oriented electrical steel (M19-class)", stator_feats),
-        reg("a_go", "Air", slot_feat(-30.0)),
-        reg("a_ret", "Air", slot_feat(30.0)),
-        reg("c_go", "Air", slot_feat(90.0)),
-        reg("c_ret", "Air", slot_feat(150.0)),
-        reg("b_go", "Air", slot_feat(210.0)),
-        reg("b_ret", "Air", slot_feat(270.0)),
-        reg("rotor_air", "Air", vec![circle(0.033)]),
-        reg(
+        mag_region("stator_air", "Air", vec![fe_circle(0.072)]),
+        mag_region("stator_core", "Non-oriented electrical steel (M19-class)", stator_feats),
+        mag_region("a_go", "Air", slot_feat(-30.0)),
+        mag_region("a_ret", "Air", slot_feat(30.0)),
+        mag_region("c_go", "Air", slot_feat(90.0)),
+        mag_region("c_ret", "Air", slot_feat(150.0)),
+        mag_region("b_go", "Air", slot_feat(210.0)),
+        mag_region("b_ret", "Air", slot_feat(270.0)),
+        mag_region("rotor_air", "Air", vec![fe_circle(0.033)]),
+        mag_region(
             "rotor_pm",
             "N42 NdFeB",
             vec![
-                circle(0.0315),
+                fe_circle(0.0315),
                 Feature {
                     op: BoolOp::Subtract,
                     shape: Shape::Rect { center: [0.0, 0.0], size: [0.070, 0.002], angle: 0.0 },
@@ -95,7 +72,7 @@ pub fn build() -> Project {
                 },
             ],
         ),
-        reg("rotor_core", "Non-oriented electrical steel (M19-class)", vec![circle(0.024)]),
+        mag_region("rotor_core", "Non-oriented electrical steel (M19-class)", vec![fe_circle(0.024)]),
     ];
 
     let dom = b.add(

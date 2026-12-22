@@ -351,8 +351,8 @@ pub fn build() -> Project {
     b.con(exhaust, "out", ambient, "node");
 
     b.p.cases.cases = vec![
-        Case { name: "Natural convection only (fan off)".into(), active: true },
-        Case { name: "Forced fan cooling (1500 L/min)".into(), active: true },
+        Case::new("Natural convection only (fan off)"),
+        Case::new("Forced fan cooling (1500 L/min)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "fan_speed".into(),

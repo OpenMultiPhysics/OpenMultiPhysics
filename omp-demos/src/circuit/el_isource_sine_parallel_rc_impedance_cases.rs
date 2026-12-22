@@ -56,7 +56,7 @@ pub fn build() -> Project {
     b.con(r, "n", gnd, "p");
     b.con(c, "n", gnd, "p");
     b.con(isource, "n", gnd, "p");
-    b.p.cases.cases = vec![Case { name: "50 Hz".into(), active: true }, Case { name: "159.155 Hz".into(), active: true }, Case { name: "500 Hz".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("50 Hz"), Case::new("159.155 Hz"), Case::new("500 Hz")];
     b.p.cases.params = vec![
         CaseParam { name: "f".into(), unit: "Hz".into(), description: String::new(), values: vec![50.0, 159.155, 500.0] },
     ];

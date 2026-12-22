@@ -251,8 +251,8 @@ spike, edge degradation, and intra-pair skew between V_FarRx_P and V_FarRx_N.",
     b.con(v_far_n, "n", gnd, "p");
 
     b.p.cases.cases = vec![
-        Case { name: "Continuous reference plane".into(), active: true },
-        Case { name: "6 mm plane-split gap".into(), active: true },
+        Case::new("Continuous reference plane"),
+        Case::new("6 mm plane-split gap"),
     ];
     b.p.cases.params = vec![
         CaseParam {

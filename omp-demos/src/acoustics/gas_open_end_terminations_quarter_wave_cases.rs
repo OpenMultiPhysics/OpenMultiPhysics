@@ -57,7 +57,7 @@ pub fn build() -> Project {
     );
     b.con(source, "node", pipe, "a");
     b.con(pipe, "b", open_end, "node");
-    b.p.cases.cases = vec![Case { name: "Unflanged".into(), active: true }, Case { name: "Flanged".into(), active: true }, Case { name: "Pressure release".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Unflanged"), Case::new("Flanged"), Case::new("Pressure release")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "term".into(), description: String::new(), options: vec!["Open end (unflanged)".into(), "Open end (flanged)".into(), "Pressure release (p = 0)".into()], values: vec!["Open end (unflanged)".into(), "Open end (flanged)".into(), "Pressure release (p = 0)".into()] },
     ];

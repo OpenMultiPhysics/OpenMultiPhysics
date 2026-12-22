@@ -67,7 +67,7 @@ Cases (Case Setup [pb]): sea level (over-expanded, p_e ≈ 16 kPa < 0.4 p_b: a r
         330.0,
         "Edit the wall in the Nozzle's geometry (profile 'wall', x along the axis, r the radius). Flow view: axial profiles of p, T, u, Mach number and species along the nozzle per frame. Chemistry view: steady profiles of the three chemistry models.",
     );
-    b.p.cases.cases = ["Sea level (1 atm)", "Altitude 30 km (1.2 kPa)", "Test cell 5 bar: shock in the bell"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Sea level (1 atm)", "Altitude 30 km (1.2 kPa)", "Test cell 5 bar: shock in the bell"].iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "pb".into(), unit: "Pa".into(), description: "back pressure (ambient)".into(), values: vec![101325.0, 1197.0, 5.0e5] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

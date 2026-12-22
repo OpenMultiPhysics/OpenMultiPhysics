@@ -330,10 +330,7 @@ monolithic Invar-36.",
     b.con(probe, "at", lens, "frame");
 
     // ------------------------------------------------------------------ Case Setup parameters & BOBYQA optimization
-    b.p.cases.cases = vec![Case {
-        name: "Baseline un-athermalized (11.5 ppm/K barrel, 16.0 ppm/K spacer)".into(),
-        active: true,
-    }];
+    b.p.cases.cases = vec![Case::new("Baseline un-athermalized (11.5 ppm/K barrel, 16.0 ppm/K spacer)")];
     b.p.cases.params = vec![
         CaseParam {
             name: "alpha_barrel".into(),

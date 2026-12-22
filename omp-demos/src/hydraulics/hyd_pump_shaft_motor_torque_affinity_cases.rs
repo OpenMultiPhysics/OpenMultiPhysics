@@ -87,7 +87,7 @@ pub fn build() -> Project {
     b.con(throttle, "out", return_c, "node");
     b.con(motor, "out", pump_shaft, "shaft");
     b.con(pump, "shaft", pump_shaft, "shaft");
-    b.p.cases.cases = vec![Case { name: "2400 rpm".into(), active: true }, Case { name: "3000 rpm".into(), active: true }, Case { name: "3600 rpm".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("2400 rpm"), Case::new("3000 rpm"), Case::new("3600 rpm")];
     b.p.cases.params = vec![
         CaseParam { name: "w".into(), unit: "rad/s".into(), description: String::new(), values: vec![251.32741228718345, 314.1592653589793, 376.99111843077515] },
     ];

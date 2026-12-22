@@ -1,20 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
 
 fn circle(cx: f64, r: f64, op: BoolOp) -> Feature {
     Feature { op, shape: Shape::Circle { center: [cx, 0.0], r } }
@@ -41,9 +26,9 @@ k = (1-j)/delta, so the Joule loss P = I^2 R_ac / 2 with R_dc = 2/(sigma pi a^2)
     );
     let (a, d) = (0.01, 0.1);
     let regions = vec![
-        reg(0, "air", "Air", None, vec![circle(0.0, 0.25, BoolOp::Union), circle(-d / 2.0, a, BoolOp::Subtract), circle(d / 2.0, a, BoolOp::Subtract)]),
-        reg(1, "go", "Copper", Some(5.8e7), vec![circle(-d / 2.0, a, BoolOp::Union)]),
-        reg(2, "ret", "Copper", Some(5.8e7), vec![circle(d / 2.0, a, BoolOp::Union)]),
+        mag_region_id(0, "air", "Air", None, vec![circle(0.0, 0.25, BoolOp::Union), circle(-d / 2.0, a, BoolOp::Subtract), circle(d / 2.0, a, BoolOp::Subtract)]),
+        mag_region_id(1, "go", "Copper", Some(5.8e7), vec![circle(-d / 2.0, a, BoolOp::Union)]),
+        mag_region_id(2, "ret", "Copper", Some(5.8e7), vec![circle(d / 2.0, a, BoolOp::Union)]),
     ];
     let dom = b.add(
         "mag_domain_2d",

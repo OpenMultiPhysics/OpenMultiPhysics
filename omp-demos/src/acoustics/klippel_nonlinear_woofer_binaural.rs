@@ -1,35 +1,5 @@
 use crate::prelude::*;
 
-fn cad_csg(name: &str, shapes: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, op, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    cad_csg(
-        name,
-        shapes.into_iter().map(|(n, s)| (n, BoolOpOrMod::Union, s)).collect(),
-    )
-}
-
 /// Nonlinear Klippel 6.5-inch electro-dynamic woofer in a sealed cabinet, driven into large-signal
 /// excursion with position-dependent $Bl(x)$ roll-off, an explicit voice-coil thermal network,
 /// spider + surround + enclosed-air suspension, and 3D hybrid FE–WB radiation of the simulated cone
@@ -406,8 +376,8 @@ pub fn build() -> Project {
     b.con(ac, "model", air, "boundaries");
 
     b.p.cases.cases = vec![
-        Case { name: "Cold voice coil (25 °C)".into(), active: true },
-        Case { name: "Hot voice coil (85 °C, thermal compression)".into(), active: true },
+        Case::new("Cold voice coil (25 °C)"),
+        Case::new("Hot voice coil (85 °C, thermal compression)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "T_coil0".into(),

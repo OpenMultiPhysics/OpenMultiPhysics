@@ -80,7 +80,7 @@ pub fn build() -> Project {
     b.con(acc, "out", ihx, "cold_in");
     b.con(ihx, "cold_out", comp, "in");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "t_amb".into(), unit: "K".into(), description: "outdoor air inlet temperature".into(), values: vec![280.15] },
         CaseParam { name: "eta_comp".into(), unit: "-".into(), description: "compressor isentropic efficiency".into(), values: vec![0.70] },

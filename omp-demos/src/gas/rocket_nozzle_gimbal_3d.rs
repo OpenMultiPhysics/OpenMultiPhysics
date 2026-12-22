@@ -1,28 +1,7 @@
 use crate::prelude::*;
 use omp_core::gas::nozzle::{bell_geom, BellSpec, CHEM_FROZEN, DOMAIN_EXT, INIT_STEADY, MODEL_3D, SRC_GEOM};
-use omp_core::geom::{ExtrudeTarget, RegionTag};
+use omp_core::geom::ExtrudeTarget;
 use omp_core::materials::MaterialAppearance;
-
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
 
 /// The H2/O2 bell of `rocket_nozzle` (7 MPa, O/F 6, ε 40, r_t 25 mm) on the 3D finite-volume model with an
 /// external region, in a 150 m/s cross flow at a 5 bar ambient, on an engine body gimballed at the throat and
@@ -211,7 +190,7 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
         330.0,
         "Cross flow [vcross] along the reference direction z (0 and 150 m/s). The cell fields of the flow (pressure, temperature, Mach number, species) are in the Nozzle result tab, the nozzle and the gimballed engine in the 3D Animation. Channels: Nozzle 'side force', 'side moment (throat)', 'thrust'; Gimbal 'reaction Fz'; TVCpitch 'angle' / 'torque'; Engine 'angular velocity y'.",
     );
-    b.p.cases.cases = ["No cross flow (symmetry)", "Cross flow 150 m/s"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = ["No cross flow (symmetry)", "Cross flow 150 m/s"].iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "vcross".into(), unit: "m/s".into(), description: "cross-flow speed along the reference direction".into(), values: vec![0.0, 150.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

@@ -84,10 +84,7 @@ pub fn build() -> Project {
         "Burned mass fractions 2D",
     ]
     .iter()
-    .map(|c| Case {
-        name: c.to_string(),
-        active: true,
-    })
+    .map(|c| Case::new(c.to_string()))
     .collect();
     b.p.cases.params = vec![CaseParam {
         name: "T_c".into(),

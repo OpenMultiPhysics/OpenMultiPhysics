@@ -88,9 +88,9 @@ ray effect of a coarse quadrature in a thin medium. The CFD Gas Inlet mass flow 
     b.con(fvm, "thermal", heater, "node");
     b.note(280.0, 50.0, "q'' = 500 W/m2 on both walls. Centre-line T at x = 0.95 m: 614.3 K without radiation; S4 vs. S8 net absorption.");
     b.p.cases.cases = vec![
-        Case { name: "No radiation".into(), active: true },
-        Case { name: "Gray DO, S4".into(), active: true },
-        Case { name: "Gray DO, S8".into(), active: true },
+        Case::new("No radiation"),
+        Case::new("Gray DO, S4"),
+        Case::new("Gray DO, S8"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

@@ -69,7 +69,7 @@ the cured resin ends at Tg = 483 K. Model map: the cure model solves the adiabat
     b.con(cure, "thermal", oven, "node");
     b.note(260.0, 50.0, "Adiabatic cure: T - T0 = (H_r / c_p)(alpha - alpha0), rise 266.67 K; gel at 101 / 55 / 31 / 18 min.");
     let t0 = [330.0, 340.0, 350.0, 360.0];
-    b.p.cases.cases = t0.iter().map(|v| Case { name: format!("T0 = {} K", v), active: true }).collect();
+    b.p.cases.cases = t0.iter().map(|v| Case::new(format!("T0 = {} K", v))).collect();
     b.p.cases.params = vec![CaseParam { name: "t0".into(), unit: "K".into(), description: "starting temperature".into(), values: t0.to_vec() }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

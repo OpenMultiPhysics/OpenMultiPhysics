@@ -117,10 +117,7 @@ pub fn build() -> Project {
     b.con(coil, "air", outdoor, "node");
     b.p.cases.cases = ["Off", "Timed 30 min", "On air flow loss"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     let modes: Vec<String> = ["Off", "Timed (interval)", "On air flow loss"]
         .iter()

@@ -82,7 +82,7 @@ pub fn build() -> Project {
     b.con(spring, "A", frame, "frame");
     b.con(spring, "B", plunger, "frame");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "n_turns".into(), unit: "-".into(), description: "coil turns".into(), values: vec![600.0] },
         CaseParam { name: "wire_d".into(), unit: "mm".into(), description: "copper wire diameter".into(), values: vec![0.45] },

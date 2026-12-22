@@ -71,10 +71,7 @@ pub fn build() -> Project {
     b.con(injector, "cyl", cylinder, "inj");
     b.p.cases.cases = ["EOI -40", "EOI -30", "EOI -20", "EOI -10", "EOI 0"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     b.p.cases.params = vec![CaseParam {
         name: "eoi".into(),

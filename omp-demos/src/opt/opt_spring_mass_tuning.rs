@@ -26,7 +26,7 @@ pub fn build() -> Project {
     b.con(pr, "A", m, "frame");
     b.con(pr, "B", gnd, "frame");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "k".into(), unit: "N/m".into(), description: "spring stiffness".into(), values: vec![2467.4] },
         CaseParam { name: "c".into(), unit: "N·s/m".into(), description: "viscous damping".into(), values: vec![222.14] },

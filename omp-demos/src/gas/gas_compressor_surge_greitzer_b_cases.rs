@@ -57,11 +57,11 @@ pub fn build() -> Project {
     s.dt = 1e-4;
     s.out_dt = 5e-4;
     b.p.cases.cases = vec![
-        Case { name: "B = 0.15 (0.25 L) - stable stalled operation".into(), active: true },
-        Case { name: "B = 0.3 (1.0 L) - at the critical value".into(), active: true },
-        Case { name: "B = 0.6 (4.1 L) - surge cycles".into(), active: true },
-        Case { name: "B = 1.2 (16.2 L) - deep surge".into(), active: true },
-        Case { name: "B = 2.4 (64.9 L) - slow deep surge".into(), active: true },
+        Case::new("B = 0.15 (0.25 L) - stable stalled operation"),
+        Case::new("B = 0.3 (1.0 L) - at the critical value"),
+        Case::new("B = 0.6 (4.1 L) - surge cycles"),
+        Case::new("B = 1.2 (16.2 L) - deep surge"),
+        Case::new("B = 2.4 (64.9 L) - slow deep surge"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "V_p".into(),

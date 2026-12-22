@@ -1,12 +1,5 @@
 use crate::prelude::*;
 
-/// A free body that takes the reaction of a machine: no joints, no gravity, mass and inertia given.
-fn frame(b: &mut B, name: &str, x: f32, y: f32, mass: f64, j: f64) -> u32 {
-    let id = b.add("body", name, x, y, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(j, j, j))]);
-    b.set_geom(id, box_asset(name, [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
-    id
-}
-
 /// Reaction of electric machines on their housing: a permanent-magnet synchronous generator, an induction generator and a
 /// solenoid, each mounted on a free body, with the shaft turning a flywheel (or the plunger). The machine force acts between the
 /// rotor (plunger) and the stator, so the total momentum of every lane stays zero.
@@ -20,7 +13,7 @@ Lane 3: a solenoid on a 12 V supply pulls a 0.05 kg plunger (a translational Sha
 Check (angular momentum about the shaft axis, linear momentum for the solenoid): J_f·(ω_f − ω_f0) + J_b·ω_b = 0 at every instant, and the frame turns against the flywheel (ω_b of the opposite sign of ω_f − ω_f0): after 0.3 s the PMSM frame turns at J_f·Δω/J_b ≈ 20.5 rad/s for Δω = −20.5 rad/s of the flywheel (the machine sees only the relative speed); the induction frame at 3.8 rad/s; for the solenoid m_c·v_c + m_p·v_p = 0, the cart moves opposite to the plunger.",
     );
     // lane 1: PMSM generator
-    let f1 = frame(&mut b, "FramePmsm", 360.0, 40.0, 2.0, 0.05);
+    let f1 = reaction_frame(&mut b, "FramePmsm", 360.0, 40.0, 2.0, 0.05);
     let m1 = b.add("el_pmsm", "Pmsm", 200.0, 120.0, &[("preset", ch("Custom")), ("pp", i(3)), ("rs", n(0.5)), ("ld", n(5e-3)), ("lq", n(5e-3)), ("psif", n(0.1)), ("housing_axis", v3(0.0, 0.0, 1.0))]);
     let w1 = b.add("shaft", "FlyPmsm", 360.0, 200.0, &[("inertia", n(0.05)), ("speed0", n(100.0))]);
     let g1 = b.add("el_ground", "GndPmsm", 0.0, 240.0, &[]);
@@ -32,7 +25,7 @@ Check (angular momentum about the shaft axis, linear momentum for the solenoid):
         b.con(r, "n", g1, "p");
     }
     // lane 2: induction generator on a sine supply
-    let f2 = frame(&mut b, "FrameIm", 360.0, 400.0, 2.0, 0.5);
+    let f2 = reaction_frame(&mut b, "FrameIm", 360.0, 400.0, 2.0, 0.5);
     let m2 = b.add("el_induction", "Induction", 200.0, 480.0, &[("housing_axis", v3(0.0, 0.0, 1.0))]);
     let w2 = b.add("shaft", "FlyIm", 360.0, 560.0, &[("inertia", n(0.5)), ("speed0", n(164.9))]);
     let g2 = b.add("el_ground", "GndIm", 0.0, 600.0, &[]);
@@ -44,7 +37,7 @@ Check (angular momentum about the shaft axis, linear momentum for the solenoid):
         b.con(v, "n", g2, "p");
     }
     // lane 3: solenoid on a cart
-    let cart = frame(&mut b, "Cart", 360.0, 760.0, 0.5, 0.01);
+    let cart = reaction_frame(&mut b, "Cart", 360.0, 760.0, 0.5, 0.01);
     let sol = b.add("el_solenoid", "Solenoid", 200.0, 840.0, &[("housing_axis", v3(1.0, 0.0, 0.0))]);
     let pl = b.add("shaft", "Plunger", 360.0, 920.0, &[("inertia", n(0.05))]);
     let vs = b.add("el_vsource", "Vs", 40.0, 800.0, &[("dc", n(12.0))]);

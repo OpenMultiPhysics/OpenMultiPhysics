@@ -1808,6 +1808,13 @@ pub struct Case {
     pub active: bool,
 }
 
+impl Case {
+    /// An active case with the given name.
+    pub fn new(name: impl Into<String>) -> Case {
+        Case { name: name.into(), active: true }
+    }
+}
+
 /// Parametric case setup: each parameter has one value per case; component attributes
 /// refer to parameters as `[name]`, or as expressions of them with units (see [`crate::expr`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -703,8 +703,8 @@ TRANS 6 -> 8 WHEN step_time >= 0.60
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Normal 7-step tending cycle".into(), active: true },
-        Case { name: "Door interlock opened mid-cut (t=2.2 s)".into(), active: true },
+        Case::new("Normal 7-step tending cycle"),
+        Case::new("Door interlock opened mid-cut (t=2.2 s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "door_fault".into(),

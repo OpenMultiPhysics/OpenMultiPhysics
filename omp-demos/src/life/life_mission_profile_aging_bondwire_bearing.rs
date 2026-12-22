@@ -19,8 +19,8 @@ pub fn build() -> Project {
     b.add("ctl_life_bondwire", "BondWires", 420.0, 420.0, &[("meas", txt("Junction | out")), ("t_unit", ch("°C")), ("model", Value::Param("bw".into())), ("a", n(302500.0)), ("alpha", n(-5.039)), ("ea_ev", n(0.6172852)), ("t_on", n(10.0)), ("i_foot", n(100.0)), ("v_class", n(1200.0)), ("d_wire", n(300.0)), ("gate", n(1.0))]);
     b.add("ctl_life_bearing", "Bearing", 420.0, 560.0, &[("meas", txt("Load | out")), ("speed_meas", txt("Speed | out")), ("type", Value::Param("brg".into())), ("c_dyn", n(100000.0)), ("life_mod", ch("Basic L10"))]);
     b.p.cases.cases = vec![
-        Case { name: "Bayerer, roller".into(), active: true },
-        Case { name: "LESIT, ball".into(), active: true },
+        Case::new("Bayerer, roller"),
+        Case::new("LESIT, ball"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "bw".into(), description: "bond-wire power-cycling law".into(), options: vec!["Bayerer (CIPS 2008)".into(), "LESIT (Coffin-Manson-Arrhenius)".into()], values: vec!["Bayerer (CIPS 2008)".into(), "LESIT (Coffin-Manson-Arrhenius)".into()] },

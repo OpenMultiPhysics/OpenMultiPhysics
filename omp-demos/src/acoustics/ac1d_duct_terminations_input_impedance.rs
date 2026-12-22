@@ -11,7 +11,7 @@ pub fn build() -> Project {
     let c3 = b.add("duct_end", "Termination", 462.0, 110.0, &[("end", Value::Param("termn".into())), ("zeta_re", n(2.0)), ("zeta_im", n(0.0))]);
     b.con(c1, "out", c2, "in");
     b.con(c2, "out", c3, "in");
-    b.p.cases.cases = ["Anechoic", "Flanged open end", "Unflanged open end", "Closed", "Pressure release", "Impedance zeta = 2"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Anechoic", "Flanged open end", "Unflanged open end", "Closed", "Pressure release", "Impedance zeta = 2"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "termn".into(),
         description: "".into(),

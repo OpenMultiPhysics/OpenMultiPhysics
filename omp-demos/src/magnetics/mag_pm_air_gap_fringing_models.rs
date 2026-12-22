@@ -16,9 +16,9 @@ pub fn build() -> Project {
     b.con(magnet, "b", gap, "a");
     b.con(gap, "b", magref, "m");
     b.p.cases.cases = vec![
-        Case { name: "Square pole".into(), active: true },
-        Case { name: "McLyman".into(), active: true },
-        Case { name: "Carter".into(), active: true },
+        Case::new("Square pole"),
+        Case::new("McLyman"),
+        Case::new("Carter"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "frm".into(), description: "".into(), options: vec!["Carter".into(), "McLyman".into(), "Square pole".into()], values: vec!["Square pole".into(), "McLyman".into(), "Carter".into()] },

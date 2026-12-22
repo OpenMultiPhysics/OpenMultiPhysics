@@ -43,9 +43,9 @@ pub fn build() -> Project {
     let probe = b.add("cfd_probe", "Wake probe", 360.0, 120.0, &[("pos", v3(-0.02, 0.0, 0.0))]);
     b.con(probe, "domain", dom, "objects");
     b.p.cases.cases = vec![
-        omp_core::model::Case { name: "0.3 m/s".into(), active: true },
-        omp_core::model::Case { name: "0.6 m/s".into(), active: true },
-        omp_core::model::Case { name: "1.2 m/s".into(), active: true },
+        omp_core::model::Case::new("0.3 m/s"),
+        omp_core::model::Case::new("0.6 m/s"),
+        omp_core::model::Case::new("1.2 m/s"),
     ];
     b.p.cases.params = vec![CaseParam { name: "u".into(), unit: "m/s".into(), description: "free-stream speed".into(), values: vec![0.3, 0.6, 1.2] }];
     let s = &mut b.p.study;

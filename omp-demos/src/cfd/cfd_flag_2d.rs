@@ -73,7 +73,7 @@ pub fn build() -> Project {
     s.out_dt = 0.02;
     s.integrator = Integrator::Hht;
     s.solver_qr = false;
-    b.p.cases.cases = vec![Case { name: "ρ = 300 kg/m³, staggered".into(), active: true }, Case { name: "ρ = 1.5 kg/m³, strong coupling".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("ρ = 300 kg/m³, staggered"), Case::new("ρ = 1.5 kg/m³, strong coupling")];
     b.p.cases.params = vec![
         CaseParam { name: "rho_flag".into(), unit: "kg/m³".into(), description: "density of the flag".into(), values: vec![300.0, 1.5] },
         CaseParam { name: "iters".into(), unit: "-".into(), description: "coupling iterations of the domain (1: staggered)".into(), values: vec![1.0, 8.0] },

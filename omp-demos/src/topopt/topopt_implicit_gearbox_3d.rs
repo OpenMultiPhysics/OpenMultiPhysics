@@ -191,14 +191,8 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "3D Lights-Out Ribbed Gearbox Housing (cast AlSi10Mg, mass vs stiffness)".into(),
-            active: true,
-        },
-        Case {
-            name: "3D Graded Gyroid TPMS Sandwich Panel (LPBF DfAM)".into(),
-            active: true,
-        },
+        Case::new("3D Lights-Out Ribbed Gearbox Housing (cast AlSi10Mg, mass vs stiffness)"),
+        Case::new("3D Graded Gyroid TPMS Sandwich Panel (LPBF DfAM)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

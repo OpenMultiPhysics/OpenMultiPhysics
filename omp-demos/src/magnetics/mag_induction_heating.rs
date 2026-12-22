@@ -1,24 +1,4 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// 2D axisymmetric induction heater (10 kHz Transient MQS) around a cylindrical steel billet whose eddy-current loss heats a
 /// thermal mass through the domain's 'heat' interface.
@@ -37,9 +17,9 @@ pub fn build() -> Project {
 
     // Axisymmetric (r, z) meridional half-plane: r >= 0
     let regions = vec![
-        reg("air", "Air", Some(0.0), vec![rect(0.045, 0.0, 0.090, 0.180)]),
-        reg("billet", "Air", Some(2.0e6), vec![rect(0.0125, 0.0, 0.025, 0.120)]),
-        reg("coil", "Air", Some(0.0), vec![rect(0.040, 0.0, 0.010, 0.120)]),
+        mag_region_opt("air", "Air", Some(0.0), vec![fe_rect(0.045, 0.0, 0.090, 0.180)]),
+        mag_region_opt("billet", "Air", Some(2.0e6), vec![fe_rect(0.0125, 0.0, 0.025, 0.120)]),
+        mag_region_opt("coil", "Air", Some(0.0), vec![fe_rect(0.040, 0.0, 0.010, 0.120)]),
     ];
 
     let dom = b.add(

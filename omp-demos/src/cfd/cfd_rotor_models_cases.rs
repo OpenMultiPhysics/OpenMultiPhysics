@@ -54,9 +54,9 @@ Treat this example as a demonstration of how the three models are set up and wha
     );
     b.con(rotor, "domain", dom, "objects");
     b.p.cases.cases = vec![
-        Case { name: "Actuator disk".into(), active: true },
-        Case { name: "Re-voxelized blades".into(), active: true },
-        Case { name: "Immersed-boundary blades".into(), active: true },
+        Case::new("Actuator disk"),
+        Case::new("Re-voxelized blades"),
+        Case::new("Immersed-boundary blades"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "model".into(),

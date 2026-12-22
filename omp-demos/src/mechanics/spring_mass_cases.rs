@@ -23,9 +23,9 @@ pub fn build() -> Project {
     b.con(pr, "B", gnd, "frame");
     b.con(fz, "to", m, "frame");
     b.p.cases.cases = vec![
-        omp_core::model::Case { name: "soft".into(), active: true },
-        omp_core::model::Case { name: "medium".into(), active: true },
-        omp_core::model::Case { name: "stiff".into(), active: true },
+        omp_core::model::Case::new("soft"),
+        omp_core::model::Case::new("medium"),
+        omp_core::model::Case::new("stiff"),
     ];
     b.p.cases.params = vec![
         omp_core::model::CaseParam { name: "k".into(), unit: "N/m".into(), description: "spring stiffness".into(), values: vec![2000.0, 5000.0, 15000.0] },

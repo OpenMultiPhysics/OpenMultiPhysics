@@ -77,7 +77,7 @@ adjoint is how define_optimization / run_optimization get the gradient of this o
     b.con(fvm, "fluid", dom, "objects");
     b.note(280.0, 50.0, "Re = 50 channel, bump height a = [a]. Adjoint dJ/da = 0.4034 Pa/m at a = 0; compare (J(+5 mm) - J(-5 mm)) / 0.01 m.");
     let a = [-0.005, 0.0, 0.005];
-    b.p.cases.cases = a.iter().map(|v| Case { name: format!("a = {} mm", v * 1e3), active: true }).collect();
+    b.p.cases.cases = a.iter().map(|v| Case::new(format!("a = {} mm", v * 1e3))).collect();
     b.p.cases.params = vec![CaseParam { name: "a".into(), unit: "m".into(), description: "bump height".into(), values: a.to_vec() }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

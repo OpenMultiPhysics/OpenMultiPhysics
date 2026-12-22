@@ -87,9 +87,9 @@ against 325 K and 325 K with the constant conductance. Model map: the PadDisc pa
     b.note(280.0, 50.0, "Q = mu N v = 160 W. Heat out through the pad top: 33.37 W (insulated), 14.72 W (h = 5e4), 16.95 W (CMY).");
     let tccs = ["None (bodies insulated from each other)", "Constant conductance", "Cooper-Mikic-Yovanovich (pressure dependent)"];
     b.p.cases.cases = vec![
-        Case { name: "No conductance".into(), active: true },
-        Case { name: "Constant conductance".into(), active: true },
-        Case { name: "Cooper-Mikic-Yovanovich".into(), active: true },
+        Case::new("No conductance"),
+        Case::new("Constant conductance"),
+        Case::new("Cooper-Mikic-Yovanovich"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "tcc".into(),

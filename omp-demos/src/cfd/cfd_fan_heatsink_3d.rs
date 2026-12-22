@@ -67,7 +67,7 @@ pub fn build() -> Project {
     }
     b.con(sink, "heat", m, "node");
     b.con(q, "node", m, "node");
-    b.p.cases.cases = vec![omp_core::model::Case { name: "2000 rpm".into(), active: true }, omp_core::model::Case { name: "4000 rpm".into(), active: true }];
+    b.p.cases.cases = vec![omp_core::model::Case::new("2000 rpm"), omp_core::model::Case::new("4000 rpm")];
     b.p.cases.params = vec![CaseParam { name: "rpm".into(), unit: "rpm".into(), description: "fan speed".into(), values: vec![2000.0, 4000.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

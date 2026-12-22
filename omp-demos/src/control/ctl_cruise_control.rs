@@ -59,7 +59,7 @@ pub fn build() -> Project {
         ],
     );
 
-    b.p.cases.cases = vec![omp_core::model::Case { name: "PI controller".into(), active: true }, omp_core::model::Case { name: "P only".into(), active: true }];
+    b.p.cases.cases = vec![omp_core::model::Case::new("PI controller"), omp_core::model::Case::new("P only")];
     b.p.cases.params = vec![omp_core::model::CaseParam { name: "ki".into(), unit: "N/m".into(), description: "integral gain K_i of the speed controller".into(), values: vec![80.0, 0.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

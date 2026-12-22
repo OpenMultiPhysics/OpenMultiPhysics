@@ -135,6 +135,8 @@ pub use omp_core::builder::*;
 pub mod expected;
 /// Hand-tuned layouts of a few examples.
 pub mod layout_hand;
+/// Building blocks of the magnetic field examples (regions of a magnetic FE domain).
+pub mod mag_kit;
 /// Building blocks for articulated robot arm examples built on FabKit hierarchies.
 pub mod robot_kit;
 /// Building blocks of the reduced-order-model examples (plane wall RC ladder and its ROM).

@@ -88,7 +88,7 @@ pub fn build() -> Project {
     b.con(added_mass_a, "body", body_a, "frame");
     b.con(push_b, "to", body_b, "frame");
     b.con(added_mass_b, "body", body_b, "frame");
-    b.p.cases.cases = vec![Case { name: "Inertial axes".into(), active: true }, Case { name: "Body axes".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Inertial axes"), Case::new("Body axes")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "frame".into(), description: String::new(), options: vec!["Inertial (absolute)".into(), "Body".into()], values: vec!["Inertial (absolute)".into(), "Body".into()] },
     ];

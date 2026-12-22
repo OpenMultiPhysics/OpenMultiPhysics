@@ -158,9 +158,9 @@ pub fn build() -> Project {
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.05], [1.2, 1.2, 0.1], [0.0; 3]));
 
     b.p.cases.cases = vec![
-        Case { name: "Soft".into(), active: true },
-        Case { name: "Medium".into(), active: true },
-        Case { name: "Stiff".into(), active: true },
+        Case::new("Soft"),
+        Case::new("Medium"),
+        Case::new("Stiff"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "B".into(),

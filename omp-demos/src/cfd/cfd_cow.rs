@@ -110,7 +110,7 @@ pub fn build() -> Project {
     let probe = b.add("cfd_probe", "Wake probe", 520.0, 60.0, &[("pos", v3(2.0, 0.0, 0.9))]);
     b.con(cow, "domain", dom, "objects");
     b.con(probe, "domain", dom, "objects");
-    b.p.cases.cases = WIND.iter().map(|u| Case { name: format!("{u} m/s"), active: true }).collect();
+    b.p.cases.cases = WIND.iter().map(|u| Case::new(format!("{u} m/s"))).collect();
     b.p.cases.params = vec![CaseParam { name: "u".into(), unit: "m/s".into(), description: "wind speed".into(), values: WIND.to_vec() }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

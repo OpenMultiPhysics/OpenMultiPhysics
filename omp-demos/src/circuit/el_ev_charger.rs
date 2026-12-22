@@ -147,9 +147,9 @@ Expected after ≈ 30 ms (800 V case): DC link 800 V (±0.5 V ripple), output wi
         None,
     );
     p.cases.cases = vec![
-        Case { name: "400 V".into(), active: true },
-        Case { name: "800 V".into(), active: true },
-        Case { name: "1000 V".into(), active: true },
+        Case::new("400 V"),
+        Case::new("800 V"),
+        Case::new("1000 V"),
         Case { name: "150 V".into(), active: false },
     ];
     p.cases.params = vec![

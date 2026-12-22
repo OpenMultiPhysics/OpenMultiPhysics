@@ -57,7 +57,7 @@ pub fn build() -> Project {
     b.con(c7, "node", c6, "node");
     b.con(c8, "node", c4, "in2");
     b.con(c4, "out2", c9, "node");
-    b.p.cases.cases = ["Counter flow", "Parallel flow", "Cross flow"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Counter flow", "Parallel flow", "Cross flow"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "arr".into(),
         description: "".into(),

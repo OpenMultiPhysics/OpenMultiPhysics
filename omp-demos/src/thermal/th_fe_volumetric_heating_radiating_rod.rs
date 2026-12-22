@@ -1,10 +1,5 @@
 use crate::prelude::*;
 
-/// Volume region (all nodes inside the box, not only surface nodes): elements of a volumetric heat source.
-fn region(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
-    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Volume, selectors: vec![GeomSelector::Box { min, max }], surface_only: false, frame_axis: None, default_domain: None }
-}
-
 /// A 100 mm FE rod with a volumetric heat source, a fixed-temperature end and a radiating free end (1-D conduction
 /// with a nonlinear radiation boundary condition, solved by shooting for the reference).
 ///
@@ -31,7 +26,7 @@ pub fn build() -> Project {
         solid_box_asset(
             [0.0; 3],
             [l, w, w],
-            vec![plane_iface("cold", [0.0; 3], [1.0, 0.0, 0.0]), plane_iface("end", [l, 0.0, 0.0], [1.0, 0.0, 0.0]), region("core", [-0.001, -0.001, -0.001], [l + 0.001, w + 0.001, w + 0.001])],
+            vec![plane_iface("cold", [0.0; 3], [1.0, 0.0, 0.0]), plane_iface("end", [l, 0.0, 0.0], [1.0, 0.0, 0.0]), volume_box_iface("core", [-0.001, -0.001, -0.001], [l + 0.001, w + 0.001, w + 0.001])],
             0.005,
         ),
         ElemShape::Hex8,

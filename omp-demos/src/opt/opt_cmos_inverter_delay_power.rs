@@ -62,7 +62,7 @@ pub fn build() -> Project {
     b.con(pkg, "node", conv, "surface");
     b.con(conv, "fluid", amb, "node");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "v_dd".into(), unit: "V".into(), description: "supply voltage".into(), values: vec![10.0] },
         CaseParam { name: "r_pull".into(), unit: "Ω".into(), description: "pull-up resistance".into(), values: vec![80.0] },

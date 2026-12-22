@@ -154,14 +154,8 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Body temperature (310.15 K / 37 °C)".into(),
-            active: true,
-        },
-        Case {
-            name: "Room temperature (295.15 K / 22 °C)".into(),
-            active: true,
-        },
+        Case::new("Body temperature (310.15 K / 37 °C)"),
+        Case::new("Room temperature (295.15 K / 22 °C)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "temp_k".into(),

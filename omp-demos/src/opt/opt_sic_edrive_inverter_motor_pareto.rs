@@ -191,7 +191,7 @@ thermal study.",
     b.con(stator, "node", cool, "surface");
 
     // ------------------------------------------------------------------ Case Setup parameters & Bayesian Pareto optimization
-    b.p.cases.cases = vec![Case { name: "Nominal (16 kHz, 0.12 K/W TIM, 300 W/K coolant)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal (16 kHz, 0.12 K/W TIM, 300 W/K coolant)")];
     b.p.cases.params = vec![
         CaseParam {
             name: "f_sw".into(),

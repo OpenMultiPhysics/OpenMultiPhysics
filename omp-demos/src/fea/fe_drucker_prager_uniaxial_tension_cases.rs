@@ -67,10 +67,10 @@ the run gives 1.632, 1.463, 2.231 and 3.750 mm (+2 % to +4 %: the constant-force
     b.con(pull, "surface", soil, "z1");
     b.note(380.0, 60.0, "Tensile strength 100.0 (J2, Tension), 83.9 (Shear), 67.7 kPa (Compression). Top face z at 150 kPa: 1.63 / 1.46 / 2.23 / 3.75 mm.");
     b.p.cases.cases = vec![
-        Case { name: "J2".into(), active: true },
-        Case { name: "Drucker-Prager, tension match".into(), active: true },
-        Case { name: "Drucker-Prager, shear match".into(), active: true },
-        Case { name: "Drucker-Prager, compression match".into(), active: true },
+        Case::new("J2"),
+        Case::new("Drucker-Prager, tension match"),
+        Case::new("Drucker-Prager, shear match"),
+        Case::new("Drucker-Prager, compression match"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

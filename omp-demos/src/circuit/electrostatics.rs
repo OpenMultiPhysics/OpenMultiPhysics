@@ -5,11 +5,6 @@ const E0: f64 = 8.8541878128e-12;
 /// Relaxation time of the two-material case (Maxwell–Wagner interfacial relaxation: Haus & Melcher, Electromagnetic Fields and Energy, 1989, sec. 7.9) [s].
 const TAU_MW: f64 = 0.25;
 
-/// Volume region (all nodes inside the box, not only surface nodes): elements of space charge and materials.
-fn region(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
-    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Volume, selectors: vec![GeomSelector::Box { min, max }], surface_only: false, frame_axis: None, default_domain: None }
-}
-
 pub fn build() -> Project {
     // insert of the two-material case: ε_r = 4 and the conductivity that gives the series layers the relaxation time
     // τ = (ε_L d_R + ε_R d_L) / (σ_L d_R + σ_R d_L) = (ε_0 + 4 ε_0) / σ_R (equal halves, insulating left half)
@@ -53,8 +48,8 @@ pub fn build() -> Project {
         interfaces: vec![
             plane_iface("electrode +", [0.0; 3], [1.0, 0.0, 0.0]),
             plane_iface("electrode 0", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            region("left half", [-0.01, -0.01, -0.01], [0.05, 0.11, 0.03]),
-            region("right half", [0.05, -0.01, -0.01], [0.11, 0.11, 0.03]),
+            volume_box_iface("left half", [-0.01, -0.01, -0.01], [0.05, 0.11, 0.03]),
+            volume_box_iface("right half", [0.05, -0.01, -0.01], [0.11, 0.11, 0.03]),
         ],
         ..Default::default()
     };
@@ -68,7 +63,7 @@ pub fn build() -> Project {
     b.con(ion, "region", bl, "left half");
     let ins = b.add("dielectric_region", "Insert", 470.0, 80.0, &[("eps", Value::Param("eps_ins".into())), ("sigma", Value::Param("sigma_ins".into()))]);
     b.con(ins, "region", bl, "right half");
-    b.p.cases.cases = ["Laplace", "space charge", "two materials"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Laplace", "space charge", "two materials"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.params = vec![
         CaseParam { name: "rho".into(), unit: "C/m^3".into(), description: "space charge density of the ion cloud".into(), values: vec![0.0, 5e-8, 0.0] },
         CaseParam { name: "eps_ins".into(), unit: "F/m".into(), description: "permittivity of the right half".into(), values: vec![E0, E0, 4.0 * E0] },

@@ -118,10 +118,7 @@ pub fn build() -> Project {
     ];
     b.p.cases.cases = ["Constant", "Time history", "Study channel"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "src".into(),

@@ -212,22 +212,10 @@ V_f = 0.450 +/- 0.005.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "MBB Beam (from map) - Helmholtz PDE + OC (mirrored full beam)".into(),
-            active: true,
-        },
-        Case {
-            name: "Pin-Loaded Clevis Bracket - Cone + MMA".into(),
-            active: true,
-        },
-        Case {
-            name: "L-Bracket - Helmholtz PDE + OC".into(),
-            active: true,
-        },
-        Case {
-            name: "Parametric CAD Bracket - Cone + MMA".into(),
-            active: true,
-        },
+        Case::new("MBB Beam (from map) - Helmholtz PDE + OC (mirrored full beam)"),
+        Case::new("Pin-Loaded Clevis Bracket - Cone + MMA"),
+        Case::new("L-Bracket - Helmholtz PDE + OC"),
+        Case::new("Parametric CAD Bracket - Cone + MMA"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

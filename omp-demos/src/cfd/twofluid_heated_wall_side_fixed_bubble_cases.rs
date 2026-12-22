@@ -77,11 +77,11 @@ The unheated wall does not matter: Left and Right give the same result, and Both
     b.con(tf, "thermal", heater, "node");
     b.note(280.0, 50.0, "Each heated wall: 200 W per 2 kW/m2; T_out - T_in = 0.0475 K per wall. 10 kW/m2 on the left wall boils.");
     b.p.cases.cases = vec![
-        Case { name: "Unheated".into(), active: true },
-        Case { name: "Left wall 2 kW/m2".into(), active: true },
-        Case { name: "Right wall 2 kW/m2".into(), active: true },
-        Case { name: "Both walls 2 kW/m2".into(), active: true },
-        Case { name: "Left wall 10 kW/m2 (boiling)".into(), active: true },
+        Case::new("Unheated"),
+        Case::new("Left wall 2 kW/m2"),
+        Case::new("Right wall 2 kW/m2"),
+        Case::new("Both walls 2 kW/m2"),
+        Case::new("Left wall 10 kW/m2 (boiling)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "ht".into(),

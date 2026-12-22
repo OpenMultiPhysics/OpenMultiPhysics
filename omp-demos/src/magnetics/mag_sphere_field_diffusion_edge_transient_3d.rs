@@ -1,24 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: f64, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(sigma),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn ring(op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } }
-}
 
 /// Field diffusion into an aluminium sphere (radius a = 30 mm, sigma = 3.5e7 S/m) after a current step of a ring coil
 /// (100 turns, 100 A, torus R = 60 mm, r = 20 mm): 3D edge elements, transient MQS (backward Euler, 0.5 ms steps, 40 ms).
@@ -37,9 +18,9 @@ The early values are higher because the field of the ring is not uniform (it is 
 The coil flux linkage ends at 88.3 mWb (L = 0.883 mH) and the eddy loss of the domain peaks at 79 W during the current ramp and falls to zero once the field is established. One run takes about 20 s.",
     );
     let regions = vec![
-        reg("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, ring(BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
-        reg("coil", "Copper", 0.0, vec![ring(BoolOp::Union)]),
-        reg("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, fe_torus_z(0.06, 0.02, BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("coil", "Copper", 0.0, vec![fe_torus_z(0.06, 0.02, BoolOp::Union)]),
+        mag_region_sigma("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
     ];
     let dom = b.add(
         "mag_domain_3d",

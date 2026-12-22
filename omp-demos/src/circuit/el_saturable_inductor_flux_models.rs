@@ -18,9 +18,9 @@ pub fn build() -> Project {
     b.con(choke, "n", gnd, "p");
     b.con(vstep, "n", gnd, "p");
     b.p.cases.cases = vec![
-        Case { name: "Smooth L(i)".into(), active: true },
-        Case { name: "Flux table psi(i)".into(), active: true },
-        Case { name: "Core B-H".into(), active: true },
+        Case::new("Smooth L(i)"),
+        Case::new("Flux table psi(i)"),
+        Case::new("Core B-H"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "model".into(), description: "saturation model of the choke".into(), options: vec!["Core B-H".into(), "Flux table psi(i)".into(), "Smooth L(i)".into()], values: vec!["Smooth L(i)".into(), "Flux table psi(i)".into(), "Core B-H".into()] },

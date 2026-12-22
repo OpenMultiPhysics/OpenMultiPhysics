@@ -61,8 +61,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Clean DPF (2 g soot)".into(), active: true },
-        Case { name: "Loaded DPF (12 g soot)".into(), active: true },
+        Case::new("Clean DPF (2 g soot)"),
+        Case::new("Loaded DPF (12 g soot)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "soot_kg".into(),

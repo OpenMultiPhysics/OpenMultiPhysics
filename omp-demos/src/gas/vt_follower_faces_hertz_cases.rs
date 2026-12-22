@@ -172,7 +172,7 @@ pub fn build() -> Project {
     b.con(finger_follower, "out", valve_b, "in");
     b.con(closing_cam, "follower", closing_arm, "in");
     b.con(closing_arm, "out", valve_b, "close");
-    b.p.cases.cases = vec![Case { name: "Flat".into(), active: true }, Case { name: "Crowned R 800 mm".into(), active: true }, Case { name: "Crowned R 100 mm".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Flat"), Case::new("Crowned R 800 mm"), Case::new("Crowned R 100 mm")];
     b.p.cases.params = vec![
         CaseParam { name: "r_crown".into(), unit: "mm".into(), description: String::new(), values: vec![800.0, 800.0, 100.0] },
     ];

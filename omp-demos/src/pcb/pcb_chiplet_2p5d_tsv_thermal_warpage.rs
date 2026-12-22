@@ -3,29 +3,6 @@ use omp_core::delphi_dc::DELPHI_MODES;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::pcb::chiplet::{TsvArraySpec, WarpageLayer, compute_multilayer_warpage, homogenize_tsv_interposer};
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// 2.5D chiplet-on-TSV-interposer 0D+3D co-simulation: 7-port DELPHI compact thermal package,
 /// homogenized TSV thermal spreading, SAC305 micro-bump + LESIT power-cycling life monitors,
 /// and a 3D thermo-elastic bilayer (`fe_solid`, Hexa 8 multiphysics: 0.10 mm TSV-homogenized Si interposer
@@ -467,7 +444,6 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
     b.con(bow_sensor, "out", bow_res, "in1");
     b.con(bow_theory, "out", bow_res, "in2");
 
-
     // ------------------------------------------------------------------ PBR materials & 3D 2.5D chiplet package CAD stack
     b.add_pbr_color("silicon", "chiplet_si_indigo", "Metallic-Indigo Silicon Interposer & Dies", [48, 58, 78, 255], 0.65, 0.15);
     b.add_pbr_color("fr4_tg170", "pcb_emerald_fr4", "Emerald-Green FR-4 PCB Substrate", [24, 112, 62, 255], 0.05, 0.42);
@@ -605,8 +581,8 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
     // Two cases: the cyclic workload, and a uniform +40 K rise (powers off, both sinks at 350 K) for the CLT comparison
     b.p.cases.cases = vec![
-        Case { name: "Cyclic workload".into(), active: true },
-        Case { name: "Uniform +40 K".into(), active: true },
+        Case::new("Cyclic workload"),
+        Case::new("Uniform +40 K"),
     ];
     let cp = |name: &str, unit: &str, description: &str, values: [f64; 2]| CaseParam {
         name: name.into(),

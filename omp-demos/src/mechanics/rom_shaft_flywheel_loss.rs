@@ -1,7 +1,6 @@
 use crate::prelude::*;
-use omp_core::rom::interface::{fit_interface_rom, InterfaceData, InterfaceRomOptions};
+use crate::rom_kit::{film, train_film_rom};
 use omp_core::rom::io::RomFile;
-use omp_core::rom::{OpInfOptions, PodOptions, ReducedSystem, TimeMode};
 
 /// A flywheel coasting down against a bearing-film drag, once with the drag as a reduced-order model on its
 /// shaft interface (`rom_shaft`) and once as the ordinary torsion damper of the full model.
@@ -12,61 +11,6 @@ use omp_core::rom::{OpInfOptions, PodOptions, ReducedSystem, TimeMode};
 /// j_f/(c₁ + c₂) = 2 ms, `T = c ω` with c = c₁ c₂/(c₁ + c₂) = 0.25 N·m·s/rad.
 /// Analytic check: `J dω/dt = −c ω` gives ω(t) = ω₀ e^(−c t/J): J = 2 kg·m², ω₀ = 100 rad/s, time constant J/c = 8 s,
 /// ω(8 s) = 36.79 rad/s, ω(16 s) = 13.534 rad/s.
-fn film() -> (f64, f64, f64) {
-    (0.5, 0.5, 2.0e-3)
-}
-
-fn hash01(k: u64) -> f64 {
-    let mut x = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-    x ^= x >> 31;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    (x >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Trains the 1-state film ROM: 4 trajectories of 2 s (Δt = 1 ms, backward Euler) with random steps of the shaft
-/// speed (−100 … 100 rad/s, every 50 … 200 ms); POD (1 mode) of the film speed, continuous operator inference with
-/// the exact derivatives, output torque fitted on the full film model.
-fn train_film_rom() -> Result<ReducedSystem, String> {
-    let (c1, c2, jf) = film();
-    let h = 1e-3;
-    let mut data = vec![];
-    let mut seed: u64 = 1;
-    for _ in 0..4 {
-        let mut wf = 0.0_f64;
-        let mut d = InterfaceData::default();
-        let mut w = 0.0;
-        let mut next = 0;
-        for s in 0..2000 {
-            if s == next {
-                seed += 2;
-                w = 200.0 * hash01(seed) - 100.0;
-                next = s + 50 + (150.0 * hash01(seed + 1)) as usize;
-            }
-            d.times.push(s as f64 * h);
-            d.states.push(vec![wf]);
-            d.derivs.get_or_insert_with(Vec::new).push(vec![(c1 * (w - wf) - c2 * wf) / jf]);
-            d.inputs.push(vec![w]);
-            d.outputs.push(vec![c1 * (w - wf)]);
-            // backward Euler of j_f dω_f/dt = c₁(ω − ω_f) − c₂ ω_f
-            wf = (jf / h * wf + c1 * w) / (jf / h + c1 + c2);
-        }
-        data.push(d);
-    }
-    let opts = InterfaceRomOptions {
-        pod: PodOptions { energy: 1.0, max_rank: 1, center: false, weights: None },
-        opinf: OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: false, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 },
-        input_names: vec!["shaft speed".into()],
-        input_units: vec!["rad/s".into()],
-        output_names: vec!["load torque".into()],
-        output_units: vec!["N·m".into()],
-        ..Default::default()
-    };
-    let mut sys = fit_interface_rom(&data, &opts)?;
-    sys.name = "bearing film, 1 state".into();
-    Ok(sys)
-}
-
 pub fn build() -> Project {
     let (c1, c2, jf) = film();
     let (j, w0) = (2.0f64, 100.0f64);

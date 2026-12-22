@@ -35,8 +35,8 @@ pub fn build() -> Project {
     b.con(pi, "out1", modelfast, "in1");
     b.con(modelfast, "out1", modeldelay, "in");
     b.p.cases.cases = vec![
-        Case { name: "Plain PI".into(), active: true },
-        Case { name: "Smith predictor".into(), active: true },
+        Case::new("Plain PI"),
+        Case::new("Smith predictor"),
     ];
     b.p.cases.params = vec![
         CaseParam { name: "smith".into(), unit: "".into(), description: "1 = Smith predictor feedback".into(), values: vec![0.0, 1.0] },

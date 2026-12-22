@@ -59,7 +59,7 @@ pub fn build() -> Project {
     b.con(ihx, "cold_out", comp, "in");
 
     let p_gc = [80e5, 85e5, 90e5, 95e5, 100e5, 110e5, 120e5];
-    b.p.cases.cases = p_gc.iter().map(|p| Case { name: format!("{:.0} bar", p / 1e5), active: true }).collect();
+    b.p.cases.cases = p_gc.iter().map(|p| Case::new(format!("{:.0} bar", p / 1e5))).collect();
     b.p.cases.params = vec![CaseParam { name: "p_gc".into(), unit: "Pa".into(), description: "gas cooler (high) pressure setpoint".into(), values: p_gc.to_vec() }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

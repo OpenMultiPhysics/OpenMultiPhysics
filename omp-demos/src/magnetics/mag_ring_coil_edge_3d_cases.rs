@@ -1,20 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
 
 /// Ring coil in free space (3D magnetostatics, `mag_domain_3d`, edge elements): a toroidal coil of 100 turns at 2 A (major radius R = 60 mm, circular
 /// cross-section of radius a = 20 mm, uniform current density) in a 0.24 m air box, solved with the edge-element A-V solver for different gauges
@@ -32,7 +17,7 @@ B_z(0) = 2.065 mT, B_z(z = 50 mm) = 0.953 mT. With the tangential-A = 0 boundary
 2.196 mT (+6.3 %) and 1.114 mT (+17 %), so the two boundaries bracket the free-space field. The flux linkage of the coil (inductance 0.962 mH) is 1.924 mWb with Tree-cotree and 2.190 mWb with the Neumann boundary.",
     );
     let regions = vec![
-        reg(
+        mag_region(
             "air",
             "Air",
             vec![
@@ -40,7 +25,7 @@ B_z(0) = 2.065 mT, B_z(z = 50 mm) = 0.953 mT. With the tangential-A = 0 boundary
                 Feature { op: BoolOp::Subtract, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } },
             ],
         ),
-        reg("coil", "Copper", vec![Feature { op: BoolOp::Union, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } }]),
+        mag_region("coil", "Copper", vec![Feature { op: BoolOp::Union, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } }]),
     ];
     let dom = b.add(
         "mag_domain_3d",

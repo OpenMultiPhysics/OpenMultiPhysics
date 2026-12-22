@@ -69,7 +69,7 @@ pub fn build() -> Project {
     b.con(c3, "crank", c5, "shaft");
     b.con(c6, "shaft", c5, "shaft");
     b.con(c2, "crank", c5, "shaft");
-    b.p.cases.cases = ["Case 1"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Case 1"].iter().map(|c| Case::new(c.to_string())).collect();
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 0.2;

@@ -143,7 +143,7 @@ pub fn build() -> Project {
     b.con(spring_a, "valve", valve_a, "spring");
     b.con(actuator_b, "valve", valve_b, "actuator");
     b.con(spring_b, "valve", valve_b, "spring");
-    b.p.cases.cases = vec![Case { name: "1500 rpm".into(), active: true }, Case { name: "3000 rpm".into(), active: true }, Case { name: "4500 rpm".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("1500 rpm"), Case::new("3000 rpm"), Case::new("4500 rpm")];
     b.p.cases.params = vec![
         CaseParam { name: "rpm".into(), unit: "rpm".into(), description: String::new(), values: vec![1500.0, 3000.0, 4500.0] },
     ];

@@ -109,7 +109,7 @@ pub fn build() -> Project {
     b.con(rc, "n", lc, "p");
     b.con(la, "n", lb, "n");
     b.con(lb, "n", lc, "n");
-    b.p.cases.cases = vec![Case { name: "m = 0.3".into(), active: true }, Case { name: "m = 0.6".into(), active: true }, Case { name: "m = 0.9".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("m = 0.3"), Case::new("m = 0.6"), Case::new("m = 0.9")];
     b.p.cases.params = vec![
         CaseParam { name: "m".into(), unit: "-".into(), description: String::new(), values: vec![0.3, 0.6, 0.9] },
     ];

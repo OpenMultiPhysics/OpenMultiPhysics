@@ -76,7 +76,7 @@ DiMaggio and Sandler (1971); de Souza Neto, Peric and Owen, Computational Method
         b.con(l, "surface", soil, face);
     }
     b.note(380.0, 60.0, "600 kPa on all faces. Top face z: cone only -0.967 mm (elastic), cap -1.315 mm (plastic compaction).");
-    b.p.cases.cases = vec![Case { name: "Drucker-Prager, cone only".into(), active: true }, Case { name: "Drucker-Prager cap".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Drucker-Prager, cone only"), Case::new("Drucker-Prager cap")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "law".into(),
         description: "plasticity law of the soil".into(),

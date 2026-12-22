@@ -1,24 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 fn sub_rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
     Feature { op: BoolOp::Subtract, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
@@ -35,26 +16,26 @@ pub fn build() -> Project {
     );
 
     let regions = vec![
-        reg("air", "Air", Some(0.0), vec![rect(0.0, 0.0, 0.14, 0.14)]),
-        reg(
+        mag_region_opt("air", "Air", Some(0.0), vec![fe_rect(0.0, 0.0, 0.14, 0.14)]),
+        mag_region_opt(
             "core",
             "Non-oriented electrical steel (M19-class)",
             Some(0.0),
             vec![
-                rect(0.0, 0.0, 0.080, 0.080),
+                fe_rect(0.0, 0.0, 0.080, 0.080),
                 sub_rect(-0.018, 0.0, 0.020, 0.056),
                 sub_rect(0.018, 0.0, 0.020, 0.056),
             ],
         ),
-        reg("pri_go", "Air", Some(0.0), vec![rect(-0.013, 0.008, 0.006, 0.030)]),
-        reg("pri_ret", "Air", Some(0.0), vec![rect(0.013, 0.008, 0.006, 0.030)]),
-        reg("sec_go", "Air", Some(0.0), vec![rect(-0.022, 0.008, 0.006, 0.030)]),
-        reg("sec_ret", "Air", Some(0.0), vec![rect(0.022, 0.008, 0.006, 0.030)]),
-        reg(
+        mag_region_opt("pri_go", "Air", Some(0.0), vec![fe_rect(-0.013, 0.008, 0.006, 0.030)]),
+        mag_region_opt("pri_ret", "Air", Some(0.0), vec![fe_rect(0.013, 0.008, 0.006, 0.030)]),
+        mag_region_opt("sec_go", "Air", Some(0.0), vec![fe_rect(-0.022, 0.008, 0.006, 0.030)]),
+        mag_region_opt("sec_ret", "Air", Some(0.0), vec![fe_rect(0.022, 0.008, 0.006, 0.030)]),
+        mag_region_opt(
             "shield",
             "Copper",
             Some(5.8e7),
-            vec![rect(-0.018, -0.017, 0.016, 0.014), rect(0.018, -0.017, 0.016, 0.014)],
+            vec![fe_rect(-0.018, -0.017, 0.016, 0.014), fe_rect(0.018, -0.017, 0.016, 0.014)],
         ),
     ];
 

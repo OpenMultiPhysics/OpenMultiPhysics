@@ -35,7 +35,7 @@ Each evaluation is a 50 ms transient run with 0.5 µs steps; 18 evaluations (8 s
         },
     );
 
-    p.cases.cases = vec![Case { name: "13.8 kV, 1 MW at 1000 V (33.3 A per cell), baseline AFE".into(), active: true }];
+    p.cases.cases = vec![Case::new("13.8 kV, 1 MW at 1000 V (33.3 A per cell), baseline AFE")];
     p.cases.params = vec![
         CaseParam { name: "v_mv".into(), unit: "V".into(), description: "medium-voltage grid, line-line RMS".into(), values: vec![13800.0] },
         CaseParam { name: "n_cell".into(), unit: "-".into(), description: "series cells per phase".into(), values: vec![30.0] },

@@ -56,7 +56,7 @@ pub fn build() -> Project {
         ],
     );
     b.con(analysis, "part", ply, "domain");
-    b.p.cases.cases = vec![Case { name: "warp 0 deg".into(), active: true }, Case { name: "warp 45 deg".into(), active: true }, Case { name: "warp 90 deg".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("warp 0 deg"), Case::new("warp 45 deg"), Case::new("warp 90 deg")];
     b.p.cases.params = vec![
         CaseParam { name: "warp".into(), unit: "deg".into(), description: String::new(), values: vec![0.0, 45.0, 90.0] },
     ];

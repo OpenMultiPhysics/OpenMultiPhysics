@@ -163,22 +163,10 @@ above baseline, and > 40% thermal compliance reduction at V_f = 0.45.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "L-Bracket AM Overhang (45 deg, Langelaar + Heaviside)".into(),
-            active: true,
-        },
-        Case {
-            name: "L-Bracket Stress-Constrained (qp-KS, re-entrant corner)".into(),
-            active: true,
-        },
-        Case {
-            name: "Modal Frequency Cantilever (RAMP + Heaviside)".into(),
-            active: true,
-        },
-        Case {
-            name: "Electronics Thermal Heat Spreader (dendritic tree)".into(),
-            active: true,
-        },
+        Case::new("L-Bracket AM Overhang (45 deg, Langelaar + Heaviside)"),
+        Case::new("L-Bracket Stress-Constrained (qp-KS, re-entrant corner)"),
+        Case::new("Modal Frequency Cantilever (RAMP + Heaviside)"),
+        Case::new("Electronics Thermal Heat Spreader (dendritic tree)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "problem".into(),

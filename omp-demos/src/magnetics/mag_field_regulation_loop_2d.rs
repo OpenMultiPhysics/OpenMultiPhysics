@@ -1,24 +1,5 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn disc(r: f64, op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
+use omp_core::fe::BoolOp;
 
 /// Field regulation around a straight wire: a point field probe feeds an integral controller that sets the wire current.
 /// Parameters: copper wire of radius 5 mm in an air disc of radius 0.15 m (A_z = 0 on the rim), probe on the +x axis
@@ -33,8 +14,8 @@ pub fn build() -> Project {
 
     let (a, r_box) = (0.005, 0.15);
     let regions = vec![
-        reg(0, "air", "Air", None, vec![disc(r_box, BoolOp::Union), disc(a, BoolOp::Subtract)]),
-        reg(1, "wire", "Copper", Some(0.0), vec![disc(a, BoolOp::Union)]),
+        mag_region_id(0, "air", "Air", None, vec![fe_circle_op(r_box, BoolOp::Union), fe_circle_op(a, BoolOp::Subtract)]),
+        mag_region_id(1, "wire", "Copper", Some(0.0), vec![fe_circle_op(a, BoolOp::Union)]),
     ];
     let dom = b.add(
         "mag_domain_2d",

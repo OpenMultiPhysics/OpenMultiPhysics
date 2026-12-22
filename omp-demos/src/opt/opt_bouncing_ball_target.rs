@@ -97,7 +97,7 @@ pub fn build() -> Project {
 
     b.add("energy_probe", "Energy", 560.0, 340.0, &[]);
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "vx0".into(), unit: "m/s".into(), description: "initial horizontal launch velocity".into(), values: vec![vx0_star] },
         CaseParam { name: "vz0".into(), unit: "m/s".into(), description: "initial vertical launch velocity".into(), values: vec![vz0_star] },

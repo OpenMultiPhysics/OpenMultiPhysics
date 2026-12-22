@@ -31,7 +31,7 @@ The conduction inside the blocks (resistance L / (k A) = 0.02 K/W against 1 / G 
     b.con(link, "a", a, "top");
     b.con(link, "b", c, "top");
     b.note(380.0, 20.0, "T_f = 366.67 K, tau = 648 s: the heat PartA loses is the heat PartB gains.");
-    b.p.cases.cases = vec![Case { name: "Thick part hot".into(), active: true }, Case { name: "Thin part hot".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Thick part hot"), Case::new("Thin part hot")];
     b.p.cases.params = vec![
         CaseParam { name: "t_a".into(), unit: "K".into(), description: "initial temperature of the thick block".into(), values: vec![400.0, 300.0] },
         CaseParam { name: "t_b".into(), unit: "K".into(), description: "initial temperature of the thin block".into(), values: vec![300.0, 400.0] },

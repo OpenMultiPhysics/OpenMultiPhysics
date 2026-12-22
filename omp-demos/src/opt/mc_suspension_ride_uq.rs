@@ -81,7 +81,7 @@ pub fn build() -> Project {
     b.con(g2, "B", gnd, "frame");
     b.con(bump, "to", road, "frame");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "m_sprung".into(), unit: "kg".into(), description: "sprung corner mass (with payload)".into(), values: vec![350.0] },
         CaseParam { name: "k_spring".into(), unit: "N/m".into(), description: "suspension spring stiffness".into(), values: vec![22000.0] },

@@ -1,24 +1,4 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// Two attracting NdFeB permanent magnets (B_r = 1.20 T) coupled to 3D rigid bodies on elastic bushings.
 /// Analytic check: 2D surface-charge strip integral for width 2a = 20 mm, height h = 10 mm, depth L = 20 mm,
@@ -31,9 +11,9 @@ pub fn build() -> Project {
     );
 
     let regions = vec![
-        reg("air", "Air", vec![rect(0.0, 0.0, 0.12, 0.12)]),
-        reg("pm_lower", "N42 NdFeB", vec![rect(0.0, -0.007, 0.020, 0.010)]),
-        reg("pm_upper", "N42 NdFeB", vec![rect(0.0, 0.007, 0.020, 0.010)]),
+        mag_region("air", "Air", vec![fe_rect(0.0, 0.0, 0.12, 0.12)]),
+        mag_region("pm_lower", "N42 NdFeB", vec![fe_rect(0.0, -0.007, 0.020, 0.010)]),
+        mag_region("pm_upper", "N42 NdFeB", vec![fe_rect(0.0, 0.007, 0.020, 0.010)]),
     ];
 
     let dom = b.add(

@@ -68,9 +68,9 @@ the normal force is exactly 1e4 N. Model map: the BondedLayers part carries one 
     b.con(analysis, "part", part, "domain");
     b.note(280.0, 50.0, "Tied steel / aluminium strip, drag 10 um: T = 9.804e5 N (series shear), computed 9.75e5 N.");
     b.p.cases.cases = vec![
-        Case { name: "Standard, plane strain".into(), active: true },
-        Case { name: "Dual, plane strain".into(), active: true },
-        Case { name: "Dual, plane stress".into(), active: true },
+        Case::new("Standard, plane strain"),
+        Case::new("Dual, plane strain"),
+        Case::new("Dual, plane stress"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

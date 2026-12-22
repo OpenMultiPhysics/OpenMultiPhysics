@@ -68,7 +68,7 @@ what its face radiates (about 110.4 W); the heat conducted away through plate 2 
     b.con(held1, "node", p1, "held");
     b.con(held2, "node", p2, "held");
     b.note(500.0, 20.0, "q = sigma (T1^4 - T2^4) / (1/e1 + 1/e2 - 1): about 439 W/m2 between the plates, 0.11 K drop across each plate.");
-    b.p.cases.cases = vec![Case { name: "Plate 1 hot".into(), active: true }, Case { name: "Plate 1 cold".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Plate 1 hot"), Case::new("Plate 1 cold")];
     b.p.cases.params = vec![
         CaseParam { name: "t_back1".into(), unit: "K".into(), description: "held temperature of the outer face of plate 1".into(), values: vec![400.0, 300.0] },
         CaseParam { name: "t_back2".into(), unit: "K".into(), description: "held temperature of the outer face of plate 2".into(), values: vec![300.0, 400.0] },

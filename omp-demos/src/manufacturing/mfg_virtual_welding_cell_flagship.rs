@@ -1846,14 +1846,8 @@ pub fn build() -> Project {
     // 7. Parametric Cases: Nominal Continuous Weld vs. Mid-Seam Arc-Loss Fault
     // =========================================================================
     b.p.cases.cases = vec![
-        Case {
-            name: "Nominal continuous weld (4800 W)".into(),
-            active: true,
-        },
-        Case {
-            name: "Mid-seam arc-loss fault (0 W at 1.0..1.2 s)".into(),
-            active: true,
-        },
+        Case::new("Nominal continuous weld (4800 W)"),
+        Case::new("Mid-seam arc-loss fault (0 W at 1.0..1.2 s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "p_mid".into(),

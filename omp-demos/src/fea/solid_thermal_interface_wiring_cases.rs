@@ -124,7 +124,7 @@ while preserving exact mechanical benchmarks at T = 300 K (plate with a hole K_t
         b.con(sink, "node", c, "thermal");
     }
     b.note(480.0, 60.0, "Each of the five components imports the wired temperature (operating temperature, thermal strain, effective CTE, thermal resultants): the 600 K case differs from 300 K in these terms.");
-    b.p.cases.cases = vec![Case { name: "300 K".into(), active: true }, Case { name: "600 K".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("300 K"), Case::new("600 K")];
     b.p.cases.params = vec![CaseParam { name: "t_sink".into(), unit: "K".into(), description: "temperature of the wired boundary".into(), values: vec![300.0, 600.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

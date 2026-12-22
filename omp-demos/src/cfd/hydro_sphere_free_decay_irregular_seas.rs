@@ -52,7 +52,7 @@ pub fn build() -> Project {
     b.con(hydro, "body", sphere, "frame");
     let wave_opts = ["Still water", "Regular (Airy)", "Irregular (JONSWAP)", "Irregular (Pierson-Moskowitz)"];
     let rad_opts = ["Convolution (RIRF)", "State-space"];
-    b.p.cases.cases = ["Still water, convolution", "Still water, state-space", "JONSWAP sea", "Pierson-Moskowitz sea"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Still water, convolution", "Still water, state-space", "JONSWAP sea", "Pierson-Moskowitz sea"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {
             name: "wave".into(),

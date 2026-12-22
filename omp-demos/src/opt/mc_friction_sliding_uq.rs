@@ -108,7 +108,7 @@ pub fn build() -> Project {
     b.add("energy_probe", "Energy", 560.0, 320.0, &[]);
 
     // ------------------------------------------------------------------ Case & Monte Carlo UQ setup
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "v0".into(), unit: "m/s".into(), description: "initial horizontal sliding speed".into(), values: vec![V0_NOM] },
         CaseParam { name: "mu".into(), unit: "-".into(), description: "Coulomb sliding friction coefficient".into(), values: vec![MU_NOM] },

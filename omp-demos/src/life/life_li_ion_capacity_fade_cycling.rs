@@ -11,9 +11,9 @@ pub fn build() -> Project {
     b.add("ctl_math", "CellCurrent", 60.0, 200.0, &[("op", ch("CustomExpr")), ("expr", txt("2.3*tanh(50*sin(2*pi*t/7200))"))]);
     b.add("ctl_life_battery", "Cell", 420.0, 200.0, &[("meas", txt("CellCurrent | out")), ("t_cell", Value::Param("Tcell".into())), ("cap_ah", n(2.3)), ("eol", n(20.0)), ("calendar", yes()), ("v_cal", n(3.7))]);
     b.p.cases.cases = vec![
-        Case { name: "15 C".into(), active: true },
-        Case { name: "25 C".into(), active: true },
-        Case { name: "45 C".into(), active: true },
+        Case::new("15 C"),
+        Case::new("25 C"),
+        Case::new("45 C"),
     ];
     b.p.cases.params = vec![
         CaseParam { name: "Tcell".into(), unit: "".into(), description: "cell temperature [degC]".into(), values: vec![15.0, 25.0, 45.0] },

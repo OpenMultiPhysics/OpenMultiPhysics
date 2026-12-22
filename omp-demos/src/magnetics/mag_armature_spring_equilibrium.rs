@@ -1,25 +1,6 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
+use omp_core::fe::BoolOp;
 use omp_core::mag::MU0;
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, sigma: Option<f64>, bh: Option<Vec<[f64; 2]>>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: bh,
-        use_total_potential: None,
-    }
-}
-
-fn rect(op: BoolOp, cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// Electromagnet pulling an armature body held by a spring.
 /// Analytic check: the field force on the armature is F_y = -(B_gl^2 + B_gr^2) A_g / (2 mu0) (virtual work, 2 gaps of
@@ -35,17 +16,17 @@ pub fn build() -> Project {
     let linear_iron: Option<Vec<[f64; 2]>> =
         Some(vec![[0.0, 0.0], [100.0, 5000.0 * MU0 * 100.0], [1000.0, 5000.0 * MU0 * 1000.0]]);
 
-    let air_box = rect(BoolOp::Union, 0.0, -0.010, 0.160, 0.140);
+    let air_box = fe_rect_op(BoolOp::Union, 0.0, -0.010, 0.160, 0.140);
     let left_leg = (-0.020, -0.015, 0.020, 0.030);
     let right_leg = (0.020, -0.015, 0.020, 0.030);
     let yoke = (0.0, -0.040, 0.060, 0.020);
     let arm = (0.0, g + 0.010, 0.060, 0.020);
     let coil_go = (-0.0065, -0.015, 0.007, 0.020);
     let coil_ret = (-0.0335, -0.015, 0.007, 0.020);
-    let u = |p: (f64, f64, f64, f64)| rect(BoolOp::Union, p.0, p.1, p.2, p.3);
-    let s = |p: (f64, f64, f64, f64)| rect(BoolOp::Subtract, p.0, p.1, p.2, p.3);
+    let u = |p: (f64, f64, f64, f64)| fe_rect_op(BoolOp::Union, p.0, p.1, p.2, p.3);
+    let s = |p: (f64, f64, f64, f64)| fe_rect_op(BoolOp::Subtract, p.0, p.1, p.2, p.3);
     let regions = vec![
-        reg(
+        mag_region_id_bh(
             0,
             "air",
             "Air",
@@ -53,10 +34,10 @@ pub fn build() -> Project {
             None,
             vec![air_box, s(left_leg), s(right_leg), s(yoke), s(arm), s(coil_go), s(coil_ret)],
         ),
-        reg(1, "core", "Custom", None, linear_iron.clone(), vec![u(left_leg), u(right_leg), u(yoke)]),
-        reg(2, "armature", "Custom", None, linear_iron, vec![u(arm)]),
-        reg(3, "coil_go", "Copper", Some(0.0), None, vec![u(coil_go)]),
-        reg(4, "coil_ret", "Copper", Some(0.0), None, vec![u(coil_ret)]),
+        mag_region_id_bh(1, "core", "Custom", None, linear_iron.clone(), vec![u(left_leg), u(right_leg), u(yoke)]),
+        mag_region_id_bh(2, "armature", "Custom", None, linear_iron, vec![u(arm)]),
+        mag_region_id_bh(3, "coil_go", "Copper", Some(0.0), None, vec![u(coil_go)]),
+        mag_region_id_bh(4, "coil_ret", "Copper", Some(0.0), None, vec![u(coil_ret)]),
     ];
 
     let dom = b.add(

@@ -125,14 +125,8 @@ impactor stays below U_y and rebounds elastically.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "50 kg impactor (2.5 kJ plastic crush)".into(),
-            active: true,
-        },
-        Case {
-            name: "4 kg impactor (0.20 kJ elastic rebound)".into(),
-            active: true,
-        },
+        Case::new("50 kg impactor (2.5 kJ plastic crush)"),
+        Case::new("4 kg impactor (0.20 kJ elastic rebound)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "m_impactor".into(),

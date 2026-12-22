@@ -59,7 +59,7 @@ pub fn build() -> Project {
     b.con(prop, "domain", dom, "objects");
     b.con(probe, "domain", dom, "objects");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "rpm".into(), unit: "rpm".into(), description: "rotor speed".into(), values: vec![6000.0] },
         CaseParam { name: "pitch".into(), unit: "m".into(), description: "geometric pitch".into(), values: vec![0.114] },

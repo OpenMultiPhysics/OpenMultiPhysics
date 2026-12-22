@@ -80,7 +80,7 @@ pub fn build() -> Project {
     b.con(load, "to", ids[SEGMENTS - 1], "end B");
     b.note(x0, y + 90.0, "Segment moduli E_i = E0 exp(s G_i - s^2/2), G_i = sum_k sqrt(lambda_k) phi_k(x_i) xi_k (4 KL modes, exponential correlation, l = 0.4 m)");
 
-    b.p.cases.cases = vec![Case { name: "Mean field (xi = 0)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Mean field (xi = 0)")];
     b.p.cases.params = (1..=modes)
         .map(|k| CaseParam { name: format!("xi{k}"), unit: "".into(), description: format!("KL amplitude of mode {k}"), values: vec![0.0] })
         .collect();

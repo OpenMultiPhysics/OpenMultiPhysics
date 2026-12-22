@@ -1,28 +1,5 @@
 use crate::prelude::*;
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// Civilian EV battery pack side pole-impact crush (0D+3D): 3D rigid cylindrical pole impacting a
 /// 3D elastoplastic J2 battery casing (`fe_solid`, Hexa 8 multiphysics, SMC contact) -> critical
 /// indentation sensor -> finite-state-machine internal short trigger -> short-circuit discharge ->
@@ -367,8 +344,8 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     b.con(plate, "heat", plate_wall, "node");
 
     b.p.cases.cases = vec![
-        Case { name: "sub-critical dent (250 kg, intact)".into(), active: true },
-        Case { name: "super-critical pole crush (1500 kg, short -> runaway)".into(), active: true },
+        Case::new("sub-critical dent (250 kg, intact)"),
+        Case::new("super-critical pole crush (1500 kg, short -> runaway)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "pole_mass".into(),

@@ -1,25 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: f64, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(sigma),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn ring(op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major: 0.06, minor: 0.02 } }
-}
-
 
 /// Joule heat of the eddy currents in an aluminium sphere (radius 30 mm, sigma = 3.5e7 S/m) after a ring-coil current step to
 /// 100 A, delivered through the 'heat' interface of the 3D edge-element domain to a 0.5 J/K thermal mass without ambient.
@@ -32,9 +12,9 @@ pub fn build() -> Project {
         "An aluminium sphere (radius 30 mm, sigma = 3.5e7 S/m) in the hole of a toroidal ring coil (100 turns) in an air box of side 0.2 m (3D edge-element A-V solver, Tet4 45 mm graded to 11 mm, formulation 'Transient (MQS)', backward Euler, 80 steps of 0.5 ms to 40 ms). The coil current steps from 0 to 100 A within 0.5 ms. The eddy-current loss of the domain goes through the domain's 'heat' interface into a 0.5 J/K thermal mass without any heat path to an ambient. Analytic check: the sphere first excludes the field like a perfect diamagnet (induced moment m = -(2 pi a^3 / mu0) B0) and the eddy currents dissipate the energy stored in it, W = pi a^3 B0^2 / mu0 = 0.57 J for the 92 mT final field at the centre; the ring field is not uniform, and the model gives 0.50 J. The mass rises by W / C ≈ 1 K, and the heat that left the domain (the sum of loss times step) equals C times the temperature rise. One run takes a few seconds.",
     );
     let regions = vec![
-        reg("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, ring(BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
-        reg("coil", "Copper", 0.0, vec![ring(BoolOp::Union)]),
-        reg("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("air", "Air", 0.0, vec![Feature { op: BoolOp::Union, shape: Shape::Box { center: [0.0; 3], size: [0.2; 3], rot: [0.0; 3] } }, fe_torus_z(0.06, 0.02, BoolOp::Subtract), Feature { op: BoolOp::Subtract, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
+        mag_region_sigma("coil", "Copper", 0.0, vec![fe_torus_z(0.06, 0.02, BoolOp::Union)]),
+        mag_region_sigma("ball", "Aluminium", 3.5e7, vec![Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.03 } }]),
     ];
     let dom = b.add(
         "mag_domain_3d",

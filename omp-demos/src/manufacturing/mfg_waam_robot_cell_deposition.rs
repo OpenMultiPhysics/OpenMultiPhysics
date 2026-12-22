@@ -273,8 +273,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Hot continuous stacking (523 K, h_fix = 60)".into(), active: true },
-        Case { name: "Active interpass chill (293 K, h_fix = 500)".into(), active: true },
+        Case::new("Hot continuous stacking (523 K, h_fix = 60)"),
+        Case::new("Active interpass chill (293 K, h_fix = 500)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

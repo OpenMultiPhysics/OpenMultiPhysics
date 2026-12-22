@@ -5,12 +5,6 @@ use omp_core::geom::convert::box_face_interfaces;
 use omp_core::library::Domain;
 use omp_core::materials::MaterialAppearance;
 
-fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
-    if let Some(c) = b.p.comp_mut(id) {
-        c.size = Some([w, h]);
-    }
-}
-
 /// Flagship 3D volumetric Darcy–Brinkman incompressible Navier–Stokes and Conjugate Heat Transfer
 /// (CHT) topology optimization (`topopt_fluid_cht` in `"3D (Volumetric)"` mode) on a `12 x 8 x 5`
 /// 3D Marker-and-Cell (MAC) staggered finite-volume grid ($V_f = 0.45$, $Re = 15$, `18` GCMMA
@@ -122,7 +116,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
     if let Some(c) = b.p.comp_mut(dom) {
         c.material = Some("polycarbonate_manifold_cover".into());
     }
-    set_size(&mut b, dom, 138.0, 76.0);
+    set_comp_size(&mut b, dom, 138.0, 76.0);
 
     // 2. Coolant inlet on West face (x = 0)
     let inlet = b.add(
@@ -136,7 +130,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
             ("T", f(FnSpec::Const { v: 300.0 })),
         ],
     );
-    set_size(&mut b, inlet, 108.0, 56.0);
+    set_comp_size(&mut b, inlet, 108.0, 56.0);
 
     // 3. Heated bottom aluminum baseplate region (resolved CHT)
     let baseplate = b.add(
@@ -161,7 +155,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
     if let Some(c) = b.p.comp_mut(baseplate) {
         c.material = Some("c11000_microfin_copper".into());
     }
-    set_size(&mut b, baseplate, 124.0, 60.0);
+    set_comp_size(&mut b, baseplate, 124.0, 60.0);
 
     // 4. Lumped thermal node + 120 W baseplate heat source (50 kW/m^2 over 60 x 40 mm)
     let th_node = b.add(
@@ -171,7 +165,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
         445.0,
         &[("c", n(18.0)), ("T0", n(300.0))],
     );
-    set_size(&mut b, th_node, 118.0, 56.0);
+    set_comp_size(&mut b, th_node, 118.0, 56.0);
 
     let heat_load = b.add(
         "th_heat_source",
@@ -180,7 +174,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
         445.0,
         &[("P", f(FnSpec::Const { v: 120.0 }))],
     );
-    set_size(&mut b, heat_load, 108.0, 56.0);
+    set_comp_size(&mut b, heat_load, 108.0, 56.0);
 
     // 5. 3D Volumetric Fluid & CHT topology optimization analysis block on the right
     let topopt = b.add(
@@ -200,7 +194,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
             ("max_iter", i(18)),
         ],
     );
-    set_size(&mut b, topopt, 142.0, 76.0);
+    set_comp_size(&mut b, topopt, 142.0, 76.0);
 
     // Clean, non-overlapping wiring
     b.con(inlet, "domain", dom, "face x0");
@@ -217,14 +211,8 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "3D Conjugate Heat Transfer Cold Plate (60x40x20 mm, water/Al6061)".into(),
-            active: true,
-        },
-        Case {
-            name: "3D Flow Manifold Splitter (1-to-2 equal East/North split)".into(),
-            active: true,
-        },
+        Case::new("3D Conjugate Heat Transfer Cold Plate (60x40x20 mm, water/Al6061)"),
+        Case::new("3D Flow Manifold Splitter (1-to-2 equal East/North split)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "problem".into(),

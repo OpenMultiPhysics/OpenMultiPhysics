@@ -206,3 +206,51 @@ pub fn train_wall_rom(w: &Wall) -> Result<ReducedSystem, String> {
     sys.name = "brick wall, 8 slices -> 3 states".into();
     Ok(sys)
 }
+
+/// Bearing film of the shaft ROM lane: shear c1 on the shaft side, c2 on the housing side, film inertia jf.
+pub fn film() -> (f64, f64, f64) {
+    (0.5, 0.5, 2.0e-3)
+}
+
+/// Trains the 1-state film ROM: 4 trajectories of 2 s (Δt = 1 ms, backward Euler) with random steps of the shaft
+/// speed (−100 … 100 rad/s, every 50 … 200 ms); POD (1 mode) of the film speed, continuous operator inference with
+/// the exact derivatives, output torque fitted on the full film model.
+pub fn train_film_rom() -> Result<ReducedSystem, String> {
+    let (c1, c2, jf) = film();
+    let h = 1e-3;
+    let mut data = vec![];
+    let mut seed: u64 = 1;
+    for _ in 0..4 {
+        let mut wf = 0.0_f64;
+        let mut d = InterfaceData::default();
+        let mut w = 0.0;
+        let mut next = 0;
+        for s in 0..2000 {
+            if s == next {
+                seed += 2;
+                w = 200.0 * hash01(seed) - 100.0;
+                next = s + 50 + (150.0 * hash01(seed + 1)) as usize;
+            }
+            d.times.push(s as f64 * h);
+            d.states.push(vec![wf]);
+            d.derivs.get_or_insert_with(Vec::new).push(vec![(c1 * (w - wf) - c2 * wf) / jf]);
+            d.inputs.push(vec![w]);
+            d.outputs.push(vec![c1 * (w - wf)]);
+            // backward Euler of j_f dω_f/dt = c₁(ω − ω_f) − c₂ ω_f
+            wf = (jf / h * wf + c1 * w) / (jf / h + c1 + c2);
+        }
+        data.push(d);
+    }
+    let opts = InterfaceRomOptions {
+        pod: PodOptions { energy: 1.0, max_rank: 1, center: false, weights: None },
+        opinf: OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: false, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 },
+        input_names: vec!["shaft speed".into()],
+        input_units: vec!["rad/s".into()],
+        output_names: vec!["load torque".into()],
+        output_units: vec!["N·m".into()],
+        ..Default::default()
+    };
+    let mut sys = fit_interface_rom(&data, &opts)?;
+    sys.name = "bearing film, 1 state".into();
+    Ok(sys)
+}

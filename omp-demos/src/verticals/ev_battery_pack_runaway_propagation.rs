@@ -4,29 +4,6 @@ use omp_core::geom::convert::rect_edge_interfaces;
 use omp_core::library::Domain;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// 6-cell EV battery module thermal runaway propagation (0D+3D) with staged Hatchard/Kim/Feng kinetics,
 /// ethylene-glycol liquid cold-plate loop (`hyd_*`), live Arrhenius-driven decomposition vent gas
 /// injection (`th_reaction.gas` -> `gas_volume`) with pressure-actuated burst-disc PRV
@@ -485,8 +462,8 @@ Cell 1 (< 65 °C on Cell 2).",
     );
 
     b.p.cases.cases = vec![
-        Case { name: "touching cells (propagation)".into(), active: true },
-        Case { name: "aerogel spacer (containment)".into(), active: true },
+        Case::new("touching cells (propagation)"),
+        Case::new("aerogel spacer (containment)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "r_cc".into(),

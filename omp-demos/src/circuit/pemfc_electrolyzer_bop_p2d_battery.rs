@@ -201,8 +201,8 @@ pub fn build() -> Project {
     b.con(t_pemfc, "node", pemfc, "thermal");
 
     b.p.cases.cases = vec![
-        Case { name: "Nominal low-Z buffer (0.25 Ω)".into(), active: true },
-        Case { name: "Damped buffer (0.50 Ω)".into(), active: true },
+        Case::new("Nominal low-Z buffer (0.25 Ω)"),
+        Case::new("Damped buffer (0.50 Ω)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "r_filt".into(),

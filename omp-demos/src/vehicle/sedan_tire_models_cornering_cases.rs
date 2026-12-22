@@ -16,7 +16,7 @@ pub fn build() -> Project {
     b.con(d, "vehicle", v, "systems");
     let m = b.add("vehicle_metrics", "Performance", 680.0, 260.0, &[("v_target", n(20.0)), ("t_from", n(5.0))]);
     b.con(m, "vehicle", v, "systems");
-    b.p.cases.cases = vec![Case { name: "TMeasy".into(), active: true }, Case { name: "TMsimple".into(), active: true }, Case { name: "Pacejka 02".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("TMeasy"), Case::new("TMsimple"), Case::new("Pacejka 02")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "tire".into(),
         description: "tire model".into(),

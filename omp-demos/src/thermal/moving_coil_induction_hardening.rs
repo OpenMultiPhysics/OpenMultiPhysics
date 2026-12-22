@@ -183,8 +183,8 @@ pub fn build() -> Project {
     // 25 kHz: H_s = 4 x 1125 A / 25 mm = 1.8e5 A/m; 10 kHz: H_s = 4 x 1625 A / 25 mm = 2.6e5 A/m
     let coil_i = [1125.0, 1625.0];
     b.p.cases.cases = vec![
-        Case { name: "High-frequency shallow case (25 kHz, 180 kA/m)".into(), active: true },
-        Case { name: "Medium-frequency deep case (10 kHz, 260 kA/m)".into(), active: true },
+        Case::new("High-frequency shallow case (25 kHz, 180 kA/m)"),
+        Case::new("Medium-frequency deep case (10 kHz, 260 kA/m)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

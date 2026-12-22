@@ -34,9 +34,9 @@ pub fn build() -> Project {
     b.con(la, "n", lb, "n");
     b.con(lb, "n", lc, "n");
     b.p.cases.cases = vec![
-        Case { name: "SPWM".into(), active: true },
-        Case { name: "SVPWM".into(), active: true },
-        Case { name: "DPWM".into(), active: true },
+        Case::new("SPWM"),
+        Case::new("SVPWM"),
+        Case::new("DPWM"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "modulation".into(), description: "PWM modulation of the inverter".into(), options: vec!["DPWM (clamped, fewer switchings)".into(), "SPWM (sinusoidal)".into(), "SVPWM (min-max injection)".into()], values: vec!["SPWM (sinusoidal)".into(), "SVPWM (min-max injection)".into(), "DPWM (clamped, fewer switchings)".into()] },

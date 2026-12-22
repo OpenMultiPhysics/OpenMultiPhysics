@@ -144,14 +144,8 @@ multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Unconstrained 3D SIMP Cantilever Bracket (compliance + stress)".into(),
-            active: true,
-        },
-        Case {
-            name: "3D Langelaar 45-deg AM Overhang + Max Member Thickness Cap".into(),
-            active: true,
-        },
+        Case::new("Unconstrained 3D SIMP Cantilever Bracket (compliance + stress)"),
+        Case::new("3D Langelaar 45-deg AM Overhang + Max Member Thickness Cap"),
     ];
     b.p.cases.params = vec![
         CaseParam {

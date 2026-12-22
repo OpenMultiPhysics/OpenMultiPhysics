@@ -14,7 +14,7 @@ pub fn build() -> Project {
     b.con(d, "vehicle", v, "systems");
     let m = b.add("vehicle_metrics", "Performance", 680.0, 260.0, &[("v_target", n(10.0)), ("t_from", n(0.0))]);
     b.con(m, "vehicle", v, "systems");
-    b.p.cases.cases = vec![Case { name: "Simple map".into(), active: true }, Case { name: "Simple".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Simple map"), Case::new("Simple")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "engine".into(), description: "engine template".into(), options: vec!["Shafts".into(), "Simple map".into(), "Simple".into()], values: vec!["Simple map".into(), "Simple".into()] },
         ChoiceCaseParam {

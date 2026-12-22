@@ -15,10 +15,10 @@ pub fn build() -> Project {
         }
     }
     p.cases.cases = vec![
-        Case { name: "Deep groove".into(), active: true },
-        Case { name: "Angular contact".into(), active: true },
-        Case { name: "Cylindrical roller".into(), active: true },
-        Case { name: "Tapered roller".into(), active: true },
+        Case::new("Deep groove"),
+        Case::new("Angular contact"),
+        Case::new("Cylindrical roller"),
+        Case::new("Tapered roller"),
     ];
     p.cases.choice_params = vec![ChoiceCaseParam {
         name: "type".into(),

@@ -23,8 +23,8 @@ pub fn build() -> Project {
     b.con(uy, "out", table3d, "in2");
     b.con(uz, "out", table3d, "in3");
     b.p.cases.cases = vec![
-        Case { name: "Clamp".into(), active: true },
-        Case { name: "Linear".into(), active: true },
+        Case::new("Clamp"),
+        Case::new("Linear"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "extrap".into(), description: "".into(), options: vec!["Clamp".into(), "Linear".into()], values: vec!["Clamp".into(), "Linear".into()] },

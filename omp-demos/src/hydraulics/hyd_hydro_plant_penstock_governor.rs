@@ -123,9 +123,9 @@ pub fn build() -> Project {
     b.con(cmd_b, "n", gnd, "p");
     b.con(gen_m, "n", gnd, "p");
     b.p.cases.cases = vec![
-        Case { name: "Fast gate (3 s), surge shaft".into(), active: true },
-        Case { name: "Slow gate (8 s), surge shaft".into(), active: true },
-        Case { name: "Fast gate (3 s), no surge shaft".into(), active: true },
+        Case::new("Fast gate (3 s), surge shaft"),
+        Case::new("Slow gate (8 s), surge shaft"),
+        Case::new("Fast gate (3 s), no surge shaft"),
     ];
     b.p.cases.params = vec![
         CaseParam { name: "t_close".into(), unit: "s".into(), description: "full-stroke gate closing time".into(), values: vec![3.0, 8.0, 3.0] },

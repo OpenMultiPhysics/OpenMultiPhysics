@@ -1,24 +1,4 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// Permanent magnet in a 2D magnetostatic domain with a temperature step on its 'heat' interface.
 /// Parameters: 20 x 10 mm magnet (B_r = 1.2 T at 25 C, alpha_Br = -0.0012 1/K, mu_rec = 1.05) magnetized along +y in air.
@@ -30,7 +10,7 @@ pub fn build() -> Project {
         "A 20 × 10 mm NdFeB-class magnet (B_r = 1.2 T at 25 °C, α_Br = −0.12 %/K, μ_rec = 1.05, magnetized along +y, depth 20 mm) in an air box (2D planar Magnetostatic domain, solved at every step). A temperature source on the magnet's 'heat' interface holds 25 °C and steps to 100 °C at 0.5 s. Analytic check: without iron and with constant μ_rec the field is linear in B_r, so the flux density at the magnet centre and the mean flux density of the magnet scale with B_r(T) = B_r [1 + α_Br (T − 25 °C)]: hot / cold = 1 − 0.0012 · 75 = 0.91. The coercivity H_cj falls faster (α_Hcj = −0.55 %/K), so the demagnetization margin of this open magnet drops from about 26 % at 25 °C to below 0 at 100 °C.",
     );
 
-    let regions = vec![reg(0, "air", "Air", vec![rect(0.0, 0.0, 0.12, 0.12)]), reg(1, "pm", "N42 NdFeB", vec![rect(0.0, 0.0, 0.020, 0.010)])];
+    let regions = vec![mag_region_id(0, "air", "Air", Some(0.0), vec![fe_rect(0.0, 0.0, 0.12, 0.12)]), mag_region_id(1, "pm", "N42 NdFeB", Some(0.0), vec![fe_rect(0.0, 0.0, 0.020, 0.010)])];
     let dom = b.add(
         "mag_domain_2d",
         "Domain",

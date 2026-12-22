@@ -54,9 +54,9 @@ pub fn build() -> Project {
         b.add("ctl_pid", &name, x, 100.0, &p);
     }
     b.p.cases.cases = vec![
-        Case { name: "PD only".into(), active: true },
-        Case { name: "PD + gravity compensation".into(), active: true },
-        Case { name: "PID".into(), active: true },
+        Case::new("PD only"),
+        Case::new("PD + gravity compensation"),
+        Case::new("PID"),
     ];
     b.p.cases.params = vec![
         CaseParam { name: "g1".into(), unit: "N·m".into(), description: "shoulder feed-forward torque (bias of ShoulderPD)".into(), values: vec![0.0, g1, 0.0] },

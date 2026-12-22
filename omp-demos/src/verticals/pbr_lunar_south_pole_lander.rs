@@ -4,22 +4,7 @@
 //! seated flush on z = 0), lunar surface gravity g = 1.62 m/s^2, and grazing-sun camera metadata
 //! matching `--preset pbr --env vacuum,el=6,az=225,irradiance=1361 --camera-exposure f/8,1/250,iso100`.
 use crate::prelude::*;
-use omp_core::geom::RegionTag;
 use omp_core::materials::{HapkeParams, MaterialAppearance};
-
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature { id, name: fname.into(), enabled: true, op, region: None, shape });
-    }
-    asset
-}
 
 pub fn build() -> Project {
     let mut b = B::new(
@@ -397,7 +382,7 @@ pub fn build() -> Project {
     b.con(imu, "body", descent, "frame");
 
     b.p.cases.cases = vec![
-        Case { name: "Soft Touchdown & Strut Compression (v0 = 0.6 m/s)".into(), active: true },
+        Case::new("Soft Touchdown & Strut Compression (v0 = 0.6 m/s)"),
         Case { name: "Rough Crater-Slope Touchdown (v0 = 1.1 m/s)".into(), active: false },
     ];
     b.p.cases.params = vec![

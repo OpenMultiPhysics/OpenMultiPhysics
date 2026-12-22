@@ -55,7 +55,7 @@ pub fn build() -> Project {
         &[("sweep", ch("Pressure")), ("fuel", txt("CH4")), ("phi", n(1.0)), ("T0", n(300.0)), ("p_a", n(101325.0)), ("p_b", n(405300.0)), ("n", i(3)), ("t_ad", yes())],
     );
 
-    b.p.cases.cases = ["Case 1"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Case 1"].iter().map(|c| Case::new(c.to_string())).collect();
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     b.p

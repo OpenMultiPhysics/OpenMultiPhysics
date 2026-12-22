@@ -71,7 +71,7 @@ pub fn build() -> Project {
     );
     b.con(analysis, "part", part, "domain");
     b.con(analysis, "thermal", sink, "node");
-    b.p.cases.cases = vec![Case { name: "f = 0.1".into(), active: true }, Case { name: "f = 0.3".into(), active: true }, Case { name: "f = 0.5".into(), active: true }, Case { name: "f = 0.7".into(), active: true }, Case { name: "f = 0.9".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("f = 0.1"), Case::new("f = 0.3"), Case::new("f = 0.5"), Case::new("f = 0.7"), Case::new("f = 0.9")];
     b.p.cases.params = vec![
         CaseParam { name: "f".into(), unit: "-".into(), description: String::new(), values: vec![0.1, 0.3, 0.5, 0.7, 0.9] },
     ];

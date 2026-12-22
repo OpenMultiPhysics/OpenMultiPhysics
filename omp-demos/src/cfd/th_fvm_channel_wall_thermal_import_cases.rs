@@ -43,7 +43,7 @@ temperature by 2 kW / (m_dot c_p) = 20 K, in both cases. If the wired temperatur
     b.con(tw, "node", fixed, "thermal");
     b.con(q, "node", heated, "thermal");
     b.note(400.0, 20.0, "Wall heat flow: +/-4.03 kW for +/-50 K (odd in T_w - T_in); heat-flux wall q 2 L = 2 kW.");
-    b.p.cases.cases = vec![Case { name: "Hot wall".into(), active: true }, Case { name: "Cold wall".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Hot wall"), Case::new("Cold wall")];
     b.p.cases.params = vec![CaseParam { name: "t_wall".into(), unit: "K".into(), description: "wall temperature taken from the wired Fixed Temperature".into(), values: vec![350.0, 250.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

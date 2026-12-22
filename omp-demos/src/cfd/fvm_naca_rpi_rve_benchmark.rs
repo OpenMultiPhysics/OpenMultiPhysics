@@ -145,14 +145,8 @@ suction peak and trailing-edge downwash.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "AoA 0° (symmetric zero-lift)".into(),
-            active: true,
-        },
-        Case {
-            name: "AoA 6° (lifting, k-ω SST)".into(),
-            active: true,
-        },
+        Case::new("AoA 0° (symmetric zero-lift)"),
+        Case::new("AoA 6° (lifting, k-ω SST)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "aoa".into(),

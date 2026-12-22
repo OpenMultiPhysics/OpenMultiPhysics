@@ -58,7 +58,7 @@ pub fn build() -> Project {
     b.con(cmb, "out", noz, "in");
     b.con(noz, "out", amb, "node");
 
-    b.p.cases.cases = vec![Case { name: "Sea level (1 atm)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Sea level (1 atm)")];
     b.p.cases.params = vec![
         CaseParam { name: "pb".into(), unit: "Pa".into(), description: "back pressure (ambient)".into(), values: vec![101325.0] },
         CaseParam { name: "eps".into(), unit: "-".into(), description: "expansion ratio Ae/At".into(), values: vec![10.0] },

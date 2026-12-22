@@ -5,27 +5,6 @@ use omp_core::geom::RegionTag;
 use omp_core::library::Domain;
 use omp_core::materials::MaterialAppearance;
 
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
-
 /// 3D two-way aeroelastic fluid-structure interaction of a cantilevered flexible composite wing
 /// (`0.40 m` span, `0.10 m` chord, `1.0 mm` thick, `E = 18 GPa`, `nu = 0.30`, `rho = 1600 kg/m^3`,
 /// `Reissner shell (4-node)`, `8 x 32` Quad4 mesh, `5 deg` root angle of attack) immersed in a live
@@ -233,14 +212,8 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Sub-critical damped (10 m/s)".into(),
-            active: true,
-        },
-        Case {
-            name: "Critical / near-flutter (16 m/s)".into(),
-            active: true,
-        },
+        Case::new("Sub-critical damped (10 m/s)"),
+        Case::new("Critical / near-flutter (16 m/s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "u_inf".into(),

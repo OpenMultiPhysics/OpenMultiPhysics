@@ -76,8 +76,8 @@ pub fn build() -> Project {
     b.con(regen_heat, "node", bed, "thermal");
 
     b.p.cases.cases = vec![
-        Case { name: "Toth isotherm (heterogeneous amine)".into(), active: true },
-        Case { name: "Langmuir isotherm (ideal sites)".into(), active: true },
+        Case::new("Toth isotherm (heterogeneous amine)"),
+        Case::new("Langmuir isotherm (ideal sites)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "isotherm".into(),

@@ -198,8 +198,8 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ Case Setup: switch fidelity between cases
     b.p.cases.cases = vec![
-        Case { name: "Detailed (2-node)".into(), active: true },
-        Case { name: "Lumped (1-node)".into(), active: true },
+        Case::new("Detailed (2-node)"),
+        Case::new("Lumped (1-node)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "fidelity".into(),

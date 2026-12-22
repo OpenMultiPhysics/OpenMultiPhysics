@@ -3,29 +3,8 @@
 //! phase change and no boil-off mass loss; the nozzle thrust is a prescribed constant force, not a combustor and nozzle flow).
 use crate::prelude::*;
 use omp_core::chem::cryo_tank::{CryogenKind, CryogenProps, cylindrical_slosh_modes};
-use omp_core::geom::{ExtrudeTarget, RegionTag};
+use omp_core::geom::ExtrudeTarget;
 use omp_core::materials::MaterialAppearance;
-
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
 
 fn revolve_z_poly(pts_rz: &[[f64; 2]]) -> GeomOp {
     GeomOp::Revolve2D {

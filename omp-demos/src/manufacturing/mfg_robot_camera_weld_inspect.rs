@@ -379,8 +379,8 @@ pub fn build() -> Project {
     );
 
     b.p.cases.cases = vec![
-        Case { name: "Nominal continuous weld".into(), active: true },
-        Case { name: "Mid-seam arc-loss fault (1.5–2.5 s)".into(), active: true },
+        Case::new("Nominal continuous weld"),
+        Case::new("Mid-seam arc-loss fault (1.5–2.5 s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "mid_power".into(),

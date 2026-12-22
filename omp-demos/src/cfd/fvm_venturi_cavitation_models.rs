@@ -85,9 +85,9 @@ depth (Schnerr-Sauer 7.85e-4, Zwart-Gerber-Belamri 7.41e-4, about 10 % of the 8e
     b.con(fvm, "fluid", dom, "objects");
     b.note(280.0, 50.0, "Ambient 4 kPa abs, p_v = 2.339 kPa. Bernoulli: cavitation inception below p_ref = 5.83 kPa.");
     b.p.cases.cases = vec![
-        Case { name: "No cavitation".into(), active: true },
-        Case { name: "Schnerr-Sauer".into(), active: true },
-        Case { name: "Zwart-Gerber-Belamri".into(), active: true },
+        Case::new("No cavitation"),
+        Case::new("Schnerr-Sauer"),
+        Case::new("Zwart-Gerber-Belamri"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "cavitation".into(),

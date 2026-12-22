@@ -112,8 +112,8 @@ pub fn build() -> Project {
     b.con(loop_pipe, "out", exp_tank, "node");
 
     b.p.cases.cases = vec![
-        Case { name: "Reactivity step (+0.25$, ROS2 feedback)".into(), active: true },
-        Case { name: "Decay-heat thermosyphon (shutdown)".into(), active: true },
+        Case::new("Reactivity step (+0.25$, ROS2 feedback)"),
+        Case::new("Decay-heat thermosyphon (shutdown)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "mode".into(),

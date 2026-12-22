@@ -93,7 +93,7 @@ Analytic thermal-resistance balance and exact closed-form KKT optimum: at T_chip
     b.con(chip, "node", pcb, "a");
     b.con(pcb, "b", amb, "node");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam {
             name: "r_tim".into(),

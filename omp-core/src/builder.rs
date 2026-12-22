@@ -1,10 +1,10 @@
 //! Fluent model builder ([`B`]) and geometry asset / attribute helpers shared by the built-in
 //! example library, integration tests, and scripts.
 
-use crate::fe::ElemShape;
+use crate::fe::{BoolOp, ElemShape, Feature, Shape};
 use crate::geom::{
     BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec,
-    ParamNum, v2_num, v3_num,
+    ParamNum, RegionTag, v2_num, v3_num,
 };
 use crate::materials::{MaterialAppearance, find_builtin_material};
 use crate::model::{FnSpec, Note, Project, Value};
@@ -367,4 +367,125 @@ pub fn pv2(v: [f64; 2]) -> [ParamNum; 2] {
 
 pub fn pv3(v: [f64; 3]) -> [ParamNum; 3] {
     v3_num(v)
+}
+
+/// Union feature of a box given by its two opposite corners.
+pub fn geom_union_box(lo: [f64; 3], hi: [f64; 3]) -> GeomFeature {
+    geom_union(GeomOp::Box {
+        center: pv3([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]),
+        size: pv3([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]),
+        rot_deg: pv3([0.0; 3]),
+    })
+}
+
+/// Union feature of a cylinder between the axis end points `a` and `b`.
+pub fn geom_union_cyl(a: [f64; 3], b: [f64; 3], r: f64) -> GeomFeature {
+    geom_union(GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) })
+}
+
+/// Interface that selects the volume inside the box `min` .. `max` (a region of the solid, not its surface).
+pub fn volume_box_iface(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
+    GeomInterfaceDef {
+        name: name.into(),
+        entity_kind: GeomEntityKind::Volume,
+        selectors: vec![GeomSelector::Box { min, max }],
+        surface_only: false,
+        frame_axis: None,
+        default_domain: None,
+    }
+}
+
+/// 3D asset from named primitive features combined in order with the given boolean operations
+/// (feature ids 1, 2, ...). The asset has no regions.
+pub fn cad_csg(name: &str, shapes: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
+    let features: Vec<GeomFeature> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(i, (fname, op, shape))| GeomFeature {
+            id: (i + 1) as u32,
+            name: fname.into(),
+            enabled: true,
+            op,
+            region: None,
+            shape,
+        })
+        .collect();
+    let next_feature_id = (features.len() + 1) as u32;
+    GeometryAsset { name: name.into(), dim: GeomDim::D3, features, next_feature_id, ..Default::default() }
+}
+
+/// 3D asset that is the union of the named primitive shapes (see [`cad_csg`]).
+pub fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
+    cad_csg(name, shapes.into_iter().map(|(n, s)| (n, BoolOpOrMod::Union, s)).collect())
+}
+
+/// 3D asset with one region (material id `mat_id`, display `color`) from named primitive features combined
+/// in order with the given boolean operations.
+pub fn compound_asset(
+    name: &str,
+    mat_id: &str,
+    color: [u8; 3],
+    ops: Vec<(&str, BoolOpOrMod, GeomOp)>,
+) -> GeometryAsset {
+    let mut asset = GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D3,
+        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
+        ..Default::default()
+    };
+    for (fname, op, shape) in ops {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature { id, name: fname.into(), enabled: true, op, region: None, shape });
+    }
+    asset
+}
+
+/// Sets the box size of a component on the model map.
+pub fn set_comp_size(b: &mut B, id: u32, w: f32, h: f32) {
+    if let Some(c) = b.p.comp_mut(id) {
+        c.size = Some([w, h]);
+    }
+}
+
+/// A free body that takes the reaction of a machine: no joints, no gravity, mass and inertia given.
+pub fn reaction_frame(b: &mut B, name: &str, x: f32, y: f32, mass: f64, j: f64) -> u32 {
+    let id = b.add(
+        "body",
+        name,
+        x,
+        y,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(j, j, j))],
+    );
+    b.set_geom(id, box_asset(name, [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    id
+}
+
+/// Rectangle feature of a 2D FE domain, combined with `op` (see [`fe_rect`] for a union).
+pub fn fe_rect_op(op: BoolOp, cx: f64, cy: f64, w: f64, h: f64) -> Feature {
+    Feature { op, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
+}
+
+/// Rectangle (center `cx`, `cy`, size `w` x `h`) added to a 2D FE region.
+pub fn fe_rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
+    fe_rect_op(BoolOp::Union, cx, cy, w, h)
+}
+
+/// Circle of radius `r` about the origin of a 2D FE domain, combined with `op`.
+pub fn fe_circle_op(r: f64, op: BoolOp) -> Feature {
+    Feature { op, shape: Shape::Circle { center: [0.0, 0.0], r } }
+}
+
+/// Circle of radius `r` about the origin, added to a 2D FE region.
+pub fn fe_circle(r: f64) -> Feature {
+    fe_circle_op(r, BoolOp::Union)
+}
+
+/// Circle of radius `r` about the origin, cut out of a 2D FE region.
+pub fn fe_circle_sub(r: f64) -> Feature {
+    fe_circle_op(r, BoolOp::Subtract)
+}
+
+/// Torus about the origin with its axis along z (ring radius `major`, tube radius `minor`), combined with `op`.
+pub fn fe_torus_z(major: f64, minor: f64, op: BoolOp) -> Feature {
+    Feature { op, shape: Shape::Torus { center: [0.0; 3], axis: [0.0, 0.0, 1.0], major, minor } }
 }

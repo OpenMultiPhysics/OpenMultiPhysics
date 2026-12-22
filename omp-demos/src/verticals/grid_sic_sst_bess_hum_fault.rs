@@ -8,29 +8,6 @@ const CORE_KT: f64 = 2.27e7;
 const CORE_CT: f64 = 1.8e4;
 const CORE_KF: f64 = 0.1;
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// 1 MW modular 20 kHz SiC Solid-State Transformer (SST) and grid-scale BESS bay with `dq0`
 /// SRF-PLL LVRT fault detection, solid-state circuit breaker (SSCB) interruption, liquid cold-plate
 /// thermal management, medium-frequency transformer core loss & WBM hum vibro-acoustics, and
@@ -680,8 +657,8 @@ pub fn build() -> Project {
     );
 
     b.p.cases.cases = vec![
-        Case { name: "50 % LVRT sag 32-42 ms, SSCB isolates the BESS".into(), active: true },
-        Case { name: "Healthy grid (no sag), clean 120 Hz hum line".into(), active: true },
+        Case::new("50 % LVRT sag 32-42 ms, SSCB isolates the BESS"),
+        Case::new("Healthy grid (no sag), clean 120 Hz hum line"),
     ];
     b.p.cases.params = vec![
         CaseParam {

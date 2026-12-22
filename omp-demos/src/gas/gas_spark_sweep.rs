@@ -29,7 +29,7 @@ pub fn build() -> Project {
     }
     ek::exhaust(&mut b, "", 1100.0, 300.0, &[prim], Some(ecu), 0.04, eng.fuel);
     let adv = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
-    b.p.cases.cases = adv.iter().map(|a| Case { name: format!("{a}° BTDC"), active: true }).collect();
+    b.p.cases.cases = adv.iter().map(|a| Case::new(format!("{a}° BTDC"))).collect();
     b.p.cases.params = vec![
         CaseParam { name: "adv".into(), unit: "deg BTDC".into(), description: "spark advance".into(), values: adv.to_vec() },
         CaseParam { name: "phi".into(), unit: "-".into(), description: "target equivalence ratio".into(), values: vec![1.0; adv.len()] },

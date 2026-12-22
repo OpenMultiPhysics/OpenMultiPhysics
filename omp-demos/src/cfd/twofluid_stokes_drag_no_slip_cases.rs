@@ -66,10 +66,10 @@ The inlet fractions of the cases are the equilibrium ones (otherwise the column 
     b.note(280.0, 50.0, "Stokes slip (rho_c - rho_d) g d^2 / (18 mu) = 5.43 mm/s (100 um), 1.36 mm/s (50 um); hold-up from j_d/alpha - j_c/(1 - alpha) = u_r: 0.04538, 0.04704.");
     let ns = "No slip (liquid), free slip (dispersed)";
     b.p.cases.cases = vec![
-        Case { name: "Stokes, 100 um, free slip".into(), active: true },
-        Case { name: "Stokes, 50 um, free slip".into(), active: true },
-        Case { name: "Schiller-Naumann, 100 um, free slip".into(), active: true },
-        Case { name: "Stokes, 100 um, no-slip walls".into(), active: true },
+        Case::new("Stokes, 100 um, free slip"),
+        Case::new("Stokes, 50 um, free slip"),
+        Case::new("Schiller-Naumann, 100 um, free slip"),
+        Case::new("Stokes, 100 um, no-slip walls"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

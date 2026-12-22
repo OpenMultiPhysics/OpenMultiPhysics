@@ -162,14 +162,8 @@ dilated/nominal volume bound V_f <= 0.35.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "3-Field Robust Monolithic Micro-Gripper (erosion/nom/dilation)".into(),
-            active: true,
-        },
-        Case {
-            name: "Nominal 1-Field Micro-Gripper (comparison)".into(),
-            active: true,
-        },
+        Case::new("3-Field Robust Monolithic Micro-Gripper (erosion/nom/dilation)"),
+        Case::new("Nominal 1-Field Micro-Gripper (comparison)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "problem".into(),

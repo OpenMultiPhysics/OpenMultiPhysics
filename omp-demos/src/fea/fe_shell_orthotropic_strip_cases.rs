@@ -57,7 +57,7 @@ pub fn build() -> Project {
     b.fix(sh, "root", 120.0, 200.0);
     let f = b.add("force", "TipLoad", 560.0, 200.0, &[("dir", v3(0.0, 0.0, -NODE_LOAD)), ("distribute", ch("Per node"))]);
     b.con(f, "to", sh, "tip");
-    b.p.cases.cases = vec![Case { name: "Fibre along span".into(), active: true }, Case { name: "Fibre across span".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Fibre along span"), Case::new("Fibre across span")];
     b.p.cases.params = vec![CaseParam { name: "fiber".into(), unit: "deg".into(), description: "fibre angle from the span axis".into(), values: vec![0.0, 90.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

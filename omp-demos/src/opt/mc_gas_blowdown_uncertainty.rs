@@ -38,7 +38,7 @@ pub fn build() -> Project {
     b.con(ori, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 400.0, 260.0, &[("species_out", Value::Text(String::new()))]);
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "p_init".into(), unit: "Pa".into(), description: "initial tank pressure".into(), values: vec![1.0e6] },
         CaseParam { name: "t_init".into(), unit: "K".into(), description: "initial tank temperature".into(), values: vec![300.0] },

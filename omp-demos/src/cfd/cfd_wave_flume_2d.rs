@@ -141,8 +141,8 @@ pub fn build() -> Project {
     b.con(p_down, "domain", dom, "objects");
 
     b.p.cases.cases = vec![
-        Case { name: "Hydrophilic (45 deg)".into(), active: true },
-        Case { name: "Hydrophobic (135 deg)".into(), active: true },
+        Case::new("Hydrophilic (45 deg)"),
+        Case::new("Hydrophobic (135 deg)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "theta_w".into(),

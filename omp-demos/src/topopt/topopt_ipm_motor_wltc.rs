@@ -1,48 +1,7 @@
 //! Multi-physics EV IPM traction motor rotor topology optimization (MMV capsules & B-spline level-set).
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
 use std::f64::consts::PI;
-
-fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
-    if let Some(c) = b.p.comp_mut(id) {
-        c.size = Some([w, h]);
-    }
-}
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn circle(r: f64) -> Feature {
-    Feature {
-        op: BoolOp::Union,
-        shape: Shape::Circle {
-            center: [0.0, 0.0],
-            r,
-        },
-    }
-}
-
-fn sub_circle(r: f64) -> Feature {
-    Feature {
-        op: BoolOp::Subtract,
-        shape: Shape::Circle {
-            center: [0.0, 0.0],
-            r,
-        },
-    }
-}
 
 /// Cascaded multi-physics Interior Permanent Magnet (IPM) traction motor rotor topology optimization
 /// (`topopt_ipm_motor`) comparing Mode A smooth Moving Morphable Voids (implicit capsule flux
@@ -123,7 +82,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
     );
 
     // 2D 8-pole IPM stator + rotor multi-region cross-section (Painter's order)
-    let mut stator_feats = vec![circle(0.105), sub_circle(0.088)];
+    let mut stator_feats = vec![fe_circle(0.105), fe_circle_sub(0.088)];
     for k in 0..8 {
         let ang_deg = k as f64 * 45.0;
         let rad = ang_deg.to_radians();
@@ -179,21 +138,21 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
     }
 
     let regions = vec![
-        reg("stator_air", "Air", vec![circle(0.115)]),
-        reg(
+        mag_region("stator_air", "Air", vec![fe_circle(0.115)]),
+        mag_region(
             "stator_core",
             "Non-oriented electrical steel (M19-class)",
             stator_feats,
         ),
-        reg("slot_go", "Air", slot_go_feats),
-        reg("slot_ret", "Air", slot_ret_feats),
-        reg("rotor_air", "Air", vec![circle(0.0675)]),
-        reg(
+        mag_region("slot_go", "Air", slot_go_feats),
+        mag_region("slot_ret", "Air", slot_ret_feats),
+        mag_region("rotor_air", "Air", vec![fe_circle(0.0675)]),
+        mag_region(
             "rotor_core",
             "Non-oriented electrical steel (M19-class)",
-            vec![circle(0.0665), sub_circle(0.026)],
+            vec![fe_circle(0.0665), fe_circle_sub(0.026)],
         ),
-        reg("rotor_pm", "N42 NdFeB", pm_feats),
+        mag_region("rotor_pm", "N42 NdFeB", pm_feats),
     ];
 
     // 1. Primary 2D Planar Magnetic Domain
@@ -211,7 +170,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
         ],
     );
     b.p.comp_mut(dom).unwrap().mag_regions = Some(serde_json::to_string(&regions).unwrap());
-    set_size(&mut b, dom, 130.0, 74.0);
+    set_comp_size(&mut b, dom, 130.0, 74.0);
 
     // 2. Stator 3-phase hairpin winding & buried V-magnets (left column)
     let winding = b.add(
@@ -228,7 +187,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("i_src", f(FnSpec::Const { v: 240.0 })),
         ],
     );
-    set_size(&mut b, winding, 110.0, 60.0);
+    set_comp_size(&mut b, winding, 110.0, 60.0);
 
     let magnets = b.add(
         "mag_magnet",
@@ -243,7 +202,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("origin", v3(0.0, 0.0, 0.0)),
         ],
     );
-    set_size(&mut b, magnets, 110.0, 60.0);
+    set_comp_size(&mut b, magnets, 110.0, 60.0);
 
     // 3. Air-gap sliding-band motion link & mechanical rotor shaft
     let airgap_link = b.add(
@@ -264,7 +223,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("force_method", ch("Arkkio / MST")),
         ],
     );
-    set_size(&mut b, airgap_link, 110.0, 60.0);
+    set_comp_size(&mut b, airgap_link, 110.0, 60.0);
 
     let shaft = b.add(
         "shaft",
@@ -277,7 +236,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("speed0", Value::Param("omega_max".into())),
         ],
     );
-    set_size(&mut b, shaft, 100.0, 56.0);
+    set_comp_size(&mut b, shaft, 100.0, 56.0);
 
     // 4. IPM motor rotor topology optimization analysis block (right column)
     let topopt = b.add(
@@ -298,7 +257,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("run_uq", i(0)),
         ],
     );
-    set_size(&mut b, topopt, 130.0, 74.0);
+    set_comp_size(&mut b, topopt, 130.0, 74.0);
 
     // Wire electromagnetic sources, airgap shaft coupling, and TopOpt analysis
     b.con(winding, "domain", dom, "domain");
@@ -315,14 +274,8 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "EV 150 kW Hairpin IPM (WLTC)".into(),
-            active: true,
-        },
-        Case {
-            name: "ORNL 2010 Prius IPM (WLTC)".into(),
-            active: true,
-        },
+        Case::new("EV 150 kW Hairpin IPM (WLTC)"),
+        Case::new("ORNL 2010 Prius IPM (WLTC)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

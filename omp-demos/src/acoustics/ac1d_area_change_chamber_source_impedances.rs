@@ -19,7 +19,7 @@ pub fn build() -> Project {
     b.con(c4, "out", c5, "in");
     b.con(c5, "out", c6, "in");
     b.con(c6, "out", c7, "in");
-    b.p.cases.cases = ["Anechoic source", "Constant pressure", "Constant velocity", "Impedance zeta = 2"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Anechoic source", "Constant pressure", "Constant velocity", "Impedance zeta = 2"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "src".into(),
         description: "".into(),

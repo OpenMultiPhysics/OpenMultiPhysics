@@ -4,29 +4,7 @@
 //! life monitors, and winding-to-housing thermal CHT.
 use crate::prelude::*;
 use omp_core::drivetrain::actuator::{ActuatorReducer, MotorThermalModel, simulate_actuator_duty_cycle};
-use omp_core::geom::RegionTag;
 use omp_core::materials::MaterialAppearance;
-
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
 
 pub fn build() -> Project {
     let reducer_hip = ActuatorReducer::planetary_20_to_1();

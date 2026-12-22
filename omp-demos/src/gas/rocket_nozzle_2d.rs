@@ -71,7 +71,7 @@ Chemistry ordering (2D, 30 km, steady start, 120 × 30 cells; switch the Nozzle'
         330.0,
         "Nozzle result tab: cell fields (pressure, temperature, Mach number, species) of the meridional plane per frame; the nozzle also appears in the 3D Animation. Chemistry view: the steady quasi-1D analysis of frozen, shifting-equilibrium and finite-rate flow. The channels 'thrust', 'thrust (exit momentum)', the metric 'thrust coefficient ratio (multi-D / quasi-1D)' and 'mass balance error' are the checks.",
     );
-    b.p.cases.cases = ["Sea level (1 atm)", "Altitude 30 km (1.2 kPa)"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Sea level (1 atm)", "Altitude 30 km (1.2 kPa)"].iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "pb".into(), unit: "Pa".into(), description: "back pressure (ambient)".into(), values: vec![101325.0, 1197.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

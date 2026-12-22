@@ -323,9 +323,9 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3. Multi-Case Sweep & Optimization Setup
     b.p.cases.cases = vec![
-        Case { name: "Nominal dress-pack (18 kg, 90 deg full reach, 0.90 margin)".into(), active: true },
-        Case { name: "Light torch (10 kg, 60 deg reach, safe)".into(), active: true },
-        Case { name: "Overload check (30 kg, 90 deg full reach, tipping > 1.0)".into(), active: true },
+        Case::new("Nominal dress-pack (18 kg, 90 deg full reach, 0.90 margin)"),
+        Case::new("Light torch (10 kg, 60 deg reach, safe)"),
+        Case::new("Overload check (30 kg, 90 deg full reach, tipping > 1.0)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

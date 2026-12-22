@@ -27,7 +27,7 @@ pub fn build() -> Project {
     b.con(rload, "n", gnd, "p");
     b.con(vout, "n", gnd, "p");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "r_filt".into(), unit: "Ω".into(), description: "series filter resistance".into(), values: vec![100.0] },
         CaseParam { name: "l_filt".into(), unit: "H".into(), description: "series filter inductance".into(), values: vec![0.1125] },

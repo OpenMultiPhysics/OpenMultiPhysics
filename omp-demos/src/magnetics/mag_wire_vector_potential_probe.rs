@@ -1,24 +1,5 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn disc(r: f64, op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
+use omp_core::fe::BoolOp;
 
 /// Vector-potential probes around a long straight wire (2D planar magnetostatics, Tri6 elements): radius a = 10 mm, I = 100 A,
 /// 1 m deep, in an air disc of radius R = 0.2 m with A_z = 0 on its rim.
@@ -37,8 +18,8 @@ B_phi = mu_0 I / (2 pi r) = 0.667, 0.333 and 0.167 mT. In an axisymmetric domain
     );
     let (a, r_box, current) = (0.01, 0.2, 100.0);
     let regions = vec![
-        reg(0, "air", "Air", None, vec![disc(r_box, BoolOp::Union), disc(a, BoolOp::Subtract)]),
-        reg(1, "wire", "Copper", Some(0.0), vec![disc(a, BoolOp::Union)]),
+        mag_region_id(0, "air", "Air", None, vec![fe_circle_op(r_box, BoolOp::Union), fe_circle_op(a, BoolOp::Subtract)]),
+        mag_region_id(1, "wire", "Copper", Some(0.0), vec![fe_circle_op(a, BoolOp::Union)]),
     ];
     let dom = b.add(
         "mag_domain_2d",

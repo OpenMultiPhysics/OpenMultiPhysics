@@ -21,9 +21,9 @@ pub fn build() -> Project {
     b.con(gap, "b", fluxprobe, "a");
     b.con(fluxprobe, "b", magref, "m");
     b.p.cases.cases = vec![
-        Case { name: "None".into(), active: true },
-        Case { name: "Steinmetz".into(), active: true },
-        Case { name: "Bertotti".into(), active: true },
+        Case::new("None"),
+        Case::new("Steinmetz"),
+        Case::new("Bertotti"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "loss".into(), description: "core loss model of the M19 core".into(), options: vec!["Bertotti".into(), "None".into(), "Steinmetz".into()], values: vec!["None".into(), "Steinmetz".into(), "Bertotti".into()] },

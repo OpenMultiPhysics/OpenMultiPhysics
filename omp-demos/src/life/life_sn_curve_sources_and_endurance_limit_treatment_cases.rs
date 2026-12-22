@@ -68,7 +68,7 @@ pub fn build() -> Project {
             ("mean_corr", ch("None")),
         ],
     );
-    b.p.cases.cases = vec![Case { name: "Basquin | Ignore".into(), active: true }, Case { name: "Two points | Haibach".into(), active: true }, Case { name: "Material | Elementary".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Basquin | Ignore"), Case::new("Two points | Haibach"), Case::new("Material | Elementary")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "src".into(), description: String::new(), options: vec!["Basquin (σf', b)".into(), "Two points (S1 at N1, S2 at N2)".into(), "Material (E1 library)".into()], values: vec!["Basquin (σf', b)".into(), "Two points (S1 at N1, S2 at N2)".into(), "Material (E1 library)".into()] },
         ChoiceCaseParam { name: "below".into(), description: String::new(), options: vec!["Ignore (infinite life)".into(), "Haibach (slope 2k-1)".into(), "Elementary (no limit)".into()], values: vec!["Ignore (infinite life)".into(), "Haibach (slope 2k-1)".into(), "Elementary (no limit)".into()] },

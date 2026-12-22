@@ -287,7 +287,7 @@ pub fn build() -> Project {
     b.con(edge_probe, "at", shell, "bearing_edge");
 
     b.p.cases.cases = vec![
-        Case { name: "12 mm Baseline Cast Housing".into(), active: true },
+        Case::new("12 mm Baseline Cast Housing"),
         Case { name: "7 mm Lightweight Thin-Wall Housing".into(), active: false },
     ];
     b.p.cases.params = vec![CaseParam {

@@ -23,7 +23,7 @@ pub fn build() -> Project {
     b.con(c3, "out", c4, "in");
     b.con(c4, "out", c5, "in");
     b.con(c5, "out", c6, "in");
-    b.p.cases.cases = ["Lossless", "Kirchhoff", "LNS"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Lossless", "Kirchhoff", "LNS"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "loss".into(),
         description: "".into(),

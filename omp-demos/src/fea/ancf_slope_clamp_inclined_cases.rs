@@ -27,7 +27,7 @@ pub fn build() -> Project {
     b.con(pin, "to", c, "end A");
     let sc = b.add("slope_clamp", "Slope clamp", 100.0, 200.0, &[("dir_mode", Value::Param("dir_mode".into())), ("dir", v3(theta.cos(), 0.0, -theta.sin()))]);
     b.con(sc, "to", c, "end A");
-    b.p.cases.cases = vec![Case { name: "Direction (absolute)".into(), active: true }, Case { name: "Current slope".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Direction (absolute)"), Case::new("Current slope")];
     b.p.cases.choice_params = vec![ChoiceCaseParam { name: "dir_mode".into(), description: "slope clamp direction mode".into(), options: vec!["Current slope".into(), "Direction (absolute)".into()], values: vec!["Direction (absolute)".into(), "Current slope".into()] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

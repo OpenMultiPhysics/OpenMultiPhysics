@@ -12,12 +12,12 @@ pub fn build() -> Project {
     b.add("ctl_math", "Stress", 60.0, 200.0, &[("op", ch("CustomExpr")), ("expr", txt("200e6*sin(2*pi*10*t)"))]);
     b.add("ctl_life_fatigue", "Fatigue", 420.0, 200.0, &[("meas", txt("Stress | out")), ("scale", n(1.0)), ("offset", n(100000000.0)), ("method", ch("Rainflow + S-N (time history)")), ("sn_source", ch("Basquin (σf', b)")), ("sf", n(900000000.0)), ("b", n(-0.09)), ("su", n(600000000.0)), ("sy", n(450000000.0)), ("mean_corr", Value::Param("mc".into())), ("walker_gamma", n(0.5))]);
     b.p.cases.cases = vec![
-        Case { name: "None".into(), active: true },
-        Case { name: "Goodman".into(), active: true },
-        Case { name: "Gerber".into(), active: true },
-        Case { name: "Soderberg".into(), active: true },
-        Case { name: "Morrow".into(), active: true },
-        Case { name: "Walker".into(), active: true },
+        Case::new("None"),
+        Case::new("Goodman"),
+        Case::new("Gerber"),
+        Case::new("Soderberg"),
+        Case::new("Morrow"),
+        Case::new("Walker"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "mc".into(), description: "mean-stress correction".into(), options: vec!["Gerber".into(), "Goodman".into(), "Morrow".into(), "None".into(), "Soderberg".into(), "Walker".into()], values: vec!["None".into(), "Goodman".into(), "Gerber".into(), "Soderberg".into(), "Morrow".into(), "Walker".into()] },

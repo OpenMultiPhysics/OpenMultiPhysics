@@ -53,7 +53,7 @@ pub fn build() -> Project {
         ],
     );
     b.con(analysis, "part", part, "domain");
-    b.p.cases.cases = vec![Case { name: "Plane strain, a = 20 mm".into(), active: true }, Case { name: "Plane strain, a = 40 mm".into(), active: true }, Case { name: "Plane strain, a = 60 mm".into(), active: true }, Case { name: "Plane stress, a = 20 mm".into(), active: true }, Case { name: "Plane stress, a = 40 mm".into(), active: true }, Case { name: "Plane stress, a = 60 mm".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Plane strain, a = 20 mm"), Case::new("Plane strain, a = 40 mm"), Case::new("Plane strain, a = 60 mm"), Case::new("Plane stress, a = 20 mm"), Case::new("Plane stress, a = 40 mm"), Case::new("Plane stress, a = 60 mm")];
     b.p.cases.params = vec![
         CaseParam { name: "a".into(), unit: "m".into(), description: String::new(), values: vec![0.02, 0.04, 0.06, 0.02, 0.04, 0.06] },
     ];

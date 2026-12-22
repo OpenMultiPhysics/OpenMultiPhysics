@@ -60,7 +60,7 @@ pub fn build() -> Project {
     b.con(acc, "out", ihx, "cold_in");
     b.con(ihx, "cold_out", comp, "in");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![CaseParam { name: "p_gc".into(), unit: "Pa".into(), description: "gas cooler (high) pressure setpoint".into(), values: vec![100e5] }];
     b.p.opt = Some(OptSetup {
         vars: vec![DesignVar {

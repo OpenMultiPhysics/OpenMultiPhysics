@@ -1,24 +1,5 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: None,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn circle(r: f64, op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
+use omp_core::fe::BoolOp;
 
 /// Ideal permanent-magnet Halbach dipole cylinder (inner radius 20 mm, outer radius 40 mm, one pole pair, magnetization angle 2 phi)
 /// in 2D planar magnetostatics with quadratic elements and a Kelvin far-field boundary (`mag_domain_2d`, `mag_magnet` with
@@ -42,8 +23,8 @@ about 1 mT for the other grades, which keep the field outside nearly zero. The f
 magnet is negative for N42 (-2 %), Ferrite Y30 (-18 %) and Alnico 5 (-712 %), so in this geometry those grades would be partly demagnetized; only SmCo stays inside its linear range.",
     );
     let regions = vec![
-        reg(0, "air", "Air", vec![circle(0.12, BoolOp::Union), circle(0.04, BoolOp::Subtract), circle(0.02, BoolOp::Union)]),
-        reg(1, "magnet", "Custom", vec![circle(0.04, BoolOp::Union), circle(0.02, BoolOp::Subtract)]),
+        mag_region_id(0, "air", "Air", None, vec![fe_circle_op(0.12, BoolOp::Union), fe_circle_op(0.04, BoolOp::Subtract), fe_circle_op(0.02, BoolOp::Union)]),
+        mag_region_id(1, "magnet", "Custom", None, vec![fe_circle_op(0.04, BoolOp::Union), fe_circle_op(0.02, BoolOp::Subtract)]),
     ];
     let dom = b.add(
         "mag_domain_2d",

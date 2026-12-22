@@ -68,7 +68,7 @@ pub fn build() -> Project {
     b.con(ball, "domain", dom, "objects");
     b.con(probe, "domain", dom, "objects");
     b.con(ball, "heat", wall, "node");
-    b.p.cases.cases = vec![Case { name: "1 m/s".into(), active: true }, Case { name: "6 m/s".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("1 m/s"), Case::new("6 m/s")];
     b.p.cases.params = vec![CaseParam { name: "u".into(), unit: "m/s".into(), description: "free-stream speed of the cooling air".into(), values: vec![1.0, 6.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

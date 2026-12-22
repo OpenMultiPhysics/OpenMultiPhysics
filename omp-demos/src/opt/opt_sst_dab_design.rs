@@ -37,7 +37,7 @@ Each evaluation is a 46.7 ms transient run with 0.5 µs steps; 18 evaluations (8
         },
     );
 
-    p.cases.cases = vec![Case { name: "400 V pack, 50 A per cell (185 kW cabinet), baseline DAB".into(), active: true }];
+    p.cases.cases = vec![Case::new("400 V pack, 50 A per cell (185 kW cabinet), baseline DAB")];
     p.cases.params = vec![
         CaseParam { name: "v_mv".into(), unit: "V".into(), description: "medium-voltage grid, line-line RMS".into(), values: vec![4160.0] },
         CaseParam { name: "n_cell".into(), unit: "-".into(), description: "series cells per phase".into(), values: vec![9.0] },

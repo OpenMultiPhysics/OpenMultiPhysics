@@ -21,7 +21,7 @@ With a direct linear solver (wheeled vehicles need one) a Shafts brake with any 
     );
     b.con(t, "vehicle", v, "systems");
     b.con(d, "vehicle", v, "systems");
-    b.p.cases.cases = vec![Case { name: "Simple".into(), active: true }, Case { name: "Shafts".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Simple"), Case::new("Shafts")];
     b.p.cases.choice_params = vec![ChoiceCaseParam { name: "brake".into(), description: "brake template".into(), options: vec!["Shafts".into(), "Simple".into()], values: vec!["Simple".into(), "Shafts".into()] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

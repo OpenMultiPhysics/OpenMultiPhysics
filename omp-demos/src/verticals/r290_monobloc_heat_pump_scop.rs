@@ -231,7 +231,7 @@ EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL 
     let temps_c = [-7.0, 2.0, 7.0, 12.0];
     b.p.cases.cases = temps_c
         .iter()
-        .map(|tc| Case { name: format!("T_out = {tc:+.0} C"), active: true })
+        .map(|tc| Case::new(format!("T_out = {tc:+.0} C")))
         .collect();
     b.p.cases.params = vec![CaseParam {
         name: "T_out".into(),

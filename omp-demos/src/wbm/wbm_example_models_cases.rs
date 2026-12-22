@@ -52,10 +52,7 @@ pub fn build() -> Project {
     ];
     b.p.cases.cases = rows
         .iter()
-        .map(|r| Case {
-            name: r.0.to_string(),
-            active: true,
-        })
+        .map(|r| Case::new(r.0.to_string()))
         .collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "example".into(),

@@ -63,7 +63,7 @@ pub fn build() -> Project {
         b.set_geom(w, box_asset(name, [0.0; 3], [sx, sy, 2.0], [0.0; 3]));
         b.p.comp_mut(w).unwrap().material = Some("peri_tank_clear_acrylic".into());
     }
-    b.p.cases.cases = vec![Case { name: "Linear elastic".into(), active: true }, Case { name: "Springs".into(), active: true }, Case { name: "Breakable springs".into(), active: true }, Case { name: "Liquid".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Linear elastic"), Case::new("Springs"), Case::new("Breakable springs"), Case::new("Liquid")];
     b.p.cases.params = vec![CaseParam { name: "s0".into(), unit: "-".into(), description: "critical bond stretch (only the breakable springs use it)".into(), values: vec![0.0, 0.0, 0.012, 0.0] }];
     b.p.cases.choice_params = vec![ChoiceCaseParam { name: "material".into(), description: "peridynamic constitutive model".into(), options: vec![LINEAR.into(), SPRINGS.into(), BREAKABLE.into(), LIQUID.into()], values: vec![LINEAR.into(), SPRINGS.into(), BREAKABLE.into(), LIQUID.into()] }];
     let s = &mut b.p.study;

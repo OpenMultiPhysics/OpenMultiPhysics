@@ -238,9 +238,9 @@ pub fn build() -> Project {
     );
 
     b.p.cases.cases = vec![
-        Case { name: "light_underdamped".into(), active: true },
-        Case { name: "nominal_damped".into(), active: true },
-        Case { name: "heavy_overdamped".into(), active: true },
+        Case::new("light_underdamped"),
+        Case::new("nominal_damped"),
+        Case::new("heavy_overdamped"),
     ];
     b.p.cases.params = vec![
         CaseParam { name: "m_pay".into(), unit: "kg".into(), description: "end-effector payload mass".into(), values: m_vals.to_vec() },

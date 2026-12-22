@@ -37,7 +37,7 @@ pub fn build() -> Project {
         ],
     );
     b.con(crush, "A", block, "frame");
-    b.p.cases.cases = vec![Case { name: "Plastic".into(), active: true }, Case { name: "Mate".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Plastic"), Case::new("Mate")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "type".into(),
         description: "bushing type".into(),

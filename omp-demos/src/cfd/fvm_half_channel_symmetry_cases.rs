@@ -71,7 +71,7 @@ the half channel is 0.054 N per metre of depth against 0.188 N on the two walls 
     b.set_geom(flow, rect_asset("Channel half", [0.15, 0.01], [0.3, 0.02], 0.0));
     b.con(flow, "fluid", dom, "objects");
     b.note(280.0, 50.0, "Top side 'Symmetry' (half of a 40 mm channel) or 'Wall' (20 mm channel): developed -dp/dx 7.5 vs 30 Pa/m.");
-    b.p.cases.cases = vec![Case { name: "Symmetry".into(), active: true }, Case { name: "Wall".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Symmetry"), Case::new("Wall")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "top".into(),
         description: "boundary condition of the top side of the rectangle".into(),

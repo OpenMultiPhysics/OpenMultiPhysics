@@ -3,11 +3,6 @@ use crate::prelude::*;
 /// Permittivity of vacuum [F/m].
 const E0: f64 = 8.8541878128e-12;
 
-/// Volume region (all nodes inside the box, not only surface nodes): elements of a dielectric layer.
-fn region(name: &str, min: [f64; 3], max: [f64; 3]) -> GeomInterfaceDef {
-    GeomInterfaceDef { name: name.into(), entity_kind: GeomEntityKind::Volume, selectors: vec![GeomSelector::Box { min, max }], surface_only: false, frame_axis: None, default_domain: None }
-}
-
 /// A 20 mm two-layer dielectric slab between a grounded plate and a plate that carries a prescribed surface charge.
 ///
 /// Gauss's law for the parallel-plate geometry gives a uniform displacement D = σ_s through both layers, so the field is
@@ -29,7 +24,7 @@ pub fn build() -> Project {
             vec![
                 plane_iface("ground", [0.0; 3], [1.0, 0.0, 0.0]),
                 plane_iface("charged", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                region("upper layer", [0.01, -0.001, -0.001], [d + 0.001, d + 0.001, d + 0.001]),
+                volume_box_iface("upper layer", [0.01, -0.001, -0.001], [d + 0.001, d + 0.001, d + 0.001]),
             ],
             0.005,
         ),
@@ -44,7 +39,7 @@ pub fn build() -> Project {
     b.con(chg, "surface", slab, "charged");
     let up = b.add("dielectric_region", "UpperLayer", 360.0, 60.0, &[("eps", Value::Param("eps_upper".into())), ("sigma", n(0.0))]);
     b.con(up, "region", slab, "upper layer");
-    b.p.cases.cases = ["eps_r = 1", "eps_r = 4", "eps_r = 10"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["eps_r = 1", "eps_r = 4", "eps_r = 10"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "eps_upper".into(), unit: "F/m".into(), description: "permittivity of the upper layer".into(), values: vec![E0, 4.0 * E0, 10.0 * E0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

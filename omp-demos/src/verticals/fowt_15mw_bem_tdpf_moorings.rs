@@ -11,27 +11,6 @@ use omp_core::materials::MaterialAppearance;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
-
 /// JONSWAP wave spectral density $S(\omega)$ [m²·s/rad] for $(H_s, T_p, \gamma)$.
 fn jonswap_s(omega: f64, hs: f64, tp: f64, gamma: f64) -> f64 {
     let wp = 2.0 * PI / tp;

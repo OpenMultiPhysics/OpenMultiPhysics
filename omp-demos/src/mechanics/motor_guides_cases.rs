@@ -18,7 +18,7 @@ pub fn build() -> Project {
     b.con(spin, "stator", gnd, "frame");
     b.con(push, "slider", block, "frame");
     b.con(push, "guide", gnd, "frame");
-    b.p.cases.cases = vec![Case { name: "Guided".into(), active: true }, Case { name: "Axial slide".into(), active: true }, Case { name: "Free".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Guided"), Case::new("Axial slide"), Case::new("Free")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "rot_guide".into(), description: "guide of the rotary motor".into(), options: vec!["Revolute".into(), "Cylindrical".into(), "Free".into()], values: vec!["Revolute".into(), "Cylindrical".into(), "Free".into()] },
         ChoiceCaseParam { name: "lin_guide".into(), description: "guide of the linear actuator".into(), options: vec!["Prismatic".into(), "Free".into()], values: vec!["Prismatic".into(), "Prismatic".into(), "Free".into()] },

@@ -109,7 +109,7 @@ pub fn build() -> Project {
     b.con(v2, "p", bridge_2, "dcp");
     b.con(v2, "n", gnd2, "p");
     b.con(bridge_2, "dcn", gnd2, "p");
-    b.p.cases.cases = vec![Case { name: "15 deg".into(), active: true }, Case { name: "30 deg".into(), active: true }, Case { name: "45 deg".into(), active: true }, Case { name: "60 deg".into(), active: true }, Case { name: "90 deg".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("15 deg"), Case::new("30 deg"), Case::new("45 deg"), Case::new("60 deg"), Case::new("90 deg")];
     b.p.cases.params = vec![
         CaseParam { name: "phi".into(), unit: "deg".into(), description: String::new(), values: vec![15.0, 30.0, 45.0, 60.0, 90.0] },
     ];

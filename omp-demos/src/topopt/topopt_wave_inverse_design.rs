@@ -1,12 +1,6 @@
 //! 2D RF waveguide and acoustic muffler frequency-domain wave inverse design (Wirtinger adjoint).
 use crate::prelude::*;
 
-fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
-    if let Some(c) = b.p.comp_mut(id) {
-        c.size = Some([w, h]);
-    }
-}
-
 /// 2D frequency-domain electromagnetic and acoustic wave topology optimization (`topopt_wave`)
 /// using complex Helmholtz FEM with Uniaxial Perfectly Matched Layers (UPML), exact complex
 /// Wirtinger discrete adjoints, and Heaviside continuation ($\beta_{\max} = 24$) on a crisp
@@ -97,7 +91,7 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
             ("pml_cells", i(10)),
         ],
     );
-    set_size(&mut b, wg, 130.0, 74.0);
+    set_comp_size(&mut b, wg, 130.0, 74.0);
 
     // 2. Bottom branch: 2D bounded acoustic duct + source + microphone
     let ac_dom = b.add(
@@ -113,7 +107,7 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
         ],
     );
     b.set_geom(ac_dom, rect_asset("Acoustic_Duct", [0.50, 0.15], [1.0, 0.30], 0.0));
-    set_size(&mut b, ac_dom, 130.0, 74.0);
+    set_comp_size(&mut b, ac_dom, 130.0, 74.0);
 
     let ac_src = b.add(
         "ac_source",
@@ -126,7 +120,7 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
             ("strength", n(1.0)),
         ],
     );
-    set_size(&mut b, ac_src, 96.0, 54.0);
+    set_comp_size(&mut b, ac_src, 96.0, 54.0);
 
     let ac_mic = b.add(
         "ac_mic",
@@ -138,7 +132,7 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
             ("pos", v3(0.95, 0.15, 0.0)),
         ],
     );
-    set_size(&mut b, ac_mic, 96.0, 54.0);
+    set_comp_size(&mut b, ac_mic, 96.0, 54.0);
 
     // 3. Analysis block on the right
     let topopt = b.add(
@@ -154,7 +148,7 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
             ("max_iter", i(40)),
         ],
     );
-    set_size(&mut b, topopt, 130.0, 74.0);
+    set_comp_size(&mut b, topopt, 130.0, 74.0);
 
     // Wire RF branch and Acoustic branch into Wave_Inverse_Design
     b.con(wg, "domain", topopt, "waveguide");
@@ -169,18 +163,9 @@ TE10->TE20 coupling in a symmetric air guide, and acoustic muffler TL gain > 2 d
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "RF WR-90 Bandpass Filter (9.8-10.2 GHz)".into(),
-            active: true,
-        },
-        Case {
-            name: "RF WR-90 Mode Converter (TE10->TE20)".into(),
-            active: true,
-        },
-        Case {
-            name: "Acoustic Reactive Muffler 2D (500-1500 Hz)".into(),
-            active: true,
-        },
+        Case::new("RF WR-90 Bandpass Filter (9.8-10.2 GHz)"),
+        Case::new("RF WR-90 Mode Converter (TE10->TE20)"),
+        Case::new("Acoustic Reactive Muffler 2D (500-1500 Hz)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "problem".into(),

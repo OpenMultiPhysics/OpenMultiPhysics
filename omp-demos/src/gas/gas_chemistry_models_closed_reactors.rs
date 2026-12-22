@@ -74,7 +74,7 @@ pub fn build() -> Project {
     );
     b.add("gas_setup", "GasSetup", 110.0, 236.0, &[("species_out", txt("O2, CO2, H2O, CO, NO"))]);
 
-    b.p.cases.cases = ["Frozen", "Equilibrium / one-step", "One-step calibrated", "Detailed kinetics"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Frozen", "Equilibrium / one-step", "One-step calibrated", "Detailed kinetics"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {
             name: "chem_vol".into(),

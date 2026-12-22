@@ -53,8 +53,8 @@ pub fn build() -> Project {
         }
     }
     b.p.cases.cases = vec![
-        Case { name: "Throttle tip-in transient (55% blip, 25 N·m dyno)".into(), active: true },
-        Case { name: "High-load WOT pull (100% throttle, 120 N·m dyno)".into(), active: true },
+        Case::new("Throttle tip-in transient (55% blip, 25 N·m dyno)"),
+        Case::new("High-load WOT pull (100% throttle, 120 N·m dyno)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

@@ -26,7 +26,7 @@ pub fn build() -> Project {
     b.con(conv, "surface", hs, "node");
     b.con(rad, "surface", hs, "node");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "a_hs".into(), unit: "m²".into(), description: "heat sink surface area".into(), values: vec![0.12] },
         CaseParam { name: "h_conv".into(), unit: "W/(m²·K)".into(), description: "convective heat transfer coefficient".into(), values: vec![25.0] },

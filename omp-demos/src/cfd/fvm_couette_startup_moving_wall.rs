@@ -69,7 +69,7 @@ in every cell to round-off. The CFD Flow Probe sets the probe point (0.01, 0.005
     b.set_geom(flow, rect_asset("Gap", [0.01, 0.005], [0.02, 0.01], 0.0));
     b.con(flow, "fluid", dom, "objects");
     b.note(280.0, 50.0, "Bottom wall moves at 1 m/s from t = 0. At t = 0.02 s: u(mid-gap) = 0.4116 m/s (series solution).");
-    b.p.cases.cases = vec![Case { name: "Euler (1st order)".into(), active: true }, Case { name: "BDF2 (2nd order)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Euler (1st order)"), Case::new("BDF2 (2nd order)")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "time_scheme".into(),
         description: "time discretisation of the transient PISO solver".into(),

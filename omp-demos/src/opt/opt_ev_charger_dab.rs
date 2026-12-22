@@ -213,7 +213,7 @@ Measured reference (480 VAC → 800 V / 93.75 A, 16 kHz, 0.60 mH / 1.2 Ω, 10 µ
     b.note(1740.0, 140.0, "75 kW DC output");
 
     b.p.cases.cases = vec![
-        Case { name: "480 VAC -> 800 V / 93.75 A (75 kW nominal)".into(), active: true },
+        Case::new("480 VAC -> 800 V / 93.75 A (75 kW nominal)"),
         Case { name: "380 VAC -> 400 V / 187.5 A (75 kW low-line)".into(), active: false },
         Case { name: "500 VAC -> 1000 V / 75 A (75 kW high-line)".into(), active: false },
         Case { name: "380 VAC -> 150 V / 300 A (45 kW low-V)".into(), active: false },

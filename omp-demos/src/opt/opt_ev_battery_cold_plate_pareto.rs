@@ -209,7 +209,7 @@ as a function of temperature) is not part of this example.",
     b.con(plate_out, "heat", wall_out, "node");
 
     // ------------------------------------------------------------------ Case Setup parameters & Bayesian Pareto optimization
-    b.p.cases.cases = vec![Case { name: "Nominal (2600 rpm, 400 W/K plate, 0.8 K/W TIM, 600 W/K rad)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal (2600 rpm, 400 W/K plate, 0.8 K/W TIM, 600 W/K rad)")];
     b.p.cases.params = vec![
         CaseParam {
             name: "pump_rpm".into(),

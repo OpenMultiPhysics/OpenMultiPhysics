@@ -216,18 +216,9 @@ lumped into eta_is and clearance and there is no p-V diagram or leakage output c
 
     let rpm_to_rad = std::f64::consts::PI / 30.0;
     b.p.cases.cases = vec![
-        Case {
-            name: "1800 RPM (part-load high COP)".into(),
-            active: true,
-        },
-        Case {
-            name: "3600 RPM (rated design speed)".into(),
-            active: true,
-        },
-        Case {
-            name: "5400 RPM (high-capacity speed)".into(),
-            active: true,
-        },
+        Case::new("1800 RPM (part-load high COP)"),
+        Case::new("3600 RPM (rated design speed)"),
+        Case::new("5400 RPM (high-capacity speed)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

@@ -70,7 +70,7 @@ pub fn build() -> Project {
     b.con(half_bridge, "out", r_load, "p");
     b.con(r_load, "n", l_load, "p");
     b.con(l_load, "n", gnd, "p");
-    b.p.cases.cases = vec![Case { name: "Averaged".into(), active: true }, Case { name: "MOSFET, triangle".into(), active: true }, Case { name: "Ideal switch, triangle".into(), active: true }, Case { name: "Ideal switch, trailing sawtooth".into(), active: true }, Case { name: "Ideal switch, leading sawtooth".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Averaged"), Case::new("MOSFET, triangle"), Case::new("Ideal switch, triangle"), Case::new("Ideal switch, trailing sawtooth"), Case::new("Ideal switch, leading sawtooth")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "model".into(), description: String::new(), options: vec!["Averaged (ideal duty)".into(), "Switching (PWM, power devices)".into()], values: vec!["Averaged (ideal duty)".into(), "Switching (PWM, power devices)".into(), "Switching (PWM, power devices)".into(), "Switching (PWM, power devices)".into(), "Switching (PWM, power devices)".into()] },
         ChoiceCaseParam { name: "device".into(), description: String::new(), options: vec!["MOSFET".into(), "Ideal switch".into()], values: vec!["MOSFET".into(), "MOSFET".into(), "Ideal switch".into(), "Ideal switch".into(), "Ideal switch".into()] },

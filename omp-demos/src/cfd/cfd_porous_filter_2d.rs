@@ -133,8 +133,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Passive filter".into(), active: true },
-        Case { name: "Fan-boosted duct".into(), active: true },
+        Case::new("Passive filter"),
+        Case::new("Fan-boosted duct"),
     ];
     b.p.cases.params = vec![
         CaseParam {

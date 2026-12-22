@@ -56,7 +56,7 @@ pub fn build() -> Project {
     let amb = b.add("gas_ambient", "BackPressure", 720.0, 180.0, &[("p", n(1197.0)), ("T", fc(300.0))]);
     b.con(cmb, "out", noz, "in");
     b.con(noz, "out", amb, "node");
-    b.p.cases.cases = ["Frozen composition", "Shifting equilibrium", "Finite-rate kinetics"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Frozen composition", "Shifting equilibrium", "Finite-rate kinetics"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "chem".into(),
         description: "chemistry model of the nozzle flow".into(),

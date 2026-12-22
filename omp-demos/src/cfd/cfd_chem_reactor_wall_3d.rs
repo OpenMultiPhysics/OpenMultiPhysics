@@ -94,7 +94,7 @@ pub fn build() -> Project {
     b.con(probe, "domain", dom, "objects");
     b.con(plume, "domain", dom, "objects");
     b.con(tube, "heat", shell, "node");
-    b.p.cases.cases = vec![Case { name: "1.5 m/s".into(), active: true }, Case { name: "5 m/s".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("1.5 m/s"), Case::new("5 m/s")];
     b.p.cases.params = vec![
         CaseParam { name: "u".into(), unit: "m/s".into(), description: "free-stream speed of the cooling air".into(), values: vec![1.5, 5.0] },
         CaseParam { name: "T_shell".into(), unit: "K".into(), description: "initial shell temperature (about its steady value)".into(), values: vec![500.0, 405.0] },

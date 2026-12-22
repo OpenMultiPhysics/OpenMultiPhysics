@@ -1,28 +1,5 @@
 use crate::prelude::*;
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// Electric quadcopter take-off: battery, ESCs and FOC-controlled PMSMs (circuit engine), rotor shafts and a
 /// guided airframe (Chrono), four actuator-disk propellers in a 3D lattice that follows the drone (`omp-lbm`),
 /// motor heating cooled by the propeller wash (thermal network + CFD convection) and rotor noise.

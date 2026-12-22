@@ -13,7 +13,7 @@ pub fn build() -> Project {
     b.con(d, "vehicle", v, "systems");
     let m = b.add("vehicle_metrics", "Performance", 680.0, 260.0, &[("v_target", n(5.0)), ("t_from", n(0.0))]);
     b.con(m, "vehicle", v, "systems");
-    b.p.cases.cases = vec![Case { name: "RWD".into(), active: true }, Case { name: "Simple".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("RWD"), Case::new("Simple")];
     b.p.cases.choice_params = vec![ChoiceCaseParam { name: "drive".into(), description: "driveline template".into(), options: vec!["AWD".into(), "RWD".into(), "FWD".into(), "Simple".into(), "AWD 6x6".into(), "AWD 8x8".into(), "Simple XWD".into()], values: vec!["RWD".into(), "Simple".into()] }];
     let s = &mut b.p.study;
     s.t_end = 6.0;

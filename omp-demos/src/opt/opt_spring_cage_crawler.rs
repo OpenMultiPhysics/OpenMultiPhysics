@@ -182,7 +182,7 @@ pub fn build() -> Project {
     add_strut("StrutFrontApexR", n_fr, P_FR, n_apex, P_APEX, l_front, K_STRUT, C_STRUT, AMP_FRONT, phase_nom + PI, Some("phase + pi"), 640.0, 210.0);
 
     // ------------------------------------------------------------------ Case & CMA-ES optimization setup
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "freq".into(), unit: "Hz".into(), description: "periodic strut actuation frequency".into(), values: vec![freq_nom] },
         CaseParam { name: "phase".into(), unit: "rad".into(), description: "diagonal normal-force modulation phase lag".into(), values: vec![phase_nom] },

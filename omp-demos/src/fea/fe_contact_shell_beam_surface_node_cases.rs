@@ -61,7 +61,7 @@ Each case runs in about 6 s.",
     b.note(300.0, 60.0, "Free fall 49.05 mm at 0.1 s; at rest the swept radius above the floor: plate 2 mm, beam 6 mm (minus about 0.2 mm penetration).");
     let surf = "Surface mesh (faces)";
     let node = "Node cloud";
-    b.p.cases.cases = vec![Case { name: "Plate with face-mesh contact".into(), active: true }, Case { name: "Plate with node-cloud contact".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Plate with face-mesh contact"), Case::new("Plate with node-cloud contact")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "ct".into(),
         description: "contact surface of the plate".into(),

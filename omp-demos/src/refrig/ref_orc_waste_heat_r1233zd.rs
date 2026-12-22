@@ -99,8 +99,8 @@ pub fn build() -> Project {
     // ---------------------------------------------------------------- cases: hot-source temperature and pump speed
     let (t_hot, n_pump) = ([423.15, 393.15], [1500.0, 900.0]);
     b.p.cases.cases = vec![
-        Case { name: "150 C oil, pump 1500 rpm".into(), active: true },
-        Case { name: "120 C oil, pump 900 rpm".into(), active: true },
+        Case::new("150 C oil, pump 1500 rpm"),
+        Case::new("120 C oil, pump 900 rpm"),
     ];
     b.p.cases.params = vec![
         CaseParam {

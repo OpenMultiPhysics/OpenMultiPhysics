@@ -216,8 +216,8 @@ pub fn build() -> Project {
     b.con(sink_cfd, "domain", air, "objects");
 
     b.p.cases.cases = vec![
-        Case { name: "Nominal forced-air cooling (5.0 m/s)".into(), active: true },
-        Case { name: "Degraded airflow / fan fault thermal throttling (0.5 m/s)".into(), active: true },
+        Case::new("Nominal forced-air cooling (5.0 m/s)"),
+        Case::new("Degraded airflow / fan fault thermal throttling (0.5 m/s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "u_air".into(),

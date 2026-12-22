@@ -32,7 +32,7 @@ pub fn build() -> Project {
     b.con(c1, "node", c2, "node");
     b.con(c2, "node", c3, "evap");
     b.con(c3, "cond", c4, "a");
-    b.p.cases.cases = ["15 W", "25 W", "36 W (above the capillary limit)"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["15 W", "25 W", "36 W (above the capillary limit)"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.params = vec![CaseParam { name: "P_heater".into(), unit: "W".into(), description: "".into(), values: vec![15.0, 25.0, 36.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

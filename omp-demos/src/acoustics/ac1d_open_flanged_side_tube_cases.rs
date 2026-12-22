@@ -49,10 +49,7 @@ pub fn build() -> Project {
     let opts = ["Closed (quarter-wave resonator)", "Open (flanged)"];
     b.p.cases.cases = ["Closed", "Open"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "end".into(),

@@ -102,8 +102,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Newtonian".into(), active: true },
-        Case { name: "Carreau-Yasuda".into(), active: true },
+        Case::new("Newtonian"),
+        Case::new("Carreau-Yasuda"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "rheology".into(),

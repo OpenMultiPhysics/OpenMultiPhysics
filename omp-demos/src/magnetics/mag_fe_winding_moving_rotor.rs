@@ -1,28 +1,5 @@
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn circle(r: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
-
-fn sub_circle(r: f64) -> Feature {
-    Feature { op: BoolOp::Subtract, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
 
 /// 2D FE sliding-band PM motor winding wired directly to a live electrical circuit (`el_vsource` +
 /// `el_resistor`), driving a moving rotor shaft (`shaft`) and reacting against a free 3D housing
@@ -55,7 +32,7 @@ pub fn build() -> Project {
          J_r·(ω_r − ω₀) + J_h·ω_h = 0 (ω_h / Δω_r = −J_r / J_h = −0.25).",
     );
 
-    let mut stator_feats = vec![circle(0.062), sub_circle(0.048)];
+    let mut stator_feats = vec![fe_circle(0.062), fe_circle_sub(0.048)];
     for k in 0..6 {
         let ang_deg = k as f64 * 60.0;
         let rad = ang_deg.to_radians();
@@ -84,16 +61,16 @@ pub fn build() -> Project {
     };
 
     let regions = vec![
-        reg("stator_air", "Air", vec![circle(0.072)]),
-        reg("stator_core", "Non-oriented electrical steel (M19-class)", stator_feats),
-        reg("a_go", "Air", slot_feat(-30.0)),
-        reg("a_ret", "Air", slot_feat(30.0)),
-        reg("rotor_air", "Air", vec![circle(0.033)]),
-        reg(
+        mag_region("stator_air", "Air", vec![fe_circle(0.072)]),
+        mag_region("stator_core", "Non-oriented electrical steel (M19-class)", stator_feats),
+        mag_region("a_go", "Air", slot_feat(-30.0)),
+        mag_region("a_ret", "Air", slot_feat(30.0)),
+        mag_region("rotor_air", "Air", vec![fe_circle(0.033)]),
+        mag_region(
             "rotor_pm",
             "N42 NdFeB",
             vec![
-                circle(0.0315),
+                fe_circle(0.0315),
                 Feature {
                     op: BoolOp::Subtract,
                     shape: Shape::Rect { center: [0.0, 0.0], size: [0.070, 0.002], angle: 0.0 },
@@ -104,7 +81,7 @@ pub fn build() -> Project {
                 },
             ],
         ),
-        reg("rotor_core", "Non-oriented electrical steel (M19-class)", vec![circle(0.024)]),
+        mag_region("rotor_core", "Non-oriented electrical steel (M19-class)", vec![fe_circle(0.024)]),
     ];
 
     // ------------------------------------------------------------------ 0D live electrical circuit

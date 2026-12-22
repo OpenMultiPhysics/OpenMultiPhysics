@@ -163,8 +163,8 @@ pub fn build() -> Project {
     b.con(gps, "body", v, "chassis");
 
     b.p.cases.cases = vec![
-        Case { name: "15 m/s (54 km/h) ISO lane change".into(), active: true },
-        Case { name: "23 m/s (83 km/h) high-speed evasive maneuver".into(), active: true },
+        Case::new("15 m/s (54 km/h) ISO lane change"),
+        Case::new("23 m/s (83 km/h) high-speed evasive maneuver"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "v_target".into(),

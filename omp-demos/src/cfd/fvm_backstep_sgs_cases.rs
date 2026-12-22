@@ -79,7 +79,7 @@ length of the experiment). The Courant number stays below 1. The CFD Gas Inlet m
     );
     b.con(fvm, "fluid", dom, "objects");
     b.note(280.0, 50.0, "Compare the nu_t field of the two subgrid models in the separated shear layer (Smagorinsky about 7e-5 m2/s, WALE about 0).");
-    b.p.cases.cases = vec![Case { name: "WALE".into(), active: true }, Case { name: "Smagorinsky".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("WALE"), Case::new("Smagorinsky")];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "sgs".into(),
         description: "subgrid-scale model of the LES region of the DDES hybrid".into(),

@@ -333,7 +333,7 @@ pub fn build() -> Project {
     }
 
     // ------------------------------------------------------------------ Case & BOBYQA optimization setup
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "kp_xy".into(), unit: "N/m".into(), description: "horizontal position proportional gain".into(), values: vec![kp_nom] },
         CaseParam { name: "kd_xy".into(), unit: "N·s/m".into(), description: "horizontal position derivative gain".into(), values: vec![kd_nom] },

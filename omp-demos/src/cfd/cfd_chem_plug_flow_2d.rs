@@ -45,7 +45,7 @@ pub fn build() -> Project {
     };
     channel(&mut b, "Adiabatic channel", 160.0, true);
     channel(&mut b, "Isothermal channel", 480.0, false);
-    b.p.cases.cases = vec![Case { name: "0.2 m/s (Da 2.08)".into(), active: true }, Case { name: "0.4 m/s (Da 1.04)".into(), active: true }, Case { name: "0.8 m/s (Da 0.52)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("0.2 m/s (Da 2.08)"), Case::new("0.4 m/s (Da 1.04)"), Case::new("0.8 m/s (Da 0.52)")];
     b.p.cases.params = vec![CaseParam { name: "u".into(), unit: "m/s".into(), description: "flow speed in the channel".into(), values: vec![0.2, 0.4, 0.8] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

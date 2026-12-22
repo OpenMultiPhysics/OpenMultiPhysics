@@ -255,8 +255,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Unrestrained cantilever (x=0 fixed)".into(), active: true },
-        Case { name: "High-restraint both ends clamped".into(), active: true },
+        Case::new("Unrestrained cantilever (x=0 fixed)"),
+        Case::new("High-restraint both ends clamped"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "far_clamp".into(),

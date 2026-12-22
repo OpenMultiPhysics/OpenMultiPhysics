@@ -92,7 +92,7 @@ pub fn build() -> Project {
     b.con(cam, "follower", flat_tappet, "in");
     b.con(flat_tappet, "out", valve, "in");
     b.con(valve_spring, "valve", valve, "spring");
-    b.p.cases.cases = vec![Case { name: "3-4-5 polynomial".into(), active: true }, Case { name: "Cycloidal".into(), active: true }, Case { name: "Harmonic".into(), active: true }, Case { name: "Table (eccentric disc)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("3-4-5 polynomial"), Case::new("Cycloidal"), Case::new("Harmonic"), Case::new("Table (eccentric disc)")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "profile".into(), description: String::new(), options: vec!["Polynomial 3-4-5".into(), "Cycloidal".into(), "Harmonic".into(), "Lift table / data file (spline)".into()], values: vec!["Polynomial 3-4-5".into(), "Cycloidal".into(), "Harmonic".into(), "Lift table / data file (spline)".into()] },
     ];

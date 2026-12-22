@@ -1,24 +1,5 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(id: u32, name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: Some(id),
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn disc(r: f64, op: BoolOp) -> Feature {
-    Feature { op, shape: Shape::Circle { center: [0.0, 0.0], r } }
-}
+use omp_core::fe::BoolOp;
 
 /// Copper loss of a finite-element winding heating a thermal mass whose resistance rises with temperature.
 /// Parameters: I = 4 A in N = 100 turns of the coaxial winding, r_dc = 0.5 Ohm at 25 C (alpha = 0.00393 1/K),
@@ -33,15 +14,15 @@ pub fn build() -> Project {
 
     let (r1i, r1o, r2i, r2o, rb) = (0.010, 0.020, 0.050, 0.060, 0.09);
     let regions = vec![
-        reg(
+        mag_region_id(
             0,
             "air",
             "Air",
             None,
-            vec![disc(rb, BoolOp::Union), disc(r1o, BoolOp::Subtract), disc(r1i, BoolOp::Union), disc(r2o, BoolOp::Subtract), disc(r2i, BoolOp::Union)],
+            vec![fe_circle_op(rb, BoolOp::Union), fe_circle_op(r1o, BoolOp::Subtract), fe_circle_op(r1i, BoolOp::Union), fe_circle_op(r2o, BoolOp::Subtract), fe_circle_op(r2i, BoolOp::Union)],
         ),
-        reg(1, "inner", "Copper", Some(0.0), vec![disc(r1o, BoolOp::Union), disc(r1i, BoolOp::Subtract)]),
-        reg(2, "outer", "Copper", Some(0.0), vec![disc(r2o, BoolOp::Union), disc(r2i, BoolOp::Subtract)]),
+        mag_region_id(1, "inner", "Copper", Some(0.0), vec![fe_circle_op(r1o, BoolOp::Union), fe_circle_op(r1i, BoolOp::Subtract)]),
+        mag_region_id(2, "outer", "Copper", Some(0.0), vec![fe_circle_op(r2o, BoolOp::Union), fe_circle_op(r2i, BoolOp::Subtract)]),
     ];
 
     let dom = b.add(

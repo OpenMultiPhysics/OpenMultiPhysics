@@ -95,9 +95,9 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ cases
     b.p.cases.cases = vec![
-        omp_core::model::Case { name: "healthy contacts, full pump".into(), active: true },
-        omp_core::model::Case { name: "worn contacts".into(), active: true },
-        omp_core::model::Case { name: "degraded pump".into(), active: true },
+        omp_core::model::Case::new("healthy contacts, full pump"),
+        omp_core::model::Case::new("worn contacts"),
+        omp_core::model::Case::new("degraded pump"),
     ];
     b.p.cases.params = vec![
         omp_core::model::CaseParam { name: "r_pin".into(), unit: "Ω".into(), description: "contact resistance of each connector pin".into(), values: vec![50e-6, 200e-6, 50e-6] },

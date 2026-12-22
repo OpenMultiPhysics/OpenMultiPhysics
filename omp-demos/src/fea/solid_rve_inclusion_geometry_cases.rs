@@ -60,7 +60,7 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
     b.con(analysis, "part", cell, "domain");
     b.note(280.0, 50.0, "Layers: Backus and series / parallel exact; spheres inside Hashin-Shtrikman; short fibres: three closures.");
     let names = ["Spheres", "Layers", "Short fibres, Linear", "Short fibres, Quadratic", "Short fibres, Hybrid"];
-    b.p.cases.cases = names.iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = names.iter().map(|s| Case::new(s.to_string())).collect();
     let (sp, la, sf) = ("Spheres (cubic array)", "Layers", "Short fibres (Mori-Tanaka, analytic)");
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

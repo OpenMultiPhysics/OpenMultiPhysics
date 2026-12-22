@@ -70,7 +70,7 @@ pub fn build() -> Project {
     b.con(feed, "node", rx, "gas");
     b.con(feed, "node", eq, "gas");
 
-    b.p.cases.cases = ["Constant volume", "Shock tube"].iter().map(|c| Case { name: c.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Constant volume", "Shock tube"].iter().map(|c| Case::new(c.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "rtype".into(),
         description: "".into(),

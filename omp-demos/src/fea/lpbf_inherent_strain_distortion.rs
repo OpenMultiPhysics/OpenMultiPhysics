@@ -165,8 +165,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "As-built cold plate (ε*_xx = −0.0040)".into(), active: true },
-        Case { name: "Preheated stress-reduced (ε*_xx = −0.0018)".into(), active: true },
+        Case::new("As-built cold plate (ε*_xx = −0.0040)"),
+        Case::new("Preheated stress-reduced (ε*_xx = −0.0018)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

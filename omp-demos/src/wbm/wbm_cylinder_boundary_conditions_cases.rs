@@ -30,7 +30,7 @@ The absorbing cylinder removes the strong front-side interference of the rigid o
     b.note(380.0, 60.0, "Exact cylinder series: SPL at (-1, 0) / (1, 0) at 1000 Hz: rigid 94.68 / 84.84 dB, soft 84.85 / 69.61, absorbing 90.95 / 74.99.");
     let names = ["Rigid", "Sound-soft", "Absorbing"];
     let vals = ["Rigid", "Sound-soft (p = 0)", "Absorbing (ρc)"];
-    b.p.cases.cases = names.iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = names.iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "bc".into(),
         description: "boundary condition of the cylinder".into(),

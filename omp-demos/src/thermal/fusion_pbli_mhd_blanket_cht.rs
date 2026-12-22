@@ -273,8 +273,8 @@ pub fn build() -> Project {
     b.con(inlet_temp, "node", duct, "thermal");
 
     b.p.cases.cases = vec![
-        Case { name: "Insulating walls (Shercliff, c_H = 0)".into(), active: true },
-        Case { name: "Conducting walls (Hunt, c_H = 0.05)".into(), active: true },
+        Case::new("Insulating walls (Shercliff, c_H = 0)"),
+        Case::new("Conducting walls (Hunt, c_H = 0.05)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "c_H".into(),

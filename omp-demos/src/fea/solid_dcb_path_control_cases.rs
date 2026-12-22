@@ -68,7 +68,7 @@ energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %. Model
     );
     b.con(analysis, "part", part, "domain");
     b.note(280.0, 50.0, "DCB a0 = 30 mm: peak load 63.0 N, C0 = 3.078e-5 m/N (beam theory).");
-    b.p.cases.cases = ["Displacement control", "Arc length", "Arc length + viscosity"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
+    b.p.cases.cases = ["Displacement control", "Arc length", "Arc length + viscosity"].iter().map(|s| Case::new(s.to_string())).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "path".into(),
         description: "path control".into(),

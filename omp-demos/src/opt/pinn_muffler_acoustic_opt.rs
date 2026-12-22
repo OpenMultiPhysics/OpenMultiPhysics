@@ -21,7 +21,7 @@ pub fn build() -> Project {
     b.con(outlet, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 460.0, 260.0, &[]);
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "l_ch".into(), unit: "m".into(), description: "expansion chamber length".into(), values: vec![0.30] },
         CaseParam { name: "d_ch".into(), unit: "m".into(), description: "expansion chamber diameter".into(), values: vec![0.12] },

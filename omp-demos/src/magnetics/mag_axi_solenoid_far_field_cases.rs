@@ -1,24 +1,4 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(0.0),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// Finite thick solenoid in free space (2D axisymmetric magnetostatics, `mag_domain_axi`): r in [45, 55] mm, length 0.2 m,
 /// N = 200 turns at I = 5 A, inside an air box of r < 0.12 m and |z| < 0.15 m, with the outer boundary either
@@ -47,8 +27,8 @@ Tri6 with Kelvin: 5.572 mT (-0.9 %) and 5.178 mT (-0.6 %). Only the Kelvin far-f
 (1.627e-2 J with A = 0 against 1.854e-2 J with the Kelvin far-field, any element order).",
     );
     let regions = vec![
-        reg("air", "Air", vec![rect(0.06, 0.0, 0.12, 0.30)]),
-        reg("coil", "Air", vec![rect(0.05, 0.0, 0.01, 0.20)]),
+        mag_region("air", "Air", vec![fe_rect(0.06, 0.0, 0.12, 0.30)]),
+        mag_region("coil", "Air", vec![fe_rect(0.05, 0.0, 0.01, 0.20)]),
     ];
     let dom = b.add(
         "mag_domain_axi",

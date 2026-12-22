@@ -3,27 +3,6 @@ use crate::prelude::*;
 use omp_core::geom::{ExtrudeTarget, RegionTag};
 use omp_core::materials::MaterialAppearance;
 
-fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag { name: mat_id.into(), color: Some(color), note: String::new() }],
-        ..Default::default()
-    };
-    for (fname, op, shape) in ops {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op,
-            region: None,
-            shape,
-        });
-    }
-    asset
-}
-
 /// Thermo-elastic LiDAR / telescope optical barrel metering segment (`100 x 32 x 32 mm`,
 /// `Hexa 8` thermo-elastic multiphysics elements, 4 layers across thickness) undergoing asymmetric
 /// solar/laser bezel heating (`28 kW/m^2`), front optical-cell ambient convection (`h = 25 W/(m^2*K)`
@@ -372,14 +351,8 @@ not trace the modelled lens geometry.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Al 6061-T6 barrel (23.1 ppm/K)".into(),
-            active: true,
-        },
-        Case {
-            name: "Invar-36 athermalized barrel (1.2 ppm/K)".into(),
-            active: true,
-        },
+        Case::new("Al 6061-T6 barrel (23.1 ppm/K)"),
+        Case::new("Invar-36 athermalized barrel (1.2 ppm/K)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

@@ -1,12 +1,5 @@
 use crate::prelude::*;
 
-/// A free body that takes the reaction of a machine: no joints, no gravity, mass and inertia given.
-fn frame(b: &mut B, name: &str, x: f32, y: f32, mass: f64, j: f64) -> u32 {
-    let id = b.add("body", name, x, y, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(j, j, j))]);
-    b.set_geom(id, box_asset(name, [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
-    id
-}
-
 /// Reaction of gas machines on their housing: a turbine driving a flywheel, a motored reciprocating cylinder and a motored
 /// rotary engine rotor, each with its housing interface on a free body. Angular momentum about the shaft axis is conserved.
 pub fn build() -> Project {
@@ -24,7 +17,7 @@ Check, for every lane: J_f·(ω_f − ω_f0) + J_b·ω_b = 0 at every instant (t
     let tur = b.add("gas_turbine", "Turbine", 240.0, 120.0, &[("area", n(1e-4)), ("housing_axis", v3(0.0, 0.0, 1.0))]);
     let exh = b.add("gas_ambient", "Exhaust", 440.0, 120.0, &[]);
     let w1 = b.add("shaft", "FlyTurbine", 240.0, 260.0, &[("inertia", n(0.01)), ("speed0", n(2000.0))]);
-    let f1 = frame(&mut b, "FrameTurbine", 240.0, 0.0, 2.0, 0.1);
+    let f1 = reaction_frame(&mut b, "FrameTurbine", 240.0, 0.0, 2.0, 0.1);
     b.con(sup, "node", tur, "in");
     b.con(tur, "out", exh, "node");
     b.con(tur, "shaft", w1, "shaft");
@@ -54,7 +47,7 @@ Check, for every lane: J_f·(ω_f − ω_f0) + J_b·ω_b = 0 at every instant (t
         ],
     );
     let w2 = b.add("shaft", "FlyCyl", 240.0, 620.0, &[("inertia", n(0.5)), ("speed0", n(157.08))]);
-    let f2 = frame(&mut b, "FrameCyl", 240.0, 360.0, 5.0, 0.5);
+    let f2 = reaction_frame(&mut b, "FrameCyl", 240.0, 360.0, 5.0, 0.5);
     let cyl_in = b.add("gas_ambient", "CylIntakeAmbient", 40.0, 440.0, &[]);
     let cyl_ex = b.add("gas_ambient", "CylExhaustAmbient", 440.0, 440.0, &[]);
     b.con(cyl_in, "node", cyl, "intake");
@@ -64,7 +57,7 @@ Check, for every lane: J_f·(ω_f − ω_f0) + J_b·ω_b = 0 at every instant (t
     // lane 3: motored rotary rotor
     let rot = b.add("gas_rotary_rotor", "Rotor", 240.0, 840.0, &[("comb", ch("Motored (no combustion)")), ("ht", ch("Adiabatic")), ("housing_axis", v3(0.0, 0.0, 1.0))]);
     let w3 = b.add("shaft", "FlyRotor", 240.0, 980.0, &[("inertia", n(0.5)), ("speed0", n(314.16))]);
-    let f3 = frame(&mut b, "FrameRotor", 240.0, 720.0, 5.0, 0.5);
+    let f3 = reaction_frame(&mut b, "FrameRotor", 240.0, 720.0, 5.0, 0.5);
     let rot_in = b.add("gas_ambient", "RotorIntakeAmbient", 40.0, 800.0, &[]);
     let rot_ex = b.add("gas_ambient", "RotorExhaustAmbient", 440.0, 800.0, &[]);
     b.con(rot_in, "node", rot, "intake");

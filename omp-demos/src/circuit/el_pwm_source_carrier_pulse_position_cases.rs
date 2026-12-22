@@ -44,7 +44,7 @@ pub fn build() -> Project {
     b.con(pwm, "p", r, "p");
     b.con(r, "n", gnd, "p");
     b.con(pwm, "n", gnd, "p");
-    b.p.cases.cases = vec![Case { name: "Trailing".into(), active: true }, Case { name: "Leading".into(), active: true }, Case { name: "Triangle".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Trailing"), Case::new("Leading"), Case::new("Triangle")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "carrier".into(), description: String::new(), options: vec!["Sawtooth (trailing edge)".into(), "Sawtooth (leading edge)".into(), "Triangle (centre aligned)".into()], values: vec!["Sawtooth (trailing edge)".into(), "Sawtooth (leading edge)".into(), "Triangle (centre aligned)".into()] },
     ];

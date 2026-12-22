@@ -1,29 +1,6 @@
 use crate::prelude::*;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 /// 800 V SiC electric traction drive: 1200 V SiC MOSFET switching inverter, 8-pole IPM traction
 /// motor with MTPA + field-weakening FOC, 9:1 two-stage helical gear reducer with 3D Hertzian
 /// deep-groove ball bearings, liquid stator cooling jacket, a housing on rubber mounts that radiates

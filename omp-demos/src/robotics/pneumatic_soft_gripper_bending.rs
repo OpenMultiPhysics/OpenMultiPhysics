@@ -138,18 +138,9 @@ residual < 1e-11 and positive boundary PV work.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Dragon Skin 10 — transient orifice charging".into(),
-            active: true,
-        },
-        Case {
-            name: "Ecoflex 00-30 — transient orifice charging".into(),
-            active: true,
-        },
-        Case {
-            name: "Dragon Skin 10 — quasi-static pressure sweep".into(),
-            active: true,
-        },
+        Case::new("Dragon Skin 10 — transient orifice charging"),
+        Case::new("Ecoflex 00-30 — transient orifice charging"),
+        Case::new("Dragon Skin 10 — quasi-static pressure sweep"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

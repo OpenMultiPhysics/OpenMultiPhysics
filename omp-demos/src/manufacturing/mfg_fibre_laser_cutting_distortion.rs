@@ -224,8 +224,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Standard speed (20 mm/s, 70 kJ/m)".into(), active: true },
-        Case { name: "High-speed cut (40 mm/s, 35 kJ/m)".into(), active: true },
+        Case::new("Standard speed (20 mm/s, 70 kJ/m)"),
+        Case::new("High-speed cut (40 mm/s, 35 kJ/m)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "v_cut".into(),

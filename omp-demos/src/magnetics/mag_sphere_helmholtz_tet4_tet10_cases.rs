@@ -99,7 +99,7 @@ Run time per case 2 to 30 s.",
     s.kind = StudyKind::Static;
     s.gravity = [0.0; 3];
     let combos = [("Tet4", 0.012), ("Tet10", 0.012), ("Tet4", 0.008), ("Tet10", 0.008)];
-    b.p.cases.cases = combos.iter().map(|(e, h)| Case { name: format!("{e}, {:.0} mm", h * 1000.0), active: true }).collect();
+    b.p.cases.cases = combos.iter().map(|(e, h)| Case::new(format!("{e}, {:.0} mm", h * 1000.0))).collect();
     b.p.cases.params = vec![CaseParam { name: "size".into(), unit: "m".into(), description: "target mesh size of the domain".into(), values: combos.iter().map(|c| c.1).collect() }];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "elem".into(),

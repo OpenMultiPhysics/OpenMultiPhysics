@@ -80,7 +80,7 @@ up to the open energy debt of the last staggered step.",
     b.con(clamp_b, "to", clamped, "x1");
 
     b.note(260.0, 20.0, "Heat network drives the bars: u = alpha L dT (free), |F| = E A alpha dT (clamped).");
-    b.p.cases.cases = vec![Case { name: "Node hotter".into(), active: true }, Case { name: "Part hotter".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Node hotter"), Case::new("Part hotter")];
     b.p.cases.params = vec![CaseParam { name: "t_node".into(), unit: "K".into(), description: "initial temperature of the lumped nodes".into(), values: vec![400.0, 200.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

@@ -206,11 +206,11 @@ Read after ≈ 30 ms: DC link (Cdc, Vlink) 800 V ± 0.5 V, output (Cout, Vout) w
     );
     let r_pack = 0.2 / 9.0;
     p.cases.cases = vec![
-        Case { name: "200 V / 400 A (85 kW)".into(), active: true },
-        Case { name: "400 V / 450 A (185 kW)".into(), active: true },
-        Case { name: "800 V / 450 A (365 kW)".into(), active: true },
-        Case { name: "1000 V / 360 A (363 kW)".into(), active: true },
-        Case { name: "800 V / 450 A, MV grid -15 %".into(), active: true },
+        Case::new("200 V / 400 A (85 kW)"),
+        Case::new("400 V / 450 A (185 kW)"),
+        Case::new("800 V / 450 A (365 kW)"),
+        Case::new("1000 V / 360 A (363 kW)"),
+        Case::new("800 V / 450 A, MV grid -15 %"),
     ];
     p.cases.params = vec![
         CaseParam { name: "v_mv".into(), unit: "V".into(), description: "medium-voltage grid, line-line RMS".into(), values: vec![4160.0, 4160.0, 4160.0, 4160.0, 3536.0] },

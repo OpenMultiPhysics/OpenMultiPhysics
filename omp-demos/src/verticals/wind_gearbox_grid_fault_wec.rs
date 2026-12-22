@@ -4,29 +4,6 @@
 use crate::prelude::*;
 use omp_core::drivetrain::wind_wec::{KaimalWindParams, WecContactSpec, simulate_wec_transient, synthesize_kaimal_wind};
 
-fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
-    let features: Vec<GeomFeature> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(i, (fname, shape))| GeomFeature {
-            id: (i + 1) as u32,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: None,
-            shape,
-        })
-        .collect();
-    let next_feature_id = (features.len() + 1) as u32;
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features,
-        next_feature_id,
-        ..Default::default()
-    }
-}
-
 pub fn build() -> Project {
     let wind_cfg = KaimalWindParams::default();
     let series = synthesize_kaimal_wind(&wind_cfg, 1.5, 0.01);
@@ -571,7 +548,7 @@ pub fn build() -> Project {
     b.con(oil_hx, "out", oil_sump, "node");
 
     b.p.cases.cases = vec![
-        Case { name: "75% LVRT Grid Voltage Dip (v_rem = 0.25)".into(), active: true },
+        Case::new("75% LVRT Grid Voltage Dip (v_rem = 0.25)"),
         Case { name: "Nominal Healthy Grid (v_rem = 1.0)".into(), active: false },
     ];
     b.p.cases.params = vec![CaseParam {

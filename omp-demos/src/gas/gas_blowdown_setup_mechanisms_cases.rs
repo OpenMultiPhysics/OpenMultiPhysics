@@ -35,10 +35,7 @@ pub fn build() -> Project {
     b.con(orifice, "b", atmosphere, "node");
     b.p.cases.cases = ["gri30.yaml", "h2o2.yaml", "air.yaml"]
         .iter()
-        .map(|c| Case {
-            name: c.to_string(),
-            active: true,
-        })
+        .map(|c| Case::new(c.to_string()))
         .collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "mech".into(),

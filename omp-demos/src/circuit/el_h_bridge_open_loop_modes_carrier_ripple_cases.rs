@@ -73,7 +73,7 @@ pub fn build() -> Project {
     b.con(h_bridge, "a", r_load, "p");
     b.con(r_load, "n", l_load, "p");
     b.con(l_load, "n", h_bridge, "b");
-    b.p.cases.cases = vec![Case { name: "Complementary, triangle".into(), active: true }, Case { name: "Complementary, sawtooth".into(), active: true }, Case { name: "Zero".into(), active: true }, Case { name: "Square wave".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Complementary, triangle"), Case::new("Complementary, sawtooth"), Case::new("Zero"), Case::new("Square wave")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "ctrl".into(), description: String::new(), options: vec!["Complementary legs (duty)".into(), "Zero".into(), "Square wave (phase shift)".into()], values: vec!["Complementary legs (duty)".into(), "Complementary legs (duty)".into(), "Zero".into(), "Square wave (phase shift)".into()] },
         ChoiceCaseParam { name: "carrier".into(), description: String::new(), options: vec!["Triangle (centre aligned)".into(), "Sawtooth (trailing edge)".into()], values: vec!["Triangle (centre aligned)".into(), "Sawtooth (trailing edge)".into(), "Triangle (centre aligned)".into(), "Triangle (centre aligned)".into()] },

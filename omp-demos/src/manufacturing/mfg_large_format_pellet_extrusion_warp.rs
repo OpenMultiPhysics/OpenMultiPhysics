@@ -250,8 +250,8 @@ pub fn build() -> Project {
     }
 
     b.p.cases.cases = vec![
-        Case { name: "Open ambient frame (383 K bed, 293 K air)".into(), active: true },
-        Case { name: "Heated enclosure (383 K bed, 363 K air)".into(), active: true },
+        Case::new("Open ambient frame (383 K bed, 293 K air)"),
+        Case::new("Heated enclosure (383 K bed, 363 K air)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

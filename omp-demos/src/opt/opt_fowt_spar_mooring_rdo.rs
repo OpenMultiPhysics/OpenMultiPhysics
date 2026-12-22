@@ -514,10 +514,7 @@ not a catenary line model.",
     b.con(gen_damp, "B", sh_gnd, "shaft");
 
     // ------------------------------------------------------------------ Case Setup parameters (3 design + 2 uncertain)
-    b.p.cases.cases = vec![Case {
-        name: "Nominal sea state (Hs ~ 4 m, Tp = 10 s, 11.4 m/s wind)".into(),
-        active: true,
-    }];
+    b.p.cases.cases = vec![Case::new("Nominal sea state (Hs ~ 4 m, Tp = 10 s, 11.4 m/s wind)")];
     b.p.cases.params = vec![
         CaseParam {
             name: "ballast_gm".into(),

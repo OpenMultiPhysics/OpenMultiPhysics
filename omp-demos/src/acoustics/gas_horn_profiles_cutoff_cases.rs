@@ -58,7 +58,7 @@ pub fn build() -> Project {
     );
     b.con(source, "node", horn, "a");
     b.con(horn, "b", mouth, "node");
-    b.p.cases.cases = vec![Case { name: "Exponential horn".into(), active: true }, Case { name: "Area table A(x)".into(), active: true }, Case { name: "Conical (linear diameter)".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Exponential horn"), Case::new("Area table A(x)"), Case::new("Conical (linear diameter)")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "profile".into(), description: String::new(), options: vec!["Exponential horn".into(), "Area table A(x)".into(), "Conical (linear diameter)".into()], values: vec!["Exponential horn".into(), "Area table A(x)".into(), "Conical (linear diameter)".into()] },
     ];

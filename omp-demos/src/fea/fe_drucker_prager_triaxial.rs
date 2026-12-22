@@ -89,9 +89,9 @@ sets how strongly. Drucker and Prager (1952); de Souza Neto, Peric and Owen, Com
     }
     b.note(380.0, 60.0, "Confinement 100 kPa, then axial 340 kPa. Top face z: J2 -3.72 mm, DP (compression) -2.65 mm, DP (shear) -1.77 mm.");
     b.p.cases.cases = vec![
-        Case { name: "J2".into(), active: true },
-        Case { name: "Drucker-Prager, compression match".into(), active: true },
-        Case { name: "Drucker-Prager, shear match".into(), active: true },
+        Case::new("J2"),
+        Case::new("Drucker-Prager, compression match"),
+        Case::new("Drucker-Prager, shear match"),
     ];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam {

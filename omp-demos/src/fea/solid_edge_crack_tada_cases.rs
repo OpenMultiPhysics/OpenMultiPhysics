@@ -61,7 +61,7 @@ symmetry, and the three J domains agree within 0.04 %. Model map: the FE part (w
     b.con(analysis, "part", part, "domain");
     b.note(280.0, 50.0, "Edge crack a = 20 / 40 / 60 mm in a 0.1 m panel, 100 MPa: K_I = 34.41, 74.65, 174.95 MPa sqrt(m) (Tada).");
     let a = [0.02, 0.04, 0.06];
-    b.p.cases.cases = a.iter().map(|v| Case { name: format!("a = {} mm", v * 1e3), active: true }).collect();
+    b.p.cases.cases = a.iter().map(|v| Case::new(format!("a = {} mm", v * 1e3))).collect();
     b.p.cases.params = vec![CaseParam { name: "a".into(), unit: "m".into(), description: "edge crack length".into(), values: a.to_vec() }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;

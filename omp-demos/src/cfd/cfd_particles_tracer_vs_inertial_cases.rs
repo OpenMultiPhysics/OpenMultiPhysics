@@ -73,7 +73,7 @@ Plots: 'mean vx' and 'mean x' of both sets: the inertial particle lags behind th
     let heavy = release(&mut b, "Inertial particle", 400.0, PARTICLE_MODES[1], Value::Param("d".into()));
     b.con(tracer, "domain", dom, "objects");
     b.con(heavy, "domain", dom, "objects");
-    b.p.cases.cases = vec![Case { name: "d 0.6 mm".into(), active: true }, Case { name: "d 1.0 mm".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("d 0.6 mm"), Case::new("d 1.0 mm")];
     b.p.cases.params = vec![CaseParam { name: "d".into(), unit: "m".into(), description: "diameter of the inertial particle".into(), values: vec![6.0e-4, 1.0e-3] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

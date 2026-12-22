@@ -254,10 +254,10 @@ pub fn build() -> Project {
     s.dt = 2e-5;
     s.out_dt = 2.5e-4;
     b.p.cases.cases = vec![
-        Case { name: "Reference - boost control and anti-surge valve".into(), active: true },
-        Case { name: "No anti-surge control - compressor surges at light load and tip-out".into(), active: true },
-        Case { name: "Small turbine (2.9 cm²) - less lag".into(), active: true },
-        Case { name: "Large turbine (5.0 cm²) - more lag".into(), active: true },
+        Case::new("Reference - boost control and anti-surge valve"),
+        Case::new("No anti-surge control - compressor surges at light load and tip-out"),
+        Case::new("Small turbine (2.9 cm²) - less lag"),
+        Case::new("Large turbine (5.0 cm²) - more lag"),
     ];
     b.p.cases.params = vec![
         CaseParam {

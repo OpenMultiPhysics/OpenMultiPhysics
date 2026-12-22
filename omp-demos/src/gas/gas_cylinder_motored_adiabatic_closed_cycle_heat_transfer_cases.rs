@@ -42,7 +42,7 @@ pub fn build() -> Project {
             ("chem_tmin", n(800.0)),
         ],
     );
-    b.p.cases.cases = vec![Case { name: "Adiabatic".into(), active: true }, Case { name: "Woschni".into(), active: true }, Case { name: "Hohenberg".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Adiabatic"), Case::new("Woschni"), Case::new("Hohenberg")];
     b.p.cases.choice_params = vec![
         ChoiceCaseParam { name: "ht".into(), description: String::new(), options: vec!["Adiabatic".into(), "Woschni".into(), "Hohenberg".into()], values: vec!["Adiabatic".into(), "Woschni".into(), "Hohenberg".into()] },
     ];

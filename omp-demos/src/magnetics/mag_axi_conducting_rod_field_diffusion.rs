@@ -1,24 +1,4 @@
 use crate::prelude::*;
-use omp_core::fe::{BoolOp, Feature, Shape};
-use omp_core::mag::link::MagInlineRegion;
-
-fn reg(name: &str, material: &str, sigma: f64, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma: Some(sigma),
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
 
 /// Diffusion of a step in the axial field into a long conducting rod (2D axisymmetric transient MQS, Tri6 elements): rod radius
 /// R = 25 mm, sigma = 2e6 S/m, length 0.6 m, inside a 0.7 m long thin solenoid whose current steps to 10 A.
@@ -40,9 +20,9 @@ at 0.4, 0.6, ... 1.4 ms. The ratio of the 'RodAxis Bz' to the applied field in t
 The solenoid field of the ideal infinitely long coil would be mu_0 N I / L = 1.80 mT; the finite box lowers it to 1.61 mT.",
     );
     let regions = vec![
-        reg("air", "Air", 0.0, vec![rect(0.05, 0.0, 0.10, 0.90)]),
-        reg("rod", "Air", 2.0e6, vec![rect(0.0125, 0.0, 0.025, 0.60)]),
-        reg("coil", "Air", 0.0, vec![rect(0.0325, 0.0, 0.005, 0.70)]),
+        mag_region_sigma("air", "Air", 0.0, vec![fe_rect(0.05, 0.0, 0.10, 0.90)]),
+        mag_region_sigma("rod", "Air", 2.0e6, vec![fe_rect(0.0125, 0.0, 0.025, 0.60)]),
+        mag_region_sigma("coil", "Air", 0.0, vec![fe_rect(0.0325, 0.0, 0.005, 0.70)]),
     ];
     let dom = b.add(
         "mag_domain_axi",

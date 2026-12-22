@@ -30,7 +30,7 @@ pub fn build() -> Project {
     }
     ek::exhaust(&mut b, "", 1100.0, 300.0, &[prim], Some(ecu), 0.04, eng.fuel);
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "adv".into(), unit: "deg BTDC".into(), description: "spark advance".into(), values: vec![20.0] },
         CaseParam { name: "phi".into(), unit: "-".into(), description: "target equivalence ratio".into(), values: vec![1.0] },

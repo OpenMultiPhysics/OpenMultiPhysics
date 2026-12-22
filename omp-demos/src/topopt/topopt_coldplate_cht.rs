@@ -3,12 +3,6 @@ use crate::prelude::*;
 use omp_core::geom::convert::rect_edge_interfaces;
 use omp_core::library::Domain;
 
-fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
-    if let Some(c) = b.p.comp_mut(id) {
-        c.size = Some([w, h]);
-    }
-}
-
 /// 2D Darcy–Brinkman incompressible Navier–Stokes and Conjugate Heat Transfer (CHT) topology
 /// optimization (`topopt_fluid_cht`) on a `36 x 22` inf-sup-stable Marker-and-Cell (MAC) staggered
 /// finite-volume grid ($Re = 25$, fluid volume fraction $V_f = 0.48$, `45` MMA iterations) with
@@ -92,7 +86,7 @@ Pareto improvement below the uniform porous baseline.",
         Some(Domain::Fluid),
     );
     b.set_geom(dom, dom_asset);
-    set_size(&mut b, dom, 130.0, 74.0);
+    set_comp_size(&mut b, dom, 130.0, 74.0);
 
     // 2. Coolant inlet on left face (x = 0)
     let inlet = b.add(
@@ -106,7 +100,7 @@ Pareto improvement below the uniform porous baseline.",
             ("T", f(FnSpec::Const { v: 298.15 })),
         ],
     );
-    set_size(&mut b, inlet, 100.0, 56.0);
+    set_comp_size(&mut b, inlet, 100.0, 56.0);
 
     // 3. Perimeter M6 mounting bolt bosses (4 corner keep-out solids, adiabatic)
     let bosses = b.add(
@@ -131,7 +125,7 @@ Pareto improvement below the uniform porous baseline.",
         ..Default::default()
     };
     b.set_geom(bosses, boss_asset);
-    set_size(&mut b, bosses, 100.0, 56.0);
+    set_comp_size(&mut b, bosses, 100.0, 56.0);
 
     // 4. Heated SiC power-die region (resolved CHT)
     let dies = b.add(
@@ -156,7 +150,7 @@ Pareto improvement below the uniform porous baseline.",
         ..Default::default()
     };
     b.set_geom(dies, die_asset);
-    set_size(&mut b, dies, 110.0, 60.0);
+    set_comp_size(&mut b, dies, 110.0, 60.0);
 
     // 5. Lumped thermal node + 300 W SiC die heat dissipation
     let th_node = b.add(
@@ -166,7 +160,7 @@ Pareto improvement below the uniform porous baseline.",
         460.0,
         &[("c", n(20.0)), ("T0", n(298.15))],
     );
-    set_size(&mut b, th_node, 110.0, 56.0);
+    set_comp_size(&mut b, th_node, 110.0, 56.0);
 
     let heat_load = b.add(
         "th_heat_source",
@@ -175,7 +169,7 @@ Pareto improvement below the uniform porous baseline.",
         450.0,
         &[("P", f(FnSpec::Const { v: 300.0 }))],
     );
-    set_size(&mut b, heat_load, 100.0, 56.0);
+    set_comp_size(&mut b, heat_load, 100.0, 56.0);
 
     // 6. Topology optimization analysis block on the right
     let topopt = b.add(
@@ -193,7 +187,7 @@ Pareto improvement below the uniform porous baseline.",
             ("max_iter", i(45)),
         ],
     );
-    set_size(&mut b, topopt, 130.0, 74.0);
+    set_comp_size(&mut b, topopt, 130.0, 74.0);
 
     // Wire fluid domain, BCs, thermal network, and TopOpt analysis
     b.con(inlet, "domain", dom, "face x0");
@@ -211,22 +205,10 @@ Pareto improvement below the uniform porous baseline.",
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Multi-Die SiC Inverter Cold Plate CHT (3 dies + 4 bolt bosses)".into(),
-            active: true,
-        },
-        Case {
-            name: "Borrvall-Petersson 90-deg Pipe Bend (laminar Stokes-NS)".into(),
-            active: true,
-        },
-        Case {
-            name: "Laminar Diffuser 2D (head-loss minimization)".into(),
-            active: true,
-        },
-        Case {
-            name: "Implicit Parametric Channel CHT (MMV)".into(),
-            active: true,
-        },
+        Case::new("Multi-Die SiC Inverter Cold Plate CHT (3 dies + 4 bolt bosses)"),
+        Case::new("Borrvall-Petersson 90-deg Pipe Bend (laminar Stokes-NS)"),
+        Case::new("Laminar Diffuser 2D (head-loss minimization)"),
+        Case::new("Implicit Parametric Channel CHT (MMV)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "problem".into(),

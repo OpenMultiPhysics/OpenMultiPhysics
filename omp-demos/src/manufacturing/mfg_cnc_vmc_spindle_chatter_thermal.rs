@@ -539,8 +539,8 @@ pub fn build() -> Project {
     b.con(jacket, "surface", housing, "node");
 
     b.p.cases.cases = vec![
-        Case { name: "Stable cut (a_p = 1.0 mm < a_lim = 1.66 mm)".into(), active: true },
-        Case { name: "Regenerative chatter (a_p = 3.0 mm > a_lim)".into(), active: true },
+        Case::new("Stable cut (a_p = 1.0 mm < a_lim = 1.66 mm)"),
+        Case::new("Regenerative chatter (a_p = 3.0 mm > a_lim)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "a_p".into(),

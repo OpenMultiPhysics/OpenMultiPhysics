@@ -47,7 +47,7 @@ pub fn build() -> Project {
     let load = b.add("force", "TipLoad", 520.0, 200.0, &[("dir", Value::Param("0; 0; -f_tip".into()))]);
     b.con(load, "to", beam, "end B");
 
-    b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
+    b.p.cases.cases = vec![Case::new("Nominal")];
     b.p.cases.params = vec![
         CaseParam { name: "e_mod".into(), unit: "Pa".into(), description: "Young's modulus".into(), values: vec![2.0e11] },
         CaseParam { name: "h_beam".into(), unit: "m".into(), description: "beam section height".into(), values: vec![0.050] },

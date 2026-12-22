@@ -186,14 +186,8 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
     );
 
     b.p.cases.cases = vec![
-        Case {
-            name: "Dielectric slab (eps_r = 4.0, d = 10 mm)".into(),
-            active: true,
-        },
-        Case {
-            name: "Empty WR-90 guide (air)".into(),
-            active: true,
-        },
+        Case::new("Dielectric slab (eps_r = 4.0, d = 10 mm)"),
+        Case::new("Empty WR-90 guide (air)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

@@ -1,0 +1,18 @@
+[package]
+name = "omp-sparse-accel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Shared native sparse direct & dense BLAS/LAPACK acceleration (Apple Accelerate, Intel oneMKL, portable faer fallback)"
+build = "build.rs"
+
+[dependencies]
+faer.workspace = true
+num-complex.workspace = true
+rayon.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

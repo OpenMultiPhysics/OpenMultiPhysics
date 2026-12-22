@@ -18,6 +18,7 @@ egui_plot = { workspace = true, optional = true }
 faer.workspace = true
 image = { workspace = true, features = ["png"] }
 num-complex = { workspace = true, features = ["serde"] }
+omp-sparse-accel = { path = "../omp-sparse-accel" }
 rayon.workspace = true
 rfd = { workspace = true, optional = true }
 serde.workspace = true

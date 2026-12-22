@@ -1,0 +1,49 @@
+//! Native sparse/dense linear-algebra backends shared across `omp-core` and `wbm`:
+//! * macOS: Apple Accelerate (`native/accel.c`, sparse Cholesky/LDLᵀ/LU/QR + BLAS-3/LAPACK), always;
+//! * x86_64 Linux / Windows with Intel oneMKL (`MKLROOT` set, unless `OMP_SPARSE_NO_MKL` or `WBM_NO_MKL`):
+//!   dynamic `mkl_rt` (Pardiso real SPD/indefinite/unsymmetric + complex symmetric mtype 6, BLAS-3, LAPACK).
+//!
+//! When neither native backend is available, callers transparently fall back to pure-Rust `faer`.
+
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(omp_sparse_accelerate)");
+    println!("cargo::rustc-check-cfg=cfg(omp_sparse_mkl)");
+    println!("cargo:rerun-if-changed=native/accel.c");
+    println!("cargo:rerun-if-env-changed=MKLROOT");
+    println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
+    println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
+
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+
+    if os == "macos" {
+        cc::Build::new()
+            .file("native/accel.c")
+            .flag("-O2")
+            .compile("omp_sparse_accel_native");
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+        println!("cargo:rustc-cfg=omp_sparse_accelerate");
+    }
+
+    let mkl_disabled = env::var("OMP_SPARSE_NO_MKL").is_ok() || env::var("WBM_NO_MKL").is_ok();
+    if arch == "x86_64"
+        && !mkl_disabled
+        && let Ok(root) = env::var("MKLROOT")
+    {
+        let root = PathBuf::from(root);
+        let dirs = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")];
+        let lib = if os == "windows" { "mkl_rt.lib" } else { "libmkl_rt.so" };
+        if let Some(d) = dirs.iter().find(|d| d.join(lib).exists() || d.join("libmkl_rt.so.2").exists()) {
+            println!("cargo:rustc-link-search=native={}", d.display());
+            println!("cargo:rustc-link-lib=dylib=mkl_rt");
+            println!("cargo:rustc-cfg=omp_sparse_mkl");
+        } else {
+            println!(
+                "cargo:warning=MKLROOT is set but mkl_rt was not found: MKL Pardiso disabled in omp-sparse-accel"
+            );
+        }
+    }
+}

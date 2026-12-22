@@ -1,16 +1,7 @@
 use crate::prelude::*;
 use omp_core::gas::nozzle::{bell_geom, BellSpec, CHEM_FROZEN, DOMAIN_EXT, INIT_STEADY, MODEL_3D, SRC_GEOM};
 use omp_core::geom::{ExtrudeTarget, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("inconel_718").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -49,43 +40,41 @@ Model limits: the column of cells with extreme Mach values at the shock in the b
     wall.mesh_spec = None;
 
     // Authentic aerospace rocket-engine PBR materials (copper cooling manifold, Inconel bell, gold MLI)
-    b.p.materials.extend([
-        custom_mat(
-            "cu_c11000",
-            "chamber_copper",
-            "Copper-Alloy Combustion Chamber",
-            MaterialAppearance {
-                color: [198, 126, 78, 255],
-                metallic: 0.90,
-                roughness: 0.24,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "inconel_718",
-            "inconel_bell_nozzle",
-            "Inconel 718 / Carbon-Phenolic Rao Bell",
-            MaterialAppearance {
-                color: [78, 72, 68, 255],
-                metallic: 0.85,
-                roughness: 0.32,
-                emissive: [46, 16, 6],
-                emissive_strength: 0.35,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "mli_gold_foil",
-            "Brushed Gold MLI Thermal Foil",
-            MaterialAppearance {
-                color: [218, 172, 62, 255],
-                metallic: 0.90,
-                roughness: 0.25,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "cu_c11000",
+        "chamber_copper",
+        "Copper-Alloy Combustion Chamber",
+        MaterialAppearance {
+            color: [198, 126, 78, 255],
+            metallic: 0.90,
+            roughness: 0.24,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "inconel_718",
+        "inconel_bell_nozzle",
+        "Inconel 718 / Carbon-Phenolic Rao Bell",
+        MaterialAppearance {
+            color: [78, 72, 68, 255],
+            metallic: 0.85,
+            roughness: 0.32,
+            emissive: [46, 16, 6],
+            emissive_strength: 0.35,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "mli_gold_foil",
+        "Brushed Gold MLI Thermal Foil",
+        MaterialAppearance {
+            color: [218, 172, 62, 255],
+            metallic: 0.90,
+            roughness: 0.25,
+            ..Default::default()
+        },
+    );
     b.add(
         "gas_setup",
         "GasSetup",

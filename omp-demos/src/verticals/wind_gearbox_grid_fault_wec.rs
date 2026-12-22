@@ -3,30 +3,6 @@
 //! bearings with ISO 281 L10m + rainflow tooth S-N fatigue monitors, and a lube-oil cooling loop.
 use crate::prelude::*;
 use omp_core::drivetrain::wind_wec::{KaimalWindParams, WecContactSpec, simulate_wec_transient, synthesize_kaimal_wind};
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
@@ -261,10 +237,10 @@ pub fn build() -> Project {
     b.con(genr, "shaft", hss, "shaft");
 
     // ------------------------------------------------------------------ 3D HSS bearing rotor + ISO 281 & Rainflow S-N monitors
-    push_pbr_mat(&mut b, "steel_s355", "wind_marine_blue", "Marine-Blue Cast-Iron Gearbox Housing", [38, 96, 152, 255], 0.55, 0.38);
-    push_pbr_mat(&mut b, "steel_s355", "wind_chrome_steel", "Hardened Chrome-Steel Gear & Shaft", [178, 188, 200, 255], 0.92, 0.20);
-    push_pbr_mat(&mut b, "steel_s355", "wind_brake_crimson", "Crimson Emergency Brake Disc & Caliper", [206, 42, 46, 255], 0.48, 0.32);
-    push_pbr_mat(&mut b, "cu_c11000", "generator_copper_coil", "Varnished Copper Stator End-Windings", [204, 118, 64, 255], 0.94, 0.24);
+    b.add_pbr_color("steel_s355", "wind_marine_blue", "Marine-Blue Cast-Iron Gearbox Housing", [38, 96, 152, 255], 0.55, 0.38);
+    b.add_pbr_color("steel_s355", "wind_chrome_steel", "Hardened Chrome-Steel Gear & Shaft", [178, 188, 200, 255], 0.92, 0.20);
+    b.add_pbr_color("steel_s355", "wind_brake_crimson", "Crimson Emergency Brake Disc & Caliper", [206, 42, 46, 255], 0.48, 0.32);
+    b.add_pbr_color("cu_c11000", "generator_copper_coil", "Varnished Copper Stator End-Windings", [204, 118, 64, 255], 0.94, 0.24);
 
     let housing = b.add("ground", "GearboxHousing", 1160.0, 440.0, &[]);
     // Exact original cylinder inertia preserved: m = 120 kg, r = 0.06 m, L = 0.50 m -> Ixx = 0.216, Iyy = Izz = 2.608 kg*m^2

@@ -19,6 +19,7 @@ pub mod attest;
 pub mod audit;
 pub mod bearing;
 pub mod biomed;
+pub mod builder;
 pub mod cfd;
 pub mod chem;
 pub mod chrono;
@@ -115,6 +116,7 @@ pub mod vehicle;
 pub mod versions;
 #[path = "wbm/link.rs"]
 pub mod wbm_link;
+pub mod zipio;
 
 // Backward-compatible root aliases for domain modules moved into subfolders.
 pub use acoustics::{audio, psychoacoustics};

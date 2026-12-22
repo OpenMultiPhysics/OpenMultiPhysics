@@ -3,29 +3,6 @@ use omp_core::delphi_dc::DELPHI_MODES;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::pcb::chiplet::{TsvArraySpec, WarpageLayer, compute_multilayer_warpage, homogenize_tsv_interposer};
 
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
-
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
         .into_iter()
@@ -492,9 +469,9 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
 
     // ------------------------------------------------------------------ PBR materials & 3D 2.5D chiplet package CAD stack
-    push_pbr_mat(&mut b, "silicon", "chiplet_si_indigo", "Metallic-Indigo Silicon Interposer & Dies", [48, 58, 78, 255], 0.65, 0.15);
-    push_pbr_mat(&mut b, "fr4_tg170", "pcb_emerald_fr4", "Emerald-Green FR-4 PCB Substrate", [24, 112, 62, 255], 0.05, 0.42);
-    push_pbr_mat(&mut b, "cu_c11000", "microbump_gold", "Gold Micro-Bump & Bondpad Array", [228, 184, 58, 255], 0.95, 0.18);
+    b.add_pbr_color("silicon", "chiplet_si_indigo", "Metallic-Indigo Silicon Interposer & Dies", [48, 58, 78, 255], 0.65, 0.15);
+    b.add_pbr_color("fr4_tg170", "pcb_emerald_fr4", "Emerald-Green FR-4 PCB Substrate", [24, 112, 62, 255], 0.05, 0.42);
+    b.add_pbr_color("cu_c11000", "microbump_gold", "Gold Micro-Bump & Bondpad Array", [228, 184, 58, 255], 0.95, 0.18);
     if let Some(mut m) = find_builtin_material("cu_c11000") {
         m.id = "copper_ihs_cutaway".into();
         m.name = "Semi-Transparent Cutaway Copper IHS Cold Plate".into();

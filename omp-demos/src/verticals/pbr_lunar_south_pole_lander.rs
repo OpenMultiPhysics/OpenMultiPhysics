@@ -5,16 +5,7 @@
 //! matching `--preset pbr --env vacuum,el=6,az=225,irradiance=1361 --camera-exposure f/8,1/250,iso100`.
 use crate::prelude::*;
 use omp_core::geom::RegionTag;
-use omp_core::materials::{HapkeParams, MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::{HapkeParams, MaterialAppearance};
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -54,78 +45,76 @@ pub fn build() -> Project {
          Provenance: procedural CSG geometry and open-literature Hapke (2012) / Sato et al. (2014) parameters.",
     );
 
-    b.p.materials.extend([
-        custom_mat(
-            "steel_s355",
-            "lunar_regolith_highlands",
-            "Lunar Highlands Regolith (Hapke IMSA)",
-            // Chromaticity-only tint (max channel = 255) so Hapke single-scattering albedo `w`
-            // solely controls reflectance magnitude without double-multiplying albedo.
-            MaterialAppearance {
-                color: [255, 252, 245, 255],
-                metallic: 0.0,
-                roughness: 0.96,
-                hapke: Some(HapkeParams::lunar_highlands()),
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "lunar_regolith_mare",
-            "Lunar Mare Basalt Rock (Hapke IMSA)",
-            MaterialAppearance {
-                color: [248, 248, 255, 255],
-                metallic: 0.0,
-                roughness: 0.94,
-                hapke: Some(HapkeParams::lunar_mare()),
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_aisi304",
-            "lander_gold_mli",
-            "Gold Kapton MLI Blanket Foil",
-            MaterialAppearance {
-                color: [228, 178, 52, 255],
-                metallic: 0.96,
-                roughness: 0.24,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "lander_ascent_dark",
-            "Dark Anodized Conical Ascent Stage",
-            MaterialAppearance {
-                color: [46, 50, 58, 255],
-                metallic: 0.55,
-                roughness: 0.42,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "lander_strut_al",
-            "Brushed Aluminum Landing Gear & Dish",
-            MaterialAppearance {
-                color: [198, 202, 208, 255],
-                metallic: 0.88,
-                roughness: 0.30,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "lander_thermal_white",
-            "High-Emissivity White Thermal Radiator",
-            MaterialAppearance {
-                color: [232, 232, 228, 255],
-                metallic: 0.04,
-                roughness: 0.52,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "steel_s355",
+        "lunar_regolith_highlands",
+        "Lunar Highlands Regolith (Hapke IMSA)",
+        // Chromaticity-only tint (max channel = 255) so Hapke single-scattering albedo `w`
+        // solely controls reflectance magnitude without double-multiplying albedo.
+        MaterialAppearance {
+            color: [255, 252, 245, 255],
+            metallic: 0.0,
+            roughness: 0.96,
+            hapke: Some(HapkeParams::lunar_highlands()),
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "lunar_regolith_mare",
+        "Lunar Mare Basalt Rock (Hapke IMSA)",
+        MaterialAppearance {
+            color: [248, 248, 255, 255],
+            metallic: 0.0,
+            roughness: 0.94,
+            hapke: Some(HapkeParams::lunar_mare()),
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_aisi304",
+        "lander_gold_mli",
+        "Gold Kapton MLI Blanket Foil",
+        MaterialAppearance {
+            color: [228, 178, 52, 255],
+            metallic: 0.96,
+            roughness: 0.24,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "lander_ascent_dark",
+        "Dark Anodized Conical Ascent Stage",
+        MaterialAppearance {
+            color: [46, 50, 58, 255],
+            metallic: 0.55,
+            roughness: 0.42,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "lander_strut_al",
+        "Brushed Aluminum Landing Gear & Dish",
+        MaterialAppearance {
+            color: [198, 202, 208, 255],
+            metallic: 0.88,
+            roughness: 0.30,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "lander_thermal_white",
+        "High-Emissivity White Thermal Radiator",
+        MaterialAppearance {
+            color: [232, 232, 228, 255],
+            metallic: 0.04,
+            roughness: 0.52,
+            ..Default::default()
+        },
+    );
 
     // Cratered lunar south pole regolith terrain (top datum z = 0.0)
     let terrain = b.add(

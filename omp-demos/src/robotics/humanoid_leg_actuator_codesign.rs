@@ -5,16 +5,7 @@
 use crate::prelude::*;
 use omp_core::drivetrain::actuator::{ActuatorReducer, MotorThermalModel, simulate_actuator_duty_cycle};
 use omp_core::geom::RegionTag;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("ti_6al_4v").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -115,63 +106,61 @@ pub fn build() -> Project {
     );
 
     // Authentic humanoid robotics PBR materials: brushed Ti pelvis, woven CFRP links, cobalt QDD housing, rubber sole
-    b.p.materials.extend([
-        custom_mat(
-            "ti_6al_4v",
-            "humanoid_ti_pelvis",
-            "Brushed Titanium Ti-6Al-4V Pelvis Chassis",
-            MaterialAppearance {
-                color: [176, 184, 194, 255],
-                metallic: 0.88,
-                roughness: 0.26,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "cfrp_t300_epoxy",
-            "humanoid_cfrp_limb",
-            "Woven Carbon-Fiber Monocoque Limb Shell",
-            MaterialAppearance {
-                color: [42, 46, 54, 255],
-                metallic: 0.22,
-                roughness: 0.36,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "humanoid_cobalt_qdd",
-            "Anodized Cobalt-Blue QDD Actuator Housing",
-            MaterialAppearance {
-                color: [38, 108, 212, 255],
-                metallic: 0.85,
-                roughness: 0.25,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "natural_rubber_mr",
-            "humanoid_rubber_sole",
-            "High-Grip Vulcanized Foot Sole Elastomer",
-            MaterialAppearance {
-                color: [36, 38, 40, 255],
-                metallic: 0.02,
-                roughness: 0.84,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "cu_c11000",
-            "humanoid_copper_stator",
-            "Copper PMSM Stator Winding",
-            MaterialAppearance {
-                color: [198, 118, 72, 255],
-                metallic: 0.92,
-                roughness: 0.22,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "ti_6al_4v",
+        "humanoid_ti_pelvis",
+        "Brushed Titanium Ti-6Al-4V Pelvis Chassis",
+        MaterialAppearance {
+            color: [176, 184, 194, 255],
+            metallic: 0.88,
+            roughness: 0.26,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "cfrp_t300_epoxy",
+        "humanoid_cfrp_limb",
+        "Woven Carbon-Fiber Monocoque Limb Shell",
+        MaterialAppearance {
+            color: [42, 46, 54, 255],
+            metallic: 0.22,
+            roughness: 0.36,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "humanoid_cobalt_qdd",
+        "Anodized Cobalt-Blue QDD Actuator Housing",
+        MaterialAppearance {
+            color: [38, 108, 212, 255],
+            metallic: 0.85,
+            roughness: 0.25,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "natural_rubber_mr",
+        "humanoid_rubber_sole",
+        "High-Grip Vulcanized Foot Sole Elastomer",
+        MaterialAppearance {
+            color: [36, 38, 40, 255],
+            metallic: 0.02,
+            roughness: 0.84,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "cu_c11000",
+        "humanoid_copper_stator",
+        "Copper PMSM Stator Winding",
+        MaterialAppearance {
+            color: [198, 118, 72, 255],
+            metallic: 0.92,
+            roughness: 0.22,
+            ..Default::default()
+        },
+    );
     b.note(
         40.0,
         -50.0,

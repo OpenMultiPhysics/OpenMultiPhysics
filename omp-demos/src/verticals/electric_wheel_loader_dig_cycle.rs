@@ -5,16 +5,7 @@
 use crate::prelude::*;
 use omp_core::drivetrain::excavation::{BladeTool, SoilProps, mckyes_ali_3d_force, simulate_dig_cycle};
 use omp_core::geom::RegionTag;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -97,88 +88,86 @@ pub fn build() -> Project {
     let mut b = B::new("Autonomous electric wheel loader - 3D DEM soil dig cycle and LiDAR/Camera/IMU", &desc);
 
     // Authentic construction-equipment PBR materials: amber-yellow chassis, charcoal wear steel, rubber tires, chrome rods
-    b.p.materials.extend([
-        custom_mat(
-            "steel_s355",
-            "loader_amber_yellow",
-            "Heavy-Equipment Amber-Yellow Enamel Steel",
-            MaterialAppearance {
-                color: [236, 174, 22, 255],
-                metallic: 0.25,
-                roughness: 0.34,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "loader_steel_charcoal",
-            "High-Wear Charcoal Structural Boom & Bucket Steel",
-            MaterialAppearance {
-                color: [54, 58, 64, 255],
-                metallic: 0.75,
-                roughness: 0.45,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "natural_rubber_mr",
-            "loader_tire_rubber",
-            "Off-Highway Heavy Rubber Tire Compound",
-            MaterialAppearance {
-                color: [34, 36, 38, 255],
-                metallic: 0.02,
-                roughness: 0.82,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_aisi304",
-            "loader_chrome_rod",
-            "Hard-Chrome Hydraulic Cylinder Rod",
-            MaterialAppearance {
-                color: [220, 226, 232, 255],
-                metallic: 0.95,
-                roughness: 0.10,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "loader_concrete_bunker",
-            "Precast Concrete Stockpile Retaining Wall",
-            MaterialAppearance {
-                color: [148, 146, 140, 255],
-                metallic: 0.02,
-                roughness: 0.88,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "natural_rubber_mr",
-            "loader_soil_loam",
-            "Granular Earth Loam Soil",
-            MaterialAppearance {
-                color: [128, 92, 58, 255],
-                metallic: 0.0,
-                roughness: 0.90,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "nbk7",
-            "loader_cab_glass",
-            "Tinted Safety Cab Glazing",
-            MaterialAppearance {
-                color: [140, 178, 202, 255],
-                metallic: 0.05,
-                roughness: 0.08,
-                opacity: 0.35,
-                transmission: 0.70,
-                ior: 1.52,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "steel_s355",
+        "loader_amber_yellow",
+        "Heavy-Equipment Amber-Yellow Enamel Steel",
+        MaterialAppearance {
+            color: [236, 174, 22, 255],
+            metallic: 0.25,
+            roughness: 0.34,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "loader_steel_charcoal",
+        "High-Wear Charcoal Structural Boom & Bucket Steel",
+        MaterialAppearance {
+            color: [54, 58, 64, 255],
+            metallic: 0.75,
+            roughness: 0.45,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "natural_rubber_mr",
+        "loader_tire_rubber",
+        "Off-Highway Heavy Rubber Tire Compound",
+        MaterialAppearance {
+            color: [34, 36, 38, 255],
+            metallic: 0.02,
+            roughness: 0.82,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_aisi304",
+        "loader_chrome_rod",
+        "Hard-Chrome Hydraulic Cylinder Rod",
+        MaterialAppearance {
+            color: [220, 226, 232, 255],
+            metallic: 0.95,
+            roughness: 0.10,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "loader_concrete_bunker",
+        "Precast Concrete Stockpile Retaining Wall",
+        MaterialAppearance {
+            color: [148, 146, 140, 255],
+            metallic: 0.02,
+            roughness: 0.88,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "natural_rubber_mr",
+        "loader_soil_loam",
+        "Granular Earth Loam Soil",
+        MaterialAppearance {
+            color: [128, 92, 58, 255],
+            metallic: 0.0,
+            roughness: 0.90,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "nbk7",
+        "loader_cab_glass",
+        "Tinted Safety Cab Glazing",
+        MaterialAppearance {
+            color: [140, 178, 202, 255],
+            metallic: 0.05,
+            roughness: 0.08,
+            opacity: 0.35,
+            transmission: 0.70,
+            ior: 1.52,
+            ..Default::default()
+        },
+    );
 
     b.note(
         40.0,

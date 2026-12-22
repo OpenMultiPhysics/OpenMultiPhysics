@@ -1,29 +1,15 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = app.color;
-        m.appearance = Some(app);
-        b.p.materials.push(m);
-    }
-}
+use omp_core::materials::MaterialAppearance;
 
 pub fn build() -> Project {
     let mut b = B::new("Sedan lane change", "After demo_VEH_paths: a sedan follows a double-lane-change path (Chrono's DoubleLaneChangePath: 4 m lateral offset, 13.5 m transitions, 11 m in the passing lane) with Chrono's path-follower driver (lateral PID + speed PI, gains 0.6 and 0.5 per m/s). Case 0 runs at 15 m/s (54 km/h, original default) and Case 1 runs a higher-speed evasive maneuver at 23 m/s (83 km/h). The sedan starts at the case target speed with its wheels rolling, standing on its tires from the first step (initial height 0.22 m). The path is 138 m long as given (50 m runs), the 10 s run covers about 150 m at 15 m/s (230 m at 23 m/s): the driver lengthens the final run automatically so the path never ends under the vehicle. Equipped with an ADAS perception suite mounted on the sedan chassis (forward camera, roof LiDAR, bumper radar, IMU at the CG, RTK GPS, and vehicle performance metrics) observing fixed non-colliding ISO 3888-2 lane-boundary cones along the double-lane-change corridor. Result (Case 0, 15 m/s): speed 14.7 to 15.2 m/s from 1 s on (it drops by 0.3 m/s in the lane changes), a lateral offset of +4.05 m (to the left) in the passing lane after an overshoot to 4.15 m, and back on the first lane (0.00 m) at the end. Checks (Case 0, 15 m/s): on the straight the tire loads add up to 16.46 kN (1.68 t) and the longitudinal tire force is below 100 N (no net drive force); the first lane change covers its 80 % of the 4 m offset (y from 0.4 m to 3.6 m) in x = 10.8 m, which is the 0.8 * 13.5 m of the transition (run: x from 51.4 to 62.5 m), at a peak yaw angle of 0.40 rad between the straight-line value atan(4 / 13.5) = 0.29 rad and the cosine-transition value atan(pi / 2 * 4 / 13.5) = 0.44 rad.");
     // Automotive PBR palette: metallic blue body, dark tinted glass, satin alloy wheels, vulcanized tires, dark asphalt track, orange/white ISO 3888-2 cones
-    push_pbr_mat(
-        &mut b,
-        "al_6061_t6",
+    b.add_pbr_material("al_6061_t6",
         "sedan_metallic_blue",
         "Metallic Cobalt-Blue Sedan Bodywork",
         MaterialAppearance { color: [34, 86, 168, 255], metallic: 0.78, roughness: 0.22, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "soda_lime_glass",
+    b.add_pbr_material("soda_lime_glass",
         "sedan_tinted_glass",
         "Dark Tinted Automotive Glazing",
         MaterialAppearance {
@@ -36,37 +22,27 @@ pub fn build() -> Project {
             ..Default::default()
         },
     );
-    push_pbr_mat(
-        &mut b,
-        "al_6061_t6",
+    b.add_pbr_material("al_6061_t6",
         "sedan_satin_alloy",
         "Satin Machined Alloy Wheels",
         MaterialAppearance { color: [192, 198, 206, 255], metallic: 0.90, roughness: 0.28, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "natural_rubber_mr",
+    b.add_pbr_material("natural_rubber_mr",
         "sedan_vulcanized_tire",
         "Vulcanized Rubber Tire Compound",
         MaterialAppearance { color: [32, 34, 38, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "granite",
+    b.add_pbr_material("granite",
         "track_dark_asphalt",
         "Dark Test-Track Asphalt Surface",
         MaterialAppearance { color: [54, 58, 62, 255], metallic: 0.0, roughness: 0.90, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "safety_orange",
+    b.add_pbr_material("safety_orange",
         "cone_hivis_orange",
         "High-Vis Safety-Orange ISO 3888-2 Cone",
         MaterialAppearance { color: [242, 92, 24, 255], metallic: 0.02, roughness: 0.44, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "abs",
+    b.add_pbr_material("abs",
         "cone_reflective_white",
         "Reflective White ISO 3888-2 Cone",
         MaterialAppearance { color: [238, 242, 246, 255], metallic: 0.04, roughness: 0.34, ..Default::default() },

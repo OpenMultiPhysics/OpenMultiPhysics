@@ -6,12 +6,16 @@
 //!    in a non-perturbation test under `omp/tests/`) sets `key` on a component of `kind` to `option`
 //!    (directly via `Value::Choice` or through a `ChoiceCaseParam`), or
 //! 2. A non-perturbation test source file under `omp/tests/` (excluding `perturbation/`, `common/`,
-//!    `main.rs`, and this file) contains the three string literals `kind`, `key` and `option` close
-//!    together: within [`LITERAL_WINDOW`] consecutive source lines (comments excluded). A table row
-//!    such as `("ctl_osc", "preset", "Planar 2R", expected)` on one line, or one `add(kind, name, ..,
-//!    &[(key, Choice(option))])` call whose literals sit within a few lines, therefore counts, while a
-//!    file that merely mentions the three literals in unrelated places does not. The literals must be
-//!    written out in the test; going through a library constant (`ch(SOME_OPTIONS[3])`) does not count.
+//!    `main.rs`, and this file) either:
+//!    - invokes `assert_choice_matrix!(...)` with literal `(kind, key, options...)` entries (multi-line
+//!      tables of any length are recognized directly by balanced-delimiter parsing), or
+//!    - contains the three string literals `kind`, `key` and `option` close together: within
+//!      [`LITERAL_WINDOW`] consecutive source lines (comments excluded). A table row such as
+//!      `("ctl_osc", "preset", "Planar 2R", expected)` on one line, or one `add(kind, name, ..,
+//!      &[(key, Choice(option))])` call whose literals sit within a few lines, therefore counts,
+//!      while a file that merely mentions the three literals in unrelated places does not. The
+//!      literals must be written out in the test; going through a library constant
+//!      (`ch(SOME_OPTIONS[3])`) does not count.
 //!
 //! Ratchet: non-default options that were not yet exercised when this check was introduced are listed
 //! in `KNOWN_UNCOVERED_CHOICES` below (sorted lexicographically). The test fails if:
@@ -124,11 +128,11 @@ fn invokes_solver(stripped: &str) -> bool {
         || has_call("spin_down(")
 }
 
-/// Extracts single-line, unescaped double-quoted string literals from comment-stripped Rust source text.
-fn extract_quoted_literals(src: &str) -> BTreeSet<&str> {
+/// Extracts single-line, unescaped double-quoted string literals in source order from comment-stripped Rust source text.
+fn extract_quoted_literals_ordered(src: &str) -> Vec<&str> {
     let bytes = src.as_bytes();
     let n = bytes.len();
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     let mut i = 0;
     while i < n {
         if bytes[i] == b'\'' && i + 2 < n && bytes[i + 1] == b'"' && bytes[i + 2] == b'\'' {
@@ -164,7 +168,7 @@ fn extract_quoted_literals(src: &str) -> BTreeSet<&str> {
                 i += 1;
             }
             if closed && !has_escape {
-                out.insert(&src[start..i]);
+                out.push(&src[start..i]);
             }
             if i < n {
                 i += 1;
@@ -174,6 +178,121 @@ fn extract_quoted_literals(src: &str) -> BTreeSet<&str> {
         i += 1;
     }
     out
+}
+
+/// Extracts single-line, unescaped double-quoted string literals from comment-stripped Rust source text.
+fn extract_quoted_literals(src: &str) -> BTreeSet<&str> {
+    extract_quoted_literals_ordered(src).into_iter().collect()
+}
+
+/// Extracts the balanced argument bodies of every `assert_choice_matrix!(...)` / `[...]` / `{...}`
+/// invocation from comment-stripped Rust source (ignoring line count and formatting).
+fn extract_choice_matrix_bodies(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let needle = b"assert_choice_matrix";
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if i + needle.len() <= n && &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut j = i + needle.len();
+                while j < n && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'!' {
+                    j += 1;
+                    while j < n && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                        j += 1;
+                    }
+                    if j < n && matches!(bytes[j], b'(' | b'[' | b'{') {
+                        let open = bytes[j];
+                        let close = match open {
+                            b'(' => b')',
+                            b'[' => b']',
+                            _ => b'}',
+                        };
+                        let body_start = j + 1;
+                        let mut depth = 1usize;
+                        let mut k = body_start;
+                        while k < n && depth > 0 {
+                            let b = bytes[k];
+                            if b == b'\'' && k + 2 < n && bytes[k + 1] == b'"' && bytes[k + 2] == b'\'' {
+                                k += 3;
+                                continue;
+                            }
+                            if b == b'"' {
+                                k += 1;
+                                let mut escaped = false;
+                                while k < n {
+                                    let sb = bytes[k];
+                                    k += 1;
+                                    if escaped {
+                                        escaped = false;
+                                    } else if sb == b'\\' {
+                                        escaped = true;
+                                    } else if sb == b'"' {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            if b == open {
+                                depth += 1;
+                            } else if b == close {
+                                depth -= 1;
+                            }
+                            k += 1;
+                        }
+                        if depth == 0 {
+                            out.push(&src[body_start..k - 1]);
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Credits `(kind, key, option)` triples declared inside an `assert_choice_matrix!(...)` body.
+/// Supports both single-`(kind, key)` matrices (`assert_choice_matrix!("kind", "key", ["opt1", ...])`)
+/// and multi-entry tables where each `(kind, key, option)` appears in the macro body.
+fn record_choice_matrix_body(
+    body: &str,
+    all_kinds: &BTreeSet<&str>,
+    universe_by_kind: &BTreeMap<&str, Vec<(&str, &str)>>,
+    out: &mut BTreeSet<(String, String, String)>,
+) {
+    let ordered = extract_quoted_literals_ordered(body);
+    if ordered.len() >= 3
+        && let Some(&k) = all_kinds.get(ordered[0])
+        && let Some(pairs) = universe_by_kind.get(k)
+        && pairs.iter().any(|&(pk, _)| pk == ordered[1])
+    {
+        let key = ordered[1];
+        let body_set: BTreeSet<&str> = ordered[2..].iter().copied().collect();
+        for &(pk, opt) in pairs {
+            if pk == key && body_set.contains(opt) {
+                out.insert((k.to_string(), key.to_string(), opt.to_string()));
+            }
+        }
+        return;
+    }
+    let body_set: BTreeSet<&str> = ordered.into_iter().collect();
+    for &k in body_set.iter().filter(|w| all_kinds.contains(**w)) {
+        if let Some(pairs) = universe_by_kind.get(k) {
+            for &(key, opt) in pairs {
+                if body_set.contains(key) && body_set.contains(opt) {
+                    out.insert((k.to_string(), key.to_string(), opt.to_string()));
+                }
+            }
+        }
+    }
 }
 
 /// Extracts example identifiers passed as string literals to `demo_id("...")` from comment-stripped source.
@@ -382,6 +501,11 @@ fn every_choice_option_is_exercised_or_listed() {
                     }
                 }
             }
+        }
+
+        // Declarative macro rule: `assert_choice_matrix!(...)` bodies of any line length.
+        for body in extract_choice_matrix_bodies(src) {
+            record_choice_matrix_body(body, &all_kinds, &universe_by_kind, &mut credited_by_window);
         }
 
         // Line-window rule: union of the literals of LITERAL_WINDOW consecutive lines.

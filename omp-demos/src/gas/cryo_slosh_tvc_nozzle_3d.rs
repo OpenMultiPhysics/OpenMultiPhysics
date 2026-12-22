@@ -4,16 +4,7 @@
 use crate::prelude::*;
 use omp_core::chem::cryo_tank::{CryogenKind, CryogenProps, cylindrical_slosh_modes};
 use omp_core::geom::{ExtrudeTarget, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("al_6061_t6").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -113,60 +104,58 @@ pub fn build() -> Project {
     let mut b = B::new("3D VOF cryogenic propellant sloshing, PID TVC nozzle and space radiation", &desc);
 
     // Authentic aerospace PBR materials for 3D CAD & animation rendering
-    b.p.materials.extend([
-        custom_mat(
-            "nbk7",
-            "cryo_tank_white",
-            "Transparent Borosilicate-Windowed Cutaway Cryo Tank",
-            MaterialAppearance {
-                color: [216, 236, 250, 255],
-                metallic: 0.05,
-                roughness: 0.10,
-                opacity: 0.24,
-                transmission: 0.75,
-                ior: 1.50,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "inconel_718",
-            "tvc_inconel_bell",
-            "Inconel 718 / Carbon-Phenolic TVC Bell",
-            MaterialAppearance {
-                color: [78, 72, 68, 255],
-                metallic: 0.85,
-                roughness: 0.32,
-                emissive: [46, 18, 6],
-                emissive_strength: 0.30,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "launch_stand_steel",
-            "Structural Steel Launch Test Stand",
-            MaterialAppearance {
-                color: [58, 66, 76, 255],
-                metallic: 0.78,
-                roughness: 0.40,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "water_liquid",
-            "lh2_cryo_fluid",
-            "Liquid Hydrogen (LH2) Cryogen",
-            MaterialAppearance {
-                color: [110, 198, 246, 185],
-                metallic: 0.0,
-                roughness: 0.06,
-                opacity: 0.72,
-                transmission: 0.70,
-                ior: 1.11,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "nbk7",
+        "cryo_tank_white",
+        "Transparent Borosilicate-Windowed Cutaway Cryo Tank",
+        MaterialAppearance {
+            color: [216, 236, 250, 255],
+            metallic: 0.05,
+            roughness: 0.10,
+            opacity: 0.24,
+            transmission: 0.75,
+            ior: 1.50,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "inconel_718",
+        "tvc_inconel_bell",
+        "Inconel 718 / Carbon-Phenolic TVC Bell",
+        MaterialAppearance {
+            color: [78, 72, 68, 255],
+            metallic: 0.85,
+            roughness: 0.32,
+            emissive: [46, 18, 6],
+            emissive_strength: 0.30,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "launch_stand_steel",
+        "Structural Steel Launch Test Stand",
+        MaterialAppearance {
+            color: [58, 66, 76, 255],
+            metallic: 0.78,
+            roughness: 0.40,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "water_liquid",
+        "lh2_cryo_fluid",
+        "Liquid Hydrogen (LH2) Cryogen",
+        MaterialAppearance {
+            color: [110, 198, 246, 185],
+            metallic: 0.0,
+            roughness: 0.06,
+            opacity: 0.72,
+            transmission: 0.70,
+            ior: 1.11,
+            ..Default::default()
+        },
+    );
 
     b.note(
         40.0,

@@ -3,23 +3,7 @@
 use crate::prelude::*;
 use omp_core::geom::convert::box_face_interfaces;
 use omp_core::library::Domain;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    app: MaterialAppearance,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = app.color;
-        m.appearance = Some(app);
-        b.p.materials.push(m);
-    }
-}
+use omp_core::materials::MaterialAppearance;
 
 fn set_size(b: &mut B, id: u32, w: f32, h: f32) {
     if let Some(c) = b.p.comp_mut(id) {
@@ -78,9 +62,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
     );
 
     // Realistic C11000 micro-fin copper cold plate and translucent polycarbonate manifold cover PBR materials.
-    push_pbr_mat(
-        &mut b,
-        "cu_c11000",
+    b.add_pbr_material("cu_c11000",
         "c11000_microfin_copper",
         "C11000 Micro-Fin Copper Cold Plate",
         MaterialAppearance {
@@ -90,9 +72,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
             ..Default::default()
         },
     );
-    push_pbr_mat(
-        &mut b,
-        "polycarbonate",
+    b.add_pbr_material("polycarbonate",
         "polycarbonate_manifold_cover",
         "Translucent Polycarbonate Manifold Cover",
         MaterialAppearance {

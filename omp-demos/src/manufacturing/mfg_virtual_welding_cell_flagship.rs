@@ -20,18 +20,9 @@ use crate::prelude::*;
 use omp_core::geom::asset_kit::{build_kit_asset, connect_assembly_ports};
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_core::geom::kit::{make_box_part, place_part};
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
+use omp_core::materials::MaterialAppearance;
 use omp_core::plc::bind_plc_io_profile;
 
-fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = app.color;
-        m.appearance = Some(app);
-        b.p.materials.push(m);
-    }
-}
 use omp_cad::{AssemblyAsset, CableRouteSpec, PartInstance, PhysicsRole, PlcIoDir, PlcIoProfile, PlcIoSignal, PlcIoType, SizePreset, Transform3D, route_cable_around_assembly, route_to_cad_part};
 use std::collections::BTreeMap;
 
@@ -361,44 +352,32 @@ pub fn build() -> Project {
     );
 
     // Industrial robotic welding cell PBR material palette
-    push_pbr_mat(
-        &mut b,
-        "steel_s355",
+    b.add_pbr_material("steel_s355",
         "weld_brushed_s355",
         "Brushed S355 Structural Steel Workpiece",
         MaterialAppearance { color: [164, 170, 178, 255], metallic: 0.88, roughness: 0.30, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "safety_orange",
+    b.add_pbr_material("safety_orange",
         "weld_robot_orange",
         "Industrial Safety-Orange Robot Enamel",
         MaterialAppearance { color: [232, 92, 24, 255], metallic: 0.25, roughness: 0.28, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "cu_c11000",
+    b.add_pbr_material("cu_c11000",
         "weld_torch_copper",
         "Copper-Alloy MIG/Laser Torch Nozzle",
         MaterialAppearance { color: [208, 128, 76, 255], metallic: 0.92, roughness: 0.22, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "steel_s355",
+    b.add_pbr_material("steel_s355",
         "clamp_anodized_dark_steel",
         "Anodized Dark-Steel Pneumatic Clamp",
         MaterialAppearance { color: [52, 58, 66, 255], metallic: 0.82, roughness: 0.36, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "safety_yellow",
+    b.add_pbr_material("safety_yellow",
         "bollard_safety_yellow",
         "Safety-Yellow Perimeter Bollard",
         MaterialAppearance { color: [236, 192, 24, 255], metallic: 0.14, roughness: 0.38, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "granite",
+    b.add_pbr_material("granite",
         "factory_concrete_floor",
         "Matte Industrial Concrete Floor",
         MaterialAppearance { color: [112, 114, 118, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },

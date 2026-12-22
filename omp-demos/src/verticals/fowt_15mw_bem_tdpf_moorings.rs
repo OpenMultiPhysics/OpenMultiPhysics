@@ -7,18 +7,9 @@ use omp_core::aero::eval_wind_rotor;
 use omp_core::geom::{ExtrudeTarget, RegionTag};
 use omp_core::hydro::bem::{BemConfig, WettedMesh, compute_hydrostatics, solve_bem, solve_catenary_mooring};
 use omp_core::hydro::bem_h5::{BemioExportOptions, export_bem_to_bemio_h5_with_options};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+use omp_core::materials::MaterialAppearance;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -236,52 +227,50 @@ pub fn build() -> Project {
     );
 
     // Authentic offshore marine wind-turbine PBR materials
-    b.p.materials.extend([
-        custom_mat(
-            "steel_s355",
-            "offshore_safety_yellow",
-            "Offshore Safety-Yellow Semi-Submersible Coating",
-            MaterialAppearance {
-                color: [238, 182, 24, 255],
-                metallic: 0.25,
-                roughness: 0.38,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "turbine_matte_white",
-            "Offshore Matte-White Tower & Nacelle Coating",
-            MaterialAppearance {
-                color: [242, 245, 248, 255],
-                metallic: 0.10,
-                roughness: 0.42,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "mooring_chain_steel",
-            "Studless Marine Forged Mooring Chain",
-            MaterialAppearance {
-                color: [62, 68, 76, 255],
-                metallic: 0.82,
-                roughness: 0.48,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "dark_ocean_steel_hub",
-            "Dark Offshore Marine Steel Rotor Hub & Plates",
-            MaterialAppearance {
-                color: [42, 52, 66, 255],
-                metallic: 0.88,
-                roughness: 0.34,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "steel_s355",
+        "offshore_safety_yellow",
+        "Offshore Safety-Yellow Semi-Submersible Coating",
+        MaterialAppearance {
+            color: [238, 182, 24, 255],
+            metallic: 0.25,
+            roughness: 0.38,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "turbine_matte_white",
+        "Offshore Matte-White Tower & Nacelle Coating",
+        MaterialAppearance {
+            color: [242, 245, 248, 255],
+            metallic: 0.10,
+            roughness: 0.42,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "mooring_chain_steel",
+        "Studless Marine Forged Mooring Chain",
+        MaterialAppearance {
+            color: [62, 68, 76, 255],
+            metallic: 0.82,
+            roughness: 0.48,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "dark_ocean_steel_hub",
+        "Dark Offshore Marine Steel Rotor Hub & Plates",
+        MaterialAppearance {
+            color: [42, 52, 66, 255],
+            metallic: 0.88,
+            roughness: 0.34,
+            ..Default::default()
+        },
+    );
     b.note(
         40.0,
         -50.0,

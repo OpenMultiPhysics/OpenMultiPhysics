@@ -1,17 +1,8 @@
 //! Self-expanding superelastic Nitinol vascular stent radial deployment and Clausius-Clapeyron hysteresis.
 use crate::prelude::*;
 use omp_core::geom::{ImportSource, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+use omp_core::materials::MaterialAppearance;
 use omp_core::soft::cavity_link::laser_cut_stent_obj;
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("nitinol_superelastic").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
 
 fn build_stent_lattice_asset() -> GeometryAsset {
     // Watertight electropolished laser-cut Nitinol hypotube vascular stent:
@@ -82,19 +73,17 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
     );
 
     // Authentic biomedical PBR material: polished superelastic Nitinol
-    b.p.materials.extend([
-        custom_mat(
-            "nitinol_superelastic",
-            "nitinol_stent_polished",
-            "Electropolished Medical-Grade Nitinol (NiTi)",
-            MaterialAppearance {
-                color: [195, 206, 218, 255],
-                metallic: 0.92,
-                roughness: 0.18,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "nitinol_superelastic",
+        "nitinol_stent_polished",
+        "Electropolished Medical-Grade Nitinol (NiTi)",
+        MaterialAppearance {
+            color: [195, 206, 218, 255],
+            metallic: 0.92,
+            roughness: 0.18,
+            ..Default::default()
+        },
+    );
 
     // Superelastic NiTi stent FE part bound to the 3D crown-lattice GeometryAsset
     let stent_part = b.add(

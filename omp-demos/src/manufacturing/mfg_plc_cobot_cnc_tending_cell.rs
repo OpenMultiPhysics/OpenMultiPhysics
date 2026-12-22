@@ -97,18 +97,13 @@ pub fn build() -> Project {
     // 0.35 m steel pedestal stand so the arm clears the VMC enclosure and doors at all times.
     let (cobot_fk, vmc_fk) = if has_fabkit_assets(&["cobot_6axis", "cnc_vertical_machining_centre"]) {
         (
-            merge_fabkit_into_project(
-                &mut b.p,
-                "cobot_6axis",
-                &FabKitMergeOpts {
-                    prefix: "Cobot_".into(),
-                    pos: [-0.65, -2.02, 0.35],
-                    rot_deg: [0.0; 3],
-                    canvas_origin: [80.0, 260.0],
-                    fix_root: Some(true),
-                    collide_bodies: Vec::new(),
-                    disable_unconnected_aux_bodies: true,
-                },
+            crate::robot_kit::merge_fabkit_cobot(
+                &mut b,
+                "Cobot_",
+                [-0.65, -2.02, 0.35],
+                [0.0; 3],
+                [80.0, 260.0],
+                true,
             ),
             merge_fabkit_into_project(
                 &mut b.p,
@@ -131,23 +126,16 @@ pub fn build() -> Project {
     // ------------------------------------------------------------------ 2. Chrono 3D Tending Cell Actuators (FabKit or Offline Fallback)
     if let (Some(cobot), Some(vmc)) = (cobot_fk, vmc_fk) {
         // Steel floor pedestal supporting Cobot_Cobot6axis from z = 0 to z = 0.35 m.
-        let cobot_stand = b.add(
-            "body",
+        crate::robot_kit::add_pedestal(
+            &mut b,
             "CobotPedestal",
-            80.0,
-            420.0,
-            &[
-                ("fixed", yes()),
-                ("mass_mode", ch("Given mass and inertia")),
-                ("mass", n(110.0)),
-                ("inertia", v3(10.0, 10.0, 10.0)),
-                ("pos", v3(-0.957, -2.082, 0.175)),
-            ],
+            [80.0, 420.0],
+            [-0.957, -2.082, 0.175],
+            [1.74, 0.46, 0.35],
+            110.0,
+            [10.0, 10.0, 10.0],
+            "steel_s355",
         );
-        b.set_geom(cobot_stand, box_asset("CobotPedestal", [0.0; 3], [1.74, 0.46, 0.35], [0.0; 3]));
-        if let Some(c) = b.p.comp_mut(cobot_stand) {
-            c.material = Some("steel_s355".into());
-        }
 
         // Keep the `CobotArm` component name on the swinging upper arm link (~5.2 kg) so
         // mass-perturbation checks target the real FabKit swinging cobot assembly.

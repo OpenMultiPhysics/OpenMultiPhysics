@@ -5,17 +5,8 @@ use crate::prelude::*;
 use omp_core::acoustics1d::bpm::{BpmAir, BpmObserver, BpmRotor, evaluate_flyover_epnl, evaluate_rotor_bpm};
 use omp_core::cfd::defs::PROBE_MODES;
 use omp_core::geom::{ExtrudeTarget, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
+use omp_core::materials::MaterialAppearance;
 use omp_core::psychoacoustics::FieldType;
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("cfrp_t300_epoxy").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -91,66 +82,64 @@ pub fn build() -> Project {
     let mut b = B::new("Quad-eVTOL 4-rotor 3D aero-acoustics, FW-H noise and motor wash cooling", &desc);
 
     // Authentic aviation PBR materials for Quad-eVTOL airframe, motor nacelles, rotors, and helipad
-    b.p.materials.extend([
-        custom_mat(
-            "cfrp_t300_epoxy",
-            "evtol_carbon_frame",
-            "Satin Carbon-Fiber X-Frame & Fuselage",
-            MaterialAppearance {
-                color: [38, 42, 48, 255],
-                metallic: 0.20,
-                roughness: 0.35,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "cfrp_t300_epoxy",
-            "evtol_aviation_white",
-            "Aviation-White Composite Cabin Canopy",
-            MaterialAppearance {
-                color: [240, 244, 248, 255],
-                metallic: 0.14,
-                roughness: 0.30,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "nbk7",
-            "evtol_cockpit_glass",
-            "Tinted Cockpit Canopy Glass",
-            MaterialAppearance {
-                color: [55, 108, 152, 255],
-                metallic: 0.05,
-                roughness: 0.06,
-                opacity: 0.40,
-                transmission: 0.75,
-                ior: 1.50,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "evtol_safety_orange",
-            "Safety-Orange Motor Nacelles & Accents",
-            MaterialAppearance {
-                color: [235, 95, 25, 255],
-                metallic: 0.35,
-                roughness: 0.28,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "evtol_helipad_deck",
-            "Textured Helipad Landing Deck",
-            MaterialAppearance {
-                color: [66, 72, 78, 255],
-                metallic: 0.08,
-                roughness: 0.80,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "cfrp_t300_epoxy",
+        "evtol_carbon_frame",
+        "Satin Carbon-Fiber X-Frame & Fuselage",
+        MaterialAppearance {
+            color: [38, 42, 48, 255],
+            metallic: 0.20,
+            roughness: 0.35,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "cfrp_t300_epoxy",
+        "evtol_aviation_white",
+        "Aviation-White Composite Cabin Canopy",
+        MaterialAppearance {
+            color: [240, 244, 248, 255],
+            metallic: 0.14,
+            roughness: 0.30,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "nbk7",
+        "evtol_cockpit_glass",
+        "Tinted Cockpit Canopy Glass",
+        MaterialAppearance {
+            color: [55, 108, 152, 255],
+            metallic: 0.05,
+            roughness: 0.06,
+            opacity: 0.40,
+            transmission: 0.75,
+            ior: 1.50,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "evtol_safety_orange",
+        "Safety-Orange Motor Nacelles & Accents",
+        MaterialAppearance {
+            color: [235, 95, 25, 255],
+            metallic: 0.35,
+            roughness: 0.28,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "evtol_helipad_deck",
+        "Textured Helipad Landing Deck",
+        MaterialAppearance {
+            color: [66, 72, 78, 255],
+            metallic: 0.08,
+            roughness: 0.80,
+            ..Default::default()
+        },
+    );
 
     b.note(
         40.0,

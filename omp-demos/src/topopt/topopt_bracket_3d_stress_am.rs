@@ -1,30 +1,6 @@
 //! Flagship 3D continuum structural topology optimization: Hex8 SIMP compliance, von Mises stress,
 //! and 3D Langelaar 45-degree LPBF AM overhang with max-member-thickness capping.
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 /// Flagship 3D continuum `Hex8` structural topology optimization (`topopt_solid_3d`) wired on the
 /// model map to a 3D LPBF Ti-6Al-4V FE Solid Part (`Bracket_3D_Envelope`, `0.16 x 0.06 x 0.08 m`,
@@ -66,9 +42,7 @@ multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
     );
 
     // Satin LPBF Ti-6Al-4V aerospace bracket PBR material finish.
-    push_pbr_mat(
-        &mut b,
-        "ti_6al_4v",
+    b.add_pbr_color("ti_6al_4v",
         "lpbf_ti6al4v_satin",
         "LPBF Ti-6Al-4V Satin Bead-Blasted",
         [152, 154, 160, 255],

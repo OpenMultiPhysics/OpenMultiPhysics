@@ -2,16 +2,7 @@
 //! springs and dampers.
 use crate::prelude::*;
 use omp_core::geom::RegionTag;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn washer_cabinet_asset() -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -99,58 +90,56 @@ pub fn build() -> Project {
     b.set_geom(lump, sphere_asset("Laundry", [0.0; 3], 0.07));
 
     // PBR material appearances (existing body mass, inertia, suspension, and Case 0 physics strictly preserved)
-    b.p.materials.extend([
-        custom_mat(
-            "steel_aisi304",
-            "drum_brushed_stainless",
-            "Brushed Stainless Steel Inner Spin Basket",
-            MaterialAppearance { color: [204, 210, 216, 255], metallic: 0.92, roughness: 0.24, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "polymer_outer_tub",
-            "Molded Gray Polymer Outer Tub",
-            MaterialAppearance { color: [112, 118, 126, 255], metallic: 0.06, roughness: 0.56, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "cast_concrete_cw",
-            "Cast Concrete Counterweight Collar",
-            MaterialAppearance { color: [144, 146, 142, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
-        ),
-        custom_mat(
-            "natural_rubber_ogden",
-            "rubber_bellows_boot",
-            "Dark Molded Rubber Suspension & Door Boots",
-            MaterialAppearance { color: [44, 46, 52, 255], metallic: 0.02, roughness: 0.82, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "washer_white_enamel",
-            "White-Enamel Outer Washer Cabinet",
-            MaterialAppearance { color: [238, 240, 242, 255], metallic: 0.14, roughness: 0.28, ..Default::default() },
-        ),
-        custom_mat(
-            "polycarbonate",
-            "washer_porthole_glass",
-            "Translucent Tempered Glass Porthole",
-            MaterialAppearance {
-                color: [195, 222, 236, 255],
-                metallic: 0.0,
-                roughness: 0.06,
-                opacity: 0.30,
-                transmission: 0.82,
-                ior: 1.50,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "abs",
-            "laundry_cotton_blue",
-            "Wet Cotton Laundry Bundle",
-            MaterialAppearance { color: [82, 122, 168, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
-        ),
-    ]);
+    b.add_pbr_material(
+        "steel_aisi304",
+        "drum_brushed_stainless",
+        "Brushed Stainless Steel Inner Spin Basket",
+        MaterialAppearance { color: [204, 210, 216, 255], metallic: 0.92, roughness: 0.24, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "polymer_outer_tub",
+        "Molded Gray Polymer Outer Tub",
+        MaterialAppearance { color: [112, 118, 126, 255], metallic: 0.06, roughness: 0.56, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "cast_concrete_cw",
+        "Cast Concrete Counterweight Collar",
+        MaterialAppearance { color: [144, 146, 142, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "natural_rubber_ogden",
+        "rubber_bellows_boot",
+        "Dark Molded Rubber Suspension & Door Boots",
+        MaterialAppearance { color: [44, 46, 52, 255], metallic: 0.02, roughness: 0.82, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "washer_white_enamel",
+        "White-Enamel Outer Washer Cabinet",
+        MaterialAppearance { color: [238, 240, 242, 255], metallic: 0.14, roughness: 0.28, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "polycarbonate",
+        "washer_porthole_glass",
+        "Translucent Tempered Glass Porthole",
+        MaterialAppearance {
+            color: [195, 222, 236, 255],
+            metallic: 0.0,
+            roughness: 0.06,
+            opacity: 0.30,
+            transmission: 0.82,
+            ior: 1.50,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "abs",
+        "laundry_cotton_blue",
+        "Wet Cotton Laundry Bundle",
+        MaterialAppearance { color: [82, 122, 168, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
+    );
     b.p.comp_mut(drum).unwrap().material = Some("drum_brushed_stainless".into());
     b.p.comp_mut(tub).unwrap().material = Some("polymer_outer_tub".into());
     b.p.comp_mut(lump).unwrap().material = Some("laundry_cotton_blue".into());

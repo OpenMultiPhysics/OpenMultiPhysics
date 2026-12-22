@@ -1,16 +1,7 @@
 //! Traction elevator / hoist: PMSM under FOC speed control → 20:1 gear → drum → car and counterweight.
 use crate::prelude::*;
 use omp_core::geom::RegionTag;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn hoistway_rails_asset() -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -89,38 +80,36 @@ pub fn build() -> Project {
     b.set_geom(cw, box_asset("Counterweight", [0.0; 3], [0.3, 0.6, 1.0], [0.0; 3]));
 
     // PBR material appearances (existing body mass, inertia, and Case 0 physics strictly preserved)
-    b.p.materials.extend([
-        custom_mat(
-            "steel_aisi304",
-            "elevator_brushed_stainless",
-            "Brushed Stainless Steel Elevator Cab",
-            MaterialAppearance { color: [198, 204, 210, 255], metallic: 0.90, roughness: 0.26, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "elevator_sheave_iron",
-            "Cast-Iron Grooved Traction Sheave",
-            MaterialAppearance { color: [76, 82, 90, 255], metallic: 0.80, roughness: 0.44, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "elevator_cw_painted",
-            "Painted Steel Counterweight Blocks",
-            MaterialAppearance { color: [110, 128, 146, 255], metallic: 0.42, roughness: 0.46, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "elevator_rail_steel",
-            "Dark Steel Hoistway Guide Rails",
-            MaterialAppearance { color: [48, 52, 60, 255], metallic: 0.86, roughness: 0.36, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "elevator_safety_yellow",
-            "Safety-Yellow Pit Buffer Accents",
-            MaterialAppearance { color: [224, 176, 32, 255], metallic: 0.08, roughness: 0.50, ..Default::default() },
-        ),
-    ]);
+    b.add_pbr_material(
+        "steel_aisi304",
+        "elevator_brushed_stainless",
+        "Brushed Stainless Steel Elevator Cab",
+        MaterialAppearance { color: [198, 204, 210, 255], metallic: 0.90, roughness: 0.26, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "elevator_sheave_iron",
+        "Cast-Iron Grooved Traction Sheave",
+        MaterialAppearance { color: [76, 82, 90, 255], metallic: 0.80, roughness: 0.44, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "elevator_cw_painted",
+        "Painted Steel Counterweight Blocks",
+        MaterialAppearance { color: [110, 128, 146, 255], metallic: 0.42, roughness: 0.46, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "elevator_rail_steel",
+        "Dark Steel Hoistway Guide Rails",
+        MaterialAppearance { color: [48, 52, 60, 255], metallic: 0.86, roughness: 0.36, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "elevator_safety_yellow",
+        "Safety-Yellow Pit Buffer Accents",
+        MaterialAppearance { color: [224, 176, 32, 255], metallic: 0.08, roughness: 0.50, ..Default::default() },
+    );
     b.p.comp_mut(car).unwrap().material = Some("elevator_brushed_stainless".into());
     b.p.comp_mut(drum).unwrap().material = Some("elevator_sheave_iron".into());
     b.p.comp_mut(cw).unwrap().material = Some("elevator_cw_painted".into());

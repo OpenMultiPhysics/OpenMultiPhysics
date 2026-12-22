@@ -15,6 +15,7 @@ pub use omp::geom::{
 };
 pub use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub use omp::run::{CaseResult, run_case};
+pub mod cross_solver;
 pub use std::sync::atomic::AtomicBool;
 pub use std::time::Instant;
 

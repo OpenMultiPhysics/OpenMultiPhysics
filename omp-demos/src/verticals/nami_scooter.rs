@@ -1,15 +1,6 @@
 use crate::prelude::*;
 use omp_core::geom::{ImportSource, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn rider_silhouette_asset() -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -144,62 +135,60 @@ pub fn build() -> Project {
          `DeckIMU` and `HandlebarIMU` record sprung deck vs. steerer acceleration across the bump impact.",
     );
 
-    b.p.materials.extend([
-        custom_mat(
-            "cfrp_t300_epoxy",
-            "matte_carbon_deck",
-            "Matte Carbon-Weave Scooter Deck",
-            MaterialAppearance { color: [32, 35, 42, 255], metallic: 0.15, roughness: 0.48, ..Default::default() },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "anodized_gunmetal_frame",
-            "Anodized Gunmetal Swingarm & Steerer Alloy",
-            MaterialAppearance { color: [72, 78, 88, 255], metallic: 0.86, roughness: 0.30, ..Default::default() },
-        ),
-        custom_mat(
-            "natural_rubber_ogden",
-            "vulcanized_tire_rubber",
-            "Vulcanized Pneumatic Tire Rubber",
-            MaterialAppearance { color: [28, 30, 34, 255], metallic: 0.02, roughness: 0.86, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "asphalt_road",
-            "Weathered Asphalt Road Surface",
-            MaterialAppearance { color: [58, 60, 64, 255], metallic: 0.0, roughness: 0.92, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "safety_yellow_curb",
-            "Safety-Yellow Speed Bump",
-            MaterialAppearance { color: [232, 186, 28, 255], metallic: 0.05, roughness: 0.56, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "rider_jacket_navy",
-            "Navy Touring Jacket",
-            MaterialAppearance { color: [38, 56, 88, 255], metallic: 0.04, roughness: 0.72, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "rider_pants_slate",
-            "Slate Riding Trousers",
-            MaterialAppearance { color: [62, 68, 78, 255], metallic: 0.02, roughness: 0.78, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "rider_boots_dark",
-            "Dark Riding Boots & Visor",
-            MaterialAppearance { color: [34, 34, 38, 255], metallic: 0.10, roughness: 0.62, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "rider_helmet_white",
-            "Gloss White Full-Face Helmet",
-            MaterialAppearance { color: [234, 236, 240, 255], metallic: 0.12, roughness: 0.24, ..Default::default() },
-        ),
-    ]);
+    b.add_pbr_material(
+        "cfrp_t300_epoxy",
+        "matte_carbon_deck",
+        "Matte Carbon-Weave Scooter Deck",
+        MaterialAppearance { color: [32, 35, 42, 255], metallic: 0.15, roughness: 0.48, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "anodized_gunmetal_frame",
+        "Anodized Gunmetal Swingarm & Steerer Alloy",
+        MaterialAppearance { color: [72, 78, 88, 255], metallic: 0.86, roughness: 0.30, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "natural_rubber_ogden",
+        "vulcanized_tire_rubber",
+        "Vulcanized Pneumatic Tire Rubber",
+        MaterialAppearance { color: [28, 30, 34, 255], metallic: 0.02, roughness: 0.86, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "asphalt_road",
+        "Weathered Asphalt Road Surface",
+        MaterialAppearance { color: [58, 60, 64, 255], metallic: 0.0, roughness: 0.92, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "safety_yellow_curb",
+        "Safety-Yellow Speed Bump",
+        MaterialAppearance { color: [232, 186, 28, 255], metallic: 0.05, roughness: 0.56, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "rider_jacket_navy",
+        "Navy Touring Jacket",
+        MaterialAppearance { color: [38, 56, 88, 255], metallic: 0.04, roughness: 0.72, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "rider_pants_slate",
+        "Slate Riding Trousers",
+        MaterialAppearance { color: [62, 68, 78, 255], metallic: 0.02, roughness: 0.78, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "rider_boots_dark",
+        "Dark Riding Boots & Visor",
+        MaterialAppearance { color: [34, 34, 38, 255], metallic: 0.10, roughness: 0.62, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "rider_helmet_white",
+        "Gloss White Full-Face Helmet",
+        MaterialAppearance { color: [234, 236, 240, 255], metallic: 0.12, roughness: 0.24, ..Default::default() },
+    );
     const V: &str = "(speed_kph*0.2777778)";
     const X_BUMP: &str = "(0.25*speed_kph*0.2777778)";
     const LAT: [f64; 3] = [0.0, 1.0, 0.0];

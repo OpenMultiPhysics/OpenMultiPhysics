@@ -1,5 +1,4 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
 /// Transformer core hum model: laminated E-core with clamp frame (about 90 kg) on elastic mounts
 /// (80 Hz translational mode, zeta = 0.2) shaken by F = CORE_KF * i_grid^2 (N per A^2, assumed
@@ -8,29 +7,6 @@ const CORE_MASS: f64 = 90.0;
 const CORE_KT: f64 = 2.27e7;
 const CORE_CT: f64 = 1.8e4;
 const CORE_KF: f64 = 0.1;
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
@@ -450,9 +426,9 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(air, sphere_asset("CabinetAir", core_c, 0.54));
-    push_pbr_mat(&mut b, "steel_s355", "sst_slate_blue", "Industrial Slate-Blue SST Cabinet", [48, 88, 132, 255], 0.45, 0.36);
-    push_pbr_mat(&mut b, "al_6061_t6", "bess_emerald_rack", "Emerald-White BESS Rack Enclosure", [34, 148, 108, 255], 0.38, 0.34);
-    push_pbr_mat(&mut b, "al_6061_t6", "sst_hv_orange", "MV Porcelain/Polymer Bushings & SSCB", [235, 92, 22, 255], 0.22, 0.30);
+    b.add_pbr_color("steel_s355", "sst_slate_blue", "Industrial Slate-Blue SST Cabinet", [48, 88, 132, 255], 0.45, 0.36);
+    b.add_pbr_color("al_6061_t6", "bess_emerald_rack", "Emerald-White BESS Rack Enclosure", [34, 148, 108, 255], 0.38, 0.34);
+    b.add_pbr_color("al_6061_t6", "sst_hv_orange", "MV Porcelain/Polymer Bushings & SSCB", [235, 92, 22, 255], 0.22, 0.30);
 
     let sub_gnd = b.add("ground", "SubstationFloor", 1120.0, 860.0, &[]);
     let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {

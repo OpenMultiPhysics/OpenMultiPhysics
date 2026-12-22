@@ -14,16 +14,7 @@
 //! the FabKit cache is absent.
 use crate::prelude::*;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 // Shared SMC Hertz elastomer-jaw contact parameters:
 const E_SMC: f64 = 4.0e7; // elastomer fingertip contact modulus [Pa]
@@ -367,44 +358,42 @@ pub fn build() -> Project {
     let mut b = B::new("Six-axis robot pick and place (PMSM joint drives)", &desc);
 
     // Industrial robotics cell PBR materials
-    b.p.materials.extend([
-        custom_mat(
-            "al_6061_t6",
-            "robot_safety_orange",
-            "Satin Robotics-Orange Cast Arm Housing",
-            MaterialAppearance { color: [228, 92, 24, 255], metallic: 0.35, roughness: 0.34, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "robot_graphite_joint",
-            "Anodized Dark-Graphite Joint & Base Housing",
-            MaterialAppearance { color: [44, 48, 56, 255], metallic: 0.78, roughness: 0.36, ..Default::default() },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "gripper_machined_al",
-            "Machined Aluminum Parallel-Jaw Gripper",
-            MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.90, roughness: 0.24, ..Default::default() },
-        ),
-        custom_mat(
-            "brass_c360",
-            "workpiece_polished_brass",
-            "Polished Brass Payload Workpiece",
-            MaterialAppearance { color: [216, 174, 68, 255], metallic: 0.96, roughness: 0.16, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "worktable_powder_steel",
-            "Dark Powder-Coated Steel Pedestal",
-            MaterialAppearance { color: [54, 60, 68, 255], metallic: 0.45, roughness: 0.52, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "workcell_floor_slate",
-            "Matte Industrial Workcell Floor",
-            MaterialAppearance { color: [78, 82, 88, 255], metallic: 0.05, roughness: 0.78, ..Default::default() },
-        ),
-    ]);
+    b.add_pbr_material(
+        "al_6061_t6",
+        "robot_safety_orange",
+        "Satin Robotics-Orange Cast Arm Housing",
+        MaterialAppearance { color: [228, 92, 24, 255], metallic: 0.35, roughness: 0.34, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "robot_graphite_joint",
+        "Anodized Dark-Graphite Joint & Base Housing",
+        MaterialAppearance { color: [44, 48, 56, 255], metallic: 0.78, roughness: 0.36, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "gripper_machined_al",
+        "Machined Aluminum Parallel-Jaw Gripper",
+        MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.90, roughness: 0.24, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "brass_c360",
+        "workpiece_polished_brass",
+        "Polished Brass Payload Workpiece",
+        MaterialAppearance { color: [216, 174, 68, 255], metallic: 0.96, roughness: 0.16, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "worktable_powder_steel",
+        "Dark Powder-Coated Steel Pedestal",
+        MaterialAppearance { color: [54, 60, 68, 255], metallic: 0.45, roughness: 0.52, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "workcell_floor_slate",
+        "Matte Industrial Workcell Floor",
+        MaterialAppearance { color: [78, 82, 88, 255], metallic: 0.05, roughness: 0.78, ..Default::default() },
+    );
 
     // Grounded workcell floor (z = 0)
     let floor = b.add(

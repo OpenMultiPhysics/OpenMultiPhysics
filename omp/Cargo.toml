@@ -9,13 +9,14 @@ autobins = false
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "solidcraft-embed/editor-ui"]
+gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "solidcraft-embed/editor-ui", "omp-ui/egui"]
 # Opt-in on Unix to also compile the GUI entry point into `omp-cli` (always active on Windows when `gui` is enabled).
 cli-gui = ["gui"]
 
 [dependencies]
 omp-core = { path = "../omp-core" }
 omp-demos = { path = "../omp-demos" }
+omp-ui = { path = "../omp-ui", default-features = false }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 wbm = { path = "../wbm", default-features = false }
@@ -53,6 +54,7 @@ exr.workspace = true
 embed-resource = "3"
 
 [dev-dependencies]
+omp-demos = { path = "../omp-demos", features = ["expected-values"] }
 rand_distr.workspace = true
 roxmltree.workspace = true
 semver = "1"

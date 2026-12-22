@@ -1,21 +1,11 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
+use omp_core::materials::MaterialAppearance;
 
 /// The ring is the lumped equivalent of ARRAY_N identical 5-stage oscillators in parallel (a clock tile):
 /// every device has `mult = 10 * ARRAY_N` fingers, every load is `500 pF * ARRAY_N` and the start-up kick is
 /// scaled alike, so the frequency of one oscillator is kept and the power is ARRAY_N times larger.
 const ARRAY_N: f64 = 500.0;
 const MULT: f64 = 10.0 * ARRAY_N;
-
-fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = app.color;
-        m.appearance = Some(app);
-        b.p.materials.push(m);
-    }
-}
 
 /// Coupled 5-stage CMOS ring oscillator on a 3D FE silicon die cooled by a heatsink and 3D CFD airflow.
 ///
@@ -38,30 +28,22 @@ pub fn build() -> Project {
         "Electro-thermal-fluid co-simulation: a tile of 500 identical 5-stage 180 nm CMOS ring oscillators (W_n = 10 µm, W_p = 30 µm per finger, C_L = 500 pF, V_DD = 2.5 V) is simulated as one lumped ring (mult = 5000, C_L = 250 nF; the 10 ns circuit step is required to resolve the ~1.9 MHz oscillation). Its switching losses (P ≈ 5·C_L·V_DD²·f_osc ≈ 14.6 W, Idd ≈ 6 A) enter through all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a C11000 copper micro-fin heatsink cooled by 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s nominal). The hotspot warms by about 120 K in 1.5 ms; mobility μ(T) ∝ T^(−1.5) and the threshold shift lower the oscillation frequency from 1.87 MHz at t = 0 to 1.66 MHz (−11 %) in the nominal case and 1.63 MHz (−12.5 %) with degraded airflow (values from a 0.1 µs output grid). The run stores every 20 µs, so Vout is a sparse (aliased) sample of the 0.5 µs period waveform; IddAvg (high-pass of the supply energy, about the average supply power in W) follows the oscillation frequency instead. Cases compare: (1) Nominal Forced-Air Cooling (u_inf = 5.0 m/s) and (2) Degraded Airflow / Fan Fault Thermal Throttling (u_inf = 0.5 m/s).",
     );
     // Microelectronics PBR material palette: iridescent dark-gray silicon die, C11000 copper micro-fin heatsink, green FR-4 solder mask, gold bond pads
-    push_pbr_mat(
-        &mut b,
-        "silicon",
+    b.add_pbr_material("silicon",
         "iridescent_silicon_die",
         "Iridescent Dark-Gray Monocrystalline Silicon Die",
         MaterialAppearance { color: [48, 56, 68, 255], metallic: 0.88, roughness: 0.14, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "cu_c11000",
+    b.add_pbr_material("cu_c11000",
         "c11000_microfin_heatsink",
         "C11000 Copper Heat Spreader / Micro-Fin Heatsink",
         MaterialAppearance { color: [206, 130, 82, 255], metallic: 0.94, roughness: 0.22, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "fr4_tg170",
+    b.add_pbr_material("fr4_tg170",
         "fr4_soldermask_green",
         "Solder-Mask Green FR-4 PCB Substrate",
         MaterialAppearance { color: [26, 98, 52, 255], metallic: 0.02, roughness: 0.44, ..Default::default() },
     );
-    push_pbr_mat(
-        &mut b,
-        "cu_c11000",
+    b.add_pbr_material("cu_c11000",
         "gold_bond_pads",
         "Electroless Gold Wire-Bond Pads",
         MaterialAppearance { color: [228, 184, 68, 255], metallic: 0.96, roughness: 0.16, ..Default::default() },

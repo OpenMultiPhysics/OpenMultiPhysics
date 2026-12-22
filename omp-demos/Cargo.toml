@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "OpenMultiPhysics built-in example library (628 multiphysics demos)"
 
+[features]
+default = []
+# Machine-checkable expected-value table (`omp_demos::expected`), enabled by integration tests.
+expected-values = []
+
 [dependencies]
 omp-core = { path = "../omp-core" }
 omp-cad = { path = "../cad" }

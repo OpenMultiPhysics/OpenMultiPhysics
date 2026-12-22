@@ -1,28 +1,4 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
@@ -56,12 +32,12 @@ pub fn build() -> Project {
         "A 0.8 kg quadcopter on a vertical guide rail takes off. Electric: a 4S battery (an equivalent-circuit pack of 4 cells, 5 A·h, 30 mΩ, 14.9 V open circuit at 50 % state of charge; its terminal voltage sags to ≈ 12.2 V at the 92 A start-up peak and its state of charge falls by the delivered charge) feeds four three-phase ESCs (averaged inverters) whose field-oriented controllers ramp the motors to 6500 rpm in 0.12 s; the 920 KV outrunner PMSMs (7 pole pairs) draw the battery current. Mechanics: each motor drives its rotor shaft (propeller + bell inertia); the airframe is a Chrono body on a vertical prismatic guide, resting on a launch pad (contact) and loaded by gravity and by the propeller thrust. CFD: the four 10 × 4.5 in propellers (two clockwise, two counter-clockwise) are actuator disks (blade element theory with the inflow of the lattice) in an `omp-lbm` D3Q19 lattice (≈ 1.3 M cells, 32 cells per diameter) that moves with the airframe, so the far field sees the climb speed and the rotor wakes interact with the frame; their aerodynamic torque loads the motor shafts and their thrust lifts the frame; the frame, the launch pad and the motor housings are immersed bodies too. Thermal: the motor copper losses heat the motor housings (self-heating model on the heat interface), which are cooled by convection in the local propeller wash (correlation with the flow speed sampled by the CFD). Thrust ≈ 4 × 3.2 N > weight 7.8 N, so the drone climbs: see the frame height and speed, thrust, torque, electrical power, battery current (ammeter positive on discharge, from the battery through the ESCs) and voltage sag, motor temperatures and the rotor tones (Gutin) at 1.5 m. The motor stators are wired to the airframe ('housing' interface), so the airframe takes the reaction torques of the motors: here the guide rail holds the yaw (balanced by the two pairs of opposite rotors anyway); on a free airframe a speed difference between the pairs yaws the drone. Housing temperatures rise slowly (thermal time constants of minutes): in this 0.4 s run the motors warm by only ≈ 0.8 K (25 → 25.8 °C); extend the end time to see them settle. Run time about 2 minutes on the GPU (the launch pad as an immersed body about triples the time of the lattice).",
     );
     // PBR materials for woven matte carbon airframe, vibrant launch pad, anodized motor bells, LiPo pack & high-vis orange/black propellers
-    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "drone_carbon", "Woven Matte Carbon-Fiber Quadcopter Airframe", [34, 38, 44, 255], 0.22, 0.42);
-    push_pbr_mat(&mut b, "al_6061_t6", "drone_crimson_pad", "High-Visibility Crimson Helipad", [224, 62, 42, 255], 0.35, 0.34);
-    push_pbr_mat(&mut b, "abs", "drone_prop_orange", "High-Vis Safety-Orange Propeller", [238, 102, 28, 255], 0.12, 0.30);
-    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "drone_prop_black", "Matte Black Carbon-Composite Propeller", [28, 30, 34, 255], 0.18, 0.38);
-    push_pbr_mat(&mut b, "al_6061_t6", "drone_motor_anodized", "Hard-Anodized Slate-Blue Motor Bell", [56, 78, 108, 255], 0.88, 0.28);
-    push_pbr_mat(&mut b, "battery_cell_nmc", "drone_lipo_pack", "4S LiPo Battery Pack (Heat-Shrink Wrap)", [30, 62, 138, 255], 0.10, 0.46);
+    b.add_pbr_color("cfrp_t300_epoxy", "drone_carbon", "Woven Matte Carbon-Fiber Quadcopter Airframe", [34, 38, 44, 255], 0.22, 0.42);
+    b.add_pbr_color("al_6061_t6", "drone_crimson_pad", "High-Visibility Crimson Helipad", [224, 62, 42, 255], 0.35, 0.34);
+    b.add_pbr_color("abs", "drone_prop_orange", "High-Vis Safety-Orange Propeller", [238, 102, 28, 255], 0.12, 0.30);
+    b.add_pbr_color("cfrp_t300_epoxy", "drone_prop_black", "Matte Black Carbon-Composite Propeller", [28, 30, 34, 255], 0.18, 0.38);
+    b.add_pbr_color("al_6061_t6", "drone_motor_anodized", "Hard-Anodized Slate-Blue Motor Bell", [56, 78, 108, 255], 0.88, 0.28);
+    b.add_pbr_color("battery_cell_nmc", "drone_lipo_pack", "4S LiPo Battery Pack (Heat-Shrink Wrap)", [30, 62, 138, 255], 0.10, 0.46);
 
     let gnd = b.add("ground", "Ground", 60.0, 720.0, &[]);
     // Exact original physical mass, COM & inertia preserved: m = 0.8 kg, box 0.14x0.14x0.04 m -> Ixx=Iyy=0.0014133, Izz=0.0026133 kg*m^2

@@ -1,28 +1,4 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 fn cad_csg(name: &str, shapes: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
@@ -171,9 +147,9 @@ pub fn build() -> Project {
     b.con(gap_conv, "surface", coil_th, "node");
 
     // ------------------------------------------------------------------ mechanical cone + spider + surround TSDA
-    push_pbr_mat(&mut b, "cfrp_t300_epoxy", "woofer_kevlar_cone", "Woven Kevlar-Yellow Woofer Cone", [212, 168, 46, 255], 0.10, 0.42);
-    push_pbr_mat(&mut b, "al_6061_t6", "woofer_basket_black", "Matte-Black Cast-Aluminum Speaker Basket", [38, 40, 46, 255], 0.65, 0.38);
-    push_pbr_mat(&mut b, "fr4_tg170", "woofer_cabinet_walnut", "Acoustic Cabinet Baffle Finish", [92, 62, 42, 255], 0.08, 0.46);
+    b.add_pbr_color("cfrp_t300_epoxy", "woofer_kevlar_cone", "Woven Kevlar-Yellow Woofer Cone", [212, 168, 46, 255], 0.10, 0.42);
+    b.add_pbr_color("al_6061_t6", "woofer_basket_black", "Matte-Black Cast-Aluminum Speaker Basket", [38, 40, 46, 255], 0.65, 0.38);
+    b.add_pbr_color("fr4_tg170", "woofer_cabinet_walnut", "Acoustic Cabinet Baffle Finish", [92, 62, 42, 255], 0.08, 0.46);
 
     let travel = b.add("shaft", "ConeTravel", 490.0, 60.0, &[("inertia", n(0.003))]);
     let spider = b.add("torsion_spring", "SpiderSpring", 490.0, 200.0, &[("k", n(1140.0)), ("c", n(0.8))]);

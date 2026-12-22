@@ -3,16 +3,7 @@ use crate::prelude::*;
 use omp_core::fe::Plane;
 use omp_core::geom::RegionTag;
 use omp_core::library::Domain;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("al_6061_t6").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -73,30 +64,28 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
     );
 
     // Aerospace wind-tunnel flutter PBR materials (anodized blue-gray wing skin, gunmetal turntable)
-    b.p.materials.extend([
-        custom_mat(
-            "al_6061_t6",
-            "aero_wing_anodized",
-            "Anodized Aerospace Blue-Gray Wing Skin",
-            MaterialAppearance {
-                color: [72, 130, 198, 255],
-                metallic: 0.55,
-                roughness: 0.28,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_s355",
-            "aero_tunnel_turntable",
-            "Machined Wind-Tunnel Root Turntable",
-            MaterialAppearance {
-                color: [58, 66, 76, 255],
-                metallic: 0.82,
-                roughness: 0.34,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "al_6061_t6",
+        "aero_wing_anodized",
+        "Anodized Aerospace Blue-Gray Wing Skin",
+        MaterialAppearance {
+            color: [72, 130, 198, 255],
+            metallic: 0.55,
+            roughness: 0.28,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "aero_tunnel_turntable",
+        "Machined Wind-Tunnel Root Turntable",
+        MaterialAppearance {
+            color: [58, 66, 76, 255],
+            metallic: 0.82,
+            roughness: 0.34,
+            ..Default::default()
+        },
+    );
 
     let wing = b.add(
         "fe_shell",

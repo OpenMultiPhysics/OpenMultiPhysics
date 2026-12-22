@@ -74,37 +74,26 @@ pub fn build() -> Project {
     // (table Y = [-0.502, 0.502], cobot base Y = [-2.629, -0.921] -> 0.42 m horizontal clearance)
     // rotated +90 deg about Z so its forearm reaches north (+Y) at Z = +0.356 m (well above the
     // z = 0 tabletop) with Cobot_ToolFlange centered at (0.040, -0.3625, 0.3568).
-    let cobot = merge_fabkit_into_project(
-        &mut b.p,
-        "cobot_6axis",
-        &FabKitMergeOpts {
-            prefix: "Cobot_".into(),
-            pos: [0.3125, -1.4675, -0.4546],
-            rot_deg: [0.0, 0.0, 90.0],
-            canvas_origin: [280.0, 500.0],
-            fix_root: Some(true),
-            ..Default::default()
-        },
+    let cobot = crate::robot_kit::merge_fabkit_cobot(
+        &mut b,
+        "Cobot_",
+        [0.3125, -1.4675, -0.4546],
+        [0.0, 0.0, 90.0],
+        [280.0, 500.0],
+        false,
     );
     let cobot_loaded = if let Some(ref cb) = cobot {
         // Steel riser pedestal supporting Cobot_Cobot6axis from the floor (z = -0.850) to z = -0.455.
-        let ped = b.add(
-            "body",
+        crate::robot_kit::add_pedestal(
+            &mut b,
             "CobotPedestal",
-            60.0,
-            660.0,
-            &[
-                ("fixed", yes()),
-                ("mass_mode", ch("Given mass and inertia")),
-                ("mass", n(120.0)),
-                ("inertia", v3(12.0, 12.0, 12.0)),
-                ("pos", v3(0.375, -1.775, -0.6523)),
-            ],
+            [60.0, 660.0],
+            [0.375, -1.775, -0.6523],
+            [0.48, 1.74, 0.3954],
+            120.0,
+            [12.0, 12.0, 12.0],
+            "steel_s355",
         );
-        b.set_geom(ped, box_asset("CobotPedestal", [0.0; 3], [0.48, 1.74, 0.3954], [0.0; 3]));
-        if let Some(c) = b.p.comp_mut(ped) {
-            c.material = Some("steel_s355".into());
-        }
 
         // Smooth shoulder tracking slew (-0.025 rad -> +27 mm along +X along the weld seam) while
         // holding the wrist level so the end-of-arm thermal camera stays strictly nadir at d_cam = 0.200 m.
@@ -114,9 +103,7 @@ pub fn build() -> Project {
             "Angle",
             FnSpec::Step { t0: 0.0, y0: 0.0, t1: 4.0, y1: -0.025 },
         );
-        for jname in ["UpperArm", "Forearm", "Wrist1", "Wrist2", "ToolFlange"] {
-            cb.lock_joint(&mut b.p, jname);
-        }
+        crate::robot_kit::lock_fabkit_joints(&mut b, cb, &["UpperArm", "Forearm", "Wrist1", "Wrist2", "ToolFlange"]);
         true
     } else {
         false

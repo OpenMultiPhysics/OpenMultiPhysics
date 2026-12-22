@@ -1,16 +1,7 @@
 //! Automotive LiDAR / optical telescope mount thermo-elastic STOP athermalization benchmark.
 use crate::prelude::*;
 use omp_core::geom::{ExtrudeTarget, RegionTag};
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("al_6061_t6").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, BoolOpOrMod, GeomOp)>) -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -72,55 +63,53 @@ not trace the modelled lens geometry.",
     );
 
     // Authentic optical instrument PBR materials (anodized baffle, N-BK7 glass, gold mirror, Invar-36 datum cage)
-    b.p.materials.extend([
-        custom_mat(
-            "al_6061_t6",
-            "optical_baffle_black",
-            "Matte-Black Anodized Optical Baffle Barrel",
-            MaterialAppearance {
-                color: [34, 38, 44, 255],
-                metallic: 0.75,
-                roughness: 0.42,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "nbk7",
-            "nbk7_optical_lens",
-            "N-BK7 Optical Glass Objective Singlet",
-            MaterialAppearance {
-                color: [190, 225, 255, 160],
-                metallic: 0.02,
-                roughness: 0.04,
-                opacity: 0.62,
-                transmission: 0.88,
-                ior: 1.517,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "optical_gold_mirror",
-            "Gold-Coated Primary Mirror Cell",
-            MaterialAppearance {
-                color: [230, 184, 58, 255],
-                metallic: 0.95,
-                roughness: 0.12,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "steel_aisi304",
-            "invar_metering_silver",
-            "Satin Silver Invar-36 Datum Cage",
-            MaterialAppearance {
-                color: [204, 212, 220, 255],
-                metallic: 0.88,
-                roughness: 0.24,
-                ..Default::default()
-            },
-        ),
-    ]);
+    b.add_pbr_material(
+        "al_6061_t6",
+        "optical_baffle_black",
+        "Matte-Black Anodized Optical Baffle Barrel",
+        MaterialAppearance {
+            color: [34, 38, 44, 255],
+            metallic: 0.75,
+            roughness: 0.42,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "nbk7",
+        "nbk7_optical_lens",
+        "N-BK7 Optical Glass Objective Singlet",
+        MaterialAppearance {
+            color: [190, 225, 255, 160],
+            metallic: 0.02,
+            roughness: 0.04,
+            opacity: 0.62,
+            transmission: 0.88,
+            ior: 1.517,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "al_6061_t6",
+        "optical_gold_mirror",
+        "Gold-Coated Primary Mirror Cell",
+        MaterialAppearance {
+            color: [230, 184, 58, 255],
+            metallic: 0.95,
+            roughness: 0.12,
+            ..Default::default()
+        },
+    );
+    b.add_pbr_material(
+        "steel_aisi304",
+        "invar_metering_silver",
+        "Satin Silver Invar-36 Datum Cage",
+        MaterialAppearance {
+            color: [204, 212, 220, 255],
+            metallic: 0.88,
+            roughness: 0.24,
+            ..Default::default()
+        },
+    );
 
     let barrel = b.add(
         "fe_solid",

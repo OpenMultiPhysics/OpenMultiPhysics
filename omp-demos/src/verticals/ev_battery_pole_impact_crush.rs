@@ -1,28 +1,4 @@
 use crate::prelude::*;
-use omp_core::materials::{MaterialAppearance, find_builtin_material};
-
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
 
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
@@ -177,10 +153,10 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     b.con(probe, "at", casing, "front_center");
 
     // ------------------------------------------------------------------ PBR materials & non-colliding crash-rig CAD context
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_casing_cobalt", "Anodized Cobalt-Blue Al Battery Casing", [36, 102, 196, 255], 0.78, 0.28);
-    push_pbr_mat(&mut b, "steel_s355", "ev_crash_pole_red", "High-Vis Red Steel Impact Pole", [212, 48, 44, 255], 0.72, 0.30);
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_barrier_orange", "Safety-Orange Crash Fixture Anvil", [238, 98, 24, 255], 0.32, 0.32);
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_cold_plate_teal", "Teal Anodized Liquid Cold Plate", [32, 148, 138, 255], 0.62, 0.30);
+    b.add_pbr_color("al_6061_t6", "ev_casing_cobalt", "Anodized Cobalt-Blue Al Battery Casing", [36, 102, 196, 255], 0.78, 0.28);
+    b.add_pbr_color("steel_s355", "ev_crash_pole_red", "High-Vis Red Steel Impact Pole", [212, 48, 44, 255], 0.72, 0.30);
+    b.add_pbr_color("al_6061_t6", "ev_barrier_orange", "Safety-Orange Crash Fixture Anvil", [238, 98, 24, 255], 0.32, 0.32);
+    b.add_pbr_color("al_6061_t6", "ev_cold_plate_teal", "Teal Anodized Liquid Cold Plate", [32, 148, 138, 255], 0.62, 0.30);
 
     // Vivid PBR materials on the active FE casing and intact cylindrical collision pole
     b.p.comp_mut(casing).unwrap().material = Some("ev_casing_cobalt".into());

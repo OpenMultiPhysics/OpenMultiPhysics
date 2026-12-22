@@ -4,29 +4,6 @@ use omp_core::geom::convert::rect_edge_interfaces;
 use omp_core::library::Domain;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
-
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
         .into_iter()
@@ -397,10 +374,10 @@ Cell 1 (< 65 °C on Cell 2).",
         });
         b.p.materials.push(m);
     }
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_al_blue", "Anodized Cobalt-Blue Al Casing", [36, 102, 196, 255], 0.78, 0.28);
-    push_pbr_mat(&mut b, "steel_s355", "ev_cell_can", "Nickel-Plated 18650 Cell Steel", [188, 198, 212, 255], 0.90, 0.22);
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_cold_plate_teal", "Teal Anodized Liquid Cold Plate", [32, 148, 138, 255], 0.62, 0.30);
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_hv_orange", "Safety-Orange HV Busbar & PRV Shroud", [238, 98, 24, 255], 0.30, 0.32);
+    b.add_pbr_color("al_6061_t6", "ev_al_blue", "Anodized Cobalt-Blue Al Casing", [36, 102, 196, 255], 0.78, 0.28);
+    b.add_pbr_color("steel_s355", "ev_cell_can", "Nickel-Plated 18650 Cell Steel", [188, 198, 212, 255], 0.90, 0.22);
+    b.add_pbr_color("al_6061_t6", "ev_cold_plate_teal", "Teal Anodized Liquid Cold Plate", [32, 148, 138, 255], 0.62, 0.30);
+    b.add_pbr_color("al_6061_t6", "ev_hv_orange", "Safety-Orange HV Busbar & PRV Shroud", [238, 98, 24, 255], 0.30, 0.32);
 
     b.p.comp_mut(lid).unwrap().material = Some("ev_al_lid".into());
 

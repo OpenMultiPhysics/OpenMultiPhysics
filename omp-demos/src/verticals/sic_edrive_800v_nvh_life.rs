@@ -1,29 +1,6 @@
 use crate::prelude::*;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
-fn push_pbr_mat(
-    b: &mut B,
-    base_id: &str,
-    id: &str,
-    name: &str,
-    color: [u8; 4],
-    metallic: f32,
-    roughness: f32,
-) {
-    if let Some(mut m) = find_builtin_material(base_id) {
-        m.id = id.into();
-        m.name = name.into();
-        m.color = color;
-        m.appearance = Some(MaterialAppearance {
-            color,
-            metallic,
-            roughness,
-            ..Default::default()
-        });
-        b.p.materials.push(m);
-    }
-}
-
 fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
     let features: Vec<GeomFeature> = shapes
         .into_iter()
@@ -222,7 +199,7 @@ pub fn build() -> Project {
     b.con(load, "out", wheel, "shaft");
 
     // ------------------------------------------------------------------ 3D pinion rotor & Hertzian bearings
-    push_pbr_mat(&mut b, "steel_s355", "edrive_gear_steel", "Dark Hardened Helical Gear Steel", [72, 78, 86, 255], 0.90, 0.25);
+    b.add_pbr_color("steel_s355", "edrive_gear_steel", "Dark Hardened Helical Gear Steel", [72, 78, 86, 255], 0.90, 0.25);
     if let Some(mut m) = find_builtin_material("al_6061_t6") {
         m.id = "edrive_cast_al".into();
         m.name = "Semi-Transparent Cutaway E-Drive Housing".into();
@@ -238,7 +215,7 @@ pub fn build() -> Project {
         });
         b.p.materials.push(m);
     }
-    push_pbr_mat(&mut b, "al_6061_t6", "edrive_hv_orange", "High-Voltage Safety-Orange SiC Inverter", [235, 92, 22, 255], 0.30, 0.32);
+    b.add_pbr_color("al_6061_t6", "edrive_hv_orange", "High-Voltage Safety-Orange SiC Inverter", [235, 92, 22, 255], 0.30, 0.32);
 
     let couple = b.add("shaft_body", "PinionCouple", 620.0, 290.0, &[("axis", v3(1.0, 0.0, 0.0))]);
     // Exact original cylinder inertia preserved: m = 4.0 kg, r = 0.035 m, L = 0.16 m -> Ixx = 0.00245, Iyy = Izz = 0.0097583 kg*m^2

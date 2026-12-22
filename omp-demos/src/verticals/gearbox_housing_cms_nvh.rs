@@ -12,16 +12,7 @@ use crate::prelude::*;
 use omp_core::geom::RegionTag;
 use omp_core::geom::convert::rect_edge_interfaces;
 use omp_core::library::Domain;
-use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-
-fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
-    let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("steel_s355").unwrap());
-    m.id = id.into();
-    m.name = name.into();
-    m.color = app.color;
-    m.appearance = Some(app);
-    m
-}
+use omp_core::materials::MaterialAppearance;
 
 fn housing_asset() -> GeometryAsset {
     let mut asset = GeometryAsset {
@@ -138,32 +129,30 @@ pub fn build() -> Project {
          `ShellEdgeProbe`.",
     );
 
-    b.p.materials.extend([
-        custom_mat(
-            "al_6061_t6",
-            "cast_al_housing",
-            "Cast Aluminum Gearbox Housing (A356-T6 Class)",
-            MaterialAppearance { color: [168, 176, 184, 255], metallic: 0.78, roughness: 0.44, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_aisi4140",
-            "carburized_gear_steel",
-            "Carburized Hardened Gear & Collar Steel",
-            MaterialAppearance { color: [128, 134, 144, 255], metallic: 0.92, roughness: 0.22, ..Default::default() },
-        ),
-        custom_mat(
-            "steel_s355",
-            "machined_flange_steel",
-            "Machined Bearing-Boss & Flange Steel",
-            MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.94, roughness: 0.18, ..Default::default() },
-        ),
-        custom_mat(
-            "abs",
-            "acoustic_panel_slate",
-            "Acoustic Damped Slate Shell Panel",
-            MaterialAppearance { color: [68, 76, 88, 255], metallic: 0.18, roughness: 0.62, ..Default::default() },
-        ),
-    ]);
+    b.add_pbr_material(
+        "al_6061_t6",
+        "cast_al_housing",
+        "Cast Aluminum Gearbox Housing (A356-T6 Class)",
+        MaterialAppearance { color: [168, 176, 184, 255], metallic: 0.78, roughness: 0.44, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_aisi4140",
+        "carburized_gear_steel",
+        "Carburized Hardened Gear & Collar Steel",
+        MaterialAppearance { color: [128, 134, 144, 255], metallic: 0.92, roughness: 0.22, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "steel_s355",
+        "machined_flange_steel",
+        "Machined Bearing-Boss & Flange Steel",
+        MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.94, roughness: 0.18, ..Default::default() },
+    );
+    b.add_pbr_material(
+        "abs",
+        "acoustic_panel_slate",
+        "Acoustic Damped Slate Shell Panel",
+        MaterialAppearance { color: [68, 76, 88, 255], metallic: 0.18, roughness: 0.62, ..Default::default() },
+    );
 
     // Shaft / helical gear powertrain lane
     let gs = b.add("shaft_ground", "Stator", 60.0, 260.0, &[]);

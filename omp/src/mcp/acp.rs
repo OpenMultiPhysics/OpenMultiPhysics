@@ -686,6 +686,8 @@ impl Conn {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        // the agent starts `omp-mcp` itself: a multi-call mode of this process must not reach it
+        cmd.env_remove("OMP_MULTICALL");
         if cfg.account_only {
             for v in cfg.agent.key_env_vars() {
                 cmd.env_remove(v);

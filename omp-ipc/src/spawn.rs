@@ -39,11 +39,12 @@ pub fn strip_ansi_and_cr(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Spawns a helper process with piped stdin/stdout/stderr, cleared `OMP_GPU_MODE`, optional
-/// multi-call subcommand argument, and `CREATE_NO_WINDOW` on Windows.
+/// Spawns a helper process with piped stdin/stdout/stderr, cleared `OMP_GPU_MODE` and `OMP_MULTICALL`
+/// (a multi-call launcher sets it for its own process only; the helper must dispatch by its own name or
+/// by `subcmd`), optional multi-call subcommand argument, and `CREATE_NO_WINDOW` on Windows.
 pub fn spawn_command(path: &Path, subcmd: Option<&str>) -> Result<Child, String> {
     let mut cmd = Command::new(path);
-    cmd.env_remove("OMP_GPU_MODE");
+    cmd.env_remove("OMP_GPU_MODE").env_remove("OMP_MULTICALL");
     if let Some(arg) = subcmd {
         cmd.arg(arg);
     }

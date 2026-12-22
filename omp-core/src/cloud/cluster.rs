@@ -293,7 +293,12 @@ pub fn cli(args: &[String]) -> Result<String, String> {
     out.push_str(&format!("submit: {}\n{}\n", l.submit.join(" "), l.hint));
     if submit {
         let cmd_args: Vec<String> = l.submit[1..].to_vec();
-        let run = std::process::Command::new(&l.submit[0]).args(&cmd_args).current_dir(&s.out).output();
+        // the job inherits this environment: a multi-call mode of this process must not reach omp tools run by it
+        let run = std::process::Command::new(&l.submit[0])
+            .args(&cmd_args)
+            .current_dir(&s.out)
+            .env_remove("OMP_MULTICALL")
+            .output();
         let o = run.map_err(|e| format!("cannot run {}: {e}", l.submit[0]))?;
         out.push_str(&String::from_utf8_lossy(&o.stdout));
         out.push_str(&String::from_utf8_lossy(&o.stderr));

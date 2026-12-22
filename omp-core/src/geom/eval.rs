@@ -155,6 +155,8 @@ pub fn resolve_external_script_source(
 
     let run_cmd = |program: &str, args: &[String]| -> Result<std::process::Output, String> {
         let mut cmd = std::process::Command::new(program);
+        // a script may start omp tools itself: a multi-call mode of this process must not reach them
+        cmd.env_remove("OMP_MULTICALL");
         cmd.args(args).env("OMP_CAD_OUT", &out_str).env("OMP_CAD_FORMAT", ext).env("OMP_CAD_PARAMS_JSON", &params_json);
         for (k, v) in &resolved_params {
             if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
